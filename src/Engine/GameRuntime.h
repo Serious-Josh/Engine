@@ -1,5 +1,10 @@
 #pragma once
 
+#include "Ecs/Entity.h"
+#include <map>
+
+class FileSceneAssetCatalog;
+#include "Ecs/EntityRef.h"
 #include "Engine/GameAudioSession.h"
 #include "assets/AcousticMaterial.h"
 #include "assets/BakedPathingAsset.h"
@@ -14,8 +19,12 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class Input;
@@ -106,6 +115,88 @@ public:
     // First runtime script error (constructor excluded) of the current session; empty if none.
     const std::string& GetScriptFault() const noexcept { return m_scriptFault; }
     std::size_t GetScriptInstanceCount() const noexcept { return m_scriptInstances.size(); }
+    // Diagnostics (Play determinism dumps): the script instances in their start order, as "slot label started".
+    std::vector<std::string> DescribeScriptInstances() const
+    {
+        std::vector<std::string> lines;
+
+        for(const ScriptInstance& instance : m_scriptInstances)
+        {
+            lines.push_back(std::to_string(instance.slot) + " " + instance.label + " " + (instance.started ? "started" : "pending"));
+        }
+
+        return lines;
+    }
+
+    // ECS phase 7 (7c): gameplay-only entities spawned during Play, through runtime and harness code only (scripts have no Spawn
+    // API). A spawned entity is a registry entity with a generated GUID, an owner level, a world transform, its physics
+    // registration and its script instance, and no render slot: it is not drawn, and scripts never find it (FindObject,
+    // FindChild); its own script's owner handle resolves to it. Stop destroys every spawned entity.
+    struct SpawnRequest
+    {
+        // The owning level: 0 for a standalone scene or the World, 1 + n for a World's Local Level n.
+        std::uint32_t levelIndex = 0;
+        std::string name;
+        // World transform of the root entity at spawn (spawned entities are roots).
+        Transform transform;
+        std::optional<Physics::PhysicsComponent> physics;
+        std::optional<Physics::TriggerColliderComponent> triggerCollider;
+        std::optional<Physics::CharacterControllerComponent> characterController;
+        std::optional<ScriptComponent> script;
+        // ECS phase 8 (8j): the entity presents in a runtime render slot (an inert root following its world: drawn meshes are
+        // phase 9's, with publication during Play). Needs the renderer passed to SpawnEntities.
+        bool holdsSlot = false;
+        // ECS phase 9 (9c-4, 9c-5): a drawn spawn (holdsSlot only): its mesh and materials, as an authored object's MeshRenderer.
+        // The slot is presented pending (its materials bound; no mesh) and drawn once the Engine's spawn residency publishes the
+        // mesh, importing it when it is not resident. Materials must be registered; one not admitted yet is admitted during
+        // Play first (the slot stays inert until then). Needs the catalog passed to SpawnEntities.
+        std::string meshReference;
+        std::string materialReference;
+        std::map<std::string, std::string> materialSlotBindings;
+    };
+    // Validate-then-commit between frames: physics registration (ScenePhysicsSession::AddObjects), the entities, then the
+    // script instances (constructors); any failure leaves nothing spawned. OnStart then runs for each new instance (a fault is a
+    // script fault, as at Start). `spawned` receives the entities in request order.
+    bool SpawnEntities(FileSceneRuntime& runtime, std::span<const SpawnRequest> requests, std::vector<Ecs::Entity>& spawned,
+        std::string& error, Renderer* renderer = nullptr, FileSceneAssetCatalog* catalog = nullptr);
+    // OnStop for each started script, the instances released, the physics objects removed (their contacts and overlaps end:
+    // End and Exit events, published with the next step), then the entities destroyed. Only spawned entities can be destroyed.
+    bool DestroyEntities(FileSceneRuntime& runtime, std::span<const Ecs::Entity> entities, std::string& error,
+        Renderer* renderer = nullptr);
+    std::size_t GetSpawnedEntityCount() const noexcept { return m_spawned.size(); }
+    // 8j: the free render slots Game Play start keeps for slot-holding spawns.
+    static constexpr std::size_t RuntimeSlotReserve = 64;
+
+    // ECS phase 8 (8d, 19.7): the EntityRef availability events drained at the start of this frame's Update, oldest first (the
+    // script layer, W8a, consumes them; nothing is delivered from inside a structural change).
+    const std::vector<Ecs::AvailabilityEvent>& GetAvailabilityEvents() const noexcept { return m_availabilityEvents; }
+    // The id a spawned entity has in physics, events and audio (empty for an entity that is not spawned).
+    std::string GetSpawnedEntityID(Ecs::Entity entity) const;
+
+    // ECS phase 7 (7d): a World's Local Levels during Play, from runtime and harness code (the Editor still refuses Play for a
+    // World, W-07). D4: disabling a level natively disables its entities' bodies, triggers and controllers, spawned ones
+    // included (PhysicsSimulationController::SetObjectsEnabled: their contacts and overlaps end, their motion is kept for the
+    // enable); D12: its scripts' OnUpdate pauses and resumes with their state, with no OnStop or OnStart. Level 0 (the World, or
+    // a standalone scene) cannot be disabled. A spawned entity of a disabled level starts disabled.
+    bool SetLevelEnabled(FileSceneRuntime& runtime, std::uint32_t levelIndex, bool enabled, std::string& error);
+    // ECS phase 9 (9f): a Local Level committed or unloaded during Play in batches (runtime and harness code; Editor World Play
+    // stays refused, W-07). After a commit batch the objects are registered with physics disabled (presented) and their scripts
+    // constructed with OnStart deferred: nothing of a partial level steps or ticks; the level's activation (SetLevelEnabled, at its
+    // reveal) enables the bodies and starts the scripts. Before an unload batch deletes objects, their scripts get OnStop and are
+    // released and their bodies removed; after it the presentation association follows the scene. EntityRefs to the removed
+    // entities resolve empty (one warning per unload).
+    bool OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& renderer, std::uint32_t levelIndex,
+        std::span<const SceneStructureDelta::PlacedObject> placed, std::string& error);
+    bool OnLevelObjectsRemoving(FileSceneRuntime& runtime, std::span<const std::string> objectIDs, std::string& error);
+    bool OnLevelObjectsRemoved(FileSceneRuntime& runtime, Renderer& renderer, std::span<const std::string> objectIDs, std::string& error);
+    // ECS phase 8 (8a): the activity flag lives in the runtime's level table.
+    static bool IsLevelEnabled(const FileSceneRuntime& runtime, std::uint32_t levelIndex)
+    {
+        return runtime.GetLevelTable().IsActive(levelIndex);
+    }
+    // Levels the next Start begins disabled (consumed by it): their bodies are disabled before the first step, and their
+    // scripts' OnStart waits for the level's first enable (a level that is not yet active has not started).
+    void SetInitiallyDisabledLevels(std::set<std::uint32_t> levels) { m_initiallyDisabledLevels = std::move(levels); }
 
 private:
 #if defined(ENGINE_HAS_VERIFICATION)
@@ -150,11 +241,24 @@ private:
         bool SetRigidBodyVelocity(std::uint32_t slot, const float (&velocity)[3], std::string& error) override;
         bool IsRigidBodyTouching(std::uint32_t slot, std::uint32_t other) const override;
         bool FindObject(std::string_view name, std::uint32_t& slot) override;
+        std::uint32_t GenerationOf(std::uint32_t slot) const override;
+        // 7c: the presented world of the slot's object: its render object's, or a spawned entity's WorldTransform.
+        std::optional<Matrix4> PresentedWorld(std::uint32_t slot) const;
+        bool IsValidGeneration(std::uint32_t slot, std::uint32_t generation) const override;
+
+        // ECS phase 7 (7b): slots are the entity indices of the runtime's registry and handles carry the entity's generation;
+        // objects are read from components.
+        std::uint64_t registryGeneration = 0;
+        // Entity mode: makes `slot` a usable slot (its id cached, its request entry present).
+        bool Ensure(Ecs::Entity entity);
 
     private:
-        const SceneObjectDocument* Find(std::uint32_t slot) const;
-        // The slot of `objectID` in this session's table, added when new (false once the table is full).
-        bool SlotOf(const std::string& objectID, std::uint32_t& slot);
+        // Entity mode: the alive entity at the slot (NullEntity when destroyed or the registry was rebuilt).
+        Ecs::Entity EntityOf(std::uint32_t slot) const;
+        bool Present(std::uint32_t slot) const;
+        std::string NameOf(std::uint32_t slot) const;
+        const Physics::PhysicsComponent* PhysicsOf(std::uint32_t slot) const;
+        bool HasControllerComponent(std::uint32_t slot) const;
         std::optional<RenderObjectID> RuntimeIndex(std::uint32_t slot) const;
     };
 
@@ -188,10 +292,23 @@ private:
         bool started = false;
         // Cleared by an OnUpdate fault: the instance gets no further updates (OnStop still runs).
         bool updating = false;
+        // 7d: the owning level (D12 pauses its updates), and OnStart waiting for the level's first enable.
+        std::uint32_t level = 0;
+        bool startDeferred = false;
     };
 
     bool PrepareScripts(FileSceneRuntime& runtime, const ScriptModuleSource& scripts,
         std::vector<PendingScript>& pending, std::string& error);
+    // The built module of a Script component (compiled once per session, shared by every object using its asset), checked for
+    // the selected class; `label` names the object in messages.
+    bool ResolveScriptModule(const ScriptComponent& script, const std::string& label, const ScriptModuleSource& scripts,
+        Scripting::ModuleID& module, std::string& error);
+    // Runs a lifecycle callback for m_scriptInstances[first, end) (RunScriptCallbacks: all of them).
+    void RunScriptCallbacks(FileSceneRuntime& runtime, Scripting::Lifecycle callback, std::size_t first, std::size_t end);
+    // 7c: the spawned entities' published physics poses into their WorldTransform (after each publication).
+    void PublishSpawnedPoses(FileSceneRuntime& runtime);
+    // 7c: destroys every spawned entity's registry entity (Stop and stale sessions; physics is discarded with its session).
+    void ForgetSpawnedEntities(FileSceneRuntime* runtime, std::uint64_t fence, Renderer* renderer) noexcept;
     bool CreateScriptInstances(const std::vector<PendingScript>& pending, std::string& error);
     void RunScriptCallbacks(FileSceneRuntime& runtime, Scripting::Lifecycle callback);
     void RunScriptUpdates(FileSceneRuntime& runtime, const Frame& frame);
@@ -207,6 +324,29 @@ private:
     void StartSceneAudio(FileSceneRuntime& runtime);
     // Audio.2A: moves the FMOD listener and every object-bound event to the presented world poses of this frame.
     void UpdateSceneAudio(const FileSceneRuntime& runtime, double deltaSeconds);
+    // ECS phase 7 (7f): the scene's audio objects (Audio Sources and Listeners) and acoustic objects, from their components in
+    // level then document order (ENGINE_ECS_GAMEPLAY=0 or a registry that is not current: the document), with a Debug compare.
+    struct AudioObject
+    {
+        std::string id;
+        std::string name;
+        const AudioListenerComponent* listener = nullptr;
+        const AudioSourceComponent* source = nullptr;
+    };
+    struct AcousticObject
+    {
+        std::string id;
+        std::string name;
+        std::string meshReference;
+        const AcousticSettings* settings = nullptr;
+    };
+    void CollectAudioObjects(FileSceneRuntime& runtime, std::vector<AudioObject>& objects,
+        std::vector<AcousticObject>& acoustics) const;
+    static void CollectDocumentAudioObjects(const SceneDocument& document, std::vector<AudioObject>& objects,
+        std::vector<AcousticObject>& acoustics);
+    // The presented world of an object by its id (audio poses, acoustic transforms): its WorldTransform (a spawned entity's too),
+    // or its render object's presented model without the registry; Debug compare against the render object.
+    std::optional<Matrix4> PresentedWorldOf(const FileSceneRuntime& runtime, std::string_view objectID) const;
     void ReleaseScripts() noexcept;
 
     PhysicsSimulationController& m_physics;
@@ -225,4 +365,28 @@ private:
     std::string m_listenerObjectID;
     std::vector<ScriptInstance> m_scriptInstances;
     std::string m_scriptFault;
+    // 7c: the session's module source and built modules (asset reference -> module, classes), kept for spawned scripts.
+    ScriptModuleSource m_scriptSource;
+    std::map<std::string, std::pair<Scripting::ModuleID, std::vector<std::string>>> m_scriptModules;
+    // 7c: the spawned entities by physics id, with the scale their poses are presented at.
+    struct SpawnedEntity
+    {
+        Ecs::Entity entity;
+        Vector3 scale;
+        bool physics = false;
+        // 8j: its runtime render slot, when it holds one.
+        std::optional<RenderObjectID> slot;
+    };
+    std::unordered_map<std::string, SpawnedEntity> m_spawned;
+    // 8j: frames since the physics presentation last published.
+    std::uint64_t m_pendingPublications = 0;
+    std::vector<Ecs::AvailabilityEvent> m_availabilityEvents;
+    // 7c: script code is running (lifecycle callbacks and OnUpdate); spawning and destruction wait for the frame boundary.
+    bool m_dispatching = false;
+    // 7d: the levels the next Start begins disabled (8a: the session's activity is the level table's).
+    std::set<std::uint32_t> m_initiallyDisabledLevels;
+    // 7d: the physics object ids of a level's entities (registry order), spawned ones included.
+    std::vector<std::string> LevelPhysicsObjects(FileSceneRuntime& runtime, std::uint32_t levelIndex) const;
+    // 7d: the owning level of a script slot's entity (0 without the registry).
+    std::uint32_t LevelOfSlot(FileSceneRuntime& runtime, std::uint32_t slot) const;
 };

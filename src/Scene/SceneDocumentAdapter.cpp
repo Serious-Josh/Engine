@@ -1,4 +1,6 @@
 #include "Scene/SceneDocumentAdapter.h"
+#include "Scene/SceneViewSettings.h"
+#include "Scene/SceneEcsComponents.h"
 
 #include "Scene/Scene.h"
 #include "Scene/SceneCommit.h"
@@ -8,7 +10,7 @@
 
 bool ApplySceneDocumentSettings(
     const SceneDocument& document,
-    Scene& scene,
+    SceneViewSettings& settings,
     std::string* errorMessage)
 {
     if (!ValidateSceneDocument(document, errorMessage))
@@ -16,7 +18,7 @@ bool ApplySceneDocumentSettings(
         return false;
     }
 
-    Camera& camera = scene.GetCamera();
+    Camera& camera = settings.GetCamera();
 
     camera.SetPosition(document.camera.position);
     camera.SetTarget(document.camera.target);
@@ -25,8 +27,8 @@ bool ApplySceneDocumentSettings(
     camera.SetNearPlane(document.camera.nearPlane);
     camera.SetFarPlane(document.camera.farPlane);
 
-    scene.SetLightingSettings(document.lightingSettings);
-    scene.SetEnvironmentReference(document.environmentReference);
+    settings.SetLightingSettings(document.lightingSettings);
+    settings.SetEnvironmentReference(document.environmentReference);
 
     return true;
 }
@@ -34,6 +36,7 @@ bool ApplySceneDocumentSettings(
 bool CaptureSceneDocument(
     const SceneDocument& source,
     const Scene& scene,
+    const SceneViewSettings& settings,
     const SceneObjectMapping& mapping,
     SceneDocument& captured,
     std::string* errorMessage)
@@ -53,15 +56,16 @@ bool CaptureSceneDocument(
         return false;
     }
 
-    const auto& objects = scene.GetRenderObjects();
+    const auto& objects = scene.GetSlots();
 
-    if (mapping.scene != &scene || mapping.structureRevision != scene.GetStructureRevision())
+    if (!mapping.committed || mapping.structureRevision != scene.GetStructureRevision())
     {
         return fail("Runtime scene structure no longer matches the committed document.");
     }
 
-    if (objects.size() != source.objects.size() || mapping.idToRuntimeIndex.size() != objects.size() ||
-        mapping.committedObjects.size() != objects.size())
+    // ECS phase 6: one live slot per document object; deleted objects' slots (tombstoned or free) stay in place.
+    if (scene.GetAuthoredSlotCount() != source.objects.size() || mapping.idToRuntimeIndex.size() != source.objects.size() ||
+        scene.GetSlots().GetCommittedBindings().size() != objects.size())
     {
         return fail("Runtime scene object count or mapping does not match the document.");
     }
@@ -71,7 +75,6 @@ bool CaptureSceneDocument(
     // Optional Camera values remain authored document data, independent of the
     // fly camera, evaluated physics poses and any future gameplay view override.
     SceneDocument candidate = source;
-    candidate.environmentReference=scene.GetEnvironmentReference();
     std::vector<bool> visited(objects.size(), false);
 
     for (auto& object : candidate.objects)
@@ -92,17 +95,31 @@ bool CaptureSceneDocument(
 
         visited[index] = true;
         const auto& runtime = objects[index];
-        const auto& committed = mapping.committedObjects[index];
+        const auto& committed = scene.GetSlots().GetCommittedBinding(index);
 
-        if(!MatchesCommittedSceneObjectBindings(object, runtime, committed))
+        if(!MatchesCommittedSceneObjectBindings(object, runtime.GetBinding(), committed))
         {
             return fail("Runtime asset replacement cannot be persisted as a transform edit.");
         }
 
-        object.transform = runtime.transform;
+        object.transform = runtime.GetLocalTransform();
     }
 
-    const Camera& camera = scene.GetCamera();
+    CaptureLiveSceneSettings(source, settings, candidate);
+
+    if (!ValidateSceneDocument(candidate, errorMessage))
+    {
+        return false;
+    }
+
+    captured = std::move(candidate);
+    return true;
+}
+
+void CaptureLiveSceneSettings(const SceneDocument& source, const SceneViewSettings& settings, SceneDocument& candidate)
+{
+    candidate.environmentReference = settings.GetEnvironmentReference();
+    const Camera& camera = settings.GetCamera();
     candidate.camera.position = camera.GetPosition();
     candidate.camera.target = camera.GetTarget();
     candidate.camera.verticalFov = camera.GetVerticalFov();
@@ -110,8 +127,8 @@ bool CaptureSceneDocument(
     candidate.camera.farPlane = camera.GetFarPlane();
     // The Viewport Camera Exposure panel edits only the live Scene; without this, every capture committed into a
     // replacement runtime (membership edits, history replay) would restore the last saved exposure.
-    candidate.camera.exposure = scene.GetViewportExposure();
-    candidate.lightingSettings = scene.GetLightingSettings();
+    candidate.camera.exposure = settings.GetViewportExposure();
+    candidate.lightingSettings = settings.GetLightingSettings();
 
     // W3: for a Local Level's inherited sky and exposure groups the runtime Scene shows the effective (World or default) values,
     // which are not the Local Level's own. Its stored values stay authoritative for those groups, so no capture (save, dirty
@@ -130,33 +147,46 @@ bool CaptureSceneDocument(
             candidate.lightingSettings.referenceEV100 = source.lightingSettings.referenceEV100;
         }
     }
+}
 
-    if (!ValidateSceneDocument(candidate, errorMessage))
+namespace
+{
+    bool SameVector(const Vector3& a, const Vector3& b)
     {
-        return false;
+        return a.x == b.x && a.y == b.y && a.z == b.z;
     }
-
-    captured = std::move(candidate);
-    return true;
 }
 
 bool SceneDocumentsEqual(
     const SceneDocument& left,
     const SceneDocument& right)
 {
-    const auto sameVector = [](const Vector3& a, const Vector3& b)
-    {
-        return a.x == b.x && a.y == b.y && a.z == b.z;
-    };
-
-    if (left.schemaVersion != right.schemaVersion || left.kind != right.kind || left.owningWorld != right.owningWorld ||
-        left.members != right.members || left.environmentOverrides != right.environmentOverrides || left.id != right.id ||
-        left.name != right.name || left.environmentReference!=right.environmentReference || left.objects.size() != right.objects.size())
+    if(left.objects.size() != right.objects.size() || !SceneDocumentHeadersEqual(left, right))
     {
         return false;
     }
 
-    if (!sameVector(left.camera.position, right.camera.position) || !sameVector(left.camera.target, right.camera.target))
+    for (std::size_t index = 0; index < left.objects.size(); ++index)
+    {
+        if(!SceneObjectDocumentsEqual(left.objects[index], right.objects[index]))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& right)
+{
+    if (left.schemaVersion != right.schemaVersion || left.kind != right.kind || left.owningWorld != right.owningWorld ||
+        left.members != right.members || left.environmentOverrides != right.environmentOverrides || left.id != right.id ||
+        left.name != right.name || left.environmentReference!=right.environmentReference)
+    {
+        return false;
+    }
+
+    if (!SameVector(left.camera.position, right.camera.position) || !SameVector(left.camera.target, right.camera.target))
     {
         return false;
     }
@@ -176,34 +206,23 @@ bool SceneDocumentsEqual(
     if(left.airSimulation != right.airSimulation) return false;
     if(left.environmentalHaze != right.environmentalHaze) return false;
 
-    if(left.skyType != right.skyType || left.physicalSky != right.physicalSky)
+    return left.skyType == right.skyType && left.physicalSky == right.physicalSky;
+}
+
+bool SceneObjectDocumentsEqual(const SceneObjectDocument& a, const SceneObjectDocument& b)
+{
+    if (a.id != b.id || a.parentID != b.parentID || a.name != b.name || a.meshReference != b.meshReference ||
+        a.materialReference != b.materialReference || a.materialSlotBindings != b.materialSlotBindings)
     {
         return false;
     }
 
-    for (std::size_t index = 0; index < left.objects.size(); ++index)
+    // ECS phase 3: every optional component, compared field by field from its descriptor.
+    if(!SceneEcs::DocumentComponentsEqual(a, b))
     {
-        const auto& a = left.objects[index];
-        const auto& b = right.objects[index];
-
-        if (a.id != b.id || a.parentID != b.parentID || a.name != b.name || a.meshReference != b.meshReference ||
-            a.materialReference != b.materialReference || a.materialSlotBindings != b.materialSlotBindings ||
-            a.physics != b.physics || a.triggerCollider != b.triggerCollider ||
-            a.characterController != b.characterController || a.camera != b.camera || a.light != b.light ||
-            a.script != b.script || a.audioSource != b.audioSource || a.audioListener != b.audioListener ||
-            a.acoustics != b.acoustics || a.probeVolume != b.probeVolume || a.voxel != b.voxel ||
-            a.airMotor != b.airMotor || a.mistEmitter != b.mistEmitter)
-        {
-            return false;
-        }
-
-        if (!sameVector(a.transform.position, b.transform.position) ||
-            !sameVector(a.transform.rotation, b.transform.rotation) ||
-            !sameVector(a.transform.scale, b.transform.scale))
-        {
-            return false;
-        }
+        return false;
     }
 
-    return true;
+    return SameVector(a.transform.position, b.transform.position) && SameVector(a.transform.rotation, b.transform.rotation) &&
+        SameVector(a.transform.scale, b.transform.scale);
 }

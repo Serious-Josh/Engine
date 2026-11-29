@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include "Scene/LevelStaging.h"
 #include "DemoContent/IDemoScene.h"
 #include "Scene/FileSceneRuntime.h"
 #include "Scene/FileSceneAssetCatalog.h"
@@ -26,6 +27,30 @@ public:
 
     // W5: composite World editing. Dirty state and saves are per source document: index 0 is the World, i + 1 is levels[i].
     bool GetCompositeDirtyDocuments(std::vector<bool>& dirty, std::string* errorMessage = nullptr) const;
+    // ECS phase 9 (9d-3): a composite World's Local Level (`levels` index) loaded into or unloaded from the session, whole and
+    // unbatched. Load composes the level's slice from the World's current sources (`source` replaces its baseline: a staged
+    // load's document) and commits it; meshes go pending (`pendingMeshSlots`). Unload refuses a level with unsaved edits (the
+    // dirty pin: save it first; edits are never dropped). An unloaded level saves as its baseline.
+    bool LoadCompositeLevel(Renderer& renderer, std::size_t levelIndex, const CompositeWorldSource* source,
+        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
+    bool UnloadCompositeLevel(Renderer& renderer, std::size_t levelIndex, std::string& error);
+    // ECS phase 9 (9d-4): commits a staged load (owner thread): its slice and its source as the level's new baseline.
+    bool CommitStagedLevel(Renderer& renderer, const StagedLevel& staged, std::vector<RenderObjectID>& pendingMeshSlots,
+        std::string& error);
+    // ECS phase 9 (9e-7): the same commit in frame-budgeted batches (FileSceneRuntime::BeginLevelCommit / AdvanceLevelCommit);
+    // the source becomes the level's baseline when the last batch lands. While it commits, the World's documents do not save.
+    bool BeginStagedLevelCommit(const StagedLevel& staged, std::string& error);
+    FileSceneRuntime::LevelCommitStep AdvanceStagedLevelCommit(Renderer& renderer, std::uint64_t budgetNs,
+        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
+    // Removes what a batched commit inserted (the level stays unloaded, its baseline unchanged).
+    bool CancelStagedLevelCommit(Renderer& renderer, std::string& error);
+    // ECS phase 9 (9e-8): an unload in frame-budgeted batches (FileSceneRuntime::BeginLevelUnload / AdvanceLevelUnload), with the
+    // dirty pin checked at its start.
+    bool CanUnloadCompositeLevel(std::size_t levelIndex, std::string& error) const;
+    bool BeginCompositeLevelUnload(std::size_t levelIndex, std::string& error);
+    FileSceneRuntime::LevelCommitStep AdvanceCompositeLevelUnload(Renderer& renderer, std::uint64_t budgetNs, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
+    CompositeWorldPolicies CompositePolicies() const;
     // Writes the dirty documents (or only `onlyDocument`) in one transaction and advances their baselines; `saved` counts them.
     bool SaveCompositeDocuments(const ProjectPaths& paths, ProjectAssetRegistry& registry, std::optional<std::size_t> onlyDocument,
         std::size_t& saved, std::string* errorMessage = nullptr);
@@ -36,6 +61,10 @@ public:
     void AssignCompositeEntity(SceneObjectDocument& object) const;
 
     bool IsArchiveActivation() const noexcept { return bool(m_archiveScene); }
+    // ECS phase 9 (9h-6): a built-in scene (Sphere Grid, Mirror Test), opened unsaved on the Editor's shipped assets; never
+    // saved (its assets are not the project's).
+    void SetBuiltin(bool builtin) noexcept { m_builtin = builtin; }
+    bool IsBuiltin() const noexcept { return m_builtin; }
 
     // True for an editable scene that has never been written to a file.
     bool IsUnsaved() const noexcept { return !m_archiveScene && m_scenePath.empty(); }
@@ -89,13 +118,22 @@ public:
     std::string_view GetPersistentSceneID() const noexcept
     {
         return m_runtime->GetFileScene().HasDocument() ?
-            std::string_view(m_runtime->GetFileScene().GetDocument().id) : std::string_view{};
+            std::string_view(m_runtime->GetSceneSettings()->id) : std::string_view{};
     }
-    // W2: the open document as edited (including unsaved edits); null when none is open. Read-only.
-    const SceneDocument* GetSceneDocument() const noexcept
+    // ECS phase 8 (8g-2): the open scene's scene-level settings (the registry's LevelSettings); null when none is open. Shared, so it
+    // stays valid across an edit that replaces it.
+    std::shared_ptr<const SceneDocument> GetSceneSettings() const
     {
-        return m_runtime->GetFileScene().HasDocument() ? &m_runtime->GetFileScene().GetDocument() : nullptr;
+        return m_runtime->GetSceneSettings();
     }
+#if defined(ENGINE_HAS_VERIFICATION)
+    // W2: the open document as edited (including unsaved edits); null when none is open. Read-only. ECS phase 8 (8k-3d): the
+    // verifiers' view (the registry's extraction once the document's objects are released).
+    const SceneDocument* GetSceneDocument() const
+    {
+        return m_runtime->GetFileScene().HasDocument() ? &m_runtime->GetVerificationDocument() : nullptr;
+    }
+#endif
     // W2: the document Save would write now (live edits captured), without writing it.
     bool CaptureDocumentForSave(SceneDocument& captured, std::string* errorMessage = nullptr) const
     {
@@ -104,8 +142,9 @@ public:
     // W2: the open Local Level's owning World (asset ID), empty when unassigned.
     std::string_view GetOwningWorld() const noexcept
     {
+        // 8g-2: from the settings header (its lifetime: the registry's current LevelSettings or the document).
         return m_runtime->GetFileScene().HasDocument() ?
-            std::string_view(m_runtime->GetFileScene().GetDocument().owningWorld) : std::string_view{};
+            std::string_view(m_runtime->GetSceneSettings()->owningWorld) : std::string_view{};
     }
 
     const ImportedMesh* GetMeshGeometry(const Mesh& mesh) const noexcept override
@@ -126,6 +165,9 @@ public:
     bool BuildHierarchySnapshot(SceneHierarchySnapshot& snapshot, std::string* errorMessage = nullptr) const;
     // The runtime's retained snapshot (see FileSceneRuntime::GetHierarchySnapshot); null with the reason when unavailable.
     std::shared_ptr<const SceneHierarchySnapshot> GetHierarchySnapshot(std::string* errorMessage = nullptr) const;
+    // ECS phase 8 (incremental reorder): one move (FileSceneRuntime::MoveObjectInOrder).
+    bool MoveObjectInOrder(const SceneObjectOrderIdentity& identity, const std::string& objectID,
+        const std::string& expectedPredecessor, const std::string& newPredecessor, std::string* errorMessage = nullptr);
     bool ReorderObjects(const SceneObjectOrderIdentity& identity,
         const std::vector<std::string>& expectedOrder, const std::vector<std::string>& replacementOrder,
         std::string* errorMessage = nullptr);
@@ -178,6 +220,8 @@ public:
     bool SetObjectProbeVolume(const SceneObjectMetadata& selection, const std::optional<ProbeVolumeComponent>& expected,
         const std::optional<ProbeVolumeComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectsVoxelSettings(const std::vector<FileSceneRuntime::VoxelSettingsChange>& changes, std::string* errorMessage = nullptr);
+    // ECS phase 4: component edits of one kind, as one generic history record replays them (FileSceneRuntime::EditObjectComponents).
+    bool EditObjectComponents(std::span<const FileSceneRuntime::ComponentEditRequest> edits, std::string* errorMessage = nullptr);
     bool SetSceneVoxelBake(const std::optional<VoxelBakeSettings>& expected, const std::optional<VoxelBakeSettings>& replacement,
         std::string* errorMessage = nullptr);
     // AIR.4F F4.4.1.
@@ -195,6 +239,11 @@ public:
     bool SetObjectAudio(const SceneObjectMetadata& selection, const AudioComponentState& expected,
         const AudioComponentState& replacement, std::string* errorMessage = nullptr);
     bool ValidateObjectTransform(RenderObjectID index, const Transform& transform, std::string& error) const;
+    // ECS phase 9 (9h-7): the Editor's authored transform edits, through the runtime (FileSceneRuntime::SetObjectTransforms).
+    bool SetObjectTransforms(std::span<const RenderObjectTransformUpdate> updates)
+    {
+        return m_runtime->SetObjectTransforms(updates);
+    }
     bool RenameObject(const SceneObjectMetadata& selection, std::string_view expectedName,
         std::string name, std::string* errorMessage = nullptr,
         SceneObjectNamePolicy policy = SceneObjectNamePolicy::TrimmedInput);
@@ -255,11 +304,12 @@ public:
 
     Scene& GetScene() override;
     const Scene& GetScene() const override;
+    SceneViewSettings& GetViewSettings() override;
+    const SceneViewSettings& GetViewSettings() const override;
 
     std::vector<Material*> GetMaterials() override;
 
     void ResetCamera() override;
-    void ResetDirectionalLight() override;
     void SetAspectRatio(float aspectRatio) override;
 
     // W3 standalone environment preview. The owning World is read as a document (metadata only; its entities are never loaded),
@@ -337,6 +387,7 @@ private:
     friend class CompositeWorldEditorVerification;
     friend class DemoWorldEditorVerification;
     friend class CompositePlacementStress;
+    friend class CookedLevelVerification;
     friend class ProjectSystemWorkflowVerification;
     friend class SceneMaterialBindingVerification;
     friend class SceneDuplicationVerification;
@@ -368,8 +419,16 @@ private:
     // Source document of a never-saved scene; cleared once SaveAs adopts a file.
     std::optional<SceneDocument> m_unsavedDocument;
     std::shared_ptr<CompositeWorld> m_compositeWorld;
+    bool m_builtin = false;
     std::string m_editingLevel;
     bool ProjectComposite(CompositeWorldProjection& projection, std::string* errorMessage) const;
+    bool CommitLevelSlice(Renderer& renderer, std::size_t levelIndex, const CompositeWorldSource& source,
+        std::span<const SceneObjectDocument> slice, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
+    // Debug compare: the slice composed on its own equals the level's slice in an all-at-once build.
+    void CheckLevelSlice(std::size_t levelIndex, const CompositeWorldSource& source, std::span<const SceneObjectDocument> slice) const;
+    // ECS phase 9 (9e-7): the level committing in batches and its source (its baseline once committed).
+    std::optional<std::pair<std::size_t, CompositeWorldSource>> m_committingLevel;
+    std::optional<std::size_t> m_unloadingLevel;
     std::filesystem::path m_projectRoot;
     const ProjectAssetRegistry* m_registry = nullptr;
 

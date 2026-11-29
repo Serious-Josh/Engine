@@ -111,6 +111,10 @@ namespace
                     object.camera->main = false;
                     composite.suppressedMainCameras.push_back(reference);
                 }
+                else
+                {
+                    composite.mainCamera = reference;
+                }
             }
         }
     }
@@ -207,9 +211,10 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
         totalLights += CountLights(byID.at(member.level)->document);
     }
 
-    // 2b. Object capacity: a composite always has a hierarchy (its level nodes), and a hierarchical scene holds at most
-    // SceneHierarchy::Policy::maxObjects objects (the cooked-scene admission limit). Every level's entities plus one node per
-    // Local Level share it, so a World can exceed it even when each Local Level alone does not.
+    // 2b. Object capacity (8c, 19.4): each level's document is held to the per-level document cap by its own validation above; the
+    // World's levels together have no document cap. What the composite holds is resident: every level's entities plus one node
+    // per Local Level share the resident cap (SceneHierarchy::Policy::maxObjects, MaximumResidentEntities), so a World whose
+    // levels are all resident can exceed it even when each Local Level alone does not (streaming, W7, makes only some resident).
     std::size_t totalObjects = world.document.objects.size() + world.document.members.size();
     std::string perLevelObjects = "World " + Describe(world) + ": " + std::to_string(world.document.objects.size());
 
@@ -224,9 +229,10 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
 
     if(totalObjects > objectCapacity)
     {
-        return Fail(error, "World " + Describe(world) + " would hold " + std::to_string(totalObjects) + " objects (its entities, its " +
-            "Local Levels' entities and one node per Local Level); a scene with a hierarchy holds at most " +
-            std::to_string(objectCapacity) + ". Per level: " + perLevelObjects + ". Split the World or reduce its content.");
+        return Fail(error, "World " + Describe(world) + " would hold " + std::to_string(totalObjects) + " resident objects (its " +
+            "entities, its Local Levels' entities and one node per Local Level); one runtime holds at most " +
+            std::to_string(objectCapacity) + " resident objects. Per level: " + perLevelObjects + ". Split the World or reduce its "
+            "content.");
     }
 
     // 3. The composite document: World values for every frame-wide setting (A1), World entities, then each member.
@@ -257,7 +263,8 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
         SceneObjectDocument root;
         root.id = local.document.id;
         root.name = local.document.name + " (Local Level)";
-        root.transform.position = member.placement.position;
+        // 8b: the double placement converts to float once for the root object (rendering, physics and AIR read it).
+        root.transform.position = member.placement.position.ToFloat();
         root.transform.rotation = member.placement.rotation;
         document.objects.push_back(std::move(root));
         candidate.entities.push_back({CompositeWorld::EntityKind::LevelRoot, local.document.id, {}});
@@ -278,6 +285,7 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
         level.lightCount = CountLights(local.document);
         candidate.levels.push_back(std::move(level));
         candidate.localSources.push_back(local);
+        candidate.loaded.push_back(true);
     }
 
     ApplyFrameWidePolicies(candidate);
@@ -288,7 +296,8 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
     }
 
     // 4. The composite must satisfy every rule of an ordinary scene (ids, hierarchy transform rules, components).
-    if(!ValidateSceneDocument(document, &documentError))
+    // 8c: the composite is a resident set, held to the resident cap (each level's document was held to the document cap above).
+    if(!ValidateSceneDocument(document, &documentError, MaximumResidentEntities))
     {
         return Fail(error, "World " + Describe(world) + " cannot be composed: " + documentError);
     }
@@ -424,7 +433,12 @@ bool ProjectCompositeDocuments(const CompositeWorld& composite, const SceneDocum
                 return false;
             }
 
-            member->placement.position = object.transform.position;
+            // 8b: an unchanged root keeps its double placement; a moved one takes the edited float value.
+            if(!member->placement.position.Presents(object.transform.position))
+            {
+                member->placement.position = PlacementTranslation::FromFloat(object.transform.position);
+            }
+
             member->placement.rotation = object.transform.rotation;
             continue;
         }
@@ -460,6 +474,22 @@ bool ProjectCompositeDocuments(const CompositeWorld& composite, const SceneDocum
         owner->second->objects.push_back(std::move(entity));
     }
 
+    // ECS phase 9 (9d-3): a level whose entities are not loaded in the session saves as its baseline (its root is absent, so its
+    // member placement stays the World's).
+    for(std::size_t index = 0; index < composite.levels.size() && index < composite.loaded.size(); ++index)
+    {
+        if(!composite.loaded[index])
+        {
+            if(!candidate.locals[index].objects.empty())
+            {
+                error = "Local Level '" + composite.levels[index].name + "' is not loaded but the edited document holds its entities.";
+                return false;
+            }
+
+            candidate.locals[index].objects = composite.localSources[index].document.objects;
+        }
+    }
+
     // 3. Fields the composite policy changed revert to their source values.
     RestorePolicyFields(candidate.world, composite.worldSource.document, composite.worldID, composite.suppressedDirectionalLights,
         composite.suppressedMainCameras);
@@ -486,6 +516,47 @@ std::vector<bool> DirtyCompositeDocuments(const CompositeWorld& composite, const
     }
 
     return dirty;
+}
+
+bool ValidateCompositeEntityEdit(const CompositeWorld& composite, const SceneObjectDocument& candidate, std::string& error)
+{
+    const bool levelRoot = std::ranges::any_of(composite.levels,
+        [&](const CompositeWorld::Level& level) { return level.id == candidate.id; });
+    const auto built = composite.runtimeIndex.find(candidate.id);
+
+    if(levelRoot && built != composite.runtimeIndex.end() && composite.document.objects[built->second].name != candidate.name)
+    {
+        error = "Local Level node '" + composite.document.objects[built->second].name + "' cannot be renamed; a Local "
+            "Level node holds only its placement.";
+        return false;
+    }
+
+    if(levelRoot && !IsPristineLevelRoot(composite, candidate))
+    {
+        error = "Local Level node '" + candidate.name + "' carries entity data (a component, mesh, parent or new name); a Local "
+            "Level node holds only its placement.";
+        return false;
+    }
+
+    const auto names = [&](const CompositeWorld::LightReference& reference)
+    {
+        return CompositeWorld::RuntimeID(reference.levelID, reference.originalID) == candidate.id;
+    };
+
+    if(candidate.light && candidate.light->enabled && std::ranges::any_of(composite.suppressedDirectionalLights, names))
+    {
+        error = "Directional Light '" + candidate.name + "' cannot be enabled in the World preview: the World has one sun. Edit it in its "
+            "Local Level.";
+        return false;
+    }
+
+    if(candidate.camera && candidate.camera->main && std::ranges::any_of(composite.suppressedMainCameras, names))
+    {
+        error = "Camera '" + candidate.name + "' cannot be the Main Camera in the World preview (one per scene). Edit it in its Local Level.";
+        return false;
+    }
+
+    return true;
 }
 
 bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument& candidate, std::string& error)
@@ -564,5 +635,109 @@ bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument&
         }
     }
 
+    return true;
+}
+
+bool ComposeLevelSlice(const CompositeWorld& composite, std::size_t levelIndex, const CompositeWorldSource* source,
+    std::vector<SceneObjectDocument>& slice, std::string& error)
+{
+    slice.clear();
+
+    if(levelIndex >= composite.levels.size() || levelIndex >= composite.localSources.size())
+    {
+        error = "The World has no Local Level " + std::to_string(levelIndex) + ".";
+        return false;
+    }
+
+    // The whole World as an all-at-once build composes it from the current sources (so the level's policy fields are those of
+    // the whole World), then the level's range: its root and the entities after it until the next level's root.
+    std::vector<CompositeWorldSource> locals = composite.localSources;
+
+    if(source)
+    {
+        locals[levelIndex] = *source;
+    }
+
+    CompositeWorld built;
+
+    if(!BuildCompositeWorld(composite.worldSource, locals, built, error))
+    {
+        return false;
+    }
+
+    const std::string& levelID = built.levels[levelIndex].id;
+
+    for(std::size_t index = 0; index < built.document.objects.size(); ++index)
+    {
+        if(built.entities[index].levelID == levelID)
+        {
+            slice.push_back(std::move(built.document.objects[index]));
+        }
+    }
+
+    if(slice.empty() || slice.front().id != levelID)
+    {
+        error = "Local Level " + levelID + " composes without its root.";
+        slice.clear();
+        return false;
+    }
+
+    return true;
+}
+
+bool ComposeMemberSlice(const std::string& worldID, const ScenePlacement& placement, const CompositeWorldSource& local,
+    const CompositeWorldPolicies& policies, std::vector<SceneObjectDocument>& slice, std::string& error)
+{
+    slice.clear();
+    std::string documentError;
+
+    if(local.document.kind != SceneKind::Local || local.document.owningWorld != worldID)
+    {
+        return Fail(error, Describe(local) + " is not a Local Level of World " + worldID + ".");
+    }
+
+    if(!ValidateSceneDocument(local.document, &documentError))
+    {
+        return Fail(error, "Local Level " + Describe(local) + " is invalid: " + documentError);
+    }
+
+    // The node and the entities as BuildCompositeWorld appends them.
+    CompositeWorld member;
+    SceneObjectDocument root;
+    root.id = local.document.id;
+    root.name = local.document.name + " (Local Level)";
+    root.transform.position = placement.position.ToFloat();
+    root.transform.rotation = placement.rotation;
+    member.document.objects.push_back(std::move(root));
+    member.entities.push_back({CompositeWorld::EntityKind::LevelRoot, local.document.id, {}});
+
+    if(!AppendLevelEntities(member, local, CompositeWorld::EntityKind::Local, local.document.id, error))
+    {
+        return false;
+    }
+
+    // The World-wide policies decided when the World opened.
+    const auto is = [](const std::optional<CompositeWorld::LightReference>& owner, const CompositeWorld::Entity& entity)
+    {
+        return owner && owner->levelID == entity.levelID && owner->originalID == entity.originalID;
+    };
+
+    for(std::size_t index = 0; index < member.document.objects.size(); ++index)
+    {
+        auto& object = member.document.objects[index];
+        const auto& entity = member.entities[index];
+
+        if(object.light && object.light->enabled && object.light->type == LightType::Directional && !is(policies.sun, entity))
+        {
+            object.light->enabled = false;
+        }
+
+        if(object.camera && object.camera->main && !is(policies.mainCamera, entity))
+        {
+            object.camera->main = false;
+        }
+    }
+
+    slice = std::move(member.document.objects);
     return true;
 }

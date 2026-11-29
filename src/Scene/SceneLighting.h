@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,17 @@ struct SceneLightingSnapshot
 
     // Diagnostics only: names of Lights skipped this frame because their transform is invalid.
     std::vector<std::string> rejectedNames;
+
+    // ECS phase 6 (light extract): when non-zero, this snapshot equals the one of revision `patchedFrom` except for the
+    // additionalLights at `patchedLights` (ascending), all Point or Spot Lights in both, whose placement moved. Consumers that
+    // derived something from that revision may update only those entries.
+    std::uint64_t patchedFrom = 0;
+    std::vector<std::uint32_t> patchedLights;
+    // 6b: Point and Spot Lights of that revision deleted with their objects (indices into its additionalLights, ascending); the
+    // patched snapshot holds the rest in the same order. A patch either moves (patchedLights) or removes, never both.
+    // (9b-1: a hidden level's Lights are not in a snapshot, so deleting them removes nothing and raises no region; the 6d
+    // hidden-commit flag is gone.)
+    std::vector<std::uint32_t> removedLights;
 };
 
 // The checked world placement of a Light. Point needs only a finite affine position. Spot and
@@ -94,9 +107,24 @@ Matrix4 BuildDirectionalLightArrowsModel(const Matrix4& rigidWorld);
 // missing or invalid is skipped (named in rejectedNames) and the remaining Lights still publish.
 // Many-light M3: there is no light-count limit, so this currently always succeeds; the result and `error` remain for the
 // callers' existing failure handling.
+// ECS phase 8 (8i-2): the snapshot from (id, Light) sources in document order (the registry's Lights); `worldOf` and `nameOf`
+// take the source's id. The document overload below builds its sources from the document's objects.
+struct SceneLightSource
+{
+    std::string_view id;
+    const LightComponent* light = nullptr;
+};
+bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const SceneLightingSettings& lightingSettings,
+    const std::function<std::optional<Matrix4>(std::string_view id)>& worldOf,
+    const std::function<std::string(std::string_view id)>& nameOf, SceneLightingSnapshot& snapshot, std::string* error = nullptr);
+
 bool BuildSceneLightingSnapshot(const SceneDocument& document,
     const std::function<std::optional<Matrix4>(const SceneObjectDocument&)>& worldOf,
     SceneLightingSnapshot& snapshot, std::string* error = nullptr);
+
+// ECS phase 6: ENGINE_ECS_EXTRACTION=0 turns the incremental light extract off (every change rebuilds the snapshot and the
+// frame lighting whole, as in phase 5). Read once per process.
+bool LightExtractionEnabled();
 
 // M3.5: whether two snapshots hold the same lighting, bit for bit, ignoring their revisions (the cached-snapshot
 // verification compares a reused snapshot with a fresh capture).

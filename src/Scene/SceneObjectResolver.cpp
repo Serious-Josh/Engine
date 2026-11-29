@@ -98,24 +98,23 @@ bool ResolveSceneObjects(
         entry.id = object.id;
         entry.name = object.name;
 
-        entry.renderObject.mesh = mesh;
-        entry.renderObject.material = material;
-        entry.renderObject.transform = object.transform;
-        entry.renderObject.previousTransform = object.transform;
+        RenderSlotBinding binding;
+        binding.mesh = mesh;
+        binding.material = material;
 
         if(mesh)
         {
             for(const auto& slot : mesh->GetMetadata().materialSlots)
             {
-                entry.renderObject.slotMaterials.emplace(slot.id, material);
+                binding.slotMaterials.emplace(slot.id, material);
             }
         }
 
         for(const auto& [slotID, reference] : object.materialSlotBindings)
         {
-            const auto slot = entry.renderObject.slotMaterials.find(slotID);
+            const auto slot = binding.slotMaterials.find(slotID);
 
-            if(slot == entry.renderObject.slotMaterials.end())
+            if(slot == binding.slotMaterials.end())
             {
                 if(errorMessage)
                 {
@@ -140,6 +139,7 @@ bool ResolveSceneObjects(
             slot->second = overrideMaterial;
         }
 
+        entry.renderObject = RenderSlotValue(std::move(binding), object.transform);
         resolved.push_back(std::move(entry));
     }
 

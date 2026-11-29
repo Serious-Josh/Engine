@@ -1,7 +1,7 @@
 #include "Renderer/Displacement/DisplacementUpdateCoordinator.h"
 
 #include "Renderer/Displacement/DisplacementUpdateState.h"
-#include "Renderer/RenderObject.h"
+#include "Renderer/RenderSlotView.h"
 #include "Renderer/RayTracing/RayTracingSceneResources.h"
 #include "Scene/Scene.h"
 
@@ -30,7 +30,7 @@ bool RendererDisplacement::ValidateIdentity(
         return false;
     }
 
-    if (pending.scene != context.scene || !pending.mesh)
+    if (pending.sceneIdentity != context.sceneIdentity || !pending.mesh)
     {
         return false;
     }
@@ -43,10 +43,7 @@ bool RendererDisplacement::ValidateIdentity(
         return false;
     }
 
-    const auto& objects = context.scene->GetRenderObjects();
-
-    return std::any_of(objects.begin(), objects.end(),
-                       [&pending](const RenderObject& object) { return object.mesh == pending.mesh; });
+    return RenderSlotView(*context.scene).Presents(pending.mesh);
 }
 
 bool RendererDisplacement::ValidateReservation(

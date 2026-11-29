@@ -5,7 +5,7 @@
 #include "Physics/CharacterControllerDiagnostics.h"
 #include "Physics/PhysicsComponent.h"
 #include "Physics/TriggerColliderComponent.h"
-#include "Renderer/RenderObject.h"
+#include "Renderer/RenderSlotView.h"
 
 #include <cstdint>
 #include <vector>
@@ -70,7 +70,7 @@ struct ColliderOverlayMarker
 struct EditorColliderOverlay
 {
     // All six solid/trigger shape batches share one bound.
-    // Two optional colliders per object at the scene bound (MaximumSceneObjects, asserted in SceneLightCapture.cpp).
+    // Two optional colliders per object at the resident cap (MaximumResidentEntities, asserted in SceneLightCapture.cpp).
     static constexpr std::size_t MaxColliders = 2 * 65536;
 
     // A unit box: twelve edges, two line-list endpoints each.
@@ -109,7 +109,7 @@ struct EditorColliderOverlay
     // A unit-radius cylinder along +Y: the first CapsuleRingLineCount + CapsuleLongitudinalLineCount lines of a capsule.
     static constexpr unsigned int VerticesPerCylinder = (CapsuleRingLineCount + CapsuleLongitudinalLineCount) * 2;
 
-    const Scene* scene = nullptr; // Identity comparison only; not an owning pointer.
+    SceneIdentity scene = 0; // ECS phase 9 (9h-2): the Scene identity (was its address).
     std::uint64_t structureRevision = 0;
     std::uint64_t rendererLifetime = 0;
     std::vector<Matrix4> boxColliderWorldTransforms;
@@ -145,28 +145,29 @@ Vector3 ColliderArrowsVertex(unsigned int vertexIndex);
 unsigned int ColliderVertexCount(ColliderOverlayShape shape);
 Vector3 ColliderShapeVertex(ColliderOverlayShape shape, unsigned int vertexIndex, float halfCylinderHeightInRadii = 0.0f);
 
-// Shape-specific collider placement. Each rejects the other collider types. Box, Sphere and
+// Shape-specific collider placement for one render slot (its authored local transform and physics presentation pose, ECS
+// phase 9a). Each rejects the other collider types. Box, Sphere and
 // Capsule (Physics and Trigger) draw the effective collider at the object's scale
 // (ColliderScaling.h), the shape physics registers; Character Controllers ignore scale.
-bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform);
-bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform);
-bool BuildColliderCapsule(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderCapsule(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider);
 
 // Trigger geometry uses its own validation and the same placement/wireframe conventions.
 // presentationActive is true only for a trigger sharing a presented PhysicsComponent body.
-bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform);
-bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform);
-bool BuildColliderCapsule(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderCapsule(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider);
 
 // Character Controller capsule: authored radius, cylinder height and local offset in the
 // object's yaw-only frame (accepted presentation pose in Play), without visual scale.
-bool BuildCharacterControllerCapsule(const Physics::CharacterControllerComponent& component, const RenderObject& object,
+bool BuildCharacterControllerCapsule(const Physics::CharacterControllerComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider);
 
 // Ground support and contact markers (at most MaxMarkersPerCharacter - 1) from a diagnostics

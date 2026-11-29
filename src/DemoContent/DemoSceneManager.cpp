@@ -1,11 +1,14 @@
 #include "assets/CookedScene.h"
 #include "DemoSceneManager.h"
 
-#include "DemoContent/SphereGridScene.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Core/Log.h"
+#include "assets/AssetRegistrySerializer.h"
 #include "assets/ProjectAssetRegistry.h"
+#include "Platform/Windows/WindowsWindow.h"
+#include "Scene/SceneSerializer.h"
 
+#include <algorithm>
 #include <utility>
 
 void DemoSceneManager::SetProjectAssets(
@@ -16,16 +19,78 @@ void DemoSceneManager::SetProjectAssets(
     m_registry = &registry;
 }
 
-void DemoSceneManager::ConfigureProjectAssets(IDemoScene& scene) const
+void DemoSceneManager::ConfigureProjectAssets(IDemoScene& scene, bool builtin) const
 {
     auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&scene);
 
-    if(fileScene && !fileScene->IsArchiveActivation() && m_registry)
+    if(!fileScene || fileScene->IsArchiveActivation())
+    {
+        return;
+    }
+
+    // ECS phase 9 (9h-6): a built-in scene resolves its assets in the Editor's shipped asset root, never the project's.
+    if(builtin)
+    {
+        fileScene->SetProjectAssets(BuiltinRoot(), m_builtinRegistry);
+        fileScene->SetBuiltin(true);
+    }
+    else if(m_registry)
     {
         fileScene->SetProjectAssets(m_projectRoot, *m_registry);
-        fileScene->SetTextureStreamingEnabled(m_textureStreamingEnabled);
-        fileScene->SetMeshCPUCache(m_meshCPUCache);
     }
+    else
+    {
+        return;
+    }
+
+    fileScene->SetTextureStreamingEnabled(m_textureStreamingEnabled);
+    fileScene->SetMeshCPUCache(m_meshCPUCache);
+}
+
+std::filesystem::path DemoSceneManager::BuiltinRoot()
+{
+    return WindowsWindow::GetExecutableDirectory() / "assets";
+}
+
+std::span<const std::string_view> DemoSceneManager::GetAvailableScenes() const
+{
+    static constexpr std::string_view Names[] = {"Sphere Grid", "Mirror Test"};
+    return Names;
+}
+
+bool DemoSceneManager::LoadBuiltinDocument(std::string_view sceneName, SceneDocument& document, std::string& error)
+{
+    const auto names = GetAvailableScenes();
+
+    if(std::ranges::find(names, sceneName) == names.end())
+    {
+        error = "There is no built-in scene named " + std::string(sceneName) + ".";
+        return false;
+    }
+
+    if(!m_builtinRegistryLoaded)
+    {
+        if(!AssetRegistrySerializer::LoadFromFile(BuiltinRoot() / "Assets.registry.json", m_builtinRegistry, &error))
+        {
+            error = "The built-in asset registry cannot be read: " + error;
+            return false;
+        }
+
+        m_builtinRegistryLoaded = true;
+    }
+
+    // The file name is the scene name without spaces (assets/Scenes/Builtin/SphereGrid.scene).
+    std::string file(sceneName);
+    std::erase(file, ' ');
+    const std::filesystem::path path = BuiltinRoot() / "Scenes" / "Builtin" / (file + ".scene");
+
+    if(!LoadSceneDocument(path, document, &error))
+    {
+        error = "The built-in scene " + std::string(sceneName) + " cannot be read: " + error;
+        return false;
+    }
+
+    return true;
 }
 
 bool DemoSceneManager::Initialize(
@@ -38,39 +103,28 @@ bool DemoSceneManager::Initialize(
     float aspectRatio)
 {
     m_aspectRatio = aspectRatio;
-    m_hasPendingSceneChange = false;
+    SceneDocument document;
+    std::string error;
 
-    const DemoSceneEntry* sceneEntry = SceneRegistry::Instance().Find(sceneName);
-
-    if (!sceneEntry)
+    if(m_activeScene || !LoadBuiltinDocument(sceneName, document, error))
     {
-        Log::Error("Failed to find demo scene.");
+        Log::Error(m_activeScene ? "A built-in initial scene requires no active scene." : error);
         return false;
     }
 
-    m_activeSceneEntry = sceneEntry;
+    auto scene = std::make_unique<FileBackedDemoScene>(std::move(document));
+    ConfigureProjectAssets(*scene, true);
 
-    m_requestedSceneEntry = sceneEntry;
-
-    m_activeScene = sceneEntry->create();
-
-    if (!m_activeScene)
+    if(!scene->Initialize(device, uploader, descriptorHeap, vertexShader, pixelShader))
     {
-        Log::Error("Failed to create demo scene.");
+        Log::Error("Failed to initialize the built-in scene " + std::string(sceneName) + ".");
+        scene->Shutdown();
         return false;
     }
 
-    ConfigureProjectAssets(*m_activeScene);
-
-    if (!m_activeScene->Initialize(device, uploader, descriptorHeap, vertexShader, pixelShader))
-    {
-        Log::Error("Failed to initialize demo scene.");
-        m_activeScene.reset();
-        return false;
-    }
-
-    m_activeScene->SetAspectRatio(m_aspectRatio);
-
+    scene->SetAspectRatio(aspectRatio);
+    m_activeFileName = scene->GetDisplayName();
+    m_activeScene = std::move(scene);
     return true;
 }
 
@@ -83,127 +137,36 @@ void DemoSceneManager::Shutdown()
         m_activeScene.reset();
     }
 
-    m_activeSceneEntry = nullptr;
-    m_requestedSceneEntry = nullptr;
     m_activeFileName.clear();
 
-    m_hasPendingSceneChange = false;
 }
 
 bool DemoSceneManager::RequestScene(std::string_view sceneName)
 {
-    if (m_hasPendingSceneChange || HasPendingFileSceneRequest())
+    if(HasPendingFileSceneRequest() || m_stagedFileScene)
     {
         Log::Error("A scene change request is already pending.");
         return false;
     }
 
-    const DemoSceneEntry* sceneEntry = SceneRegistry::Instance().Find(sceneName);
+    SceneDocument document;
+    std::string error;
 
-    if (!sceneEntry)
+    if(!LoadBuiltinDocument(sceneName, document, error))
     {
-        Log::Error("Requested demo scene was not found.");
+        Log::Error(error);
         return false;
     }
 
-    if (sceneEntry == m_activeSceneEntry)
-    {
-        m_hasPendingSceneChange = false;
-
-        m_requestedSceneEntry = m_activeSceneEntry;
-        return true;
-    }
-
-    // Registered file scenes share the atomic file staging/renderer commit path.
-    auto requested = sceneEntry->create();
-
-    // Anchors project-relative registered scene paths before the path is read.
-    ConfigureProjectAssets(*requested);
-
-    if (const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(requested.get()))
-    {
-        if (!RequestFileScene(fileScene->GetScenePath()))
-        {
-            return false;
-        }
-
-        m_requestedSceneEntry = sceneEntry;
-        return true;
-    }
-
-    m_requestedSceneEntry = sceneEntry;
-    m_hasPendingSceneChange = true;
-
+    m_requestedUnsavedDocument = std::move(document);
+    m_requestedMetadataOnly = true;
+    m_requestedBuiltin = true;
     return true;
 }
 
 bool DemoSceneManager::HasPendingSceneChange() const
 {
-    return m_hasPendingSceneChange || HasPendingFileSceneRequest();
-}
-
-bool DemoSceneManager::ApplyPendingSceneChange(
-    ID3D12Device* device,
-    ResourceUploader& uploader,
-    DescriptorHeap& descriptorHeap,
-    const Shader* vertexShader,
-    const Shader* pixelShader)
-{
-    // File candidates require the explicit staging/commit boundary. The existing
-    // registry switching sequence must never consume a file request implicitly.
-    if (HasPendingFileSceneRequest())
-    {
-        Log::Error("File scene activation requires explicit candidate commit.");
-        return false;
-    }
-
-    if (!m_hasPendingSceneChange)
-    {
-        return true;
-    }
-
-    if (!m_requestedSceneEntry)
-    {
-        Log::Error("Requested demo scene entry is invalid.");
-
-        return false;
-    }
-
-    if (m_activeScene)
-    {
-        m_activeScene->Shutdown();
-        m_activeScene.reset();
-        m_activeSceneEntry = nullptr;
-    }
-
-    std::unique_ptr<IDemoScene> newScene = m_requestedSceneEntry->create();
-
-    if (!newScene)
-    {
-
-        Log::Error("Failed to create requested demo scene.");
-        return false;
-    }
-
-    ConfigureProjectAssets(*newScene);
-
-    if (!newScene->Initialize(device, uploader, descriptorHeap, vertexShader, pixelShader))
-    {
-        Log::Error("Failed to initialize requested demo scene.");
-
-        newScene->Shutdown();
-        return false;
-    }
-
-    newScene->SetAspectRatio(m_aspectRatio);
-
-    m_activeFileName.clear();
-    m_activeScene = std::move(newScene);
-    m_activeSceneEntry = m_requestedSceneEntry;
-
-    m_hasPendingSceneChange = false;
-
-    return true;
+    return HasPendingFileSceneRequest();
 }
 
 void DemoSceneManager::SetAspectRatio(float aspectRatio)
@@ -241,24 +204,11 @@ const IDemoScene* DemoSceneManager::TryGetActiveScene() const noexcept
     return m_activeScene.get();
 }
 
-SphereGridScene* DemoSceneManager::GetActiveSphereGridScene()
-{
-    return dynamic_cast<SphereGridScene*>(m_activeScene.get());
-}
 
-std::span<const DemoSceneEntry> DemoSceneManager::GetAvailableScenes() const
-{
-    return SceneRegistry::Instance().GetScenes();
-}
 
 std::string_view DemoSceneManager::GetActiveSceneName() const
 {
-    if (!m_activeSceneEntry)
-    {
-        return m_activeFileName;
-    }
-
-    return m_activeSceneEntry->name;
+    return m_activeFileName;
 }
 
 namespace
@@ -287,7 +237,7 @@ bool DemoSceneManager::RequestFileScene(
     const std::filesystem::path& path,
     std::string* errorMessage)
 {
-    if (m_hasPendingSceneChange || HasPendingFileSceneRequest())
+    if (HasPendingFileSceneRequest())
     {
         return FailFileRequest(errorMessage, "A scene change request is already pending.");
     }
@@ -307,7 +257,6 @@ bool DemoSceneManager::RequestFileScene(
 
     m_requestedFilePath = path;
     m_requestedMetadataOnly = true;
-    m_requestedSceneEntry = nullptr;
 
     if (errorMessage)
     {
@@ -319,7 +268,7 @@ bool DemoSceneManager::RequestFileScene(
 
 bool DemoSceneManager::RequestUnsavedScene(SceneDocument document, std::string* errorMessage)
 {
-    if (m_hasPendingSceneChange || HasPendingFileSceneRequest() || m_stagedFileScene)
+    if (HasPendingFileSceneRequest() || m_stagedFileScene)
     {
         return FailFileRequest(errorMessage, "A scene change request is already pending.");
     }
@@ -331,7 +280,6 @@ bool DemoSceneManager::RequestUnsavedScene(SceneDocument document, std::string* 
 
     m_requestedUnsavedDocument = std::move(document);
     m_requestedMetadataOnly = true;
-    m_requestedSceneEntry = nullptr;
 
     if (errorMessage)
     {
@@ -360,9 +308,9 @@ bool DemoSceneManager::RequestCompositeWorld(std::shared_ptr<CompositeWorld> com
 
 bool DemoSceneManager::RequestArchiveScene(std::shared_ptr<const CookedScene::ArchiveScene> source, std::string* error)
 {
-    if(m_hasPendingSceneChange || HasPendingFileSceneRequest() || m_stagedFileScene || !source || !source->ValidateReferences(error))
+    if(HasPendingFileSceneRequest() || m_stagedFileScene || !source || !source->ValidateReferences(error))
         return FailFileRequest(error,"Archive activation requires a validated source and no pending scene switch.");
-    m_requestedArchive = std::move(source); m_requestedMetadataOnly = true; m_requestedSceneEntry = nullptr;
+    m_requestedArchive = std::move(source); m_requestedMetadataOnly = true;
     return true;
 }
 
@@ -392,7 +340,7 @@ bool DemoSceneManager::StageRequestedFileScene(
     const Shader* pixelShader,
     std::string* errorMessage)
 {
-    if (!HasPendingFileSceneRequest() || m_hasPendingSceneChange || m_stagedFileScene)
+    if (!HasPendingFileSceneRequest() || m_stagedFileScene)
     {
         return FailFileRequest(errorMessage, "An unstaged file scene request is required.");
     }
@@ -415,7 +363,7 @@ bool DemoSceneManager::StageRequestedFileScene(
             candidate = std::make_unique<FileBackedDemoScene>(m_requestedFilePath);
         }
 
-        ConfigureProjectAssets(*candidate);
+        ConfigureProjectAssets(*candidate, m_requestedBuiltin);
 
         bool initialized = false;
 
@@ -470,7 +418,7 @@ bool DemoSceneManager::AdvanceRequestedFileSceneStaging(
 {
     staged = false;
 
-    if (!HasPendingFileSceneRequest() || m_hasPendingSceneChange || m_stagedFileScene)
+    if (!HasPendingFileSceneRequest() || m_stagedFileScene)
     {
         return FailFileRequest(errorMessage, "An unstaged file scene request is required.");
     }
@@ -502,7 +450,7 @@ bool DemoSceneManager::AdvanceRequestedFileSceneStaging(
                 m_stagingFileScene = std::make_unique<FileBackedDemoScene>(m_requestedFilePath);
             }
 
-            ConfigureProjectAssets(*m_stagingFileScene);
+            ConfigureProjectAssets(*m_stagingFileScene, m_requestedBuiltin);
             m_stagingFileScene->BeginStagedInitialization(device, uploader, descriptorHeap, vertexShader, pixelShader);
         }
 
@@ -572,7 +520,7 @@ const std::filesystem::path& DemoSceneManager::GetRequestedFileScenePath() const
 
 bool DemoSceneManager::CommitStagedFileScene(std::string* errorMessage)
 {
-    if (!m_stagedFileScene || !HasPendingFileSceneRequest() || m_hasPendingSceneChange)
+    if (!m_stagedFileScene || !HasPendingFileSceneRequest())
     {
         return FailFileRequest(errorMessage, "No staged file scene is available to commit.");
     }
@@ -584,13 +532,12 @@ bool DemoSceneManager::CommitStagedFileScene(std::string* errorMessage)
 
     m_activeScene = std::move(m_stagedFileScene);
     m_activeFileName = std::move(m_stagedFileName);
-    m_activeSceneEntry = m_requestedSceneEntry;
-    m_requestedSceneEntry = nullptr;
     m_requestedFilePath.clear();
     m_requestedArchive.reset();
     m_requestedUnsavedDocument.reset();
     m_requestedComposite.reset();
     m_requestedMetadataOnly = false;
+    m_requestedBuiltin = false;
 
     if (errorMessage)
     {
@@ -620,6 +567,7 @@ void DemoSceneManager::CancelFileSceneRequest()
     m_requestedUnsavedDocument.reset();
     m_requestedComposite.reset();
     m_requestedMetadataOnly = false;
+    m_requestedBuiltin = false;
 }
 
 bool DemoSceneManager::InitializeUnsaved(
@@ -638,12 +586,9 @@ bool DemoSceneManager::InitializeUnsaved(
     }
 
     m_aspectRatio = aspectRatio;
-    m_hasPendingSceneChange = false;
-    m_activeSceneEntry = nullptr;
-    m_requestedSceneEntry = nullptr;
 
     auto scene = std::make_unique<FileBackedDemoScene>(std::move(document));
-    ConfigureProjectAssets(*scene);
+    ConfigureProjectAssets(*scene, false);
 
     if (!scene->Initialize(device, uploader, descriptorHeap, vertexShader, pixelShader))
     {
@@ -661,7 +606,7 @@ bool DemoSceneManager::InitializeUnsaved(
 bool DemoSceneManager::InitializeArchive(std::shared_ptr<const CookedScene::ArchiveScene> source, ID3D12Device* device,
     ResourceUploader& uploader, DescriptorHeap& heap, const Shader* vertex, const Shader* pixel, float aspect)
 {
-    m_aspectRatio=aspect; m_registry=nullptr; m_projectRoot.clear(); m_hasPendingSceneChange=false;
+    m_aspectRatio=aspect; m_registry=nullptr; m_projectRoot.clear();
     m_activeScene=std::make_unique<FileBackedDemoScene>(std::move(source));
     if(!m_activeScene->Initialize(device,uploader,heap,vertex,pixel)) return false;
     m_activeScene->SetAspectRatio(aspect); return true;

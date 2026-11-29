@@ -61,8 +61,9 @@ namespace ProjectCompositeWorld
 
         // An unreadable scene elsewhere in the project does not block this World: members are read and validated individually
         // below, and the scan still returns every readable scene. (An unreadable *other* World cannot be checked for a double claim;
-        // W2 membership transactions never create one.)
-        ProjectSceneMembership::ReadScenes(paths, registry, scenes, problems);
+        // W2 membership transactions never create one.) ECS phase 8 (8e): the claim check needs only each scene's kind and members,
+        // so headers are read (and cached per file stamp) instead of whole scenes.
+        ProjectSceneMembership::ReadSceneHeaders(paths, registry, scenes, problems);
 
         std::vector<CompositeWorldSource> locals;
         locals.reserve(world.document.members.size());

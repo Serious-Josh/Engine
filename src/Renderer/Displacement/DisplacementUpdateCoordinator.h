@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Scene/SceneIdentity.h"
 #include <cstdint>
 
 class Scene;
@@ -15,7 +16,9 @@ namespace RendererDisplacement
     // Call-local borrowed state. No validation context is cached or retained.
     struct ValidationContext
     {
+        // Read for its revision and slots; compared by identity (ECS phase 9, 9h-2).
         const Scene* scene = nullptr;
+        SceneIdentity sceneIdentity = 0;
         std::uint64_t sceneResourceLifetime = 0;
         std::uint64_t recordingGeneration = 0;
         unsigned int frameSlotCount = 0;

@@ -41,7 +41,7 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
     // polling, source validation or fallible adoption staging.
     if (!runtime.m_meshResidency || runtime.m_meshResidency->token != sceneToken ||
         sceneToken.runtimeIdentity != runtime.GetRuntimeIdentity() || !renderer.m_sceneResourceLifetime ||
-        renderer.m_sceneResourceScene != &runtime.GetScene())
+        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         return result(Status::Stale, "Scene preparation token or active renderer scene session changed.");
     }
@@ -118,30 +118,6 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         if (candidateStatus == RayTracingSceneResources::CandidateStatus::Failed)
         {
             return result(Status::Failed, std::move(error));
-        }
-
-        if (candidateStatus == RayTracingSceneResources::CandidateStatus::NeedsTransformRefresh)
-        {
-            // Poll has released every source lock. Never carry one across this
-            // submission or the frames spent waiting for its completion.
-            if (renderer.RefreshDXRMembershipCandidateTransforms(candidate, runtime, catalog, frameSlot, error))
-            {
-                return result(Status::Retry, "Candidate transforms refreshed; await its new GPU completion fence.");
-            }
-
-            const auto refreshed = renderer.PollDXRMembershipCandidate(candidate, runtime, catalog, error);
-
-            if (refreshed == RayTracingSceneResources::CandidateStatus::Stale)
-            {
-                return result(Status::Stale, std::move(error));
-            }
-
-            if (renderer.m_commandSubmissionAttempted || refreshed == RayTracingSceneResources::CandidateStatus::Failed)
-            {
-                return result(Status::Failed, std::move(error));
-            }
-
-            return result(Status::Retry, "Deferred: candidate transform refresh is not ready.");
         }
 
         // All GPU work is complete. Validation may allocate/hash, but cannot
@@ -246,7 +222,7 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
 
 bool MeshResidencyPublication::CanPrepareGeometry(const Renderer& renderer, const FileSceneRuntime& runtime) noexcept
 {
-    return renderer.m_sceneResourceLifetime && renderer.m_sceneResourceScene == &runtime.GetScene() &&
+    return renderer.m_sceneResourceLifetime && renderer.m_sceneResourceIdentity == runtime.GetScene().GetIdentity() &&
         !renderer.m_sceneInitializationAttempt.candidate && !renderer.m_sceneInitializationAttempt.failed &&
         !renderer.m_commandRecordingGeneration && !renderer.m_activeRecordingGeneration &&
         !renderer.m_commandSubmissionAttempted && !renderer.m_resizeFailed && !renderer.m_geometryUpdateFailed &&
@@ -423,7 +399,7 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
 
             for (const auto& entry : entries)
             {
-                proposals.push_back({entry.selection.objectID, entry.candidate});
+                proposals.push_back({entry.selection.objectID, entry.selection.entity, entry.selection.runtimeIndex, entry.candidate});
             }
         } // Release source pins before command recording/submission.
 
@@ -466,7 +442,7 @@ MeshResidencyPublication::AcceptanceResult MeshResidencyPublication::PublishAtBo
 
     if (runtime.GetRuntimeIdentity() != m_sceneToken.runtimeIdentity ||
         renderer.m_sceneResourceLifetime != m_rendererLifetime ||
-        renderer.m_sceneResourceScene != &runtime.GetScene())
+        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         Cancel();
         return {Status::Stale, "Coordinated candidate belongs to an obsolete scene or renderer lifetime."};

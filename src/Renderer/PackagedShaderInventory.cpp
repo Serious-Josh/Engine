@@ -18,6 +18,8 @@ namespace
         {"BRDFIntegration.hlsl", "PSMain", Pixel, Feature::Core},
         {"DeferredLighting.hlsl", "VSMain", Vertex, Feature::Core},
         {"DeferredLighting.hlsl", "PSMain", Pixel, Feature::Core},
+        // ECS phase 9 (9b-4): the lookup tables' record fix-up (residency candidates' and material publications' table copies).
+        {"RayTracingRecordFixup.hlsl", "main", Compute, Feature::Core},
         {"DiffuseIrradiance.hlsl", "VSMain", Vertex, Feature::Core},
         {"DiffuseIrradiance.hlsl", "PSMain", Pixel, Feature::Core},
         {"EnvironmentMip.hlsl", "VSMain", Vertex, Feature::Core},

@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -77,6 +78,43 @@ public:
     // same pair begins in that step. Full session teardown stays silent (no synthetic Exit).
     bool RetireCharacterController(std::string_view objectID, std::string* errorMessage = nullptr);
     bool ReplaceCharacterObserver(std::string_view objectID, std::string* errorMessage = nullptr);
+
+    // ECS phase 7 (7c, 7d): objects added to and removed from a running session.
+    // AddObjects registers root objects (Physics, Trigger Collider, Character Controller) as Create does, after the solid world
+    // of the objects already registered; validate-then-commit: when anything fails nothing of the call stays registered.
+    // `presented` false (gameplay-only spawned entities, which have no render slot) leaves the objects out of CapturePoses;
+    // CaptureUnpresentedPoses reads their poses.
+    bool AddObjects(const SceneDocument& objects, bool presented, std::string* errorMessage = nullptr);
+    // The events a removal synthesized (also queued for TakeContactEvents and TakeTriggerEvents).
+    struct RemovalEvents
+    {
+        std::vector<ContactEvent> contacts;
+        std::vector<TriggerEvent> triggers;
+    };
+    // Removes registered objects (unknown IDs refuse the whole call). Every contact pair and trigger overlap they hold ends
+    // here: one contact End and one trigger Exit per open pair, stamped with the next fixed step (completed + 1), so they follow
+    // everything published so far and precede anything that step begins. Native events of the destroyed shapes are discarded.
+    // A removed object's contact opt-in is kept, so its End notifications reach the objects that opted in.
+    bool RemoveObjects(std::span<const std::string> objectIDs, RemovalEvents* removalEvents = nullptr,
+        std::string* errorMessage = nullptr);
+    // A body, sensor host or Character Controller is registered under the ID.
+    bool IsRegistered(std::string_view objectID) const;
+
+    // ECS phase 7 (7d, D4): per-object native disable and enable (a World Local Level's objects). A disabled object keeps its
+    // registration, pose, velocities and sleep state (Body::SetEnabled) but leaves the simulation: no contacts, no sensor
+    // overlaps, no movement (a Character Controller's commands for those steps are consumed without effect; Kinematic targets
+    // and script velocities are held), not a moving solid, and its velocity, teleport and yaw commands are refused.
+    // Disabling ends its open contact pairs and trigger overlaps exactly as RemoveObjects does (End and Exit at completed + 1,
+    // returned in `endedEvents`). Enabling synthesizes nothing: native Begin and Enter follow from the next step.
+    // Deliberate rule: an enable requested before any step has run since the object's disable is held and applied right after
+    // the next step (the object stays disabled for exactly one step). Box3D updates a sensor's overlap list only on a step, so
+    // re-enabling without one would leave the native overlaps unchanged and no Enter would ever follow the synthesized Exit.
+    bool SetObjectsEnabled(std::span<const std::string> objectIDs, bool enabled, RemovalEvents* endedEvents = nullptr,
+        std::string* errorMessage = nullptr);
+    // False while disabled (including a held enable); true for an enabled or unknown ID.
+    bool IsObjectEnabled(std::string_view objectID) const;
+    // The unpresented objects' poses, sorted by object ID like CapturePoses.
+    std::optional<RuntimePoseSnapshot> CaptureUnpresentedPoses(std::string* errorMessage = nullptr) const;
     // Result of the controller's most recent fixed step, or null for an unknown ID.
     // Borrowed from the session; valid until the next Step or session destruction.
     const CharacterMoveResult* FindLastCharacterMoveResult(std::string_view objectID) const;
@@ -170,6 +208,15 @@ private:
     explicit ScenePhysicsSession(const WorldConfig& config);
     void RegisterObjects(const SceneDocument& document);
     void RegisterCharacterControllers(const SceneDocument& document);
+    // 7c: forgets and destroys the objects (no events); the rollback of AddObjects and the second half of RemoveObjects.
+    void Unregister(const std::set<std::string, std::less<>>& objectIDs) noexcept;
+    // 7c/7d: ends every open contact pair and trigger overlap of the objects (queued End and Exit at completed + 1, their pair
+    // state erased) and returns the events. Allocates before it changes anything.
+    RemovalEvents CloseOpenPairs(const std::set<std::string, std::less<>>& objectIDs);
+    // 7d: the native enable of one disabled object (its bodies, sensor host or controller host).
+    void EnableObject(const std::string& objectID);
+    void SetNativeEnabled(const std::string& objectID, bool enabled);
+    std::optional<RuntimePoseSnapshot> CapturePoseSubset(bool presented, std::string* errorMessage) const;
     std::vector<CharacterObstacle> CollectCharacterObstacles(std::string_view excludedObjectID) const;
     void SynchronizeCharacterHosts();
     void ReconcileCharacterControllers();
@@ -218,6 +265,12 @@ private:
 
     // Objects whose PhysicsComponent opted into contact notifications.
     std::set<std::string, std::less<>> m_contactNotificationObjects;
+    // 7c: objects added unpresented (no render slot), out of CapturePoses.
+    std::set<std::string, std::less<>> m_unpresentedObjects;
+    // 7d: disabled objects; those disabled since the last completed step; enables held until after the next step.
+    std::set<std::string, std::less<>> m_disabledObjects;
+    std::set<std::string, std::less<>> m_disabledSinceStep;
+    std::set<std::string, std::less<>> m_heldEnables;
 
     // Value-owned runtime state per controller; no reference into the authored document.
     struct CharacterControllerRuntime

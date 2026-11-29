@@ -1,11 +1,15 @@
 #pragma once
 
+#include "Scene/SceneStructureDelta.h"
 #include "Physics/ScenePhysicsSession.h"
 #include "Scene/FileSceneRuntime.h"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
+#include <span>
+#include <string>
 #include <thread>
 
 // Engine orchestration only. EnginePhysics never depends on Scene or Renderer.
@@ -99,6 +103,36 @@ public:
     std::optional<Vector3> GetBodyLinearVelocity(std::uint64_t sessionGeneration, std::string_view objectID) const;
     bool AreObjectsTouching(std::uint64_t sessionGeneration, std::string_view objectA, std::string_view objectB) const;
 
+    // ECS phase 7 (7c, 7d): objects added to and removed from the active session between frames (ScenePhysicsSession::AddObjects
+    // and RemoveObjects: validate-then-commit; a removal's contact End and trigger Exit events are published with the next
+    // Update that runs a step). Unpresented objects (gameplay-only spawned entities) never reach the presentation; their poses
+    // are published with it, in GetPublishedUnpresentedPoses.
+    bool AddObjects(std::uint64_t sessionGeneration, const SceneDocument& objects, bool presented, std::string& error);
+    // ECS phase 9 (9f): authored objects inserted into the scene during the session (a Local Level committed during Play). Their
+    // bodies, triggers and controllers are registered presented (and disabled when `disabled`: the level is not active), the
+    // session's registered document takes them at their document positions, and the presentation association is rebuilt from it
+    // and accepted at once (a new serial, the current poses). Validate-then-commit: on failure nothing of the call stays.
+    bool InsertPresentedObjects(std::uint64_t sessionGeneration, FileSceneRuntime& runtime, Renderer& renderer,
+        std::span<const SceneStructureDelta::PlacedObject> placed, bool disabled, std::string& error);
+    // The same objects leaving (a Local Level unloaded during Play): RemovePresentedBodies before the scene deletes them (their
+    // contacts and overlaps end), ForgetPresentedObjects after (the registered document drops them; the association is rebuilt).
+    bool RemovePresentedBodies(std::uint64_t sessionGeneration, std::span<const std::string> objectIDs, std::string& error);
+    bool ForgetPresentedObjects(std::uint64_t sessionGeneration, FileSceneRuntime& runtime, Renderer& renderer,
+        std::span<const std::string> objectIDs, std::string& error);
+    bool RemoveObjects(std::uint64_t sessionGeneration, std::span<const std::string> objectIDs, std::string& error);
+    // ECS phase 7 (7d, D4): native disable and enable between frames (ScenePhysicsSession::SetObjectsEnabled: a disable ends the
+    // objects' contacts and overlaps like a removal; an enable right after a disable is held for one step).
+    bool SetObjectsEnabled(std::uint64_t sessionGeneration, std::span<const std::string> objectIDs, bool enabled,
+        std::string& error);
+    bool IsObjectEnabled(std::string_view objectID) const
+    {
+        return !m_session || m_session->IsObjectEnabled(objectID);
+    }
+    const Physics::RuntimePoseSnapshot* GetPublishedUnpresentedPoses() const noexcept
+    {
+        return m_publishedUnpresented ? &*m_publishedUnpresented : nullptr;
+    }
+
     // Moving solids describing exactly the currently presented poses (never a newer, unpublished
     // step); null unless Active. The snapshot is immutable and value-owned: a holder may keep it
     // and read it on any thread after Stop or replacement. Compare its session generation and
@@ -153,6 +187,25 @@ public:
 private:
     bool IsOwningThread() const noexcept;
     bool ValidateAuthoredPhysicsTransforms(FileSceneRuntime& runtime, std::string& error) const;
+    // The whole check (a captured live document compared by index), as before ECS phase 7.
+    bool ValidateAuthoredPhysicsTransformsWhole(FileSceneRuntime& runtime, std::string& error) const;
+    // ECS phase 7 (7a-1): the inputs under which the whole check last passed and, per registered physics, trigger or controller
+    // object, its slot and authored position and rotation. While the inputs are unchanged only those objects' live transforms can
+    // change the result, so only they are compared.
+    struct AuthoredCheck
+    {
+        // ECS phase 8 (8k-3c): the registry's identity and authored count (the document is no longer the key).
+        const void* registry = nullptr;
+        std::uint64_t registryGeneration = 0;
+        std::size_t authoredCount = 0;
+        std::uint64_t editRevision = 0;
+        std::uint64_t structureRevision = 0;
+        std::uint64_t mappingStructureRevision = 0;
+        std::uint64_t residencyRevision = 0;
+        std::vector<std::uint64_t> bindingRevisions;
+        std::vector<std::pair<std::size_t, Transform>> physicsSlots;
+    };
+    mutable std::optional<AuthoredCheck> m_authoredCheck;
     Result FailAndStop(FileSceneRuntime& runtime, Renderer& renderer, std::string message);
     void ReleaseSimulation() noexcept;
     // Consumes due ticks from accumulatedTicks, at most maximumSteps; shared by Update and
@@ -162,16 +215,41 @@ private:
     std::shared_ptr<const Physics::MovingSolidSnapshot> CaptureMovingSolids(std::uint64_t sessionGeneration) const;
     // After a between-steps change: captures poses, diagnostics and moving solids for the next publication.
     bool CaptureForNextPublication(std::string& error);
+#ifndef NDEBUG
+    // ECS phase 7 Debug compare (ECS check on): every published contact and trigger stream replayed into the open pairs it
+    // implies; an End or Exit without an open pair, a Begin or Enter on an open one, or a removal whose synthesized events are not
+    // exactly the open pairs of the removed objects is reported. A removal's events apply when it happens (their later publication
+    // is matched against `preApplied` and skipped).
+    struct EventStreamTracker
+    {
+        std::set<std::pair<std::string, std::string>> contacts;
+        std::set<std::pair<std::string, std::string>> triggers;
+        std::multiset<std::pair<std::string, std::string>> preAppliedContacts;
+        std::multiset<std::pair<std::string, std::string>> preAppliedTriggers;
+    };
+    std::optional<EventStreamTracker> m_streamTracker;
+    void TrackPublishedEvents();
+    void TrackRemoval(std::span<const std::string> objectIDs, const Physics::ScenePhysicsSession::RemovalEvents& events);
+#endif
     bool CheckCommandSession(std::uint64_t sessionGeneration, const char* operation, std::string& error) const;
+    // ECS phase 9 (9c-1): the runtime's readiness for the accepted association (serial) and this owner's lease.
+    PhysicsPresentationReadiness CheckPresentation(const FileSceneRuntime& runtime, Renderer& renderer, std::string& error) const;
 
     const std::thread::id m_ownerThread = std::this_thread::get_id();
     const std::size_t m_maximumStepsPerUpdate;
     State m_state = State::Inactive;
     std::unique_ptr<Physics::ScenePhysicsSession> m_session;
     std::optional<SceneDocument> m_registeredDocument;
-    std::optional<PhysicsPresentationAssociation> m_association;
+    // ECS phase 9 (9c-1): the serial of the association the runtime accepted at Start (the runtime owns it; publications refresh it
+    // there). 0 while inactive.
+    std::uint64_t m_associationSerial = 0;
+    // ECS phase 9 (9f): the association rebuilt from the registered document and accepted with the current poses.
+    bool Reassociate(FileSceneRuntime& runtime, Renderer& renderer, std::string& error);
     std::optional<PhysicsPresentationLease> m_lease;
     std::optional<Physics::RuntimePoseSnapshot> m_snapshot;
+    // 7c: the unpresented objects' poses captured with m_snapshot, and those published with the last presentation.
+    std::optional<Physics::RuntimePoseSnapshot> m_unpresented;
+    std::optional<Physics::RuntimePoseSnapshot> m_publishedUnpresented;
     bool m_pendingPresentation = false;
     double m_accumulatedTicks = 0.0;
     std::uint64_t m_totalSteps = 0;

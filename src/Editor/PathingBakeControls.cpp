@@ -131,7 +131,8 @@ PathingBakes::Inputs Editor::CurrentPathingInputs(const FileBackedDemoScene& own
     const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::optional<ProbeBatchAssets::Data>& probes,
     std::vector<Audio::ProbeGeometryObject>* geometry) const
 {
-    const SceneDocument& document = owner.m_runtime->GetFileScene().GetDocument();
+    const auto liveDocument = owner.m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
     const ReflectionBakeStatus::Host host = MakeReflectionBakeHost(owner, scene, paths, registry);
     const ReflectionBakeStatus::AcousticScene acoustic = ReflectionBakeStatus::CollectScene(document, host);
     ReflectionBakeStatus::FreshVolume fresh = ReflectionBakeStatus::EvaluateFresh(document, object, host, acoustic);
@@ -368,7 +369,7 @@ void Editor::PollPathingBake(IDemoScene& scene, const ProjectPaths& paths, const
         return;
     }
 
-    const SceneObjectDocument* object = FindObject(owner->m_runtime->GetFileScene().GetDocument(), run.objectID);
+    const SceneObjectDocument* object = FindObject((*owner->m_runtime->GetLiveDocument()), run.objectID);
 
     if(!object || !object->probeVolume)
     {
@@ -743,7 +744,7 @@ void Editor::DrawAudioSourcePathingStatus(const IDemoScene& scene, const SceneOb
 
         if(owner && owner->m_runtime && owner->m_runtime->GetFileScene().HasDocument())
         {
-            for(const SceneObjectDocument& entry : owner->m_runtime->GetFileScene().GetDocument().objects)
+            for(const SceneObjectDocument& entry : owner->m_runtime->GetLiveDocument()->objects)
             {
                 baked += entry.probeVolume && entry.probeVolume->enabled && entry.probeVolume->pathingEnabled &&
                     !entry.probeVolume->bakedPathing.empty() ? 1 : 0;

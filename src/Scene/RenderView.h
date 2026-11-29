@@ -5,7 +5,9 @@
 #include "Scene/CameraComponent.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 #include <string>
 
 class Camera;
@@ -75,6 +77,16 @@ bool BuildCameraRenderView(const Matrix4& world, const CameraComponent& camera, 
 // The authored Main designation of a document, checked for gameplay use: exactly one Main, enabled
 // and valid. Zero Main Cameras is reported here even though authoring permits it.
 const SceneObjectDocument* FindGameplayMainCamera(const SceneDocument& document, std::string* error = nullptr);
+
+// ECS phase 8 (8i-2): the same rules over (runtime id, Camera) entries in document order (the registry's Cameras); `nameOf` names
+// an entry for the messages. The index of the Main Camera, or nullopt with `error`.
+struct GameplayCameraEntry
+{
+    std::string id;
+    const CameraComponent* camera = nullptr;
+};
+std::optional<std::size_t> FindGameplayMainCamera(std::span<const GameplayCameraEntry> cameras,
+    const std::function<std::string(const std::string& id)>& nameOf, std::string* error = nullptr);
 
 // Build Game readiness: the Main Camera above plus a representable authored world basis,
 // evaluated from the document hierarchy (no simulation poses).

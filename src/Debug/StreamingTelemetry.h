@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -60,7 +61,6 @@ namespace StreamingTelemetry
         CandidateProposals,
         CandidatePrepareNs,
         CandidateSlotWaitNs,
-        CandidateTransformRefreshes,
         PublicationAttempts,
         Publications,
         PublicationEntries,
@@ -152,6 +152,46 @@ namespace StreamingTelemetry
         SceneParses,
         SceneParseBytes,
         SceneParseNs,
+
+        // ECS phase 9 (9b-4 measurement): a residency candidate's lookup tables (instance records, triangle slots, slot
+        // materials): their GPU storage and staging allocations and the staging fill (nested in CandidateBuildNs), and their
+        // bytes; a material-binding publication's tables (records and slot materials, copied, rebuilt and uploaded), their
+        // bytes and the publications that built them.
+        CandidateTableAllocNs,
+        CandidateTableStagingNs,
+        CandidateTableBytes,
+        BindingTablesNs,
+        BindingTableBytes,
+        BindingTablePublications,
+        // ECS phase 9 (9c-4): drawn spawns. Batches the spawn residency staged, the spawns that became drawn, and the summed time
+        // from a spawn's pending presentation to its drawn frame (and frames).
+        SpawnResidencyBatches,
+        SpawnsDrawn,
+        SpawnToDrawnNs,
+        SpawnToDrawnFrames,
+        // ECS phase 9 (9e-0): incremental candidates that took the changed-only path, those the binding journal could not answer
+        // (compared every slot), and copy-path candidates (the changed-only path included).
+        CandidatesChangedOnly,
+        CandidateJournalMisses,
+        CandidatesCopied,
+        // ECS phase 9 (9e-0): a mesh source's first use in a validation pass (filesystem resolution, lock and content digest).
+        MeshSourceFirstUseNs,
+        // ECS phase 9 (9e-0): first uses that reused the cross-pass digest (the locked file unchanged).
+        MeshSourceDigestReuses,
+        // ECS phase 9 (9e-0): staging ranges taken from the staging ring, and staging that got an upload buffer of its own.
+        StagingRingRanges,
+        StagingFallbacks,
+        // ECS phase 9 (9e-7): batches of batched level commits (9e-8: and unloads).
+        LevelCommitBatches,
+        LevelUnloadBatches,
+        // ECS phase 9 (9e-8): BLAS registry compactions requested and adopted.
+        RegistryCompactionRequests,
+        RegistryCompactions,
+        // ECS phase 9 (9e-0): binding-publication tables taken from the pool, and created.
+        PooledTableReuses,
+        PooledTableCreations,
+        // ECS phase 9 (9f): AIR field resets (a Play-time level load or unload must not add one).
+        AirResets,
 
         Count
     };
@@ -290,6 +330,102 @@ namespace StreamingTelemetry
 
     // Current cumulative value (for harness checks).
     std::uint64_t Read(Metric metric);
+
+    // ECS phase 9 (9e-0): individual samples of a phase (one per candidate, poll or publication), so a harness takes medians
+    // rather than window sums. Recorded only while telemetry is enabled; owner thread.
+    enum class Sample : std::uint32_t
+    {
+        CandidateObjects,
+        CandidateProposals,
+        CandidateInstances,
+        CandidateSnapshot,
+        CandidateTables,
+        CandidateTotal,
+        CandidateValidate,
+        CandidatePoll,
+        CandidateAdoptionPrepare,
+        CandidateAdopt,
+        BindingPrepare,
+        BindingPublish,
+        // Not a time: the slot count of each candidate (CandidateTotal's sample of the same candidate has the same index).
+        CandidateSlots,
+        // Not a time: the proposal count of each residency candidate.
+        CandidateProposalCount,
+        // The part of a candidate's preparation (proposals) and of a validation spent on mesh sources' first use in the pass.
+        CandidateProposalSources,
+        CandidateValidateSources,
+        // ECS phase 9 (9e-7): one batched level commit's batch (9e-8: and an unload's).
+        LevelCommitBatch,
+        LevelUnloadBatch,
+
+        Count
+    };
+
+    void AddSample(Sample sample, std::uint64_t nanoseconds);
+    std::vector<std::uint64_t> ReadSamples(Sample sample);
+    void ClearSamples();
+    const char* SampleName(Sample sample);
+
+    // Records the time since construction as one sample (when enabled).
+    class SampleScope
+    {
+    public:
+        explicit SampleScope(Sample sample) noexcept
+            : m_sample(sample), m_enabled(Enabled()), m_start(m_enabled ? Clock::now() : Clock::time_point{})
+        {
+        }
+
+        ~SampleScope()
+        {
+            if(m_enabled)
+            {
+                AddSample(m_sample, static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - m_start).count()));
+            }
+        }
+
+        SampleScope(const SampleScope&) = delete;
+        SampleScope& operator=(const SampleScope&) = delete;
+
+    private:
+        Sample m_sample;
+        bool m_enabled;
+        Clock::time_point m_start;
+    };
+
+    // Consecutive phases of one operation: each Mark records the time since the previous one (or construction) as `sample`.
+    class PhaseClock
+    {
+    public:
+        PhaseClock() noexcept
+            : m_enabled(Enabled()), m_start(m_enabled ? Clock::now() : Clock::time_point{}), m_last(m_start)
+        {
+        }
+
+        void Mark(Sample sample) noexcept
+        {
+            if(m_enabled)
+            {
+                const auto now = Clock::now();
+                AddSample(sample, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - m_last).count()));
+                m_last = now;
+            }
+        }
+
+        void Total(Sample sample) noexcept
+        {
+            if(m_enabled)
+            {
+                AddSample(sample, static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - m_start).count()));
+            }
+        }
+
+    private:
+        bool m_enabled;
+        Clock::time_point m_start;
+        Clock::time_point m_last;
+    };
 
     const char* MetricName(Metric metric);
     const char* GaugeName(Gauge gauge);

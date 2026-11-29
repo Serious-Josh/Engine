@@ -2,7 +2,7 @@
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "DemoContent/IDemoScene.h"
-#include "DemoContent/SceneRegistry.h"
+#include "assets/ProjectAssetRegistry.h"
 #include "Scene/SceneDocument.h"
 
 #include <filesystem>
@@ -12,7 +12,6 @@
 #include <span>
 #include <string_view>
 
-class SphereGridScene;
 class ProjectAssetRegistry;
 class ProjectMeshCPUCache;
 namespace CookedScene { struct ArchiveScene; }
@@ -110,12 +109,6 @@ class DemoSceneManager
 
     bool HasPendingSceneChange() const;
 
-    bool ApplyPendingSceneChange(
-        ID3D12Device* device,
-        ResourceUploader& uploader,
-        DescriptorHeap& descriptorHeap,
-        const Shader* vertexShader,
-        const Shader* pixelShader);
 
     void SetAspectRatio(float aspectRatio);
 
@@ -125,9 +118,11 @@ class DemoSceneManager
     IDemoScene* TryGetActiveScene() noexcept;
     const IDemoScene* TryGetActiveScene() const noexcept;
 
-    SphereGridScene* GetActiveSphereGridScene();
 
-    std::span<const DemoSceneEntry> GetAvailableScenes() const;
+    // ECS phase 9 (9h-6): the built-in scenes shipped with the Editor (assets/Scenes/Builtin), opened as unsaved documents whose
+    // assets resolve in the Editor's asset root; they replace the procedural demos.
+    std::span<const std::string_view> GetAvailableScenes() const;
+    static std::filesystem::path BuiltinRoot();
     std::string_view GetActiveSceneName() const;
 
 #if defined(ENGINE_HAS_VERIFICATION)
@@ -135,7 +130,11 @@ class DemoSceneManager
 #endif
 
     private:
-    void ConfigureProjectAssets(IDemoScene& scene) const;
+    void ConfigureProjectAssets(IDemoScene& scene, bool builtin) const;
+    bool LoadBuiltinDocument(std::string_view sceneName, SceneDocument& document, std::string& error);
+    ProjectAssetRegistry m_builtinRegistry;
+    bool m_builtinRegistryLoaded = false;
+    bool m_requestedBuiltin = false;
 
     std::filesystem::path m_projectRoot;
     const ProjectAssetRegistry* m_registry = nullptr;
@@ -153,12 +152,9 @@ class DemoSceneManager
     std::string m_stagedFileName;
     std::string m_activeFileName;
 
-    const DemoSceneEntry* m_activeSceneEntry = nullptr;
-    const DemoSceneEntry* m_requestedSceneEntry = nullptr;
 
     float m_aspectRatio = 1.0f;
 
-    bool m_hasPendingSceneChange = false;
     bool m_textureStreamingEnabled = false;
     bool m_requestedMetadataOnly = false;
 };

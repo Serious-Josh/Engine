@@ -1,4 +1,6 @@
 #include "TopLevelAccelerationStructure.h"
+#include <utility>
+#include <cassert>
 #include "Debug/MemoryRegistry.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Core/Log.h"
@@ -33,6 +35,7 @@ bool TopLevelAccelerationStructure::Initialize(
     m_recordingIdentity = 0;
     m_geometryIdentity = 0;
     m_recordingSlot = UINT_MAX;
+    m_refitBLASChanges = 0;
 
     if (!device || !commandList || description.instances.empty() || bottomLevelStructures.empty() ||
         m_resource || m_scratchResource || m_instanceBuffers[0] || m_instanceBuffers[1] ||
@@ -57,12 +60,7 @@ bool TopLevelAccelerationStructure::Initialize(
     {
         const RayTracingInstanceDescription& sourceInstance = description.instances[i];
 
-        if (sourceInstance.bottomLevelIndex >= bottomLevelStructures.size())
-        {
-            return false;
-        }
-
-        const BottomLevelAccelerationStructure* bottomLevel = bottomLevelStructures[sourceInstance.bottomLevelIndex];
+        const BottomLevelAccelerationStructure* bottomLevel = ResolveBottomLevel(sourceInstance, bottomLevelStructures);
 
         if (!bottomLevel || bottomLevel->GetGPUAddress() == 0)
         {
@@ -263,7 +261,7 @@ bool TopLevelAccelerationStructure::Initialize(
 bool TopLevelAccelerationStructure::Update(
     ID3D12GraphicsCommandList4* commandList,
     unsigned int frameIndex,
-    const std::vector<RayTracingInstanceDescription>& instances,
+    const ChunkedTable<RayTracingInstanceDescription>& instances,
     const std::vector<std::size_t>& changedInstanceIndices,
     const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures)
 {
@@ -274,6 +272,8 @@ bool TopLevelAccelerationStructure::Update(
     const std::uint64_t previousGeometryIdentity = m_geometryIdentity;
     m_geometryIdentity = 0;
     m_recordingSlot = UINT_MAX;
+    m_lastGeometryChanges.clear();
+    m_lastUpdateSourceGeometry = previousGeometryIdentity;
     const auto recordingIdentity = AllocateTLASRecordingIdentity();
 
     if (recordingIdentity == 0)
@@ -308,12 +308,7 @@ bool TopLevelAccelerationStructure::Update(
 
         const RayTracingInstanceDescription& sourceInstance = instances[instanceIndex];
 
-        if (sourceInstance.bottomLevelIndex >= bottomLevelStructures.size())
-        {
-            return false;
-        }
-
-        const BottomLevelAccelerationStructure* bottomLevel = bottomLevelStructures[sourceInstance.bottomLevelIndex];
+        const BottomLevelAccelerationStructure* bottomLevel = ResolveBottomLevel(sourceInstance, bottomLevelStructures);
 
         if (!bottomLevel || bottomLevel->GetGPUAddress() == 0)
         {
@@ -338,10 +333,26 @@ bool TopLevelAccelerationStructure::Update(
         instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
-        geometryChanged = geometryChanged || instance.InstanceID != before.InstanceID ||
+        const bool instanceGeometryChanged = instance.InstanceID != before.InstanceID ||
             instance.InstanceMask != before.InstanceMask ||
             instance.InstanceContributionToHitGroupIndex != before.InstanceContributionToHitGroupIndex ||
             instance.Flags != before.Flags || instance.AccelerationStructure != before.AccelerationStructure;
+
+        if (instance.AccelerationStructure != before.AccelerationStructure)
+        {
+            ++m_refitBLASChanges;
+        }
+
+        if (instanceGeometryChanged)
+        {
+            geometryChanged = true;
+            m_lastGeometryChanges.push_back(before.InstanceID);
+
+            if (instance.InstanceID != before.InstanceID)
+            {
+                m_lastGeometryChanges.push_back(instance.InstanceID);
+            }
+        }
 
         for (unsigned int pendingFrame = 0; pendingFrame < FrameCount; ++pendingFrame)
         {
@@ -451,7 +462,7 @@ bool TopLevelAccelerationStructure::RecordedInstanceUsesBLAS(
 bool TopLevelAccelerationStructure::RefreshBLASReferences(
     ID3D12GraphicsCommandList4* commandList,
     unsigned int frameIndex,
-    const std::vector<RayTracingInstanceDescription>& instances,
+    const ChunkedTable<RayTracingInstanceDescription>& instances,
     const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures)
 {
     m_recordingIdentity = 0;
@@ -471,6 +482,34 @@ bool TopLevelAccelerationStructure::RefreshBLASReferences(
     }
 
     return Update(commandList, frameIndex, instances, changedInstanceIndices, bottomLevelStructures);
+}
+
+void TopLevelAccelerationStructure::TakeFrom(TopLevelAccelerationStructure& other) noexcept
+{
+    assert(!m_resource && !m_scratchResource && !m_instanceBuffers[0] && !m_instanceBuffers[1]);
+    m_resource = std::exchange(other.m_resource, nullptr);
+    m_scratchResource = std::exchange(other.m_scratchResource, nullptr);
+
+    for (unsigned int i = 0; i < FrameCount; ++i)
+    {
+        m_instanceBuffers[i] = std::exchange(other.m_instanceBuffers[i], nullptr);
+        m_pendingInstanceUpdates[i].swap(other.m_pendingInstanceUpdates[i]);
+        m_pendingInstanceIndices[i].swap(other.m_pendingInstanceIndices[i]);
+        other.m_pendingInstanceUpdates[i].clear();
+        other.m_pendingInstanceIndices[i].clear();
+    }
+
+    m_instanceCount = std::exchange(other.m_instanceCount, 0);
+    m_buildFlags = other.m_buildFlags;
+    m_instanceDescriptions.swap(other.m_instanceDescriptions);
+    other.m_instanceDescriptions.clear();
+    m_recordingIdentity = std::exchange(other.m_recordingIdentity, 0);
+    m_geometryIdentity = std::exchange(other.m_geometryIdentity, 0);
+    m_recordingSlot = std::exchange(other.m_recordingSlot, UINT_MAX);
+    m_lastGeometryChanges.swap(other.m_lastGeometryChanges);
+    m_lastUpdateSourceGeometry = std::exchange(other.m_lastUpdateSourceGeometry, 0);
+    m_placeholder = other.m_placeholder;
+    m_refitBLASChanges = std::exchange(other.m_refitBLASChanges, 0);
 }
 
 void TopLevelAccelerationStructure::Shutdown()

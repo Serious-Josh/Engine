@@ -13,7 +13,7 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
     error.clear();
 
     // Editor-only, owner-thread, current-renderer capture, as for collider overlays.
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceScene == &m_scene &&
+    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() &&
         renderer.m_sceneResourceLifetime != 0;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
@@ -28,9 +28,9 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
         return false;
     }
 
-    if(overlay.scene == nullptr)
+    if(overlay.scene == 0)
     {
-        overlay.scene = &m_scene;
+        overlay.scene = m_scene.GetIdentity();
         overlay.structureRevision = m_scene.GetStructureRevision();
         overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
     }
@@ -40,30 +40,26 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
         return false;
     }
 
-    const auto& objects = m_scene.GetRenderObjects();
+    const auto& objects = m_scene.GetSlots();
     const auto& mapping = m_objectMapping.idToRuntimeIndex;
     std::vector<ColliderOverlayMarker> frusta;
     // Selected frusta (any style) draw last, so with equal depth they stay on top of coincident ones.
     std::vector<ColliderOverlayMarker> selectedFrusta;
 
-    // Document order is display order only; identity is the stable object ID mapping.
-    for(const auto& object : m_fileScene.GetDocument().objects)
+    // Document order is display order only; identity is the stable object ID mapping. ECS phase 7 (7g): the Camera entities.
+    std::vector<CameraObject> cameras;
+    CollectCameraObjects(cameras);
+
+    for(const CameraObject& object : cameras)
     {
-        if(!object.camera)
-        {
-            continue;
-        }
-
-        const auto found = mapping.find(object.id);
-
-        if(found == mapping.end() || found->second >= objects.size())
+        if(!object.slot || *object.slot >= objects.size())
         {
             rejected.push_back(object.name);
             continue;
         }
 
         Matrix4 model;
-        const Matrix4 world = objects[found->second].GetPresentationTransform().currentModel;
+        const Matrix4 world = objects[*object.slot].GetPresentationTransform().currentModel;
 
         if(!BuildCameraFrustumOverlayModel(world, *object.camera, viewportWidth, viewportHeight, model))
         {
@@ -72,7 +68,7 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
         }
 
         const bool selected = std::find(selectedRuntimeIndices.begin(), selectedRuntimeIndices.end(),
-            found->second) != selectedRuntimeIndices.end();
+            *object.slot) != selectedRuntimeIndices.end();
         auto role = selected ? ColliderOverlayRole::CameraFrustumSelected : ColliderOverlayRole::CameraFrustum;
 
         if(!object.camera->enabled)

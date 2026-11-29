@@ -1,3 +1,4 @@
+#include <mutex>
 #include "Debug/StreamingTelemetry.h"
 
 #include "Core/Log.h"
@@ -218,6 +219,69 @@ namespace StreamingTelemetry
         return MetricStorage(metric).load(std::memory_order_relaxed);
     }
 
+    namespace
+    {
+        struct SampleStore
+        {
+            std::mutex mutex;
+            std::array<std::vector<std::uint64_t>, static_cast<std::size_t>(Sample::Count)> samples;
+        };
+
+        SampleStore& Samples()
+        {
+            static SampleStore store;
+            return store;
+        }
+    }
+
+    void AddSample(Sample sample, std::uint64_t nanoseconds)
+    {
+        if(!Enabled())
+        {
+            return;
+        }
+
+        try
+        {
+            SampleStore& store = Samples();
+            std::lock_guard lock(store.mutex);
+            store.samples[static_cast<std::size_t>(sample)].push_back(nanoseconds);
+        }
+        catch(...)
+        {
+            // A dropped sample only thins the measurement.
+        }
+    }
+
+    std::vector<std::uint64_t> ReadSamples(Sample sample)
+    {
+        SampleStore& store = Samples();
+        std::lock_guard lock(store.mutex);
+        return store.samples[static_cast<std::size_t>(sample)];
+    }
+
+    void ClearSamples()
+    {
+        SampleStore& store = Samples();
+        std::lock_guard lock(store.mutex);
+
+        for(auto& samples : store.samples)
+        {
+            samples.clear();
+        }
+    }
+
+    const char* SampleName(Sample sample)
+    {
+        static constexpr std::array<const char*, static_cast<std::size_t>(Sample::Count)> names = {
+            "CandidateObjects", "CandidateProposals", "CandidateInstances", "CandidateSnapshot", "CandidateTables", "CandidateTotal",
+            "CandidateValidate", "CandidatePoll", "CandidateAdoptionPrepare", "CandidateAdopt", "BindingPrepare", "BindingPublish", "CandidateSlots",
+            "CandidateProposalCount", "CandidateProposalSources", "CandidateValidateSources", "LevelCommitBatch", "LevelUnloadBatch",
+        };
+
+        return names[static_cast<std::size_t>(sample)];
+    }
+
     void EndFrame(Clock::time_point frameStart)
     {
         if(!Enabled())
@@ -391,7 +455,7 @@ namespace StreamingTelemetry
             "BlasBuilds", "BlasAllocations", "BlasResultBytes", "BlasScratchBytes", "BlasRecordNs", "BlasRetirementReleases",
             "TlasBuilds", "TlasBuildInstances", "TlasBuildBytes", "TlasBuildNs", "TlasUpdates", "TlasUpdateInstances",
             "TlasUpdateNs",
-            "CandidatePrepares", "CandidateProposals", "CandidatePrepareNs", "CandidateSlotWaitNs", "CandidateTransformRefreshes",
+            "CandidatePrepares", "CandidateProposals", "CandidatePrepareNs", "CandidateSlotWaitNs",
             "PublicationAttempts", "Publications", "PublicationEntries", "PublicationNs",
             "ResidencyBatchesSubmitted", "ResidencyBatchEntries", "ResidencySingleRequests", "ResidencyAdvanceNs",
             "TextureStreamingNs",
@@ -410,6 +474,11 @@ namespace StreamingTelemetry
             "GeometryUploadsQueued", "GeometryUploadBytes", "GeometryUploadRecordNs",
             "SceneDocumentReads", "SceneDocumentReadBytes", "SceneDocumentCacheHits", "SceneDocumentCompareNs",
             "SceneDocumentCopies", "SceneDocumentCopyNs", "SceneParses", "SceneParseBytes", "SceneParseNs",
+            "CandidateTableAllocNs", "CandidateTableStagingNs", "CandidateTableBytes", "BindingTablesNs", "BindingTableBytes", "BindingTablePublications",
+            "SpawnResidencyBatches", "SpawnsDrawn", "SpawnToDrawnNs", "SpawnToDrawnFrames",
+            "CandidatesChangedOnly", "CandidateJournalMisses", "CandidatesCopied", "MeshSourceFirstUseNs", "MeshSourceDigestReuses",
+            "StagingRingRanges", "StagingFallbacks", "LevelCommitBatches", "LevelUnloadBatches", "RegistryCompactionRequests",
+            "RegistryCompactions", "PooledTableReuses", "PooledTableCreations", "AirResets",
         };
 
         return names[static_cast<std::size_t>(metric)];

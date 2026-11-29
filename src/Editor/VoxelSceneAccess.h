@@ -39,15 +39,15 @@ inline VoxelScene::SceneAccess Make(const FileSceneRuntime& runtime, const IDemo
 
     access.mesh = [&runtime, &scene](const SceneObjectDocument& object) -> const ImportedMesh* {
         const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
-        const auto& objects = runtime.GetScene().GetRenderObjects();
+        const auto& objects = runtime.GetScene().GetSlots();
         const auto found = mapping.find(object.id);
 
-        if(found == mapping.end() || found->second >= objects.size() || !objects[found->second].mesh)
+        if(found == mapping.end() || found->second >= objects.size() || !objects[found->second].GetMesh())
         {
             return nullptr;
         }
 
-        return scene.GetMeshGeometry(*objects[found->second].mesh);
+        return scene.GetMeshGeometry(*objects[found->second].GetMesh());
     };
 
     return access;

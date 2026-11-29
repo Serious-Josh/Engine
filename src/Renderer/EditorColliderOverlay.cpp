@@ -11,9 +11,9 @@
 
 namespace
 {
-bool ResolveColliderRigidTransform(const RenderObject& object, bool presentationActive, Matrix4& rigidTransform)
+bool ResolveColliderRigidTransform(const RenderSlotView& slots, RenderObjectID slot, bool presentationActive, Matrix4& rigidTransform)
 {
-    const auto physicsPresentationPose = object.GetPhysicsPresentationPose();
+    const auto physicsPresentationPose = slots.GetPhysicsPresentationPose(slot);
 
     if(presentationActive)
     {
@@ -33,8 +33,8 @@ bool ResolveColliderRigidTransform(const RenderObject& object, bool presentation
         return false;
     }
 
-    const Matrix4 authoredTranslation = Matrix4::Translation(object.transform.position);
-    const Matrix4 authoredRotation = Matrix4::Rotation(object.transform.rotation);
+    const Matrix4 authoredTranslation = Matrix4::Translation(slots.GetLocalTransform(slot).position);
+    const Matrix4 authoredRotation = Matrix4::Rotation(slots.GetLocalTransform(slot).rotation);
     rigidTransform = authoredTranslation * authoredRotation;
 
     return true;
@@ -82,7 +82,7 @@ bool HasFiniteWorldCoordinates(const Matrix4& colliderWorldTransform, ColliderOv
 // with shapeRotation (identity except for Capsule). The object's scale is never a matrix factor here: callers pass
 // the effective collider (ColliderScaling.h), whose offset and dimensions already include it, so the wireframe is
 // exactly the shape physics registers, including the hemispherical capsule caps.
-bool BuildColliderMatrix(Vector3 localPositionOffset, const RenderObject& object,
+bool BuildColliderMatrix(Vector3 localPositionOffset, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, const Matrix4& shapeRotation, Vector3 shapeScale, ColliderOverlayShape shape,
     float halfCylinderHeightInRadii, Matrix4& colliderWorldTransform)
 {
@@ -90,7 +90,7 @@ bool BuildColliderMatrix(Vector3 localPositionOffset, const RenderObject& object
     {
         Matrix4 bodyRigidTransform;
 
-        if(!ResolveColliderRigidTransform(object, presentationActive, bodyRigidTransform))
+        if(!ResolveColliderRigidTransform(slots, slot, presentationActive, bodyRigidTransform))
         {
             return false;
         }
@@ -114,7 +114,7 @@ bool BuildColliderMatrix(Vector3 localPositionOffset, const RenderObject& object
 }
 
 template <typename Component>
-bool BuildCapsulePlacement(const Component& component, const RenderObject& object,
+bool BuildCapsulePlacement(const Component& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider)
 {
     // The matrix scales the radius-1 wireframe uniformly by the effective radius, so the
@@ -134,7 +134,7 @@ bool BuildCapsulePlacement(const Component& component, const RenderObject& objec
     const Vector3 uniformRadiusScale{radius, radius, radius};
     Matrix4 colliderWorldTransform;
 
-    const bool placementValid = BuildColliderMatrix(component.colliderLocalPositionOffset, object, presentationActive,
+    const bool placementValid = BuildColliderMatrix(component.colliderLocalPositionOffset, slots, slot, presentationActive,
         capsuleLocalRotation, uniformRadiusScale, ColliderOverlayShape::Capsule, halfCylinderHeightInRadii, colliderWorldTransform);
 
     if(!placementValid)
@@ -181,7 +181,7 @@ std::size_t EditorColliderOverlay::GetColliderCount() const noexcept
 
 bool EditorColliderOverlay::Matches(const Scene& currentScene, std::uint64_t currentRendererLifetime) const noexcept
 {
-    const bool sameScene = scene == &currentScene;
+    const bool sameScene = scene == currentScene.GetIdentity();
     const bool sameStructure = structureRevision == currentScene.GetStructureRevision();
     const bool sameRenderer = rendererLifetime == currentRendererLifetime;
     const bool withinCapacity = GetColliderCount() <= MaxColliders;
@@ -445,7 +445,7 @@ Vector3 ColliderShapeVertex(ColliderOverlayShape shape, unsigned int vertexIndex
     }
 }
 
-bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform)
 {
     // Never display a Sphere or Capsule as a Box.
@@ -454,7 +454,7 @@ bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const Re
         return false;
     }
 
-    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidatePhysicsComponent(effective))
     {
@@ -468,11 +468,11 @@ bool BuildColliderBoxMatrix(const Physics::PhysicsComponent& component, const Re
         effective.boxDimensions.depth
     };
 
-    return BuildColliderMatrix(effective.colliderLocalPositionOffset, object, presentationActive,
+    return BuildColliderMatrix(effective.colliderLocalPositionOffset, slots, slot, presentationActive,
         Matrix4::Identity(), colliderDimensions, ColliderOverlayShape::Box, 0.0f, colliderWorldTransform);
 }
 
-bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform)
 {
     // Never display a Box or Capsule as a Sphere.
@@ -481,7 +481,7 @@ bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const
         return false;
     }
 
-    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidatePhysicsComponent(effective))
     {
@@ -492,11 +492,11 @@ bool BuildColliderSphereMatrix(const Physics::PhysicsComponent& component, const
     const float radius = effective.sphereRadius;
     const Vector3 uniformRadiusScale{radius, radius, radius};
 
-    return BuildColliderMatrix(effective.colliderLocalPositionOffset, object, presentationActive,
+    return BuildColliderMatrix(effective.colliderLocalPositionOffset, slots, slot, presentationActive,
         Matrix4::Identity(), uniformRadiusScale, ColliderOverlayShape::Sphere, 0.0f, colliderWorldTransform);
 }
 
-bool BuildColliderCapsule(const Physics::PhysicsComponent& component, const RenderObject& object,
+bool BuildColliderCapsule(const Physics::PhysicsComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider)
 {
     // Never display a Box or Sphere as a Capsule.
@@ -505,17 +505,17 @@ bool BuildColliderCapsule(const Physics::PhysicsComponent& component, const Rend
         return false;
     }
 
-    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::PhysicsComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidatePhysicsComponent(effective))
     {
         return false;
     }
 
-    return BuildCapsulePlacement(effective, object, presentationActive, capsuleCollider);
+    return BuildCapsulePlacement(effective, slots, slot, presentationActive, capsuleCollider);
 }
 
-bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform)
 {
     if(component.colliderType != Physics::ColliderType::Box || !Physics::ValidateTriggerColliderComponent(component))
@@ -523,7 +523,7 @@ bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, 
         return false;
     }
 
-    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidateTriggerColliderComponent(effective))
     {
@@ -531,11 +531,11 @@ bool BuildColliderBoxMatrix(const Physics::TriggerColliderComponent& component, 
     }
 
     const Vector3 dimensions{effective.boxDimensions.width, effective.boxDimensions.height, effective.boxDimensions.depth};
-    return BuildColliderMatrix(effective.colliderLocalPositionOffset, object, presentationActive, Matrix4::Identity(),
+    return BuildColliderMatrix(effective.colliderLocalPositionOffset, slots, slot, presentationActive, Matrix4::Identity(),
         dimensions, ColliderOverlayShape::Box, 0.0f, colliderWorldTransform);
 }
 
-bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, Matrix4& colliderWorldTransform)
 {
     if(component.colliderType != Physics::ColliderType::Sphere || !Physics::ValidateTriggerColliderComponent(component))
@@ -543,7 +543,7 @@ bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& componen
         return false;
     }
 
-    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidateTriggerColliderComponent(effective))
     {
@@ -551,11 +551,11 @@ bool BuildColliderSphereMatrix(const Physics::TriggerColliderComponent& componen
     }
 
     const float radius = effective.sphereRadius;
-    return BuildColliderMatrix(effective.colliderLocalPositionOffset, object, presentationActive, Matrix4::Identity(),
+    return BuildColliderMatrix(effective.colliderLocalPositionOffset, slots, slot, presentationActive, Matrix4::Identity(),
         {radius, radius, radius}, ColliderOverlayShape::Sphere, 0.0f, colliderWorldTransform);
 }
 
-bool BuildColliderCapsule(const Physics::TriggerColliderComponent& component, const RenderObject& object,
+bool BuildColliderCapsule(const Physics::TriggerColliderComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider)
 {
     if(component.colliderType != Physics::ColliderType::Capsule || !Physics::ValidateTriggerColliderComponent(component))
@@ -563,17 +563,17 @@ bool BuildColliderCapsule(const Physics::TriggerColliderComponent& component, co
         return false;
     }
 
-    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, object.transform.scale);
+    const Physics::TriggerColliderComponent effective = Physics::ScaleCollider(component, slots.GetLocalTransform(slot).scale);
 
     if(!Physics::ValidateTriggerColliderComponent(effective))
     {
         return false;
     }
 
-    return BuildCapsulePlacement(effective, object, presentationActive, capsuleCollider);
+    return BuildCapsulePlacement(effective, slots, slot, presentationActive, capsuleCollider);
 }
 
-bool BuildCharacterControllerCapsule(const Physics::CharacterControllerComponent& component, const RenderObject& object,
+bool BuildCharacterControllerCapsule(const Physics::CharacterControllerComponent& component, const RenderSlotView& slots, RenderObjectID slot,
     bool presentationActive, CapsuleColliderOverlay& capsuleCollider)
 {
     if(!Physics::ValidateCharacterControllerComponent(component))
@@ -587,7 +587,7 @@ bool BuildCharacterControllerCapsule(const Physics::CharacterControllerComponent
     capsule.capsuleRadius = component.capsuleRadius;
     capsule.capsuleCylinderHeight = component.capsuleCylinderHeight;
     capsule.colliderLocalPositionOffset = component.localOffset;
-    return BuildCapsulePlacement(capsule, object, presentationActive, capsuleCollider);
+    return BuildCapsulePlacement(capsule, slots, slot, presentationActive, capsuleCollider);
 }
 
 namespace

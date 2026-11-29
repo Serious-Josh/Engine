@@ -8,34 +8,34 @@
 
 namespace
 {
-    bool CommitValidatedObjects(const PreparedScene& prepared, Scene& scene, SceneObjectMapping& mapping,
+    bool CommitValidatedObjects(const PreparedScene& prepared, Scene& scene, SceneViewSettings& settings, SceneObjectMapping& mapping,
         SceneHierarchyTopology hierarchy, std::string* errorMessage)
     {
         SceneObjectMapping newMapping;
-        std::vector<RenderObject> objects;
-        objects.reserve(prepared.objects.size());
-        newMapping.committedObjects.reserve(prepared.objects.size());
-        newMapping.bindingRevisions.reserve(prepared.objects.size());
+        std::vector<RenderSlotValue> objects;
+        // ECS phase 6 (6f): capacity for in-place insertions (free slots grow by a sixteenth, at least 64), so growing the
+        // slots does not move every object.
+        const std::size_t slotCapacity = prepared.objects.size() + prepared.objects.size() / 8 + 128;
+        objects.reserve(slotCapacity);
         newMapping.idToRuntimeIndex.reserve(prepared.objects.size());
 
         for (size_t index = 0; index < prepared.objects.size(); ++index)
         {
             const auto& object = prepared.objects[index];
             newMapping.idToRuntimeIndex.emplace(object.id, index);
-            newMapping.committedObjects.push_back(object.renderObject);
-            newMapping.bindingRevisions.push_back(1); // Fresh runtime session.
             objects.push_back(object.renderObject);
         }
 
         std::string environment=prepared.environmentReference;
         // ReplaceRenderObjects allocates dirty flags and evaluates the hierarchy before swapping
-        // storage; a rejection returns before any change. No throwing operations follow it.
+        // storage; a rejection returns before any change. No throwing operations follow it. It commits every slot's binding at
+        // revision 1 (a fresh runtime session; the table's columns, ECS phase 9 9h-7).
         if (!scene.ReplaceRenderObjects(std::move(objects), std::move(hierarchy), errorMessage))
         {
             return false;
         }
 
-        Camera& camera = scene.GetCamera();
+        Camera& camera = settings.GetCamera();
         camera.SetPosition(prepared.camera.position);
         camera.SetTarget(prepared.camera.target);
         camera.SetVerticalFov(prepared.camera.verticalFov);
@@ -43,12 +43,12 @@ namespace
 
         camera.SetNearPlane(prepared.camera.nearPlane);
         camera.SetFarPlane(prepared.camera.farPlane);
-        scene.SetLightingSettings(prepared.lightingSettings);
-        scene.SetViewportExposure(prepared.camera.exposure);
-        scene.SetEnvironmentReference(std::move(environment));
+        settings.SetLightingSettings(prepared.lightingSettings);
+        settings.SetViewportExposure(prepared.camera.exposure);
+        settings.SetEnvironmentReference(std::move(environment));
 
         newMapping.structureRevision = scene.GetStructureRevision();
-        newMapping.scene = &scene;
+        newMapping.committed = true;
         static_assert(std::is_nothrow_move_assignable_v<SceneObjectMapping>);
         mapping = std::move(newMapping);
         return true;
@@ -68,6 +68,7 @@ namespace
 bool CommitPreparedScene(
     const PreparedScene& prepared,
     Scene& scene,
+    SceneViewSettings& settings,
     SceneObjectMapping& mapping,
     std::string* errorMessage,
     SceneHierarchyTopology hierarchy)
@@ -84,14 +85,14 @@ bool CommitPreparedScene(
     {
         // Keep the full-preparation contract. Pending objects use the separate
         // CommitPreparedMetadataScene transaction, never this geometry-ready path.
-        if(!object.renderObject.material ||
-            (object.renderObject.mesh == nullptr) != object.meshBindingEmpty)
+        if(!object.renderObject.GetMaterial() ||
+            (object.renderObject.GetMesh() == nullptr) != object.meshBindingEmpty)
         {
             return Fail(errorMessage, "Prepared object has an unresolved asset.");
         }
 
-        const auto& materials = object.renderObject.slotMaterials;
-        const auto* mesh = object.renderObject.mesh;
+        const auto& materials = object.renderObject.GetSlotMaterials();
+        const auto* mesh = object.renderObject.GetMesh();
 
         if((!mesh && !materials.empty()) ||
             (mesh && materials.size() != mesh->GetMetadata().materialSlots.size()))
@@ -125,11 +126,11 @@ bool CommitPreparedScene(
         return false;
     }
 
-    return CommitValidatedObjects(prepared, scene, mapping, std::move(hierarchy), errorMessage);
+    return CommitValidatedObjects(prepared, scene, settings, mapping, std::move(hierarchy), errorMessage);
 }
 
 bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocument& document,
-    Scene& scene, SceneObjectMapping& mapping, std::string* errorMessage, SceneHierarchyTopology hierarchy)
+    Scene& scene, SceneViewSettings& settings, SceneObjectMapping& mapping, std::string* errorMessage, SceneHierarchyTopology hierarchy)
 {
     if (!ValidateSceneDocumentPersistence(document, errorMessage) || prepared.objects.size() != document.objects.size())
     {
@@ -146,16 +147,16 @@ bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocumen
         const auto& object = prepared.objects[index];
         const auto& authored = document.objects[index];
         const auto& runtime = object.renderObject;
-        const auto residency = GetSceneMeshResidency(authored.meshReference, runtime.mesh);
+        const auto residency = GetSceneMeshResidency(authored.meshReference, runtime.GetMesh());
 
-        if (object.id != authored.id || object.name != authored.name || !runtime.material || !residency ||
+        if (object.id != authored.id || object.name != authored.name || !runtime.GetMaterial() || !residency ||
             object.meshBindingEmpty != authored.meshReference.empty())
         {
             return Fail(errorMessage, "Editor replacement object identity or authored binding is inconsistent: " + authored.id);
         }
 
         if (*residency == SceneMeshResidency::Empty &&
-            (!authored.materialSlotBindings.empty() || !runtime.slotMaterials.empty()))
+            (!authored.materialSlotBindings.empty() || !runtime.GetSlotMaterials().empty()))
         {
             return Fail(errorMessage, "Empty editor mesh assignment cannot carry material-slot overrides: " + authored.id);
         }
@@ -163,18 +164,18 @@ bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocumen
         if (*residency == SceneMeshResidency::Resident)
         {
             std::string error;
-            const auto& mesh = *runtime.mesh;
+            const auto& mesh = *runtime.GetMesh();
 
             if (!mesh.GetVertexBufferResource() || !mesh.GetVertexCount() || !mesh.GetBounds().valid ||
                 !ValidateMeshMetadata(mesh.GetMetadata(), mesh.IsIndexed() ? mesh.GetIndexCount() : mesh.GetVertexCount(), error) ||
-                runtime.slotMaterials.size() != mesh.GetMetadata().materialSlots.size())
+                runtime.GetSlotMaterials().size() != mesh.GetMetadata().materialSlots.size())
             {
                 return Fail(errorMessage, "Editor replacement resident geometry/slots are incompatible: " + authored.id + ": " + error);
             }
 
             for (const auto& [slot, reference] : authored.materialSlotBindings)
             {
-                if (!runtime.slotMaterials.contains(slot))
+                if (!runtime.GetSlotMaterials().contains(slot))
                 {
                     return Fail(errorMessage, "Resident editor replacement has an unknown authored material slot: " + slot);
                 }
@@ -182,9 +183,9 @@ bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocumen
 
             for (const auto& slot : mesh.GetMetadata().materialSlots)
             {
-                const auto binding = runtime.slotMaterials.find(slot.id);
+                const auto binding = runtime.GetSlotMaterials().find(slot.id);
 
-                if (binding == runtime.slotMaterials.end() || !binding->second)
+                if (binding == runtime.GetSlotMaterials().end() || !binding->second)
                 {
                     return Fail(errorMessage, "Editor replacement resident material slot is unresolved: " + slot.id);
                 }
@@ -192,16 +193,16 @@ bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocumen
         }
         else
         {
-            if (runtime.slotMaterials.size() != authored.materialSlotBindings.size())
+            if (runtime.GetSlotMaterials().size() != authored.materialSlotBindings.size())
             {
                 return Fail(errorMessage, "Pending editor replacement must retain exactly authored overrides: " + authored.id);
             }
 
             for (const auto& [slot, reference] : authored.materialSlotBindings)
             {
-                const auto binding = runtime.slotMaterials.find(slot);
+                const auto binding = runtime.GetSlotMaterials().find(slot);
 
-                if (binding == runtime.slotMaterials.end() || !binding->second)
+                if (binding == runtime.GetSlotMaterials().end() || !binding->second)
                 {
                     return Fail(errorMessage, "Pending editor replacement material override is unresolved: " + slot);
                 }
@@ -216,5 +217,5 @@ bool CommitPreparedEditorScene(const PreparedScene& prepared, const SceneDocumen
         return Fail(errorMessage, "Editor replacement transforms or scene settings differ from the authored snapshot.");
     }
 
-    return CommitValidatedObjects(prepared, scene, mapping, std::move(hierarchy), errorMessage);
+    return CommitValidatedObjects(prepared, scene, settings, mapping, std::move(hierarchy), errorMessage);
 }

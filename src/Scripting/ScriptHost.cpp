@@ -568,7 +568,7 @@ struct ScriptHost::Impl
         try
         {
             return resolver && world != 0 && handle.world == world && executing &&
-                owner == std::this_thread::get_id() && resolver->IsValid(handle.slot);
+                owner == std::this_thread::get_id() && resolver->IsValidGeneration(handle.slot, handle.reserved);
         }
         catch(...)
         {
@@ -1353,7 +1353,7 @@ struct ScriptHost::Impl
 
             if(state.Resolves(handle) && state.resolver->FindChild(handle.slot, name, slot))
             {
-                child = {state.world, slot, 0};
+                child = {state.world, slot, state.resolver->GenerationOf(slot)};
             }
         }
         catch(...)
@@ -1378,7 +1378,7 @@ struct ScriptHost::Impl
 
             if(callable && state.resolver->FindObject(name, slot))
             {
-                found = {state.world, slot, 0};
+                found = {state.world, slot, state.resolver->GenerationOf(slot)};
             }
         }
         catch(...)
@@ -2132,7 +2132,8 @@ Result ScriptHost::CreateInstance(ModuleID module, std::string_view className, s
     {
         if(std::strcmp(object->GetPropertyName(index), OwnerProperty) == 0)
         {
-            *static_cast<ObjectHandle*>(object->GetAddressOfProperty(index)) = {state.world, ownerSlot, 0};
+            *static_cast<ObjectHandle*>(object->GetAddressOfProperty(index)) = {state.world, ownerSlot,
+                state.resolver ? state.resolver->GenerationOf(ownerSlot) : 0};
             bound = true;
         }
     }
@@ -2165,7 +2166,7 @@ Result ScriptHost::Invoke(InstanceID instance, Lifecycle callback, ExecutionLimi
 
     state.result = {Status::Failed};
 
-    if(instance >= state.instances.size() || !ValidLimits(limits))
+    if(instance >= state.instances.size() || !state.instances[instance].object || !ValidLimits(limits))
     {
         AddDiagnostic(state.result, "Lifecycle call requires a live instance and bounded limits.");
         state.result.status = Status::InvalidRequest;
@@ -2191,6 +2192,26 @@ Result ScriptHost::Invoke(InstanceID instance, Lifecycle callback, ExecutionLimi
     return state.result;
 }
 
+Result ScriptHost::ReleaseInstance(InstanceID instance)
+{
+    auto& state = *m_impl;
+
+    if(!state.IsAvailable())
+    {
+        return {Status::InvalidRequest};
+    }
+
+    if(instance >= state.instances.size() || !state.instances[instance].object)
+    {
+        Result result{Status::InvalidRequest};
+        AddDiagnostic(result, "Releasing an instance requires a live instance.");
+        return result;
+    }
+
+    state.instances[instance].object.reset();
+    return {Status::Finished};
+}
+
 Result ScriptHost::Update(InstanceID instance, float deltaTime, ExecutionLimits limits)
 {
     auto& state = *m_impl;
@@ -2207,7 +2228,8 @@ Result ScriptHost::Update(InstanceID instance, float deltaTime, ExecutionLimits 
 
     state.result = {Status::Failed};
 
-    if(instance >= state.instances.size() || !ValidLimits(limits) || !std::isfinite(deltaTime) || deltaTime < 0.0f)
+    if(instance >= state.instances.size() || !state.instances[instance].object || !ValidLimits(limits) ||
+        !std::isfinite(deltaTime) || deltaTime < 0.0f)
     {
         AddDiagnostic(state.result, "Update requires a live instance, bounded limits and a finite delta time.");
         state.result.status = Status::InvalidRequest;

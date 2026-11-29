@@ -3,6 +3,8 @@
 #include "Scene/SceneCommit.h"
 #include "Scene/SceneDocumentAdapter.h"
 #include "Scene/FileSceneAssetCatalog.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Scene/SceneLighting.h"
 #include "assets/ProjectAssetResolver.h"
 #include "assets/MaterialAssetSerializer.h"
 
@@ -124,6 +126,28 @@ bool FileSceneAssetCatalog::ValidateMetadataMaterialReferenceOnDisk(std::string_
 
     try
     {
+        bool wholeValidation = !LightExtractionEnabled();
+#ifndef NDEBUG
+        wholeValidation = wholeValidation || SceneEcsShadow::CheckEnabled();
+#endif
+
+        // ECS phase 9 (9e-0): with the registry and the project root as when the file was validated, an unchanged file (path,
+        // size, write time) is valid without resolving the reference again (resolution touches the filesystem per call).
+        if(const auto known = m_materialDiskStamps.find(reference); !wholeValidation && known != m_materialDiskStamps.end() &&
+            known->second.registry == m_registry && known->second.registryRevision == m_registry->GetRevision() &&
+            known->second.projectRoot == m_projectRoot)
+        {
+            std::error_code knownError;
+            const std::uintmax_t knownSize = std::filesystem::file_size(known->second.path, knownError);
+            const auto knownTime = knownError ? std::filesystem::file_time_type{} :
+                std::filesystem::last_write_time(known->second.path, knownError);
+
+            if(!knownError && knownSize == known->second.size && knownTime == known->second.writeTime)
+            {
+                return true;
+            }
+        }
+
         const auto project = CanonicalProjectRoot();
         const auto id = AssetID::ParseReference(reference);
         const auto* record = id ? m_registry->Find(*id) : nullptr;
@@ -135,6 +159,25 @@ bool FileSceneAssetCatalog::ValidateMetadataMaterialReferenceOnDisk(std::string_
         {
             return Fail(error, "Metadata material reference is invalid, missing, or outside the project: " +
                 std::string(reference));
+        }
+
+        // ECS phase 6 (6f): an unchanged file validated before (with ENGINE_ECS_EXTRACTION=0, and as the Debug compare with the
+        // ECS check on, the whole validation runs).
+        std::error_code statError;
+        const std::uintmax_t size = std::filesystem::file_size(resolved.resolvedPath, statError);
+        const auto writeTime = statError ? std::filesystem::file_time_type{} :
+            std::filesystem::last_write_time(resolved.resolvedPath, statError);
+        const auto stamp = m_materialDiskStamps.find(reference);
+        const bool unchanged = !statError && stamp != m_materialDiskStamps.end() && stamp->second.path == resolved.resolvedPath &&
+            stamp->second.size == size && stamp->second.writeTime == writeTime;
+
+        if(unchanged && !wholeValidation)
+        {
+            // The resolution's inputs, for the next call's quick check.
+            stamp->second.registry = m_registry;
+            stamp->second.registryRevision = m_registry->GetRevision();
+            stamp->second.projectRoot = m_projectRoot;
+            return true;
         }
 
         MaterialAssetData data;
@@ -171,6 +214,12 @@ bool FileSceneAssetCatalog::ValidateMetadataMaterialReferenceOnDisk(std::string_
             {
                 return Fail(error, "Metadata material has an invalid or unavailable texture reference: " + *texture);
             }
+        }
+
+        if(!statError)
+        {
+            m_materialDiskStamps.insert_or_assign(std::string(reference), MaterialDiskStamp{resolved.resolvedPath, size, writeTime,
+                m_registry, m_registry->GetRevision(), m_projectRoot});
         }
 
         return true;
@@ -249,13 +298,14 @@ bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& 
         {
             ResolvedSceneObject object;
             object.id = authored.id; object.name = authored.name; object.meshBindingEmpty = authored.meshReference.empty();
-            object.renderObject.materialsDeferred = true;
-            object.renderObject.transform = authored.transform; object.renderObject.previousTransform = authored.transform;
+            RenderSlotBinding binding;
+            binding.materialsDeferred = true;
             for(const auto& [slot, ref] : authored.materialSlotBindings)
             {
                 if(!catalog.ValidateMetadataMaterialReference(ref,error)) return false;
-                object.renderObject.slotMaterials.emplace(slot,nullptr);
+                binding.slotMaterials.emplace(slot,nullptr);
             }
+            object.renderObject = RenderSlotValue(std::move(binding), authored.transform);
             candidate.objects.push_back(std::move(object));
             continue;
         }
@@ -273,9 +323,8 @@ bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& 
         object.name = authored.name;
         object.meshBindingEmpty = authored.meshReference.empty();
 
-        object.renderObject.material = material;
-        object.renderObject.transform = authored.transform;
-        object.renderObject.previousTransform = authored.transform;
+        RenderSlotBinding binding;
+        binding.material = material;
 
         // These are retained explicit bindings only, not an invented complete
         // mesh-slot table. Slot existence must be checked when metadata arrives.
@@ -295,10 +344,12 @@ bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& 
                     ", slot " + slot + ": " + catalog.GetLastMaterialError());
             }
 
-            object.renderObject.slotMaterials.emplace(slot, overrideMaterial);
+            binding.slotMaterials.emplace(slot, overrideMaterial);
         }
 
-        if(!MatchesCommittedSceneObjectBindings(authored, object.renderObject, object.renderObject))
+        object.renderObject = RenderSlotValue(std::move(binding), authored.transform);
+
+        if(!MatchesCommittedSceneObjectBindings(authored, object.renderObject.GetBinding(), object.renderObject.GetBinding()))
         {
             return Fail(error, "Metadata object has an inconsistent authored/pending binding: " + authored.id);
         }
@@ -310,7 +361,7 @@ bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& 
     return true;
 }
 
-bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& scene,
+bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& scene, SceneViewSettings& settings,
     SceneObjectMapping& mapping, std::string* error, SceneHierarchyTopology hierarchy)
 {
     if(!ValidateSceneDocumentPersistence(prepared.document, error))
@@ -325,10 +376,11 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
 
     SceneDocument validation = prepared.document;
     SceneObjectMapping newMapping;
-    std::vector<RenderObject> objects;
-    objects.reserve(prepared.objects.size());
-    newMapping.committedObjects.reserve(prepared.objects.size());
-    newMapping.bindingRevisions.reserve(prepared.objects.size());
+    std::vector<RenderSlotValue> objects;
+    // ECS phase 6 (6f): capacity for in-place insertions (free slots grow by a sixteenth, at least 64), so growing the
+    // slots does not move every object.
+    const std::size_t slotCapacity = prepared.objects.size() + prepared.objects.size() / 8 + 128;
+    objects.reserve(slotCapacity);
     newMapping.idToRuntimeIndex.reserve(prepared.objects.size());
 
     for(size_t index = 0; index < prepared.objects.size(); ++index)
@@ -337,24 +389,24 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
         const auto& object = prepared.objects[index];
         const auto& runtime = object.renderObject;
 
-        if(object.id != authored.id || object.name != authored.name || runtime.mesh || (!runtime.material && !runtime.materialsDeferred) ||
-            (runtime.materialsDeferred && runtime.material) ||
+        if(object.id != authored.id || object.name != authored.name || runtime.GetMesh() || (!runtime.GetMaterial() && !runtime.AreMaterialsDeferred()) ||
+            (runtime.AreMaterialsDeferred() && runtime.GetMaterial()) ||
             object.meshBindingEmpty != authored.meshReference.empty() ||
-            !MatchesCommittedSceneObjectBindings(authored, runtime, runtime))
+            !MatchesCommittedSceneObjectBindings(authored, runtime.GetBinding(), runtime.GetBinding()))
         {
             return Fail(error, "Prepared metadata object identity or pending binding is inconsistent: " + authored.id);
         }
 
-        if(runtime.slotMaterials.size() != authored.materialSlotBindings.size())
+        if(runtime.GetSlotMaterials().size() != authored.materialSlotBindings.size())
         {
             return Fail(error, "Prepared metadata must retain exactly the authored slot overrides: " + authored.id);
         }
 
         for(const auto& [slot, reference] : authored.materialSlotBindings)
         {
-            const auto retained = runtime.slotMaterials.find(slot);
+            const auto retained = runtime.GetSlotMaterials().find(slot);
 
-            if(retained == runtime.slotMaterials.end() || (runtime.materialsDeferred ? retained->second != nullptr : retained->second == nullptr))
+            if(retained == runtime.GetSlotMaterials().end() || (runtime.AreMaterialsDeferred() ? retained->second != nullptr : retained->second == nullptr))
             {
                 return Fail(error, "Prepared metadata has an unresolved slot override: " + slot);
             }
@@ -362,8 +414,6 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
 
         validation.objects[index].transform = runtime.transform;
         newMapping.idToRuntimeIndex.emplace(authored.id, index);
-        newMapping.committedObjects.push_back(runtime);
-        newMapping.bindingRevisions.push_back(1);
         objects.push_back(runtime);
     }
 
@@ -380,7 +430,7 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
         return false;
     }
 
-    Camera& camera = scene.GetCamera();
+    Camera& camera = settings.GetCamera();
     const auto& source = prepared.document.camera;
     camera.SetPosition(source.position);
     camera.SetTarget(source.target);
@@ -389,13 +439,13 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
 
     camera.SetNearPlane(source.nearPlane);
     camera.SetFarPlane(source.farPlane);
-    scene.SetLightingSettings(prepared.document.lightingSettings);
+    settings.SetLightingSettings(prepared.document.lightingSettings);
     // The saved Viewport Camera Exposure, as the geometry-ready commit applies it (SceneCommit.cpp).
-    scene.SetViewportExposure(source.exposure);
-    scene.SetEnvironmentReference(std::move(environment));
+    settings.SetViewportExposure(source.exposure);
+    settings.SetEnvironmentReference(std::move(environment));
 
     newMapping.structureRevision = scene.GetStructureRevision();
-    newMapping.scene = &scene;
+    newMapping.committed = true;
     static_assert(std::is_nothrow_move_assignable_v<SceneObjectMapping>);
     mapping = std::move(newMapping);
     return true;

@@ -54,7 +54,8 @@ bool SceneSkyUsesEnvironmentAsset(const SceneDocument& document)
 
 bool ValidateSceneDocument(
     const SceneDocument& document,
-    std::string* errorMessage)
+    std::string* errorMessage,
+    std::size_t maximumObjects)
 {
     if(errorMessage){
         errorMessage->clear();
@@ -152,7 +153,9 @@ bool ValidateSceneDocument(
                 return Fail(errorMessage, "Local Level " + member.level + " is listed more than once.");
             }
 
-            if(!IsFinite(member.placement.position) || !IsFinite(member.placement.rotation))
+            if(!IsFinite(member.placement.position.ToFloat()) || !std::isfinite(member.placement.position.x) ||
+                !std::isfinite(member.placement.position.y) || !std::isfinite(member.placement.position.z) ||
+                !IsFinite(member.placement.rotation))
             {
                 return Fail(errorMessage, "The placement of Local Level " + member.level + " is not finite.");
             }
@@ -184,11 +187,12 @@ bool ValidateSceneDocument(
         return Fail(errorMessage, std::string("Viewport camera exposure: ") + reason);
 
     // M3.5: the object bound applies to every document, flat or hierarchical (the hierarchy checks it again below), so an
-    // oversized scene is refused at load, save and cook rather than only at activation.
-    if(document.objects.size() > MaximumSceneObjects)
+    // oversized scene is refused at load, save and cook rather than only at activation. 8c: the per-level document cap (or the
+    // resident cap, for a composite World's resident document).
+    if(document.objects.size() > maximumObjects)
     {
         return Fail(errorMessage, "The scene has " + std::to_string(document.objects.size()) + " objects; a scene holds at most " +
-            std::to_string(MaximumSceneObjects) + ".");
+            std::to_string(maximumObjects) + ".");
     }
 
     std::unordered_set<std::string> objectIDs;

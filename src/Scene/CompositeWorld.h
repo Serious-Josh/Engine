@@ -93,6 +93,8 @@ struct CompositeWorld
     std::vector<Entity> entities;
     std::unordered_map<std::string, std::size_t> runtimeIndex;
     std::optional<LightReference> sun;
+    // ECS phase 9 (9d-4): the Main Camera that keeps its designation (the first in composite order), as `sun` for the sun.
+    std::optional<LightReference> mainCamera;
     // Enabled Directional Lights disabled in the composite copy because another light is the sun (B1).
     std::vector<LightReference> suppressedDirectionalLights;
     std::vector<LightReference> suppressedMainCameras;
@@ -101,6 +103,9 @@ struct CompositeWorld
     // compares against them for per-document dirty state; Save replaces a baseline only after its file was committed.
     CompositeWorldSource worldSource;
     std::vector<CompositeWorldSource> localSources;
+    // ECS phase 9 (9d-3): per level (`levels` order), whether its entities are in the session's runtime. The composite document,
+    // entities and runtime index above always describe every level (as built); an unloaded level saves as its baseline.
+    std::vector<bool> loaded;
 
     const Entity* Find(std::string_view runtimeID) const;
     static std::string RuntimeID(std::string_view levelID, std::string_view originalID);
@@ -128,10 +133,37 @@ struct CompositeWorldProjection
 bool ProjectCompositeDocuments(const CompositeWorld& composite, const SceneDocument& edited, CompositeWorldProjection& projection,
     std::string& error);
 
+// ECS phase 9 (9d-4): the World-wide policies decided once when the World opens (the sun and the Main Camera that keep their
+// roles), which a member composed on its own applies: every other enabled Directional Light is disabled and every other Main
+// Camera loses the designation in its copy, as the all-at-once build does.
+struct CompositeWorldPolicies
+{
+    std::optional<CompositeWorld::LightReference> sun;
+    std::optional<CompositeWorld::LightReference> mainCamera;
+};
+
+// ECS phase 9 (9d-4): one member composed on its own, O(member): validated as BuildCompositeWorld validates a member (a Local
+// Level owned by `worldID`, a valid document), its node (the member placement) and its entities with namespaced ids under it,
+// the policies applied. What a staged load commits; equal to ComposeLevelSlice's slice while the policies' owners are unchanged
+// (Debug-compared at the commit).
+bool ComposeMemberSlice(const std::string& worldID, const ScenePlacement& placement, const CompositeWorldSource& local,
+    const CompositeWorldPolicies& policies, std::vector<SceneObjectDocument>& slice, std::string& error);
+
+// ECS phase 9 (9d-3): one level's objects as an all-at-once build of the World's current sources gives them (its root, then its
+// entities in document order, with the frame-wide policies applied as for the whole World): what a whole-level commit inserts.
+// `source` replaces the level's baseline when given (a staged load's freshly read document). Fails as BuildCompositeWorld does.
+bool ComposeLevelSlice(const CompositeWorld& composite, std::size_t levelIndex, const CompositeWorldSource* source,
+    std::vector<SceneObjectDocument>& slice, std::string& error);
+
 // W5: a candidate composite produced by an edit keeps every ownership rule: it projects (no cross-level parent, no object outside a
 // level, level roots carry only a placement without scale), no level root was deleted, and the policy-suppressed sun and Main
 // Camera flags were not changed.
 bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument& candidate, std::string& error);
+
+// ECS phase 4: the rules of ValidateCompositeEdit a component edit or rename of one entity can break, checked on that entity
+// alone: a level root keeps its name and carries no component, and the policy-suppressed sun and Main Camera stay suppressed.
+// Same messages.
+bool ValidateCompositeEntityEdit(const CompositeWorld& composite, const SceneObjectDocument& candidate, std::string& error);
 
 // Which documents differ from their baselines: index 0 is the World, index i + 1 is levels[i].
 std::vector<bool> DirtyCompositeDocuments(const CompositeWorld& composite, const CompositeWorldProjection& projection);

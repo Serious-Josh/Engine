@@ -35,6 +35,11 @@ const Mesh* FileSceneAssetCatalog::FindBuiltinMesh(std::string_view reference) c
         return &m_sphereMesh;
     }
 
+    if (reference == "builtin:plane")
+    {
+        return &m_planeMesh;
+    }
+
     return reference == "builtin:triangle" ? &m_triangleMesh : nullptr;
 }
 
@@ -243,6 +248,11 @@ const ImportedMesh* FileSceneAssetCatalog::GetMeshGeometry(const Mesh& mesh) con
     if(m_initialized && &mesh == &m_triangleMesh)
     {
         return &m_triangleGeometry;
+    }
+
+    if(m_initialized && &mesh == &m_planeMesh)
+    {
+        return &m_planeGeometry;
     }
 
     for(const auto& [key, asset] : m_projectMeshes)
@@ -715,6 +725,36 @@ bool FileSceneAssetCatalog::Initialize(
     m_triangleGeometry.boundsMax = m_triangleMesh.GetBounds().max;
     m_triangleGeometry.metadata = m_triangleMesh.GetMetadata();
 
+    // ECS phase 9 (9h-6): builtin:plane, the former procedural demos' 2 x 2 floor and mirror quad (x and z in -1..1 at y = 0,
+    // facing +Y, UV (x, z) -> 0..1), used by the built-in scenes. Registered meshes are FBX only, so the plane is built in.
+    const float planeCorners[4][2] = {{-1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, -1.0f}};
+    m_planeGeometry.vertices.resize(4);
+
+    for (std::size_t index = 0; index < 4; ++index)
+    {
+        auto& vertex = m_planeGeometry.vertices[index];
+        vertex.position[0] = planeCorners[index][0];
+        vertex.position[2] = planeCorners[index][1];
+        vertex.normal[1] = 1.0f;
+        vertex.uv[0] = (planeCorners[index][0] + 1.0f) * 0.5f;
+        vertex.uv[1] = (planeCorners[index][1] + 1.0f) * 0.5f;
+    }
+
+    m_planeGeometry.indices = {0, 1, 2, 0, 2, 3};
+    TangentGenerator::GenerateTangents(m_planeGeometry.vertices, m_planeGeometry.indices);
+
+    if (!m_planeMesh.Initialize(device, uploader, descriptorHeap, m_planeGeometry.vertices.data(),
+            m_planeGeometry.vertices.size(), m_vertexLayout, m_planeGeometry.indices.data(),
+            m_planeGeometry.indices.size()))
+    {
+        Shutdown();
+        return false;
+    }
+
+    m_planeGeometry.boundsMin = m_planeMesh.GetBounds().min;
+    m_planeGeometry.boundsMax = m_planeMesh.GetBounds().max;
+    m_planeGeometry.metadata = m_planeMesh.GetMetadata();
+
     constexpr unsigned char whitePixel[4] = {
         255, 255, 255, 255
     };
@@ -844,6 +884,8 @@ void FileSceneAssetCatalog::Shutdown()
     m_sphereGeometry = ImportedMesh{};
     m_triangleMesh.Shutdown();
     m_triangleGeometry = ImportedMesh{};
+    m_planeMesh.Shutdown();
+    m_planeGeometry = ImportedMesh{};
     m_pipeline.Shutdown();
 
     m_vertexLayout = VertexLayout{};
@@ -1840,7 +1882,7 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
 
 FileSceneAssetCatalog::MeshReferenceKind FileSceneAssetCatalog::ClassifyMeshReference(std::string_view reference)
 {
-    if (reference == "builtin:sphere" || reference == "builtin:triangle")
+    if (reference == "builtin:sphere" || reference == "builtin:triangle" || reference == "builtin:plane")
     {
         return MeshReferenceKind::Builtin;
     }
@@ -1934,11 +1976,9 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
     object.name = authored.name;
     object.meshBindingEmpty = authored.meshReference.empty();
 
-    auto& runtime = object.renderObject;
+    RenderSlotBinding runtime;
     runtime.mesh = FindRetainedMesh(authored.meshReference);
     runtime.material = material;
-    runtime.transform = authored.transform;
-    runtime.previousTransform = authored.transform;
 
     if (runtime.mesh)
     {
@@ -1965,6 +2005,7 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
         runtime.slotMaterials.insert_or_assign(slot, overrideMaterial);
     }
 
+    object.renderObject = RenderSlotValue(std::move(runtime), authored.transform);
     output = std::move(object);
     return true;
 }
@@ -1988,7 +2029,7 @@ bool FileSceneAssetCatalog::ValidateEditorBindings(const SceneDocument& document
         const auto& authored = document.objects[index];
         auto& runtime = object.renderObject;
 
-        if (runtime.mesh && runtime.mesh != FindRetainedMesh(authored.meshReference))
+        if (runtime.GetMesh() && runtime.GetMesh() != FindRetainedMesh(authored.meshReference))
         {
             // Never dereference/transfer an incompatible old mesh borrow. Resolve
             // only this object's metadata; absence of retained geometry stays pending.
@@ -1998,7 +2039,7 @@ bool FileSceneAssetCatalog::ValidateEditorBindings(const SceneDocument& document
             }
         }
 
-        if (!runtime.material || !OwnsMaterial(*runtime.material))
+        if (!runtime.GetMaterial() || !OwnsMaterial(*runtime.GetMaterial()))
         {
             if (errorMessage)
             {
@@ -2008,7 +2049,7 @@ bool FileSceneAssetCatalog::ValidateEditorBindings(const SceneDocument& document
             return false;
         }
 
-        for (const auto& [slot, material] : runtime.slotMaterials)
+        for (const auto& [slot, material] : runtime.GetSlotMaterials())
         {
             if (!material || !OwnsMaterial(*material))
             {

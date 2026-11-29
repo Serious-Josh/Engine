@@ -37,9 +37,9 @@ int VerifyStartupScene(const std::filesystem::path& outputRoot);
 int VerifySceneMembershipEditor(const std::filesystem::path& outputRoot);
 int VerifyCompositeWorldEditor(const std::filesystem::path& outputRoot);
 int VerifyDemoWorldEditor(const std::filesystem::path& outputRoot);
-int VerifyCompositePlacementStress(const std::filesystem::path& outputRoot);
 int VerifyEditorCpu(const std::filesystem::path& projectDirectory);
 int VerifyResidencyBoundary(const std::filesystem::path& outputRoot);
+int VerifyCookedLevels(const std::filesystem::path& outputRoot);
 int VerifyLevelEditModes(const std::filesystem::path& outputRoot);
 int VerifySceneDocumentCache(const std::filesystem::path& outputRoot);
 int VerifyRendering(const std::filesystem::path& project, const std::filesystem::path& out);
@@ -58,7 +58,6 @@ int VerifyEditorAudio(const std::filesystem::path& projectDirectory, const std::
     const std::filesystem::path& buildOutput);
 int VerifyScriptAudio(const std::filesystem::path& projectDirectory, const std::filesystem::path& scene,
     const std::filesystem::path& buildOutput);
-int MigrateSceneLighting(const std::filesystem::path& scene, float referenceEV100, const std::filesystem::path& report);
 int VerifyProjectSystemWorkflow(const std::string& stage, const std::filesystem::path& workRoot);
 int VerifyProjectRelaunch(const std::filesystem::path& source, const std::filesystem::path& target, const std::string& mode);
 int VerifyProjectWorkflowRegressions();
@@ -526,11 +525,6 @@ int main(int argc, char** argv)
         const auto arguments = CommandLineArguments::Read();
         return VerifyProjectRelaunch(arguments[2], arguments[3], argv[4]);
     }
-    // Physical Lighting C1: one-time conversion of a legacy-unit scene at an explicit reference exposure.
-    if(argc == 5 && std::string_view(argv[1]) == "--migrate-scene-lighting")
-    {
-        return MigrateSceneLighting(std::filesystem::absolute(argv[2]), std::stof(argv[3]), std::filesystem::absolute(argv[4]));
-    }
     if(argc == 4 && std::string_view(argv[1]) == "--verify-rendering")
     {
         return VerifyRendering(std::filesystem::absolute(argv[2]), std::filesystem::absolute(argv[3]));
@@ -590,10 +584,6 @@ int main(int argc, char** argv)
     {
         return VerifyStartupScene(std::filesystem::absolute(argv[2]));
     }
-    if(argc == 3 && std::string_view(argv[1]) == "--verify-composite-placement-stress")
-    {
-        return VerifyCompositePlacementStress(std::filesystem::absolute(argv[2]));
-    }
     if(argc == 3 && std::string_view(argv[1]) == "--verify-editor-cpu")
     {
         return VerifyEditorCpu(std::filesystem::absolute(argv[2]));
@@ -605,6 +595,10 @@ int main(int argc, char** argv)
     if(argc == 3 && std::string_view(argv[1]) == "--verify-scene-document-cache")
     {
         return VerifySceneDocumentCache(std::filesystem::absolute(argv[2]));
+    }
+    if(argc == 3 && std::string_view(argv[1]) == "--verify-cooked-levels")
+    {
+        return VerifyCookedLevels(std::filesystem::absolute(argv[2]));
     }
     if(argc == 3 && std::string_view(argv[1]) == "--verify-residency-boundary")
     {

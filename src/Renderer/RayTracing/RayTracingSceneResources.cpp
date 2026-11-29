@@ -1,24 +1,32 @@
 #include "RayTracingSceneResources.h"
 #include "Debug/MemoryRegistry.h"
+#include "Debug/StreamingTelemetry.h"
 #include "Scene/FileSceneRuntime.h"
 
 #include "Renderer/Mesh.h"
 #include "Renderer/RayTracing/BLASGeometryDescription.h"
 #include "Renderer/CommandContext.h"
 #include "Renderer/RayTracing/RayTracingAccelerationStructure.h"
-#include "Renderer/RenderObject.h"
+#include "Scene/RenderSlotTable.h"
+#include "Renderer/RenderSlotView.h"
 #include "Scene/Scene.h"
 #include "Renderer/Material.h"
 #include "Renderer/ShaderData.h"
+#include "Renderer/Vertex.h"
+#include "Renderer/DescriptorHeap.h"
+#include "Renderer/Shader/ShaderLibrary.h"
 
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <limits>
 #include "Core/Log.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Renderer/RayTracing/BLASMemoryPool.h"
 
 namespace
 {
@@ -61,16 +69,18 @@ bool RayTracingSceneResources::Initialize(
         return false;
     }
 
-    const std::vector<RenderObject>& renderObjects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
-    for (const RenderObject& renderObject : renderObjects)
+    for (std::size_t slot = 0; slot < slots.Count(); ++slot)
     {
-        if (!renderObject.mesh)
+        Mesh* const mesh = slots.GetMesh(slot);
+
+        if (!mesh)
         {
             continue;
         }
 
-        if (m_blasRegistry.meshToBottomLevel.contains(renderObject.mesh))
+        if (m_blasRegistry.meshToBottomLevel.contains(mesh))
         {
             continue;
         }
@@ -78,7 +88,7 @@ bool RayTracingSceneResources::Initialize(
         RayTracingBottomLevelDescription bottomLevelDescription{};
 
         RayTracingGeometryDescription geometryDescription{};
-        geometryDescription.mesh = renderObject.mesh;
+        geometryDescription.mesh = mesh;
         geometryDescription.opaque = true;
 
         bottomLevelDescription.geometries.push_back(geometryDescription);
@@ -94,7 +104,7 @@ bool RayTracingSceneResources::Initialize(
 
         const std::size_t bottomLevelIndex = m_blasRegistry.bottomLevels.size();
 
-        m_blasRegistry.meshToBottomLevel.emplace(renderObject.mesh, bottomLevelIndex);
+        m_blasRegistry.meshToBottomLevel.emplace(mesh, bottomLevelIndex);
 
         m_blasRegistry.bottomLevels.push_back(std::move(bottomLevel));
     }
@@ -104,29 +114,36 @@ bool RayTracingSceneResources::Initialize(
         return false;
     }
 
+    if (!m_placeholderUploader)
+    {
+        SetPlaceholderSources(&uploader, &descriptorHeap);
+    }
+
+    if (!EnsurePlaceholder(device, commandList))
+    {
+        return false;
+    }
+
+    m_membership->topLevel.SetPlaceholder(m_placeholderBottomLevel.get());
     m_membership->instances.clear();
 
-    m_membership->instances.reserve(renderObjects.size());
+    m_membership->renderObjectToInstance.Assign(slots.Count(), InvalidInstanceIndex);
 
-    m_membership->renderObjectToInstance.clear();
-
-    m_membership->renderObjectToInstance.resize(renderObjects.size(), InvalidInstanceIndex);
-
-    std::vector<RayTracingInstanceData> instanceData(renderObjects.size());
+    std::vector<RayTracingInstanceData> instanceData(slots.Count());
 
     if(!InitializeMaterialSlots(device, uploader, descriptorHeap, scene, instanceData))
     {
         return false;
     }
 
-    if (!BuildInstanceData(*m_membership, renderObjects, m_blasRegistry.meshToBottomLevel, instanceData))
+    if (!BuildInstanceData(*m_membership, slots, m_blasRegistry.meshToBottomLevel, instanceData, slots.GetHiddenSlots()))
     {
         return false;
     }
-    m_membership->instanceRecords = instanceData;
+    m_membership->instanceRecords.Assign(instanceData);
 
     if (!m_membership->instanceDataBuffer.Initialize(device, uploader, instanceData.data(), sizeof(RayTracingInstanceData),
-        static_cast<unsigned int>(instanceData.size()), descriptorHeap))
+        static_cast<unsigned int>(instanceData.size()), descriptorHeap, TableReadState))
     {
         return false;
     }
@@ -152,6 +169,85 @@ bool RayTracingSceneResources::Initialize(
     return true;
 }
 
+void RayTracingSceneResources::MaskInstance(std::size_t renderObjectID) noexcept
+{
+    if(!m_membership || renderObjectID >= m_membership->renderObjectToInstance.size())
+    {
+        return;
+    }
+
+    const std::size_t instance = m_membership->renderObjectToInstance[renderObjectID];
+
+    if(m_membership->maskedSlots.size() < m_membership->renderObjectToInstance.size())
+    {
+        m_membership->maskedSlots.resize(m_membership->renderObjectToInstance.size(), 0);
+    }
+
+    m_membership->maskedSlots[renderObjectID] = 1;
+
+    if(instance != InvalidInstanceIndex && instance < m_membership->instances.size())
+    {
+        // ECS phase 9 (9e-0): a shared chunk is cloned first; without memory the mask comes from maskedSlots at the slot's next
+        // transform update (its tombstone marks it changed).
+        try
+        {
+            m_membership->instances.Mutable(instance).mask = 0;
+        }
+        catch(...)
+        {
+        }
+    }
+}
+
+bool RayTracingSceneResources::AppendEmptySlots(std::size_t count)
+{
+    if(!m_membership)
+    {
+        return false;
+    }
+
+    MembershipSnapshot& membership = *m_membership;
+    const std::size_t slots = membership.renderObjectToInstance.size();
+
+    // ECS phase 9 (9f): no ray-tracing membership (no slots): nothing grows; the next build covers every slot.
+    if(slots == 0 && membership.materialBindings.size() == 0 && membership.instances.empty())
+    {
+        return true;
+    }
+
+    if(membership.materialBindings.size() != slots || membership.slotMaterialIndices.size() != slots)
+    {
+        return false;
+    }
+
+    membership.renderObjectToInstance.AppendFill(count, InvalidInstanceIndex);
+    membership.materialBindings.Append(count);
+    membership.slotMaterialIndices.Append(count);
+
+    if(membership.instanceRecords.size() == slots)
+    {
+        membership.instanceRecords.Append(count);
+    }
+
+    if(!membership.maskedSlots.empty())
+    {
+        membership.maskedSlots.resize(slots + count, 0);
+    }
+
+    return true;
+}
+
+int RayTracingSceneResources::GetInstanceMask(std::size_t renderObjectID) const noexcept
+{
+    if(!m_membership || renderObjectID >= m_membership->renderObjectToInstance.size())
+    {
+        return -1;
+    }
+
+    const std::size_t instance = m_membership->renderObjectToInstance[renderObjectID];
+    return instance < m_membership->instances.size() ? m_membership->instances[instance].mask : -1;
+}
+
 bool RayTracingSceneResources::Update(
     ID3D12GraphicsCommandList4* commandList,
     unsigned int frameIndex,
@@ -162,26 +258,43 @@ bool RayTracingSceneResources::Update(
         return false;
     }
 
-    const std::vector<RenderObject>& renderObjects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
     // Merge independent physics dirtiness without changing authored transform history.
-    std::vector<RenderObjectID> changedTransforms = scene.GetChangedTransforms();
-    const auto& changedPresentation = scene.GetChangedPresentationTransforms();
+    std::vector<RenderObjectID> changedTransforms = slots.GetChangedTransforms();
+    const auto& changedPresentation = slots.GetChangedPresentationTransforms();
     changedTransforms.insert(changedTransforms.end(), changedPresentation.begin(), changedPresentation.end());
     std::sort(changedTransforms.begin(), changedTransforms.end());
     changedTransforms.erase(std::unique(changedTransforms.begin(), changedTransforms.end()), changedTransforms.end());
 
-    if (renderObjects.size() != m_membership->renderObjectToInstance.size())
+    if (slots.Count() != m_membership->renderObjectToInstance.size())
     {
         return false;
     }
 
     std::vector<std::size_t> changedInstanceIndices;
-    changedInstanceIndices.reserve(changedTransforms.size());
+    changedInstanceIndices.reserve(changedTransforms.size() + m_membership->pendingInstances.size());
+
+    // ECS phase 9 (9b-3): an adopted membership's changed instances (a mesh arriving in a placeholder, a placeholder replacing
+    // a mesh), at their current presented transforms.
+    for (const std::size_t instanceIndex : m_membership->pendingInstances)
+    {
+        if (instanceIndex >= m_membership->instances.size())
+        {
+            return false;
+        }
+
+        if (instanceIndex < slots.Count())
+        {
+            m_membership->instances.Mutable(instanceIndex).transform = slots.GetPresentationTransform(instanceIndex).currentModel;
+        }
+
+        changedInstanceIndices.push_back(instanceIndex);
+    }
 
     for (RenderObjectID renderObjectID : changedTransforms)
     {
-        if (renderObjectID >= renderObjects.size())
+        if (renderObjectID >= slots.Count())
         {
             return false;
         }
@@ -198,13 +311,105 @@ bool RayTracingSceneResources::Update(
             return false;
         }
 
-        m_membership->instances[instanceIndex].transform = renderObjects[renderObjectID].GetPresentationTransform().currentModel;
+        RayTracingInstanceDescription& changed = m_membership->instances.Mutable(instanceIndex);
+        changed.transform = slots.GetPresentationTransform(renderObjectID).currentModel;
+        // ECS phase 6 (6d): a hidden slot (render mask) or a tombstone (MaskInstance) gives no ray hits.
+        const bool masked = !slots.IsRendered(renderObjectID) ||
+            (renderObjectID < m_membership->maskedSlots.size() && m_membership->maskedSlots[renderObjectID] != 0);
+        changed.mask = masked ? 0 : 0xFF;
 
         changedInstanceIndices.push_back(instanceIndex);
     }
 
-    return m_membership->topLevel.Update(commandList, frameIndex, m_membership->instances,
-        changedInstanceIndices, m_blasRegistry.bottomLevelPointers);
+    std::sort(changedInstanceIndices.begin(), changedInstanceIndices.end());
+    changedInstanceIndices.erase(std::unique(changedInstanceIndices.begin(), changedInstanceIndices.end()),
+        changedInstanceIndices.end());
+
+    if (!m_membership->topLevel.Update(commandList, frameIndex, m_membership->instances, changedInstanceIndices,
+        m_blasRegistry.bottomLevelPointers))
+    {
+        return false;
+    }
+
+    m_membership->pendingInstances.clear();
+
+#ifndef NDEBUG
+    // ECS phase 9 (9c-2): after an adoption's first update, every instance carries its slot's presented transform (a moved
+    // instance missing from the update would trace at the candidate's old transform).
+    if (m_checkTransformsAfterAdoption)
+    {
+        m_checkTransformsAfterAdoption = false;
+
+        for (const auto& instance : m_membership->instances)
+        {
+            if (instance.IsPlaceholder() || instance.instanceID >= slots.Count() || !slots.IsLive(instance.instanceID))
+            {
+                continue;
+            }
+
+            const auto current = slots.GetPresentationModel(instance.instanceID);
+
+            if (std::memcmp(current.m, instance.transform.m, sizeof(current.m)) != 0)
+            {
+                Log::Error("ECS phase 9 (9c-2): after an adoption's first TLAS update, instance " +
+                    std::to_string(instance.instanceID) + " differs from its presented transform.");
+                break;
+            }
+        }
+    }
+#endif
+
+    // ECS phase 9 (9b-2): a mask or BLAS change (hide, reveal, delete) is a logged geometry step.
+    const std::uint64_t from = m_membership->topLevel.GetLastUpdateSourceGeometry();
+    const std::uint64_t to = m_membership->topLevel.GetGeometryIdentity();
+
+    if (from != 0 && to != from)
+    {
+        std::vector<std::uint32_t> changed = m_membership->topLevel.GetLastUpdateGeometryChanges();
+        LogGeometryChange(from, to, std::move(changed));
+    }
+
+    return true;
+}
+
+void RayTracingSceneResources::LogGeometryChange(std::uint64_t from, std::uint64_t to,
+    std::vector<std::uint32_t>&& slots) noexcept
+{
+    GeometryChange& entry = m_geometryChanges[m_nextGeometryChange];
+    entry.from = from;
+    entry.to = to;
+    entry.slots = std::move(slots);
+    m_nextGeometryChange = (m_nextGeometryChange + 1) % GeometryChangeLogSize;
+}
+
+bool RayTracingSceneResources::CollectGeometryChanges(std::uint64_t since, std::vector<std::uint32_t>& slots) const
+{
+    if (!m_membership)
+    {
+        return false;
+    }
+
+    const std::uint64_t active = m_membership->topLevel.GetGeometryIdentity();
+    std::uint64_t cursor = since;
+
+    // At most one step per log entry; a cycle or a gap ends the walk.
+    for (std::size_t step = 0; cursor != active && step < GeometryChangeLogSize; ++step)
+    {
+        const auto found = std::find_if(m_geometryChanges.begin(), m_geometryChanges.end(), [&](const GeometryChange& entry)
+        {
+            return entry.from == cursor && entry.from != 0 && entry.to != 0;
+        });
+
+        if (found == m_geometryChanges.end())
+        {
+            return false;
+        }
+
+        slots.insert(slots.end(), found->slots.begin(), found->slots.end());
+        cursor = found->to;
+    }
+
+    return cursor == active && active != 0;
 }
 
 bool RayTracingSceneResources::UpdateTransformsAndRefreshTLASReferences(
@@ -217,16 +422,16 @@ bool RayTracingSceneResources::UpdateTransformsAndRefreshTLASReferences(
         return false;
     }
 
-    const auto& objects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
-    if (objects.size() != m_membership->renderObjectToInstance.size())
+    if (slots.Count() != m_membership->renderObjectToInstance.size())
     {
         return false;
     }
 
-    for (RenderObjectID id : scene.GetChangedTransforms())
+    for (RenderObjectID id : slots.GetChangedTransforms())
     {
-        if (id >= objects.size())
+        if (id >= slots.Count())
         {
 
             return false;
@@ -241,14 +446,14 @@ bool RayTracingSceneResources::UpdateTransformsAndRefreshTLASReferences(
     std::vector<std::size_t> allInstanceIndices;
     allInstanceIndices.reserve(instances.size());
 
-    for (std::size_t objectIndex = 0; objectIndex < objects.size(); ++objectIndex)
+    for (std::size_t objectIndex = 0; objectIndex < slots.Count(); ++objectIndex)
     {
-        const RenderObject& object = objects[objectIndex];
+        const Mesh* const mesh = slots.GetMesh(objectIndex);
         const std::size_t instanceIndex = m_membership->renderObjectToInstance[objectIndex];
 
         if (instanceIndex == InvalidInstanceIndex)
         {
-            if (object.mesh)
+            if (mesh)
             {
                 return false; // Structural change requires scene reconstruction.
             }
@@ -256,12 +461,12 @@ bool RayTracingSceneResources::UpdateTransformsAndRefreshTLASReferences(
             continue;
         }
 
-        if (!object.mesh || instanceIndex >= instances.size() || instances[instanceIndex].instanceID != objectIndex)
+        if (!mesh || instanceIndex >= instances.size() || instances[instanceIndex].instanceID != objectIndex)
         {
             return false;
         }
 
-        const auto registered = m_blasRegistry.meshToBottomLevel.find(object.mesh);
+        const auto registered = m_blasRegistry.meshToBottomLevel.find(mesh);
 
         const std::size_t bottomLevelIndex = instances[instanceIndex].bottomLevelIndex;
 
@@ -278,8 +483,17 @@ bool RayTracingSceneResources::UpdateTransformsAndRefreshTLASReferences(
             return false;
         }
 
-        instances[instanceIndex].transform = object.GetPresentationTransform().currentModel;
+        instances.Mutable(instanceIndex).transform = slots.GetPresentationTransform(objectIndex).currentModel;
         allInstanceIndices.push_back(instanceIndex);
+    }
+
+    // ECS phase 9 (9b-3): the placeholder instances (unchanged) complete the set.
+    for (std::size_t instanceIndex = 0; instanceIndex < instances.size(); ++instanceIndex)
+    {
+        if (instances[instanceIndex].IsPlaceholder())
+        {
+            allInstanceIndices.push_back(instanceIndex);
+        }
     }
 
     if (allInstanceIndices.size() != instances.size())
@@ -541,6 +755,19 @@ void RayTracingSceneResources::MembershipSnapshot::Shutdown()
     materialBindings.clear();
     slotMaterialIndices.clear();
     instanceRecords.clear();
+    residentInstances = static_cast<std::size_t>(-1);
+    bindingScene = 0;
+
+    // ECS phase 9 (9e-8): the dead BLASes a compaction retired with this membership.
+    for(auto& blas : retiredBLAS)
+    {
+        if(blas)
+        {
+            blas->Shutdown();
+        }
+    }
+
+    retiredBLAS.clear();
 
     instances.clear();
     renderObjectToInstance.clear();
@@ -575,6 +802,9 @@ void RayTracingSceneResources::Shutdown()
     ShutdownReplacementCandidate();
     for(auto& bindings : m_retiredMaterialBindings)
         bindings.reset();
+    for(auto& table : m_tablePool)
+        table->Shutdown();
+    m_tablePool.clear();
     m_membership->Shutdown();
 
     for (auto& snapshot : m_retiredMemberships)
@@ -587,6 +817,25 @@ void RayTracingSceneResources::Shutdown()
     }
 
     m_blasRegistry.Shutdown();
+    m_tableCopyJobs.clear();
+
+    if (m_recordFixupReady)
+    {
+        m_recordFixupPipeline.Shutdown();
+        m_recordFixupReady = false;
+    }
+
+    if (m_placeholderBottomLevel)
+    {
+        m_placeholderBottomLevel->Shutdown();
+        m_placeholderBottomLevel.reset();
+    }
+
+    if (m_placeholderMesh)
+    {
+        m_placeholderMesh->Shutdown();
+        m_placeholderMesh.reset();
+    }
 }
 
 const TopLevelAccelerationStructure& RayTracingSceneResources::GetTopLevel() const
@@ -596,13 +845,344 @@ const TopLevelAccelerationStructure& RayTracingSceneResources::GetTopLevel() con
 
 unsigned int RayTracingSceneResources::GetInstanceDataDescriptorIndex() const
 {
+#ifndef NDEBUG
+    // ECS phase 9 (9b-4): a pass reading the tables while a queued fill is not recorded on the current recording would read
+    // unfilled buffers (the fill is recorded when the recording begins).
+    for (const auto& job : m_tableCopyJobs)
+    {
+        if (m_membership->recordingGeneration && !job->fence &&
+            (!job->recordedGeneration || job->recordedGeneration != m_membership->recordingGeneration))
+        {
+            Log::Error("ECS phase 9 (9b-4): a pass reads the lookup tables before their queued fill was recorded on this recording.");
+            break;
+        }
+    }
+#endif
+
     return m_membership->instanceDataBuffer.GetDescriptorIndex();
 }
 
 std::size_t RayTracingSceneResources::GetInstanceCount() const
 {
+    return ResidentInstanceCount(*m_membership);
+}
 
-    return m_membership->instances.size();
+void RayTracingSceneResources::RecordTableCopies(ID3D12GraphicsCommandList4* commands, std::uint64_t generation) noexcept
+{
+    if (!commands || !generation || !m_recordFixupReady)
+    {
+        return;
+    }
+
+    // An unrecorded fill is valid only while its destinations are the membership's live tables (a later publication merges
+    // into it, keeping that). A scene build or a membership adoption that replaced the tables meanwhile drops it: its
+    // retired sources go back to their own fence.
+    std::erase_if(m_tableCopyJobs, [&](const std::unique_ptr<TableCopyJob>& job)
+    {
+        const bool stale = !job->recordedGeneration && !job->fence && (!m_membership ||
+            job->destinationRecords.Get() != m_membership->instanceDataBuffer.GetResource() ||
+            job->destinationSlots.Get() != m_membership->slotMaterials.GetResource());
+
+        if (stale && job->retired)
+        {
+            job->retired->fence = job->retiredFence;
+        }
+
+        return stale;
+    });
+
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        commands->ResourceBarrier(1, &barrier);
+    };
+    bool heapsSet = false;
+
+    // In queue order: a later job copies from an earlier one's destinations, which it has filled above on this list.
+    for (const auto& job : m_tableCopyJobs)
+    {
+        if (job->recordedGeneration || job->fence)
+        {
+            continue;
+        }
+
+        commands->CopyBufferRegion(job->destinationRecords.Get(), 0, job->sourceRecords.Get(), 0, job->recordPrefixBytes);
+        commands->CopyBufferRegion(job->destinationSlots.Get(), 0, job->sourceSlots.Get(), 0, job->slotPrefixBytes);
+
+        // In publication order: a later patch of the same record overwrites an earlier one.
+        for (const auto& patch : job->recordPatches)
+        {
+            commands->CopyBufferRegion(job->destinationRecords.Get(), patch.record * sizeof(RayTracingInstanceData),
+                job->staging[patch.staging].Get(), job->staging[patch.staging].offset + patch.offset, sizeof(RayTracingInstanceData));
+        }
+
+        for (const auto& tail : job->slotTails)
+        {
+            commands->CopyBufferRegion(job->destinationSlots.Get(), tail.destinationOffset, job->staging[tail.staging].Get(),
+                job->staging[tail.staging].offset + tail.offset, tail.bytes);
+        }
+
+        transition(job->destinationSlots.Get(), D3D12_RESOURCE_STATE_COPY_DEST, TableReadState);
+        transition(job->destinationRecords.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        if (!heapsSet)
+        {
+            ID3D12DescriptorHeap* const heaps[] = {m_placeholderDescriptorHeap->GetHeap()};
+            commands->SetDescriptorHeaps(1, heaps);
+            heapsSet = true;
+        }
+
+        m_recordFixupPipeline.Bind(commands);
+        commands->SetComputeRootConstantBufferView(0, job->fixupConstants.GetGPUAddress());
+        commands->Dispatch((job->recordCount + 63) / 64, 1, 1);
+        transition(job->destinationRecords.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, TableReadState);
+        job->recordedGeneration = generation;
+    }
+}
+
+bool RayTracingSceneResources::EvaluateRegistryCompaction(const Scene& scene)
+{
+    if(m_compactRegistry || m_blasRegistry.bottomLevels.empty())
+    {
+        return m_compactRegistry;
+    }
+
+    std::unordered_set<const Mesh*> bound;
+
+    for(const RenderSlotRow object : scene.GetSlots())
+    {
+        if(object.GetMesh())
+        {
+            bound.insert(object.GetMesh());
+        }
+    }
+
+    std::uint64_t total = 0;
+    std::uint64_t dead = 0;
+
+    for(const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+    {
+        const auto& allocation = index < m_blasRegistry.bottomLevels.size() && m_blasRegistry.bottomLevels[index] ?
+            m_blasRegistry.bottomLevels[index]->GetResultAllocation() : nullptr;
+        const std::uint64_t bytes = allocation ? allocation->GetSize() : 0;
+        total += bytes;
+        dead += bound.contains(mesh) ? 0 : bytes;
+    }
+
+    m_compactRegistry = m_forceRegistryCompactionForTesting ||
+        (dead >= CompactionMinBytes && static_cast<double>(dead) > CompactionFraction * static_cast<double>(total));
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::RegistryCompactionRequests, m_compactRegistry ? 1 : 0);
+    return m_compactRegistry;
+}
+
+bool RayTracingSceneResources::AcquireTable(ID3D12Device* device, DescriptorHeap& heap, bool unordered, std::size_t elementSize,
+    unsigned int count, StructuredBuffer& table)
+{
+    table.Shutdown();
+    // A/B: ENGINE_9E0_NO_TABLE_POOL=1 creates every table fresh (the readback checks compare both against the CPU copies).
+    static const bool poolDisabled = std::getenv("ENGINE_9E0_NO_TABLE_POOL") != nullptr;
+
+    for(auto pooled = m_tablePool.begin(); !poolDisabled && pooled != m_tablePool.end(); ++pooled)
+    {
+        StructuredBuffer& candidate = **pooled;
+        const bool kind = (candidate.GetUAVDescriptorIndex() != UINT_MAX) == unordered && candidate.GetElementSize() == elementSize;
+
+        if(kind && candidate.GetElementCount() >= count && candidate.GetElementCount() <= (std::max)(count, 64u) * 2)
+        {
+            table.Swap(candidate);
+            m_tablePool.erase(pooled);
+            StreamingTelemetry::Add(StreamingTelemetry::Metric::PooledTableReuses, 1);
+            return true;
+        }
+    }
+
+    const unsigned int capacity = count + (std::max)(count / 4, 64u);
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::PooledTableCreations, 1);
+    return unordered ? table.InitializeUnorderedStorage(device, elementSize, capacity, heap) :
+        table.InitializeStorage(device, elementSize, capacity, heap);
+}
+
+void RayTracingSceneResources::ReturnTable(StructuredBuffer& table) noexcept
+{
+    ID3D12Resource* resource = table.GetResource();
+
+    if(!resource)
+    {
+        return;
+    }
+
+    D3D12_HEAP_PROPERTIES properties{};
+    D3D12_HEAP_FLAGS flags{};
+    const bool defaultHeap = SUCCEEDED(resource->GetHeapProperties(&properties, &flags)) && properties.Type == D3D12_HEAP_TYPE_DEFAULT;
+
+    // Only a table nothing else holds (a queued table fill or a candidate pins its sources with references of their own).
+    resource->AddRef();
+    const ULONG references = resource->Release();
+
+    if(!defaultHeap || references != 1)
+    {
+        table.Shutdown();
+        return;
+    }
+
+    try
+    {
+        auto pooled = std::make_unique<StructuredBuffer>();
+        pooled->Swap(table);
+        m_tablePool.push_back(std::move(pooled));
+
+        // The oldest go first past the depth of a kind.
+        const bool unordered = m_tablePool.back()->GetUAVDescriptorIndex() != UINT_MAX;
+        const std::size_t elementSize = m_tablePool.back()->GetElementSize();
+        std::size_t ofKind = 0;
+
+        for(const auto& entry : m_tablePool)
+        {
+            ofKind += (entry->GetUAVDescriptorIndex() != UINT_MAX) == unordered && entry->GetElementSize() == elementSize ? 1 : 0;
+        }
+
+        for(auto entry = m_tablePool.begin(); ofKind > TablePoolDepth && entry != m_tablePool.end();)
+        {
+            if(((*entry)->GetUAVDescriptorIndex() != UINT_MAX) == unordered && (*entry)->GetElementSize() == elementSize)
+            {
+                (*entry)->Shutdown();
+                entry = m_tablePool.erase(entry);
+                --ofKind;
+            }
+            else
+            {
+                ++entry;
+            }
+        }
+    }
+    catch(const std::bad_alloc&)
+    {
+        table.Shutdown();
+    }
+}
+
+bool RayTracingSceneResources::AllocateStaging(ID3D12Device* device, std::uint64_t bytes, StagingSpan& span, void** mapped)
+{
+    span.Reset();
+
+    if(!device || bytes == 0)
+    {
+        return false;
+    }
+
+    if(!m_stagingRing.IsInitialized() && m_stagingRing.Initialize(device, StagingRingBytes))
+    {
+        MemoryRegistry::TrackResource(m_stagingRing.GetResource());
+    }
+
+    if(m_stagingRing.Allocate(bytes, span, mapped))
+    {
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::StagingRingRanges, 1);
+        return true;
+    }
+
+    // Too large for the ring, or the ring full of live staging: an upload buffer of its own (kept mapped; released with it).
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC description{};
+    description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    description.Width = bytes;
+    description.Height = 1;
+    description.DepthOrArraySize = 1;
+    description.MipLevels = 1;
+    description.SampleDesc.Count = 1;
+    description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RANGE none{0, 0};
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+
+    if(FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&resource))) || FAILED(resource->Map(0, &none, mapped)))
+    {
+        return false;
+    }
+
+    MemoryRegistry::TrackResource(resource);
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::StagingFallbacks, 1);
+    span.resource = std::move(resource);
+    span.offset = 0;
+    return true;
+}
+
+bool RayTracingSceneResources::EnsureRecordFixup(ID3D12Device* device)
+{
+    if (m_recordFixupReady || m_recordFixupFailed)
+    {
+        return m_recordFixupReady;
+    }
+
+    const Shader* shader = m_shaderLibrary ?
+        m_shaderLibrary->Load({"RayTracingRecordFixup.hlsl", "main", ShaderStage::Compute}) : nullptr;
+    ComputePipelineDescription description{};
+    description.computeShader = shader;
+    RootParameterDescription constants{};
+    constants.type = RootParameterType::ConstantBuffer;
+    constants.shaderRegister = 0;
+    constants.visibility = D3D12_SHADER_VISIBILITY_ALL;
+    description.rootParameters.push_back(constants);
+
+    if (!shader || !m_recordFixupPipeline.Initialize(device, description))
+    {
+        Log::Error("ECS phase 9 (9b-4): the record fix-up pass is unavailable; residency candidates upload whole tables.");
+        m_recordFixupFailed = true;
+        return false;
+    }
+
+    m_recordFixupReady = true;
+    return true;
+}
+
+bool RayTracingSceneResources::EnsurePlaceholder(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList)
+{
+    if (m_placeholderBottomLevel)
+    {
+        return true;
+    }
+
+    if (!device || !commandList || !m_placeholderUploader || !m_placeholderDescriptorHeap)
+    {
+        return false;
+    }
+
+    ResourceUploader& uploader = *m_placeholderUploader;
+    DescriptorHeap& descriptorHeap = *m_placeholderDescriptorHeap;
+
+    // A degenerate (zero-area), finite triangle: never hit, and its instances may switch to and from real BLASes in updates.
+    const Vertex vertices[3]{};
+    const unsigned int indices[3]{0, 1, 2};
+    auto mesh = std::make_unique<Mesh>();
+
+    if (!mesh->Initialize(device, uploader, descriptorHeap, vertices, 3, CreateVertexLayout(), indices, 3))
+    {
+        return false;
+    }
+
+    RayTracingBottomLevelDescription description{};
+    RayTracingGeometryDescription geometry{};
+    geometry.mesh = mesh.get();
+    geometry.opaque = true;
+    description.geometries.push_back(geometry);
+    description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
+    auto bottomLevel = std::make_unique<BottomLevelAccelerationStructure>();
+
+    if (!bottomLevel->Initialize(device, commandList, description))
+    {
+        mesh->Shutdown();
+        return false;
+    }
+
+    m_placeholderMesh = std::move(mesh);
+    m_placeholderBottomLevel = std::move(bottomLevel);
+    return true;
 }
 
 bool RayTracingSceneResources::InitializeMaterialSlots(ID3D12Device5* device, ResourceUploader& uploader,
@@ -613,46 +1193,54 @@ bool RayTracingSceneResources::InitializeMaterialSlots(ID3D12Device5* device, Re
     std::vector<unsigned int> triangles{0};
     std::vector<unsigned int> materials;
 
-    if (!BuildMaterialSlotData(*m_membership, scene.GetRenderObjects(), instances, triangles, materials))
+    if (!BuildMaterialSlotData(*m_membership, RenderSlotView(scene), instances, triangles, materials))
     {
         return false;
     }
 
     if(materials.empty() ||
         !m_membership->triangleSlots.Initialize(device, uploader, triangles.data(), sizeof(unsigned int),
-            static_cast<unsigned int>(triangles.size()), heap) ||
+            static_cast<unsigned int>(triangles.size()), heap, TableReadState) ||
         !m_membership->slotMaterials.Initialize(device, uploader, materials.data(), sizeof(unsigned int),
-            static_cast<unsigned int>(materials.size()), heap))
+            static_cast<unsigned int>(materials.size()), heap, TableReadState))
     {
         Log::Error("Failed to allocate DXR material-slot lookup buffers.");
         return false;
     }
 
     PatchTableDescriptors(*m_membership, instances);
+    // ECS phase 9 (9b-4): the dense table, kept for candidates that copy it.
+    m_membership->slotMaterialTable.Assign(materials);
+    m_membership->slotMaterialLive = materials.size();
 
     return true;
 }
 
 bool RayTracingSceneResources::ValidateMaterialBindings(const Scene& scene) const
 {
-    const auto& objects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
     if(!scene.HasRenderableMeshes() && m_membership->instances.empty())
     {
         return true;
     }
 
-    if(objects.size() != m_membership->materialBindings.size())
+    if(slots.Count() != m_membership->materialBindings.size())
     {
         return false;
     }
 
-    for(size_t i = 0; i < objects.size(); ++i)
+    const auto slotValid = [&](size_t i)
     {
-        const auto& object = objects[i];
+        const Mesh* const mesh = slots.GetMesh(i);
         const auto& previous = m_membership->materialBindings[i];
 
-        if (object.mesh != previous.mesh)
+        if(!mesh && i < m_membership->maskedSlots.size() && m_membership->maskedSlots[i] != 0)
+        {
+            return true;
+        }
+
+        if (mesh != previous.mesh)
         {
             return false;
         }
@@ -660,18 +1248,18 @@ bool RayTracingSceneResources::ValidateMaterialBindings(const Scene& scene) cons
         // Pending authored bindings have no shader-visible instance or lookup
         // entries. Candidate validation separately checks their current epochs,
         // full binding maps and eventual material indices before publication.
-        if (!object.mesh)
+        if (!mesh)
         {
-            continue;
+            return true;
         }
 
-        if (object.material != previous.material || object.slotMaterials != previous.slotMaterials)
+        if (slots.GetMaterial(i) != previous.material || slots.GetSlotMaterials(i) != previous.slotMaterials)
         {
             return false;
         }
 
-        const auto& current = object.mesh->GetMetadata();
-        const auto& original = *m_membership->slotGeometry.at(object.mesh);
+        const auto& current = mesh->GetMetadata();
+        const auto& original = *m_membership->slotGeometry.at(mesh);
 
         if(current.materialSlots != original.materialSlots ||
             (current.materialSlots.size() > 1 && current.submeshes != original.submeshes))
@@ -681,7 +1269,7 @@ bool RayTracingSceneResources::ValidateMaterialBindings(const Scene& scene) cons
 
         if(current.materialSlots.size() == 1)
         {
-            const auto count = object.mesh->IsIndexed() ? object.mesh->GetIndexCount() : object.mesh->GetVertexCount();
+            const auto count = mesh->IsIndexed() ? mesh->GetIndexCount() : mesh->GetVertexCount();
 
             if(current.submeshes.size() != 1 || current.submeshes.front().firstIndex != 0 ||
                 current.submeshes.front().materialSlot != 0 || current.submeshes.front().indexCount != count ||
@@ -693,16 +1281,71 @@ bool RayTracingSceneResources::ValidateMaterialBindings(const Scene& scene) cons
 
         for(size_t slot = 0; slot < current.materialSlots.size(); ++slot)
         {
-            const auto* material = object.GetSlotMaterial(current.materialSlots[slot].id);
+            const auto* material = slots.GetSlotMaterial(i, current.materialSlots[slot].id);
 
             if(!material || material->gpuIndex != m_membership->slotMaterialIndices[i][slot])
             {
                 return false;
             }
         }
+
+        return true;
+    };
+
+    // ECS phase 9 (9e-0): only the slots the scene's binding journal wrote since the membership's bindings were taken (every
+    // other slot holds them, and a mesh's metadata is fixed once it is resident). Unknown: every slot.
+    bool journaled = false;
+
+    try
+    {
+        journaled = m_membership->bindingScene == scene.GetIdentity() && m_membership->materialIndexStamp == m_materialIndexStamp &&
+            scene.CollectBindingWrites(m_membership->bindingSequence, m_bindingWrites);
+    }
+    catch(const std::bad_alloc&)
+    {
+        journaled = false;
     }
 
-    return true;
+    bool valid = true;
+
+    if(journaled)
+    {
+        for(const RenderObjectID slot : m_bindingWrites)
+        {
+            if(slot < slots.Count() && !slotValid(slot))
+            {
+                valid = false;
+                break;
+            }
+        }
+    }
+
+#ifndef NDEBUG
+    // Debug compare (ECS check on): the whole compare agrees.
+    const bool compareWhole = journaled && valid && SceneEcsShadow::CheckEnabled();
+#else
+    const bool compareWhole = false;
+#endif
+
+    if(!journaled || compareWhole)
+    {
+        for(size_t i = 0; i < slots.Count(); ++i)
+        {
+            if(!slotValid(i))
+            {
+                if(compareWhole)
+                {
+                    Log::Error("ECS phase 9 (9e-0): the binding journal missed slot " + std::to_string(i) +
+                        " (the material-binding validation).");
+                }
+
+                valid = false;
+                break;
+            }
+        }
+    }
+
+    return valid;
 }
 
 bool RayTracingSceneResources::BeginMembershipRecording(std::uint64_t generation)
@@ -758,6 +1401,23 @@ bool RayTracingSceneResources::ConfirmMembershipSubmission(std::uint64_t generat
 
     m_membership->recordingGeneration = 0;
     m_membership->submissionUncertain = false;
+
+    // ECS phase 9 (9b-4): the table fills this recording made complete with it; their retired sources go after that fence.
+    for (const auto& job : m_tableCopyJobs)
+    {
+        if (job->recordedGeneration == generation && !job->fence)
+        {
+            job->fence = fence;
+            job->lifetime = lifetime;
+
+            if (job->retired)
+            {
+                job->retired->fence = fence;
+                job->retired->lifetime = lifetime;
+            }
+        }
+    }
+
     return true;
 }
 
@@ -775,6 +1435,16 @@ void RayTracingSceneResources::MembershipNotSubmitted(std::uint64_t generation)
 void RayTracingSceneResources::DiscardMembershipRecording(std::uint64_t generation)
 {
     DiscardCandidateRecording(generation);
+
+    // ECS phase 9 (9b-4): a discarded recording's table fills are recorded again by the next one.
+    for (const auto& job : m_tableCopyJobs)
+    {
+        if (job->recordedGeneration == generation && !job->fence)
+        {
+            job->recordedGeneration = 0;
+        }
+    }
+
     if (m_membership && generation && m_membership->recordingGeneration == generation &&
         !m_membership->submissionUncertain)
     {
@@ -828,8 +1498,19 @@ void RayTracingSceneResources::CollectRetiredMemberships(const CommandContext& c
     for(auto& bindings : m_retiredMaterialBindings)
     {
         if(bindings && bindings->lifetime == lifetime && completed >= bindings->fence)
+        {
+            // ECS phase 9 (9e-0): their tables back to the pool.
+            ReturnTable(bindings->instances);
+            ReturnTable(bindings->slots);
             bindings.reset();
+        }
     }
+
+    // ECS phase 9 (9b-4): completed table fills (their staging and pins).
+    std::erase_if(m_tableCopyJobs, [&](const std::unique_ptr<TableCopyJob>& job)
+    {
+        return job->fence && job->lifetime == lifetime && completed >= job->fence;
+    });
 
     for (auto& snapshot : m_retiredMemberships)
     {
@@ -839,33 +1520,35 @@ void RayTracingSceneResources::CollectRetiredMemberships(const CommandContext& c
             continue;
         }
 
+        ReturnTable(snapshot->instanceDataBuffer);
+        ReturnTable(snapshot->slotMaterials);
         snapshot->Shutdown();
         snapshot.reset();
     }
 }
 
 bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapshot,
-    const std::vector<RenderObject>& objects, std::vector<RayTracingInstanceData>& instances,
+    const RenderSlotView& objects, std::vector<RayTracingInstanceData>& instances,
     std::vector<unsigned int>& triangles, std::vector<unsigned int>& materials)
 {
     std::unordered_map<const Mesh*, unsigned int> triangleOffsets;
-    snapshot.materialBindings.Assign(objects);
-    snapshot.slotMaterialIndices.Resize(objects.size());
+    snapshot.materialBindings.AssignFrom(objects.Count(), [&](std::size_t slot) -> const RenderSlotBinding& { return objects.GetBinding(slot); });
+    snapshot.slotMaterialIndices.Resize(objects.Count());
 
-    for(size_t i = 0; i < objects.size(); ++i)
+    for(size_t i = 0; i < objects.Count(); ++i)
     {
-        const auto& object = objects[i];
+        Mesh* const mesh = objects.GetMesh(i);
 
-        if(!object.mesh)
+        if(!mesh)
         {
             continue;
         }
 
-        const auto& metadata = object.mesh->GetMetadata();
-        const size_t indexCount = object.mesh->IsIndexed() ? object.mesh->GetIndexCount() : object.mesh->GetVertexCount();
+        const auto& metadata = mesh->GetMetadata();
+        const size_t indexCount = mesh->IsIndexed() ? mesh->GetIndexCount() : mesh->GetVertexCount();
 
         // W6.2: validated and copied once per unique mesh; every object of the mesh shares the copy.
-        if(!snapshot.slotGeometry.contains(object.mesh))
+        if(!snapshot.slotGeometry.contains(mesh))
         {
             std::string error;
 
@@ -875,7 +1558,7 @@ bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapsho
                 return false;
             }
 
-            snapshot.slotGeometry.emplace(object.mesh, std::make_shared<const MeshMetadata>(metadata));
+            snapshot.slotGeometry.emplace(mesh, std::make_shared<const MeshMetadata>(metadata));
         }
 
         if(metadata.materialSlots.size() > UINT_MAX - materials.size())
@@ -891,7 +1574,7 @@ bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapsho
 
         for(const auto& slot : metadata.materialSlots)
         {
-            const auto* material = object.GetSlotMaterial(slot.id);
+            const auto* material = objects.GetSlotMaterial(i, slot.id);
 
             if(!material || !material->pipeline || !material->texture)
             {
@@ -910,7 +1593,7 @@ bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapsho
             continue; // Dynamic single-slot geometry needs no primitive lookup.
         }
 
-        auto offset = triangleOffsets.find(object.mesh);
+        auto offset = triangleOffsets.find(mesh);
 
         if(offset == triangleOffsets.end())
         {
@@ -931,7 +1614,7 @@ bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapsho
                 std::fill_n(begin, submesh.indexCount / 3, submesh.materialSlot);
             }
 
-            offset = triangleOffsets.emplace(object.mesh, firstTriangle).first;
+            offset = triangleOffsets.emplace(mesh, firstTriangle).first;
         }
 
         instance.triangleSlotOffset = offset->second;
@@ -939,7 +1622,7 @@ bool RayTracingSceneResources::BuildMaterialSlotData(MembershipSnapshot& snapsho
     }
 
     // W6.2: kept so a later candidate extends the triangle table instead of rebuilding it.
-    snapshot.triangleTable = triangles;
+    snapshot.triangleTable.Assign(triangles);
     snapshot.triangleOffsets = std::move(triangleOffsets);
     return !materials.empty();
 }
@@ -959,9 +1642,9 @@ void RayTracingSceneResources::PatchTableDescriptors(const MembershipSnapshot& s
 
 }
 
-bool RayTracingSceneResources::BuildInstanceRecord(const RenderObject& renderObject, RayTracingInstanceData& record)
+bool RayTracingSceneResources::BuildInstanceRecord(const Mesh* mesh, const Material* material, RayTracingInstanceData& record)
 {
-    if (!renderObject.mesh || !renderObject.material)
+    if (!mesh || !material)
     {
         return false;
     }
@@ -970,7 +1653,7 @@ bool RayTracingSceneResources::BuildInstanceRecord(const RenderObject& renderObj
     unsigned int uvOffset = UINT_MAX;
     unsigned int tangentOffset = UINT_MAX;
 
-    for (const VertexAttribute& attribute : renderObject.mesh->GetVertexLayout().GetAttributes())
+    for (const VertexAttribute& attribute : mesh->GetVertexLayout().GetAttributes())
     {
         if (std::strcmp(attribute.semantic, "NORMAL") == 0 && attribute.semanticIndex == 0 &&
             attribute.type == VertexAttributeType::Float3)
@@ -996,48 +1679,65 @@ bool RayTracingSceneResources::BuildInstanceRecord(const RenderObject& renderObj
         return false;
     }
 
-    record.vertexBufferIndex = renderObject.mesh->GetVertexBufferDescriptorIndex();
-    record.indexBufferIndex = renderObject.mesh->IsIndexed() ? renderObject.mesh->GetIndexBufferDescriptorIndex() : UINT_MAX;
-    record.vertexStride = renderObject.mesh->GetVertexStride();
+    record.vertexBufferIndex = mesh->GetVertexBufferDescriptorIndex();
+    record.indexBufferIndex = mesh->IsIndexed() ? mesh->GetIndexBufferDescriptorIndex() : UINT_MAX;
+    record.vertexStride = mesh->GetVertexStride();
     record.normalOffset = normalOffset;
     record.uvOffset = uvOffset;
     record.tangentOffset = tangentOffset;
-    record.indexed = renderObject.mesh->IsIndexed() ? 1u : 0u;
-    record.silhouetteEdgeBufferIndex = renderObject.mesh->GetSilhouetteEdgeDescriptorIndex();
+    record.indexed = mesh->IsIndexed() ? 1u : 0u;
+    record.silhouetteEdgeBufferIndex = mesh->GetSilhouetteEdgeDescriptorIndex();
     return true;
 }
 
 bool RayTracingSceneResources::BuildInstanceData(MembershipSnapshot& snapshot,
-    const std::vector<RenderObject>& objects, const std::unordered_map<const Mesh*, std::size_t>& meshIndices,
-    std::vector<RayTracingInstanceData>& instances)
+    const RenderSlotView& objects, const std::unordered_map<const Mesh*, std::size_t>& meshIndices,
+    std::vector<RayTracingInstanceData>& instances, std::span<const std::uint8_t> hiddenSlots)
 {
-    snapshot.instances.reserve(objects.size());
-    snapshot.renderObjectToInstance.assign(objects.size(), InvalidInstanceIndex);
+    // ECS phase 9 (9b-3): instance i is slot i. A slot without a mesh, and the headroom beyond the last slot, is a placeholder
+    // at the slot's world position (mask 0); a membership with no resident mesh has no TLAS (no instances), as before.
+    snapshot.instances.clear();
+    snapshot.renderObjectToInstance.Assign(objects.Count(), InvalidInstanceIndex);
+    bool resident = false;
 
-    for (unsigned int i = 0; i < objects.size(); ++i)
+    for (unsigned int i = 0; i < objects.Count() && !resident; ++i)
     {
-        const RenderObject& renderObject = objects[i];
+        resident = objects.GetMesh(i) != nullptr;
+    }
 
-        if (!renderObject.mesh)
+    if (!resident)
+    {
+        return true;
+    }
+
+    snapshot.instances.Resize(TLASInstanceCapacity(objects.Count()));
+
+    for (std::size_t i = 0; i < snapshot.instances.size(); ++i)
+    {
+        RayTracingInstanceDescription& instanceDescription = snapshot.instances.Mutable(i);
+        instanceDescription.instanceID = static_cast<std::uint32_t>(i);
+        instanceDescription.transform = i < objects.Count() ? objects.GetPresentationTransform(i).currentModel :
+            Matrix4::Identity();
+        instanceDescription.mask = 0;
+        instanceDescription.bottomLevelIndex = PlaceholderBottomLevel;
+
+        const Mesh* const mesh = i < objects.Count() ? objects.GetMesh(i) : nullptr;
+
+        if (!mesh)
         {
             continue;
         }
 
-        const auto bottomLevelIt = meshIndices.find(renderObject.mesh);
+        const auto bottomLevelIt = meshIndices.find(mesh);
 
-        if (bottomLevelIt == meshIndices.end() || !BuildInstanceRecord(renderObject, instances[i]))
+        if (bottomLevelIt == meshIndices.end() || !BuildInstanceRecord(mesh, objects.GetMaterial(i), instances[i]))
         {
             return false;
         }
 
-        RayTracingInstanceDescription instanceDescription{};
-        instanceDescription.transform = renderObject.GetPresentationTransform().currentModel;
-        instanceDescription.instanceID = i;
-        instanceDescription.mask = 0xFF;
+        instanceDescription.mask = i < hiddenSlots.size() && hiddenSlots[i] ? 0 : 0xFF;
         instanceDescription.bottomLevelIndex = bottomLevelIt->second;
-
-        snapshot.renderObjectToInstance[i] = snapshot.instances.size();
-        snapshot.instances.push_back(instanceDescription);
+        snapshot.renderObjectToInstance.Mutable(i) = i;
     }
 
     return true;
@@ -1085,6 +1785,11 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
 
     for(const RayTracingInstanceDescription& instance : membership.instances)
     {
+        if(instance.IsPlaceholder())
+        {
+            continue;
+        }
+
         const std::uint32_t object = instance.instanceID;
         const std::string name = "instance " + std::to_string(object);
 
@@ -1094,7 +1799,8 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
             continue;
         }
 
-        const RayTracingInstanceData& record = membership.instanceRecords[object];
+        // ECS phase 9 (9e-0): the record as uploaded (the CPU copy's table descriptors patched).
+        const RayTracingInstanceData record = membership.PatchedRecord(object);
 
         if(invalidDescriptor(record.vertexBufferIndex))
         {

@@ -48,7 +48,7 @@ void Editor::QueueViewportMaterialDrop(const IDemoScene& scene,
     try
     {
         const auto current = owner->GetObjectMetadata(target.objectID);
-        const auto* mesh = current ? scene.GetScene().GetRenderObjects()[current->runtimeIndex].mesh : nullptr;
+        const auto* mesh = current ? scene.GetScene().GetSlots().GetMesh(current->runtimeIndex) : nullptr;
         std::string error;
         if(!current || !mesh || current->bindingRevision != target.bindingRevision ||
             !ValidateMeshMetadata(mesh->GetMetadata(), mesh->IsIndexed() ? mesh->GetIndexCount() : mesh->GetVertexCount(), error))
@@ -97,7 +97,7 @@ void Editor::QueueMaterialBindingReplay(IDemoScene& scene, const MaterialBinding
 {
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
     const auto current = owner ? owner->GetObjectMetadata(edit.objectID) : std::nullopt;
-    const auto* mesh = current ? scene.GetScene().GetRenderObjects()[current->runtimeIndex].mesh : nullptr;
+    const auto* mesh = current ? scene.GetScene().GetSlots().GetMesh(current->runtimeIndex) : nullptr;
     if(!owner || !RenameSessionMatches(scene, edit.session) || !current || !mesh ||
         current->meshReference != edit.meshReference || current->materialReference != edit.fallbackReference ||
         mesh->GetMetadata() != edit.layout || current->materialSlotBindings != (redo ? edit.before : edit.after))

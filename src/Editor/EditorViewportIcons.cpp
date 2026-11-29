@@ -1,6 +1,9 @@
 #include "Editor.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneEcsComponents.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Ecs/Registry.h"
 #include "imgui_internal.h"
 #include "ImGuizmo.h"
 #include <algorithm>
@@ -34,7 +37,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
     m_viewportListenerFacings.clear();
     m_viewportActiveListener.reset();
     m_viewportIconFrame = -1;
-    m_viewportIconScene = nullptr;
+    m_viewportIconScene = 0;
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
 
     if(!owner || !owner->m_runtime || !owner->m_runtime->GetFileScene().HasDocument() ||
@@ -46,14 +49,14 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
 
     const auto& scene = demoScene.GetScene();
     const auto& mapping = owner->m_runtime->GetObjectMapping();
-    const auto& objects = scene.GetRenderObjects();
+    const auto& objects = scene.GetSlots();
 
-    if(mapping.scene != &scene || mapping.structureRevision != scene.GetStructureRevision())
+    if(!mapping.committed || mapping.structureRevision != scene.GetStructureRevision())
     {
         return;
     }
 
-    const auto& camera = scene.GetCamera();
+    const auto& camera = demoScene.GetViewSettings().GetCamera();
     const auto forward = camera.GetTarget() - camera.GetPosition();
     const auto right = Vector3::Cross(Vector3{0, 1, 0}, forward.Normalized());
 
@@ -70,15 +73,210 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
 
     const auto projection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
     const auto& fileScene = owner->m_runtime->GetFileScene();
-    const auto& documentObjects = fileScene.GetDocument().objects;
-    const ViewportIconSourceKey sourceKey{&scene, owner->GetRuntimeIdentity(), scene.GetStructureRevision(),
-        fileScene.GetEditRevision(), documentObjects.data(), documentObjects.size(), m_showCameraIcons, m_showLightIcons,
-        m_showAudioIcons};
+    const SceneEcsShadow* iconShadow = owner->m_runtime->GetEcsShadow();
+    const ViewportIconSourceKey sourceKey{scene.GetIdentity(), owner->GetRuntimeIdentity(), scene.GetStructureRevision(),
+        fileScene.GetEditRevision(), iconShadow ? iconShadow->Generation() : 0, iconShadow ? iconShadow->AuthoredCount() : 0,
+        m_showCameraIcons, m_showLightIcons, m_showAudioIcons};
+
+    // ECS phase 6 (6c): the key differs only by one in-place structural edit from it (same scene, runtime and toggles): its
+    // removed slots' sources leave and an added object's source joins at the end (the document's new last object). An edit
+    // that removes or adds an Audio Listener rebuilds (it may change which listener is active).
+    const auto& structureEdit = owner->m_runtime->GetLastInPlaceStructureEdit();
+    ViewportIconSourceKey patchedKey = m_viewportIconSourceKey.value_or(ViewportIconSourceKey{});
+    patchedKey.structureRevision = structureEdit.toStructureRevision;
+    patchedKey.editRevision = structureEdit.toEditRevision;
+    patchedKey.registryGeneration = sourceKey.registryGeneration;
+    patchedKey.authoredCount = sourceKey.authoredCount;
+    bool patched = false;
+
+    if(m_viewportIconSourceKey && *m_viewportIconSourceKey != sourceKey && patchedKey == sourceKey &&
+        m_viewportIconSourceKey->structureRevision == structureEdit.fromStructureRevision &&
+        m_viewportIconSourceKey->editRevision == structureEdit.fromEditRevision)
+    {
+        const auto removedListener = std::any_of(m_viewportIconSources.begin(), m_viewportIconSources.end(),
+            [&](const ViewportIconSource& source)
+            {
+                return source.audioListener && std::find(structureEdit.removedSlots.begin(), structureEdit.removedSlots.end(),
+                    source.objectIndex) != structureEdit.removedSlots.end();
+            });
+        // ECS phase 6 (6f): added objects anywhere in the document (an insertion), each found through its slot. ECS phase 8
+        // (8k-3a): each is its entity's object, from the registry; the last in document order holds the largest order key.
+        std::vector<std::pair<std::optional<SceneObjectDocument>, std::uint64_t>> added;
+        bool addedListener = false;
+        bool placeable = iconShadow != nullptr;
+
+        for(const RenderObjectID slot : structureEdit.addedSlots)
+        {
+            std::optional<SceneObjectDocument> object = owner->m_runtime->ExtractAuthoredObject(owner->m_runtime->GetSlotEntity(slot));
+            const std::uint64_t orderKey = owner->m_runtime->GetSlotOrderKey(slot);
+            const bool last = object && iconShadow && orderKey != 0 && orderKey == iconShadow->LastOrderKey();
+            placeable = placeable && object && (last || (orderKey != 0 && !m_viewportIconSources.empty() &&
+                m_viewportIconSources.front().orderKey != 0));
+            addedListener = addedListener || (object && object->audioListener.has_value());
+            added.emplace_back(std::move(object), last ? (std::numeric_limits<std::uint64_t>::max)() : orderKey);
+        }
+
+        if(!removedListener && !addedListener && placeable)
+        {
+            // A removed slot's source stays in place, retired (an index past every slot, which the loop below skips), until
+            // the next rebuild; erasing would move every later source.
+            // ECS phase 7 (7g-3): one pass for the removals and one merge for the additions (a subtree edit adds or removes
+            // many objects; per-object scans of every source were quadratic).
+            ViewportIconSource* const sources = m_viewportIconSources.data();
+            if(!structureEdit.removedSlots.empty())
+            {
+                std::vector<std::uint8_t> removedSlots(objects.size(), 0);
+
+                for(const RenderObjectID slot : structureEdit.removedSlots)
+                {
+                    if(slot < removedSlots.size())
+                    {
+                        removedSlots[slot] = 1;
+                    }
+                }
+
+                const std::uint8_t* const removed = removedSlots.data();
+                const std::size_t slotCount = removedSlots.size();
+
+                for(std::size_t index = 0; index < m_viewportIconSources.size(); ++index)
+                {
+                    if(sources[index].objectIndex < slotCount && removed[sources[index].objectIndex])
+                    {
+                        sources[index].objectIndex = (std::numeric_limits<std::size_t>::max)();
+                    }
+                }
+            }
+
+            // The new sources, each with the key it sorts by (the document's last object goes last) and the key it keeps.
+            struct Arriving
+            {
+                std::uint64_t sortKey;
+                ViewportIconSource source;
+            };
+            std::vector<Arriving> arrivingSources;
+
+            for(std::size_t addedIndex = 0; addedIndex < structureEdit.addedSlots.size(); ++addedIndex)
+            {
+                const RenderObjectID slot = structureEdit.addedSlots[addedIndex];
+                const auto& object = *added[addedIndex].first;
+                const std::uint64_t orderKey = added[addedIndex].second;
+                const bool showCamera = object.camera && m_showCameraIcons;
+                const bool showLight = object.light && m_showLightIcons;
+                const bool showSource = object.audioSource && m_showAudioIcons;
+
+                if(showCamera || showLight || showSource)
+                {
+                    ViewportIconSource source;
+                    source.objectIndex = slot;
+                    source.audioSource = showSource;
+
+                    if(showCamera || showLight)
+                    {
+                        source.cameraOrLight = SceneObjectIcon(showCamera, showLight ? &*object.light : nullptr);
+                    }
+
+                    source.orderKey = orderKey == (std::numeric_limits<std::uint64_t>::max)() ?
+                        owner->m_runtime->GetSlotOrderKey(slot) : orderKey;
+                    arrivingSources.push_back({orderKey, source});
+                }
+            }
+
+            if(!arrivingSources.empty())
+            {
+                // Document order: each before the first source that follows it (stable among equal keys, as one by one).
+                std::stable_sort(arrivingSources.begin(), arrivingSources.end(),
+                    [](const Arriving& left, const Arriving& right) { return left.sortKey < right.sortKey; });
+                std::vector<ViewportIconSource> merged;
+                merged.reserve(m_viewportIconSources.size() + arrivingSources.size());
+                const ViewportIconSource* const existing = m_viewportIconSources.data();
+                const std::size_t existingCount = m_viewportIconSources.size();
+                std::size_t next = 0;
+
+                for(const Arriving& arrivingSource : arrivingSources)
+                {
+                    while(next < existingCount && existing[next].orderKey < arrivingSource.sortKey)
+                    {
+                        merged.push_back(existing[next++]);
+                    }
+
+                    merged.push_back(arrivingSource.source);
+                }
+
+                for(; next < existingCount; ++next)
+                {
+                    merged.push_back(existing[next]);
+                }
+
+                m_viewportIconSources.swap(merged);
+            }
+
+            m_viewportIconSourceKey = sourceKey;
+            patched = true;
+            ++m_viewportIconSourcePatches;
+        }
+    }
 
     // Every document edit (components, the enabled listener) changes the edit revision; structure changes and runtime
     // replacement change the runtime slots, which the other key fields cover.
-    if(m_viewportIconSourceKey != sourceKey)
+    std::vector<Ecs::Entity> ordered;
+    const Ecs::Registry* registry = !patched && m_viewportIconSourceKey != sourceKey ?
+        owner->m_runtime->GetCurrentRegistry(ordered) : nullptr;
+
+    // ECS phase 6 (6c): an order reader on the registry: the sources from the entities' Camera, Light and Audio components in
+    // document order (the active listener is the first enabled one), at their render slots.
+    if(registry)
     {
+        ++m_viewportIconSourceRebuilds;
+        m_viewportIconSources.clear();
+        bool activeFound = false;
+
+        for(const Ecs::Entity entity : ordered)
+        {
+            const auto* camera = registry->TryGet<CameraComponent>(entity);
+            const auto* light = registry->TryGet<LightComponent>(entity);
+            const auto* audioSource = registry->TryGet<AudioSourceComponent>(entity);
+            const auto* audioListener = registry->TryGet<AudioListenerComponent>(entity);
+            const bool active = !activeFound && audioListener && audioListener->enabled;
+            activeFound = activeFound || active;
+            const bool showCamera = camera && m_showCameraIcons;
+            const bool showLight = light && m_showLightIcons;
+            const bool showSource = audioSource && m_showAudioIcons;
+            const bool showListener = audioListener && m_showAudioIcons;
+
+            if(!showCamera && !showLight && !showSource && !showListener)
+            {
+                continue;
+            }
+
+            ViewportIconSource source;
+            source.objectIndex = registry->Get<SceneEcs::RenderSlot>(entity).slot;
+            source.orderKey = registry->Get<SceneEcs::DocumentOrder>(entity).key;
+            source.audioSource = showSource;
+            source.audioListener = showListener;
+            source.activeListener = active;
+
+            if(showCamera || showLight)
+            {
+                source.cameraOrLight = SceneObjectIcon(showCamera, showLight ? light : nullptr);
+            }
+
+            m_viewportIconSources.push_back(source);
+        }
+
+
+        m_viewportIconSourceKey = sourceKey;
+    }
+
+    if(!patched && m_viewportIconSourceKey != sourceKey)
+    {
+        ++m_viewportIconSourceRebuilds;
+    }
+
+    if(!registry && !patched && m_viewportIconSourceKey != sourceKey)
+    {
+        // The registry is not current: the document's objects (counted; a released document has none: refused, reported).
+        owner->m_runtime->CountDocumentFallback("viewport icons");
+        const auto& documentObjects = fileScene.GetDocument().objects;
         m_viewportIconSources.clear();
         const auto* activeListener = FindActiveAudioListener(documentObjects);
 
@@ -198,7 +396,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
     }
 
     std::sort(m_viewportIcons.begin(), m_viewportIcons.end(), ViewportIcons::Behind);
-    m_viewportIconScene = &scene;
+    m_viewportIconScene = scene.GetIdentity();
     m_viewportIconRuntime = owner->GetRuntimeIdentity();
     m_viewportIconRevision = scene.GetStructureRevision();
     m_viewportIconFrame = ImGui::GetFrameCount();
@@ -208,7 +406,7 @@ std::optional<size_t> Editor::PickViewportIcon(const IDemoScene& scene, ImVec2 m
 {
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
 
-    if(m_viewportIconFrame != ImGui::GetFrameCount() || m_viewportIconScene != &scene.GetScene() ||
+    if(m_viewportIconFrame != ImGui::GetFrameCount() || m_viewportIconScene != scene.GetScene().GetIdentity() ||
         !owner || m_viewportIconRuntime != owner->GetRuntimeIdentity() ||
         m_viewportIconRevision != scene.GetScene().GetStructureRevision())
     {
@@ -228,7 +426,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         m_viewportListenerFacings.clear();
         m_viewportActiveListener.reset();
         m_viewportIconFrame = -1;
-        m_viewportIconScene = nullptr;
+        m_viewportIconScene = 0;
 
         // M9.6: the pathing overlay is what Play is for, so it stays over the game view when asked for. Display only, no input.
         const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
@@ -238,7 +436,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
             ImDrawList* draw = ImGui::GetForegroundDrawList();
             const ImVec2 end(m_viewportImage.position.x + m_viewportImage.size.x, m_viewportImage.position.y + m_viewportImage.size.y);
             draw->PushClipRect(m_viewportImage.position, end, true);
-            const auto& camera = scene.GetScene().GetCamera();
+            const auto& camera = scene.GetViewSettings().GetCamera();
             DrawPathingOverlay(*owner, *draw, camera.GetProjectionMatrix() * camera.GetViewMatrix(), m_viewportImage.position, m_viewportImage.size);
             draw->PopClipRect();
         }
@@ -282,7 +480,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     const auto hovered = allowHover ? PickViewportIcon(scene, io.MousePos) : std::nullopt;
     const float outline = (std::max)(1.0f, ImGui::GetFontSize() / 13.0f);
     {
-        const auto& camera = scene.GetScene().GetCamera();
+        const auto& camera = scene.GetViewSettings().GetCamera();
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
     }

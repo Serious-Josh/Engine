@@ -1,6 +1,8 @@
 #include "Scene/FileSceneRuntime.h"
+#include <atomic>
 #include "Scene/SceneDocumentAdapter.h"
 #include "Renderer/Renderer.h"
+#include "Renderer/RenderSlotView.h"
 
 #include <exception>
 #include <array>
@@ -12,7 +14,7 @@ bool FileSceneRuntime::OwnsPhysicsPresentation(const Renderer& renderer, const P
 {
     return lease.revision != 0 && lease.revision == m_physicsPresentationRevision &&
         lease.runtimeIdentity == m_instanceIdentity && lease.rendererLifetime == renderer.m_sceneResourceLifetime &&
-        renderer.m_sceneResourceScene == &m_scene && m_scene.HasPhysicsPresentation() && m_activePresentationAssociation.has_value();
+        renderer.m_sceneResourceIdentity == m_scene.GetIdentity() && m_scene.HasPhysicsPresentation() && m_activePresentationAssociation.has_value();
 }
 
 PhysicsPresentationReadiness FileSceneRuntime::GetPhysicsPresentationBoundaryReadiness(
@@ -55,6 +57,42 @@ PhysicsPresentationReadiness FileSceneRuntime::CheckPhysicsPresentation(Renderer
         error = exception.what();
         return PhysicsPresentationReadiness::Failed;
     }
+}
+
+PhysicsPresentationReadiness FileSceneRuntime::CheckPhysicsPresentation(Renderer& renderer, std::uint64_t associationSerial,
+    const PhysicsPresentationLease& lease, std::string& error) const
+{
+    error.clear();
+
+    if(associationSerial == 0 || !m_activePresentationAssociation || m_activePresentationAssociation->serial != associationSerial)
+    {
+        error = "Physics presentation was cleared, replaced or moved to another scene/renderer lifetime.";
+        return std::this_thread::get_id() != m_ownerThread ? GetPhysicsPresentationBoundaryReadiness(renderer, error, false) :
+            PhysicsPresentationReadiness::Stale;
+    }
+
+#ifndef NDEBUG
+    if(std::this_thread::get_id() == m_ownerThread)
+    {
+        CheckPresentationOwners();
+        GuardPresentationMaterialIndices(renderer, false, false);
+    }
+#endif
+
+    return CheckPhysicsPresentation(renderer, *m_activePresentationAssociation, lease, error);
+}
+
+bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer, std::uint64_t associationSerial,
+    const Physics::RuntimePoseSnapshot& snapshot, std::string& error, PhysicsPresentationLease* acceptedLease)
+{
+    if(associationSerial == 0 || !m_activePresentationAssociation || m_activePresentationAssociation->serial != associationSerial)
+    {
+        error = "Physics presentation was cleared, replaced or moved to another scene/renderer lifetime.";
+        return false;
+    }
+
+    // The accepted association itself: ApplyPhysicsPresentation keeps it (the same serial is not copied again).
+    return ApplyPhysicsPresentation(renderer, *m_activePresentationAssociation, snapshot, error, acceptedLease);
 }
 
 PhysicsPresentationReadiness FileSceneRuntime::ClearOwnedPhysicsPresentation(Renderer& renderer,
@@ -101,7 +139,7 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
             return std::nullopt;
         }
         SceneDocument live;
-        if (!CaptureSceneDocument(m_fileScene.GetDocument(), m_scene, m_objectMapping, live, &error))
+        if (!CaptureLiveDocument(live, &error))
         {
             return std::nullopt;
         }
@@ -111,11 +149,12 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
             return std::nullopt;
         }
         PhysicsPresentationAssociation association;
+        static std::atomic<std::uint64_t> nextSerial{0};
+        association.serial = ++nextSerial;
         association.runtimeIdentity = m_instanceIdentity;
         association.structureRevision = m_scene.GetStructureRevision();
         association.rendererLifetime = renderer.m_sceneResourceLifetime;
         association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
-        association.materialTableRevision = renderer.GetMaterialTableRevision();
         for (const auto& object : live.objects)
         {
             auto identity = GetObjectMetadata(object.id, &error);
@@ -123,11 +162,17 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
             {
                 return std::nullopt;
             }
+            if (object.physics || object.characterController)
+            {
+                association.poseOwners.emplace_back(object.id, identity->runtimeIndex);
+            }
+
             association.objects.push_back(std::move(*identity));
             association.components.push_back(object.physics);
             association.triggerComponents.push_back(object.triggerCollider);
             association.controllerComponents.push_back(object.characterController);
         }
+        std::sort(association.poseOwners.begin(), association.poseOwners.end());
         return association;
     }
     catch (const std::exception& exception)
@@ -141,26 +186,26 @@ bool FileSceneRuntime::ValidatePhysicsPresentationAssociation(const Renderer& re
     const PhysicsPresentationAssociation& association, std::string& error) const
 {
     if (association.rendererLifetime != renderer.m_sceneResourceLifetime ||
-        association.materialBindingEpoch != renderer.m_rayTracingScene.m_materialBindingEpoch ||
-        association.materialTableRevision != renderer.GetMaterialTableRevision())
+        association.materialBindingEpoch != renderer.m_rayTracingScene.m_materialBindingEpoch)
     {
         error = "Physics presentation renderer lifetime or DXR/material publication epoch is stale.";
         return false;
     }
-    const auto& document = m_fileScene.GetDocument();
+    // ECS phase 8 (8k-3c): the association covers every authored entity.
+    const std::size_t authored = m_ecsShadow ? m_ecsShadow->AuthoredCount() : m_fileScene.GetDocument().objects.size();
     if(association.runtimeIdentity != m_instanceIdentity ||
         association.structureRevision != m_scene.GetStructureRevision() ||
-        association.objects.size() != document.objects.size() ||
-        association.components.size() != document.objects.size() ||
-        association.triggerComponents.size() != document.objects.size() ||
-        association.controllerComponents.size() != document.objects.size())
+        association.objects.size() != authored ||
+        association.components.size() != authored ||
+        association.triggerComponents.size() != authored ||
+        association.controllerComponents.size() != authored)
     {
         error = "Physics presentation association belongs to an obsolete runtime or scene membership.";
         return false;
     }
     // The scene-wide state GetObjectPresentation would revalidate for every object is checked once
     // (O(N)); each identity is then compared with exactly the values that read would accept.
-    const SceneObjectDocument* unused = nullptr;
+    Ecs::Entity unused = Ecs::NullEntity;
 
     if (!ValidateObjectMetadataState(std::nullopt, unused, &error))
     {
@@ -168,6 +213,49 @@ bool FileSceneRuntime::ValidatePhysicsPresentationAssociation(const Renderer& re
     }
 
     const auto& mapping = m_objectMapping;
+
+    // ECS phase 7 (7a-1): the per-object comparison below reads only the document, the mapping and the binding revisions; it
+    // passed under exactly these inputs, so it passes again (the whole loop runs as the Debug compare).
+    if(!m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        error = "The scene's registry is not current.";
+        return false;
+    }
+
+    PhysicsPresentationAssociation::VerifiedInputs inputs{m_ecsShadow.get(), m_ecsShadow->Generation(), authored,
+        m_fileScene.GetEditRevision(), m_scene.GetStructureRevision(), mapping.structureRevision, {}};
+    const bool keep = association.verified && association.verified->association == &association &&
+        association.verified->registry == inputs.registry && association.verified->registryGeneration == inputs.registryGeneration &&
+        association.verified->authoredCount == inputs.authoredCount &&
+        association.verified->editRevision == inputs.editRevision &&
+        association.verified->structureRevision == inputs.structureRevision &&
+        association.verified->mappingStructureRevision == inputs.mappingStructureRevision &&
+        std::ranges::equal(association.verified->bindingRevisions, m_scene.GetSlots().GetBindingRevisions());
+    bool compare = false;
+#ifndef NDEBUG
+    compare = keep && SceneEcsShadow::CheckEnabled();
+#endif
+
+    if (keep && !compare)
+    {
+        return true;
+    }
+
+    // The authored entities in document order (the association's order).
+    const Ecs::Registry& registry = m_ecsShadow->Registry();
+    const std::vector<Ecs::Entity> ordered = m_ecsShadow->EntitiesInDocumentOrder();
+    const std::string sceneID = GetSceneSettings()->id;
+
+    if(ordered.size() != association.objects.size())
+    {
+        error = "Physics presentation association belongs to an obsolete runtime or scene membership.";
+        return false;
+    }
+
+    const auto same = [](const auto* value, const auto& expected)
+    {
+        return (value != nullptr) == expected.has_value() && (value == nullptr || *value == *expected);
+    };
 
     for (std::size_t index = 0; index < association.objects.size(); ++index)
     {
@@ -181,23 +269,36 @@ bool FileSceneRuntime::ValidatePhysicsPresentationAssociation(const Renderer& re
         }
 
         // The validated mapping is a bijection over document objects, so the slot has document metadata.
-        if (identity.sceneID != document.id || identity.runtimeIdentity != m_instanceIdentity ||
+        if (identity.sceneID != sceneID || identity.runtimeIdentity != m_instanceIdentity ||
             identity.structureRevision != mapping.structureRevision || identity.runtimeIndex != found->second ||
-            identity.bindingRevision != mapping.bindingRevisions[found->second])
+            identity.bindingRevision != m_scene.GetSlots().GetBindingRevision(found->second))
         {
             error = "Presentation read belongs to a stale scene object or binding.";
             return false;
         }
 
-        const auto& object = document.objects[index];
-        if(object.id != identity.objectID || object.physics != association.components[index] ||
-            object.triggerCollider != association.triggerComponents[index] ||
-            object.characterController != association.controllerComponents[index])
+        const Ecs::Entity entity = ordered[index];
+        if(m_ecsShadow->EntityRuntimeID(entity) != identity.objectID ||
+            !same(registry.TryGet<Physics::PhysicsComponent>(entity), association.components[index]) ||
+            !same(registry.TryGet<Physics::TriggerColliderComponent>(entity), association.triggerComponents[index]) ||
+            !same(registry.TryGet<Physics::CharacterControllerComponent>(entity), association.controllerComponents[index]))
         {
             error = "Authored physics configuration changed; register a new session and association.";
+
+            if (compare)
+            {
+                SceneEcsShadow::ReportFailure("ValidatePhysicsPresentationAssociation",
+                    "a kept association check differs from the whole check");
+            }
+
+            association.verified.reset();
             return false;
         }
     }
+
+    inputs.bindingRevisions.assign(m_scene.GetSlots().GetBindingRevisions().begin(), m_scene.GetSlots().GetBindingRevisions().end());
+    inputs.association = &association;
+    association.verified = std::move(inputs);
     return true;
 }
 
@@ -205,38 +306,42 @@ bool FileSceneRuntime::PreparePhysicsPresentation(const Physics::RuntimePoseSnap
     std::vector<std::optional<Physics::Pose>>& poses,
     std::string& error) const
 {
-    poses.assign(m_scene.GetRenderObjects().size(), std::nullopt);
-    std::unordered_set<std::string> expectedIDs;
-    for (const auto& component : m_fileScene.GetDocument().objects)
+    poses.assign(m_scene.GetSlots().Count(), std::nullopt);
+
+    // ECS phase 7 (7a-1): the owners the association recorded (sorted like the snapshot), instead of a document scan.
+    if (!m_activePresentationOwners)
     {
-        // Each runtime pose has one owner: Physics and Character Controller are exclusive.
-        if (component.physics || component.characterController) expectedIDs.insert(component.id);
+        error = "Physics presentation has no recorded pose owners.";
+        return false;
     }
-    if (snapshot.GetEntries().size() != expectedIDs.size())
+
+    const auto& owners = *m_activePresentationOwners;
+    const auto& entries = snapshot.GetEntries();
+
+    if (entries.size() != owners.size())
     {
         error = "Physics presentation requires exactly one pose for every registered physics or controller object.";
         return false;
     }
-    for (const auto& entry : snapshot.GetEntries())
+
+    for (std::size_t index = 0; index < entries.size(); ++index)
     {
-        if (expectedIDs.erase(entry.objectID) != 1)
+        if (entries[index].objectID != owners[index].first)
         {
-            error = "Unknown or duplicate physics presentation object ID: " + entry.objectID;
+            error = "Unknown or duplicate physics presentation object ID: " + entries[index].objectID;
             return false;
         }
-        if (!Physics::ValidateRuntimePose(entry.pose, &error))
-        {
-            return false;
-        }
-        const auto identity = GetObjectMetadata(entry.objectID, &error);
-        if (!identity)
+
+        if (!Physics::ValidateRuntimePose(entries[index].pose, &error))
         {
             return false;
         }
-        // Prove composition is valid before the allocation-free acceptance below.
-        Physics::ComposeRuntimeModelMatrix(entry.pose, m_scene.GetRenderObjects()[identity->runtimeIndex].transform.scale);
-        poses[identity->runtimeIndex] = entry.pose;
+
+        const RenderObjectID slot = owners[index].second;
+        Physics::ComposeRuntimeModelMatrix(entries[index].pose, m_scene.GetSlots().GetLocalTransform(slot).scale);
+        poses[slot] = entries[index].pose;
     }
+
     return true;
 }
 
@@ -244,7 +349,47 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
     const PhysicsPresentationAssociation& association, const Physics::RuntimePoseSnapshot& snapshot, std::string& error,
     PhysicsPresentationLease* acceptedLease)
 {
+    // ECS phase 7 (7a-1): the validated index and the retained hierarchy do not read presentation; when they described the
+    // runtime before this commit they are kept under the new key after it (Debug: compared with a whole validation).
+    const auto storageBefore = CaptureMetadataFingerprint();
+    const bool indexWasCurrent = m_validatedIndex && m_validatedIndex->valid &&
+        m_validatedIndex->storage == storageBefore && m_validatedIndex->editRevision == m_fileScene.GetEditRevision() &&
+        m_validatedIndex->validityEpoch == m_validityEpoch;
+    const bool hierarchyWasCurrent = indexWasCurrent && m_retainedHierarchy && m_retainedHierarchy->storage == storageBefore &&
+        m_retainedHierarchy->editRevision == m_fileScene.GetEditRevision() && m_retainedHierarchy->validityEpoch == m_validityEpoch;
     InvalidateValidatedObjects(); // Revised S0.3: runtime bindings or presentation change here.
+    const auto keepIndex = [&]
+    {
+        if (!indexWasCurrent || !m_validatedIndex)
+        {
+            return;
+        }
+
+        m_validatedIndex->storage = CaptureMetadataFingerprint();
+        m_validatedIndex->validityEpoch = m_validityEpoch;
+
+        if (hierarchyWasCurrent && m_retainedHierarchy)
+        {
+            m_retainedHierarchy->storage = m_validatedIndex->storage;
+            m_retainedHierarchy->validityEpoch = m_validityEpoch;
+        }
+
+#ifndef NDEBUG
+        if (SceneEcsShadow::CheckEnabled())
+        {
+            std::vector<Ecs::Entity> fresh(m_scene.GetSlots().Count(), Ecs::NullEntity);
+            Ecs::Entity unused = Ecs::NullEntity;
+            std::string freshError;
+
+            if (!ValidateObjectMetadataStateFully(std::nullopt, unused, &freshError, &fresh) || fresh != m_validatedIndex->byIndex)
+            {
+                SceneEcsShadow::ReportFailure("ApplyPhysicsPresentation", "the kept validated index differs from a whole validation");
+                m_validatedIndex.reset();
+                m_retainedHierarchy.reset();
+            }
+        }
+#endif
+    };
 
     error.clear();
     try
@@ -257,6 +402,8 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
         {
             return false;
         }
+        // The owners PreparePhysicsPresentation reads (from this association).
+        m_activePresentationOwners = &association.poseOwners;
         if (m_physicsPresentationRevision == UINT64_MAX)
         {
             error = "Physics presentation ownership revisions are exhausted.";
@@ -270,7 +417,7 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
         // All fallible work precedes acceptance. Main-thread publication has no
         // callbacks or submission between validation and commit. Existing async
         // candidates compare these effective matrices before adoption and refresh.
-        for (const auto& object : m_scene.GetRenderObjects())
+        for (const auto& object : m_scene.GetSlots())
         {
             object.GetPresentationTransform();
         }
@@ -280,7 +427,15 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
             return false;
         }
 
-        std::optional<PhysicsPresentationAssociation> acceptedAssociation(association);
+        // ECS phase 7 (7a-1): the same association accepted again is not copied again.
+        const bool sameAssociation = m_activePresentationAssociation &&
+            m_activePresentationAssociation->serial == association.serial && association.serial != 0;
+        std::optional<PhysicsPresentationAssociation> acceptedAssociation;
+
+        if (!sameAssociation)
+        {
+            acceptedAssociation.emplace(association);
+        }
 
         if (!m_scene.PreparePresentationCommit(poses))
         {
@@ -290,7 +445,22 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
 
         m_scene.CommitPresentation(poses, true);
         static_assert(std::is_nothrow_swappable_v<decltype(m_activePresentationAssociation)>);
-        m_activePresentationAssociation.swap(acceptedAssociation);
+
+        if (!sameAssociation)
+        {
+            m_activePresentationAssociation.swap(acceptedAssociation);
+        }
+
+        // ECS phase 9 (9c-1): the owners of the association this runtime keeps (the one passed in may be a caller's local).
+        m_activePresentationOwners = &m_activePresentationAssociation->poseOwners;
+#ifndef NDEBUG
+        if (!sameAssociation)
+        {
+            GuardPresentationMaterialIndices(renderer, true, false);
+        }
+#endif
+
+        keepIndex();
         ++m_physicsPresentationRevision;
         if (acceptedLease)
         {
@@ -320,7 +490,7 @@ bool FileSceneRuntime::ClearPhysicsPresentation(Renderer& renderer, std::string&
         {
             return false;
         }
-        for (const auto& object : m_scene.GetRenderObjects())
+        for (const auto& object : m_scene.GetSlots())
         {
             object.GetPresentationTransform();
         }
@@ -335,6 +505,7 @@ bool FileSceneRuntime::ClearPhysicsPresentation(Renderer& renderer, std::string&
         // Gameplay runtime local transforms never outlive the simulation they ran beside.
         m_scene.ClearRuntimeLocalTransforms();
         m_activePresentationAssociation.reset();
+        m_activePresentationOwners = nullptr;
         return true;
     }
     catch (const std::exception& exception)
@@ -353,10 +524,176 @@ void FileSceneRuntime::RevalidatePhysicsPresentationBindings(const Renderer& ren
     auto& association = *m_activePresentationAssociation;
     for (auto& object : association.objects)
     {
-        object.bindingRevision = m_objectMapping.bindingRevisions[object.runtimeIndex];
+        object.bindingRevision = m_scene.GetSlots().GetBindingRevision(object.runtimeIndex);
     }
     association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
-    association.materialTableRevision = renderer.GetMaterialTableRevision();
+
+#ifndef NDEBUG
+    // ECS phase 9 (9c-1): a table publication before this binding publication is checked on the slots it left bound as they
+    // were; then the record starts again from the new bindings.
+    GuardPresentationMaterialIndices(renderer, false, true);
+    GuardPresentationMaterialIndices(renderer, true, false);
+#endif
+}
+
+#ifndef NDEBUG
+void FileSceneRuntime::GuardPresentationMaterialIndices(const Renderer& renderer, bool record, bool skipRebound) const noexcept
+{
+    if (!m_activePresentationAssociation || !SceneEcsShadow::CheckEnabled())
+    {
+        return;
+    }
+
+    try
+    {
+        auto& guard = m_activePresentationAssociation->materialIndexGuard;
+        const std::uint64_t revision = renderer.GetMaterialTableRevision();
+
+        if (!record && (!guard || guard->tableRevision == revision))
+        {
+            return;
+        }
+
+        const RenderSlotView slots(m_scene);
+        const auto& bindingRevisions = m_scene.GetSlots().GetBindingRevisions();
+        std::vector<std::vector<unsigned int>> indices(slots.Count());
+
+        for (RenderObjectID slot = 0; slot < slots.Count(); ++slot)
+        {
+            // Runtime slots are bound by spawns (9c-4), not by publications.
+            if (!slots.IsLive(slot) || m_scene.IsRuntimeSlot(slot) || !slots.GetMaterial(slot))
+            {
+                continue;
+            }
+
+            indices[slot].push_back(slots.GetMaterial(slot)->gpuIndex);
+
+            for (const auto& [name, material] : slots.GetSlotMaterials(slot))
+            {
+                indices[slot].push_back(material ? material->gpuIndex : UINT_MAX);
+            }
+        }
+
+        if (!record)
+        {
+            const std::size_t count = (std::min)(indices.size(), guard->indices.size());
+            const bool sameSize = guard->indices.size() == indices.size() && guard->bindingRevisions.size() == bindingRevisions.size();
+
+            for (std::size_t slot = 0; slot < count; ++slot)
+            {
+                // ECS phase 9 (9c-3): runtime slots are bound by spawns and their residency, not by table publications. 9c-5: so
+                // is a released one (a slot that is no longer live with the structure revision unchanged was a runtime slot).
+                if (m_scene.IsRuntimeSlot(slot) || !m_scene.IsSlotLive(slot))
+                {
+                    continue;
+                }
+
+                const bool rebound = slot >= bindingRevisions.size() || slot >= guard->bindingRevisions.size() ||
+                    bindingRevisions[slot] != guard->bindingRevisions[slot];
+
+                if (rebound && skipRebound)
+                {
+                    continue;
+                }
+
+                if (rebound || indices[slot] != guard->indices[slot] || !sameSize)
+                {
+                    SceneEcsShadow::ReportFailure("GuardPresentationMaterialIndices",
+                        "a material-table publication during Play changed slot " + std::to_string(slot) +
+                        "'s material indices or binding revision");
+                    break;
+                }
+            }
+
+            guard->tableRevision = revision;
+            return;
+        }
+
+        PhysicsPresentationAssociation::MaterialIndexGuard fresh;
+        fresh.tableRevision = revision;
+        fresh.indices = std::move(indices);
+        fresh.bindingRevisions.assign(bindingRevisions.begin(), bindingRevisions.end());
+        guard = std::move(fresh);
+    }
+    catch (const std::exception&)
+    {
+        // Debug-only evidence: an allocation failure drops the record (no check until the next one).
+        m_activePresentationAssociation->materialIndexGuard.reset();
+    }
+}
+
+void FileSceneRuntime::CheckPresentationOwners() const noexcept
+{
+    if (m_activePresentationOwners && (!m_activePresentationAssociation ||
+        m_activePresentationOwners != &m_activePresentationAssociation->poseOwners))
+    {
+        SceneEcsShadow::ReportFailure("CheckPresentationOwners", "the pose owners point outside the accepted association");
+    }
+}
+#endif
+
+std::vector<FileSceneRuntime::ColliderEntity> FileSceneRuntime::CollectColliderEntities() const
+{
+    const auto fromDocument = [&]
+    {
+        std::vector<ColliderEntity> colliders;
+
+        for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+        {
+            if(object.physics || object.triggerCollider || object.characterController)
+            {
+                colliders.push_back({object.id, object.physics ? &*object.physics : nullptr,
+                    object.triggerCollider ? &*object.triggerCollider : nullptr,
+                    object.characterController ? &*object.characterController : nullptr});
+            }
+        }
+
+        return colliders;
+    };
+
+    const SceneEcsShadow* shadow = m_ecsShadow.get();
+
+    if(!shadow || !IsEcsRegistryCurrent())
+    {
+        CountDocumentFallback("collider overlay");
+        return fromDocument();
+    }
+
+    const Ecs::Registry& registry = shadow->Registry();
+    std::vector<std::pair<std::uint64_t, Ecs::Entity>> keyed;
+    const auto gather = [&](const Ecs::ComponentPoolBase* pool)
+    {
+        if(pool == nullptr)
+        {
+            return;
+        }
+
+        for(const Ecs::Entity entity : pool->Entities())
+        {
+            const SceneEcs::DocumentOrder* order = registry.TryGet<SceneEcs::DocumentOrder>(entity);
+
+            if(order != nullptr && !registry.Has<SceneEcs::RuntimeEntity>(entity))
+            {
+                keyed.emplace_back(order->key, entity);
+            }
+        }
+    };
+    gather(registry.PoolOf(Ecs::ComponentTypeIdOf<Physics::PhysicsComponent>()));
+    gather(registry.PoolOf(Ecs::ComponentTypeIdOf<Physics::TriggerColliderComponent>()));
+    gather(registry.PoolOf(Ecs::ComponentTypeIdOf<Physics::CharacterControllerComponent>()));
+    std::sort(keyed.begin(), keyed.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    keyed.erase(std::unique(keyed.begin(), keyed.end()), keyed.end());
+    std::vector<ColliderEntity> colliders;
+    colliders.reserve(keyed.size());
+
+    for(const auto& [key, entity] : keyed)
+    {
+        colliders.push_back({shadow->EntityRuntimeID(entity), registry.TryGet<Physics::PhysicsComponent>(entity),
+            registry.TryGet<Physics::TriggerColliderComponent>(entity), registry.TryGet<Physics::CharacterControllerComponent>(entity)});
+    }
+
+    SceneEcsShadow::CountRegistryRead();
+    return colliders;
 }
 
 bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, EditorColliderOverlay& output,
@@ -373,19 +710,20 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
     {
         return false;
     }
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceScene == &m_scene &&
+    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() &&
         renderer.m_sceneResourceLifetime != 0;
     if(!ownsActiveRendererScene)
     {
         return false;
     }
 
-    const auto& authoredObjects = m_fileScene.GetDocument().objects;
+    // ECS phase 8 (8i-2): the collider entities from the registry, every frame the overlay is drawn.
+    const std::vector<ColliderEntity> colliders = CollectColliderEntities();
     // Both optional components count independently, across all six shape/role batches.
     std::size_t colliderCount = 0;
     std::size_t characterCount = 0;
     std::array<std::array<std::size_t, 3>, 2> counts{};
-    for(const auto& authoredObject : authoredObjects)
+    for(const auto& authoredObject : colliders)
     {
         const auto countComponent = [&](const auto& component, std::size_t role)
         {
@@ -428,12 +766,6 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
     }
     try
     {
-        SceneDocument currentDocument;
-        if(!CaptureSceneDocument(m_fileScene.GetDocument(), m_scene, m_objectMapping, currentDocument, &error))
-        {
-            return false;
-        }
-
         const bool presentationActive = m_scene.HasPhysicsPresentation();
         if(presentationActive)
         {
@@ -450,7 +782,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
         }
 
         EditorColliderOverlay capturedOverlay;
-        capturedOverlay.scene = &m_scene;
+        capturedOverlay.scene = m_scene.GetIdentity();
         capturedOverlay.structureRevision = m_scene.GetStructureRevision();
         capturedOverlay.rendererLifetime = renderer.m_sceneResourceLifetime;
         capturedOverlay.boxColliderWorldTransforms.reserve(counts[0][0]);
@@ -461,13 +793,8 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
         capturedOverlay.triggerCapsules.reserve(counts[1][2]);
         capturedOverlay.characterMarkers.reserve(characterCount * EditorColliderOverlay::MaxMarkersPerCharacter);
 
-        for(const auto& authoredObject : currentDocument.objects)
+        for(const auto& authoredObject : colliders)
         {
-            if(!authoredObject.physics && !authoredObject.triggerCollider && !authoredObject.characterController)
-            {
-                continue;
-            }
-
             const auto objectMetadata = GetObjectMetadata(authoredObject.id, &error);
 
             if(!objectMetadata)
@@ -477,7 +804,8 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
 
             // Each builder accepts only its own collider type, so a shape can never be
             // drawn with another shape's geometry.
-            const RenderObject& renderObject = m_scene.GetRenderObjects()[objectMetadata->runtimeIndex];
+            const RenderSlotView slots(m_scene);
+            const RenderObjectID slot = objectMetadata->runtimeIndex;
             const auto appendComponent = [&](const auto& component, bool trigger, bool usePresentation)
             {
                 auto& boxes = trigger ? capturedOverlay.triggerBoxWorldTransforms :
@@ -492,7 +820,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
                 case Physics::ColliderType::Sphere:
                 {
                     Matrix4 colliderWorldTransform;
-                    placementValid = BuildColliderSphereMatrix(component, renderObject, usePresentation,
+                    placementValid = BuildColliderSphereMatrix(component, slots, slot, usePresentation,
                         colliderWorldTransform);
 
                     if(placementValid)
@@ -506,7 +834,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
                 case Physics::ColliderType::Capsule:
                 {
                     CapsuleColliderOverlay capsuleCollider;
-                    placementValid = BuildColliderCapsule(component, renderObject, usePresentation, capsuleCollider);
+                    placementValid = BuildColliderCapsule(component, slots, slot, usePresentation, capsuleCollider);
 
                     if(placementValid)
                     {
@@ -519,7 +847,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
                 default:
                 {
                     Matrix4 colliderWorldTransform;
-                    placementValid = BuildColliderBoxMatrix(component, renderObject, usePresentation,
+                    placementValid = BuildColliderBoxMatrix(component, slots, slot, usePresentation,
                         colliderWorldTransform);
 
                     if(placementValid)
@@ -540,7 +868,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
             // presented body or a controller's Kinematic host use only the accepted
             // presentation, never a newer solver snapshot.
             const bool triggerFollowsPresentation = presentationActive &&
-                (authoredObject.physics.has_value() || authoredObject.characterController.has_value());
+                (authoredObject.physics != nullptr || authoredObject.characterController != nullptr);
             const bool triggerValid = !authoredObject.triggerCollider || appendComponent(*authoredObject.triggerCollider, true,
                 triggerFollowsPresentation);
             bool characterValid = true;
@@ -548,13 +876,13 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
             if(authoredObject.characterController)
             {
                 CapsuleColliderOverlay capsule;
-                characterValid = BuildCharacterControllerCapsule(*authoredObject.characterController, renderObject,
+                characterValid = BuildCharacterControllerCapsule(*authoredObject.characterController, slots, slot,
                     presentationActive, capsule);
 
                 // Diagnostics are drawn only when they describe exactly the presented pose.
                 const Physics::CharacterControllerDiagnostics* diagnostics = nullptr;
 
-                const auto presentedPose = renderObject.GetPhysicsPresentationPose();
+                const auto presentedPose = slots.GetPhysicsPresentationPose(slot);
 
                 if(characterValid && presentationActive && presentedPose)
                 {

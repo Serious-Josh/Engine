@@ -246,18 +246,6 @@ void Editor::ValidateMistEmitterManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::MistEmitterEditPayloadBytes(const MistEmitterEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    // Emitter values are stored inline; only the strings and paths allocate.
-    return sizeof(SceneHistoryEntry) + sizeof(MistEmitterEdit) + edit.objectID.capacity() + edit.session.sceneIdentity.capacity() +
-        pathBytes(edit.session.projectIdentity) + pathBytes(edit.session.scenePath);
-}
-
 bool Editor::CommitObjectMistEmitter(IDemoScene& scene, const SceneObjectMetadata& selection,
     const std::optional<MistEmitterComponent>& before, const std::optional<MistEmitterComponent>& after)
 {
@@ -295,8 +283,8 @@ bool Editor::CommitObjectMistEmitter(IDemoScene& scene, const SceneObjectMetadat
 
     try
     {
-        auto command = std::make_unique<MistEmitterEdit>(MistEmitterEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = MistEmitterEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {

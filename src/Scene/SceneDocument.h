@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Scene/PlacementTranslation.h"
 #include "Scene/Transform.h"
 #include "Scene/SceneLightingSettings.h"
 #include "Scene/CameraComponent.h"
@@ -24,10 +25,17 @@
 #include <map>
 #include <optional>
 
-// M3.5: the most objects one scene (or one composite World, its level nodes included) may hold. Every object counts: Lights,
-// meshes, Cameras and empties alike. Admission (document validation, the hierarchy, composite Worlds, cooked scenes and the
-// renderer's membership candidates) enforces exactly this bound; storage is sized to the actual count, never to the bound.
+// M3.5: the most objects one scene document may hold. Every object counts: Lights, meshes, Cameras and empties alike. ECS phase 8
+// (8c, streaming design 19.4): this is the per-level document cap. It applies to every scene file (a standalone scene, a Local
+// Level, a World's own entities) at load, save and cook; a World's levels together have no document cap. Storage is sized to the
+// actual count, never to the bound.
 inline constexpr std::size_t MaximumSceneObjects = 65536;
+
+// ECS phase 8 (8c, 19.4): the resident cap, the most entities one runtime holds at once: every resident level's entities, one
+// node per Local Level and the session's spawned entities. The hierarchy, the composite World's admission, spawning and the
+// renderer's per-object bounds (membership candidates, the collider overlay) enforce it. Every level of a World is resident while
+// it is open (streaming is W7), so today a World is admitted when all its levels fit here.
+inline constexpr std::size_t MaximumResidentEntities = 65536;
 
 // M3.5: the largest scene source file (JSON) any reader admits: authoring loads, the document cache, the project scan, asset
 // transactions and the cooker. A bound on untrusted input, checked against the file size before reading; nothing allocates it.
@@ -118,9 +126,10 @@ enum class SceneKind : std::uint8_t
 
 // W2: where a World places one of its Local Levels: translation and full 3D rotation (Euler radians, the Transform convention).
 // There is no scale. Entity transforms inside the Local Level stay in the level's own frame.
+// ECS phase 8 (8b, D2): the translation is double (PlacementTranslation); the rotation is unchanged.
 struct ScenePlacement
 {
-    Vector3 position{0.0f, 0.0f, 0.0f};
+    PlacementTranslation position;
     Vector3 rotation{0.0f, 0.0f, 0.0f};
 
     bool operator==(const ScenePlacement& other) const
@@ -285,9 +294,11 @@ struct SceneDocument
     std::optional<EnvironmentalHazeSettings> environmentalHaze;
 };
 
+// `maximumObjects`: the per-level document cap for a scene file; a composite World's resident document passes the resident cap.
 bool ValidateSceneDocument(
     const SceneDocument& document,
-    std::string* errorMessage = nullptr);
+    std::string* errorMessage = nullptr,
+    std::size_t maximumObjects = MaximumSceneObjects);
 
 // W1.1: World documents serialize and validate, but nothing opens them until World loading exists (W4). Every path that opens a
 // scene as an ordinary (Local) scene calls this first, so a World is refused explicitly instead of being loaded as a Local Level.

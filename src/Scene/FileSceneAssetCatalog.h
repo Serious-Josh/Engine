@@ -399,6 +399,21 @@ private:
     std::map<MaterialCacheKey, Material> m_projectMaterials;
 
     std::map<MaterialCacheKey, MaterialAssetData> m_materialSources;
+    // ECS phase 6 (6f): the last successful on-disk validation of each material reference with the file's size and write time
+    // then. A later validation of an unchanged file (same resolved path, size and write time) reuses it instead of reading and
+    // reserializing the file; a residency publication's boundary then costs a stat per proposal material.
+    struct MaterialDiskStamp
+    {
+        std::filesystem::path path;
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type writeTime{};
+        // ECS phase 9 (9e-0): the resolution's inputs (the registry and its revision, the project root): while they are
+        // unchanged an unchanged file is checked without resolving it again.
+        const ProjectAssetRegistry* registry = nullptr;
+        std::uint64_t registryRevision = 0;
+        std::filesystem::path projectRoot;
+    };
+    mutable std::map<std::string, MaterialDiskStamp, std::less<>> m_materialDiskStamps;
 
     struct ValidationPassState
     {
@@ -433,6 +448,23 @@ private:
     };
 
     mutable std::optional<ValidationPassState> m_validationPass;
+    // ECS phase 9 (9e-0): what a pass's first use of a project mesh source found, kept across passes: its resolution (while the
+    // registry's revision and the project root are unchanged) and its content digest (while the locked file is the same file:
+    // volume, file index, size and last write time). A pass still locks the file; only the resolution and the digest are reused.
+    struct SourceCacheEntry
+    {
+        const ProjectAssetRegistry* registry = nullptr;
+        std::uint64_t registryRevision = 0;
+        std::filesystem::path projectRoot;
+        std::filesystem::path project;
+        std::filesystem::path path;
+        std::uint64_t volume = 0;
+        std::uint64_t fileIndex = 0;
+        std::uint64_t size = 0;
+        std::uint64_t writeTime = 0;
+        std::string digest;
+    };
+    mutable std::unordered_map<std::string, SourceCacheEntry> m_sourceCache;
     ValidationPassState* ActiveValidationPass() const noexcept;
     // std::filesystem::canonical(m_projectRoot), cached by the active validation pass when there is one.
     std::filesystem::path CanonicalProjectRoot() const;
@@ -529,6 +561,10 @@ private:
     // builtin:triangle: one 4x4 right triangle in the XZ plane facing +Y.
     Mesh m_triangleMesh;
     ImportedMesh m_triangleGeometry;
+
+    // builtin:plane: a 2 x 2 quad in the XZ plane facing +Y (the built-in scenes' floor and mirrors).
+    Mesh m_planeMesh;
+    ImportedMesh m_planeGeometry;
     const Mesh* FindBuiltinMesh(std::string_view reference) const noexcept;
 
     Texture m_whiteTexture;

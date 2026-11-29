@@ -2,6 +2,7 @@
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Math/Math.h"
+#include "Scene/SceneEcsComponents.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -10,7 +11,9 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <string>
 #include <string_view>
+#include <vector>
 
 std::optional<SceneObjectMetadata> Editor::ResolveComponentEditTarget(IDemoScene& scene)
 {
@@ -40,7 +43,7 @@ std::optional<SceneObjectMetadata> Editor::ResolveComponentEditTarget(IDemoScene
 bool Editor::MatchesComponentEditIdentity(IDemoScene& scene, const SceneObjectMetadata& current) const
 {
     const auto& identity = *m_objectInspectionIdentity;
-    return identity.scene == &scene.GetScene() && identity.revision == current.structureRevision &&
+    return identity.scene == scene.GetScene().GetIdentity() && identity.revision == current.structureRevision &&
         identity.runtimeIdentity == current.runtimeIdentity && identity.sceneID == current.sceneID &&
         identity.objectID == current.objectID;
 }
@@ -163,6 +166,35 @@ void Editor::ValidateTriggerManagementPopup(IDemoScene& scene)
     }
 }
 
+namespace
+{
+    // Why the Add Component menu refuses `descriptor` for `object` (empty: it may be added). The descriptor's exclusive-with
+    // rule names the component to remove first; the Character Controller also needs a transform it can drive.
+    std::string AddComponentRefusal(const Ecs::ComponentDescriptor& descriptor, const SceneObjectDocument& object)
+    {
+        for(const std::string_view exclusiveKey : descriptor.rules.exclusiveWith)
+        {
+            const SceneEcs::DocumentComponentSlot* slot = SceneEcs::FindDocumentComponentSlot(exclusiveKey);
+            const Ecs::ComponentDescriptor* exclusive = SceneEcs::Descriptors().Find(exclusiveKey);
+
+            if(slot != nullptr && exclusive != nullptr && slot->get(object) != nullptr)
+            {
+                return "Remove " + std::string(exclusive->editor.displayName) + " before adding " +
+                    std::string(descriptor.editor.displayName) + ".";
+            }
+        }
+
+        std::string reason;
+
+        if(descriptor.key == "character_controller")
+        {
+            Physics::ValidateCharacterControllerTransform(Physics::CharacterControllerComponent{}, object.transform, &reason);
+        }
+
+        return reason;
+    }
+}
+
 void Editor::DrawAddComponentControls(IDemoScene& scene)
 {
     ValidateAddComponentPopup(scene);
@@ -257,69 +289,72 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
             return static_cast<char>(std::tolower(character));
         });
 
-        const bool triggerAvailable = !object.triggerCollider;
-        const bool controllerAbsent = !object.characterController;
-        std::string controllerReason;
-
-        if(object.physics)
+        // ECS phase 3: the entries are generated from the component descriptors (their Add-menu entry, in registration
+        // order) and their rules; only adding each component's default stays per component (the dispatch below).
+        struct AddComponentEntry
         {
-            controllerReason = "Remove Physics before adding Character Controller.";
-        }
-        else
+            const Ecs::ComponentDescriptor* descriptor = nullptr;
+            std::string reason;
+            bool available = false;
+            bool matches = false;
+        };
+
+        std::vector<AddComponentEntry> entries;
+        int eligibleMatches = 0;
+        bool anyAvailable = false;
+
+        for(const Ecs::ComponentDescriptor& descriptor : SceneEcs::Descriptors().All())
         {
-            Physics::ValidateCharacterControllerTransform(Physics::CharacterControllerComponent{},
-                object.transform, &controllerReason);
+            const SceneEcs::DocumentComponentSlot* slot = SceneEcs::FindDocumentComponentSlot(descriptor.key);
+
+            if(descriptor.editor.addMenuPath.empty() || slot == nullptr)
+            {
+                continue;
+            }
+
+            AddComponentEntry entry;
+            entry.descriptor = &descriptor;
+            const bool absent = slot->get(object) == nullptr;
+            entry.reason = AddComponentRefusal(descriptor, object);
+            entry.available = absent && entry.reason.empty();
+            std::string name(descriptor.editor.addMenuPath);
+            std::transform(name.begin(), name.end(), name.begin(), [](unsigned char character)
+            {
+                return static_cast<char>(std::tolower(character));
+            });
+            // An absent component that its rules refuse is still listed, disabled, with the reason.
+            entry.matches = absent && name.find(query) != std::string::npos;
+            eligibleMatches += entry.matches && entry.available ? 1 : 0;
+            anyAvailable = anyAvailable || entry.available;
+            entries.push_back(std::move(entry));
         }
 
-        const bool controllerAvailable = controllerAbsent && controllerReason.empty();
-        const bool cameraAvailable = !object.camera;
-        const bool cameraMatches = cameraAvailable && std::string_view("camera").find(query) != std::string_view::npos;
-        const bool lightAvailable = !object.light;
-        const bool lightMatches = lightAvailable && std::string_view("light").find(query) != std::string_view::npos;
-        const bool scriptAvailable = !object.script;
-        const bool scriptMatches = scriptAvailable && std::string_view("script").find(query) != std::string_view::npos;
-        const bool sourceAvailable = !object.audioSource;
-        const bool sourceMatches = sourceAvailable && std::string_view("audio source").find(query) != std::string_view::npos;
-        const bool listenerAvailable = !object.audioListener;
-        const bool listenerMatches = listenerAvailable && std::string_view("audio listener").find(query) != std::string_view::npos;
-        const bool probeVolumeAvailable = !object.probeVolume;
-        const bool probeVolumeMatches = probeVolumeAvailable && std::string_view("steam audio probe volume").find(query) != std::string_view::npos;
-        const bool airMotorAvailable = !object.airMotor;
-        const bool airMotorMatches = airMotorAvailable && std::string_view("air motor").find(query) != std::string_view::npos;
-        const bool mistEmitterAvailable = !object.mistEmitter;
-        const bool mistEmitterMatches = mistEmitterAvailable && std::string_view("mist emitter").find(query) != std::string_view::npos;
-        const bool triggerMatches = triggerAvailable && std::string_view("trigger collider").find(query) != std::string_view::npos;
-        const bool controllerMatches = controllerAbsent && std::string_view("character controller").find(query) != std::string_view::npos;
-        const int eligibleMatches = static_cast<int>(triggerMatches) + static_cast<int>(controllerMatches && controllerAvailable) +
-            static_cast<int>(cameraMatches) + static_cast<int>(lightMatches) + static_cast<int>(scriptMatches) +
-            static_cast<int>(sourceMatches) + static_cast<int>(listenerMatches) + static_cast<int>(probeVolumeMatches) +
-            static_cast<int>(airMotorMatches) + static_cast<int>(mistEmitterMatches);
         ImGui::Separator();
         ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-        const bool triggerSelected = triggerMatches && ImGui::MenuItem("Trigger Collider");
-        bool controllerSelected = false;
+        std::string_view addKey;
 
-        if(controllerMatches)
+        for(const AddComponentEntry& entry : entries)
         {
-            controllerSelected = ImGui::MenuItem("Character Controller", nullptr, false, controllerAvailable);
-
-            if(!controllerAvailable)
+            if(!entry.matches)
             {
-                ImGui::TextWrapped("%s", controllerReason.c_str());
+                continue;
+            }
+
+            const std::string label(entry.descriptor->editor.addMenuPath);
+            const bool clicked = ImGui::MenuItem(label.c_str(), nullptr, false, entry.available);
+
+            if(!entry.available)
+            {
+                ImGui::TextWrapped("%s", entry.reason.c_str());
+            }
+
+            if(clicked && entry.available && addKey.empty())
+            {
+                addKey = entry.descriptor->key;
             }
         }
 
-        const bool cameraSelected = cameraMatches && ImGui::MenuItem("Camera");
-        const bool lightSelected = lightMatches && ImGui::MenuItem("Light");
-        const bool scriptSelected = scriptMatches && ImGui::MenuItem("Script");
-        const bool sourceSelected = sourceMatches && ImGui::MenuItem("Audio Source");
-        const bool listenerSelected = listenerMatches && ImGui::MenuItem("Audio Listener");
-        const bool probeVolumeSelected = probeVolumeMatches && ImGui::MenuItem("Steam Audio Probe Volume");
-        const bool airMotorSelected = airMotorMatches && ImGui::MenuItem("Air Motor");
-        const bool mistEmitterSelected = mistEmitterMatches && ImGui::MenuItem("Mist Emitter");
-
-        if(!triggerAvailable && !controllerAvailable && !cameraAvailable && !lightAvailable && !scriptAvailable &&
-            !sourceAvailable && !listenerAvailable && !probeVolumeAvailable && !airMotorAvailable && !mistEmitterAvailable)
+        if(!anyAvailable)
         {
             ImGui::TextDisabled("No components available.");
         }
@@ -328,28 +363,25 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
             ImGui::TextDisabled("No matching components.");
         }
 
-        const bool addTrigger = triggerMatches && (triggerSelected || (searchEnter && eligibleMatches == 1));
-        const bool addController = controllerAvailable && controllerMatches &&
-            (controllerSelected || (searchEnter && eligibleMatches == 1));
-
-        const bool addCamera = cameraMatches && (cameraSelected || (searchEnter && eligibleMatches == 1));
-        const bool addLight = lightMatches && (lightSelected || (searchEnter && eligibleMatches == 1));
-        const bool addScript = scriptMatches && (scriptSelected || (searchEnter && eligibleMatches == 1));
-        const bool addSource = sourceMatches && (sourceSelected || (searchEnter && eligibleMatches == 1));
-        const bool addListener = listenerMatches && (listenerSelected || (searchEnter && eligibleMatches == 1));
-        const bool addProbeVolume = probeVolumeMatches && (probeVolumeSelected || (searchEnter && eligibleMatches == 1));
-        const bool addAirMotor = airMotorMatches && (airMotorSelected || (searchEnter && eligibleMatches == 1));
-        const bool addMistEmitter = mistEmitterMatches && (mistEmitterSelected || (searchEnter && eligibleMatches == 1));
+        // Enter adds the only eligible match.
+        if(addKey.empty() && searchEnter && eligibleMatches == 1)
+        {
+            for(const AddComponentEntry& entry : entries)
+            {
+                if(entry.matches && entry.available)
+                {
+                    addKey = entry.descriptor->key;
+                }
+            }
+        }
 
         // Enter deactivates the search field; keep it focused when the query selects nothing.
-        if(searchEnter && !addTrigger && !addController && !addCamera && !addLight && !addScript && !addSource && !addListener && !addProbeVolume &&
-            !addAirMotor && !addMistEmitter)
+        if(searchEnter && addKey.empty())
         {
             m_focusComponentSearch = true;
         }
 
-        if(m_addComponentPopup && (addTrigger || addController || addCamera || addLight || addScript || addSource || addListener || addProbeVolume ||
-            addAirMotor || addMistEmitter))
+        if(m_addComponentPopup && !addKey.empty())
         {
             ValidateAddComponentPopup(scene);
             const auto current = ResolveComponentEditTarget(scene);
@@ -359,54 +391,54 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
             {
                 bool committed = false;
 
-                if(addTrigger && !latest.triggerCollider)
+                if(addKey == "trigger_collider" && !latest.triggerCollider)
                 {
                     committed = CommitObjectTriggerCollider(scene, *current, std::nullopt, Physics::TriggerColliderComponent{});
                 }
-                else if(addController && !latest.characterController && !latest.physics)
+                else if(addKey == "character_controller" && !latest.characterController && !latest.physics)
                 {
                     committed = CommitObjectCharacterController(scene, *current, std::nullopt, Physics::CharacterControllerComponent{});
                 }
-                else if(addCamera && !latest.camera)
+                else if(addKey == "camera" && !latest.camera)
                 {
                     // Generic Add Component never designates Main; CAM.2 defaults have main=false.
                     // A new Camera starts exactly at the scene's reference exposure.
                     CameraComponent added;
                     added.exposure = Photometry::ReferenceCameraExposure(
-                        scene.GetScene().GetLightingSettings().referenceEV100);
+                        scene.GetViewSettings().GetLightingSettings().referenceEV100);
                     committed = CommitObjectCamera(scene, *current, std::nullopt, added);
                 }
-                else if(addLight && !latest.light)
+                else if(addKey == "light" && !latest.light)
                 {
                     // Add Component defaults to a Point Light; the Inspector switches type.
                     committed = CommitObjectLight(scene, *current, std::nullopt, LightComponent{});
                 }
-                else if(addScript && !latest.script)
+                else if(addKey == "script" && !latest.script)
                 {
                     // An empty Script; the Inspector then assigns the asset and class.
                     committed = CommitObjectScript(scene, *current, std::nullopt, ScriptComponent{});
                 }
-                else if(addSource && !latest.audioSource)
+                else if(addKey == "audio_source" && !latest.audioSource)
                 {
                     // An Audio Source without an event; the Inspector then picks one from the loaded banks.
                     committed = CommitObjectAudio(scene, *current, {latest.audioSource, latest.audioListener},
                         {AudioSourceComponent{}, latest.audioListener});
                 }
-                else if(addListener && !latest.audioListener)
+                else if(addKey == "audio_listener" && !latest.audioListener)
                 {
                     committed = CommitObjectAudio(scene, *current, {latest.audioSource, latest.audioListener},
                         {latest.audioSource, AudioListenerComponent{}});
                 }
-                else if(addProbeVolume && !latest.probeVolume)
+                else if(addKey == "probe_volume" && !latest.probeVolume)
                 {
                     committed = CommitObjectProbeVolume(scene, *current, std::nullopt, ProbeVolumeComponent{});
                 }
-                else if(addAirMotor && !latest.airMotor)
+                else if(addKey == "air_motor" && !latest.airMotor)
                 {
                     // A Directional motor by default; the Inspector switches type.
                     committed = CommitObjectAirMotor(scene, *current, std::nullopt, AirMotorComponent{});
                 }
-                else if(addMistEmitter && !latest.mistEmitter)
+                else if(addKey == "mist_emitter" && !latest.mistEmitter)
                 {
                     // A white 0.5 m sphere at the object by default.
                     committed = CommitObjectMistEmitter(scene, *current, std::nullopt, MistEmitterComponent{});
@@ -452,12 +484,8 @@ bool Editor::CommitObjectTriggerCollider(IDemoScene& scene, const SceneObjectMet
 
     try
     {
-        auto command = std::make_unique<TriggerColliderEdit>(TriggerColliderEdit{
-            *m_historySession, selection.objectID, before, after});
-        const size_t bytes = sizeof(SceneHistoryEntry) + sizeof(TriggerColliderEdit) +
-            command->objectID.size() + command->session.sceneIdentity.size() +
-            command->session.projectIdentity.native().size() * sizeof(std::filesystem::path::value_type) +
-            command->session.scenePath.native().size() * sizeof(std::filesystem::path::value_type);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {

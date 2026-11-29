@@ -342,7 +342,7 @@ namespace
             description.rootParameters = {Parameter(RootParameterType::ShaderResource, 0), UnorderedAccessTable(0),
                 UnorderedAccessTable(1), UnorderedAccessTable(2), Parameter(RootParameterType::ConstantBuffer, 0),
                 Parameter(RootParameterType::ConstantBuffer, 1), Parameter(RootParameterType::ConstantBuffer, 2),
-                Parameter(RootParameterType::ShaderResource, 1)};
+                Parameter(RootParameterType::ShaderResource, 1), Parameter(RootParameterType::ShaderResource, 3)};
             description.staticSamplers = {PathTraceSampler(0, false), PathTraceSampler(1, true)};
         }
         else
@@ -1213,10 +1213,12 @@ void ReSTIRPTPass::InvalidateHistory()
     m_committedSceneIdentity = 0;
 }
 
-void ReSTIRPTPass::SetPendingScene(const std::vector<RayTracingInstanceDescription>& instances, std::uint64_t geometryIdentity)
+void ReSTIRPTPass::SetPendingScene(const ChunkedTable<RayTracingInstanceDescription>& instances, std::uint64_t geometryIdentity,
+    const BottomLevelAccelerationStructure* placeholder)
 {
     m_pendingSceneInstances = instances;
     m_pendingSceneIdentity = geometryIdentity;
+    m_historyScenePlaceholder = placeholder;
 }
 
 std::uint32_t ReSTIRPTPass::PrepareHistoryScene(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList,
@@ -1247,6 +1249,7 @@ std::uint32_t ReSTIRPTPass::PrepareHistoryScene(ID3D12Device5* device, ID3D12Gra
     }
 
     bool recorded = false;
+    slot.topLevel.SetPlaceholder(m_historyScenePlaceholder);
 
     // This slot was last used by the frame that previously held this frame index, which is complete once the index is
     // acquired; refit when the instance set is unchanged, else rebuild.

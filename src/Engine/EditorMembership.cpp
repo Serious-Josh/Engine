@@ -4,10 +4,16 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Core/Log.h"
 #include "Scene/SceneDocumentAdapter.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Scene/SceneHierarchyEdits.h"
 #include <exception>
 #include <string>
 #include <new>
 #include <algorithm>
+#include <chrono>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
 
 bool Engine::BeginEditorMembership(Editor::HistoryReplayRequest request, bool replay, std::string& error,
     std::optional<SceneObjectMetadata> deletion)
@@ -16,6 +22,18 @@ bool Engine::BeginEditorMembership(Editor::HistoryReplayRequest request, bool re
     {
         error = "Stop physics before changing scene membership or replaying history.";
         return false;
+    }
+
+    // ECS phase 6 (6c, 6f): a request staged as a structural delta (a removal or insertion replay, a duplication) reaches the
+    // membership path with its whole-document edit built here.
+    if (request.delta && !request.hierarchy)
+    {
+        auto* active = m_demoSceneManager.TryGetActiveScene();
+
+        if (!active || !m_editor.BuildHierarchyReplayEdit(*active, request, error))
+        {
+            return false;
+        }
     }
 
     try
@@ -60,8 +78,7 @@ bool Engine::BeginEditorMembership(Editor::HistoryReplayRequest request, bool re
         {
             SceneDocument current;
 
-            if(!CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-                owner->m_runtime->GetObjectMapping(), current, &error) ||
+            if(!owner->m_runtime->CaptureLiveDocument(current, &error) ||
                 request.hierarchy->before.id != current.id || request.hierarchy->after.id != current.id ||
                 !SceneHierarchy::SameObjects(request.hierarchy->before, current) ||
                 !ValidateSceneDocument(request.hierarchy->after, &error))
@@ -138,11 +155,16 @@ bool Engine::BeginEditorMembershipDeletion(const SceneObjectMetadata& target,std
             return false;
         }
 
+        // ECS phase 6 (6b): in place on the stable slots when eligible; the membership path otherwise.
+        if(DeleteObjectInPlace(*owner, target))
+        {
+            return true;
+        }
+
         Editor::HistoryReplayRequest request;
         request.hierarchy.emplace();
 
-        if(!CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-            owner->m_runtime->GetObjectMapping(), request.hierarchy->before, &error) ||
+        if(!owner->m_runtime->CaptureLiveDocument(request.hierarchy->before, &error) ||
             !SceneHierarchy::DeleteSubtree(request.hierarchy->before, target.objectID, request.hierarchy->after, error))
         {
             return false;
@@ -188,6 +210,924 @@ bool Engine::BeginEditorMembershipDeletion(const SceneObjectMetadata& target,std
     }
 }
 
+bool Engine::DeleteObjectInPlace(FileBackedDemoScene& owner, const SceneObjectMetadata& target)
+{
+    // Not while anything else is staged or pending (the membership path's own conditions, plus history replay).
+    if(m_pendingEditorMembership || m_pendingSceneObjectCreation || m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration ||
+        m_pendingMaterialAssignment || m_pendingEditorSceneOperation || m_demoSceneManager.HasPendingSceneChange() ||
+        m_editor.HasPendingSceneHistoryOperation() || owner.IsArchiveActivation() || owner.GetCompositeWorld())
+    {
+        return false;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    auto& runtime = *owner.m_runtime;
+    // ECS phase 8: the registry's entities in document order and their Parent links (no whole live document); each removed
+    // object is extracted alone.
+    const SceneEcsShadow* shadow = runtime.GetEcsShadow();
+    const std::vector<Ecs::Entity> ordered = runtime.AuthoredEntitiesInOrder();
+
+    if(!shadow || ordered.empty())
+    {
+        return false;
+    }
+
+    const Ecs::Registry& registry = shadow->Registry();
+    const Ecs::Entity targetEntity = shadow->FindEntity(target.objectID);
+
+    if(targetEntity == Ecs::NullEntity)
+    {
+        return false;
+    }
+
+    // The subtree (a parent precedes its descendants in the history record, as DeleteSubtree keeps them: document order).
+    std::unordered_set<std::uint32_t> subtree{targetEntity.index};
+
+    for(bool grown = true; grown;)
+    {
+        grown = false;
+
+        for(const Ecs::Entity entity : ordered)
+        {
+            const SceneEcs::Parent* parent = registry.TryGet<SceneEcs::Parent>(entity);
+
+            if(parent && subtree.contains(parent->entity.index) && subtree.insert(entity.index).second)
+            {
+                grown = true;
+            }
+        }
+    }
+
+    SceneStructureDelta delta;
+    delta.beforeCount = ordered.size();
+    delta.afterCount = ordered.size() - subtree.size();
+    std::vector<std::string> ids;
+
+    // Each removed object as it is now: its live authored transform (Editor transform edits move the scene first and reach the
+    // document when captured), as the whole edit's capture records it.
+    const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
+    const auto& renderObjects = owner.GetScene().GetSlots();
+
+    for(std::size_t index = 0; index < ordered.size(); ++index)
+    {
+        if(subtree.contains(ordered[index].index))
+        {
+            std::optional<SceneObjectDocument> removed = runtime.ExtractAuthoredObject(ordered[index]);
+
+            if(!removed)
+            {
+                return false;
+            }
+
+            const auto slot = mapping.find(removed->id);
+
+            if(slot != mapping.end() && slot->second < renderObjects.size())
+            {
+                removed->transform = renderObjects.GetLocalTransform(slot->second);
+            }
+
+            ids.push_back(removed->id);
+            delta.removed.push_back({index, std::move(*removed)});
+        }
+    }
+
+    const auto before = owner.GetObjectMetadata(m_editor.GetSelectedObject());
+    const auto selectionBefore = before ? std::optional<std::string>(before->objectID) : std::nullopt;
+    const auto selectionAfter = selectionBefore && std::find(ids.begin(), ids.end(), *selectionBefore) == ids.end() ?
+        selectionBefore : std::nullopt;
+    const auto operationID = m_editor.AllocateSceneHistoryOperationID();
+    const auto epoch = m_editor.GetSceneHistoryEpoch();
+    std::string error;
+
+    if(!m_editor.StageStructureHistory(std::move(delta), selectionBefore, selectionAfter, operationID, error))
+    {
+        return false;
+    }
+
+    if(!runtime.DeleteObjectsInPlace(m_renderer, ids, error))
+    {
+        // Not eligible: drop the staged entry; the membership path stages its own.
+        m_editor.CompleteObjectDeletionHistory(operationID, epoch, false, error);
+        return false;
+    }
+
+    m_renderedSceneStructureRevision = owner.GetScene().GetStructureRevision();
+    auto selection = selectionAfter ? owner.GetObjectMetadata(*selectionAfter) : std::nullopt;
+    m_editor.PublishRestoredObjectSelection(owner, std::move(selection), std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    m_editor.CompleteObjectDeletionHistory(operationID, epoch, true, {});
+    m_editor.OnSceneObjectDeletionCompleted(owner, target, true, {});
+    m_editor.SetSceneOperationPending(false);
+    m_lastInPlaceStructureEditMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return true;
+}
+
+bool Engine::CreateObjectInPlace(FileBackedDemoScene& owner, const std::filesystem::path& project, std::uint64_t historyEpoch,
+    const PrepareCreatedObject& prepareObject)
+{
+    const auto started = std::chrono::steady_clock::now();
+    auto& runtime = *owner.m_runtime;
+    // ECS phase 8: the object is prepared against the scene's header alone (no object list), then its identity is resolved against
+    // the registry as the preparation resolves it against a document: a taken name gets the next free " (n)" suffix, the new id
+    // must be unused, a new Camera is Main only when no Camera is. Transforms are not read.
+    const SceneEcsShadow* shadow = runtime.GetEcsShadow();
+    const auto settings = runtime.GetSceneSettings();
+
+    if(!shadow || !runtime.IsEcsRegistryCurrent() || !settings)
+    {
+        return false;
+    }
+
+    SceneDocument document = *settings;
+    document.objects.clear();
+    SceneObjectDocument object;
+    std::string error;
+
+    if(!prepareObject(project, document, object, error) || !object.parentID.empty() || shadow->FindEntity(object.id) != Ecs::NullEntity)
+    {
+        return false;
+    }
+
+    {
+        Ecs::Registry& registry = const_cast<Ecs::Registry&>(shadow->Registry());
+        // The names that could collide: the object's own, and any " (n)" form of its base (a superset is harmless).
+        std::string base = object.name;
+
+        if(const auto open = base.rfind('('); open != std::string::npos && !base.empty() && base.back() == ')')
+        {
+            base.resize(open);
+
+            while(!base.empty() && base.back() == ' ')
+            {
+                base.pop_back();
+            }
+        }
+
+        bool taken = false;
+        std::unordered_set<std::string> similar;
+        registry.Each<SceneEcs::EntityGuid>([&](Ecs::Entity entity, const SceneEcs::EntityGuid&)
+        {
+            if(const SceneEcs::Name* name = registry.TryGet<SceneEcs::Name>(entity); name && name->value.starts_with(base))
+            {
+                taken = taken || name->value == object.name;
+                similar.insert(name->value);
+            }
+        });
+
+        if(taken)
+        {
+            object.name = SceneHierarchy::DuplicateName(object.name, similar);
+        }
+
+        if(object.camera)
+        {
+            bool mainExists = false;
+            registry.Each<CameraComponent>([&](Ecs::Entity, const CameraComponent& camera) { mainExists = mainExists || camera.main; });
+            object.camera->main = !mainExists;
+        }
+
+        SceneEcsShadow::CountRegistryRead();
+    }
+
+    // Presented as the membership path resolves it (the catalog's default material, no mesh).
+    ResolvedSceneObject resolved;
+
+    if(!object.meshReference.empty() || !owner.m_assets.PrepareEditorObject(object, resolved, &error))
+    {
+        return false;
+    }
+
+    SceneStructureDelta delta;
+    // The document's object count is the registry's authored count (the prepared document holds no objects).
+    const std::size_t authoredCount = shadow->AuthoredCount();
+    delta.beforeCount = authoredCount;
+    delta.afterCount = authoredCount + 1;
+    delta.added.push_back({authoredCount, object});
+    const auto previous = owner.GetObjectMetadata(m_editor.GetSelectedObject());
+    const auto selectionBefore = previous ? std::optional<std::string>{previous->objectID} : std::nullopt;
+    const auto operationID = m_editor.AllocateSceneHistoryOperationID();
+
+    if(!m_editor.StageStructureHistory(std::move(delta), selectionBefore, object.id, operationID, error))
+    {
+        return false;
+    }
+
+    if(!runtime.CreateObjectInPlace(m_renderer, object, resolved.renderObject, error))
+    {
+        m_editor.CompleteObjectDeletionHistory(operationID, historyEpoch, false, error);
+        return false;
+    }
+
+    m_renderedSceneStructureRevision = owner.GetScene().GetStructureRevision();
+    auto selection = owner.GetObjectMetadata(object.id);
+    m_editor.PublishRestoredObjectSelection(owner, std::move(selection), std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    m_editor.CompleteObjectDeletionHistory(operationID, historyEpoch, true, {});
+    m_editor.SetSceneOperationPending(false);
+    m_lastInPlaceStructureEditMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return true;
+}
+
+bool Engine::ReplayRemovalInPlace(IDemoScene& scene, const Editor::HistoryReplayRequest& request)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
+
+    if(!owner || !owner->m_runtime || !request.delta || request.deltaStamp != Editor::CaptureDeltaStamp(scene) || m_pendingEditorMembership || m_pendingSceneObjectCreation ||
+        m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
+        m_pendingEditorSceneOperation || m_demoSceneManager.HasPendingSceneChange() || owner->IsArchiveActivation() ||
+        owner->GetCompositeWorld() || !m_editor.MatchesPendingHistoryReplay(request.identity))
+    {
+        return false;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    auto& runtime = *owner->m_runtime;
+    const SceneStructureDelta& delta = *request.delta;
+    const auto& leaving = request.deltaRedo ? delta.removed : delta.added;
+    const std::size_t fromCount = request.deltaRedo ? delta.beforeCount : delta.afterCount;
+    // ECS phase 8: the registry's entities in document order; each leaving object is extracted alone (no whole live document).
+    const std::vector<Ecs::Entity> ordered = runtime.AuthoredEntitiesInOrder();
+    const auto& objects = owner->GetScene().GetSlots();
+    const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
+
+    if(ordered.size() != fromCount || leaving.empty())
+    {
+        return false;
+    }
+
+    // Exactly where and what the edit recorded (transforms as presented now, as the whole edit's capture reads them).
+    std::vector<std::string> ids;
+
+    for(const SceneStructureDelta::PlacedObject& placed : leaving)
+    {
+        const std::optional<SceneObjectDocument> found = placed.index < ordered.size() ?
+            runtime.ExtractAuthoredObject(ordered[placed.index]) : std::nullopt;
+
+        if(!found || found->id != placed.object.id)
+        {
+            return false;
+        }
+
+        SceneObjectDocument current = *found;
+        const auto slot = mapping.find(current.id);
+
+        if(slot == mapping.end() || slot->second >= objects.size())
+        {
+            return false;
+        }
+
+        current.transform = objects.GetLocalTransform(slot->second);
+
+        if(!SceneObjectDocumentsEqual(current, placed.object))
+        {
+            return false;
+        }
+
+        ids.push_back(current.id);
+    }
+
+    std::string error;
+
+    if(!runtime.DeleteObjectsInPlace(m_renderer, ids, error))
+    {
+        return false;
+    }
+
+    m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    auto selection = request.identity.selectionID ? owner->GetObjectMetadata(*request.identity.selectionID) : std::nullopt;
+    m_editor.PublishRestoredObjectSelection(*owner, std::move(selection), std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    m_editor.CompleteSceneHistoryReplay(request.identity, true, {});
+    m_editor.SetSceneOperationPending(false);
+    m_lastInPlaceStructureEditMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    return true;
+}
+
+bool Engine::CommitInsertionInPlace(FileBackedDemoScene& owner, std::span<const SceneStructureDelta::PlacedObject> arriving,
+    const char* action)
+{
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<RenderObjectID> pending;
+    std::string error;
+    const bool meshes = std::any_of(arriving.begin(), arriving.end(),
+        [](const SceneStructureDelta::PlacedObject& placed) { return !placed.object.meshReference.empty(); });
+
+    // A pending mesh is made resident by the automatic residency path; without it (a synchronous activation) the membership path
+    // runs.
+    if(meshes && !(m_automaticMeshResidency.enabled && m_automaticMeshResidency.runtimeIdentity == owner.GetRuntimeIdentity()))
+    {
+        error = "no automatic mesh residency in this activation";
+    }
+    else if(owner.m_runtime->InsertObjectsInPlace(m_renderer, owner.m_assets, arriving, pending, error))
+    {
+        m_renderedSceneStructureRevision = owner.GetScene().GetStructureRevision();
+        ScheduleInsertedMeshes(owner, pending);
+        m_lastInPlaceStructureEditMilliseconds =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        return true;
+    }
+
+    ++m_inPlaceStructureFallbacks;
+    Log::Info(std::string("In-place ") + action + " fell back to the membership path (" + std::to_string(m_inPlaceStructureFallbacks) +
+        " so far): " + error);
+    return false;
+}
+
+bool Engine::LoadCompositeLevel(std::size_t levelIndex, const CompositeWorldSource* source, std::string& error)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!owner || !owner->GetCompositeWorld() || IsEditorGameOwningSimulation() || m_pendingEditorMembership ||
+        m_pendingSceneObjectCreation || m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
+        m_pendingEditorSceneOperation || m_demoSceneManager.HasPendingSceneChange())
+    {
+        error = "A Local Level loads only into an open World at an idle editing boundary.";
+        return false;
+    }
+
+    CancelMeshResidencyAcceptance();
+    std::vector<RenderObjectID> pending;
+
+    if(!owner->LoadCompositeLevel(m_renderer, levelIndex, source, pending, error))
+    {
+        return false;
+    }
+
+    m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    EnsureLevelMeshResidency(*owner);
+    ScheduleInsertedMeshes(*owner, pending);
+    m_levelCommitLog.Record({m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id, true,
+        source ? LevelDigest(source->bytes) : 0, LevelStateDigest(*owner)});
+    return true;
+}
+
+bool Engine::UnloadCompositeLevel(std::size_t levelIndex, std::string& error)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!owner || !owner->GetCompositeWorld() || IsEditorGameOwningSimulation() || m_pendingEditorMembership ||
+        m_pendingSceneObjectCreation || m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
+        m_pendingEditorSceneOperation || m_demoSceneManager.HasPendingSceneChange())
+    {
+        error = "A Local Level unloads only from an open World at an idle editing boundary.";
+        return false;
+    }
+
+    CancelMeshResidencyAcceptance();
+
+    if(!owner->UnloadCompositeLevel(m_renderer, levelIndex, error))
+    {
+        return false;
+    }
+
+    m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    m_editor.PublishRestoredObjectSelection(*owner, std::nullopt, std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    m_levelCommitLog.Record({m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id, false, 0,
+        LevelStateDigest(*owner)});
+
+    // ECS phase 9 (9e-9): a batch-committed level unloaded whole leaves the World's counts too.
+    if(const auto manifest = m_levelManifests.find(levelIndex); manifest != m_levelManifests.end())
+    {
+        manifest->second.SubtractFrom(m_levelAssetReferences);
+        m_levelManifests.erase(manifest);
+    }
+
+    std::erase_if(m_levelRevealWaits, [&](const RevealWait& wait) { return wait.levelIndex == levelIndex; });
+    AuditLevelReferences(*owner);
+    m_renderer.EvaluateRayTracingRegistryCompaction(owner->GetScene());
+    return true;
+}
+
+void Engine::EnsureLevelMeshResidency(FileBackedDemoScene& owner)
+{
+    if(m_automaticMeshResidency.enabled && m_automaticMeshResidency.runtimeIdentity == owner.GetRuntimeIdentity())
+    {
+        return;
+    }
+
+    m_levelResidencyRuntime = owner.GetRuntimeIdentity();
+    StartAutomaticMeshResidency();
+}
+
+void Engine::SetLevelLoaderMode(LevelLoader::Mode mode, std::size_t workers)
+{
+    m_stagedLevels.clear();
+    m_levelLoader = std::make_unique<LevelLoader>(mode, workers);
+}
+
+bool Engine::RequestCompositeLevelLoad(std::size_t levelIndex, std::string& error)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    const CompositeWorld* composite = owner ? owner->GetCompositeWorld() : nullptr;
+
+    if(!composite || levelIndex >= composite->levels.size() || composite->loaded[levelIndex])
+    {
+        error = "Only an unloaded Local Level of the open World can be requested.";
+        return false;
+    }
+
+    if(!m_levelLoader)
+    {
+        SetLevelLoaderMode(LevelLoader::Mode::Threaded);
+    }
+
+    // The request carries copies only (the worker reads the member's file itself).
+    LevelStageRequest request;
+    request.levelIndex = levelIndex;
+    request.levelID = composite->levels[levelIndex].id;
+    request.worldID = composite->worldID;
+    request.placement = composite->worldSource.document.members[levelIndex].placement;
+    request.projectRoot = owner->GetProjectRoot();
+    request.relativePath = composite->localSources[levelIndex].relativePath;
+    request.policies = owner->m_runtime->GetLevelTable().GetWorldPolicies();
+    QueueLevelEvent(LevelEventType::Loading, request.levelID);
+    m_levelRequestFrames[levelIndex] = m_levelEventFrame;
+    m_levelLoader->Submit(std::move(request));
+    return true;
+}
+
+void Engine::AdvanceLevelLoads()
+{
+    // ECS phase 9 (9f): unloads and reveals run without a loader too (it is created by the first load request).
+
+    // ECS phase 9 (9e-9): last frame's lifecycle events delivered at the start of this one.
+    ++m_levelEventFrame;
+    m_deliveredLevelEvents.insert(m_deliveredLevelEvents.end(), m_queuedLevelEvents.begin(), m_queuedLevelEvents.end());
+    m_queuedLevelEvents.clear();
+
+    if(m_deliveredLevelEvents.size() > 1024)
+    {
+        m_deliveredLevelEvents.erase(m_deliveredLevelEvents.begin(), m_deliveredLevelEvents.end() - 1024);
+    }
+
+    std::vector<StagedLevel> completed;
+
+    if(m_levelLoader)
+    {
+        m_levelLoader->Poll(completed);
+    }
+
+    for(StagedLevel& staged : completed)
+    {
+        m_stagedLevels.push_back(std::move(staged));
+    }
+
+    // In request order, one level at a time, at an idle editing boundary. ECS phase 9 (9e-7): a level commits in frame-budgeted
+    // batches, one a frame, until its last lands; 9e-8: an unload too (requested unloads first).
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    const bool streaming = owner && owner->m_runtime && owner->m_runtime->IsLevelStreaming();
+    // ECS phase 9 (9f): during Game Play (the Editor's or a runtime session's) only on the runtime streaming path
+    // (SetPlayLevelStreaming).
+    const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
+    const bool playStreaming = playing && PlayStreamingActive();
+
+    if(owner && owner->m_runtime && owner->GetCompositeWorld())
+    {
+        // D1: the level set the session's Stop returns to, taken on the session's first frame (before any Play-time change).
+        if(playing && !m_prePlayLoadedLevels)
+        {
+            m_prePlayLoadedLevels = owner->GetCompositeWorld()->loaded;
+        }
+
+        // D1: back to the pre-Play level set once Play has stopped.
+        if(!playing && m_prePlayLoadedLevels)
+        {
+            RestorePrePlayLevels(*owner);
+        }
+
+        if(!playing || playStreaming)
+        {
+            AdvanceLevelReveals(*owner);
+        }
+    }
+
+    if(owner && owner->m_runtime)
+    {
+        owner->m_runtime->SetPlayLevelStreaming(playStreaming);
+    }
+
+    if(!owner || !owner->GetCompositeWorld() || (playing && !playStreaming) || m_demoSceneManager.HasPendingSceneChange() ||
+        (!streaming && ((m_stagedLevels.empty() && m_pendingLevelUnloads.empty()) || m_pendingEditorMembership ||
+        m_pendingSceneObjectCreation || m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
+        m_pendingEditorSceneOperation)))
+    {
+        return;
+    }
+
+    std::string error;
+
+    if(!streaming && !m_pendingLevelUnloads.empty())
+    {
+        const std::size_t levelIndex = m_pendingLevelUnloads.front();
+        m_pendingLevelUnloads.pop_front();
+
+        if(!owner->BeginCompositeLevelUnload(levelIndex, error))
+        {
+            Log::Warning("Local Level " + std::to_string(levelIndex) + " was not unloaded: " + error);
+            return;
+        }
+
+        m_unloadingLevelRecord = LevelCommitRecord{m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id,
+            false, 0, 0};
+
+        // 9f: during Play the level first leaves the simulation (bodies disabled, scripts paused); EntityRefs to its objects resolve
+        // empty once they are removed.
+        if(playStreaming)
+        {
+            std::string disableError;
+            QueueLevelEvent(LevelEventType::Deactivating, m_unloadingLevelRecord->levelID);
+
+            if(!m_gameRuntime.SetLevelEnabled(*owner->m_runtime, static_cast<std::uint32_t>(levelIndex + 1), false, disableError))
+            {
+                Log::Warning("Local Level " + m_unloadingLevelRecord->levelID + " could not leave the simulation: " + disableError);
+            }
+
+            Log::Warning("Local Level '" + owner->GetCompositeWorld()->levels[levelIndex].name +
+                "' unloads during Play: references to its objects resolve empty.");
+            ++m_playLevelUnloadWarnings;
+        }
+        QueueLevelEvent(LevelEventType::Hidden, m_unloadingLevelRecord->levelID);
+        QueueLevelEvent(LevelEventType::Unloading, m_unloadingLevelRecord->levelID);
+        std::erase_if(m_levelRevealWaits, [&](const RevealWait& wait) { return wait.levelIndex == levelIndex; });
+        m_levelCommitWaitFrames = 0;
+        m_editor.PublishRestoredObjectSelection(*owner, std::nullopt, std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    }
+    else if(!streaming)
+    {
+        // 9f: during Play a staged level commits no earlier than PlayCommitDelayFrames after its request.
+        if(playStreaming)
+        {
+            const auto requested = m_levelRequestFrames.find(m_stagedLevels.front().levelIndex);
+
+            if(requested != m_levelRequestFrames.end() && m_levelEventFrame < requested->second + PlayCommitDelayFrames)
+            {
+                return;
+            }
+        }
+
+        StagedLevel staged = std::move(m_stagedLevels.front());
+        m_stagedLevels.pop_front();
+
+        if(!owner->BeginStagedLevelCommit(staged, error))
+        {
+            Log::Warning("Staged Local Level " + staged.levelID + " was not committed: " + error);
+            QueueLevelEvent(LevelEventType::Failed, staged.levelID);
+            return;
+        }
+
+        m_committingLevelRecord = LevelCommitRecord{staged.sequence, staged.levelID, true, staged.contentHash, 0};
+        m_levelCommitWaitFrames = 0;
+        m_committingManifest = std::make_pair(staged.levelIndex, staged.manifest);
+    }
+
+    // A batch waits (up to four frames) for an outstanding mesh residency candidate rather than discarding it.
+    if(m_meshResidencyPublication.HasCandidate() && ++m_levelCommitWaitFrames < 4)
+    {
+        return;
+    }
+
+    m_levelCommitWaitFrames = 0;
+    CancelMeshResidencyAcceptance();
+
+    if(owner->m_runtime->IsLevelUnloading())
+    {
+        // 9f: during Play each batch's scripts and bodies leave the session before the deletion, the association after it.
+        std::string sessionError;
+        const auto beforeDelete = [&](std::span<const std::string> ids)
+        {
+            return !playStreaming || m_gameRuntime.OnLevelObjectsRemoving(*owner->m_runtime, ids, sessionError);
+        };
+        const auto unloaded = owner->AdvanceCompositeLevelUnload(m_renderer, LevelCommitBudgetNs(), error, beforeDelete);
+        m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+
+        if(playStreaming && unloaded != FileSceneRuntime::LevelCommitStep::Failed &&
+            !m_gameRuntime.OnLevelObjectsRemoved(*owner->m_runtime, m_renderer, owner->m_runtime->GetLastLevelUnloadBatch(), sessionError))
+        {
+            m_lastLevelStreamError = "unload session: " + sessionError;
+            Log::Error("A Play-time level unload left the session inconsistent; stopping Game Play: " + sessionError);
+            m_gameStopping = !m_gameRuntime.Stop(*owner->m_runtime, m_renderer);
+        }
+
+        if(!sessionError.empty() && error.empty())
+        {
+            error = sessionError;
+        }
+
+        if(unloaded == FileSceneRuntime::LevelCommitStep::Failed)
+        {
+            m_lastLevelStreamError = "unload: " + error;
+            Log::Warning("Local Level " + (m_unloadingLevelRecord ? m_unloadingLevelRecord->levelID : std::string()) +
+                " was not unloaded: " + error);
+
+            if(m_unloadingLevelRecord)
+            {
+                QueueLevelEvent(LevelEventType::Failed, m_unloadingLevelRecord->levelID);
+            }
+
+            m_unloadingLevelRecord.reset();
+        }
+        else if(unloaded == FileSceneRuntime::LevelCommitStep::Done && m_unloadingLevelRecord)
+        {
+            m_unloadingLevelRecord->stateDigest = LevelStateDigest(*owner);
+            QueueLevelEvent(LevelEventType::Unloaded, m_unloadingLevelRecord->levelID);
+
+            // The level's manifest leaves the World's counts.
+            for(auto manifest = m_levelManifests.begin(); manifest != m_levelManifests.end(); ++manifest)
+            {
+                if(manifest->first < owner->GetCompositeWorld()->levels.size() &&
+                    owner->GetCompositeWorld()->levels[manifest->first].id == m_unloadingLevelRecord->levelID)
+                {
+                    manifest->second.SubtractFrom(m_levelAssetReferences);
+                    m_levelManifests.erase(manifest);
+                    break;
+                }
+            }
+
+            AuditLevelReferences(*owner);
+            m_levelCommitLog.Record(std::move(*m_unloadingLevelRecord));
+            m_unloadingLevelRecord.reset();
+        }
+
+        // ECS phase 9 (9e-8): an unloaded level's BLASes are dead entries; past the threshold the next residency candidate (the
+        // next load's first, for one) is a whole build over the compacted registry.
+        if(unloaded == FileSceneRuntime::LevelCommitStep::Done)
+        {
+            m_renderer.EvaluateRayTracingRegistryCompaction(owner->GetScene());
+        }
+
+        return;
+    }
+
+    std::vector<RenderObjectID> pending;
+    const auto step = owner->AdvanceStagedLevelCommit(m_renderer, LevelCommitBudgetNs(), pending, error);
+
+    // 9f: during Play the batch's objects join the session: bodies disabled, scripts constructed with OnStart deferred.
+    if(playStreaming && step != FileSceneRuntime::LevelCommitStep::Failed && m_committingLevelRecord)
+    {
+        std::string sessionError;
+        const auto levelIndex = static_cast<std::uint32_t>(m_committingManifest ? m_committingManifest->first + 1 : 0);
+
+        if(!m_gameRuntime.OnLevelObjectsInserted(*owner->m_runtime, m_renderer, levelIndex, owner->m_runtime->GetLastLevelCommitBatch(),
+            sessionError))
+        {
+            m_lastLevelStreamError = "commit: " + sessionError;
+            Log::Error("A Play-time level commit could not join the session; stopping Game Play: " + sessionError);
+            m_gameStopping = !m_gameRuntime.Stop(*owner->m_runtime, m_renderer);
+        }
+    }
+
+    if(step == FileSceneRuntime::LevelCommitStep::Failed)
+    {
+        Log::Warning("Staged Local Level " + (m_committingLevelRecord ? m_committingLevelRecord->levelID : std::string()) +
+            " was not committed: " + error);
+
+        if(m_committingLevelRecord)
+        {
+            QueueLevelEvent(LevelEventType::Failed, m_committingLevelRecord->levelID);
+        }
+
+        m_committingLevelRecord.reset();
+        m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+        return;
+    }
+
+    m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    EnsureLevelMeshResidency(*owner);
+    ScheduleInsertedMeshes(*owner, pending);
+
+    if(step == FileSceneRuntime::LevelCommitStep::Done && m_committingLevelRecord)
+    {
+        m_committingLevelRecord->stateDigest = LevelStateDigest(*owner);
+        QueueLevelEvent(LevelEventType::Committed, m_committingLevelRecord->levelID);
+
+        // The level's manifest joins the World's counts; its reveal waits for its gate.
+        if(m_committingManifest)
+        {
+            m_committingManifest->second.AddTo(m_levelAssetReferences);
+            m_levelRevealWaits.push_back({m_committingManifest->first, 0});
+            m_levelManifests[m_committingManifest->first] = std::move(m_committingManifest->second);
+            m_committingManifest.reset();
+        }
+
+        AuditLevelReferences(*owner);
+        m_levelCommitLog.Record(std::move(*m_committingLevelRecord));
+        m_committingLevelRecord.reset();
+    }
+}
+
+void Engine::QueueLevelEvent(LevelEventType type, const std::string& levelID)
+{
+    m_queuedLevelEvents.push_back({type, levelID, m_levelEventFrame});
+}
+
+void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
+{
+    // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them), or the wait budget
+    // spent (a mesh that cannot load does not hold its level hidden); its lights reach the extract with the reveal.
+    for(auto wait = m_levelRevealWaits.begin(); wait != m_levelRevealWaits.end();)
+    {
+        const std::size_t row = wait->levelIndex + 1;
+        ++wait->frames;
+        // 9f: during Play the level activates a fixed number of frames after its last batch (the activation frame does not follow
+        // residency timing); its bodies are enabled and its scripts start before the reveal.
+        const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
+        const bool ready = playing ? wait->frames >= PlayActivationDelayFrames :
+            owner.m_runtime->AreLevelMeshesResident(row) || wait->frames >= LevelRevealWaitFrames;
+
+        if(ready)
+        {
+            std::string enableError;
+
+            if(playing && !m_gameRuntime.SetLevelEnabled(*owner.m_runtime, static_cast<std::uint32_t>(row), true, enableError))
+            {
+                Log::Warning("Local Level " + owner.GetCompositeWorld()->levels[wait->levelIndex].id + " could not join the simulation: " +
+                    enableError);
+            }
+            else if(playing)
+            {
+                QueueLevelEvent(LevelEventType::Activated, owner.GetCompositeWorld()->levels[wait->levelIndex].id);
+            }
+
+            if(owner.m_runtime->RevealLevel(row))
+            {
+                QueueLevelEvent(LevelEventType::Revealed, owner.GetCompositeWorld()->levels[wait->levelIndex].id);
+            }
+
+            wait = m_levelRevealWaits.erase(wait);
+        }
+        else
+        {
+            ++wait;
+        }
+    }
+}
+
+void Engine::AuditLevelReferences(const FileBackedDemoScene& owner) const
+{
+#ifndef NDEBUG
+    if(!SceneEcsShadow::CheckEnabled() || !owner.m_runtime || !owner.GetCompositeWorld())
+    {
+        return;
+    }
+
+    // The aggregate's mesh and material counts equal the batch-committed levels' registry recount (scripts are not in the registry
+    // recount; levels loaded whole are not in the aggregate).
+    std::map<std::string, std::uint32_t> recount;
+
+    for(const auto& [levelIndex, manifest] : m_levelManifests)
+    {
+        LevelManifest counted = owner.m_runtime->CountLevelReferences(levelIndex + 1);
+        counted.scripts = manifest.scripts;
+        counted.AddTo(recount);
+    }
+
+    if(recount != m_levelAssetReferences)
+    {
+        SceneEcsShadow::ReportFailure("AuditLevelReferences", "the World's level reference counts differ from the registry recount");
+    }
+#else
+    (void)owner;
+#endif
+}
+
+bool Engine::PlayStreamingActive() const noexcept
+{
+    return m_playLevelStreaming && m_gameRuntime.IsActive();
+}
+
+void Engine::RestorePrePlayLevels(FileBackedDemoScene& owner)
+{
+    // D1: after Stop the World returns to the levels loaded before Play (loads from their files, the saved state).
+    const auto before = std::move(*m_prePlayLoadedLevels);
+    m_prePlayLoadedLevels.reset();
+    const auto& loaded = owner.GetCompositeWorld()->loaded;
+    std::string error;
+
+    for(std::size_t level = 0; level < loaded.size() && level < before.size(); ++level)
+    {
+        if(loaded[level] && !before[level] && !RequestCompositeLevelUnload(level, error))
+        {
+            Log::Warning("A Local Level loaded during Play could not be unloaded after Stop: " + error);
+        }
+        else if(!loaded[level] && before[level] && !RequestCompositeLevelLoad(level, error))
+        {
+            Log::Warning("A Local Level unloaded during Play could not be loaded again after Stop: " + error);
+        }
+    }
+}
+
+bool Engine::RequestCompositeLevelUnload(std::size_t levelIndex, std::string& error)
+{
+    error.clear();
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!owner || !owner->GetCompositeWorld() || (IsEditorGameOwningSimulation() && !PlayStreamingActive()) ||
+        !owner->CanUnloadCompositeLevel(levelIndex, error) ||
+        std::find(m_pendingLevelUnloads.begin(), m_pendingLevelUnloads.end(), levelIndex) != m_pendingLevelUnloads.end())
+    {
+        if(error.empty())
+        {
+            error = "A Local Level unloads only from an open World, outside Game Play, once.";
+        }
+
+        return false;
+    }
+
+    m_pendingLevelUnloads.push_back(levelIndex);
+    return true;
+}
+
+bool Engine::CancelLevelCommit(std::string& error)
+{
+    error.clear();
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!owner || !owner->m_runtime || !owner->m_runtime->IsLevelCommitting())
+    {
+        return true;
+    }
+
+    m_committingLevelRecord.reset();
+    m_levelCommitWaitFrames = 0;
+    CancelMeshResidencyAcceptance();
+    const bool cancelled = owner->CancelStagedLevelCommit(m_renderer, error);
+    m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    return cancelled;
+}
+
+std::uint64_t Engine::LevelCommitBudgetNs() const
+{
+    static const std::uint64_t budget = []
+    {
+        const char* value = std::getenv("ENGINE_LEVEL_COMMIT_BUDGET_MS");
+        const double milliseconds = value && *value ? std::atof(value) : 2.0;
+        return static_cast<std::uint64_t>((std::max)(milliseconds, 0.0) * 1.0e6);
+    }();
+
+    return budget;
+}
+
+std::uint64_t Engine::LevelStateDigest(const FileBackedDemoScene& owner) const
+{
+    // The level rows (id, state) and the registry's entity count per level: the same commits in the same order give the same digest.
+    const SceneEcsShadow* shadow = owner.m_runtime->GetEcsShadow();
+    const SceneLevels::LevelTable& table = owner.m_runtime->GetLevelTable();
+    std::string text;
+
+    for(std::size_t level = 0; level < table.Size(); ++level)
+    {
+        text += table.Find(level)->id + ':' + SceneLevels::LevelStateName(table.Find(level)->state) + ':' +
+            std::to_string(shadow ? shadow->LevelEntityCount(level) : 0) + ';';
+    }
+
+    return LevelDigest(text);
+}
+
+void Engine::ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots)
+{
+    if(slots.empty())
+    {
+        return;
+    }
+
+    // The scan resumes at the first inserted slot (the structure changed), so the new objects are found at once.
+    auto& scheduler = m_automaticMeshResidency;
+    scheduler.structureRevision = owner.GetScene().GetStructureRevision();
+    // ECS phase 9 (9d-4): an unsettled scan keeps its earlier cursor (a canceled batch's entries went back to the scan there).
+    const RenderObjectID first = *std::min_element(slots.begin(), slots.end());
+    scheduler.cursor = scheduler.settled ? first : (std::min)(scheduler.cursor, first);
+    scheduler.settled = false;
+    scheduler.retryAfter = std::chrono::steady_clock::now();
+    m_residencyPublicationHoldUntil = m_renderer.GetFrameSerial() + 2;
+}
+
+bool Engine::ReplayInsertionInPlace(IDemoScene& scene, const Editor::HistoryReplayRequest& request)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
+
+    if(!owner || !owner->m_runtime || !request.delta || request.deltaStamp != Editor::CaptureDeltaStamp(scene) || m_pendingEditorMembership || m_pendingSceneObjectCreation ||
+        m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
+        m_pendingEditorSceneOperation || m_demoSceneManager.HasPendingSceneChange() || owner->IsArchiveActivation() ||
+        owner->GetCompositeWorld() || !m_editor.MatchesPendingHistoryReplay(request.identity))
+    {
+        return false;
+    }
+
+    const SceneStructureDelta& delta = *request.delta;
+    const auto& arriving = request.deltaRedo ? delta.added : delta.removed;
+    const std::size_t fromCount = request.deltaRedo ? delta.beforeCount : delta.afterCount;
+
+    // ECS phase 8 (8k-3c): the authored entity count is the document's object count.
+    if(!owner->m_runtime->GetEcsShadow() || owner->m_runtime->GetEcsShadow()->AuthoredCount() != fromCount || arriving.empty() ||
+        !CommitInsertionInPlace(*owner, arriving, request.deltaRedo ? "redo" : "undo"))
+    {
+        return false;
+    }
+
+    auto selection = request.identity.selectionID ? owner->GetObjectMetadata(*request.identity.selectionID) : std::nullopt;
+    m_editor.PublishRestoredObjectSelection(*owner, std::move(selection), std::string(m_demoSceneManager.GetActiveSceneName()), false);
+    m_editor.CompleteSceneHistoryReplay(request.identity, true, {});
+    m_editor.SetSceneOperationPending(false);
+    return true;
+}
+
 void Engine::CancelEditorMembership(const std::string& error)
 {
     m_editorMembership.Cancel();
@@ -221,8 +1161,7 @@ bool Engine::AdvanceEditorMembership()
                     SceneDocument current;
                     std::string error;
 
-                    if(!CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-                        owner->m_runtime->GetObjectMapping(), current, &error) ||
+                    if(!owner->m_runtime->CaptureLiveDocument(current, &error) ||
                         !SceneHierarchy::SameObjects(operation.request.hierarchy->before, current))
                     {
                         return SceneMembershipPublication::Result{Status::Stale, "Hierarchy expected state changed."};
@@ -336,7 +1275,7 @@ bool Engine::BeginCameraObjectCreation(const Editor::CameraObjectCreationRequest
     const auto prepareCamera = [this](const std::filesystem::path&, const SceneDocument& document,
         SceneObjectDocument& object, std::string&)
     {
-        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetScene().GetCamera();
+        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareCameraObject(document, view.GetPosition(), view.GetTarget());
         return true;
     };
@@ -350,7 +1289,7 @@ bool Engine::BeginLightObjectCreation(const Editor::LightObjectCreationRequest& 
     const auto prepareLight = [this, type = intent.type](const std::filesystem::path&, const SceneDocument& document,
         SceneObjectDocument& object, std::string&)
     {
-        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetScene().GetCamera();
+        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareLightObject(document, type, view.GetPosition(), view.GetTarget());
         return true;
     };
@@ -364,7 +1303,7 @@ bool Engine::BeginProbeVolumeObjectCreation(const Editor::ProbeVolumeObjectCreat
     const auto prepareProbeVolume = [this](const std::filesystem::path&, const SceneDocument& document,
         SceneObjectDocument& object, std::string&)
     {
-        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetScene().GetCamera();
+        const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareProbeVolumeObject(document, view.GetPosition());
         return true;
     };
@@ -398,9 +1337,14 @@ bool Engine::BeginObjectCreation(std::uint64_t runtimeIdentity, std::uint64_t hi
             error = std::string(operationName) + " creation belongs to a stale scene history session.";
             return false;
         }
+        // ECS phase 6 (6b): a mesh-less root object goes in place into a retired slot when it can.
+        if(CreateObjectInPlace(*owner, project, historyEpoch, prepareObject))
+        {
+            return true;
+        }
+
         SceneDocument document;
-        if(!CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-            owner->m_runtime->GetObjectMapping(), document, &error)) return false;
+        if(!owner->m_runtime->CaptureLiveDocument(document, &error)) return false;
 
         // The new object is appended, so existing scene and render-object indices are unchanged.
         Editor::HistoryReplayRequest request;

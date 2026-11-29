@@ -45,6 +45,10 @@ CreateSceneDocumentResult CreateSceneDocument(
 bool ParseSceneDocument(std::string_view bytes, SceneDocument& document, std::string* errorMessage = nullptr,
     std::uint64_t* storedSchemaVersion = nullptr);
 bool SerializeSceneDocument(const SceneDocument& document, std::string& bytes, std::string* errorMessage = nullptr);
+// ECS phase 8 (8e): the scene-level fields only (identity, kind, name, owning World, members, settings), parsed and validated as
+// ParseSceneDocument does but with no objects (the "objects" array is skipped without building it). For readers that need a
+// scene's header, such as the project-wide World membership check.
+bool ParseSceneHeader(std::string_view bytes, SceneDocument& header, std::string* errorMessage = nullptr);
 
 // Strict, bounded authoring input: rejects unknown elements instead of dropping them.
 bool LoadSceneDocumentForCooking(const std::filesystem::path& path, SceneDocument& document, size_t maxBytes, std::string* errorMessage = nullptr);

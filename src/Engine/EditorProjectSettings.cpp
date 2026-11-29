@@ -23,7 +23,11 @@ bool Engine::ResolveBuildStartupScene(BuildStartupScene& startup, std::string& e
     const auto configured = manifest ? manifest->GetStartupScene() : std::filesystem::path{};
 
     auto* active = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
-    const bool activeSceneSaved = active && !active->IsArchiveActivation() && !active->IsUnsaved();
+    // ECS phase 9 (9g-4): an open World is a composite with no scene path of its own; its file is the World document.
+    const CompositeWorld* activeWorld = active && !active->IsArchiveActivation() ? active->GetCompositeWorld() : nullptr;
+    const std::filesystem::path activeScenePath = activeWorld ? GetActiveProject().GetRoot() / activeWorld->worldRelativePath :
+        active ? active->GetScenePath() : std::filesystem::path{};
+    const bool activeSceneSaved = active && !active->IsArchiveActivation() && (activeWorld || !active->IsUnsaved());
 
     if(!configured.empty())
     {
@@ -51,7 +55,7 @@ bool Engine::ResolveBuildStartupScene(BuildStartupScene& startup, std::string& e
 
         std::string reason;
 
-        if(!ResolveEditorSceneLocation(active->GetScenePath(), true, startup.path, reason))
+        if(!ResolveEditorSceneLocation(activeScenePath, true, startup.path, reason))
         {
             error = "The active scene cannot be used as the game startup scene: " + reason;
             return false;
@@ -63,7 +67,7 @@ bool Engine::ResolveBuildStartupScene(BuildStartupScene& startup, std::string& e
         std::filesystem::path activePath;
         std::string ignored;
 
-        if(ResolveEditorSceneLocation(active->GetScenePath(), true, activePath, ignored) &&
+        if(ResolveEditorSceneLocation(activeScenePath, true, activePath, ignored) &&
             ProjectAssetRegistry::PathsEqual(activePath, startup.path))
         {
             startup.activeOwner = active;

@@ -3,8 +3,11 @@
 #include "Renderer/SkyAtmosphereModel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace
 {
@@ -245,6 +248,84 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
     return true;
 }
 
+std::uint64_t NextFrameLightingIdentity()
+{
+    static std::atomic<std::uint64_t> next{0};
+    return ++next;
+}
+
+bool PatchFrameLighting(const FrameLighting& base, const SceneLightingSnapshot& snapshot, FrameLighting& lighting)
+{
+    if(!ValidateSceneLightingSettings(snapshot.lightingSettings) ||
+        snapshot.additionalLights.size() + snapshot.removedLights.size() != base.table.lights.size() ||
+        base.table.lightCount != base.table.lights.size() || base.tableLightIDs.size() != base.table.lights.size() ||
+        (!snapshot.removedLights.empty() && !snapshot.patchedLights.empty()))
+    {
+        return false;
+    }
+
+    // 6b: removed Point and Spot records leave the table in place order; nothing else changes.
+    if(!snapshot.removedLights.empty())
+    {
+        for(const std::uint32_t index : snapshot.removedLights)
+        {
+            if(index >= base.table.lights.size() || base.table.lights[index].type == static_cast<std::uint32_t>(LightType::Directional))
+            {
+                return false;
+            }
+        }
+
+        FrameLighting candidate = base;
+
+        for(auto index = snapshot.removedLights.rbegin(); index != snapshot.removedLights.rend(); ++index)
+        {
+            candidate.table.lights.erase(candidate.table.lights.begin() + *index);
+            candidate.tableLightIDs.erase(candidate.tableLightIDs.begin() + *index);
+        }
+
+        candidate.table.lightCount = static_cast<std::uint32_t>(candidate.table.lights.size());
+        candidate.identity = NextFrameLightingIdentity();
+        candidate.patchedFromIdentity = base.identity;
+        candidate.patchedRecords.clear();
+        candidate.removedRecords = snapshot.removedLights;
+        lighting = std::move(candidate);
+        return true;
+    }
+
+    const double renderScale = Photometry::RenderScale(snapshot.lightingSettings.referenceEV100);
+    std::vector<GPULight> records;
+    records.reserve(snapshot.patchedLights.size());
+
+    for(const std::uint32_t index : snapshot.patchedLights)
+    {
+        const ResolvedSceneLight& light = snapshot.additionalLights[index];
+        GPULight record{};
+
+        if(index >= base.table.lights.size() || light.type == LightType::Directional ||
+            base.table.lights[index].type == static_cast<std::uint32_t>(LightType::Directional) || !PackLight(light, renderScale, record))
+        {
+            return false;
+        }
+
+        records.push_back(record);
+    }
+
+    FrameLighting candidate = base;
+
+    for(std::size_t entry = 0; entry < records.size(); ++entry)
+    {
+        candidate.table.lights[snapshot.patchedLights[entry]] = records[entry];
+    }
+
+    candidate.identity = NextFrameLightingIdentity();
+    candidate.patchedFromIdentity = base.identity;
+    candidate.patchedRecords = snapshot.patchedLights;
+    candidate.removedRecords.clear();
+
+    lighting = std::move(candidate);
+    return true;
+}
+
 namespace
 {
     // The largest channel's change relative to the larger of the two values' largest channel (0 when both are black).
@@ -292,17 +373,29 @@ namespace
 
     bool UniqueIDs(const std::vector<std::string>& ids)
     {
-        std::unordered_map<std::string, int> seen;
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(ids.size());
 
         for(const std::string& id : ids)
         {
-            if(id.empty() || !seen.emplace(id, 0).second)
+            if(id.empty() || !seen.emplace(id).second)
             {
                 return false;
             }
         }
 
         return true;
+    }
+
+    // UniqueIDs over a frame lighting's table IDs, remembered on it.
+    bool UniqueTableIDs(const FrameLighting& lighting)
+    {
+        if(lighting.idsUnique < 0)
+        {
+            lighting.idsUnique = UniqueIDs(lighting.tableLightIDs) ? 1 : 0;
+        }
+
+        return lighting.idsUnique == 1;
     }
 }
 
@@ -350,21 +443,35 @@ namespace
         const float black[3] = {0.0f, 0.0f, 0.0f};
         std::vector<bool> matched(previousCount, false);
 
+        // Matching by ID through an index (the IDs are unique when byID is set): the same match the pairwise search found,
+        // without its quadratic cost (8,192 lights: about 67 million string comparisons per frame with a changed light).
+        std::unordered_map<std::string_view, std::size_t> previousByID;
+
+        const bool sameOrder = byID && previous.tableLightIDs == current.tableLightIDs;
+
+        if(byID && !sameOrder)
+        {
+            previousByID.reserve(previousCount);
+
+            for(std::size_t candidate = 0; candidate < previousCount; ++candidate)
+            {
+                previousByID.emplace(previous.tableLightIDs[candidate], candidate);
+            }
+        }
+
         for(std::size_t index = 0; index < currentCount; ++index)
         {
             const GPULight& light = current.table.lights[index];
             std::size_t match = previousCount;
 
-            if(byID)
+            if(sameOrder)
             {
-                for(std::size_t candidate = 0; candidate < previousCount; ++candidate)
-                {
-                    if(previous.tableLightIDs[candidate] == current.tableLightIDs[index])
-                    {
-                        match = candidate;
-                        break;
-                    }
-                }
+                match = index;
+            }
+            else if(byID)
+            {
+                const auto found = previousByID.find(current.tableLightIDs[index]);
+                match = found != previousByID.end() ? found->second : previousCount;
             }
             else if(index < previousCount)
             {
@@ -414,11 +521,79 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
     const float directionalCosine = std::cos(directionalDegrees * 3.14159265358979f / 180.0f);
     // A local light's own turn (a spot swinging round) counts only when it is large: its cone sweeps new surfaces.
     const float localCosine = std::cos(30.0f * 3.14159265358979f / 180.0f);
+
+    // ECS phase 6: `current` patched from `previous` differs from it only in its patched Point and Spot records (same sun, same
+    // IDs and order, every other record bit for bit equal), and an equal record changes nothing below: only those are examined,
+    // in index order as the full pass would. No Directional changed, so there is no history cut.
+    if(previous.identity != 0 && current.patchedFromIdentity == previous.identity)
+    {
+        const auto addPatchedRegion = [&](const GPULight& light)
+        {
+            const float radius = std::abs(light.range);
+
+            if(!(radius > 0.0f) || !std::isfinite(radius))
+            {
+                result.global = true;
+                return;
+            }
+
+            result.regions.push_back({light.position[0], light.position[1], light.position[2], radius});
+        };
+
+        for(const std::uint32_t index : current.removedRecords)
+        {
+            if(!result.global)
+            {
+                addPatchedRegion(previous.table.lights[index]);
+            }
+        }
+
+        for(const std::uint32_t index : current.patchedRecords)
+        {
+            if(result.global)
+            {
+                break;
+            }
+
+            const GPULight& before = previous.table.lights[index];
+            const GPULight& light = current.table.lights[index];
+            bool changed = light.type != before.type || RelativeRadianceChange(before.radiance, light.radiance) > relativeThreshold;
+            const float moved[3] = {light.position[0] - before.position[0], light.position[1] - before.position[1],
+                light.position[2] - before.position[2]};
+            changed = changed || RelativeChange(std::abs(before.range), std::abs(light.range)) > relativeThreshold ||
+                Length3(moved) > 0.5f * std::max(std::abs(before.range), std::abs(light.range));
+
+            if(light.type == static_cast<std::uint32_t>(LightType::Spot))
+            {
+                changed = changed || std::abs(light.cosOuterCone - before.cosOuterCone) > 0.05f ||
+                    std::abs(light.cosInnerCone - before.cosInnerCone) > 0.05f ||
+                    (Length3(light.radiance) > 0.0f && Turned(before.direction, light.direction, localCosine));
+            }
+
+            if(changed)
+            {
+                addPatchedRegion(light);
+
+                if(Length3(moved) > 0.0f || before.range != light.range)
+                {
+                    addPatchedRegion(before);
+                }
+            }
+        }
+
+        if(result.global || result.regions.size() > maxRegions)
+        {
+            result.global = true;
+            result.regions.clear();
+        }
+
+        return result;
+    }
     {
         const std::size_t previousLights = std::min<std::size_t>(previous.table.lightCount, previous.table.lights.size());
         const std::size_t currentLights = std::min<std::size_t>(current.table.lightCount, current.table.lights.size());
         const bool usableIDs = previous.tableLightIDs.size() == previousLights && current.tableLightIDs.size() == currentLights &&
-            UniqueIDs(previous.tableLightIDs) && UniqueIDs(current.tableLightIDs);
+            UniqueTableIDs(previous) && UniqueTableIDs(current);
         result.historyCut = HistoryCut(previous, current, cutFloor, directionalCosine, usableIDs);
     }
 
@@ -443,7 +618,7 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
     const std::size_t previousCount = std::min<std::size_t>(previous.table.lightCount, previous.table.lights.size());
     const std::size_t currentCount = std::min<std::size_t>(current.table.lightCount, current.table.lights.size());
     const bool byID = previous.tableLightIDs.size() == previousCount && current.tableLightIDs.size() == currentCount &&
-        UniqueIDs(previous.tableLightIDs) && UniqueIDs(current.tableLightIDs);
+        UniqueTableIDs(previous) && UniqueTableIDs(current);
 
     if(!byID && previousCount != currentCount)
     {
@@ -464,40 +639,9 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
         result.regions.push_back({light.position[0], light.position[1], light.position[2], radius});
     };
 
-    std::unordered_map<std::string, std::size_t> previousIndex;
-
-    if(byID)
+    // One matched light: a Directional's change is global; a local light's influence sphere before and after when it changed.
+    const auto examine = [&](const GPULight& before, const GPULight& light)
     {
-        previousIndex.reserve(previousCount);
-
-        for(std::size_t index = 0; index < previousCount; ++index)
-        {
-            previousIndex.emplace(previous.tableLightIDs[index], index);
-        }
-    }
-
-    std::vector<bool> matched(previousCount, false);
-
-    for(std::size_t index = 0; index < currentCount && !result.global; ++index)
-    {
-        const GPULight& light = current.table.lights[index];
-        std::size_t match = index;
-
-        if(byID)
-        {
-            const auto found = previousIndex.find(current.tableLightIDs[index]);
-
-            if(found == previousIndex.end())
-            {
-                addRegion(light);
-                continue;
-            }
-
-            match = found->second;
-        }
-
-        matched[match] = true;
-        const GPULight& before = previous.table.lights[match];
         const bool directional = light.type == static_cast<std::uint32_t>(LightType::Directional) ||
             before.type == static_cast<std::uint32_t>(LightType::Directional);
         bool changed = light.type != before.type || RelativeRadianceChange(before.radiance, light.radiance) > relativeThreshold;
@@ -511,7 +655,7 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
                 result.global = true;
             }
 
-            continue;
+            return;
         }
 
         const float moved[3] = {light.position[0] - before.position[0], light.position[1] - before.position[1],
@@ -536,6 +680,46 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
                 addRegion(before);
             }
         }
+    };
+
+    std::unordered_map<std::string_view, std::size_t> previousIndex;
+
+    // ECS phase 6: the same IDs in the same order (a light moved, nothing was added or removed) match by index, as the lookup
+    // would; the index is built only when the order differs.
+    const bool sameOrder = byID && previous.tableLightIDs == current.tableLightIDs;
+
+    if(byID && !sameOrder)
+    {
+        previousIndex.reserve(previousCount);
+
+        for(std::size_t index = 0; index < previousCount; ++index)
+        {
+            previousIndex.emplace(previous.tableLightIDs[index], index);
+        }
+    }
+
+    std::vector<bool> matched(previousCount, false);
+
+    for(std::size_t index = 0; index < currentCount && !result.global; ++index)
+    {
+        const GPULight& light = current.table.lights[index];
+        std::size_t match = index;
+
+        if(byID && !sameOrder)
+        {
+            const auto found = previousIndex.find(current.tableLightIDs[index]);
+
+            if(found == previousIndex.end())
+            {
+                addRegion(light);
+                continue;
+            }
+
+            match = found->second;
+        }
+
+        matched[match] = true;
+        examine(previous.table.lights[match], light);
     }
 
     for(std::size_t index = 0; index < previousCount && !result.global; ++index)

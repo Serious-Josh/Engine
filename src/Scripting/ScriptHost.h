@@ -58,6 +58,18 @@ class ObjectResolver
 public:
     virtual ~ObjectResolver() = default;
     virtual bool IsValid(std::uint32_t slot) const = 0;
+    // ECS phase 7: a resolver whose slots are entity indices gives the entity's generation, stored in the handle and compared
+    // whenever the handle resolves (a destroyed entity's index reused by another never resolves the old handle). The defaults
+    // describe a resolver without generations.
+    virtual std::uint32_t GenerationOf(std::uint32_t) const
+    {
+        return 0;
+    }
+
+    virtual bool IsValidGeneration(std::uint32_t slot, std::uint32_t) const
+    {
+        return IsValid(slot);
+    }
     virtual std::string GetName(std::uint32_t slot) const = 0;
     virtual bool GetPosition(std::uint32_t slot, float (&position)[3]) const = 0;
 
@@ -287,6 +299,9 @@ public:
     Result Invoke(InstanceID instance, Lifecycle callback, ExecutionLimits limits = {});
     // AS.6A: runs OnUpdate(float deltaTime) under the same limits and fault reporting.
     Result Update(InstanceID instance, float deltaTime, ExecutionLimits limits = {});
+    // ECS phase 7 (7c): destroys one instance (a destroyed spawned entity's script); its id is never reused and every later
+    // call with it is an InvalidRequest. Runs no script code.
+    Result ReleaseInstance(InstanceID instance);
     // Developer tooling: the registered script API plus EAScript, written as as.predefined declarations for the
     // AngelScript Language Server. Compiles EAScript in a private module to reflect it; runs no script code and
     // leaves built modules and instances untouched.

@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <string>
+#include <memory>
 #include <vector>
 
 // The renderer's per-frame lighting inputs, derived from a captured snapshot. Values only, in GPU render units:
@@ -51,11 +52,168 @@ struct FrameLighting
     // The scene light table (many-light M2: uploaded to SceneLightBuffer and read by every scene-light consumer).
     SceneLightTable table{};
 
+    // ECS phase 6 (6c): the table's object IDs, shared between a frame lighting and the patches made from it (a moved Light keeps
+    // its ID): copying is a pointer copy, and the first change through a copy copies the list (copy on write). Reads and
+    // writes look like the std::vector they replace.
+    class SharedStringList
+    {
+        public:
+        using Strings = std::vector<std::string>;
+
+        SharedStringList() = default;
+
+        SharedStringList(Strings strings) : m_strings(std::make_shared<Strings>(std::move(strings)))
+        {
+        }
+
+        SharedStringList& operator=(Strings strings)
+        {
+            m_strings = std::make_shared<Strings>(std::move(strings));
+            return *this;
+        }
+
+        operator const Strings&() const noexcept
+        {
+            return Get();
+        }
+
+        const Strings& Get() const noexcept
+        {
+            static const Strings empty;
+            return m_strings ? *m_strings : empty;
+        }
+
+        std::size_t size() const noexcept
+        {
+            return Get().size();
+        }
+
+        bool empty() const noexcept
+        {
+            return Get().empty();
+        }
+
+        const std::string& operator[](std::size_t index) const
+        {
+            return Get()[index];
+        }
+
+        std::string& operator[](std::size_t index)
+        {
+            return Mutable()[index];
+        }
+
+        Strings::const_iterator begin() const noexcept
+        {
+            return Get().begin();
+        }
+
+        Strings::const_iterator end() const noexcept
+        {
+            return Get().end();
+        }
+
+        Strings::iterator begin()
+        {
+            return Mutable().begin();
+        }
+
+        Strings::iterator end()
+        {
+            return Mutable().end();
+        }
+
+        void reserve(std::size_t count)
+        {
+            Mutable().reserve(count);
+        }
+
+        void resize(std::size_t count)
+        {
+            Mutable().resize(count);
+        }
+
+        void clear()
+        {
+            m_strings.reset();
+        }
+
+        void push_back(std::string value)
+        {
+            Mutable().push_back(std::move(value));
+        }
+
+        Strings::iterator erase(Strings::iterator position)
+        {
+            return Mutable().erase(position);
+        }
+
+        Strings::iterator insert(Strings::const_iterator position, std::string value)
+        {
+            // The position may point into a shared list: by index into the list Mutable() returns.
+            const auto index = position - Get().begin();
+            Strings& strings = Mutable();
+            return strings.insert(strings.begin() + index, std::move(value));
+        }
+
+        const std::string& front() const
+        {
+            return Get().front();
+        }
+
+        const std::string& back() const
+        {
+            return Get().back();
+        }
+
+        bool operator==(const SharedStringList& other) const
+        {
+            return m_strings == other.m_strings || Get() == other.Get();
+        }
+
+        bool operator==(const Strings& other) const
+        {
+            return Get() == other;
+        }
+
+        private:
+        Strings& Mutable()
+        {
+            if(!m_strings)
+            {
+                m_strings = std::make_shared<Strings>();
+            }
+            else if(m_strings.use_count() > 1)
+            {
+                m_strings = std::make_shared<Strings>(*m_strings);
+            }
+
+            return *m_strings;
+        }
+
+        std::shared_ptr<Strings> m_strings;
+    };
+
     // RTXPT.3: stable scene object IDs, used only by the RTXDI light bridge. tableLightIDs parallels the
     // table.lightCount records; sunObjectID names the shadow owner and is empty for the legacy sun.
-    std::vector<std::string> tableLightIDs;
+    SharedStringList tableLightIDs;
     std::string sunObjectID;
+
+    // ECS phase 6: whether tableLightIDs are unique and non-empty, once known (-1 unknown, 0 no, 1 yes). A patched frame lighting
+    // keeps its base's IDs and so this value.
+    mutable std::int8_t idsUnique = -1;
+
+    // ECS phase 6: a process-unique identity (0 for hand-built values); a patched frame lighting names the one it was patched
+    // from and the records it repacked (ascending), so DetectLightingDiscontinuities examines only those.
+    std::uint64_t identity = 0;
+    std::uint64_t patchedFromIdentity = 0;
+    std::vector<std::uint32_t> patchedRecords;
+    // 6b: records of the base removed by the patch (base indices, ascending).
+    std::vector<std::uint32_t> removedRecords;
 };
+
+// A new FrameLighting::identity.
+std::uint64_t NextFrameLightingIdentity();
 
 // Selects the sun and fills the light table in one step, so a frame never mixes sources.
 // - No snapshot (procedural demo scenes): the scene's DirectionalLight (lux), no table, calibrated by
@@ -70,6 +228,11 @@ struct FrameLighting
 bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSnapshot* snapshot,
     FrameLighting& lighting, std::string* error = nullptr, const SceneLightingSettings* proceduralSettings = nullptr,
     const SunAtmosphere* atmosphere = nullptr);
+
+// ECS phase 6 light extract: `base` (built from the snapshot of revision snapshot.patchedFrom, with the same sun, settings and
+// atmosphere) with the snapshot's patched Point and Spot Lights repacked, which equals a BuildFrameLighting of `snapshot`. False
+// when the patch does not apply (the caller rebuilds); `lighting` is then untouched.
+bool PatchFrameLighting(const FrameLighting& base, const SceneLightingSnapshot& snapshot, FrameLighting& lighting);
 
 // Only local lights affect this key. Additional Directionals retain direct-only semantics.
 bool SameLocalLightInputs(const SceneLightTable& left, const SceneLightTable& right);

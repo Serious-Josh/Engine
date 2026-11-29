@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Renderer/RayTracing/ChunkedTable.h"
 #include "Math/Matrix4.h"
 
 #include <cstddef>
@@ -41,6 +42,10 @@ struct RayTracingBottomLevelDescription
     BLASMemoryPool* memoryPool = nullptr;
 };
 
+// ECS phase 9 (9b-3): the bottom-level index of a slot with nothing to draw: the TLAS's placeholder BLAS (one degenerate,
+// finite triangle) with mask 0, never a NULL instance (DXR: an inactive instance may not become active in an update).
+inline constexpr std::size_t PlaceholderBottomLevel = SIZE_MAX;
+
 struct RayTracingInstanceDescription
 {
     Matrix4 transform;
@@ -50,11 +55,17 @@ struct RayTracingInstanceDescription
     std::uint8_t mask = 0xFF;
 
     std::size_t bottomLevelIndex = 0;
+
+    bool IsPlaceholder() const noexcept
+    {
+        return bottomLevelIndex == PlaceholderBottomLevel;
+    }
 };
 
 struct RayTracingTopLevelDescription
 {
-    std::vector<RayTracingInstanceDescription> instances;
+    // ECS phase 9 (9e-0): copy-on-write chunks (a candidate shares the unchanged ones).
+    ChunkedTable<RayTracingInstanceDescription> instances;
 
     RayTracingAccelerationStructureBuildPreference buildPreference =
         RayTracingAccelerationStructureBuildPreference::FastTrace;

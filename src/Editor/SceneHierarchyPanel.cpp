@@ -1,6 +1,9 @@
 #include "SceneHierarchyPanel.h"
 
+#include "Scene/SceneEcsShadow.h"
+
 #include <algorithm>
+#include <thread>
 #include <utility>
 #include <cstring>
 #include <limits>
@@ -67,7 +70,7 @@ std::optional<HierarchyDropRequest> SceneHierarchyPanel::TakeDropRequest()
     return std::exchange(m_dropRequest, std::nullopt);
 }
 
-void SceneHierarchyPanel::UpdateTree(const SceneHierarchySnapshot& snapshot, std::uint64_t epoch, const void* sceneIdentity)
+void SceneHierarchyPanel::UpdateTree(const SceneHierarchySnapshot& snapshot, std::uint64_t epoch, std::uint64_t sceneIdentity)
 {
     if(epoch != m_expansionEpoch || (epoch == 0 && sceneIdentity != m_expansionScene))
     {
@@ -83,41 +86,71 @@ void SceneHierarchyPanel::UpdateTree(const SceneHierarchySnapshot& snapshot, std
     }
 
     // The tree was built from, or compared with, this exact snapshot.
-    if(m_snapshotGeneration != 0 && m_snapshotGeneration == m_treeGeneration && m_tree.objectIDs.size() == snapshot.entries.size())
+    if(m_snapshotGeneration != 0 && m_snapshotGeneration == m_treeGeneration && m_tree->objectIDs.size() == snapshot.entries.size())
     {
         if(m_rowsDirty)
         {
-            m_rows = VisibleHierarchyRows(m_tree, m_collapsed);
+            m_rows = VisibleHierarchyRows(*m_tree, m_collapsed);
             m_rowsDirty = false;
         }
 
         return;
     }
 
-    const bool sameTopology = snapshot.entries.size() == m_treeSnapshot.entries.size() &&
+    // ECS phase 6: the same runtime forest object is the same topology.
+    const bool sameForest = snapshot.forest && snapshot.forest == m_tree;
+    const bool sameTopology = sameForest || (!snapshot.forest && snapshot.entries.size() == m_treeSnapshot.entries.size() &&
         std::equal(snapshot.entries.begin(), snapshot.entries.end(), m_treeSnapshot.entries.begin(),
             [](const auto& left, const auto& right)
             {
                 return left.objectID == right.objectID && left.parentID == right.parentID;
-            });
+            }));
 
-    if(!sameTopology || m_tree.objectIDs.size() != snapshot.entries.size())
+    if(!sameTopology || m_tree->objectIDs.size() != snapshot.entries.size())
     {
         std::string error;
 
-        if(!BuildHierarchyTree(snapshot, m_tree, error))
+        // ECS phase 6: the runtime's forest of the same entries when it has one (validated when the document was).
+        const bool reused = snapshot.forest && snapshot.forest->objectIDs.size() == snapshot.entries.size();
+
+        SceneHierarchy::Forest built;
+        bool ready = reused;
+
+        if(reused)
+        {
+            m_tree = snapshot.forest;
+        }
+        else if(BuildHierarchyTree(snapshot, built, error))
+        {
+            m_tree = std::make_shared<const SceneHierarchy::Forest>(std::move(built));
+            ready = true;
+        }
+
+        if(!ready)
         {
             m_rows.clear();
-            m_tree = {};
+            m_tree = std::make_shared<const SceneHierarchy::Forest>();
             m_pendingRevealID.clear();
             m_dropStatus = error;
             m_treeGeneration = 0;
             return;
         }
 
-        m_treeSnapshot = snapshot;
-        std::unordered_set<std::string> present(m_tree.objectIDs.begin(), m_tree.objectIDs.end());
-        std::erase_if(m_collapsed, [&](const auto& id) { return !present.contains(id); });
+        // Only the fallback (a snapshot without a runtime forest) compares entries next time.
+        if(!snapshot.forest)
+        {
+            m_treeSnapshot = snapshot;
+        }
+        else
+        {
+            m_treeSnapshot.entries.clear();
+        }
+
+        if(!m_collapsed.empty())
+        {
+            std::unordered_set<std::string_view> present(m_tree->objectIDs.begin(), m_tree->objectIDs.end());
+            std::erase_if(m_collapsed, [&](const auto& id) { return !present.contains(id); });
+        }
         m_rowsDirty = true;
     }
 
@@ -125,13 +158,278 @@ void SceneHierarchyPanel::UpdateTree(const SceneHierarchySnapshot& snapshot, std
 
     if(m_rowsDirty)
     {
-        m_rows = VisibleHierarchyRows(m_tree, m_collapsed);
+        m_rows = VisibleHierarchyRows(*m_tree, m_collapsed);
         m_rowsDirty = false;
     }
 }
 
+bool SceneHierarchyPanel::ApplySnapshotPatch(const SceneHierarchySnapshot& snapshot, std::uint64_t previousGeneration,
+    std::uint64_t generation)
+{
+    const SceneHierarchySnapshot::Patch& patch = snapshot.lastPatch;
+    const std::size_t before = snapshot.entries.size() + patch.removedPositions.size() - patch.insertedPositions.size();
+
+    if(previousGeneration == 0 || m_treeGeneration != previousGeneration || m_rowsDirty || !snapshot.forest ||
+        m_tree->objectIDs.size() != before || snapshot.forest->objectIDs.size() != snapshot.entries.size())
+    {
+        return false;
+    }
+
+    const auto& removed = patch.removedPositions;
+
+    // ECS phase 8 (incremental reorder): one object moved (the same id removed at one position, inserted at another).
+    if(removed.size() == 1 && patch.insertedPositions.size() == 1 && before == snapshot.entries.size() &&
+        removed.front() < before && patch.insertedPositions.front() < snapshot.entries.size() &&
+        m_tree->objectIDs[removed.front()] == snapshot.forest->objectIDs[patch.insertedPositions.front()])
+    {
+        return ApplyRootMovePatch(snapshot, removed.front(), patch.insertedPositions.front(), generation);
+    }
+
+    constexpr std::size_t gone = (std::numeric_limits<std::size_t>::max)();
+    // Old position -> new position (gone for a removed one), in one pass: removals first, then insertions shift what follows.
+    const auto& inserted = patch.insertedPositions;
+    std::vector<std::size_t> remap(before);
+    std::size_t* const next = remap.data();
+    const std::size_t* const removedData = removed.data();
+    std::size_t nextRemoved = 0;
+    std::size_t kept = 0;
+    std::size_t shifted = 0;
+
+    for(std::size_t position = 0; position < before; ++position)
+    {
+        if(nextRemoved < removed.size() && removedData[nextRemoved] == position)
+        {
+            next[position] = gone;
+            ++nextRemoved;
+            continue;
+        }
+
+        while(shifted < inserted.size() && inserted[shifted] <= kept + shifted)
+        {
+            ++shifted;
+        }
+
+        next[position] = kept + shifted;
+        ++kept;
+    }
+
+    std::vector<HierarchyTreeRow> rows(m_rows.size() + inserted.size());
+    HierarchyTreeRow* const output = rows.data();
+    const HierarchyTreeRow* const input = m_rows.data();
+    std::size_t written = 0;
+
+    for(std::size_t index = 0; index < m_rows.size(); ++index)
+    {
+        const std::size_t position = input[index].documentIndex < before ? next[input[index].documentIndex] : gone;
+
+        if(position != gone)
+        {
+            output[written++] = {position, input[index].depth};
+        }
+    }
+
+    rows.resize(written);
+
+    // Inserted objects, each after its parent when that is inserted too. A root's row goes before the first root row that follows
+    // it in document order (a root's subtree rows follow the root), or last. ECS phase 7 (7g-3): a child's row goes among its
+    // parent's child rows in document order, when the parent's row is visible and expanded (children stay in document order).
+    const SceneHierarchy::Forest& forest = *snapshot.forest;
+    std::vector<std::uint8_t> isInserted(snapshot.entries.size(), 0);
+    std::vector<std::uint8_t> placed(snapshot.entries.size(), 0);
+
+    for(const std::size_t position : inserted)
+    {
+        if(position >= snapshot.entries.size())
+        {
+            return false;
+        }
+
+        isInserted[position] = 1;
+    }
+
+    for(std::size_t round = 0, remaining = inserted.size(); remaining > 0; ++round)
+    {
+        if(round > inserted.size())
+        {
+            return false;
+        }
+
+        for(const std::size_t position : inserted)
+        {
+            const auto parent = forest.parents[position];
+
+            if(placed[position] || (parent && isInserted[*parent] && !placed[*parent]))
+            {
+                continue;
+            }
+
+            placed[position] = 1;
+            --remaining;
+
+            if(!parent)
+            {
+                auto at = rows.begin();
+
+                while(at != rows.end() && !(at->depth == 0 && at->documentIndex > position))
+                {
+                    ++at;
+                }
+
+                rows.insert(at, HierarchyTreeRow{position, 0});
+                continue;
+            }
+
+            const auto parentRow = std::find_if(rows.begin(), rows.end(),
+                [&](const HierarchyTreeRow& row) { return row.documentIndex == *parent; });
+
+            if(parentRow == rows.end() || m_collapsed.contains(forest.objectIDs[*parent]))
+            {
+                continue;
+            }
+
+            const std::size_t depth = parentRow->depth + 1;
+            auto at = parentRow + 1;
+
+            while(at != rows.end() && at->depth >= depth && !(at->depth == depth && at->documentIndex > position))
+            {
+                ++at;
+            }
+
+            rows.insert(at, HierarchyTreeRow{position, depth});
+        }
+    }
+
+    if(!m_collapsed.empty())
+    {
+        for(const std::size_t position : removed)
+        {
+            m_collapsed.erase(m_tree->objectIDs[position]);
+        }
+    }
+
+    AdoptPatchedRows(snapshot, std::move(rows), generation);
+    return true;
+}
+
+bool SceneHierarchyPanel::ApplyRootMovePatch(const SceneHierarchySnapshot& snapshot, std::size_t from, std::size_t to,
+    std::uint64_t generation)
+{
+    const SceneHierarchy::Forest& forest = *snapshot.forest;
+
+    // A moved child's rows move among its parent's children: the tree is rebuilt then (rare: the Editor moves roots).
+    if(forest.parents[to])
+    {
+        return false;
+    }
+
+    const auto remap = [&](std::size_t index) -> std::size_t
+    {
+        if(index == from)
+        {
+            return to;
+        }
+
+        if(from < to && index > from && index <= to)
+        {
+            return index - 1;
+        }
+
+        if(to < from && index >= to && index < from)
+        {
+            return index + 1;
+        }
+
+        return index;
+    };
+
+    // The moved root's row and its visible subtree rows (every row after it deeper than a root), then everything else.
+    const auto root = std::find_if(m_rows.begin(), m_rows.end(), [&](const HierarchyTreeRow& row) { return row.documentIndex == from; });
+
+    if(root == m_rows.end() || root->depth != 0)
+    {
+        return false;
+    }
+
+    auto end = root + 1;
+
+    while(end != m_rows.end() && end->depth > 0)
+    {
+        ++end;
+    }
+
+    std::vector<HierarchyTreeRow> block(root, end);
+    std::vector<HierarchyTreeRow> rows;
+    rows.reserve(m_rows.size());
+    rows.insert(rows.end(), m_rows.begin(), root);
+    rows.insert(rows.end(), end, m_rows.end());
+
+    for(HierarchyTreeRow& row : block)
+    {
+        row.documentIndex = remap(row.documentIndex);
+    }
+
+    for(HierarchyTreeRow& row : rows)
+    {
+        row.documentIndex = remap(row.documentIndex);
+    }
+
+    // The block goes before the first root row that follows it in document order, or last.
+    auto at = rows.begin();
+
+    while(at != rows.end() && !(at->depth == 0 && at->documentIndex > to))
+    {
+        ++at;
+    }
+
+    rows.insert(at, block.begin(), block.end());
+    AdoptPatchedRows(snapshot, std::move(rows), generation);
+    return true;
+}
+
+void SceneHierarchyPanel::AdoptPatchedRows(const SceneHierarchySnapshot& snapshot, std::vector<HierarchyTreeRow> rows,
+    std::uint64_t generation)
+{
+    // The previous forest is usually the last copy of the pre-edit document's ids: it is freed off the Editor thread.
+    std::shared_ptr<const SceneHierarchy::Forest> previous = std::exchange(m_tree, snapshot.forest);
+
+    if(previous.use_count() == 1)
+    {
+        try
+        {
+            std::thread([released = std::move(previous)]() mutable { released.reset(); }).detach();
+        }
+        catch(...)
+        {
+        }
+    }
+
+    m_rows = std::move(rows);
+    m_treeSnapshot.entries.clear();
+    m_treeGeneration = generation;
+    m_rowsDirty = false;
+
+#ifndef NDEBUG
+    // ECS phase 6 Debug compare: the patched rows equal a whole rebuild.
+    if(SceneEcsShadow::CheckEnabled())
+    {
+        const auto rebuilt = VisibleHierarchyRows(*m_tree, m_collapsed);
+        const bool same = rebuilt.size() == m_rows.size() && std::equal(rebuilt.begin(), rebuilt.end(), m_rows.begin(),
+            [](const HierarchyTreeRow& left, const HierarchyTreeRow& right)
+            {
+                return left.documentIndex == right.documentIndex && left.depth == right.depth;
+            });
+
+        if(!same)
+        {
+            SceneEcsShadow::ReportFailure("SceneHierarchyPanel::ApplySnapshotPatch", "the patched rows differ from a rebuild");
+            m_rows = rebuilt;
+        }
+    }
+#endif
+}
+
 void SceneHierarchyPanel::ObserveSelection(const SceneHierarchySnapshot& snapshot,
-    std::optional<size_t> selectedObject, std::uint64_t epoch, const void* sceneIdentity)
+    std::optional<size_t> selectedObject, std::uint64_t epoch, std::uint64_t sceneIdentity)
 {
     UpdateTree(snapshot, epoch, sceneIdentity);
     std::string selectedID;
@@ -162,37 +460,42 @@ void SceneHierarchyPanel::ExpandPendingSelection()
         return;
     }
 
-    const auto selected = std::find(m_tree.objectIDs.begin(), m_tree.objectIDs.end(), m_pendingRevealID);
+    const auto selected = std::find(m_tree->objectIDs.begin(), m_tree->objectIDs.end(), m_pendingRevealID);
 
-    if(selected == m_tree.objectIDs.end())
+    if(selected == m_tree->objectIDs.end())
     {
         m_pendingRevealID.clear();
         return;
     }
 
-    size_t index = static_cast<size_t>(selected - m_tree.objectIDs.begin());
+    size_t index = static_cast<size_t>(selected - m_tree->objectIDs.begin());
+    bool expanded = false;
 
     // Forests are validated; retain a bound and index checks for unexpected stale data.
-    for(size_t visited = 0; visited < m_tree.parents.size(); ++visited)
+    for(size_t visited = 0; visited < m_tree->parents.size(); ++visited)
     {
-        if(index >= m_tree.parents.size() || !m_tree.parents[index])
+        if(index >= m_tree->parents.size() || !m_tree->parents[index])
         {
             break;
         }
 
-        index = *m_tree.parents[index];
+        index = *m_tree->parents[index];
 
-        if(index >= m_tree.objectIDs.size())
+        if(index >= m_tree->objectIDs.size())
         {
             m_pendingRevealID.clear();
             return;
         }
 
-        m_collapsed.erase(m_tree.objectIDs[index]);
+        expanded = m_collapsed.erase(m_tree->objectIDs[index]) != 0 || expanded;
     }
 
-    m_rows = VisibleHierarchyRows(m_tree, m_collapsed);
-    m_rowsDirty = false;
+    // ECS phase 6 (6f): the rows change only when an ancestor was collapsed.
+    if(expanded || m_rowsDirty)
+    {
+        m_rows = VisibleHierarchyRows(*m_tree, m_collapsed);
+        m_rowsDirty = false;
+    }
 }
 
 void SceneHierarchyPanel::DrawDropInteraction(const SceneHierarchyEntry* entry,
@@ -439,9 +742,9 @@ void SceneHierarchyPanel::DrawLevelModeToggle(const std::string& levelID, bool l
 
 std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& rectangle,
     const SceneHierarchySnapshot& snapshot, std::optional<std::size_t> selectedObject,
-    const void* sceneIdentity, const std::string& error,
+    std::uint64_t sceneIdentity, const std::string& error,
     const HierarchyDragIdentity& dragIdentity, bool allowReorder, bool allowCreation, std::span<const std::size_t> selectedObjects,
-    const DropValidator& validateDrop, const std::function<EditorIcon(std::string_view)>& iconForObject,
+    const DropValidator& validateDrop, const std::function<EditorIcon(const SceneHierarchyEntry&)>& iconForObject,
     const std::function<const char*(std::string_view)>& warningForObject)
 {
     ObserveSelection(snapshot, selectedObject, dragIdentity.sessionEpoch, sceneIdentity);
@@ -643,8 +946,8 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
                 const auto rowPosition = ImGui::GetCursorScreenPos();
                 const float desiredIndent = static_cast<float>((std::min)(row.depth, size_t{32})) * ImGui::GetStyle().IndentSpacing;
                 const float indent = (std::min)(desiredIndent, (std::max)(0.0f, ImGui::GetContentRegionAvail().x - 140.0f));
-                const bool hasChildren = !m_tree.children[row.documentIndex].empty();
-                const bool collapsed = m_collapsed.contains(m_tree.objectIDs[row.documentIndex]);
+                const bool hasChildren = !m_tree->children[row.documentIndex].empty();
+                const bool collapsed = m_collapsed.contains(m_tree->objectIDs[row.documentIndex]);
                 const float arrowWidth = ImGui::GetFrameHeight();
                 const bool selected = entry.runtimeIndex && (entry.runtimeIndex == selectedObject ||
                     std::find(selectedObjects.begin(), selectedObjects.end(), *entry.runtimeIndex) != selectedObjects.end());
@@ -755,7 +1058,7 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
                         rowPosition.y + (ImGui::GetFrameHeight() - iconSize) * 0.5f);
                     if(m_icons)
                     {
-                        m_icons->Draw(*draw, iconForObject ? iconForObject(entry.objectID) : EditorIcon::Box,
+                        m_icons->Draw(*draw, iconForObject ? iconForObject(entry) : EditorIcon::Box,
                             iconOrigin, ImVec2(iconSize, iconSize), color);
                     }
                     else

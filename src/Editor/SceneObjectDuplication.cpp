@@ -1,6 +1,7 @@
 #include "SceneObjectDuplication.h"
 #include "Scene/SceneHierarchyEdits.h"
 #include "Scene/FileSceneRuntime.h"
+#include "Scene/SceneEcsComponents.h"
 #include "assets/AssetID.h"
 #include <algorithm>
 #include <unordered_set>
@@ -13,21 +14,13 @@ bool PrepareSceneObjectDuplicate(const FileSceneRuntime& scene,std::string_view 
 {
     SceneObjectDocument snapshot; std::size_t index=0;
     if(!scene.CaptureObjectDeletionSnapshot(objectID,snapshot,index,&error)) return false;
-    if(snapshot.camera)
-    {
-        snapshot.camera->main = false;
-    }
+    // As in SceneHierarchy::DuplicateSubtree: the descriptors' duplication rules (no Main Camera, no generated probes,
+    // baked reflections or baked pathing).
+    SceneEcs::PrepareComponentsForDuplicate(snapshot);
 
-    // As in SceneHierarchy::DuplicateSubtree: the copy starts without generated probes, baked reflections or baked pathing.
-    if(snapshot.probeVolume)
-    {
-        snapshot.probeVolume->probeBatch.clear();
-        snapshot.probeVolume->bakedReflections.clear();
-        snapshot.probeVolume->bakedPathing.clear();
-    }
-
-    const auto& document=scene.GetFileScene().GetDocument();
-    snapshot.name=UniqueDuplicateObjectName(snapshot.name,document);
+    // ECS phase 8 (8k-3c): the names in use, from the live document (registry extraction).
+    const auto liveDocument=scene.GetLiveDocument();
+    snapshot.name=UniqueDuplicateObjectName(snapshot.name,*liveDocument);
     do
     {
         const auto id=AssetID::Generate();

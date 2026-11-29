@@ -701,7 +701,8 @@ AirSimulationSettings Editor::GetDisplayedAirSimulation(IDemoScene& scene) const
     }
 
     const std::uint64_t runtimeIdentity = owner->GetRuntimeIdentity();
-    const SceneDocument* document = !owner->IsArchiveActivation() ? &owner->m_runtime->GetFileScene().GetDocument() : nullptr;
+    const auto sceneSettings = !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
+    const SceneDocument* document = sceneSettings.get();
 
     if(IsSceneEditingLocked())
     {
@@ -750,7 +751,7 @@ void Editor::ApplyAirSimulationEdit(IDemoScene& scene, const AirSimulationSettin
     }
 
     m_airSimulationDraft.reset();
-    const std::optional<AirSimulationSettings> stored = owner->m_runtime->GetFileScene().GetDocument().airSimulation;
+    const std::optional<AirSimulationSettings> stored = owner->m_runtime->GetSceneSettings()->airSimulation;
     std::string error;
     m_airSimulationStatus = CommitAirSimulation(scene, stored, edited, &error) ? std::string{} : error;
 }
@@ -908,8 +909,8 @@ bool Editor::ReplayAirEnvironment(IDemoScene& scene, const AirEnvironmentEdit& e
 void Editor::DrawAirEnvironmentControls(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner && owner->m_runtime && !owner->IsArchiveActivation() ? &owner->m_runtime->GetFileScene().GetDocument() :
-        nullptr;
+    const auto sceneSettings = owner && owner->m_runtime && !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
+    const SceneDocument* document = sceneSettings.get();
     ImGui::SeparatorText("Environment (scene)");
 
     if(document == nullptr)
@@ -1045,8 +1046,8 @@ bool Editor::ReplayEnvironmentalHaze(IDemoScene& scene, const EnvironmentalHazeE
 void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner && owner->m_runtime && !owner->IsArchiveActivation() ? &owner->m_runtime->GetFileScene().GetDocument() :
-        nullptr;
+    const auto sceneSettings = owner && owner->m_runtime && !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
+    const SceneDocument* document = sceneSettings.get();
 
     if(!ImGui::CollapsingHeader("Environmental Haze"))
     {
@@ -1502,8 +1503,8 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
 void Editor::DrawMistRenderingControls(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner && owner->m_runtime && !owner->IsArchiveActivation() ? &owner->m_runtime->GetFileScene().GetDocument() :
-        nullptr;
+    const auto sceneSettings = owner && owner->m_runtime && !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
+    const SceneDocument* document = sceneSettings.get();
 
     const std::uint64_t runtimeIdentity = document != nullptr ? owner->GetRuntimeIdentity() : 0;
 

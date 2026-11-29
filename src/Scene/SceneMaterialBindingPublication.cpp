@@ -1,5 +1,7 @@
 #include "assets/CookedScene.h"
+#include "Ecs/EditTransaction.h"
 #include "Debug/MemoryRegistry.h"
+#include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneMaterialBindingPublication.h"
 
 #include "Scene/FileSceneAssetCatalog.h"
@@ -8,6 +10,7 @@
 #include "Renderer/ShaderData.h"
 
 #include <algorithm>
+#include <cstring>
 #include <type_traits>
 
 namespace
@@ -46,9 +49,17 @@ struct SceneMaterialBindingPublication::Prepared
     std::map<std::string, Material*> runtimeSlots;
     std::map<std::string, Material*> committedSlots;
     // W6.2: copy-on-write copies of the active tables; only the target object's chunk is cloned.
-    ChunkedTable<RenderObject> bindings;
+    ChunkedTable<RenderSlotBinding> bindings;
     ChunkedTable<std::vector<unsigned int>> indices;
     std::vector<RayTracingInstanceData> records;
+    // ECS phase 9 (9e-0): the membership's new chunked copies, built at preparation (acceptance only swaps them in).
+    ChunkedTable<RayTracingInstanceData> recordTable;
+    ChunkedTable<unsigned int> slotTable;
+    // ECS phase 9 (9b-4): the slot-material table the membership keeps after publication (the CPU copy of the new GPU table)
+    // and how many entries records reference; on the queued path, the GPU fill queued at acceptance.
+    std::vector<unsigned int> materialTable;
+    std::size_t materialLive = 0;
+    std::unique_ptr<RayTracingSceneResources::TableCopyJob> job;
     StructuredBuffer instances;
     StructuredBuffer slots;
     std::unique_ptr<RayTracingSceneResources::RetiredMaterialBindings> retirement;
@@ -108,7 +119,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         const auto current = runtime.GetObjectMetadata(expected.objectID);
         if(!current || !SameIdentity(*current, expected))
             return {Status::Stale, "All-slot target identity changed."};
-        const auto* mesh = runtime.GetScene().GetRenderObjects()[current->runtimeIndex].mesh;
+        const auto* mesh = runtime.GetScene().GetSlots().GetMesh(current->runtimeIndex);
         if(!mesh)
             return {Status::Unsupported, "All-slot assignment requires resident slot metadata."};
         std::map<std::string, std::string> overrides;
@@ -132,12 +143,12 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
     {
         const auto current=runtime.GetObjectMetadata(prepared.selection.objectID);
         if(!current || !SameIdentity(*current,prepared.selection) || catalog.ArchiveSource()!=prepared.archiveSource ||
-            prepared.catalog!=&catalog || prepared.rendererLifetime!=renderer.m_sceneResourceLifetime || renderer.m_sceneResourceScene!=&runtime.GetScene())
+            prepared.catalog!=&catalog || prepared.rendererLifetime!=renderer.m_sceneResourceLifetime || renderer.m_sceneResourceIdentity!=runtime.GetScene().GetIdentity())
             return {Stale,"Deferred binding scene/archive/renderer identity changed."};
         if(!renderer.CanEditPendingMaterialBindings(runtime.GetScene()) || runtime.HasPreparedScene() || runtime.HasMaterialAssignment() ||
             runtime.m_meshResidency || renderer.m_rayTracingScene.m_candidate) return {Retry,"Deferred binding boundary unavailable."};
-        const auto& object=runtime.GetScene().GetRenderObjects()[current->runtimeIndex];
-        if(object.mesh || !object.materialsDeferred || object.material || current->bindingRevision==UINT64_MAX)
+        const auto& object=runtime.GetScene().GetSlots()[current->runtimeIndex];
+        if(object.GetMesh() || !object.AreMaterialsDeferred() || object.GetMaterial() || current->bindingRevision==UINT64_MAX)
             return {Stale,"Deferred object readiness changed."};
         std::string error;
         if(!catalog.ValidateRetainedResidencyMaterial(current->materialReference,prepared.fallback,&error) || !renderer.HasPublishedMaterial(*prepared.fallback))
@@ -155,7 +166,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
     std::error_code projectError;
     const auto project = std::filesystem::canonical(catalog.m_projectRoot, projectError);
     if(prepared.rendererLifetime != renderer.m_sceneResourceLifetime ||
-        renderer.m_sceneResourceScene != &runtime.GetScene() || prepared.catalog != &catalog ||
+        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity() || prepared.catalog != &catalog ||
         projectError || prepared.project != project || prepared.registry != catalog.m_registry ||
         prepared.membership != resources.m_membership.get() ||
         prepared.bindingEpoch != resources.m_materialBindingEpoch)
@@ -172,20 +183,23 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
     const auto current = runtime.GetObjectMetadata(prepared.selection.objectID, &error);
     if(!current || !SameIdentity(*current, prepared.selection))
         return {Stale, "Object, scene structure, mesh residency or authored bindings changed."};
-    const auto& object = runtime.GetScene().GetRenderObjects()[current->runtimeIndex];
-    if(object.mesh != prepared.mesh || object.material != prepared.fallback || !object.mesh ||
-        object.mesh->GetVertexBufferAddress() != prepared.vertexAddress ||
-        object.mesh->GetIndexBufferAddress() != prepared.indexAddress ||
-        object.mesh->GetVertexCount() != prepared.vertexCount || object.mesh->GetIndexCount() != prepared.indexCount ||
-        object.mesh->GetMetadata().materialSlots != prepared.layout.materialSlots ||
-        object.mesh->GetMetadata().submeshes != prepared.layout.submeshes ||
+    const auto& object = runtime.GetScene().GetSlots()[current->runtimeIndex];
+    if(object.GetMesh() != prepared.mesh || object.GetMaterial() != prepared.fallback || !object.GetMesh() ||
+        object.GetMesh()->GetVertexBufferAddress() != prepared.vertexAddress ||
+        object.GetMesh()->GetIndexBufferAddress() != prepared.indexAddress ||
+        object.GetMesh()->GetVertexCount() != prepared.vertexCount || object.GetMesh()->GetIndexCount() != prepared.indexCount ||
+        object.GetMesh()->GetMetadata().materialSlots != prepared.layout.materialSlots ||
+        object.GetMesh()->GetMetadata().submeshes != prepared.layout.submeshes ||
         !resources.ValidateMaterialBindings(runtime.GetScene()))
         return {Stale, "Resident mesh layout or active renderer bindings changed."};
-    if(runtime.m_objectMapping.bindingRevisions[current->runtimeIndex] == UINT64_MAX)
+    if(runtime.m_scene.GetSlots().GetBindingRevision(current->runtimeIndex) == UINT64_MAX)
         return {Stale, "Object binding identities exhausted."};
+    // With the document's objects released (ECS phase 8, 8k-3d) the authored stamp alone identifies the prepared state.
     const auto& document = runtime.m_fileScene.GetDocument();
+    const bool released = runtime.m_fileScene.ObjectsReleased();
     if(runtime.m_fileScene.GetPath() != prepared.scenePath || runtime.GetAuthoredStamp() != prepared.stamp ||
-        prepared.documentIndex >= document.objects.size() || document.objects[prepared.documentIndex].id != current->objectID)
+        (!released && (prepared.documentIndex >= document.objects.size() ||
+            document.objects[prepared.documentIndex].id != current->objectID)))
         return {Stale, "Scene/document changed after material-binding preparation."};
 
     if(!catalog.ValidateRetainedResidencyMaterial(current->materialReference, prepared.fallback, &error) ||
@@ -227,6 +241,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
     const SceneObjectMetadata& expected, const std::map<std::string, std::string>& overrides,
     const std::optional<std::string>& fallbackReference)
 {
+    const StreamingTelemetry::SampleScope phaseSample(StreamingTelemetry::Sample::BindingPrepare);
     using enum Status;
     if(std::this_thread::get_id() != m_thread)
         return {Stale, "Material publication requires its Engine thread."};
@@ -242,27 +257,27 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         const auto current = runtime.GetObjectMetadata(expected.objectID, &error);
         if(!current || !SameIdentity(*current, expected))
             return {Stale, "Material preparation target is stale."};
-        const auto& objects = runtime.GetScene().GetRenderObjects();
+        const auto& objects = runtime.GetScene().GetSlots();
         const auto& object = objects[current->runtimeIndex];
-        if(!object.mesh || !object.material)
+        if(!object.GetMesh() || !object.GetMaterial())
             return {Unsupported, "Incremental GPU bindings require a resident mesh; pending authored overrides are unchanged."};
-        if(objects.size() > MaxBindingObjects || !ValidateMeshMetadata(object.mesh->GetMetadata(),
-            object.mesh->IsIndexed() ? object.mesh->GetIndexCount() : object.mesh->GetVertexCount(), error))
+        if(objects.size() > MaxBindingObjects || !ValidateMeshMetadata(object.GetMesh()->GetMetadata(),
+            object.GetMesh()->IsIndexed() ? object.GetMesh()->GetIndexCount() : object.GetMesh()->GetVertexCount(), error))
             return {Unsupported, "Invalid mesh-slot layout or publication work limit. " + error};
         auto prepared = std::make_unique<Prepared>();
         prepared->selection = *current;
-        prepared->mesh = object.mesh;
-        prepared->vertexAddress = object.mesh->GetVertexBufferAddress();
-        prepared->indexAddress = object.mesh->GetIndexBufferAddress();
-        prepared->vertexCount = object.mesh->GetVertexCount();
-        prepared->indexCount = object.mesh->GetIndexCount();
-        prepared->layout = object.mesh->GetMetadata();
-        prepared->fallback = object.material;
-        Material* fallback = object.material;
+        prepared->mesh = object.GetMesh();
+        prepared->vertexAddress = object.GetMesh()->GetVertexBufferAddress();
+        prepared->indexAddress = object.GetMesh()->GetIndexBufferAddress();
+        prepared->vertexCount = object.GetMesh()->GetVertexCount();
+        prepared->indexCount = object.GetMesh()->GetIndexCount();
+        prepared->layout = object.GetMesh()->GetMetadata();
+        prepared->fallback = object.GetMaterial();
+        Material* fallback = object.GetMaterial();
         if(fallbackReference)
         {
             // An unchanged reference keeps the retained version; a new one must already be admitted to the table.
-            fallback = *fallbackReference == current->materialReference ? object.material :
+            fallback = *fallbackReference == current->materialReference ? object.GetMaterial() :
                 catalog.FindPublishedMaterial(*fallbackReference, renderer);
             if(!fallback || !renderer.HasPublishedMaterial(*fallback))
                 return {Unsupported, "Fallback material is not admitted to the active fixed renderer table."};
@@ -296,12 +311,15 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         // and level nodes are never resident), so the composite rules are unaffected.
         prepared->stamp = runtime.GetAuthoredStamp();
         prepared->scenePath = runtime.m_fileScene.GetPath();
-        const auto& authoredObjects = runtime.m_fileScene.GetDocument().objects;
-        const auto authoredObject = std::find_if(authoredObjects.begin(), authoredObjects.end(),
-            [&](const auto& entry) { return entry.id == current->objectID; });
-        if(authoredObject == authoredObjects.end())
-            return {Stale, "Object disappeared from the scene document."};
-        prepared->documentIndex = static_cast<std::size_t>(authoredObject - authoredObjects.begin());
+        if(!runtime.m_fileScene.ObjectsReleased())
+        {
+            const auto& authoredObjects = runtime.m_fileScene.GetDocument().objects;
+            const auto authoredObject = std::find_if(authoredObjects.begin(), authoredObjects.end(),
+                [&](const auto& entry) { return entry.id == current->objectID; });
+            if(authoredObject == authoredObjects.end())
+                return {Stale, "Object disappeared from the scene document."};
+            prepared->documentIndex = static_cast<std::size_t>(authoredObject - authoredObjects.begin());
+        }
         prepared->authoredOverrides = overrides;
         prepared->authoredFallback = fallbackReference ? *fallbackReference : current->materialReference;
         prepared->noOp = current->materialSlotBindings == overrides &&
@@ -323,18 +341,16 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         renderer.m_rayTracingScene.CollectRetiredMemberships(renderer.m_commandContext);
         if(renderer.m_resourceDescriptorHeap.GetAvailableCount() < 2)
         { Cancel(); return {Retry, "Two lookup descriptors are unavailable."}; }
+        // ECS phase 9 (9b-4 measurement): the lookup tables' copy, rebuild and upload (to the end of preparation).
+        const StreamingTelemetry::Scope tableTiming(StreamingTelemetry::Metric::BindingTablesNs,
+            StreamingTelemetry::Metric::BindingTablePublications);
         auto& stage = *m_prepared;
         const auto& membership = *resources.m_membership;
         if(membership.instanceRecords.size() != objects.size() || membership.slotMaterialIndices.size() != objects.size())
         { Cancel(); return {Unsupported, "Active lookup snapshot is incomplete."}; }
-        std::size_t materialCount = 0;
-        for(const auto& indices : membership.slotMaterialIndices)
-        {
-            if(indices.size() > MaxBindingMaterials - materialCount)
-            { Cancel(); return {Unsupported, "Material lookup work limit exceeded."}; }
-            materialCount += indices.size();
-        }
-        stage.records = membership.instanceRecords;
+        // ECS phase 9 (9e-0): the records copy-on-write (the queued path changes only the target's); the dense path below takes a
+        // plain copy.
+        stage.recordTable = membership.instanceRecords;
         stage.indices = membership.slotMaterialIndices;
         stage.bindings = membership.materialBindings;
         stage.bindings.Mutable(current->runtimeIndex).slotMaterials = stage.runtimeSlots;
@@ -345,17 +361,136 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         { Cancel(); return {Stale, "Active target slot count changed."}; }
         for(std::size_t slot = 0; slot < targetIndices.size(); ++slot)
             targetIndices[slot] = stage.runtimeSlots.at(stage.layout.materialSlots[slot].id)->gpuIndex;
+
+        // ECS phase 9 (9b-4): the queued path. The kept table with the target's new range appended (every other record keeps its
+        // offset); new default-heap tables filled on the GPU from the live ones at the next recording, only the target record and
+        // its range uploaded. Above the waste fraction, without a kept table or without the fix-up pass, the dense path below.
+        if(!membership.slotMaterialTable.empty() && membership.instanceDataBuffer.GetResource() &&
+            membership.slotMaterials.GetResource() && renderer.m_resourceDescriptorHeap.GetAvailableCount() >= 3 &&
+            resources.PrepareRecordFixup(renderer.GetDevice()))
+        {
+            const std::size_t target = current->runtimeIndex;
+            // ECS phase 9 (9e-0): the kept table copy-on-write with the target's range appended.
+            const unsigned int offset = static_cast<unsigned int>(membership.slotMaterialTable.size());
+            const std::size_t tableSize = membership.slotMaterialTable.size() + targetIndices.size();
+            const std::size_t live = membership.slotMaterialLive - membership.slotMaterialIndices[target].size() + targetIndices.size();
+            const bool compact = static_cast<double>(tableSize - (std::min)(live, tableSize)) <=
+                resources.m_slotMaterialWasteFractionForTesting * static_cast<double>(tableSize);
+
+            if(compact && tableSize <= MaxBindingMaterials)
+            {
+                RayTracingInstanceData& targetRecord = stage.recordTable.Mutable(target);
+                targetRecord.slotMaterialOffset = offset;
+                targetRecord.materialIndex = targetIndices.front();
+
+                // ECS phase 9 (9e-0): pooled tables (reused across publications; created with headroom when none fits).
+                if(!resources.AcquireTable(renderer.GetDevice(), renderer.m_resourceDescriptorHeap, true, sizeof(RayTracingInstanceData),
+                    static_cast<UINT>(stage.recordTable.size()), stage.instances) ||
+                    !resources.AcquireTable(renderer.GetDevice(), renderer.m_resourceDescriptorHeap, false, sizeof(unsigned int),
+                    static_cast<UINT>(tableSize), stage.slots))
+                { Cancel(); return {Retry, "Material lookup allocation failed."}; }
+
+                // ECS phase 9 (9e-0): the uploaded target record with the new tables' descriptors (the CPU copy's are not kept
+                // current; see MembershipSnapshot::PatchedRecord). The fix-up pass patches every copied record.
+                RayTracingInstanceData uploadedRecord = targetRecord;
+                uploadedRecord.slotMaterialBufferIndex = stage.slots.GetDescriptorIndex();
+
+                if(uploadedRecord.triangleSlotBufferIndex != UINT_MAX)
+                {
+                    uploadedRecord.triangleSlotBufferIndex = membership.triangleSlots.GetDescriptorIndex();
+                }
+
+                // Staging: the target record, then its range; the fix-up constants in their own 256-byte range. ECS phase 9
+                // (9e-0): ranges of the staging ring (AllocateStaging).
+                auto job = std::make_unique<RayTracingSceneResources::TableCopyJob>();
+                const std::uint64_t tailBytes = targetIndices.size() * sizeof(unsigned int);
+                void* staging = nullptr;
+                void* constants = nullptr;
+                StagingSpan stagingResource;
+
+                if(!resources.AllocateStaging(renderer.GetDevice(), sizeof(RayTracingInstanceData) + tailBytes, stagingResource, &staging) ||
+                    !resources.AllocateStaging(renderer.GetDevice(), 256, job->fixupConstants, &constants))
+                { Cancel(); return {Retry, "Material lookup staging allocation failed."}; }
+
+                std::memcpy(staging, &uploadedRecord, sizeof(RayTracingInstanceData));
+                std::memcpy(static_cast<char*>(staging) + sizeof(RayTracingInstanceData), targetIndices.data(), tailBytes);
+                const std::uint32_t fixup[4]{stage.instances.GetUAVDescriptorIndex(), static_cast<std::uint32_t>(stage.recordTable.size()),
+                    membership.triangleSlots.GetDescriptorIndex(), stage.slots.GetDescriptorIndex()};
+                std::memcpy(constants, fixup, sizeof(fixup));
+                job->destinationRecords = stage.instances.GetResource();
+                job->destinationSlots = stage.slots.GetResource();
+                job->recordCount = static_cast<std::uint32_t>(stage.recordTable.size());
+
+                // A previous publication's fill still unrecorded (its buffers are the live ones now, never used by the GPU):
+                // merge with it, from its sources, its patches first.
+                const auto& queue = resources.m_tableCopyJobs;
+                const RayTracingSceneResources::TableCopyJob* previous = !queue.empty() && !queue.back()->recordedGeneration &&
+                    !queue.back()->fence && queue.back()->destinationRecords.Get() == membership.instanceDataBuffer.GetResource() &&
+                    queue.back()->destinationSlots.Get() == membership.slotMaterials.GetResource() ? queue.back().get() : nullptr;
+
+                if(previous)
+                {
+                    job->sourceRecords = previous->sourceRecords;
+                    job->sourceSlots = previous->sourceSlots;
+                    job->recordPrefixBytes = previous->recordPrefixBytes;
+                    job->slotPrefixBytes = previous->slotPrefixBytes;
+                    job->staging = previous->staging;
+                    job->recordPatches = previous->recordPatches;
+                    job->slotTails = previous->slotTails;
+                    job->mergedFrom = previous;
+                }
+                else
+                {
+                    // At most what the live buffers hold (appended empty slots grow the CPU records, not the live buffer).
+                    job->sourceRecords = membership.instanceDataBuffer.GetResource();
+                    job->sourceSlots = membership.slotMaterials.GetResource();
+                    job->recordPrefixBytes = (std::min)(stage.recordTable.size() * sizeof(RayTracingInstanceData),
+                        job->sourceRecords->GetDesc().Width);
+                    job->slotPrefixBytes = (std::min)(static_cast<std::uint64_t>(offset) * sizeof(unsigned int),
+                        job->sourceSlots->GetDesc().Width);
+                }
+
+                for(std::size_t record = job->recordPrefixBytes / sizeof(RayTracingInstanceData); record < stage.recordTable.size(); ++record)
+                {
+                    if(record != target)
+                    {
+                        Cancel(); return {Unsupported, "Active lookup records outgrow the live buffer."};
+                    }
+                }
+
+                const std::size_t stagingIndex = job->staging.size();
+                job->staging.push_back(stagingResource);
+                job->recordPatches.push_back({target, stagingIndex, 0});
+                job->slotTails.push_back({static_cast<std::uint64_t>(offset) * sizeof(unsigned int), stagingIndex,
+                    sizeof(RayTracingInstanceData), tailBytes});
+                resources.ReserveTableCopy();
+                StreamingTelemetry::Add(StreamingTelemetry::Metric::BindingTableBytes, sizeof(RayTracingInstanceData) + tailBytes);
+                stage.job = std::move(job);
+                stage.slotTable = membership.slotMaterialTable;
+                stage.slotTable.AppendValues(targetIndices.data(), targetIndices.size());
+                stage.materialLive = live;
+                stage.retirement = std::make_unique<RayTracingSceneResources::RetiredMaterialBindings>();
+                return {Ready, {}};
+            }
+        }
+
+        // The dense path: every record and the whole table uploaded. ECS phase 9 (9e-0): the resident slots' ranges only (a
+        // slot without a mesh keeps indices from when it had one; nothing reads them), as a candidate builds it.
+        stage.records = stage.recordTable.ToVector();
         std::vector<unsigned int> materials;
-        materials.reserve(materialCount);
         for(std::size_t objectIndex = 0; objectIndex < stage.indices.size(); ++objectIndex)
         {
             const auto& indices = stage.indices[objectIndex];
+            if(objectIndex >= membership.renderObjectToInstance.size() ||
+                membership.renderObjectToInstance[objectIndex] == RayTracingSceneResources::InvalidInstanceIndex)
+                continue;
             if(indices.size() > MaxBindingMaterials - materials.size())
             { Cancel(); return {Unsupported, "Material lookup work limit exceeded."}; }
             if(!indices.empty())
             {
-                if(stage.records[objectIndex].slotMaterialOffset != materials.size())
-                { Cancel(); return {Unsupported, "Active slot lookup offsets are incompatible."}; }
+                // ECS phase 9 (9b-4): the table is rebuilt densely here, so every record takes its dense offset (a residency
+                // candidate's copy path may have appended ranges; this publication compacts them).
+                stage.records[objectIndex].slotMaterialOffset = static_cast<unsigned int>(materials.size());
                 stage.records[objectIndex].materialIndex = indices.front();
             }
             materials.insert(materials.end(), indices.begin(), indices.end());
@@ -366,12 +501,19 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         for(auto& instance : stage.records)
         {
             instance.slotMaterialBufferIndex = stage.slots.GetDescriptorIndex();
+            // ECS phase 9 (9e-0): the triangle-slot descriptor too (the CPU copy's are not kept current).
+            if(instance.triangleSlotBufferIndex != UINT_MAX)
+                instance.triangleSlotBufferIndex = membership.triangleSlots.GetDescriptorIndex();
         }
         if(!stage.instances.InitializeReadOnlyUpload(renderer.GetDevice(), stage.records.data(), sizeof(RayTracingInstanceData),
             static_cast<UINT>(stage.records.size()), renderer.m_resourceDescriptorHeap))
         { Cancel(); return {Retry, "Instance lookup allocation failed."}; }
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::BindingTableBytes,
+            stage.records.size() * sizeof(RayTracingInstanceData) + materials.size() * sizeof(unsigned int));
+        stage.materialLive = materials.size();
+        stage.materialTable = std::move(materials);
         stage.retirement = std::make_unique<RayTracingSceneResources::RetiredMaterialBindings>();
-        return {Ready, {}};
+        stage.recordTable.Assign(stage.records); stage.slotTable.Assign(stage.materialTable); return {Ready, {}};
     }
     catch(const std::bad_alloc&)
     { Cancel(); return {Retry, "Material publication storage allocation failed."}; }
@@ -382,6 +524,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
 SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::PublishAtBoundary(
     Renderer& renderer, FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog)
 {
+    const StreamingTelemetry::SampleScope phaseSample(StreamingTelemetry::Sample::BindingPublish);
     using enum Status;
     try
     {
@@ -391,11 +534,17 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Publish
         if(stage.deferred)
         {
             const auto index=runtime.m_objectMapping.idToRuntimeIndex.at(stage.selection.objectID);
-            auto& object=runtime.m_scene.GetRenderObjects()[index]; auto& committed=runtime.m_objectMapping.committedObjects[index];
-            object.material=stage.fallback; committed.material=stage.fallback;
-            object.slotMaterials.swap(stage.runtimeSlots); committed.slotMaterials.swap(stage.committedSlots);
-            object.materialsDeferred=false; committed.materialsDeferred=false;
-            ++runtime.m_objectMapping.bindingRevisions[index];
+            auto& committed=runtime.m_scene.MutableCommittedBinding(index);
+            runtime.m_scene.EditSlotBinding(index, [&](RenderSlotBinding& object)
+            {
+                object.material=stage.fallback;
+                object.slotMaterials.swap(stage.runtimeSlots);
+                object.materialsDeferred=false;
+            });
+            committed.material=stage.fallback;
+            committed.slotMaterials.swap(stage.committedSlots);
+            committed.materialsDeferred=false;
+            ++runtime.m_scene.MutableBindingRevision(index);
             runtime.RevalidatePhysicsPresentationBindings(renderer);
             Cancel(); return {Ready,{},true};
         }
@@ -411,23 +560,50 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Publish
             return {Stale, "Active lookup fence belongs to another command-context lifetime."};
         if(renderer.m_commandContext.GetCompletedFenceValue() == UINT64_MAX)
             return {Failed, "Device loss prevents safe binding publication."};
+        // ECS phase 8 (8k-3c): the authored bindings reach the registry first (prepared here: it may allocate).
+        Ecs::EditTransaction registryEdit;
+        const bool registryFirst = runtime.PrepareMeshRendererWrite(stage.selection.objectID, stage.authoredFallback,
+            stage.authoredOverrides, registryEdit);
         // Re-resolve the stable ID at acceptance. All fallible validation and
         // allocations precede this point; the following ownership swaps cannot fail.
         const auto index = runtime.m_objectMapping.idToRuntimeIndex.at(stage.selection.objectID);
         stage.retirement->fence = membership.lastUseFence;
         stage.retirement->lifetime = renderer.m_commandContext.GetSubmissionLifetime();
+        // ECS phase 9 (9b-4): retired tables a queued fill copies from stay until that fill's recording completes (its confirmed
+        // submission gives them its fence). A merged fill copies from the previous fill's sources (already pinned); the buffers
+        // retired here are that fill's destinations, which the GPU never used.
+        if(stage.job)
+        {
+            const auto& queue = resources.m_tableCopyJobs;
+
+            if(stage.job->mergedFrom && (queue.empty() || queue.back().get() != stage.job->mergedFrom ||
+                queue.back()->recordedGeneration || queue.back()->fence))
+            {
+                return {Stale, "The queued table fill this publication merges with was recorded meanwhile."};
+            }
+
+            stage.job->retiredFence = stage.job->mergedFrom ? queue.back()->retiredFence : membership.lastUseFence;
+            stage.retirement->fence = stage.job->mergedFrom ? membership.lastUseFence : UINT64_MAX;
+        }
         // The object's authored fields (prepared strings and maps, swapped without allocation; marks the document dirty).
-        auto& authoredObject = runtime.m_fileScene.EditDocument().objects[stage.documentIndex];
-        authoredObject.materialSlotBindings.swap(stage.authoredOverrides);
-        authoredObject.materialReference.swap(stage.authoredFallback);
-        runtime.m_scene.GetRenderObjects()[index].slotMaterials.swap(stage.runtimeSlots);
-        runtime.m_objectMapping.committedObjects[index].slotMaterials.swap(stage.committedSlots);
+        if(runtime.m_fileScene.ObjectsReleased())
+        {
+            runtime.m_fileScene.MarkEdited();
+        }
+        else
+        {
+            auto& authoredObject = runtime.m_fileScene.EditDocument().objects[stage.documentIndex];
+            authoredObject.materialSlotBindings.swap(stage.authoredOverrides);
+            authoredObject.materialReference.swap(stage.authoredFallback);
+        }
+        runtime.m_scene.SwapSlotMaterials(index, stage.runtimeSlots);
+        runtime.m_scene.MutableCommittedBinding(index).slotMaterials.swap(stage.committedSlots);
         if(stage.replacementFallback)
         {
-            runtime.m_scene.GetRenderObjects()[index].material = stage.replacementFallback;
-            runtime.m_objectMapping.committedObjects[index].material = stage.replacementFallback;
+            runtime.m_scene.SetSlotMaterial(index, stage.replacementFallback);
+            runtime.m_scene.MutableCommittedBinding(index).material = stage.replacementFallback;
         }
-        ++runtime.m_objectMapping.bindingRevisions[index];
+        ++runtime.m_scene.MutableBindingRevision(index);
         runtime.InvalidateValidatedObjects();
         resources.m_membership->instanceDataBuffer.Swap(stage.retirement->instances);
         resources.m_membership->slotMaterials.Swap(stage.retirement->slots);
@@ -435,10 +611,29 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Publish
         resources.m_membership->slotMaterials.Swap(stage.slots);
         resources.m_membership->materialBindings.swap(stage.bindings);
         resources.m_membership->slotMaterialIndices.swap(stage.indices);
-        resources.m_membership->instanceRecords.swap(stage.records);
+        resources.m_membership->instanceRecords.swap(stage.recordTable);
+        resources.m_membership->slotMaterialTable.swap(stage.slotTable);
+        resources.m_membership->slotMaterialLive = stage.materialLive;
         ++resources.m_materialBindingEpoch;
         runtime.RevalidatePhysicsPresentationBindings(renderer);
         *retired = std::move(stage.retirement);
+        // ECS phase 9 (9b-4): the fill, recorded at the start of the next recording (room reserved at preparation).
+        if(stage.job)
+        {
+            if(stage.job->mergedFrom)
+            {
+                stage.job->retired = resources.m_tableCopyJobs.back()->retired;
+                stage.job->mergedFrom = nullptr;
+                resources.m_tableCopyJobs.back() = std::move(stage.job);
+            }
+            else
+            {
+                stage.job->retired = retired->get();
+                resources.m_tableCopyJobs.push_back(std::move(stage.job));
+            }
+        }
+        // The registry's MeshRenderer, staged above (a mirror only when it could not be).
+        runtime.CommitMeshRendererWrite(registryFirst, registryEdit, "SceneMaterialBindingPublication");
         Cancel();
         return {Ready, {}, true};
     }

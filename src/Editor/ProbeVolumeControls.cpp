@@ -53,10 +53,8 @@ bool Editor::CommitObjectProbeVolume(IDemoScene& scene, const SceneObjectMetadat
 
     try
     {
-        auto command = std::make_unique<ProbeVolumeEdit>(ProbeVolumeEdit{*m_historySession, selection.objectID, before, after});
-        const std::size_t manualBytes = (before ? before->manualProbes.capacity() : 0) + (after ? after->manualProbes.capacity() : 0);
-        const std::size_t bytes = sizeof(SceneHistoryEntry) + sizeof(ProbeVolumeEdit) + command->objectID.capacity() +
-            manualBytes * sizeof(std::array<float, 3>);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const std::size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -133,7 +131,7 @@ void Editor::RefreshProbeView(const FileBackedDemoScene& owner, const IDemoScene
 
     if(now >= view.nextFingerprint)
     {
-        view.fingerprint = ProbeVolumes::Fingerprint(owner.m_runtime->GetFileScene().GetDocument(), object, MakeSceneAccess(*owner.m_runtime, scene));
+        view.fingerprint = ProbeVolumes::Fingerprint((*owner.m_runtime->GetLiveDocument()), object, MakeSceneAccess(*owner.m_runtime, scene));
         view.nextFingerprint = now + FingerprintRefreshSeconds;
     }
 
@@ -183,7 +181,8 @@ bool Editor::GenerateProbes(IDemoScene& scene, const FileBackedDemoScene& owner,
         return false;
     }
 
-    const SceneDocument& document = owner.m_runtime->GetFileScene().GetDocument();
+    const auto liveDocument = owner.m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
     const ProbeVolumes::SceneAccess access = MakeSceneAccess(*owner.m_runtime, scene);
     ProbeGeneration generation;
     generation.objectID = object.id;
@@ -316,7 +315,8 @@ void Editor::PollProbeGeneration(IDemoScene& scene)
     }
 
     SceneObjectDocument object;
-    const SceneDocument& document = owner->m_runtime->GetFileScene().GetDocument();
+    const auto liveDocument = owner->m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
 
     if(!owner->CaptureTriggerColliderInspection(finished.objectID, object) || !object.probeVolume)
     {
@@ -429,32 +429,47 @@ std::set<std::string> Editor::CollectLiveProbeReferences(const FileBackedDemoSce
         }
     };
 
-    for(const SceneObjectDocument& object : owner.m_runtime->GetFileScene().GetDocument().objects)
-    {
-        add(object.probeVolume);
-    }
+    // ECS phase 8 (8i-2): the registry's Probe Volumes.
+    owner.m_runtime->ForEachAuthored(&SceneObjectDocument::probeVolume, "probe references",
+        [&](const std::string&, const ProbeVolumeComponent& volume)
+        {
+            add(volume);
+            return true;
+        });
 
     // Deleted objects and past component states alike: undo and redo can bring either back.
     for(const SceneHistoryEntry& entry : m_sceneHistory)
     {
-        if(const auto* edit = std::get_if<std::unique_ptr<ProbeVolumeEdit>>(&entry.command); edit && *edit)
+        if(const auto* change = std::get_if<std::unique_ptr<ComponentChange>>(&entry.command); change && *change)
         {
-            add((*edit)->before);
-            add((*edit)->after);
+            for(const ComponentChange::Item& item : (*change)->items)
+            {
+                if(const auto* before = std::get_if<std::optional<ProbeVolumeComponent>>(&item.before))
+                {
+                    add(*before);
+                    add(std::get<std::optional<ProbeVolumeComponent>>(item.after));
+                }
+            }
         }
         else if(const auto* deletion = std::get_if<std::unique_ptr<ObjectDeletion>>(&entry.command); deletion && *deletion)
         {
             add((*deletion)->object.probeVolume);
 
-            // Hierarchy edits (creation, duplication, subtree deletion and reparenting) keep whole-scene snapshots instead.
+            // Hierarchy edits (creation, duplication, subtree deletion and reparenting) keep the objects they touched.
             if(const auto& hierarchy = (*deletion)->hierarchy)
             {
-                for(const SceneDocument* snapshot : {&hierarchy->before, &hierarchy->after})
+                for(const auto* placedList : {&hierarchy->removed, &hierarchy->added})
                 {
-                    for(const SceneObjectDocument& object : snapshot->objects)
+                    for(const SceneStructureDelta::PlacedObject& placed : *placedList)
                     {
-                        add(object.probeVolume);
+                        add(placed.object.probeVolume);
                     }
+                }
+
+                for(const SceneStructureDelta::ChangedObject& changed : hierarchy->changed)
+                {
+                    add(changed.before.probeVolume);
+                    add(changed.after.probeVolume);
                 }
             }
         }
@@ -906,24 +921,26 @@ void Editor::DrawProbeVolumeOverlay(const IDemoScene& scene, ImDrawList& draw, c
     }
 
     const auto& mapping = owner->m_runtime->GetObjectMapping().idToRuntimeIndex;
-    const auto& objects = owner->m_runtime->GetScene().GetRenderObjects();
+    const auto& objects = owner->m_runtime->GetScene().GetSlots();
     const ViewportLineClip::ScreenPoint screenOrigin{origin.x, origin.y};
     const ViewportLineClip::ScreenPoint screenSize{size.x, size.y};
     // The Inspector feeds the selected volume's state each frame; it stops when the selection moves on.
     const bool inspected = ImGui::GetFrameCount() - m_probeOverlay.frame <= 1 && !m_probeOverlay.objectID.empty();
 
-    for(const SceneObjectDocument& object : owner->m_runtime->GetFileScene().GetDocument().objects)
+    // ECS phase 8 (8i-2): the registry's Probe Volumes, every frame the overlay is drawn.
+    owner->m_runtime->ForEachAuthored(&SceneObjectDocument::probeVolume, "probe overlay",
+        [&](const std::string& objectID, const ProbeVolumeComponent& volume)
     {
-        const auto found = object.probeVolume ? mapping.find(object.id) : mapping.end();
+        const auto found = mapping.find(objectID);
 
         if(found == mapping.end() || found->second >= objects.size())
         {
-            continue;
+            return true;
         }
 
-        const bool selected = inspected && object.id == m_probeOverlay.objectID;
+        const bool selected = inspected && objectID == m_probeOverlay.objectID;
         // The selected box shows the Inspector's draft size and probe status; others their saved size, in the icons' neutral grey.
-        const std::array<float, 3> boxSize = selected ? m_probeOverlay.size : object.probeVolume->size;
+        const std::array<float, 3> boxSize = selected ? m_probeOverlay.size : volume.size;
         const ImU32 boxColor = !selected ? IM_COL32(200, 200, 200, 170) :
             m_probeOverlay.valid ? IM_COL32(110, 230, 110, 230) : IM_COL32(255, 170, 70, 230);
         const Matrix4 model = objects[found->second].GetPresentationTransform().currentModel;
@@ -956,7 +973,9 @@ void Editor::DrawProbeVolumeOverlay(const IDemoScene& scene, ImDrawList& draw, c
                 }
             }
         }
-    }
+
+        return true;
+    });
 
     DrawPathingOverlay(*owner, draw, viewProjection, origin, size);
 
@@ -1012,7 +1031,7 @@ void Editor::DrawPathingOverlay(const FileBackedDemoScene& owner, ImDrawList& dr
     };
 
     const auto& mapping = owner.m_runtime->GetObjectMapping().idToRuntimeIndex;
-    const auto& objects = owner.m_runtime->GetScene().GetRenderObjects();
+    const auto& objects = owner.m_runtime->GetScene().GetSlots();
     const auto positionOf = [&](const std::string& id) -> std::optional<Vector3>
     {
         const auto found = mapping.find(id);
@@ -1031,15 +1050,17 @@ void Editor::DrawPathingOverlay(const FileBackedDemoScene& owner, ImDrawList& dr
     std::vector<bool> used(volumes.size());
     std::optional<bool> listenerCovered;
 
-    for(const SceneObjectDocument& object : owner.m_runtime->GetFileScene().GetDocument().objects)
+    // ECS phase 8 (8i-2): the registry's Audio Sources.
+    owner.m_runtime->ForEachAuthored(&SceneObjectDocument::audioSource, "pathing overlay sources",
+        [&](const std::string& objectID, const AudioSourceComponent& source)
     {
-        if(!object.audioSource || !object.audioSource->pathing)
+        if(!source.pathing)
         {
-            continue;
+            return true;
         }
 
-        const auto status = m_pathingStatusProvider ? m_pathingStatusProvider(object.id) : std::nullopt;
-        const auto position = positionOf(object.id);
+        const auto status = m_pathingStatusProvider ? m_pathingStatusProvider(objectID) : std::nullopt;
+        const auto position = positionOf(objectID);
         const auto point = position ? toScreen(*position) : std::nullopt;
         // Green: pathed. Orange: not covered or no shared volume. Grey: waiting for capacity, not playing or not compatible.
         ImU32 color = IM_COL32(150, 150, 150, 230);
@@ -1091,7 +1112,9 @@ void Editor::DrawPathingOverlay(const FileBackedDemoScene& owner, ImDrawList& dr
             draw.AddCircle(*point, 9.0f, color, 16, 2.5f);
             draw.AddText(ImVec2(point->x + 11.0f, point->y - 7.0f), color, label);
         }
-    }
+
+        return true;
+    });
 
     for(std::size_t index = 0; index < volumes.size(); ++index)
     {
@@ -1106,9 +1129,11 @@ void Editor::DrawPathingOverlay(const FileBackedDemoScene& owner, ImDrawList& dr
         }
     }
 
-    for(const SceneObjectDocument& object : owner.m_runtime->GetFileScene().GetDocument().objects)
+    // ECS phase 8 (8i-2): the registry's Audio Listeners.
+    owner.m_runtime->ForEachAuthored(&SceneObjectDocument::audioListener, "pathing overlay listeners",
+        [&](const std::string& objectID, const AudioListenerComponent&)
     {
-        const auto position = object.audioListener ? positionOf(object.id) : std::nullopt;
+        const auto position = positionOf(objectID);
         const auto point = position ? toScreen(*position) : std::nullopt;
 
         if(point)
@@ -1126,7 +1151,9 @@ void Editor::DrawPathingOverlay(const FileBackedDemoScene& owner, ImDrawList& dr
             draw.AddRect(ImVec2(point->x - 8.0f, point->y - 8.0f), ImVec2(point->x + 8.0f, point->y + 8.0f), color, 0.0f, 0, 2.5f);
             draw.AddText(ImVec2(point->x + 11.0f, point->y - 7.0f), color, label);
         }
-    }
+
+        return true;
+    });
 
     // The SDK's walked segments: cyan clear, red found blocked by validation.
     for(const Audio::AudioSystem::PathingSegment& segment : m_audioSystem->GetPathingSegments())

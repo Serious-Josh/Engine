@@ -17,8 +17,6 @@
 #include "Math/Math.h"
 
 #include "DemoContent/IDemoScene.h"
-#include "DemoContent/SphereGridScene.h"
-#include "DemoContent/StressTestScene.h"
 #include "DemoContent/DemoSceneManager.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
@@ -29,6 +27,7 @@
 
 #include "Scene/DirectionalLight.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneOrderMove.h"
 
 #include "imgui.h"
 #include <type_traits>
@@ -66,18 +65,18 @@ namespace
 
     using RaycastVector = ViewportPicking::DoubleVector;
 
-    bool RaycastObject(const PickingRay& ray, const RenderObject& object,
+    bool RaycastObject(const PickingRay& ray, const RenderSlotRow& object,
         const ImportedMesh& geometry, double& nearestDistance)
     {
         // The scene owns immutable CPU arrays for this resident mesh. No pointer
         // escapes this synchronous main-thread query or a scene mutation boundary.
-        if(!object.mesh || object.mesh->GetVertexCount() != geometry.vertices.size() ||
-            object.mesh->GetIndexCount() != geometry.indices.size())
+        if(!object.GetMesh() || object.GetMesh()->GetVertexCount() != geometry.vertices.size() ||
+            object.GetMesh()->GetIndexCount() != geometry.indices.size())
         {
             return false;
         }
-        return ViewportPicking::IntersectMesh(ray, object.GetPresentationTransform().currentModel, object.mesh->GetBounds(),
-            geometry, object.mesh->IsIndexed(), object.mesh->GetMetadata().submeshes, nearestDistance);
+        return ViewportPicking::IntersectMesh(ray, object.GetPresentationTransform().currentModel, object.GetMesh()->GetBounds(),
+            geometry, object.GetMesh()->IsIndexed(), object.GetMesh()->GetMetadata().submeshes, nearestDistance);
     }
 
     bool IntersectPlacementPlane(const PickingRay& ray, const Vector3& point, const Vector3& normal,
@@ -98,7 +97,7 @@ namespace
         float width, float height, Vector3& position)
     {
         const auto& scene = owner.GetScene();
-        const auto& camera = scene.GetCamera();
+        const auto& camera = owner.GetViewSettings().GetCamera();
         const Vector3 forward = (camera.GetTarget() - camera.GetPosition()).Normalized();
 
         if(!IsFinitePosition(forward) || forward.Length() < 0.5f ||
@@ -117,9 +116,9 @@ namespace
         double distance = ray.maxDistance;
         bool hit = false;
 
-        for(const auto& object : scene.GetRenderObjects())
+        for(const auto& object : scene.GetSlots())
         {
-            const auto* geometry = object.mesh ? owner.GetMeshGeometry(*object.mesh) : nullptr;
+            const auto* geometry = object.GetMesh() ? owner.GetMeshGeometry(*object.GetMesh()) : nullptr;
 
             if(geometry && RaycastObject(ray, object, *geometry, distance))
             {
@@ -152,17 +151,17 @@ namespace
         const auto& scene = owner.GetScene();
         PickingRay ray{};
 
-        if (!BuildPickingRay(scene.GetCamera(), mouseX, mouseY, viewportWidth, viewportHeight, ray))
+        if (!BuildPickingRay(owner.GetViewSettings().GetCamera(), mouseX, mouseY, viewportWidth, viewportHeight, ray))
         {
             return (std::numeric_limits<size_t>::max)();
         }
 
-        const auto& objects = scene.GetRenderObjects();
+        const auto& objects = scene.GetSlots();
 
         return ViewportPicking::PickNearest(objects.size(), ray.maxDistance, [&](size_t index, double& nearest)
         {
             const auto& object = objects[index];
-            const auto* geometry = object.mesh ? owner.GetMeshGeometry(*object.mesh) : nullptr;
+            const auto* geometry = object.GetMesh() ? owner.GetMeshGeometry(*object.GetMesh()) : nullptr;
             // Pending/GPU-only geometry is skipped, never promoted from an AABB hit.
             return geometry && RaycastObject(ray, object, *geometry, nearest);
         });
@@ -410,13 +409,14 @@ void Editor::DrawMainMenu(
 
         if (ImGui::BeginCombo("Demo Scene", activeSceneName.data()))
         {
-            for (const DemoSceneEntry& entry : sceneManager.GetAvailableScenes())
+            // ECS phase 9 (9h-6): the built-in scenes shipped with the Editor (they replace the procedural demos).
+            for (const std::string_view name : sceneManager.GetAvailableScenes())
             {
-                const bool isSelected = entry.name == activeSceneName;
+                const bool isSelected = name == activeSceneName;
 
-                if (ImGui::Selectable(entry.name.c_str(), isSelected))
+                if (ImGui::Selectable(std::string(name).c_str(), isSelected))
                 {
-                    QueueFileRequest(FileRequest{FileRequestType::Demo, {}, entry.name});
+                    QueueFileRequest(FileRequest{FileRequestType::Demo, {}, std::string(name)});
                 }
 
                 if (isSelected)
@@ -1058,27 +1058,24 @@ void Editor::CommitObjectReorder(IDemoScene& scene, const HierarchyReorderReques
 
     try
     {
-        SceneHierarchySnapshot snapshot;
+        // ECS phase 8 (incremental reorder): the move read from the retained Hierarchy rows (no whole orders); the record keeps
+        // the move (8h) and the runtime applies it in place.
+        const auto snapshot = owner->GetHierarchySnapshot(&m_reorderStatus);
 
-        if(!owner->BuildHierarchySnapshot(snapshot, &m_reorderStatus))
+        if(!snapshot)
         {
             return;
         }
 
-        auto reorder = std::make_unique<ReorderObjects>();
-        reorder->session = *m_historySession;
-        reorder->before.reserve(snapshot.entries.size());
-
-        for(const auto& entry : snapshot.entries)
+        const auto& entries = snapshot->entries;
+        const auto find = [&](const std::string& id)
         {
-            reorder->before.push_back(entry.objectID);
-        }
+            return std::find_if(entries.begin(), entries.end(), [&](const SceneHierarchyEntry& entry) { return entry.objectID == id; });
+        };
+        const auto source = find(request.sourceID);
+        const auto destination = find(request.destinationID);
 
-        reorder->after = reorder->before;
-        const auto source = std::find(reorder->after.begin(), reorder->after.end(), request.sourceID);
-        const auto destination = std::find(reorder->after.begin(), reorder->after.end(), request.destinationID);
-
-        if(source == reorder->after.end() || destination == reorder->after.end())
+        if(source == entries.end() || destination == entries.end())
         {
             m_reorderStatus = "Hierarchy drop target no longer exists.";
             return;
@@ -1090,26 +1087,35 @@ void Editor::CommitObjectReorder(IDemoScene& scene, const HierarchyReorderReques
             return;
         }
 
-        reorder->after.erase(source);
-        const auto insertion = std::find(reorder->after.begin(), reorder->after.end(), request.destinationID);
-        reorder->after.insert(request.insertAfter ? insertion + 1 : insertion, request.sourceID);
+        // The object the source follows now, and the one it follows once dropped before or after the destination.
+        const std::string followedBefore = source == entries.begin() ? std::string() : (source - 1)->objectID;
+        std::string followedAfter;
 
-        if(reorder->before == reorder->after)
+        if(request.insertAfter)
+        {
+            followedAfter = destination->objectID;
+        }
+        else if(destination != entries.begin())
+        {
+            const auto previous = destination - 1;
+            followedAfter = previous == source ? (source == entries.begin() ? std::string() : (source - 1)->objectID) :
+                previous->objectID;
+        }
+
+        if(followedAfter == followedBefore)
         {
             m_reorderStatus.clear();
             return;
         }
 
-        size_t payloadBytes = sizeof(SceneHistoryEntry) + sizeof(ReorderObjects);
-        payloadBytes += (reorder->before.capacity() + reorder->after.capacity()) * sizeof(std::string);
+        auto reorder = std::make_unique<ReorderObjects>();
+        reorder->session = *m_historySession;
+        reorder->objectID = request.sourceID;
+        reorder->followedBefore = followedBefore;
+        reorder->followedAfter = followedAfter;
 
-        for(const auto* order : {&reorder->before, &reorder->after})
-        {
-            for(const auto& id : *order)
-            {
-                payloadBytes += id.capacity() + 1;
-            }
-        }
+        size_t payloadBytes = sizeof(SceneHistoryEntry) + sizeof(ReorderObjects);
+        payloadBytes += reorder->objectID.capacity() + reorder->followedBefore.capacity() + reorder->followedAfter.capacity() + 3;
 
         payloadBytes += reorder->session.sceneIdentity.capacity() + 1;
         payloadBytes += (reorder->session.projectIdentity.native().capacity() +
@@ -1122,12 +1128,11 @@ void Editor::CommitObjectReorder(IDemoScene& scene, const HierarchyReorderReques
         }
 
         SceneHistoryEntry entry{std::move(reorder), m_historySession->epoch, payloadBytes};
-        const auto& command = *std::get<std::unique_ptr<ReorderObjects>>(entry.command);
         const SceneObjectOrderIdentity identity{std::string(owner->GetPersistentSceneID()),
             owner->GetRuntimeIdentity(), scene.GetScene().GetStructureRevision()};
         m_sceneHistory.reserve(kSceneHistoryCapacity);
 
-        if(!owner->ReorderObjects(identity, command.before, command.after, &m_reorderStatus))
+        if(!owner->MoveObjectInOrder(identity, request.sourceID, followedBefore, followedAfter, &m_reorderStatus))
         {
             return;
         }
@@ -1164,7 +1169,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
     }
     else
     {
-        const auto& objects = scene.GetRenderObjects();
+        const auto& objects = scene.GetSlots();
         fallback.entries.reserve(objects.size());
 
         for(size_t index = 0; index < objects.size(); ++index)
@@ -1173,21 +1178,64 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         }
     }
 
-    if(!retained || retained != m_hierarchyView.snapshot)
+    // ECS phase 6 (6c): the same snapshot patched in place from the revision shown: the panel and the icons are patched too.
+    const bool patched = retained && retained == m_hierarchyView.snapshot && retained->revision != m_hierarchyView.revision &&
+        retained->lastPatch.fromRevision == m_hierarchyView.revision;
+
+    if(patched)
     {
-        // The icon keys view the old snapshot's identifiers: drop them while it is still alive. Swapping with an empty map
-        // frees the nodes without hashing (clear() may hash every key to update its buckets).
-        decltype(m_hierarchyView.icons)().swap(m_hierarchyView.icons);
+        const std::uint64_t previous = m_hierarchyView.generation++;
+        const bool iconsCurrent = m_hierarchyView.iconGeneration == previous;
+
+        // When the panel cannot patch, its next update rebuilds the tree as for a new snapshot.
+        m_hierarchyPanel.ApplySnapshotPatch(*retained, previous, m_hierarchyView.generation);
+
+        // Appended objects' icons; removed slots keep a stale icon until reused (no entry shows them).
+        if(const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene); iconsCurrent && owner &&
+            owner->m_runtime->GetFileScene().HasDocument())
+        {
+            // ECS phase 8: each inserted object's entity (no whole live document for a few rows).
+            for(const std::size_t position : retained->lastPatch.insertedPositions)
+            {
+                if(position >= retained->entries.size())
+                {
+                    continue;
+                }
+
+                const auto& entry = retained->entries[position];
+                const auto object = entry.runtimeIndex ?
+                    owner->m_runtime->ExtractAuthoredObject(owner->m_runtime->GetSlotEntity(*entry.runtimeIndex)) : std::nullopt;
+
+                if(object)
+                {
+                    if(m_hierarchyView.icons.size() <= *entry.runtimeIndex)
+                    {
+                        m_hierarchyView.icons.resize(*entry.runtimeIndex + 1, EditorIcon::Box);
+                    }
+
+                    m_hierarchyView.icons[*entry.runtimeIndex] = SceneObjectIcon(object->camera.has_value(),
+                        object->light ? &*object->light : nullptr);
+                }
+            }
+
+            m_hierarchyView.iconGeneration = m_hierarchyView.generation;
+        }
+    }
+    else if(!retained || retained != m_hierarchyView.snapshot || retained->revision != m_hierarchyView.revision)
+    {
+        m_hierarchyView.icons.clear();
         m_hierarchyView.snapshot = retained;
         ++m_hierarchyView.generation;
     }
+
+    m_hierarchyView.revision = retained ? retained->revision : 0;
 
     const SceneHierarchySnapshot& snapshot = retained ? *retained : fallback;
     const std::optional<size_t> selected = m_selectedObject == InvalidObjectSelection ?
         std::nullopt : std::optional<size_t>{m_selectedObject};
     // A fallback list is rebuilt every frame, so the panel compares it rather than trusting a generation.
     m_hierarchyPanel.SetSnapshotGeneration(retained ? m_hierarchyView.generation : 0);
-    m_hierarchyPanel.ObserveSelection(snapshot, selected, m_historyEpoch, &scene);
+    m_hierarchyPanel.ObserveSelection(snapshot, selected, m_historyEpoch, scene.GetIdentity());
 
     if(!m_workspace.HierarchyVisible())
     {
@@ -1227,30 +1275,39 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
     // snapshot's identifiers, which live as long as the map.
     if(m_hierarchyView.iconGeneration != m_hierarchyView.generation || m_hierarchyView.iconComposite != iconComposite)
     {
-        decltype(m_hierarchyView.icons)().swap(m_hierarchyView.icons);
+        m_hierarchyView.icons.clear();
         m_hierarchyView.iconGeneration = m_hierarchyView.generation;
         m_hierarchyView.iconComposite = iconComposite;
 
         if(retained && fileScene && fileScene->m_runtime->GetFileScene().HasDocument())
         {
-            const auto& objects = fileScene->m_runtime->GetFileScene().GetDocument().objects;
-            m_hierarchyView.icons.reserve(retained->entries.size());
+            // ECS phase 8: each slot's entity (its Camera and Light), not a whole live document.
+            const SceneEcsShadow* iconShadow = fileScene->m_runtime->GetEcsShadow();
+            m_hierarchyView.icons.assign(scene.GetSlots().Count(), EditorIcon::Box);
 
-            // The snapshot lists the document's objects in document order.
-            for(std::size_t position = 0; position < retained->entries.size() && position < objects.size(); ++position)
+            // Icons are kept by runtime slot.
+            for(std::size_t position = 0; iconShadow && position < retained->entries.size(); ++position)
             {
-                const auto& object = objects[position];
-                m_hierarchyView.icons.emplace(retained->entries[position].objectID,
-                    SceneObjectIcon(object.camera.has_value(), object.light ? &*object.light : nullptr));
+                const auto& entry = retained->entries[position];
+                const Ecs::Entity entity = entry.runtimeIndex ? fileScene->m_runtime->GetSlotEntity(*entry.runtimeIndex) : Ecs::NullEntity;
+
+                if(entity != Ecs::NullEntity && *entry.runtimeIndex < m_hierarchyView.icons.size())
+                {
+                    m_hierarchyView.icons[*entry.runtimeIndex] = SceneObjectIcon(iconShadow->Registry().Has<CameraComponent>(entity),
+                        iconShadow->Registry().TryGet<LightComponent>(entity));
+                }
             }
 
             if(iconComposite)
             {
                 for(const auto& level : iconComposite->levels)
                 {
-                    if(const auto found = m_hierarchyView.icons.find(level.id); found != m_hierarchyView.icons.end())
+                    const auto slot = fileScene->m_runtime->GetObjectMapping().idToRuntimeIndex.find(level.id);
+
+                    if(slot != fileScene->m_runtime->GetObjectMapping().idToRuntimeIndex.end() &&
+                        slot->second < m_hierarchyView.icons.size())
                     {
-                        found->second = EditorIcon::Folder;
+                        m_hierarchyView.icons[slot->second] = EditorIcon::Folder;
                     }
                 }
             }
@@ -1277,7 +1334,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         m_hierarchyPanel.SetLevelEditModeQuery({});
     }
 
-    const auto clicked = m_hierarchyPanel.Draw(m_workspace.GetHierarchy(), snapshot, selected, &scene, error,
+    const auto clicked = m_hierarchyPanel.Draw(m_workspace.GetHierarchy(), snapshot, selected, scene.GetIdentity(), error,
         dragIdentity, allowReorder,
         !IsSceneEditingLocked() && !blocked && fileScene && !fileScene->IsArchiveActivation() &&
         m_historySession && RenameSessionMatches(demoScene,*m_historySession) &&
@@ -1295,10 +1352,10 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
             }
 
             return prepared;
-        }, [&](std::string_view id)
+        }, [&](const SceneHierarchyEntry& entry)
         {
-            const auto found = objectIcons.find(id);
-            return found == objectIcons.end() ? EditorIcon::Box : found->second;
+            return entry.runtimeIndex && *entry.runtimeIndex < objectIcons.size() ? objectIcons[*entry.runtimeIndex] :
+                EditorIcon::Box;
         }, [this](std::string_view id)
         {
             return ReflectionBakeWarning(id);
@@ -1406,7 +1463,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         m_renameIntent.reset();
     }
 
-    if(!blocked && clicked && *clicked < scene.GetRenderObjects().size())
+    if(!blocked && clicked && *clicked < scene.GetSlots().Count())
     {
         const auto& io = ImGui::GetIO();
         const bool toggleSelectionMembership = io.KeyShift || io.KeyCtrl;
@@ -1439,12 +1496,12 @@ void Editor::ActivateObjectInspection(
     m_inspectorPanel.LoadSelection({}, paths, registry);
     const auto& scene = static_cast<const IDemoScene&>(demoScene).GetScene();
 
-    if(m_selectedObject >= scene.GetRenderObjects().size())
+    if(m_selectedObject >= scene.GetSlots().Count())
     {
         return;
     }
 
-    ObjectInspectionIdentity identity{&scene, scene.GetStructureRevision()};
+    ObjectInspectionIdentity identity{scene.GetIdentity(), scene.GetStructureRevision()};
 
     if(const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene))
     {
@@ -1468,23 +1525,23 @@ std::optional<SceneObjectInspectorView> Editor::ResolveObjectInspection(
     const IDemoScene& demoScene, const ProjectPaths& paths, const ProjectAssetRegistry& registry) const
 {
     const auto& scene = demoScene.GetScene();
-    const auto& objects = scene.GetRenderObjects();
+    const auto& objects = scene.GetSlots();
 
-    if(!m_objectInspectionIdentity || m_objectInspectionIdentity->scene != &scene ||
+    if(!m_objectInspectionIdentity || m_objectInspectionIdentity->scene != scene.GetIdentity() ||
        m_objectInspectionIdentity->revision != scene.GetStructureRevision() || m_selectedObject >= objects.size())
     {
         return std::nullopt;
     }
 
     const auto& object = objects[m_selectedObject];
-    SceneObjectInspectorView view{"Object " + std::to_string(m_selectedObject), object.transform,
-        object.mesh ? "Runtime mesh (document reference unavailable)" : "No mesh",
+    SceneObjectInspectorView view{"Object " + std::to_string(m_selectedObject), object.GetLocalTransform(),
+        object.GetMesh() ? "Runtime mesh (document reference unavailable)" : "No mesh",
         "Runtime material (document reference unavailable)"};
     const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
 
-    if(object.mesh)
+    if(object.GetMesh())
     {
-        for(const auto& slot : object.mesh->GetMetadata().materialSlots)
+        for(const auto& slot : object.GetMesh()->GetMetadata().materialSlots)
         {
             view.materialSlots.push_back({slot.id, slot.name, "Runtime material", {}, false,
                 object.GetSlotMaterial(slot.id) != nullptr});
@@ -1526,6 +1583,11 @@ std::optional<SceneObjectInspectorView> Editor::ResolveObjectInspection(
             return "Triangle";
         }
 
+        if(reference == "builtin:plane" && type == AssetType::Mesh)
+        {
+            return "Plane";
+        }
+
         if(reference == "builtin:default" && type == AssetType::Material)
         {
             return "Default Material";
@@ -1557,9 +1619,9 @@ std::optional<SceneObjectInspectorView> Editor::ResolveObjectInspection(
     assetLabelsPhase.End();
     view.meshReference = metadata->meshReference;
     view.meshResidency = metadata->GetMeshResidency(object);
-    view.materialSlotMetadataAvailable = object.mesh != nullptr;
+    view.materialSlotMetadataAvailable = object.GetMesh() != nullptr;
 
-    if (!object.mesh && !metadata->meshReference.empty())
+    if (!object.GetMesh() && !metadata->meshReference.empty())
     {
         if (const auto* slots = fileScene->GetPendingSlotMetadata(metadata->meshReference))
         {
@@ -1631,11 +1693,11 @@ void Editor::Draw(
     const uint64_t structureRevision = scene.GetStructureRevision();
 
     if (m_selectionSceneName != activeSceneName || m_selectionStructureRevision != structureRevision ||
-        m_selectionScene != &scene || m_selectionRuntimeIdentity != dragRuntimeIdentity)
+        m_selectionScene != scene.GetIdentity() || m_selectionRuntimeIdentity != dragRuntimeIdentity)
     {
         ResetTransformGestures();
 
-        const bool preserveIDs = m_selectionScene == &scene && m_selectionSceneName == activeSceneName &&
+        const bool preserveIDs = m_selectionScene == scene.GetIdentity() && m_selectionSceneName == activeSceneName &&
             m_selectionRuntimeIdentity == dragRuntimeIdentity && dragScene;
         if(!preserveIDs)
         {
@@ -1647,12 +1709,12 @@ void Editor::Draw(
         m_selectionSceneName = activeSceneName;
         m_selectionStructureRevision = structureRevision;
 
-        m_selectionScene = &scene;
+        m_selectionScene = scene.GetIdentity();
         m_selectionRuntimeIdentity = dragRuntimeIdentity;
     }
 
     const Scene& constScene = scene;
-    const auto& objects = constScene.GetRenderObjects();
+    const auto& objects = constScene.GetSlots();
 
     if (m_selectedObject >= objects.size())
     {
@@ -1754,7 +1816,7 @@ void Editor::Draw(
     // A disappearing control may never receive IsItemDeactivatedAfterEdit. Finalize
     // against its original object, never against the newly selected object.
     if(m_transformFieldEditing && (m_transformFieldUndoObject != m_selectedObject ||
-       m_transformFieldScene != &scene || m_transformFieldRevision != scene.GetStructureRevision() ||
+       m_transformFieldScene != scene.GetIdentity() || m_transformFieldRevision != scene.GetStructureRevision() ||
        !objectView || !m_workspace.InspectorVisible() || m_materialLeaveAction != MaterialLeaveAction::None ||
        m_sceneOperationPending))
     {
@@ -1987,20 +2049,6 @@ void Editor::Draw(
     {
         if (ImGui::Begin("Scene Inspector", &m_showEditorPanel))
         {
-            if (auto* sphereGridScene = dynamic_cast<SphereGridScene*>(&demoScene))
-            {
-                DrawSphereGridControls(*sphereGridScene);
-
-                ImGui::Separator();
-            }
-
-            if (auto* stressTestScene = dynamic_cast<StressTestScene*>(&demoScene))
-            {
-                DrawStressTestControls(*stressTestScene);
-
-                ImGui::Separator();
-            }
-
             DrawObjectControls(demoScene);
 
             ImGui::Separator();
@@ -2028,7 +2076,7 @@ void Editor::Draw(
     EditorPhaseTiming::Scope tailPhase(PhaseTiming(), EditorPhaseTiming::Phase::Tail);
 
     // Projection is driven by the actual render extent, including after Inspector controls.
-    scene.GetCamera().SetAspectRatio(static_cast<float>(sceneWidth) / static_cast<float>(sceneHeight));
+    demoScene.GetViewSettings().GetCamera().SetAspectRatio(static_cast<float>(sceneWidth) / static_cast<float>(sceneHeight));
 
     HandleSceneObjectDuplication(demoScene);
     HandleTransformUndo(demoScene);
@@ -2047,106 +2095,27 @@ void Editor::Draw(
     UpdateCharacterDriveInput(demoScene);
 }
 
-void Editor::DrawSphereGridControls(SphereGridScene& demoScene)
-{
-    if (!ImGui::CollapsingHeader("Diagnostics", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        return;
-    }
-
-    const char* modeNames[] = {"None", "Rotate Light", "Move Sphere", "Orbit Camera"};
-
-    int selectedMode = static_cast<int>(demoScene.GetUpdateMode());
-
-    if (ImGui::Combo("Update Mode", &selectedMode, modeNames, IM_ARRAYSIZE(modeNames)))
-    {
-        demoScene.SetUpdateMode(static_cast<DemoUpdateMode>(selectedMode));
-    }
-
-    DemoUpdateMode mode = demoScene.GetUpdateMode();
-
-    if (mode == DemoUpdateMode::RotateLight)
-    {
-        float speed = demoScene.GetLightRotationSpeed();
-
-        if (ImGui::DragFloat("Rotation Speed", &speed, 0.05f, 0.0f, 10.0f, "%.2f"))
-        {
-            demoScene.SetLightRotationSpeed(speed);
-        }
-
-        float verticalAngleDegrees = demoScene.GetLightVerticalAngle() * (180.0f / 3.14159265358979323846f);
-
-        if (ImGui::SliderFloat("Light Angle", &verticalAngleDegrees, 0.0f, 90.0f, "%.1f deg"))
-        {
-            demoScene.SetLightVerticalAngle(ToRadians(verticalAngleDegrees));
-        }
-    }
-    else if (mode == DemoUpdateMode::OrbitCamera)
-    {
-        float speed = demoScene.GetCameraOrbitSpeed();
-
-        if (ImGui::DragFloat("Orbit Speed", &speed, 0.05f, 0.0f, 10.0f, "%.2f"))
-        {
-            demoScene.SetCameraOrbitSpeed(speed);
-        }
-    }
-}
-
-void Editor::DrawStressTestControls(StressTestScene& demoScene)
-{
-    if (!ImGui::CollapsingHeader("Stress Test", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        return;
-    }
-
-    constexpr unsigned int gridSizes[] = {10, 20, 30, 40, 50};
-
-    constexpr const char* gridLabels[] = {"10 x 10", "20 x 20", "30 x 30", "40 x 40", "50 x 50"};
-
-    const unsigned int currentGridSize = demoScene.GetGridSize();
-
-    int selectedIndex = 0;
-
-    for (int i = 0; i < IM_ARRAYSIZE(gridSizes); ++i)
-    {
-        if (gridSizes[i] == currentGridSize)
-        {
-            selectedIndex = i;
-            break;
-        }
-    }
-
-    if (ImGui::Combo("Grid Size", &selectedIndex, gridLabels, IM_ARRAYSIZE(gridLabels)))
-    {
-        demoScene.SetGridSize(gridSizes[selectedIndex]);
-    }
-
-    ImGui::Text("Sphere instances: %u", currentGridSize * currentGridSize);
-}
-
 void Editor::DrawDirectionalLight(IDemoScene& demoScene, const DebugUI& debugUI)
 {
     // The Editor viewport camera's own exposure, persisted with the scene; scene Cameras are edited in the inspector.
     if (ImGui::CollapsingHeader("Viewport Camera Exposure", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        CameraExposure exposure = demoScene.GetScene().GetViewportExposure();
+        CameraExposure exposure = demoScene.GetViewSettings().GetViewportExposure();
 
-        if (DrawExposureControls("viewport-exposure", exposure, demoScene.GetScene().GetLightingSettings().referenceEV100,
+        if (DrawExposureControls("viewport-exposure", exposure, demoScene.GetViewSettings().GetLightingSettings().referenceEV100,
             &debugUI.GetExposureDisplay()))
         {
-            demoScene.GetScene().SetViewportExposure(exposure);
+            demoScene.GetViewSettings().SetViewportExposure(exposure);
         }
     }
 
-    const char* heading = demoScene.GetScene().UsesObjectLighting() ? "Scene Lighting" : "Directional Light";
-    if (!ImGui::CollapsingHeader(heading, ImGuiTreeNodeFlags_DefaultOpen))
+    if (!ImGui::CollapsingHeader("Scene Lighting", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
 
-    if(demoScene.GetScene().UsesObjectLighting())
     {
-        auto settings = demoScene.GetScene().GetLightingSettings();
+        auto settings = demoScene.GetViewSettings().GetLightingSettings();
         ImGui::TextUnformatted("Directional lights are edited as objects in the hierarchy.");
         // Commit on deactivation only: each change rescales all lighting (reference exposure) or rebuilds the
         // environment (luminance scale), so a drag must not do either every frame.
@@ -2161,26 +2130,8 @@ void Editor::DrawDirectionalLight(IDemoScene& demoScene, const DebugUI& debugUI)
         if(ImGui::SmallButton("Level > Sky##SceneLightingSky"))
             m_showSkyWindow = true;
         if(referenceCommitted && ValidateSceneLightingSettings(settings))
-            demoScene.GetScene().SetLightingSettings(settings);
+            demoScene.GetViewSettings().SetLightingSettings(settings);
         ImGui::TextDisabled("Reference exposure fixes the scene's GPU lighting scale (mid-grey metering at this EV).");
-        return;
-    }
-    DirectionalLight& light = demoScene.GetScene().GetDirectionalLight();
-
-    ImGui::DragFloat3("Direction", &light.direction.x, 0.01f, -1.0f, 1.0f);
-
-    ImGui::DragFloat("Illuminance (lux)", &light.intensity, 10.0f, 0.0f, 150000.0f, "%.1f");
-
-    float angularRadiusDegrees = light.angularRadius * (180.0f / 3.14159265358979323846f);
-
-    if (ImGui::DragFloat("Angular Radius", &angularRadiusDegrees, 0.01f, 0.0f, 90.0f, "%.2f deg"))
-    {
-        light.angularRadius = ToRadians(angularRadiusDegrees);
-    }
-
-    if (ImGui::Button("Default##DirectionalLight"))
-    {
-        demoScene.ResetDirectionalLight();
     }
 }
 
@@ -2189,7 +2140,7 @@ void Editor::DrawObjectControls(
 {
     Scene& scene = demoScene.GetScene();
 
-    const auto& objects = scene.GetRenderObjects();
+    const auto& objects = scene.GetSlots();
 
     if (!ImGui::CollapsingHeader("Objects", ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -2237,7 +2188,7 @@ void Editor::DrawObjectControls(
 void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
 {
     Scene& scene = demoScene.GetScene();
-    const auto& objects = static_cast<const Scene&>(scene).GetRenderObjects();
+    const auto& objects = static_cast<const Scene&>(scene).GetSlots();
 
     if(m_selectedObject >= objects.size())
     {
@@ -2245,7 +2196,7 @@ void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
     }
 
     ImGui::BeginDisabled(IsSceneEditingLocked());
-    Transform transform = objects[m_selectedObject].transform;
+    Transform transform = objects.GetLocalTransform(m_selectedObject);
 
     bool transformChanged = false;
 
@@ -2302,7 +2253,7 @@ void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
         m_transformFieldEditing = true;
         m_transformFieldUndoObject = m_selectedObject;
         m_transformFieldUndoStart = originalTransform;
-        m_transformFieldScene = &scene;
+        m_transformFieldScene = scene.GetIdentity();
 
         m_transformFieldRevision = scene.GetStructureRevision();
         m_fieldHistoryTarget = CaptureHistoryTarget(demoScene, m_selectedObject);
@@ -2340,7 +2291,7 @@ void Editor::FinishTransformFieldEdit(IDemoScene& demoScene)
 {
     Scene& scene = demoScene.GetScene();
 
-    if(m_transformFieldEditing && m_fieldHistoryTarget && m_transformFieldScene == &scene &&
+    if(m_transformFieldEditing && m_fieldHistoryTarget && m_transformFieldScene == scene.GetIdentity() &&
         m_transformFieldRevision == scene.GetStructureRevision())
     {
         const auto index = ResolveHistoryTarget(demoScene, *m_fieldHistoryTarget);
@@ -2348,13 +2299,13 @@ void Editor::FinishTransformFieldEdit(IDemoScene& demoScene)
         if(index)
         {
             RecordTransformEdit(std::move(*m_fieldHistoryTarget), m_fieldHistoryEpoch, m_transformFieldUndoStart,
-                static_cast<const Scene&>(scene).GetRenderObjects()[*index].transform);
+                static_cast<const Scene&>(scene).GetSlots().GetLocalTransform(*index));
         }
     }
 
     m_transformFieldEditing = false;
     m_transformFieldUndoObject = InvalidObjectSelection;
-    m_transformFieldScene = nullptr;
+    m_transformFieldScene = 0;
     m_transformFieldRevision = 0;
 
     m_fieldHistoryTarget.reset();
@@ -2364,7 +2315,7 @@ void Editor::SelectSceneObject(const IDemoScene& demoScene, size_t index, bool t
 {
     if(ImGuizmo::IsUsing() || m_gizmoWasUsing) return;
     std::optional<SelectedObjectIdentity> picked;
-    if(index < demoScene.GetScene().GetRenderObjects().size())
+    if(index < demoScene.GetScene().GetSlots().Count())
     {
         SelectedObjectIdentity identity;
         if(const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene))
@@ -2390,7 +2341,7 @@ void Editor::SelectSceneObject(const IDemoScene& demoScene, size_t index, bool t
 void Editor::RefreshSceneSelection(const IDemoScene& demoScene)
 {
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
-    const auto& objects = demoScene.GetScene().GetRenderObjects();
+    const auto& objects = demoScene.GetScene().GetSlots();
     const auto previous = m_selectedObject;
     // Compatibility with checked engine publication of a new single selection.
     if(m_orderedSelection.empty() && m_selectedObject < objects.size())
@@ -2434,14 +2385,14 @@ void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Tran
             command->edits.reserve(m_selectedObjects.size());
             size_t bytes = sizeof(SceneHistoryEntry) + sizeof(GroupTransformEdit) +
                 m_selectedObjects.size() * sizeof(TransformEdit);
-            const auto& objects = static_cast<const Scene&>(demoScene.GetScene()).GetRenderObjects();
+            const auto& objects = static_cast<const Scene&>(demoScene.GetScene()).GetSlots();
             for(const auto index : m_selectedObjects)
             {
                 auto target = CaptureHistoryTarget(demoScene, index);
                 if(!target) { m_gizmoWasUsing = true; return; }
                 if(const auto* persistent = std::get_if<PersistentHistoryTarget>(&*target))
                     bytes += persistent->objectID.capacity() + 1;
-                command->edits.push_back({std::move(*target), objects[index].transform, objects[index].transform});
+                command->edits.push_back({std::move(*target), objects.GetLocalTransform(index), objects.GetLocalTransform(index)});
             }
             if(bytes > kSceneHistoryPayloadBytes || HasPendingSceneHistoryOperation())
             {
@@ -2540,7 +2491,7 @@ void Editor::DrawTransformGizmo(
     }
 
     const Scene& constScene = scene;
-    const auto& objects = constScene.GetRenderObjects();
+    const auto& objects = constScene.GetSlots();
 
     if (m_selectedObject >= objects.size())
     {
@@ -2567,9 +2518,9 @@ void Editor::DrawTransformGizmo(
         return;
     }
 
-    Transform transform = objects[m_selectedObject].transform;
+    Transform transform = objects.GetLocalTransform(m_selectedObject);
 
-    const Camera& camera = scene.GetCamera();
+    const Camera& camera = demoScene.GetViewSettings().GetCamera();
 
     Matrix4 view = camera.GetViewMatrix().Transpose();
 
@@ -2737,7 +2688,7 @@ void Editor::DrawTransformGizmo(
         if(index)
         {
             RecordTransformEdit(std::move(*m_gizmoHistoryTarget), m_gizmoHistoryEpoch, m_gizmoUndoStart,
-                static_cast<const Scene&>(scene).GetRenderObjects()[*index].transform);
+                static_cast<const Scene&>(scene).GetSlots().GetLocalTransform(*index));
         }
 
         m_gizmoUndoObject = InvalidObjectSelection;
@@ -2815,7 +2766,7 @@ void Editor::ResetTransformGestures()
 
     m_transformFieldEditing = false;
     m_transformFieldUndoObject = InvalidObjectSelection;
-    m_transformFieldScene = nullptr;
+    m_transformFieldScene = 0;
     m_transformFieldRevision = 0;
 
     m_fieldHistoryTarget.reset();
@@ -2921,7 +2872,7 @@ void Editor::UpdateCameraLook(
             m_gizmoWasUsing = false;
         }
 
-        Camera& camera = demoScene.GetScene().GetCamera();
+        Camera& camera = demoScene.GetViewSettings().GetCamera();
 
         const Vector3 direction = camera.GetTarget() - camera.GetPosition();
         const float horizontalLength = std::sqrt(direction.x * direction.x + direction.z * direction.z);
@@ -2951,7 +2902,7 @@ void Editor::UpdateCameraLook(
 
     if(m_cameraPanning)
     {
-        Camera& camera = demoScene.GetScene().GetCamera();
+        Camera& camera = demoScene.GetViewSettings().GetCamera();
         const Vector3 forward = (camera.GetTarget() - camera.GetPosition()).Normalized();
         // Match LookAt's basis: world up establishes right, then derive local up.
         const Vector3 right = Vector3::Cross(Vector3{0.0f, 1.0f, 0.0f}, forward).Normalized();
@@ -2991,7 +2942,7 @@ void Editor::UpdateCameraLook(
     const Vector3 direction{std::sin(m_cameraYaw) * std::cos(m_cameraPitch), std::sin(m_cameraPitch),
                             std::cos(m_cameraYaw) * std::cos(m_cameraPitch)};
 
-    Camera& camera = demoScene.GetScene().GetCamera();
+    Camera& camera = demoScene.GetViewSettings().GetCamera();
 
     camera.SetTarget(camera.GetPosition() + direction);
 }
@@ -3005,7 +2956,7 @@ void Editor::UpdateCameraMovement(
         return;
     }
 
-    Camera& camera = demoScene.GetScene().GetCamera();
+    Camera& camera = demoScene.GetViewSettings().GetCamera();
 
     const Vector3 forward{std::sin(m_cameraYaw) * std::cos(m_cameraPitch), std::sin(m_cameraPitch),
                           std::cos(m_cameraYaw) * std::cos(m_cameraPitch)};
@@ -3072,7 +3023,7 @@ void Editor::DrawCamera(IDemoScene& demoScene)
         return;
     }
 
-    Camera& camera = demoScene.GetScene().GetCamera();
+    Camera& camera = demoScene.GetViewSettings().GetCamera();
 
     Vector3 position = camera.GetPosition();
 
@@ -3336,7 +3287,7 @@ void Editor::ResetSceneInteractions()
     m_selectedObject = InvalidObjectSelection;
     m_selectionSceneName.clear();
 
-    m_selectionScene = nullptr;
+    m_selectionScene = 0;
     m_selectionRuntimeIdentity = 0;
     m_selectionStructureRevision = 0;
 }
@@ -3792,13 +3743,13 @@ void Editor::PublishCreatedObjectSelection(
     // renderer initialization; no allocation or fallible lookup follows publication.
     OnSceneActivated();
     m_selectedObject = metadata.runtimeIndex;
-    m_selectionScene = &scene;
+    m_selectionScene = scene.GetIdentity();
     m_selectionRuntimeIdentity = metadata.runtimeIdentity;
 
     m_selectionSceneName = std::move(activeSceneName);
     m_selectionStructureRevision = scene.GetStructureRevision();
 
-    ObjectInspectionIdentity identity{&scene, scene.GetStructureRevision()};
+    ObjectInspectionIdentity identity{scene.GetIdentity(), scene.GetStructureRevision()};
     identity.runtimeIdentity = metadata.runtimeIdentity;
     identity.objectID = std::move(metadata.objectID);
     identity.sceneID = std::move(metadata.sceneID);
@@ -3857,7 +3808,7 @@ void Editor::DrawMaterialDropTarget(IDemoScene& scene, const ProjectPaths& paths
                     image.GetWidth(), image.GetHeight());
                 if(index != InvalidObjectSelection) target = owner->GetObjectMetadata(index);
                 if(!target) error = "No resident, triangle-pickable object under the cursor.";
-                else if(const auto* mesh = scene.GetScene().GetRenderObjects()[target->runtimeIndex].mesh;
+                else if(const auto* mesh = scene.GetScene().GetSlots().GetMesh(target->runtimeIndex);
                     !mesh || !ValidateMeshMetadata(mesh->GetMetadata(), mesh->IsIndexed() ? mesh->GetIndexCount() : mesh->GetVertexCount(), error))
                 {
                     target.reset();
@@ -4202,7 +4153,9 @@ void Editor::DrawSceneObjectContextMenu(IDemoScene& scene)
                 QueueSceneObjectDuplication(scene, *current, m_reorderStatus);
             }
 
-            const auto& document = owner->m_runtime->GetFileScene().GetDocument();
+            // ECS phase 8 (8k-3c): the live document (registry extraction).
+            const auto liveDocument = owner->m_runtime->GetLiveDocument();
+            const auto& document = *liveDocument;
             const auto authored = std::find_if(document.objects.begin(), document.objects.end(),
                 [&](const auto& object) { return object.id == current->objectID; });
 
@@ -4303,7 +4256,7 @@ void Editor::ClearSceneHistory()
     m_historyCurrentScenePath.clear();
 
     ++m_historyEpoch;
-    m_historyObservedScene = nullptr;
+    m_historyObservedScene = 0;
     m_historyRuntimeIdentity = 0;
     m_historyStructureRevision = 0;
 
@@ -4339,7 +4292,7 @@ bool Editor::UpdateSceneHistorySession(const IDemoScene& demoScene, const Projec
     const auto revision = scene.GetStructureRevision();
     const bool changed = m_historySession && (m_historySession->projectIdentity != project ||
         m_historySession->sceneIdentity != identity || m_historyCurrentScenePath != path ||
-        m_historyObservedScene != &scene || m_historyRuntimeIdentity != runtime ||
+        m_historyObservedScene != scene.GetIdentity() || m_historyRuntimeIdentity != runtime ||
         m_historyStructureRevision != revision);
 
     if(changed)
@@ -4356,7 +4309,7 @@ bool Editor::UpdateSceneHistorySession(const IDemoScene& demoScene, const Projec
 
         m_historySession = SceneHistorySession{project, path, identity, m_historyEpoch};
         m_historyCurrentScenePath = path;
-        m_historyObservedScene = &scene;
+        m_historyObservedScene = scene.GetIdentity();
         m_historyRuntimeIdentity = runtime;
         m_historyStructureRevision = revision;
     }
@@ -4377,7 +4330,7 @@ bool Editor::RebindSceneHistoryAfterSaveAs(const FileBackedDemoScene& scene, con
     if(error || project != m_historySession->projectIdentity ||
         previousPath.lexically_normal() != m_historyCurrentScenePath ||
         m_historySession->sceneIdentity != scene.GetPersistentSceneID() ||
-        m_historyRuntimeIdentity != scene.GetRuntimeIdentity() || m_historyObservedScene != &scene.GetScene() ||
+        m_historyRuntimeIdentity != scene.GetRuntimeIdentity() || m_historyObservedScene != scene.GetScene().GetIdentity() ||
         m_historyStructureRevision != scene.GetScene().GetStructureRevision())
     {
         ReportSceneHistoryFailure("Save As did not match the current history session.");
@@ -4405,7 +4358,7 @@ bool Editor::RebindSceneHistoryAfterStructureChange(const IDemoScene& demoScene)
         return false;
     }
 
-    m_historyObservedScene = &demoScene.GetScene();
+    m_historyObservedScene = demoScene.GetScene().GetIdentity();
     m_historyRuntimeIdentity = owner->GetRuntimeIdentity();
     m_historyStructureRevision = demoScene.GetScene().GetStructureRevision();
     return true;
@@ -4417,8 +4370,8 @@ std::optional<Editor::HistoryTarget> Editor::CaptureHistoryTarget(const IDemoSce
     {
         const auto& scene = demoScene.GetScene();
 
-        if(!m_historySession || m_historyObservedScene != &scene ||
-            m_historyStructureRevision != scene.GetStructureRevision() || index >= scene.GetRenderObjects().size())
+        if(!m_historySession || m_historyObservedScene != scene.GetIdentity() ||
+            m_historyStructureRevision != scene.GetStructureRevision() || index >= scene.GetSlots().Count())
         {
             ReportSceneHistoryFailure("Cannot record a transform against stale scene mappings.");
             return std::nullopt;
@@ -4455,7 +4408,7 @@ std::optional<size_t> Editor::ResolveHistoryTarget(const IDemoScene& demoScene, 
     const auto& scene = demoScene.GetScene();
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
 
-    if(!m_historySession || m_historySession->epoch != m_historyEpoch || m_historyObservedScene != &scene ||
+    if(!m_historySession || m_historySession->epoch != m_historyEpoch || m_historyObservedScene != scene.GetIdentity() ||
         m_historyStructureRevision != scene.GetStructureRevision() ||
         (owner && m_historyRuntimeIdentity != owner->GetRuntimeIdentity()))
     {
@@ -4478,7 +4431,7 @@ std::optional<size_t> Editor::ResolveHistoryTarget(const IDemoScene& demoScene, 
 
     const auto index = std::get<ProceduralHistoryTarget>(target).objectIndex;
 
-    if(owner || index >= scene.GetRenderObjects().size())
+    if(owner || index >= scene.GetSlots().Count())
     {
         ReportSceneHistoryFailure("Procedural target cannot be resolved; the history cursor was preserved.");
         return std::nullopt;
@@ -4577,6 +4530,124 @@ bool Editor::HistoryReplayBlocked() const
         ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
 }
 
+std::unique_ptr<Editor::ComponentChange> Editor::MakeComponentChange(std::vector<ComponentChange::Item> items) const
+{
+    return std::make_unique<ComponentChange>(ComponentChange{*m_historySession, std::move(items)});
+}
+
+size_t Editor::ComponentChangePayloadBytes(const ComponentChange& change)
+{
+    const auto pathBytes = [](const std::filesystem::path& path)
+    {
+        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
+    };
+
+    // The values themselves are counted inside each item; only their heap text and lists are added.
+    size_t bytes = sizeof(SceneHistoryEntry) + sizeof(ComponentChange) + change.session.sceneIdentity.capacity() +
+        pathBytes(change.session.projectIdentity) + pathBytes(change.session.scenePath) +
+        change.items.capacity() * sizeof(ComponentChange::Item);
+
+    for(const ComponentChange::Item& item : change.items)
+    {
+        bytes += item.objectID.capacity() + SceneEcs::ComponentPayloadBytes(item.before) +
+            SceneEcs::ComponentPayloadBytes(item.after) - 2 * sizeof(SceneEcs::ComponentValue);
+    }
+
+    return bytes;
+}
+
+bool Editor::ReplayComponentChange(IDemoScene& scene, const ComponentChange& change, bool redo, std::string& error)
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
+    const FileSceneRuntime::ComponentEditRules& rules = FileSceneRuntime::RulesFor(change.items.front().after);
+
+    if(!owner || !RenameSessionMatches(scene, change.session))
+    {
+        error = std::string(rules.historyLabel) + " replay belongs to a stale scene session.";
+        return false;
+    }
+
+    // Resolved by stable id now; the runtime checks every expected value before restoring.
+    std::vector<SceneObjectMetadata> selections;
+    std::vector<FileSceneRuntime::ComponentEditRequest> requests;
+    selections.reserve(change.items.size());
+    requests.reserve(change.items.size());
+
+    for(const ComponentChange::Item& item : change.items)
+    {
+        const SceneObjectMetadata* selection = nullptr;
+
+        if(FileSceneRuntime::UsesSelection(rules))
+        {
+            auto metadata = owner->GetObjectMetadata(item.objectID, &error);
+
+            if(!metadata)
+            {
+                return false;
+            }
+
+            selections.push_back(std::move(*metadata));
+            selection = &selections.back();
+        }
+
+        requests.push_back({selection, item.objectID, redo ? item.before : item.after, redo ? item.after : item.before});
+    }
+
+    return owner->EditObjectComponents(requests, &error);
+}
+
+void Editor::ResetComponentInspection(const SceneEcs::ComponentValue& kind)
+{
+    switch(kind.index())
+    {
+    case 1:
+        m_triggerInspection.reset();
+        ++m_triggerControlsRevision;
+        break;
+    case 2:
+        m_controllerInspection.reset();
+        ++m_controllerControlsRevision;
+        break;
+    case 3:
+        m_cameraInspection.reset();
+        ++m_cameraControlsRevision;
+        break;
+    case 4:
+        m_lightInspection.reset();
+        ++m_lightControlsRevision;
+        break;
+    case 5:
+        m_scriptInspection.reset();
+        ++m_scriptControlsRevision;
+        break;
+    case 6:
+    case 7:
+        m_audioInspection.reset();
+        ++m_audioControlsRevision;
+        break;
+    case 8:
+        m_acousticEditStatus.clear();
+        break;
+    case 9:
+        m_probeEditStatus.clear();
+        break;
+    case 10:
+        m_voxelEditStatus.clear();
+        break;
+    case 11:
+        m_airMotorInspection.reset();
+        ++m_airMotorControlsRevision;
+        break;
+    case 12:
+        m_mistEmitterInspection.reset();
+        ++m_mistEmitterControlsRevision;
+        break;
+    default:
+        // Physics keeps no inspection between frames.
+        break;
+    }
+}
+
 void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
 {
     if (IsSceneEditingLocked())
@@ -4604,290 +4675,18 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
         return;
     }
 
-    if(const auto* physics = std::get_if<std::unique_ptr<PhysicsComponentEdit>>(&entry.command); physics && *physics)
+    if(const auto* component = std::get_if<std::unique_ptr<ComponentChange>>(&entry.command); component && *component)
     {
-        const auto& edit = **physics;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Physics replay belongs to a stale scene session.");
-            return;
-        }
-        const auto selection = owner->GetObjectMetadata(edit.objectID);
-        std::string error;
-        if(!selection || !owner->SetObjectPhysics(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-        if(redo) ++m_historyCursor; else --m_historyCursor;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* trigger = std::get_if<std::unique_ptr<TriggerColliderEdit>>(&entry.command); trigger && *trigger)
-    {
-        const auto& edit = **trigger;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Trigger Collider replay belongs to a stale scene session.");
-            return;
-        }
-
-        const auto selection = owner->GetObjectMetadata(edit.objectID);
         std::string error;
 
-        if(!selection || !owner->SetObjectTriggerCollider(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
+        if(!ReplayComponentChange(demoScene, **component, redo, error))
         {
             ReportSceneHistoryFailure(error);
             return;
         }
 
         m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_triggerInspection.reset();
-        ++m_triggerControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* controller = std::get_if<std::unique_ptr<CharacterControllerEdit>>(&entry.command); controller && *controller)
-    {
-        const auto& edit = **controller;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Character Controller replay belongs to a stale scene session.");
-            return;
-        }
-
-        const auto selection = owner->GetObjectMetadata(edit.objectID);
-        std::string error;
-
-        if(!selection || !owner->SetObjectCharacterController(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_controllerInspection.reset();
-        ++m_controllerControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* camera = std::get_if<std::unique_ptr<CameraEdit>>(&entry.command); camera && *camera)
-    {
-        const auto& edit = **camera;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Camera replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-
-        try
-        {
-            // Every affected Camera is restored by one expected-value-checked runtime edit.
-            std::vector<SceneCameraChange> changes;
-            changes.reserve(edit.changes.size());
-
-            for(const auto& change : edit.changes)
-            {
-                const auto selection = owner->GetObjectMetadata(change.objectID, &error);
-
-                if(!selection)
-                {
-                    ReportSceneHistoryFailure(error);
-                    return;
-                }
-
-                changes.push_back({*selection, redo ? change.before : change.after, redo ? change.after : change.before});
-            }
-
-            if(!owner->SetObjectCameras(changes, &error))
-            {
-                ReportSceneHistoryFailure(error);
-                return;
-            }
-        }
-        catch(const std::exception& exception)
-        {
-            ReportSceneHistoryFailure(exception.what());
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_cameraInspection.reset();
-        ++m_cameraControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* light = std::get_if<std::unique_ptr<LightEdit>>(&entry.command); light && *light)
-    {
-        const auto& edit = **light;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Light replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        // Resolved by stable ID now; the runtime checks the expected value before restoring.
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectLight(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_lightInspection.reset();
-        ++m_lightControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* motor = std::get_if<std::unique_ptr<AirMotorEdit>>(&entry.command); motor && *motor)
-    {
-        const auto& edit = **motor;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Air Motor replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        // Resolved by stable ID now; the runtime checks the expected value before restoring.
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectAirMotor(*selection, redo ? edit.before : edit.after, redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_airMotorInspection.reset();
-        ++m_airMotorControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* emitter = std::get_if<std::unique_ptr<MistEmitterEdit>>(&entry.command); emitter && *emitter)
-    {
-        const auto& edit = **emitter;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Mist Emitter replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        // Resolved by stable ID now; the runtime checks the expected value before restoring.
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectMistEmitter(*selection, redo ? edit.before : edit.after, redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_mistEmitterInspection.reset();
-        ++m_mistEmitterControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* script = std::get_if<std::unique_ptr<ScriptEdit>>(&entry.command); script && *script)
-    {
-        const auto& edit = **script;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Script replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        // Resolved by stable ID now; the runtime checks the expected value before restoring.
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectScript(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_scriptInspection.reset();
-        ++m_scriptControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* audio = std::get_if<std::unique_ptr<AudioComponentsEdit>>(&entry.command); audio && *audio)
-    {
-        const auto& edit = **audio;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Audio replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        // Resolved by stable ID now; the runtime checks the expected value before restoring.
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectAudio(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_audioInspection.reset();
-        ++m_audioControlsRevision;
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* voxels = std::get_if<std::unique_ptr<VoxelSettingsEdit>>(&entry.command); voxels && *voxels)
-    {
-        std::string error;
-
-        if(!ReplayVoxelSettings(demoScene, **voxels, redo, error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_voxelEditStatus.clear();
+        ResetComponentInspection((*component)->items.front().after);
         m_sceneHistoryStatus.clear();
         return;
     }
@@ -5008,60 +4807,6 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
         return;
     }
 
-    if(const auto* acoustics = std::get_if<std::unique_ptr<AcousticSettingsEdit>>(&entry.command); acoustics && *acoustics)
-    {
-        const auto& edit = **acoustics;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Acoustics replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectAcoustics(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_acousticEditStatus.clear();
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
-    if(const auto* probes = std::get_if<std::unique_ptr<ProbeVolumeEdit>>(&entry.command); probes && *probes)
-    {
-        const auto& edit = **probes;
-        auto* owner = dynamic_cast<FileBackedDemoScene*>(&demoScene);
-
-        if(!owner || !RenameSessionMatches(demoScene, edit.session))
-        {
-            ReportSceneHistoryFailure("Probe Volume replay belongs to a stale scene session.");
-            return;
-        }
-
-        std::string error;
-        const auto selection = owner->GetObjectMetadata(edit.objectID, &error);
-
-        if(!selection || !owner->SetObjectProbeVolume(*selection, redo ? edit.before : edit.after,
-            redo ? edit.after : edit.before, &error))
-        {
-            ReportSceneHistoryFailure(error);
-            return;
-        }
-
-        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
-        m_probeEditStatus.clear();
-        m_sceneHistoryStatus.clear();
-        return;
-    }
-
     const auto* ownedDeletion = std::get_if<std::unique_ptr<ObjectDeletion>>(&entry.command);
 
     if(ownedDeletion && *ownedDeletion)
@@ -5090,9 +4835,24 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
 
             if(deletion->hierarchy)
             {
-                request.hierarchy = redo ? *deletion->hierarchy :
-                    SceneHierarchyEdit{deletion->hierarchy->after, deletion->hierarchy->before};
+                request.delta = *deletion->hierarchy;
+                request.deltaRedo = redo;
+                request.deltaStamp = CaptureDeltaStamp(demoScene);
                 request.bindingSourceID.reset();
+                const auto& delta = *deletion->hierarchy;
+                const bool removalOnly = delta.changed.empty() &&
+                    (redo ? delta.added.empty() && !delta.removed.empty() : delta.removed.empty() && !delta.added.empty());
+                const bool insertionOnly = delta.changed.empty() &&
+                    (redo ? delta.removed.empty() && !delta.added.empty() : delta.added.empty() && !delta.removed.empty());
+                std::string error;
+
+                // ECS phase 6 (6c, 6f): a removal or an insertion is tried in place first (Engine); anything else needs the whole
+                // edit now.
+                if(!removalOnly && !insertionOnly && !BuildHierarchyReplayEdit(demoScene, request, error))
+                {
+                    ReportSceneHistoryFailure(error);
+                    return;
+                }
             }
             m_historyReplayRequest = std::move(request);
             m_pendingHistoryReplay = PendingHistoryReplay{std::move(identity), m_historyCursor};
@@ -5161,11 +4921,15 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
             const SceneObjectOrderIdentity identity{std::string(owner->GetPersistentSceneID()),
                 owner->GetRuntimeIdentity(), demoScene.GetScene().GetStructureRevision()};
             std::string error;
+            // 8h: the object where the replay expects it, then the move (ECS phase 8: the runtime checks the expected predecessor
+            // and moves in place; no whole orders).
+            const std::string& expectedPredecessor = redo ? reorder.followedBefore : reorder.followedAfter;
+            const std::string& replacementPredecessor = redo ? reorder.followedAfter : reorder.followedBefore;
 
-            if(!owner->ReorderObjects(identity, redo ? reorder.before : reorder.after,
-                redo ? reorder.after : reorder.before, &error))
+            if(!owner->MoveObjectInOrder(identity, reorder.objectID, expectedPredecessor, replacementPredecessor, &error))
             {
-                ReportSceneHistoryFailure(error);
+                ReportSceneHistoryFailure(error.find("changed outside") != std::string::npos ?
+                    "Hierarchy reorder replay expected state changed; cursor preserved." : error);
                 return;
             }
         }
@@ -5194,7 +4958,7 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
                     return;
                 }
 
-                if(!SameHistoryTransform(demoScene.GetScene().GetRenderObjects()[*resolved].transform, redo ? edit.before : edit.after))
+                if(!SameHistoryTransform(demoScene.GetScene().GetSlots().GetLocalTransform(*resolved), redo ? edit.before : edit.after))
                 {
                     ReportSceneHistoryFailure("Transform replay expected state changed; cursor preserved.");
                     return;
@@ -5230,7 +4994,7 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
         return;
     }
 
-    if(!SameHistoryTransform(demoScene.GetScene().GetRenderObjects()[*index].transform, redo ? edit.before : edit.after))
+    if(!SameHistoryTransform(demoScene.GetScene().GetSlots().GetLocalTransform(*index), redo ? edit.before : edit.after))
     {
         ReportSceneHistoryFailure("Transform replay expected state changed; cursor preserved.");
         return;
@@ -5273,7 +5037,7 @@ bool Editor::CanPreserveSceneHistory(const IDemoScene& demoScene,
         m_historySession->sceneIdentity == owner->GetPersistentSceneID() &&
         m_historyCurrentScenePath == owner->GetScenePath().lexically_normal() &&
         m_historyRuntimeIdentity == owner->GetRuntimeIdentity() &&
-        m_historyObservedScene == &owner->GetScene() &&
+        m_historyObservedScene == owner->GetScene().GetIdentity() &&
         m_historyStructureRevision == owner->GetScene().GetStructureRevision();
 }
 
@@ -5281,7 +5045,7 @@ void Editor::PublishRestoredObjectSelection(const FileBackedDemoScene& owner,
     std::optional<SceneObjectMetadata> selection, std::string activeSceneName, bool retainGroup) noexcept
 {
     const auto& scene = owner.GetScene();
-    m_historyObservedScene = &scene;
+    m_historyObservedScene = scene.GetIdentity();
     m_historyRuntimeIdentity = owner.GetRuntimeIdentity();
     m_historyStructureRevision = scene.GetStructureRevision();
 
@@ -5294,7 +5058,7 @@ void Editor::PublishRestoredObjectSelection(const FileBackedDemoScene& owner,
 
     m_selectionSceneName = std::move(activeSceneName);
     m_selectionStructureRevision = scene.GetStructureRevision();
-    m_selectionScene = &scene;
+    m_selectionScene = scene.GetIdentity();
     m_selectionRuntimeIdentity = owner.GetRuntimeIdentity();
 
     if(!selection)
@@ -5303,7 +5067,7 @@ void Editor::PublishRestoredObjectSelection(const FileBackedDemoScene& owner,
     }
 
     m_selectedObject = selection->runtimeIndex;
-    ObjectInspectionIdentity identity{&scene, scene.GetStructureRevision()};
+    ObjectInspectionIdentity identity{scene.GetIdentity(), scene.GetStructureRevision()};
     identity.runtimeIdentity = selection->runtimeIdentity;
     identity.objectID = std::move(selection->objectID);
     identity.sceneID = std::move(selection->sceneID);
@@ -5458,6 +5222,53 @@ void Editor::CompleteObjectDeletionHistory(std::uint64_t operationID, std::uint6
     ReportSceneHistoryFailure(error);
 }
 
+std::array<std::uint64_t, 3> Editor::CaptureDeltaStamp(const IDemoScene& scene)
+{
+    const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
+
+    if(!owner || !owner->m_runtime)
+    {
+        return {};
+    }
+
+    return {owner->GetScene().GetStructureRevision(), owner->m_runtime->GetFileScene().GetEditRevision(),
+        owner->GetScene().GetContentRevision()};
+}
+
+bool Editor::BuildHierarchyReplayEdit(const IDemoScene& scene, HistoryReplayRequest& request, std::string& error) const
+{
+    const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
+
+    if(!owner || !request.delta)
+    {
+        error = "Hierarchy replay has no scene or recorded edit.";
+        return false;
+    }
+
+    if(request.deltaStamp != CaptureDeltaStamp(scene))
+    {
+        error = "The scene changed after this undo/redo was prepared; history preserved.";
+        return false;
+    }
+
+    // The edit's other side, rebuilt from the scene as it is now; refused when a recorded object changed.
+    SceneHierarchyEdit edit;
+
+    if(!owner->m_runtime->CaptureLiveDocument(edit.before, &error) ||
+        !ApplySceneStructureDelta(edit.before, *request.delta, request.deltaRedo, edit.after, error))
+    {
+        return false;
+    }
+
+    if(request.deltaRedo)
+    {
+        edit.bindingSources = request.delta->bindingSources;
+    }
+
+    request.hierarchy = std::move(edit);
+    return true;
+}
+
 void Editor::CompleteSceneHistoryReplay(const HistoryReplayIdentity& identity,
     bool succeeded, const std::string& error)
 {
@@ -5504,12 +5315,8 @@ bool Editor::CommitObjectPhysics(IDemoScene& scene, const SceneObjectMetadata& s
     if(before == after) return true;
     try
     {
-        auto command = std::make_unique<PhysicsComponentEdit>(PhysicsComponentEdit{
-            *m_historySession, selection.objectID, before, after});
-        const size_t bytes = sizeof(SceneHistoryEntry) + sizeof(PhysicsComponentEdit) +
-            command->objectID.size() + command->session.sceneIdentity.size() +
-            command->session.projectIdentity.native().size() * sizeof(std::filesystem::path::value_type) +
-            command->session.scenePath.native().size() * sizeof(std::filesystem::path::value_type);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
         if(bytes > kSceneHistoryPayloadBytes) return false;
         SceneHistoryEntry entry{std::move(command), m_historyEpoch, bytes};
         // Allocate history storage before mutating authored data; append is then noexcept.
@@ -5895,6 +5702,35 @@ void Editor::OnEmptyObjectCreationFailed(const std::string& error)
     Log::Warning(m_meshCreationStatus);
 }
 
+bool Editor::StageStructureHistory(SceneStructureDelta delta, std::optional<std::string> selectionBefore,
+    std::optional<std::string> selectionAfter, std::uint64_t operationID, std::string& error)
+{
+    if(!m_historySession || m_historySession->epoch != m_historyEpoch || HasPendingSceneHistoryOperation() ||
+        (delta.removed.empty() && delta.added.empty() && delta.changed.empty()))
+    {
+        error = "Hierarchy history requires a changed scene and an idle history session.";
+        return false;
+    }
+
+    auto command = std::make_unique<ObjectDeletion>();
+    command->session = *m_historySession;
+    command->selectionBefore = std::move(selectionBefore);
+    command->selectionAfter = std::move(selectionAfter);
+    command->hierarchy = std::move(delta);
+    const size_t bytes = ObjectDeletionPayloadBytes(*command) + SceneStructureDeltaPayloadBytes(*command->hierarchy);
+
+    if(bytes > kSceneHistoryPayloadBytes)
+    {
+        error = "Hierarchy edit exceeds the 4 MiB undo payload limit; scene unchanged.";
+        return false;
+    }
+
+    m_sceneHistory.reserve(kSceneHistoryCapacity);
+    m_stagedDeletionHistory = StagedDeletionHistory{
+        SceneHistoryEntry{std::move(command), m_historyEpoch, bytes}, operationID};
+    return true;
+}
+
 bool Editor::StageHierarchyHistory(const SceneHierarchyEdit& edit,
     std::optional<std::string> selectionBefore, std::optional<std::string> selectionAfter,
     std::uint64_t operationID, std::string& error)
@@ -5911,34 +5747,15 @@ bool Editor::StageHierarchyHistory(const SceneHierarchyEdit& edit,
     command->session = *m_historySession;
     command->selectionBefore = std::move(selectionBefore);
     command->selectionAfter = std::move(selectionAfter);
-    command->hierarchy = edit;
-    size_t bytes = ObjectDeletionPayloadBytes(*command) + sizeof(SceneHierarchyEdit);
+    command->hierarchy.emplace();
 
-    for(const auto* document : {&command->hierarchy->before, &command->hierarchy->after})
+    if(!MakeSceneStructureDelta(edit.before, edit.after, *command->hierarchy, error))
     {
-        // SceneObjectDocument includes inline Camera/physics optionals; only strings/maps
-        // need separate dynamic-storage accounting below.
-        bytes += sizeof(SceneDocument) + document->objects.capacity() * sizeof(SceneObjectDocument);
-        bytes += document->id.capacity() + document->name.capacity() + document->environmentReference.capacity() + 3;
-
-        for(const auto& object : document->objects)
-        {
-            bytes += object.id.capacity() + object.parentID.capacity() + object.name.capacity() +
-                object.meshReference.capacity() + object.materialReference.capacity() + 5;
-
-            for(const auto& [slot, reference] : object.materialSlotBindings)
-            {
-                bytes += sizeof(std::pair<const std::string, std::string>) + 4 * sizeof(void*) +
-                    slot.capacity() + reference.capacity() + 2;
-            }
-        }
+        return false;
     }
 
-    for(const auto& [duplicate, source] : command->hierarchy->bindingSources)
-    {
-        bytes += sizeof(std::pair<const std::string, std::string>) + 4 * sizeof(void*) +
-            duplicate.capacity() + source.capacity() + 2;
-    }
+    command->hierarchy->bindingSources = edit.bindingSources;
+    const size_t bytes = ObjectDeletionPayloadBytes(*command) + SceneStructureDeltaPayloadBytes(*command->hierarchy);
 
     if(bytes > kSceneHistoryPayloadBytes)
     {
@@ -5993,8 +5810,7 @@ bool Editor::QueueHierarchyReparent(IDemoScene& scene, std::string_view objectID
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
     SceneHierarchyEdit edit;
 
-    if(!owner || !CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-        owner->m_runtime->GetObjectMapping(), edit.before, &error) ||
+    if(!owner || !owner->m_runtime->CaptureLiveDocument(edit.before, &error) ||
         !SceneHierarchy::Reparent(edit.before, objectID, parentID, keepWorld, beforeSibling, edit.after, error))
     {
         return false;
@@ -6011,8 +5827,7 @@ bool Editor::QueueHierarchyCreation(IDemoScene& scene, SceneObjectDocument objec
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
     SceneHierarchyEdit edit;
 
-    if(!owner || !CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-        owner->m_runtime->GetObjectMapping(), edit.before, &error))
+    if(!owner || !owner->m_runtime->CaptureLiveDocument(edit.before, &error))
     {
         return false;
     }
@@ -6048,8 +5863,7 @@ bool Editor::PrepareHierarchyDrop(IDemoScene& scene, const HierarchyDropRequest&
 
     if(!owner->BuildHierarchySnapshot(snapshot, &error) ||
         !ResolveHierarchyDrop(snapshot, request, parentID, beforeSibling, error) ||
-        !CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-            owner->m_runtime->GetObjectMapping(), edit.before, &error))
+        !owner->m_runtime->CaptureLiveDocument(edit.before, &error))
     {
         return false;
     }
@@ -6080,8 +5894,7 @@ bool Editor::QueueHierarchyEmpty(IDemoScene& scene, std::string_view parentID, s
         const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
         SceneDocument document;
 
-        if(!owner || !CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-            owner->m_runtime->GetObjectMapping(), document, &error))
+        if(!owner || !owner->m_runtime->CaptureLiveDocument(document, &error))
         {
             return false;
         }

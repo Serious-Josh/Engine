@@ -1,0 +1,187 @@
+{
+    "camera": {
+        "aspectRatio": 1.7777777910232544,
+        "exposure": {
+            "aperture": 4.0,
+            "brighteningSpeed": 3.0,
+            "compensation": 0.0,
+            "darkeningSpeed": 1.0,
+            "highPercentile": 0.8999999761581421,
+            "iso": 100.0,
+            "locked": false,
+            "lowPercentile": 0.5,
+            "meteringMaxEV100": 20.0,
+            "meteringMinEV100": -6.0,
+            "mode": "Auto",
+            "shutterSeconds": 0.015625
+        },
+        "farPlane": 1000.0,
+        "nearPlane": 0.10000000149011612,
+        "position": [
+            0.0,
+            1.0,
+            -7.0
+        ],
+        "target": [
+            0.0,
+            0.75,
+            1.5
+        ],
+        "verticalFov": 1.0471975803375244
+    },
+    "environmentOverrides": {
+        "airEnvironment": false,
+        "exposure": false,
+        "haze": false,
+        "mist": false,
+        "sky": false,
+        "wind": false
+    },
+    "environmentReference": "",
+    "id": "9b6e0000-0004-4000-8000-000000000002",
+    "kind": "local",
+    "lightingSettings": {
+        "environmentLuminanceScale": 711.1111450195313,
+        "referenceEV100": 10.0
+    },
+    "name": "Mirror Test",
+    "objects": [
+        {
+            "id": "9b6e0000-0006-4000-8000-000000000001",
+            "light": {
+                "angularRadius": 0.0872664600610733,
+                "color": [
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "enabled": true,
+                "innerConeAngle": 0.3490658402442932,
+                "intensity": 2133.333251953125,
+                "outerConeAngle": 0.5235987901687622,
+                "range": 10.0,
+                "rangeAttenuation": true,
+                "type": "Directional"
+            },
+            "materialReference": "",
+            "meshReference": "",
+            "name": "Sun",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    10.0,
+                    0.0
+                ],
+                "rotation": [
+                    1.2247494459152222,
+                    -0.9827938079833984,
+                    0.0
+                ],
+                "scale": [
+                    1.0,
+                    1.0,
+                    1.0
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0006-4000-8000-000000000002",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000011",
+            "meshReference": "builtin:plane",
+            "name": "Mirror A",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -1.5,
+                    1.0,
+                    2.0
+                ],
+                "rotation": [
+                    -1.5707963705062866,
+                    -0.7452555894851685,
+                    0.0
+                ],
+                "scale": [
+                    2.0,
+                    1.0,
+                    2.5
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0006-4000-8000-000000000003",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000012",
+            "meshReference": "builtin:plane",
+            "name": "Mirror B",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    2.5,
+                    1.0,
+                    3.0
+                ],
+                "rotation": [
+                    -1.5707963705062866,
+                    2.0071287155151367,
+                    0.0
+                ],
+                "scale": [
+                    1.5,
+                    1.0,
+                    2.0
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0006-4000-8000-000000000004",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000013",
+            "meshReference": "builtin:sphere",
+            "name": "Red Sphere",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    1.2000000476837158,
+                    1.0,
+                    2.799999952316284
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.75,
+                    0.75,
+                    0.75
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0006-4000-8000-000000000005",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000014",
+            "meshReference": "builtin:plane",
+            "name": "Floor",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    -1.0,
+                    2.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    7.0,
+                    1.0,
+                    7.0
+                ]
+            }
+        }
+    ],
+    "owningWorld": null,
+    "schemaVersion": 34
+}

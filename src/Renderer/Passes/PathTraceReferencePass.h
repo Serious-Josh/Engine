@@ -555,6 +555,7 @@ class PathTraceReferencePass
         const ComputePipeline& pipeline,
         D3D12_GPU_VIRTUAL_ADDRESS restirPtConstantsAddress,
         D3D12_GPU_VIRTUAL_ADDRESS restirPtTransformsAddress,
+        D3D12_GPU_VIRTUAL_ADDRESS restirPtGeometryChangesAddress,
         bool extract,
         bool rawDiffuseHitDistance,
         // M5.3: the spatial pre-pass and resample pipelines (same bindings), dispatched after the initial pass when given.

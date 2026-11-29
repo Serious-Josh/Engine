@@ -298,18 +298,6 @@ void Editor::ValidateAirMotorManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::AirMotorEditPayloadBytes(const AirMotorEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    // Motor values are stored inline; only the strings and paths allocate.
-    return sizeof(SceneHistoryEntry) + sizeof(AirMotorEdit) + edit.objectID.capacity() + edit.session.sceneIdentity.capacity() +
-        pathBytes(edit.session.projectIdentity) + pathBytes(edit.session.scenePath);
-}
-
 bool Editor::CommitObjectAirMotor(IDemoScene& scene, const SceneObjectMetadata& selection, const std::optional<AirMotorComponent>& before,
     const std::optional<AirMotorComponent>& after)
 {
@@ -347,8 +335,8 @@ bool Editor::CommitObjectAirMotor(IDemoScene& scene, const SceneObjectMetadata& 
 
     try
     {
-        auto command = std::make_unique<AirMotorEdit>(AirMotorEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = AirMotorEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {

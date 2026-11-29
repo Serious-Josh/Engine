@@ -31,6 +31,15 @@ class ProjectAssetRegistry
 
         void Clear() noexcept;
 
+        // ECS phase 9 (9e-0): a stamp that changes with every change of the records (unique across registries, so a copy carries
+        // its source's): caches of what the registry resolved compare it.
+        std::uint64_t GetRevision() const noexcept
+        {
+            return m_revision;
+        }
+
     private:
+        void Stamp() noexcept;
         std::vector<AssetRecord> m_records;
+        std::uint64_t m_revision = 0;
 };

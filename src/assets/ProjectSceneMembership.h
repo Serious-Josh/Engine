@@ -121,6 +121,12 @@ namespace ProjectSceneMembership
     };
 
     // Startup work (4.3): cancel, when given and set, stops the read before the next scene (a reader on another thread).
+    // ECS phase 8 (8e): the same SceneInfo for every registered scene from its header only (ParseSceneHeader: identity, kind, name,
+    // owning World, members and the scene's own environment; the objects are not read). Cached per file (absolute path, size,
+    // write time), so an unchanged scene is not read again. For checks that need only memberships, such as a World open's claim
+    // check; a scene whose header cannot be read is a problem, as in ReadScenes.
+    bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
+        std::vector<std::string>& problems);
     bool ReadScenes(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
         std::vector<std::string>& problems, const std::atomic<bool>* cancel = nullptr);
     std::vector<std::string> ValidateProject(const std::vector<SceneInfo>& scenes);

@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Scene/SceneDocument.h"
+#include "Scene/SharedIdList.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <utility>
@@ -13,16 +15,18 @@ namespace SceneHierarchy
 {
     struct Policy
     {
-        // The scene object bound (MaximumSceneObjects), shared with document validation and cooked-scene admission.
-        size_t maxObjects = MaximumSceneObjects;
+        // The resident cap (MaximumResidentEntities, 8c): the hierarchy holds one runtime's objects (a composite World's resident
+        // levels and level nodes included).
+        size_t maxObjects = MaximumResidentEntities;
         size_t maxParentIDBytes = 4096;
     };
 
     struct Forest
     {
         // Indices address this document snapshot, never runtime/render slots.
-        std::vector<std::string> objectIDs;
-        std::vector<std::string> parentIDs;
+        // ECS phase 8: shared id storage (copying a forest for an incremental edit copies pointers, not every id string).
+        SharedIdList objectIDs;
+        SharedIdList parentIDs;
         std::vector<std::optional<size_t>> parents;
         std::vector<std::vector<size_t>> children;
         std::vector<size_t> roots;
@@ -163,7 +167,7 @@ namespace SceneHierarchy
                 return false;
             }
 
-            if(m_revision != 0 && candidate == m_forest)
+            if(m_revision != 0 && candidate == *m_forest)
             {
                 return true;
             }
@@ -173,16 +177,492 @@ namespace SceneHierarchy
                 return Fail(error, "Hierarchy revision is exhausted.");
             }
 
-            m_forest = std::move(candidate);
+            m_forest = std::make_shared<const Forest>(std::move(candidate));
+            ++m_revision;
+            return true;
+        }
+
+        // ECS phase 6 (6b): the forest without the objects at `removed` (document indices of the current forest; a parent-closed set,
+        // so every kept object keeps its parent), without rebuilding or revalidating it. False when the set is not parent-closed.
+        bool RemoveObjects(const std::vector<std::uint8_t>& removed)
+        {
+            const Forest& current = *m_forest;
+            const std::size_t count = current.objectIDs.size();
+
+            if(removed.size() != count || m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            constexpr std::size_t gone = (std::numeric_limits<std::size_t>::max)();
+            std::vector<std::size_t> remap(count, gone);
+            std::size_t kept = 0;
+
+            for(std::size_t index = 0; index < count; ++index)
+            {
+                if(!removed[index])
+                {
+                    remap[index] = kept++;
+                }
+            }
+
+            Forest next;
+            next.objectIDs = SharedIdList::SharingWith(current.objectIDs);
+            next.parentIDs = SharedIdList::SharingWith(current.parentIDs);
+            next.objectIDs.reserve(kept);
+            next.parentIDs.reserve(kept);
+            next.parents.reserve(kept);
+            next.children.reserve(kept);
+
+            for(std::size_t index = 0; index < count; ++index)
+            {
+                if(removed[index])
+                {
+                    continue;
+                }
+
+                const auto parent = current.parents[index];
+
+                if(parent && remap[*parent] == gone)
+                {
+                    return false;
+                }
+
+                next.objectIDs.PushFrom(current.objectIDs, index);
+                next.parentIDs.PushFrom(current.parentIDs, index);
+                next.parents.push_back(parent ? std::optional<size_t>(remap[*parent]) : std::nullopt);
+                std::vector<size_t> children;
+
+                for(const size_t child : current.children[index])
+                {
+                    if(remap[child] != gone)
+                    {
+                        children.push_back(remap[child]);
+                    }
+                }
+
+                next.children.push_back(std::move(children));
+            }
+
+            for(const size_t root : current.roots)
+            {
+                if(remap[root] != gone)
+                {
+                    next.roots.push_back(remap[root]);
+                }
+            }
+
+            for(const size_t index : current.parentBeforeChild)
+            {
+                if(remap[index] != gone)
+                {
+                    next.parentBeforeChild.push_back(remap[index]);
+                }
+            }
+
+            m_forest = std::make_shared<const Forest>(std::move(next));
+            ++m_revision;
+            return true;
+        }
+
+        // ECS phase 6 (6b): the forest with `objectID` appended as a root (a new object at the end of the document).
+        bool AppendRoot(const std::string& objectID)
+        {
+            if(m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            Forest next = *m_forest;
+            const std::size_t index = next.objectIDs.size();
+            next.objectIDs.push_back(objectID);
+            next.parentIDs.emplace_back();
+            next.parents.push_back(std::nullopt);
+            next.children.emplace_back();
+            next.roots.push_back(index);
+            next.parentBeforeChild.push_back(index);
+            m_forest = std::make_shared<const Forest>(std::move(next));
+            ++m_revision;
+            return true;
+        }
+
+        // ECS phase 8 (incremental reorder): the forest with the object at document index `from` moved to index `to` (indices of
+        // the forest after the move); parents, children and roots keep their edges, children and roots in document order, and the
+        // evaluation order is rebuilt as Build orders it, so the result equals a whole Build of the reordered objects. False
+        // (unchanged) for an index out of range.
+        bool MoveObject(std::size_t from, std::size_t to)
+        {
+            const Forest& current = *m_forest;
+            const std::size_t count = current.objectIDs.size();
+
+            if(from >= count || to >= count || m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            // Old index -> new index: the objects between the two positions shift by one toward `from`.
+            const auto remap = [&](std::size_t index) -> std::size_t
+            {
+                if(index == from)
+                {
+                    return to;
+                }
+
+                if(from < to && index > from && index <= to)
+                {
+                    return index - 1;
+                }
+
+                if(to < from && index >= to && index < from)
+                {
+                    return index + 1;
+                }
+
+                return index;
+            };
+
+            Forest next;
+            next.objectIDs = current.objectIDs;
+            next.parentIDs = current.parentIDs;
+            next.parents.resize(count);
+            next.children.resize(count);
+            const auto rotate = [&](SharedIdList& values)
+            {
+                if(from < to)
+                {
+                    values.Rotate(from, from + 1, to + 1);
+                }
+                else
+                {
+                    values.Rotate(to, from, from + 1);
+                }
+            };
+            rotate(next.objectIDs);
+            rotate(next.parentIDs);
+
+            for(std::size_t index = 0; index < count; ++index)
+            {
+                const std::size_t moved = remap(index);
+                next.parents[moved] = current.parents[index] ? std::optional<size_t>(remap(*current.parents[index])) : std::nullopt;
+                std::vector<size_t> children;
+                children.reserve(current.children[index].size());
+
+                for(const size_t child : current.children[index])
+                {
+                    children.push_back(remap(child));
+                }
+
+                std::sort(children.begin(), children.end());
+                next.children[moved] = std::move(children);
+            }
+
+            next.roots.reserve(current.roots.size());
+
+            for(const size_t root : current.roots)
+            {
+                next.roots.push_back(remap(root));
+            }
+
+            std::sort(next.roots.begin(), next.roots.end());
+            // Build's preorder: roots in document order, each node's children in document order.
+            std::vector<size_t> pending(next.roots.rbegin(), next.roots.rend());
+            next.parentBeforeChild.reserve(count);
+
+            while(!pending.empty())
+            {
+                const size_t index = pending.back();
+                pending.pop_back();
+                next.parentBeforeChild.push_back(index);
+                const auto& children = next.children[index];
+                pending.insert(pending.end(), children.rbegin(), children.rend());
+            }
+
+            if(next.parentBeforeChild.size() != count)
+            {
+                return false;
+            }
+
+            m_forest = std::make_shared<const Forest>(std::move(next));
+            ++m_revision;
+            return true;
+        }
+
+        // ECS phase 7 (7g-3): one new object for InsertObjects: its position in the new forest, its id and its parent's id (empty for
+        // a root; an existing object or another inserted one).
+        struct InsertedObject
+        {
+            std::size_t position = 0;
+            std::string id;
+            std::string parentID;
+        };
+
+        // ECS phase 6 (6f), phase 7 (7g-3): the forest with new objects at their positions (ascending); every other object keeps its
+        // parent, children and order. Children lists stay in document order; the new objects join the evaluation order after
+        // everything else, each after its parent. False (unchanged) for a position out of range or repeated, an unknown parent or
+        // a cycle among the new objects.
+        bool InsertObjects(const std::vector<InsertedObject>& inserted)
+        {
+            const Forest& current = *m_forest;
+            const std::size_t count = current.objectIDs.size() + inserted.size();
+
+            if(m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            std::vector<std::uint8_t> isNew(count, 0);
+            std::unordered_map<std::string_view, std::size_t> newPositions;
+
+            for(const InsertedObject& object : inserted)
+            {
+                if(object.position >= count || isNew[object.position] || !newPositions.emplace(object.id, object.position).second)
+                {
+                    return false;
+                }
+
+                isNew[object.position] = 1;
+            }
+
+            std::vector<std::size_t> remap(current.objectIDs.size());
+            std::size_t old = 0;
+
+            for(std::size_t position = 0; position < count; ++position)
+            {
+                if(!isNew[position])
+                {
+                    remap[old++] = position;
+                }
+            }
+
+            // Existing parents of new objects, by one scan of the old ids.
+            std::unordered_map<std::string_view, std::size_t> oldParents;
+
+            for(const InsertedObject& object : inserted)
+            {
+                if(!object.parentID.empty() && !newPositions.contains(object.parentID))
+                {
+                    oldParents.emplace(object.parentID, (std::numeric_limits<std::size_t>::max)());
+                }
+            }
+
+            for(std::size_t index = 0; index < current.objectIDs.size() && !oldParents.empty(); ++index)
+            {
+                if(const auto found = oldParents.find(current.objectIDs[index]); found != oldParents.end())
+                {
+                    found->second = remap[index];
+                }
+            }
+
+            Forest next;
+            next.objectIDs = SharedIdList::SharingWith(current.objectIDs);
+            next.parentIDs = SharedIdList::SharingWith(current.parentIDs);
+            next.objectIDs.resize(count);
+            next.parentIDs.resize(count);
+            next.parents.resize(count);
+            next.children.resize(count);
+
+            for(std::size_t index = 0; index < current.objectIDs.size(); ++index)
+            {
+                const std::size_t to = remap[index];
+                next.objectIDs.AssignFrom(to, current.objectIDs, index);
+                next.parentIDs.AssignFrom(to, current.parentIDs, index);
+                next.parents[to] = current.parents[index] ? std::optional<size_t>(remap[*current.parents[index]]) : std::nullopt;
+                next.children[to].reserve(current.children[index].size());
+
+                for(const size_t child : current.children[index])
+                {
+                    next.children[to].push_back(remap[child]);
+                }
+            }
+
+            for(const InsertedObject& object : inserted)
+            {
+                next.objectIDs.Assign(object.position, object.id);
+                next.parentIDs.Assign(object.position, object.parentID);
+
+                if(object.parentID.empty())
+                {
+                    continue;
+                }
+
+                const auto fresh = newPositions.find(object.parentID);
+                const std::size_t parent = fresh != newPositions.end() ? fresh->second : oldParents.at(object.parentID);
+
+                if(parent == (std::numeric_limits<std::size_t>::max)() || parent == object.position)
+                {
+                    return false;
+                }
+
+                next.parents[object.position] = parent;
+                auto& siblings = next.children[parent];
+                siblings.insert(std::upper_bound(siblings.begin(), siblings.end(), object.position), object.position);
+            }
+
+            // Roots in document order: each new root before the first old root that follows it.
+            auto newRoot = inserted.begin();
+            const auto nextNewRoot = [&]
+            {
+                while(newRoot != inserted.end() && !newRoot->parentID.empty())
+                {
+                    ++newRoot;
+                }
+            };
+            nextNewRoot();
+
+            for(const size_t root : current.roots)
+            {
+                while(newRoot != inserted.end() && newRoot->position < remap[root])
+                {
+                    next.roots.push_back((newRoot++)->position);
+                    nextNewRoot();
+                }
+
+                next.roots.push_back(remap[root]);
+            }
+
+            for(; newRoot != inserted.end(); ++newRoot, nextNewRoot())
+            {
+                next.roots.push_back(newRoot->position);
+            }
+
+            next.parentBeforeChild.reserve(count);
+
+            for(const size_t index : current.parentBeforeChild)
+            {
+                next.parentBeforeChild.push_back(remap[index]);
+            }
+
+            // The new objects, each after its parent (parents inserted with them may come later in document order).
+            std::vector<std::uint8_t> placed(count, 0);
+            std::size_t remaining = inserted.size();
+
+            for(std::size_t round = 0; remaining > 0; ++round)
+            {
+                if(round > inserted.size())
+                {
+                    return false;
+                }
+
+                for(const InsertedObject& object : inserted)
+                {
+                    const auto parent = next.parents[object.position];
+
+                    if(!placed[object.position] && (!parent || !isNew[*parent] || placed[*parent]))
+                    {
+                        next.parentBeforeChild.push_back(object.position);
+                        placed[object.position] = 1;
+                        --remaining;
+                    }
+                }
+            }
+
+            m_forest = std::make_shared<const Forest>(std::move(next));
+            ++m_revision;
+            return true;
+        }
+
+        // ECS phase 6 (6f): the forest with new roots at `inserted` (positions in the new forest, ascending, with their ids); every
+        // other object keeps its parent, children and order. False (unchanged) for a position out of range or repeated.
+        bool InsertRoots(const std::vector<std::pair<std::size_t, std::string>>& inserted)
+        {
+            const Forest& current = *m_forest;
+            const std::size_t count = current.objectIDs.size() + inserted.size();
+
+            if(m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            std::vector<std::uint8_t> isNew(count, 0);
+
+            for(const auto& [position, id] : inserted)
+            {
+                if(position >= count || isNew[position])
+                {
+                    return false;
+                }
+
+                isNew[position] = 1;
+            }
+
+            std::vector<std::size_t> remap(current.objectIDs.size());
+            std::size_t old = 0;
+
+            for(std::size_t position = 0; position < count; ++position)
+            {
+                if(!isNew[position])
+                {
+                    remap[old++] = position;
+                }
+            }
+
+            Forest next;
+            next.objectIDs = SharedIdList::SharingWith(current.objectIDs);
+            next.parentIDs = SharedIdList::SharingWith(current.parentIDs);
+            next.objectIDs.resize(count);
+            next.parentIDs.resize(count);
+            next.parents.resize(count);
+            next.children.resize(count);
+
+            for(std::size_t index = 0; index < current.objectIDs.size(); ++index)
+            {
+                const std::size_t to = remap[index];
+                next.objectIDs.AssignFrom(to, current.objectIDs, index);
+                next.parentIDs.AssignFrom(to, current.parentIDs, index);
+                next.parents[to] = current.parents[index] ? std::optional<size_t>(remap[*current.parents[index]]) : std::nullopt;
+                next.children[to].reserve(current.children[index].size());
+
+                for(const size_t child : current.children[index])
+                {
+                    next.children[to].push_back(remap[child]);
+                }
+            }
+
+            for(const auto& [position, id] : inserted)
+            {
+                next.objectIDs.Assign(position, id);
+            }
+
+            // Roots in document order: each new root before the first old root that follows it.
+            auto newRoot = inserted.begin();
+
+            for(const size_t root : current.roots)
+            {
+                while(newRoot != inserted.end() && newRoot->first < remap[root])
+                {
+                    next.roots.push_back((newRoot++)->first);
+                }
+
+                next.roots.push_back(remap[root]);
+            }
+
+            for(; newRoot != inserted.end(); ++newRoot)
+            {
+                next.roots.push_back(newRoot->first);
+            }
+
+            next.parentBeforeChild.reserve(count);
+
+            for(const size_t index : current.parentBeforeChild)
+            {
+                next.parentBeforeChild.push_back(remap[index]);
+            }
+
+            for(const auto& [position, id] : inserted)
+            {
+                next.parentBeforeChild.push_back(position);
+            }
+
+            m_forest = std::make_shared<const Forest>(std::move(next));
             ++m_revision;
             return true;
         }
 
         // Scene replacement leaves no admitted forest until the next commit rebuilds it.
         // The revision still advances so a cached revision from the previous scene cannot match.
-        void Reset() noexcept
+        void Reset()
         {
-            m_forest = {};
+            m_forest = std::make_shared<const Forest>();
 
             if(m_revision != (std::numeric_limits<std::uint64_t>::max)())
             {
@@ -191,6 +671,12 @@ namespace SceneHierarchy
         }
 
         const Forest& GetForest() const noexcept
+        {
+            return *m_forest;
+        }
+
+        // ECS phase 6: the same forest, shared (immutable); copies of the state and the Editor's hierarchy tree reuse it.
+        const std::shared_ptr<const Forest>& GetSharedForest() const noexcept
         {
             return m_forest;
         }
@@ -201,7 +687,7 @@ namespace SceneHierarchy
         }
 
     private:
-        Forest m_forest;
+        std::shared_ptr<const Forest> m_forest = std::make_shared<const Forest>();
         std::uint64_t m_revision = 0;
     };
 }

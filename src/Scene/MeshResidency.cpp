@@ -1,3 +1,5 @@
+#include <optional>
+#include "Debug/StreamingTelemetry.h"
 #include "assets/CookedSurface.h"
 #include "Scene/MeshResidency.h"
 #include "Scene/FileSceneRuntime.h"
@@ -280,12 +282,30 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         ValidationPassState::ResolvedSource resolution;
         const auto cachedResolution = pass ? pass->resolutions.find(std::string(reference)) :
             std::unordered_map<std::string, ValidationPassState::ResolvedSource>::iterator{};
+        // ECS phase 9 (9e-0): a source's first use in the pass (its resolution, lock and digest below) is timed on its own.
+        std::optional<StreamingTelemetry::Scope> firstUse;
+
+        if(!pass || cachedResolution == pass->resolutions.end())
+        {
+            firstUse.emplace(StreamingTelemetry::Metric::MeshSourceFirstUseNs);
+        }
 
         // S0.7A: the filesystem resolution runs once per reference per pass (canonicalization and resolution were the
         // dominant per-entry cost of each publication); the registry checks below still run for every call.
+        // ECS phase 9 (9e-0): across passes too, while the registry and the project root are unchanged (SourceCacheEntry).
+        const std::string key(reference);
+        const auto cachedSource = m_sourceCache.find(key);
+        const bool sourceCached = cachedSource != m_sourceCache.end() && m_registry && cachedSource->second.registry == m_registry &&
+            cachedSource->second.registryRevision == m_registry->GetRevision() && cachedSource->second.projectRoot == m_projectRoot;
+
         if(pass && cachedResolution != pass->resolutions.end())
         {
             resolution = cachedResolution->second;
+        }
+        else if(sourceCached)
+        {
+            resolution.project = cachedSource->second.project;
+            resolution.path = cachedSource->second.path;
         }
         else
         {
@@ -294,6 +314,7 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
 
             if(resolved.status != AssetAvailability::Available)
             {
+                m_sourceCache.erase(key);
                 return reject("Residency candidate project, registration, type or contained source changed.");
             }
 
@@ -303,6 +324,7 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         if(resolution.project != std::get<0>(candidate.key) || !record || record->type != AssetType::Mesh ||
             _wcsicmp(resolution.path.extension().c_str(), L".fbx") != 0)
         {
+            m_sourceCache.erase(key);
             return reject("Residency candidate project, registration, type or contained source changed.");
         }
 
@@ -317,6 +339,11 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         // A source already pinned by this pass is locked by duplicating the pass handle: the same file object, so writer
         // and deleter exclusion is continuous and the returned lock still owns its own handle beyond the pass.
         HANDLE handle = INVALID_HANDLE_VALUE;
+
+        if(!pinned && !firstUse)
+        {
+            firstUse.emplace(StreamingTelemetry::Metric::MeshSourceFirstUseNs);
+        }
 
         if(pinned)
         {
@@ -352,15 +379,48 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         }
         else
         {
-            MaterialThumbnailValidation validation;
-            digest = validation.Digest(resolution.path);
+            // ECS phase 9 (9e-0): the locked file's identity; the same file as when its digest was taken reuses the digest.
+            BY_HANDLE_FILE_INFORMATION information{};
+            const bool identified = GetFileInformationByHandle(handle, &information) != 0;
+            const std::uint64_t fileIndex = (static_cast<std::uint64_t>(information.nFileIndexHigh) << 32) | information.nFileIndexLow;
+            const std::uint64_t size = (static_cast<std::uint64_t>(information.nFileSizeHigh) << 32) | information.nFileSizeLow;
+            const std::uint64_t writeTime = (static_cast<std::uint64_t>(information.ftLastWriteTime.dwHighDateTime) << 32) |
+                information.ftLastWriteTime.dwLowDateTime;
+            const auto entry = m_sourceCache.find(key);
 
-            // Open the pass pin while `source` still excludes writers, so exclusion
-            // is continuous from before the digest until the pass ends.
+            if(identified && entry != m_sourceCache.end() && !entry->second.digest.empty() && entry->second.path == resolution.path &&
+                entry->second.volume == information.dwVolumeSerialNumber && entry->second.fileIndex == fileIndex &&
+                entry->second.size == size && entry->second.writeTime == writeTime)
+            {
+                digest = entry->second.digest;
+                StreamingTelemetry::Add(StreamingTelemetry::Metric::MeshSourceDigestReuses, 1);
+            }
+            else
+            {
+                MaterialThumbnailValidation validation;
+                digest = validation.Digest(resolution.path);
+
+                if(identified && m_registry)
+                {
+                    m_sourceCache[key] = SourceCacheEntry{m_registry, m_registry->GetRevision(), m_projectRoot, resolution.project,
+                        resolution.path, information.dwVolumeSerialNumber, fileIndex, size, writeTime, digest};
+                }
+                else
+                {
+                    m_sourceCache.erase(key);
+                }
+            }
+
+            // Open the pass pin while `source` still excludes writers, so exclusion is continuous from before the digest until
+            // the pass ends (a duplicate of the lock: the same file object).
             if(pass)
             {
-                HANDLE passHandle = CreateFileW(resolution.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                    nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                HANDLE passHandle = INVALID_HANDLE_VALUE;
+
+                if(!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &passHandle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                {
+                    passHandle = INVALID_HANDLE_VALUE;
+                }
 
                 if(passHandle != INVALID_HANDLE_VALUE)
                 {
@@ -372,6 +432,7 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
 
         if(digest != std::get<2>(candidate.key))
         {
+            m_sourceCache.erase(key);
             return reject("Residency candidate source content changed; prepare a new candidate.");
         }
 
@@ -491,7 +552,8 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
 {
     const auto& selection = request.selection;
     const auto& candidate = request.candidate;
-    const auto current = GetObjectMetadata(selection.objectID, error);
+    // ECS phase 9 (9c-3): an authored object by its ID, a runtime slot by its slot and entity.
+    const auto current = ResolveResidencySelection(selection, error);
 
     if(!current || current->runtimeIdentity != selection.runtimeIdentity || current->sceneID != selection.sceneID ||
         current->structureRevision != selection.structureRevision || current->runtimeIndex != selection.runtimeIndex ||
@@ -513,9 +575,9 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
         return std::nullopt;
     }
 
-    const auto& object = m_scene.GetRenderObjects()[current->runtimeIndex];
+    const auto& object = m_scene.GetSlots()[current->runtimeIndex];
 
-    if(object.materialsDeferred)
+    if(object.AreMaterialsDeferred())
     {
         Fail(error,"Packaged material references are deferred; mesh publication cannot substitute loose/default materials.");
         return std::nullopt;
@@ -551,7 +613,7 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
     prepared.selection = *current;
     prepared.candidate = candidate;
 
-    prepared.fallback = catalog.ResolveResidencyMaterial(current->materialReference, object.material, error);
+    prepared.fallback = catalog.ResolveResidencyMaterial(current->materialReference, object.GetMaterial(), error);
 
     if(!prepared.fallback)
     {
@@ -565,9 +627,9 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
 
         if(authored != current->materialSlotBindings.end())
         {
-            const auto retained = object.slotMaterials.find(slot.id);
+            const auto retained = object.GetSlotMaterials().find(slot.id);
             material = catalog.ResolveResidencyMaterial(authored->second,
-                retained == object.slotMaterials.end() ? nullptr : retained->second, error);
+                retained == object.GetSlotMaterials().end() ? nullptr : retained->second, error);
 
             if(!material)
             {
@@ -579,7 +641,7 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
     }
 
     prepared.committedSlots = prepared.runtimeSlots;
-    prepared.originalSlots = object.slotMaterials;
+    prepared.originalSlots = object.GetSlotMaterials();
     if(candidate.sourceKind == MeshResidencyCandidate::SourceKind::Cooked &&
         !catalog.ValidateMeshResidencyCandidate(candidate, current->meshReference, error))
     {
@@ -621,7 +683,7 @@ bool FileSceneRuntime::ValidatePreparedMeshResidencyTransaction(const MeshReside
 std::optional<SceneObjectMetadata> FileSceneRuntime::ValidatePreparedMeshResidencyEntry(
     const MeshResidencyEntry& prepared, const FileSceneAssetCatalog& catalog, std::string* error) const
 {
-    const auto current = GetObjectMetadata(prepared.selection.objectID, error);
+    const auto current = ResolveResidencySelection(prepared.selection, error);
 
     if(!current || m_meshResidency->catalog != &catalog || current->sceneID != prepared.selection.sceneID ||
         current->runtimeIdentity != prepared.selection.runtimeIdentity ||
@@ -636,10 +698,10 @@ std::optional<SceneObjectMetadata> FileSceneRuntime::ValidatePreparedMeshResiden
         return {};
     }
 
-    const auto& object = m_scene.GetRenderObjects()[current->runtimeIndex];
+    const auto& object = m_scene.GetSlots()[current->runtimeIndex];
 
-    if(current->GetMeshResidency(object) != SceneMeshResidency::Pending || object.material != prepared.fallback ||
-        object.slotMaterials != prepared.originalSlots ||
+    if(current->GetMeshResidency(object) != SceneMeshResidency::Pending || object.GetMaterial() != prepared.fallback ||
+        object.GetSlotMaterials() != prepared.originalSlots ||
         current->bindingRevision == (std::numeric_limits<std::uint64_t>::max)())
     {
         Fail(error, "Residency pending bindings changed or revision identities are exhausted.");
@@ -760,6 +822,16 @@ MeshResidencySourcePins FileSceneRuntime::ValidatePreparedMeshResidency(const Me
 
 bool FileSceneRuntime::CommitMeshResidency(const MeshResidencyToken& token, FileSceneAssetCatalog& catalog, std::string* error)
 {
+    const EcsShadowScope ecsShadow(*this, "CommitMeshResidency");
+    // ECS phase 6 (6f): whether the validated index and the retained hierarchy described the document before this commit. The
+    // commit changes only the published objects' runtime bindings, which ValidatePreparedMeshResidency proves; the document,
+    // its order and its metadata are unchanged, so both are kept under the new key instead of a whole revalidation.
+    const auto storageBefore = CaptureMetadataFingerprint();
+    const bool indexWasCurrent = m_validatedIndex && m_validatedIndex->valid && m_validatedIndex->storage == storageBefore &&
+        m_validatedIndex->editRevision == m_fileScene.GetEditRevision() && m_validatedIndex->validityEpoch == m_validityEpoch;
+    const bool hierarchyWasCurrent = indexWasCurrent && m_retainedHierarchy && m_retainedHierarchy->storage == storageBefore &&
+        m_retainedHierarchy->editRevision == m_fileScene.GetEditRevision() && m_retainedHierarchy->validityEpoch == m_validityEpoch;
+
     InvalidateValidatedObjects(); // Revised S0.3: runtime bindings or presentation change here.
 
     if (m_scene.HasPhysicsPresentation())
@@ -772,6 +844,36 @@ bool FileSceneRuntime::CommitMeshResidency(const MeshResidencyToken& token, File
     }
 
     ApplyPreparedMeshResidency();
+
+    if(indexWasCurrent && LightExtractionEnabled())
+    {
+        m_validatedIndex->storage = CaptureMetadataFingerprint();
+        m_validatedIndex->validityEpoch = m_validityEpoch;
+
+        if(hierarchyWasCurrent)
+        {
+            m_retainedHierarchy->storage = m_validatedIndex->storage;
+            m_retainedHierarchy->validityEpoch = m_validityEpoch;
+        }
+
+#ifndef NDEBUG
+        // ECS phase 6 Debug compare: the kept index equals a whole validation.
+        if(SceneEcsShadow::CheckEnabled())
+        {
+            std::vector<Ecs::Entity> fresh(m_scene.GetSlots().Count(), Ecs::NullEntity);
+            Ecs::Entity unused = Ecs::NullEntity;
+            std::string freshError;
+
+            if(!ValidateObjectMetadataStateFully(std::nullopt, unused, &freshError, &fresh) || fresh != m_validatedIndex->byIndex)
+            {
+                SceneEcsShadow::ReportFailure("CommitMeshResidency", "the kept validated index differs from a whole validation");
+                m_validatedIndex.reset();
+                m_retainedHierarchy.reset();
+            }
+        }
+#endif
+    }
+
     return true;
 }
 
@@ -786,14 +888,13 @@ void FileSceneRuntime::ApplyPreparedMeshResidency() noexcept
     for(auto& prepared : m_meshResidency->entries)
     {
         const auto index = prepared.selection.runtimeIndex;
-        auto& object = m_scene.GetRenderObjects()[index];
-        auto& committed = m_objectMapping.committedObjects[index];
+        auto& committed = m_scene.MutableCommittedBinding(index);
 
-        object.slotMaterials.swap(prepared.runtimeSlots);
+        m_scene.SwapSlotMaterials(index, prepared.runtimeSlots);
         committed.slotMaterials.swap(prepared.committedSlots);
-        object.mesh = prepared.candidate.mesh;
+        m_scene.SetSlotMesh(index, prepared.candidate.mesh);
         committed.mesh = prepared.candidate.mesh;
-        ++m_objectMapping.bindingRevisions[index];
+        ++m_scene.MutableBindingRevision(index);
     }
 
     // Consumers compare this revision for change, so one increment per batch

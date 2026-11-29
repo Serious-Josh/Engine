@@ -1,6 +1,10 @@
 #include <cassert>
 #include "Debug/MemoryRegistry.h"
+#include "Debug/StreamingTelemetry.h"
+#include "Core/Log.h"
+#include <optional>
 #include "RayTracingSceneResources.h"
+#include "Renderer/RenderSlotView.h"
 #include "BLASMemoryPool.h"
 
 #include "Renderer/CommandContext.h"
@@ -16,6 +20,7 @@
 #include <string>
 #include <cstring>
 #include <set>
+#include <unordered_set>
 #include <type_traits>
 
 using Microsoft::WRL::ComPtr;
@@ -96,11 +101,40 @@ namespace
         return forced;
     }
 
+    // ECS phase 9 (9e-0) A/B switches: ENGINE_9E0_NO_CHANGED_ONLY=1 takes the whole passes for every incremental candidate;
+    // ENGINE_9E0_NO_TLAS_KEEP=1 gives every candidate its own TLAS build (never the live TLAS refit).
+    bool ChangedOnlyDisabled()
+    {
+        static const bool disabled = std::getenv("ENGINE_9E0_NO_CHANGED_ONLY") != nullptr;
+        return disabled;
+    }
+
+    bool TopLevelKeepDisabled()
+    {
+        static const bool disabled = std::getenv("ENGINE_9E0_NO_TLAS_KEEP") != nullptr;
+        return disabled;
+    }
+
+    // ECS phase 9 (final review, D5): ENGINE_ECS0_REFIT_FRACTION=<f> replaces TLASRefitRebuildFraction for the refit timing
+    // diagnostic (a refitted TLAS measured beyond the threshold); unset, the threshold is the constant.
+    double RefitRebuildFraction()
+    {
+        static const double fraction = []
+        {
+            const char* value = std::getenv("ENGINE_ECS0_REFIT_FRACTION");
+            const double parsed = value ? std::atof(value) : 0.0;
+            return parsed > 0.0 ? parsed : RayTracingSceneResources::TLASRefitRebuildFraction;
+        }();
+        return fraction;
+    }
+
     std::shared_ptr<const std::vector<std::string>> CollectMaterialReferences(const FileSceneRuntime& runtime)
     {
         std::set<std::string_view> unique;
+        // ECS phase 8 (8i-1): a candidate build, from the live document (registry).
+        const auto liveDocument = runtime.GetLiveDocument();
 
-        for (const auto& authored : runtime.GetFileScene().GetDocument().objects)
+        for (const auto& authored : liveDocument->objects)
         {
             unique.insert(authored.materialReference);
 
@@ -113,40 +147,6 @@ namespace
         return std::make_shared<const std::vector<std::string>>(unique.begin(), unique.end());
     }
 
-    bool CreateUpload(ID3D12Device* device, const void* data, std::size_t bytes, ComPtr<ID3D12Resource>& upload)
-    {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = bytes;
-        desc.Height = 1;
-
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))))
-        {
-            return false;
-        }
-
-        MemoryRegistry::TrackResource(upload);
-
-        void* mapped = nullptr;
-        const D3D12_RANGE read{0, 0};
-
-        if (FAILED(upload->Map(0, &read, &mapped)))
-        {
-            return false;
-        }
-
-        std::memcpy(mapped, data, bytes);
-        upload->Unmap(0, nullptr);
-        return true;
-    }
 }
 
 // These fields record separate facts, not one exclusive phase. Preparation owns
@@ -183,7 +183,8 @@ struct RayTracingSceneResources::CandidateState
     std::size_t stableBLASCount = 0;
     std::size_t materialCount = 0;
     std::uint64_t adoptionLifetime = 0;
-    std::array<ComPtr<ID3D12Resource>, 3> uploads;
+    // ECS phase 9 (9e-0): staging ranges (AllocateStaging), released with the candidate's uploads.
+    std::array<StagingSpan, 3> uploads;
     std::array<std::size_t, 3> uploadBytes{};
 
     // W6.1: what preparation read, revalidated by each poll without per-object metadata copies. The authored stamp proves
@@ -194,14 +195,63 @@ struct RayTracingSceneResources::CandidateState
     std::vector<std::uint64_t> bindingRevisions;
     // Unique authored material references (fallbacks and slot overrides), shared with later candidates of the same stamp.
     std::shared_ptr<const std::vector<std::string>> materialReferences;
-    std::vector<std::pair<std::size_t, RenderObject>> proposalOriginals;
+    std::vector<std::pair<std::size_t, RenderSlotBinding>> proposalOriginals;
     std::vector<ResidencyProposal> proposals;
-    const Scene* scene = nullptr;
+    // ECS phase 9 (9b-2): the adoption's geometry step (slots whose visible mesh differs), sized by readiness.
+    std::vector<std::uint32_t> geometrySlots;
+    // ECS phase 9 (9b-4): the table copy path. The candidate's tables are new buffers filled on the GPU from the live membership's
+    // (pinned here until the candidate's recording completes): the records copied whole and fixed up by the record fix-up pass,
+    // the triangle and slot-material tables copied as a prefix; only the changed records and the tables' appended tails are
+    // uploaded (uploads[0..2] then hold just those).
+    struct TableCopy
+    {
+        bool enabled = false;
+        ComPtr<ID3D12Resource> records;
+        ComPtr<ID3D12Resource> triangles;
+        ComPtr<ID3D12Resource> materials;
+        std::uint64_t recordBytes = 0;
+        std::uint64_t triangleBytes = 0;
+        std::uint64_t materialBytes = 0;
+        std::vector<std::size_t> changedRecords;
+        StagingSpan fixupConstants;
+    };
+    TableCopy tableCopy;
+    // ECS phase 9 (9b-3): the candidate keeps the live TLAS (no TLAS of its own): adoption moves it into the snapshot and the
+    // instances that differ (sized by readiness) are refit by the next per-frame update.
+    bool sharesTopLevel = false;
+    std::vector<std::size_t> changedInstances;
+    // ECS phase 9 (9c-2): a candidate with its own TLAS, the instances whose presentation moved since the candidate took their
+    // transforms (found by each poll): adoption hands them to the next per-frame update, which writes the current transforms.
+    std::vector<std::size_t> movedInstances;
+    // ECS phase 9 (9c-4): runtime slots whose binding changed after the candidate's snapshot without a mesh appearing (a spawn
+    // presented pending, a spawn destroyed): they do not make the candidate stale (continuous spawning would keep every
+    // candidate stale). Those the snapshot still draws (destroyed since) are masked at adoption; found by each validation.
+    mutable std::vector<std::size_t> lateMasks;
+    // ECS phase 9 (9h-2): the Scene identity (was its address).
+    SceneIdentity scene = 0;
     const FileSceneAssetCatalog* catalog = nullptr;
     const MembershipSnapshot* originalMembership = nullptr;
     std::uint64_t runtimeIdentity = 0;
     std::uint64_t residencyRevision = 0;
     std::uint64_t structureRevision = 0;
+    // ECS phase 9 (9e-8): a whole build over a compacted registry. `keptBLAS` lists the old registry indices it keeps (in their
+    // new order, index i becoming i); `compactIndices` maps their meshes to the new indices; the registry's size when prepared.
+    // Readiness stages the new registry vectors (adoption only moves).
+    struct Compaction
+    {
+        bool enabled = false;
+        std::size_t originalCount = 0;
+        std::vector<std::size_t> keptBLAS;
+        std::unordered_map<const Mesh*, std::size_t> compactIndices;
+        std::vector<std::unique_ptr<BottomLevelAccelerationStructure>> bottomLevels;
+        std::vector<const BottomLevelAccelerationStructure*> bottomLevelPointers;
+    };
+    Compaction compaction;
+    // ECS phase 9 (9e-0): the scene binding sequence and material index stamp preparation read; the adopted membership keeps them
+    // (null scene: a membership-source candidate, whose bindings come from another scene).
+    SceneIdentity bindingScene = 0;
+    std::uint64_t bindingSequence = 0;
+    std::uint64_t materialIndexStamp = 0;
 
     std::uint64_t generation = 0;
     std::uint64_t fence = 0;
@@ -234,6 +284,8 @@ struct RayTracingSceneResources::CandidateState
         {
             upload.Reset();
         }
+
+        tableCopy = {};
     }
 };
 
@@ -259,7 +311,12 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     }
 
     const auto& scene = runtime.GetScene();
-    const auto& objects = scene.GetRenderObjects();
+    // ECS phase 9 (9a): the candidate copies the slots' bindings through the view (9a-2 narrows the copies to bindings; 9h-5 copies
+    // only the bindings).
+    const RenderSlotView sceneSlots(scene);
+    const std::span<const RenderSlotBinding> objects = sceneSlots.GetBindings();
+    // ECS phase 9 (9e-0): the preparation's phases, one sample each per candidate.
+    StreamingTelemetry::PhaseClock phases;
 
     if (!device || m_candidate || (!membershipSource && proposals.empty()) ||
         (membershipSource && !proposals.empty()) || proposals.size() > MaxCandidateProposals ||
@@ -274,16 +331,22 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     // that built it (its sorted geometry dependencies). Otherwise, and for every membership change, the full build runs.
     const auto* previous = m_membership->dependencyOwner.get();
     const auto& active = *m_membership;
-    const bool incremental = !membershipSource && !FullCandidatesForced() && previous &&
+    const bool incremental = !membershipSource && !FullCandidatesForced() && !m_compactRegistry && previous &&
         active.materialBindings.size() == objects.size() && active.slotMaterialIndices.size() == objects.size() &&
         active.instanceRecords.size() == objects.size() && active.renderObjectToInstance.size() == objects.size() &&
         !active.triangleTable.empty();
 
     // The full build copies every object's metadata, so its budget is charged over the scene; an incremental candidate
     // copies only the arriving objects' (charged below with each proposal).
-    std::size_t metadataBytes = incremental ? 0 : objects.size() * (sizeof(RenderObject) * 3 + sizeof(SceneObjectMetadata));
+    std::size_t metadataBytes = incremental ? 0 : objects.size() * (sizeof(RenderSlotValue) * 3 + sizeof(SceneObjectMetadata));
 
-    for (const auto& authored : runtime.GetFileScene().GetDocument().objects)
+    // ECS phase 8 (8i-1): a full candidate build, from the live document (registry).
+    const auto liveDocument = incremental ? nullptr : runtime.GetLiveDocument();
+
+    static const std::vector<SceneObjectDocument> none;
+    const std::vector<SceneObjectDocument>& authoredObjects = incremental ? none : liveDocument->objects;
+
+    for (const auto& authored : authoredObjects)
     {
         if (incremental)
         {
@@ -350,38 +413,44 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     m_candidate = std::make_shared<CandidateState>();
     auto& state = *m_candidate;
     state.failed = true;
-    state.scene = &scene;
+    state.scene = scene.GetIdentity();
+    phases.Mark(StreamingTelemetry::Sample::CandidateObjects);
     state.catalog = &catalog;
     state.originalMembership = m_membership.get();
 
     state.runtimeIdentity = runtime.GetRuntimeIdentity();
     state.residencyRevision = runtime.GetResidencyRevision();
     state.structureRevision = scene.GetStructureRevision();
+    state.bindingScene = membershipSource ? 0 : scene.GetIdentity();
+    state.bindingSequence = scene.GetBindingSequence();
+    state.materialIndexStamp = m_materialIndexStamp;
     state.stableBLASCount = m_blasRegistry.bottomLevels.size();
     state.materialCount = materialCount;
 
     // W6.1: one whole-scene mapping validation (reused by the runtime while unchanged) instead of a metadata copy per object.
-    if (!runtime.ValidateObjectMapping(&error) || runtime.GetObjectMapping().bindingRevisions.size() != objects.size())
+    if (!runtime.ValidateObjectMapping(&error) || runtime.GetScene().GetSlots().GetBindingRevisions().size() != objects.size())
     {
         Fail(error, "Candidate object identity mapping is incomplete.");
         return std::nullopt;
     }
 
     state.authoredStamp = runtime.GetAuthoredStamp();
-    state.bindingRevisions = runtime.GetObjectMapping().bindingRevisions;
+    state.bindingRevisions.assign(runtime.GetScene().GetSlots().GetBindingRevisions().begin(),
+        runtime.GetScene().GetSlots().GetBindingRevisions().end());
     // Unique authored references: the adopted previous candidate's set while the authored stamp is unchanged.
     state.materialReferences = previous && previous->materialReferences && previous->authoredStamp == state.authoredStamp ?
         previous->materialReferences : CollectMaterialReferences(runtime);
 
     // Each proposal with the binding it will have once resident, in object order.
-    std::vector<std::pair<std::size_t, RenderObject>> arriving;
+    std::vector<std::pair<std::size_t, RenderSlotBinding>> arriving;
     arriving.reserve(proposals.size());
+    const std::uint64_t sourcesBefore = StreamingTelemetry::Read(StreamingTelemetry::Metric::MeshSourceFirstUseNs);
     std::set<std::size_t> proposedIndices;
     std::vector<MeshResidencySourceLock> sourceLocks;
 
     for (const auto& proposal : proposals)
     {
-        const auto metadata = runtime.GetObjectMetadata(proposal.objectID, &error);
+        const auto metadata = runtime.ResolveResidencyIdentity(proposal.objectID, proposal.entity, proposal.slot, &error);
         auto source = catalog.ValidateMeshResidencyCandidate(proposal.mesh,
             metadata ? metadata->meshReference : std::string_view{}, &error);
 
@@ -417,19 +486,21 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             }
         }
 
-        object.mesh = proposal.mesh.mesh;
+        RenderSlotBinding binding = object;
+        binding.mesh = proposal.mesh.mesh;
         // Metadata preparation already resolved these current bindings using
         // the catalog fallback policy. Reuse them without synchronous asset loads.
-        if (!catalog.ValidateMetadataMaterialReference(metadata->materialReference, &error) || !object.material)
+        if (!catalog.ValidateMetadataMaterialReference(metadata->materialReference, &error) || !binding.material)
         {
             return std::nullopt;
         }
 
-        auto retainedSlots = std::move(object.slotMaterials);
+        auto retainedSlots = std::move(binding.slotMaterials);
+        binding.slotMaterials.clear();
 
         for (const auto& slot : slots)
         {
-            Material* material = object.material;
+            Material* material = binding.material;
             const auto authored = metadata->materialSlotBindings.find(slot.id);
 
             if (authored != metadata->materialSlotBindings.end())
@@ -449,8 +520,10 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 return std::nullopt;
             }
 
-            object.slotMaterials.emplace(slot.id, material);
+            binding.slotMaterials.emplace(slot.id, material);
         }
+
+        object = std::move(binding);
     }
 
     std::sort(arriving.begin(), arriving.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
@@ -459,12 +532,60 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     std::size_t tableBytes = objects.size() * sizeof(RayTracingInstanceData) + sizeof(unsigned int);
     std::size_t asBytes = 0;
     state.blasPointers = m_blasRegistry.bottomLevelPointers;
+
+    // ECS phase 9 (9e-8): a requested compaction keeps the BLASes of the meshes the candidate's slots bind (old order), and only
+    // those; the registry the candidate indexes is that compacted one.
+    if (m_compactRegistry && !incremental && !membershipSource)
+    {
+        auto& compaction = state.compaction;
+        compaction.enabled = true;
+        compaction.originalCount = m_blasRegistry.bottomLevels.size();
+        std::unordered_set<const Mesh*> bound;
+
+        for (const auto& object : objects)
+        {
+            if (object.mesh)
+            {
+                bound.insert(object.mesh);
+            }
+        }
+
+        for (const auto& [index, object] : arriving)
+        {
+            bound.insert(object.mesh);
+        }
+
+        std::vector<std::pair<std::size_t, const Mesh*>> kept;
+
+        for (const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+        {
+            if (bound.contains(mesh))
+            {
+                kept.emplace_back(index, mesh);
+            }
+        }
+
+        std::sort(kept.begin(), kept.end());
+        state.blasPointers.clear();
+
+        for (const auto& [index, mesh] : kept)
+        {
+            compaction.compactIndices.emplace(mesh, compaction.keptBLAS.size());
+            compaction.keptBLAS.push_back(index);
+            state.blasPointers.push_back(m_blasRegistry.bottomLevelPointers[index]);
+        }
+
+        state.stableBLASCount = compaction.keptBLAS.size();
+    }
+
+    // The registry this candidate indexes: the stable one, or its compaction.
+    const auto& registryIndices = state.compaction.enabled ? state.compaction.compactIndices : m_blasRegistry.meshToBottomLevel;
     // Registry index of each BLAS this candidate builds.
     std::unordered_map<const Mesh*, std::size_t> newMeshIndices;
     const auto ownedMaterials = catalog.GetMaterials();
 
     // A resident object's geometry, slot metadata and slot materials (the candidate's admission rules).
-    const auto validateResident = [&](const RenderObject& object)
+    const auto validateResident = [&](const RenderSlotBinding& object)
     {
         const auto& mesh = *object.mesh;
         const auto& metadata = mesh.GetMetadata();
@@ -516,9 +637,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         dependency.indexDescriptor = mesh.GetIndexBufferDescriptorIndex();
         dependency.vertexCount = mesh.GetVertexCount();
         dependency.indexCount = mesh.GetIndexCount();
-        const auto registered = m_blasRegistry.meshToBottomLevel.find(&mesh);
+        const auto registered = registryIndices.find(&mesh);
 
-        if (registered != m_blasRegistry.meshToBottomLevel.end())
+        if (registered != registryIndices.end())
         {
             dependency.blas = state.blasPointers[registered->second];
             dependency.blasMemory = dependency.blas->GetResultAllocation();
@@ -588,7 +709,15 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         return true;
     };
 
+    phases.Mark(StreamingTelemetry::Sample::CandidateProposals);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateProposalCount, proposals.size());
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateProposalSources,
+        StreamingTelemetry::Read(StreamingTelemetry::Metric::MeshSourceFirstUseNs) - sourcesBefore);
     std::vector<RayTracingInstanceData> gpuInstances;
+    // ECS phase 9 (9e-0): an incremental candidate's records, copy-on-write from the active membership's; the changed-only path
+    // keeps its tables copy-on-write throughout.
+    ChunkedTable<RayTracingInstanceData> records;
+    bool changedOnly = false;
     std::vector<unsigned int> triangles;
     std::vector<unsigned int> materials;
     auto& snapshot = *state.snapshot;
@@ -596,7 +725,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
 
     if (!incremental)
     {
-        auto effective = objects;
+        std::vector<RenderSlotBinding> effective(objects.begin(), objects.end());
 
         for (auto& [index, object] : arriving)
         {
@@ -639,18 +768,20 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             return std::nullopt;
         }
 
-        auto meshIndices = m_blasRegistry.meshToBottomLevel;
+        auto meshIndices = registryIndices;
         meshIndices.insert(newMeshIndices.begin(), newMeshIndices.end());
         gpuInstances.resize(objects.size());
         triangles = {0};
-        const bool slotsBuilt = BuildMaterialSlotData(snapshot, effective, gpuInstances, triangles, materials);
+        const RenderSlotView effectiveSlots(runtime.GetScene(), effective);
+        const bool slotsBuilt = BuildMaterialSlotData(snapshot, effectiveSlots, gpuInstances, triangles, materials);
 
         if (membershipSource && !residents)
         {
             materials.push_back(0);
         }
 
-        tablesBuilt = (slotsBuilt || (membershipSource && !residents)) && BuildInstanceData(snapshot, effective, meshIndices, gpuInstances);
+        tablesBuilt = (slotsBuilt || (membershipSource && !residents)) && BuildInstanceData(snapshot, effectiveSlots, meshIndices, gpuInstances,
+            effectiveSlots.GetHiddenSlots());
     }
     else
     {
@@ -660,34 +791,81 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         snapshot.slotGeometry = active.slotGeometry;
         snapshot.triangleTable = active.triangleTable;
         snapshot.triangleOffsets = active.triangleOffsets;
-        gpuInstances = active.instanceRecords;
+        records = active.instanceRecords;
         state.dependencies = previous->dependencies;
+
+        // ECS phase 9 (9e-0): the slots the scene's binding journal wrote since the active membership's bindings were taken; every
+        // other slot holds the active binding. Unknown (the journal reset or overflowed, another scene, the material indices
+        // reassigned): every slot is compared.
+        std::vector<RenderObjectID> written;
+        const bool journaled = active.bindingScene == scene.GetIdentity() && active.materialIndexStamp == m_materialIndexStamp &&
+            scene.CollectBindingWrites(active.bindingSequence, written);
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::CandidateJournalMisses, journaled ? 0 : 1);
+        const auto isArriving = [&](std::size_t index)
+        {
+            const auto found = std::lower_bound(arriving.begin(), arriving.end(), index,
+                [](const auto& entry, std::size_t key) { return entry.first < key; });
+            return found != arriving.end() && found->first == index;
+        };
 
         // Objects not arriving: a resident binding equals the active membership's (admission checked it); a pending one may
         // have been rebound since, and is carried as the full build would copy it.
-        auto next = arriving.begin();
-
-        for (std::size_t index = 0; index < objects.size(); ++index)
+        const auto carry = [&](std::size_t index)
         {
-            if (next != arriving.end() && next->first == index)
+            const auto& current = objects[index];
+
+            if (current == snapshot.materialBindings[index])
             {
-                ++next;
-                continue;
+                return true;
             }
 
-            const auto& current = objects[index];
-            const auto& carried = snapshot.materialBindings[index];
-
-            if (current.mesh != carried.mesh || current.material != carried.material ||
-                current.slotMaterials != carried.slotMaterials || current.materialsDeferred != carried.materialsDeferred)
+            if (current.mesh)
             {
-                if (current.mesh)
+                return Fail(error, "Candidate base membership differs from a resident binding.");
+            }
+
+            snapshot.materialBindings.Mutable(index) = current;
+            return true;
+        };
+
+        if (journaled)
+        {
+            for (const RenderObjectID index : written)
+            {
+                if (index < objects.size() && !isArriving(index) && !carry(index))
                 {
-                    Fail(error, "Candidate base membership differs from a resident binding.");
                     return std::nullopt;
                 }
+            }
 
-                snapshot.materialBindings.Mutable(index) = current;
+#ifndef NDEBUG
+            // Debug compare (ECS check on): every other slot holds its active binding, as the whole compare finds.
+            if (SceneEcsShadow::CheckEnabled())
+            {
+                for (std::size_t index = 0; index < objects.size(); ++index)
+                {
+                    if (!isArriving(index) && !(objects[index] == snapshot.materialBindings[index]))
+                    {
+                        Log::Error("ECS phase 9 (9e-0): the binding journal missed slot " + std::to_string(index) +
+                            " (a residency candidate's base bindings).");
+
+                        if (!carry(index))
+                        {
+                            return std::nullopt;
+                        }
+                    }
+                }
+            }
+#endif
+        }
+        else
+        {
+            for (std::size_t index = 0; index < objects.size(); ++index)
+            {
+                if (!isArriving(index) && !carry(index))
+                {
+                    return std::nullopt;
+                }
             }
         }
 
@@ -733,10 +911,10 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 slotIndices.push_back(object.GetSlotMaterial(slot.id)->gpuIndex);
             }
 
-            auto& record = gpuInstances[index];
+            auto& record = records.Mutable(index);
             record = {};
 
-            if (!BuildInstanceRecord(object, record))
+            if (!BuildInstanceRecord(object.mesh, object.material, record))
             {
                 Fail(error, "Candidate arriving mesh lacks the ray-tracing vertex attributes.");
                 return std::nullopt;
@@ -751,12 +929,14 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 if (offset == snapshot.triangleOffsets.end())
                 {
                     const auto first = static_cast<unsigned int>(snapshot.triangleTable.size());
-                    snapshot.triangleTable.resize(snapshot.triangleTable.size() + mesh.GetIndexCount() / 3);
+                    snapshot.triangleTable.Append(mesh.GetIndexCount() / 3);
 
                     for (const auto& submesh : metadata.submeshes)
                     {
-                        std::fill_n(snapshot.triangleTable.begin() + first + submesh.firstIndex / 3, submesh.indexCount / 3,
-                            submesh.materialSlot);
+                        for (std::size_t entry = 0; entry < submesh.indexCount / 3; ++entry)
+                        {
+                            snapshot.triangleTable.Mutable(first + submesh.firstIndex / 3 + entry) = submesh.materialSlot;
+                        }
                     }
 
                     offset = snapshot.triangleOffsets.emplace(&mesh, first).first;
@@ -766,7 +946,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 record.triangleSlotBufferIndex = 0; // Patched after successful GPU allocation.
             }
 
-            snapshot.materialBindings.Mutable(index) = std::move(object);
+            snapshot.materialBindings.Mutable(index) = object;
         }
 
         std::sort(state.dependencies.begin() + static_cast<std::ptrdiff_t>(baseDependencies), state.dependencies.end(), byMesh);
@@ -774,60 +954,440 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             state.dependencies.end(), byMesh);
 
         // Object-order passes over plain data: each resident object's slot-material offset is the running total (material
-        // publication requires that layout), and the TLAS lists resident objects densely in object order with their current
-        // presentation transforms.
-        snapshot.instances.reserve(active.instances.size() + arriving.size());
-        snapshot.renderObjectToInstance.assign(objects.size(), InvalidInstanceIndex);
-        bool consistent = true;
-
-        for (std::size_t index = 0; index < objects.size() && consistent; ++index)
+        // publication requires that layout). ECS phase 9 (9b-3): the TLAS instance i is slot i (current presentation
+        // transforms); slots without a mesh and the headroom are placeholders (mask 0).
+        phases.Mark(StreamingTelemetry::Sample::CandidateInstances);
+        // ECS phase 9 (9b-3): the live TLAS's capacity while the slots fit in it (the candidate may then keep it).
+        const bool fitsLiveTopLevel = !m_forceTopLevelRebuildForTesting && !active.instances.empty() &&
+            active.topLevel.GetGPUAddress() != 0 &&
+            active.topLevel.GetInstanceCount() == active.instances.size() && objects.size() <= active.instances.size();
+        // ECS phase 9 (9b-4): the copy path (below) needs the live tables. Not while a publication's table fill is queued: the
+        // live tables may not be filled before the candidate's copy.
+        const bool copyEligible = m_tableCopyJobs.empty() && !active.slotMaterialTable.empty() &&
+            active.instanceDataBuffer.GetResource() &&
+            active.slotMaterials.GetResource() && active.triangleSlots.GetResource() &&
+            active.instanceRecords.size() == objects.size() && active.triangleTable.size() <= snapshot.triangleTable.size() &&
+            EnsureRecordFixup(device);
+        // The copy path taken: the candidate's tables are new buffers filled on the GPU from the live ones; only the `changed`
+        // records and the tables' appended tails are uploaded.
+        const auto enableTableCopy = [&](std::vector<std::size_t>& changed)
         {
-            const auto* mesh = snapshot.materialBindings[index].mesh;
+            StreamingTelemetry::Add(StreamingTelemetry::Metric::CandidatesCopied, 1);
+            state.tableCopy.enabled = true;
+            state.tableCopy.changedRecords.swap(changed);
+            state.tableCopy.records = active.instanceDataBuffer.GetResource();
+            state.tableCopy.triangles = active.triangleSlots.GetResource();
+            state.tableCopy.materials = active.slotMaterials.GetResource();
+            // At most what the live buffers hold: appended empty slots (in-place create) grow the CPU record table, not the
+            // live GPU buffer; their records are uploaded when resident (changed) and never read otherwise.
+            const auto width = [](ID3D12Resource* resource) { return resource->GetDesc().Width; };
+            state.tableCopy.recordBytes = (std::min)(active.instanceRecords.size() * sizeof(RayTracingInstanceData),
+                width(state.tableCopy.records.Get()));
+            state.tableCopy.triangleBytes = (std::min)(active.triangleTable.size() * sizeof(unsigned int),
+                width(state.tableCopy.triangles.Get()));
+            state.tableCopy.materialBytes = (std::min)(active.slotMaterialTable.size() * sizeof(unsigned int),
+                width(state.tableCopy.materials.Get()));
+            const std::size_t copiedRecords = state.tableCopy.recordBytes / sizeof(RayTracingInstanceData);
+            auto& changedRecords = state.tableCopy.changedRecords;
 
-            if (!mesh)
+            // Every record past the copied prefix (new slots) is uploaded, resident or not, so the table equals the CPU copy.
+            for (std::size_t index = copiedRecords; index < objects.size(); ++index)
             {
-                continue;
+                if (!std::binary_search(changedRecords.begin(), changedRecords.end(), index))
+                {
+                    changedRecords.insert(std::lower_bound(changedRecords.begin(), changedRecords.end(), index), index);
+                }
+            }
+        };
+        // ECS phase 9 (9e-0): the slots the changed-only path changed.
+        std::vector<std::size_t> changedSlots;
+
+        if (journaled && fitsLiveTopLevel && copyEligible && !ChangedOnlyDisabled())
+        {
+            // ECS phase 9 (9e-0): the changed-only path. The candidate shares the active membership's instances, records and
+            // slot-material table and changes only the slots written since its bindings were taken and the arriving ones: each
+            // becomes a placeholder, or the resident instance, record offset and slot-material range the whole passes below give
+            // it (a range kept where the live table holds it, appended otherwise). Over the waste or patch fraction the whole
+            // passes run instead.
+            changedSlots.assign(written.begin(), written.end());
+
+            for (const auto& entry : arriving)
+            {
+                changedSlots.push_back(entry.first);
             }
 
-            const auto& indices = snapshot.slotMaterialIndices[index];
-            const auto registered = m_blasRegistry.meshToBottomLevel.find(mesh);
-            const auto created = newMeshIndices.find(mesh);
-            consistent = !indices.empty() && (registered != m_blasRegistry.meshToBottomLevel.end() || created != newMeshIndices.end()) &&
-                std::all_of(indices.begin(), indices.end(), [&](unsigned int material) { return material < materialCount; });
+            std::sort(changedSlots.begin(), changedSlots.end());
+            changedSlots.erase(std::unique(changedSlots.begin(), changedSlots.end()), changedSlots.end());
+
+            while (!changedSlots.empty() && changedSlots.back() >= objects.size())
+            {
+                changedSlots.pop_back();
+            }
+
+            struct SlotChange
+            {
+                std::size_t bottomLevel = PlaceholderBottomLevel;
+                unsigned int offset = 0;
+                bool resident = false;
+            };
+            std::vector<SlotChange> slotChanges(changedSlots.size());
+            std::vector<unsigned int> tail;
+            std::vector<std::size_t> changed;
+            const std::size_t tableSize = active.slotMaterialTable.size();
+            std::size_t live = active.slotMaterialLive;
+            std::size_t residents = ResidentInstanceCount(active);
+            bool consistent = true;
+
+            for (std::size_t entry = 0; entry < changedSlots.size() && consistent; ++entry)
+            {
+                const std::size_t index = changedSlots[entry];
+                SlotChange& change = slotChanges[entry];
+
+                // What the active membership counts for the slot leaves the counts first.
+                if (active.renderObjectToInstance[index] != InvalidInstanceIndex)
+                {
+                    live -= (std::min)(live, active.slotMaterialIndices[index].size());
+                    residents -= (std::min)(residents, std::size_t{1});
+                }
+
+                const auto* mesh = snapshot.materialBindings[index].mesh;
+
+                if (!mesh)
+                {
+                    continue;
+                }
+
+                const auto& indices = snapshot.slotMaterialIndices[index];
+                const auto registered = m_blasRegistry.meshToBottomLevel.find(mesh);
+                const auto created = newMeshIndices.find(mesh);
+                consistent = !indices.empty() && (registered != m_blasRegistry.meshToBottomLevel.end() || created != newMeshIndices.end()) &&
+                    std::all_of(indices.begin(), indices.end(), [&](unsigned int material) { return material < materialCount; });
+
+                if (!consistent)
+                {
+                    break;
+                }
+
+                change.resident = true;
+                change.bottomLevel = registered != m_blasRegistry.meshToBottomLevel.end() ? registered->second : created->second;
+                const unsigned int offset = active.instanceRecords[index].slotMaterialOffset;
+                bool kept = offset <= tableSize && indices.size() <= tableSize - offset;
+
+                for (std::size_t slot = 0; kept && slot < indices.size(); ++slot)
+                {
+                    kept = active.slotMaterialTable[offset + slot] == indices[slot];
+                }
+
+                change.offset = kept ? offset : static_cast<unsigned int>(tableSize + tail.size());
+
+                if (!kept)
+                {
+                    tail.insert(tail.end(), indices.begin(), indices.end());
+                }
+
+                RayTracingInstanceData record = records[index];
+                record.slotMaterialOffset = change.offset;
+                record.materialIndex = indices.front();
+
+                if (!kept || std::memcmp(&record, &active.instanceRecords[index], sizeof(RayTracingInstanceData)) != 0)
+                {
+                    changed.push_back(index);
+                }
+
+                live += indices.size();
+                ++residents;
+            }
 
             if (!consistent)
             {
-                break;
+                Fail(error, "Candidate incremental tables are inconsistent with the active membership.");
+                return std::nullopt;
             }
 
-            auto& record = gpuInstances[index];
-            record.slotMaterialOffset = static_cast<unsigned int>(materials.size());
-            record.materialIndex = indices.front();
-            materials.insert(materials.end(), indices.begin(), indices.end());
+            const std::size_t appendedSize = tableSize + tail.size();
+            const std::size_t waste = appendedSize - (std::min)(live, appendedSize);
+            const bool compact = static_cast<double>(waste) <= m_slotMaterialWasteFractionForTesting * static_cast<double>(appendedSize);
+            const bool few = static_cast<double>(changed.size()) <= RecordPatchFraction * static_cast<double>(objects.size());
+            changedOnly = compact && few;
 
-            RayTracingInstanceDescription description{};
-            description.transform = objects[index].GetPresentationTransform().currentModel;
-            description.instanceID = static_cast<unsigned int>(index);
-            description.mask = 0xFF;
-            description.bottomLevelIndex = registered != m_blasRegistry.meshToBottomLevel.end() ? registered->second : created->second;
-            snapshot.renderObjectToInstance[index] = snapshot.instances.size();
-            snapshot.instances.push_back(description);
+            if (changedOnly)
+            {
+                snapshot.instances = active.instances;
+                snapshot.renderObjectToInstance = active.renderObjectToInstance;
+
+                for (std::size_t entry = 0; entry < changedSlots.size(); ++entry)
+                {
+                    const std::size_t index = changedSlots[entry];
+                    const SlotChange& change = slotChanges[entry];
+                    // A slot whose instance (or record) is already what it becomes is not written: its chunk stays shared.
+                    const Matrix4 transform = sceneSlots.GetPresentationModel(index);
+                    const std::uint8_t mask = change.resident && runtime.GetScene().IsSlotRendered(index) ? 0xFF : 0;
+                    const auto& current = snapshot.instances[index];
+
+                    if (std::memcmp(current.transform.m, transform.m, sizeof(transform.m)) != 0 || current.instanceID != index ||
+                        current.mask != mask || current.bottomLevelIndex != change.bottomLevel)
+                    {
+                        RayTracingInstanceDescription& instance = snapshot.instances.Mutable(index);
+                        instance.transform = transform;
+                        instance.instanceID = static_cast<unsigned int>(index);
+                        instance.mask = mask;
+                        instance.bottomLevelIndex = change.bottomLevel;
+                    }
+
+                    const std::size_t instanceIndex = change.resident ? index : InvalidInstanceIndex;
+
+                    if (snapshot.renderObjectToInstance[index] != instanceIndex)
+                    {
+                        snapshot.renderObjectToInstance.Mutable(index) = instanceIndex;
+                    }
+                    const unsigned int materialIndex = change.resident ? snapshot.slotMaterialIndices[index].front() : 0u;
+
+                    if (change.resident && (records[index].slotMaterialOffset != change.offset ||
+                        records[index].materialIndex != materialIndex))
+                    {
+                        RayTracingInstanceData& record = records.Mutable(index);
+                        record.slotMaterialOffset = change.offset;
+                        record.materialIndex = materialIndex;
+                    }
+                }
+
+                StreamingTelemetry::Add(StreamingTelemetry::Metric::CandidatesChangedOnly, 1);
+                snapshot.residentInstances = residents;
+                snapshot.slotMaterialTable = active.slotMaterialTable;
+                snapshot.slotMaterialTable.AppendValues(tail.data(), tail.size());
+                snapshot.slotMaterialLive = live;
+                enableTableCopy(changed);
+
+#ifndef NDEBUG
+                // Debug compare (ECS check on): every slot as the whole passes give it (its residency, instance, record offset
+                // and slot-material range), the live and resident counts, and every record that differs from the live one
+                // uploaded. (Masks follow the per-frame update; a poll finds those that differ.)
+                if (SceneEcsShadow::CheckEnabled())
+                {
+                    std::size_t expectedLive = 0;
+                    std::size_t expectedResidents = 0;
+                    std::size_t placed = 0;
+                    const auto& uploaded = state.tableCopy.changedRecords;
+                    const auto& table = snapshot.slotMaterialTable;
+
+                    for (const RayTracingInstanceDescription& instance : snapshot.instances)
+                    {
+                        placed += instance.IsPlaceholder() ? 0 : 1;
+                    }
+
+                    for (std::size_t index = 0; index < objects.size(); ++index)
+                    {
+                        const auto* mesh = snapshot.materialBindings[index].mesh;
+                        const auto& instance = snapshot.instances[index];
+                        const bool resident = snapshot.renderObjectToInstance[index] != InvalidInstanceIndex;
+                        bool same = resident == (mesh != nullptr) && instance.IsPlaceholder() != resident && instance.instanceID == index;
+
+                        if (same && resident)
+                        {
+                            const auto registered = m_blasRegistry.meshToBottomLevel.find(mesh);
+                            const auto created = newMeshIndices.find(mesh);
+                            const std::size_t bottomLevel = registered != m_blasRegistry.meshToBottomLevel.end() ? registered->second :
+                                created != newMeshIndices.end() ? created->second : PlaceholderBottomLevel;
+                            const auto& indices = snapshot.slotMaterialIndices[index];
+                            const auto& record = records[index];
+                            same = instance.bottomLevelIndex == bottomLevel && !indices.empty() && record.materialIndex == indices.front() &&
+                                record.slotMaterialOffset <= table.size() && indices.size() <= table.size() - record.slotMaterialOffset;
+
+                            for (std::size_t slot = 0; same && slot < indices.size(); ++slot)
+                            {
+                                same = table[record.slotMaterialOffset + slot] == indices[slot];
+                            }
+
+                            same = same && (std::memcmp(&record, &active.instanceRecords[index], sizeof(RayTracingInstanceData)) == 0 ||
+                                std::binary_search(uploaded.begin(), uploaded.end(), index));
+                            expectedLive += indices.size();
+                            ++expectedResidents;
+                        }
+
+                        if (!same)
+                        {
+                            Log::Error("ECS phase 9 (9e-0): a changed-only candidate differs from the whole passes at slot " +
+                                std::to_string(index) + ".");
+                        }
+                    }
+
+                    if (expectedLive != live || expectedResidents != residents || placed != residents)
+                    {
+                        Log::Error("ECS phase 9 (9e-0): a changed-only candidate's counts differ from the whole passes (live " +
+                            std::to_string(live) + " of " + std::to_string(expectedLive) + ", residents " + std::to_string(residents) +
+                            " of " + std::to_string(expectedResidents) + ", " + std::to_string(placed) + " placed).");
+                    }
+                }
+#endif
+            }
         }
 
-        if (!consistent || materials.empty())
+        if (!changedOnly)
         {
-            Fail(error, "Candidate incremental tables are inconsistent with the active membership.");
+            gpuInstances = records.ToVector();
+            snapshot.instances.Assign(fitsLiveTopLevel ? active.instances.size() : TLASInstanceCapacity(objects.size()),
+                RayTracingInstanceDescription{});
+            snapshot.renderObjectToInstance.Assign(objects.size(), InvalidInstanceIndex);
+            bool consistent = true;
+
+            for (std::size_t index = 0; index < snapshot.instances.size(); ++index)
+            {
+                RayTracingInstanceDescription& placeholder = snapshot.instances.Mutable(index);
+                placeholder.transform = index < objects.size() ? sceneSlots.GetPresentationTransform(index).currentModel :
+                    Matrix4::Identity();
+                placeholder.instanceID = static_cast<unsigned int>(index);
+                placeholder.mask = 0;
+                placeholder.bottomLevelIndex = PlaceholderBottomLevel;
+            }
+
+            for (std::size_t index = 0; index < objects.size() && consistent; ++index)
+            {
+                const auto* mesh = snapshot.materialBindings[index].mesh;
+
+                if (!mesh)
+                {
+                    continue;
+                }
+
+                const auto& indices = snapshot.slotMaterialIndices[index];
+                const auto registered = m_blasRegistry.meshToBottomLevel.find(mesh);
+                const auto created = newMeshIndices.find(mesh);
+                consistent = !indices.empty() && (registered != m_blasRegistry.meshToBottomLevel.end() || created != newMeshIndices.end()) &&
+                    std::all_of(indices.begin(), indices.end(), [&](unsigned int material) { return material < materialCount; });
+
+                if (!consistent)
+                {
+                    break;
+                }
+
+                auto& record = gpuInstances[index];
+                record.slotMaterialOffset = static_cast<unsigned int>(materials.size());
+                record.materialIndex = indices.front();
+                materials.insert(materials.end(), indices.begin(), indices.end());
+
+                RayTracingInstanceDescription& description = snapshot.instances.Mutable(index);
+                description.mask = runtime.GetScene().IsSlotRendered(index) ? 0xFF : 0;
+                description.bottomLevelIndex = registered != m_blasRegistry.meshToBottomLevel.end() ? registered->second : created->second;
+                snapshot.renderObjectToInstance.Mutable(index) = index;
+            }
+
+            if (!consistent || materials.empty())
+            {
+                Fail(error, "Candidate incremental tables are inconsistent with the active membership.");
+                return std::nullopt;
+            }
+
+            // ECS phase 9 (9b-4): the copy path's slot-material layout: the live table as it is, with the ranges of slots whose
+            // materials differ (arrivals) appended, so every other record keeps its offset. More left-behind entries than the
+            // waste fraction, or more changed records than the patch fraction, keep the dense layout (whole uploads).
+            if (copyEligible)
+            {
+                std::vector<unsigned int> appended = active.slotMaterialTable.ToVector();
+                std::vector<std::size_t> changed;
+                std::vector<unsigned int> offsets(objects.size(), 0u);
+                std::size_t live = 0;
+
+                for (std::size_t index = 0; index < objects.size(); ++index)
+                {
+                    if (snapshot.renderObjectToInstance[index] == InvalidInstanceIndex)
+                    {
+                        continue;
+                    }
+
+                    const auto& indices = snapshot.slotMaterialIndices[index];
+                    const unsigned int offset = active.instanceRecords[index].slotMaterialOffset;
+                    bool kept = offset <= active.slotMaterialTable.size() && indices.size() <= active.slotMaterialTable.size() - offset;
+
+                    for (std::size_t entry = 0; kept && entry < indices.size(); ++entry)
+                    {
+                        kept = active.slotMaterialTable[offset + entry] == indices[entry];
+                    }
+
+                    if (kept)
+                    {
+                        offsets[index] = offset;
+                    }
+                    else
+                    {
+                        offsets[index] = static_cast<unsigned int>(appended.size());
+                        appended.insert(appended.end(), indices.begin(), indices.end());
+                    }
+
+                    // ECS phase 9 (9e-0): compared with the offset the record takes, not its dense one (which moves every record
+                    // after an arrival and made nearly every record "changed").
+                    RayTracingInstanceData record = gpuInstances[index];
+                    record.slotMaterialOffset = offsets[index];
+
+                    if (!kept || std::memcmp(&record, &active.instanceRecords[index], sizeof(RayTracingInstanceData)) != 0)
+                    {
+                        changed.push_back(index);
+                    }
+
+                    live += indices.size();
+                }
+
+                const bool compact = static_cast<double>(appended.size() - live) <=
+                    m_slotMaterialWasteFractionForTesting * static_cast<double>(appended.size());
+                const bool few = static_cast<double>(changed.size()) <= RecordPatchFraction * static_cast<double>(objects.size());
+
+                if (compact && few)
+                {
+                    for (std::size_t index = 0; index < objects.size(); ++index)
+                    {
+                        if (snapshot.renderObjectToInstance[index] != InvalidInstanceIndex)
+                        {
+                            gpuInstances[index].slotMaterialOffset = offsets[index];
+                        }
+                    }
+
+                    materials.swap(appended);
+                    snapshot.slotMaterialLive = live;
+                    enableTableCopy(changed);
+                }
+            }
+        }
+
+        // ECS phase 9 (9b-3): keep the live TLAS (a refit at the next frame) while its refits stay within the rebuild budget.
+        if (fitsLiveTopLevel)
+        {
+            std::size_t blasChanges = 0;
+
+            if (changedOnly)
+            {
+                // ECS phase 9 (9e-0): only the changed slots' instances differ from the live ones.
+                for (const std::size_t index : changedSlots)
+                {
+                    blasChanges += snapshot.instances[index].bottomLevelIndex != active.instances[index].bottomLevelIndex ? 1 : 0;
+                }
+            }
+            else
+            {
+                for (std::size_t index = 0; index < snapshot.instances.size(); ++index)
+                {
+                    blasChanges += snapshot.instances[index].bottomLevelIndex != active.instances[index].bottomLevelIndex ? 1 : 0;
+                }
+            }
+
+            state.sharesTopLevel = !TopLevelKeepDisabled() &&
+                static_cast<double>(active.topLevel.GetRefitBLASChanges() + blasChanges) <=
+                RefitRebuildFraction() * static_cast<double>(snapshot.instances.size());
+        }
+
+        m_forceTopLevelRebuildForTesting = false;
+
+        if (!changedOnly)
+        {
+            triangles = snapshot.triangleTable.ToVector();
+        }
+
+        if (!chargeTopLevel(ResidentInstanceCount(snapshot)))
+        {
             return std::nullopt;
         }
 
-        triangles = snapshot.triangleTable;
+        const std::size_t chargedMaterials = changedOnly ? snapshot.slotMaterialTable.size() : materials.size();
 
-        if (!chargeTopLevel(snapshot.instances.size()))
-        {
-            return std::nullopt;
-        }
-
-        if (!Charge((triangles.size() + materials.size()) * sizeof(unsigned int), MaxCandidateTableBytes, tableBytes))
+        if (!Charge((snapshot.triangleTable.size() + chargedMaterials) * sizeof(unsigned int), MaxCandidateTableBytes, tableBytes))
         {
             Fail(error, "Candidate lookup tables exceed their budget.");
             return std::nullopt;
@@ -836,10 +1396,22 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         tablesBuilt = true;
     }
 
+    phases.Mark(StreamingTelemetry::Sample::CandidateSnapshot);
+    // ECS phase 9 (9b-4 measurement): the tables' allocations and staging fill.
+    std::optional<StreamingTelemetry::Scope> tableTiming(std::in_place, StreamingTelemetry::Metric::CandidateTableAllocNs);
+
+    // ECS phase 9 (9e-0): the changed-only path's tables stay copy-on-write (no plain copies).
+    const std::size_t triangleEntries = changedOnly ? snapshot.triangleTable.size() : triangles.size();
+    const std::size_t materialEntries = changedOnly ? snapshot.slotMaterialTable.size() : materials.size();
+
     if (!tablesBuilt ||
-        !snapshot.triangleSlots.InitializeStorage(device, sizeof(unsigned int), static_cast<UINT>(triangles.size()), heap) ||
-        !snapshot.slotMaterials.InitializeStorage(device, sizeof(unsigned int), static_cast<UINT>(materials.size()), heap) ||
-        !snapshot.instanceDataBuffer.InitializeStorage(device, sizeof(RayTracingInstanceData), static_cast<UINT>((std::max)(objects.size(),std::size_t{1})), heap))
+        !snapshot.triangleSlots.InitializeStorage(device, sizeof(unsigned int), static_cast<UINT>(triangleEntries), heap) ||
+        !snapshot.slotMaterials.InitializeStorage(device, sizeof(unsigned int), static_cast<UINT>(materialEntries), heap) ||
+        !(state.tableCopy.enabled ?
+            snapshot.instanceDataBuffer.InitializeUnorderedStorage(device, sizeof(RayTracingInstanceData),
+                static_cast<UINT>((std::max)(objects.size(), std::size_t{1})), heap) :
+            snapshot.instanceDataBuffer.InitializeStorage(device, sizeof(RayTracingInstanceData),
+                static_cast<UINT>((std::max)(objects.size(), std::size_t{1})), heap)))
     {
         // The capacity check above makes this unlikely, but a storage failure with an
         // empty heap is still exhaustion. The pinned candidate releases what it allocated.
@@ -856,19 +1428,129 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         return std::nullopt;
     }
 
-    PatchTableDescriptors(snapshot, gpuInstances);
-    snapshot.instanceRecords = gpuInstances;
-    if(gpuInstances.empty()) gpuInstances.resize(1);
-    state.uploadBytes = {gpuInstances.size() * sizeof(RayTracingInstanceData),
-        triangles.size() * sizeof(unsigned int), materials.size() * sizeof(unsigned int)};
-
-    if (!CreateUpload(device, gpuInstances.data(), state.uploadBytes[0], state.uploads[0]) ||
-        !CreateUpload(device, triangles.data(), state.uploadBytes[1], state.uploads[1]) ||
-        !CreateUpload(device, materials.data(), state.uploadBytes[2], state.uploads[2]))
+    // The GPU storage above; the staging allocations and their fill below.
+    tableTiming.emplace(StreamingTelemetry::Metric::CandidateTableStagingNs);
+    // ECS phase 9 (9e-0): staging from the ring (AllocateStaging).
+    const auto createUpload = [&](const void* data, std::size_t bytes, StagingSpan& upload)
     {
-        Fail(error, "Candidate staging allocation failed.");
-        return std::nullopt;
+        void* mapped = nullptr;
+
+        if (!AllocateStaging(device, bytes, upload, &mapped))
+        {
+            return false;
+        }
+
+        std::memcpy(mapped, data, bytes);
+        return true;
+    };
+    if (changedOnly)
+    {
+        // ECS phase 9 (9e-0): the records stay shared with the live membership's; their descriptors are patched where uploaded
+        // (PatchedRecord).
+        snapshot.instanceRecords = std::move(records);
     }
+    else
+    {
+        PatchTableDescriptors(snapshot, gpuInstances);
+        snapshot.instanceRecords.Assign(gpuInstances);
+        // ECS phase 9 (9b-4): the table the next candidate copies (dense here unless the copy path appended to it).
+        snapshot.slotMaterialTable.Assign(materials);
+        snapshot.slotMaterialLive = state.tableCopy.enabled ? snapshot.slotMaterialLive : materials.size();
+
+        if (gpuInstances.empty())
+        {
+            gpuInstances.resize(1);
+        }
+    }
+
+    if (state.tableCopy.enabled)
+    {
+        // The changed records packed (their descriptors already patched), then each table's appended tail; an empty upload
+        // keeps one word so every staging buffer exists.
+        std::vector<RayTracingInstanceData> changedRecords;
+        changedRecords.reserve((std::max)(state.tableCopy.changedRecords.size(), std::size_t{1}));
+
+        for (const std::size_t index : state.tableCopy.changedRecords)
+        {
+            changedRecords.push_back(snapshot.PatchedRecord(index));
+        }
+
+        if (changedRecords.empty())
+        {
+            changedRecords.push_back({});
+        }
+
+        const std::size_t triangleTail = snapshot.triangleTable.size() - state.tableCopy.triangleBytes / sizeof(unsigned int);
+        const std::size_t materialTail = snapshot.slotMaterialTable.size() - state.tableCopy.materialBytes / sizeof(unsigned int);
+        const std::vector<unsigned int> triangleTailValues = snapshot.triangleTable.CopyRange(
+            snapshot.triangleTable.size() - triangleTail, triangleTail);
+        const std::vector<unsigned int> materialTailValues = snapshot.slotMaterialTable.CopyRange(
+            snapshot.slotMaterialTable.size() - materialTail, materialTail);
+        const unsigned int empty = 0;
+        state.uploadBytes = {changedRecords.size() * sizeof(RayTracingInstanceData),
+            (std::max)(triangleTail, std::size_t{1}) * sizeof(unsigned int), (std::max)(materialTail, std::size_t{1}) * sizeof(unsigned int)};
+        const std::uint32_t fixup[64]{snapshot.instanceDataBuffer.GetUAVDescriptorIndex(),
+            static_cast<std::uint32_t>((std::max)(snapshot.instanceRecords.size(), std::size_t{1})),
+            snapshot.triangleSlots.GetDescriptorIndex(), snapshot.slotMaterials.GetDescriptorIndex()};
+
+        if (!createUpload(changedRecords.data(), state.uploadBytes[0], state.uploads[0]) ||
+            !createUpload(triangleTail ? triangleTailValues.data() : &empty, state.uploadBytes[1], state.uploads[1]) ||
+            !createUpload(materialTail ? materialTailValues.data() : &empty, state.uploadBytes[2], state.uploads[2]) ||
+            !createUpload(fixup, sizeof(fixup), state.tableCopy.fixupConstants))
+        {
+            Fail(error, "Candidate staging allocation failed.");
+            return std::nullopt;
+        }
+
+#ifndef NDEBUG
+        // Debug compare (ECS check on): every resident slot's range in the appended table holds its material indices, as
+        // the dense table would.
+        if (SceneEcsShadow::CheckEnabled())
+        {
+            for (std::size_t index = 0; index < objects.size(); ++index)
+            {
+                if (snapshot.renderObjectToInstance[index] == InvalidInstanceIndex)
+                {
+                    continue;
+                }
+
+                const auto& indices = snapshot.slotMaterialIndices[index];
+                const auto& table = snapshot.slotMaterialTable;
+                const auto& record = snapshot.instanceRecords[index];
+                const unsigned int offset = record.slotMaterialOffset;
+                bool same = offset <= table.size() && indices.size() <= table.size() - offset && record.materialIndex == indices.front();
+
+                for (std::size_t slot = 0; same && slot < indices.size(); ++slot)
+                {
+                    same = table[offset + slot] == indices[slot];
+                }
+
+                if (!same)
+                {
+                    Log::Error("ECS phase 9 (9b-4): a copied candidate's slot-material range differs from its bindings at slot " +
+                        std::to_string(index) + ".");
+                }
+            }
+        }
+#endif
+    }
+    else
+    {
+        state.uploadBytes = {gpuInstances.size() * sizeof(RayTracingInstanceData),
+            triangles.size() * sizeof(unsigned int), materials.size() * sizeof(unsigned int)};
+
+        if (!createUpload(gpuInstances.data(), state.uploadBytes[0], state.uploads[0]) ||
+            !createUpload(triangles.data(), state.uploadBytes[1], state.uploads[1]) ||
+            !createUpload(materials.data(), state.uploadBytes[2], state.uploads[2]))
+        {
+            Fail(error, "Candidate staging allocation failed.");
+            return std::nullopt;
+        }
+    }
+
+    tableTiming.reset();
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::CandidateTableBytes,
+        state.uploadBytes[0] + state.uploadBytes[1] + state.uploadBytes[2]);
 
     std::sort(state.proposalOriginals.begin(), state.proposalOriginals.end(),
         [](const auto& left, const auto& right) { return left.first < right.first; });
@@ -880,6 +1562,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         *failure = CandidateFailure::None;
     }
 
+    phases.Mark(StreamingTelemetry::Sample::CandidateTables);
+    phases.Total(StreamingTelemetry::Sample::CandidateTotal);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateSlots, objects.size());
     ReplacementCandidate result;
     result.m_state = m_candidate;
     return result;
@@ -921,24 +1606,90 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
     auto& snapshot = *state.snapshot;
     const std::array<ID3D12Resource*, 3> destinations{snapshot.instanceDataBuffer.GetResource(),
         snapshot.triangleSlots.GetResource(), snapshot.slotMaterials.GetResource()};
-
-    for (std::size_t index = 0; index < destinations.size(); ++index)
+    const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
     {
-        commands->CopyBufferRegion(destinations[index], 0, state.uploads[index].Get(), 0, state.uploadBytes[index]);
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = destinations[index];
+        barrier.Transition.pResource = resource;
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
         commands->ResourceBarrier(1, &barrier);
+    };
+
+    if (state.tableCopy.enabled)
+    {
+        // ECS phase 9 (9b-4): the live tables (resting in TableReadState, a copy source) copied as prefixes, then the changed
+        // records and the tables' appended tails from staging; the record fix-up pass gives every record the new tables'
+        // descriptors (the changed records already carry them).
+        const auto& copy = state.tableCopy;
+        const std::array<std::uint64_t, 3> prefixes{copy.recordBytes, copy.triangleBytes, copy.materialBytes};
+        const std::array<ID3D12Resource*, 3> sources{copy.records.Get(), copy.triangles.Get(), copy.materials.Get()};
+
+        for (std::size_t index = 0; index < destinations.size(); ++index)
+        {
+            if (prefixes[index] != 0)
+            {
+                commands->CopyBufferRegion(destinations[index], 0, sources[index], 0, prefixes[index]);
+            }
+        }
+
+        for (std::size_t record = 0; record < copy.changedRecords.size(); ++record)
+        {
+            commands->CopyBufferRegion(destinations[0], copy.changedRecords[record] * sizeof(RayTracingInstanceData),
+                state.uploads[0].Get(), state.uploads[0].offset + record * sizeof(RayTracingInstanceData), sizeof(RayTracingInstanceData));
+        }
+
+        for (std::size_t index = 1; index < destinations.size(); ++index)
+        {
+            const std::uint64_t tail = (index == 1 ? snapshot.triangleTable.size() : snapshot.slotMaterialTable.size()) *
+                sizeof(unsigned int) - prefixes[index];
+
+            if (tail != 0)
+            {
+                commands->CopyBufferRegion(destinations[index], prefixes[index], state.uploads[index].Get(), state.uploads[index].offset,
+                    tail);
+            }
+
+            transition(destinations[index], D3D12_RESOURCE_STATE_COPY_DEST, TableReadState);
+        }
+
+        transition(destinations[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12DescriptorHeap* const heaps[] = {m_placeholderDescriptorHeap->GetHeap()};
+        commands->SetDescriptorHeaps(1, heaps);
+        m_recordFixupPipeline.Bind(commands);
+        commands->SetComputeRootConstantBufferView(0, copy.fixupConstants.GetGPUAddress());
+        commands->Dispatch(static_cast<UINT>((snapshot.instanceRecords.size() + 63) / 64), 1, 1);
+        transition(destinations[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, TableReadState);
+    }
+    else
+    {
+        for (std::size_t index = 0; index < destinations.size(); ++index)
+        {
+            commands->CopyBufferRegion(destinations[index], 0, state.uploads[index].Get(), state.uploads[index].offset,
+                state.uploadBytes[index]);
+            transition(destinations[index], D3D12_RESOURCE_STATE_COPY_DEST, TableReadState);
+        }
     }
 
     RayTracingTopLevelDescription description;
     description.instances = snapshot.instances;
     description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
+
+    // ECS phase 9 (9b-3): a candidate keeping the live TLAS records no TLAS work.
+    if (state.sharesTopLevel)
+    {
+        state.failed = false;
+        return true;
+    }
+
+    // ECS phase 9 (9b-3): placeholder instances reference the placeholder BLAS (created with the first TLAS build).
+    if (!snapshot.instances.empty() && !EnsurePlaceholder(device, commands))
+    {
+        return Fail(error, "Candidate placeholder BLAS could not be created.");
+    }
+
+    snapshot.topLevel.SetPlaceholder(m_placeholderBottomLevel.get());
 
     if (!snapshot.instances.empty() && !snapshot.topLevel.Initialize(device, commands, description, state.blasPointers))
     {
@@ -952,16 +1703,28 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
 bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& state, const FileSceneRuntime& runtime,
     FileSceneAssetCatalog& catalog, std::string& error) const
 {
+    const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateValidate);
+    // ECS phase 9 (9e-0): the part spent on mesh sources' first use in the pass, one sample per validation (as the whole).
+    struct SourcesSample
+    {
+        std::uint64_t before = StreamingTelemetry::Read(StreamingTelemetry::Metric::MeshSourceFirstUseNs);
+
+        ~SourcesSample()
+        {
+            StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateValidateSources,
+                StreamingTelemetry::Read(StreamingTelemetry::Metric::MeshSourceFirstUseNs) - before);
+        }
+    } const sourcesSample;
     // Whole-scene revalidation: shared materials and sources are checked once per call, and so is the scene metadata
     // (S0.3: one validation for the per-object lookups below).
     const FileSceneAssetCatalog::ValidationPass validationPass(catalog);
     const FileSceneRuntime::MetadataValidationPass metadataPass(runtime);
-    const auto& objects = runtime.GetScene().GetRenderObjects();
+    const RenderSlotView slots(runtime.GetScene());
 
-    if (!state.valid || state.scene != &runtime.GetScene() || state.catalog != &catalog ||
+    if (!state.valid || state.scene != runtime.GetScene().GetIdentity() || state.catalog != &catalog ||
         state.originalMembership != m_membership.get() || state.runtimeIdentity != runtime.GetRuntimeIdentity() ||
         state.residencyRevision != runtime.GetResidencyRevision() ||
-        state.structureRevision != runtime.GetScene().GetStructureRevision() || objects.size() != state.bindingRevisions.size())
+        state.structureRevision != slots.GetStructureRevision() || slots.Count() != state.bindingRevisions.size())
     {
         return Fail(error, "Candidate belongs to an obsolete scene session or membership.");
     }
@@ -973,25 +1736,161 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
         return Fail(error, "Candidate scene document changed after preparation.");
     }
 
-    if (runtime.GetObjectMapping().bindingRevisions != state.bindingRevisions || !runtime.ValidateObjectMapping(&error))
+    // ECS phase 9 (9c-4): a runtime slot that is not a proposal and presents no mesh now (pending, tombstoned or free) may have
+    // changed since the snapshot: its slot has no ray hits either way (a placeholder, or masked at adoption when the snapshot
+    // still draws it). Any other change makes the candidate stale.
+    const auto isProposal = [&](std::size_t index)
+    {
+        return std::any_of(state.proposalOriginals.begin(), state.proposalOriginals.end(),
+            [&](const auto& proposal) { return proposal.first == index; });
+    };
+    // A slot that is no longer live with the structure revision unchanged (checked above) was a runtime slot: an authored
+    // deletion advances the structure revision.
+    const auto runtimeOrReleased = [&](std::size_t index)
+    {
+        return runtime.GetScene().IsRuntimeSlot(index) || !runtime.GetScene().IsSlotLive(index);
+    };
+    const auto inertRuntimeChange = [&](std::size_t index)
+    {
+        return runtimeOrReleased(index) && !slots.GetMesh(index) && !isProposal(index);
+    };
+    const auto& currentRevisions = runtime.GetScene().GetSlots().GetBindingRevisions();
+    state.lateMasks.clear();
+
+    if (currentRevisions.size() != state.bindingRevisions.size() || !runtime.ValidateObjectMapping(&error))
     {
         return Fail(error, "Candidate object identity or material binding changed.");
     }
 
-    for (const auto& reference : *state.materialReferences)
+    // ECS phase 9 (9e-0): the slots the scene's binding journal wrote since preparation; every other slot keeps its binding and
+    // revision (every revision advance writes the binding, and so does a tombstone). Unknown: every slot.
+    std::vector<RenderObjectID> written;
+    const bool journaled = state.bindingScene == runtime.GetScene().GetIdentity() &&
+        runtime.GetScene().CollectBindingWrites(state.bindingSequence, written);
+    const auto checkRevision = [&](std::size_t index)
     {
-        if (!catalog.ValidateMetadataMaterialReference(reference, &error))
+        // (A destroyed runtime slot keeps its binding revision: a snapshot that still draws it is a change too. A proposal's
+        // snapshot binding is its arriving one; proposals are compared with their originals below.)
+        if (currentRevisions[index] == state.bindingRevisions[index] &&
+            !(slots.GetMesh(index) == nullptr && state.snapshot->materialBindings[index].mesh != nullptr &&
+            runtimeOrReleased(index) && !isProposal(index)))
+        {
+            return true;
+        }
+
+        if (!inertRuntimeChange(index))
+        {
+            return Fail(error, "Candidate object identity or material binding changed.");
+        }
+
+        if (state.snapshot->materialBindings[index].mesh)
+        {
+            state.lateMasks.push_back(index);
+        }
+
+        return true;
+    };
+
+    if (journaled)
+    {
+        for (const RenderObjectID index : written)
+        {
+            if (index < currentRevisions.size() && !checkRevision(index))
+            {
+                return false;
+            }
+        }
+
+#ifndef NDEBUG
+        // Debug compare (ECS check on): no slot the journal did not list changed its revision or presents another mesh.
+        if (SceneEcsShadow::CheckEnabled())
+        {
+            for (std::size_t index = 0; index < currentRevisions.size(); ++index)
+            {
+                if (!std::binary_search(written.begin(), written.end(), index) &&
+                    (currentRevisions[index] != state.bindingRevisions[index] ||
+                    (slots.GetMesh(index) == nullptr && state.snapshot->materialBindings[index].mesh != nullptr &&
+                    runtimeOrReleased(index) && !isProposal(index))))
+                {
+                    Log::Error("ECS phase 9 (9e-0): the binding journal missed slot " + std::to_string(index) +
+                        " (a candidate's validation).");
+                    return Fail(error, "Candidate object identity or material binding changed.");
+                }
+            }
+        }
+#endif
+    }
+    else
+    {
+        for (std::size_t index = 0; index < currentRevisions.size(); ++index)
+        {
+            if (!checkRevision(index))
+            {
+                return false;
+            }
+        }
+    }
+
+    // ECS phase 6 (6f): the proposals' material references (their bindings are the new ones); every other object keeps the
+    // retained materials the active membership already uses. Every reference with ENGINE_ECS_EXTRACTION=0 and in the Debug
+    // compare (ECS check on).
+    bool everyReference = !LightExtractionEnabled();
+#ifndef NDEBUG
+    everyReference = everyReference || SceneEcsShadow::CheckEnabled();
+#endif
+    std::set<std::string> proposalReferences;
+    // ECS phase 9 (9c-3): a runtime slot's references are not in the authored list (CollectMaterialReferences); validated here.
+    std::set<std::string> runtimeReferences;
+
+    for (const auto& proposal : state.proposals)
+    {
+        if (const auto metadata = runtime.ResolveResidencyIdentity(proposal.objectID, proposal.entity, proposal.slot, &error))
+        {
+            auto& references = proposal.entity == Ecs::NullEntity ? proposalReferences : runtimeReferences;
+            references.insert(metadata->materialReference.empty() ? "builtin:default" : metadata->materialReference);
+
+            for (const auto& [slot, reference] : metadata->materialSlotBindings)
+            {
+                references.insert(reference);
+            }
+        }
+    }
+
+    for (const auto& reference : runtimeReferences)
+    {
+        if (!catalog.ValidateMetadataMaterialReference(reference == "builtin:default" ? std::string() : reference, &error))
         {
             return false;
         }
     }
 
-    // Live bindings: every object still holds what preparation copied (a proposal its pre-residency binding).
+    for (const auto& reference : *state.materialReferences)
+    {
+        if ((everyReference || proposalReferences.contains(reference) ||
+            (reference.empty() && proposalReferences.contains("builtin:default"))) &&
+            !catalog.ValidateMetadataMaterialReference(reference, &error))
+        {
+            return false;
+        }
+    }
+
+    // Live bindings: every object still holds what preparation copied (a proposal its pre-residency binding). ECS phase 6 (6f):
+    // the binding revisions compared above advance with every binding change, so only the proposals are compared here; the
+    // whole loop runs with ENGINE_ECS_EXTRACTION=0 and as the Debug compare (ECS check on).
+    bool everyObject = !LightExtractionEnabled();
+#ifndef NDEBUG
+    everyObject = everyObject || SceneEcsShadow::CheckEnabled();
+#endif
+    const auto sameBinding = [&](std::size_t index, const RenderSlotBinding& original)
+    {
+        return slots.GetMesh(index) == original.mesh && slots.GetMaterial(index) == original.material &&
+            slots.GetSlotMaterials(index) == original.slotMaterials;
+    };
     auto proposal = state.proposalOriginals.begin();
 
-    for (std::size_t index = 0; index < objects.size(); ++index)
+    for (std::size_t index = 0; everyObject && index < slots.Count(); ++index)
     {
-        const RenderObject* original = &state.snapshot->materialBindings[index];
+        const RenderSlotBinding* original = &state.snapshot->materialBindings[index];
 
         if (proposal != state.proposalOriginals.end() && proposal->first == index)
         {
@@ -999,8 +1898,15 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
             ++proposal;
         }
 
-        if (objects[index].mesh != original->mesh || objects[index].material != original->material ||
-            objects[index].slotMaterials != original->slotMaterials)
+        if (!sameBinding(index, *original) && !inertRuntimeChange(index))
+        {
+            return Fail(error, "Candidate object identity or material binding changed.");
+        }
+    }
+
+    for (const auto& [index, original] : state.proposalOriginals)
+    {
+        if (!everyObject && (index >= slots.Count() || !sameBinding(index, original)))
         {
             return Fail(error, "Candidate object identity or material binding changed.");
         }
@@ -1008,7 +1914,7 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
 
     for (const auto& proposal : state.proposals)
     {
-        const auto identity = runtime.GetObjectMetadata(proposal.objectID, &error);
+        const auto identity = runtime.ResolveResidencyIdentity(proposal.objectID, proposal.entity, proposal.slot, &error);
 
         if (!identity || !catalog.ValidateMeshResidencyCandidate(proposal.mesh, identity->meshReference, &error))
         {
@@ -1032,23 +1938,73 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
         }
     }
 
-    for (std::size_t index = 0; index < objects.size(); ++index)
+    const auto materialsValid = [&](std::size_t index)
     {
         const auto& effective = state.snapshot->materialBindings[index];
 
         if (!effective.mesh)
         {
-            continue;
+            return true;
         }
 
-        const auto& slots = effective.mesh->GetMetadata().materialSlots;
+        const auto& materialSlots = effective.mesh->GetMetadata().materialSlots;
 
-        for (std::size_t slot = 0; slot < slots.size(); ++slot)
+        for (std::size_t slot = 0; slot < materialSlots.size(); ++slot)
         {
-            const auto* material = effective.GetSlotMaterial(slots[slot].id);
+            const auto* material = effective.GetSlotMaterial(materialSlots[slot].id);
 
             if (!material || !material->pipeline || !material->texture ||
                 material->gpuIndex != state.snapshot->slotMaterialIndices[index][slot])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    };
+
+    // ECS phase 9 (9e-0): with the material indices as preparation read them (the stamp) and the journal answering, only the
+    // slots written since and the proposals (their materials are new to the snapshot); every other slot was checked when its
+    // binding was taken.
+    if (journaled && state.materialIndexStamp == m_materialIndexStamp)
+    {
+        for (const RenderObjectID index : written)
+        {
+            if (index < slots.Count() && !materialsValid(index))
+            {
+                return Fail(error, "Candidate material table indices changed.");
+            }
+        }
+
+        for (const auto& [index, original] : state.proposalOriginals)
+        {
+            if (index < slots.Count() && !materialsValid(index))
+            {
+                return Fail(error, "Candidate material table indices changed.");
+            }
+        }
+
+#ifndef NDEBUG
+        // Debug compare (ECS check on): every slot.
+        if (SceneEcsShadow::CheckEnabled())
+        {
+            for (std::size_t index = 0; index < slots.Count(); ++index)
+            {
+                if (!materialsValid(index))
+                {
+                    Log::Error("ECS phase 9 (9e-0): a candidate's material indices changed at slot " + std::to_string(index) +
+                        ", which the binding journal did not list.");
+                    return Fail(error, "Candidate material table indices changed.");
+                }
+            }
+        }
+#endif
+    }
+    else
+    {
+        for (std::size_t index = 0; index < slots.Count(); ++index)
+        {
+            if (!materialsValid(index))
             {
                 return Fail(error, "Candidate material table indices changed.");
             }
@@ -1062,6 +2018,7 @@ RayTracingSceneResources::CandidateStatus RayTracingSceneResources::PollReplacem
     const ReplacementCandidate& handle, const CommandContext& context, const FileSceneRuntime& runtime,
     FileSceneAssetCatalog& catalog, std::string& error) const
 {
+    const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidatePoll);
     error.clear();
 
     if (!handle.m_state || handle.m_state != m_candidate || !handle.m_state->valid || handle.m_state->failed ||
@@ -1096,51 +2053,45 @@ RayTracingSceneResources::CandidateStatus RayTracingSceneResources::PollReplacem
         return CandidateStatus::Stale;
     }
 
-    for (const auto& instance : state.snapshot->instances)
-    {
-        const auto current = runtime.GetScene().GetRenderObjects()[instance.instanceID].GetPresentationTransform().currentModel;
+    const RenderSlotView slots(runtime.GetScene());
+    // ECS phase 9 (9c-2): presentation that moved since the candidate took its transforms does not hold the candidate back
+    // (moving bodies would otherwise keep it refreshing for as long as they move). The moved instances go to the next per-frame
+    // TLAS update with the adoption, which writes the transforms of the frame it adopts on (as it does for a candidate keeping
+    // the live TLAS, 9b-3). Found on each poll: the poll the adoption follows is the one that counts.
+    auto& moved = handle.m_state->movedInstances;
+    moved.clear();
 
-        if (std::memcmp(current.m, instance.transform.m, sizeof(current.m)) != 0)
+    // ECS phase 9 (9c-4): a candidate keeping the live TLAS too: an instance whose snapshot transform differs from the
+    // presentation without its slot being marked changed (the snapshot taken before a physics presentation recomposed the same
+    // pose) would otherwise keep the snapshot's bits.
+    {
+        const auto& instances = state.snapshot->instances;
+        moved.reserve(instances.size());
+
+        for (std::size_t index = 0; index < instances.size(); ++index)
         {
-            return CandidateStatus::NeedsTransformRefresh;
+            const auto& instance = instances[index];
+
+            if (instance.IsPlaceholder())
+            {
+                continue;
+            }
+
+            const auto current = slots.GetPresentationModel(instance.instanceID);
+            // ECS phase 9 (9e-0): the mask too (a slot hidden or shown after its instance was taken; the per-frame update writes
+            // both from the scene).
+            const auto& maskedSlots = state.snapshot->maskedSlots;
+            const bool masked = !slots.IsRendered(instance.instanceID) ||
+                (instance.instanceID < maskedSlots.size() && maskedSlots[instance.instanceID] != 0);
+
+            if (std::memcmp(current.m, instance.transform.m, sizeof(current.m)) != 0 || instance.mask != (masked ? 0 : 0xFF))
+            {
+                moved.push_back(index);
+            }
         }
     }
 
     return CandidateStatus::Ready;
-}
-
-bool RayTracingSceneResources::RefreshReplacementTransforms(const ReplacementCandidate& handle,
-    ID3D12GraphicsCommandList4* commands, unsigned int frameSlot, std::uint64_t generation,
-    const FileSceneRuntime& runtime, std::string& error)
-{
-    if (!handle.m_state || handle.m_state != m_candidate || !commands || !generation ||
-        m_candidate->generation || m_candidate->uncertain || m_candidate->failed)
-    {
-        return Fail(error, "Candidate transform refresh state is invalid.");
-    }
-
-    auto& state = *m_candidate;
-    auto& snapshot = *state.snapshot;
-    std::vector<std::size_t> allIndices;
-    allIndices.reserve(snapshot.instances.size());
-
-    for (std::size_t index = 0; index < snapshot.instances.size(); ++index)
-    {
-        auto& instance = snapshot.instances[index];
-        instance.transform = runtime.GetScene().GetRenderObjects()[instance.instanceID].GetPresentationTransform().currentModel;
-        allIndices.push_back(index);
-    }
-
-    state.generation = generation;
-    state.failed = true;
-
-    if (!snapshot.topLevel.Update(commands, frameSlot, snapshot.instances, allIndices, state.blasPointers))
-    {
-        return Fail(error, "Candidate full-transform TLAS refresh failed.");
-    }
-
-    state.failed = false;
-    return true;
 }
 
 bool RayTracingSceneResources::AttemptCandidateSubmission(std::uint64_t generation)
@@ -1241,6 +2192,7 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareCan
     const ReplacementCandidate& handle, std::span<const AdoptionEntry> entries, std::size_t materialCount,
     AdoptionEvidence& evidence, std::string& error, std::string* failedObjectID)
 {
+    const StreamingTelemetry::SampleScope phaseSample(StreamingTelemetry::Sample::CandidateAdoptionPrepare);
     if (!HasMatchingCandidateSubmissionState(handle))
     {
         Fail(error, "Candidate GPU preparation is not ready for adoption validation.");
@@ -1329,8 +2281,10 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
         return AdoptionReadiness::Unsupported;
     }
 
-    if (m_blasRegistry.bottomLevels.size() != base || m_blasRegistry.meshToBottomLevel.size() != base ||
-        m_blasRegistry.bottomLevelPointers.size() != base || state.blasPointers.size() != needed ||
+    const std::size_t registryCount = state.compaction.enabled ? state.compaction.originalCount : base;
+
+    if (m_blasRegistry.bottomLevels.size() != registryCount || m_blasRegistry.meshToBottomLevel.size() != registryCount ||
+        m_blasRegistry.bottomLevelPointers.size() != registryCount || state.blasPointers.size() != needed ||
         state.newMeshes.size() != added)
     {
         Fail(error, "Stable BLAS registry membership changed after candidate preparation.");
@@ -1339,9 +2293,12 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
 
     for (std::size_t index = 0; index < base; ++index)
     {
-        if (!m_blasRegistry.bottomLevels[index] ||
-            m_blasRegistry.bottomLevels[index].get() != state.blasPointers[index] ||
-            m_blasRegistry.bottomLevelPointers[index] != state.blasPointers[index])
+        // ECS phase 9 (9e-8): a compaction's index i is the kept old index keptBLAS[i].
+        const std::size_t old = state.compaction.enabled ? state.compaction.keptBLAS[index] : index;
+
+        if (old >= registryCount || !m_blasRegistry.bottomLevels[old] ||
+            m_blasRegistry.bottomLevels[old].get() != state.blasPointers[index] ||
+            m_blasRegistry.bottomLevelPointers[old] != state.blasPointers[index])
         {
             Fail(error, "Stable BLAS ownership or registry indexing changed.");
             return AdoptionReadiness::Stale;
@@ -1349,7 +2306,7 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
     }
 
     // Stage the prospective registry without changing existing BLAS ownership.
-    auto indices = m_blasRegistry.meshToBottomLevel;
+    auto indices = state.compaction.enabled ? state.compaction.compactIndices : m_blasRegistry.meshToBottomLevel;
     indices.reserve(needed);
 
     for (std::size_t index = 0; index < added; ++index)
@@ -1364,15 +2321,35 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
         }
     }
 
-    for (const auto& instance : state.snapshot->instances)
-    {
-        const auto* residentMesh = state.snapshot->materialBindings[instance.instanceID].mesh;
-        const auto registered = indices.find(residentMesh);
+    const auto& candidateInstances = state.snapshot->instances;
+    constexpr std::size_t instanceChunk = ChunkedTable<RayTracingInstanceDescription>::ChunkSize;
 
-        if (registered == indices.end() || registered->second != instance.bottomLevelIndex)
+    for (std::size_t first = 0; first < candidateInstances.size(); first += instanceChunk)
+    {
+        // ECS phase 9 (9e-0): a chunk the candidate shares with the live membership holds the live instances, checked against
+        // the registry when that membership was adopted (the registry's stable entries are unchanged, checked above).
+        if (candidateInstances.SharesChunk(m_membership->instances, first))
         {
-            Fail(error, "Candidate TLAS indices do not match the prospective BLAS registry.");
-            return AdoptionReadiness::Stale;
+            continue;
+        }
+
+        for (std::size_t index = first; index < (std::min)(first + instanceChunk, candidateInstances.size()); ++index)
+        {
+            const auto& instance = candidateInstances[index];
+
+            if (instance.IsPlaceholder())
+            {
+                continue;
+            }
+
+            const auto* residentMesh = state.snapshot->materialBindings[instance.instanceID].mesh;
+            const auto registered = indices.find(residentMesh);
+
+            if (registered == indices.end() || registered->second != instance.bottomLevelIndex)
+            {
+                Fail(error, "Candidate TLAS indices do not match the prospective BLAS registry.");
+                return AdoptionReadiness::Stale;
+            }
         }
     }
 
@@ -1397,6 +2374,40 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
     // Every fallible allocation belongs to readiness, before final acceptance.
     m_blasRegistry.bottomLevels.reserve(needed);
     m_blasRegistry.bottomLevelPointers.reserve(needed);
+
+    // ECS phase 9 (9e-8): a compaction's new registry vectors and the retired list are sized here (adoption only moves).
+    if (state.compaction.enabled)
+    {
+        state.compaction.bottomLevels.clear();
+        state.compaction.bottomLevels.reserve(needed);
+        state.compaction.bottomLevelPointers.clear();
+        state.compaction.bottomLevelPointers.reserve(needed);
+        m_membership->retiredBLAS.reserve(m_membership->retiredBLAS.size() + registryCount - base);
+    }
+    // ECS phase 9 (9b-2): room for every slot in the adoption's geometry step (adoption itself allocates nothing).
+    state.geometrySlots.clear();
+    state.geometrySlots.reserve((std::max)(m_membership->renderObjectToInstance.size(),
+        state.snapshot->renderObjectToInstance.size()));
+    state.changedInstances.clear();
+
+    if (state.sharesTopLevel)
+    {
+        if (state.snapshot->instances.size() != m_membership->instances.size() ||
+            m_membership->topLevel.GetInstanceCount() != m_membership->instances.size())
+        {
+            Fail(error, "The live TLAS changed size after the candidate chose to keep it.");
+            return AdoptionReadiness::Stale;
+        }
+
+        // The differences, plus a previous adoption's instances still waiting for an update, plus the moved ones (9c-4).
+        state.changedInstances.reserve(state.snapshot->instances.size() + m_membership->pendingInstances.size() +
+            state.movedInstances.size());
+    }
+
+    // ECS phase 9 (9c-4): room for the late masks (adoption masks without allocating): the mask table and the pending updates.
+    state.snapshot->maskedSlots.resize((std::max)(state.snapshot->maskedSlots.size(), state.snapshot->renderObjectToInstance.size()), 0);
+    state.movedInstances.reserve(state.movedInstances.size() + state.lateMasks.size());
+    state.changedInstances.reserve(state.changedInstances.size() + state.lateMasks.size());
     static_assert(std::is_nothrow_swappable_v<decltype(state.adoptionIndices)>);
     static_assert(std::is_nothrow_move_constructible_v<std::unique_ptr<BottomLevelAccelerationStructure>>);
     static_assert(std::is_nothrow_copy_assignable_v<std::shared_ptr<const CandidateState>>);
@@ -1418,6 +2429,7 @@ RayTracingSceneResources::AdoptionReadiness RayTracingSceneResources::PrepareReg
 void RayTracingSceneResources::AdoptPreparedCandidate(
     const ReplacementCandidate& candidate, const AdoptionEvidence& evidence) noexcept
 {
+    const StreamingTelemetry::SampleScope phaseSample(StreamingTelemetry::Sample::CandidateAdopt);
     assert(candidate.m_state && candidate.m_state == m_candidate);
     auto& state = *m_candidate;
     const auto needed = evidence.stableBLASCount + evidence.newBLASCount;
@@ -1428,7 +2440,8 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
     assert(CanRetireActiveMembership() && evidence.retirementSlot < m_retiredMemberships.size());
     assert(!m_retiredMemberships[evidence.retirementSlot]);
 
-    assert(m_blasRegistry.bottomLevels.size() == evidence.stableBLASCount);
+    assert(m_blasRegistry.bottomLevels.size() ==
+        (state.compaction.enabled ? state.compaction.originalCount : evidence.stableBLASCount));
     assert(m_blasRegistry.bottomLevels.capacity() >= needed);
     assert(m_blasRegistry.bottomLevelPointers.capacity() >= needed);
     assert(state.newBLAS.size() == evidence.newBLASCount);
@@ -1436,6 +2449,35 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
     // No node insertion or vector growth: pointees and existing BLAS indices
     // remain stable. The full prospective registry map was built by readiness.
     m_blasRegistry.meshToBottomLevel.swap(state.adoptionIndices);
+
+    if (state.compaction.enabled)
+    {
+        // ECS phase 9 (9e-8): the kept BLASes move to their new indices (the same objects and GPU addresses); the dead ones go to the
+        // replaced membership, released with it once its fence completed. Every vector was sized at readiness.
+        auto& compaction = state.compaction;
+
+        for (const std::size_t old : compaction.keptBLAS)
+        {
+            compaction.bottomLevelPointers.push_back(m_blasRegistry.bottomLevels[old].get());
+            compaction.bottomLevels.push_back(std::move(m_blasRegistry.bottomLevels[old]));
+        }
+
+        for (auto& dead : m_blasRegistry.bottomLevels)
+        {
+            if (dead)
+            {
+                m_membership->retiredBLAS.push_back(std::move(dead));
+            }
+        }
+
+        m_blasRegistry.bottomLevels.swap(compaction.bottomLevels);
+        m_blasRegistry.bottomLevelPointers.swap(compaction.bottomLevelPointers);
+        compaction.bottomLevels.clear();
+        compaction.bottomLevelPointers.clear();
+        m_compactRegistry = false;
+        m_forceRegistryCompactionForTesting = false;
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::RegistryCompactions, 1);
+    }
 
     for (auto& blas : state.newBLAS)
     {
@@ -1451,10 +2493,131 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
     state.snapshot->lastUseFence = evidence.fence;
     state.snapshot->fenceLifetime = evidence.fenceLifetime;
 
+    // ECS phase 9 (9b-2): the adoption as a logged geometry step, from the old TLAS to the new one: every slot whose visible
+    // mesh (resident, unmasked) differs. Readiness reserved the room, so nothing here allocates.
+    {
+        const auto visibleMesh = [](const MembershipSnapshot& membership, std::size_t slot) noexcept -> const Mesh*
+        {
+            if (slot >= membership.renderObjectToInstance.size() || slot >= membership.materialBindings.size())
+            {
+                return nullptr;
+            }
+
+            const std::size_t instance = membership.renderObjectToInstance[slot];
+
+            if (instance == InvalidInstanceIndex || instance >= membership.instances.size() ||
+                membership.instances[instance].mask == 0)
+            {
+                return nullptr;
+            }
+
+            return membership.materialBindings[slot].mesh;
+        };
+        const std::uint64_t from = m_membership->topLevel.GetGeometryIdentity();
+        const std::uint64_t to = state.snapshot->topLevel.GetGeometryIdentity();
+        const std::size_t slots = (std::max)(m_membership->renderObjectToInstance.size(),
+            state.snapshot->renderObjectToInstance.size());
+
+        if (from != 0 && to != 0 && from != to && state.geometrySlots.capacity() >= slots)
+        {
+            state.geometrySlots.clear();
+
+            for (std::size_t slot = 0; slot < slots; ++slot)
+            {
+                if (visibleMesh(*m_membership, slot) != visibleMesh(*state.snapshot, slot))
+                {
+                    state.geometrySlots.push_back(static_cast<std::uint32_t>(slot));
+                }
+            }
+
+            LogGeometryChange(from, to, std::move(state.geometrySlots));
+        }
+    }
+
+    // ECS phase 9 (9b-3): a candidate that kept the live TLAS takes it over; the instances that differ wait for the next
+    // per-frame update (readiness reserved their room and checked the sizes).
+    if (state.sharesTopLevel)
+    {
+        const auto& before = m_membership->instances;
+        const auto& after = state.snapshot->instances;
+        const std::size_t count = (std::min)(after.size(), before.size());
+        constexpr std::size_t chunk = ChunkedTable<RayTracingInstanceDescription>::ChunkSize;
+
+        for (std::size_t first = 0; first < count; first += chunk)
+        {
+            // ECS phase 9 (9e-0): a chunk the candidate still shares with the live instances holds no difference.
+            if (after.SharesChunk(before, first))
+            {
+                continue;
+            }
+
+            for (std::size_t index = first; index < (std::min)(first + chunk, count); ++index)
+            {
+                if (after[index].bottomLevelIndex != before[index].bottomLevelIndex || after[index].mask != before[index].mask)
+                {
+                    state.changedInstances.push_back(index);
+                }
+            }
+        }
+
+        state.changedInstances.insert(state.changedInstances.end(), m_membership->pendingInstances.begin(),
+            m_membership->pendingInstances.end());
+        // ECS phase 9 (9c-4): the instances whose snapshot transform differs from the presentation (the poll found them).
+        state.changedInstances.insert(state.changedInstances.end(), state.movedInstances.begin(), state.movedInstances.end());
+        state.snapshot->topLevel.TakeFrom(m_membership->topLevel);
+        state.snapshot->pendingInstances.swap(state.changedInstances);
+    }
+    else
+    {
+        // ECS phase 9 (9c-2): the instances whose presentation moved since the candidate's build (the poll found them).
+        state.snapshot->pendingInstances.swap(state.movedInstances);
+    }
+
+    // ECS phase 9 (9c-4): spawns destroyed after the snapshot give no ray hits (their records stay until the next build, as for
+    // an in-place deletion); the next per-frame update writes their masks. Room was reserved at readiness.
+    for (const std::size_t slot : state.lateMasks)
+    {
+        if (slot < state.snapshot->maskedSlots.size() && slot < state.snapshot->renderObjectToInstance.size())
+        {
+            state.snapshot->maskedSlots[slot] = 1;
+            const std::size_t instance = state.snapshot->renderObjectToInstance[slot];
+
+            if (instance != InvalidInstanceIndex && instance < state.snapshot->instances.size())
+            {
+                state.snapshot->instances.Mutable(instance).mask = 0;
+
+                if (state.snapshot->pendingInstances.size() < state.snapshot->pendingInstances.capacity())
+                {
+                    state.snapshot->pendingInstances.push_back(instance);
+                }
+            }
+        }
+    }
+
+#ifndef NDEBUG
+    m_checkTransformsAfterAdoption = true;
+#endif
+
+    // ECS phase 9 (9e-0): the bindings as of preparation's binding sequence (a later write, a proposal's residency included, is
+    // in the journal after it).
+    state.snapshot->bindingScene = state.bindingScene;
+    state.snapshot->bindingSequence = state.bindingSequence;
+    state.snapshot->materialIndexStamp = state.materialIndexStamp;
+
     // Preserve the OLD snapshot's recording/fence provenance verbatim. No
     // descriptor destruction occurs here; normal checked collection retires it.
     m_retiredMemberships[evidence.retirementSlot] = std::move(m_membership);
     m_membership = std::move(state.snapshot);
+
+#ifndef NDEBUG
+    // ECS phase 9 (9b-3): a TLAS resource has one owner. A retired snapshot keeps its own TLAS (a whole build replaced it) or
+    // none (it handed the live one over); it never shares the active TLAS, whose buffers a later resize replaces.
+    for (const auto& retired : m_retiredMemberships)
+    {
+        assert(!retired || retired->topLevel.GetGPUAddress() == 0 ||
+            retired->topLevel.GetGPUAddress() != m_membership->topLevel.GetGPUAddress());
+    }
+#endif
     ++m_materialBindingEpoch; // Invalidate prepared binding tables across membership replacement (including ABA).
 
     // Candidate copy/build completion was proved before commit. Upload buffers
@@ -1464,6 +2627,8 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
         upload.Reset();
     }
 
+    // ECS phase 9 (9b-4): the copied tables' sources and the fix-up constants, likewise.
+    state.tableCopy = {};
     state.valid = false;
     m_candidate.reset(); // Active snapshot now retains the candidate dependency owner.
 }

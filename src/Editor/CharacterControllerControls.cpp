@@ -1,10 +1,13 @@
 #include "Editor/Editor.h"
 #include "Editor/InspectorNumericDrag.h"
+#include "Editor/GenericComponentDrawer.h"
+#include "Scene/SceneEcsComponents.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Math/Math.h"
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <cmath>
+#include <vector>
 
 void Editor::DismissControllerManagementPopup()
 {
@@ -70,12 +73,8 @@ bool Editor::CommitObjectCharacterController(IDemoScene& scene, const SceneObjec
 
     try
     {
-        auto command = std::make_unique<CharacterControllerEdit>(CharacterControllerEdit{
-            *m_historySession, selection.objectID, before, after});
-        const size_t bytes = sizeof(SceneHistoryEntry) + sizeof(CharacterControllerEdit) +
-            command->objectID.size() + command->session.sceneIdentity.size() +
-            command->session.projectIdentity.native().size() * sizeof(std::filesystem::path::value_type) +
-            command->session.scenePath.native().size() * sizeof(std::filesystem::path::value_type);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -124,41 +123,20 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
     }
 
     using Physics::CharacterControllerComponent;
-    struct ControllerNumericField
-    {
-        const char* label;
-        float CharacterControllerComponent::* member = nullptr;
-        float Vector3::* offsetMember = nullptr;
-        bool degrees = false;
-    };
+    using GenericComponentDrawer::NumericRow;
+    // ECS phase 3: the rows come from the Character Controller's descriptor (labels, units, degrees for the slope).
+    static const std::vector<NumericRow> fields =
+        GenericComponentDrawer::BuildNumericRows(SceneEcs::DescriptorFor("character_controller").AsStruct());
 
-    static constexpr std::array<ControllerNumericField, 11> fields{{
-        {"Capsule Radius (m)", &CharacterControllerComponent::capsuleRadius},
-        {"Cylinder Height (m)", &CharacterControllerComponent::capsuleCylinderHeight},
-        {"Local Offset X (m)", nullptr, &Vector3::x},
-        {"Local Offset Y (m)", nullptr, &Vector3::y},
-        {"Local Offset Z (m)", nullptr, &Vector3::z},
-        {"Maximum Horizontal Speed (m/s)", &CharacterControllerComponent::maximumHorizontalSpeed},
-        {"Gravity Scale", &CharacterControllerComponent::gravityScale},
-        {"Jump Speed (m/s)", &CharacterControllerComponent::jumpSpeed},
-        {"Maximum Walkable Slope (deg)", &CharacterControllerComponent::maximumWalkableSlope, nullptr, true},
-        {"Ground Snap Distance (m)", &CharacterControllerComponent::groundSnapDistance},
-        {"Collision Clearance (m)", &CharacterControllerComponent::collisionClearance}
-    }};
-    static_assert(fields.size() == std::tuple_size_v<decltype(m_controllerDragDrafts)>);
-    const auto fieldValue = [](CharacterControllerComponent& component, const ControllerNumericField& field) -> float&
+    if(fields.size() != m_controllerDragDrafts.size())
     {
-        if(field.offsetMember)
-        {
-            return component.localOffset.*field.offsetMember;
-        }
+        ImGui::TextWrapped("Character Controller fields do not match the Inspector's drafts; editing is unavailable.");
+        return;
+    }
 
-        return component.*field.member;
-    };
-    const auto displayedValue = [&](CharacterControllerComponent component, const ControllerNumericField& field)
+    const auto displayedValue = [](const CharacterControllerComponent& component, const NumericRow& field)
     {
-        const float value = fieldValue(component, field);
-        return field.degrees ? ToDegrees(value) : value;
+        return GenericComponentDrawer::DisplayedValue(field, &component);
     };
 
     const bool changedTarget = !m_controllerInspection || m_controllerInspectionEpoch != m_historyEpoch ||
@@ -265,8 +243,8 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
 
             float& draft = m_controllerDragDrafts[index];
             // Unbounded drafts: authoritative validation rejects invalid values without typed clamping.
-            const InspectorDragSpec drag{field.degrees ? 0.25f : 0.01f};
-            const auto result = InspectorDragFloatTransformWidth(field.label, draft, drag);
+            const InspectorDragSpec drag = GenericComponentDrawer::DragSpec(field);
+            const auto result = InspectorDragFloatTransformWidth(field.label.c_str(), draft, drag);
 
             if(result == InspectorDragResult::Committed && !blocked)
             {
@@ -277,7 +255,7 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
                 else
                 {
                     auto edited = *object.characterController;
-                    fieldValue(edited, field) = field.degrees ? ToRadians(draft) : draft;
+                    GenericComponentDrawer::StoreDisplayedValue(field, &edited, draft);
                     CommitObjectCharacterController(scene, *selection, object.characterController, edited);
                 }
             }
@@ -333,7 +311,8 @@ bool Editor::ApplyObjectTransformEdits(IDemoScene& scene, std::span<const Render
         }
     }
 
-    if(!scene.GetScene().SetRenderObjectTransforms(updates))
+    // ECS phase 9 (9h-7): through the runtime's edit path (every scene is file-backed).
+    if(!owner || !owner->SetObjectTransforms(updates))
     {
         m_transformEditStatus = "Transform targets changed; previous transforms preserved.";
         return false;

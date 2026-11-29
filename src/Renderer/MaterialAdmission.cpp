@@ -39,7 +39,7 @@ struct MaterialAdmissionState
             assets.m_device == renderer.GetDevice() && assets.m_descriptorHeap == &renderer.m_resourceDescriptorHeap &&
             renderer.HasPublishedMaterial(assets.m_defaultMaterial) &&
             table == renderer.m_sceneResourceLifetime && revision == renderer.m_materialPublication.revision &&
-            session == runtime.GetRuntimeIdentity() && renderer.m_sceneResourceScene == &runtime.GetScene();
+            session == runtime.GetRuntimeIdentity() && renderer.m_sceneResourceIdentity == runtime.GetScene().GetIdentity();
     }
     bool LifecycleCurrent(Renderer& renderer) const
     {
@@ -299,7 +299,7 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
         if(!candidate || !(candidate->archive ? preparation.ValidateArchive(*candidate,runtime.GetRuntimeIdentity(),error) :
             (paths && registry && preparation.Validate(*candidate,*paths,*registry,runtime.GetRuntimeIdentity(),error))))
             return reject(Status::Stale, "Invalid admission candidate: " + error);
-        if(!m_sceneResourceLifetime || m_sceneResourceScene != &runtime.GetScene())
+        if(!m_sceneResourceLifetime || m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
             return reject(Status::Stale, "Admission renderer/scene is no longer current.");
         if(m_materialAdmission && (m_materialAdmission->candidate != candidate ||
             !m_materialAdmission->Matches(*this, catalog, registry, runtime)))

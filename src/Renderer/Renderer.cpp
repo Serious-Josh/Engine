@@ -1,4 +1,6 @@
 #include "Renderer/BuiltinEnvironment.h"
+#include "Scene/SceneViewSettings.h"
+#include "Renderer/RenderSlotView.h"
 #include "Debug/MemoryRegistry.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneDocument.h"
@@ -9,6 +11,7 @@
 #include <cwchar>
 #include "Scene/SceneSwitchTiming.h"
 #include "Scene/FileSceneRuntime.h"
+#include "Scene/SceneEcsShadow.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Core/Log.h"
 #include "Core/Assert.h"
@@ -35,7 +38,6 @@
 #include "Renderer/SkyAtmosphereModel.h"
 #include "Renderer/Rtxdi/RtxdiShaderData.h"
 #include "Scene/Scene.h"
-#include "DemoContent/MirrorTestScene.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -282,7 +284,7 @@ namespace
 
 Renderer::~Renderer()
 {
-    if (m_heightmapRegistration.owner)
+    if (m_heightmapRegistration.registered)
     {
         Log::Error("Renderer destroyed before checked displacement heightmap unregistration.");
         std::abort();
@@ -293,10 +295,10 @@ bool Renderer::ValidateDisplacementHeightmapRegistration() const
 {
     const auto& registration = m_heightmapRegistration;
 
-    if (!registration.owner ||
+    if (!registration.registered ||
         !registration.sceneLifetime ||
         registration.sceneLifetime != m_sceneResourceLifetime ||
-        registration.scene != m_sceneResourceScene)
+        registration.scene != m_sceneResourceIdentity)
     {
         return false;
     }
@@ -308,234 +310,15 @@ bool Renderer::ValidateDisplacementHeightmapRegistration() const
         return false;
     }
 
-    // The owner cannot shut down/reinitialize while registered; destruction is
-    // fatal before its members die. Validate that lease before mutable delivery.
-    const auto& owner = *registration.owner;
-
-    if (!owner.m_initialized ||
-        owner.m_heightmapRegistrationOwner != this ||
-        owner.m_heightmapRegistrationLifetime != registration.sceneLifetime ||
-        &owner.m_scene != registration.scene)
+    // ECS phase 9 (9h-6): the owner checks (Mirror Test's lease on its mesh and heightmap) went with the hook; a future file-scene
+    // hook registers its own owner here (Future_Work).
+    if (!registration.mesh || !registration.texture || !registration.resource || registration.descriptor == UINT_MAX ||
+        registration.texture->GetResource() != registration.resource || registration.texture->GetDescriptorIndex() != registration.descriptor)
     {
         return false;
     }
-
-    if (&owner.m_displacementTestMesh != registration.mesh ||
-        &owner.m_displacementHeightTexture != registration.texture ||
-        owner.m_heightmapDescriptorHeap != registration.descriptorHeap)
-    {
-        return false;
-    }
-
-    const auto& texture = owner.m_displacementHeightTexture;
-
-    if (!registration.resource || texture.GetResource() != registration.resource ||
-
-        registration.descriptor == UINT_MAX || texture.GetDescriptorIndex() != registration.descriptor)
-    {
-        return false;
-    }
-
-    // Scene structure may legitimately change before checked resource release.
-    // Owner/member identity stays valid even if its render object was removed.
 
     return true;
-}
-
-bool Renderer::RegisterDisplacementHeightmap(MirrorTestScene& owner)
-{
-    if (m_heightmapRegistration.owner)
-    {
-        return m_heightmapRegistration.owner == &owner && !m_heightmapRegistration.useUnresolved &&
-               !HasUnresolvedDisplacementUpdate() && ValidateDisplacementHeightmapRegistration();
-    }
-
-    if (HasUnresolvedDisplacementUpdate() ||
-        m_geometryUpdateFailed ||
-        !owner.m_initialized ||
-        owner.m_heightmapRegistrationOwner)
-    {
-        return false;
-    }
-
-    if (!m_sceneResourceLifetime ||
-        m_sceneResourceScene != &owner.m_scene ||
-        owner.m_heightmapDescriptorHeap != &m_resourceDescriptorHeap ||
-        !m_resourceDescriptorHeap.GetHeap())
-    {
-        return false;
-    }
-
-    Texture& texture = owner.m_displacementHeightTexture;
-
-    if (!texture.GetResource() || texture.GetDescriptorIndex() == UINT_MAX || texture.GetSubresourceStates().empty())
-    {
-        return false;
-    }
-
-    const auto description = texture.GetResource()->GetDesc();
-    const auto& objects = owner.m_scene.GetRenderObjects();
-
-    if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        description.Format != DXGI_FORMAT_R8_UNORM ||
-        description.DepthOrArraySize != 1 ||
-        description.SampleDesc.Count != 1)
-    {
-        return false;
-    }
-
-    if (!std::any_of(objects.begin(), objects.end(), [&owner](const RenderObject& object) { return object.mesh == &owner.m_displacementTestMesh; }))
-    {
-        return false;
-    }
-
-    m_heightmapRegistration = {&owner,
-                               &owner.m_scene,
-                               &owner.m_displacementTestMesh,
-                               &texture,
-                               texture.GetResource(),
-                               &m_resourceDescriptorHeap,
-                               m_resourceDescriptorHeap.GetHeap(),
-                               texture.GetDescriptorIndex(),
-                               m_sceneResourceLifetime,
-                               false};
-    owner.m_heightmapRegistrationOwner = this;
-    owner.m_heightmapRegistrationLifetime = m_sceneResourceLifetime;
-    return true;
-}
-
-bool Renderer::GenerateDisplacementMeshGPU(
-    MirrorTestScene& owner,
-    const DisplacementMeshSettings& settings)
-{
-    if (m_heightmapRegistration.owner != &owner || !ValidateDisplacementHeightmapRegistration())
-    {
-        return false;
-    }
-
-    const bool generated =
-
-        GenerateDisplacementMeshGPU(owner.m_displacementTestMesh, owner.m_displacementHeightTexture, settings);
-
-    if (!generated && m_geometryUpdateFailed)
-    {
-        // No automatic drain recovery: retain registration on uncertain or
-        // partially mutated geometry/AS failure, just like pending ownership.
-        m_heightmapRegistration.useUnresolved = true;
-    }
-
-    return generated;
-}
-
-Renderer::DisplacementRequestResult Renderer::RequestDisplacementUpdate(
-    MirrorTestScene& owner,
-    std::uint64_t requestRevision)
-{
-    std::optional<HitchTimingScope> diagnosticRequest;
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.requestCalled = true;
-        diagnosticRequest.emplace(m_frameHitchDiagnostics.current.requestMilliseconds);
-    }
-
-    if (!kEnableFrameIntegratedDisplacement || m_activeRecordingGeneration != 0 ||
-        m_displacementExitScopeGeneration != 0 || m_heightmapRegistration.owner != &owner ||
-
-        !ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.useUnresolved ||
-        !owner.HasCurrentDisplacementSettings() || !owner.HasPendingDisplacementGeometryUpdate() ||
-        requestRevision == 0 || requestRevision != owner.GetRequestedDisplacementRevision())
-    {
-        return DisplacementRequestResult::Error;
-    }
-
-    const auto& pending = m_pendingDisplacementUpdate;
-
-    if (pending.status != DisplacementUpdateStatus::Empty)
-    {
-        if (!ValidatePendingDisplacementIdentity() || pending.scene != &owner.m_scene ||
-
-            pending.mesh != &owner.m_displacementTestMesh)
-        {
-            return DisplacementRequestResult::Error;
-        }
-
-        if (pending.status == DisplacementUpdateStatus::Prepared && ValidatePendingDisplacementReservation())
-        {
-            return DisplacementRequestResult::Deferred;
-        }
-
-        if (pending.status == DisplacementUpdateStatus::Submitted && ValidatePendingDisplacementCoverage())
-        {
-            const auto completion = ObservePendingDisplacementCompletion();
-
-            if (completion == DisplacementCompletionObservation::Pending ||
-
-                completion == DisplacementCompletionObservation::Complete)
-            {
-                return DisplacementRequestResult::Deferred;
-            }
-        }
-
-        return DisplacementRequestResult::Error; // Never fall back after mutation/uncertain submission.
-    }
-
-    if (HasUnresolvedDisplacementUpdate() || m_geometryUpdateFailed)
-    {
-        return DisplacementRequestResult::Error;
-    }
-
-    if (m_completedDisplacementUpdate.requestRevision != 0)
-    {
-        if (m_completedDisplacementUpdate.scene != &owner.m_scene ||
-
-            m_completedDisplacementUpdate.sceneResourceLifetime != m_sceneResourceLifetime ||
-
-            m_completedDisplacementUpdate.sceneRevision != owner.m_scene.GetStructureRevision())
-        {
-            return DisplacementRequestResult::Error;
-        }
-
-        return DisplacementRequestResult::Deferred; // Deliver completion before accepting another request.
-    }
-
-    // This is a synchronous CPU snapshot, not GPU generation. Preparation
-    // copies the owner's LOD view before returning and reserves before submit.
-
-    const auto settings = owner.GetCurrentDisplacementSettings();
-
-    if (!PrepareFrameDisplacementRequest(owner.m_scene, owner.m_displacementTestMesh, requestRevision, settings))
-    {
-        return DisplacementRequestResult::Error;
-    }
-
-    m_displacementWallClock = {};
-
-    m_displacementDeferredFrames = 0;
-    m_displacementCompletionObserved = false;
-    m_displacementTerminalErrorLogged = false;
-
-    m_displacementWallClock.accepted = CpuTiming::Clock::now();
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.revision = requestRevision;
-        m_frameHitchDiagnostics.current.accepted = true;
-    }
-
-    {
-        FrameHitchProbe loggingProbe(
-            *this,
-            FrameHitchRegion::AcceptedPhaseLogging,
-            !kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-        if constexpr (!kSuppressDisplacementLifecycleLoggingForDiagnostics)
-        {
-            Log::Info("Async displacement accepted revision " + std::to_string(requestRevision) + ".");
-        }
-    }
-
-    return DisplacementRequestResult::Accepted;
 }
 
 void Renderer::InvalidateRecordingEligibility()
@@ -593,6 +376,9 @@ bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
     {
         return false;
     }
+
+    // ECS phase 9 (9b-4): a material-binding publication's queued table fill, before anything on this recording reads them.
+    m_rayTracingScene.RecordTableCopies(m_commandContext.GetRayTracingCommandList(), generation);
 
     if(!m_materialPreviewRenderer.BeginRecording(generation))
     {
@@ -948,7 +734,7 @@ bool Renderer::ConfirmRecordedMaterialSubmission(
 
 bool Renderer::BeginPendingDisplacementCoverage()
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
     return RendererDisplacement::BeginCoverage(m_pendingDisplacementUpdate, m_displacementCoverage, context,
@@ -957,7 +743,7 @@ bool Renderer::BeginPendingDisplacementCoverage()
 
 bool Renderer::ValidatePendingDisplacementCoverage() const
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
     return RendererDisplacement::ValidateCoverage(m_pendingDisplacementUpdate, m_displacementCoverage, context);
@@ -1571,7 +1357,7 @@ bool Renderer::ResolveLaterDisplacementFrameExit()
 
 bool Renderer::ValidatePendingDisplacementRecording(unsigned int frameSlot) const
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
     return RendererDisplacement::ValidateRecording(m_pendingDisplacementUpdate, context, m_activeRecordingSlot,
@@ -1583,7 +1369,7 @@ bool Renderer::AdvancePendingDisplacementRecording(
     DisplacementRecordingStage stage,
     bool recordingSucceeded)
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
 
@@ -1606,7 +1392,7 @@ bool Renderer::HasUnresolvedDisplacementUpdate() const
 
 bool Renderer::ValidatePendingDisplacementReservation() const
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
 
@@ -1980,7 +1766,7 @@ bool Renderer::AssociatePendingDisplacementTLASSubmission(
 
 bool Renderer::ValidatePendingDisplacementIdentity() const
 {
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime};
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime};
 
     return RendererDisplacement::ValidateIdentity(m_pendingDisplacementUpdate, context);
 }
@@ -2061,7 +1847,7 @@ bool Renderer::PrepareFrameDisplacementRequest(
     if (m_activeRecordingGeneration != 0 ||
         !requestRevision ||
         !m_sceneResourceLifetime ||
-        m_sceneResourceScene != &scene)
+        m_sceneResourceIdentity != scene.GetIdentity())
     {
         return false;
     }
@@ -2071,17 +1857,14 @@ bool Renderer::PrepareFrameDisplacementRequest(
         return false;
     }
 
-    if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.scene != &scene ||
+    if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.scene != scene.GetIdentity() ||
 
         m_heightmapRegistration.mesh != &mesh)
     {
         return false;
     }
 
-    const auto& objects = scene.GetRenderObjects();
-
-    if (!std::any_of(objects.begin(), objects.end(),
-                     [&mesh](const RenderObject& object) { return object.mesh == &mesh; }))
+    if (!RenderSlotView(scene).Presents(&mesh))
     {
         return false;
     }
@@ -2106,6 +1889,7 @@ bool Renderer::PrepareFrameDisplacementRequest(
 
     auto& pending = m_pendingDisplacementUpdate;
     pending.scene = &scene;
+    pending.sceneIdentity = scene.GetIdentity();
     pending.sceneResourceLifetime = m_sceneResourceLifetime;
     pending.sceneRevision = scene.GetStructureRevision();
 
@@ -2209,7 +1993,7 @@ bool Renderer::ActivatePreparedDisplacementRequest(unsigned int frameSlot)
         return false;
     }
 
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceLifetime,
+    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
                                                           m_activeRecordingGeneration, kDisplacementLODFrameCount,
                                                           m_geometryUpdateFailed};
     return RendererDisplacement::ActivateRecording(pending, m_displacementCoverage, context, m_activeRecordingSlot,
@@ -2682,7 +2466,7 @@ bool Renderer::FinalizePendingDisplacementUpdate(DisplacementCompletionResult& r
         return fail();
     }
 
-    const DisplacementCompletionResult completed{pending.scene, pending.sceneResourceLifetime, pending.sceneRevision,
+    const DisplacementCompletionResult completed{pending.sceneIdentity, pending.sceneResourceLifetime, pending.sceneRevision,
                                                  pending.requestRevision};
     // One-shot boundary: any subsequent failure becomes terminal, so neither
     // non-idempotent patch completion nor publication can be repeated.
@@ -2768,7 +2552,7 @@ bool Renderer::FinalizeCoveredDisplacementUpdate(DisplacementCompletionResult& r
         return fail();
     }
 
-    const DisplacementCompletionResult completed{pending.scene, pending.sceneResourceLifetime, pending.sceneRevision,
+    const DisplacementCompletionResult completed{pending.sceneIdentity, pending.sceneResourceLifetime, pending.sceneRevision,
                                                  pending.requestRevision};
     pending.status = DisplacementUpdateStatus::Finalizing;
 
@@ -2920,7 +2704,7 @@ bool Renderer::Initialize(
     };
     beginStartupPhase("Settings and diagnostic configuration");
 
-    if (m_heightmapRegistration.owner)
+    if (m_heightmapRegistration.registered)
     {
         Log::Error("Cannot reinitialize Renderer before checked heightmap unregistration.");
         return false;
@@ -2955,7 +2739,10 @@ bool Renderer::Initialize(
         std::make_shared<const std::vector<std::byte>>(packagedShaders.begin(), packagedShaders.end()) : nullptr;
     m_sceneResourceLifetime = 0;
     m_sceneResourceScene = nullptr;
+    m_sceneResourceIdentity = 0;
     m_rayTracingScene.SetBLASMemoryPool(&m_blasMemoryPool);
+    m_rayTracingScene.SetPlaceholderSources(&m_resourceUploader, &m_resourceDescriptorHeap);
+    m_rayTracingScene.SetShaderLibrary(&m_shaderLibrary);
 
     // Diagnostics only: the existing CPU frame-hitch report is logged when ENGINE_FRAME_HITCH_LOGGING is exactly "1".
     // A longer value does not fit the buffer and returns its required size, so it leaves the report off.
@@ -5294,40 +5081,44 @@ void Renderer::BindDrawGeometry(
     }
 }
 
-void Renderer::Draw(ID3D12GraphicsCommandList* commandList, const RenderObject& object, std::size_t renderObjectIndex,
+void Renderer::Draw(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
-    if(!object.mesh)
+    const Mesh* mesh = slots.GetMesh(renderObjectIndex);
+
+    if(!mesh)
     {
         return;
     }
 
-    const auto& metadata = object.mesh->GetMetadata();
+    const auto& metadata = mesh->GetMetadata();
 
     for(const auto& submesh : metadata.submeshes)
     {
         const auto& slot = metadata.materialSlots[submesh.materialSlot];
-        Material* material = object.GetSlotMaterial(slot.id);
+        Material* material = slots.GetSlotMaterial(renderObjectIndex, slot.id);
         // Single-range procedural geometry may have provisional GPU counts this
         // frame. Preserve the existing geometry-binding count in that case.
         const auto count = metadata.submeshes.size() == 1 ? UINT_MAX : submesh.indexCount;
-        DrawMaterialRange(commandList, object, *material, submesh.firstIndex, count,
-            cameraConstantsAddress, renderObjectIndex);
+        DrawMaterialRange(commandList, slots, renderObjectIndex, *material, submesh.firstIndex, count,
+            cameraConstantsAddress);
     }
 }
 
 void Renderer::DrawMaterialRange(
     ID3D12GraphicsCommandList* commandList,
-    const RenderObject& object,
+    const RenderSlotView& slots, std::size_t renderObjectIndex,
     Material& selectedMaterial, unsigned int firstIndex, unsigned int rangeCount,
-    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress, std::size_t renderObjectIndex)
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
-    if (!object.mesh || !selectedMaterial.pipeline || !selectedMaterial.texture)
+    Mesh* const mesh = slots.GetMesh(renderObjectIndex);
+
+    if (!mesh || !selectedMaterial.pipeline || !selectedMaterial.texture)
     {
         return;
     }
 
-    const PresentationTransform presentation = object.GetPresentationTransform();
+    const PresentationTransform presentation = slots.GetPresentationTransform(renderObjectIndex);
     ObjectConstants objectConstants{};
     objectConstants.model = presentation.currentModel;
 
@@ -5384,7 +5175,7 @@ void Renderer::DrawMaterialRange(
 
     DrawGeometryBinding geometry{};
 
-    if (!TryResolveDrawGeometryBinding(commandList, *object.mesh, geometry))
+    if (!TryResolveDrawGeometryBinding(commandList, *mesh, geometry))
     {
         if (kEnableFrameIntegratedDisplacement && m_displacementCoverage.enabled)
         {
@@ -5485,16 +5276,19 @@ void Renderer::DrawMaterialRange(
 
 void Renderer::DrawSelectionMask(
     ID3D12GraphicsCommandList* commandList,
-    const RenderObject& object,
+    const RenderSlotView& slots,
+    std::size_t renderObjectIndex,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
     bool depthPrepass)
 {
-    if (!object.mesh)
+    Mesh* const mesh = slots.GetMesh(renderObjectIndex);
+
+    if (!mesh)
     {
         return;
     }
 
-    const PresentationTransform presentation = object.GetPresentationTransform();
+    const PresentationTransform presentation = slots.GetPresentationTransform(renderObjectIndex);
     ObjectConstants objectConstants{};
     objectConstants.model = presentation.currentModel;
 
@@ -5527,7 +5321,7 @@ void Renderer::DrawSelectionMask(
 
     DrawGeometryBinding geometry{};
 
-    if (!TryResolveDrawGeometryBinding(commandList, *object.mesh, geometry))
+    if (!TryResolveDrawGeometryBinding(commandList, *mesh, geometry))
     {
         if (kEnableFrameIntegratedDisplacement && m_displacementCoverage.enabled)
         {
@@ -5641,7 +5435,7 @@ bool Renderer::InitializeSceneResources(
         return false;
     }
 
-    if (m_heightmapRegistration.owner)
+    if (m_heightmapRegistration.registered)
     {
         Log::Error("Cannot replace registered scene resources before checked release.");
 
@@ -5664,13 +5458,14 @@ bool Renderer::InitializeSceneResources(
     }
 
     m_sceneInitializationAttempt = {};
-    m_sceneInitializationAttempt.candidate = &scene;
+    m_sceneInitializationAttempt.candidate = scene.GetIdentity();
 
     const auto initialize = [&]() -> bool
     {
         // A failed replacement has no valid published lifetime identity.
         m_sceneResourceLifetime = 0;
         m_sceneResourceScene = nullptr;
+        m_sceneResourceIdentity = 0;
 
         if (!InitializeMaterials(materials))
         {
@@ -5694,21 +5489,18 @@ bool Renderer::InitializeSceneResources(
         m_selectionMaskCandidateLifetime = 0;
         m_selectionMaskPass.Shutdown();
 
-        const RenderObject* firstRenderableObject = nullptr;
+        const Mesh* firstRenderableMesh = nullptr;
+        const RenderSlotView slots(scene);
 
-        for (const RenderObject& object : scene.GetRenderObjects())
+        for (std::size_t slot = 0; slot < slots.Count() && !firstRenderableMesh; ++slot)
         {
-            if (object.mesh)
-            {
-                firstRenderableObject = &object;
-                break;
-            }
+            firstRenderableMesh = slots.GetMesh(slot);
         }
 
-        if (firstRenderableObject)
+        if (firstRenderableMesh)
         {
             if (!m_selectionMaskPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary,
-                                                firstRenderableObject->mesh->GetVertexLayout()))
+                                                firstRenderableMesh->GetVertexLayout()))
             {
                 Log::Error("Failed to init selection mask pass.");
                 return false;
@@ -5719,6 +5511,7 @@ bool Renderer::InitializeSceneResources(
         ResetSceneHistory();
         m_sceneResourceLifetime = lifetime;
         m_sceneResourceScene = &scene;
+        m_sceneResourceIdentity = scene.GetIdentity();
         return true;
     };
 
@@ -5778,6 +5571,9 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
         materials[i]->gpuIndex = static_cast<unsigned int>(i);
         gpuMaterials.push_back(materials[i]->GetGPUData());
     }
+
+    // ECS phase 9 (9e-0): memberships whose bindings were taken before compare every slot's material indices again.
+    m_rayTracingScene.NoteMaterialIndicesReassigned();
 
     std::vector<Texture::Dependency> dependencies;
 
@@ -5951,12 +5747,12 @@ bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
 {
     auto& attempt = m_sceneInitializationAttempt;
 
-    if (attempt.candidate != &candidate || !attempt.failed || m_sceneResourceScene || m_sceneResourceLifetime != 0)
+    if (attempt.candidate != candidate.GetIdentity() || !attempt.failed || m_sceneResourceScene || m_sceneResourceLifetime != 0)
     {
         return false;
     }
 
-    if (HasUnresolvedDisplacementUpdate() || m_heightmapRegistration.owner ||
+    if (HasUnresolvedDisplacementUpdate() || m_heightmapRegistration.registered ||
         m_completedDisplacementUpdate.requestRevision != 0 || m_displacementExitScopeGeneration != 0)
     {
         return false;
@@ -6021,7 +5817,7 @@ bool Renderer::ReleaseSceneResources()
         return false;
     }
 
-    if (m_heightmapRegistration.owner && !ValidateDisplacementHeightmapRegistration())
+    if (m_heightmapRegistration.registered && !ValidateDisplacementHeightmapRegistration())
     {
         Log::Error("Cannot release scene resources with invalid heightmap ownership.");
         return false;
@@ -6044,6 +5840,7 @@ bool Renderer::ReleaseSceneResources()
     InvalidateRecordingEligibility();
     m_sceneResourceLifetime = 0;
     m_sceneResourceScene = nullptr;
+    m_sceneResourceIdentity = 0;
     m_rayTracingScene.Shutdown();
     // The GPU is drained, so the scene's BLAS ranges and texture ranges are reusable by the next scene at once; the
     // blocks and heaps stay.
@@ -6058,12 +5855,8 @@ bool Renderer::ReleaseSceneResources()
     InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
     ResetSceneHistory();
 
-    if (m_heightmapRegistration.owner)
+    if (m_heightmapRegistration.registered)
     {
-        m_heightmapRegistration.owner->m_heightmapRegistrationOwner = nullptr;
-
-        m_heightmapRegistration.owner->m_heightmapRegistrationLifetime = 0;
-
         m_heightmapRegistration = {};
     }
 
@@ -7207,19 +7000,19 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     const Matrix4& view, const Matrix4& renderProjection, const Vector3& cameraPosition,
     const CameraConstants& cameraConstants)
 {
-    const auto& renderObjects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
     const D3D12_GPU_VIRTUAL_ADDRESS topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
 
-    if(renderObjects.empty() || topLevel == 0)
+    if(slots.Count() == 0 || topLevel == 0)
     {
         return false;
     }
 
-    std::vector<PsrInPlaceReplacePass::ObjectTransform> transforms(renderObjects.size());
+    std::vector<PsrInPlaceReplacePass::ObjectTransform> transforms(slots.Count());
 
-    for(std::size_t index = 0; index < renderObjects.size(); ++index)
+    for(std::size_t index = 0; index < slots.Count(); ++index)
     {
-        const PresentationTransform presentation = renderObjects[index].GetPresentationTransform();
+        const PresentationTransform presentation = slots.GetPresentationTransform(index);
         transforms[index].model = presentation.currentModel;
         transforms[index].normalMatrix = transforms[index].model.Inverse().Transpose();
         // An unchanged object gets the exact identity, so static geometry has exactly zero object motion (PSR.1b).
@@ -7838,7 +7631,34 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     PreviousGBufferView previousGBuffer;
     const bool previousSurfacesAvailable = TryGetPreviousGBuffer(previousGBuffer);
     // History through lighting changes: before the signature, which a global discontinuity changes (its epoch).
-    const std::vector<std::array<float, 4>> lightingRegions = DetectReSTIRPTLightingDiscontinuities(frameLighting);
+    std::vector<std::array<float, 4>> lightingRegions = DetectReSTIRPTLightingDiscontinuities(frameLighting);
+
+    // ECS phase 9 (9b-2): this frame's geometry regions join the lighting ones; when both do not fit, the merged geometry
+    // sphere stands for them, and a merged sphere over most of the scene (or no room even for it) is a global drop.
+    const bool geometryThisFrame = m_restirPtGeometryFrame == m_gpuProfilerFrameSerial;
+
+    if(geometryThisFrame && !m_restirPtGeometryRegions.empty())
+    {
+        const std::size_t room = ReSTIRPTMaxDiscontinuityRegions - (std::min)(lightingRegions.size(),
+            static_cast<std::size_t>(ReSTIRPTMaxDiscontinuityRegions));
+
+        if(m_restirPtGeometryRegions.size() <= room)
+        {
+            lightingRegions.insert(lightingRegions.end(), m_restirPtGeometryRegions.begin(), m_restirPtGeometryRegions.end());
+        }
+        else if(room > 0 && m_restirPtGeometryMergedRegion[3] <= GeometryRegionGlobalFraction * m_restirPtGeometrySceneRadius)
+        {
+            lightingRegions.push_back(m_restirPtGeometryMergedRegion);
+            Log::Info("ReSTIR PT geometry change: " + std::to_string(m_restirPtGeometryRegions.size()) +
+                " regions merged into one for the temporal pass.");
+        }
+        else
+        {
+            ++m_restirPtUncoveredGeometry;
+            Log::Info("ReSTIR PT geometry change: no room for its regions; global history drop.");
+        }
+    }
+
     const ReSTIRPTFrame restirPtFrame = m_restirPtPass.BeginFrame(MakeReSTIRPTHistorySignature(settings, frameLighting),
         previousSurfacesAvailable);
     m_restirPtHistoryDecision = restirPtFrame.decision;
@@ -8023,7 +7843,8 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         }
     }
 
-    m_restirPtPass.SetPendingScene(m_rayTracingScene.GetActiveInstances(), m_rayTracingScene.GetTLASGeometryIdentity());
+    m_restirPtPass.SetPendingScene(m_rayTracingScene.GetActiveInstances(), m_rayTracingScene.GetTLASGeometryIdentity(),
+        m_rayTracingScene.GetPlaceholderBottomLevel());
 
     if(constants.historyValid != 0u)
     {
@@ -8048,6 +7869,31 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
 
     constants.reconnectionMinDistance = m_restirPtReconnectionMinDistance;
     constants.transformCount = static_cast<std::uint32_t>(m_restirPtTransforms.size());
+
+    // ECS phase 9 (9b-2): the geometry-change bits for the temporal pass (only while history is read; none otherwise).
+    D3D12_GPU_VIRTUAL_ADDRESS geometryChangesAddress = 0;
+    // Cost measurement only (harness): the bit test runs every frame, all bits clear.
+    if(m_restirPtGeometryBitsProbe && (!geometryThisFrame || m_restirPtGeometryChangedBits.empty()))
+    {
+        m_restirPtGeometryChangedBits.assign((m_restirPtTransforms.size() + 31) / 32, 0u);
+        m_restirPtGeometryFrame = m_gpuProfilerFrameSerial;
+    }
+
+    if(restirPtFrame.historyValid && m_restirPtGeometryFrame == m_gpuProfilerFrameSerial && !m_restirPtGeometryChangedBits.empty())
+    {
+        geometryChangesAddress = m_uploadBuffer.Allocate(m_restirPtGeometryChangedBits.data(),
+            m_restirPtGeometryChangedBits.size() * sizeof(std::uint32_t), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+
+        if(geometryChangesAddress == 0)
+        {
+            Log::Error("ReSTIR PT: the geometry-change bits could not be allocated.");
+            m_restirPtPass.InvalidateHistory();
+            return;
+        }
+
+        constants.geometryChangedWords = static_cast<std::uint32_t>(m_restirPtGeometryChangedBits.size());
+    }
+
     const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&constants, sizeof(constants),
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
     // M5.4 C5: the replay dispatch's constants (the same, selecting the list).
@@ -8070,13 +7916,19 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         return;
     }
 
+    if(geometryChangesAddress == 0)
+    {
+        geometryChangesAddress = transformsAddress; // A valid root SRV; never read with no words.
+    }
+
     m_restirPtPass.PrepareInitialPass(commandList);
     // Material tiers: the layered kernels only while this frame's material table has a coat, fuzz, thin film or
     // anisotropic material, the relief kernels only while it has a parallax material (each prepared on first need).
     m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
     m_pathTraceReferencePass.ExecuteReSTIRPT(commandList, m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap,
         m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
-        m_restirPtPass.GetInitialPipeline(m_restirPtSettings, temporalPass), address, transformsAddress, extract,
+        m_restirPtPass.GetInitialPipeline(m_restirPtSettings, temporalPass), address, transformsAddress,
+        geometryChangesAddress, extract,
         rawExtraction, spatial ? &m_restirPtPass.GetSpatialPairsPipeline(m_restirPtSettings) : nullptr,
         spatial ? &m_restirPtPass.GetSpatialResamplePipeline() : nullptr,
         temporalPass ? &m_restirPtPass.GetTemporalPassPipeline(m_restirPtSettings) : nullptr, replayAddress,
@@ -8152,8 +8004,11 @@ ReSTIRPTHistorySignature Renderer::MakeReSTIRPTHistorySignature(const PathTraceR
 {
     ReSTIRPTHistorySignature signature;
     signature.sceneResourceLifetime = m_sceneResourceLifetime;
-    signature.topLevelAddress = m_rayTracingScene.GetTopLevel().GetGPUAddress();
-    signature.topLevelGeometry = m_rayTracingScene.GetTLASGeometryIdentity();
+    // ECS phase 9 (9b-2): ray-traced geometry enters through the uncovered-geometry counter instead of the TLAS address and
+    // geometry identity: a change the regions and change bits cover (FinishReSTIRPTGeometryChanges) keeps history, any other
+    // advances the counter.
+    signature.topLevelAddress = 0;
+    signature.topLevelGeometry = m_restirPtUncoveredGeometry;
     // Material indices are stable (the table is append-only and parameter snapshots keep its size), and every shift
     // evaluates the current materials, so parameter edits keep history; only the table's size (its topology) counts.
     signature.materialRevision = m_materialPublication.desired.size();
@@ -8219,21 +8074,20 @@ ReSTIRPTHistorySignature Renderer::MakeReSTIRPTHistorySignature(const PathTraceR
     return signature;
 }
 
-void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
+namespace
 {
-    const auto& renderObjects = scene.GetRenderObjects();
-    // At least one record, so the root SRV is always valid (the shader reads only below transformCount).
-    m_restirPtTransforms.assign((std::max)(renderObjects.size(), std::size_t{1}), ReSTIRPTInstanceTransform{});
-    Vector3 low{1.0e30f, 1.0e30f, 1.0e30f};
-    Vector3 high{-1.0e30f, -1.0e30f, -1.0e30f};
+    constexpr std::array<float, 6> NoReSTIRPTBounds{1.0e30f, 1.0e30f, 1.0e30f, -1.0e30f, -1.0e30f, -1.0e30f};
 
-    for(std::size_t index = 0; index < renderObjects.size(); ++index)
+    // One slot's record and world bounds (exactly the whole-table loop's body).
+    void WriteReSTIRPTTransform(const RenderSlotView& slots, std::size_t slot, ReSTIRPTInstanceTransform& record,
+        std::array<float, 6>& slotBounds)
     {
+        record = ReSTIRPTInstanceTransform{};
+        slotBounds = NoReSTIRPTBounds;
         // The geometry the TLAS holds this frame: the presentation transform (PSR's transforms use the same).
-        const PresentationTransform& presentation = renderObjects[index].GetPresentationTransform();
+        const PresentationTransform& presentation = slots.GetPresentationTransform(slot);
         const Matrix4 model = presentation.currentModel;
         const Matrix4 inverse = model.Inverse();
-        ReSTIRPTInstanceTransform& record = m_restirPtTransforms[index];
         // M5.4 C6: exactly the identity for an unmoved instance (as PSR's currentToPrevious), so static geometry has
         // exactly zero dual motion.
         const bool unchanged = std::memcmp(presentation.currentModel.m, presentation.previousModel.m,
@@ -8256,11 +8110,11 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
             }
         }
 
-        const Mesh* mesh = renderObjects[index].mesh;
+        const Mesh* mesh = slots.GetMesh(slot);
 
         if(!mesh || !mesh->GetBounds().valid)
         {
-            continue;
+            return;
         }
 
         const MeshBounds& bounds = mesh->GetBounds();
@@ -8273,14 +8127,254 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
             const Vector3 world{model.m[0][0] * x + model.m[0][1] * y + model.m[0][2] * z + model.m[0][3],
                 model.m[1][0] * x + model.m[1][1] * y + model.m[1][2] * z + model.m[1][3],
                 model.m[2][0] * x + model.m[2][1] * y + model.m[2][2] * z + model.m[2][3]};
-            low = {(std::min)(low.x, world.x), (std::min)(low.y, world.y), (std::min)(low.z, world.z)};
-            high = {(std::max)(high.x, world.x), (std::max)(high.y, world.y), (std::max)(high.z, world.z)};
+            slotBounds = {(std::min)(slotBounds[0], world.x), (std::min)(slotBounds[1], world.y),
+                (std::min)(slotBounds[2], world.z), (std::max)(slotBounds[3], world.x), (std::max)(slotBounds[4], world.y),
+                (std::max)(slotBounds[5], world.z)};
         }
+    }
+}
+
+void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
+{
+    const RenderSlotView slots(scene);
+    const std::size_t slotCount = slots.Count();
+    ReSTIRPTTransformExtract& extract = m_restirPtTransformExtract;
+    const std::size_t count = (std::max)(slotCount, std::size_t{1});
+    // Consecutive path-traced frames of the same scene structure (a retried frame keeps its serial).
+    const bool continuous = LightExtractionEnabled() && extract.valid && extract.scene == scene.GetIdentity() &&
+        extract.structureRevision == scene.GetStructureRevision() && m_restirPtTransforms.size() == count &&
+        extract.membership == m_rayTracingScene.m_membership.get() &&
+        extract.bounds.size() == slotCount &&
+        (m_gpuProfilerFrameSerial == extract.frameSerial + 1 || m_gpuProfilerFrameSerial == extract.frameSerial);
+    std::vector<RenderObjectID> changes = slots.GetChangedTransforms();
+    const auto& presentationChanges = slots.GetChangedPresentationTransforms();
+    changes.insert(changes.end(), presentationChanges.begin(), presentationChanges.end());
+
+    // ECS phase 9 (9b-2): the slots whose ray-traced geometry changed since the committed identity, with their bounds before
+    // this frame's update (the table still holds them). Without a logged chain, or without last frame's table, the change is
+    // global.
+    const std::uint64_t activeGeometry = m_rayTracingScene.GetTLASGeometryIdentity();
+    std::vector<std::uint32_t> geometrySlots;
+    std::vector<std::array<float, 6>> geometryBefore;
+    bool geometryCovered = false;
+
+    if(activeGeometry != m_restirPtGeometryCommitted && m_restirPtGeometryCommitted != 0 && extract.valid &&
+        extract.scene == scene.GetIdentity() && m_rayTracingScene.CollectGeometryChanges(m_restirPtGeometryCommitted, geometrySlots))
+    {
+        std::sort(geometrySlots.begin(), geometrySlots.end());
+        geometrySlots.erase(std::unique(geometrySlots.begin(), geometrySlots.end()), geometrySlots.end());
+        geometryCovered = true;
+
+        for(const std::uint32_t slot : geometrySlots)
+        {
+            geometryBefore.push_back(slot < extract.bounds.size() ? extract.bounds[slot] : NoReSTIRPTBounds);
+        }
+    }
+
+    if(continuous)
+    {
+        ++extract.keptFrames;
+        std::vector<RenderObjectID> touched = changes;
+        touched.insert(touched.end(), extract.previousChanges.begin(), extract.previousChanges.end());
+        std::sort(touched.begin(), touched.end());
+        touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+
+        for(const RenderObjectID slot : touched)
+        {
+            if(slot < slotCount)
+            {
+                WriteReSTIRPTTransform(slots, slot, m_restirPtTransforms[slot], extract.bounds[slot]);
+            }
+        }
+
+        // A retried frame keeps what its first attempt changed for the next frame as well.
+        if(m_gpuProfilerFrameSerial == extract.frameSerial)
+        {
+            changes.insert(changes.end(), extract.previousChanges.begin(), extract.previousChanges.end());
+        }
+    }
+    else
+    {
+        // At least one record, so the root SRV is always valid (the shader reads only below transformCount).
+        m_restirPtTransforms.assign(count, ReSTIRPTInstanceTransform{});
+        extract.bounds.assign(slotCount, NoReSTIRPTBounds);
+
+        for(std::size_t index = 0; index < slotCount; ++index)
+        {
+            WriteReSTIRPTTransform(slots, index, m_restirPtTransforms[index], extract.bounds[index]);
+        }
+    }
+
+    std::sort(changes.begin(), changes.end());
+    changes.erase(std::unique(changes.begin(), changes.end()), changes.end());
+    extract.previousChanges = std::move(changes);
+    extract.scene = scene.GetIdentity();
+    extract.structureRevision = scene.GetStructureRevision();
+    extract.membership = m_rayTracingScene.m_membership.get();
+    extract.frameSerial = m_gpuProfilerFrameSerial;
+    extract.valid = true;
+
+#ifndef NDEBUG
+    // ECS phase 6 Debug compare: the kept table equals a whole recompute.
+    if(continuous && SceneEcsShadow::CheckEnabled())
+    {
+        for(std::size_t index = 0; index < slotCount; ++index)
+        {
+            ReSTIRPTInstanceTransform record;
+            std::array<float, 6> slotBounds;
+            WriteReSTIRPTTransform(slots, index, record, slotBounds);
+
+            if(std::memcmp(&record, &m_restirPtTransforms[index], sizeof(record)) != 0 ||
+                std::memcmp(slotBounds.data(), extract.bounds[index].data(), sizeof(slotBounds)) != 0)
+            {
+                Log::Error("ECS phase 6: a kept ReSTIR PT transform differs from a whole recompute at slot " +
+                    std::to_string(index) + ".");
+                ++extract.mismatches;
+                m_restirPtTransforms[index] = record;
+                extract.bounds[index] = slotBounds;
+            }
+        }
+    }
+#endif
+
+    Vector3 low{1.0e30f, 1.0e30f, 1.0e30f};
+    Vector3 high{-1.0e30f, -1.0e30f, -1.0e30f};
+
+    for(const std::array<float, 6>& slotBounds : extract.bounds)
+    {
+        low = {(std::min)(low.x, slotBounds[0]), (std::min)(low.y, slotBounds[1]), (std::min)(low.z, slotBounds[2])};
+        high = {(std::max)(high.x, slotBounds[3]), (std::max)(high.y, slotBounds[4]), (std::max)(high.z, slotBounds[5])};
     }
 
     // [P 14] original criteria: d_min = 2% of the smallest scene dimension (0 without bounds: distance never rejects).
     const float smallest = high.x >= low.x ? (std::min)({high.x - low.x, high.y - low.y, high.z - low.z}) : 0.0f;
     m_restirPtReconnectionMinDistance = 0.02f * (std::max)(smallest, 0.0f);
+
+    if(activeGeometry != m_restirPtGeometryCommitted)
+    {
+        FinishReSTIRPTGeometryChanges(geometryCovered, geometrySlots, geometryBefore, low, high);
+    }
+
+    m_restirPtGeometryCommitted = activeGeometry;
+}
+
+void Renderer::FinishReSTIRPTGeometryChanges(bool covered, const std::vector<std::uint32_t>& slots,
+    const std::vector<std::array<float, 6>>& before, const Vector3& sceneLow, const Vector3& sceneHigh)
+{
+    const std::vector<std::array<float, 6>>& after = m_restirPtTransformExtract.bounds;
+    const auto valid = [](const std::array<float, 6>& box)
+    {
+        return box[0] <= box[3] && box[1] <= box[4] && box[2] <= box[5];
+    };
+    const auto sphere = [](const std::array<float, 6>& box) -> std::array<float, 4>
+    {
+        const float dx = box[3] - box[0];
+        const float dy = box[4] - box[1];
+        const float dz = box[5] - box[2];
+        return {0.5f * (box[0] + box[3]), 0.5f * (box[1] + box[4]), 0.5f * (box[2] + box[5]),
+            0.5f * std::sqrt(dx * dx + dy * dy + dz * dz)};
+    };
+    std::array<float, 6> merged = NoReSTIRPTBounds;
+    std::vector<std::array<float, 4>> regions;
+    const auto add = [&](const std::array<float, 6>& box)
+    {
+        if(!valid(box))
+        {
+            return;
+        }
+
+        regions.push_back(sphere(box));
+        merged = {(std::min)(merged[0], box[0]), (std::min)(merged[1], box[1]), (std::min)(merged[2], box[2]),
+            (std::max)(merged[3], box[3]), (std::max)(merged[4], box[4]), (std::max)(merged[5], box[5])};
+    };
+
+    if(covered)
+    {
+        // Each changed slot's bounds before and after the change (a removed object only before, an arriving one only after).
+        for(std::size_t index = 0; index < slots.size(); ++index)
+        {
+            add(before[index]);
+
+            // An unmoved slot (hidden, revealed, masked) has the same bounds after: one region.
+            if(slots[index] < after.size() && after[slots[index]] != before[index])
+            {
+                add(after[slots[index]]);
+            }
+        }
+    }
+
+    const Vector3 extent = sceneHigh - sceneLow;
+    m_restirPtGeometrySceneRadius = sceneHigh.x >= sceneLow.x ? 0.5f * extent.Length() : 0.0f;
+    m_restirPtGeometryMergedRegion = valid(merged) ? sphere(merged) : std::array<float, 4>{};
+    const char* path = "regional";
+
+    // More regions than SHARC takes: the merged sphere stands for them, unless it covers most of the scene.
+    if(covered && regions.size() > SharcCache::MaximumInvalidationRegions)
+    {
+        regions = {m_restirPtGeometryMergedRegion};
+        path = "merged";
+
+        if(m_restirPtGeometryMergedRegion[3] > GeometryRegionGlobalFraction * m_restirPtGeometrySceneRadius)
+        {
+            covered = false;
+        }
+    }
+
+    m_restirPtGeometryRegions.clear();
+    m_restirPtGeometryChangedBits.clear();
+
+    if(!covered)
+    {
+        ++m_restirPtUncoveredGeometry;
+        path = "global";
+    }
+    else
+    {
+        m_restirPtGeometryRegions = std::move(regions);
+        const std::size_t slotCount = (std::max)(after.size(), slots.empty() ? std::size_t{0} : std::size_t{slots.back()} + 1);
+        m_restirPtGeometryChangedBits.assign((slotCount + 31) / 32, 0u);
+
+        for(const std::uint32_t slot : slots)
+        {
+            m_restirPtGeometryChangedBits[slot / 32] |= 1u << (slot % 32);
+        }
+    }
+
+    m_restirPtGeometryFrame = m_gpuProfilerFrameSerial;
+    Log::Info("ReSTIR PT geometry change: " + std::to_string(slots.size()) + " slot(s), " +
+        std::to_string(m_restirPtGeometryRegions.size()) + " region(s), " + path + ".");
+
+#ifndef NDEBUG
+    // Debug compare: every changed slot's bounds, before and after, lie inside one of the regions (or the path is global).
+    if(covered && SceneEcsShadow::CheckEnabled())
+    {
+        const auto inside = [&](const std::array<float, 6>& box)
+        {
+            if(!valid(box))
+            {
+                return true;
+            }
+
+            const std::array<float, 4> own = sphere(box);
+            return std::any_of(m_restirPtGeometryRegions.begin(), m_restirPtGeometryRegions.end(), [&](const std::array<float, 4>& region)
+            {
+                const float dx = own[0] - region[0];
+                const float dy = own[1] - region[1];
+                const float dz = own[2] - region[2];
+                return std::sqrt(dx * dx + dy * dy + dz * dz) + own[3] <= region[3] * 1.0001f + 1.0e-4f;
+            });
+        };
+
+        for(std::size_t index = 0; index < slots.size(); ++index)
+        {
+            if(!inside(before[index]) || (slots[index] < after.size() && !inside(after[slots[index]])))
+            {
+                Log::Error("ECS phase 9 (9b-2): a changed slot's bounds lie outside the geometry regions at slot " +
+                    std::to_string(slots[index]) + ".");
+            }
+        }
+    }
+#endif
 }
 
 bool Renderer::EnsureReSTIRPT()
@@ -9982,9 +10076,11 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = m_overlayDepth.GetDSV();
     commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &depthDSV);
 
-    for(const RenderObject& object : scene.GetRenderObjects())
+    const RenderSlotView slots(scene);
+
+    for(std::size_t slot = 0; slot < slots.Count(); ++slot)
     {
-        DrawSelectionMask(commandList, object, unjitteredCameraConstantsAddress, true);
+        DrawSelectionMask(commandList, slots, slot, unjitteredCameraConstantsAddress, true);
     }
 
     // Stage 3: the selected objects into the mask, depth-tested (LESS_EQUAL, read-only) as the geometry pass's mask.
@@ -9993,16 +10089,15 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ);
     const D3D12_CPU_DESCRIPTOR_HANDLE readOnlyDSV = m_overlayDepth.GetReadOnlyDSV();
     commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &readOnlyDSV);
-    const auto& renderObjects = scene.GetRenderObjects();
     const size_t selectionCount = options.selectedObjects.empty() ? 1 : options.selectedObjects.size();
 
     for(size_t selection = 0; selection < selectionCount; ++selection)
     {
         const size_t index = options.selectedObjects.empty() ? options.selectedObject : options.selectedObjects[selection];
 
-        if(index < renderObjects.size())
+        if(index < slots.Count())
         {
-            DrawSelectionMask(commandList, renderObjects[index], unjitteredCameraConstantsAddress);
+            DrawSelectionMask(commandList, slots, index, unjitteredCameraConstantsAddress);
         }
     }
 
@@ -10856,6 +10951,12 @@ bool Renderer::RecordPathTraceReference(
                 failure, trainingLibrary) && (restirPtFrame ||
                 m_pathTraceReferencePass.EnsureRadianceCacheLearning(m_graphicsDevice, m_shaderLibrary, failure, renderLibrary));
             ApplySharcLightingDiscontinuities(frameLighting);
+
+            // ECS phase 9 (9b-2): this frame's ray-traced geometry changes invalidate the cache inside their regions.
+            if(m_restirPtGeometryFrame == m_gpuProfilerFrameSerial && !m_restirPtGeometryRegions.empty())
+            {
+                m_sharcNvidia.RequestInvalidation(m_restirPtGeometryRegions);
+            }
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
             const bool usable = pipelines && m_sharcNvidia.RecordFrameBegin(commandList, m_uploadBuffer, sharcConstants);
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
@@ -12975,39 +13076,6 @@ Renderer::DisplacementCompletionStatus Renderer::ProcessDisplacementCompletion()
     return DisplacementCompletionStatus::Finalized;
 }
 
-bool Renderer::TakeDisplacementCompletion(
-    MirrorTestScene& owner,
-    DisplacementCompletionResult& result)
-{
-    if (m_activeRecordingGeneration != 0 ||
-        m_displacementExitScopeGeneration != 0 ||
-        m_completedDisplacementUpdate.requestRevision == 0 ||
-        m_heightmapRegistration.owner != &owner)
-    {
-        return false;
-    }
-
-    if (!ValidateDisplacementHeightmapRegistration() ||
-        m_heightmapRegistration.useUnresolved ||
-        HasUnresolvedDisplacementUpdate() ||
-        m_geometryUpdateFailed)
-    {
-        return false;
-    }
-
-    if (m_completedDisplacementUpdate.scene != &owner.m_scene ||
-        m_completedDisplacementUpdate.sceneResourceLifetime != m_sceneResourceLifetime ||
-        m_completedDisplacementUpdate.sceneRevision != owner.m_scene.GetStructureRevision())
-    {
-        return false;
-    }
-
-    result = m_completedDisplacementUpdate;
-
-    m_completedDisplacementUpdate = {};
-    return true;
-}
-
 bool Renderer::RenderUIOnly()
 {
     m_dlssActiveLastFrame = false;
@@ -13076,8 +13144,21 @@ bool Renderer::RenderUIOnly()
 
 Renderer::FrameRenderResult Renderer::Render(
     const Scene& scene,
+    const SceneViewSettings& view,
     const RendererOptions& requestedOptions)
 {
+    // ECS phase 9 (9h-3): the scene's view settings (were Scene's), for this call.
+    struct FrameViewScope
+    {
+        const SceneViewSettings*& slot;
+
+        ~FrameViewScope()
+        {
+            slot = nullptr;
+        }
+    } frameViewScope{m_frameViewSettings};
+    m_frameViewSettings = &view;
+
     // FG.2/FG.3: switches the Frame Generation present path between frames, before anything records, when the Frame
     // Generation request (or the ENGINE_FG_PRESENT_TEST diagnostics) changed.
     ApplyFramePresentationRequest();
@@ -13305,19 +13386,18 @@ void Renderer::RecordSceneSelectionMask(
     const float maskClearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
     commandList->ClearRenderTargetView(m_selectionMask.GetRTV(), maskClearColor, 0, nullptr);
 
-    const auto& renderObjects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
     const size_t selectionCount = options.selectedObjects.empty() ? 1 : options.selectedObjects.size();
     for (size_t selection = 0; selection < selectionCount; ++selection)
     {
         const auto index = options.selectedObjects.empty() ? options.selectedObject : options.selectedObjects[selection];
-        if (index >= renderObjects.size())
+        if (index >= slots.Count())
         {
             continue;
         }
-        const RenderObject& selectedObject = renderObjects[index];
 
-        if (selectedObject.mesh)
+        if (slots.GetMesh(index))
         {
             DepthBuffer& depth = m_gBuffer.GetDepth();
 
@@ -13328,7 +13408,7 @@ void Renderer::RecordSceneSelectionMask(
 
             commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &depthDSV);
 
-            DrawSelectionMask(commandList, selectedObject, cameraConstantsAddress);
+            DrawSelectionMask(commandList, slots, index, cameraConstantsAddress);
         }
     }
 
@@ -13577,6 +13657,37 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
         return m_frameLightingCache;
     }
 
+    // ECS phase 6 light extract: a snapshot patched from the cached one (only Point and Spot Lights moved) repacks only those
+    // records; the Debug compare checks the result against a whole build.
+    if(LightExtractionEnabled() && snapshot && snapshot->patchedFrom != 0 && m_frameLightingCache &&
+        m_frameLightingCacheRevision == snapshot->patchedFrom &&
+        sameSun(m_frameLightingCacheSun, legacySun) && m_frameLightingCacheSettings == proceduralSettings && sameAtmosphere())
+    {
+        auto patched = std::make_shared<FrameLighting>();
+
+        if(PatchFrameLighting(*m_frameLightingCache, *snapshot, *patched))
+        {
+#ifndef NDEBUG
+            if(SceneEcsShadow::CheckEnabled())
+            {
+                FrameLighting fresh;
+                const bool same = BuildFrameLighting(legacySun, snapshot, fresh, nullptr, &proceduralSettings, atmosphere) &&
+                    fresh.table == patched->table && fresh.tableLightIDs == patched->tableLightIDs &&
+                    fresh.sunObjectID == patched->sunObjectID;
+
+                if(!same)
+                {
+                    SceneEcsShadow::ReportFailure("light extract", "the patched frame lighting differs from a whole build");
+                }
+            }
+#endif
+
+            m_frameLightingCache = patched;
+            m_frameLightingCacheRevision = revision;
+            return patched;
+        }
+    }
+
     auto built = std::make_shared<FrameLighting>();
     std::string lightingError;
 
@@ -13590,6 +13701,8 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
         built->sun.color = {0.0f, 0.0f, 0.0f};
         revision = 0;
     }
+
+    built->identity = NextFrameLightingIdentity();
 
     if(revision != 0)
     {
@@ -13976,7 +14089,7 @@ bool Renderer::RecordRenderFrame(
         kEnableFrameIntegratedDisplacement && m_pendingDisplacementUpdate.status == DisplacementUpdateStatus::Submitted;
     const bool displacementFrame = preparedDisplacement || submittedDisplacement;
 
-    if (displacementFrame && (!ValidatePendingDisplacementIdentity() || m_pendingDisplacementUpdate.scene != &scene ||
+    if (displacementFrame && (!ValidatePendingDisplacementIdentity() || m_pendingDisplacementUpdate.sceneIdentity != scene.GetIdentity() ||
                               !ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.useUnresolved ||
                               (preparedDisplacement && !ValidatePendingDisplacementReservation()) ||
 
@@ -14333,7 +14446,7 @@ bool Renderer::RecordRenderFrame(
 
     m_currentFrameStatistics = {};
     m_currentFrameStatistics.frameSerial = m_gpuProfilerFrameSerial;
-    m_currentFrameStatistics.renderObjectCount = static_cast<uint64_t>(scene.GetRenderObjects().size());
+    m_currentFrameStatistics.renderObjectCount = static_cast<uint64_t>(RenderSlotView(scene).Count());
     m_currentFrameStatistics.tlasInstanceCount = static_cast<uint64_t>(m_rayTracingScene.GetInstanceCount());
 
     // Acquired-slot reset and diagnostic binding are also displacement eligibility evidence.
@@ -14388,7 +14501,7 @@ bool Renderer::RecordRenderFrame(
 
     // Camera-selected displacement LODs.
     // Diagnostic only; does not modify geometry.
-    const auto& diagnosticPatchLODs = scene.GetDisplacementPatchLODs();
+    const auto& diagnosticPatchLODs = m_frameViewSettings->GetDisplacementPatchLODs();
 
     const D3D12_GPU_VIRTUAL_ADDRESS diagnosticLODAddress =
 
@@ -14435,8 +14548,9 @@ bool Renderer::RecordRenderFrame(
     }
 
     // Accepted authored/physics presentation updates TLAS; displacement may already have recorded it.
-    const bool tlasNeedsUpdate = hasRenderableMeshes &&
-        (!scene.GetChangedTransforms().empty() || !scene.GetChangedPresentationTransforms().empty());
+    // ECS phase 9 (9b-3): also while an adopted membership's changed instances wait for their refit.
+    const bool tlasNeedsUpdate = hasRenderableMeshes && (!scene.GetChangedTransforms().empty() ||
+        !scene.GetChangedPresentationTransforms().empty() || m_rayTracingScene.HasPendingInstanceChanges());
 
     const bool displacementTLASRecorded = m_frameDisplacementPreparation.mergedTLASRecorded;
 
@@ -14484,20 +14598,18 @@ bool Renderer::RecordRenderFrame(
     // Assemble/upload constants in place; later camera/light/sample writes remain stateful.
     // One coherent view feeds every view-dependent consumer below. Without an explicit view the
     // Editor fly camera is used exactly as before CAM.4 (same matrices, no new admission).
-    const RenderView frameView = options.view ? *options.view : DefaultFlyRenderView(scene.GetCamera());
+    const RenderView frameView = options.view ? *options.view : DefaultFlyRenderView(m_frameViewSettings->GetCamera());
     // The viewing camera's exposure: a scene Camera's own, or the Editor viewport camera's.
-    const CameraExposure frameExposure = options.view ? options.view->exposure : scene.GetViewportExposure();
+    const CameraExposure frameExposure = options.view ? options.view->exposure : m_frameViewSettings->GetViewportExposure();
 
     // One coherent lighting source per frame: the legacy sun or the component shadow owner, never
     // both, plus the unshadowed Light table. A rejected snapshot publishes no component Lights.
+    // ECS phase 9 (9h-6): every scene lights through its Light components (the procedural demos' legacy sun is gone), so the
+    // legacy sun is always the empty one file scenes always had.
     DirectionalLight legacySun;
-    if(scene.UsesObjectLighting())
-    {
-        legacySun.intensity = 0.0f;
-        legacySun.color = {};
-        legacySun.angularRadius = 0.0f;
-    }
-    else legacySun = scene.GetDirectionalLight();
+    legacySun.intensity = 0.0f;
+    legacySun.color = {};
+    legacySun.angularRadius = 0.0f;
 
     // M3.5: rebuilt only when the snapshot revision, sun or settings change (AcquireFrameLighting). activeLighting is the
     // frame's lighting until the publication decision below; `lightingRevision` (0 = unknown) identifies its table content.
@@ -14512,7 +14624,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     const std::shared_ptr<const FrameLighting> builtLighting = AcquireFrameLighting(legacySun, options.GetLighting(),
-        scene.GetLightingSettings(), lightingRevision, sunAtmosphere ? &*sunAtmosphere : nullptr);
+        m_frameViewSettings->GetLightingSettings(), lightingRevision, sunAtmosphere ? &*sunAtmosphere : nullptr);
     const FrameLighting* activeLighting = builtLighting.get();
 
     const DirectionalLight& light = activeLighting->sun;
@@ -14941,14 +15053,14 @@ bool Renderer::RecordRenderFrame(
 
     if(options.pathTraceReference.primarySurfaceReplacement && options.pathTraceReference.primarySurfaceReplacementGuides)
     {
-        const auto& renderObjects = scene.GetRenderObjects();
-        m_psrGuideTransforms.resize(renderObjects.size());
+        const RenderSlotView slots(scene);
+        m_psrGuideTransforms.resize(slots.Count());
 
-        for(std::size_t index = 0; index < renderObjects.size(); ++index)
+        for(std::size_t index = 0; index < slots.Count(); ++index)
         {
-            const PresentationTransform presentation = renderObjects[index].GetPresentationTransform();
+            const PresentationTransform presentation = slots.GetPresentationTransform(index);
             PathTracePsrTransform& transform = m_psrGuideTransforms[index];
-            transform.valid = renderObjects[index].mesh ? 1u : 0u;
+            transform.valid = slots.GetMesh(index) ? 1u : 0u;
             const bool unchanged = std::memcmp(presentation.currentModel.m, presentation.previousModel.m,
                 sizeof(presentation.currentModel.m)) == 0;
             const Matrix4 currentToPrevious = unchanged ? Matrix4::Identity() :
@@ -15617,11 +15729,15 @@ bool Renderer::RecordRenderFrame(
     // Selection uses geometry depth before EndGeometryPass transitions the G-buffer for consumers.
     BeginGeometryPass(commandList);
 
-    const auto& renderObjects = scene.GetRenderObjects();
+    const RenderSlotView slots(scene);
 
-    for (std::size_t index = 0; index < renderObjects.size(); ++index)
+    for (std::size_t index = 0; index < slots.Count(); ++index)
     {
-        Draw(commandList, renderObjects[index], index, cameraConstantsAddress);
+        // ECS phase 6 (6d): a slot hidden by the render mask is not drawn.
+        if(slots.IsRendered(index))
+        {
+            Draw(commandList, slots, index, cameraConstantsAddress);
+        }
     }
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::Geometry);
@@ -16174,7 +16290,7 @@ bool Renderer::RecordRenderFrame(
     // HDR values are not comparable with the adapted history.
     {
         const SceneLightingSettings& lightingSettings =
-            options.GetLighting() ? options.GetLighting()->lightingSettings : scene.GetLightingSettings();
+            options.GetLighting() ? options.GetLighting()->lightingSettings : m_frameViewSettings->GetLightingSettings();
         AutoExposurePass::Settings exposure;
         exposure.exposure = frameExposure;
         exposure.referenceEV100 = lightingSettings.referenceEV100;
@@ -17172,7 +17288,7 @@ void Renderer::Shutdown()
         std::abort();
     }
 
-    if (m_heightmapRegistration.owner)
+    if (m_heightmapRegistration.registered)
     {
         Log::Error("Renderer shutdown requires checked scene-resource release before heightmap teardown.");
         std::abort();
@@ -17188,6 +17304,7 @@ void Renderer::Shutdown()
 
     m_sceneResourceLifetime = 0;
     m_sceneResourceScene = nullptr;
+    m_sceneResourceIdentity = 0;
     Log::Info("Renderer shutdown: waiting for GPU...");
 
     if (m_commandContextInitialized && !m_commandContext.WaitForGPU())
@@ -17857,7 +17974,7 @@ bool Renderer::DrainAndResolveSceneDisplacement(
     const Scene& scene,
     DisplacementCompletionResult& result)
 {
-    if (m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0 || m_sceneResourceScene != &scene ||
+    if (m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0 || m_sceneResourceIdentity != scene.GetIdentity() ||
         m_sceneResourceLifetime == 0)
     {
         Log::Error("Cannot resolve scene displacement during recording or for a different scene lifetime.");
@@ -17914,11 +18031,9 @@ bool Renderer::DrainAndResolveSceneDisplacement(
 
     if (m_completedDisplacementUpdate.requestRevision != 0)
     {
-        if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.scene != &scene ||
-            !TakeDisplacementCompletion(*m_heightmapRegistration.owner, completed))
-        {
-            return false; // Preserve an undeliverable payload and reject release.
-        }
+        // ECS phase 9 (9h-6): owner-aware delivery went with the Mirror Test hook; no registration exists to deliver to.
+        (void)scene;
+        return false; // Preserve an undeliverable payload and reject release.
     }
 
     result = completed;
@@ -19232,15 +19347,19 @@ bool Renderer::ValidateSceneMaterialSlots(const Scene& scene, const std::vector<
 {
     // Every slot must belong to the published table, which retains textures
     // for all catalog materials, including overrides unused by the fallback.
-    for(const auto& object : scene.GetRenderObjects())
+    const RenderSlotView slots(scene);
+
+    for(std::size_t index = 0; index < slots.Count(); ++index)
     {
-        if(!object.mesh)
+        const Mesh* mesh = slots.GetMesh(index);
+
+        if(!mesh)
         {
             continue;
         }
 
-        const auto& metadata = object.mesh->GetMetadata();
-        const auto count = object.mesh->IsIndexed() ? object.mesh->GetIndexCount() : object.mesh->GetVertexCount();
+        const auto& metadata = mesh->GetMetadata();
+        const auto count = mesh->IsIndexed() ? mesh->GetIndexCount() : mesh->GetVertexCount();
         std::string error;
 
         if(!ValidateMeshMetadata(metadata, count, error))
@@ -19249,7 +19368,7 @@ bool Renderer::ValidateSceneMaterialSlots(const Scene& scene, const std::vector<
             return false;
         }
 
-        for(const auto& [slotID, material] : object.slotMaterials)
+        for(const auto& [slotID, material] : slots.GetSlotMaterials(index))
         {
             const auto slot = std::find_if(metadata.materialSlots.begin(), metadata.materialSlots.end(),
                 [&](const MeshMaterialSlot& entry) { return entry.id == slotID; });
@@ -19263,7 +19382,7 @@ bool Renderer::ValidateSceneMaterialSlots(const Scene& scene, const std::vector<
 
         for(const auto& slot : metadata.materialSlots)
         {
-            const auto* material = object.GetSlotMaterial(slot.id);
+            const auto* material = slots.GetSlotMaterial(index, slot.id);
 
             if(!material || !material->pipeline || !material->texture ||
                 std::find(materials.begin(), materials.end(), material) == materials.end() ||
@@ -19325,7 +19444,7 @@ bool Renderer::HasPublishedMaterial(const Material& material) const noexcept
 
 bool Renderer::CanEditPendingMaterialBindings(const Scene& scene) const noexcept
 {
-    return m_sceneResourceScene == &scene && m_sceneResourceLifetime && !m_commandRecordingGeneration &&
+    return m_sceneResourceIdentity == scene.GetIdentity() && m_sceneResourceLifetime && !m_commandRecordingGeneration &&
         !m_activeRecordingGeneration && !m_commandSubmissionAttempted && !m_sceneInitializationAttempt.candidate &&
         !m_sceneInitializationAttempt.failed && !m_resizeFailed && !m_geometryUpdateFailed &&
         !m_displacementExitScopeGeneration && !HasUnresolvedDisplacementUpdate();
@@ -19334,7 +19453,7 @@ bool Renderer::CanEditPendingMaterialBindings(const Scene& scene) const noexcept
 
 Renderer::SelectionPublicationIdentity Renderer::GetSelectionPublicationIdentity(const Scene& scene) const noexcept
 {
-    if(m_sceneResourceScene != &scene || m_sceneResourceLifetime == 0) return {};
+    if(m_sceneResourceIdentity != scene.GetIdentity() || m_sceneResourceLifetime == 0) return {};
     return {m_sceneResourceLifetime, m_rayTracingScene.m_materialBindingEpoch};
 }
 

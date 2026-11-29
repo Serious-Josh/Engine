@@ -88,19 +88,6 @@ void Editor::ValidateLightManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::LightEditPayloadBytes(const LightEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    // Light values are stored inline; only the strings and paths allocate.
-    return sizeof(SceneHistoryEntry) + sizeof(LightEdit) + edit.objectID.capacity() +
-        edit.session.sceneIdentity.capacity() + pathBytes(edit.session.projectIdentity) +
-        pathBytes(edit.session.scenePath);
-}
-
 bool Editor::CommitObjectLight(IDemoScene& scene, const SceneObjectMetadata& selection,
     const std::optional<LightComponent>& before, const std::optional<LightComponent>& after)
 {
@@ -139,8 +126,8 @@ bool Editor::CommitObjectLight(IDemoScene& scene, const SceneObjectMetadata& sel
 
     try
     {
-        auto command = std::make_unique<LightEdit>(LightEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = LightEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -408,7 +395,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     // Explain the renderer's actual treatment, so shadow ownership is never silent.
     if(light.type == LightType::Directional)
     {
-        const auto* shadowOwner = FindDirectionalShadowOwner(owner->m_runtime->GetFileScene().GetDocument());
+        const auto shadowOwner = owner->m_runtime->FindShadowOwner();
 
         if(!light.enabled)
         {

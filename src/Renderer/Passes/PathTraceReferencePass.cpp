@@ -2908,6 +2908,7 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     const ComputePipeline& pipeline,
     D3D12_GPU_VIRTUAL_ADDRESS restirPtConstantsAddress,
     D3D12_GPU_VIRTUAL_ADDRESS restirPtTransformsAddress,
+    D3D12_GPU_VIRTUAL_ADDRESS restirPtGeometryChangesAddress,
     bool extract,
     bool rawDiffuseHitDistance,
     const ComputePipeline* spatialPairs,
@@ -2928,7 +2929,7 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     const bool extractionReady = !extract || (m_diffuseTexture.GetResource() && m_specularTexture.GetResource());
 
     if(!m_initialized || !commandList || width != m_width || height != m_height || !extractionReady ||
-        restirPtConstantsAddress == 0 || restirPtTransformsAddress == 0)
+        restirPtConstantsAddress == 0 || restirPtTransformsAddress == 0 || restirPtGeometryChangesAddress == 0)
     {
         return;
     }
@@ -2962,6 +2963,8 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
         commandList->SetComputeRootConstantBufferView(6, restirPtConstantsAddress);
         // M5.1-4: the per-instance transforms (t1); the caller always provides at least one record.
         commandList->SetComputeRootShaderResourceView(7, restirPtTransformsAddress);
+        // ECS phase 9 (9b-2): the geometry-change bits (t3); the transforms when there are none (never read then).
+        commandList->SetComputeRootShaderResourceView(8, restirPtGeometryChangesAddress);
     };
     // One thread per pixel in 8 x 8 groups (RESTIR_PT_GROUP_SIZE).
     const UINT groupsX = (width + 7u) / 8u;

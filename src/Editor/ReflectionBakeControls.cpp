@@ -173,7 +173,18 @@ void Editor::PollAcousticJobs(IDemoScene& scene, const ProjectPaths& paths, cons
         m_reflectionBakeRecollectNext = now + StatusRecollectInterval;
     }
 
-    m_reflectionBakeStatus.Refresh(owner->m_runtime->GetFileScene().GetDocument(), MakeReflectionBakeHost(*owner, scene, paths, registry),
+    // ECS phase 8: a scene without Probe Volumes has no bake status to show, so it never extracts the whole scene for one.
+    bool volumes = false;
+    owner->m_runtime->ForEachAuthored(&SceneObjectDocument::probeVolume, "reflection bake status",
+        [&](const std::string&, const ProbeVolumeComponent&) { volumes = true; return false; });
+
+    if(!volumes)
+    {
+        m_reflectionBakeStatus.Invalidate();
+        return;
+    }
+
+    m_reflectionBakeStatus.Refresh((*owner->m_runtime->GetLiveDocument()), MakeReflectionBakeHost(*owner, scene, paths, registry),
         recollect);
 }
 
@@ -268,7 +279,7 @@ void Editor::StartBakeAll(IDemoScene& scene, bool force)
 
     std::vector<std::string> volumes;
 
-    for(const SceneObjectDocument& object : owner->m_runtime->GetFileScene().GetDocument().objects)
+    for(const SceneObjectDocument& object : owner->m_runtime->GetLiveDocument()->objects)
     {
         if(object.probeVolume && object.probeVolume->enabled)
         {
@@ -391,7 +402,8 @@ void Editor::PollReflectionBake(IDemoScene& scene, const ProjectPaths& paths, co
             }
             else
             {
-                const SceneDocument& document = owner->m_runtime->GetFileScene().GetDocument();
+                const auto liveDocument = owner->m_runtime->GetLiveDocument();
+                const SceneDocument& document = *liveDocument;
                 const SceneObjectDocument* object = FindObject(document, volume.objectID);
 
                 if(!object || !object->probeVolume)
@@ -457,7 +469,8 @@ void Editor::BeginBakeVolume(IDemoScene& scene, FileBackedDemoScene& owner, cons
     }
 
     ReflectionBakeVolume& volume = *run.current;
-    const SceneDocument& document = owner.m_runtime->GetFileScene().GetDocument();
+    const auto liveDocument = owner.m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
     const SceneObjectDocument* object = FindObject(document, volume.objectID);
 
     if(!object || !object->probeVolume)
@@ -899,8 +912,9 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
 {
     const ProbeVolumeComponent& volume = *object.probeVolume;
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner && owner->m_runtime && owner->m_runtime->GetFileScene().HasDocument() ?
-        &owner->m_runtime->GetFileScene().GetDocument() : nullptr;
+    // ECS phase 8 (8i-2): drawn every frame, so layer names come from the registry (no document).
+    const FileSceneRuntime* runtime = owner && owner->m_runtime && owner->m_runtime->GetFileScene().HasDocument() ?
+        owner->m_runtime.get() : nullptr;
     ImGui::SeparatorText("Baked Reflections");
 
     const ReflectionBakeStatus::Cache::Entry* entry = m_reflectionBakeStatus.Find(object.id);
@@ -972,7 +986,17 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
                     continue;
                 }
 
-                const std::string name = document ? LayerName(layer.required, *document) : layer.required.sourceObjectId;
+                std::string name = layer.required.sourceObjectId;
+
+                if(layer.required.kind == BakedReflectionsAssets::LayerKind::Reverb)
+                {
+                    name = "Listener reverb";
+                }
+                else if(runtime)
+                {
+                    const std::string authored = runtime->GetAuthoredName(layer.required.sourceObjectId);
+                    name = "Static source: " + (authored.empty() ? layer.required.sourceObjectId : authored);
+                }
                 ImGui::BulletText("%s: %s", name.c_str(), ReflectionBakes::ToString(layer.reason));
                 ++shown;
             }

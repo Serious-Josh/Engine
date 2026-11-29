@@ -1,0 +1,57 @@
+{
+    "base_color": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "base_diffuse_roughness": 0.0,
+    "base_metalness": 1.0,
+    "base_weight": 1.0,
+    "coatNormal": "smooth",
+    "coat_color": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "coat_darkening": 1.0,
+    "coat_ior": 1.600000023841858,
+    "coat_roughness": 0.0,
+    "coat_weight": 0.0,
+    "fuzz_color": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "fuzz_roughness": 0.5,
+    "fuzz_weight": 0.0,
+    "heightBias": 0.0,
+    "heightScale": 0.0,
+    "parallaxSilhouette": true,
+    "pathTracedAODiffuse": 0.0,
+    "pathTracedAOSpecularWeight": 0.0,
+    "preferARM": true,
+    "schemaVersion": 2,
+    "specularAnisotropyRotationDegrees": 0.0,
+    "specular_color": [
+        1.0,
+        1.0,
+        1.0
+    ],
+    "specular_ior": 1.5,
+    "specular_roughness": 0.10000000149011612,
+    "specular_roughness_anisotropy": 0.0,
+    "specular_weight": 1.0,
+    "surfaceDetailMode": "normalOnly",
+    "textures": {
+        "ao": null,
+        "arm": null,
+        "baseColor": null,
+        "height": null,
+        "metallic": null,
+        "normal": null,
+        "roughness": null
+    },
+    "thin_film_ior": 1.399999976158142,
+    "thin_film_thickness": 0.5,
+    "thin_film_weight": 0.0
+}

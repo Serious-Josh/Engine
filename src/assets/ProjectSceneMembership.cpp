@@ -5,12 +5,16 @@
 #include "Scene/SceneDocumentCache.h"
 #include "Scene/SceneFileCreation.h"
 #include "Scene/SceneSerializer.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Scene/SceneDocumentAdapter.h"
 #include "assets/AssetReconciliationTransaction.h"
 #include "assets/AssetRegistrySerializer.h"
 #include "assets/ProjectAssetRegistry.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -629,6 +633,82 @@ bool SaveLocalAsNew(const ProjectPaths& paths, ProjectAssetRegistry& registry, c
             "share its World membership. Use Duplicate Local Level in the Asset Browser.");
         CommitIndependentLocal(paths, registry, snapshot, snapshot.name, destination, result);
     });
+}
+
+bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
+    std::vector<std::string>& problems)
+{
+    struct CachedHeader
+    {
+        std::uintmax_t size = 0;
+        std::filesystem::file_time_type writeTime;
+        SceneInfo info;
+    };
+    static std::mutex cacheMutex;
+    static std::map<std::filesystem::path, CachedHeader> cache;
+    const std::lock_guard lock(cacheMutex);
+    scenes.clear();
+
+    for(const auto& record : registry.GetAssets(AssetType::Scene))
+    {
+        try
+        {
+            const auto path = paths.GetRoot() / record.relativePath;
+            std::error_code stampError;
+            const auto size = std::filesystem::file_size(path, stampError);
+            const auto writeTime = stampError ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(path, stampError);
+            const auto cached = cache.find(path);
+
+            if(!stampError && cached != cache.end() && cached->second.size == size && cached->second.writeTime == writeTime &&
+                cached->second.info.id == record.id && cached->second.info.relativePath == record.relativePath)
+            {
+                scenes.push_back(cached->second.info);
+                continue;
+            }
+
+            std::string bytes;
+            std::string error;
+            Require(AssetReconciliationTransaction::ReadExisting(paths, record.relativePath, bytes, error),
+                "Cannot read " + UTF8(record.relativePath) + ": " + error);
+            SceneDocument header;
+            Require(ParseSceneHeader(bytes, header, &error), UTF8(record.relativePath) + " is not a valid scene: " + error);
+            Require(header.id == record.id.ToString(), UTF8(record.relativePath) + " no longer has the identity " +
+                record.id.ToString() + " its registry record names.");
+            SceneInfo info{record.id, record.relativePath, header.kind, header.name, header.owningWorld, header.members,
+                ResolveSceneEnvironment(header, nullptr)};
+
+#ifndef NDEBUG
+            // ECS phase 8 Debug compare: the header equals a whole parse's scene-level fields (scenes up to 4 MB, so the check
+            // stays cheap).
+            if(SceneEcsShadow::CheckEnabled() && bytes.size() <= 4u * 1024u * 1024u)
+            {
+                SceneDocument whole;
+                std::string wholeError;
+                const bool parsed = ParseSceneDocument(bytes, whole, &wholeError);
+                whole.objects.clear();
+
+                if(!parsed || !SceneDocumentsEqual(whole, header))
+                {
+                    SceneEcsShadow::ReportFailure("ReadSceneHeaders", UTF8(record.relativePath) +
+                        ": the header differs from a whole parse's scene-level fields");
+                }
+            }
+#endif
+
+            if(!stampError)
+            {
+                cache.insert_or_assign(path, CachedHeader{size, writeTime, info});
+            }
+
+            scenes.push_back(std::move(info));
+        }
+        catch(const std::exception& exception)
+        {
+            problems.push_back(exception.what());
+        }
+    }
+
+    return problems.empty();
 }
 
 bool ReadScenes(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,

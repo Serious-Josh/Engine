@@ -134,7 +134,7 @@ void Engine::ProcessViewportMaterialAssignment(IDemoScene& scene)
             return;
         }
         const auto target = owner->GetObjectMetadata(pending.request.selection.objectID);
-        const auto* mesh = target ? scene.GetScene().GetRenderObjects()[target->runtimeIndex].mesh : nullptr;
+        const auto* mesh = target ? scene.GetScene().GetSlots().GetMesh(target->runtimeIndex) : nullptr;
         const auto& expected = pending.request.selection;
         if(!mesh || mesh->GetMetadata() != pending.request.layout || target->sceneID != expected.sceneID ||
             target->structureRevision != expected.structureRevision || target->bindingRevision != expected.bindingRevision ||
@@ -204,7 +204,7 @@ bool Engine::BeginIncrementalMaterialAssignment(const MaterialAssignmentRequest&
 
     const auto target = owner->GetObjectMetadata(request.selection.objectID);
 
-    if(!target || !owner->GetScene().GetRenderObjects()[target->runtimeIndex].mesh)
+    if(!target || !owner->GetScene().GetSlots().GetMesh(target->runtimeIndex))
     {
         return false; // Pending objects keep their existing authored-only path.
     }

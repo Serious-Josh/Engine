@@ -65,13 +65,13 @@ bool LoadProjectEnvironment(Renderer& renderer, const std::filesystem::path& roo
 float Engine::ActiveEnvironmentRadianceScale() const
 {
     const auto* scene=m_demoSceneManager.TryGetActiveScene();
-    return EnvironmentRadianceMultiplier(scene ? scene->GetScene().GetLightingSettings() : SceneLightingSettings{});
+    return EnvironmentRadianceMultiplier(scene ? scene->GetViewSettings().GetLightingSettings() : SceneLightingSettings{});
 }
 // Physical sky S4: the active scene's HDRI rotation (its effective Sky group), applied when the HDRI is resampled into the sky.
 float Engine::ActiveEnvironmentRotationDegrees() const
 {
     const auto* scene=m_demoSceneManager.TryGetActiveScene();
-    return scene ? scene->GetScene().GetLightingSettings().environmentRotationDegrees : 0.0f;
+    return scene ? scene->GetViewSettings().GetLightingSettings().environmentRotationDegrees : 0.0f;
 }
 
 bool Engine::ActiveSceneUsesSkyHdri() const
@@ -254,7 +254,7 @@ bool Engine::AssignSceneEnvironment(size_t index,std::string& error)
     }
     if(scene->IsArchiveActivation() || m_startup.mode!=EngineStartup::Mode::Editor) { error="Packaged HDRI assignments are immutable."; return false; }
     // W3: an inherited sky belongs to the World (or the Engine defaults); it is assigned here only after enabling the Sky override.
-    if(const auto* document=scene->GetSceneDocument(); document && document->kind==SceneKind::Local && !document->environmentOverrides.sky)
+    if(const auto document=scene->GetSceneSettings(); document && document->kind==SceneKind::Local && !document->environmentOverrides.sky)
     {
         error="The sky is inherited. Enable the Sky override (Environment, Local Level) to assign this Local Level's own HDRI.";
         return false;
@@ -275,27 +275,27 @@ bool Engine::AssignSceneEnvironment(size_t index,std::string& error)
             if(!record) throw std::runtime_error("HDRI import did not retain a stable project identity.");
             reference=record->id.ToReference();
         }
-        const auto previous=scene->GetScene().GetEnvironmentReference();
-        scene->GetScene().SetEnvironmentReference(reference);
+        const auto previous=scene->GetViewSettings().GetEnvironmentReference();
+        scene->GetViewSettings().SetEnvironmentReference(reference);
 
         // Physical sky S0: choosing an HDRI (or Neutral, or None) here returns the sky type to the one the choice derives (an
         // HDRI or None: Hdri; Neutral: Neutral), so the choice is what renders. The HDRI combo stays the place to pick an HDRI
         // until Level > Sky gains its HDRI section (S4). The sky type is the document's (the Sky window's edits are), and the
         // stored physical sky is kept.
-        const SceneDocument* document = scene->GetSceneDocument();
+        const auto document = scene->GetSceneSettings();
         const SceneSky before = document ? SceneSky{document->skyType, document->physicalSky} : SceneSky{};
         const SceneSky after{std::nullopt, before.physical};
         const bool skyChanged = document && !(before == after);
 
         if(skyChanged && !scene->SetSceneSky(before, after, &error))
         {
-            scene->GetScene().SetEnvironmentReference(previous);
+            scene->GetViewSettings().SetEnvironmentReference(previous);
             return false;
         }
 
         if(!ApplySceneEnvironment(error))
         {
-            scene->GetScene().SetEnvironmentReference(previous);
+            scene->GetViewSettings().SetEnvironmentReference(previous);
 
             if(skyChanged)
             {

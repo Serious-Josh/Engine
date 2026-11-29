@@ -102,6 +102,16 @@ Engine::SceneSaveResult Engine::SaveEditorScene(FileBackedDemoScene& scene, bool
         return SceneSaveResult::Failed;
     }
 
+    // ECS phase 9 (9h-6): a built-in scene's materials and meshes live in the Editor's asset root, not a project, so it is never
+    // saved (a copy in a project would reference assets the project does not have).
+    if(scene.IsBuiltin())
+    {
+        m_sceneOperationError = "Built-in scenes (Sphere Grid, Mirror Test) cannot be saved; their assets ship with the Editor. "
+            "Create or open a project scene to save your work.";
+        m_editor.ReportLifecycleMessage(m_sceneOperationError);
+        return SceneSaveResult::Failed;
+    }
+
     // W5: a composite World is saved as its source documents (Save = Save All), never as a scene of its own; Save As is refused
     // before any dialog could open.
     if(scene.GetCompositeWorld())
@@ -124,7 +134,7 @@ Engine::SceneSaveResult Engine::SaveEditorScene(FileBackedDemoScene& scene, bool
 
     if(saveAsNewAsset)
     {
-        const auto* document = scene.GetSceneDocument();
+        const auto document = scene.GetSceneSettings();
 
         if(!document || document->kind == SceneKind::World)
         {

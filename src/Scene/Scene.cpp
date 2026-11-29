@@ -1,14 +1,19 @@
 #include "Scene.h"
+#include <atomic>
 
 #include "Scene/SceneHierarchyTransforms.h"
+#include "Scene/SceneEcsShadow.h"
+#include "Core/Log.h"
 
+#include <cassert>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <unordered_map>
 
-RenderObjectID Scene::AddRenderObject(const RenderObject& object)
+RenderObjectID Scene::AddRenderObject(const RenderSlotValue& object)
 {
     // Structural mutation invalidates the entire temporary registration and any
     // installed hierarchy; the owner must install a new topology for the new slots.
@@ -19,17 +24,14 @@ RenderObjectID Scene::AddRenderObject(const RenderObject& object)
         PreparePresentationCommit();
         CommitPresentation({}, false);
     }
-    const RenderObjectID id = m_renderObjects.size();
-
-    m_renderObjects.push_back(object);
-    m_renderObjects.back().previousTransform = object.transform;
-    m_renderObjects.back().presentationPose.reset();
-    m_renderObjects.back().previousPresentedModel.reset();
-    m_renderObjects.back().presentationDirty = false;
-    m_renderObjects.back().hierarchyWorld.reset();
-    m_renderObjects.back().previousHierarchyWorld.reset();
-
-    m_transformDirty.push_back(false);
+    const RenderObjectID id = m_slots.Count();
+    // The table takes the binding and the authored local; history equals the local, with no presentation.
+    RenderSlotValue value = object;
+    m_slots.Add(value);
+#ifndef NDEBUG
+    m_bindingMirror.push_back(object.binding);
+#endif
+    ResetBindingJournal();
 
     ++m_structureRevision;
 
@@ -39,36 +41,28 @@ RenderObjectID Scene::AddRenderObject(const RenderObject& object)
 void Scene::ClearRenderObjects()
 {
     m_physicsPresentationActive = false;
-    m_changedPresentationTransforms.clear();
-    m_renderObjects.clear();
-    m_changedTransforms.clear();
-    m_transformDirty.clear();
+    m_slots.Clear();
+#ifndef NDEBUG
+    m_bindingMirror.clear();
+#endif
+    ResetBindingJournal();
     m_hierarchy = {};
 
     ++m_structureRevision;
 }
 
-void Scene::ReplaceRenderObjects(std::vector<RenderObject> objects)
+void Scene::ReplaceRenderObjects(std::vector<RenderSlotValue> objects)
 {
     // A flat replacement cannot fail.
     ReplaceRenderObjects(std::move(objects), SceneHierarchyTopology{}, nullptr);
 }
 
-bool Scene::ReplaceRenderObjects(std::vector<RenderObject> objects, SceneHierarchyTopology topology,
+bool Scene::ReplaceRenderObjects(std::vector<RenderSlotValue> objects, SceneHierarchyTopology topology,
     std::string* error)
 {
-    for(auto& object : objects)
-    {
-        object.previousTransform = object.transform;
-        object.presentationPose.reset();
-        object.previousPresentedModel.reset();
-        object.presentationDirty = false;
-        object.hierarchyWorld.reset();
-        object.previousHierarchyWorld.reset();
-    }
-
     // Validate and evaluate the candidate hierarchy against the incoming objects before any
-    // committed state changes. An empty topology means the replacement is flat.
+    // committed state changes. An empty topology means the replacement is flat. New slots start with no carried-over world; a
+    // copied donor object never keeps another slot's presentation.
     const size_t count = objects.size();
     const bool flat = topology.parentSlots.empty() && topology.parentBeforeChild.empty();
     std::vector<bool> hasChildren;
@@ -84,27 +78,43 @@ bool Scene::ReplaceRenderObjects(std::vector<RenderObject> objects, SceneHierarc
 
     if(hasEdges)
     {
+        std::vector<Transform> locals;
+        locals.reserve(count);
+
+        for(const RenderSlotValue& object : objects)
+        {
+            locals.push_back(object.transform);
+        }
+
         worlds.resize(count);
         overrides.assign(count, nullptr);
         HierarchyInputs authored;
         authored.useCommittedPoses = false;
 
-        if(!EvaluateHierarchy(objects, topology, hasChildren, authored, worlds, error))
+        if(!EvaluateHierarchy(HierarchySource{locals, {}, {}}, topology, hasChildren, authored, worlds, error))
         {
             return false;
         }
     }
 
-    std::vector<bool> dirty(count, false);
-    std::vector<RenderObjectID> changed;
-    changed.reserve(hasEdges ? count : 0);
+#ifndef NDEBUG
+    std::vector<RenderSlotBinding> mirror;
+    mirror.reserve(count);
 
-    // Commit point. New slots start with no carried-over world; a copied donor object never
-    // keeps another slot's presentation. Only swaps and allocation-free copies follow.
-    m_renderObjects.swap(objects);
-    m_transformDirty.swap(dirty);
-    m_changedTransforms.swap(changed);
-    m_changedPresentationTransforms.clear();
+    for(const RenderSlotValue& object : objects)
+    {
+        mirror.push_back(object.binding);
+    }
+#endif
+
+    // The table's commit: its allocations precede its first change, so a failure changes nothing. It takes the bindings out of
+    // `objects`, makes every slot live and reserves the hierarchy commit's changed transforms. Only swaps and allocation-free
+    // copies follow.
+    m_slots.Replace(objects, hasEdges ? count : 0);
+#ifndef NDEBUG
+    m_bindingMirror.swap(mirror);
+#endif
+    ResetBindingJournal();
     m_physicsPresentationActive = false;
     ++m_structureRevision;
 
@@ -126,23 +136,36 @@ void Scene::SetRenderObjectTransform(
     RenderObjectID id,
     const Transform& transform)
 {
-    if (id >= m_renderObjects.size())
+    if (id >= m_slots.Count())
     {
         return;
     }
 
     // Validate composition before changing authored scale while a pose is active.
     // A failed edit preserves both authored and presented state.
-    if (m_renderObjects[id].presentationPose)
+    if (m_slots.m_poses[id])
     {
         try
         {
-            Physics::ComposeRuntimeModelMatrix(*m_renderObjects[id].presentationPose, transform.scale);
+            Physics::ComposeRuntimeModelMatrix(*m_slots.m_poses[id], transform.scale);
         }
         catch (const std::exception&)
         {
             return;
         }
+    }
+
+    // ECS phase 5: the transform system evaluates the moved subtree; this setter keeps marking the slot even when unchanged.
+    if (m_transformHook)
+    {
+        const RenderObjectTransformUpdate update{id, transform};
+
+        if (m_transformHook->SetLocalTransforms(*this, {&update, 1}))
+        {
+            MarkTransformDirty(id);
+        }
+
+        return;
     }
 
     // Every descendant world is evaluated against the candidate local before it is accepted.
@@ -158,7 +181,7 @@ void Scene::SetRenderObjectTransform(
         }
     }
 
-    m_renderObjects[id].transform = transform;
+    WriteLocal(id, transform);
     MarkTransformDirty(id);
 
     if (HasHierarchy())
@@ -176,16 +199,16 @@ bool Scene::SetRenderObjectTransforms(std::span<const RenderObjectTransformUpdat
     for(size_t index = 0; index < updates.size(); ++index)
     {
         const auto& update = updates[index];
-        if(update.id >= m_renderObjects.size() || !finite(update.transform.position) ||
+        if(update.id >= m_slots.Count() || !finite(update.transform.position) ||
             !finite(update.transform.rotation) || !finite(update.transform.scale))
         {
             return false;
         }
-        if (m_renderObjects[update.id].presentationPose)
+        if (m_slots.m_poses[update.id])
         {
             try
             {
-                Physics::ComposeRuntimeModelMatrix(*m_renderObjects[update.id].presentationPose, update.transform.scale);
+                Physics::ComposeRuntimeModelMatrix(*m_slots.m_poses[update.id], update.transform.scale);
             }
             catch (const std::exception&)
             {
@@ -197,7 +220,12 @@ bool Scene::SetRenderObjectTransforms(std::span<const RenderObjectTransformUpdat
             if(updates[previous].id == update.id) return false;
         }
     }
-    m_changedTransforms.reserve(m_changedTransforms.size() + updates.size());
+    m_slots.m_changedTransforms.reserve(m_slots.m_changedTransforms.size() + updates.size());
+
+    if(m_transformHook)
+    {
+        return m_transformHook->SetLocalTransforms(*this, updates);
+    }
 
     if(!HasHierarchy())
     {
@@ -229,62 +257,49 @@ bool Scene::SetRenderObjectTransforms(std::span<const RenderObjectTransformUpdat
 
     for(const auto& update : updates)
     {
-        auto& local = m_renderObjects[update.id].transform;
-
-        if(std::memcmp(&local, &update.transform, sizeof(Transform)) != 0)
-        {
-            local = update.transform;
-            MarkTransformDirty(update.id);
-        }
+        AssignLocalTransform(update.id, update.transform);
     }
 
     CommitHierarchyWorlds(false);
     return true;
 }
 
-const std::vector<RenderObjectID>& Scene::GetChangedTransforms() const
-{
-    return m_changedTransforms;
-}
-
 void Scene::ClearChangedTransforms()
 {
-    // Called only after a successful render. Deferred frames never advance this history.
-    for (auto& object : m_renderObjects)
+#ifndef NDEBUG
+    if(SceneEcsShadow::CheckEnabled())
     {
-        object.presentationDirty = false;
+        std::string bindingError;
 
-        // Hierarchy history advances only here, once per successful render.
-        if (object.hierarchyWorld)
+        if(!CheckSlotBindings(&bindingError))
         {
-            object.previousHierarchyWorld = object.hierarchyWorld;
-        }
-        else
-        {
-            object.previousHierarchyWorld.reset();
-        }
-
-        if (object.previousPresentedModel)
-        {
-            if (object.presentationPose || object.runtimeLocal)
-            {
-                object.previousPresentedModel = object.GetPresentationTransform().currentModel;
-            }
-            else
-            {
-                object.previousPresentedModel.reset();
-            }
+            Log::Error("ECS binding check: " + bindingError);
+            MirrorAllBindings();
         }
     }
-    m_changedPresentationTransforms.clear();
-    for (RenderObjectID id : m_changedTransforms)
+#endif
+
+    // Called only after a successful render. Deferred frames never advance this history. ECS phase 9 (9h-5): the advance is the
+    // table's (RenderSlotTable::AdvanceHistory), which also clears the change lists.
+    m_slots.AdvanceHistory();
+
+#ifndef NDEBUG
+    if(SceneEcsShadow::CheckEnabled())
     {
-        m_renderObjects[id].previousTransform = m_renderObjects[id].transform;
+        std::string tableError;
 
-        m_transformDirty[id] = false;
+        // Counted with the ECS mismatches (the exit summary), so a gate run fails on it.
+        if(!CheckSlotTable(&tableError))
+        {
+            SceneEcsShadow::ReportFailure("the slot table check", tableError);
+        }
     }
+#endif
 
-    m_changedTransforms.clear();
+    if(m_transformHook)
+    {
+        m_transformHook->HistoryAdvanced(*this);
+    }
 }
 
 bool Scene::SetRuntimeLocalTransform(RenderObjectID id, const std::optional<Transform>& local, std::string* error)
@@ -299,29 +314,32 @@ bool Scene::SetRuntimeLocalTransform(RenderObjectID id, const std::optional<Tran
         return false;
     };
 
-    if (id >= m_renderObjects.size())
+    if (id >= m_slots.Count())
     {
         return fail("Runtime transform target is not part of the scene.");
     }
 
-    RenderObject& object = m_renderObjects[id];
-
-    if (object.presentationPose)
+    if (m_slots.m_poses[id])
     {
         return fail("A physics-driven object's transform belongs to the simulation.");
     }
 
+    if (m_transformHook)
+    {
+        return m_transformHook->SetRuntimeLocal(*this, id, local, error);
+    }
+
     // Prove the rendered hierarchy with the candidate before changing committed state.
     std::vector<Matrix4> worlds;
-    const std::optional<Transform> previous = object.runtimeLocal;
+    const std::optional<Transform> previous = m_slots.m_runtimeLocals[id];
 
     if (HasHierarchy())
     {
-        worlds.resize(m_renderObjects.size());
-        object.runtimeLocal = local;
-        const bool valid = EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren, HierarchyInputs{},
+        worlds.resize(m_slots.Count());
+        m_slots.m_runtimeLocals[id] = local;
+        const bool valid = EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, HierarchyInputs{},
             worlds, error);
-        object.runtimeLocal = previous;
+        m_slots.m_runtimeLocals[id] = previous;
 
         if (!valid)
         {
@@ -329,24 +347,8 @@ bool Scene::SetRuntimeLocalTransform(RenderObjectID id, const std::optional<Tran
         }
     }
 
-    m_changedPresentationTransforms.reserve(m_renderObjects.size());
-    const auto before = object.GetPresentationTransform();
-
-    // Continue motion history from the presented model, as accepted physics poses do.
-    if (!object.previousPresentedModel)
-    {
-        object.previousPresentedModel = before.previousModel;
-    }
-
-    object.runtimeLocal = local;
-    const auto after = object.GetPresentationTransform();
-
-    if (std::memcmp(before.currentModel.m, after.currentModel.m, sizeof(before.currentModel.m)) != 0 &&
-        !object.presentationDirty)
-    {
-        object.presentationDirty = true;
-        m_changedPresentationTransforms.push_back(id);
-    }
+    m_slots.m_changedPresentation.reserve(m_slots.Count());
+    ApplyRuntimeLocal(id, local);
 
     if (HasHierarchy())
     {
@@ -359,41 +361,41 @@ bool Scene::SetRuntimeLocalTransform(RenderObjectID id, const std::optional<Tran
 
 const std::optional<Transform>& Scene::GetRuntimeLocalTransform(RenderObjectID id) const
 {
-    return m_renderObjects.at(id).runtimeLocal;
+    return m_slots.m_runtimeLocals.at(id);
 }
 
 void Scene::ClearRuntimeLocalTransforms() noexcept
 {
+    if (m_transformHook)
+    {
+        m_transformHook->ClearRuntimeLocals(*this);
+        return;
+    }
+
     bool cleared = false;
 
-    for (RenderObjectID id = 0; id < m_renderObjects.size(); ++id)
+    for (RenderObjectID id = 0; id < m_slots.Count(); ++id)
     {
-        RenderObject& object = m_renderObjects[id];
 
-        if (!object.runtimeLocal)
+        if (!m_slots.m_runtimeLocals[id])
         {
             continue;
         }
 
-        const auto before = object.GetPresentationTransform();
+        const auto before = m_slots.GetPresentationTransform(id);
 
-        if (!object.previousPresentedModel)
+        if (!m_slots.m_previousPresented[id])
         {
-            object.previousPresentedModel = before.previousModel;
+            WritePreviousPresented(id, before.previousModel);
         }
 
-        object.runtimeLocal.reset();
+        WriteRuntimeLocal(id, std::nullopt);
         cleared = true;
-
-        if (!object.presentationDirty && m_changedPresentationTransforms.size() < m_changedPresentationTransforms.capacity())
-        {
-            object.presentationDirty = true;
-            m_changedPresentationTransforms.push_back(id);
-        }
+        m_slots.MarkPresentationDirtyWithinCapacity(id);
     }
 
     // Authored local worlds were validated on every edit, so this evaluation cannot fail.
-    if (cleared && HasHierarchy() && EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren,
+    if (cleared && HasHierarchy() && EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren,
         HierarchyInputs{}, m_hierarchyWorlds, nullptr))
     {
         CommitHierarchyWorlds(false);
@@ -402,7 +404,12 @@ void Scene::ClearRuntimeLocalTransforms() noexcept
 
 bool Scene::PreparePresentationCommit(std::span<const std::optional<Physics::Pose>> poses)
 {
-    m_changedPresentationTransforms.reserve(m_renderObjects.size());
+    m_slots.m_changedPresentation.reserve(m_slots.Count());
+
+    if (m_transformHook)
+    {
+        return m_transformHook->PreparePresentation(*this, poses);
+    }
 
     if (!HasHierarchy())
     {
@@ -413,37 +420,31 @@ bool Scene::PreparePresentationCommit(std::span<const std::optional<Physics::Pos
     HierarchyInputs inputs;
     inputs.poses = poses;
     inputs.useCommittedPoses = false;
-    return EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren, inputs, m_hierarchyWorlds, nullptr);
+    return EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, inputs, m_hierarchyWorlds, nullptr);
 }
 
 void Scene::CommitPresentation(std::span<const std::optional<Physics::Pose>> poses, bool active) noexcept
 {
-    for (RenderObjectID index = 0; index < m_renderObjects.size(); ++index)
+    if (m_transformHook)
     {
-        auto& object = m_renderObjects[index];
-        const auto before = object.GetPresentationTransform();
-        const auto pose = poses.empty() ? std::optional<Physics::Pose>{} : poses[index];
-        if (pose || object.presentationPose)
+        m_transformHook->CommitPresentation(*this, poses, active);
+        m_physicsPresentationActive = active;
+        return;
+    }
+
+    for (RenderObjectID index = 0; index < m_slots.Count(); ++index)
+    {
+        // ECS phase 8 (8j): a runtime slot is presented by Game Play (FileSceneRuntime::PresentRuntimeSlot).
+        if (!IsRuntimeSlot(index))
         {
-            if (!object.previousPresentedModel)
-            {
-                object.previousPresentedModel = before.previousModel;
-            }
-        }
-        object.presentationPose = pose;
-        const auto after = object.GetPresentationTransform();
-        const bool modelChanged = std::memcmp(before.currentModel.m, after.currentModel.m, sizeof(before.currentModel.m)) != 0;
-        if (modelChanged && !object.presentationDirty)
-        {
-            object.presentationDirty = true;
-            m_changedPresentationTransforms.push_back(index);
+            ApplyPresentationPose(index, poses.empty() ? std::optional<Physics::Pose>{} : poses[index]);
         }
     }
     m_physicsPresentationActive = active;
 
     // Descendants follow the newly accepted root presentation. Preparation proved this
     // evaluation; authored worlds stay valid by construction when poses are cleared.
-    const bool descendantsValid = HasHierarchy() && EvaluateHierarchy(m_renderObjects, m_hierarchy,
+    const bool descendantsValid = HasHierarchy() && EvaluateHierarchy(CommittedSource(), m_hierarchy,
         m_hierarchyHasChildren, HierarchyInputs{}, m_hierarchyWorlds, nullptr);
 
     if (descendantsValid)
@@ -457,52 +458,211 @@ uint64_t Scene::GetStructureRevision() const
     return m_structureRevision;
 }
 
-std::vector<RenderObject>& Scene::GetRenderObjects()
+void Scene::SetSlotBinding(RenderObjectID slot, RenderSlotBinding binding)
 {
-    return m_renderObjects;
+    m_slots.m_bindings[slot] = std::move(binding);
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot] = m_slots.m_bindings[slot];
+#endif
 }
 
-const std::vector<RenderObject>& Scene::GetRenderObjects() const
+void Scene::SetSlotMesh(RenderObjectID slot, Mesh* mesh)
 {
-    return m_renderObjects;
+    m_slots.m_bindings[slot].mesh = mesh;
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot].mesh = mesh;
+#endif
 }
 
-Camera& Scene::GetCamera()
+void Scene::SetSlotMaterial(RenderObjectID slot, Material* material)
 {
-    return m_camera;
+    m_slots.m_bindings[slot].material = material;
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot].material = material;
+#endif
 }
 
-const Camera& Scene::GetCamera() const
+void Scene::SetSlotMaterialsDeferred(RenderObjectID slot, bool deferred)
 {
-    return m_camera;
+    m_slots.m_bindings[slot].materialsDeferred = deferred;
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot].materialsDeferred = deferred;
+#endif
 }
 
-DirectionalLight& Scene::GetDirectionalLight()
+void Scene::SwapSlotMaterials(RenderObjectID slot, std::map<std::string, Material*>& materials)
 {
-    return m_directionalLight.value();
+    m_slots.m_bindings[slot].slotMaterials.swap(materials);
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot].slotMaterials = m_slots.m_bindings[slot].slotMaterials;
+#endif
 }
 
-const DirectionalLight& Scene::GetDirectionalLight() const
+void Scene::PlaceSlotObject(RenderObjectID slot, const RenderSlotValue& object)
 {
-    return m_directionalLight.value();
+    // The whole value, as a plain assignment (in-place create, slot reuse and their rollback).
+    RenderSlotValue value = object;
+    m_slots.Place(slot, value);
+    NoteBindingWrite(slot);
+#ifndef NDEBUG
+    m_bindingMirror[slot] = object.binding;
+#endif
 }
 
-bool Scene::HasRenderableMeshes() const noexcept
+void Scene::NoteBindingWrite(RenderObjectID slot) noexcept
 {
-    return std::any_of(m_renderObjects.begin(), m_renderObjects.end(), [](const RenderObject& object)
+    if(m_bindingJournal.empty())
     {
-        return object.mesh != nullptr;
-    });
+        m_bindingJournalFloor = ++m_bindingSequence;
+        return;
+    }
+
+    m_bindingJournal[m_bindingSequence % m_bindingJournal.size()] = slot;
+    ++m_bindingSequence;
+
+    if(m_bindingSequence - m_bindingJournalFloor > m_bindingJournal.size())
+    {
+        m_bindingJournalFloor = m_bindingSequence - m_bindingJournal.size();
+    }
+}
+
+void Scene::ResetBindingJournal() noexcept
+{
+    // A reader's sequence is at most the current one; past the floor, none is answered.
+    m_bindingJournalFloor = ++m_bindingSequence;
+}
+
+bool Scene::CollectBindingWrites(std::uint64_t since, std::vector<RenderObjectID>& slots) const
+{
+    slots.clear();
+
+    if(since < m_bindingJournalFloor || since > m_bindingSequence)
+    {
+        return false;
+    }
+
+    slots.reserve(static_cast<std::size_t>(m_bindingSequence - since));
+
+    for(std::uint64_t sequence = since; sequence < m_bindingSequence; ++sequence)
+    {
+        slots.push_back(m_bindingJournal[sequence % m_bindingJournal.size()]);
+    }
+
+    std::sort(slots.begin(), slots.end());
+    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+    return true;
+}
+
+void Scene::SetBindingJournalCapacityForTesting(std::size_t capacity)
+{
+    m_bindingJournal.assign(capacity, 0);
+    ResetBindingJournal();
+}
+
+bool Scene::CheckSlotBindings(std::string* error) const
+{
+#ifndef NDEBUG
+    if(m_bindingMirror.size() != m_slots.Count())
+    {
+        if(error)
+        {
+            *error = "slot count " + std::to_string(m_slots.Count()) + " but " + std::to_string(m_bindingMirror.size()) +
+                " written bindings";
+        }
+
+        return false;
+    }
+
+    for(std::size_t slot = 0; slot < m_slots.Count(); ++slot)
+    {
+        if(!(m_slots.m_bindings[slot] == m_bindingMirror[slot]))
+        {
+            if(error)
+            {
+                *error = "slot " + std::to_string(slot) + "'s binding was written outside the Scene binding API";
+            }
+
+            return false;
+        }
+    }
+#else
+    (void)error;
+#endif
+
+    return true;
+}
+
+#ifndef NDEBUG
+void Scene::MirrorAllBindings()
+{
+    m_bindingMirror.assign(m_slots.m_bindings.begin(), m_slots.m_bindings.end());
+}
+#endif
+
+void Scene::ResetSlotStates(std::size_t count)
+{
+    m_slots.ResetStates(count);
+}
+
+std::optional<RenderObjectID> Scene::TakeRuntimeSlot()
+{
+    // Sized before the slot is taken, so a failed allocation leaves every slot as it was.
+    m_slots.ResizeRuntimeSlots();
+    const std::optional<RenderObjectID> slot = TakeFreeSlot();
+
+    if(slot)
+    {
+        m_slots.MarkRuntime(*slot);
+    }
+
+    return slot;
+}
+
+void Scene::TombstoneSlot(RenderObjectID id, std::uint64_t fence) noexcept
+{
+    // Inert: nothing draws, traces or casts from it. Its last presented world stays as history, as for a detached object. The
+    // table clears its binding and presentation, records the fence and ends a runtime slot.
+    if(!m_slots.Tombstone(id, fence))
+    {
+        return;
+    }
+
+    NoteBindingWrite(id);
+#ifndef NDEBUG
+    m_bindingMirror[id] = {};
+#endif
+
+    if(id < m_hierarchy.parentSlots.size())
+    {
+        m_hierarchy.parentSlots[id].reset();
+    }
+
+    MarkTransformDirty(id);
+}
+
+void Scene::RetireSlots(std::uint64_t completedFence) noexcept
+{
+    // ECS phase 9 (9e-7): only the tombstoned slots (in tombstone order; those still waiting stay).
+    m_slots.Retire(completedFence);
+}
+
+std::optional<RenderObjectID> Scene::TakeFreeSlot() noexcept
+{
+    // ECS phase 9 (9e-7): the lowest free slot (deterministic reuse), live from here.
+    return m_slots.TakeFree();
 }
 
 void Scene::MarkTransformDirty(RenderObjectID id) noexcept
 {
+    ++m_contentRevision;
+
     // Capacity for every slot is reserved before hierarchy commits, so this cannot allocate there.
-    if (!m_transformDirty[id])
-    {
-        m_transformDirty[id] = true;
-        m_changedTransforms.push_back(id);
-    }
+    m_slots.MarkTransformDirty(id);
 }
 
 bool Scene::ValidateHierarchyTopology(const SceneHierarchyTopology& topology, size_t count,
@@ -565,7 +725,7 @@ bool Scene::ValidateHierarchyTopology(const SceneHierarchyTopology& topology, si
     return true;
 }
 
-bool Scene::EvaluateHierarchy(std::span<const RenderObject> objects, const SceneHierarchyTopology& topology,
+bool Scene::EvaluateHierarchy(const HierarchySource& source, const SceneHierarchyTopology& topology,
     const std::vector<bool>& hasChildren, const HierarchyInputs& inputs, std::vector<Matrix4>& worlds,
     std::string* error) noexcept
 {
@@ -585,7 +745,7 @@ bool Scene::EvaluateHierarchy(std::span<const RenderObject> objects, const Scene
         return false;
     };
 
-    const size_t count = objects.size();
+    const size_t count = source.locals.size();
     const bool overridesMatch = !inputs.localOverrides || inputs.localOverrides->size() == count;
 
     if (topology.parentSlots.size() != count || topology.parentBeforeChild.size() != count ||
@@ -596,15 +756,15 @@ bool Scene::EvaluateHierarchy(std::span<const RenderObject> objects, const Scene
 
     for (const RenderObjectID slot : topology.parentBeforeChild)
     {
-        const RenderObject& object = objects[slot];
         const Transform* overrideLocal = inputs.localOverrides ? (*inputs.localOverrides)[slot] : nullptr;
-        const Transform* runtimeLocal = inputs.useRuntimeLocals && object.runtimeLocal ? &*object.runtimeLocal : nullptr;
-        const Transform& local = overrideLocal ? *overrideLocal : runtimeLocal ? *runtimeLocal : object.transform;
+        const Transform* runtimeLocal = inputs.useRuntimeLocals && !source.runtimeLocals.empty() && source.runtimeLocals[slot] ?
+            &*source.runtimeLocals[slot] : nullptr;
+        const Transform& local = overrideLocal ? *overrideLocal : runtimeLocal ? *runtimeLocal : source.locals[slot];
         std::optional<Physics::Pose> pose;
 
         if (inputs.useCommittedPoses)
         {
-            pose = object.presentationPose;
+            pose = source.poses.empty() ? std::nullopt : source.poses[slot];
         }
         else if (!inputs.poses.empty())
         {
@@ -634,6 +794,18 @@ bool Scene::EvaluateHierarchy(std::span<const RenderObject> objects, const Scene
                 world = local.GetModelMatrix();
             }
         }
+        else if (pose && topology.IsLevelNodeChild(slot))
+        {
+            // 7d: a Local root under its Local Level node is simulated in world space; its accepted pose is its world.
+            try
+            {
+                world = Physics::ComposeRuntimeModelMatrix(*pose, local.scale);
+            }
+            catch (...)
+            {
+                return fail("A Local Level root has an invalid accepted pose.");
+            }
+        }
         else if (pose)
         {
             failure = "Simulation poses are root-only; a parented object received one.";
@@ -659,13 +831,13 @@ bool Scene::EvaluateHierarchy(std::span<const RenderObject> objects, const Scene
 
 bool Scene::ComputeAuthoredWorlds(std::vector<Matrix4>& worlds, std::string* error) const
 {
-    worlds.resize(m_renderObjects.size());
+    worlds.resize(m_slots.Count());
 
     if(!HasHierarchy())
     {
-        for(std::size_t slot = 0; slot < m_renderObjects.size(); ++slot)
+        for(std::size_t slot = 0; slot < m_slots.Count(); ++slot)
         {
-            worlds[slot] = m_renderObjects[slot].transform.GetModelMatrix();
+            worlds[slot] = m_slots.m_locals[slot].GetModelMatrix();
         }
 
         return true;
@@ -676,7 +848,7 @@ bool Scene::ComputeAuthoredWorlds(std::vector<Matrix4>& worlds, std::string* err
     authored.localOverrides = &m_hierarchyLocalOverrides;
     authored.useCommittedPoses = false;
     authored.useRuntimeLocals = false;
-    return EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren, authored, worlds, error);
+    return EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, authored, worlds, error);
 }
 
 bool Scene::EvaluateHierarchyEdit(std::string* error) noexcept
@@ -687,15 +859,15 @@ bool Scene::EvaluateHierarchyEdit(std::string* error) noexcept
     authored.useCommittedPoses = false;
     authored.useRuntimeLocals = false;
 
-    if (!EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren, authored, m_hierarchyWorlds, error))
+    if (!EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, authored, m_hierarchyWorlds, error))
     {
         return false;
     }
 
-    const bool posesPresented = std::any_of(m_renderObjects.begin(), m_renderObjects.end(),
-        [](const RenderObject& object)
+    const bool posesPresented = std::any_of(m_slots.m_poses.begin(), m_slots.m_poses.end(),
+        [](const std::optional<Physics::Pose>& pose)
         {
-            return object.presentationPose.has_value();
+            return pose.has_value();
         });
 
     if (!posesPresented)
@@ -706,53 +878,126 @@ bool Scene::EvaluateHierarchyEdit(std::string* error) noexcept
     // Leaves the rendered candidate in m_hierarchyWorlds for the commit.
     HierarchyInputs rendered;
     rendered.localOverrides = &m_hierarchyLocalOverrides;
-    return EvaluateHierarchy(m_renderObjects, m_hierarchy, m_hierarchyHasChildren, rendered, m_hierarchyWorlds, error);
+    return EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, rendered, m_hierarchyWorlds, error);
 }
 
 void Scene::CommitHierarchyWorlds(bool initializeHistory) noexcept
 {
-    for (RenderObjectID slot = 0; slot < m_renderObjects.size(); ++slot)
+    for (RenderObjectID slot = 0; slot < m_slots.Count(); ++slot)
     {
-        RenderObject& object = m_renderObjects[slot];
 
         if (!m_hierarchy.parentSlots[slot])
         {
             // A detached object keeps its last presented world as previous until the next render.
-            if (object.hierarchyWorld)
+            if (m_slots.m_hierarchyWorlds[slot])
             {
-                object.previousHierarchyWorld = object.GetPresentationTransform().previousModel;
-                object.hierarchyWorld.reset();
+                WritePreviousHierarchyWorld(slot, m_slots.GetPresentationTransform(slot).previousModel);
+                WriteHierarchyWorld(slot, std::nullopt);
                 MarkTransformDirty(slot);
             }
 
             if (initializeHistory)
             {
-                object.previousHierarchyWorld.reset();
+                WritePreviousHierarchyWorld(slot, std::nullopt);
             }
 
             continue;
         }
 
         const Matrix4& world = m_hierarchyWorlds[slot];
-
-        if (!object.hierarchyWorld)
-        {
-            // Continue from the object's last presented history rather than its local matrix.
-            object.previousHierarchyWorld = object.GetPresentationTransform().previousModel;
-            object.hierarchyWorld = world;
-            MarkTransformDirty(slot);
-        }
-        else if (std::memcmp(object.hierarchyWorld->m, world.m, sizeof(world.m)) != 0)
-        {
-            object.hierarchyWorld = world;
-            MarkTransformDirty(slot);
-        }
+        CommitParentedWorld(slot, world);
 
         if (initializeHistory)
         {
-            object.previousHierarchyWorld = world;
+            WritePreviousHierarchyWorld(slot, world);
         }
     }
+}
+
+void Scene::CommitParentedWorld(RenderObjectID slot, const Matrix4& world) noexcept
+{
+
+    if (!m_slots.m_hierarchyWorlds[slot])
+    {
+        // Continue from the object's last presented history rather than its local matrix.
+        WritePreviousHierarchyWorld(slot, m_slots.GetPresentationTransform(slot).previousModel);
+        WriteHierarchyWorld(slot, world);
+        MarkTransformDirty(slot);
+    }
+    else if (std::memcmp(m_slots.m_hierarchyWorlds[slot]->m, world.m, sizeof(world.m)) != 0)
+    {
+        WriteHierarchyWorld(slot, world);
+        MarkTransformDirty(slot);
+    }
+}
+
+void Scene::AssignLocalTransform(RenderObjectID slot, const Transform& transform) noexcept
+{
+    const auto& local = m_slots.m_locals[slot];
+
+    if(std::memcmp(&local, &transform, sizeof(Transform)) != 0)
+    {
+        WriteLocal(slot, transform);
+        MarkTransformDirty(slot);
+    }
+}
+
+void Scene::ApplyPresentationPose(RenderObjectID slot, const std::optional<Physics::Pose>& pose) noexcept
+{
+    const auto before = m_slots.GetPresentationTransform(slot);
+
+    if (pose || m_slots.m_poses[slot])
+    {
+        if (!m_slots.m_previousPresented[slot])
+        {
+            WritePreviousPresented(slot, before.previousModel);
+        }
+    }
+
+    WritePose(slot, pose);
+    const auto after = m_slots.GetPresentationTransform(slot);
+    const bool modelChanged = std::memcmp(before.currentModel.m, after.currentModel.m, sizeof(before.currentModel.m)) != 0;
+
+    if (modelChanged)
+    {
+        m_slots.MarkPresentationDirty(slot);
+    }
+}
+
+void Scene::ApplyRuntimeLocal(RenderObjectID slot, const std::optional<Transform>& local) noexcept
+{
+    const auto before = m_slots.GetPresentationTransform(slot);
+
+    // Continue motion history from the presented model, as accepted physics poses do.
+    if (!m_slots.m_previousPresented[slot])
+    {
+        WritePreviousPresented(slot, before.previousModel);
+    }
+
+    WriteRuntimeLocal(slot, local);
+    const auto after = m_slots.GetPresentationTransform(slot);
+
+    if (std::memcmp(before.currentModel.m, after.currentModel.m, sizeof(before.currentModel.m)) != 0)
+    {
+        m_slots.MarkPresentationDirty(slot);
+    }
+}
+
+bool Scene::EvaluatePresentedWorlds(std::vector<Matrix4>& worlds) const
+{
+    worlds.resize(m_slots.Count());
+
+    if (!HasHierarchy())
+    {
+        for (std::size_t slot = 0; slot < m_slots.Count(); ++slot)
+        {
+            worlds[slot] = m_slots.GetPresentationModel(slot);
+        }
+
+        return true;
+    }
+
+    return EvaluateHierarchy(CommittedSource(), m_hierarchy, m_hierarchyHasChildren, HierarchyInputs{}, worlds, nullptr);
 }
 
 bool Scene::InstallHierarchy(SceneHierarchyTopology topology, bool initializeHistory, std::string* error,
@@ -761,15 +1006,15 @@ bool Scene::InstallHierarchy(SceneHierarchyTopology topology, bool initializeHis
     std::vector<bool> hasChildren;
     bool hasEdges = false;
 
-    if (!ValidateHierarchyTopology(topology, m_renderObjects.size(), hasChildren, hasEdges, error))
+    if (!ValidateHierarchyTopology(topology, m_slots.Count(), hasChildren, hasEdges, error))
     {
         return false;
     }
 
-    const size_t count = m_renderObjects.size();
+    const size_t count = m_slots.Count();
     std::vector<Matrix4> worlds(count);
     std::vector<const Transform*> overrides(count, nullptr);
-    m_changedTransforms.reserve(count);
+    m_slots.m_changedTransforms.reserve(count);
 
     for(const auto& update : updates)
     {
@@ -792,8 +1037,8 @@ bool Scene::InstallHierarchy(SceneHierarchyTopology topology, bool initializeHis
     HierarchyInputs presented;
     presented.localOverrides = &overrides;
 
-    if(!EvaluateHierarchy(m_renderObjects, topology, hasChildren, authored, worlds, error) ||
-        !EvaluateHierarchy(m_renderObjects, topology, hasChildren, presented, worlds, error))
+    if(!EvaluateHierarchy(CommittedSource(), topology, hasChildren, authored, worlds, error) ||
+        !EvaluateHierarchy(CommittedSource(), topology, hasChildren, presented, worlds, error))
     {
         return false;
     }
@@ -807,11 +1052,11 @@ bool Scene::InstallHierarchy(SceneHierarchyTopology topology, bool initializeHis
 
     for(const auto& update : updates)
     {
-        auto& local = m_renderObjects[update.id].transform;
+        const auto& local = m_slots.m_locals[update.id];
 
         if(std::memcmp(&local, &update.transform, sizeof(Transform)) != 0)
         {
-            local = update.transform;
+            WriteLocal(update.id, update.transform);
             MarkTransformDirty(update.id);
         }
     }
@@ -848,5 +1093,248 @@ void Scene::ClearHierarchy() noexcept
     CommitHierarchyWorlds(false);
     m_hierarchy.parentSlots.clear();
     m_hierarchy.parentBeforeChild.clear();
+    m_hierarchy.levelNodeChildren.clear();
     m_hierarchy.hierarchyRevision = 0;
+}
+
+void Scene::SetSlotsRendered(std::span<const RenderObjectID> slots, bool rendered)
+{
+    for(const RenderObjectID slot : slots)
+    {
+        if(m_slots.SetRendered(slot, rendered))
+        {
+            MarkTransformDirty(slot);
+        }
+    }
+}
+
+bool Scene::InsertHierarchyEdges(std::span<const RenderObjectID> slots, std::span<const std::optional<RenderObjectID>> parents,
+    std::string* error)
+{
+    const auto fail = [&](const char* message)
+    {
+        if(error)
+        {
+            *error = message;
+        }
+
+        return false;
+    };
+    const std::size_t count = m_slots.Count();
+
+    if(!HasHierarchy() || slots.size() != parents.size() || m_hierarchy.parentSlots.size() != count ||
+        m_hierarchyWorlds.size() != count || m_hierarchyHasChildren.size() != count)
+    {
+        return fail("Hierarchy edges need an installed hierarchy.");
+    }
+
+    std::unordered_map<RenderObjectID, std::size_t> fresh;
+
+    for(std::size_t index = 0; index < slots.size(); ++index)
+    {
+        if(slots[index] >= count || !fresh.emplace(slots[index], index).second || m_hierarchy.parentSlots[slots[index]] ||
+            (parents[index] && (*parents[index] >= count || *parents[index] == slots[index])))
+        {
+            return fail("Hierarchy edges name an invalid or repeated slot.");
+        }
+    }
+
+    // Worlds, parents first (a new parent may follow its children in the given order).
+    std::vector<Matrix4> worlds(slots.size());
+    std::vector<std::uint8_t> evaluated(slots.size(), 0);
+    std::vector<RenderObjectID> order;
+    order.reserve(slots.size());
+
+    for(std::size_t round = 0; order.size() < slots.size(); ++round)
+    {
+        if(round > slots.size())
+        {
+            return fail("Hierarchy edges form a cycle.");
+        }
+
+        for(std::size_t index = 0; index < slots.size(); ++index)
+        {
+            if(evaluated[index])
+            {
+                continue;
+            }
+
+            const auto parent = parents[index];
+            const auto freshParent = parent ? fresh.find(*parent) : fresh.end();
+
+            if(freshParent != fresh.end() && !evaluated[freshParent->second])
+            {
+                continue;
+            }
+
+            const RenderObjectID slot = slots[index];
+
+            if(!parent)
+            {
+                worlds[index] = m_slots.GetPresentationModel(slot);
+            }
+            else
+            {
+                // An existing parent presents its world; a new one was evaluated above.
+                const Matrix4 parentWorld = freshParent != fresh.end() ? worlds[freshParent->second] :
+                    m_slots.GetPresentationModel(*parent);
+
+                if(const char* failure = SceneHierarchy::ValidateParentWorld(parentWorld))
+                {
+                    return fail(failure);
+                }
+
+                if(const char* failure = SceneHierarchy::EvaluateChildWorld(parentWorld, m_slots.m_locals[slot], worlds[index]))
+                {
+                    return fail(failure);
+                }
+            }
+
+            evaluated[index] = 1;
+            order.push_back(slots[index]);
+        }
+    }
+
+    // Allocations, then the commit (copies and flags only).
+    std::vector<RenderObjectID> evaluation;
+    evaluation.reserve(m_hierarchy.parentBeforeChild.size());
+
+    for(const RenderObjectID slot : m_hierarchy.parentBeforeChild)
+    {
+        if(!fresh.contains(slot))
+        {
+            evaluation.push_back(slot);
+        }
+    }
+
+    evaluation.insert(evaluation.end(), order.begin(), order.end());
+
+    if(!m_hierarchy.levelNodeChildren.empty())
+    {
+        m_hierarchy.levelNodeChildren.resize(count, false);
+    }
+
+    m_hierarchy.parentBeforeChild.swap(evaluation);
+
+    for(std::size_t index = 0; index < slots.size(); ++index)
+    {
+        const RenderObjectID slot = slots[index];
+        m_hierarchy.parentSlots[slot] = parents[index];
+        m_hierarchyWorlds[slot] = worlds[index];
+
+        if(parents[index])
+        {
+            m_hierarchyHasChildren[*parents[index]] = true;
+            CommitParentedWorld(slot, worlds[index]);
+            WritePreviousHierarchyWorld(slot, worlds[index]);
+        }
+    }
+
+    return true;
+}
+
+void Scene::StartHierarchyHistory(std::span<const RenderObjectID> slots) noexcept
+{
+    for(const RenderObjectID slot : slots)
+    {
+        if(slot < m_slots.Count() && m_slots.m_hierarchyWorlds[slot])
+        {
+            WritePreviousHierarchyWorld(slot, m_slots.m_hierarchyWorlds[slot]);
+        }
+    }
+}
+
+void Scene::AppendFreeSlots(std::size_t count)
+{
+    const std::size_t first = m_slots.Count();
+    m_slots.AppendFree(count);
+#ifndef NDEBUG
+    m_bindingMirror.resize(first + count);
+#endif
+    ResetBindingJournal();
+
+    if(HasHierarchy())
+    {
+        m_hierarchy.parentSlots.resize(first + count);
+
+        for(RenderObjectID slot = first; slot < first + count; ++slot)
+        {
+            m_hierarchy.parentBeforeChild.push_back(slot);
+        }
+
+        // ECS phase 7 (7g-3): the evaluation's per-slot state covers the new slots too (the whole evaluation requires it).
+        if(!m_hierarchy.levelNodeChildren.empty())
+        {
+            m_hierarchy.levelNodeChildren.resize(first + count, false);
+        }
+
+        m_hierarchyWorlds.resize(first + count, Matrix4::Identity());
+        m_hierarchyLocalOverrides.resize(first + count, nullptr);
+        m_hierarchyHasChildren.resize(first + count, false);
+    }
+
+    ++m_structureRevision;
+}
+
+// One placement value of one slot (the table's column).
+void Scene::WriteLocal(RenderObjectID slot, const Transform& value) noexcept
+{
+    m_slots.m_locals[slot] = value;
+}
+
+void Scene::WritePreviousLocal(RenderObjectID slot, const Transform& value) noexcept
+{
+    m_slots.m_previousLocals[slot] = value;
+}
+
+void Scene::WritePose(RenderObjectID slot, const std::optional<Physics::Pose>& value) noexcept
+{
+    m_slots.m_poses[slot] = value;
+}
+
+void Scene::WriteRuntimeLocal(RenderObjectID slot, const std::optional<Transform>& value) noexcept
+{
+    m_slots.m_runtimeLocals[slot] = value;
+}
+
+void Scene::WritePreviousPresented(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
+{
+    m_slots.m_previousPresented[slot] = value;
+}
+
+void Scene::WriteHierarchyWorld(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
+{
+    m_slots.m_hierarchyWorlds[slot] = value;
+}
+
+void Scene::WritePreviousHierarchyWorld(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
+{
+    m_slots.m_previousHierarchyWorlds[slot] = value;
+}
+
+bool Scene::CheckSlotTable(std::string* error) const
+{
+    // ECS phase 9 (9h-7): the table is the only store; its own invariants, plus the hierarchy covering its slots.
+    if(!m_slots.CheckInvariants(error))
+    {
+        return false;
+    }
+
+    if(!m_hierarchy.parentSlots.empty() && m_hierarchy.parentSlots.size() != m_slots.Count())
+    {
+        if(error)
+        {
+            *error = "the hierarchy topology does not cover the table's slots";
+        }
+
+        return false;
+    }
+
+    return true;
+}
+
+SceneIdentity Scene::NextIdentity() noexcept
+{
+    static std::atomic<SceneIdentity> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
 }

@@ -56,7 +56,8 @@ bool Editor::CommitEnvironmentOverride(IDemoScene& scene, int group, bool enable
         return false;
     }
 
-    const auto* document = owner->GetSceneDocument();
+    const auto settings = owner->GetSceneSettings();
+    const SceneDocument* document = settings.get();
 
     if(!document || document->kind != SceneKind::Local)
     {
@@ -113,7 +114,8 @@ bool Editor::ReplayEnvironmentOverride(IDemoScene& scene, const EnvironmentOverr
         return false;
     }
 
-    const auto* document = owner->GetSceneDocument();
+    const auto settings = owner->GetSceneSettings();
+    const SceneDocument* document = settings.get();
     const bool expected = redo ? edit.before : edit.after;
 
     if(!document || FileBackedDemoScene::GetOverride(document->environmentOverrides, static_cast<Group>(edit.group)) != expected)
@@ -136,7 +138,8 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         return;
     }
 
-    const auto* document = owner && !owner->IsArchiveActivation() ? owner->GetSceneDocument() : nullptr;
+    const auto settings = owner && !owner->IsArchiveActivation() ? owner->GetSceneSettings() : nullptr;
+    const SceneDocument* document = settings.get();
 
     if(!document || document->kind != SceneKind::Local || !ImGui::CollapsingHeader("Environment (Local Level)", ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -219,7 +222,8 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
 bool Editor::IsEnvironmentGroupInherited(IDemoScene& scene, int group)
 {
     const auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const auto* document = owner && !owner->IsArchiveActivation() ? owner->GetSceneDocument() : nullptr;
+    const auto settings = owner && !owner->IsArchiveActivation() ? owner->GetSceneSettings() : nullptr;
+    const SceneDocument* document = settings.get();
     return document && document->kind == SceneKind::Local &&
         !FileBackedDemoScene::GetOverride(document->environmentOverrides, static_cast<Group>(group));
 }

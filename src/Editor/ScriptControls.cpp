@@ -65,23 +65,6 @@ void Editor::ValidateScriptManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::ScriptEditPayloadBytes(const ScriptEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    const auto scriptBytes = [](const std::optional<ScriptComponent>& script)
-    {
-        return script ? script->scriptReference.capacity() + script->className.capacity() : 0;
-    };
-
-    return sizeof(SceneHistoryEntry) + sizeof(ScriptEdit) + edit.objectID.capacity() +
-        edit.session.sceneIdentity.capacity() + pathBytes(edit.session.projectIdentity) +
-        pathBytes(edit.session.scenePath) + scriptBytes(edit.before) + scriptBytes(edit.after);
-}
-
 bool Editor::CommitObjectScript(IDemoScene& scene, const SceneObjectMetadata& selection,
     const std::optional<ScriptComponent>& before, const std::optional<ScriptComponent>& after)
 {
@@ -120,8 +103,8 @@ bool Editor::CommitObjectScript(IDemoScene& scene, const SceneObjectMetadata& se
 
     try
     {
-        auto command = std::make_unique<ScriptEdit>(ScriptEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = ScriptEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {

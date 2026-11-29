@@ -4,6 +4,7 @@
 #include "Core/Log.h"
 
 #include <cmath>
+#include <cstdlib>
 
 bool Engine::IsEditorGameOwningSimulation() const noexcept
 {
@@ -12,10 +13,22 @@ bool Engine::IsEditorGameOwningSimulation() const noexcept
         (m_gameStopping && m_physicsSimulation.GetState() != PhysicsSimulationController::State::Inactive);
 }
 
+bool Engine::IsEditorScenePlayable() const
+{
+    // ECS phase 9 (Josh's decision, 2026-11-28): Play waits only for the scene's meshes to finish streaming. Publications during
+    // Play keep the session (9c-1), so textures keep sharpening and a pending environment publishes during Play, as in edit
+    // mode.
+    const bool meshesSettled = !m_automaticMeshResidency.enabled || m_automaticMeshResidency.settled;
+    // ECS phase 9 (9e-7): nor while a Local Level is committing in batches.
+    const auto* scene = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    const bool levelCommitting = scene && scene->m_runtime && scene->m_runtime->IsLevelStreaming();
+    return meshesSettled && !levelCommitting && !m_residencyRequestSelection && !m_meshResidencyPublication.HasCandidate();
+}
+
 bool Engine::IsEditorSceneStreamingSettled() const
 {
-    // Mesh and texture publications replace the renderer state a running simulation presents
-    // into, which stops it. Like the packaged runtime, Play waits until the scene is resident.
+    // Everything resident: meshes, textures and the environment (harnesses wait for this; the Play gate is
+    // IsEditorScenePlayable).
     const auto* scene = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
     const bool meshesSettled = !m_automaticMeshResidency.enabled || m_automaticMeshResidency.settled;
     // S0.5: the scene's environment is part of its residency.
@@ -32,14 +45,22 @@ void Engine::RefreshEditorGameStatus(bool compatibleScene)
 
     const auto state = m_gameRuntime.IsActive() ? Editor::GameState::Playing :
         IsEditorGameOwningSimulation() ? Editor::GameState::Stopping : Editor::GameState::Editing;
-    m_editor.SetGameStatus(state, compatibleScene && CanStartEditorPhysics() && IsEditorSceneStreamingSettled(),
+    m_editor.SetGameStatus(state, compatibleScene && CanStartEditorPhysics() && IsEditorScenePlayable(),
         m_gameMessage);
 }
 
 void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeconds, bool compatibleScene,
     std::uint32_t viewWidth, std::uint32_t viewHeight)
 {
-    const auto request = m_editor.TakeGameRequest();
+    auto request = m_editor.TakeGameRequest();
+    const bool deferredPlay = !request && m_playAfterSlotGrowth && !m_gameRuntime.IsActive();
+
+    if(deferredPlay)
+    {
+        request = Editor::GameRequest::Play;
+    }
+
+    m_playAfterSlotGrowth = false;
 
     // Losing the runtime owner is handled by the shared simulation path, which shuts down safely.
     if(!runtime)
@@ -91,8 +112,16 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
                 Editor::HideGameplayCursor();
             }
 
+            // Verification determinism (ENGINE_VERIFICATION_NO_OS_INPUT=1): scripted Play runs never read the machine's live
+            // mouse and keyboard, which would make a fixed-clock run depend on whoever uses the PC meanwhile.
+#if defined(ENGINE_HAS_VERIFICATION)
+            static const bool noOsInput = std::getenv("ENGINE_VERIFICATION_NO_OS_INPUT") != nullptr;
+#else
+            constexpr bool noOsInput = false;
+#endif
+
             if(!m_gameRuntime.Update(*runtime, m_renderer,
-                {elapsedSeconds, area && !suppressed ? &m_input : nullptr, captured}, error))
+                {elapsedSeconds, area && !suppressed && !noOsInput ? &m_input : nullptr, captured}, error))
             {
                 m_gameMessage = "Game Play stopped: " + error;
                 Log::Warning(m_gameMessage);
@@ -105,11 +134,35 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
         m_gameMessage.clear();
         std::string error;
 
-        if(!compatibleScene || !CanStartEditorPhysics() || !IsEditorSceneStreamingSettled())
+        bool streamingSettled = IsEditorScenePlayable();
+#if defined(ENGINE_HAS_VERIFICATION)
+        streamingSettled = streamingSettled || m_playBeforeStreamingSettledForTesting;
+#endif
+
+        if(!compatibleScene || !CanStartEditorPhysics() || !streamingSettled)
         {
             m_gameMessage = !compatibleScene ? "Game Play requires an editable file-backed scene; a World preview cannot be played yet." :
                 !CanStartEditorPhysics() ? "Finish the current editor operation before playing." :
-                "Wait for the scene to finish streaming before playing.";
+                "Wait for the scene's meshes to finish streaming before playing.";
+            // 8j: a Play deferred by the slot growth waits for the scene to settle again.
+            m_playAfterSlotGrowth = deferredPlay && compatibleScene && CanStartEditorPhysics();
+        }
+        else if(runtime->RuntimeSlotCapacity(m_renderer) < GameRuntime::RuntimeSlotReserve && [&]
+            {
+                // 8j: free render slots for slot-holding spawns first (slots never grow during Play); Play starts on a later
+                // frame, once the scene has settled again. When the scene cannot grow, Play starts now without them.
+                std::string slotError;
+
+                if(runtime->ReserveRuntimeSlots(m_renderer, GameRuntime::RuntimeSlotReserve, slotError))
+                {
+                    return true;
+                }
+
+                Log::Warning("Game Play starts without free render slots for spawned entities: " + slotError);
+                return false;
+            }())
+        {
+            m_playAfterSlotGrowth = true;
         }
         else
         {
@@ -165,6 +218,7 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
                 m_gameStopping = false;
                 m_gameMessage = m_gameRuntime.GetScriptFault();
                 Log::Info("Game Play started.");
+
             }
         }
         // As in the packaged runtime, the first elapsed interval is the next frame's.

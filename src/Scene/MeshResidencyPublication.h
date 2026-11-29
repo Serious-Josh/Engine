@@ -77,6 +77,8 @@ private:
     friend class Engine;
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class ResidencyBatchVerification;
+    // ECS phase 9 (9c-3): publishes a destroyed spawn's slot-keyed residency at a chosen boundary.
+    friend class RenderingVerification;
 #endif
     // Engine's immediate pre-Render boundary only. Validates and commits with a
     // local source pin; no retained receipt authorizes later-frame publication.

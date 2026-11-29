@@ -3,6 +3,8 @@
 #include "Scene/PhysicalLightingMigration.h"
 #include "Scene/ColliderScaleMigration.h"
 #include "Core/Log.h"
+#include "Scene/DescriptorJson.h"
+#include "Scene/SceneEcsComponents.h"
 #include "Debug/StreamingTelemetry.h"
 #include "assets/AssetID.h"
 
@@ -11,6 +13,9 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <span>
 #include <cmath>
 #include <filesystem>
 #include <system_error>
@@ -21,40 +26,6 @@
 
 namespace
 {
-    const char* ProbePlacementToString(ProbePlacement placement)
-    {
-        switch(placement)
-        {
-            case ProbePlacement::Centroid:
-                return "centroid";
-            case ProbePlacement::Uniform3D:
-                return "uniform3D";
-            case ProbePlacement::UniformFloor:
-            default:
-                return "uniformFloor";
-        }
-    }
-
-    ProbePlacement ProbePlacementFromString(const std::string& text)
-    {
-        if(text == "uniformFloor")
-        {
-            return ProbePlacement::UniformFloor;
-        }
-
-        if(text == "centroid")
-        {
-            return ProbePlacement::Centroid;
-        }
-
-        if(text == "uniform3D")
-        {
-            return ProbePlacement::Uniform3D;
-        }
-
-        throw std::runtime_error("Unknown probe placement '" + text + "'.");
-    }
-
     using Json = nlohmann::json;
 
     void ValidateFields(const Json& object, std::initializer_list<std::string_view> allowedFields)
@@ -135,6 +106,112 @@ namespace
         return result;
     }
 
+    // ECS phase 8 (8e): the bytes of the top-level "objects" array's contents (between its brackets), found by a plain scan
+    // that only follows nesting and strings (escapes included), so a header read skips them without tokenizing; npos when the
+    // root object has no "objects" array (the caller then parses the whole source).
+    std::pair<std::size_t, std::size_t> FindTopLevelObjectsContents(std::string_view bytes) noexcept
+    {
+        constexpr std::size_t none = std::string_view::npos;
+        constexpr std::string_view key = "\"objects\"";
+        const auto skipSpace = [&](std::size_t at)
+        {
+            while(at < bytes.size() && (bytes[at] == ' ' || bytes[at] == '\t' || bytes[at] == '\r' || bytes[at] == '\n'))
+            {
+                ++at;
+            }
+
+            return at;
+        };
+        const auto skipString = [&](std::size_t at)
+        {
+            // `at` is the opening quote; returns the index after the closing one.
+            for(++at; at < bytes.size(); ++at)
+            {
+                if(bytes[at] == '\\')
+                {
+                    ++at;
+                }
+                else if(bytes[at] == '"')
+                {
+                    return at + 1;
+                }
+            }
+
+            return at;
+        };
+        std::size_t depth = 0;
+
+        for(std::size_t at = 0; at < bytes.size();)
+        {
+            const char c = bytes[at];
+
+            if(c == '"')
+            {
+                const std::size_t after = skipString(at);
+
+                if(depth == 1 && bytes.compare(at, key.size(), key) == 0 && after == at + key.size())
+                {
+                    std::size_t open = skipSpace(after);
+
+                    if(open < bytes.size() && bytes[open] == ':')
+                    {
+                        open = skipSpace(open + 1);
+
+                        if(open < bytes.size() && bytes[open] == '[')
+                        {
+                            std::size_t nested = 0;
+
+                            for(std::size_t inside = open + 1; inside < bytes.size();)
+                            {
+                                const char d = bytes[inside];
+
+                                if(d == '"')
+                                {
+                                    inside = skipString(inside);
+                                    continue;
+                                }
+
+                                if(d == '[' || d == '{')
+                                {
+                                    ++nested;
+                                }
+                                else if(d == ']' || d == '}')
+                                {
+                                    if(nested == 0)
+                                    {
+                                        return d == ']' ? std::pair{open + 1, inside} : std::pair{none, none};
+                                    }
+
+                                    --nested;
+                                }
+
+                                ++inside;
+                            }
+                        }
+                    }
+
+                    return {none, none};
+                }
+
+                at = after;
+                continue;
+            }
+
+            if(c == '{' || c == '[')
+            {
+                ++depth;
+            }
+            else if(c == '}' || c == ']')
+            {
+                --depth;
+            }
+
+            ++at;
+        }
+
+        return {none, none};
+    }
+
     // M3.5: reads a whole scene source file after checking its size against MaximumSceneSourceBytes, so an oversized file is
     // refused before anything is allocated for it.
     bool ReadSceneSource(const std::filesystem::path& path, std::string& bytes, std::string& error)
@@ -186,6 +263,41 @@ namespace
             throw std::runtime_error(std::string(fieldName) + " must be finite and representable as a float.");
         }
         return result;
+    }
+
+    // ECS phase 8 (8b, D2): a Local Level placement's translation is read as double. It must stay finite as a float too, because
+    // rendering, physics and AIR convert it once. An Engine-written (float-valued) placement round-trips to the same text.
+    PlacementTranslation ReadPlacementTranslation(const Json& value)
+    {
+        if(!value.is_array() || value.size() != 3)
+        {
+            throw std::runtime_error("Expected a 3-element vector.");
+        }
+
+        PlacementTranslation result;
+        double* const components[] = {&result.x, &result.y, &result.z};
+
+        for(std::size_t index = 0; index < 3; ++index)
+        {
+            if(!value.at(index).is_number())
+            {
+                throw std::runtime_error("A placement position component must be a number.");
+            }
+
+            *components[index] = value.at(index).get<double>();
+
+            if(!std::isfinite(*components[index]) || !std::isfinite(static_cast<float>(*components[index])))
+            {
+                throw std::runtime_error("A placement position component must be finite and representable as a float.");
+            }
+        }
+
+        return result;
+    }
+
+    Json ToJson(const PlacementTranslation& value)
+    {
+        return Json::array({value.x, value.y, value.z});
     }
 
     Vector3 ReadVector3(const Json& value)
@@ -652,518 +764,271 @@ namespace
         return result;
     }
 
-    const char* ColliderTypeName(Physics::ColliderType colliderType)
+    // ECS phase 3: the descriptor-driven component codec. Component blocks are written and read from their descriptors
+    // (SceneEcsComponents.cpp) by DescriptorJson; this table adds what is specific to the scene file: where each block
+    // sits, the schema version that introduced it, the error wrapper the reader puts around its faults, and the legacy
+    // hooks that hold the migrations needing values a component no longer stores. Messages are the reader's own texts.
+    struct ComponentReadState
     {
-        switch(colliderType)
+        std::uint32_t schemaVersion = 0;
+        const SceneObjectDocument* object = nullptr;
+        std::size_t objectIndex = 0;
+        std::vector<LegacyLightValues>* legacyLights = nullptr;
+        std::vector<size_t>* camerasWithoutExposure = nullptr;
+    };
+
+    struct ComponentCodec
+    {
+        // The descriptor key ("trigger_collider"); empty for a gate-only step.
+        std::string_view key;
+        // Gate-only steps: the persisted keys any of which triggers the gate.
+        std::array<std::string_view, 2> gateKeys{};
+        // A block from a scene older than this is refused with gateMessage.
+        std::uint32_t gateVersion = 0;
+        std::string_view gateMessage;
+        // Whether the gate fault is wrapped like the block's own faults.
+        bool gateInsideWrapper = false;
+        // Prefixed to every fault of the block ("{id}" expands); empty: faults are reported as they are.
+        std::string_view wrapper;
+        // Keys the data version accepts beyond the descriptor's fields (legacy fields read by afterFields).
+        std::span<const std::string_view> (*extraKeys)(std::uint32_t schemaVersion) = nullptr;
+        // After the key check, before the value checks.
+        void (*afterKeys)(const Json& block, const ComponentReadState& state) = nullptr;
+        // After the fields, before the validator. True when the hook validated the value itself.
+        bool (*afterFields)(const Json& block, void* component, ComponentReadState& state) = nullptr;
+    };
+
+    // Light (legacy units, schema < 14): the range is kept for MigrateLegacyLightUnits and the historical rules apply.
+    bool LightLegacyHook(const Json&, void* component, ComponentReadState& state)
+    {
+        if(state.schemaVersion >= SceneDocument::kPhysicalLightingSchemaVersion)
         {
-        case Physics::ColliderType::Box:
-            return "Box";
+            return false;
+        }
 
-        case Physics::ColliderType::Sphere:
-            return "Sphere";
+        LightComponent& light = *static_cast<LightComponent*>(component);
+        const float legacyRange = light.range;
+        // Historical lights always faded to zero at their range.
+        light.rangeAttenuation = true;
+        ValidateLegacyLightValues(light, legacyRange);
 
-        case Physics::ColliderType::Capsule:
-            return "Capsule";
+        if(light.type != LightType::Directional)
+        {
+            state.legacyLights->push_back({state.object->id, legacyRange});
+        }
 
-        default:
-            throw std::runtime_error("Unsupported physics collider type.");
+        return true;
+    }
+
+    // Camera: cameras authored before exposure existed take the reference exposure once the scene's is known.
+    bool CameraExposureHook(const Json& block, void*, ComponentReadState& state)
+    {
+        if(!block.contains("exposure"))
+        {
+            state.camerasWithoutExposure->push_back(state.objectIndex);
+        }
+
+        return false;
+    }
+
+    std::span<const std::string_view> AirMotorExtraKeys(std::uint32_t schemaVersion)
+    {
+        static constexpr std::string_view EmissionRadius[] = {"emissionRadius"};
+        const bool emissionRadiusSchema = schemaVersion >= SceneDocument::kAirMotorEmissionSchemaVersion &&
+            schemaVersion < SceneDocument::kAirMotorShapeSchemaVersion;
+        return emissionRadiusSchema ? std::span<const std::string_view>(EmissionRadius) : std::span<const std::string_view>{};
+    }
+
+    // Air Motor (schema < 22): the emission radius (schema 21; schema 20 had none) becomes the emission shape.
+    bool AirMotorLegacyHook(const Json& value, void* component, ComponentReadState& state)
+    {
+        if(state.schemaVersion >= SceneDocument::kAirMotorShapeSchemaVersion)
+        {
+            return false;
+        }
+
+        AirMotorComponent& motor = *static_cast<AirMotorComponent*>(component);
+        const bool emissionSchema = state.schemaVersion >= SceneDocument::kAirMotorEmissionSchemaVersion;
+        // Schema 20 had no emission radius: every AIR.3 motor emitted from a point.
+        const float legacyEmissionRadius = emissionSchema ? ReadNumber(value.at("emissionRadius"), "Air Motor emission radius") : 0.0f;
+
+        if(!std::isfinite(legacyEmissionRadius) || legacyEmissionRadius < 0.0f || legacyEmissionRadius > AirMotorComponent::MaximumSize)
+        {
+            throw std::runtime_error("Invalid Air Motor: emission radius must be finite, from 0 to 256 m.");
+        }
+
+        if(MigrateLegacyAirMotorEmission(motor, legacyEmissionRadius))
+        {
+            LogAirMotorReconfiguration(state.object->name, state.object->id, motor.type,
+                "schema " + std::to_string(state.schemaVersion));
+        }
+
+        return false;
+    }
+
+    // Mist Emitter: the mode fields (schema 25) are accepted as keys by every schema from 23, but refused by older scenes.
+    void MistModeSchemaHook(const Json& value, const ComponentReadState& state)
+    {
+        bool modeFields = false;
+
+        for(const char* name : {"mode", "emissionRate", "jetSpeed", "temperatureResponseRate", "targetDensity", "replenishmentRate",
+            "fillHeight", "edgeSoftness", "volumeTemperatureRate"})
+        {
+            modeFields = modeFields || value.contains(name);
+        }
+
+        if(modeFields && state.schemaVersion < SceneDocument::kMistEmitterModeSchemaVersion)
+        {
+            throw std::runtime_error("Mist Emitter modes require scene schema version 25.");
         }
     }
 
-    Json ToJson(const Physics::PhysicsComponent& component)
+    // In the reader's order: which block's fault is reported first when several are bad.
+    const ComponentCodec ComponentCodecs[] = {
+        {.key = "physics", .wrapper = "Invalid physics for object {id}: "},
+        {.key = "trigger_collider", .gateVersion = SceneDocument::kTriggerColliderSchemaVersion,
+            .gateMessage = "Trigger Collider fields require scene schema version 7.", .gateInsideWrapper = true,
+            .wrapper = "Invalid trigger collider for object {id}: "},
+        {.key = "character_controller", .gateVersion = SceneDocument::kCharacterControllerSchemaVersion,
+            .gateMessage = "Character Controller fields require scene schema version 8.",
+            .wrapper = "Invalid Character Controller for object {id}: "},
+        {.key = "camera", .gateVersion = SceneDocument::kCameraSchemaVersion,
+            .gateMessage = "Camera component fields require scene schema version 10.", .wrapper = "Invalid Camera for object {id}: ",
+            .afterFields = CameraExposureHook},
+        {.key = "light", .gateVersion = SceneDocument::kLightSchemaVersion,
+            .gateMessage = "Light component fields require scene schema version 11.", .wrapper = "Invalid Light for object {id}: ",
+            .afterFields = LightLegacyHook},
+        {.key = "script", .gateVersion = SceneDocument::kScriptSchemaVersion,
+            .gateMessage = "Script component fields require scene schema version 15."},
+        // Both audio blocks are gated here, ahead of acoustics, as the reader always did; they are read last.
+        {.gateKeys = {"audioSource", "audioListener"}, .gateVersion = SceneDocument::kAudioSchemaVersion,
+            .gateMessage = "Audio component fields require scene schema version 16."},
+        {.key = "acoustics", .gateVersion = SceneDocument::kAcousticsSchemaVersion,
+            .gateMessage = "Acoustics fields require scene schema version 18."},
+        {.key = "air_motor", .gateVersion = SceneDocument::kAirMotorSchemaVersion,
+            .gateMessage = "Air Motors require scene schema version 20.", .extraKeys = AirMotorExtraKeys,
+            .afterFields = AirMotorLegacyHook},
+        {.key = "mist_emitter", .gateVersion = SceneDocument::kMistEmitterSchemaVersion,
+            .gateMessage = "Mist Emitters require scene schema version 23.", .afterKeys = MistModeSchemaHook},
+        {.key = "voxel", .gateVersion = SceneDocument::kVoxelSchemaVersion,
+            .gateMessage = "Voxel fields require scene schema version 19."},
+        {.key = "probe_volume"},
+        {.key = "audio_source"},
+        {.key = "audio_listener"},
+    };
+
+    // The Camera exposure's descriptor, shared by Camera components and the document's viewport camera.
+    const Ecs::StructDescriptor& ExposureDescriptor()
     {
-        const char* bodyType = nullptr;
-        switch (component.bodyType)
+        for(const Ecs::FieldDescriptor& field : SceneEcs::DescriptorFor("camera").fields)
         {
-        case Physics::BodyType::Static:
-            bodyType = "Static";
-            break;
-        case Physics::BodyType::Dynamic:
-            bodyType = "Dynamic";
-            break;
-        case Physics::BodyType::Kinematic:
-            bodyType = "Kinematic";
-            break;
-        default:
-            throw std::runtime_error("Unsupported physics body type.");
-        }
-
-        return {
-            {"bodyType", bodyType},
-            {"colliderType", ColliderTypeName(component.colliderType)},
-            {"sphereRadius", component.sphereRadius},
-            {"capsuleRadius", component.capsuleRadius},
-            {"capsuleCylinderHeight", component.capsuleCylinderHeight},
-            {"capsuleLocalRotation", ToJson(component.capsuleLocalRotation)},
-            {"generateContactEvents", component.generateContactEvents},
-            {"airParticipation", Physics::MovingSolidParticipationName(component.airParticipation)},
-            {"boxDimensions", {
-                {"width", component.boxDimensions.width},
-                {"height", component.boxDimensions.height},
-                {"depth", component.boxDimensions.depth}
-            }},
-            {"colliderLocalPositionOffset", ToJson(component.colliderLocalPositionOffset)},
-            {"density", component.density},
-            {"friction", component.friction},
-            {"restitution", component.restitution}
-        };
-    }
-
-    // Each schema has an exact physics field set: v2 is Box-only, v3 adds Sphere, v4 adds
-    // Capsule, v5 adds Capsule local rotation and v6 adds generateContactEvents. Older
-    // schemas never accept newer fields or collider types.
-    Physics::PhysicsComponent ReadPhysicsComponent(const Json& value, std::uint32_t schemaVersion)
-    {
-        const bool sphereSchema = schemaVersion >= SceneDocument::kSphereSchemaVersion;
-        const bool capsuleSchema = schemaVersion >= SceneDocument::kCapsuleSchemaVersion;
-        const bool capsuleRotationSchema = schemaVersion >= SceneDocument::kCapsuleRotationSchemaVersion;
-        const bool contactEventsSchema = schemaVersion >= SceneDocument::kContactEventsSchemaVersion;
-        const bool participationSchema = schemaVersion >= SceneDocument::kMovingSolidParticipationSchemaVersion;
-
-        if(participationSchema)
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "sphereRadius", "capsuleRadius",
-                "capsuleCylinderHeight", "capsuleLocalRotation", "colliderLocalPositionOffset", "density", "friction",
-                "restitution", "generateContactEvents", "airParticipation"});
-        }
-        else if(contactEventsSchema)
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "sphereRadius", "capsuleRadius",
-                "capsuleCylinderHeight", "capsuleLocalRotation", "colliderLocalPositionOffset", "density", "friction",
-                "restitution", "generateContactEvents"});
-        }
-        else if(capsuleRotationSchema)
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "sphereRadius", "capsuleRadius",
-                "capsuleCylinderHeight", "capsuleLocalRotation", "colliderLocalPositionOffset", "density", "friction",
-                "restitution"});
-        }
-        else if(capsuleSchema)
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "sphereRadius", "capsuleRadius",
-                "capsuleCylinderHeight", "colliderLocalPositionOffset", "density", "friction", "restitution"});
-        }
-        else if(sphereSchema)
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "sphereRadius", "colliderLocalPositionOffset",
-                "density", "friction", "restitution"});
-        }
-        else
-        {
-            ValidateFields(value, {"bodyType", "colliderType", "boxDimensions", "colliderLocalPositionOffset",
-                "density", "friction", "restitution"});
-        }
-
-        Physics::PhysicsComponent component;
-        const auto bodyType = value.at("bodyType").get<std::string>();
-        if (bodyType == "Static")
-        {
-            component.bodyType = Physics::BodyType::Static;
-        }
-        else if (bodyType == "Dynamic")
-        {
-            component.bodyType = Physics::BodyType::Dynamic;
-        }
-        else if (bodyType == "Kinematic")
-        {
-            component.bodyType = Physics::BodyType::Kinematic;
-        }
-        else
-        {
-            throw std::runtime_error("Unsupported physics body type: " + bodyType);
-        }
-
-        const auto colliderType = value.at("colliderType").get<std::string>();
-
-        if(sphereSchema && colliderType == "Sphere")
-        {
-            component.colliderType = Physics::ColliderType::Sphere;
-        }
-        else if(capsuleSchema && colliderType == "Capsule")
-        {
-            component.colliderType = Physics::ColliderType::Capsule;
-        }
-        else if(colliderType != "Box")
-        {
-            throw std::runtime_error("Unsupported physics collider type.");
-        }
-
-        // Older schemas keep the in-memory defaults for shapes they cannot store.
-        if(sphereSchema)
-        {
-            component.sphereRadius = ReadNumber(value.at("sphereRadius"), "Physics sphere radius");
-        }
-
-        if(capsuleSchema)
-        {
-            component.capsuleRadius = ReadNumber(value.at("capsuleRadius"), "Physics capsule radius");
-            component.capsuleCylinderHeight = ReadNumber(value.at("capsuleCylinderHeight"),
-                "Physics capsule cylinder height");
-        }
-
-        // v1-v4 keep the default zero Capsule rotation.
-        if(capsuleRotationSchema)
-        {
-            component.capsuleLocalRotation = ReadVector3(value.at("capsuleLocalRotation"));
-        }
-
-        // v1-v5 keep the default false; v6 requires a JSON boolean (no numeric coercion).
-        if(contactEventsSchema)
-        {
-            const Json& generateContactEvents = value.at("generateContactEvents");
-
-            if(!generateContactEvents.is_boolean())
+            if(field.name == "exposure")
             {
-                throw std::runtime_error("Physics generateContactEvents must be a boolean.");
-            }
-
-            component.generateContactEvents = generateContactEvents.get<bool>();
-        }
-
-        // R1.5: v1-v26 keep Automatic; v27 requires one of the three names (no numbers, no other spelling).
-        if(participationSchema)
-        {
-            const Json& participation = value.at("airParticipation");
-
-            if(!participation.is_string() ||
-                !Physics::TryParseMovingSolidParticipation(participation.get<std::string>(), component.airParticipation))
-            {
-                throw std::runtime_error("Physics airParticipation must be Automatic, Always or Never.");
+                return *field.nested;
             }
         }
 
-        const auto& dimensions = value.at("boxDimensions");
-        ValidateFields(dimensions, {"width", "height", "depth"});
-        component.boxDimensions.width = ReadNumber(dimensions.at("width"), "Physics box width");
-        component.boxDimensions.height = ReadNumber(dimensions.at("height"), "Physics box height");
-        component.boxDimensions.depth = ReadNumber(dimensions.at("depth"), "Physics box depth");
-        component.colliderLocalPositionOffset = ReadVector3(value.at("colliderLocalPositionOffset"));
-        component.density = ReadNumber(value.at("density"), "Physics density");
-        component.friction = ReadNumber(value.at("friction"), "Physics friction");
-        component.restitution = ReadNumber(value.at("restitution"), "Physics restitution");
-
-        std::string error;
-        if (!Physics::ValidatePhysicsComponent(component, &error))
-        {
-            throw std::runtime_error(error);
-        }
-        return component;
+        throw std::logic_error("The Camera descriptor has no exposure field.");
     }
 
-    Json ToJson(const Physics::TriggerColliderComponent& component)
+    void WriteComponents(const SceneObjectDocument& object, Json& block)
     {
-        return {
-            {"colliderType", ColliderTypeName(component.colliderType)},
-            {"boxDimensions", {{"width", component.boxDimensions.width},
-                {"height", component.boxDimensions.height}, {"depth", component.boxDimensions.depth}}},
-            {"sphereRadius", component.sphereRadius},
-            {"capsuleRadius", component.capsuleRadius},
-            {"capsuleCylinderHeight", component.capsuleCylinderHeight},
-            {"colliderLocalPositionOffset", ToJson(component.colliderLocalPositionOffset)},
-            {"capsuleLocalRotation", ToJson(component.capsuleLocalRotation)}
-        };
-    }
-
-    Physics::TriggerColliderComponent ReadTriggerCollider(const Json& value)
-    {
-        ValidateFields(value, {"colliderType", "boxDimensions", "sphereRadius", "capsuleRadius",
-            "capsuleCylinderHeight", "colliderLocalPositionOffset", "capsuleLocalRotation"});
-        Physics::TriggerColliderComponent component;
-        const auto type = value.at("colliderType").get<std::string>();
-
-        if(type == "Box")
+        for(const ComponentCodec& codec : ComponentCodecs)
         {
-            component.colliderType = Physics::ColliderType::Box;
-        }
-        else if(type == "Sphere")
-        {
-            component.colliderType = Physics::ColliderType::Sphere;
-        }
-        else if(type == "Capsule")
-        {
-            component.colliderType = Physics::ColliderType::Capsule;
-        }
-        else
-        {
-            throw std::runtime_error("Unsupported trigger collider type: " + type);
-        }
-
-        const auto& dimensions = value.at("boxDimensions");
-        ValidateFields(dimensions, {"width", "height", "depth"});
-        component.boxDimensions.width = ReadNumber(dimensions.at("width"), "Trigger box width");
-        component.boxDimensions.height = ReadNumber(dimensions.at("height"), "Trigger box height");
-        component.boxDimensions.depth = ReadNumber(dimensions.at("depth"), "Trigger box depth");
-        component.sphereRadius = ReadNumber(value.at("sphereRadius"), "Trigger sphere radius");
-        component.capsuleRadius = ReadNumber(value.at("capsuleRadius"), "Trigger capsule radius");
-        component.capsuleCylinderHeight = ReadNumber(value.at("capsuleCylinderHeight"), "Trigger capsule cylinder height");
-        component.colliderLocalPositionOffset = ReadVector3(value.at("colliderLocalPositionOffset"));
-        component.capsuleLocalRotation = ReadVector3(value.at("capsuleLocalRotation"));
-        std::string error;
-
-        if(!Physics::ValidateTriggerColliderComponent(component, &error))
-        {
-            throw std::runtime_error(error);
-        }
-
-        return component;
-    }
-
-    Json ToJson(const Physics::CharacterControllerComponent& component)
-    {
-        return {
-            {"capsuleRadius", component.capsuleRadius},
-            {"capsuleCylinderHeight", component.capsuleCylinderHeight},
-            {"localOffset", ToJson(component.localOffset)},
-            {"maximumHorizontalSpeed", component.maximumHorizontalSpeed},
-            {"gravityScale", component.gravityScale},
-            {"jumpSpeed", component.jumpSpeed},
-            {"maximumWalkableSlope", component.maximumWalkableSlope},
-            {"groundSnapDistance", component.groundSnapDistance},
-            {"collisionClearance", component.collisionClearance}
-        };
-    }
-
-    Physics::CharacterControllerComponent ReadCharacterController(const Json& value)
-    {
-        ValidateFields(value, {"capsuleRadius", "capsuleCylinderHeight", "localOffset", "maximumHorizontalSpeed",
-            "gravityScale", "jumpSpeed", "maximumWalkableSlope", "groundSnapDistance", "collisionClearance"});
-        Physics::CharacterControllerComponent component;
-        component.capsuleRadius = ReadNumber(value.at("capsuleRadius"), "Controller capsule radius");
-        component.capsuleCylinderHeight = ReadNumber(value.at("capsuleCylinderHeight"), "Controller cylinder height");
-        component.localOffset = ReadVector3(value.at("localOffset"));
-        component.maximumHorizontalSpeed = ReadNumber(value.at("maximumHorizontalSpeed"), "Controller horizontal speed");
-        component.gravityScale = ReadNumber(value.at("gravityScale"), "Controller gravity scale");
-        component.jumpSpeed = ReadNumber(value.at("jumpSpeed"), "Controller jump speed");
-        component.maximumWalkableSlope = ReadNumber(value.at("maximumWalkableSlope"), "Controller walkable slope");
-        component.groundSnapDistance = ReadNumber(value.at("groundSnapDistance"), "Controller snap distance");
-        component.collisionClearance = ReadNumber(value.at("collisionClearance"), "Controller clearance");
-        std::string error;
-
-        if(!Physics::ValidateCharacterControllerComponent(component, &error))
-        {
-            throw std::runtime_error(error);
-        }
-
-        return component;
-    }
-
-    // Schema 13 adds angular radius; earlier components inherit the historical sun radius.
-    // Schema 14 stores physical units (intensity: lumens, or lux for Directional) and the range attenuation mode.
-    // Every field is retained for every type. Type is a name so the
-    // file stays readable; angles are radians like the Camera FOV.
-    Json ToJson(const LightComponent& light)
-    {
-        Json json = {
-            {"enabled", light.enabled},
-            {"type", LightTypeName(light.type)},
-            {"color", ToJson(light.color)},
-            {"intensity", light.intensity},
-            {"range", light.range},
-            {"rangeAttenuation", light.rangeAttenuation},
-            {"innerConeAngle", light.innerConeAngle},
-            {"outerConeAngle", light.outerConeAngle},
-            {"angularRadius", light.angularRadius}
-        };
-
-        // Schema 32: only the non-default value is written, so lights that affect the atmosphere keep their schema 31 form.
-        if(!light.affectsAtmosphere)
-        {
-            json["affectsAtmosphere"] = false;
-        }
-
-        return json;
-    }
-
-    // legacyRange is set (and the historical rules apply, before MigrateLegacyLightUnits) for legacy-unit input.
-    LightComponent ReadLightComponent(const Json& value, float* legacyRange)
-    {
-        if(legacyRange)
-        {
-            ValidateFields(value, {"enabled", "type", "color", "intensity", "range", "innerConeAngle", "outerConeAngle", "angularRadius"});
-        }
-        else
-        {
-            ValidateFields(value, {"enabled", "type", "color", "intensity", "range", "rangeAttenuation", "innerConeAngle",
-                "outerConeAngle", "angularRadius", "affectsAtmosphere"});
-        }
-
-        if(!value.at("enabled").is_boolean())
-        {
-            throw std::runtime_error("Light enabled must be a boolean.");
-        }
-
-        if(!value.at("type").is_string())
-        {
-            throw std::runtime_error("Light type must be Point, Spot or Directional.");
-        }
-
-        LightComponent light;
-        const std::string typeName = value.at("type").get<std::string>();
-
-        if(typeName == "Point")
-        {
-            light.type = LightType::Point;
-        }
-        else if(typeName == "Spot")
-        {
-            light.type = LightType::Spot;
-        }
-        else if(typeName == "Directional")
-        {
-            light.type = LightType::Directional;
-        }
-        else
-        {
-            throw std::runtime_error("Light type must be Point, Spot or Directional.");
-        }
-
-        light.enabled = value.at("enabled").get<bool>();
-        light.color = ReadVector3(value.at("color"));
-        light.intensity = ReadNumber(value.at("intensity"), "Light intensity");
-        light.range = ReadNumber(value.at("range"), "Light range");
-        light.innerConeAngle = ReadNumber(value.at("innerConeAngle"), "Light inner cone angle");
-        light.outerConeAngle = ReadNumber(value.at("outerConeAngle"), "Light outer cone angle");
-        if(value.contains("angularRadius")) light.angularRadius = ReadNumber(value.at("angularRadius"), "Angular radius");
-
-        if(legacyRange)
-        {
-            // Historical lights always faded to zero at their range.
-            *legacyRange = light.range;
-            light.rangeAttenuation = true;
-            ValidateLegacyLightValues(light, *legacyRange);
-            return light;
-        }
-
-        if(!value.at("rangeAttenuation").is_boolean())
-        {
-            throw std::runtime_error("Light rangeAttenuation must be a boolean.");
-        }
-
-        light.rangeAttenuation = value.at("rangeAttenuation").get<bool>();
-
-        if(value.contains("affectsAtmosphere"))
-        {
-            if(!value.at("affectsAtmosphere").is_boolean())
+            if(codec.key.empty())
             {
-                throw std::runtime_error("Light affectsAtmosphere must be a boolean.");
+                continue;
             }
 
-            light.affectsAtmosphere = value.at("affectsAtmosphere").get<bool>();
+            const void* component = SceneEcs::FindDocumentComponentSlot(codec.key)->get(object);
+
+            if(component != nullptr)
+            {
+                const Ecs::ComponentDescriptor& descriptor = SceneEcs::DescriptorFor(codec.key);
+                block[std::string(descriptor.PersistedKey())] = DescriptorJson::Write(descriptor.AsStruct(), component);
+            }
         }
-
-        std::string error;
-
-        if(!ValidateLightComponent(light, &error))
-        {
-            throw std::runtime_error(error);
-        }
-
-        return light;
     }
 
-    // Photographic exposure (CameraExposure.h). Optional in schema 14 (added within the physical lighting
-    // milestone): an absent object means the scene's exact reference exposure, so appearance is unchanged.
-    Json ToJson(const CameraExposure& exposure)
+    void ReadComponent(const ComponentCodec& codec, const Json& item, SceneObjectDocument& object, ComponentReadState& state)
     {
-        return {
-            {"mode", exposure.mode == ExposureMode::Auto ? "Auto" : "Manual"},
-            {"aperture", exposure.aperture},
-            {"shutterSeconds", exposure.shutterSeconds},
-            {"iso", exposure.iso},
-            {"compensation", exposure.compensation},
-            {"meteringMinEV100", exposure.meteringMinEV100},
-            {"meteringMaxEV100", exposure.meteringMaxEV100},
-            {"lowPercentile", exposure.lowPercentile},
-            {"highPercentile", exposure.highPercentile},
-            {"brighteningSpeed", exposure.brighteningSpeed},
-            {"darkeningSpeed", exposure.darkeningSpeed},
-            {"locked", exposure.locked}
-        };
+        const Ecs::ComponentDescriptor& descriptor = SceneEcs::DescriptorFor(codec.key);
+        const std::string persistedKey(descriptor.PersistedKey());
+
+        if(!item.contains(persistedKey))
+        {
+            return;
+        }
+
+        const bool gated = state.schemaVersion < codec.gateVersion;
+
+        if(gated && !codec.gateInsideWrapper)
+        {
+            throw std::runtime_error(std::string(codec.gateMessage));
+        }
+
+        const DescriptorJson::Context context{state.schemaVersion, object.id};
+        const Ecs::StructDescriptor structure = descriptor.AsStruct();
+
+        try
+        {
+            if(gated)
+            {
+                throw std::runtime_error(std::string(codec.gateMessage));
+            }
+
+            const Json& block = item.at(persistedKey);
+            DescriptorJson::ValidateKeys(structure, block, state.schemaVersion,
+                codec.extraKeys != nullptr ? codec.extraKeys(state.schemaVersion) : std::span<const std::string_view>{});
+
+            if(codec.afterKeys != nullptr)
+            {
+                codec.afterKeys(block, state);
+            }
+
+            DescriptorJson::RunChecks(structure, block, context);
+            void* component = SceneEcs::FindDocumentComponentSlot(codec.key)->emplace(object);
+            DescriptorJson::ReadFields(structure, block, component, context);
+            const bool validated = codec.afterFields != nullptr && codec.afterFields(block, component, state);
+
+            if(!validated)
+            {
+                DescriptorJson::Validate(structure, component, context);
+            }
+        }
+        catch(const std::exception& exception)
+        {
+            if(codec.wrapper.empty())
+            {
+                throw;
+            }
+
+            throw std::runtime_error(DescriptorJson::Expand(codec.wrapper, context) + exception.what());
+        }
     }
 
-    CameraExposure ReadCameraExposure(const Json& value)
+    void ReadComponents(const Json& item, SceneObjectDocument& object, ComponentReadState& state)
     {
-        ValidateFields(value, {"mode", "aperture", "shutterSeconds", "iso", "compensation", "meteringMinEV100",
-            "meteringMaxEV100", "lowPercentile", "highPercentile", "brighteningSpeed", "darkeningSpeed", "locked"});
-
-        if(!value.at("mode").is_string() || (value.at("mode") != "Manual" && value.at("mode") != "Auto"))
+        for(const ComponentCodec& codec : ComponentCodecs)
         {
-            throw std::runtime_error("Exposure mode must be Manual or Auto.");
+            if(!codec.key.empty())
+            {
+                ReadComponent(codec, item, object, state);
+                continue;
+            }
+
+            const bool present = std::ranges::any_of(codec.gateKeys, [&](std::string_view key)
+            {
+                return !key.empty() && item.contains(std::string(key));
+            });
+
+            if(present && state.schemaVersion < codec.gateVersion)
+            {
+                throw std::runtime_error(std::string(codec.gateMessage));
+            }
         }
-
-        if(!value.at("locked").is_boolean())
-        {
-            throw std::runtime_error("Exposure locked must be a boolean.");
-        }
-
-        CameraExposure exposure;
-        exposure.mode = value.at("mode") == "Auto" ? ExposureMode::Auto : ExposureMode::Manual;
-        exposure.aperture = ReadNumber(value.at("aperture"), "Aperture");
-        exposure.shutterSeconds = ReadNumber(value.at("shutterSeconds"), "Shutter speed");
-        exposure.iso = ReadNumber(value.at("iso"), "ISO");
-        exposure.compensation = ReadNumber(value.at("compensation"), "Exposure compensation");
-        exposure.meteringMinEV100 = ReadNumber(value.at("meteringMinEV100"), "Metering minimum");
-        exposure.meteringMaxEV100 = ReadNumber(value.at("meteringMaxEV100"), "Metering maximum");
-        exposure.lowPercentile = ReadNumber(value.at("lowPercentile"), "Low percentile");
-        exposure.highPercentile = ReadNumber(value.at("highPercentile"), "High percentile");
-        exposure.brighteningSpeed = ReadNumber(value.at("brighteningSpeed"), "Brightening speed");
-        exposure.darkeningSpeed = ReadNumber(value.at("darkeningSpeed"), "Darkening speed");
-        exposure.locked = value.at("locked").get<bool>();
-        const char* reason = nullptr;
-
-        if(!ValidateCameraExposure(exposure, &reason))
-        {
-            throw std::runtime_error(reason);
-        }
-
-        return exposure;
     }
 
-    Json ToJson(const CameraComponent& camera)
-    {
-        return {
-            {"enabled", camera.enabled},
-            {"projection", "Perspective"},
-            {"verticalFov", camera.verticalFov},
-            {"nearPlane", camera.nearPlane},
-            {"farPlane", camera.farPlane},
-            {"main", camera.main},
-            {"exposure", ToJson(camera.exposure)}
-        };
-    }
-
-    // hasExposure reports whether the record carried exposure; the caller supplies the reference default otherwise.
-    CameraComponent ReadCameraComponent(const Json& value, bool& hasExposure)
-    {
-        ValidateFields(value, {"enabled", "projection", "verticalFov", "nearPlane", "farPlane", "main", "exposure"});
-
-        if(!value.at("enabled").is_boolean() || !value.at("main").is_boolean())
-        {
-            throw std::runtime_error("Camera enabled and main must be booleans.");
-        }
-
-        if(!value.at("projection").is_string() || value.at("projection") != "Perspective")
-        {
-            throw std::runtime_error("Camera projection must be Perspective.");
-        }
-
-        CameraComponent camera;
-        camera.enabled = value.at("enabled").get<bool>();
-        camera.main = value.at("main").get<bool>();
-        camera.verticalFov = ReadNumber(value.at("verticalFov"), "Camera vertical FOV");
-        camera.nearPlane = ReadNumber(value.at("nearPlane"), "Camera near plane");
-        camera.farPlane = ReadNumber(value.at("farPlane"), "Camera far plane");
-        hasExposure = value.contains("exposure");
-        if(hasExposure) camera.exposure = ReadCameraExposure(value.at("exposure"));
-        std::string error;
-
-        if(!ValidateCameraComponent(camera, &error))
-        {
-            throw std::runtime_error(error);
-        }
-
-        return camera;
-    }
 
     Json ToJson(const SceneDocument& document)
     {
@@ -1194,194 +1059,7 @@ namespace
                 objects.back()["materialSlotBindings"] = std::move(bindings);
             }
 
-            if (object.physics)
-            {
-                objects.back()["physics"] = ToJson(*object.physics);
-            }
-
-            if(object.triggerCollider)
-            {
-                objects.back()["triggerCollider"] = ToJson(*object.triggerCollider);
-            }
-
-            if(object.characterController)
-            {
-                objects.back()["characterController"] = ToJson(*object.characterController);
-            }
-
-            if(object.camera)
-            {
-                objects.back()["camera"] = ToJson(*object.camera);
-            }
-
-            if(object.light)
-            {
-                objects.back()["light"] = ToJson(*object.light);
-            }
-
-            if(object.script)
-            {
-                objects.back()["script"] = {
-                    {"enabled", object.script->enabled},
-                    {"scriptReference", object.script->scriptReference},
-                    {"className", object.script->className}
-                };
-            }
-
-            if(object.audioSource)
-            {
-                objects.back()["audioSource"] = {
-                    {"enabled", object.audioSource->enabled},
-                    {"eventGuid", object.audioSource->eventGuid},
-                    {"eventPath", object.audioSource->eventPath},
-                    {"autoplay", object.audioSource->autoplay}
-                };
-
-                // Written only when set, so scenes that do not use them stay byte-identical.
-                if(object.audioSource->sourceCentricReflections)
-                {
-                    objects.back()["audioSource"]["sourceCentricReflections"] = true;
-                }
-
-                if(object.audioSource->bakedReflections)
-                {
-                    objects.back()["audioSource"]["bakedReflections"] = true;
-                }
-
-                if(object.audioSource->pathing)
-                {
-                    objects.back()["audioSource"]["pathing"] = true;
-                }
-            }
-
-            if(object.acoustics)
-            {
-                objects.back()["acoustics"] = {
-                    {"enabled", object.acoustics->enabled},
-                    {"submeshMaterials", object.acoustics->submeshMaterials}
-                };
-            }
-
-            if(object.airMotor)
-            {
-                const AirMotorComponent& motor = *object.airMotor;
-                objects.back()["airMotor"] = {
-                    {"enabled", motor.enabled},
-                    {"type", AirMotorTypeName(motor.type)},
-                    {"strength", motor.strength},
-                    {"falloff", motor.falloff},
-                    {"halfExtents", ToJson(motor.halfExtents)},
-                    {"radius", motor.radius},
-                    {"length", motor.length},
-                    {"inwardPull", motor.inwardPull},
-                    {"coupling", motor.coupling},
-                    {"emissionOrigin", ToJson(motor.emissionOrigin)},
-                    {"emissionSemiAxes", ToJson(motor.emissionSemiAxes)},
-                    {"emissionRotation", ToJson(motor.emissionRotation)}
-                };
-            }
-
-            if(object.mistEmitter)
-            {
-                const MistEmitterComponent& emitter = *object.mistEmitter;
-                objects.back()["mistEmitter"] = {
-                    {"enabled", emitter.enabled},
-                    {"shape", MistEmitterShapeName(emitter.shape)},
-                    {"emissionOrigin", ToJson(emitter.emissionOrigin)},
-                    {"emissionRotation", ToJson(emitter.emissionRotation)},
-                    {"radius", emitter.radius},
-                    {"halfExtents", ToJson(emitter.halfExtents)},
-                    {"rate", emitter.rate},
-                    {"color", ToJson(emitter.color)},
-                    {"density", emitter.density},
-                    {"temperature", emitter.temperature},
-                    {"mode", MistEmitterModeName(emitter.mode)},
-                    {"emissionRate", emitter.emissionRate},
-                    {"jetSpeed", emitter.jetSpeed},
-                    {"temperatureResponseRate", emitter.temperatureResponseRate},
-                    {"targetDensity", emitter.targetDensity},
-                    {"replenishmentRate", emitter.replenishmentRate},
-                    {"fillHeight", emitter.fillHeight},
-                    {"edgeSoftness", emitter.edgeSoftness},
-                    {"volumeTemperatureRate", emitter.volumeTemperatureRate}
-                };
-            }
-
-            if(object.voxel)
-            {
-                objects.back()["voxel"] = {
-                    {"participation", VoxelParticipationToString(object.voxel->participation)},
-                    {"orientation", VoxelOrientationToString(object.voxel->orientation)}
-                };
-            }
-
-            if(object.probeVolume)
-            {
-                const ProbeVolumeComponent& volume = *object.probeVolume;
-                objects.back()["probeVolume"] = {
-                    {"enabled", volume.enabled},
-                    {"placement", ProbePlacementToString(volume.placement)},
-                    {"size", volume.size},
-                    {"probeSpacing", volume.probeSpacing},
-                    {"heightAboveFloor", volume.heightAboveFloor},
-                    {"manualProbes", volume.manualProbes},
-                    {"probeBatch", volume.probeBatch}
-                };
-
-                // Written only when it differs from the default, as with other optional fields.
-                if(!volume.filterInsideSolids)
-                {
-                    objects.back()["probeVolume"]["filterInsideSolids"] = false;
-                }
-
-                // M8.2, the same convention: absent means the defaults, and no baked data.
-                if(volume.bakeSettings != ReflectionBakeSettings{})
-                {
-                    objects.back()["probeVolume"]["bakeSettings"] = {
-                        {"rays", volume.bakeSettings.rays},
-                        {"diffuseSamples", volume.bakeSettings.diffuseSamples},
-                        {"bounces", volume.bakeSettings.bounces},
-                        {"irradianceMinimumDistance", volume.bakeSettings.irradianceMinimumDistance}
-                    };
-                }
-
-                if(!volume.bakedReflections.empty())
-                {
-                    objects.back()["probeVolume"]["bakedReflections"] = volume.bakedReflections;
-                }
-
-                // M9.5, the same convention.
-                if(!volume.pathingEnabled)
-                {
-                    objects.back()["probeVolume"]["pathingEnabled"] = false;
-                }
-
-                if(volume.pathingSettings != PathingBakeSettings{})
-                {
-                    objects.back()["probeVolume"]["pathingSettings"] = {
-                        {"samples", volume.pathingSettings.samples},
-                        {"radius", volume.pathingSettings.radius},
-                        {"threshold", volume.pathingSettings.threshold},
-                        {"visibilityRange", volume.pathingSettings.visibilityRange},
-                        {"pathRange", volume.pathingSettings.pathRange}
-                    };
-                }
-
-                if(!volume.bakedPathing.empty())
-                {
-                    objects.back()["probeVolume"]["bakedPathing"] = volume.bakedPathing;
-                }
-            }
-
-            if(object.audioListener)
-            {
-                objects.back()["audioListener"] = {{"enabled", object.audioListener->enabled}};
-
-                if(object.audioListener->bakedReflections)
-                {
-                    objects.back()["audioListener"]["bakedReflections"] = true;
-                }
-            }
+            WriteComponents(object, objects.back());
         }
 
         const auto& camera = document.camera;
@@ -1401,7 +1079,7 @@ namespace
                 {"aspectRatio", camera.aspectRatio},
                 {"nearPlane", camera.nearPlane},
                 {"farPlane", camera.farPlane},
-                {"exposure", ToJson(camera.exposure)}
+                {"exposure", DescriptorJson::Write(ExposureDescriptor(), &camera.exposure)}
             }},
             {"lightingSettings", {{"referenceEV100", document.lightingSettings.referenceEV100},
                 {"environmentLuminanceScale", document.lightingSettings.environmentLuminanceScale}}}
@@ -1669,7 +1347,7 @@ namespace
                     }
 
                     member.level = item.at("level").get<std::string>();
-                    member.placement.position = ReadVector3(placement.at("position"));
+                    member.placement.position = ReadPlacementTranslation(placement.at("position"));
                     member.placement.rotation = ReadVector3(placement.at("rotation"));
                     result.members.push_back(std::move(member));
                 }
@@ -2139,7 +1817,11 @@ namespace
         const Json& camera = value.at("camera");
         ValidateFields(camera, {"position", "target", "verticalFov", "aspectRatio", "nearPlane", "farPlane", "exposure"});
         const bool viewportExposure = camera.contains("exposure");
-        if(viewportExposure) result.camera.exposure = ReadCameraExposure(camera.at("exposure"));
+        if(viewportExposure)
+        {
+            const DescriptorJson::Context exposureContext{schemaVersion.get<std::uint32_t>(), {}};
+            DescriptorJson::ReadStruct(ExposureDescriptor(), camera.at("exposure"), &result.camera.exposure, exposureContext);
+        }
         std::vector<size_t> camerasWithoutExposure;
         result.camera.position = ReadVector3(camera.at("position"));
         result.camera.target = ReadVector3(camera.at("target"));
@@ -2262,480 +1944,13 @@ namespace
                 }
             }
 
-            if (item.contains("physics"))
-            {
-                try
-                {
-                    object.physics = ReadPhysicsComponent(item.at("physics"), schemaVersion.get<std::uint32_t>());
-                }
-                catch (const std::exception& exception)
-                {
-                    throw std::runtime_error("Invalid physics for object " + object.id + ": " + exception.what());
-                }
-            }
-
-            if(item.contains("triggerCollider"))
-            {
-                try
-                {
-                    if(schemaVersion.get<std::uint32_t>() < SceneDocument::kTriggerColliderSchemaVersion)
-                    {
-                        throw std::runtime_error("Trigger Collider fields require scene schema version 7.");
-                    }
-
-                    object.triggerCollider = ReadTriggerCollider(item.at("triggerCollider"));
-                }
-                catch(const std::exception& exception)
-                {
-                    throw std::runtime_error("Invalid trigger collider for object " + object.id + ": " + exception.what());
-                }
-            }
-
-            if(item.contains("characterController"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kCharacterControllerSchemaVersion)
-                {
-                    throw std::runtime_error("Character Controller fields require scene schema version 8.");
-                }
-
-                try
-                {
-                    object.characterController = ReadCharacterController(item.at("characterController"));
-                }
-                catch(const std::exception& exception)
-                {
-                    throw std::runtime_error("Invalid Character Controller for object " + object.id + ": " + exception.what());
-                }
-            }
-
-            if(item.contains("camera"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kCameraSchemaVersion)
-                {
-                    throw std::runtime_error("Camera component fields require scene schema version 10.");
-                }
-
-                try
-                {
-                    bool hasExposure = false;
-                    object.camera = ReadCameraComponent(item.at("camera"), hasExposure);
-                    if(!hasExposure) camerasWithoutExposure.push_back(result.objects.size());
-                }
-                catch(const std::exception& exception)
-                {
-                    throw std::runtime_error("Invalid Camera for object " + object.id + ": " + exception.what());
-                }
-            }
-
-            if(item.contains("light"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kLightSchemaVersion)
-                {
-                    throw std::runtime_error("Light component fields require scene schema version 11.");
-                }
-
-                try
-                {
-                    float range = std::numeric_limits<float>::quiet_NaN();
-                    object.light = ReadLightComponent(item.at("light"), physicalLighting ? nullptr : &range);
-                    if(!physicalLighting && object.light->type != LightType::Directional)
-                        legacyLights.push_back({object.id, range});
-                }
-                catch(const std::exception& exception)
-                {
-                    throw std::runtime_error("Invalid Light for object " + object.id + ": " + exception.what());
-                }
-            }
-
-            if(item.contains("script"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kScriptSchemaVersion)
-                {
-                    throw std::runtime_error("Script component fields require scene schema version 15.");
-                }
-
-                const auto& value = item.at("script");
-                ValidateFields(value, {"enabled", "scriptReference", "className"});
-
-                if(!value.at("enabled").is_boolean() || !value.at("scriptReference").is_string() ||
-                    !value.at("className").is_string())
-                {
-                    throw std::runtime_error("Invalid Script field types for object " + object.id + ".");
-                }
-
-                ScriptComponent script;
-                script.enabled = value.at("enabled").get<bool>();
-                script.scriptReference = value.at("scriptReference").get<std::string>();
-                script.className = value.at("className").get<std::string>();
-                std::string scriptError;
-
-                if(!ValidateScriptComponent(script, &scriptError))
-                {
-                    throw std::runtime_error("Invalid Script for object " + object.id + ": " + scriptError);
-                }
-
-                object.script = std::move(script);
-            }
-
-            if(item.contains("audioSource") || item.contains("audioListener"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kAudioSchemaVersion)
-                {
-                    throw std::runtime_error("Audio component fields require scene schema version 16.");
-                }
-            }
-
-            if(item.contains("acoustics"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kAcousticsSchemaVersion)
-                {
-                    throw std::runtime_error("Acoustics fields require scene schema version 18.");
-                }
-
-                const auto& value = item.at("acoustics");
-                ValidateFields(value, {"enabled", "submeshMaterials"});
-                AcousticSettings acoustics;
-                acoustics.enabled = value.at("enabled").get<bool>();
-                acoustics.submeshMaterials = value.at("submeshMaterials").get<std::map<std::string, std::string>>();
-                std::string acousticsError;
-
-                if(!ValidateAcousticSettings(acoustics, &acousticsError))
-                {
-                    throw std::runtime_error("Invalid acoustics: " + acousticsError);
-                }
-
-                object.acoustics = std::move(acoustics);
-            }
-
-            if(item.contains("airMotor"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kAirMotorSchemaVersion)
-                {
-                    throw std::runtime_error("Air Motors require scene schema version 20.");
-                }
-
-                const auto& value = item.at("airMotor");
-                // AIR.4D D2 emission fields: required from schema 21. Schema 20 motors take the defaults (the origin at the object, a
-                // point emission), which is where AIR.3 motors were centred. AIR.4D D2.1 replaces the emission radius with the
-                // emission shape from schema 22; older motors are migrated below.
-                const bool emissionSchema = schemaVersion.get<std::uint32_t>() >= SceneDocument::kAirMotorEmissionSchemaVersion;
-                const bool shapeSchema = schemaVersion.get<std::uint32_t>() >= SceneDocument::kAirMotorShapeSchemaVersion;
-
-                if(shapeSchema)
-                {
-                    ValidateFields(value, {"enabled", "type", "strength", "falloff", "halfExtents", "radius", "length", "inwardPull", "coupling",
-                        "emissionOrigin", "emissionSemiAxes", "emissionRotation"});
-                }
-                else if(emissionSchema)
-                {
-                    ValidateFields(value, {"enabled", "type", "strength", "falloff", "halfExtents", "radius", "length", "inwardPull", "coupling",
-                        "emissionOrigin", "emissionRadius"});
-                }
-                else
-                {
-                    ValidateFields(value, {"enabled", "type", "strength", "falloff", "halfExtents", "radius", "length", "inwardPull", "coupling"});
-                }
-
-                if(!value.at("enabled").is_boolean() || !value.at("type").is_string())
-                {
-                    throw std::runtime_error("Air Motor enabled must be a boolean and type a name.");
-                }
-
-                AirMotorComponent motor;
-                motor.enabled = value.at("enabled").get<bool>();
-
-                if(!TryParseAirMotorType(value.at("type").get<std::string>(), motor.type))
-                {
-                    throw std::runtime_error("Air Motor type must be Directional, Omni, Vortex, Moving or Cylinder.");
-                }
-
-                motor.strength = ReadNumber(value.at("strength"), "Air Motor strength");
-                motor.falloff = ReadNumber(value.at("falloff"), "Air Motor falloff");
-                motor.halfExtents = ReadVector3(value.at("halfExtents"));
-                motor.radius = ReadNumber(value.at("radius"), "Air Motor radius");
-                motor.length = ReadNumber(value.at("length"), "Air Motor length");
-                motor.inwardPull = ReadNumber(value.at("inwardPull"), "Air Motor inward pull");
-                motor.coupling = ReadNumber(value.at("coupling"), "Air Motor coupling");
-
-                if(emissionSchema)
-                {
-                    motor.emissionOrigin = ReadVector3(value.at("emissionOrigin"));
-                }
-
-                if(shapeSchema)
-                {
-                    motor.emissionSemiAxes = ReadVector3(value.at("emissionSemiAxes"));
-                    motor.emissionRotation = ReadVector3(value.at("emissionRotation"));
-                }
-                else
-                {
-                    // Schema 20 had no emission radius: every AIR.3 motor emitted from a point.
-                    const float legacyEmissionRadius = emissionSchema ? ReadNumber(value.at("emissionRadius"), "Air Motor emission radius") : 0.0f;
-
-                    if(!std::isfinite(legacyEmissionRadius) || legacyEmissionRadius < 0.0f || legacyEmissionRadius > AirMotorComponent::MaximumSize)
-                    {
-                        throw std::runtime_error("Invalid Air Motor: emission radius must be finite, from 0 to 256 m.");
-                    }
-
-                    if(MigrateLegacyAirMotorEmission(motor, legacyEmissionRadius))
-                    {
-                        LogAirMotorReconfiguration(object.name, object.id, motor.type,
-                            "schema " + std::to_string(schemaVersion.get<std::uint32_t>()));
-                    }
-                }
-
-                std::string motorError;
-
-                if(!ValidateAirMotorComponent(motor, &motorError))
-                {
-                    throw std::runtime_error("Invalid Air Motor: " + motorError);
-                }
-
-                object.airMotor = motor;
-            }
-
-            if(item.contains("mistEmitter"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kMistEmitterSchemaVersion)
-                {
-                    throw std::runtime_error("Mist Emitters require scene schema version 23.");
-                }
-
-                const auto& value = item.at("mistEmitter");
-                // AIR.4F F4.5.1b added "temperature" (absent: 0, no heating). AIR.4F.2b (schema 25) added "mode", "emissionRate" and
-                // "jetSpeed"; absent, an emitter is Legacy with the defaults for the others, exactly as before modes existed.
-                ValidateFields(value, {"enabled", "shape", "emissionOrigin", "emissionRotation", "radius", "halfExtents", "rate", "color",
-                    "density", "temperature", "mode", "emissionRate", "jetSpeed", "temperatureResponseRate", "targetDensity",
-                    "replenishmentRate", "fillHeight", "edgeSoftness", "volumeTemperatureRate"});
-                // AIR.4F.2b.1 added "temperatureResponseRate" and AIR.4F.2c the Volume fields, all within schema 25 (absent: the defaults).
-                bool modeFields = false;
-
-                for(const char* name : {"mode", "emissionRate", "jetSpeed", "temperatureResponseRate", "targetDensity", "replenishmentRate",
-                    "fillHeight", "edgeSoftness", "volumeTemperatureRate"})
-                {
-                    modeFields = modeFields || value.contains(name);
-                }
-
-                if(modeFields && schemaVersion.get<std::uint32_t>() < SceneDocument::kMistEmitterModeSchemaVersion)
-                {
-                    throw std::runtime_error("Mist Emitter modes require scene schema version 25.");
-                }
-
-                if(!value.at("enabled").is_boolean() || !value.at("shape").is_string())
-                {
-                    throw std::runtime_error("Mist Emitter enabled must be a boolean and shape a name.");
-                }
-
-                MistEmitterComponent emitter;
-                emitter.enabled = value.at("enabled").get<bool>();
-
-                if(!TryParseMistEmitterShape(value.at("shape").get<std::string>(), emitter.shape))
-                {
-                    throw std::runtime_error("Mist Emitter shape must be Sphere or Box.");
-                }
-
-                emitter.emissionOrigin = ReadVector3(value.at("emissionOrigin"));
-                emitter.emissionRotation = ReadVector3(value.at("emissionRotation"));
-                emitter.radius = ReadNumber(value.at("radius"), "Mist Emitter radius");
-                emitter.halfExtents = ReadVector3(value.at("halfExtents"));
-                emitter.rate = ReadNumber(value.at("rate"), "Mist Emitter rate");
-                emitter.color = ReadVector3(value.at("color"));
-                emitter.density = ReadNumber(value.at("density"), "Mist Emitter density");
-
-                if(value.contains("temperature"))
-                {
-                    emitter.temperature = ReadNumber(value.at("temperature"), "Mist Emitter temperature");
-                }
-
-                if(value.contains("mode"))
-                {
-                    if(!value.at("mode").is_string() || !TryParseMistEmitterMode(value.at("mode").get<std::string>(), emitter.mode))
-                    {
-                        throw std::runtime_error("Mist Emitter mode must be Legacy, Point or Volume.");
-                    }
-                }
-
-                if(value.contains("emissionRate"))
-                {
-                    emitter.emissionRate = ReadNumber(value.at("emissionRate"), "Mist Emitter emission rate");
-                }
-
-                if(value.contains("jetSpeed"))
-                {
-                    emitter.jetSpeed = ReadNumber(value.at("jetSpeed"), "Mist Emitter jet speed");
-                }
-
-                if(value.contains("temperatureResponseRate"))
-                {
-                    emitter.temperatureResponseRate = ReadNumber(value.at("temperatureResponseRate"), "Mist Emitter temperature response rate");
-                }
-
-                // AIR.4F.2c: the Volume fields.
-                const std::pair<const char*, float*> volumeFields[] = {{"targetDensity", &emitter.targetDensity},
-                    {"replenishmentRate", &emitter.replenishmentRate}, {"fillHeight", &emitter.fillHeight}, {"edgeSoftness", &emitter.edgeSoftness},
-                    {"volumeTemperatureRate", &emitter.volumeTemperatureRate}};
-
-                for(const auto& [name, field] : volumeFields)
-                {
-                    if(value.contains(name))
-                    {
-                        *field = ReadNumber(value.at(name), (std::string("Mist Emitter ") + name).c_str());
-                    }
-                }
-                std::string emitterError;
-
-                if(!ValidateMistEmitterComponent(emitter, &emitterError))
-                {
-                    throw std::runtime_error("Invalid Mist Emitter: " + emitterError);
-                }
-
-                object.mistEmitter = emitter;
-            }
-
-            if(item.contains("voxel"))
-            {
-                if(schemaVersion.get<std::uint32_t>() < SceneDocument::kVoxelSchemaVersion)
-                {
-                    throw std::runtime_error("Voxel fields require scene schema version 19.");
-                }
-
-                const auto& value = item.at("voxel");
-                ValidateFields(value, {"participation", "orientation"});
-                VoxelSettings voxel;
-
-                if(!TryParseVoxelParticipation(value.at("participation").get<std::string>(), voxel.participation) ||
-                    !TryParseVoxelOrientation(value.at("orientation").get<std::string>(), voxel.orientation))
-                {
-                    throw std::runtime_error("Invalid voxel settings.");
-                }
-
-                object.voxel = voxel;
-            }
-
-            if(item.contains("probeVolume"))
-            {
-                const auto& value = item.at("probeVolume");
-                ValidateFields(value, {"enabled", "placement", "size", "probeSpacing", "heightAboveFloor", "manualProbes", "probeBatch", "filterInsideSolids",
-                    "bakeSettings", "bakedReflections", "pathingEnabled", "pathingSettings", "bakedPathing"});
-                ProbeVolumeComponent volume;
-                volume.enabled = value.at("enabled").get<bool>();
-                volume.placement = ProbePlacementFromString(value.at("placement").get<std::string>());
-                volume.size = value.at("size").get<std::array<float, 3>>();
-                volume.probeSpacing = value.at("probeSpacing").get<float>();
-                volume.heightAboveFloor = value.at("heightAboveFloor").get<float>();
-                volume.manualProbes = value.at("manualProbes").get<std::vector<std::array<float, 3>>>();
-                // A generated reference like bakedReflections and bakedPathing: absent means no probes generated yet. A present value of the
-                // wrong type is still refused, by value().
-                volume.probeBatch = value.value("probeBatch", std::string{});
-                volume.filterInsideSolids = value.value("filterInsideSolids", true);
-
-                if(value.contains("bakeSettings"))
-                {
-                    const auto& bake = value.at("bakeSettings");
-                    ValidateFields(bake, {"rays", "diffuseSamples", "bounces", "irradianceMinimumDistance"});
-                    volume.bakeSettings.rays = bake.at("rays").get<std::uint32_t>();
-                    volume.bakeSettings.diffuseSamples = bake.at("diffuseSamples").get<std::uint32_t>();
-                    volume.bakeSettings.bounces = bake.at("bounces").get<std::uint32_t>();
-                    volume.bakeSettings.irradianceMinimumDistance = bake.at("irradianceMinimumDistance").get<float>();
-                }
-
-                volume.bakedReflections = value.value("bakedReflections", std::string{});
-                volume.pathingEnabled = value.value("pathingEnabled", true);
-
-                if(value.contains("pathingSettings"))
-                {
-                    const auto& pathing = value.at("pathingSettings");
-                    ValidateFields(pathing, {"samples", "radius", "threshold", "visibilityRange", "pathRange"});
-                    volume.pathingSettings.samples = pathing.at("samples").get<std::uint32_t>();
-                    volume.pathingSettings.radius = pathing.at("radius").get<float>();
-                    volume.pathingSettings.threshold = pathing.at("threshold").get<float>();
-                    volume.pathingSettings.visibilityRange = pathing.at("visibilityRange").get<float>();
-                    volume.pathingSettings.pathRange = pathing.at("pathRange").get<float>();
-                }
-
-                volume.bakedPathing = value.value("bakedPathing", std::string{});
-                std::string volumeError;
-
-                if(!ValidateProbeVolume(volume, &volumeError))
-                {
-                    throw std::runtime_error("Invalid Probe Volume: " + volumeError);
-                }
-
-                object.probeVolume = std::move(volume);
-            }
-
-            if(item.contains("audioSource"))
-            {
-                const auto& value = item.at("audioSource");
-                ValidateFields(value, {"enabled", "eventGuid", "eventPath", "autoplay", "sourceCentricReflections", "bakedReflections", "pathing"});
-
-                if(!value.at("enabled").is_boolean() || !value.at("eventGuid").is_string() ||
-                    !value.at("eventPath").is_string() || !value.at("autoplay").is_boolean())
-                {
-                    throw std::runtime_error("Invalid Audio Source field types for object " + object.id + ".");
-                }
-
-                AudioSourceComponent source;
-                source.enabled = value.at("enabled").get<bool>();
-                source.eventGuid = value.at("eventGuid").get<std::string>();
-                source.eventPath = value.at("eventPath").get<std::string>();
-                source.autoplay = value.at("autoplay").get<bool>();
-
-                if(value.contains("sourceCentricReflections"))
-                {
-                    if(!value.at("sourceCentricReflections").is_boolean())
-                    {
-                        throw std::runtime_error("Invalid Audio Source field types for object " + object.id + ".");
-                    }
-
-                    source.sourceCentricReflections = value.at("sourceCentricReflections").get<bool>();
-                }
-
-                if(value.contains("bakedReflections"))
-                {
-                    if(!value.at("bakedReflections").is_boolean())
-                    {
-                        throw std::runtime_error("Invalid Audio Source field types for object " + object.id + ".");
-                    }
-
-                    source.bakedReflections = value.at("bakedReflections").get<bool>();
-                }
-
-                if(value.contains("pathing"))
-                {
-                    if(!value.at("pathing").is_boolean())
-                    {
-                        throw std::runtime_error("Invalid Audio Source field types for object " + object.id + ".");
-                    }
-
-                    source.pathing = value.at("pathing").get<bool>();
-                }
-
-                std::string sourceError;
-
-                if(!ValidateAudioSourceComponent(source, &sourceError))
-                {
-                    throw std::runtime_error("Invalid Audio Source for object " + object.id + ": " + sourceError);
-                }
-
-                object.audioSource = std::move(source);
-            }
-
-            if(item.contains("audioListener"))
-            {
-                const auto& value = item.at("audioListener");
-                ValidateFields(value, {"enabled", "bakedReflections"});
-
-                if(!value.at("enabled").is_boolean() || (value.contains("bakedReflections") && !value.at("bakedReflections").is_boolean()))
-                {
-                    throw std::runtime_error("Invalid Audio Listener field types for object " + object.id + ".");
-                }
-
-                AudioListenerComponent listener;
-                listener.enabled = value.at("enabled").get<bool>();
-                listener.bakedReflections = value.value("bakedReflections", false);
-                object.audioListener = listener;
-            }
+            ComponentReadState componentState;
+            componentState.schemaVersion = schemaVersion.get<std::uint32_t>();
+            componentState.object = &object;
+            componentState.objectIndex = result.objects.size();
+            componentState.legacyLights = &legacyLights;
+            componentState.camerasWithoutExposure = &camerasWithoutExposure;
+            ReadComponents(item, object, componentState);
 
             result.objects.push_back(std::move(object));
         }
@@ -3041,6 +2256,51 @@ bool ParseSceneDocument(std::string_view bytes, SceneDocument& document, std::st
         return true;
     }
     catch (const std::exception& exception)
+    {
+        return Fail(errorMessage, exception.what());
+    }
+}
+
+bool ParseSceneHeader(std::string_view bytes, SceneDocument& header, std::string* errorMessage)
+{
+    try
+    {
+        if(bytes.size() > MaximumSceneSourceBytes)
+        {
+            return Fail(errorMessage, "Scene source exceeds the largest admitted scene file (" +
+                std::to_string(MaximumSceneSourceBytes) + " bytes).");
+        }
+
+        // The source without the objects' contents ("objects": []), parsed as ParseSceneDocument parses a whole source.
+        const auto [first, last] = FindTopLevelObjectsContents(bytes);
+        std::string reduced;
+
+        if(first != std::string_view::npos)
+        {
+            reduced.reserve(first + (bytes.size() - last));
+            reduced.append(bytes.substr(0, first));
+            reduced.append(bytes.substr(last));
+        }
+
+        const Json json = ParseSceneJson(first != std::string_view::npos ? std::string_view(reduced) : bytes);
+        SceneDocument loaded = FromJson(json);
+        std::string validationError;
+
+        if(!ValidateSceneDocument(loaded, &validationError))
+        {
+            return Fail(errorMessage, validationError);
+        }
+
+        header = std::move(loaded);
+
+        if(errorMessage)
+        {
+            errorMessage->clear();
+        }
+
+        return true;
+    }
+    catch(const std::exception& exception)
     {
         return Fail(errorMessage, exception.what());
     }

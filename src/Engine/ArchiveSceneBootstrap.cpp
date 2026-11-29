@@ -54,9 +54,9 @@ void Engine::PopulateArchiveScene(std::shared_ptr<const CookedScene::ArchiveScen
         request=m_meshPreparation.RequestCooked({source->provider,asset,m_meshPreparation.Generation()},m_meshCPUCache);
         RequireScene(request.status==ProjectMeshPreparationService::Status::Accepted,request.error);
         auto full=wait(request.ticket);
-        if(scene->GetScene().GetRenderObjects()[index].materialsDeferred)
+        if(scene->GetScene().GetSlots().AreMaterialsDeferred(index))
         {
-            RequireScene(!scene->GetScene().GetRenderObjects()[index].material && !scene->GetScene().GetRenderObjects()[index].mesh,
+            RequireScene(!scene->GetScene().GetSlots().GetMaterial(index) && !scene->GetScene().GetSlots().GetMesh(index),
                 "Deferred packaged materials were substituted or rendered.");
             ++deferred; m_meshPreparation.Cancel(full.ticket); continue;
         }
@@ -75,11 +75,11 @@ void Engine::PopulateArchiveScene(std::shared_ptr<const CookedScene::ArchiveScen
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         } while(std::chrono::steady_clock::now()<deadline);
         RequireScene(result.published,"Existing checked archive mesh publication failed: "+result.message);
-        RequireScene(scene->GetScene().GetRenderObjects()[index].mesh && scene->m_runtime->GetObjectMapping().idToRuntimeIndex.at(authored.id)==index,
+        RequireScene(scene->GetScene().GetSlots().GetMesh(index) && scene->m_runtime->GetObjectMapping().idToRuntimeIndex.at(authored.id)==index,
             "Publication changed stable object indices or failed to adopt geometry.");
-        const auto& resident=scene->GetScene().GetRenderObjects()[index];
-        RequireScene(resident.material==scene->m_assets.FindPublishedMaterial(authored.materialReference,m_renderer),"Published archive fallback differs from authored material identity.");
-        for(const auto& slot:resident.mesh->GetMetadata().materialSlots)
+        const auto& resident=scene->GetScene().GetSlots()[index];
+        RequireScene(resident.GetMaterial()==scene->m_assets.FindPublishedMaterial(authored.materialReference,m_renderer),"Published archive fallback differs from authored material identity.");
+        for(const auto& slot:resident.GetMesh()->GetMetadata().materialSlots)
         {
             const auto override=authored.materialSlotBindings.find(slot.id);
             const auto& reference=override==authored.materialSlotBindings.end()?authored.materialReference:override->second;

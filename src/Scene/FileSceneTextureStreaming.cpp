@@ -133,14 +133,14 @@ bool FileSceneAssetCatalog::IsCurrentStreamingBinding(const StreamingBinding& bi
 
     // Catalog versions are retained for transactions/history. Only current scene
     // assignments authorize residency publication; no runtime index is retained.
-    for(const auto& object : scene.GetRenderObjects())
+    for(const auto& object : scene.GetSlots())
     {
-        if(object.material == &material->second)
+        if(object.GetMaterial() == &material->second)
         {
             return true;
         }
 
-        for(const auto& [slot, assigned] : object.slotMaterials)
+        for(const auto& [slot, assigned] : object.GetSlotMaterials())
         {
             if(assigned == &material->second)
             {
@@ -680,9 +680,9 @@ bool FileSceneAssetCatalog::HasFullyTexturedResidentMesh(const Scene& scene) con
         }
     }
 
-    for(const auto& object : scene.GetRenderObjects())
+    for(const auto& object : scene.GetSlots())
     {
-        if(!object.mesh)
+        if(!object.GetMesh())
         {
             continue;
         }
@@ -690,7 +690,7 @@ bool FileSceneAssetCatalog::HasFullyTexturedResidentMesh(const Scene& scene) con
         bool anyStreamed = false;
         bool allResident = true;
 
-        for(const auto& slot : object.mesh->GetMetadata().materialSlots)
+        for(const auto& slot : object.GetMesh()->GetMetadata().materialSlots)
         {
             const auto found = streamed.find(object.GetSlotMaterial(slot.id));
 
@@ -701,9 +701,9 @@ bool FileSceneAssetCatalog::HasFullyTexturedResidentMesh(const Scene& scene) con
             }
         }
 
-        if(object.mesh->GetMetadata().materialSlots.empty())
+        if(object.GetMesh()->GetMetadata().materialSlots.empty())
         {
-            const auto found = streamed.find(object.material);
+            const auto found = streamed.find(object.GetMaterial());
             anyStreamed = found != streamed.end();
             allResident = anyStreamed && found->second;
         }

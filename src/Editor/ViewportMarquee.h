@@ -28,7 +28,7 @@ struct Gesture
     ImVec2 anchor;
     ImVec2 cursor;
     EditorWorkspaceRect image;
-    const void* sceneIdentity = nullptr; // Comparison only; never dereferenced.
+    std::uint64_t sceneIdentity = 0; // ECS phase 9 (9h-2): the Scene identity (SceneIdentity; was its address).
     std::uint64_t structureRevision = 0;
     std::uint64_t runtimeIdentity = 0;
     std::uint64_t rendererLifetime = 0;

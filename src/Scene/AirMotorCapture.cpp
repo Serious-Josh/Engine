@@ -3,9 +3,15 @@
 // Emitters and their wireframes.
 
 #include "Scene/FileSceneRuntime.h"
+#include "Renderer/RenderSlotView.h"
 #include "Renderer/AirField.h"
 #include "Renderer/EditorColliderOverlay.h"
 #include "Renderer/Renderer.h"
+#include "Ecs/Registry.h"
+#include "Scene/SceneEcsComponents.h"
+#include "Scene/SceneEcsShadow.h"
+#include <tuple>
+#include <cstring>
 
 #include <algorithm>
 #include <cmath>
@@ -147,6 +153,93 @@ MotorPose EmitterPose(const MotorPose& pose, const MistEmitterComponent& emitter
 }
 }
 
+template<typename Component>
+bool FileSceneRuntime::CollectComponentSources(std::vector<ComponentSource<Component>>& sources) const
+{
+    sources.clear();
+
+    // ECS phase 7 (7e): the entities with the component, levels in membership order then document order, each with its id and
+    // its presented world (WorldTransform); false (nothing collected) when the registry is not current or gameplay ECS is off.
+    if(!IsEcsRegistryCurrent())
+    {
+        CountDocumentFallback("AIR and mist capture");
+        return false;
+    }
+
+    Ecs::Registry& registry = m_ecsShadow->MutableRegistry();
+    std::vector<std::tuple<std::uint32_t, std::uint64_t, Ecs::Entity>> ordered;
+    registry.Each<Component>([&](Ecs::Entity entity, const Component&)
+    {
+        const auto* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
+        const auto* order = registry.TryGet<SceneEcs::DocumentOrder>(entity);
+
+        if(owner && order)
+        {
+            ordered.emplace_back(owner->levelIndex, order->key, entity);
+        }
+    });
+    std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right)
+    {
+        return std::tie(std::get<0>(left), std::get<1>(left)) < std::tie(std::get<0>(right), std::get<1>(right));
+    });
+
+    for(const auto& [level, key, entity] : ordered)
+    {
+        const auto* world = registry.TryGet<SceneEcs::WorldTransform>(entity);
+
+        if(!world)
+        {
+            sources.clear();
+            return false;
+        }
+
+        sources.push_back({m_ecsShadow->EntityRuntimeID(entity), &registry.Get<Component>(entity), world->current, world->previous});
+    }
+
+    SceneEcsShadow::CountRegistryRead();
+    return true;
+}
+
+template<typename Component>
+void FileSceneRuntime::CollectDocumentSources(const std::optional<Component> SceneObjectDocument::* member,
+    std::vector<ComponentSource<Component>>& sources) const
+{
+    sources.clear();
+    const RenderSlotView objects(m_scene);
+    const auto& mapping = m_objectMapping.idToRuntimeIndex;
+
+    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    {
+        const auto& component = object.*member;
+
+        if(!component)
+        {
+            continue;
+        }
+
+        const auto found = mapping.find(object.id);
+
+        if(found == mapping.end() || found->second >= objects.Count())
+        {
+            continue;
+        }
+
+        const PresentationTransform& presented = objects.GetPresentationTransform(found->second);
+        sources.push_back({object.id, &*component, presented.currentModel, presented.previousModel});
+    }
+}
+
+template<typename Component>
+void FileSceneRuntime::CollectSources(const std::optional<Component> SceneObjectDocument::* member,
+    std::vector<ComponentSource<Component>>& sources) const
+{
+    if(!CollectComponentSources(sources))
+    {
+        CollectDocumentSources(member, sources);
+        return;
+    }
+}
+
 void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emitters) const
 {
     emitters.clear();
@@ -156,31 +249,24 @@ void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emi
         return;
     }
 
-    const auto& objects = m_scene.GetRenderObjects();
-    const auto& mapping = m_objectMapping.idToRuntimeIndex;
+    std::vector<ComponentSource<MistEmitterComponent>> sources;
+    CollectSources(&SceneObjectDocument::mistEmitter, sources);
 
-    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    for(const ComponentSource<MistEmitterComponent>& source : sources)
     {
-        if(!object.mistEmitter || !object.mistEmitter->enabled || !ValidateMistEmitterComponent(*object.mistEmitter))
+        if(!source.component->enabled || !ValidateMistEmitterComponent(*source.component))
         {
             continue;
         }
 
-        const auto found = mapping.find(object.id);
-
-        if(found == mapping.end() || found->second >= objects.size())
-        {
-            continue;
-        }
-
-        const auto pose = PoseOf(objects[found->second].GetPresentationTransform().currentModel);
+        const auto pose = PoseOf(source.current);
 
         if(!pose)
         {
             continue;
         }
 
-        const MistEmitterComponent& component = *object.mistEmitter;
+        const MistEmitterComponent& component = *source.component;
         const MotorPose emission = EmitterPose(*pose, component);
         MistEmitterInstance emitter;
         emitter.mode = component.mode;
@@ -216,7 +302,7 @@ void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emi
 
         emitter.color = component.color;
         emitter.temperature = component.temperature;
-        emitter.tag = MistEmitterTag(object.id);
+        emitter.tag = MistEmitterTag(source.id);
         emitters.push_back(emitter);
     }
 }
@@ -230,32 +316,24 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
         return;
     }
 
-    const auto& objects = m_scene.GetRenderObjects();
-    const auto& mapping = m_objectMapping.idToRuntimeIndex;
+    std::vector<ComponentSource<AirMotorComponent>> motorSources;
+    CollectSources(&SceneObjectDocument::airMotor, motorSources);
 
-    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    for(const ComponentSource<AirMotorComponent>& source : motorSources)
     {
-        if(!object.airMotor || !object.airMotor->enabled || !ValidateAirMotorComponent(*object.airMotor))
+        if(!source.component->enabled || !ValidateAirMotorComponent(*source.component))
         {
             continue;
         }
 
-        const auto found = mapping.find(object.id);
-
-        if(found == mapping.end() || found->second >= objects.size())
-        {
-            continue;
-        }
-
-        const PresentationTransform& presented = objects[found->second].GetPresentationTransform();
-        const auto pose = PoseOf(presented.currentModel);
+        const auto pose = PoseOf(source.current);
 
         if(!pose)
         {
             continue;
         }
 
-        const AirMotorComponent& component = *object.airMotor;
+        const AirMotorComponent& component = *source.component;
         const MotorPose emission = EmissionPose(*pose, component);
         AirMotorInstance motor;
         motor.type = component.type;
@@ -271,12 +349,12 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
         motor.inwardPull = component.inwardPull;
         motor.coupling = component.coupling;
         motor.emissionSemiAxes = component.emissionSemiAxes;
-        motor.tag = AirMotorTag(object.id);
+        motor.tag = AirMotorTag(source.id);
 
         // Moving: the presented motion over the frame. A jump faster than any real motion is a teleport and moves no air.
         if(component.type == AirMotorType::Moving && frameSeconds > 0.0)
         {
-            const Vector3 previous{presented.previousModel.m[0][3], presented.previousModel.m[1][3], presented.previousModel.m[2][3]};
+            const Vector3 previous{source.previous.m[0][3], source.previous.m[1][3], source.previous.m[2][3]};
             const double inverse = 1.0 / frameSeconds;
             const Vector3 velocity{static_cast<float>((pose->position.x - previous.x) * inverse), static_cast<float>((pose->position.y - previous.y) * inverse),
                 static_cast<float>((pose->position.z - previous.z) * inverse)};
@@ -291,31 +369,27 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
     // AIR.4F.2b: each enabled Point Mist Emitter with a jet, as a Moving motor just downstream of its emission origin pulling air toward
     // jetSpeed along its emission +Z (MistEmitterComponent::JetCentreOffset). Appended after every Air Motor component, so when the motor slots run out a jet is the one left without
     // (AirField reports it) and no Air Motor is ever displaced. The jet's tag is the emitter's, which names it in that report.
-    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    std::vector<ComponentSource<MistEmitterComponent>> jetSources;
+    CollectSources(&SceneObjectDocument::mistEmitter, jetSources);
+
+    for(const ComponentSource<MistEmitterComponent>& source : jetSources)
     {
-        const bool jet = object.mistEmitter && object.mistEmitter->enabled && object.mistEmitter->mode == MistEmitterMode::Point &&
-            object.mistEmitter->jetSpeed > 0.0f;
+        const bool jet = source.component->enabled && source.component->mode == MistEmitterMode::Point &&
+            source.component->jetSpeed > 0.0f;
 
-        if(!jet || !ValidateMistEmitterComponent(*object.mistEmitter))
+        if(!jet || !ValidateMistEmitterComponent(*source.component))
         {
             continue;
         }
 
-        const auto found = mapping.find(object.id);
-
-        if(found == mapping.end() || found->second >= objects.size())
-        {
-            continue;
-        }
-
-        const auto pose = PoseOf(objects[found->second].GetPresentationTransform().currentModel);
+        const auto pose = PoseOf(source.current);
 
         if(!pose)
         {
             continue;
         }
 
-        const MistEmitterComponent& component = *object.mistEmitter;
+        const MistEmitterComponent& component = *source.component;
         const MotorPose emission = EmitterPose(*pose, component);
         const Vector3& direction = emission.axes[2];
         const float reach = MistEmitterJetReach(component);
@@ -331,7 +405,7 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
         motor.falloff = MistEmitterComponent::JetFalloff;
         motor.coupling = MistEmitterComponent::JetCoupling;
         motor.velocity = {direction.x * component.jetSpeed, direction.y * component.jetSpeed, direction.z * component.jetSpeed};
-        motor.tag = MistEmitterTag(object.id);
+        motor.tag = MistEmitterTag(source.id);
         motors.push_back(motor);
     }
 }
@@ -343,7 +417,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     error.clear();
 
     // Editor-only, owner-thread, current-renderer capture, as for Light wireframes.
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceScene == &m_scene && renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() && renderer.m_sceneResourceLifetime != 0;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
     {
@@ -351,34 +425,29 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
         return false;
     }
 
-    if(overlay.scene != nullptr && !overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
+    if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
     {
         error = "Air Motor wireframes cannot join an overlay captured for another scene.";
         return false;
     }
 
-    const auto& objects = m_scene.GetRenderObjects();
+    const RenderSlotView objects(m_scene);
     const auto& mapping = m_objectMapping.idToRuntimeIndex;
     std::vector<ColliderOverlayMarker> wireframes;
     // Selected wireframes draw last, so with equal depth they stay on top.
     std::vector<ColliderOverlayMarker> selectedWireframes;
 
-    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    // ECS phase 8 (8i-2): the registry's components, every frame the overlay is drawn.
+    ForEachAuthored(&SceneObjectDocument::airMotor, "air motor overlay", [&](const std::string& objectID, const AirMotorComponent& motor)
     {
-        if(!object.airMotor)
-        {
-            continue;
-        }
-
-        const AirMotorComponent& motor = *object.airMotor;
-        const auto found = mapping.find(object.id);
-        const auto pose = found != mapping.end() && found->second < objects.size() ?
-            PoseOf(objects[found->second].GetPresentationTransform().currentModel) : std::nullopt;
+        const auto found = mapping.find(objectID);
+        const auto pose = found != mapping.end() && found->second < objects.Count() ?
+            PoseOf(objects.GetPresentationTransform(found->second).currentModel) : std::nullopt;
 
         if(!pose || !ValidateAirMotorComponent(motor))
         {
-            rejected.push_back(object.name);
-            continue;
+            rejected.push_back(GetAuthoredName(objectID));
+            return true;
         }
 
         const bool selected = std::find(selectedRuntimeIndices.begin(), selectedRuntimeIndices.end(), found->second) !=
@@ -502,26 +571,22 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
             break;
         }
         }
-    }
+        return true;
+    });
 
     // AIR.4F F2: each Mist Emitter's shape in the emission colour (the region colour when selected, dim when disabled), and a marker
     // at its origin.
-    for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+    // ECS phase 8 (8i-2): the registry's components, every frame the overlay is drawn.
+    ForEachAuthored(&SceneObjectDocument::mistEmitter, "mist emitter overlay", [&](const std::string& objectID, const MistEmitterComponent& emitter)
     {
-        if(!object.mistEmitter)
-        {
-            continue;
-        }
-
-        const MistEmitterComponent& emitter = *object.mistEmitter;
-        const auto found = mapping.find(object.id);
-        const auto pose = found != mapping.end() && found->second < objects.size() ?
-            PoseOf(objects[found->second].GetPresentationTransform().currentModel) : std::nullopt;
+        const auto found = mapping.find(objectID);
+        const auto pose = found != mapping.end() && found->second < objects.Count() ?
+            PoseOf(objects.GetPresentationTransform(found->second).currentModel) : std::nullopt;
 
         if(!pose || !ValidateMistEmitterComponent(emitter))
         {
-            rejected.push_back(object.name);
-            continue;
+            rejected.push_back(GetAuthoredName(objectID));
+            return true;
         }
 
         const bool selected = std::find(selectedRuntimeIndices.begin(), selectedRuntimeIndices.end(), found->second) !=
@@ -546,7 +611,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
             }
 
             target.push_back({marker, ColliderOverlayShape::Sphere, role, 0.0f});
-            continue;
+            return true;
         }
 
         // AIR.4F.2b: a Point emitter is its footprint's sphere, and with a jet an arrow along its emission +Z to the far edge of the jet's
@@ -563,7 +628,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
                 target.push_back({rigid * Matrix4::Scale(EmissionArrowWidth, EmissionArrowWidth, length), ColliderOverlayShape::Arrows, role, 0.0f});
             }
 
-            continue;
+            return true;
         }
 
         const Matrix4 shape = emitter.shape == MistEmitterShape::Sphere ? Matrix4::Scale(emitter.radius, emitter.radius, emitter.radius) :
@@ -571,16 +636,17 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
         const ColliderOverlayShape outline = emitter.shape == MistEmitterShape::Sphere ? ColliderOverlayShape::Sphere : ColliderOverlayShape::Box;
         target.push_back({rigid * shape, outline, role, 0.0f});
         target.push_back({marker, ColliderOverlayShape::Sphere, role, 0.0f});
-    }
+        return true;
+    });
 
     if(wireframes.empty() && selectedWireframes.empty())
     {
         return true;
     }
 
-    if(overlay.scene == nullptr)
+    if(overlay.scene == 0)
     {
-        overlay.scene = &m_scene;
+        overlay.scene = m_scene.GetIdentity();
         overlay.structureRevision = m_scene.GetStructureRevision();
         overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
     }

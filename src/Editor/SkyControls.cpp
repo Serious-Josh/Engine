@@ -272,7 +272,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
     }
 
     // The sun is the scene's shadow owner: its first enabled Directional Light.
-    const SceneObjectDocument* sun = FindDirectionalShadowOwner(owner.m_runtime->GetFileScene().GetDocument());
+    const auto sun = owner.m_runtime->FindShadowOwner();
     const auto metadata = sun ? owner.GetObjectMetadata(sun->id) : std::nullopt;
 
     if(!sun || !sun->light || !metadata)
@@ -283,7 +283,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
 
     ImGui::Text("Sun: %s", sun->name.c_str());
 
-    if(!sun->parentID.empty())
+    if(sun->parented)
     {
         ImGui::TextWrapped("The sun has a parent; set its direction with its transform in the Inspector.");
         return;
@@ -291,7 +291,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
 
     const bool editable = !IsSceneEditingLocked() && m_gameState == GameState::Editing && !m_sceneOperationPending;
     const RenderObjectID index = metadata->runtimeIndex;
-    const Transform current = static_cast<const Scene&>(scene.GetScene()).GetRenderObjects()[index].transform;
+    const Transform current = static_cast<const Scene&>(scene.GetScene()).GetSlots().GetLocalTransform(index);
 
     if(!m_skySunEditing)
     {
@@ -313,7 +313,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
     {
         LightComponent edited = *sun->light;
         edited.affectsAtmosphere = affectsAtmosphere;
-        CommitObjectLight(scene, *metadata, sun->light, edited);
+        CommitObjectLight(scene, *metadata, std::optional<LightComponent>(*sun->light), edited);
     }
 
     ImGui::Text("Illuminance above the atmosphere: %.0f lux", sun->light->intensity);
@@ -368,7 +368,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
         if(m_skySunHistoryTarget)
         {
             RecordTransformEdit(std::move(*m_skySunHistoryTarget), m_skySunHistoryEpoch, m_skySunUndoStart,
-                static_cast<const Scene&>(scene.GetScene()).GetRenderObjects()[index].transform);
+                static_cast<const Scene&>(scene.GetScene()).GetSlots().GetLocalTransform(index));
         }
 
         m_skySunEditing = false;
@@ -390,8 +390,8 @@ void Editor::DrawSkyHdriSection(IDemoScene& scene, bool editable)
 {
     ImGui::PushID("HdriSky");
     Scene& runtime = scene.GetScene();
-    SceneLightingSettings settings = runtime.GetLightingSettings();
-    const std::string& reference = runtime.GetEnvironmentReference();
+    SceneLightingSettings settings = scene.GetViewSettings().GetLightingSettings();
+    const std::string& reference = scene.GetViewSettings().GetEnvironmentReference();
 
     // The HDRI: the Renderer's list (built-in HDRIs are imported into the project when chosen). Neutral is a Sky Type, not an
     // HDRI, so it is not offered here.
@@ -451,7 +451,7 @@ void Editor::DrawSkyHdriSection(IDemoScene& scene, bool editable)
     {
         if(ValidateSceneLightingSettings(settings, &reason))
         {
-            runtime.SetLightingSettings(settings);
+            scene.GetViewSettings().SetLightingSettings(settings);
             m_skyStatus.clear();
         }
         else
@@ -473,7 +473,8 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
     }
 
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner ? owner->GetSceneDocument() : nullptr;
+    const auto settings = owner ? owner->GetSceneSettings() : nullptr;
+    const SceneDocument* document = settings.get();
     const std::string title = std::string("Sky - ") + (document ? document->name : std::string("no level")) + "###LevelSky";
     ImGui::SetNextWindowSize(ImVec2(470.0f, 640.0f), ImGuiCond_FirstUseEver);
 

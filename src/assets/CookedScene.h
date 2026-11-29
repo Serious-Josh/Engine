@@ -4,6 +4,8 @@
 #include "assets/ProjectAssetRegistry.h"
 #include <optional>
 
+struct CompositeWorld;
+
 namespace CookedScene
 {
     inline constexpr std::uint32_t LegacyVersion = 1;
@@ -86,6 +88,9 @@ namespace CookedScene
     // defaults (no clouds).
     inline constexpr std::uint32_t CloudVersion = 41;
     inline constexpr std::uint32_t Version = CloudVersion;
+    // ECS phase 9 (9g-3): the pak entry payload version of cooked v2 level payloads (CookedLevel, magic ENGCLV01). The v1 versions
+    // above are frozen; OpenArchive picks the decoder by the payload's magic.
+    inline constexpr std::uint32_t LevelPayloadVersion = 1000;
 
     constexpr bool IsSupportedVersion(std::uint32_t version)
     {
@@ -169,10 +174,14 @@ namespace CookedScene
         const std::uint64_t generation;
         const std::shared_ptr<const CookedMeshSource::ArchiveProvider> provider;
         const Metadata metadata;
+        // ECS phase 9 (9g-5): a packaged World's composite (metadata then describes its composite document); null for one scene.
+        const std::shared_ptr<const CompositeWorld> composite;
         bool ValidateReferences(std::string* error = nullptr) const;
     private:
-        ArchiveScene(AssetID id, std::uint64_t gen, std::shared_ptr<const CookedMeshSource::ArchiveProvider> source, Metadata data)
-            : sceneAsset(std::move(id)), generation(gen), provider(std::move(source)), metadata(std::move(data)) {}
+        ArchiveScene(AssetID id, std::uint64_t gen, std::shared_ptr<const CookedMeshSource::ArchiveProvider> source, Metadata data,
+            std::shared_ptr<const CompositeWorld> world = nullptr)
+            : sceneAsset(std::move(id)), generation(gen), provider(std::move(source)), metadata(std::move(data)),
+              composite(std::move(world)) {}
         friend std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path&, const std::filesystem::path&, const AssetID&, const Policy&);
     };
     // Authoring only. Explicit prepared mesh bytes, no path discovery/fallback.

@@ -1,4 +1,5 @@
 #include "assets/ProjectAssetRegistry.h"
+#include <atomic>
 
 #include <algorithm>
 #include <Windows.h>
@@ -35,7 +36,14 @@ bool ProjectAssetRegistry::Register(const AssetRecord& record)
     }
 
     m_records.push_back(record);
+    Stamp();
     return true;
+}
+
+void ProjectAssetRegistry::Stamp() noexcept
+{
+    static std::atomic<std::uint64_t> next{0};
+    m_revision = ++next;
 }
 
 const AssetRecord* ProjectAssetRegistry::Find(const AssetID& id) const noexcept
@@ -91,6 +99,7 @@ bool ProjectAssetRegistry::UpdatePath(const AssetID& id, const std::filesystem::
     }
 
     it->relativePath = newRelativePath;
+    Stamp();
     return true;
 }
 
@@ -103,6 +112,7 @@ bool ProjectAssetRegistry::Unregister(const AssetID& id)
        return record.id == id; 
     });
 
+    Stamp();
     return m_records.size() != oldSize;
 }
 
@@ -118,6 +128,7 @@ bool ProjectAssetRegistry::UpdateMeshImportUnits(const AssetID& id, const MeshIm
         if(record.id == id && record.type == AssetType::Mesh)
         {
             record.meshImportUnits = units;
+            Stamp();
             return true;
         }
     }
@@ -128,4 +139,5 @@ bool ProjectAssetRegistry::UpdateMeshImportUnits(const AssetID& id, const MeshIm
 void ProjectAssetRegistry::Clear() noexcept
 {
     m_records.clear();
+    Stamp();
 }

@@ -11,6 +11,7 @@ class DescriptorHeap;
 class ID3D12Device;
 class ResourceUploader;
 class Scene;
+class SceneViewSettings;
 class Shader;
 class Mesh;
 
@@ -31,11 +32,14 @@ class IDemoScene
 
     virtual Scene& GetScene() = 0;
     virtual const Scene& GetScene() const = 0;
+    // ECS phase 9 (9h-3): the scene's camera, viewport exposure, lighting settings, environment reference, demo sun and
+    // displacement patch LODs.
+    virtual SceneViewSettings& GetViewSettings() = 0;
+    virtual const SceneViewSettings& GetViewSettings() const = 0;
 
     virtual std::vector<Material*> GetMaterials() = 0;
 
     virtual void ResetCamera() = 0;
-    virtual void ResetDirectionalLight() = 0;
 
     virtual void SetAspectRatio(float aspectRatio) = 0;
 

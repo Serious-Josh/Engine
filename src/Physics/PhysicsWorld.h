@@ -211,6 +211,12 @@ public:
     // AS.7 rigid-body scripting: sets a Dynamic body's world linear velocity (center of mass, m/s) between steps and
     // wakes it; Box3D integrates it with gravity, contacts and damping from the next step. Throws for other body types.
     void SetDynamicLinearVelocity(const Vector3& velocity);
+    // ECS phase 7 (7d): native disable and enable (b3Body_Disable, b3Body_Enable). A disabled body leaves the simulation: its
+    // contacts are destroyed, its shapes (and attached sensors) leave the broad-phase, its pose is kept. Box3D drops the body's
+    // velocity and sleep state; this wrapper keeps them and restores them on enable, so the body resumes exactly as it was.
+    // While disabled, the velocity getters return the kept values. Idempotent.
+    void SetEnabled(bool enabled);
+    bool IsEnabled() const;
 
 private:
     struct Impl;

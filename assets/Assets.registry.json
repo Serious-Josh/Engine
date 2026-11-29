@@ -1,0 +1,135 @@
+{
+    "assets": [
+        {
+            "id": "9b6e0000-0001-4000-8000-000000000001",
+            "path": "Textures/Materials/stacked_brick_wall_diff_4k.dds",
+            "type": "texture"
+        },
+        {
+            "id": "9b6e0000-0001-4000-8000-000000000002",
+            "path": "Textures/Materials/stacked_brick_wall_nor_dx_4k.dds",
+            "type": "texture"
+        },
+        {
+            "id": "9b6e0000-0001-4000-8000-000000000003",
+            "path": "Textures/Materials/stacked_brick_wall_rough_4k.dds",
+            "type": "texture"
+        },
+        {
+            "id": "9b6e0000-0001-4000-8000-000000000004",
+            "path": "Textures/Materials/stacked_brick_wall_arm_4k.dds",
+            "type": "texture"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000001",
+            "path": "Materials/Builtin/SphereGrid_Dielectric_0.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000002",
+            "path": "Materials/Builtin/SphereGrid_Dielectric_1.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000003",
+            "path": "Materials/Builtin/SphereGrid_Dielectric_2.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000004",
+            "path": "Materials/Builtin/SphereGrid_Dielectric_3.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000005",
+            "path": "Materials/Builtin/SphereGrid_Dielectric_4.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000006",
+            "path": "Materials/Builtin/SphereGrid_Conductor_0.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000007",
+            "path": "Materials/Builtin/SphereGrid_Conductor_1.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000008",
+            "path": "Materials/Builtin/SphereGrid_Conductor_2.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000009",
+            "path": "Materials/Builtin/SphereGrid_Conductor_3.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000a",
+            "path": "Materials/Builtin/SphereGrid_Conductor_4.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000b",
+            "path": "Materials/Builtin/SphereGrid_Metallic_0.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000c",
+            "path": "Materials/Builtin/SphereGrid_Metallic_1.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000d",
+            "path": "Materials/Builtin/SphereGrid_Metallic_2.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000e",
+            "path": "Materials/Builtin/SphereGrid_Metallic_3.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-00000000000f",
+            "path": "Materials/Builtin/SphereGrid_Metallic_4.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000010",
+            "path": "Materials/Builtin/SphereGrid_Floor.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0004-4000-8000-000000000001",
+            "path": "Scenes/Builtin/SphereGrid.scene",
+            "type": "scene"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000011",
+            "path": "Materials/Builtin/MirrorTest_Mirror_A.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000012",
+            "path": "Materials/Builtin/MirrorTest_Mirror_B.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000013",
+            "path": "Materials/Builtin/MirrorTest_Red.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0002-4000-8000-000000000014",
+            "path": "Materials/Builtin/MirrorTest_Floor.material",
+            "type": "material"
+        },
+        {
+            "id": "9b6e0000-0004-4000-8000-000000000002",
+            "path": "Scenes/Builtin/MirrorTest.scene",
+            "type": "scene"
+        }
+    ],
+    "schemaVersion": 10
+}

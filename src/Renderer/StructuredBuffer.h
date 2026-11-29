@@ -21,7 +21,9 @@ class StructuredBuffer
         const void* data,
         size_t elementSize,
         unsigned int elementCount,
-        DescriptorHeap& descriptorHeap);
+        DescriptorHeap& descriptorHeap,
+        D3D12_RESOURCE_STATES finalState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     // Allocates COMMON-state storage only. Caller owns recording, upload and GPU lifetime.
     bool InitializeStorage(ID3D12Device* device, size_t elementSize, unsigned int elementCount,
         DescriptorHeap& descriptorHeap);
@@ -44,6 +46,16 @@ class StructuredBuffer
     unsigned int GetDescriptorIndex() const;
     // UINT_MAX unless created by InitializeUnorderedStorage.
     unsigned int GetUAVDescriptorIndex() const;
+    // ECS phase 9 (9e-0): the element size and count it was created with (a pooled table's capacity).
+    size_t GetElementSize() const noexcept
+    {
+        return m_elementSize;
+    }
+
+    unsigned int GetElementCount() const noexcept
+    {
+        return m_elementCount;
+    }
 
     private:
     ID3D12Resource* m_resource = nullptr;

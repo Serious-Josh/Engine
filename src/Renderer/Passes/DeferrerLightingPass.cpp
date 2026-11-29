@@ -169,6 +169,8 @@ void DeferredLightingPass::Execute(
     commandList->SetGraphicsRootConstantBufferView(2, lightConstantsAddress);
     commandList->SetGraphicsRootConstantBufferView(3, sceneLightConstantsAddress);
 
+    // The topology is the pass's own state: a command list split ahead of this pass (AIR's async compute) leaves it undefined.
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->DrawInstanced(3, 1, 0, 0);
 }
 

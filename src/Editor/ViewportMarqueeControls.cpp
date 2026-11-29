@@ -30,7 +30,7 @@ bool Editor::ViewportMarqueeMatches(const IDemoScene& scene) const
     const auto& gesture = *m_marqueeGesture;
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
     const auto runtimeIdentity = owner ? owner->GetRuntimeIdentity() : 0;
-    const bool sameScene = gesture.sceneIdentity == &scene.GetScene() &&
+    const bool sameScene = gesture.sceneIdentity == scene.GetScene().GetIdentity() &&
         gesture.structureRevision == scene.GetScene().GetStructureRevision() && gesture.runtimeIdentity == runtimeIdentity;
     const bool samePublication = gesture.rendererLifetime == m_viewportRendererLifetime &&
         gesture.bindingEpoch == m_viewportBindingEpoch && m_viewportRendererLifetime != 0;
@@ -54,10 +54,10 @@ void Editor::RefreshViewportMarqueePreview(const IDemoScene& scene)
     }
     const auto& renderScene = scene.GetScene();
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
-    const Matrix4 viewProjection = renderScene.GetCamera().GetProjectionMatrix() * renderScene.GetCamera().GetViewMatrix();
+    const Matrix4 viewProjection = scene.GetViewSettings().GetCamera().GetProjectionMatrix() * scene.GetViewSettings().GetCamera().GetViewMatrix();
     const auto rectangle = ViewportMarquee::Normalize(gesture.anchor, gesture.cursor);
     gesture.candidates.clear();
-    const auto& objects = renderScene.GetRenderObjects();
+    const auto& objects = renderScene.GetSlots();
     if(gesture.objectIdentities.size() != objects.size())
     {
         CancelViewportMarquee();
@@ -72,7 +72,7 @@ void Editor::RefreshViewportMarqueePreview(const IDemoScene& scene)
     for(std::size_t index = 0; index < objects.size(); ++index)
     {
         const auto& object = objects[index];
-        if(!object.mesh || object.materialsDeferred || !scene.GetMeshGeometry(*object.mesh))
+        if(!object.GetMesh() || object.AreMaterialsDeferred() || !scene.GetMeshGeometry(*object.GetMesh()))
         {
             continue;
         }
@@ -80,7 +80,7 @@ void Editor::RefreshViewportMarqueePreview(const IDemoScene& scene)
         try
         {
             const Matrix4 clipFromLocal = viewProjection * object.GetPresentationTransform().currentModel;
-            if(!ViewportMarquee::ProjectBounds(object.mesh->GetBounds(), clipFromLocal, gesture.image.size, projectedBounds) ||
+            if(!ViewportMarquee::ProjectBounds(object.GetMesh()->GetBounds(), clipFromLocal, gesture.image.size, projectedBounds) ||
                 !ViewportMarquee::Overlaps(rectangle, projectedBounds)) continue;
         }
         catch(const std::exception&)
@@ -230,9 +230,9 @@ void Editor::StartViewportMarquee(const IDemoScene& scene, ImVec2 imageMouse)
     gesture.anchor = imageMouse;
     gesture.cursor = imageMouse;
     gesture.image = m_viewportImage;
-    gesture.sceneIdentity = &scene.GetScene();
+    gesture.sceneIdentity = scene.GetScene().GetIdentity();
     gesture.structureRevision = scene.GetScene().GetStructureRevision();
-    const auto& objects = scene.GetScene().GetRenderObjects();
+    const auto& objects = scene.GetScene().GetSlots();
     gesture.objectIdentities.resize(objects.size());
     if(const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene))
     {

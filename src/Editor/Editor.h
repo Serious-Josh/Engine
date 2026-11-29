@@ -1,6 +1,9 @@
 #pragma once
 #include "Scene/CloudPresets.h"
+#include "Scene/SceneIdentity.h"
+#include "Scene/SceneComponentEdit.h"
 #include "Scene/SceneHierarchyEdits.h"
+#include "Scene/SceneStructureDelta.h"
 
 #include "Scene/Transform.h"
 #include "Scene/AirSimulationSettings.h"
@@ -56,8 +59,6 @@ class IDemoScene;
 class FileBackedDemoScene;
 struct CompositeWorld;
 class Scene;
-class SphereGridScene;
-class StressTestScene;
 class DemoSceneManager;
 class DebugUI;
 class ProjectPaths;
@@ -390,7 +391,18 @@ public:
         bool membership = false;
         bool remove = false;
         std::optional<SceneHierarchyEdit> hierarchy;
+        // ECS phase 6 (6c): the recorded structural delta and the replay's direction. When the replay only removes objects, the
+        // whole-document edit is not built here: Engine removes them in place, or builds it (BuildHierarchyReplayEdit) for the
+        // membership path.
+        std::optional<SceneStructureDelta> delta;
+        bool deltaRedo = false;
+        // The scene as the delta replay was prepared (structure, document edit and transform revisions): the replay is refused,
+        // history preserved, when any changed before it runs (as the whole edit's captured document refused it before).
+        std::array<std::uint64_t, 3> deltaStamp{};
     };
+    static std::array<std::uint64_t, 3> CaptureDeltaStamp(const IDemoScene& scene);
+    // The membership path's whole-document edit of a delta replay (as ReplaySceneHistory built it before ECS phase 6).
+    bool BuildHierarchyReplayEdit(const IDemoScene& scene, HistoryReplayRequest& request, std::string& error) const;
     std::optional<HistoryReplayRequest> TakeSceneDuplicationRequest();
     void HandleSceneObjectDuplication(IDemoScene&);
     bool QueueSceneObjectDuplication(IDemoScene& scene, const SceneObjectMetadata& target, std::string& error);
@@ -407,6 +419,9 @@ public:
     bool StageObjectDeletionHistory(SceneObjectDocument object, size_t documentIndex,
         std::optional<std::string> selectionBefore, std::optional<std::string> selectionAfter,
         std::uint64_t operationID, std::uint64_t epoch, bool replay, std::string& error, bool insertion = false);
+    // ECS phase 6 (6b): the same staging from a ready structural delta (an in-place deletion builds it without whole-scene copies).
+    bool StageStructureHistory(SceneStructureDelta delta, std::optional<std::string> selectionBefore,
+        std::optional<std::string> selectionAfter, std::uint64_t operationID, std::string& error);
     bool StageHierarchyHistory(const SceneHierarchyEdit& edit,
         std::optional<std::string> selectionBefore, std::optional<std::string> selectionAfter,
         std::uint64_t operationID, std::string& error);
@@ -841,6 +856,7 @@ private:
     friend class CompositeWorldEditorVerification;
     friend class DemoWorldEditorVerification;
     friend class CompositePlacementStress;
+    friend class CookedLevelVerification;
     friend class EditorCpuVerification;
     friend class RenderingVerification;
     friend class GamePlayGPUVerification;
@@ -933,7 +949,7 @@ private:
     bool m_objectInspectionRequested = false;
     struct ObjectInspectionIdentity
     {
-        const Scene* scene = nullptr; // Identity only; never dereferenced after scene replacement.
+        SceneIdentity scene = 0; // ECS phase 9 (9h-2): the Scene identity (was its address).
         std::uint64_t revision = 0;
         std::uint64_t runtimeIdentity = 0;
 
@@ -1068,7 +1084,10 @@ private:
         std::uint64_t generation = 0;
         std::uint64_t iconGeneration = 0;
         const void* iconComposite = nullptr;
-        std::unordered_map<std::string_view, EditorIcon> icons;
+        // ECS phase 6 (6c): icons by runtime slot (slots are stable across in-place edits; an unset slot shows a Box), and the
+        // snapshot revision they and the panel describe (an in-place patch moves it).
+        std::vector<EditorIcon> icons;
+        std::uint64_t revision = 0;
     };
 
     HierarchyView m_hierarchyView;
@@ -1133,7 +1152,7 @@ private:
     // The active listener's runtime slot: its icon is tinted, since a facing line along the view is foreshortened.
     std::optional<size_t> m_viewportActiveListener;
     ImDrawListSplitter m_viewportIconLayers;
-    const Scene* m_viewportIconScene = nullptr;
+    SceneIdentity m_viewportIconScene = 0;
     std::uint64_t m_viewportIconRuntime = 0;
     std::uint64_t m_viewportIconRevision = 0;
     int m_viewportIconFrame = -1;
@@ -1148,16 +1167,22 @@ private:
         bool audioSource = false;
         bool audioListener = false;
         bool activeListener = false;
+        // ECS phase 6 (6f): the entity's DocumentOrder key when built from the registry (0 otherwise).
+        std::uint64_t orderKey = 0;
     };
+    // Diagnostics: viewport icon source rebuilds and in-place patches.
+    std::uint64_t m_viewportIconSourceRebuilds = 0;
+    std::uint64_t m_viewportIconSourcePatches = 0;
 
     struct ViewportIconSourceKey
     {
-        const Scene* scene = nullptr;
+        SceneIdentity scene = 0;
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t structureRevision = 0;
         std::uint64_t editRevision = 0;
-        const void* documentObjects = nullptr;
-        size_t documentObjectCount = 0;
+        // ECS phase 8 (8k-3a): the registry's generation and authored entity count (the document is no longer the key).
+        std::uint64_t registryGeneration = 0;
+        size_t authoredCount = 0;
         bool cameraIcons = false;
         bool lightIcons = false;
         bool audioIcons = false;
@@ -1259,15 +1284,31 @@ private:
         std::optional<std::string> selectionAfter;
         SceneHistorySession session;
         bool insertion = false;
-        std::optional<SceneHierarchyEdit> hierarchy;
+        // ECS phase 4: a hierarchy edit (creation, duplication, subtree deletion, reparenting) keeps only the objects it
+        // touched, never whole-scene copies.
+        std::optional<SceneStructureDelta> hierarchy;
     };
-    struct PhysicsComponentEdit
+    // ECS phase 4: the one history record of every component edit (all Inspector component sections). Each item is one
+    // component of one entity, identified by its runtime id (the level and the entity's GUID in a composite World), with its
+    // complete value before and after; several items make one atomic edit (Audio Source with Listener, a Main Camera transfer,
+    // a bulk voxel edit). Undo and redo apply it through the runtime's expected-value-checked component edit.
+    struct ComponentChange
     {
+        struct Item
+        {
+            std::string objectID;
+            SceneEcs::ComponentValue before;
+            SceneEcs::ComponentValue after;
+        };
+
         SceneHistorySession session;
-        std::string objectID;
-        std::optional<Physics::PhysicsComponent> before;
-        std::optional<Physics::PhysicsComponent> after;
+        std::vector<Item> items;
     };
+    std::unique_ptr<ComponentChange> MakeComponentChange(std::vector<ComponentChange::Item> items) const;
+    static size_t ComponentChangePayloadBytes(const ComponentChange& change);
+    bool ReplayComponentChange(IDemoScene& scene, const ComponentChange& change, bool redo, std::string& error);
+    // Drops the Inspector state of the section that shows components of this kind, so it inspects the replayed value.
+    void ResetComponentInspection(const SceneEcs::ComponentValue& kind);
     void DrawObjectPhysicsControls(IDemoScene& scene);
     bool CommitObjectPhysics(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<Physics::PhysicsComponent>& before,
@@ -1279,13 +1320,6 @@ private:
     // Drafts hold displayed units (degrees for rotation) and reach the scene only on commit.
     std::array<float, 15> m_physicsDragDrafts{};
     std::string m_physicsEditStatus;
-    struct TriggerColliderEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<Physics::TriggerColliderComponent> before;
-        std::optional<Physics::TriggerColliderComponent> after;
-    };
     void DrawObjectTriggerColliderControls(IDemoScene& scene);
     bool CommitObjectTriggerCollider(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<Physics::TriggerColliderComponent>& before,
@@ -1297,13 +1331,6 @@ private:
     std::array<float, 12> m_triggerDragDrafts{};
     std::string m_triggerEditStatus;
     std::uint64_t m_triggerControlsRevision = 0;
-    struct CharacterControllerEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<Physics::CharacterControllerComponent> before;
-        std::optional<Physics::CharacterControllerComponent> after;
-    };
     void DrawObjectCharacterControllerControls(IDemoScene& scene);
     bool CommitObjectCharacterController(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<Physics::CharacterControllerComponent>& before,
@@ -1315,19 +1342,6 @@ private:
     std::array<float, 11> m_controllerDragDrafts{};
     std::string m_controllerEditStatus;
     std::uint64_t m_controllerControlsRevision = 0;
-    // One logical Camera action. Make Main carries both the previous and new Main, so undo and
-    // redo restore every affected value through one atomic, expected-value-checked runtime edit.
-    struct CameraChange
-    {
-        std::string objectID;
-        std::optional<CameraComponent> before;
-        std::optional<CameraComponent> after;
-    };
-    struct CameraEdit
-    {
-        SceneHistorySession session;
-        std::vector<CameraChange> changes;
-    };
     void DrawObjectCameraControls(IDemoScene& scene);
     // Each change's selection is resolved by the caller this frame; nothing is retained.
     bool CommitObjectCameras(IDemoScene& scene, std::span<const SceneCameraChange> changes);
@@ -1335,7 +1349,6 @@ private:
         const std::optional<CameraComponent>& before, const std::optional<CameraComponent>& after);
     // Designates the selected Camera Main (clearing any other Main) or clears its designation.
     bool CommitCameraMainDesignation(IDemoScene& scene, const SceneObjectMetadata& selection, bool main);
-    static size_t CameraEditPayloadBytes(const CameraEdit& edit);
     void ValidateCameraManagementPopup(IDemoScene& scene);
     void DismissCameraManagementPopup();
     std::optional<SceneObjectMetadata> m_cameraInspection;
@@ -1345,36 +1358,11 @@ private:
     std::array<float, 3> m_cameraDragDrafts{};
     std::string m_cameraEditStatus;
     std::uint64_t m_cameraControlsRevision = 0;
-    // LIGHT.1: one complete Light replacement (add, edit, type switch or remove) per entry.
-    struct LightEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<LightComponent> before;
-        std::optional<LightComponent> after;
-    };
-    // AIR.3: one complete Air Motor replacement (add, edit, type switch or remove) per entry (AirMotorControls.cpp).
-    struct AirMotorEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<AirMotorComponent> before;
-        std::optional<AirMotorComponent> after;
-    };
     void DrawObjectAirMotorControls(IDemoScene& scene);
     bool CommitObjectAirMotor(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<AirMotorComponent>& before, const std::optional<AirMotorComponent>& after);
-    static size_t AirMotorEditPayloadBytes(const AirMotorEdit& edit);
     void ValidateAirMotorManagementPopup(IDemoScene& scene);
     void DismissAirMotorManagementPopup();
-    // AIR.4F F2: one complete Mist Emitter replacement (add, edit or remove) per entry (MistEmitterControls.cpp).
-    struct MistEmitterEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<MistEmitterComponent> before;
-        std::optional<MistEmitterComponent> after;
-    };
     void DrawObjectMistEmitterControls(IDemoScene& scene);
     // AIR.4F F4.4.1: one edit of the scene's mist appearance (the Air window's Mist rendering controls).
     struct MistRenderingEdit
@@ -1513,7 +1501,6 @@ private:
     std::uint64_t m_skySunHistoryEpoch = 0;
     bool CommitObjectMistEmitter(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<MistEmitterComponent>& before, const std::optional<MistEmitterComponent>& after);
-    static size_t MistEmitterEditPayloadBytes(const MistEmitterEdit& edit);
     void ValidateMistEmitterManagementPopup(IDemoScene& scene);
     void DismissMistEmitterManagementPopup();
     std::optional<SceneObjectMetadata> m_mistEmitterInspection;
@@ -1537,7 +1524,6 @@ private:
     void DrawObjectLightControls(IDemoScene& scene);
     bool CommitObjectLight(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<LightComponent>& before, const std::optional<LightComponent>& after);
-    static size_t LightEditPayloadBytes(const LightEdit& edit);
     void ValidateLightManagementPopup(IDemoScene& scene);
     void DismissLightManagementPopup();
     std::optional<SceneObjectMetadata> m_lightInspection;
@@ -1550,18 +1536,9 @@ private:
     bool m_lightColorGestureActive = false;
     std::string m_lightEditStatus;
     std::uint64_t m_lightControlsRevision = 0;
-    // AS.5: one complete Script component replacement (add, asset, class or enabled edit, remove) per entry.
-    struct ScriptEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<ScriptComponent> before;
-        std::optional<ScriptComponent> after;
-    };
     void DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     bool CommitObjectScript(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<ScriptComponent>& before, const std::optional<ScriptComponent>& after);
-    static size_t ScriptEditPayloadBytes(const ScriptEdit& edit);
     void ValidateScriptManagementPopup(IDemoScene& scene);
     void DismissScriptManagementPopup();
     void DrawScriptPickerContents(IDemoScene& scene, const SceneObjectMetadata& selection, const ScriptComponent& script,
@@ -1583,23 +1560,6 @@ private:
     };
     std::optional<ScriptClassList> m_scriptClasses;
     std::unique_ptr<Scripting::ScriptHost> m_scriptValidator;
-    // Audio.2B: one complete replacement of an object's Audio Source and Audio Listener (add, field edit, remove of
-    // either) per entry.
-    struct AudioComponentsEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        AudioComponentState before;
-        AudioComponentState after;
-    };
-    // M4: one complete replacement of a mesh object's inherent acoustic settings per entry (AcousticControls.cpp).
-    struct AcousticSettingsEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<AcousticSettings> before;
-        std::optional<AcousticSettings> after;
-    };
     void DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     void DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetadata& selection, const std::optional<AcousticSettings>& before,
         const std::string& submeshKey, const std::string& label, const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool blocked);
@@ -1609,19 +1569,14 @@ private:
         const std::optional<AcousticSettings>& after);
     bool AssignAcousticMaterialReference(IDemoScene& scene, const SceneObjectMetadata& selection, const std::optional<AcousticSettings>& before,
         const std::string& submeshKey, std::string_view reference, const ProjectAssetRegistry& registry);
-    static size_t AcousticEditPayloadBytes(const AcousticSettingsEdit& edit);
-    // VX.4C.1: the voxel settings of one or more objects (a bulk edit is one entry), and the scene's voxel bake settings and
-    // manifest reference (a settings edit or a published bake is one entry), each a complete before/after replacement.
+    // VX.4C.1: the voxel settings of one or more objects (a bulk edit is one ComponentChange), and the scene's voxel bake
+    // settings and manifest reference (a settings edit or a published bake is one entry), each a complete before/after
+    // replacement.
     struct VoxelObjectChange
     {
         std::string objectID;
         std::optional<VoxelSettings> before;
         std::optional<VoxelSettings> after;
-    };
-    struct VoxelSettingsEdit
-    {
-        SceneHistorySession session;
-        std::vector<VoxelObjectChange> changes;
     };
     struct VoxelBakeEdit
     {
@@ -1637,8 +1592,7 @@ private:
     void StartVoxelBake(IDemoScene& scene, const ProjectPaths& paths, ProjectAssetRegistry& registry);
     void FinishVoxelBake(IDemoScene& scene);
     void RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
-    // History replay of the two voxel edits; false, with `error`, when the scene no longer matches the entry.
-    bool ReplayVoxelSettings(IDemoScene& scene, const VoxelSettingsEdit& edit, bool redo, std::string& error);
+    // History replay of the voxel bake edit; false, with `error`, when the scene no longer matches the entry.
     bool ReplayVoxelBake(IDemoScene& scene, const VoxelBakeEdit& edit, bool redo, std::string& error);
     static size_t VoxelEditPayloadBytes(const SceneHistorySession& session, std::size_t changes);
     // One running bake: the job, and what it must still match when it finishes to be published into this scene.
@@ -1688,14 +1642,6 @@ private:
     std::uint64_t m_voxelOverlayGeneration = 0;
     Matrix4 m_voxelOverlayWorldFromLattice = Matrix4::Identity();
     std::string m_voxelOverlayError;
-    // M7: one complete replacement of an object's Probe Volume per entry (ProbeVolumeControls.cpp).
-    struct ProbeVolumeEdit
-    {
-        SceneHistorySession session;
-        std::string objectID;
-        std::optional<ProbeVolumeComponent> before;
-        std::optional<ProbeVolumeComponent> after;
-    };
     // The selected volume's stored probes, reread only when its file changes.
     struct ProbeView
     {
@@ -1883,7 +1829,6 @@ private:
     void DrawAudioEventPicker(IDemoScene& scene, const SceneObjectMetadata& selection, const SceneObjectDocument& object);
     bool CommitObjectAudio(IDemoScene& scene, const SceneObjectMetadata& selection, const AudioComponentState& before,
         const AudioComponentState& after);
-    static size_t AudioEditPayloadBytes(const AudioComponentsEdit& edit);
     // What the Inspector shows for an Audio Source's event, judged against the loaded banks.
     struct AudioEventDescription
     {
@@ -1979,11 +1924,15 @@ private:
         std::string before;
         std::string after;
     };
+    // ECS phase 8 (8h): one move, not the whole order: the moved object, the object it followed before (empty: first) and the
+    // one it follows after. Undo and redo rebuild the current order from the scene, check the object is where the replay expects
+    // it, and move it.
     struct ReorderObjects
     {
         SceneHistorySession session;
-        std::vector<std::string> before;
-        std::vector<std::string> after;
+        std::string objectID;
+        std::string followedBefore;
+        std::string followedAfter;
     };
     struct MaterialBindingsEdit
     {
@@ -2011,14 +1960,11 @@ private:
     void CommitObjectRename(IDemoScene& scene, std::string name);
     bool RenameIntentMatches(const IDemoScene& scene) const;
     bool RenameSessionMatches(const IDemoScene& scene, const SceneHistorySession& session) const;
-    using SceneHistoryCommand = std::variant<std::unique_ptr<PhysicsComponentEdit>,
-        std::unique_ptr<TriggerColliderEdit>, std::unique_ptr<CharacterControllerEdit>, TransformEdit, std::unique_ptr<GroupTransformEdit>,
+    using SceneHistoryCommand = std::variant<std::unique_ptr<ComponentChange>, TransformEdit, std::unique_ptr<GroupTransformEdit>,
         std::unique_ptr<ObjectDeletion>, std::unique_ptr<RenameObject>, std::unique_ptr<ReorderObjects>,
-        std::unique_ptr<MaterialBindingsEdit>, std::unique_ptr<CameraEdit>, std::unique_ptr<LightEdit>,
-        std::unique_ptr<ScriptEdit>, std::unique_ptr<AudioComponentsEdit>, std::unique_ptr<AcousticSettingsEdit>, std::unique_ptr<ProbeVolumeEdit>,
-        std::unique_ptr<VoxelSettingsEdit>, std::unique_ptr<VoxelBakeEdit>, std::unique_ptr<AirMotorEdit>, std::unique_ptr<MistEmitterEdit>,
-        std::unique_ptr<MistRenderingEdit>, std::unique_ptr<AirEnvironmentEdit>, std::unique_ptr<EnvironmentalHazeEdit>,
-        std::unique_ptr<AirSimulationEdit>, std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>>;
+        std::unique_ptr<MaterialBindingsEdit>, std::unique_ptr<VoxelBakeEdit>, std::unique_ptr<MistRenderingEdit>,
+        std::unique_ptr<AirEnvironmentEdit>, std::unique_ptr<EnvironmentalHazeEdit>, std::unique_ptr<AirSimulationEdit>,
+        std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>>;
     struct SceneHistoryEntry
     {
         SceneHistoryCommand command;
@@ -2073,7 +2019,7 @@ private:
     std::uint64_t m_gizmoHistoryEpoch = 0;
     std::uint64_t m_fieldHistoryEpoch = 0;
     // Identity-only borrow outside command entries; never dereferenced after scene replacement.
-    const Scene* m_historyObservedScene = nullptr;
+    SceneIdentity m_historyObservedScene = 0;
 
     bool UpdateSceneHistorySession(const IDemoScene& scene, const ProjectPaths& paths, const std::string& name);
     std::optional<HistoryTarget> CaptureHistoryTarget(const IDemoScene& scene, size_t index);
@@ -2099,7 +2045,7 @@ private:
     size_t m_transformFieldUndoObject = InvalidObjectSelection;
 
     Transform m_transformFieldUndoStart;
-    const Scene* m_transformFieldScene = nullptr;
+    SceneIdentity m_transformFieldScene = 0;
     std::uint64_t m_transformFieldRevision = 0;
     void DrawSelectedObjectTransformControls(IDemoScene& demoScene);
     void FinishTransformFieldEdit(IDemoScene& demoScene);
@@ -2123,8 +2069,6 @@ private:
         IDemoScene& demoScene,
         float deltaTime);
     void DrawObjectControls(IDemoScene& demoScene);
-    void DrawStressTestControls(StressTestScene& demoScene);
-    void DrawSphereGridControls(SphereGridScene& demoScene);
     void DrawDirectionalLight(IDemoScene& demoScene, const DebugUI& debugUI);
     void DrawCamera(IDemoScene& demoScene);
 
@@ -2133,6 +2077,6 @@ private:
     uint64_t m_selectionStructureRevision = 0;
 
     std::string m_selectionSceneName;
-    const Scene* m_selectionScene = nullptr;
+    SceneIdentity m_selectionScene = 0;
     std::uint64_t m_selectionRuntimeIdentity = 0;
 };

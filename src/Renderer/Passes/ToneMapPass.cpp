@@ -173,6 +173,8 @@ void ToneMapPass::Execute(
 
     commandList->SetGraphicsRoot32BitConstants(0, 16, &constants, 0);
 
+    // The topology is the pass's own state: a command list split ahead of this pass (AIR's async compute) leaves it undefined.
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->DrawInstanced(3, 1, 0, 0);
 }
 

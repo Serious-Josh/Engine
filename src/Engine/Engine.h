@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Scene/LevelStaging.h"
+#include <deque>
 #include "Core/Time.h"
 #include "Core/Input.h"
 
@@ -133,6 +135,7 @@ class Engine
     friend class CompositeWorldEditorVerification;
     friend class DemoWorldEditorVerification;
     friend class CompositePlacementStress;
+    friend class CookedLevelVerification;
     friend class EditorCpuVerification;
     friend class RenderingVerification;
     friend class GamePlayGPUVerification;
@@ -340,8 +343,13 @@ class Engine
     // Editor Play host: toolbar requests, edit locks and the viewport's gameplay view.
     std::string m_gameMessage;
     bool m_gameStopping = false;
+    // ECS phase 8 (8j): a Play request waits a frame (or until the scene settles again) after the scene grew its free render
+    // slots for slot-holding spawns; the growth is an edit-mode structural change, never one inside a Play session.
+    bool m_playAfterSlotGrowth = false;
     bool IsEditorGameOwningSimulation() const noexcept;
     bool IsEditorSceneStreamingSettled() const;
+    // ECS phase 9: the Editor's Play gate (meshes settled only; Josh's decision).
+    bool IsEditorScenePlayable() const;
     void RefreshEditorGameStatus(bool compatibleScene);
     void ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeconds, bool compatibleScene,
         std::uint32_t viewWidth, std::uint32_t viewHeight);
@@ -382,6 +390,117 @@ class Engine
     SceneLightingSnapshot CaptureSceneLightingForFrame(const FileSceneRuntime& runtime) const;
     // M3.5: the frame's snapshot, shared and reused while unchanged (FileSceneRuntime::CaptureSceneLightingShared).
     std::shared_ptr<const SceneLightingSnapshot> CaptureSharedSceneLightingForFrame(const FileSceneRuntime& runtime) const;
+    // ECS phase 6 (6b): an Editor deletion committed in place on the stable slots (true), or false when the membership path must
+    // run (nothing staged or changed). The commit's duration is kept for the harness.
+    bool DeleteObjectInPlace(FileBackedDemoScene& owner, const SceneObjectMetadata& target);
+    // ECS phase 6 (6c): an undo or redo whose recorded delta only removes objects (undo of a creation or duplication, redo of a
+    // deletion), committed in place when the objects are exactly as recorded; false (nothing changed) otherwise.
+    bool ReplayRemovalInPlace(IDemoScene& scene, const Editor::HistoryReplayRequest& request);
+    // ECS phase 6 (6f): ... and one whose delta only inserts root objects (undo of a deletion, redo of a creation).
+    bool ReplayInsertionInPlace(IDemoScene& scene, const Editor::HistoryReplayRequest& request);
+    // The insertion itself (replays and duplication): the runtime commits in place and the mesh residency path is handed the
+    // pending meshes. False (counted and logged as a fallback to the membership path, nothing changed) when not possible.
+    bool CommitInsertionInPlace(FileBackedDemoScene& owner, std::span<const SceneStructureDelta::PlacedObject> arriving,
+        const char* action);
+    void ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots);
+    // ECS phase 9 (9d-3): a Local Level of the open World loaded or unloaded at an idle boundary (no pending operation, residency
+    // canceled first); the Engine adopts the new structure and schedules the level's meshes; the scene history clears itself (the structure revision moved outside it; its
+    // entries may name the level's objects). Refused during Play. `source` as FileBackedDemoScene::LoadCompositeLevel.
+    bool LoadCompositeLevel(std::size_t levelIndex, const CompositeWorldSource* source, std::string& error);
+    bool UnloadCompositeLevel(std::size_t levelIndex, std::string& error);
+    // ECS phase 9 (9d-4, 9d-5): staged level loads. A request reads and composes the member on the loader (worker threads, or the
+    // owner thread in the deterministic mode); completions commit in request order at an idle editing boundary
+    // (AdvanceLevelLoads, each frame), each commit recorded in the commit log with a digest of the resulting state.
+    bool RequestCompositeLevelLoad(std::size_t levelIndex, std::string& error);
+    // ECS phase 9 (9e-8): an unload in frame-budgeted batches, in request order with the loads (the dirty pin checked now and at
+    // its start).
+    bool RequestCompositeLevelUnload(std::size_t levelIndex, std::string& error);
+    void AdvanceLevelLoads();
+    void SetLevelLoaderMode(LevelLoader::Mode mode, std::size_t workers = 1);
+    std::uint64_t LevelStateDigest(const FileBackedDemoScene& owner) const;
+    std::unique_ptr<LevelLoader> m_levelLoader;
+    // ECS phase 9 (9d-4): a session (runtime identity) whose Local Levels are loaded at run time gets automatic mesh residency
+    // even when it was activated synchronously: a committed level's meshes arrive pending and need the residency path.
+    std::uint64_t m_levelResidencyRuntime = 0;
+    void EnsureLevelMeshResidency(FileBackedDemoScene& owner);
+    std::deque<StagedLevel> m_stagedLevels;
+    // ECS phase 9 (9e-7): the staged level committing in batches (its record for the commit log) and the frames it waited for an
+    // outstanding residency candidate.
+    std::optional<LevelCommitRecord> m_committingLevelRecord;
+    std::deque<std::size_t> m_pendingLevelUnloads;
+    std::optional<LevelCommitRecord> m_unloadingLevelRecord;
+    // ECS phase 9 (9e-9, P9): each loaded level's manifest (by level index) and the World's aggregate reference counts; the
+    // committed levels waiting for their reveal gate (every mesh resident, or the wait budget spent); the lifecycle events,
+    // queued as they happen and delivered at the start of the next frame (the availability queue's position).
+    // ECS phase 9 (final review, streaming design 19.9): Activated and Deactivating when a streamed level joins and leaves the
+    // simulation during Play; Failed when a staged load, commit or unload is refused. The queue is Engine-side (delivered at
+    // the start of the next frame, at the availability queue's position) rather than in the ECS structural event queue.
+    enum class LevelEventType
+    {
+        Loading,
+        Committed,
+        Revealed,
+        Hidden,
+        Unloading,
+        Unloaded,
+        Activated,
+        Deactivating,
+        Failed
+    };
+    struct LevelEvent
+    {
+        LevelEventType type = LevelEventType::Loading;
+        std::string levelID;
+        std::uint64_t frame = 0;
+    };
+    std::map<std::size_t, LevelManifest> m_levelManifests;
+    std::map<std::string, std::uint32_t> m_levelAssetReferences;
+    struct RevealWait
+    {
+        std::size_t levelIndex = 0;
+        int frames = 0;
+    };
+    std::vector<RevealWait> m_levelRevealWaits;
+    static constexpr int LevelRevealWaitFrames = 300;
+    std::vector<LevelEvent> m_queuedLevelEvents;
+    std::vector<LevelEvent> m_deliveredLevelEvents;
+    std::uint64_t m_levelEventFrame = 0;
+    std::optional<std::pair<std::size_t, LevelManifest>> m_committingManifest;
+    // ECS phase 9 (9f): Local Level loads and unloads during Game Play (runtime and harness code; Editor World Play stays refused,
+    // W-07). Off by default. A requested load commits no earlier than PlayCommitDelayFrames after its request (the commit frame
+    // does not follow worker timing) and activates PlayActivationDelayFrames after its last batch; on Stop the World returns to
+    // the level set loaded before Play (D1).
+public:
+    void SetPlayLevelStreaming(bool enabled) noexcept
+    {
+        m_playLevelStreaming = enabled;
+    }
+private:
+    bool m_playLevelStreaming = false;
+    // Warnings about references resolving empty after a Play-time unload (one per unload).
+    int m_playLevelUnloadWarnings = 0;
+    // The last level load or unload failure (harnesses print it; the Editor log has it too).
+    std::string m_lastLevelStreamError;
+    static constexpr std::uint64_t PlayCommitDelayFrames = 30;
+    static constexpr int PlayActivationDelayFrames = 30;
+    std::map<std::size_t, std::uint64_t> m_levelRequestFrames;
+    std::optional<std::vector<bool>> m_prePlayLoadedLevels;
+    bool PlayStreamingActive() const noexcept;
+    void RestorePrePlayLevels(FileBackedDemoScene& owner);
+    void QueueLevelEvent(LevelEventType type, const std::string& levelID);
+    void AdvanceLevelReveals(FileBackedDemoScene& owner);
+    // Debug: the aggregate equals the loaded levels' registry recount.
+    void AuditLevelReferences(const FileBackedDemoScene& owner) const;
+    int m_levelCommitWaitFrames = 0;
+    // The commit's frame budget (ENGINE_LEVEL_COMMIT_BUDGET_MS, default 2 ms).
+    std::uint64_t LevelCommitBudgetNs() const;
+    // Stops the batched commit under way (what it inserted is removed; the level stays unloaded).
+    bool CancelLevelCommit(std::string& error);
+    LevelCommitLog m_levelCommitLog;
+    std::uint64_t m_inPlaceStructureFallbacks = 0;
+    // The first renderer frame serial at which a residency publication may happen (the frame after an insertion lands).
+    std::uint64_t m_residencyPublicationHoldUntil = 0;
+    double m_lastInPlaceStructureEditMilliseconds = 0.0;
     // M3.5 ENGINE_DIAG_LIGHT_PUBLICATION_VERIFY (Debug): cached-snapshot checks made and differences found.
     mutable std::uint64_t m_lightPublicationVerifications = 0;
     mutable std::uint64_t m_lightPublicationMismatches = 0;
@@ -423,6 +542,9 @@ class Engine
         SceneObjectDocument& object, std::string& error)>;
     bool BeginObjectCreation(std::uint64_t runtimeIdentity, std::uint64_t historyEpoch, const char* operationName,
         const PrepareCreatedObject& prepareObject, std::string& error);
+    // ... and a mesh-less root object created in place into a retired slot (same contract).
+    bool CreateObjectInPlace(FileBackedDemoScene& owner, const std::filesystem::path& project, std::uint64_t historyEpoch,
+        const PrepareCreatedObject& prepareObject);
     bool BeginEditorMembership(Editor::HistoryReplayRequest,bool replay,std::string& error,
         std::optional<SceneObjectMetadata> deletion = {});
     bool BeginEditorMembershipDeletion(const SceneObjectMetadata&,std::string&);
@@ -549,6 +671,37 @@ class Engine
     void OnFileSceneActivated(std::chrono::steady_clock::time_point started);
     void ContinueAutomaticMeshResidencyAfterReplacement(std::uint64_t previousRuntimeIdentity) noexcept;
     void AdvanceAutomaticMeshResidency();
+    // ECS phase 9 (9c-4): drawn spawns. Stages the runtime slots awaiting a resident (catalog-retained) mesh as one slot-keyed
+    // batch on the single publication slot, ahead of the authored scan but never twice in a row while the authored scan has work
+    // waiting (they alternate). A slot a publication did not draw is retried; after three such attempts it is left pending.
+    void AdvanceSpawnResidency();
+    void PruneSpawnResidency(FileSceneRuntime& runtime);
+    // ECS phase 9 (9c-5): awaiting slots' prerequisites. Imports of meshes that are not resident go to the S0.4 import prefetch
+    // (integrated only at the spawn residency's idle boundary); a material not admitted is admitted during Play through the
+    // incremental admission path (one at a time; 9c-1 keeps the session), and its slots are then presented pending.
+    void AdvanceSpawnPrerequisites(FileBackedDemoScene& scene, bool idle);
+    struct SpawnMaterialAdmission
+    {
+        std::string reference;
+        AssetID material;
+        std::uint64_t ticket = 0;
+        std::shared_ptr<const ProjectMaterialPreparationService::Candidate> candidate;
+        bool admissionStarted = false;
+        int frames = 0;
+    };
+    std::optional<SpawnMaterialAdmission> m_spawnMaterialAdmission;
+    // References a spawn could not get (a failed import or admission): their slots stay undrawn.
+    std::vector<std::string> m_spawnUnavailableReferences;
+    std::uint64_t m_spawnResidencyRuntime = 0;
+#if defined(ENGINE_HAS_VERIFICATION)
+    // ECS phase 9 (9c-4): the spawn-fairness harness starts Play while authored meshes still stream.
+    bool m_playBeforeStreamingSettledForTesting = false;
+#endif
+    bool m_spawnResidencyOutstanding = false;
+    bool m_spawnResidencyTookLast = false;
+    // Publications the spawn residency left to waiting authored residency (the fairness rule; diagnostics).
+    std::uint64_t m_spawnResidencyYields = 0;
+    std::vector<std::pair<RenderObjectID, Ecs::Entity>> m_spawnResidencyBatch;
     // failedObjectID names the batch entry responsible for a rejection, when known.
     void FinishAutomaticMeshResidency(MeshResidencyPublication::Status status, std::string_view failedObjectID = {});
     void RejectMeshResidencyRequest(const std::string& message,
@@ -920,7 +1073,17 @@ class Engine
     // World-owned AIR will change this one place (reset on a world identity instead). R1.6: also keyed by the physics session generation
     // (0 outside a session), which Editor Play and Physics Simulation share, so every Start and Stop begins from a fresh field too: a
     // session never inherits the previous session's or the editing field's state, and editing never inherits a session's.
-    void FollowAirScene(std::uint64_t airScene, std::uint64_t physicsSession);
+    // ECS phase 7 (decision 3): the key is explicit. The World session is the active scene runtime's identity (a World's composite
+    // runtime keeps it while its Local Levels are enabled and disabled, so those never reset the field); the Play session is the
+    // physics session generation. Changing the Play-start reset is W-09.
+    struct AirResetKey
+    {
+        std::uint64_t worldSession = 0;
+        std::uint64_t playSession = 0;
+
+        bool operator==(const AirResetKey&) const = default;
+    };
+    void FollowAirScene(const AirResetKey& key);
     // R1.5b (verification only, never set otherwise): a fixed AIR frame delta for both the Editor's and packaged frames, so a parity run
     // takes the same AIR steps in both. The AIR camera follows m_voxelResidencyCameraOverride as residency does.
     std::optional<double> m_airDeltaOverrideForVerification;
@@ -982,8 +1145,7 @@ class Engine
     std::optional<std::uint64_t> m_packagedAirRestrictionLoggedScene;
     // AIR.4F.2b: how many motors lacked a slot when that count was last logged.
     std::size_t m_loggedMotorsWithoutCapacity = 0;
-    std::uint64_t m_airScene = 0;
-    std::uint64_t m_airPhysicsSession = 0;
+    AirResetKey m_airResetKey;
 
     std::optional<Editor::FileRequest> m_pendingEditorSceneOperation;
     // W4: the World composed and validated when its open was queued; staged once the scene change is confirmed.

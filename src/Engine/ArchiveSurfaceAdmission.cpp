@@ -224,7 +224,7 @@ void ArchiveSurfaceAdmission::Admit(Renderer& renderer, ProjectMaterialPreparati
     SceneMaterialBindingPublication deferredBindings;
     for (size_t index = 0; index < source->metadata.document.objects.size(); ++index)
     {
-        if (!runtime.GetScene().GetRenderObjects()[index].materialsDeferred)
+        if (!runtime.GetScene().GetSlots().AreMaterialsDeferred(index))
         {
             continue;
         }
@@ -236,7 +236,7 @@ void ArchiveSurfaceAdmission::Admit(Renderer& renderer, ProjectMaterialPreparati
                                 bindingPreparation.message);
         auto bindingPublication = deferredBindings.PublishAtBoundary(renderer, runtime, catalog);
         RequireArchiveAdmission(
-            bindingPublication.published && !runtime.GetScene().GetRenderObjects()[index].materialsDeferred,
+            bindingPublication.published && !runtime.GetScene().GetSlots().AreMaterialsDeferred(index),
             "Authored archive materials were not atomically bound: " + bindingPublication.message);
     }
 }

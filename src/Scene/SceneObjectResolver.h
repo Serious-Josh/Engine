@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Scene/SceneDocument.h"
-#include "Renderer/RenderObject.h"
+#include "Scene/RenderSlotTable.h"
 
 #include <string>
 #include <vector>
@@ -12,7 +12,7 @@ struct ResolvedSceneObject
 {
     std::string id;
     std::string name;
-    RenderObject renderObject;
+    RenderSlotValue renderObject;
 
     // Preparation provenance, not mutable runtime residency state. Full commit
     // requires geometry; metadata commit crosschecks the authored document snapshot.

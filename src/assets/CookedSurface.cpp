@@ -15,6 +15,7 @@ namespace CookedSurface
 namespace
 {
     void Check(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
+    void Check(bool ok,const std::string& why) { if(!ok) throw std::runtime_error(why); }
     struct SourcePin
     {
         HANDLE handle=INVALID_HANDLE_VALUE;
@@ -85,7 +86,12 @@ Material DecodeMaterial(std::span<const std::byte> bytes)
     const auto n=r.U(4); auto raw=r.Raw(static_cast<size_t>(n));
     const auto json=nlohmann::json::parse(reinterpret_cast<const char*>(raw.data()),reinterpret_cast<const char*>(raw.data())+raw.size()); Material m{id,generation,{},{}}; std::string error;
     Check(json.dump()==std::string(reinterpret_cast<const char*>(raw.data()),raw.size()),"Noncanonical material JSON/duplicate keys.");
-    Check(MaterialAssetSerializer::Deserialize(json,m.parameters,&error) && MaterialAssetSerializer::Serialize(m.parameters)==json,"Invalid or noncanonical cooked material parameters.");
+    // ECS phase 9 (final review): a material JSON the serializer still reads loads, even when today's serializer writes it differently
+    // (a game built by an older Engine: fields added since keep their defaults, as for a source material). The entry's SHA-256
+    // and the dependency identities already pin its bytes; the parse/dump check above still refuses duplicate keys.
+    Check(MaterialAssetSerializer::Deserialize(json,m.parameters,&error),
+        "A cooked material cannot be read by this Engine; the game was probably built by an older Engine. Rebuild the game (" +
+        error + ").");
     const auto refs=References(m.parameters);
     for(size_t i=0;i<7;++i)
     {

@@ -2,6 +2,11 @@
 #include "SceneObjectDuplication.h"
 #include "Scene/SceneDocumentAdapter.h"
 #include "DemoContent/FileBackedDemoScene.h"
+#include "Scene/SceneEcsComponents.h"
+#include "Scene/SceneHierarchyEdits.h"
+#include "Scene/SceneLighting.h"
+#include "assets/AssetID.h"
+#include <algorithm>
 #include "imgui.h"
 #include <utility>
 #include <exception>
@@ -55,12 +60,133 @@ bool Editor::QueueSceneObjectDuplication(IDemoScene& scene, const SceneObjectMet
 
     try
     {
+        // ECS phase 6 (6f), phase 7 (7g-3): any object or subtree in a standalone scene: the copies and the history delta are
+        // built directly with DuplicateSubtree's rules (fresh identities, duplicate names, descriptor duplication rules, parents
+        // remapped inside the copy, the copies after the subtree's last object in document order); Engine inserts them in place.
+        // ECS phase 8 (8k-3c): the live document (registry extraction).
+        const auto liveDocument = owner->m_runtime->GetLiveDocument();
+        const auto& document = *liveDocument;
+        const auto position = std::find_if(document.objects.begin(), document.objects.end(),
+            [&](const SceneObjectDocument& object) { return object.id == target.objectID; });
+
+        if(!owner->GetCompositeWorld() && position != document.objects.end() && LightExtractionEnabled())
+        {
+            // The subtree, closed over children.
+            std::unordered_set<std::string> subtree{target.objectID};
+
+            for(bool grown = true; grown;)
+            {
+                grown = false;
+
+                for(const SceneObjectDocument& object : document.objects)
+                {
+                    if(!object.parentID.empty() && subtree.contains(object.parentID) && subtree.insert(object.id).second)
+                    {
+                        grown = true;
+                    }
+                }
+            }
+
+            const auto& mapping = owner->m_runtime->GetObjectMapping().idToRuntimeIndex;
+            const auto& objects = owner->GetScene().GetSlots();
+            std::unordered_map<std::string, std::string> remap;
+            std::unordered_set<std::string> names;
+            std::size_t insertion = 0;
+
+            for(std::size_t index = 0; index < document.objects.size(); ++index)
+            {
+                names.insert(document.objects[index].name);
+
+                if(subtree.contains(document.objects[index].id))
+                {
+                    insertion = index + 1;
+                }
+            }
+
+            for(const std::string& id : subtree)
+            {
+                std::string fresh;
+
+                do
+                {
+                    const auto generated = AssetID::Generate();
+
+                    if(!generated)
+                    {
+                        error = "Cannot generate a duplicate identity.";
+                        return false;
+                    }
+
+                    fresh = generated->ToString();
+                }
+                while(mapping.contains(fresh) || std::any_of(remap.begin(), remap.end(),
+                    [&](const auto& entry) { return entry.second == fresh; }));
+
+                remap.emplace(id, std::move(fresh));
+            }
+
+            SceneStructureDelta delta;
+            delta.beforeCount = document.objects.size();
+            delta.afterCount = document.objects.size() + subtree.size();
+
+            for(const SceneObjectDocument& object : document.objects)
+            {
+                if(!subtree.contains(object.id))
+                {
+                    continue;
+                }
+
+                SceneObjectDocument copy = object;
+                const auto slot = mapping.find(object.id);
+
+                if(slot != mapping.end() && slot->second < objects.size())
+                {
+                    copy.transform = objects.GetLocalTransform(slot->second);
+                }
+
+                SceneEcs::PrepareComponentsForDuplicate(copy);
+                copy.id = remap.at(object.id);
+                copy.name = SceneHierarchy::DuplicateName(copy.name, names);
+                names.insert(copy.name);
+
+                if(const auto parent = remap.find(copy.parentID); parent != remap.end())
+                {
+                    copy.parentID = parent->second;
+                }
+
+                delta.bindingSources.emplace(copy.id, object.id);
+                delta.added.push_back({insertion + delta.added.size(), std::move(copy)});
+            }
+
+            // The copy of the target (the subtree's root) is the request's object and the selection after.
+            const std::string rootID = remap.at(target.objectID);
+            const SceneObjectDocument copy = std::find_if(delta.added.begin(), delta.added.end(),
+                [&](const SceneStructureDelta::PlacedObject& placed) { return placed.object.id == rootID; })->object;
+            HistoryReplayRequest request;
+            request.object = copy;
+            request.insertionIndex = insertion;
+            request.bindingSourceID = target.objectID;
+            request.identity = {AllocateSceneHistoryOperationID(), m_historyEpoch, false, copy.id};
+            request.membership = true;
+            request.delta = delta;
+            request.deltaRedo = true;
+            request.deltaStamp = CaptureDeltaStamp(scene);
+
+            if(!StageStructureHistory(std::move(delta), target.objectID, copy.id, request.identity.operationID, error))
+            {
+                return false;
+            }
+
+            m_duplicationRequest = std::move(request);
+            m_sceneHistoryStatus = "Duplicating scene object...";
+            return true;
+        }
+
         HistoryReplayRequest request;
         request.hierarchy.emplace();
         std::string duplicateRoot;
 
-        if(!CaptureSceneDocument(owner->m_runtime->GetFileScene().GetDocument(), owner->GetScene(),
-            owner->m_runtime->GetObjectMapping(), request.hierarchy->before, &error) ||
+        if(!owner->m_runtime->CaptureLiveDocument(request.hierarchy->before, &error) ||
             !SceneHierarchy::DuplicateSubtree(request.hierarchy->before, target.objectID,
                 request.hierarchy->after, duplicateRoot, error, &request.hierarchy->bindingSources))
         {

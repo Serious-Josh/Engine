@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -436,6 +437,14 @@ struct Body::Impl
     b3ShapeId shapeId{};
     std::uint64_t contactKey = 0;
     std::uint64_t shapeKey = 0;
+    // 7d: the motion state a disabled body resumes with (Box3D keeps only the pose).
+    struct Kept
+    {
+        b3Vec3 linearVelocity{};
+        b3Vec3 angularVelocity{};
+        bool awake = false;
+    };
+    std::optional<Kept> disabled;
 
     ~Impl()
     {
@@ -753,7 +762,7 @@ Vector3 Body::GetLinearVelocity() const
         throw std::logic_error("Invalid physics body");
     }
 
-    const b3Vec3 velocity = b3Body_GetLinearVelocity(m_impl->bodyId);
+    const b3Vec3 velocity = m_impl->disabled ? m_impl->disabled->linearVelocity : b3Body_GetLinearVelocity(m_impl->bodyId);
     return {velocity.x, velocity.y, velocity.z};
 }
 
@@ -764,8 +773,60 @@ Vector3 Body::GetAngularVelocity() const
         throw std::logic_error("Invalid physics body");
     }
 
-    const b3Vec3 velocity = b3Body_GetAngularVelocity(m_impl->bodyId);
+    const b3Vec3 velocity = m_impl->disabled ? m_impl->disabled->angularVelocity : b3Body_GetAngularVelocity(m_impl->bodyId);
     return {velocity.x, velocity.y, velocity.z};
+}
+
+void Body::SetEnabled(bool enabled)
+{
+    if(!IsValid())
+    {
+        throw std::logic_error("Invalid physics body");
+    }
+
+    if(enabled == !m_impl->disabled.has_value())
+    {
+        return;
+    }
+
+    if(!enabled)
+    {
+        Impl::Kept kept;
+        kept.awake = b3Body_IsAwake(m_impl->bodyId);
+        kept.linearVelocity = b3Body_GetLinearVelocity(m_impl->bodyId);
+        kept.angularVelocity = b3Body_GetAngularVelocity(m_impl->bodyId);
+        m_impl->disabled = kept;
+        b3Body_Disable(m_impl->bodyId);
+        return;
+    }
+
+    const Impl::Kept kept = *m_impl->disabled;
+    m_impl->disabled.reset();
+    b3Body_Enable(m_impl->bodyId);
+
+    // Enable puts the body in the awake set at rest; a Static body has no motion state.
+    if(b3Body_GetType(m_impl->bodyId) == b3_staticBody)
+    {
+        return;
+    }
+
+    b3Body_SetLinearVelocity(m_impl->bodyId, kept.linearVelocity);
+    b3Body_SetAngularVelocity(m_impl->bodyId, kept.angularVelocity);
+
+    if(!kept.awake)
+    {
+        b3Body_SetAwake(m_impl->bodyId, false);
+    }
+}
+
+bool Body::IsEnabled() const
+{
+    if(!IsValid())
+    {
+        throw std::logic_error("Invalid physics body");
+    }
+
+    return !m_impl->disabled.has_value();
 }
 
 void Body::SetKinematicTarget(const Pose& target, float timeStep)

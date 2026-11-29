@@ -11,6 +11,7 @@
 #include "Engine/VoxelScene.h"
 #include "assets/ArchiveCookedMeshProvider.h"
 #include "assets/CookedScene.h"
+#include "assets/CookedLevel.h"
 #include "assets/ImportedMesh.h"
 #include "Project/ProjectPaths.h"
 #include "Scene/SceneAssetIdentity.h"
@@ -209,6 +210,19 @@ bool RequiresVoxelBake(const SceneDocument& document)
     return document.voxelBake.has_value() && !document.voxelBake->manifestReference.empty();
 }
 
+// ECS phase 9 (9g-4): the documents the build packages: the startup scene, then (a World build) each Local Level.
+std::vector<const SceneDocument*> LevelDocuments(const Request& request)
+{
+    std::vector<const SceneDocument*> documents{&request.document};
+
+    for(const LevelSource& local : request.locals)
+    {
+        documents.push_back(&local.document);
+    }
+
+    return documents;
+}
+
 // References point only into the shared Service state retained by the worker capture.
 // A concrete reporter avoids allocating a type-erased callback at each stage boundary.
 struct BuildProgress
@@ -285,7 +299,7 @@ void CookAcousticMaterials(const Request& request, BuildAssets& build)
     const ProjectPaths paths(request.project);
     std::set<std::string> references;
 
-    for(const auto& object : request.document.objects)
+    for(const auto& object : request.Content().objects)
     {
         if(object.acoustics && object.acoustics->enabled)
         {
@@ -304,8 +318,8 @@ void CookAcousticMaterials(const Request& request, BuildAssets& build)
         std::string error;
         const auto material = AcousticMaterials::Resolve(reference, &paths, &request.registry, &error);
         Require(material.has_value(), "Acoustic material " + reference + " cannot be packaged: " + error);
-        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, AcousticMaterials::PackagedPayloadVersion,
-            AcousticMaterials::EncodePackaged(*material)});
+        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, 1,
+            AcousticMaterials::EncodePackaged(*material), AcousticMaterials::PackagedPayloadVersion});
     }
 }
 
@@ -320,7 +334,7 @@ void CookProbeBatches(const Request& request, BuildAssets& build)
     const ProjectPaths paths(request.project);
     std::set<std::string> references;
 
-    for(const auto& object : request.document.objects)
+    for(const auto& object : request.Content().objects)
     {
         if(object.probeVolume && object.probeVolume->enabled && !object.probeVolume->probeBatch.empty())
         {
@@ -333,8 +347,8 @@ void CookProbeBatches(const Request& request, BuildAssets& build)
         std::string error;
         const auto data = ProbeBatchAssets::Resolve(reference, paths, request.registry, &error);
         Require(data.has_value(), "Probe batch " + reference + " cannot be packaged: " + error);
-        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, ProbeBatchAssets::PackagedPayloadVersion,
-            ProbeBatchAssets::Encode(*data)});
+        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, 1,
+            ProbeBatchAssets::Encode(*data), ProbeBatchAssets::PackagedPayloadVersion});
     }
 }
 
@@ -350,7 +364,7 @@ void CookBakedReflections(const Request& request, BuildAssets& build)
     const ProjectPaths paths(request.project);
     std::set<std::string> references;
 
-    for(const auto& object : request.document.objects)
+    for(const auto& object : request.Content().objects)
     {
         if(object.probeVolume && object.probeVolume->enabled && !object.probeVolume->bakedReflections.empty())
         {
@@ -364,8 +378,8 @@ void CookBakedReflections(const Request& request, BuildAssets& build)
 
         Require(!resolved.missing, "Baked reflections " + reference + " cannot be packaged: the file is missing.");
         Require(resolved.data.has_value(), "Baked reflections " + reference + " cannot be packaged: " + resolved.decode.message);
-        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, BakedReflectionsAssets::PackagedPayloadVersion,
-            BakedReflectionsAssets::Encode(*resolved.data)});
+        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, 1,
+            BakedReflectionsAssets::Encode(*resolved.data), BakedReflectionsAssets::PackagedPayloadVersion});
     }
 }
 
@@ -381,7 +395,7 @@ void CookBakedPathing(const Request& request, BuildAssets& build)
     const ProjectPaths paths(request.project);
     std::set<std::string> references;
 
-    for(const auto& object : request.document.objects)
+    for(const auto& object : request.Content().objects)
     {
         if(object.probeVolume && object.probeVolume->enabled && object.probeVolume->pathingEnabled && !object.probeVolume->bakedPathing.empty())
         {
@@ -404,8 +418,8 @@ void CookBakedPathing(const Request& request, BuildAssets& build)
         Require(encoded.size() <= limit, "Baked pathing " + reference + " cannot be packaged: it is " +
             std::to_string((encoded.size() + mebibyte - 1) / mebibyte) + " MiB (" + std::to_string(encoded.size()) + " bytes), and a game archive entry holds at most " + std::to_string(limit / (1024 * 1024)) +
             " MiB. Use a larger probe spacing or split the Probe Volume, then bake again.");
-        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, BakedPathingAssets::PackagedPayloadVersion,
-            std::move(encoded)});
+        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, 1, std::move(encoded),
+            BakedPathingAssets::PackagedPayloadVersion});
     }
 }
 
@@ -531,6 +545,29 @@ std::string VoxelRebakeAdvice(const SceneDocument& document)
 // After the scene: scene cooking treats every earlier asset as a mesh input.
 void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
+    // ECS phase 9 (9g-4, G3): a World build packages no voxel bake. The Editor cannot bake a World (W9: one bake per Local Level),
+    // and its World preview uses none, so a level's own bake is named here and left out; its settings stay in its payload.
+    if(request.composite)
+    {
+        std::string baked;
+
+        for(const SceneDocument* level : LevelDocuments(request))
+        {
+            if(RequiresVoxelBake(*level))
+            {
+                baked += (baked.empty() ? "" : ", ") + ("'" + level->name + "'");
+            }
+        }
+
+        if(!baked.empty())
+        {
+            Log::Info("Build Game: the voxel bake of " + baked + " is not packaged; a World uses no voxel bake until per-level "
+                "bakes exist (W9), as the Editor's World preview.");
+        }
+
+        return;
+    }
+
     if(!RequiresVoxelBake(request.document))
     {
         return;
@@ -635,7 +672,7 @@ void CheckArchiveCapacity(const BuildAssets& build)
 void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
     std::set<std::string> meshIDs;
-    for (const auto& object : request.document.objects)
+    for (const auto& object : request.Content().objects)
     {
         if (!object.meshReference.empty())
         {
@@ -649,9 +686,9 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     // Meshes the voxel bake check needs: those of participating objects, when the scene references a bake.
     std::set<std::string> voxelMeshIDs;
 
-    if(RequiresVoxelBake(request.document))
+    if(!request.composite && RequiresVoxelBake(request.document))
     {
-        for(const auto& object : request.document.objects)
+        for(const auto& object : request.Content().objects)
         {
             if(!object.meshReference.empty() && VoxelScene::ResolveParticipation(object).participates)
             {
@@ -688,6 +725,10 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     }
 }
 
+// ECS phase 9 (9g-4): the scene payloads, cooked v2 (CookedLevel). A standalone scene is one Local payload under its identity; a
+// World build is the World's payload (with the level list) plus one per Local Level under its asset ID (F2). Every HDRI a level's
+// own sky uses is cooked once, so each payload's environment binding is valid; the packaged World renders the World's (A1).
+// Material and texture dependencies come from each payload's decoded metadata, merged by asset ID.
 void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     BuildAssets& build, const BuildProgress& progress)
 {
@@ -697,32 +738,92 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     {
         meshInputs.push_back({asset.id, asset.generation, asset.bytes});
     }
-    std::optional<CookedScene::EnvironmentInput> environmentInput;
-    // Physical sky S0: only an Hdri sky reads an HDRI asset. A physical (or neutral) sky has nothing to cook, pin or validate
-    // beyond its settings block, which the scene payload carries.
-    if (SceneSkyUsesEnvironmentAsset(request.document))
+
+    // Indices into build.cookedAssets of the cooked HDRIs, by asset ID.
+    std::map<std::string, std::size_t> environments;
+    const auto environmentFor = [&](const SceneDocument& document) -> std::optional<CookedScene::EnvironmentInput>
     {
-        progress.Report(.3f, "Cooking assigned HDR environment...");
-        const auto assetID = *AssetID::ParseReference(request.document.environmentReference);
-        const auto* assetRecord = request.registry.Find(assetID);
-        const auto resolvedAsset = ProjectAssetResolver::Resolve(
-            ProjectPaths(request.project), request.registry, assetID);
-        Require(assetRecord && assetRecord->type == AssetType::Texture &&
-            resolvedAsset.status == AssetAvailability::Available,
-            "Required scene HDR environment is missing or invalid.");
-        auto environmentPayload = CookedEnvironment::Cook(resolvedAsset.resolvedPath, assetID, 1);
-        build.Append({assetID, EngineAssetPak::Type::Resource, 1, std::move(environmentPayload)});
-        environmentInput = CookedScene::EnvironmentInput{assetID, 1, build.cookedAssets.back().bytes};
-    }
-    auto scenePayload = CookedScene::Cook(request.document, meshInputs, request.registry, {},
-        environmentInput ? &*environmentInput : nullptr);
-    auto surfaceAssets = CookedSurface::CookDependencies(
-        CookedScene::Decode(scenePayload), ProjectPaths(request.project), request.registry);
-    for (auto& asset : surfaceAssets)
+        // Physical sky S0: only an Hdri sky reads an HDRI asset. A physical (or neutral) sky has nothing to cook, pin or validate
+        // beyond its settings block, which the scene payload carries.
+        if (!SceneSkyUsesEnvironmentAsset(document))
+        {
+            return std::nullopt;
+        }
+
+        const auto assetID = *AssetID::ParseReference(document.environmentReference);
+        auto found = environments.find(assetID.ToString());
+
+        if (found == environments.end())
+        {
+            progress.Report(.3f, "Cooking assigned HDR environment...");
+            const auto* assetRecord = request.registry.Find(assetID);
+            const auto resolvedAsset = ProjectAssetResolver::Resolve(
+                ProjectPaths(request.project), request.registry, assetID);
+            Require(assetRecord && assetRecord->type == AssetType::Texture &&
+                resolvedAsset.status == AssetAvailability::Available,
+                "Required scene HDR environment is missing or invalid.");
+            auto environmentPayload = CookedEnvironment::Cook(resolvedAsset.resolvedPath, assetID, 1);
+            build.Append({assetID, EngineAssetPak::Type::Resource, 1, std::move(environmentPayload)});
+            found = environments.emplace(assetID.ToString(), build.cookedAssets.size() - 1).first;
+        }
+
+        return CookedScene::EnvironmentInput{assetID, 1, build.cookedAssets[found->second].bytes};
+    };
+
+    struct ScenePayload
     {
-        build.Append(std::move(asset));
+        AssetID id;
+        std::vector<std::byte> bytes;
+    };
+    std::vector<ScenePayload> payloads;
+
+    if (!request.composite)
+    {
+        const auto environment = environmentFor(request.document);
+        payloads.push_back({sceneAssetID, CookedLevel::Cook(request.document, meshInputs, request.registry, {},
+            environment ? &*environment : nullptr)});
     }
-    build.Append({sceneAssetID, EngineAssetPak::Type::Scene, 1, std::move(scenePayload)});
+    else
+    {
+        Require(request.locals.size() == request.document.members.size(), "The World's Local Level sources do not match its members.");
+        std::vector<CookedLevel::LevelEntry> levels;
+
+        for (const LevelSource& local : request.locals)
+        {
+            levels.push_back({local.relativePath, LevelManifest::FromObjects(local.document.objects)});
+        }
+
+        const auto worldEnvironment = environmentFor(request.document);
+        payloads.push_back({sceneAssetID, CookedLevel::Cook(request.document, meshInputs, request.registry, {},
+            worldEnvironment ? &*worldEnvironment : nullptr, levels)});
+
+        for (const LevelSource& local : request.locals)
+        {
+            progress.Report(.36f, "Cooking Local Level " + local.document.name + "...");
+            const auto environment = environmentFor(local.document);
+            payloads.push_back({local.id, CookedLevel::Cook(local.document, meshInputs, request.registry, {},
+                environment ? &*environment : nullptr)});
+        }
+    }
+
+    std::set<std::string> dependencies;
+
+    for (const ScenePayload& payload : payloads)
+    {
+        for (auto& asset : CookedSurface::CookDependencies(CookedLevel::Decode(payload.bytes).metadata, ProjectPaths(request.project),
+            request.registry))
+        {
+            if (dependencies.insert(asset.id.ToString()).second)
+            {
+                build.Append(std::move(asset));
+            }
+        }
+    }
+
+    for (ScenePayload& payload : payloads)
+    {
+        build.Append({payload.id, EngineAssetPak::Type::Scene, 1, std::move(payload.bytes), CookedScene::LevelPayloadVersion});
+    }
 }
 
 // AS.5: every Script asset an enabled component uses is validated exactly as Play validates it
@@ -732,7 +833,7 @@ void CookScriptAssets(const Request& request, BuildAssets& build, const BuildPro
     static_assert(Scripting::PackagedSnapshotVersion == 1, "Non-scene archive payloads are written as version 1.");
     std::map<std::string, std::set<std::string>> classesByScript;
 
-    for(const auto& object : request.document.objects)
+    for(const auto& object : request.Content().objects)
     {
         if(!object.script || !object.script->enabled)
         {
@@ -926,8 +1027,8 @@ void WriteAndVerifyArchives(const Request& request, const AssetID& sceneAssetID,
     std::vector<EngineAssetPak::PreparedAsset> archiveAssets;
     for (const auto& asset : build.cookedAssets)
     {
-        const auto payloadVersion = asset.type == EngineAssetPak::Type::Scene ? CookedScene::Version : 1;
-        archiveAssets.push_back({asset.id, asset.type, payloadVersion, asset.generation, asset.bytes, 16});
+        // ECS phase 9 (9g-4, F11): each entry's own payload version (Scene entries: cooked v2, LevelPayloadVersion).
+        archiveAssets.push_back({asset.id, asset.type, asset.payloadVersion, asset.generation, asset.bytes, 16});
     }
     EngineAssetPak::Write(stagingDirectory / "Game.toc", stagingDirectory / "Game.eap", archiveAssets);
     {
@@ -1295,7 +1396,7 @@ bool Service::Start(Request request, std::string& error)
     }
     // CAM.4 readiness: a new game renders from one enabled, valid Main Camera. Checked before
     // any staging, so a camera-free scene leaves existing outputs untouched.
-    if (std::string cameraError; !ValidateGameplayMainCamera(request.document, &cameraError))
+    if (std::string cameraError; !ValidateGameplayMainCamera(request.Content(), &cameraError))
     {
         error = "Build Game requires a Main Camera: " + cameraError;
         return false;

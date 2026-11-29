@@ -65,7 +65,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         *failure = RayTracingSceneResources::CandidateFailure::Other;
     }
 
-    if (m_sceneResourceScene != &(membershipSource ? membershipSource->GetScene() : runtime.GetScene()) || !m_sceneResourceLifetime ||
+    if (m_sceneResourceIdentity != (membershipSource ? membershipSource->GetScene() : runtime.GetScene()).GetIdentity() || !m_sceneResourceLifetime ||
         m_sceneInitializationAttempt.candidate || m_commandRecordingGeneration || m_resizeFailed ||
         m_geometryUpdateFailed || m_displacementExitScopeGeneration || HasUnresolvedDisplacementUpdate() ||
         runtime.HasPreparedScene() || runtime.HasMaterialAssignment() || frameSlot >= CommandContext::FrameCount)
@@ -153,7 +153,7 @@ RayTracingSceneResources::CandidateStatus Renderer::PollDXRMembershipCandidate(
     error.clear();
 
     if (!candidate.m_rendererLifetime || candidate.m_rendererLifetime != m_sceneResourceLifetime ||
-        m_sceneResourceScene != &runtime.GetScene())
+        m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         error = "Candidate belongs to an obsolete renderer scene-resource lifetime.";
         return RayTracingSceneResources::CandidateStatus::Stale;
@@ -170,68 +170,3 @@ RayTracingSceneResources::CandidateStatus Renderer::PollDXRMembershipCandidate(
     }
 }
 
-bool Renderer::RefreshDXRMembershipCandidateTransforms(const RayTracingSceneResources::ReplacementCandidate& candidate,
-    const FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, unsigned int frameSlot, std::string& error)
-{
-    if (m_commandRecordingGeneration || m_sceneInitializationAttempt.candidate || m_resizeFailed ||
-        m_geometryUpdateFailed || m_displacementExitScopeGeneration || HasUnresolvedDisplacementUpdate() ||
-        runtime.HasPreparedScene() || runtime.HasMaterialAssignment() || frameSlot >= CommandContext::FrameCount)
-    {
-        error = "Candidate transform refresh requires no conflicting transaction or recording.";
-        return false;
-    }
-
-    StreamingTelemetry::Add(StreamingTelemetry::Metric::CandidateTransformRefreshes, 1);
-
-    const auto status = PollDXRMembershipCandidate(candidate, runtime, catalog, error);
-
-    if (status != RayTracingSceneResources::CandidateStatus::Ready &&
-        status != RayTracingSceneResources::CandidateStatus::NeedsTransformRefresh)
-    {
-        return false;
-    }
-
-    if (!m_commandContext.WaitForFrameFence(frameSlot))
-    {
-        error = "Candidate transform allocator fence wait failed; renderer requires checked recovery.";
-        return false;
-    }
-
-    try
-    {
-        if (!BeginTrackedRecording(frameSlot) ||
-            !m_rayTracingScene.RefreshReplacementTransforms(candidate, m_commandContext.GetRayTracingCommandList(),
-                frameSlot, m_commandRecordingGeneration, runtime, error) || !EndTrackedRecording())
-        {
-            if (m_commandRecordingGeneration && !m_commandSubmissionAttempted)
-            {
-                AbortTrackedRecording();
-            }
-
-            if (error.empty())
-            {
-                error = "Candidate transform recording failed; retaining resources until safe recovery.";
-            }
-
-            return false;
-        }
-
-        if (!ExecuteTrackedRecording(frameSlot))
-        {
-            error = "Candidate transform submission failed or is uncertain; retaining resources.";
-            return false;
-        }
-
-        return true;
-    }
-    catch (const std::exception& exception)
-    {
-        if (m_commandRecordingGeneration && !m_commandSubmissionAttempted)
-        {
-            AbortTrackedRecording();
-        }
-
-        error = "Candidate transform refresh failed: " + std::string(exception.what());
-        return false;
-    }
-}

@@ -3,6 +3,7 @@
 #include "EditorWorkspace.h"
 #include "EditorIcons.h"
 #include "HierarchyTreePlanning.h"
+#include <memory>
 #include <functional>
 #include <span>
 #include "assets/PrimitiveMeshAssets.h"
@@ -43,7 +44,7 @@ public:
 
     // Observe even while hidden; Editor remains the sole selection owner.
     void ObserveSelection(const SceneHierarchySnapshot& snapshot, std::optional<size_t> selectedObject,
-        std::uint64_t epoch, const void* sceneIdentity);
+        std::uint64_t epoch, std::uint64_t sceneIdentity);
     // W5 refinement: Local Level rows carry an editing-mode toggle on their right. The query returns nullopt for other rows,
     // otherwise whether that Local is in Level Edit mode. A click is reported once through TakeLevelModeToggle.
     void SetLevelEditModeQuery(std::function<std::optional<bool>(std::string_view)> query)
@@ -65,12 +66,27 @@ public:
         m_snapshotGeneration = generation;
     }
 
+    // ECS phase 6 (6c): `snapshot` was patched in place (SceneHierarchySnapshot::lastPatch) from the snapshot this panel's tree
+    // shows under `previousGeneration`: the tree takes its forest and the visible rows are patched the same way (removed rows
+    // dropped, later positions shifted, appended roots added last), keeping collapse state, selection, rename and scroll. False
+    // (nothing changed) when the panel does not hold that state; the next update then rebuilds. Debug (ECS check on): the
+    // patched rows equal a whole rebuild.
+    bool ApplySnapshotPatch(const SceneHierarchySnapshot& snapshot, std::uint64_t previousGeneration, std::uint64_t generation);
+
+private:
+    // ECS phase 8 (incremental reorder): a patch that moved one root (with its subtree rows) to another document position.
+    bool ApplyRootMovePatch(const SceneHierarchySnapshot& snapshot, std::size_t from, std::size_t to, std::uint64_t generation);
+    // The patched rows become the panel's (the new forest, generation and the Debug compare with a whole rebuild).
+    void AdoptPatchedRows(const SceneHierarchySnapshot& snapshot, std::vector<HierarchyTreeRow> rows, std::uint64_t generation);
+
+public:
+
     // Returns a click intent only; selection remains owned by Editor.
     std::optional<std::size_t> Draw(const EditorWorkspaceRect& rectangle,
         const SceneHierarchySnapshot& snapshot, std::optional<std::size_t> selectedObject,
-        const void* sceneIdentity, const std::string& error,
+        std::uint64_t sceneIdentity, const std::string& error,
         const HierarchyDragIdentity& dragIdentity, bool allowReorder, bool allowCreation = false, std::span<const std::size_t> selectedObjects = {}, const DropValidator& validateDrop = {},
-        const std::function<EditorIcon(std::string_view)>& iconForObject = {},
+        const std::function<EditorIcon(const SceneHierarchyEntry&)>& iconForObject = {},
         // M8.3: a short warning drawn as an icon after the row's name, with its text in the row's tooltip; null for none.
         const std::function<const char*(std::string_view)>& warningForObject = {});
 
@@ -80,7 +96,7 @@ private:
     void DrawLevelModeToggle(const std::string& levelID, bool levelEdit, ImVec2 rowPosition);
     void DrawDropInteraction(const SceneHierarchyEntry* entry, const HierarchyDragIdentity& identity,
         const DropValidator& validateDrop);
-    void UpdateTree(const SceneHierarchySnapshot& snapshot, std::uint64_t epoch, const void* sceneIdentity);
+    void UpdateTree(const SceneHierarchySnapshot& snapshot, std::uint64_t epoch, std::uint64_t sceneIdentity);
     void ExpandPendingSelection();
     void AutoScrollDrag(const HierarchyDragIdentity& identity, float listTop);
     static int ResizeRenameBuffer(ImGuiInputTextCallbackData* data);
@@ -99,11 +115,11 @@ private:
     bool m_probeVolumeObjectRequest = false;
     std::optional<HierarchyDropRequest> m_dropRequest;
     SceneHierarchySnapshot m_treeSnapshot;
-    SceneHierarchy::Forest m_tree;
+    std::shared_ptr<const SceneHierarchy::Forest> m_tree = std::make_shared<const SceneHierarchy::Forest>();
     std::vector<HierarchyTreeRow> m_rows;
     std::unordered_set<std::string> m_collapsed;
     std::uint64_t m_expansionEpoch = 0;
-    const void* m_expansionScene = nullptr;
+    std::uint64_t m_expansionScene = 0; // ECS phase 9 (9h-2): a SceneIdentity (was the Scene's address).
     bool m_rowsDirty = true;
     std::uint64_t m_snapshotGeneration = 0;
     std::function<std::optional<bool>(std::string_view)> m_levelEditModeQuery;

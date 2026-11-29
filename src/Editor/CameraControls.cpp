@@ -35,25 +35,6 @@ void Editor::ValidateCameraManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::CameraEditPayloadBytes(const CameraEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-    // Camera values are stored inline in each change; only strings and the vector allocate.
-    size_t bytes = sizeof(SceneHistoryEntry) + sizeof(CameraEdit) + edit.changes.capacity() * sizeof(CameraChange) +
-        edit.session.sceneIdentity.capacity() + pathBytes(edit.session.projectIdentity) +
-        pathBytes(edit.session.scenePath);
-
-    for(const auto& change : edit.changes)
-    {
-        bytes += change.objectID.capacity();
-    }
-
-    return bytes;
-}
-
 bool Editor::CommitObjectCameras(IDemoScene& scene, std::span<const SceneCameraChange> changes)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
@@ -86,15 +67,16 @@ bool Editor::CommitObjectCameras(IDemoScene& scene, std::span<const SceneCameraC
 
     try
     {
-        auto command = std::make_unique<CameraEdit>(CameraEdit{*m_historySession, {}});
-        command->changes.reserve(changes.size());
+        std::vector<ComponentChange::Item> items;
+        items.reserve(changes.size());
 
         for(const auto& change : changes)
         {
-            command->changes.push_back({change.selection.objectID, change.expected, change.replacement});
+            items.push_back({change.selection.objectID, change.expected, change.replacement});
         }
 
-        const size_t bytes = CameraEditPayloadBytes(*command);
+        auto command = MakeComponentChange(std::move(items));
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -159,15 +141,12 @@ bool Editor::CommitCameraMainDesignation(IDemoScene& scene, const SceneObjectMet
         // Resolve every affected Camera by stable ID from the authored document this frame;
         // never by array position, name or renderer index.
         std::vector<SceneCameraChange> changes;
-        const auto& objects = owner->m_runtime->GetFileScene().GetDocument().objects;
+        // ECS phase 7 (7g): the Camera entities.
+        std::vector<FileSceneRuntime::CameraObject> cameras;
+        owner->m_runtime->CollectCameraObjects(cameras);
 
-        for(const auto& object : objects)
+        for(const auto& object : cameras)
         {
-            if(!object.camera)
-            {
-                continue;
-            }
-
             const bool target = object.id == selection.objectID;
 
             if(target && object.camera->main == main)
@@ -189,7 +168,7 @@ bool Editor::CommitCameraMainDesignation(IDemoScene& scene, const SceneObjectMet
 
             auto after = *object.camera;
             after.main = target && main;
-            changes.push_back({*metadata, object.camera, after});
+            changes.push_back({*metadata, std::optional<CameraComponent>(*object.camera), after});
         }
 
         const bool targetFound = std::any_of(changes.begin(), changes.end(),
@@ -395,7 +374,7 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
     ImGui::SeparatorText("Exposure");
     CameraExposure exposure = camera.exposure;
 
-    if(DrawExposureControls("camera-exposure", exposure, scene.GetScene().GetLightingSettings().referenceEV100, nullptr) &&
+    if(DrawExposureControls("camera-exposure", exposure, scene.GetViewSettings().GetLightingSettings().referenceEV100, nullptr) &&
         !blocked)
     {
         auto edited = camera;

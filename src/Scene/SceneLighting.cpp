@@ -3,8 +3,10 @@
 #include "Scene/SceneDocument.h"
 #include "Scene/SceneHierarchyTransforms.h"
 
-#include <cstring>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
 
 namespace
 {
@@ -150,23 +152,60 @@ const SceneObjectDocument* FindDirectionalShadowOwner(const SceneDocument& docum
     return nullptr;
 }
 
+bool LightExtractionEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_ECS_EXTRACTION");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+
+    return enabled;
+}
+
 bool BuildSceneLightingSnapshot(const SceneDocument& document,
     const std::function<std::optional<Matrix4>(const SceneObjectDocument&)>& worldOf,
-    SceneLightingSnapshot& snapshot, [[maybe_unused]] std::string* error)
+    SceneLightingSnapshot& snapshot, std::string* error)
 {
-    SceneLightingSnapshot candidate;
-    candidate.lightingSettings = document.lightingSettings;
-    const SceneObjectDocument* shadowOwner = FindDirectionalShadowOwner(document);
+    std::vector<SceneLightSource> lights;
+    std::unordered_map<std::string_view, const SceneObjectDocument*> objects;
 
-    // Document order is the deterministic light order; identity is the stable object ID.
     for(const auto& object : document.objects)
     {
-        if(!object.light)
+        if(object.light)
         {
-            continue;
+            lights.push_back({object.id, &*object.light});
+            objects.emplace(object.id, &object);
         }
+    }
 
-        const LightComponent& light = *object.light;
+    return BuildSceneLightingSnapshot(lights, document.lightingSettings,
+        [&](std::string_view id) { return worldOf(*objects.at(id)); },
+        [&](std::string_view id) { return objects.at(id)->name; }, snapshot, error);
+}
+
+bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const SceneLightingSettings& lightingSettings,
+    const std::function<std::optional<Matrix4>(std::string_view id)>& worldOf,
+    const std::function<std::string(std::string_view id)>& nameOf, SceneLightingSnapshot& snapshot, [[maybe_unused]] std::string* error)
+{
+    SceneLightingSnapshot candidate;
+    candidate.lightingSettings = lightingSettings;
+    // The first enabled Directional is the sun (FindDirectionalShadowOwner's rule).
+    const SceneLightSource* shadowOwner = nullptr;
+
+    for(const SceneLightSource& source : lights)
+    {
+        if(source.light->enabled && source.light->type == LightType::Directional)
+        {
+            shadowOwner = &source;
+            break;
+        }
+    }
+
+    // Document order is the deterministic light order; identity is the stable object ID.
+    for(const SceneLightSource& source : lights)
+    {
+        const LightComponent& light = *source.light;
 
         if(!light.enabled)
         {
@@ -175,13 +214,13 @@ bool BuildSceneLightingSnapshot(const SceneDocument& document,
 
         // A validated document never carries an invalid Light; recheck anyway, since a bad value
         // must never reach the GPU table.
-        const auto world = worldOf(object);
+        const auto world = worldOf(source.id);
         ResolvedSceneLight resolved;
 
         if(!world || !ValidateLightComponent(light) ||
             !ResolveLightWorldPlacement(*world, light.type, resolved.position, resolved.direction))
         {
-            candidate.rejectedNames.push_back(object.name);
+            candidate.rejectedNames.push_back(nameOf(source.id));
             continue;
         }
 
@@ -194,9 +233,9 @@ bool BuildSceneLightingSnapshot(const SceneDocument& document,
         resolved.rangeAttenuation = light.rangeAttenuation;
         resolved.innerConeAngle = light.innerConeAngle;
         resolved.outerConeAngle = light.outerConeAngle;
-        resolved.objectID = object.id;
+        resolved.objectID = std::string(source.id);
 
-        if(&object == shadowOwner)
+        if(&source == shadowOwner)
         {
             candidate.sunDirectional = resolved;
         }

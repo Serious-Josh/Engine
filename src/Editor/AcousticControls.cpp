@@ -26,33 +26,6 @@ namespace
     }
 }
 
-size_t Editor::AcousticEditPayloadBytes(const AcousticSettingsEdit& edit)
-{
-    const auto settingsBytes = [](const std::optional<AcousticSettings>& settings)
-    {
-        size_t bytes = 0;
-
-        if(settings)
-        {
-            for(const auto& [key, reference] : settings->submeshMaterials)
-            {
-                bytes += key.capacity() + reference.capacity() + 64;
-            }
-        }
-
-        return bytes;
-    };
-
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    return sizeof(SceneHistoryEntry) + sizeof(AcousticSettingsEdit) + edit.objectID.capacity() +
-        edit.session.sceneIdentity.capacity() + pathBytes(edit.session.projectIdentity) +
-        pathBytes(edit.session.scenePath) + settingsBytes(edit.before) + settingsBytes(edit.after);
-}
-
 // One complete replacement of the object's acoustic settings per history entry.
 bool Editor::CommitObjectAcoustics(IDemoScene& scene, const SceneObjectMetadata& selection,
     const std::optional<AcousticSettings>& before, const std::optional<AcousticSettings>& after)
@@ -88,8 +61,8 @@ bool Editor::CommitObjectAcoustics(IDemoScene& scene, const SceneObjectMetadata&
 
     try
     {
-        auto command = std::make_unique<AcousticSettingsEdit>(AcousticSettingsEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = AcousticEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before, after}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -353,9 +326,9 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
         return;
     }
 
-    const auto& renderObjects = scene.GetScene().GetRenderObjects();
-    const RenderObject* renderObject = selection->runtimeIndex < renderObjects.size() ? &renderObjects[selection->runtimeIndex] : nullptr;
-    const ImportedMesh* geometry = renderObject && renderObject->mesh ? scene.GetMeshGeometry(*renderObject->mesh) : nullptr;
+    const auto& renderObjects = scene.GetScene().GetSlots();
+    Mesh* const residentMesh = selection->runtimeIndex < renderObjects.size() ? renderObjects.GetMesh(selection->runtimeIndex) : nullptr;
+    const ImportedMesh* geometry = residentMesh ? scene.GetMeshGeometry(*residentMesh) : nullptr;
     const std::optional<AcousticSettings> before = object.acoustics;
     const bool blocked = !ResolveComponentEditTarget(scene, *selection) || IsSceneEditingLocked();
 

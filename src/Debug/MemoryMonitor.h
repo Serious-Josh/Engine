@@ -69,6 +69,10 @@ enum class CpuMemoryStatistic : std::uint8_t
     TexturePreparationRetained,
     // FMOD's allocator (FMOD::Memory_GetStats): exact bytes FMOD currently holds. Invalid when FMOD is not loaded.
     AudioBackend,
+    // Every ECS registry's component pools and entity tables (Ecs::Memory::AccountedBytes): container capacities and
+    // sparse pages, not allocator overhead. One figure for all component types; per-type detail is
+    // Ecs::Registry::MemoryReport.
+    EcsPools,
     Count
 };
 
@@ -131,6 +135,8 @@ namespace MemoryMonitor
                 return "Texture preparation";
             case CpuMemoryStatistic::AudioBackend:
                 return "Audio (FMOD)";
+            case CpuMemoryStatistic::EcsPools:
+                return "ECS pools";
             case CpuMemoryStatistic::Count:
                 break;
         }

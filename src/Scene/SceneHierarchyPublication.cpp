@@ -53,18 +53,19 @@ namespace
     // Converts document indices to runtime slots through persistent IDs; document position is
     // never assumed to equal the render-object index. `slotOf` returns count for an unknown ID.
     template<typename SlotLookup>
-    bool MapForestToSlots(const SceneHierarchy::Forest& forest, std::uint64_t revision, size_t count,
-        SlotLookup slotOf, SceneHierarchyTopology& topology, std::string* errorMessage)
+    bool MapForestToSlots(const SceneHierarchy::Forest& forest, std::span<const SceneObjectDocument> objects,
+        std::uint64_t revision, size_t count, SlotLookup slotOf, SceneHierarchyTopology& topology, std::string* errorMessage)
     {
-        if(forest.objectIDs.size() != count)
+        // ECS phase 6: slots of deleted objects (tombstoned or free) have no forest entry; they are roots, evaluated last.
+        if(forest.objectIDs.size() > count)
         {
             return Fail(errorMessage, "Hierarchy object count does not match the runtime slots.");
         }
 
-        std::vector<RenderObjectID> slots(count);
+        std::vector<RenderObjectID> slots(forest.objectIDs.size());
         std::vector<bool> visited(count, false);
 
-        for(size_t index = 0; index < count; ++index)
+        for(size_t index = 0; index < forest.objectIDs.size(); ++index)
         {
             const size_t slot = slotOf(forest.objectIDs[index]);
 
@@ -82,17 +83,34 @@ namespace
         candidate.parentBeforeChild.reserve(count);
         candidate.hierarchyRevision = revision;
 
-        for(size_t index = 0; index < count; ++index)
+        // 7d: the forest indexes `objects` (ForestMatchesObjects); a Local root keeps its Local Level node marker.
+        const bool marked = objects.size() == forest.objectIDs.size();
+
+        for(size_t index = 0; index < forest.objectIDs.size(); ++index)
         {
             if(forest.parents[index])
             {
                 candidate.parentSlots[slots[index]] = slots[*forest.parents[index]];
+
+                if(marked && objects[index].parentIsLevelNode)
+                {
+                    candidate.levelNodeChildren.resize(count, false);
+                    candidate.levelNodeChildren[slots[index]] = true;
+                }
             }
         }
 
         for(const size_t index : forest.parentBeforeChild)
         {
             candidate.parentBeforeChild.push_back(slots[index]);
+        }
+
+        for(RenderObjectID slot = 0; slot < count; ++slot)
+        {
+            if(!visited[slot])
+            {
+                candidate.parentBeforeChild.push_back(slot);
+            }
         }
 
         topology = std::move(candidate);
@@ -134,7 +152,7 @@ bool FileSceneRuntime::PrepareCommitHierarchy(SceneHierarchy::State& state,
         return found == slots.end() ? count : found->second;
     };
 
-    return MapForestToSlots(state.GetForest(), state.GetRevision(), count, slotOf, topology, errorMessage);
+    return MapForestToSlots(state.GetForest(), objects, state.GetRevision(), count, slotOf, topology, errorMessage);
 }
 
 bool FileSceneRuntime::BuildHierarchyTopology(const SceneHierarchy::State& state,
@@ -142,15 +160,15 @@ bool FileSceneRuntime::BuildHierarchyTopology(const SceneHierarchy::State& state
 {
     const auto& forest = state.GetForest();
     const auto& mapping = m_objectMapping;
-    const size_t count = m_scene.GetRenderObjects().size();
+    const size_t count = m_scene.GetSlots().Count();
 
     if(state.GetRevision() == 0 || !ForestMatchesObjects(forest, objects))
     {
         return Fail(errorMessage, "Hierarchy state does not describe the current scene document.");
     }
 
-    if(mapping.scene != &m_scene || mapping.structureRevision != m_scene.GetStructureRevision() ||
-        mapping.idToRuntimeIndex.size() != count || objects.size() != count)
+    if(!mapping.committed || mapping.structureRevision != m_scene.GetStructureRevision() ||
+        mapping.idToRuntimeIndex.size() != m_scene.GetAuthoredSlotCount() || objects.size() != m_scene.GetAuthoredSlotCount())
     {
         return Fail(errorMessage, "Hierarchy runtime mapping is stale.");
     }
@@ -175,13 +193,13 @@ bool FileSceneRuntime::BuildHierarchyTopology(const SceneHierarchy::State& state
         return found == mapping.idToRuntimeIndex.end() ? count : found->second;
     };
 
-    return MapForestToSlots(forest, state.GetRevision(), count, slotOf, topology, errorMessage);
+    return MapForestToSlots(forest, objects, state.GetRevision(), count, slotOf, topology, errorMessage);
 }
 
 bool FileSceneRuntime::ValidateHierarchyAssociation(std::string* errorMessage) const
 {
     // Nothing is installed before the first commit; there is no graph to be stale against.
-    if(!m_objectMapping.scene)
+    if(!m_objectMapping.committed)
     {
         return true;
     }
@@ -191,28 +209,68 @@ bool FileSceneRuntime::ValidateHierarchyAssociation(std::string* errorMessage) c
         return Fail(errorMessage, "No scene document is loaded.");
     }
 
-    // With no validated forest since the last replacement reset (direct commit fixtures), only a
-    // flat document and a flat scene are consistent; any parent then came from a raw edit.
-    const auto& objects = m_fileScene.GetDocument().objects;
+    // ECS phase 8 (8k-3c): the registry's parents against the validated forest. Unchanged since the last match (the same
+    // registry, level revisions and hierarchy revision; a Play frame changes none of them): nothing to compare.
+    if(!m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        const_cast<FileSceneRuntime*>(this)->MirrorEcsShadow("hierarchy association");
+    }
 
+    if(!m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return Fail(errorMessage, "The scene's registry is not current.");
+    }
+
+    std::vector<std::uint64_t> key{m_ecsShadow->Generation(), m_hierarchy.GetRevision()};
+
+    for(std::size_t level = 0; level < (std::max)(m_ecsShadowLevels.size(), std::size_t{1}); ++level)
+    {
+        key.push_back(m_ecsShadow->LevelRevision(level));
+    }
+
+    const bool matched = m_hierarchyAssociationKey == key;
+    const Ecs::Registry& registry = m_ecsShadow->Registry();
+    const auto parentOf = [&](Ecs::Entity entity)
+    {
+        const SceneEcs::Parent* parent = registry.TryGet<SceneEcs::Parent>(entity);
+        return parent != nullptr ? m_ecsShadow->EntityRuntimeID(parent->entity) : std::string();
+    };
+
+    // With no validated forest since the last replacement reset (direct commit fixtures), only a flat scene is consistent; any
+    // parent then came from a raw edit.
     if(m_hierarchy.GetRevision() == 0 || m_hierarchy.GetForest().objectIDs.empty())
     {
-        const bool flatDocument = std::all_of(objects.begin(), objects.end(), [](const SceneObjectDocument& object)
-        {
-            return object.parentID.empty();
-        });
+        bool flat = true;
 
-        if(!flatDocument || m_scene.HasHierarchy())
+        if(!matched)
+        {
+            const_cast<Ecs::Registry&>(registry).Each<SceneEcs::Parent>([&](Ecs::Entity, const SceneEcs::Parent&) { flat = false; });
+        }
+
+        if(!flat || m_scene.HasHierarchy())
         {
             return Fail(errorMessage, "Scene document hierarchy changed outside a validated hierarchy commit.");
         }
 
+        m_hierarchyAssociationKey = std::move(key);
         return true;
     }
 
-    if(!ForestMatchesObjects(m_hierarchy.GetForest(), objects))
+    if(!matched)
     {
-        return Fail(errorMessage, "Scene document hierarchy changed outside a validated hierarchy commit.");
+        const SceneHierarchy::Forest& forest = m_hierarchy.GetForest();
+        bool same = forest.objectIDs.size() == m_ecsShadow->AuthoredCount();
+
+        for(std::size_t index = 0; same && index < forest.objectIDs.size(); ++index)
+        {
+            const Ecs::Entity entity = m_ecsShadow->FindEntity(forest.objectIDs[index]);
+            same = entity != Ecs::NullEntity && parentOf(entity) == forest.parentIDs[index];
+        }
+
+        if(!same)
+        {
+            return Fail(errorMessage, "Scene document hierarchy changed outside a validated hierarchy commit.");
+        }
     }
 
     // A flat validated forest must have no installed topology; a nonflat one must match its revision.
@@ -224,12 +282,15 @@ bool FileSceneRuntime::ValidateHierarchyAssociation(std::string* errorMessage) c
         return Fail(errorMessage, "Installed hierarchy topology belongs to a stale hierarchy revision.");
     }
 
+    m_hierarchyAssociationKey = std::move(key);
     return true;
 }
 
 #if defined(ENGINE_HAS_VERIFICATION)
 bool FileSceneRuntime::CommitHierarchyForVerification(std::span<const std::string> parentIDs, std::string* errorMessage)
 {
+    const EcsShadowScope ecsShadow(*this, "CommitHierarchyForVerification");
+
     if(errorMessage)
     {
         errorMessage->clear();
@@ -242,7 +303,8 @@ bool FileSceneRuntime::CommitHierarchyForVerification(std::span<const std::strin
     }
 
     // Build the complete candidate before touching the document, state or Scene.
-    SceneDocument candidate = m_fileScene.GetDocument();
+    // ECS phase 8 (8k-3c): the live document (registry extraction).
+    SceneDocument candidate = *GetLiveDocument();
 
     if(parentIDs.size() != candidate.objects.size())
     {
@@ -279,8 +341,18 @@ bool FileSceneRuntime::CommitHierarchyForVerification(std::span<const std::strin
         return false;
     }
 
-    m_fileScene.EditDocument().objects.swap(candidate.objects);
+    // 8g-3: the registry first, then the document.
+    const bool registryFirst = ApplyTopologyToRegistry(candidate.objects);
+    if(m_fileScene.ObjectsReleased())
+    {
+        m_fileScene.MarkEdited();
+    }
+    else
+    {
+        m_fileScene.EditDocument().objects.swap(candidate.objects);
+    }
     m_hierarchy = std::move(state);
+    AdoptTopologyDocument(registryFirst, "CommitHierarchyForVerification");
     return true;
 }
 #endif
@@ -288,6 +360,8 @@ bool FileSceneRuntime::CommitHierarchyForVerification(std::span<const std::strin
 bool FileSceneRuntime::CommitHierarchyEdit(const SceneDocument& expected, SceneDocument replacement,
     std::string* errorMessage)
 {
+    const EcsShadowScope ecsShadow(*this, "CommitHierarchyEdit");
+
     if(!m_readOnlyReason.empty())
     {
         return ReadOnlyError(errorMessage);
@@ -311,7 +385,7 @@ bool FileSceneRuntime::CommitHierarchyEdit(const SceneDocument& expected, SceneD
 
     SceneDocument current;
 
-    if(!CaptureSceneDocument(m_fileScene.GetDocument(), m_scene, m_objectMapping, current, errorMessage) ||
+    if(!CaptureLiveDocument(current, errorMessage) ||
         expected.id != current.id || replacement.id != current.id ||
         !SceneHierarchy::SameObjects(expected, current))
     {
@@ -367,7 +441,17 @@ bool FileSceneRuntime::CommitHierarchyEdit(const SceneDocument& expected, SceneD
         return false;
     }
 
-    m_fileScene.EditDocument().objects.swap(replacement.objects);
+    // 8g-3: the registry first (parents, transforms, order), then the document.
+    const bool registryFirst = ApplyTopologyToRegistry(replacement.objects);
+    if(m_fileScene.ObjectsReleased())
+    {
+        m_fileScene.MarkEdited();
+    }
+    else
+    {
+        m_fileScene.EditDocument().objects.swap(replacement.objects);
+    }
     m_hierarchy = std::move(state);
+    AdoptTopologyDocument(registryFirst, "CommitHierarchyEdit");
     return true;
 }

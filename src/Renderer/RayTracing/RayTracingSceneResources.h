@@ -1,18 +1,25 @@
 #pragma once
 
+#include "Scene/SceneIdentity.h"
 #include "Renderer/RayTracing/BottomLevelAccelerationStructure.h"
+#include <wrl/client.h>
+#include "Renderer/ComputePipeline.h"
 #include "Renderer/RayTracing/TopLevelAccelerationStructure.h"
+#include "Renderer/RayTracing/ChunkedTable.h"
+#include "Renderer/RayTracing/StagingRing.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/CommandContext.h"
 #include "Renderer/StructuredBuffer.h"
-#include "Renderer/RenderObject.h"
+#include "Scene/RenderSlotTable.h"
 #include "Renderer/ShaderData.h"
 #include "assets/MeshMetadata.h"
 #include "Scene/MeshResidency.h"
+#include "Ecs/Entity.h"
 
 #include <d3d12.h>
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -23,11 +30,14 @@
 
 class Mesh;
 class Scene;
+class RenderSlotView;
+struct Material;
 class ResourceUploader;
 struct RayTracingInstanceData;
 class DescriptorHeap;
 class CommandContext;
 class Renderer;
+class ShaderLibrary;
 class FileSceneRuntime;
 class FileSceneAssetCatalog;
 class BLASMemoryPool;
@@ -53,128 +63,69 @@ struct TLASGeometryRecordingEvidence
     unsigned int frameSlot = UINT_MAX;
 };
 
-// W6.2: a copy-on-write table of per-object values. Copying shares the chunks (O(objects / ChunkSize) pointers); Mutable clones
-// only a chunk another table still shares. A residency candidate copies the active membership's tables and changes its batch's
-// entries, so it costs O(batch), and a published membership's chunks are never written. Owner (main) thread only.
-template<typename Value>
-class ChunkedTable
-{
-public:
-    static constexpr std::size_t ChunkSize = 256;
-
-    std::size_t size() const noexcept
-    {
-        return m_size;
-    }
-
-    bool empty() const noexcept
-    {
-        return m_size == 0;
-    }
-
-    const Value& operator[](std::size_t index) const
-    {
-        return (*m_chunks[index / ChunkSize])[index % ChunkSize];
-    }
-
-    // An entry this table may change. Clones its chunk first when any other table shares it.
-    Value& Mutable(std::size_t index)
-    {
-        auto& chunk = m_chunks[index / ChunkSize];
-
-        if(chunk.use_count() > 1)
-        {
-            chunk = std::make_shared<std::vector<Value>>(*chunk);
-        }
-
-        return (*chunk)[index % ChunkSize];
-    }
-
-    void Assign(const std::vector<Value>& values)
-    {
-        Resize(values.size());
-
-        for(std::size_t index = 0; index < values.size(); ++index)
-        {
-            (*m_chunks[index / ChunkSize])[index % ChunkSize] = values[index];
-        }
-    }
-
-    // Default-valued entries in unshared chunks.
-    void Resize(std::size_t count)
-    {
-        m_chunks.clear();
-        m_size = count;
-
-        for(std::size_t first = 0; first < count; first += ChunkSize)
-        {
-            m_chunks.push_back(std::make_shared<std::vector<Value>>((std::min)(ChunkSize, count - first)));
-        }
-    }
-
-    void clear() noexcept
-    {
-        m_chunks.clear();
-        m_size = 0;
-    }
-
-    void swap(ChunkedTable& other) noexcept
-    {
-        m_chunks.swap(other.m_chunks);
-        std::swap(m_size, other.m_size);
-    }
-
-    class ConstIterator
-    {
-    public:
-        ConstIterator(const ChunkedTable* table, std::size_t index) : m_table(table), m_index(index)
-        {
-        }
-
-        const Value& operator*() const
-        {
-            return (*m_table)[m_index];
-        }
-
-        ConstIterator& operator++()
-        {
-            ++m_index;
-            return *this;
-        }
-
-        bool operator!=(const ConstIterator& other) const noexcept
-        {
-            return m_index != other.m_index;
-        }
-
-    private:
-        const ChunkedTable* m_table = nullptr;
-        std::size_t m_index = 0;
-    };
-
-    ConstIterator begin() const
-    {
-        return {this, 0};
-    }
-
-    ConstIterator end() const
-    {
-        return {this, m_size};
-    }
-
-private:
-    std::vector<std::shared_ptr<std::vector<Value>>> m_chunks;
-    std::size_t m_size = 0;
-};
-
 class RayTracingSceneResources
 {
     struct CandidateState;
 
     public:
+    // ECS phase 6 (6b): the instance of a tombstoned render slot keeps its place and InstanceID but no ray sees it (mask 0); the
+    // next TLAS update writes it (the slot is in the scene's changed transforms). No-op for a slot without an instance.
+    void MaskInstance(std::size_t renderObjectID) noexcept;
+    // ECS phase 6 (6f): `count` empty render slots appended to the active membership (no instance, no material binding), so it
+    // matches a scene whose free slots grew; the GPU tables are unchanged (no instance reads the new slots' records). False when
+    // there is no membership.
+    bool AppendEmptySlots(std::size_t count);
+    // Diagnostics: the TLAS instance mask of a render slot (-1 without an instance).
+    int GetInstanceMask(std::size_t renderObjectID) const noexcept;
+
+    // Diagnostics: the active membership's resident TLAS instances (placeholders not counted; 0 without one).
+    std::size_t GetActiveInstanceCount() const noexcept
+    {
+        return m_membership ? ResidentInstanceCount(*m_membership) : 0;
+    }
+
+    // ECS phase 9 (9b-3): the TLAS instance array is indexed by render slot (instance i is slot i) and has headroom: slots
+    // with nothing to draw, and the capacity beyond the last slot, are placeholder instances (PlaceholderBottomLevel, mask 0).
+    // A membership change that keeps the live TLAS refits it; above this fraction of its instances having changed BLAS since
+    // its last build (placeholder <-> mesh refits enlarge BVH nodes), the next membership builds a new TLAS instead. Planned
+    // at 0.25; lowered to 0.15 because at 23% refits the ray-tracing passes measured about 10% slower than after a whole build
+    // (ManyLight_1024), while 12-14% showed no difference within the noise (ECS_Phase9_Record.md, 9b-3b).
+    static constexpr double TLASRefitRebuildFraction = 0.15;
+
+    // Diagnostics (harness): the next residency candidate builds a whole TLAS instead of keeping the live one.
+    bool m_forceTopLevelRebuildForTesting = false;
+
+    // True while an adopted membership's changed instances still wait for the per-frame TLAS update.
+    bool HasPendingInstanceChanges() const noexcept
+    {
+        return m_membership && !m_membership->pendingInstances.empty();
+    }
+
+    // The capacity a membership of `slots` slots builds with.
+    static std::size_t TLASInstanceCapacity(std::size_t slots) noexcept
+    {
+        return slots + (std::max)(std::size_t{64}, slots / 16);
+    }
+
+    // Diagnostics: the active TLAS's instance count, placeholders included.
+    std::size_t GetTLASInstanceCapacity() const noexcept
+    {
+        return m_membership ? m_membership->instances.size() : 0;
+    }
+
+    // The placeholder BLAS every membership's TLAS (and the ReSTIR PT history TLAS) gives placeholder instances.
+    const BottomLevelAccelerationStructure* GetPlaceholderBottomLevel() const noexcept
+    {
+        return m_placeholderBottomLevel.get();
+    }
+
     struct ResidencyProposal
     {
         std::string objectID;
+        // ECS phase 9 (9c-3): a runtime slot's proposal names its entity and slot (FileSceneRuntime::ResolveResidencyIdentity);
+        // Null for an authored object.
+        Ecs::Entity entity{};
+        std::size_t slot = 0;
         // Catalog-owned, already uploaded geometry; no import/upload here.
         MeshResidencyCandidate mesh;
     };
@@ -196,10 +147,11 @@ class RayTracingSceneResources
         std::shared_ptr<CandidateState> m_state;
     };
 
-    enum class CandidateStatus { Pending, Ready, NeedsTransformRefresh, Stale, Failed };
+    // ECS phase 9 (9c-6): no NeedsTransformRefresh; moved presentation is written by the adoption's first update (9c-2).
+    enum class CandidateStatus { Pending, Ready, Stale, Failed };
 
     // Every scene object takes part in each candidate, so the candidate's dense per-object work is bounded by the largest
-    // scene the Engine admits (MaximumSceneObjects, M3.5; asserted equal where both are visible). Content-dependent storage
+    // runtime the Engine admits (MaximumResidentEntities, 8c; asserted equal where both are visible). Content-dependent storage
     // stays bounded by the metadata, table and AS byte budgets below, which are limits, not allocations.
     static constexpr std::size_t MaxCandidateObjects = 65536;
     // Bounded batch target, not an architectural constant: every proposal is
@@ -276,6 +228,12 @@ class RayTracingSceneResources
         return m_membership->topLevel.GetGeometryIdentity();
     }
 
+    // ECS phase 9 (9b-2): the render slots whose ray-traced geometry (BLAS, mask, membership) changed between the geometry
+    // identity `since` and the active one, appended to `slots` (unsorted, may repeat). False when the chain of logged changes
+    // does not reach the active identity (an unlogged change: a whole scene build, a BLAS refresh, more than the log holds):
+    // the caller must treat the change as global. True with nothing appended when the identity is unchanged.
+    bool CollectGeometryChanges(std::uint64_t since, std::vector<std::uint32_t>& slots) const;
+
     bool TryGetTLASGeometryEvidence(
         const Mesh* mesh,
         SceneBLASRetirementBatchIdentity batch,
@@ -296,13 +254,32 @@ class RayTracingSceneResources
         m_blasMemoryPool = pool;
     }
 
+    // ECS phase 9 (9b-4): the state the lookup tables rest in between uses: shader-readable and a copy source, so a residency
+    // candidate copies them into its own tables on the GPU without a transition.
+    static constexpr D3D12_RESOURCE_STATES TableReadState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE;
+
+    // ECS phase 9 (9b-4): the shader library the record fix-up pass (RayTracingRecordFixup.hlsl) compiles from.
+    void SetShaderLibrary(ShaderLibrary* shaderLibrary) noexcept
+    {
+        m_shaderLibrary = shaderLibrary;
+    }
+
+    // ECS phase 9 (9b-3): where the placeholder BLAS's mesh is uploaded (the renderer's synchronous uploader and its
+    // resource heap). The placeholder is created with the first TLAS build, the scene's or a residency candidate's.
+    void SetPlaceholderSources(ResourceUploader* uploader, DescriptorHeap* descriptorHeap) noexcept
+    {
+        m_placeholderUploader = uploader;
+        m_placeholderDescriptorHeap = descriptorHeap;
+    }
+
     void Shutdown();
 
     const TopLevelAccelerationStructure& GetTopLevel() const;
 
     // M5.5 Stage 1 (ReSTIR PT history scene): the active membership's TLAS instances and the BLAS view its builds and updates
     // index (bottomLevelIndex), as Update() passes them.
-    const std::vector<RayTracingInstanceDescription>& GetActiveInstances() const
+    const ChunkedTable<RayTracingInstanceDescription>& GetActiveInstances() const
     {
         return m_membership->instances;
     }
@@ -325,6 +302,30 @@ class RayTracingSceneResources
 #endif
     std::size_t GetInstanceCount() const;
     bool ValidateMaterialBindings(const Scene& scene) const;
+    // ECS phase 9 (9e-8): BLAS registry compaction. A registry entry is dead when no slot of `scene` binds its mesh (an unloaded
+    // level's meshes). Once the dead entries hold more than CompactionFraction of the registry's BLAS bytes (and at least
+    // CompactionMinBytes), the next residency candidate is a whole build over a compacted registry: the live BLASes keep their
+    // objects (new indices, the same GPU addresses), the dead ones retire with the replaced membership (released once its fence
+    // completed). Returns whether a compaction is now requested.
+    bool EvaluateRegistryCompaction(const Scene& scene);
+    bool IsRegistryCompactionRequested() const noexcept
+    {
+        return m_compactRegistry;
+    }
+    std::size_t GetBLASRegistrySize() const noexcept
+    {
+        return m_blasRegistry.bottomLevels.size();
+    }
+    static constexpr double CompactionFraction = 0.25;
+    static constexpr std::uint64_t CompactionMinBytes = 1ull << 20;
+    // Harnesses: compact at the next candidate whatever the dead bytes.
+    bool m_forceRegistryCompactionForTesting = false;
+    // ECS phase 9 (9e-0): the renderer reassigned every material's table index (a material table rebuild): memberships whose
+    // bindings were recorded before compare every slot again.
+    void NoteMaterialIndicesReassigned() noexcept
+    {
+        ++m_materialIndexStamp;
+    }
 
     private:
     friend class Renderer;
@@ -332,6 +333,7 @@ class RayTracingSceneResources
     friend class MeshResidencyPublication;
     friend class SceneMembershipPublication;
 #if defined(ENGINE_HAS_VERIFICATION)
+    friend class RenderingVerification;
     friend class SceneDuplicationVerification;
     friend class PresentationTransformVerification;
     friend class SceneMembershipVerification;
@@ -376,8 +378,6 @@ class RayTracingSceneResources
         std::uint64_t generation, std::string& error);
     CandidateStatus PollReplacementCandidate(const ReplacementCandidate& candidate, const CommandContext& context,
         const FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, std::string& error) const;
-    bool RefreshReplacementTransforms(const ReplacementCandidate& candidate, ID3D12GraphicsCommandList4* commands,
-        unsigned int frameSlot, std::uint64_t generation, const FileSceneRuntime& runtime, std::string& error);
     void CollectReplacementCandidate(const CommandContext& context);
     bool AttemptCandidateSubmission(std::uint64_t generation);
     bool ConfirmCandidateSubmission(std::uint64_t generation, const CommandContext& context);
@@ -482,29 +482,81 @@ class RayTracingSceneResources
         // geometry/BLAS pins without allocating at the acceptance point.
         std::shared_ptr<const CandidateState> dependencyOwner;
 
-        std::vector<RayTracingInstanceDescription> instances;
-        std::vector<std::size_t> renderObjectToInstance;
+        ChunkedTable<RayTracingInstanceDescription> instances;
+        // ECS phase 9 (9e-0): copy-on-write (a changed-only candidate shares the live membership's).
+        ChunkedTable<std::size_t> renderObjectToInstance;
+        // ECS phase 9 (9b-3): instances this snapshot changed in the live TLAS it took over at adoption, applied by the next
+        // per-frame update (Update).
+        std::vector<std::size_t> pendingInstances;
 
         // W6.2: shared, immutable metadata copies (a candidate copies the map's pointers, never the metadata).
         std::unordered_map<const Mesh*, std::shared_ptr<const MeshMetadata>> slotGeometry;
-        ChunkedTable<RenderObject> materialBindings;
+        ChunkedTable<RenderSlotBinding> materialBindings;
+        // ECS phase 6 (6b): slots masked out of the TLAS by an in-place deletion. Their binding records (and the BLAS pins) stay
+        // until the next membership build; while such a slot presents no mesh (the tombstone, or a mesh-less object reusing it)
+        // it is not compared with its record.
+        std::vector<std::uint8_t> maskedSlots;
         ChunkedTable<std::vector<unsigned int>> slotMaterialIndices;
-        // CPU copy of immutable lookup metadata, independent of TLAS transforms.
-        std::vector<RayTracingInstanceData> instanceRecords;
+        // CPU copy of immutable lookup metadata, independent of TLAS transforms. ECS phase 9 (9e-0): copy-on-write chunks.
+        ChunkedTable<RayTracingInstanceData> instanceRecords;
         // W6.2: CPU copies of the uploaded triangle-slot table and each multi-slot mesh's offset in it, so a later candidate
         // extends them instead of rebuilding. Empty for memberships that predate W6.2 tables (initial scene builds).
-        std::vector<unsigned int> triangleTable;
+        ChunkedTable<unsigned int> triangleTable;
         std::unordered_map<const Mesh*, unsigned int> triangleOffsets;
+        // ECS phase 9 (9b-4): the CPU copy of the uploaded slot-material table, and how many of its entries a resident slot's
+        // record references (the rest is space a later candidate's appended ranges left behind). Empty for memberships whose
+        // table was not kept (it is rebuilt densely then).
+        ChunkedTable<unsigned int> slotMaterialTable;
+        std::size_t slotMaterialLive = 0;
+        // ECS phase 9 (9e-8): dead BLASes a registry compaction retired with this (replaced) membership: released with it.
+        std::vector<std::unique_ptr<BottomLevelAccelerationStructure>> retiredBLAS;
+        // ECS phase 9 (9e-0): the non-placeholder instances (unknown: counted on demand).
+        std::size_t residentInstances = static_cast<std::size_t>(-1);
+        // ECS phase 9 (9e-0): the scene binding sequence these bindings were taken at: every slot the scene's binding journal
+        // has not written since holds the binding recorded here. Null scene: unknown (readers compare every slot).
+        // ECS phase 9 (9h-2): the Scene identity (was its address); 0 for a membership-source candidate.
+        SceneIdentity bindingScene = 0;
+        std::uint64_t bindingSequence = 0;
+        std::uint64_t materialIndexStamp = 0;
+
+        // ECS phase 9 (9e-0): a record as uploaded. The CPU copy's table descriptors (slot materials, and triangle slots unless
+        // the record has none) are not kept current (a candidate changes only the records that differ); these give this
+        // snapshot's.
+        RayTracingInstanceData PatchedRecord(std::size_t index) const
+        {
+            RayTracingInstanceData record = instanceRecords[index];
+            record.slotMaterialBufferIndex = slotMaterials.GetDescriptorIndex();
+
+            if(record.triangleSlotBufferIndex != UINT_MAX)
+            {
+                record.triangleSlotBufferIndex = triangleSlots.GetDescriptorIndex();
+            }
+
+            return record;
+        }
+
+        std::vector<RayTracingInstanceData> PatchedRecords() const
+        {
+            std::vector<RayTracingInstanceData> records;
+            records.reserve(instanceRecords.size());
+
+            for(std::size_t index = 0; index < instanceRecords.size(); ++index)
+            {
+                records.push_back(PatchedRecord(index));
+            }
+
+            return records;
+        }
     };
 
-    static bool BuildMaterialSlotData(MembershipSnapshot& snapshot, const std::vector<RenderObject>& objects,
+    static bool BuildMaterialSlotData(MembershipSnapshot& snapshot, const RenderSlotView& objects,
         std::vector<RayTracingInstanceData>& instances, std::vector<unsigned int>& triangles,
         std::vector<unsigned int>& materials);
     // The vertex, index and attribute lookup of one resident object; table offsets and descriptors are set by the caller.
-    static bool BuildInstanceRecord(const RenderObject& renderObject, RayTracingInstanceData& record);
-    static bool BuildInstanceData(MembershipSnapshot& snapshot, const std::vector<RenderObject>& objects,
+    static bool BuildInstanceRecord(const Mesh* mesh, const Material* material, RayTracingInstanceData& record);
+    static bool BuildInstanceData(MembershipSnapshot& snapshot, const RenderSlotView& objects,
         const std::unordered_map<const Mesh*, std::size_t>& meshIndices,
-        std::vector<RayTracingInstanceData>& instances);
+        std::vector<RayTracingInstanceData>& instances, std::span<const std::uint8_t> hiddenSlots = {});
     static void PatchTableDescriptors(const MembershipSnapshot& snapshot, std::vector<RayTracingInstanceData>& instances);
     bool ValidateCandidateBindings(const CandidateState& candidate, const FileSceneRuntime& runtime,
         FileSceneAssetCatalog& catalog, std::string& error) const;
@@ -513,13 +565,68 @@ class RayTracingSceneResources
     // One independently owned candidate; manager pin prevents destruction on
     // handle cancellation while recorded/submitted work still references it.
     std::shared_ptr<CandidateState> m_candidate;
+#ifndef NDEBUG
+    // The first per-frame update after an adoption checks every live instance's transform against its presentation.
+    bool m_checkTransformsAfterAdoption = false;
+#endif
 
     BLASMemoryPool* m_blasMemoryPool = nullptr;
+
+    // ECS phase 9 (9b-3): the placeholder BLAS (one degenerate, finite triangle at the origin) and its mesh, created with the
+    // first scene build and kept until Shutdown.
+    std::unique_ptr<Mesh> m_placeholderMesh;
+    std::unique_ptr<BottomLevelAccelerationStructure> m_placeholderBottomLevel;
+    // ECS phase 9 (9b-4): the record fix-up pass, compiled on first use (a failure keeps every candidate on full uploads).
+    ShaderLibrary* m_shaderLibrary = nullptr;
+    ComputePipeline m_recordFixupPipeline;
+    bool m_recordFixupReady = false;
+    bool m_recordFixupFailed = false;
+    bool EnsureRecordFixup(ID3D12Device* device);
+    // A candidate's tables above this fraction of left-behind slot-material entries are rebuilt densely (compacted).
+    static constexpr double SlotMaterialWasteFraction = 0.25;
+public:
+    // Diagnostics (harness): the waste fraction candidates and publications use (a small fixture's table crosses 0.25 with
+    // every append).
+    double m_slotMaterialWasteFractionForTesting = SlotMaterialWasteFraction;
+private:
+    // A candidate changing more than this fraction of the records uploads them all (one copy, no per-record copies).
+    static constexpr double RecordPatchFraction = 0.125;
+    ResourceUploader* m_placeholderUploader = nullptr;
+    DescriptorHeap* m_placeholderDescriptorHeap = nullptr;
+    bool EnsurePlaceholder(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList);
+    static std::size_t ResidentInstanceCount(const MembershipSnapshot& membership) noexcept
+    {
+        if(membership.residentInstances != static_cast<std::size_t>(-1))
+        {
+            return membership.residentInstances;
+        }
+
+        std::size_t resident = 0;
+
+        for(const RayTracingInstanceDescription& instance : membership.instances)
+        {
+            resident += instance.IsPlaceholder() ? 0 : 1;
+        }
+
+        return resident;
+    }
 
     // Explicit Shutdown releases membership before the registry. Keep the same
     // reverse declaration order for any future owning destructors as well.
     StableBLASRegistry m_blasRegistry;
     std::unique_ptr<MembershipSnapshot> m_membership = std::make_unique<MembershipSnapshot>();
+    // ECS phase 9 (9b-2): the last geometry changes (CollectGeometryChanges), a ring of identity steps.
+    struct GeometryChange
+    {
+        std::uint64_t from = 0;
+        std::uint64_t to = 0;
+        std::vector<std::uint32_t> slots;
+    };
+    static constexpr std::size_t GeometryChangeLogSize = 8;
+    std::array<GeometryChange, GeometryChangeLogSize> m_geometryChanges;
+    std::size_t m_nextGeometryChange = 0;
+    // Records a step (no allocation: `slots` is moved in).
+    void LogGeometryChange(std::uint64_t from, std::uint64_t to, std::vector<std::uint32_t>&& slots) noexcept;
 
     // Adoption moves the OLD snapshot here with its own last-use fence intact.
     // Checked collection releases its TLAS/tables/descriptors; the stable BLAS
@@ -529,6 +636,8 @@ class RayTracingSceneResources
     // resolving the previous list. Single-threaded: no recording/submission
     // may intervene between this check and the ownership transfer.
     bool CanRetireActiveMembership() const;
+
+
     bool RetireMembership(std::unique_ptr<MembershipSnapshot>& snapshot);
     std::array<std::unique_ptr<MembershipSnapshot>, MaxRetiredMemberships> m_retiredMemberships;
 
@@ -542,6 +651,92 @@ class RayTracingSceneResources
     };
     // Separate from membership retirement: no TLAS, BLAS or geometry ownership changes.
     std::array<std::unique_ptr<RetiredMaterialBindings>, 4> m_retiredMaterialBindings;
+
+    // ECS phase 9 (9b-4): a material-binding publication's GPU table fill, queued at the boundary (no recording is open there)
+    // and recorded at the start of the next tracked recording (BeginMembershipRecording's caller), before anything reads the
+    // tables: the live records and slot materials copied into the new buffers, the changed records and appended ranges from
+    // staging, the record fix-up. A discarded recording records it again; a confirmed one gives it its fence, and the retired
+    // tables it copies from (pinned until then) are released after that fence. A publication finding the previous fill still
+    // unrecorded merges with it (the same sources, both publications' patches in order, the newest buffers), so a run of
+    // publications on one boundary pins one retired table set.
+    struct TableCopyJob
+    {
+        struct RecordPatch
+        {
+            std::size_t record = 0;
+            std::size_t staging = 0;
+            std::uint64_t offset = 0;
+        };
+
+        struct SlotTail
+        {
+            std::uint64_t destinationOffset = 0;
+            std::size_t staging = 0;
+            std::uint64_t offset = 0;
+            std::uint64_t bytes = 0;
+        };
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> destinationRecords;
+        Microsoft::WRL::ComPtr<ID3D12Resource> destinationSlots;
+        Microsoft::WRL::ComPtr<ID3D12Resource> sourceRecords;
+        Microsoft::WRL::ComPtr<ID3D12Resource> sourceSlots;
+        // ECS phase 9 (9e-0): staging ranges (AllocateStaging).
+        std::vector<StagingSpan> staging;
+        StagingSpan fixupConstants;
+        std::uint64_t recordPrefixBytes = 0;
+        std::uint64_t slotPrefixBytes = 0;
+        std::vector<RecordPatch> recordPatches;
+        std::vector<SlotTail> slotTails;
+        std::uint32_t recordCount = 0;
+        // The queued job this one replaces (merged at preparation; acceptance checks it is still the last, unrecorded).
+        const TableCopyJob* mergedFrom = nullptr;
+        RetiredMaterialBindings* retired = nullptr;
+        // The retired tables' own fence (their last use as live tables), restored when the fill is dropped.
+        std::uint64_t retiredFence = 0;
+        std::uint64_t recordedGeneration = 0;
+        std::uint64_t fence = 0;
+        std::uint64_t lifetime = 0;
+    };
+    std::vector<std::unique_ptr<TableCopyJob>> m_tableCopyJobs;
+    // Records every job not yet recorded on this recording (noexcept: every command is preallocated).
+    void RecordTableCopies(ID3D12GraphicsCommandList4* commands, std::uint64_t generation) noexcept;
+    bool HasTableCopies() const noexcept
+    {
+        return !m_tableCopyJobs.empty();
+    }
+    // ECS phase 9 (9e-0): pooled default-heap lookup tables. A material-binding publication's record table (with a UAV) and
+    // slot-material table come from the pool when a retired one of the same kind holds at least `count` elements (and at most
+    // twice as many); otherwise a new one is created with headroom (a quarter more, at least 64). Retired tables return to the
+    // pool once their fence completed (CollectRetiredMemberships: replaced material bindings and memberships), at most
+    // TablePoolDepth of each kind; the rest are released. Upload-heap tables are never pooled.
+    bool AcquireTable(ID3D12Device* device, DescriptorHeap& heap, bool unordered, std::size_t elementSize, unsigned int count,
+        StructuredBuffer& table);
+    void ReturnTable(StructuredBuffer& table) noexcept;
+    static constexpr std::size_t TablePoolDepth = 4;
+    std::vector<std::unique_ptr<StructuredBuffer>> m_tablePool;
+    // ECS phase 9 (9e-0): `bytes` of staging, mapped: a range of the staging ring, or (when the ring cannot hold them now) an
+    // upload buffer of their own, as before. False when neither could be allocated.
+    bool AllocateStaging(ID3D12Device* device, std::uint64_t bytes, StagingSpan& span, void** mapped);
+    bool m_compactRegistry = false;
+    // The ring's size: a candidate's changed records and tails, a publication's record and range, and a dense upload of the
+    // tables of a scene of about 50k slots.
+    static constexpr std::uint64_t StagingRingBytes = 8ull << 20;
+    StagingRing m_stagingRing;
+    // Room for one more queued job (publication readiness reserves it, so queuing at acceptance cannot allocate).
+    void ReserveTableCopy()
+    {
+        m_tableCopyJobs.reserve(m_tableCopyJobs.size() + 1);
+    }
+    // The record fix-up pass, for a publication's queued copies (EnsureRecordFixup).
+    bool PrepareRecordFixup(ID3D12Device* device)
+    {
+        return EnsureRecordFixup(device);
+    }
     std::uint64_t m_materialBindingEpoch = 1;
+    // ECS phase 9 (9e-0): advanced by NoteMaterialIndicesReassigned; a membership's bindings recorded at another stamp are
+    // compared whole.
+    std::uint64_t m_materialIndexStamp = 1;
+    // The binding journal's answer (reused storage).
+    mutable std::vector<std::size_t> m_bindingWrites;
 
 };

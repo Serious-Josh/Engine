@@ -1,19 +1,29 @@
 #pragma once
 
+#include "Scene/LevelStaging.h"
 #include "Scene/FileScene.h"
 #include "Renderer/EditorColliderOverlay.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneViewSettings.h"
 #include "Scene/SceneCommit.h"
 #include "Scene/PreparedScene.h"
 #include "Scene/SceneHierarchySnapshot.h"
+#include "Scene/SceneStructureDelta.h"
 #include "Scene/SceneHierarchy.h"
 #include "Scene/MeshResidency.h"
 #include "Scene/SceneLighting.h"
 
+#include "Scene/SceneEcsShadow.h"
+#include "Scene/SceneLevelTable.h"
+#include "Ecs/EntityRef.h"
+#include "Scene/SceneTransformSystem.h"
+
 #include <optional>
 #include <memory>
 #include <span>
+#include <algorithm>
 #include <functional>
+#include <chrono>
 #include <string>
 #include <map>
 #include <thread>
@@ -39,10 +49,20 @@ struct SceneObjectMetadata
 
     std::uint64_t bindingRevision = 0;
 
-    // Derived from an already validated object mapping; no mutable residency field.
-    std::optional<SceneMeshResidency> GetMeshResidency(const RenderObject& runtime) const noexcept
+    // ECS phase 9 (9c-3): a runtime render slot's metadata (FileSceneRuntime::GetRuntimeSlotMetadata) names the spawned entity
+    // presenting in it (its handle, with its generation); objectID is then the entity's runtime ID. Null for authored objects.
+    Ecs::Entity entity{};
+
+    // Derived from an already validated object mapping; no mutable residency field. ECS phase 9 (9h-5): from the slot's
+    // resident binding (a table row, or a candidate's proposed binding).
+    std::optional<SceneMeshResidency> GetMeshResidency(const RenderSlotBinding& runtime) const noexcept
     {
         return GetSceneMeshResidency(meshReference, runtime.mesh);
+    }
+
+    std::optional<SceneMeshResidency> GetMeshResidency(const RenderSlotRow& runtime) const noexcept
+    {
+        return GetSceneMeshResidency(meshReference, runtime.GetMesh());
     }
 };
 
@@ -99,15 +119,55 @@ class PhysicsPresentationAssociation
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class PresentationTransformVerification;
 #endif
+public:
+    // ECS phase 9 (9c-1): the simulation owner keeps only this serial (the runtime keeps the one accepted association).
+    std::uint64_t GetSerial() const noexcept
+    {
+        return serial;
+    }
+
+private:
     std::uint64_t runtimeIdentity = 0;
     std::uint64_t structureRevision = 0;
     std::uint64_t rendererLifetime = 0;
     std::uint64_t materialBindingEpoch = 0;
-    std::uint64_t materialTableRevision = 0;
+    // ECS phase 9 (9c-1): no material-table revision. Table publications (texture streaming, parameter and saved revisions,
+    // admission) rewrite or append GPU material records under unchanged indices and change no slot binding; binding changes are
+    // covered by the binding epoch and each object's binding revision. Debug: the guard below proves it during Play.
+#ifndef NDEBUG
+    struct MaterialIndexGuard
+    {
+        std::uint64_t tableRevision = 0;
+        // Per slot: the fallback material's GPU index, then each slot material's (in slot-name order), and its binding revision.
+        std::vector<std::vector<unsigned int>> indices;
+        std::vector<std::uint64_t> bindingRevisions;
+    };
+    mutable std::optional<MaterialIndexGuard> materialIndexGuard;
+#endif
     std::vector<SceneObjectMetadata> objects;
     std::vector<std::optional<Physics::PhysicsComponent>> components;
     std::vector<std::optional<Physics::TriggerColliderComponent>> triggerComponents;
     std::vector<std::optional<Physics::CharacterControllerComponent>> controllerComponents;
+    // ECS phase 7 (7a-1): a process-unique serial (an accepted copy of the same association need not be copied again), the pose
+    // owners (Physics or Character Controller objects, sorted by object ID, with their slots), and the inputs under which the
+    // whole per-object check last passed: while they are unchanged the check's result cannot differ.
+    std::uint64_t serial = 0;
+    std::vector<std::pair<std::string, RenderObjectID>> poseOwners;
+    struct VerifiedInputs
+    {
+        // ECS phase 8 (8k-3c): the registry's identity and authored count (the document is no longer the key).
+        const void* registry = nullptr;
+        std::uint64_t registryGeneration = 0;
+        std::size_t authoredCount = 0;
+        std::uint64_t editRevision = 0;
+        std::uint64_t structureRevision = 0;
+        std::uint64_t mappingStructureRevision = 0;
+        std::vector<std::uint64_t> bindingRevisions;
+        // The association the check passed for: a copy (whose contents may differ) is checked again.
+        const void* association = nullptr;
+        bool operator==(const VerifiedInputs&) const = default;
+    };
+    mutable std::optional<VerifiedInputs> verified;
 };
 
 class FileSceneRuntime
@@ -145,7 +205,7 @@ public:
         };
 
         bool Matches(const FileSceneRuntime& runtime) const;
-        bool Resolve(std::optional<RenderObjectID> selectedIndex, const SceneObjectDocument*& selected,
+        bool Resolve(std::optional<RenderObjectID> selectedIndex, Ecs::Entity& selected,
             std::string* errorMessage) const;
 
         const FileSceneRuntime& m_runtime;
@@ -157,7 +217,7 @@ public:
         std::uint64_t m_validityEpoch = 0;
         bool m_valid = false;
         std::string m_error;
-        std::vector<const SceneObjectDocument*> m_byIndex;
+        std::vector<Ecs::Entity> m_byIndex;
     };
 
     FileSceneRuntime();
@@ -168,9 +228,21 @@ public:
     bool ApplyPhysicsPresentation(Renderer& renderer, const PhysicsPresentationAssociation& association,
         const Physics::RuntimePoseSnapshot& snapshot, std::string& error,
         PhysicsPresentationLease* acceptedLease = nullptr);
+    // ECS phase 9 (9c-1): the same against the association this runtime accepted, named by its serial (the simulation owner keeps
+    // no copy, so publications that refresh it keep the session). No accepted association or another serial: Stale / false.
+    bool ApplyPhysicsPresentation(Renderer& renderer, std::uint64_t associationSerial,
+        const Physics::RuntimePoseSnapshot& snapshot, std::string& error,
+        PhysicsPresentationLease* acceptedLease = nullptr);
     bool ClearPhysicsPresentation(Renderer& renderer, std::string& error);
     PhysicsPresentationReadiness CheckPhysicsPresentation(Renderer& renderer,
         const PhysicsPresentationAssociation& association, const PhysicsPresentationLease& lease, std::string& error) const;
+    PhysicsPresentationReadiness CheckPhysicsPresentation(Renderer& renderer, std::uint64_t associationSerial,
+        const PhysicsPresentationLease& lease, std::string& error) const;
+    // The serial of the accepted association (0 without one).
+    std::uint64_t GetPhysicsPresentationSerial() const noexcept
+    {
+        return m_activePresentationAssociation ? m_activePresentationAssociation->serial : 0;
+    }
     PhysicsPresentationReadiness ClearOwnedPhysicsPresentation(Renderer& renderer,
         const PhysicsPresentationLease& lease, std::string& error);
     bool HasMaterialAssignment() const noexcept
@@ -229,6 +301,10 @@ public:
     // LIGHT.1: appends one wireframe set per Light (selected Lights last) to an overlay that is
     // empty or already captured for this scene and renderer, like CaptureEditorCameraFrusta.
     // Editable scenes only. A Light whose world is invalid is omitted and named in `rejected`.
+    // ECS phase 6 (6c): kept per Light between frames (its world, validity and wireframe models); only Lights whose presented
+    // world changed (the transform system's feed) are rebuilt, a document edit (a Light property among them) rebuilds them all,
+    // and an in-place structural edit drops the removed Lights. ENGINE_ECS_EXTRACTION=0 builds all of them every frame as
+    // before; Debug (ECS check on) compares the result with that whole build every frame.
     bool CaptureEditorLightWireframes(const Renderer&, EditorColliderOverlay&,
         std::span<const size_t> selectedRuntimeIndices, std::vector<std::string>& rejected,
         std::string& error) const;
@@ -280,6 +356,17 @@ public:
         return m_scene;
     }
 
+    // ECS phase 9 (9h-3): the scene's camera, viewport exposure, lighting settings and environment reference (were Scene's).
+    SceneViewSettings& GetViewSettings() noexcept
+    {
+        return m_viewSettings;
+    }
+
+    const SceneViewSettings& GetViewSettings() const noexcept
+    {
+        return m_viewSettings;
+    }
+
     const SceneObjectMapping& GetObjectMapping() const noexcept
     {
         return m_objectMapping;
@@ -291,6 +378,222 @@ public:
     std::optional<SceneObjectMetadata> GetObjectMetadata(
         std::string_view objectID, std::string* errorMessage = nullptr) const;
 
+    // ECS phase 6 (6c): the latest in-place structural edit, for readers that keep per-slot data derived from the document
+    // (viewport icons): the structure and edit revisions it went from and to, and the slots it removed or added. A reader keyed
+    // on exactly the `from` revisions patches those slots instead of rebuilding.
+    struct InPlaceStructureEdit
+    {
+        std::uint64_t fromStructureRevision = 0;
+        std::uint64_t toStructureRevision = 0;
+        std::uint64_t fromEditRevision = 0;
+        std::uint64_t toEditRevision = 0;
+        std::vector<RenderObjectID> removedSlots;
+        std::vector<RenderObjectID> addedSlots;
+    };
+
+    const InPlaceStructureEdit& GetLastInPlaceStructureEdit() const noexcept
+    {
+        return m_lastInPlaceStructureEdit;
+    }
+
+    // ECS phase 6 (6b): deletes `objectIDs` (a parent-closed set: every child of a deleted object is deleted too) in place on the
+    // stable slots: the document loses them, their slots become tombstones (inert, TLAS instance masked) retired after their GPU
+    // fence, the mapping, hierarchy and registry lose them; no other slot, instance or history changes. False with `error` (and
+    // nothing changed) when the edit is not eligible (a composite World, a pending transaction or recording): the caller then uses
+    // the membership publication path. The Engine must adopt the new structure revision as rendered.
+    bool DeleteObjectsInPlace(Renderer& renderer, std::span<const std::string> objectIDs, std::string& error);
+    // ECS phase 6 (6b): appends `object` (a root without mesh, material, slot bindings or Light: an Empty, Camera or Probe Volume
+    // object) to the document in place, presented by a retired slot (lowest first). False with `error` and nothing changed when
+    // not eligible (no retired slot, a composite World, a pending transaction): the caller then uses the membership path.
+    // The presented object is the catalog's prepared Empty (default material, no mesh), as the membership path resolves it.
+    bool CreateObjectInPlace(Renderer& renderer, const SceneObjectDocument& object, const RenderSlotValue& prepared, std::string& error);
+
+    // ECS phase 8 (8j): render slots for gameplay-spawned runtime entities. `RuntimeSlotCapacity` retires the slots whose GPU use
+    // completed and counts the free ones; `TakeRuntimeSlot` makes the lowest free slot the entity's (an inert root presented at
+    // `transform`: no mesh until phase 9 draws spawned meshes) and gives the entity its RenderSlot; `ReleaseRuntimeSlot`
+    // tombstones it until `fence` completes. None of them changes the structure revision, the authored mapping or the authored
+    // caches (Debug-checked); the scene's runtime-slot revision advances instead.
+    std::size_t RuntimeSlotCapacity(Renderer& renderer) noexcept;
+    // ... and at Game Play start (a structural change, before the session's physics association): at least `count` free slots,
+    // growing the scene and the renderer's membership when fewer are free (slots never grow during Play). False when the
+    // scene cannot grow (no membership, a pending transaction); slot-holding spawns are then refused.
+    bool ReserveRuntimeSlots(Renderer& renderer, std::size_t count, std::string& error);
+    // The renderer's last submitted frame fence (a released runtime slot rests until it completes).
+    static std::uint64_t LastSubmissionFence(const Renderer& renderer) noexcept;
+    std::optional<RenderObjectID> TakeRuntimeSlot(Ecs::Entity entity, const Transform& transform);
+    // ECS phase 9 (9c-3): a slot that presents a mesh also has its TLAS instance masked in `renderer`'s membership, as an
+    // in-place deletion does (the binding records stay until the next membership build). Null only for a slot that never had one.
+    void ReleaseRuntimeSlot(RenderObjectID slot, std::uint64_t fence, Renderer* renderer) noexcept;
+    // ECS phase 9 (9c-3): a live runtime slot's metadata, from its entity's components (MeshRenderer, Name): the slot, the entity,
+    // its mesh and material references, the slot's binding revision. None for an authored, free or tombstoned slot, or one whose
+    // entity no longer holds it.
+    std::optional<SceneObjectMetadata> GetRuntimeSlotMetadata(RenderObjectID slot, std::string* error = nullptr) const;
+    // ECS phase 9 (9c-3): presents a live runtime slot pending, as an authored object with a mesh is before residency (6f): its
+    // entity's MeshRenderer materials bound (resolved by the catalog: admitted materials only), no mesh, so raster draws nothing
+    // and the TLAS keeps the placeholder until a slot-keyed residency publishes the mesh. False (nothing changed) when the slot or
+    // entity does not qualify or a material is not admitted.
+    bool PresentRuntimeSlotPending(RenderObjectID slot, FileSceneAssetCatalog& catalog, std::string& error);
+    // ECS phase 9 (9c-4): the runtime slots presented pending and not yet drawn (the Engine's spawn residency serves them), with
+    // when they were presented and how often a publication of them did not draw them. Entries whose slot was released, reused or
+    // drawn are dropped by PruneRuntimeSlotsAwaitingMesh (a drawn one is reported to `drawn`).
+    struct RuntimeSlotAwaitingMesh
+    {
+        RenderObjectID slot = 0;
+        Ecs::Entity entity{};
+        std::chrono::steady_clock::time_point since;
+        std::uint64_t sinceFrame = 0;
+        int attempts = 0;
+        // ECS phase 9 (9c-5): false while a material is still being admitted (the slot is inert, no binding yet); the spawn
+        // residency presents it pending (PresentRuntimeSlotPending) once every material is admitted.
+        bool bound = true;
+    };
+    // ECS phase 9 (9c-5): a live runtime slot whose entity's materials are not admitted yet awaits its binding (and its mesh).
+    bool AwaitRuntimeSlotBinding(RenderObjectID slot, std::string& error);
+    std::vector<RuntimeSlotAwaitingMesh>& GetRuntimeSlotsAwaitingMesh() noexcept
+    {
+        return m_runtimeSlotsAwaitingMesh;
+    }
+    // A residency transaction is staged (PrepareMeshResidency*), by any requester.
+    bool HasStagedMeshResidency() const noexcept
+    {
+        return m_meshResidency.has_value();
+    }
+    void PruneRuntimeSlotsAwaitingMesh(const std::function<void(const RuntimeSlotAwaitingMesh&)>& drawn);
+    // The frame serial PresentRuntimeSlotPending stamps entries with (the Engine sets it each frame).
+    std::uint64_t m_runtimeSlotFrame = 0;
+    // Residency's identity check: an authored selection by its object ID (GetObjectMetadata), a runtime slot's by its slot and
+    // entity (the same entity, with the same generation, still holding the same live runtime slot).
+    std::optional<SceneObjectMetadata> ResolveResidencySelection(const SceneObjectMetadata& expected, std::string* error = nullptr) const;
+    std::optional<SceneObjectMetadata> ResolveResidencyIdentity(std::string_view objectID, Ecs::Entity entity, RenderObjectID slot,
+        std::string* error = nullptr) const;
+    // The slot's presented pose this frame (a spawned body's), or none (its transform).
+    void PresentRuntimeSlot(RenderObjectID slot, const std::optional<Physics::Pose>& pose) noexcept;
+    // ECS phase 6 (6f): inserts new root objects (`arriving`: positions in the document after the insertion, ascending) in place:
+    // free slots (grown by AppendFreeSlots with headroom when none is left), the document, mapping, forest, registry, transform
+    // system and the readers' patches. An object with a mesh is presented pending (no mesh yet); its slot is in `pendingMeshSlots`
+    // for the mesh residency path to make resident. False with `error` and nothing changed when not eligible (a parented object,
+    // a composite World, an unresolvable material, a pending transaction).
+    bool InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCatalog& catalog,
+        std::span<const SceneStructureDelta::PlacedObject> arriving, std::vector<RenderObjectID>& pendingMeshSlots,
+        std::string& error);
+    // ECS phase 9 (9d-3): a composite World's whole-level commit, unbatched (P7 adds the frame budget). `slice` is the level's root
+    // and entities as an all-at-once build composes them (ComposeLevelSlice: already validated as a whole); they are inserted in
+    // place after the objects of the World and of every loaded level before it (composite order), with the level's row moved
+    // Loading -> Committing -> Resident -> Revealed -> Active and its double placement set first. Meshes go pending to the
+    // residency path. Refused during Play and when the level is loaded; false with `error` and nothing changed otherwise.
+    bool CommitLevel(Renderer& renderer, FileSceneAssetCatalog& catalog, std::size_t levelRow, const PlacementTranslation& placement,
+        std::span<const SceneObjectDocument> slice, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
+    // ECS phase 9 (9e-7, P7): the same commit in batches over frames. BeginLevelCommit takes the slice and moves the row to
+    // Committing (nothing is inserted yet); each AdvanceLevelCommit inserts the next batch in document order (parents first) and
+    // sizes the following one to the frame budget (`budgetNs`, 0: everything left); the last one moves the row to Active. A
+    // committing level is hidden, and while it commits the scene refuses saves, other level loads and unloads, Play, material
+    // assignments and membership preparation. A failed batch unloads what was inserted. CancelLevelCommit removes the inserted
+    // objects (the row Unloaded).
+    enum class LevelCommitStep
+    {
+        Progress,
+        Done,
+        Failed
+    };
+    bool BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement, std::span<const SceneObjectDocument> slice,
+        std::string& error);
+    // `reveal`: the last batch also reveals the level (else it stays Resident for RevealLevel, ECS phase 9 9e-9).
+    LevelCommitStep AdvanceLevelCommit(Renderer& renderer, FileSceneAssetCatalog& catalog, std::uint64_t budgetNs,
+        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal = true);
+    // ECS phase 9 (9e-9): a Resident level revealed (Revealed -> Active, drawn unless eye-hidden); false when not Resident.
+    bool RevealLevel(std::size_t levelRow);
+    // Every object of the level with a mesh reference presents its mesh (the residency path landed them).
+    bool AreLevelMeshesResident(std::size_t levelRow) const;
+    // The level's references as its registry entities hold them now (the manifest audit's recount).
+    LevelManifest CountLevelReferences(std::size_t levelRow) const;
+    bool CancelLevelCommit(Renderer& renderer, std::string& error);
+    bool IsLevelCommitting() const noexcept
+    {
+        return m_levelCommit.has_value();
+    }
+    // The committing level's row and progress (inserted, total), for the Editor and harnesses.
+    std::optional<std::size_t> GetCommittingLevel() const noexcept
+    {
+        return m_levelCommit ? std::optional<std::size_t>(m_levelCommit->levelRow) : std::nullopt;
+    }
+    std::pair<std::size_t, std::size_t> GetLevelCommitProgress() const noexcept
+    {
+        return m_levelCommit ? std::pair<std::size_t, std::size_t>{m_levelCommit->next, m_levelCommit->slice.size()} :
+            std::pair<std::size_t, std::size_t>{0, 0};
+    }
+    // Batch sizes (the adaptive bounds; harnesses force a size with the first and the cap).
+    static constexpr std::size_t LevelCommitFirstBatch = 64;
+    static constexpr std::size_t LevelCommitMinBatch = 16;
+    static constexpr std::size_t LevelCommitMaxBatch = 4096;
+    std::size_t m_levelCommitBatchForTesting = 0;
+    // ECS phase 9 (9d-3): the level's root and entities deleted in place (tombstones, masked instances), its shadow level removed
+    // (GUID table and caches; index and id kept), its row Unloading -> Unloaded. Dirty edits are the caller's to refuse (the dirty
+    // pin: FileBackedDemoScene::UnloadCompositeLevel). Refused during Play.
+    bool UnloadLevel(Renderer& renderer, std::size_t levelRow, std::string& error);
+    // ECS phase 9 (9e-8, P8): the same unload in batches over frames. BeginLevelUnload moves the row to Unloading (nothing is
+    // removed yet) and takes the level's objects in reverse document order (children before their parents); each
+    // AdvanceLevelUnload deletes the next batch in place, sized to the frame budget (0: everything left); the last one removes
+    // the shadow level and moves the row to Unloaded. While a level unloads, the same refusals as for a commit apply.
+    bool BeginLevelUnload(std::size_t levelRow, std::string& error);
+    // `beforeDelete`: called with the batch's ids before they are deleted (9f: a Play session removes their scripts and bodies);
+    // false fails the batch with nothing deleted.
+    LevelCommitStep AdvanceLevelUnload(Renderer& renderer, std::uint64_t budgetNs, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
+    // ECS phase 9 (9f): level commits and unloads while a Game Play session presents physics (the runtime streaming path only:
+    // every other structural edit stays refused during Play). The last commit batch's objects (positions and documents) and the
+    // last unload batch's ids, for the session to follow.
+    void SetPlayLevelStreaming(bool enabled) noexcept
+    {
+        m_playLevelStreaming = enabled;
+    }
+    bool IsPlayLevelStreaming() const noexcept
+    {
+        return m_playLevelStreaming;
+    }
+    const std::vector<SceneStructureDelta::PlacedObject>& GetLastLevelCommitBatch() const noexcept
+    {
+        return m_lastLevelCommitBatch;
+    }
+    const std::vector<std::string>& GetLastLevelUnloadBatch() const noexcept
+    {
+        return m_lastLevelUnloadBatch;
+    }
+    bool IsLevelUnloading() const noexcept
+    {
+        return m_levelUnload.has_value();
+    }
+    std::optional<std::size_t> GetUnloadingLevel() const noexcept
+    {
+        return m_levelUnload ? std::optional<std::size_t>(m_levelUnload->levelRow) : std::nullopt;
+    }
+    std::pair<std::size_t, std::size_t> GetLevelUnloadProgress() const noexcept
+    {
+        return m_levelUnload ? std::pair<std::size_t, std::size_t>{m_levelUnload->next, m_levelUnload->ids.size()} :
+            std::pair<std::size_t, std::size_t>{0, 0};
+    }
+    // A level commit or unload under way (the scene's structural refusals).
+    bool IsLevelStreaming() const noexcept
+    {
+        return m_levelCommit.has_value() || m_levelUnload.has_value();
+    }
+    void MarkInsertedLevelNodeChildren(std::span<const SceneStructureDelta::PlacedObject> arriving,
+        std::span<const RenderObjectID> slots) noexcept;
+    // ECS phase 7 (7g-3): installs the scene topology with the inserted objects' edges (their slots already present them);
+    // false (the scene unchanged) when an edge or world is invalid.
+    bool InstallInsertedEdges(std::span<const SceneStructureDelta::PlacedObject> arriving, std::span<const RenderObjectID> slots,
+        std::string& error);
+
+    // Its lighting part: the cached snapshot without the deleted Point and Spot Lights (a patch), so the next capture does not
+    // rebuild every Light; drops the cache when a Directional or the sun owner goes.
+    void RemoveLightsFromCache(std::span<const RenderObjectID> slots) noexcept;
+    // Its validated-index part: a parent-closed deletion keeps the scene valid, so only the index's pointers are rebuilt.
+    void RebuildValidatedIndexAfterDeletion(bool wasValid) noexcept;
+
+    // ECS phase 5 registry reads for transform consumers (null when the registry does not hold the object): its live authored
+    // local (LocalTransform: Editor edits reach it at once, the document when captured) and its Character Controller.
+    const Transform* GetRegistryLocalTransform(std::string_view objectID) const noexcept;
+    const Physics::CharacterControllerComponent* GetRegistryCharacterController(std::string_view objectID) const noexcept;
+
     // Stable-ID presentation read using the existing selection/binding identity.
     // Rejects stale reload, membership, index, and binding associations.
     std::optional<PresentationTransform> GetObjectPresentation(const SceneObjectMetadata& identity,
@@ -299,48 +602,50 @@ public:
     // Authored topology/order/local-only commit: preserves all runtime slots and GPU bindings.
     bool CommitHierarchyEdit(const SceneDocument& expected, SceneDocument replacement,
         std::string* errorMessage);
+    // ECS phase 8 (incremental reorder): `objectID` moved from after `expectedPredecessor` to after `newPredecessor` (empty: the
+    // front). In place for a standalone scene: the entity takes a DocumentOrder key between its new neighbours', the hierarchy
+    // state and the retained Hierarchy rows are patched (no whole rebuild); otherwise (a World, no key gap left, no current
+    // hierarchy) the whole reorder. False with a message, nothing changed, when the move no longer matches the scene.
+    bool MoveObjectInOrder(const SceneObjectOrderIdentity& identity, const std::string& objectID,
+        const std::string& expectedPredecessor, const std::string& newPredecessor, std::string* errorMessage = nullptr);
+    // Verifiers: the moves committed in place and those that took the whole reorder.
+    std::uint64_t GetInPlaceReorderCount() const noexcept { return m_inPlaceReorders; }
+    std::uint64_t GetWholeReorderCount() const noexcept { return m_wholeReorders; }
     bool ReorderObjects(const SceneObjectOrderIdentity& identity,
         const std::vector<std::string>& expectedOrder, const std::vector<std::string>& replacementOrder,
         std::string* errorMessage = nullptr);
+    // The authored component edits of the Inspector (add, replace or remove one component of one object, from its complete
+    // expected and replacement values). Each is EditObjectComponents (below) under RulesFor its component: the selection
+    // identity and expected value are checked, the edited object is validated alone (with the cross-entity rules through the
+    // registry), and the registry and the document object change together. A no-op never dirties. No renderer, physics or
+    // audio state changes here: those systems read the document (lights and AIR every frame, gameplay at Play).
     bool SetObjectPhysics(const SceneObjectMetadata& selection,
         const std::optional<Physics::PhysicsComponent>& expected,
         const std::optional<Physics::PhysicsComponent>& replacement, std::string* errorMessage = nullptr);
-    // Authored value edit only; full-scene validation enforces Main uniqueness.
     bool SetObjectCamera(const SceneObjectMetadata& selection,
         const std::optional<CameraComponent>& expected,
         const std::optional<CameraComponent>& replacement, std::string* errorMessage = nullptr);
-    // All changes are checked against current identities and expected values, applied to one
-    // candidate and validated as a whole scene before any is published. A Main transfer is
-    // therefore never observable as a two-Main or partially applied state.
+    // Every change is checked before any is applied, and the one-Main rule is checked with all of them in place, so a Main
+    // transfer is never observable as a two-Main or partially applied state.
     bool SetObjectCameras(std::span<const SceneCameraChange> changes, std::string* errorMessage = nullptr);
-    // Authored Light value edit (add, replace or remove) on one object. Checks the selection
-    // identity and expected value, validates the whole candidate scene (including the scene Light
-    // bound) and only then writes. A no-op never dirties; no renderer or physics state changes.
     bool SetObjectLight(const SceneObjectMetadata& selection,
         const std::optional<LightComponent>& expected,
         const std::optional<LightComponent>& replacement, std::string* errorMessage = nullptr);
-    // AIR.3 authored Air Motor edit, with the same identity, expected-value and whole-scene checks as SetObjectLight. Motors are
-    // captured from the document every frame, so no renderer or physics state changes.
     bool SetObjectAirMotor(const SceneObjectMetadata& selection,
         const std::optional<AirMotorComponent>& expected,
         const std::optional<AirMotorComponent>& replacement, std::string* errorMessage = nullptr);
-    // AIR.4F F2 authored Mist Emitter edit, with SetObjectAirMotor's checks. Emitters are captured from the document every frame.
     bool SetObjectMistEmitter(const SceneObjectMetadata& selection,
         const std::optional<MistEmitterComponent>& expected,
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
-    // AS.5 authored Script attachment edit with the same identity, expected-value and whole-scene
-    // checks as SetObjectLight. Script instances belong to the gameplay runtime, never here.
     bool SetObjectScript(const SceneObjectMetadata& selection,
         const std::optional<ScriptComponent>& expected,
         const std::optional<ScriptComponent>& replacement, std::string* errorMessage = nullptr);
-    // Audio.2B authored Audio Source/Listener edit (add, field edits, remove of either), with the same identity,
-    // expected-value and whole-scene checks as SetObjectScript. Event instances belong to gameplay, never here.
     bool SetObjectAcoustics(const SceneObjectMetadata& selection, const std::optional<AcousticSettings>& expected,
         const std::optional<AcousticSettings>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectProbeVolume(const SceneObjectMetadata& selection, const std::optional<ProbeVolumeComponent>& expected,
         const std::optional<ProbeVolumeComponent>& replacement, std::string* errorMessage = nullptr);
-    // VX.4C.1: voxel settings of several objects as one edit. Every object must exist and still hold its expected value, and every
-    // replacement must be valid, or nothing changes. Read only by voxel capture, so no renderer, physics or audio state changes.
+    // VX.4C.1: voxel settings of several objects as one edit, found by id. Every object must exist and still hold its expected
+    // value, and every replacement must be valid, or nothing changes.
     struct VoxelSettingsChange
     {
         std::string objectID;
@@ -366,6 +671,7 @@ public:
         std::string* errorMessage = nullptr);
     bool SetSceneMistRendering(const std::optional<MistRenderSettings>& expected, const std::optional<MistRenderSettings>& replacement,
         std::string* errorMessage = nullptr);
+    // Audio.2B: Audio Source and Audio Listener as one edit (two components of one object).
     bool SetObjectAudio(const SceneObjectMetadata& selection, const AudioComponentState& expected,
         const AudioComponentState& replacement, std::string* errorMessage = nullptr);
     bool SetObjectCharacterController(const SceneObjectMetadata& selection,
@@ -374,6 +680,75 @@ public:
     bool SetObjectTriggerCollider(const SceneObjectMetadata& selection,
         const std::optional<Physics::TriggerColliderComponent>& expected,
         const std::optional<Physics::TriggerColliderComponent>& replacement, std::string* errorMessage = nullptr);
+    // ECS phase 4: the one path every authored component edit takes. The registry is authoritative: each edit is staged into
+    // an Ecs::EditTransaction on the object's entity and committed together with the patch of that document object, in one
+    // noexcept step; nothing else is copied, validated or republished. Checks, in order: read-only, `idleMessage`, then per
+    // request the selection (`staleMessage`, or `identityMessage` for the identity-only form; requests without a selection
+    // are found by id, `missingMessage`), the expected value (`changedMessage`) and repeats (`duplicateMessage`); then the
+    // edited object alone (`validate`, with the live transform when `liveTransform`), the Main Camera uniqueness through the
+    // registry's cameras, and the composite World's per-entity rules (`compositeRules`). A request whose replacement equals
+    // its expected value changes nothing; a set of such requests succeeds without dirtying.
+    struct ComponentEditRequest
+    {
+        // Null for an edit by object id alone (the voxel settings edit).
+        const SceneObjectMetadata* selection = nullptr;
+        std::string_view objectID;
+        SceneEcs::ComponentValue expected;
+        SceneEcs::ComponentValue replacement;
+    };
+
+    struct ComponentEditRules
+    {
+        // Names the edit in ECS shadow messages.
+        const char* operation = "EditObjectComponents";
+        // Refusal texts; a null text skips that check.
+        const char* idleMessage = nullptr;
+        const char* staleMessage = nullptr;
+        const char* identityMessage = nullptr;
+        const char* changedMessage = "The component changed since inspection; edit rejected.";
+        const char* missingMessage = nullptr;
+        const char* duplicateMessage = nullptr;
+        const char* emptyMessage = nullptr;
+        // FileBackedDemoScene's refusal while the scene is not initialized or a structure change is pending, and the Editor's
+        // name for the edit in history messages ("<label> replay belongs to a stale scene session.").
+        const char* sceneMessage = "The scene is not ready for component edits.";
+        const char* historyLabel = "Component";
+        // Checks each replacement value on its own before anything else (Trigger Collider, Character Controller).
+        bool (*validateReplacement)(const SceneEcs::ComponentValue& replacement, std::string* error) = nullptr;
+        // Validates the edited object; null means ValidateSceneObjectComponents.
+        bool (*validate)(const SceneObjectDocument& candidate, std::string* error) = nullptr;
+        // Validate each request as soon as it is checked (the voxel edit's order) instead of after every request.
+        bool validateEachRequest = false;
+        bool liveTransform = false;
+        bool compositeRules = false;
+
+        // The Inspector setters' form: idle scene, full selection identity, expected value.
+        static ComponentEditRules Inspector(const char* operation, const char* idleMessage, const char* staleMessage,
+            const char* changedMessage, bool liveTransform, bool compositeRules);
+    };
+
+    bool EditObjectComponents(std::span<const ComponentEditRequest> edits, const ComponentEditRules& rules,
+        std::string* errorMessage = nullptr);
+
+    // The rules of the component kind `kind` holds (the same for Audio Source and Audio Listener, which are edited together).
+    static const ComponentEditRules& RulesFor(const SceneEcs::ComponentValue& kind) noexcept;
+    // Whether edits of this kind identify their object by a selection (all but the voxel settings edit).
+    static bool UsesSelection(const ComponentEditRules& rules) noexcept
+    {
+        return rules.staleMessage != nullptr || rules.identityMessage != nullptr;
+    }
+
+    // Edits of one kind (an undo or redo of a generic history record) under RulesFor that kind.
+    bool EditObjectComponents(std::span<const ComponentEditRequest> edits, std::string* errorMessage = nullptr);
+
+    // ECS phase 4 per-level dirty state. Per level (SetEcsShadowLevels order; one for a standalone scene): whether it may differ
+    // from its saved document, from the registry's change sets plus the live transforms not yet captured into the document. A
+    // level reported false cannot have changed since it was last cleared; a true one is confirmed by comparing documents. Empty
+    // when there is no registry (every level must then be compared).
+    std::vector<bool> GetChangedLevels() const;
+    // After a comparison found the level equal to its saved document. Bookkeeping only, hence const.
+    void ClearChangedLevel(std::size_t level) const noexcept;
+
     bool RenameObject(const SceneObjectMetadata& selection, std::string_view expectedName,
         std::string name, std::string* errorMessage = nullptr,
         SceneObjectNamePolicy policy = SceneObjectNamePolicy::TrimmedInput);
@@ -460,7 +835,9 @@ public:
     // entities their level namespace (and default parent) before their identity is reported. Empty for ordinary scenes.
     using CandidateValidator = std::function<bool(const SceneDocument& candidate, std::string& error)>;
     using NewEntityPolicy = std::function<void(SceneObjectDocument& object)>;
-    void SetCompositeHooks(CandidateValidator validator, NewEntityPolicy newEntity);
+    // ECS phase 4: the same ownership rules for one edited entity (EditObjectComponents), without a candidate document.
+    using ObjectValidator = std::function<bool(const SceneObjectDocument& candidate, std::string& error)>;
+    void SetCompositeHooks(CandidateValidator validator, NewEntityPolicy newEntity, ObjectValidator objectValidator = {});
     void ApplyNewEntityPolicy(SceneObjectDocument& object) const
     {
         if(m_newEntityPolicy)
@@ -468,6 +845,11 @@ public:
             m_newEntityPolicy(object);
         }
     }
+
+    // A composite World's level asset ids for the registry's LevelOwner, the World first and then CompositeWorld::levels in
+    // order; empty for a standalone scene. Mirrors again.
+    // 8b: `placements` (aligned with levelIDs, or empty) are the levels' double placement translations for the level table.
+    void SetEcsShadowLevels(std::vector<std::string> levelIDs, const std::vector<PlacementTranslation>& placements = {});
     // The archive this packaged runtime scene was loaded from; null for editable project scenes.
     const std::shared_ptr<const CookedScene::ArchiveScene>& GetArchiveScene() const noexcept { return m_archiveScene; }
     bool PrepareMetadata(FileSceneAssetCatalog& catalog, std::string* errorMessage = nullptr);
@@ -522,6 +904,14 @@ public:
 
     SceneDocument& EditDocument();
 
+    // ECS phase 8 (8g-2): the scene-level settings (the document's header), read from the registry's LevelSettings; the document's
+    // own when the registry is not current (counted). Shared, so a caller may keep it across an edit that replaces it.
+    std::shared_ptr<const SceneDocument> GetSceneSettings() const;
+    // 8g-2: a scene-level settings edit, registry first: `edit` is applied to a copy of the LevelSettings header, which replaces it
+    // (a new level-0 revision), and to the document, which the registry then adopts as current (no mirror pass). Without a
+    // current registry, the document alone (counted). `discardPrepared`: the edit also invalidates a prepared scene.
+    void EditSceneSettings(const char* operation, const std::function<void(SceneDocument& header)>& edit, bool discardPrepared);
+
     // Returns false when live state cannot be represented safely.
     // On failure, dirty is unchanged.
     bool CheckUnsavedChanges(
@@ -538,6 +928,112 @@ public:
     // W2: exactly the document Save would write now (live runtime state captured into the open document), under the same
     // preconditions, without writing anything. Save As of a saved scene copies this into a new asset.
     bool CaptureDocumentForSave(SceneDocument& captured, std::string* errorMessage = nullptr) const;
+    // ECS phase 8 (8i): the live document (what CaptureSceneDocument gave from the document and the runtime Scene), extracted from
+    // the registry: for bakes, Play, hierarchy and membership edits and every other reader of the live document. The document
+    // capture only when the registry is not current (counted).
+    bool CaptureLiveDocument(SceneDocument& captured, std::string* errorMessage = nullptr) const;
+
+    // ECS phase 8 (8i-2): an authored entity with collider components (Physics, Trigger Collider, Character Controller), in
+    // document order; the pointers are the registry's values, valid until its next structural change.
+    struct ColliderEntity
+    {
+        std::string id;
+        const Physics::PhysicsComponent* physics = nullptr;
+        const Physics::TriggerColliderComponent* triggerCollider = nullptr;
+        const Physics::CharacterControllerComponent* characterController = nullptr;
+    };
+
+    // From the registry's component pools (the document's objects when the registry is not current, counted); Debug compares
+    // the registry's list with the document's.
+    std::vector<ColliderEntity> CollectColliderEntities() const;
+
+    // ECS phase 8 (8i-1): the live document for on-demand readers (bake fingerprints and bake inputs, Play-start probe loading),
+    // extracted from the registry and shared: one extraction per change of the levels' revisions (the live camera and lighting
+    // are those of that extraction). The document itself, aliased and counted, when the registry is not current. Never per frame.
+    std::shared_ptr<const SceneDocument> GetLiveDocument() const;
+
+    // ECS phase 8 (8i-2): an authored entity's name, from the registry (the document's when it is not current, counted); empty
+    // when no such entity.
+    std::string GetAuthoredName(const std::string& runtimeID) const;
+
+    // ECS phase 8 (8k-3a): the authored entity presented by a slot (NullEntity when none or the registry is not current), and an
+    // authored entity as its document object, from the registry.
+    Ecs::Entity GetSlotEntity(RenderObjectID slot) const;
+    std::optional<SceneObjectDocument> ExtractAuthoredObject(Ecs::Entity entity) const;
+
+#if defined(ENGINE_HAS_VERIFICATION)
+    // ECS phase 8 (8k-1): verifiers' out-of-band edit (a value the Inspector would refuse, a change behind a running session's
+    // back): the component is written to the registry first, unvalidated, then to the document, which the registry adopts. It
+    // replaces raw document edits, which the registry would not see.
+    bool WriteComponentForVerification(const std::string& objectID, const SceneEcs::ComponentValue& value, std::string* error = nullptr);
+    // 8k-3d: verifiers' view of the authored scene: the document while it holds its objects, else the registry's extraction, held
+    // in one object that each call refreshes (a reference into it is read again after the next call).
+    const SceneDocument& GetVerificationDocument() const;
+#endif
+
+    // ECS phase 8: the authored entities in document order (empty when the registry is not current).
+    std::vector<Ecs::Entity> AuthoredEntitiesInOrder() const;
+
+#if defined(ENGINE_HAS_VERIFICATION)
+    // 8k-3d: verifiers force a registry that is not current on a released document (an edit the registry never adopts).
+    void ForceStaleRegistryForVerification() noexcept
+    {
+        m_fileScene.MarkEdited();
+    }
+#endif
+
+    // ECS phase 8 (8i-2): every authored entity that has `Component`, in document order, as (runtime id, value): the registry's pool
+    // sorted by DocumentOrder (the document's objects when the registry is not current, counted as `reader`). `visit` returns false
+    // to stop.
+    template<typename Component, typename Visit>
+    void ForEachAuthored(std::optional<Component> SceneObjectDocument::* member, const char* reader, Visit&& visit) const
+    {
+        const SceneEcsShadow* shadow = m_ecsShadow.get();
+
+        if(!shadow || !IsEcsRegistryCurrent())
+        {
+            CountDocumentFallback(reader);
+
+            for(const SceneObjectDocument& object : m_fileScene.GetDocument().objects)
+            {
+                if((object.*member) && !visit(object.id, *(object.*member)))
+                {
+                    return;
+                }
+            }
+
+            return;
+        }
+
+        const Ecs::Registry& registry = shadow->Registry();
+        std::vector<std::pair<std::uint64_t, Ecs::Entity>> keyed;
+
+        if(const Ecs::ComponentPoolBase* pool = registry.PoolOf(Ecs::ComponentTypeIdOf<Component>()))
+        {
+            keyed.reserve(pool->Size());
+
+            for(const Ecs::Entity entity : pool->Entities())
+            {
+                const SceneEcs::DocumentOrder* order = registry.TryGet<SceneEcs::DocumentOrder>(entity);
+
+                if(order != nullptr && !registry.Has<SceneEcs::RuntimeEntity>(entity))
+                {
+                    keyed.emplace_back(order->key, entity);
+                }
+            }
+        }
+
+        std::sort(keyed.begin(), keyed.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+        SceneEcsShadow::CountRegistryRead();
+
+        for(const auto& [key, entity] : keyed)
+        {
+            if(!visit(shadow->EntityRuntimeID(entity), registry.Get<Component>(entity)))
+            {
+                return;
+            }
+        }
+    }
 
 private:
     bool OwnsPhysicsPresentation(const Renderer& renderer, const PhysicsPresentationLease& lease) const noexcept;
@@ -547,11 +1043,11 @@ private:
     // counts, document validity and each object's unique slot and committed bindings. Returns the
     // document object at `selectedIndex` when one is given (nullptr when none maps to it).
     bool ValidateObjectMetadataState(std::optional<RenderObjectID> selectedIndex,
-        const SceneObjectDocument*& selected, std::string* errorMessage) const;
+        Ecs::Entity& selected, std::string* errorMessage) const;
     // The full per-call validation. `byIndex`, when given, receives every runtime index's document object.
     bool ValidateObjectMetadataStateFully(std::optional<RenderObjectID> selectedIndex,
-        const SceneObjectDocument*& selected, std::string* errorMessage,
-        std::vector<const SceneObjectDocument*>* byIndex = nullptr) const;
+        Ecs::Entity& selected, std::string* errorMessage,
+        std::vector<Ecs::Entity>* byIndex = nullptr) const;
     MetadataValidationPass::Fingerprint CaptureMetadataFingerprint() const;
     // The active pass on the owner thread (S0.3); never owned here.
     mutable const MetadataValidationPass* m_metadataPass = nullptr;
@@ -572,7 +1068,7 @@ private:
         std::uint64_t validityEpoch = 0;
         bool valid = false;
         std::string error;
-        std::vector<const SceneObjectDocument*> byIndex;
+        std::vector<Ecs::Entity> byIndex;
     };
 
     mutable std::optional<ValidatedObjectIndex> m_validatedIndex;
@@ -584,8 +1080,238 @@ private:
         std::uint64_t editRevision = 0;
         std::uint64_t validityEpoch = 0;
         std::shared_ptr<const SceneHierarchySnapshot> snapshot;
+        // ECS phase 6 (6c): the same snapshot, writable by the in-place structural edits (PatchRetainedHierarchy).
+        std::shared_ptr<SceneHierarchySnapshot> patchable;
         std::string error;
     };
+
+    // ECS phase 6 (6c): whether the retained hierarchy snapshot describes the document as it is now (taken before an in-place
+    // edit), and, after the edit's commit, the snapshot patched to the new document: `removed` marks the removed objects by
+    // their document position before the edit, `insertedPositions` are the new objects' positions after it (ascending). Drops the snapshot (it is then
+    // rebuilt) when it was not current. Debug (ECS check on): the patched entries equal a whole rebuild.
+    bool RetainedHierarchyCurrent() const;
+    // ECS phase 6 (6c): the hierarchy entries from the registry (DocumentOrder, Name, Parent, RenderSlot) of a standalone scene
+    // whose registry is current; false (entries empty) when it cannot say.
+    bool BuildHierarchyEntriesFromRegistry(std::vector<SceneHierarchyEntry>& entries) const;
+    // ECS phase 8 (8k-3d): the authored objects' count: the document's while it holds its objects, else the registry's.
+    std::size_t AuthoredObjectCount() const noexcept;
+    // ... and each authored object's id, name and parent id in document order, from the registry (the input of a whole
+    // hierarchy rebuild once the document's objects are released).
+    std::vector<SceneObjectDocument> BuildRegistrySkeleton() const;
+
+    public:
+    // ECS phase 6 (6c): for order readers outside the runtime: the registry of a standalone scene whose registry is current, with
+    // its entities in document order (each with a RenderSlot), or null (the reader then uses the document). ENGINE_ECS_EXTRACTION=0
+    // always gives null.
+    const Ecs::Registry* GetCurrentRegistry(std::vector<Ecs::Entity>& ordered) const;
+    // ECS phase 7 (7a-2): the physics session's inputs from the registry: one object per entity with a Physics, Trigger Collider
+    // or Character Controller component, levels in membership order then document order, each with its id, name, live authored
+    // transform and those components. False (inputs empty) when the registry is not current.
+    bool CapturePhysicsInputs(SceneDocument& inputs, std::string& error) const;
+    // Debug compare: the registry's inputs equal the captured document's physics objects in document order.
+    static bool SamePhysicsInputs(const SceneDocument& captured, const SceneDocument& inputs, std::string& detail);
+    // ECS phase 7 (7g): per-entity readers for the Editor and Engine, in levels then document order: from the registry when it is
+    // current and gameplay ECS is on, otherwise from the document (the same values), with a Debug compare on a standalone scene.
+    struct CameraObject
+    {
+        std::string id;
+        std::string name;
+        const CameraComponent* camera = nullptr;
+        std::optional<RenderObjectID> slot;
+    };
+    struct MeshObject
+    {
+        std::string id;
+        std::string name;
+        std::string meshReference;
+        const AcousticSettings* acoustics = nullptr;
+        std::optional<RenderObjectID> slot;
+    };
+    struct ShadowOwner
+    {
+        std::string id;
+        std::string name;
+        bool parented = false;
+        const LightComponent* light = nullptr;
+    };
+    // Every object with a Camera component.
+    void CollectCameraObjects(std::vector<CameraObject>& cameras) const;
+    // Every object with a mesh reference.
+    void CollectMeshObjects(std::vector<MeshObject>& meshes) const;
+    // The scene's shadow owner (sun): its first enabled Directional Light (FindDirectionalShadowOwner), or nullopt.
+    std::optional<ShadowOwner> FindShadowOwner() const;
+
+    // ECS phase 7: the runtime's registry mirror (gameplay readers resolve entities through it).
+    SceneEcsShadow* GetEcsShadow() const noexcept
+    {
+        return m_ecsShadow.get();
+    }
+
+    bool IsEcsRegistryCurrent() const noexcept
+    {
+        return m_ecsShadow && m_ecsShadow->IsCurrent(CurrentEcsShadowStamp());
+    }
+
+    // ECS phase 7: gameplay starts on a current registry (mirrored now when the document changed without a mirror point, as an
+    // edit's EnsureEcsRegistryCurrent does); false when it cannot be.
+    bool PrepareEcsRegistryForGameplay() noexcept
+    {
+        return EnsureEcsRegistryCurrent("gameplay start");
+    }
+
+    // ECS phase 9 (9g-5): brings the registry's transform state (WorldTransform and the hierarchy links) up to the committed scene
+    // now, as the first presented frame would. A packaged World admits its Main Camera from the registry before any frame runs.
+    bool SyncTransformRegistry();
+
+    // ECS phase 9 (9h-7): the transform edits of the Editor and of gameplay. Each goes through the transform system (the registry's
+    // LocalTransform or RuntimeLocalTransform and the subtree's worlds), which commits the render slots; nothing outside the
+    // runtime changes the slots directly. Authored locals (a group edit is accepted or refused as a unit):
+    bool SetObjectTransforms(std::span<const RenderObjectTransformUpdate> updates)
+    {
+        return m_scene.SetRenderObjectTransforms(updates);
+    }
+
+    // AS.6B gameplay-only local transforms (never authored); Stop clears them all.
+    bool SetRuntimeLocalTransform(RenderObjectID slot, const std::optional<Transform>& local, std::string* error = nullptr)
+    {
+        return m_scene.SetRuntimeLocalTransform(slot, local, error);
+    }
+
+    void ClearRuntimeLocalTransforms() noexcept
+    {
+        m_scene.ClearRuntimeLocalTransforms();
+    }
+
+    // A composite World's level ids (empty for a standalone scene).
+    const std::vector<std::string>& GetEcsShadowLevels() const noexcept
+    {
+        return m_ecsShadowLevels;
+    }
+
+    // ECS phase 8 (8a): the World session's level table (row 0 the World or the standalone scene, row i + 1 a Local Level), kept
+    // with the session's level list (candidate runtimes copy it). Activity is the simulation flag D4/D12 read; the display flags
+    // drive the render mask (a level's slots are drawn when it is revealed and eye-visible).
+    // ECS phase 9 (9d-4): the World-wide roles a level composed on its own applies (set when a World opens).
+    void SetWorldPolicies(SceneLevels::WorldPolicies policies)
+    {
+        m_levelTable.SetWorldPolicies(std::move(policies));
+    }
+
+    const SceneLevels::LevelTable& GetLevelTable() const noexcept
+    {
+        return m_levelTable;
+    }
+
+    bool SetLevelActive(std::size_t levelIndex, bool active) noexcept;
+
+    // ECS phase 8 (8d, 19.7): the live entity `ref` (held by an entity of `ownerLevel`) names, or NullEntity when it is unavailable
+    // (its level is not in the session or not resident, no entity has that GUID, or the registry is not current). Never loads.
+    Ecs::Entity ResolveEntityRef(const Ecs::EntityRef& ref, std::size_t ownerLevel) const;
+    // Watched references record availability events at structural changes (mirrors, spawns, destroys; level loads with W7).
+    // Nothing is delivered inline: the frame drains them once, at its start (GameRuntime::Update), for the script layer (W8a).
+    std::uint32_t WatchEntityRef(Ecs::EntityRef ref, std::size_t ownerLevel);
+    bool UnwatchEntityRef(std::uint32_t watch);
+    void RecordEntityAvailability();
+    std::vector<Ecs::AvailabilityEvent> DrainEntityAvailability();
+    bool SetLevelDisplay(std::size_t levelIndex, bool revealed, bool eyeVisible);
+    // Applies the table's render mask to every live slot (nothing when every level is drawn and no slot is hidden).
+    void ApplyLevelRenderMask();
+    // ECS phase 6 (6f): a live slot's DocumentOrder key (0 when the registry has none).
+    std::uint64_t GetSlotOrderKey(RenderObjectID slot) const;
+
+    private:
+
+    InPlaceStructureEdit m_lastInPlaceStructureEdit;
+
+    // ECS phase 7 (7e): one object's component and presented world for the AIR and mist captures.
+    template<typename Component>
+    struct ComponentSource
+    {
+        std::string id;
+        const Component* component = nullptr;
+        Matrix4 current;
+        Matrix4 previous;
+    };
+    template<typename Component>
+    bool CollectComponentSources(std::vector<ComponentSource<Component>>& sources) const;
+    template<typename Component>
+    void CollectDocumentSources(const std::optional<Component> SceneObjectDocument::* member,
+        std::vector<ComponentSource<Component>>& sources) const;
+    template<typename Component>
+    void CollectSources(const std::optional<Component> SceneObjectDocument::* member,
+        std::vector<ComponentSource<Component>>& sources) const;
+    // ECS phase 7 (7a-1): the pose owners of the association being applied (PreparePhysicsPresentation reads them).
+    const std::vector<std::pair<std::string, RenderObjectID>>* m_activePresentationOwners = nullptr;
+    // ECS phase 9 (9d-3): set while CommitLevel / UnloadLevel run the in-place insertion or deletion for a whole composite level
+    // (otherwise those refuse composite Worlds: their edits go through the membership path's whole-candidate checks).
+    bool m_wholeLevelEdit = false;
+    // ECS phase 9 (9e-7): the level being committed in batches.
+    struct LevelCommitJob
+    {
+        std::size_t levelRow = 0;
+        // The composite position of the level's first object (after the World's and every loaded earlier level's).
+        std::size_t position = 0;
+        std::vector<SceneObjectDocument> slice;
+        std::size_t next = 0;
+        std::size_t batch = 0;
+    };
+    std::optional<LevelCommitJob> m_levelCommit;
+    // ECS phase 9 (9e-8): the level being unloaded in batches.
+    struct LevelUnloadJob
+    {
+        std::size_t levelRow = 0;
+        SceneLevels::LevelState before = SceneLevels::LevelState::Unloaded;
+        // Reverse document order: every object's children before it.
+        std::vector<std::string> ids;
+        std::size_t next = 0;
+        std::size_t batch = 0;
+    };
+    std::optional<LevelUnloadJob> m_levelUnload;
+    bool m_playLevelStreaming = false;
+    std::vector<SceneStructureDelta::PlacedObject> m_lastLevelCommitBatch;
+    std::vector<std::string> m_lastLevelUnloadBatch;
+    // ECS phase 9 (9c-3): the entity presenting in each runtime slot (TakeRuntimeSlot / ReleaseRuntimeSlot); Null elsewhere.
+    std::vector<Ecs::Entity> m_runtimeSlotEntities;
+    std::vector<RuntimeSlotAwaitingMesh> m_runtimeSlotsAwaitingMesh;
+    // 6f: how many times in-place insertion grew the slots (diagnostics).
+    std::uint64_t m_lastSlotGrowth = 0;
+
+    // ECS phase 6 (6c): CaptureEditorLightWireframes' per-Light cache.
+    struct LightWireframeCache
+    {
+        struct Entry
+        {
+            // ECS phase 8 (8k-3a): the Light's entity and runtime id (the cache no longer points into the document).
+            Ecs::Entity entity = Ecs::NullEntity;
+            std::string id;
+            RenderObjectID slot = 0;
+            bool mapped = false;
+            bool componentValid = false;
+            bool placed = false;
+            bool enabled = true;
+            bool dirty = true;
+            Vector3 origin{};
+            std::vector<ColliderOverlayMarker> markers;
+        };
+
+        // ECS phase 9 (9h-2): the Scene identity (was its address).
+        SceneIdentity scene = 0;
+        std::uint64_t structureRevision = 0;
+        std::uint64_t editRevision = 0;
+        std::uint64_t registryGeneration = 0;
+        std::vector<Entry> entries;
+        std::vector<std::int32_t> entryBySlot;
+    };
+
+    mutable std::optional<LightWireframeCache> m_lightWireframeCache;
+    bool CaptureEditorLightWireframesWhole(const Renderer& renderer, EditorColliderOverlay& overlay,
+        std::span<const size_t> selectedRuntimeIndices, std::vector<std::string>& rejected, std::string& error) const;
+    bool RefreshLightWireframeCache() const;
+    // ECS phase 8 (incremental reorder): the retained rows with the row at `from` moved to `to` (a rotation; the patch reports it
+    // as a removal at `from` and an insertion at `to`), under the current keys; dropped when they were not current.
+    void PatchRetainedHierarchyMove(bool wasCurrent, std::size_t from, std::size_t to) noexcept;
+    void PatchRetainedHierarchy(bool wasCurrent, const std::vector<std::uint8_t>* removed,
+        std::span<const std::size_t> insertedPositions, std::span<const SceneObjectDocument* const> insertedObjects) noexcept;
 
     mutable std::optional<RetainedHierarchy> m_retainedHierarchy;
 
@@ -596,9 +1322,20 @@ private:
         MetadataValidationPass::Fingerprint storage;
         std::uint64_t editRevision = 0;
         std::uint64_t hierarchyRevision = 0;
+        // ECS phase 9 (9b-1): which levels were revealed (a hidden level's Lights are not in the snapshot).
+        std::uint64_t levelRevealRevision = 0;
         SceneLightingSettings lightingSettings;
         std::vector<std::pair<RenderObjectID, Matrix4>> lightWorlds;
         std::shared_ptr<const SceneLightingSnapshot> snapshot;
+
+        // ECS phase 6 light extract, parallel to lightWorlds: where each Light is in the snapshot (its additionalLights index,
+        // or one of the codes below) and its type; and, per runtime slot, its lightWorlds entry (-1: no Light).
+        static constexpr std::int32_t Disabled = -1;
+        static constexpr std::int32_t Rejected = -2;
+        static constexpr std::int32_t Sun = -3;
+        std::vector<std::int32_t> snapshotIndex;
+        std::vector<LightType> types;
+        std::vector<std::int32_t> entryBySlot;
     };
 
     mutable std::optional<LightingCache> m_lightingCache;
@@ -616,12 +1353,161 @@ private:
     // Checked binding-only commits preserve stable object ownership and matrices.
     // Refresh internal evidence; previously issued external associations stay stale.
     void RevalidatePhysicsPresentationBindings(const Renderer& renderer) noexcept;
+#ifndef NDEBUG
+    // ECS phase 9 (9c-1): records (record) or checks (when the material-table revision moved since the record) every bound slot's
+    // material GPU indices and binding revisions; slots whose binding revision changed are skipped when skipRebound (a binding
+    // publication changed them). Differences go to the ECS failure channel.
+    void GuardPresentationMaterialIndices(const Renderer& renderer, bool record, bool skipRebound) const noexcept;
+    // The pose owners point into the accepted association (or nowhere).
+    void CheckPresentationOwners() const noexcept;
+#endif
     std::shared_ptr<const CookedScene::ArchiveScene> m_archiveScene;
     std::string m_readOnlyReason;
     CandidateValidator m_candidateValidator;
     NewEntityPolicy m_newEntityPolicy;
+    ObjectValidator m_objectValidator;
     bool ValidateCompositeCandidate(const SceneDocument& candidate, std::string* errorMessage) const;
     bool ReadOnlyError(std::string* errorMessage) const;
+
+    // ECS mirror points (phase 2). Every operation that may change the document opens an EcsShadowScope. When the outermost
+    // scope ends, the registry is brought up to date with the document (and, in Debug, checked; SceneEcsShadow.h); a scope
+    // that starts while the document differs from the last mirror reports a change made outside every mirror point. Since
+    // phase 4 component edits write the registry first and leave it current, so their scopes resync nothing.
+    class EcsShadowScope
+    {
+        public:
+        EcsShadowScope(FileSceneRuntime& runtime, const char* operation) noexcept
+            : m_runtime(runtime)
+            , m_operation(operation)
+        {
+            m_runtime.BeginEcsShadowOperation(m_operation);
+        }
+
+        ~EcsShadowScope()
+        {
+            m_runtime.EndEcsShadowOperation(m_operation);
+        }
+
+        EcsShadowScope(const EcsShadowScope&) = delete;
+        EcsShadowScope& operator=(const EcsShadowScope&) = delete;
+
+        private:
+        FileSceneRuntime& m_runtime;
+        const char* m_operation;
+    };
+
+    // 8g-3: a topology edit's registry side (Parent, LocalTransform, DocumentOrder) before the document is patched; false (counted
+    // or reported) when the registry was not current or could not take it, and the next mirror point rebuilds it.
+    bool ApplyTopologyToRegistry(std::span<const SceneObjectDocument> objects) noexcept;
+
+    // ECS phase 8 (8k-3c): a material binding acceptance's registry side. Prepare stages the object's MeshRenderer with the new
+    // fallback and slot bindings (may allocate; false when the registry is not current or refuses); Commit applies it after the
+    // document was patched and adopts the document's stamp (noexcept), or, when nothing was prepared, mirrors as before.
+    bool PrepareMeshRendererWrite(const std::string& objectID, const std::string& materialReference,
+        const std::map<std::string, std::string>& slotBindings, Ecs::EditTransaction& transaction);
+    void CommitMeshRendererWrite(bool prepared, Ecs::EditTransaction& transaction, const char* operation) noexcept;
+
+    // 8g-3: the registry (generation, level-0 revision) at which its objects last matched the clean document; dirty checks at the
+    // same revision compare only the header. Counters for the verifiers.
+    mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> m_cleanRevision;
+    // 8k-3c: the registry state (generation, hierarchy revision, level revisions) the hierarchy association last matched.
+    mutable std::vector<std::uint64_t> m_hierarchyAssociationKey;
+    // 8i-1: GetLiveDocument's cache and its key (registry generation, every level's revision).
+    mutable std::shared_ptr<const SceneDocument> m_liveDocument;
+    mutable std::vector<std::uint64_t> m_liveDocumentKey;
+    mutable std::uint64_t m_dirtyFastChecks = 0;
+    mutable std::uint64_t m_dirtyFullChecks = 0;
+
+public:
+    std::uint64_t GetDirtyFastChecks() const noexcept
+    {
+        return m_dirtyFastChecks;
+    }
+
+    std::uint64_t GetDirtyFullChecks() const noexcept
+    {
+        return m_dirtyFullChecks;
+    }
+
+    // ECS phase 8 (8k-3d): the document's object releases, restorations for whole-scene operations, deferred releases (the
+    // registry did not reproduce the document), and operations refused on a released document whose registry was not current.
+    struct DocumentReleaseCounts
+    {
+        std::uint64_t releases = 0;
+        std::uint64_t restorations = 0;
+        std::uint64_t deferred = 0;
+        std::uint64_t staleRefusals = 0;
+        std::size_t savedBytes = 0;
+    };
+
+    DocumentReleaseCounts GetDocumentReleaseCounts() const noexcept
+    {
+        DocumentReleaseCounts counts = m_releaseCounts;
+        counts.savedBytes = m_savedBytes ? m_savedBytes->size() : 0;
+        return counts;
+    }
+
+    bool DocumentObjectsReleased() const noexcept
+    {
+        return m_fileScene.ObjectsReleased();
+    }
+
+    // 8k-3d: a reader answering from the document because the registry is not current: counted while the document holds its
+    // objects; on a released document (no objects to answer from) a loud, counted refusal, and the reader answers empty.
+    void CountDocumentFallback(std::string_view reader) const;
+
+private:
+    // After the document was patched: the registry adopts its stamp (when ApplyTopologyToRegistry succeeded).
+    void AdoptTopologyDocument(bool registryFirst, const char* operation) noexcept;
+
+    void BeginEcsShadowOperation(const char* operation) noexcept;
+    void EndEcsShadowOperation(const char* operation) noexcept;
+    // ECS phase 8 (8k-3d): after an outermost operation, a document holding its objects gives them up once the registry is current
+    // and reproduces them (the registry then holds the scene).
+    // A clean standalone document leaves its saved bytes for the dirty check.
+    void SettleDocument(const char* operation) noexcept;
+    // ... and a whole-scene operation (scene preparation and commit) gets them back from the registry first; false when it cannot.
+    bool RestoreDocumentObjects(const char* operation, std::string* errorMessage);
+    // A released document whose registry is not current: the operation is refused, logged and counted; nothing is written.
+    bool RefuseStaleRegistry(std::string_view operation, std::string* errorMessage = nullptr) const;
+    // The saved file's bytes of a released standalone scene that was clean when released.
+    std::optional<std::string> m_savedBytes;
+    mutable DocumentReleaseCounts m_releaseCounts;
+    mutable SceneDocument m_verificationDocument;
+    std::uint64_t m_inPlaceReorders = 0;
+    std::uint64_t m_wholeReorders = 0;
+    // Mirrors now, outside any scope: a candidate runtime that will replace this one, or a friend's direct commit.
+    void MirrorEcsShadow(const char* operation) noexcept;
+    // A candidate built from `source` keeps the session's level list (like the composite hooks).
+    void CopyEcsShadowSession(const FileSceneRuntime& source);
+    // The fingerprint of the document as it is now (what the shadow's last mirror or edit must match).
+    SceneEcsShadow::Stamp CurrentEcsShadowStamp() const noexcept;
+    // Brings the registry up to date for an edit; false when it cannot be (mirroring disabled or failed).
+    bool EnsureEcsRegistryCurrent(const char* operation) noexcept;
+    // RenameObject's commit once its checks passed (`current` is the validated selection): the Name component and the document
+    // object's name in one noexcept step, the composite World's per-entity rules instead of a whole candidate document.
+    bool RenameOnRegistry(const SceneObjectMetadata& current, std::string name, std::string* errorMessage);
+
+    std::unique_ptr<SceneEcsShadow> m_ecsShadow;
+    // ECS phase 5: installed as m_scene's transform hook (it reads the members above).
+    friend class SceneTransformSystem;
+#if defined(ENGINE_HAS_VERIFICATION)
+    // ECS phase 7: the Play refusal cases edit the mapping and the document directly.
+    friend class RenderingVerification;
+#endif
+    std::unique_ptr<SceneTransformSystem> m_transformSystem;
+    std::vector<std::string> m_ecsShadowLevels;
+    Ecs::AvailabilityQueue m_entityAvailability;
+    SceneLevels::LevelTable m_levelTable = [] { SceneLevels::LevelTable table; table.Reset({std::string()}); return table; }();
+    // ECS phase 9 (9b-1): advances when a level's drawn state (revealed and eye-visible) changes (SetLevelDisplay); the lighting
+    // cache compares it.
+    std::uint64_t m_levelRevealRevision = 0;
+    // True unless the object's level is not drawn: a level that is hidden (not revealed) or out of the eye's view (Josh, 9c:
+    // an eye-hidden Local Level's Lights are hidden too and light nothing) leaves its Lights out of the light extract.
+    bool IsLightLevelDrawn(const std::string& objectID) const;
+    int m_ecsShadowDepth = 0;
+    // EditDocument handed out the document; the next mirror point resyncs without reporting the change.
+    bool m_ecsShadowExternalEdit = false;
     // No coordinator exists in S.5B. Only the future matching renderer/DXR
     // transaction may call this at the main-thread pre-recording boundary.
     friend class SceneMembershipPublication;
@@ -638,6 +1524,8 @@ private:
     friend class PresentationTransformVerification;
     friend class SceneHierarchyVerification;
     friend class ResidencyBatchVerification;
+    // ECS phase 9 (9d-3): the level streaming case reads the runtime's hierarchy state.
+    friend class CompositeWorldEditorVerification;
 
     // H.3 internal seam only. Production admission keeps rejecting nonempty parents until H.4.
     // Validates the candidate edges, evaluates every world, then commits document parents,
@@ -711,6 +1599,19 @@ private:
         FileScene candidate;
 
         SceneDocument liveBefore;
+        // ECS phase 8 (8k-3d): with the document's objects released, the candidate scene's objects are held here instead
+        // (the candidate FileScene then carries only the header and the edited state).
+        SceneDocument candidateLive;
+
+        const SceneDocument& CandidateDocument() const noexcept
+        {
+            return candidate.ObjectsReleased() ? candidateLive : candidate.GetDocument();
+        }
+
+        const std::vector<SceneObjectDocument>& OriginalObjects() const noexcept
+        {
+            return original.ObjectsReleased() ? liveBefore.objects : original.GetDocument().objects;
+        }
 
         std::map<std::string, std::string> slotBindings;
         std::map<std::string, Material*> originalSlots;
@@ -737,6 +1638,7 @@ private:
     SceneHierarchy::State m_hierarchy;
 
     Scene m_scene;
+    SceneViewSettings m_viewSettings;
 
     SceneObjectMapping m_objectMapping;
 

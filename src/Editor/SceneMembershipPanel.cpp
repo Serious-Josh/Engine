@@ -61,7 +61,8 @@ namespace
 
     std::array<float, 6> ToDraft(const ScenePlacement& placement)
     {
-        return {placement.position.x, placement.position.y, placement.position.z, placement.rotation.x * DegreesPerRadian,
+        const Vector3 position = placement.position.ToFloat();
+        return {position.x, position.y, position.z, placement.rotation.x * DegreesPerRadian,
             placement.rotation.y * DegreesPerRadian, placement.rotation.z * DegreesPerRadian};
     }
 }

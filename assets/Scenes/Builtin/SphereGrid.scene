@@ -1,0 +1,475 @@
+{
+    "camera": {
+        "aspectRatio": 1.7777777910232544,
+        "exposure": {
+            "aperture": 4.0,
+            "brighteningSpeed": 3.0,
+            "compensation": 0.0,
+            "darkeningSpeed": 1.0,
+            "highPercentile": 0.8999999761581421,
+            "iso": 100.0,
+            "locked": false,
+            "lowPercentile": 0.5,
+            "meteringMaxEV100": 20.0,
+            "meteringMinEV100": -6.0,
+            "mode": "Auto",
+            "shutterSeconds": 0.015625
+        },
+        "farPlane": 1000.0,
+        "nearPlane": 0.10000000149011612,
+        "position": [
+            0.0,
+            0.824999988079071,
+            -7.0
+        ],
+        "target": [
+            0.0,
+            0.824999988079071,
+            0.0
+        ],
+        "verticalFov": 1.0471975803375244
+    },
+    "environmentOverrides": {
+        "airEnvironment": false,
+        "exposure": false,
+        "haze": false,
+        "mist": false,
+        "sky": false,
+        "wind": false
+    },
+    "environmentReference": "",
+    "id": "9b6e0000-0004-4000-8000-000000000001",
+    "kind": "local",
+    "lightingSettings": {
+        "environmentLuminanceScale": 711.1111450195313,
+        "referenceEV100": 10.0
+    },
+    "name": "Sphere Grid",
+    "objects": [
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000001",
+            "light": {
+                "angularRadius": 0.0872664600610733,
+                "color": [
+                    1.0,
+                    1.0,
+                    1.0
+                ],
+                "enabled": true,
+                "innerConeAngle": 0.3490658402442932,
+                "intensity": 2133.333251953125,
+                "outerConeAngle": 0.5235987901687622,
+                "range": 10.0,
+                "rangeAttenuation": true,
+                "type": "Directional"
+            },
+            "materialReference": "",
+            "meshReference": "",
+            "name": "Sun",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    10.0,
+                    0.0
+                ],
+                "rotation": [
+                    1.5707963705062866,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    1.0,
+                    1.0,
+                    1.0
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000002",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000001",
+            "meshReference": "builtin:sphere",
+            "name": "Dielectric 0",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -3.299999952316284,
+                    0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000003",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000002",
+            "meshReference": "builtin:sphere",
+            "name": "Dielectric 1",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -1.649999976158142,
+                    0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000004",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000003",
+            "meshReference": "builtin:sphere",
+            "name": "Dielectric 2",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000005",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000004",
+            "meshReference": "builtin:sphere",
+            "name": "Dielectric 3",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    1.6499998569488525,
+                    0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000006",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000005",
+            "meshReference": "builtin:sphere",
+            "name": "Dielectric 4",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    3.299999952316284,
+                    0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000007",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000006",
+            "meshReference": "builtin:sphere",
+            "name": "Conductor 0",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -3.299999952316284,
+                    -0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000008",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000007",
+            "meshReference": "builtin:sphere",
+            "name": "Conductor 1",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -1.649999976158142,
+                    -0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000009",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000008",
+            "meshReference": "builtin:sphere",
+            "name": "Conductor 2",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    -0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000a",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000009",
+            "meshReference": "builtin:sphere",
+            "name": "Conductor 3",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    1.6499998569488525,
+                    -0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000b",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000a",
+            "meshReference": "builtin:sphere",
+            "name": "Conductor 4",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    3.299999952316284,
+                    -0.824999988079071,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000c",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000b",
+            "meshReference": "builtin:sphere",
+            "name": "Metallic 0",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -3.299999952316284,
+                    2.4749999046325684,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000d",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000c",
+            "meshReference": "builtin:sphere",
+            "name": "Metallic 1",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    -1.649999976158142,
+                    2.4749999046325684,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000e",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000d",
+            "meshReference": "builtin:sphere",
+            "name": "Metallic 2",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    2.4749999046325684,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-00000000000f",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000e",
+            "meshReference": "builtin:sphere",
+            "name": "Metallic 3",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    1.6499998569488525,
+                    2.4749999046325684,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000010",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-00000000000f",
+            "meshReference": "builtin:sphere",
+            "name": "Metallic 4",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    3.299999952316284,
+                    2.4749999046325684,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    0.6499999761581421,
+                    0.6499999761581421,
+                    0.6499999761581421
+                ]
+            }
+        },
+        {
+            "id": "9b6e0000-0005-4000-8000-000000000011",
+            "materialReference": "asset:9b6e0000-0002-4000-8000-000000000010",
+            "meshReference": "builtin:plane",
+            "name": "Floor",
+            "parentID": "",
+            "transform": {
+                "position": [
+                    0.0,
+                    -1.5,
+                    0.0
+                ],
+                "rotation": [
+                    0.0,
+                    0.0,
+                    0.0
+                ],
+                "scale": [
+                    5.0,
+                    1.0,
+                    5.0
+                ]
+            }
+        }
+    ],
+    "owningWorld": null,
+    "schemaVersion": 34
+}

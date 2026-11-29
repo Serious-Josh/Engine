@@ -30,7 +30,7 @@
 #include "DescriptorHeap.h"
 #include "GraphicsDevice.h"
 #include "GpuTimestampProfiler.h"
-#include "RenderObject.h"
+#include "Scene/RenderSlotTable.h"
 #include "RendererStatistics.h"
 #include "SceneLightingEpoch.h"
 #include "Sharc/SharcCache.h"
@@ -131,6 +131,8 @@ struct EnvironmentAsset
     std::filesystem::path relativePath;
     std::string reference;
 };
+
+class SceneViewSettings;
 
 struct RendererOptions
 {
@@ -323,10 +325,10 @@ struct PreviousGBufferView
 };
 
 class Scene;
+class RenderSlotView;
 struct FrameLighting;
 class FileSceneAssetCatalog;
 class FileSceneRuntime;
-class MirrorTestScene;
 struct Material;
 
 class Renderer
@@ -397,7 +399,8 @@ class Renderer
 
     struct DisplacementCompletionResult
     {
-        const Scene* scene = nullptr;
+        // ECS phase 9 (9h-2): the Scene identity (was its address).
+        SceneIdentity scene = 0;
         std::uint64_t sceneResourceLifetime = 0;
         std::uint64_t sceneRevision = 0;
         std::uint64_t requestRevision = 0;
@@ -405,17 +408,16 @@ class Renderer
         CpuTiming::Clock::time_point acceptedAt{};
     };
 
-    [[nodiscard]] FrameRenderResult Render(const Scene& scene, const RendererOptions& options);
+    // ECS phase 9 (9h-3): `view` is the scene's camera, viewport exposure, demo sun, lighting settings and displacement patch LODs
+    // (were read from Scene); borrowed for this call.
+    [[nodiscard]] FrameRenderResult Render(const Scene& scene, const SceneViewSettings& view, const RendererOptions& options);
     // Project Browser only: no scene, previews, asset uploads or compute recording.
     [[nodiscard]] bool RenderUIOnly();
     // Nonblocking and outside any frame recording/exit scope. Finalized stays
     // observable until its exact payload is explicitly taken; no acknowledgment.
     [[nodiscard]] DisplacementCompletionStatus ProcessDisplacementCompletion();
-    // Owner-aware delivery validates the current registered resource lifetime
-    // before transferring a payload. A newer requested revision is permitted.
-    [[nodiscard]] bool TakeDisplacementCompletion(MirrorTestScene& owner, DisplacementCompletionResult& result);
-    [[nodiscard]] DisplacementRequestResult RequestDisplacementUpdate(MirrorTestScene& owner,
-                                                                      std::uint64_t requestRevision);
+    // ECS phase 9 (9h-6): the Mirror Test hook (owner-aware completion delivery and update requests) is removed; the
+    // displacement system stays, unattached, until file scenes get a hook (Future_Work).
     void Shutdown();
 
     bool Resize(
@@ -804,8 +806,6 @@ class Renderer
     RayTracingSceneResources::CandidateStatus PollDXRMembershipCandidate(
         const RayTracingSceneResources::ReplacementCandidate& candidate, const FileSceneRuntime& runtime,
         FileSceneAssetCatalog& catalog, std::string& error) const;
-    bool RefreshDXRMembershipCandidateTransforms(const RayTracingSceneResources::ReplacementCandidate& candidate,
-        const FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, unsigned int frameSlot, std::string& error);
 
     bool InitializeSceneResources(
         const Scene& scene,
@@ -978,12 +978,7 @@ class Renderer
         const unsigned int* indices,
         size_t indexCount);
 
-    // After InitializeSceneResources succeeds; checked scene release is the
-    // only unregistration path. The owner must outlive this registration.
-    bool RegisterDisplacementHeightmap(MirrorTestScene& owner);
-    bool GenerateDisplacementMeshGPU(
-        MirrorTestScene& owner,
-        const DisplacementMeshSettings& settings);
+    // ECS phase 9 (9h-6): heightmap registration and GPU mesh generation were Mirror Test's hook; removed (Future_Work).
 
     const std::vector<EnvironmentAsset>& GetAvailableEnvironments() const
     {
@@ -1256,6 +1251,13 @@ class Renderer
         return m_sceneResourceLifetime;
     }
 
+    // The renderer's frame serial (advances once per rendered frame): the Engine holds a mesh publication off the frame an in-place
+    // insertion lands in (6f) by it.
+    std::uint64_t GetFrameSerial() const noexcept
+    {
+        return m_gpuProfilerFrameSerial;
+    }
+
     std::uint64_t GetMaterialTableRevision() const noexcept
     {
         return m_materialPublication.revision;
@@ -1284,6 +1286,11 @@ class Renderer
     // still fails each transaction gracefully and recovers (B.1).
     static constexpr unsigned int ResourceDescriptorCapacity = 65536;
     bool CanEditPendingMaterialBindings(const Scene& scene) const noexcept;
+    // ECS phase 9 (9e-8): after a level unload, whether the BLAS registry's dead entries call for a compaction at the next candidate.
+    bool EvaluateRayTracingRegistryCompaction(const Scene& scene)
+    {
+        return m_rayTracingScene.EvaluateRegistryCompaction(scene);
+    }
     struct SelectionPublicationIdentity
     {
         std::uint64_t rendererLifetime = 0;
@@ -1356,6 +1363,15 @@ class Renderer
         m_hasPreviousRenderExecute = false;
     }
 
+#if defined(ENGINE_HAS_VERIFICATION)
+    // ECS phase 9 (final review): the packaged check that the ray-tracing record fix-up shader was cooked and its pipeline
+    // builds (RayTracingSceneResources::EnsureRecordFixup, otherwise reached only by a copy-path candidate).
+    bool PrepareRecordFixupForVerification()
+    {
+        return m_rayTracingScene.PrepareRecordFixup(GetDevice());
+    }
+#endif
+
     private:
     friend class MeshResidencyPublication;
     friend class FileSceneRuntime;
@@ -1365,6 +1381,8 @@ class Renderer
 #endif
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class PresentationTransformVerification;
+    // ECS phase 9 (9e soak): forces a BLAS registry compaction.
+    friend class CompositeWorldEditorVerification;
     friend class ScenePhysicsDataVerification;
     friend class SceneHierarchyVerification;
     friend class DescriptorRecoveryVerification;
@@ -1441,8 +1459,10 @@ class Renderer
 
     struct DisplacementHeightmapRegistration
     {
-        MirrorTestScene* owner = nullptr;
-        const Scene* scene = nullptr;
+        // ECS phase 9 (9h-6): set by a registration (none since the Mirror Test hook was removed; Future_Work).
+        bool registered = false;
+        // ECS phase 9 (9h-2): the Scene identity (was its address).
+        SceneIdentity scene = 0;
         Mesh* mesh = nullptr;
 
         Texture* texture = nullptr;
@@ -2064,7 +2084,8 @@ class Renderer
 
     struct SceneInitializationAttempt
     {
-        const Scene* candidate = nullptr;
+        // ECS phase 9 (9h-2): the candidate Scene's identity (was its address).
+        SceneIdentity candidate = 0;
         SceneInitializationCommands commands = SceneInitializationCommands::None;
 
         std::uint64_t recordingGeneration = 0;
@@ -2076,7 +2097,11 @@ class Renderer
     SceneInitializationAttempt m_sceneInitializationAttempt;
 
     std::uint64_t m_sceneResourceLifetime = 0;
+    // Read for the scene's physics presentation; compared by m_sceneResourceIdentity (ECS phase 9, 9h-2).
     const Scene* m_sceneResourceScene = nullptr;
+    // ECS phase 9 (9h-3): the view settings of the Render call in progress (null outside Render).
+    const SceneViewSettings* m_frameViewSettings = nullptr;
+    SceneIdentity m_sceneResourceIdentity = 0;
 
     CpuTiming::FrameSample m_cpuFrameTiming;
 
@@ -2199,20 +2224,22 @@ private:
         unsigned int height);
     bool ResizeSceneResources(const SceneResolution& resolution);
 
+    // ECS phase 9 (9a): every per-slot read goes through the render slot view.
     void Draw(
         ID3D12GraphicsCommandList* commandList,
-        const RenderObject& object,
+        const RenderSlotView& slots,
         std::size_t renderObjectIndex,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // depthPrepass: the Editor overlay depth prepass variant (UPSCALING.3C.4) instead of the selection mask pipeline.
     void DrawSelectionMask(
         ID3D12GraphicsCommandList* commandList,
-        const RenderObject& object,
+        const RenderSlotView& slots,
+        std::size_t renderObjectIndex,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
         bool depthPrepass = false);
-    void DrawMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderObject& object,
+    void DrawMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
         Material& material, unsigned int firstIndex, unsigned int indexCount,
-        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress, std::size_t renderObjectIndex);
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     bool ValidateSceneMaterialSlots(const Scene& scene, const std::vector<Material*>& materials) const;
     void BeginGeometryPass(ID3D12GraphicsCommandList* commandList);
     void EndGeometryPass(ID3D12GraphicsCommandList* commandList);
@@ -2769,6 +2796,46 @@ private:
     // the scene's render objects. Only on configuration B frames.
     void PrepareReSTIRPTTransforms(const Scene& scene);
     std::vector<ReSTIRPTInstanceTransform> m_restirPtTransforms;
+    // ECS phase 6 (6d render extract): the table is kept between consecutive path-traced frames and only the slots in the
+    // scene's change sets (this frame's and the previous frame's: an object that moved then has a new previous transform now)
+    // are recomputed, with each slot's world bounds; anything else (another scene or structure, a skipped frame, a size change,
+    // ENGINE_ECS_EXTRACTION=0) recomputes the whole table as before. Debug: the ECS check compares it with a whole recompute.
+    struct ReSTIRPTTransformExtract
+    {
+        // ECS phase 9 (9h-2): the Scene identity (was its address).
+        SceneIdentity scene = 0;
+        std::uint64_t structureRevision = 0;
+        // ECS phase 7: the DXR membership the table was built under. A mesh residency publication changes a slot's mesh (its
+        // bounds) without a structure or transform change; it adopts a new membership.
+        const void* membership = nullptr;
+        std::uint64_t frameSerial = 0;
+        bool valid = false;
+        std::vector<std::size_t> previousChanges;
+        // Per slot: world bounds of a mesh with valid bounds (low above high when none).
+        std::vector<std::array<float, 6>> bounds;
+        // Diagnostics: frames that kept the table, and Debug compare mismatches.
+        std::uint64_t keptFrames = 0;
+        std::uint64_t mismatches = 0;
+    };
+    ReSTIRPTTransformExtract m_restirPtTransformExtract;
+    // ECS phase 9 (9b-2): regional invalidation for ray-traced geometry changes (hide, reveal, delete, residency arrival).
+    // The TLAS geometry identity the ReSTIR PT history and SHARC last saw; the counter the history signature hashes in place
+    // of the TLAS identity (it advances only for a change no region covers); this frame's regions (world spheres, from the
+    // changed slots' bounds before and after), their merged sphere, the scene's bounding radius, and the per-slot change bits
+    // the temporal pass reads (t3). The frame serial says which frame they belong to.
+    std::uint64_t m_restirPtGeometryCommitted = 0;
+    std::uint64_t m_restirPtUncoveredGeometry = 0;
+    std::vector<std::array<float, 4>> m_restirPtGeometryRegions;
+    std::array<float, 4> m_restirPtGeometryMergedRegion{};
+    float m_restirPtGeometrySceneRadius = 0.0f;
+    std::vector<std::uint32_t> m_restirPtGeometryChangedBits;
+    std::uint64_t m_restirPtGeometryFrame = UINT64_MAX;
+    // Cost measurement only (harness): run the bit test every frame with every bit clear.
+    bool m_restirPtGeometryBitsProbe = false;
+    // Above this fraction of the scene's bounding radius a merged region is no better than a global drop.
+    static constexpr float GeometryRegionGlobalFraction = 0.5f;
+    void FinishReSTIRPTGeometryChanges(bool covered, const std::vector<std::uint32_t>& slots,
+        const std::vector<std::array<float, 6>>& before, const Vector3& sceneLow, const Vector3& sceneHigh);
     float m_restirPtReconnectionMinDistance = 0.0f;
     void RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex,
         D3D12_GPU_VIRTUAL_ADDRESS constantsAddress, D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,

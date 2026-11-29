@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Scene/SceneHierarchyTransforms.h"
+#include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneDocumentAdapter.h"
 #include "assets/AssetID.h"
 #include <unordered_set>
@@ -74,6 +75,39 @@ namespace SceneHierarchy
 
         after = std::move(candidate);
         return true;
+    }
+
+    // ECS phase 7 (7g-3): the same name rule against a set of the names in use (the caller keeps it current).
+    inline std::string DuplicateName(std::string_view name, const std::unordered_set<std::string>& names)
+    {
+        std::string base(name);
+        const auto open = base.rfind('(');
+
+        if(open != std::string::npos && base.back() == ')' && open + 2 < base.size() &&
+            std::all_of(base.begin() + open + 1, base.end() - 1, [](char value) { return value >= '0' && value <= '9'; }))
+        {
+            base.resize(open);
+
+            if(!base.empty() && base.back() == ' ')
+            {
+                base.pop_back();
+            }
+
+            if(base.empty())
+            {
+                base = "Object";
+            }
+        }
+
+        for(size_t suffix = 2;; ++suffix)
+        {
+            auto candidate = base + " (" + std::to_string(suffix) + ")";
+
+            if(!names.contains(candidate))
+            {
+                return candidate;
+            }
+        }
     }
 
     inline std::string DuplicateName(std::string_view name, const SceneDocument& document)
@@ -182,19 +216,10 @@ namespace SceneHierarchy
             }
 
             auto copy = object;
-            if(copy.camera)
-            {
-                copy.camera->main = false;
-            }
-
-            // A copied Probe Volume keeps its settings but starts without generated probes, baked reflections or baked pathing, so
-            // each asset keeps a single owner. The original keeps its references.
-            if(copy.probeVolume)
-            {
-                copy.probeVolume->probeBatch.clear();
-                copy.probeVolume->bakedReflections.clear();
-                copy.probeVolume->bakedPathing.clear();
-            }
+            // ECS phase 3: the descriptors' duplication rules. A copied Camera is never the Main Camera; a copied Probe Volume
+            // keeps its settings but starts without generated probes, baked reflections or baked pathing, so each asset keeps
+            // a single owner. The original keeps its references.
+            SceneEcs::PrepareComponentsForDuplicate(copy);
 
             copy.id = remap.at(object.id);
             copy.name = DuplicateName(copy.name, naming);

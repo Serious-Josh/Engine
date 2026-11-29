@@ -42,6 +42,9 @@ inline std::vector<HierarchyTreeRow> VisibleHierarchyRows(const SceneHierarchy::
 {
     std::vector<HierarchyTreeRow> rows;
     std::vector<HierarchyTreeRow> pending;
+    rows.reserve(forest.objectIDs.size());
+    // Nothing collapsed (the usual case): no id is looked up.
+    const bool anyCollapsed = !collapsed.empty();
 
     for(auto root = forest.roots.rbegin(); root != forest.roots.rend(); ++root)
     {
@@ -54,7 +57,7 @@ inline std::vector<HierarchyTreeRow> VisibleHierarchyRows(const SceneHierarchy::
         pending.pop_back();
         rows.push_back(row);
 
-        if(collapsed.contains(forest.objectIDs[row.documentIndex]))
+        if(anyCollapsed && collapsed.contains(forest.objectIDs[row.documentIndex]))
         {
             continue;
         }

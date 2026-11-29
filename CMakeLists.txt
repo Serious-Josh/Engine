@@ -122,6 +122,20 @@ add_library(EngineScripting STATIC src/Scripting/ScriptHost.cpp src/Scripting/Sc
 target_include_directories(EngineScripting PUBLIC src)
 target_link_libraries(EngineScripting PRIVATE EngineScriptString EngineScriptBuilder bcrypt)
 
+# ECS phase 1: the entity/component core (Documentation/Architecture/ECS_Phase1_Core.md). Self-contained: it knows
+# nothing about rendering, physics or files, and no Engine system stores data in it yet.
+add_library(EngineEcs STATIC src/Ecs/Entity.cpp src/Ecs/ComponentType.cpp src/Ecs/EcsMemory.cpp src/Ecs/Registry.cpp
+    src/Ecs/EditTransaction.cpp src/Ecs/ComponentDescriptor.cpp src/Ecs/EntityRef.cpp)
+target_include_directories(EngineEcs PUBLIC src)
+target_compile_options(EngineEcs PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+
+# Local-only ECS core tests and microbenchmarks; clean clones do not need test sources.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Ecs/tests/EcsCoreTests.cpp")
+    add_executable(EcsCoreTests src/Ecs/tests/EcsCoreTests.cpp)
+    target_link_libraries(EcsCoreTests PRIVATE EngineEcs)
+    target_compile_options(EcsCoreTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+endif()
+
 # Developer tooling: writes as.predefined (Engine's script API for the AngelScript Language Server) from the live
 # ScriptHost registrations. Needs no renderer, audio or project. `cmake --build build --target
 # UpdateScriptApiDeclarations` refreshes Projects/as.predefined; it never runs as part of a normal build.
@@ -305,6 +319,8 @@ add_library(EngineCore OBJECT
     src/assets/ProjectMeshPreparationService.cpp
     src/assets/CookedSurface.cpp
     src/assets/CookedScene.cpp
+    src/assets/CookedValidation.cpp
+    src/assets/CookedLevel.cpp
     src/Scene/ArchiveSceneActivation.cpp
     src/assets/CookedMeshProvider.cpp
     src/assets/ArchiveCookedMeshProvider.cpp
@@ -355,7 +371,6 @@ add_library(EngineCore OBJECT
     src/Renderer/SwapChain.cpp
     src/Renderer/CommandContext.cpp
     src/Renderer/GraphicsDevice.cpp
-    src/DemoContent/SphereGridScene.cpp
     src/Renderer/RenderTarget.cpp
     src/Renderer/GBuffer.cpp
     src/Renderer/DepthBuffer.cpp
@@ -377,6 +392,7 @@ add_library(EngineCore OBJECT
     src/Debug/DebugUI.cpp
     src/Debug/StreamingTelemetry.cpp
     src/Scene/Scene.cpp
+    src/Scene/RenderSlotTable.cpp
     src/Scene/SceneHierarchyTransforms.cpp
     src/Scene/SceneHierarchyPublication.cpp
     src/Renderer/Geometry/SphereGenerator.cpp
@@ -430,6 +446,7 @@ add_library(EngineCore OBJECT
     src/Editor/ProjectSettingsWindow.cpp
     src/Editor/TriggerColliderControls.cpp
     src/Editor/CharacterControllerControls.cpp
+    src/Editor/GenericComponentDrawer.cpp
     src/Editor/CameraControls.cpp
     src/Editor/LightControls.cpp
     src/Editor/CharacterControllerDiagnosticsControls.cpp
@@ -479,13 +496,9 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/ReflectionContributionLimitPass.cpp
     src/Renderer/Passes/NrdReflectionResolvePass.cpp
     src/DemoContent/DemoSceneManager.cpp
-    src/DemoContent/MirrorTestScene.cpp
     src/Renderer/GpuTimestampProfiler.cpp
     src/assets/ModelImporter.cpp
     src/Renderer/Preview/MeshThumbnailPreparation.cpp
-    src/DemoContent/CornellBoxScene.cpp
-    src/DemoContent/SceneRegistry.cpp
-    src/DemoContent/StressTestScene.cpp
     src/Renderer/EditorColliderOverlay.cpp
     src/Renderer/FrameLighting.cpp
     src/Renderer/SceneLightBuffer.cpp
@@ -538,6 +551,7 @@ add_library(EngineCore OBJECT
     src/Scene/SceneAssetIdentity.cpp
     src/Scene/SceneEnvironmentResolution.cpp
     src/Scene/CompositeWorld.cpp
+    src/Scene/LevelStaging.cpp
     src/assets/ProjectSceneAssets.cpp
     src/assets/ProjectSceneMigration.cpp
     src/assets/ProjectSceneMembership.cpp
@@ -561,6 +575,19 @@ add_library(EngineCore OBJECT
     src/Scene/PreparedScene.cpp
     src/Scene/SceneCommit.cpp
     src/Scene/FileSceneRuntime.cpp
+    src/Scene/SceneEcsComponents.cpp
+    src/Scene/DescriptorJson.cpp
+    src/Scene/DescriptorBinary.cpp
+    src/Scene/DescriptorComponentOps.cpp
+    src/Scene/SceneEcsShadow.cpp
+    src/Scene/SceneExtraction.cpp
+    src/Scene/SceneComponentEdit.cpp
+    src/Scene/SceneComponentEditing.cpp
+    src/Scene/SceneStructureDelta.cpp
+    src/Scene/SceneTransformSystem.cpp
+    src/Scene/SceneStructureEditing.cpp
+    src/Scene/SceneGameplayInputs.cpp
+    src/Scene/SceneRegistryReaders.cpp
     src/Scene/TriggerColliderEditing.cpp
     src/Scene/CharacterControllerEditing.cpp
     src/Scene/PhysicsPresentation.cpp
@@ -571,6 +598,9 @@ add_library(EngineCore OBJECT
     src/Engine/EditorPhysicsSimulation.cpp
     src/Engine/PackagedGame.cpp
     src/Engine/GameRuntime.cpp
+    src/Engine/GameRuntimeSpawning.cpp
+    src/Engine/GameRuntimeAudio.cpp
+    src/Engine/FrameOrder.cpp
     src/Engine/GameAudioSession.cpp
     src/Engine/PackagedAudioBanks.cpp
     src/Engine/EditorGamePlay.cpp
@@ -780,6 +810,51 @@ endif()
 
 # W1.1 local-only regression: scene schema 28 (explicit kind, canonical GUID ids when written), historical schemas as Local
 # Levels, refused legacy saves, the World open guard and BuildGame::SceneIdentity. Run with an output directory.
+# ECS phase 3 local-only differential test of the scene component codec (hand-written blocks vs descriptors, then goldens).
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SceneCodecDifferentialTests.cpp")
+    add_executable(SceneCodecDifferentialTests src/Scene/tests/SceneCodecDifferentialTests.cpp)
+    target_link_libraries(SceneCodecDifferentialTests PRIVATE EngineCore)
+endif()
+
+# ECS phase 9 (9g-1) local-only test of the cooked component codec (DescriptorBinary): round trips over scene corpora, determinism,
+# and the reader's refusals. Usage: DescriptorBinaryTests <scene dir> [<scene dir> ...]
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/DescriptorBinaryTests.cpp")
+    add_executable(DescriptorBinaryTests src/Scene/tests/DescriptorBinaryTests.cpp)
+    target_link_libraries(DescriptorBinaryTests PRIVATE EngineCore)
+    # No incremental link file (about 260 MB per Debug test exe).
+    target_link_options(DescriptorBinaryTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+# ECS phase 9 (9g-2) local-only pins: the v1 cooked-scene bytes (CookedSceneV1BytesTests) and the v2 cooked level codec
+# (CookedLevelTests). Usage: <exe> <scene dir> [<scene dir> ...]
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/CookedSceneV1BytesTests.cpp")
+    add_executable(CookedSceneV1BytesTests src/assets/tests/CookedSceneV1BytesTests.cpp)
+    target_link_libraries(CookedSceneV1BytesTests PRIVATE EngineCore)
+    # No incremental link file (about 260 MB per Debug test exe).
+    target_link_options(CookedSceneV1BytesTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/CookedLevelTests.cpp")
+    add_executable(CookedLevelTests src/assets/tests/CookedLevelTests.cpp)
+    target_link_libraries(CookedLevelTests PRIVATE EngineCore)
+    # No incremental link file (about 260 MB per Debug test exe).
+    target_link_options(CookedLevelTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/CookedArchiveDispatchTests.cpp")
+    add_executable(CookedArchiveDispatchTests src/assets/tests/CookedArchiveDispatchTests.cpp)
+    target_link_libraries(CookedArchiveDispatchTests PRIVATE EngineCore)
+    # No incremental link file (about 260 MB per Debug test exe).
+    target_link_options(CookedArchiveDispatchTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+# ECS phase 9 (9h-6) local-only one-off: writes the built-in scenes (Sphere Grid, Mirror Test) into assets/.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/DemoContent/tests/BuiltinSceneGenerator.cpp")
+    add_executable(BuiltinSceneGenerator src/DemoContent/tests/BuiltinSceneGenerator.cpp)
+    target_link_libraries(BuiltinSceneGenerator PRIVATE EngineCore)
+    target_link_options(BuiltinSceneGenerator PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SceneKindTests.cpp")
     add_executable(SceneKindTests src/Scene/tests/SceneKindTests.cpp)
     target_link_libraries(SceneKindTests PRIVATE EngineCore)
@@ -817,6 +892,12 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     add_executable(CompositeWorldTests src/Scene/tests/CompositeWorldTests.cpp)
     target_link_libraries(CompositeWorldTests PRIVATE EngineCore)
     target_compile_definitions(CompositeWorldTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# ECS phase 9 (9h-5) local-only regression: the render slot table's dual writes against Scene over corpus scenes and a World.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/RenderSlotTableTests.cpp")
+    add_executable(RenderSlotTableTests src/Scene/tests/RenderSlotTableTests.cpp)
+    target_link_libraries(RenderSlotTableTests PRIVATE EngineCore)
 endif()
 
 # B5 local-only regression: project asset reconciliation startup services (missing assets, transaction recovery). Run with an
@@ -1115,6 +1196,7 @@ target_link_libraries(EngineCore
         EngineScripting
         EngineScriptAssets
         EngineAudio
+        EngineEcs
         Rtxdi
         shell32
         ole32
@@ -1170,4 +1252,21 @@ if(ENGINE_BUILD_DIAGNOSTICS)
     add_executable(SceneLightingEnvironmentTests tools/validation/SceneLightingEnvironmentCheck.cpp)
     target_link_libraries(SceneLightingEnvironmentTests PRIVATE EngineCore)
     engine_use_agility(SceneLightingEnvironmentTests)
+endif()
+
+# Local test executables never open a dialog on the desktop (abort, CRT assert, Windows Error Reporting): every executable target
+# built from a tests/ source also compiles the local-only src/Core/tests/NoErrorDialogs.cpp, when it exists. The Engine and
+# EngineRuntime executables (which compile verification sources too) are left as they are.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/tests/NoErrorDialogs.cpp")
+    get_property(ENGINE_ALL_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+
+    foreach(ENGINE_TEST_TARGET IN LISTS ENGINE_ALL_TARGETS)
+        get_target_property(ENGINE_TEST_TYPE ${ENGINE_TEST_TARGET} TYPE)
+        get_target_property(ENGINE_TEST_SOURCES ${ENGINE_TEST_TARGET} SOURCES)
+
+        if(ENGINE_TEST_TYPE STREQUAL "EXECUTABLE" AND NOT ENGINE_TEST_TARGET MATCHES "^(Engine|EngineRuntime)$" AND
+            ENGINE_TEST_SOURCES MATCHES "(^|;)[^;]*/tests/[^;]*")
+            target_sources(${ENGINE_TEST_TARGET} PRIVATE src/Core/tests/NoErrorDialogs.cpp)
+        endif()
+    endforeach()
 endif()

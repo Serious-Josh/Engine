@@ -376,6 +376,14 @@ void ScenePhysicsSession::Step()
     SynchronizeCharacterHosts();
     CaptureStepContactEvents();
     ProcessStepTriggerEvents(m_world.CollectSensorTouchEvents());
+
+    // 7d: this step ran with every disabled shape out of the sensors' overlap lists; held enables apply now.
+    m_disabledSinceStep.clear();
+
+    for(const std::string& objectID : std::exchange(m_heldEnables, {}))
+    {
+        EnableObject(objectID);
+    }
 }
 
 void ScenePhysicsSession::RegisterCharacterControllers(const SceneDocument& document)
@@ -550,6 +558,14 @@ void ScenePhysicsSession::MoveCharacterControllers()
 
     for(auto& [objectID, controller] : m_characterControllers)
     {
+        // 7d: a disabled controller consumes this step's commands without moving.
+        if(!m_disabledObjects.empty() && m_disabledObjects.contains(objectID))
+        {
+            controller.pendingVelocities.erase(step);
+            controller.pendingJumps.erase(step);
+            continue;
+        }
+
         // Consume exactly this step's commands; absent commands mean no horizontal request.
         CharacterTickInput input;
         const auto command = controller.pendingVelocities.find(step);
@@ -618,7 +634,7 @@ std::vector<CharacterObstacle> ScenePhysicsSession::CollectCharacterObstacles(st
 
     for(const auto& [objectID, controller] : m_characterControllers)
     {
-        if(objectID == excludedObjectID)
+        if(objectID == excludedObjectID || (!m_disabledObjects.empty() && m_disabledObjects.contains(objectID)))
         {
             continue;
         }
@@ -635,7 +651,10 @@ void ScenePhysicsSession::SynchronizeCharacterHosts()
 {
     for(auto& [objectID, controller] : m_characterControllers)
     {
-        controller.host.SetKinematicPose(controller.pose);
+        if(m_disabledObjects.empty() || !m_disabledObjects.contains(objectID))
+        {
+            controller.host.SetKinematicPose(controller.pose);
+        }
     }
 }
 
@@ -643,6 +662,11 @@ void ScenePhysicsSession::ReconcileCharacterControllers()
 {
     for(auto& [objectID, controller] : m_characterControllers)
     {
+        if(!m_disabledObjects.empty() && m_disabledObjects.contains(objectID))
+        {
+            continue;
+        }
+
         const auto obstacles = CollectCharacterObstacles(objectID);
         const CharacterQueryScene scene{m_world, obstacles};
         auto& result = controller.lastResult;
@@ -772,6 +796,16 @@ bool ScenePhysicsSession::SubmitCharacterMovement(std::string_view objectID, std
 
 bool ScenePhysicsSession::SetCharacterYaw(std::string_view objectID, float yaw, std::string* errorMessage)
 {
+    if(m_disabledObjects.contains(objectID))
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Character Controller " + std::string(objectID) + " is disabled.";
+        }
+
+        return false;
+    }
+
     const auto fail = [errorMessage](std::string message)
     {
         if(errorMessage)
@@ -1015,6 +1049,372 @@ bool ScenePhysicsSession::ReplaceCharacterObserver(std::string_view objectID, st
     return true;
 }
 
+bool ScenePhysicsSession::IsRegistered(std::string_view objectID) const
+{
+    return m_bodies.contains(objectID) || m_sensorBodies.contains(objectID) || m_characterControllers.contains(objectID);
+}
+
+bool ScenePhysicsSession::AddObjects(const SceneDocument& objects, bool presented, std::string* errorMessage)
+{
+    if(errorMessage)
+    {
+        errorMessage->clear();
+    }
+
+    std::set<std::string, std::less<>> added;
+    bool registering = false;
+
+    try
+    {
+        // Validated before any native allocation; registration (RegisterObjects, RegisterCharacterControllers) validates the
+        // components and transforms and rejects duplicate IDs inside the call, exactly as at Create.
+        for(const SceneObjectDocument& object : objects.objects)
+        {
+            if(!object.parentID.empty())
+            {
+                throw std::invalid_argument("An added physics object must be a root object: " + object.id + ".");
+            }
+
+            if(!object.physics && !object.triggerCollider && !object.characterController)
+            {
+                throw std::invalid_argument("An added physics object registers nothing: " + object.id + ".");
+            }
+
+            if(IsRegistered(object.id))
+            {
+                throw std::invalid_argument("Physics object " + object.id + " is already registered.");
+            }
+
+            if(!added.insert(object.id).second)
+            {
+                throw std::invalid_argument("Duplicate scene physics object ID: " + object.id);
+            }
+        }
+
+        // A re-added object's contact opt-in is its new component's (a removal keeps the old one).
+        for(const std::string& objectID : added)
+        {
+            m_contactNotificationObjects.erase(objectID);
+        }
+
+        registering = true;
+        RegisterObjects(objects);
+        RegisterCharacterControllers(objects);
+
+        // As at Create: controllers always publish as moving solids.
+        for(const std::string& objectID : added)
+        {
+            const auto controller = m_characterControllers.find(objectID);
+
+            if(controller != m_characterControllers.end())
+            {
+                m_movingSolidHistory.emplace(objectID, MovingSolidHistory{});
+                MarkMovingSolidDiscontinuity(objectID, controller->second.pose);
+            }
+        }
+
+        if(!presented)
+        {
+            m_unpresentedObjects.insert(added.begin(), added.end());
+        }
+
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        if(registering)
+        {
+            Unregister(added);
+        }
+
+        if(errorMessage)
+        {
+            *errorMessage = exception.what();
+        }
+
+        return false;
+    }
+}
+
+bool ScenePhysicsSession::RemoveObjects(std::span<const std::string> objectIDs, RemovalEvents* removalEvents,
+    std::string* errorMessage)
+{
+    if(errorMessage)
+    {
+        errorMessage->clear();
+    }
+
+    try
+    {
+        std::set<std::string, std::less<>> removed;
+
+        for(const std::string& objectID : objectIDs)
+        {
+            if(!IsRegistered(objectID))
+            {
+                throw std::invalid_argument("No physics object is registered for object " + objectID + ".");
+            }
+
+            removed.insert(objectID);
+        }
+
+        // Every open pair of a removed object ends before the next step; the destruction below cannot fail.
+        RemovalEvents events = CloseOpenPairs(removed);
+        const auto opted = std::move(m_contactNotificationObjects);
+        Unregister(removed);
+        m_contactNotificationObjects = std::move(opted);
+
+        if(removalEvents)
+        {
+            *removalEvents = std::move(events);
+        }
+
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = exception.what();
+        }
+
+        return false;
+    }
+}
+
+ScenePhysicsSession::RemovalEvents ScenePhysicsSession::CloseOpenPairs(const std::set<std::string, std::less<>>& objectIDs)
+{
+    const auto involves = [&](const std::pair<std::string, std::string>& pair)
+    {
+        return objectIDs.contains(pair.first) || objectIDs.contains(pair.second);
+    };
+
+    RemovalEvents events;
+
+    for(const auto& [pair, count] : m_touchingContactCounts)
+    {
+        if(involves(pair))
+        {
+            events.contacts.push_back({m_completedSteps + 1, ContactEventType::End, pair.first, pair.second});
+        }
+    }
+
+    // A retired pair (emptied, Exit due at the next step) is still in m_triggerOverlaps: it ends here instead.
+    for(const auto& [pair, contributions] : m_triggerOverlaps)
+    {
+        if(involves(pair))
+        {
+            events.triggers.push_back({m_completedSteps + 1, TriggerEventType::Exit, pair.first, pair.second});
+        }
+    }
+
+    std::sort(events.contacts.begin(), events.contacts.end(), ContactEventPrecedes);
+    std::sort(events.triggers.begin(), events.triggers.end(), TriggerEventPrecedes);
+    m_pendingContactEvents.reserve(m_pendingContactEvents.size() + events.contacts.size());
+    m_pendingTriggerEvents.reserve(m_pendingTriggerEvents.size() + events.triggers.size());
+    RemovalEvents returned = events;
+
+    // Commit. Pending events all precede completed + 1, so appending keeps both queues in publication order. A native End of a
+    // closed pair (a destroyed contact) finds no touching count and changes nothing.
+    m_pendingContactEvents.insert(m_pendingContactEvents.end(), events.contacts.begin(), events.contacts.end());
+    m_pendingTriggerEvents.insert(m_pendingTriggerEvents.end(), events.triggers.begin(), events.triggers.end());
+    std::erase_if(m_touchingContactCounts, [&](const auto& entry) { return involves(entry.first); });
+    std::erase_if(m_triggerOverlaps, [&](const auto& entry) { return involves(entry.first); });
+    std::erase_if(m_retiredTriggerPairs, [&](const auto& pair) { return involves(pair); });
+    return returned;
+}
+
+bool ScenePhysicsSession::IsObjectEnabled(std::string_view objectID) const
+{
+    return !m_disabledObjects.contains(objectID);
+}
+
+void ScenePhysicsSession::SetNativeEnabled(const std::string& objectID, bool enabled)
+{
+    // Sensors live on their host bodies and follow them.
+    if(const auto body = m_bodies.find(objectID); body != m_bodies.end())
+    {
+        body->second->SetEnabled(enabled);
+    }
+
+    if(const auto host = m_sensorBodies.find(objectID); host != m_sensorBodies.end())
+    {
+        host->second.SetEnabled(enabled);
+    }
+
+    if(const auto controller = m_characterControllers.find(objectID); controller != m_characterControllers.end())
+    {
+        controller->second.host.SetEnabled(enabled);
+    }
+}
+
+void ScenePhysicsSession::EnableObject(const std::string& objectID)
+{
+    SetNativeEnabled(objectID, true);
+    m_disabledObjects.erase(objectID);
+
+    // A participant resumes without history.
+    if(m_movingSolidHistory.contains(objectID))
+    {
+        MarkMovingSolidDiscontinuity(objectID, GetParticipantPose(objectID));
+    }
+}
+
+bool ScenePhysicsSession::SetObjectsEnabled(std::span<const std::string> objectIDs, bool enabled, RemovalEvents* endedEvents,
+    std::string* errorMessage)
+{
+    if(errorMessage)
+    {
+        errorMessage->clear();
+    }
+
+    if(endedEvents)
+    {
+        *endedEvents = {};
+    }
+
+    try
+    {
+        std::set<std::string, std::less<>> objects;
+
+        for(const std::string& objectID : objectIDs)
+        {
+            if(!IsRegistered(objectID))
+            {
+                throw std::invalid_argument("No physics object is registered for object " + objectID + ".");
+            }
+
+            objects.insert(objectID);
+        }
+
+        if(enabled)
+        {
+            for(const std::string& objectID : objects)
+            {
+                if(!m_disabledObjects.contains(objectID))
+                {
+                    continue;
+                }
+
+                if(m_disabledSinceStep.contains(objectID))
+                {
+                    m_heldEnables.insert(objectID);
+                }
+                else
+                {
+                    EnableObject(objectID);
+                }
+            }
+
+            return true;
+        }
+
+        // Disable: a held enable is cancelled (the object never left the disabled state); the rest close their pairs first.
+        std::set<std::string, std::less<>> disabling;
+
+        for(const std::string& objectID : objects)
+        {
+            m_heldEnables.erase(objectID);
+
+            if(!m_disabledObjects.contains(objectID))
+            {
+                disabling.insert(objectID);
+            }
+        }
+
+        RemovalEvents events = CloseOpenPairs(disabling);
+
+        for(const std::string& objectID : disabling)
+        {
+            SetNativeEnabled(objectID, false);
+            m_disabledObjects.insert(objectID);
+            m_disabledSinceStep.insert(objectID);
+        }
+
+        if(endedEvents)
+        {
+            *endedEvents = std::move(events);
+        }
+
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = exception.what();
+        }
+
+        return false;
+    }
+}
+
+void ScenePhysicsSession::Unregister(const std::set<std::string, std::less<>>& objectIDs) noexcept
+{
+    const auto named = [&](const std::string& objectID)
+    {
+        return objectIDs.contains(objectID);
+    };
+    const auto involves = [&](const auto& pair)
+    {
+        return named(pair.first) || named(pair.second);
+    };
+
+    // Identity first: native Ends of the destroyed shapes then name no object and are dropped.
+    std::erase_if(m_triggerShapeOwners, [&](const auto& entry) { return named(entry.second.objectID); });
+    std::erase_if(m_objectIDsByContactKey, [&](const auto& entry) { return named(entry.second); });
+    std::erase_if(m_movingBodyShapes, [&](const auto& entry) { return named(entry.second); });
+    std::erase_if(m_touchingContactCounts, [&](const auto& entry) { return involves(entry.first); });
+    std::erase_if(m_triggerOverlaps, [&](const auto& entry) { return involves(entry.first); });
+    std::erase_if(m_retiredTriggerPairs, [&](const auto& pair) { return involves(pair); });
+
+    for(const std::string& objectID : objectIDs)
+    {
+        m_contactNotificationObjects.erase(objectID);
+        m_unpresentedObjects.erase(objectID);
+        m_disabledObjects.erase(objectID);
+        m_disabledSinceStep.erase(objectID);
+        m_heldEnables.erase(objectID);
+        m_kinematicVelocities.erase(objectID);
+        m_pendingKinematicTargets.erase(objectID);
+        m_movingKinematicBodies.erase(objectID);
+        m_movingSolidHistory.erase(objectID);
+    }
+
+    // Controllers standing on or carried by a removed object lose that support.
+    for(auto& [objectID, controller] : m_characterControllers)
+    {
+        if(controller.support && named(controller.support->objectID))
+        {
+            controller.support.reset();
+        }
+
+        if(named(controller.carrierObjectID))
+        {
+            controller.carrierObjectID.clear();
+        }
+    }
+
+    // Native presence: sensors before their hosts; a controller's observer before its host (member order).
+    for(const std::string& objectID : objectIDs)
+    {
+        m_sensors.erase(objectID);
+    }
+
+    for(const std::string& objectID : objectIDs)
+    {
+        m_characterControllers.erase(objectID);
+        m_sensorBodies.erase(objectID);
+        const auto body = m_bodies.find(objectID);
+
+        if(body != m_bodies.end())
+        {
+            body->second->Reset();
+            m_bodies.erase(body);
+        }
+    }
+}
+
 std::uint64_t ScenePhysicsSession::GetCompletedStepCount() const noexcept
 {
     return m_completedSteps;
@@ -1213,18 +1613,46 @@ void ScenePhysicsSession::CaptureStepContactEvents()
 
 std::optional<RuntimePoseSnapshot> ScenePhysicsSession::CapturePoses(std::string* errorMessage) const
 {
+    return CapturePoseSubset(true, errorMessage);
+}
+
+std::optional<RuntimePoseSnapshot> ScenePhysicsSession::CaptureUnpresentedPoses(std::string* errorMessage) const
+{
+    return CapturePoseSubset(false, errorMessage);
+}
+
+std::optional<RuntimePoseSnapshot> ScenePhysicsSession::CapturePoseSubset(bool presented, std::string* errorMessage) const
+{
     if (errorMessage)
     {
         errorMessage->clear();
     }
     try
     {
+        // 7c: presented objects, or the unpresented ones (none unless objects were added unpresented).
+        const auto included = [&](const std::string& objectID)
+        {
+            return presented ? m_unpresentedObjects.empty() || !m_unpresentedObjects.contains(objectID) :
+                m_unpresentedObjects.contains(objectID);
+        };
+
         RuntimePoseSnapshot snapshot;
+
+        if (!presented && m_unpresentedObjects.empty())
+        {
+            return snapshot;
+        }
+
         snapshot.m_entries.reserve(m_bodies.size() + m_characterControllers.size());
         // The map already provides deterministic stable-ID order. No sorting,
         // body ownership, or authored transform copies are needed in the result.
         for (const auto& [objectID, body] : m_bodies)
         {
+            if (!included(objectID))
+            {
+                continue;
+            }
+
             try
             {
                 const Pose pose = body->GetPose();
@@ -1245,6 +1673,11 @@ std::optional<RuntimePoseSnapshot> ScenePhysicsSession::CapturePoses(std::string
         // object, so each object ID still has exactly one runtime pose owner.
         for(const auto& [objectID, controller] : m_characterControllers)
         {
+            if(!included(objectID))
+            {
+                continue;
+            }
+
             std::string validationError;
 
             if(!ValidateRuntimePose(controller.pose, &validationError))
@@ -1398,6 +1831,11 @@ bool ScenePhysicsSession::SubmitKinematicTarget(std::string_view objectID, std::
 
 bool ScenePhysicsSession::TeleportKinematicBody(std::string_view objectID, const Pose& pose, std::string* errorMessage)
 {
+    if(m_disabledObjects.contains(objectID))
+    {
+        return FailWith(errorMessage, "Physics object " + std::string(objectID) + " is disabled.");
+    }
+
     const std::shared_ptr<Body> body = FindKinematicBody(objectID, errorMessage);
 
     if(!body)
@@ -1445,8 +1883,13 @@ void ScenePhysicsSession::ApplyKinematicTargets()
 
         if(target != targets.end())
         {
-            m_bodies.at(objectID)->SetKinematicTarget(target->second, World::FixedTimeStep);
-            targetedBodies.insert(objectID);
+            // 7d: a disabled body's target for this step is consumed without effect.
+            if(m_disabledObjects.empty() || !m_disabledObjects.contains(objectID))
+            {
+                m_bodies.at(objectID)->SetKinematicTarget(target->second, World::FixedTimeStep);
+                targetedBodies.insert(objectID);
+            }
+
             targets.erase(target);
         }
 
@@ -1463,7 +1906,7 @@ void ScenePhysicsSession::ApplyKinematicTargets()
     // AS.7: a body with a persistent velocity and no explicit target this step moves by velocity * step.
     for(const auto& [objectID, velocity] : m_kinematicVelocities)
     {
-        if(targetedBodies.contains(objectID))
+        if(targetedBodies.contains(objectID) || (!m_disabledObjects.empty() && m_disabledObjects.contains(objectID)))
         {
             continue;
         }
@@ -1478,7 +1921,13 @@ void ScenePhysicsSession::ApplyKinematicTargets()
     // Motion never outlives its target: a body moved by the previous step stops now.
     for(const std::string& objectID : m_movingKinematicBodies)
     {
-        if(!targetedBodies.contains(objectID))
+        // 7d: a disabled body keeps its motion (Body::SetEnabled restores it) and is stopped by the first step after its enable
+        // that gives it no target.
+        if(!m_disabledObjects.empty() && m_disabledObjects.contains(objectID))
+        {
+            targetedBodies.insert(objectID);
+        }
+        else if(!targetedBodies.contains(objectID))
         {
             m_bodies.at(objectID)->StopKinematicMotion();
         }
@@ -1489,6 +1938,11 @@ void ScenePhysicsSession::ApplyKinematicTargets()
 
 bool ScenePhysicsSession::SetBodyLinearVelocity(std::string_view objectID, const Vector3& velocity, std::string* errorMessage)
 {
+    if(m_disabledObjects.contains(objectID))
+    {
+        return FailWith(errorMessage, "Physics object " + std::string(objectID) + " is disabled.");
+    }
+
     if(!std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z))
     {
         return FailWith(errorMessage, "A rigid-body velocity must be finite.");
@@ -1670,6 +2124,11 @@ std::optional<MovingSolidSnapshot> ScenePhysicsSession::CaptureMovingSolids(std:
         // The history map is in stable-ID order, so entries need no sorting.
         for(const auto& [objectID, history] : m_movingSolidHistory)
         {
+            if(!m_disabledObjects.empty() && m_disabledObjects.contains(objectID))
+            {
+                continue;
+            }
+
             MovingSolidEntry entry;
             entry.objectID = objectID;
             entry.previousPose = history.poseBeforeStep;

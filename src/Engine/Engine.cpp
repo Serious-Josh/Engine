@@ -1,5 +1,6 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Debug/StreamingTelemetry.h"
+#include "assets/ProjectCompositeWorld.h"
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 #include <dxgi1_4.h>
 #include <malloc.h>
@@ -11,7 +12,9 @@
 #include <sstream>
 #endif
 #include "Engine/Engine.h"
+#include "Engine/FrameOrder.h"
 #include "Debug/MemoryMonitor.h"
+#include "Ecs/EcsMemory.h"
 #include "Debug/TransitionTiming.h"
 #include "assets/ProjectScriptAssets.h"
 #include "assets/ProjectAudioBankAssets.h"
@@ -49,8 +52,6 @@
 #include "assets/ProjectMaterialAssetService.h"
 #include "assets/MaterialAssetSerializer.h"
 
-#include "DemoContent/SceneRegistry.h"
-#include "DemoContent/MirrorTestScene.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
 #include "assets/AssetRegistrySerializer.h"
@@ -232,28 +233,6 @@ namespace
     }
 
 
-    void AcknowledgeDisplacementCompletion(
-        Renderer& renderer,
-        MirrorTestScene& owner,
-        const Renderer::DisplacementCompletionResult& completed)
-    {
-        const auto revision = completed.requestRevision;
-        owner.MarkDisplacementGeometryUpdated(revision);
-        Renderer::FrameHitchProbe loggingProbe(
-            renderer,
-            Renderer::FrameHitchRegion::AcknowledgmentPhaseLogging,
-            !Renderer::kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-        if constexpr (!Renderer::kSuppressDisplacementLifecycleLoggingForDiagnostics)
-        {
-            const double acknowledgmentMilliseconds = CpuTiming::MillisecondsSince(completed.acceptedAt);
-            Log::Info("Async displacement completion delivered for revision " + std::to_string(revision) +
-                      ", CPU wall-clock ms since acceptance=" + std::to_string(acknowledgmentMilliseconds) +
-                      (owner.HasPendingDisplacementGeometryUpdate() ? "; newer camera request remains pending."
-                                                                    : "; scene revision acknowledged."));
-        }
-    }
-
     bool DrainAndResolveSceneDisplacement(
         Renderer& renderer,
         IDemoScene& activeDemo)
@@ -278,22 +257,9 @@ namespace
             }
         }
 
-        if (completed.requestRevision == 0)
-        {
-            return true; // No submission finalized, including canceled prepared requests.
-        }
-
-        auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&activeDemo);
-
-        if (!mirrorScene || completed.scene != &mirrorScene->GetScene())
-        {
-            return false;
-        }
-
-        // Renderer delivered only after validating this registered resource
-        // lifetime. The scene ignores older revisions if a newer request exists.
-        AcknowledgeDisplacementCompletion(renderer, *mirrorScene, completed);
-        return true;
+        // ECS phase 9 (9h-6): no displacement owner exists since the Mirror Test hook was removed (Future_Work); the renderer
+        // refuses to deliver a completion, so none reaches here.
+        return completed.requestRevision == 0;
     }
 }
 
@@ -371,7 +337,7 @@ bool Engine::QueueMaterialAssignment(MaterialAssignmentRequest request, std::str
             return false;
         }
 
-        const auto* mesh = scene->GetScene().GetRenderObjects()[current->runtimeIndex].mesh;
+        const auto* mesh = scene->GetScene().GetSlots().GetMesh(current->runtimeIndex);
 
         if(!mesh || std::none_of(mesh->GetMetadata().materialSlots.begin(), mesh->GetMetadata().materialSlots.end(),
             [&](const auto& slot) { return slot.id == *request.slotID; }))
@@ -528,7 +494,7 @@ bool Engine::ExecuteMaterialAssignment()
 
     const auto target = owner->GetObjectMetadata(request.selection.objectID, &error);
     const bool pendingObject = target && target->GetMeshResidency(
-        owner->GetScene().GetRenderObjects()[target->runtimeIndex]) == SceneMeshResidency::Pending;
+        owner->GetScene().GetSlots()[target->runtimeIndex]) == SceneMeshResidency::Pending;
 
     feedback.message = "Saved material could not be loaded. See the log for details.";
     Material* replacement = nullptr;
@@ -895,30 +861,6 @@ bool Engine::ActivateRequestedFileScene()
         return false;
     }
 
-    if (auto* mirror = dynamic_cast<MirrorTestScene*>(previous))
-    {
-        // The drain delivered completed async revisions before registration
-        // release. Rebuild current camera geometry rather than reverting an
-        // already acknowledged revision to seed LODs.
-        const bool hasCameraSettings = mirror->HasCurrentDisplacementSettings();
-        const auto revision = mirror->GetRequestedDisplacementRevision();
-        const auto settings = hasCameraSettings
-            ? mirror->GetCurrentDisplacementSettings()
-            : mirror->GetSeedDisplacementSettings();
-
-        if (!m_renderer.RegisterDisplacementHeightmap(*mirror) ||
-            !m_renderer.GenerateDisplacementMeshGPU(*mirror, settings))
-        {
-            Log::Error("Failed to restore Mirror Test displacement; requesting fail-closed shutdown.");
-            return false;
-        }
-
-        if (hasCameraSettings)
-        {
-            mirror->MarkDisplacementGeometryUpdated(revision);
-        }
-    }
-
     m_sceneResourcesReleasedForSwitch = false;
     Log::Info("Previous scene Renderer resources restored after failed file scene activation.");
     return true;
@@ -931,7 +873,10 @@ bool Engine::ChangeMeshImportUnits(const ProjectPaths& paths, const AssetBrowser
 
     if(activeScene)
     {
-        for(const auto& object : activeScene->m_runtime->GetFileScene().GetDocument().objects)
+        std::vector<FileSceneRuntime::MeshObject> meshes;
+        activeScene->m_runtime->CollectMeshObjects(meshes);
+
+        for(const auto& object : meshes)
         {
             referenced = referenced || object.meshReference == request.expected.id.ToReference();
         }
@@ -1248,11 +1193,11 @@ ReSTIRPTMaterialTier Engine::SceneMaterialTier(const FileBackedDemoScene* scene)
             (material->heightTexture || material->heightTextureAssigned) && std::abs(material->heightScale) > 1.0e-6f);
     };
 
-    for(const RenderObject& object : scene->GetScene().GetRenderObjects())
+    for(const RenderSlotRow object : scene->GetScene().GetSlots())
     {
-        note(object.material);
+        note(object.GetMaterial());
 
-        for(const auto& [slot, material] : object.slotMaterials)
+        for(const auto& [slot, material] : object.GetSlotMaterials())
         {
             note(material);
         }
@@ -1608,7 +1553,8 @@ std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBa
         return std::nullopt;
     }
 
-    const SceneDocument& document = scene.m_runtime->GetFileScene().GetDocument();
+    const auto settings = scene.m_runtime->GetSceneSettings();
+    const SceneDocument& document = *settings;
     FogRenderInputs fog;
     fog.appearance = document.mistRendering.value_or(MistRenderSettings{});
     fog.haze = document.environmentalHaze.value_or(EnvironmentalHazeSettings{});
@@ -1636,7 +1582,8 @@ void Engine::ResolvePackagedAirConfiguration(const FileBackedDemoScene& scene)
         return;
     }
 
-    m_airConfiguration = ResolveAirSimulation(&scene.m_runtime->GetFileScene().GetDocument(), std::nullopt);
+    // ECS phase 8 (8i): the settings header (registry).
+    m_airConfiguration = ResolveAirSimulation(scene.m_runtime->GetSceneSettings().get(), std::nullopt);
     const std::uint64_t runtimeIdentity = scene.GetRuntimeIdentity();
 
     // R1.5 request-level parity: the cooked moving-solid participants, by the rule the Editor's physics sessions apply. Resolved once
@@ -1645,7 +1592,8 @@ void Engine::ResolvePackagedAirConfiguration(const FileBackedDemoScene& scene)
     if(m_packagedMovingSolidScene != runtimeIdentity)
     {
         m_packagedMovingSolidScene = runtimeIdentity;
-        m_packagedMovingSolidParticipants = ResolveMovingSolidParticipants(scene.m_runtime->GetFileScene().GetDocument(), m_airConfiguration);
+        // 8i-1: once per scene runtime, from the live document (registry).
+        m_packagedMovingSolidParticipants = ResolveMovingSolidParticipants(*scene.m_runtime->GetLiveDocument(), m_airConfiguration);
 
         if(m_airConfiguration.enabled && m_airConfiguration.movingSolids)
         {
@@ -1675,7 +1623,8 @@ std::uint64_t Engine::UpdateVoxelResidency(const FileBackedDemoScene* scene, boo
     // activation, archive or file, resets residency and drops the previous generation's worker results.
     if(admitted && scene && scene->m_runtime)
     {
-        const SceneDocument& document = scene->m_runtime->GetFileScene().GetDocument();
+        const auto settings = scene->m_runtime->GetSceneSettings();
+        const SceneDocument& document = *settings;
         residencyScene = scene->GetRuntimeIdentity();
         manifest = document.voxelBake ? document.voxelBake->manifestReference : std::string{};
     }
@@ -1707,7 +1656,8 @@ bool Engine::AdmitPackagedVoxelResidency(const FileBackedDemoScene& scene)
         return false;
     }
 
-    const SceneDocument& document = scene.m_runtime->GetFileScene().GetDocument();
+    const auto settings = scene.m_runtime->GetSceneSettings();
+    const SceneDocument& document = *settings;
     const bool baked = document.voxelBake.has_value() && !document.voxelBake->manifestReference.empty();
     // m_airConfiguration is this frame's cooked configuration (ResolvePackagedAirConfiguration runs first).
     const bool admitted = baked && (m_airConfiguration.enabled || m_packagedVoxelResidencyForced);
@@ -1743,7 +1693,8 @@ namespace
     {
         SceneDocument view;
         static const SceneDocument empty;
-        const SceneDocument& document = scene.GetSceneDocument() ? *scene.GetSceneDocument() : empty;
+        const auto settings = scene.GetSceneSettings();
+        const SceneDocument& document = settings ? *settings : empty;
 
         if(scene.IsArchiveActivation())
         {
@@ -1767,7 +1718,8 @@ namespace
 void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationSettings& simulation, FileBackedDemoScene* scene,
     const Vector3& camera, double deltaSeconds, const AirRequestControls& controls)
 {
-    const SceneDocument* document = scene && scene->m_runtime ? &scene->m_runtime->GetFileScene().GetDocument() : nullptr;
+    const auto settings = scene && scene->m_runtime ? scene->m_runtime->GetSceneSettings() : nullptr;
+    const SceneDocument* document = settings.get();
 
     request.enabled = simulation.enabled;
     request.paused = controls.paused;
@@ -1816,6 +1768,7 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     // scene's Mist Emitters, likewise. File and archive runtimes capture the same way.
     if(request.enabled && scene && scene->m_runtime)
     {
+        FrameOrder::Enter(FrameOrder::Phase::AirCapture);
         scene->m_runtime->CaptureAirMotors(deltaSeconds, request.motors);
         scene->m_runtime->CaptureMistEmitters(request.mistEmitters);
     }
@@ -1962,7 +1915,7 @@ void Engine::PreparePackagedAir(const FileBackedDemoScene& scene)
     }
 
     const std::uint64_t runtimeIdentity = scene.GetRuntimeIdentity();
-    const AirSimulationSettings cooked = ResolveAirSimulation(&scene.m_runtime->GetFileScene().GetDocument(), std::nullopt);
+    const AirSimulationSettings cooked = ResolveAirSimulation(scene.m_runtime->GetSceneSettings().get(), std::nullopt);
 
     if(!cooked.enabled || m_packagedAirPreparedScene == runtimeIdentity)
     {
@@ -1997,16 +1950,16 @@ void Engine::PreparePackagedAir(const FileBackedDemoScene& scene)
     }
 }
 
-void Engine::FollowAirScene(std::uint64_t airScene, std::uint64_t physicsSession)
+void Engine::FollowAirScene(const AirResetKey& key)
 {
-    if(airScene == m_airScene && physicsSession == m_airPhysicsSession)
+    if(key == m_airResetKey)
     {
         return;
     }
 
     m_renderer.ResetAirField();
-    m_airScene = airScene;
-    m_airPhysicsSession = physicsSession;
+    m_airResetKey = key;
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::AirResets, 1);
 }
 
 void Engine::ReportPackagedLightingMode(double renderMilliseconds)
@@ -3320,17 +3273,6 @@ bool Engine::InitializeScene(SceneSource source)
 
     // Initial BLAS/TLAS registration is complete before generation rebuilds it.
 
-    if(auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&activeDemo))
-    {
-        if(!m_renderer.RegisterDisplacementHeightmap(*mirrorScene) ||
-
-            !m_renderer.GenerateDisplacementMeshGPU(*mirrorScene, mirrorScene->GetSeedDisplacementSettings()))
-        {
-            Log::Error("Failed to generate initial Mirror Test GPU displacement geometry.");
-            return false;
-        }
-    }
-
     m_renderedSceneStructureRevision = activeDemo.GetScene().GetStructureRevision();
 
     m_state = EngineState::Running;
@@ -3342,6 +3284,13 @@ bool Engine::InitializeScene(SceneSource source)
             PopulateArchiveScene(m_startupArchive);
             auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
             std::string error;
+
+            // ECS phase 9 (9g-5): a packaged World's Main Camera is read from the registry, whose transforms sync with the first
+            // presented frame; sync them now so the camera is admitted before that frame.
+            if(owner)
+            {
+                owner->m_runtime->SyncTransformRegistry();
+            }
 
             if(!owner || !AdmitPackagedMainCamera(*owner->m_runtime, m_startupArchive->metadata.payloadVersion, error))
             {
@@ -3475,25 +3424,13 @@ bool Engine::DeliverFrameDisplacementCompletion(bool& completionDelivered)
             return false;
         }
 
+        // ECS phase 9 (9h-6): no displacement owner exists since the Mirror Test hook was removed (Future_Work), so nothing is
+        // requested and a finalized completion cannot occur; one would have no owner to deliver to.
         if (completion == Renderer::DisplacementCompletionStatus::Finalized)
         {
-            auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&m_demoSceneManager.GetActiveScene());
-
-            Renderer::DisplacementCompletionResult completed{};
-
-            if (!mirrorScene || !m_renderer.TakeDisplacementCompletion(*mirrorScene, completed) ||
-                completed.scene != &mirrorScene->GetScene())
-            {
-                Log::Error("Displacement completion does not match the active scene lifetime; requesting shutdown.");
-                m_window.Close();
-
-                return false;
-            }
-
-            // Renderer validated the resource lifetime before taking the payload.
-            // The scene only clears pending when this exact revision is current.
-            AcknowledgeDisplacementCompletion(m_renderer, *mirrorScene, completed);
-            completionDelivered = true;
+            Log::Error("A displacement completion has no owner (the Mirror Test hook was removed); requesting shutdown.");
+            m_window.Close();
+            return false;
         }
     }
 
@@ -3556,6 +3493,13 @@ void Engine::AcceptPreparedMeshResidencyForFrame(IDemoScene& activeDemo)
 {
     m_meshResidencyAcceptance.reset();
 
+    // ECS phase 6 (6f): an in-place insertion's mesh publishes after the frame the insertion lands in (its validation and
+    // adoption stay off that frame).
+    if (m_meshResidencyPublication.HasCandidate() && m_renderer.GetFrameSerial() < m_residencyPublicationHoldUntil)
+    {
+        return;
+    }
+
     if (m_meshResidencyPublication.HasCandidate())
     {
         if (auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo))
@@ -3584,6 +3528,13 @@ void Engine::AcceptPreparedMeshResidencyForFrame(IDemoScene& activeDemo)
                 m_cookedPublicationTicket = 0;
             }
             FinishAutomaticMeshResidency(MeshResidencyPublication::Status::Ready);
+
+            // ECS phase 9 (9c-4): a spawn batch's slots are drawn from this frame (counted now, before a destroy can drop them).
+            if (auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo); m_spawnResidencyOutstanding && fileScene)
+            {
+                PruneSpawnResidency(*fileScene->m_runtime);
+            }
+
             m_residencyRequestSelection.reset();
             m_residencyRequestBatch.clear();
             m_residencyRequestSourceIdentity.clear();
@@ -3676,13 +3627,14 @@ void Engine::SampleMemoryMonitor()
         return;
     }
 
-    // Main thread, between frames: the mesh cache's statistics are main-thread state; the texture service and FMOD
-    // report atomically maintained totals.
+    // Main thread, between frames: the mesh cache's statistics are main-thread state; the texture service, the ECS
+    // pools and FMOD report atomically maintained totals.
     CpuMemoryStatistics cpu{};
     const ProjectMeshCPUCache::Statistics mesh = m_meshCPUCache.GetStatistics();
     cpu[static_cast<std::size_t>(CpuMemoryStatistic::MeshCacheRetained)] = {true, mesh.retainedBytes};
     cpu[static_cast<std::size_t>(CpuMemoryStatistic::MeshLeasesOutsideCache)] = {true, mesh.pinnedOutsideCacheBytes};
     cpu[static_cast<std::size_t>(CpuMemoryStatistic::TexturePreparationRetained)] = {true, m_texturePreparation.RetainedBytes()};
+    cpu[static_cast<std::size_t>(CpuMemoryStatistic::EcsPools)] = {true, Ecs::Memory::AccountedBytes()};
 
     const std::int64_t audioBytes = Audio::AudioSystem::GetBackendAllocatedBytes();
 
@@ -3712,6 +3664,8 @@ ReflexMode Engine::GetRequestedReflexMode()
 
 void Engine::Frame()
 {
+    // ECS phase 7: the frame order (FrameOrder.h) is checked in Debug.
+    FrameOrder::Enter(FrameOrder::Phase::FrameStart);
     // ER.1/M0c.4 diagnostics (ENGINE_ER1_TIMING only): the whole frame's CPU time, for hitches around configuration switches.
     const TransitionTiming::Scope frameTiming("EngineFrame", 0.0);
     // S0.0 diagnostics (ENGINE_STREAMING_TELEMETRY only): records this frame's unsmoothed time and metric changes on every
@@ -3814,7 +3768,7 @@ void Engine::Frame()
 
         // R1.4b: the same controller as the Editor, fed from the archive, admitted only for a bake whose scene requests AIR (or the
         // diagnostics override). Between frames, before Render, which records the uploads; decoding stays on the controller's worker.
-        const Vector3 residencyCamera = options.view ? options.view->position : demo.GetScene().GetCamera().GetPosition();
+        const Vector3 residencyCamera = options.view ? options.view->position : demo.GetViewSettings().GetCamera().GetPosition();
         ReportPackagedVoxelResidency(UpdateVoxelResidency(owner, AdmitPackagedVoxelResidency(*owner), residencyCamera));
 
         // R1.5b: packaged AIR, as the Editor runs it. A scene activated after startup prepares here (startup prepared before its first
@@ -3822,7 +3776,7 @@ void Engine::Frame()
         // starts from a fresh field. The request is the Editor's BuildAirFrameRequest with production controls (running, no diagnostics),
         // built after physics publication from this frame's presented poses; Render records it after the residency uploads.
         PreparePackagedAir(*owner);
-        FollowAirScene(owner->GetRuntimeIdentity(), m_physicsSimulation.GetSessionGeneration());
+        FollowAirScene({owner->GetRuntimeIdentity(), m_physicsSimulation.GetSessionGeneration()});
 
         if(m_airConfiguration.enabled && m_renderer.IsAirFieldInitialized())
         {
@@ -3851,7 +3805,8 @@ void Engine::Frame()
 
         const auto renderStarted = std::chrono::steady_clock::now();
         m_renderer.MarkLatencyRenderSubmitStart();
-        const auto result = m_renderer.Render(demo.GetScene(), options);
+        FrameOrder::Enter(FrameOrder::Phase::Render);
+        const auto result = m_renderer.Render(demo.GetScene(), demo.GetViewSettings(), options);
         const double renderMilliseconds = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - renderStarted).count();
 
@@ -3888,6 +3843,8 @@ void Engine::Frame()
         {
             demo.GetScene().ClearChangedTransforms();
         }
+
+        FrameOrder::Enter(FrameOrder::Phase::FrameBoundary);
         return;
     }
 
@@ -4016,73 +3973,11 @@ void Engine::Frame()
             m_renderer,
             Renderer::FrameHitchRegion::EngineSwitch);
 
-        if (m_demoSceneManager.HasPendingFileSceneRequest())
+        // ECS phase 9 (9h-6): every scene change is a file request (the procedural demo switch is gone).
+        if (!ActivateRequestedFileScene())
         {
-            if (!ActivateRequestedFileScene())
-            {
-                m_window.Close();
-                return;
-            }
-        }
-        else
-        {
-            m_automaticMeshResidency = {};
-            m_automaticResidencyIntent = 0;
-
-            if (!DrainAndResolveEditorScene(m_demoSceneManager.GetActiveScene()))
-            {
-                Log::Error("GPU drain or displacement resolution failed before scene switch; requesting shutdown.");
-
-                m_window.Close();
-                return;
-            }
-
-            if (!m_renderer.ReleaseSceneResources())
-            {
-                Log::Error("Scene resource release rejected before scene switch; requesting shutdown.");
-                m_window.Close();
-                return;
-            }
-
-            m_sceneResourcesReleasedForSwitch = true;
-
-            if (!m_demoSceneManager.ApplyPendingSceneChange(m_renderer.GetDevice(), m_renderer.GetResourceUploader(),
-                                                            m_renderer.GetResourceDescriptorHeap(), m_demoVertexShader,
-                                                            m_demoPixelShader))
-            {
-                Log::Error("Failed to switch demo scene.");
-
-                m_window.Close();
-                return;
-            }
-
-            IDemoScene& switchedDemo = m_demoSceneManager.GetActiveScene();
-
-            if (!m_renderer.InitializeSceneResources(switchedDemo.GetScene(), switchedDemo.GetMaterials()))
-            {
-                Log::Error("Failed to initialize renderer resources for switched demo scene.");
-                m_window.Close();
-                return;
-            }
-
-            m_sceneResourcesReleasedForSwitch = false;
-
-            if (auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&switchedDemo))
-            {
-                if (!m_renderer.RegisterDisplacementHeightmap(*mirrorScene) ||
-                    !m_renderer.GenerateDisplacementMeshGPU(*mirrorScene, mirrorScene->GetSeedDisplacementSettings()))
-                {
-                    Log::Error("Failed to generate Mirror Test GPU displacement geometry after scene switch.");
-
-                    m_window.Close();
-                    return;
-                }
-            }
-
-            m_editor.OnSceneActivated();
-            m_renderedSceneStructureRevision = switchedDemo.GetScene().GetStructureRevision();
-
-            OnFileSceneActivated(switchStarted);
+            m_window.Close();
+            return;
         }
     }
 
@@ -4326,7 +4221,19 @@ void Engine::Frame()
         std::string error;
         bool accepted = false;
 
-        if (request->membership)
+        // ECS phase 6 (6c): a replay that only removes objects commits in place when it can.
+        if (request->membership && request->delta && !request->hierarchy &&
+            (ReplayRemovalInPlace(activeDemo, *request) || ReplayInsertionInPlace(activeDemo, *request)))
+        {
+            accepted = true;
+        }
+        else if (request->membership && request->delta && !request->hierarchy &&
+            !m_editor.BuildHierarchyReplayEdit(activeDemo, *request, error))
+        {
+            m_editor.CompleteSceneHistoryReplay(request->identity, false, error);
+            accepted = true;
+        }
+        else if (request->membership)
         {
             const auto operationID = request->identity.operationID, epoch = request->identity.epoch;
             if (!BeginEditorMembership(std::move(*request), true, error))
@@ -4384,7 +4291,28 @@ void Engine::Frame()
     {
         std::string error;
         const auto operationID = request->identity.operationID, epoch = request->identity.epoch;
-        if (!BeginEditorMembership(std::move(*request), false, error))
+        auto* duplicateOwner = dynamic_cast<FileBackedDemoScene*>(&activeDemo);
+
+        // ECS phase 6 (6f): a duplication staged as a delta is inserted in place, or built into the whole edit for the membership
+        // path.
+        if (request->delta && !request->hierarchy && duplicateOwner && !m_pendingEditorMembership &&
+            request->deltaStamp == Editor::CaptureDeltaStamp(activeDemo) &&
+            !m_pendingSceneObjectCreation && !m_pendingSceneObjectDeletion && !m_pendingSceneObjectRestoration &&
+            !m_pendingMaterialAssignment && !m_pendingEditorSceneOperation && !m_demoSceneManager.HasPendingSceneChange() &&
+            CommitInsertionInPlace(*duplicateOwner, request->delta->added, "duplication"))
+        {
+            auto selection = request->identity.selectionID ? duplicateOwner->GetObjectMetadata(*request->identity.selectionID) :
+                std::nullopt;
+            m_editor.PublishRestoredObjectSelection(*duplicateOwner, std::move(selection),
+                std::string(m_demoSceneManager.GetActiveSceneName()), false);
+            m_editor.CompleteObjectDeletionHistory(operationID, epoch, true, {});
+            m_editor.SetSceneOperationPending(false);
+        }
+        else if (request->delta && !request->hierarchy && !m_editor.BuildHierarchyReplayEdit(activeDemo, *request, error))
+        {
+            m_editor.CompleteObjectDeletionHistory(operationID, epoch, false, error);
+        }
+        else if (!BeginEditorMembership(std::move(*request), false, error))
         {
             m_editor.CompleteObjectDeletionHistory(operationID, epoch, false, error);
         }
@@ -4547,14 +4475,6 @@ void Engine::Frame()
 
     if constexpr (Renderer::IsFrameHitchDiagnosticsEnabled())
     {
-        if (auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&activeDemo))
-        {
-            if (const auto logging = mirrorScene->GetCameraPhaseLoggingMilliseconds())
-            {
-                m_renderer.RecordFrameHitchRegion(Renderer::FrameHitchRegion::CameraPhaseLogging, *logging,
-                                                  mirrorScene->GetRequestedDisplacementRevision());
-            }
-        }
     }
 
     uiProbe.reset();
@@ -4591,71 +4511,10 @@ void Engine::Frame()
             return;
         }
 
-        if (auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&activeDemo))
-        {
-            if (!m_renderer.RegisterDisplacementHeightmap(*mirrorScene) ||
-                    !m_renderer.GenerateDisplacementMeshGPU(*mirrorScene, mirrorScene->GetSeedDisplacementSettings()))
-            {
-                Log::Error("Failed to generate Mirror Test GPU displacement geometry after scene rebuild.");
-                m_window.Close();
-                return;
-            }
-        }
-
         m_renderedSceneStructureRevision = activeScene.GetStructureRevision();
     }
 
     // Apply camera-selected displacement geometry before rendering.
-
-    if (auto* mirrorScene = dynamic_cast<MirrorTestScene*>(&activeDemo))
-    {
-        Renderer::FrameHitchProbe requestProbe(
-            m_renderer,
-            Renderer::FrameHitchRegion::EngineRequest);
-
-        if (mirrorScene->HasPendingDisplacementGeometryUpdate() && mirrorScene->HasCurrentDisplacementSettings())
-        {
-            const std::uint64_t requestedRevision = mirrorScene->GetRequestedDisplacementRevision();
-
-            if (Renderer::IsAsyncDisplacementEnabled())
-            {
-                // Acknowledge first, then consider the latest dirty camera map
-                // on a subsequent frame. Intermediate revisions are never queued.
-
-                if (!displacementCompletionDelivered)
-                {
-                    const auto request = m_renderer.RequestDisplacementUpdate(*mirrorScene, requestedRevision);
-
-                    if (request == Renderer::DisplacementRequestResult::Error)
-                    {
-                        Log::Error("Failed to request Mirror Test displacement update; requesting shutdown.");
-                        m_window.Close();
-                        return;
-                    }
-
-                    // Accepted and Deferred remain unacknowledged here. Async
-                    // ownership never falls back to synchronous generation.
-                }
-            }
-
-            else
-            {
-                // Borrowed LOD view remains stable during synchronous generation.
-                const DisplacementMeshSettings settings = mirrorScene->GetCurrentDisplacementSettings();
-
-                if (!m_renderer.GenerateDisplacementMeshGPU(*mirrorScene, settings))
-                {
-                    Log::Error(
-                        "Failed to update Mirror Test GPU displacement geometry; requesting application shutdown.");
-                    m_window.Close();
-
-                    return;
-                }
-
-                mirrorScene->MarkDisplacementGeometryUpdated(requestedRevision);
-            }
-        }
-    }
 
     RendererOptions rendererOptions{};
     rendererOptions.materialPreview = m_editor.GetMaterialPreviewRequest();
@@ -4679,7 +4538,7 @@ void Engine::Frame()
     const size_t selectedObject = m_editor.GetSelectedObject();
 
     if (m_editor.GetSelectionStructureRevision() == activeScene.GetStructureRevision() &&
-        selectedObject < activeScene.GetRenderObjects().size())
+        selectedObject < activeScene.GetSlots().Count())
     {
         rendererOptions.selectedObject = selectedObject;
         rendererOptions.selectedObjects = m_editor.GetSelectedObjects();
@@ -4784,14 +4643,14 @@ void Engine::Frame()
     // camera while playing). Between frames; the Renderer records the uploads at the start of its next frame.
     {
         // R1.4b: file and archive activations alike (an archive activation reads its bake from its archive).
-        const Vector3 camera = rendererOptions.view ? rendererOptions.view->position : activeScene.GetCamera().GetPosition();
+        const Vector3 camera = rendererOptions.view ? rendererOptions.view->position : activeDemo.GetViewSettings().GetCamera().GetPosition();
         UpdateVoxelResidency(physicsScene, true, camera);
 
         // AIR.1: the air field follows the same camera; a different scene starts from a fresh field. R1.5b: keyed by the scene runtime's
         // identity, which is the residency's whenever residency runs (in the Editor, always for a scene), so the two never disagree.
         // R1.6: and by the physics session, so each Play or Physics Simulation Start and each Stop starts from a fresh field.
-        FollowAirScene(physicsScene && physicsScene->m_runtime ? physicsScene->GetRuntimeIdentity() : 0,
-            m_physicsSimulation.GetSessionGeneration());
+        FollowAirScene({physicsScene && physicsScene->m_runtime ? physicsScene->GetRuntimeIdentity() : 0,
+            m_physicsSimulation.GetSessionGeneration()});
 
         // R1.1: the simulation configuration comes from ResolveAirSimulation alone: the Editor's Play or Physics Simulation session
         // override, else the active scene's block (file or cooked), else the defaults. The Air window keeps pause, the views and Reset.
@@ -5019,7 +4878,8 @@ void Engine::Frame()
 
     // NVIDIA Reflex: simulation and Editor work end here; Render records and submits the frame next.
     m_renderer.MarkLatencyRenderSubmitStart();
-    const Renderer::FrameRenderResult renderResult = m_renderer.Render(activeScene, rendererOptions);
+    FrameOrder::Enter(FrameOrder::Phase::Render);
+    const Renderer::FrameRenderResult renderResult = m_renderer.Render(activeScene, activeDemo.GetViewSettings(), rendererOptions);
     renderProbe.reset();
     NoteStartupFrame(renderResult);
 
@@ -5074,6 +4934,7 @@ void Engine::Frame()
 
     // Only a successfully rendered frame advances authored/presentation history.
     activeScene.ClearChangedTransforms();
+    FrameOrder::Enter(FrameOrder::Phase::FrameBoundary);
 }
 
 void Engine::Shutdown()
@@ -5929,7 +5790,7 @@ bool Engine::ExecuteSceneObjectDeletion()
         {
             const auto selectedIndex = m_editor.GetSelectedObject();
 
-            if(selectedIndex < owner->GetScene().GetRenderObjects().size() &&
+            if(selectedIndex < owner->GetScene().GetSlots().Count() &&
                 m_editor.GetSelectionStructureRevision() == owner->GetScene().GetStructureRevision())
             {
                 const auto selected = owner->GetObjectMetadata(selectedIndex, &result.error);
@@ -6124,14 +5985,15 @@ bool Engine::RequestSceneObjectRestoration(const SceneObjectDocument& object, si
         return false;
     }
 
-    if(insertionIndex > owner->GetScene().GetRenderObjects().size() ||
+    if(insertionIndex > owner->GetScene().GetSlots().Count() ||
         owner->m_runtime->GetObjectMapping().idToRuntimeIndex.contains(object.id))
     {
         error = "Object restoration requires an unused persistent ID and a valid document insertion index.";
         return false;
     }
 
-    SceneDocument validation = owner->m_runtime->GetFileScene().GetDocument();
+    // 8i: the settings header and the one object (no copy of the scene's objects).
+    SceneDocument validation = *owner->m_runtime->GetSceneSettings();
     validation.objects = {object};
 
     if(!ValidateSceneDocument(validation, &error))
@@ -6207,7 +6069,7 @@ bool Engine::ExecuteSceneObjectRestoration()
 
         const auto index = m_editor.GetSelectedObject();
 
-        if(index >= owner->GetScene().GetRenderObjects().size())
+        if(index >= owner->GetScene().GetSlots().Count())
         {
             return true;
         }
@@ -6448,7 +6310,7 @@ void Engine::RequestDiagnosticMeshResidency()
     try
     {
         const auto selectedIndex = m_editor.GetSelectedObject();
-        const auto& objects = scene->GetScene().GetRenderObjects();
+        const auto& objects = scene->GetScene().GetSlots();
 
         if (selectedIndex >= objects.size())
         {
@@ -6561,6 +6423,8 @@ void Engine::ProcessMeshResidencyDiagnostics()
     }
 #endif
 
+    AdvanceLevelLoads();
+    AdvanceSpawnResidency();
     AdvanceAutomaticMeshResidency();
     AdvanceDiagnosticMeshPreparation();
 
@@ -6655,7 +6519,7 @@ void Engine::AdvanceDiagnosticMeshPreparation()
             current->runtimeIndex != saved.runtimeIndex || current->structureRevision != saved.structureRevision ||
             current->meshReference != saved.meshReference || current->bindingRevision != saved.bindingRevision ||
             current->materialReference != saved.materialReference || current->materialSlotBindings != saved.materialSlotBindings ||
-            current->GetMeshResidency(scene->GetScene().GetRenderObjects()[current->runtimeIndex]) != SceneMeshResidency::Pending)
+            current->GetMeshResidency(scene->GetScene().GetSlots()[current->runtimeIndex]) != SceneMeshResidency::Pending)
         {
             RejectMeshResidencyRequest("Asynchronous mesh preparation canceled: object identity or authored bindings changed. " + error,
                 MeshResidencyPublication::Status::Stale);
@@ -6990,20 +6854,15 @@ void Engine::OnFileSceneActivated(std::chrono::steady_clock::time_point started)
     }
     scene->m_assets.BeginTextureStreaming();
 
-    size_t authored = 0;
+    // ECS phase 7 (7g): the MeshRenderer entities.
+    std::vector<FileSceneRuntime::MeshObject> meshes;
+    scene->m_runtime->CollectMeshObjects(meshes);
+    const size_t authored = meshes.size();
 
-    for (const auto& object : scene->m_runtime->GetFileScene().GetDocument().objects)
-    {
-        if (!object.meshReference.empty())
-        {
-            ++authored;
-        }
-    }
-
-    const auto& objects = scene->GetScene().GetRenderObjects();
+    const auto& objects = scene->GetScene().GetSlots();
     const auto resident = static_cast<size_t>(std::count_if(objects.begin(), objects.end(), [](const auto& object)
     {
-        return object.mesh != nullptr;
+        return object.GetMesh() != nullptr;
     }));
 
     const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -7024,7 +6883,9 @@ void Engine::StartAutomaticMeshResidency()
 {
     const auto* scene = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
 
-    if (!scene || scene->IsArchiveActivation() || !scene->IsMetadataOnlyActivation())
+    // ECS phase 9 (9d-4): or a session whose Local Levels load at run time (EnsureLevelMeshResidency).
+    if (!scene || scene->IsArchiveActivation() ||
+        (!scene->IsMetadataOnlyActivation() && scene->GetRuntimeIdentity() != m_levelResidencyRuntime))
     {
         return;
     }
@@ -7037,27 +6898,21 @@ void Engine::StartAutomaticMeshResidency()
 
     scheduler.activated = std::chrono::steady_clock::now();
     scheduler.retryAfter = scheduler.activated;
-    const auto& objects = scene->m_runtime->GetFileScene().GetDocument().objects;
-    const auto& mapping = scene->m_runtime->GetObjectMapping();
-    const auto& runtime = scene->GetScene().GetRenderObjects();
+    const auto& runtime = scene->GetScene().GetSlots();
+    // ECS phase 7 (7g): the MeshRenderer entities.
+    std::vector<FileSceneRuntime::MeshObject> meshes;
+    scene->m_runtime->CollectMeshObjects(meshes);
 
-    for (const auto& object : objects)
+    for (const auto& object : meshes)
     {
-        if (object.meshReference.empty())
-        {
-            continue;
-        }
-
-        const auto found = mapping.idToRuntimeIndex.find(object.id);
-
-        if (found == mapping.idToRuntimeIndex.end() || found->second >= runtime.size())
+        if (!object.slot || *object.slot >= runtime.size())
         {
             scheduler.enabled = false;
             Log::Warning("Automatic mesh residency discovery rejected an inconsistent committed object mapping.");
             return;
         }
 
-        if (runtime[found->second].mesh)
+        if (runtime[*object.slot].GetMesh())
         {
             ++scheduler.initiallyResident;
         }
@@ -7291,36 +7146,39 @@ std::optional<std::string> Engine::DescribeAcousticGeometryReadiness(const FileB
 
     const FileSceneRuntime& runtime = *scene.m_runtime;
     const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
-    const auto& renderObjects = runtime.GetScene().GetRenderObjects();
+    const auto& renderObjects = runtime.GetScene().GetSlots();
     // Residency for this scene, not one left over from a replaced runtime.
     const bool residencyRunning = m_automaticMeshResidency.enabled && m_automaticMeshResidency.runtimeIdentity == scene.GetRuntimeIdentity();
     std::size_t required = 0;
     std::size_t loading = 0;
     std::optional<std::string> failure;
 
-    for(const SceneObjectDocument& object : runtime.GetFileScene().GetDocument().objects)
+    // ECS phase 7 (7g): the MeshRenderer entities with Acoustics.
+    std::vector<FileSceneRuntime::MeshObject> meshes;
+    runtime.CollectMeshObjects(meshes);
+
+    for(const FileSceneRuntime::MeshObject& object : meshes)
     {
         // Objects without Acoustics, or with no mesh, contribute no geometry and need none.
-        if(!object.acoustics || !object.acoustics->enabled || object.meshReference.empty())
+        if(!object.acoustics || !object.acoustics->enabled)
         {
             continue;
         }
 
         ++required;
         const std::string name = "'" + (object.name.empty() ? object.id : object.name) + "'";
-        const auto found = mapping.find(object.id);
 
-        if(found == mapping.end() || found->second >= renderObjects.size())
+        if(!object.slot || *object.slot >= renderObjects.size())
         {
             failure = failure.value_or("The acoustic mesh of " + name + " is not part of the loaded scene.");
             continue;
         }
 
-        const RenderObject& renderObject = renderObjects[found->second];
+        const RenderSlotRow renderObject = renderObjects[*object.slot];
 
-        if(renderObject.mesh)
+        if(renderObject.GetMesh())
         {
-            if(!scene.GetMeshGeometry(*renderObject.mesh))
+            if(!scene.GetMeshGeometry(*renderObject.GetMesh()))
             {
                 failure = failure.value_or("The acoustic mesh of " + name + " has no geometry to bake from.");
             }
@@ -7555,13 +7413,13 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
     }
 
     // Keep the worker busy: look ahead for further distinct meshes that need an import.
-    const auto& objects = scene.GetScene().GetRenderObjects();
+    const auto& objects = scene.GetScene().GetSlots();
     const auto end = (std::min)(objects.size(), m_automaticMeshResidency.cursor + MeshImportPrefetchLookAhead);
 
     for (size_t index = m_automaticMeshResidency.cursor + 1; index < end && m_meshImportPrefetch.size() < MaxMeshImportPrefetch;
         ++index)
     {
-        if (objects[index].mesh)
+        if (objects[index].GetMesh())
         {
             continue;
         }
@@ -7813,6 +7671,382 @@ void Engine::ReportAutomaticResidencyGate(const char* reason)
     }
 }
 
+void Engine::PruneSpawnResidency(FileSceneRuntime& runtime)
+{
+    // Drawn spawns leave the list (and are counted); released or reused slots too.
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint64_t frame = m_renderer.GetFrameSerial();
+    runtime.PruneRuntimeSlotsAwaitingMesh([&](const FileSceneRuntime::RuntimeSlotAwaitingMesh& entry)
+    {
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::SpawnsDrawn, 1);
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::SpawnToDrawnNs, static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - entry.since).count()));
+        StreamingTelemetry::Add(StreamingTelemetry::Metric::SpawnToDrawnFrames, frame - entry.sinceFrame);
+    });
+}
+
+void Engine::AdvanceSpawnPrerequisites(FileBackedDemoScene& scene, bool idle)
+{
+    FileSceneRuntime& runtime = *scene.m_runtime;
+    auto& awaiting = runtime.GetRuntimeSlotsAwaitingMesh();
+    const auto unavailable = [&](const std::string& reference)
+    {
+        return std::ranges::find(m_spawnUnavailableReferences, reference) != m_spawnUnavailableReferences.end();
+    };
+    const auto giveUp = [&](const std::string& reference, const std::string& why)
+    {
+        if(!unavailable(reference))
+        {
+            Log::Warning("Spawned entities using " + reference + " stay undrawn: " + why);
+            m_spawnUnavailableReferences.push_back(reference);
+        }
+    };
+
+    // 1. Mesh imports: the prefetch polls every frame and integrates at the idle boundary only (no candidate sees the catalog
+    // change); a reference the prefetch could not import is given up.
+    PollMeshImportPrefetch(scene);
+
+    if(idle)
+    {
+        IntegrateMeshImportPrefetch(scene);
+    }
+
+    for(const std::string& failed : m_meshImportPrefetchFailed)
+    {
+        for(const auto& entry : awaiting)
+        {
+            if(const auto metadata = runtime.GetRuntimeSlotMetadata(entry.slot); metadata && metadata->meshReference == failed)
+            {
+                giveUp(failed, "the mesh import failed");
+            }
+        }
+    }
+
+    std::string nextMaterial;
+
+    for(auto& entry : awaiting)
+    {
+        const auto metadata = runtime.GetRuntimeSlotMetadata(entry.slot);
+
+        if(!metadata || metadata->entity != entry.entity)
+        {
+            continue;
+        }
+
+        if(unavailable(metadata->meshReference))
+        {
+            entry.attempts = 3;
+            continue;
+        }
+
+        if(!scene.m_assets.FindRetainedMesh(metadata->meshReference) &&
+            FileSceneAssetCatalog::ClassifyMeshReference(metadata->meshReference) ==
+                FileSceneAssetCatalog::MeshReferenceKind::RegisteredAsset)
+        {
+            PrefetchMeshImports(scene, *metadata);
+        }
+
+        if(entry.bound)
+        {
+            continue;
+        }
+
+        // 2. Materials: the first one not admitted yet is the next admission; with every one admitted the slot is bound.
+        std::vector<std::string> references{metadata->materialReference};
+
+        for(const auto& [slotID, reference] : metadata->materialSlotBindings)
+        {
+            references.push_back(reference);
+        }
+
+        std::string missing;
+
+        for(const std::string& reference : references)
+        {
+            if(!reference.empty() && !scene.m_assets.FindPublishedMaterial(reference, m_renderer) && missing.empty())
+            {
+                missing = reference;
+            }
+        }
+
+        if(!missing.empty() && unavailable(missing))
+        {
+            entry.attempts = 3;
+        }
+        else if(!missing.empty())
+        {
+            nextMaterial = nextMaterial.empty() ? missing : nextMaterial;
+        }
+        else
+        {
+            std::string error;
+
+            if(!runtime.PresentRuntimeSlotPending(entry.slot, scene.m_assets, error) && ++entry.attempts == 3)
+            {
+                Log::Warning("Spawned entity in render slot " + std::to_string(entry.slot) + " could not be bound: " + error);
+            }
+        }
+    }
+
+    // 3. One material admission at a time, through the incremental admission path (not while an Editor material operation owns
+    // the preparation service).
+    if(!m_spawnMaterialAdmission && !nextMaterial.empty() && !m_pendingViewportMaterialBinding && !m_pendingIncrementalMaterial &&
+        !m_pendingMaterialAssignment)
+    {
+        const auto asset = AssetID::ParseReference(nextMaterial);
+
+        if(!asset)
+        {
+            giveUp(nextMaterial, "not a registered material");
+            return;
+        }
+
+        m_spawnMaterialAdmission = SpawnMaterialAdmission{nextMaterial, *asset};
+    }
+
+    if(!m_spawnMaterialAdmission)
+    {
+        return;
+    }
+
+    using Preparation = ProjectMaterialPreparationService::Status;
+    using Admission = MaterialAdmissionStatus;
+    auto& admission = *m_spawnMaterialAdmission;
+    const ProjectPaths& paths = GetActiveProject().GetPaths();
+    std::string error;
+    const auto finish = [&](bool failed, const std::string& why)
+    {
+        if(admission.admissionStarted)
+        {
+            m_renderer.CancelMaterialAdmission();
+        }
+
+        if(m_materialPreparation && admission.ticket)
+        {
+            m_materialPreparation->Cancel(admission.ticket);
+        }
+
+        if(failed)
+        {
+            giveUp(admission.reference, why);
+        }
+
+        m_spawnMaterialAdmission.reset();
+    };
+
+    if(++admission.frames > 1200)
+    {
+        finish(true, "the material admission did not finish");
+        return;
+    }
+
+    if(!m_materialPreparation)
+    {
+        m_materialPreparation = std::make_unique<ProjectMaterialPreparationService>(m_texturePreparation);
+    }
+
+    if(!admission.ticket)
+    {
+        const auto status = m_materialPreparation->Request(paths, m_projectAssetRegistry, admission.material,
+            scene.GetRuntimeIdentity(), admission.ticket, error);
+
+        if(status != Preparation::Pending && status != Preparation::Retry)
+        {
+            finish(true, error);
+        }
+
+        return;
+    }
+
+    if(!admission.candidate)
+    {
+        auto result = m_materialPreparation->Poll(admission.ticket, paths, m_projectAssetRegistry, scene.GetRuntimeIdentity());
+
+        if(result.status == Preparation::Ready)
+        {
+            admission.candidate = std::move(result.candidate);
+        }
+        else if(result.status != Preparation::Pending && result.status != Preparation::Retry)
+        {
+            finish(true, result.message);
+        }
+
+        return;
+    }
+
+    admission.admissionStarted = true;
+    const auto result = m_renderer.AdvanceMaterialAdmission(*m_materialPreparation, admission.candidate, scene.m_assets, paths,
+        m_projectAssetRegistry, runtime);
+
+    if(result.status == Admission::Ready)
+    {
+        finish(false, {});
+    }
+    else if(result.status == Admission::Stale)
+    {
+        // Another table publication superseded this one's table generation: stage it again.
+        m_renderer.CancelMaterialAdmission();
+        admission.admissionStarted = false;
+    }
+    else if(result.status != Admission::Pending && result.status != Admission::Retry)
+    {
+        finish(true, result.message);
+    }
+}
+
+void Engine::AdvanceSpawnResidency()
+{
+    auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!scene || !scene->m_runtime)
+    {
+        m_spawnResidencyOutstanding = false;
+        m_spawnResidencyBatch.clear();
+        return;
+    }
+
+    FileSceneRuntime& runtime = *scene->m_runtime;
+    runtime.m_runtimeSlotFrame = m_renderer.GetFrameSerial();
+
+    // A new scene session starts with no given-up references and no admission of the previous session's.
+    if(scene->GetRuntimeIdentity() != m_spawnResidencyRuntime)
+    {
+        m_spawnResidencyRuntime = scene->GetRuntimeIdentity();
+        m_spawnUnavailableReferences.clear();
+
+        if(m_spawnMaterialAdmission)
+        {
+            if(m_spawnMaterialAdmission->admissionStarted)
+            {
+                m_renderer.CancelMaterialAdmission();
+            }
+
+            if(m_materialPreparation && m_spawnMaterialAdmission->ticket)
+            {
+                m_materialPreparation->Cancel(m_spawnMaterialAdmission->ticket);
+            }
+
+            m_spawnMaterialAdmission.reset();
+        }
+    }
+
+    PruneSpawnResidency(runtime);
+    auto& awaiting = runtime.GetRuntimeSlotsAwaitingMesh();
+
+    // The previous spawn batch has finished (published, or rejected and canceled): the slots it did not draw count an attempt.
+    if(m_spawnResidencyOutstanding && !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate())
+    {
+        m_spawnResidencyOutstanding = false;
+
+        for(auto& entry : awaiting)
+        {
+            const bool inBatch = std::ranges::find(m_spawnResidencyBatch, std::make_pair(entry.slot, entry.entity)) !=
+                m_spawnResidencyBatch.end();
+
+            if(inBatch && ++entry.attempts == 3)
+            {
+                Log::Warning("Spawned entity in render slot " + std::to_string(entry.slot) +
+                    " was not drawn after three residency publications; it stays undrawn.");
+            }
+        }
+
+        m_spawnResidencyBatch.clear();
+    }
+
+    const bool idle = !m_spawnResidencyOutstanding && !m_pendingEditorMembership && !m_diagnosticCPUPreparation &&
+        !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate() && !m_pendingEditorSceneOperation &&
+        !m_pendingMaterialAssignment && !m_pendingIncrementalMaterial && !m_demoSceneManager.HasPendingSceneChange() &&
+        !runtime.HasStagedMeshResidency() && MeshResidencyPublication::CanPrepareGeometry(m_renderer, runtime);
+
+    if(!awaiting.empty())
+    {
+        AdvanceSpawnPrerequisites(*scene, idle);
+    }
+
+    if(awaiting.empty() || !idle)
+    {
+        return;
+    }
+
+    // Fairness (coordinator): with authored residency waiting, spawns take at most every other publication.
+    const bool authoredWaiting = m_automaticMeshResidency.enabled && !m_automaticMeshResidency.settled;
+
+    if(authoredWaiting && m_spawnResidencyTookLast)
+    {
+        m_spawnResidencyTookLast = false;
+        ++m_spawnResidencyYields;
+        return;
+    }
+
+    std::vector<FileSceneRuntime::MeshResidencyRequest> batch;
+    std::vector<std::pair<RenderObjectID, Ecs::Entity>> members;
+    {
+        const FileSceneAssetCatalog::ValidationPass validationPass(scene->m_assets);
+
+        for(const auto& entry : awaiting)
+        {
+            if(!entry.bound || entry.attempts >= 3 || batch.size() >= FileSceneRuntime::MaxMeshResidencyBatch)
+            {
+                continue;
+            }
+
+            std::string error;
+            const auto selection = runtime.GetRuntimeSlotMetadata(entry.slot, &error);
+
+            if(!selection || selection->entity != entry.entity)
+            {
+                continue;
+            }
+
+            // 9c-4: resident meshes only (9c-5 brings the others in).
+            Mesh* retained = scene->m_assets.FindRetainedMesh(selection->meshReference);
+            const auto candidate = retained ?
+                scene->m_assets.DescribeMeshResidencyCandidate(selection->meshReference, *retained, &error) : std::nullopt;
+
+            if(!candidate)
+            {
+                continue;
+            }
+
+            batch.push_back({*selection, *candidate});
+            members.emplace_back(entry.slot, entry.entity);
+        }
+    }
+
+    if(batch.empty())
+    {
+        return;
+    }
+
+    std::string error;
+    std::string failedObjectID;
+    m_diagnosticMeshToken = runtime.PrepareMeshResidencyBatch(batch, scene->m_assets, &error, &failedObjectID);
+
+    if(!m_diagnosticMeshToken)
+    {
+        // A batch entry is refused (its slot counts an attempt); the rest retry next frame.
+        for(auto& entry : awaiting)
+        {
+            const auto metadata = runtime.GetRuntimeSlotMetadata(entry.slot);
+
+            if(metadata && metadata->entity == entry.entity && metadata->objectID == failedObjectID)
+            {
+                ++entry.attempts;
+            }
+        }
+
+        Log::Warning("Spawn residency batch refused: " + error);
+        return;
+    }
+
+    m_diagnosticRendererLifetime = m_renderer.GetMaterialTableIdentity();
+    m_diagnosticMeshReadiness.reset();
+    m_spawnResidencyOutstanding = true;
+    m_spawnResidencyTookLast = true;
+    m_spawnResidencyBatch = std::move(members);
+    StreamingTelemetry::Add(StreamingTelemetry::Metric::SpawnResidencyBatches, 1);
+}
+
 void Engine::AdvanceAutomaticMeshResidency()
 {
     const StreamingTelemetry::Scope streamingTiming(StreamingTelemetry::Metric::ResidencyAdvanceNs);
@@ -7826,7 +8060,8 @@ void Engine::AdvanceAutomaticMeshResidency()
 
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
 
-    if (!scene || !scene->IsMetadataOnlyActivation() || scene->GetRuntimeIdentity() != scheduler.runtimeIdentity)
+    if (!scene || (!scene->IsMetadataOnlyActivation() && scene->GetRuntimeIdentity() != m_levelResidencyRuntime) ||
+        scene->GetRuntimeIdentity() != scheduler.runtimeIdentity)
     {
         scheduler = {};
         return;
@@ -7870,7 +8105,7 @@ void Engine::AdvanceAutomaticMeshResidency()
     // S0.4: completed import prefetches become catalog-retained here, while no residency transaction is outstanding.
     IntegrateMeshImportPrefetch(*scene);
 
-    const auto& objects = scene->GetScene().GetRenderObjects();
+    const auto& objects = scene->GetScene().GetSlots();
     const auto revision = scene->GetScene().GetStructureRevision();
 
     if (revision != scheduler.structureRevision)
@@ -7879,11 +8114,9 @@ void Engine::AdvanceAutomaticMeshResidency()
         scheduler.settled = false;
         scheduler.structureRevision = revision;
         scheduler.failures.clear();
-        const auto& authored = scene->m_runtime->GetFileScene().GetDocument().objects;
-        scheduler.eligible = std::count_if(authored.begin(), authored.end(), [](const auto& object)
-        {
-            return !object.meshReference.empty();
-        });
+        std::vector<FileSceneRuntime::MeshObject> meshes;
+        scene->m_runtime->CollectMeshObjects(meshes);
+        scheduler.eligible = meshes.size();
     }
 
     // Settled with no recorded failure, every object with a mesh reference is resident. Only a structure change (handled above),
@@ -7939,7 +8172,10 @@ void Engine::AdvanceAutomaticMeshResidency()
     {
         const auto index = scheduler.cursor;
 
-        if (objects[index].mesh)
+        // ECS phase 6: a deleted object's slot (tombstoned or free) presents nothing to make resident. ECS phase 9 (9c-3): nor
+        // does a runtime slot for this scan (it has no authored metadata; a spawn requests its own residency, keyed by its slot):
+        // without the skip, a mesh-less runtime slot in the scan window would stall the scan as "metadata unavailable".
+        if (objects[index].GetMesh() || !scene->GetScene().IsSlotLive(index) || scene->GetScene().IsRuntimeSlot(index))
         {
             ++scheduler.cursor;
             continue;
@@ -8261,7 +8497,7 @@ bool Engine::StartBuildGame(BuildGame::Settings settings, std::string& error, bo
 
     SceneDocument document;
 
-    if(!LoadSceneDocument(startup.path, document, &error) || !ValidateSceneKindOpenable(document, &error))
+    if(!LoadSceneDocument(startup.path, document, &error))
     {
         error = "Cannot read the startup scene " + startupName + ": " + error;
         return false;
@@ -8273,13 +8509,91 @@ bool Engine::StartBuildGame(BuildGame::Settings settings, std::string& error, bo
         return false;
     }
 
-    Log::Info("Build Game startup scene: " + startupName +
-        (startup.configured ? " (configured in the project manifest)." : " (active saved scene fallback)."));
-    CookEffectiveEnvironment(document);
+    // ECS phase 9 (9g-4): a World startup scene packages the World and every Local Level, from their saved files. A member Local
+    // Level open on its own with unsaved edits is saved first when the user chose to save (as the startup scene itself is above),
+    // otherwise the build is refused; an open World's own documents were handled above (Save = Save All).
+    std::vector<BuildGame::LevelSource> locals;
+    std::optional<SceneDocument> composite;
+
+    if(document.kind == SceneKind::World)
+    {
+        auto* active = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+        if(active && active != startup.activeOwner && !active->IsArchiveActivation() && !active->GetCompositeWorld() &&
+            !active->IsUnsaved())
+        {
+            const auto member = std::ranges::find_if(document.members, [&](const SceneMembership& candidate)
+            {
+                const auto id = AssetID::Parse(candidate.level);
+                const auto* record = id ? m_projectAssetRegistry.Find(*id) : nullptr;
+                return record && ProjectAssetRegistry::PathsEqual(GetActiveProject().GetRoot() / record->relativePath,
+                    active->GetScenePath());
+            });
+            bool dirty = false;
+
+            if(member != document.members.end())
+            {
+                if(!active->CheckUnsavedChanges(dirty, &error))
+                {
+                    return false;
+                }
+
+                if(dirty && !saveStartupScene)
+                {
+                    if(startupSceneUnsaved)
+                    {
+                        *startupSceneUnsaved = true;
+                    }
+
+                    error = "The open Local Level " + ProjectPathText(active->GetScenePath()) + " of the startup World " + startupName +
+                        " has unsaved changes. Save it, or choose Save Scene and Build; unsaved edits are never packaged.";
+                    return false;
+                }
+
+                if(dirty && SaveEditorScene(*active, false) != SceneSaveResult::Saved)
+                {
+                    error = m_sceneOperationError.empty() ? "Saving the open Local Level was canceled; the build did not start." :
+                        "Saving the open Local Level failed; the build did not start: " + m_sceneOperationError;
+                    return false;
+                }
+            }
+        }
+
+        CompositeWorld world;
+
+        if(!ProjectCompositeWorld::Load(GetActiveProject().GetPaths(), m_projectAssetRegistry, startup.path, world, error))
+        {
+            error = "The startup World " + startupName + " cannot be packaged: " + error;
+            return false;
+        }
+
+        for(std::size_t index = 0; index < world.localSources.size(); ++index)
+        {
+            const CompositeWorldSource& source = world.localSources[index];
+            locals.push_back({*AssetID::Parse(document.members[index].level), source.document, source.relativePath});
+        }
+
+        document = world.worldSource.document;
+        composite = std::move(world.document);
+        Log::Info("Build Game startup World: " + startupName + " with " + std::to_string(locals.size()) + " Local Level(s)" +
+            (startup.configured ? " (configured in the project manifest)." : " (active saved scene fallback)."));
+    }
+    else
+    {
+        if(!ValidateSceneKindOpenable(document, &error))
+        {
+            error = "Cannot read the startup scene " + startupName + ": " + error;
+            return false;
+        }
+
+        Log::Info("Build Game startup scene: " + startupName +
+            (startup.configured ? " (configured in the project manifest)." : " (active saved scene fallback)."));
+        CookEffectiveEnvironment(document);
+    }
 
     BuildGame::Request request{std::move(settings), std::move(document), m_projectAssetRegistry,
         GetActiveProject().GetRoot(), WindowsWindow::GetExecutableDirectory() / "assets" / "Shaders",
-        EditorDistributionPaths::RuntimeDirectory(), std::move(projectSettings)};
+        EditorDistributionPaths::RuntimeDirectory(), std::move(projectSettings), std::move(locals), std::move(composite)};
     Log::Info("Build Game rendering settings: " +
         std::string(ToSerializedName(request.projectSettings.rendering.lightingMode)) + " lighting, " +
         std::string(ToSerializedName(request.projectSettings.rendering.toneMapper)) + " tonemapper (saved Project Settings).");
@@ -8362,7 +8676,7 @@ std::optional<EditorColliderOverlay> Engine::CaptureEditorColliderOverlayForFram
         }
     }
 
-    if(capturedOverlay.scene == nullptr)
+    if(capturedOverlay.scene == 0)
     {
         return std::nullopt;
     }
@@ -8390,7 +8704,7 @@ std::shared_ptr<const SceneLightingSnapshot> Engine::CaptureSharedSceneLightingF
         // No partial list: publish no component Lights and no legacy sun, so a rejected capture
         // can never double-illuminate or silently fall back. Revision 0: never reused.
         auto empty = std::make_shared<SceneLightingSnapshot>();
-        empty->lightingSettings = runtime.GetScene().GetLightingSettings();
+        empty->lightingSettings = runtime.GetViewSettings().GetLightingSettings();
         snapshot = std::move(empty);
 
         if(error != m_lightingCaptureError)

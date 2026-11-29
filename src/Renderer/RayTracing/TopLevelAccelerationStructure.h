@@ -27,6 +27,10 @@ class BottomLevelAccelerationStructure;
 
 class TopLevelAccelerationStructure
 {
+#if defined(ENGINE_HAS_VERIFICATION)
+    // ECS phase 9 (9c-2): reads the recorded instance descriptors back.
+    friend class ResidencyBatchVerification;
+#endif
     public:
     TopLevelAccelerationStructure() = default;
 
@@ -41,17 +45,40 @@ class TopLevelAccelerationStructure
     bool Update(
         ID3D12GraphicsCommandList4* commandList,
         unsigned int frameIndex,
-        const std::vector<RayTracingInstanceDescription>& instances,
+        const ChunkedTable<RayTracingInstanceDescription>& instances,
         const std::vector<std::size_t>& changedInstanceIndices,
         const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures);
 
     bool RefreshBLASReferences(
         ID3D12GraphicsCommandList4* commandList,
         unsigned int frameIndex,
-        const std::vector<RayTracingInstanceDescription>& instances,
+        const ChunkedTable<RayTracingInstanceDescription>& instances,
         const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures);
 
     void Shutdown();
+
+    // ECS phase 9 (9b-3): takes over `other`'s built TLAS (resources, instance descriptions, identities, the refit count),
+    // leaving `other` empty, as after Shutdown. A membership adoption that keeps the live TLAS moves it into the new snapshot;
+    // the retired snapshot then owns no TLAS resource. Requires this TLAS to be empty.
+    void TakeFrom(TopLevelAccelerationStructure& other) noexcept;
+
+    // Instances whose BLAS changed in updates since the last build (refits of placeholder <-> mesh instances degrade the BVH;
+    // the membership rebuilds above a fraction of the instance count).
+    std::size_t GetRefitBLASChanges() const noexcept
+    {
+        return m_refitBLASChanges;
+    }
+
+    std::size_t GetInstanceCount() const noexcept
+    {
+        return m_instanceCount;
+    }
+
+    // ECS phase 9 (9b-3): the BLAS instances with bottomLevelIndex PlaceholderBottomLevel reference (set before a build).
+    void SetPlaceholder(const BottomLevelAccelerationStructure* placeholder) noexcept
+    {
+        m_placeholder = placeholder;
+    }
 
     D3D12_GPU_VIRTUAL_ADDRESS GetGPUAddress() const;
 
@@ -68,6 +95,18 @@ class TopLevelAccelerationStructure
     uint64_t GetGeometryIdentity() const
     {
         return m_geometryIdentity;
+    }
+
+    // ECS phase 9 (9b-2): the last Update's geometry change: the InstanceIDs (render slots) whose BLAS, instance ID, mask or
+    // flags changed (both IDs when the ID itself changed), and the geometry identity the update started from (0: none).
+    const std::vector<std::uint32_t>& GetLastUpdateGeometryChanges() const noexcept
+    {
+        return m_lastGeometryChanges;
+    }
+
+    uint64_t GetLastUpdateSourceGeometry() const noexcept
+    {
+        return m_lastUpdateSourceGeometry;
     }
 
     // Instance-upload slot of the last successful recording, or UINT_MAX.
@@ -100,4 +139,20 @@ class TopLevelAccelerationStructure
     uint64_t m_recordingIdentity = 0;
     uint64_t m_geometryIdentity = 0;
     unsigned int m_recordingSlot = UINT_MAX;
+    std::vector<std::uint32_t> m_lastGeometryChanges;
+    uint64_t m_lastUpdateSourceGeometry = 0;
+    const BottomLevelAccelerationStructure* m_placeholder = nullptr;
+    std::size_t m_refitBLASChanges = 0;
+
+    // The BLAS an instance references: its registry entry, or the placeholder.
+    const BottomLevelAccelerationStructure* ResolveBottomLevel(const RayTracingInstanceDescription& instance,
+        const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures) const noexcept
+    {
+        if (instance.IsPlaceholder())
+        {
+            return m_placeholder;
+        }
+
+        return instance.bottomLevelIndex < bottomLevelStructures.size() ? bottomLevelStructures[instance.bottomLevelIndex] : nullptr;
+    }
 };

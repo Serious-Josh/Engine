@@ -368,7 +368,10 @@ struct ReSTIRPTConstants
     // centre xyz and radius w; FrameLighting.h DetectLightingDiscontinuities). Temporal reuse is refused at surfaces inside
     // them this frame (RestirPtFindTemporalNeighbor); more regions than fit become a global drop.
     std::uint32_t discontinuityCount = 0;
-    std::uint32_t discontinuityPadding[3]{};
+    // ECS phase 9 (9b-2): words of the geometry-change bits (t3, one bit per render slot whose ray-traced geometry changed
+    // since the history frame); 0: none this frame. Temporal reuse is refused for a pair reconnecting at such a slot.
+    std::uint32_t geometryChangedWords = 0;
+    std::uint32_t discontinuityPadding[2]{};
     float discontinuityRegions[ReSTIRPTMaxDiscontinuityRegions][4]{};
 
     // The SHARC radiance cache at x3 (read only by kernels compiled with RESTIR_PT_SHARC): this frame's NVIDIA SHARC buffers
@@ -632,7 +635,9 @@ class ReSTIRPTPass
     }
 
     // M5.5 Stage 1: this recording's TLAS instances and geometry identity, committed and abandoned with its history.
-    void SetPendingScene(const std::vector<RayTracingInstanceDescription>& instances, std::uint64_t geometryIdentity);
+    // ECS phase 9 (9b-3): `placeholder` is the BLAS of the instances' placeholder entries (PlaceholderBottomLevel).
+    void SetPendingScene(const ChunkedTable<RayTracingInstanceDescription>& instances, std::uint64_t geometryIdentity,
+        const BottomLevelAccelerationStructure* placeholder);
     // The history scene for this frame: a TLAS of the committed frame's instances over the current BLASes, rebuilt in this
     // frame slot's own TLAS (the slot's previous use is fence-complete when the frame index is acquired). Valid only while
     // the committed frame's geometry identity equals the current one (history is invalid otherwise). Returns its SRV
@@ -907,9 +912,11 @@ class ReSTIRPTPass
     bool m_pending = false;
     // M5.5 Stage 1: the pending and committed frames' TLAS instances and geometry identities, and one history TLAS per
     // frame slot (with its SRV descriptor).
-    std::vector<RayTracingInstanceDescription> m_pendingSceneInstances;
-    std::vector<RayTracingInstanceDescription> m_committedSceneInstances;
+    // ECS phase 9 (9e-0): copy-on-write (copying the scene's instances shares their chunks).
+    ChunkedTable<RayTracingInstanceDescription> m_pendingSceneInstances;
+    ChunkedTable<RayTracingInstanceDescription> m_committedSceneInstances;
     std::uint64_t m_pendingSceneIdentity = 0;
+    const BottomLevelAccelerationStructure* m_historyScenePlaceholder = nullptr;
     std::uint64_t m_committedSceneIdentity = 0;
     struct HistoryScene
     {

@@ -23,6 +23,8 @@ namespace CookedSurface
         EngineAssetPak::Type type;
         std::uint64_t generation;
         std::vector<std::byte> bytes;
+        // ECS phase 9 (9g-4, F11): the pak entry's payload version (the entry's format version, not its generation).
+        std::uint32_t payloadVersion = 1;
     };
     std::array<std::optional<std::string>,7> References(const MaterialAssetData&);
     ProjectTextureInterpretation Interpretation(size_t slot);

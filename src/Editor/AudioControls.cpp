@@ -100,23 +100,6 @@ void Editor::ValidateAudioManagementPopup(IDemoScene& scene)
     }
 }
 
-size_t Editor::AudioEditPayloadBytes(const AudioComponentsEdit& edit)
-{
-    const auto pathBytes = [](const std::filesystem::path& path)
-    {
-        return path.native().capacity() * sizeof(std::filesystem::path::value_type);
-    };
-
-    const auto sourceBytes = [](const AudioComponentState& state)
-    {
-        return state.source ? state.source->eventGuid.capacity() + state.source->eventPath.capacity() : 0;
-    };
-
-    return sizeof(SceneHistoryEntry) + sizeof(AudioComponentsEdit) + edit.objectID.capacity() +
-        edit.session.sceneIdentity.capacity() + pathBytes(edit.session.projectIdentity) +
-        pathBytes(edit.session.scenePath) + sourceBytes(edit.before) + sourceBytes(edit.after);
-}
-
 bool Editor::CommitObjectAudio(IDemoScene& scene, const SceneObjectMetadata& selection,
     const AudioComponentState& before, const AudioComponentState& after)
 {
@@ -155,9 +138,9 @@ bool Editor::CommitObjectAudio(IDemoScene& scene, const SceneObjectMetadata& sel
 
     try
     {
-        auto command = std::make_unique<AudioComponentsEdit>(
-            AudioComponentsEdit{*m_historySession, selection.objectID, before, after});
-        const size_t bytes = AudioEditPayloadBytes(*command);
+        auto command = MakeComponentChange({{selection.objectID, before.source, after.source},
+            {selection.objectID, before.listener, after.listener}});
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -512,13 +495,31 @@ void Editor::DrawAudioListenerControls(IDemoScene& scene, const SceneObjectMetad
         StatusText("Plays baked data inside probe coverage. Needs a current Probe Volume bake (Bake All); without one, shared listener-centric reflections are silent.");
     }
 
-    const SceneObjectDocument* active = nullptr;
+    // ECS phase 8 (8i-2): the first enabled Audio Listener in scene order, from the registry.
+    struct ActiveListener
+    {
+        std::string id;
+        std::string name;
+    };
+    std::optional<ActiveListener> activeListener;
 
     if(auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene); owner && owner->m_runtime &&
         owner->m_runtime->GetFileScene().HasDocument())
     {
-        active = FindActiveAudioListener(owner->m_runtime->GetFileScene().GetDocument().objects);
+        owner->m_runtime->ForEachAuthored(&SceneObjectDocument::audioListener, "active audio listener",
+            [&](const std::string& id, const AudioListenerComponent& listener)
+            {
+                if(!listener.enabled)
+                {
+                    return true;
+                }
+
+                activeListener = ActiveListener{id, owner->m_runtime->GetAuthoredName(id)};
+                return false;
+            });
     }
+
+    const ActiveListener* active = activeListener ? &*activeListener : nullptr;
 
     if(!object.audioListener->enabled)
     {

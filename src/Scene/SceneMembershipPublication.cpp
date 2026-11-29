@@ -9,7 +9,7 @@
 #include <stdexcept>
 
 // Every scene the Engine admits must fit one renderer membership candidate; otherwise a valid scene could load and render nothing.
-static_assert(RayTracingSceneResources::MaxCandidateObjects == MaximumSceneObjects &&
+static_assert(RayTracingSceneResources::MaxCandidateObjects == MaximumResidentEntities &&
     SceneHierarchy::Policy{}.maxObjects == MaximumSceneObjects,
     "Renderer membership candidates must admit exactly the largest permitted scene");
 
@@ -21,7 +21,8 @@ struct SceneMembershipPublication::Prepared
     // Edge/order changes keep the structure revision; the hierarchy revision detects them.
     std::uint64_t hierarchy=0;
     SceneDocument document;
-    std::vector<RenderObject> objects;
+    // ECS phase 9 (9h-5): the source slots' bindings when the candidate was prepared (only bindings are compared).
+    std::vector<RenderSlotBinding> objects;
     std::vector<std::uint64_t> bindingRevisions;
     std::unique_ptr<FileSceneRuntime> target;
     RayTracingSceneResources::ReplacementCandidate gpu;
@@ -48,19 +49,19 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
     if(std::this_thread::get_id()!=m_thread) return {Status::Failed,"Membership transactions require the owning main thread."};
     if(m_prepared) return {Status::Retry,"Cancel or publish the outstanding membership transaction first."};
     if(catalog.IsArchiveActivation()) return {Status::Unsupported,"Dynamic membership is editor file-scene infrastructure."};
-    if(!r.m_sceneResourceLifetime || r.m_sceneResourceScene!=&source.GetScene()) return {Status::Stale,"Active renderer scene changed."};
+    if(!r.m_sceneResourceLifetime || r.m_sceneResourceIdentity!=source.GetScene().GetIdentity()) return {Status::Stale,"Active renderer scene changed."};
     if(source.HasPreparedScene() || source.HasMaterialAssignment() || r.HasUnresolvedDisplacementUpdate() ||
         r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || r.m_sceneInitializationAttempt.candidate)
         return {Status::Retry,"Finish conflicting scene preparation or recording before preparing membership."};
     if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
         return {Status::Failed,"Renderer requires checked recovery."};
-    if(source.GetScene().GetRenderObjects().size()+(insertion?1:0)>RayTracingSceneResources::MaxCandidateObjects)
+    if(source.GetScene().GetSlots().Count()+(insertion?1:0)>RayTracingSceneResources::MaxCandidateObjects)
         return {Status::Unsupported,"Membership exceeds the bounded object limit."};
     try
     {
         auto p=std::make_unique<Prepared>();
         std::string error;
-        if(!CaptureSceneDocument(source.GetFileScene().GetDocument(),source.GetScene(),source.GetObjectMapping(),p->document,&error))
+        if(!source.CaptureLiveDocument(p->document,&error))
             return {Status::Stale,error};
         if(insertion && !document)
         {
@@ -129,9 +130,9 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
         prepared.objects.reserve(proposed.objects.size());
         for(const auto& authored:proposed.objects)
         {
-            RenderObject object;
+            RenderSlotValue object;
             const auto old=source.GetObjectMapping().idToRuntimeIndex.find(authored.id);
-            if(old!=source.GetObjectMapping().idToRuntimeIndex.end()) object=source.GetScene().GetRenderObjects()[old->second];
+            if(old!=source.GetObjectMapping().idToRuntimeIndex.end()) object=source.GetScene().GetSlots().GetValue(old->second);
             else
             {
                 const auto sourceID = bindingSources && bindingSources->contains(authored.id) ?
@@ -145,33 +146,34 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
                         metadata->meshReference!=authored.meshReference || metadata->materialReference!=authored.materialReference ||
                         metadata->materialSlotBindings!=authored.materialSlotBindings)
                         return {Status::Stale,"Duplicate source binding identity changed."};
-                    object=source.GetScene().GetRenderObjects()[donor->second];
+                    object=source.GetScene().GetSlots().GetValue(donor->second);
                     object.transform=authored.transform; object.previousTransform=authored.transform;
                     prepared.objects.push_back({authored.id,authored.name,std::move(object),authored.meshReference.empty()});
                     continue;
                 }
                 // Only catalog-approved, already-published borrows. Never call a
                 // synchronous asset resolver, even for fresh Inspector versions.
+                RenderSlotBinding binding;
                 for(const auto& original:p->document.objects)
                     if(original.meshReference==authored.meshReference)
                     {
-                        object.mesh=source.GetScene().GetRenderObjects()[source.GetObjectMapping().idToRuntimeIndex.at(original.id)].mesh;
-                        if(object.mesh) break;
+                        binding.mesh=source.GetScene().GetSlots().GetMesh(source.GetObjectMapping().idToRuntimeIndex.at(original.id));
+                        if(binding.mesh) break;
                     }
-                if(!object.mesh)
+                if(!binding.mesh)
                 {
                     if(!catalog.ValidateMetadataMeshReference(authored.meshReference,&error)) return {Status::Unsupported,error};
-                    object.mesh=catalog.FindRetainedMesh(authored.meshReference);
+                    binding.mesh=catalog.FindRetainedMesh(authored.meshReference);
                 }
-                object.material=catalog.FindPublishedMaterial(authored.materialReference.empty()?"builtin:default":authored.materialReference,r);
-                object.transform=authored.transform; object.previousTransform=authored.transform;
-                if(object.mesh)
-                    for(const auto& slot:object.mesh->GetMetadata().materialSlots) object.slotMaterials.emplace(slot.id,object.material);
+                binding.material=catalog.FindPublishedMaterial(authored.materialReference.empty()?"builtin:default":authored.materialReference,r);
+                if(binding.mesh)
+                    for(const auto& slot:binding.mesh->GetMetadata().materialSlots) binding.slotMaterials.emplace(slot.id,binding.material);
                 for(const auto& [slot,ref]:authored.materialSlotBindings)
                 {
-                    if(object.mesh && !object.slotMaterials.contains(slot)) return {Status::Unsupported,"Inserted material slot does not exist in mesh metadata."};
-                    object.slotMaterials.insert_or_assign(slot,catalog.FindPublishedMaterial(ref,r));
+                    if(binding.mesh && !binding.slotMaterials.contains(slot)) return {Status::Unsupported,"Inserted material slot does not exist in mesh metadata."};
+                    binding.slotMaterials.insert_or_assign(slot,catalog.FindPublishedMaterial(ref,r));
                 }
+                object=RenderSlotValue(std::move(binding),authored.transform);
             }
             object.transform = authored.transform;
             prepared.objects.push_back({authored.id,authored.name,std::move(object),authored.meshReference.empty()});
@@ -182,7 +184,8 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
         p->target->m_candidateValidator=source.m_candidateValidator;
         p->target->m_newEntityPolicy=source.m_newEntityPolicy;
         p->target->m_readOnlyReason=source.m_readOnlyReason;
-        p->target->m_fileScene.EditDocument()=std::move(proposed);
+        p->target->CopyEcsShadowSession(source);
+        p->target->m_fileScene.ReplaceDocument(std::move(proposed));
 
         // The target continues the source's hierarchy revision sequence and installs the
         // proposed forest in the same replacement as its new runtime slots.
@@ -202,38 +205,38 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
             return {Status::Unsupported,error};
         }
 
-        if(!CommitPreparedEditorScene(prepared,p->target->m_fileScene.GetDocument(),p->target->m_scene,p->target->m_objectMapping,&error,
+        if(!CommitPreparedEditorScene(prepared,p->target->m_fileScene.GetDocument(),p->target->m_scene,p->target->m_viewSettings,p->target->m_objectMapping,&error,
             std::move(topology)))
             return {Status::Unsupported,error};
-        p->target->GetScene().SetDisplacementPatchLODs(source.GetScene().GetDisplacementPatchLODs());
+        p->target->GetViewSettings().SetDisplacementPatchLODs(source.GetViewSettings().GetDisplacementPatchLODs());
         // Published geometry can be shared only through the stable BLAS registry.
         // Retained but not registered geometry stays pending for normal residency.
-        auto& targetObjects=p->target->GetScene().GetRenderObjects();
-        for(std::size_t i=0;i<targetObjects.size();++i)
+        const auto& targetObjects=p->target->GetScene().GetSlots();
+        for(std::size_t i=0;i<targetObjects.Count();++i)
         {
-            auto& object=targetObjects[i];
+            const auto object=targetObjects[i];
             const auto& authored=p->target->GetFileScene().GetDocument().objects[i];
             const auto survivor=source.GetObjectMapping().idToRuntimeIndex.find(authored.id);
             if(survivor!=source.GetObjectMapping().idToRuntimeIndex.end())
             {
-                const auto& old=source.GetScene().GetRenderObjects()[survivor->second];
-                if(old.mesh!=object.mesh || old.material!=object.material || old.slotMaterials!=object.slotMaterials)
+                const auto& old=source.GetScene().GetSlots()[survivor->second];
+                if(old.GetMesh()!=object.GetMesh() || old.GetMaterial()!=object.GetMaterial() || old.GetSlotMaterials()!=object.GetSlotMaterials())
                     return {Status::Unsupported,"Membership preparation changed a surviving asset binding."};
             }
-            if(object.mesh && !r.m_rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(object.mesh))
+            if(object.GetMesh() && !r.m_rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(object.GetMesh()))
             {
-                object.mesh=nullptr;
-                p->target->m_objectMapping.committedObjects[i].mesh=nullptr;
+                p->target->m_scene.SetSlotMesh(i,nullptr);
+                p->target->m_scene.MutableCommittedBinding(i).mesh=nullptr;
             }
-            if(object.mesh && (!r.m_selectionMaskPass.IsInitialized() || !r.m_selectionMaskPass.IsCompatible(object.mesh->GetVertexLayout())))
+            if(object.GetMesh() && (!r.m_selectionMaskPass.IsInitialized() || !r.m_selectionMaskPass.IsCompatible(object.GetMesh()->GetVertexLayout())))
                 return {Status::Unsupported,"Resident membership requires the existing compatible selection-mask pipeline."};
         }
         p->source=&source; p->catalog=&catalog; p->runtime=source.GetRuntimeIdentity();
         p->structure=source.GetScene().GetStructureRevision(); p->residency=source.GetResidencyRevision();
         p->hierarchy=source.GetHierarchyRevision();
         p->renderer=r.m_sceneResourceLifetime; p->bindings=r.m_rayTracingScene.m_materialBindingEpoch;
-        p->objects=source.GetScene().GetRenderObjects();
-        p->bindingRevisions=source.GetObjectMapping().bindingRevisions;
+        p->objects.assign(source.GetScene().GetSlots().GetBindings().begin(),source.GetScene().GetSlots().GetBindings().end());
+        p->bindingRevisions.assign(source.GetScene().GetSlots().GetBindingRevisions().begin(),source.GetScene().GetSlots().GetBindingRevisions().end());
         auto failure=RayTracingSceneResources::CandidateFailure::None;
         auto gpu=r.PrepareDXRMembershipCandidate(*p->target,catalog,{},slot,error,&source,&failure);
         if(!gpu)
@@ -259,9 +262,9 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
     if(p.source!=active.get() || p.catalog!=&catalog || p.runtime!=active->GetRuntimeIdentity() ||
         p.structure!=active->GetScene().GetStructureRevision() || p.residency!=active->GetResidencyRevision() ||
         p.hierarchy!=active->GetHierarchyRevision() || !active->ValidateHierarchyAssociation() ||
-        p.renderer!=r.m_sceneResourceLifetime || r.m_sceneResourceScene!=&active->GetScene() ||
+        p.renderer!=r.m_sceneResourceLifetime || r.m_sceneResourceIdentity!=active->GetScene().GetIdentity() ||
         p.bindings!=r.m_rayTracingScene.m_materialBindingEpoch || p.gpu.m_rendererLifetime!=p.renderer ||
-        p.bindingRevisions!=active->GetObjectMapping().bindingRevisions)
+        !std::ranges::equal(p.bindingRevisions,active->GetScene().GetSlots().GetBindingRevisions()))
         return {Status::Stale,"Membership scene, renderer, revision or binding epoch changed."};
     if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
         return {Status::Failed,"Renderer requires checked recovery."};
@@ -275,16 +278,16 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
     {
         std::string error;
         SceneDocument current;
-        if(!CaptureSceneDocument(active->GetFileScene().GetDocument(),active->GetScene(),active->GetObjectMapping(),current,&error))
+        if(!active->CaptureLiveDocument(current,&error))
             return {Status::Stale,error};
         // Camera/light motion does not alter membership. Copy their live state at commit.
         current.camera=p.document.camera; current.lightingSettings=p.document.lightingSettings;
         if(!SceneDocumentsEqual(current,p.document)) return {Status::Stale,"Authoritative object ordering, references or transforms changed."};
-        const auto& objects=active->GetScene().GetRenderObjects();
-        if(objects.size()!=p.objects.size()) return {Status::Stale,"Object count changed."};
-        for(std::size_t i=0;i<objects.size();++i)
-            if(objects[i].mesh!=p.objects[i].mesh || objects[i].material!=p.objects[i].material ||
-                objects[i].slotMaterials!=p.objects[i].slotMaterials || objects[i].materialsDeferred!=p.objects[i].materialsDeferred)
+        const auto& objects=active->GetScene().GetSlots();
+        if(objects.Count()!=p.objects.size()) return {Status::Stale,"Object count changed."};
+        for(std::size_t i=0;i<objects.Count();++i)
+            if(objects[i].GetMesh()!=p.objects[i].mesh || objects[i].GetMaterial()!=p.objects[i].material ||
+                objects[i].GetSlotMaterials()!=p.objects[i].slotMaterials || objects[i].AreMaterialsDeferred()!=p.objects[i].materialsDeferred)
                 return {Status::Stale,"Live mesh/material binding generation changed."};
         const auto status=r.m_rayTracingScene.PollReplacementCandidate(p.gpu,r.m_commandContext,*p.target,catalog,error);
         if(status==RayTracingSceneResources::CandidateStatus::Pending) return {Status::Retry,"Await candidate GPU fence."};
@@ -299,18 +302,20 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
             const auto found=p.target->GetObjectMapping().idToRuntimeIndex.find(std::string(*selectionID));
             if(found!=p.target->GetObjectMapping().idToRuntimeIndex.end()) mapped=found->second;
         }
-        p.target->GetScene().GetCamera()=active->GetScene().GetCamera();
+        p.target->GetViewSettings().GetCamera()=active->GetViewSettings().GetCamera();
         // Live viewport exposure, like the camera: an exposure edit while this transaction was pending must survive.
-        p.target->GetScene().SetViewportExposure(active->GetScene().GetViewportExposure());
-        p.target->GetScene().SetLightingSettings(active->GetScene().GetLightingSettings());
+        p.target->GetViewSettings().SetViewportExposure(active->GetViewSettings().GetViewportExposure());
+        p.target->GetViewSettings().SetLightingSettings(active->GetViewSettings().GetLightingSettings());
         Result success{Status::Ready,"Membership published."};
         // All final validation has passed. Allocation-free exclusive commit: no frame observes mixed CPU/GPU order.
         r.m_rayTracingScene.AdoptPreparedCandidate(p.gpu,evidence);
         active.swap(p.target);
-        r.m_sceneResourceScene=&active->GetScene();
+        r.m_sceneResourceScene=&active->GetScene(); r.m_sceneResourceIdentity=active->GetScene().GetIdentity();
         selectionIndex=mapped;
         r.InvalidateSceneLighting(SceneLightingInvalidation::Membership);
         r.ResetSceneHistory();
+        // ECS phase 2 (Debug only, after the allocation-free commit): the published runtime's document is the new one.
+        active->MirrorEcsShadow("SceneMembershipPublication");
         m_prepared.reset();
         return success;
     }

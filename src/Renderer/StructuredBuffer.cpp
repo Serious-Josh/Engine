@@ -76,7 +76,8 @@ bool StructuredBuffer::Initialize(
     const void* data,
     size_t elementSize,
     unsigned int elementCount,
-    DescriptorHeap& descriptorHeap)
+    DescriptorHeap& descriptorHeap,
+    D3D12_RESOURCE_STATES finalState)
 {
     {
         // Engine-owned memory: the upload below writes every byte and activates the buffer first (TextureMemoryAllocator.h).
@@ -88,8 +89,7 @@ bool StructuredBuffer::Initialize(
         }
     }
 
-    if(!uploader.UploadBuffer(m_resource, data, elementSize * elementCount,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+    if(!uploader.UploadBuffer(m_resource, data, elementSize * elementCount, finalState))
     {
         Shutdown();
         return false;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Scene/SceneIdentity.h"
 #include "Renderer/CommandContext.h"
 #include "Renderer/DisplacementGPUIndexLayout.h"
 #include "Renderer/RayTracing/RayTracingSceneResources.h"
@@ -115,7 +116,9 @@ namespace RendererDisplacement
         SubmissionFenceReservation reservation{};
 
         DisplacementReservationOwnership reservationOwnership = DisplacementReservationOwnership::None;
+        // Read when the update commits; compared by identity (ECS phase 9, 9h-2).
         const Scene* scene = nullptr;
+        SceneIdentity sceneIdentity = 0;
         std::uint64_t sceneRevision = 0;
         std::uint64_t sceneResourceLifetime = 0;
         std::uint64_t requestRevision = 0;

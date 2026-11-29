@@ -121,7 +121,9 @@ cbuffer RestirPtConstants : register(b2)
     // History through lighting changes: local lighting discontinuities since the committed frame (centre xyz, radius w);
     // temporal reuse is refused at surfaces inside them (RestirPtInDiscontinuityRegion).
     uint restirPtDiscontinuityCount;
-    uint3 restirPtDiscontinuityPadding;
+    // ECS phase 9 (9b-2): words of restirPtGeometryChanges (0: no geometry changed since the history frame).
+    uint restirPtGeometryChangedWords;
+    uint2 restirPtDiscontinuityPadding;
     float4 restirPtDiscontinuityRegions[RESTIR_PT_MAX_DISCONTINUITY_REGIONS];
 #if defined(RESTIR_PT_SHARC)
 
@@ -169,6 +171,23 @@ struct RestirPtInstanceTransform
 };
 
 StructuredBuffer<RestirPtInstanceTransform> restirPtTransforms : register(t1);
+
+// ECS phase 9 (9b-2): one bit per render slot (TLAS InstanceID) whose ray-traced geometry (BLAS, mask, membership) changed
+// since the history frame. A history reservoir stores its reconnection vertex as (instance, primitive, barycentrics) and a
+// shift rebuilds it from the instance's current geometry, so a pair that reconnects at a changed slot is not reused.
+ByteAddressBuffer restirPtGeometryChanges : register(t3);
+
+bool RestirPtGeometryChanged(uint slot)
+{
+    const uint word = slot >> 5u;
+    return word < restirPtGeometryChangedWords && ((restirPtGeometryChanges.Load(word * 4u) >> (slot & 31u)) & 1u) != 0u;
+}
+
+// A reconnection at a hit vertex (not replay-only, not a light or environment endpoint) on a changed slot.
+bool RestirPtReconnectsAtChangedGeometry(uint index, uint instance, uint pathFlags)
+{
+    return restirPtGeometryChangedWords != 0u && index != 0u && index < (pathFlags & 15u) && RestirPtGeometryChanged(instance);
+}
 
 // M5.5 temporal correctness, Stage 1: shifts into the temporal domain (toPrevious) are evaluated in the scene that domain's
 // samples were drawn from. GRIS needs p_t(T^-1 x) = 0 wherever domain t could not have produced the path; the current
@@ -5235,6 +5254,17 @@ RestirPtTemporalResult RestirPtTemporalResample(uint2 pixel, PathTraceRasterFirs
 
     const RestirPtStoredReservoir temporal = RestirPtLoadStoredReservoir(restirPtPreviousReservoirIndex,
         uint2(neighbor.pixel));
+
+    // ECS phase 9 (9b-2): either side of the pair reconnecting at geometry that changed since the history frame: the history
+    // sample would be rebuilt from geometry it was not drawn on (forward), or the canonical evaluated in a history scene that
+    // did not hold its vertex (reverse). The canonical stands alone, as without history.
+    if(RestirPtReconnectsAtChangedGeometry(temporal.rc.index, temporal.rc.instance, temporal.pathFlags) ||
+        RestirPtReconnectsAtChangedGeometry(canonicalRc.index, canonicalRc.instance, canonicalFlags))
+    {
+        result.stage = 3u;
+        return result;
+    }
+
     float temporalConfidence = float(min((temporal.pathFlags >> 8u) & 255u, restirPtTemporalConfidenceCap));
 
     // M5.4 C7 (biased, off by default): the duplication map's reduced cap at the temporal neighbour [P 9].

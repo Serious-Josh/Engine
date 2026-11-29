@@ -73,7 +73,7 @@ namespace
 size_t Editor::VoxelEditPayloadBytes(const SceneHistorySession& session, std::size_t changes)
 {
     const auto pathBytes = [](const std::filesystem::path& path) { return path.native().capacity() * sizeof(std::filesystem::path::value_type); };
-    return sizeof(SceneHistoryEntry) + sizeof(VoxelSettingsEdit) + sizeof(VoxelBakeEdit) + session.sceneIdentity.capacity() +
+    return sizeof(SceneHistoryEntry) + sizeof(VoxelBakeEdit) + session.sceneIdentity.capacity() +
         pathBytes(session.projectIdentity) + pathBytes(session.scenePath) + changes * (sizeof(VoxelObjectChange) + 64);
 }
 
@@ -99,8 +99,16 @@ bool Editor::CommitVoxelSettings(IDemoScene& scene, std::vector<VoxelObjectChang
 
     try
     {
-        auto command = std::make_unique<VoxelSettingsEdit>(VoxelSettingsEdit{*m_historySession, changes});
-        const size_t bytes = VoxelEditPayloadBytes(*m_historySession, changes.size());
+        std::vector<ComponentChange::Item> items;
+        items.reserve(changes.size());
+
+        for(const VoxelObjectChange& change : changes)
+        {
+            items.push_back({change.objectID, change.before, change.after});
+        }
+
+        auto command = MakeComponentChange(std::move(items));
+        const size_t bytes = ComponentChangePayloadBytes(*command);
 
         if(bytes > kSceneHistoryPayloadBytes)
         {
@@ -178,25 +186,6 @@ bool Editor::CommitVoxelBake(IDemoScene& scene, const std::optional<VoxelBakeSet
         }
         return false;
     }
-}
-
-bool Editor::ReplayVoxelSettings(IDemoScene& scene, const VoxelSettingsEdit& edit, bool redo, std::string& error)
-{
-    auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-
-    if(!owner || !RenameSessionMatches(scene, edit.session))
-    {
-        error = "Voxel settings replay belongs to a stale scene session.";
-        return false;
-    }
-
-    std::vector<FileSceneRuntime::VoxelSettingsChange> apply;
-    for(const VoxelObjectChange& change : edit.changes)
-    {
-        apply.push_back({change.objectID, redo ? change.before : change.after, redo ? change.after : change.before});
-    }
-
-    return owner->SetObjectsVoxelSettings(apply, &error);
 }
 
 bool Editor::ReplayVoxelBake(IDemoScene& scene, const VoxelBakeEdit& edit, bool redo, std::string& error)
@@ -391,7 +380,9 @@ void Editor::StartVoxelBake(IDemoScene& scene, const ProjectPaths& paths, Projec
         return;
     }
 
-    const SceneDocument& document = owner->m_runtime->GetFileScene().GetDocument();
+    // ECS phase 8 (8i-1): the bake's input, from the live document (registry).
+    const auto liveDocument = owner->m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
     // The snapshot is a copy: nothing done to the scene after this line reaches the bake.
     auto captured = VoxelScene::Capture(document, VoxelSceneAccess::Make(*owner->m_runtime, scene));
 
@@ -440,7 +431,7 @@ void Editor::FinishVoxelBake(IDemoScene& scene)
         return;
     }
 
-    if(owner->m_runtime->GetFileScene().GetDocument().voxelBake != run.sceneBefore)
+    if(owner->m_runtime->GetSceneSettings()->voxelBake != run.sceneBefore)
     {
         m_voxelBake.reset();
         m_voxelMessage = "The scene's voxel settings changed during the bake; nothing was published. Bake again.";
@@ -496,8 +487,11 @@ void Editor::RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, co
         return;
     }
 
-    const SceneDocument& document = owner->m_runtime->GetFileScene().GetDocument();
-    const std::string manifest = document.voxelBake ? document.voxelBake->manifestReference : std::string{};
+    // 8i-1: requested status checks (not per frame), from the live document.
+    const auto liveDocument = owner->m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
+    const std::string manifest = owner->m_runtime->GetSceneSettings()->voxelBake ?
+        owner->m_runtime->GetSceneSettings()->voxelBake->manifestReference : std::string{};
 
     if(!m_voxelStatusRequested && !m_voxelStatusPending && manifest == m_voxelStatusManifest)
     {
@@ -610,7 +604,8 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         return;
     }
 
-    const SceneDocument& document = owner->m_runtime->GetFileScene().GetDocument();
+    const auto sceneSettings = owner->m_runtime->GetSceneSettings();
+    const SceneDocument& document = *sceneSettings;
     const std::optional<VoxelBakeSettings> current = document.voxelBake;
     const VoxelBakeSettings settings = current.value_or(VoxelBakeSettings{});
     const bool baking = m_voxelBake.has_value();
@@ -859,7 +854,7 @@ void Editor::RefreshVoxelOverlay(IDemoScene& scene, const ProjectPaths& paths, c
     }
 
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
-    const SceneDocument* document = owner && owner->m_runtime ? &owner->m_runtime->GetFileScene().GetDocument() : nullptr;
+    const auto document = owner && owner->m_runtime ? owner->m_runtime->GetSceneSettings() : nullptr;
     const std::string manifest = document && document->voxelBake ? document->voxelBake->manifestReference : std::string{};
     const std::string wanted = OverlayIdentity(manifest, m_voxelOverlayIsolate);
 
