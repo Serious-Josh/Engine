@@ -752,6 +752,37 @@ namespace SceneEcs
             return ValidateMistEmitterComponent(*static_cast<const MistEmitterComponent*>(value), &error);
         }
 
+        bool ValidateThreadSet(const void* value, std::string& error)
+        {
+            return Threads::ValidateThreadSetData(static_cast<const ThreadSetComponent*>(value)->data, error);
+        }
+
+        // Threads: the set's paths, fills and ties are nested, variable-size data, persisted through its own codec.
+        const Ecs::CustomFieldCodec ThreadSetDataCodec{
+            .equal = [](const void* left, const void* right)
+            {
+                return *static_cast<const Threads::ThreadSetData*>(left) == *static_cast<const Threads::ThreadSetData*>(right);
+            },
+            .copy = [](void* target, const void* source)
+            {
+                *static_cast<Threads::ThreadSetData*>(target) = *static_cast<const Threads::ThreadSetData*>(source);
+            },
+            .toJson = [](const void* value) { return Threads::ThreadSetDataToJson(*static_cast<const Threads::ThreadSetData*>(value)); },
+            .fromJson = [](void* value, std::string_view json, std::string& error)
+            {
+                return Threads::ThreadSetDataFromJson(json, *static_cast<Threads::ThreadSetData*>(value), error);
+            },
+            .toBytes = [](const void* value) { return Threads::ThreadSetDataToBytes(*static_cast<const Threads::ThreadSetData*>(value)); },
+            .fromBytes = [](void* value, std::span<const std::byte> bytes, std::string& error)
+            {
+                return Threads::ThreadSetDataFromBytes(bytes, *static_cast<Threads::ThreadSetData*>(value), error);
+            }};
+
+        const FieldDescriptor ThreadSetFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(ThreadSetComponent, enabled)},
+            {.name = "data", .type = FieldType::Custom, .offset = offsetof(ThreadSetComponent, data), .custom = &ThreadSetDataCodec},
+        };
+
         constexpr std::string_view ExcludesController[] = {"character_controller"};
         constexpr std::string_view ExcludesPhysics[] = {"physics"};
 
@@ -817,6 +848,8 @@ namespace SceneEcs
                 AirMotorFields, AirMotorChecks, ValidateAirMotor, "Invalid Air Motor: {error}");
             Register<MistEmitterComponent>(registry, {"mist_emitter", "mistEmitter", "Mist Emitter", "Mist Emitter", "mist_emitter"},
                 MistFields, MistChecks, ValidateMist, "Invalid Mist Emitter: {error}");
+            Register<ThreadSetComponent>(registry, {"thread_set", "threadSet", "Thread Set", "Thread Set", "thread_set"},
+                ThreadSetFields, {}, ValidateThreadSet, "Invalid Thread Set: {error}");
             return registry;
         }
     }
@@ -881,6 +914,7 @@ namespace SceneEcs
             Slot<&SceneObjectDocument::voxel>("voxel"),
             Slot<&SceneObjectDocument::airMotor>("air_motor"),
             Slot<&SceneObjectDocument::mistEmitter>("mist_emitter"),
+            Slot<&SceneObjectDocument::threadSet>("thread_set"),
         };
     }
 

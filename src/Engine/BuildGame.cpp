@@ -18,6 +18,7 @@
 #include "Scene/SceneHierarchyTransforms.h"
 #include "Voxel/VoxelManifest.h"
 #include "Scene/RenderView.h"
+#include "Scene/ThreadStrands.h"
 #include "assets/CookedEnvironment.h"
 #include "assets/CookedSurface.h"
 #include "assets/ModelImporter.h"
@@ -30,6 +31,7 @@
 #include "Platform/Windows/WindowsText.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <cctype>
 #include <fstream>
@@ -255,6 +257,9 @@ struct BuildAssets
     std::optional<VoxelScene::CapturedScene> voxelScene;
     std::uint64_t voxelContentHash = 0;
     std::size_t voxelEntries = 0;
+
+    // Threads (T5): the cooked meshes BakeThreadSets made from Thread Set cells, by asset ID (not registered assets).
+    std::set<std::string> bakedThreadMeshes;
 
     void Append(CookedSurface::Asset asset)
     {
@@ -669,12 +674,142 @@ void CheckArchiveCapacity(const BuildAssets& build)
         ". Use larger voxels or bricks per region, or bake fewer objects, then bake again.");
 }
 
+// Threads: a canonical lower-case UUID from a 128-bit hash, for the baked cells' mesh and object identities. The same input gives the
+// same identity on every build, so a World's levels and its composite name the same cells.
+std::string HashedUUID(std::string_view text)
+{
+    std::uint64_t a = 1469598103934665603ull;
+    std::uint64_t b = 0x9E3779B97F4A7C15ull;
+
+    for(const char c : text)
+    {
+        a = (a ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+        b = (b ^ static_cast<unsigned char>(c)) * 0xBF58476D1CE4E5B9ull;
+        b ^= b >> 31;
+    }
+
+    char out[37] = {};
+    std::snprintf(out, sizeof(out), "%08x-%04x-4%03x-%04x-%012llx", static_cast<unsigned>(a >> 32), static_cast<unsigned>((a >> 16) & 0xFFFF),
+        static_cast<unsigned>(a & 0x0FFF), static_cast<unsigned>(0x8000 | ((b >> 48) & 0x3FFF)),
+        static_cast<unsigned long long>(b & 0xFFFFFFFFFFFFull));
+    return out;
+}
+
+// Threads (T5, design 10): every enabled Thread Set's cells are baked into cooked meshes, drawn by child objects of the set at its
+// origin, so a packaged game generates nothing at load and shows exactly the Editor's cells (settled shapes included, through the
+// shared Threads::BuildSetCells). The Thread Set component itself is not packaged. Runs before mesh cooking; the documents it
+// changes are this build's copies.
+void BakeThreadSets(Request& request, BuildAssets& build, const BuildProgress& progress)
+{
+    std::size_t cellCount = 0;
+    const auto bake = [&](SceneDocument& document)
+    {
+        std::vector<SceneObjectDocument> cells;
+
+        for(SceneObjectDocument& object : document.objects)
+        {
+            if(!object.threadSet)
+            {
+                continue;
+            }
+
+            const ThreadSetComponent component = std::move(*object.threadSet);
+            object.threadSet.reset();
+            std::string error;
+
+            if(!component.enabled)
+            {
+                continue;
+            }
+
+            Require(Threads::ValidateThreadSetData(component.data, error), "Thread Set " + object.name + " cannot be packaged: " + error);
+            progress.Report(.05f, "Baking the threads of " + object.name + "...");
+            std::vector<std::string> materials;
+            std::string unsettled;
+            std::vector<Threads::CellMesh> meshes = Threads::BuildSetCells(component.data, request.project, materials, nullptr, &unsettled);
+
+            if(!unsettled.empty())
+            {
+                Log::Warning("Build Game: Thread Set " + object.name + " is packaged unsettled (" + unsettled + ").");
+            }
+
+            for(std::size_t index = 0; index < meshes.size(); ++index)
+            {
+                Threads::CellMesh& mesh = meshes[index];
+                // The mesh identity follows its exact bytes, so identical cells (or an unchanged rebuild) share one entry.
+                std::string content(reinterpret_cast<const char*>(mesh.vertices.data()), mesh.vertices.size() * sizeof(Vertex));
+                content.append(reinterpret_cast<const char*>(mesh.indices.data()), mesh.indices.size() * sizeof(std::uint32_t));
+
+                for(const MeshMaterialSlot& slot : mesh.metadata.materialSlots)
+                {
+                    content += slot.id + '\n';
+                }
+
+                const AssetID meshID = *AssetID::Parse(HashedUUID("thread-cell-mesh:" + content));
+                SceneObjectDocument cell;
+                cell.id = HashedUUID("thread-cell-object:" + object.id + ":" + std::to_string(index));
+                cell.name = object.name + " (threads " + std::to_string(index + 1) + ")";
+                cell.parentID = object.id;
+                cell.meshReference = meshID.ToReference();
+                cell.materialReference = "builtin:default";
+
+                for(std::size_t slot = 0; slot < mesh.materials.size() && slot < mesh.metadata.materialSlots.size(); ++slot)
+                {
+                    const std::string& material = materials[mesh.materials[slot]];
+
+                    if(!material.empty())
+                    {
+                        cell.materialSlotBindings[mesh.metadata.materialSlots[slot].id] = material;
+                    }
+                }
+
+                if(build.bakedThreadMeshes.insert(meshID.ToString()).second)
+                {
+                    ImportedMesh geometry;
+                    geometry.vertices = std::move(mesh.vertices);
+                    geometry.indices = std::move(mesh.indices);
+                    geometry.metadata = mesh.metadata;
+                    geometry.boundsMin = mesh.boundsMin;
+                    geometry.boundsMax = mesh.boundsMax;
+                    auto encoded = CookedMesh::Encode(geometry, CookedMesh::Policy{});
+                    Require(encoded.status == CookedMesh::Status::Success,
+                        "A Thread Set cell of " + object.name + " cannot be packaged: " + std::string(encoded.message));
+                    build.Append({meshID, EngineAssetPak::Type::Mesh, 1, std::move(encoded.payload)});
+                }
+
+                cells.push_back(std::move(cell));
+            }
+        }
+
+        cellCount += cells.size();
+        document.objects.insert(document.objects.end(), std::make_move_iterator(cells.begin()), std::make_move_iterator(cells.end()));
+    };
+
+    bake(request.document);
+
+    for(LevelSource& local : request.locals)
+    {
+        bake(local.document);
+    }
+
+    if(request.composite)
+    {
+        bake(*request.composite);
+    }
+
+    if(cellCount > 0)
+    {
+        Log::Info("Build Game: baked " + std::to_string(build.bakedThreadMeshes.size()) + " Thread Set cell meshes.");
+    }
+}
+
 void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
     std::set<std::string> meshIDs;
     for (const auto& object : request.Content().objects)
     {
-        if (!object.meshReference.empty())
+        if (!object.meshReference.empty() && !build.bakedThreadMeshes.contains(object.meshReference.substr(
+            (std::min)(object.meshReference.size(), std::string_view("asset:").size()))))
         {
             auto assetID = AssetID::ParseReference(object.meshReference);
             Require(bool(assetID),
@@ -1422,7 +1557,7 @@ bool Service::Start(Request request, std::string& error)
     try
     {
         // The non-mutable lambda owns the complete request snapshot, not live editor state.
-        m_worker = std::jthread([state = m_state, request = std::move(request)]()
+        m_worker = std::jthread([state = m_state, request = std::move(request)]() mutable
         {
             fs::path stagingDirectory;
             bool ownsStagingDirectory = false;
@@ -1444,6 +1579,7 @@ bool Service::Start(Request request, std::string& error)
                 ownsStagingDirectory = true;
 
                 BuildAssets build;
+                BakeThreadSets(request, build, progress);
                 CookMeshAssets(request, build, progress);
                 CookSceneAssets(request, sceneAssetID, build, progress);
                 // After the scene: scene cooking treats every earlier asset as a mesh input.

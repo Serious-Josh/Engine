@@ -105,6 +105,10 @@ cbuffer ObjectConstants : register(b2)
     row_major float4x4 model;
     row_major float4x4 previousModel;
     row_major float4x4 normalMatrix;
+    // Threads: a Thread Set cell's minimum-width buffer (four floats per vertex: unit direction out from the tube's centre
+    // line, then the radius), or 0xFFFFFFFF for every other mesh.
+    uint threadWideningIndex;
+    uint3 objectPadding;
 }
 
 SamplerState sampler0 : register(s0);
@@ -143,9 +147,42 @@ bool TryGetWorldViewDirection(
     return true;
 }
 
-VSOutput VSMain(VSInput input)
+// Threads (design §6, T7 A): a thread never draws thinner than about one render pixel, so distant cables read as stable
+// lines instead of breaking up under the jittered samples. The vertex moves out from the tube's centre line until the tube
+// is that wide where it stands; near threads are untouched. Ray tracing keeps the true radius (the primary-surface lift
+// covers the small raster and ray traced mismatch).
+static const float ThreadMinimumPixels = 1.0f;
+
+float3 WidenThreadVertex(float3 objectPosition, uint vertexId)
+{
+    ByteAddressBuffer widening = ResourceDescriptorHeap[threadWideningIndex];
+    const float4 record = asfloat(widening.Load4(vertexId * 16u));
+    const float radius = record.w;
+    const float4 worldPosition = mul(model, float4(objectPosition, 1.0f));
+    const float depth = mul(unjitteredViewProjection, worldPosition).w;
+    // One pixel's size in world units at this depth: 2 * depth / (focal * rows). The focal scale is the projection's
+    // [1][1], the length of the view projection's second row (the view is a rotation).
+    const float focal = length(unjitteredViewProjection[1].xyz);
+    const float scale = length(float3(model[0][0], model[1][0], model[2][0]));
+
+    if(!(depth > 0.0f) || !(focal > 0.0f) || !(scale > 0.0f) || psrResolution.y == 0u || !(radius > 0.0f))
+    {
+        return objectPosition;
+    }
+
+    const float pixel = 2.0f * depth / (focal * (float)psrResolution.y);
+    const float extra = max(0.5f * ThreadMinimumPixels * pixel - radius * scale, 0.0f) / scale;
+    return objectPosition + record.xyz * extra;
+}
+
+VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
 {
     VSOutput output;
+
+    if(threadWideningIndex != 0xFFFFFFFFu)
+    {
+        input.position = WidenThreadVertex(input.position, vertexId);
+    }
 
     float4 worldPosition =
         mul(

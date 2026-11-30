@@ -9,6 +9,7 @@
 #include "Scene/AudioComponents.h"
 #include "Scene/AirMotorComponent.h"
 #include "Scene/MistEmitterComponent.h"
+#include "Scene/ThreadSetComponent.h"
 #include "Scene/AirEnvironmentSettings.h"
 #include "Scene/AirSimulationSettings.h"
 #include "Scene/EnvironmentalHazeSettings.h"
@@ -106,6 +107,9 @@ struct SceneObjectDocument
 
     // AIR.4F F2: a Mist Emitter; owns no simulation state. Persisted from schema 23 / cooked payload 28.
     std::optional<MistEmitterComponent> mistEmitter;
+
+    // Threads: a Thread Set (wires, cables, ropes, pipes); authored data only. Persisted from schema 35.
+    std::optional<ThreadSetComponent> threadSet;
 
     // Empty means root; otherwise the exact ID of another object in this scene. Persisted from
     // schema 9 / cooked payload 9; historical versions load every object as a root.
@@ -238,7 +242,9 @@ struct SceneDocument
     // Physical sky S5: the physical sky's "night" and "clouds" (each written only when not the default). Earlier documents read
     // the defaults (no clouds).
     static constexpr std::uint32_t kCloudSchemaVersion = 34;
-    static constexpr std::uint32_t kSchemaVersion = kCloudSchemaVersion;
+    // Threads: per-object Thread Sets ("threadSet").
+    static constexpr std::uint32_t kThreadSetSchemaVersion = 35;
+    static constexpr std::uint32_t kSchemaVersion = kThreadSetSchemaVersion;
 
     std::uint32_t schemaVersion = kSchemaVersion;
 

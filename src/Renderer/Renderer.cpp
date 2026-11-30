@@ -5081,6 +5081,46 @@ void Renderer::BindDrawGeometry(
     }
 }
 
+// Threads (T13): whether a slot may be drawn by the view culling, which only Thread Set cells take part in. A cell's mesh
+// bounds go through its model and the unjittered view projection; it is culled when all eight corners lie beyond one clip
+// plane (the left, right, bottom or top plane, with a small margin for the minimum-width widening, or behind the near plane).
+// The far plane is ignored.
+bool Renderer::ThreadCellInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection) const
+{
+    const Mesh* mesh = slots.GetMesh(renderObjectIndex);
+
+    if(!mesh || !mesh->IsThreadCell() || !mesh->GetBounds().valid)
+    {
+        return true;
+    }
+
+    const MeshBounds& bounds = mesh->GetBounds();
+    const Matrix4 clip = viewProjection * slots.GetPresentationTransform(renderObjectIndex).currentModel;
+    constexpr float margin = 1.02f;
+    std::uint32_t outside[5] = {};
+
+    for(std::uint32_t corner = 0; corner < 8; ++corner)
+    {
+        const float p[3] = {(corner & 1) ? bounds.max.x : bounds.min.x, (corner & 2) ? bounds.max.y : bounds.min.y,
+            (corner & 4) ? bounds.max.z : bounds.min.z};
+        float c[4];
+
+        for(int row = 0; row < 4; ++row)
+        {
+            c[row] = clip.m[row][0] * p[0] + clip.m[row][1] * p[1] + clip.m[row][2] * p[2] + clip.m[row][3];
+        }
+
+        const float w = c[3] * margin;
+        outside[0] += c[0] < -w ? 1u : 0u;
+        outside[1] += c[0] > w ? 1u : 0u;
+        outside[2] += c[1] < -w ? 1u : 0u;
+        outside[3] += c[1] > w ? 1u : 0u;
+        outside[4] += c[2] < 0.0f ? 1u : 0u;
+    }
+
+    return std::none_of(std::begin(outside), std::end(outside), [](std::uint32_t count) { return count == 8u; });
+}
+
 void Renderer::Draw(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
@@ -5125,6 +5165,7 @@ void Renderer::DrawMaterialRange(
     objectConstants.previousModel = presentation.previousModel;
 
     objectConstants.normalMatrix = objectConstants.model.Inverse().Transpose();
+    objectConstants.threadWideningIndex = mesh->GetThreadWideningDescriptorIndex();
 
     D3D12_GPU_VIRTUAL_ADDRESS objectConstantsAddress = m_uploadBuffer.Allocate(
         &objectConstants, sizeof(ObjectConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -14547,6 +14588,14 @@ bool Renderer::RecordRenderFrame(
         ordinaryProbe.emplace(*this, FrameHitchRegion::OrdinaryPasses);
     }
 
+    // Threads phase 8: one BLAS compaction step; a swap queues its instances for the TLAS update below.
+    if (hasRenderableMeshes && !displacementFrame)
+    {
+        m_rayTracingScene.AdvanceBLASCompaction(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList(),
+            m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue());
+    }
+
     // Accepted authored/physics presentation updates TLAS; displacement may already have recorded it.
     // ECS phase 9 (9b-3): also while an adopted membership's changed instances wait for their refit.
     const bool tlasNeedsUpdate = hasRenderableMeshes && (!scene.GetChangedTransforms().empty() ||
@@ -15733,8 +15782,9 @@ bool Renderer::RecordRenderFrame(
 
     for (std::size_t index = 0; index < slots.Count(); ++index)
     {
-        // ECS phase 6 (6d): a slot hidden by the render mask is not drawn.
-        if(slots.IsRendered(index))
+        // ECS phase 6 (6d): a slot hidden by the render mask is not drawn. Threads (T13): a Thread Set cell outside the view
+        // is not drawn either (the only objects culled for now; ray tracing still sees every cell).
+        if(slots.IsRendered(index) && ThreadCellInView(slots, index, cameraConstants.unjitteredViewProjection))
         {
             Draw(commandList, slots, index, cameraConstantsAddress);
         }
@@ -17103,6 +17153,7 @@ bool Renderer::RecordRenderFrame(
         CommitEnvironmentPreparationSubmission(false);
         m_skyAtmosphere.CommitSubmission(false);
         CommitGeometryUploadSubmission(false);
+        m_rayTracingScene.CommitBLASCompactionSubmission(false, 0, 0);
 
         Log::Error("Failed to submit command list or signal its fence; GPU work may already be in flight.");
         return false;
@@ -17111,6 +17162,8 @@ bool Renderer::RecordRenderFrame(
     CommitEnvironmentPreparationSubmission(true);
     m_skyAtmosphere.CommitSubmission(true, m_commandContext.GetLastSubmissionFenceValue());
     CommitGeometryUploadSubmission(true);
+    m_rayTracingScene.CommitBLASCompactionSubmission(true, m_commandContext.GetSubmissionLifetime(),
+        m_commandContext.GetLastSubmissionFenceValue());
     m_dlssFrameSubmitted = true;
     m_referenceRayCounts.Commit(frameIndex, textureUploadGeneration, m_commandContext);
 

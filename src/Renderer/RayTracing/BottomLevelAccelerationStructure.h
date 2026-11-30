@@ -56,6 +56,18 @@ class BottomLevelAccelerationStructure
     // A reference for independent candidate lifetime pinning; the registry retains ownership of the BLAS.
     const std::shared_ptr<const BLASMemoryAllocation>& GetResultAllocation() const { return m_result; }
 
+    // Threads phase 8: built with ALLOW_COMPACTION and not yet replaced by its compacted copy.
+    bool IsAwaitingCompaction() const { return m_awaitingCompaction; }
+    // Records the COMPACT copy of this BLAS into a new result of compactedBytes (the size the build's post-build info
+    // reported). The BLAS keeps its result until AdoptCompactedResult, after the copy's GPU completion.
+    static std::shared_ptr<const BLASMemoryAllocation> RecordCompactedCopy(ID3D12Device5* device,
+        ID3D12GraphicsCommandList4* commandList, BLASMemoryPool* pool, D3D12_GPU_VIRTUAL_ADDRESS source,
+        std::uint64_t compactedBytes);
+    // Takes the completed compacted copy as the result and releases the build scratch (a compacted BLAS is never refit).
+    // Returns the previous result, which in-flight TLAS recordings may still reference.
+    std::shared_ptr<const BLASMemoryAllocation> AdoptCompactedResult(std::shared_ptr<const BLASMemoryAllocation> compacted);
+    void SkipCompaction() { m_awaitingCompaction = false; }
+
     private:
     bool InitializeBuild(
         ID3D12Device5* device,
@@ -64,6 +76,7 @@ class BottomLevelAccelerationStructure
 
     std::shared_ptr<const BLASMemoryAllocation> m_result;
     ID3D12Resource* m_scratchResource = nullptr;
+    bool m_awaitingCompaction = false;
 
     struct RetiredBatch
     {

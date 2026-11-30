@@ -123,6 +123,8 @@ namespace DescriptorComponentOps
                 return As<Ecs::EntityRef>(field, left) == As<Ecs::EntityRef>(field, right);
             case FieldType::Struct:
                 return StructEqual(*field.nested, FieldAddress(field, left), FieldAddress(field, right));
+            case FieldType::Custom:
+                return field.custom->equal(FieldAddress(field, left), FieldAddress(field, right));
             case FieldType::Float2:
             case FieldType::Float4:
             case FieldType::Quaternion:
@@ -187,6 +189,9 @@ namespace DescriptorComponentOps
                 return;
             case FieldType::EntityRef:
                 As<Ecs::EntityRef>(field, target) = As<Ecs::EntityRef>(field, source);
+                return;
+            case FieldType::Custom:
+                field.custom->copy(FieldAddress(field, target), FieldAddress(field, source));
                 return;
             case FieldType::Struct:
                 for(const Ecs::FieldDescriptor& nested : field.nested->fields)

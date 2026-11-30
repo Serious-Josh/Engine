@@ -694,6 +694,7 @@ bool SceneEcsShadow::Update(const SceneDocument& document, std::string& error)
         MirrorOptional(registry, entity, object.voxel);
         MirrorOptional(registry, entity, object.airMotor);
         MirrorOptional(registry, entity, object.mistEmitter);
+    MirrorOptional(registry, entity, object.threadSet);
     }
 
     m_lastOrderKey = orderKey;
@@ -975,10 +976,11 @@ bool SceneEcsShadow::CompareObject(const SceneObjectDocument& object, Ecs::Entit
         SameOptional(registry, entity, object.voxel),
         SameOptional(registry, entity, object.airMotor),
         SameOptional(registry, entity, object.mistEmitter),
+        SameOptional(registry, entity, object.threadSet),
     };
     static constexpr const char* optionalNames[] = {"physics", "trigger_collider", "character_controller", "camera",
         "light", "script", "audio_source", "audio_listener", "acoustics", "probe_volume", "voxel", "air_motor",
-        "mist_emitter"};
+        "mist_emitter", "thread_set"};
 
     for(std::size_t component = 0; component < std::size(optionalsMatch); ++component)
     {
@@ -1682,6 +1684,7 @@ Ecs::Entity SceneEcsShadow::CreateRootEntity(const SceneObjectDocument& object, 
     MirrorOptional(registry, entity, object.voxel);
     MirrorOptional(registry, entity, object.airMotor);
     MirrorOptional(registry, entity, object.mistEmitter);
+    MirrorOptional(registry, entity, object.threadSet);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())
@@ -1733,6 +1736,7 @@ void SceneEcsShadow::AddObject(const SceneObjectDocument& object, const Stamp& s
     MirrorOptional(registry, entity, object.voxel);
     MirrorOptional(registry, entity, object.airMotor);
     MirrorOptional(registry, entity, object.mistEmitter);
+    MirrorOptional(registry, entity, object.threadSet);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())

@@ -1446,6 +1446,23 @@ bool FileBackedDemoScene::SetObjectMistEmitter(const SceneObjectMetadata& select
     return m_runtime->SetObjectMistEmitter(selection, expected, replacement, errorMessage);
 }
 
+bool FileBackedDemoScene::SetObjectThreadSet(const SceneObjectMetadata& selection,
+    const std::optional<ThreadSetComponent>& expected, const std::optional<ThreadSetComponent>& replacement,
+    std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Thread Set editing requires an initialized scene without pending structure changes.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetObjectThreadSet(selection, expected, replacement, errorMessage);
+}
+
 bool FileBackedDemoScene::SetObjectScript(const SceneObjectMetadata& selection,
     const std::optional<ScriptComponent>& expected, const std::optional<ScriptComponent>& replacement,
     std::string* errorMessage)

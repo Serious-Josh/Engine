@@ -13,7 +13,7 @@ namespace SceneEcs
         template<typename Optional>
         constexpr bool NothrowConstructible = std::is_nothrow_move_constructible_v<typename Optional::value_type>;
 
-        static_assert(std::variant_size_v<ComponentValue> == 13, "ComponentValue must list every optional document component");
+        static_assert(std::variant_size_v<ComponentValue> == 14, "ComponentValue must list every optional document component");
 
         template<std::size_t... Index>
         constexpr bool AllNothrowAssignable(std::index_sequence<Index...>)
@@ -56,6 +56,41 @@ namespace SceneEcs
             {
                 return component.manualProbes.capacity() * sizeof(component.manualProbes[0]) + TextBytes(component.probeBatch) +
                     TextBytes(component.bakedReflections) + TextBytes(component.bakedPathing);
+            }
+            else if constexpr(std::is_same_v<Component, ThreadSetComponent>)
+            {
+                // Threads: an estimate from the lists' capacities (strings counted by capacity where they matter).
+                const Threads::ThreadSetData& data = component.data;
+                std::size_t bytes = data.styles.capacity() * sizeof(Threads::ThreadStyle) + data.paths.capacity() * sizeof(Threads::ThreadPath) +
+                    data.fills.capacity() * sizeof(Threads::ThreadFill) + data.ties.capacity() * sizeof(Threads::Tie) +
+                    TextBytes(data.strandsFile) + data.settleIgnore.capacity() * sizeof(std::string);
+
+                for(const std::string& id : data.settleIgnore)
+                {
+                    bytes += TextBytes(id);
+                }
+
+                for(const Threads::ThreadPath& path : data.paths)
+                {
+                    bytes += path.anchors.capacity() * sizeof(Threads::Anchor) + path.spans.capacity() * sizeof(Threads::Span) +
+                        TextBytes(path.material);
+                }
+
+                for(const Threads::ThreadFill& fill : data.fills)
+                {
+                    bytes += fill.radiusMix.capacity() * sizeof(Threads::WeightedRadius) +
+                        fill.materialMix.capacity() * sizeof(Threads::WeightedMaterial) +
+                        fill.supportMix.capacity() * sizeof(Threads::WeightedSupport) +
+                        fill.supportEdits.capacity() * sizeof(Threads::SupportEdit) +
+                        fill.threadOverrides.capacity() * sizeof(Threads::FillThreadOverride);
+                }
+
+                for(const Threads::Tie& tie : data.ties)
+                {
+                    bytes += tie.members.capacity() * sizeof(Threads::ThreadRef);
+                }
+
+                return bytes;
             }
             else
             {

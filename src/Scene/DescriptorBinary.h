@@ -22,10 +22,10 @@
 //   [align 16] entity indices: u32 per record
 //   [align 16] records: fixed size each, the schema's fields in order, packed:
 //           Bool u8; UInt32 and Enum u32; Float f32; Float3, ColorRgb and FloatArray3 3 x f32; String and AssetReference u32
-//           (string index); EntityRef 2 x u32 (level, id); Float3List and StringMap u32 offset + u32 count into the side column;
+//           (string index); EntityRef 2 x u32 (level, id); Float3List, StringMap and Custom u32 offset + u32 count (Custom: bytes) into the side column;
 //           Struct its nested fields inline
 //   [align 16] u32 side byte count, u32 reserved (0), u64 reserved (0); side column: Float3List 3 x f32 per element,
-//           StringMap 2 x u32 (key, value) per pair, in record order
+//           StringMap 2 x u32 (key, value) per pair, Custom its codec's bytes zero-padded to a multiple of 4, in record order
 //   [align 16]
 //
 // Reading maps the data's fields to the descriptor's by persisted key. A field the data lacks keeps the component's default; a

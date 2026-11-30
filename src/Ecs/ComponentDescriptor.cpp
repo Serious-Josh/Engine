@@ -67,6 +67,17 @@ namespace Ecs
 
                     fieldSize = field.nested->size;
                 }
+                else if(field.type == FieldType::Custom)
+                {
+                    const CustomFieldCodec* codec = field.custom;
+
+                    if(codec == nullptr || codec->equal == nullptr || codec->copy == nullptr || codec->toJson == nullptr ||
+                        codec->fromJson == nullptr || codec->toBytes == nullptr || codec->fromBytes == nullptr)
+                    {
+                        error = "custom field '" + std::string(field.name) + "' has no complete codec";
+                        return false;
+                    }
+                }
 
                 const bool insideComponent = field.offset < descriptor.size && fieldSize <= descriptor.size - field.offset;
 
@@ -139,6 +150,7 @@ namespace Ecs
             case FieldType::Float3List:
             case FieldType::StringMap:
             case FieldType::EntityRef:
+            case FieldType::Custom:
                 break;
         }
 

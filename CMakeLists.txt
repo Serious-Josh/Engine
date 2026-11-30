@@ -136,6 +136,37 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Ecs/test
     target_compile_options(EcsCoreTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4>)
 endif()
 
+# Threads: curve math, tube and cell meshes, Thread Set data. Local-only diagnostics like the other tests.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/ThreadMathTests.cpp")
+    add_executable(ThreadMathTests src/Renderer/tests/ThreadMathTests.cpp src/Renderer/Geometry/ThreadMath.cpp)
+    target_include_directories(ThreadMathTests PRIVATE src)
+    add_executable(ThreadMeshTests src/Renderer/tests/ThreadMeshTests.cpp src/Renderer/Geometry/ThreadMath.cpp
+        src/Renderer/Geometry/ThreadMeshGenerator.cpp)
+    target_include_directories(ThreadMeshTests PRIVATE src)
+    add_executable(ThreadSetDataTests src/Scene/tests/ThreadSetDataTests.cpp src/Scene/ThreadSetComponent.cpp
+        src/Renderer/Geometry/ThreadMath.cpp)
+    target_include_directories(ThreadSetDataTests PRIVATE src)
+    target_link_libraries(ThreadSetDataTests PRIVATE nlohmann_json)
+    add_executable(ThreadSetGeneratorTests src/Scene/tests/ThreadSetGeneratorTests.cpp src/Scene/ThreadSetGenerator.cpp
+        src/Scene/ThreadSetComponent.cpp src/Renderer/Geometry/ThreadMath.cpp src/Renderer/Geometry/ThreadMeshGenerator.cpp)
+    target_include_directories(ThreadSetGeneratorTests PRIVATE src)
+    target_link_libraries(ThreadSetGeneratorTests PRIVATE nlohmann_json)
+    add_executable(ThreadSettleTests src/Scene/tests/ThreadSettleTests.cpp src/Scene/ThreadSettle.cpp src/Scene/ThreadSetGenerator.cpp
+        src/Scene/ThreadSetComponent.cpp src/Renderer/Geometry/ThreadMath.cpp src/Renderer/Geometry/ThreadMeshGenerator.cpp)
+    target_include_directories(ThreadSettleTests PRIVATE src)
+    target_link_libraries(ThreadSettleTests PRIVATE nlohmann_json)
+    add_executable(ThreadSetEditingTests src/Scene/tests/ThreadSetEditingTests.cpp src/Scene/ThreadSetEditing.cpp
+        src/Scene/ThreadSetGenerator.cpp src/Scene/ThreadSetComponent.cpp src/Renderer/Geometry/ThreadMath.cpp
+        src/Renderer/Geometry/ThreadMeshGenerator.cpp)
+    target_include_directories(ThreadSetEditingTests PRIVATE src)
+    target_link_libraries(ThreadSetEditingTests PRIVATE nlohmann_json)
+    add_executable(ThreadStrandsTests src/Scene/tests/ThreadStrandsTests.cpp src/Scene/ThreadStrands.cpp src/Scene/ThreadSetEditing.cpp
+        src/Scene/ThreadSetGenerator.cpp src/Scene/ThreadSetComponent.cpp src/Renderer/Geometry/ThreadMath.cpp
+        src/Renderer/Geometry/ThreadMeshGenerator.cpp)
+    target_include_directories(ThreadStrandsTests PRIVATE src)
+    target_link_libraries(ThreadStrandsTests PRIVATE nlohmann_json)
+endif()
+
 # Developer tooling: writes as.predefined (Engine's script API for the AngelScript Language Server) from the live
 # ScriptHost registrations. Needs no renderer, audio or project. `cmake --build build --target
 # UpdateScriptApiDeclarations` refreshes Projects/as.predefined; it never runs as part of a normal build.
@@ -397,6 +428,8 @@ add_library(EngineCore OBJECT
     src/Scene/SceneHierarchyPublication.cpp
     src/Renderer/Geometry/SphereGenerator.cpp
     src/Renderer/Geometry/DisplacementMeshGenerator.cpp
+    src/Renderer/Geometry/ThreadMath.cpp
+    src/Renderer/Geometry/ThreadMeshGenerator.cpp
     src/Renderer/StructuredBuffer.cpp
     src/Renderer/ImageLoader.cpp
     src/Renderer/Passes/ToneMapPass.cpp
@@ -530,6 +563,12 @@ add_library(EngineCore OBJECT
     src/Scene/VoxelComponents.cpp
     src/Scene/AirMotorComponent.cpp
     src/Scene/MistEmitterComponent.cpp
+    src/Scene/ThreadSetComponent.cpp
+    src/Scene/ThreadSetGenerator.cpp
+    src/Scene/ThreadSettle.cpp
+    src/Scene/ThreadStrands.cpp
+    src/Scene/ThreadSetEditing.cpp
+    src/Scene/ThreadCellPresenter.cpp
     src/Voxel/VoxelAcceleration.cpp
     src/Voxel/VoxelAssetStore.cpp
     src/Voxel/VoxelBake.cpp
@@ -611,6 +650,7 @@ add_library(EngineCore OBJECT
     src/Editor/AudioControls.cpp
     src/Editor/AcousticControls.cpp
     src/Editor/VoxelControls.cpp
+    src/Editor/ThreadsControls.cpp
     src/Editor/AirMotorControls.cpp
     src/Editor/MistEmitterControls.cpp
     src/Editor/AirControls.cpp

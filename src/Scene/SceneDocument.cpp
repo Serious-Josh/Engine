@@ -520,6 +520,11 @@ bool ValidateSceneObjectComponents(const SceneObjectDocument& object, std::strin
         return Fail(errorMessage, "Invalid Mist Emitter for object " + object.id + ": " + componentError);
     }
 
+    if(object.threadSet && !Threads::ValidateThreadSetData(object.threadSet->data, componentError))
+    {
+        return Fail(errorMessage, "Invalid Thread Set for object " + object.id + ": " + componentError);
+    }
+
     if(object.voxel && !ValidateVoxelSettings(*object.voxel, &componentError))
     {
         return Fail(errorMessage, "Invalid voxel settings for object " + object.id + ": " + componentError);

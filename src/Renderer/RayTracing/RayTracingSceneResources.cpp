@@ -94,6 +94,7 @@ bool RayTracingSceneResources::Initialize(
         bottomLevelDescription.geometries.push_back(geometryDescription);
         bottomLevelDescription.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
         bottomLevelDescription.memoryPool = m_blasMemoryPool;
+        bottomLevelDescription.allowCompaction = mesh->IsThreadCell();
 
         auto bottomLevel = std::make_unique<BottomLevelAccelerationStructure>();
 
@@ -166,6 +167,7 @@ bool RayTracingSceneResources::Initialize(
     }
 
     m_blasRegistry.retirementLifetime = lifetime;
+    m_compaction.scan = true;
     return true;
 }
 
@@ -593,6 +595,323 @@ void RayTracingSceneResources::ReleaseRetiredBLASResources()
     }
 }
 
+bool RayTracingSceneResources::IsCompactionEntryCurrent(const BLASCompaction::Entry& entry) const
+{
+    const auto registered = m_blasRegistry.meshToBottomLevel.find(entry.mesh);
+
+    return registered != m_blasRegistry.meshToBottomLevel.end() && registered->second < m_blasRegistry.bottomLevels.size() &&
+        m_blasRegistry.bottomLevels[registered->second].get() == entry.blas && entry.source &&
+        entry.blas->GetGPUAddress() == entry.source->GetGPUAddress();
+}
+
+void RayTracingSceneResources::AdvanceBLASCompaction(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList,
+    std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence)
+{
+    auto& compaction = m_compaction;
+
+    if (!device || !commandList || !m_membership)
+    {
+        return;
+    }
+
+    const auto completed = [&](std::uint64_t lifetime, std::uint64_t fence)
+    {
+        // A new submission lifetime means the previous context was drained.
+        return lifetime != submissionLifetime || fence <= completedFence;
+    };
+
+    // Replaced results: stamped once no instance waits for its TLAS update (that update was recorded by a frame now
+    // submitted), released once the stamp's fence completed.
+    for (auto& retired : compaction.retired)
+    {
+        if (!retired.stamped && !HasPendingInstanceChanges())
+        {
+            retired.stamped = true;
+            retired.submissionLifetime = submissionLifetime;
+            retired.fence = lastSubmittedFence;
+        }
+    }
+
+    std::erase_if(compaction.retired, [&](const BLASCompaction::Retired& retired)
+    {
+        return retired.stamped && completed(retired.submissionLifetime, retired.fence);
+    });
+
+    switch (compaction.stage)
+    {
+    case BLASCompaction::Stage::SizesRecorded:
+    case BLASCompaction::Stage::CopiesRecorded:
+        // The previous recording never reached submission: its command list was reset, so the step starts over.
+        compaction.batch.clear();
+        compaction.stage = BLASCompaction::Stage::Idle;
+        break;
+    case BLASCompaction::Stage::SizesSubmitted:
+        if (completed(compaction.submissionLifetime, compaction.fence))
+        {
+            RecordCompactionCopies(device, commandList);
+        }
+
+        return;
+    case BLASCompaction::Stage::CopiesSubmitted:
+        // A candidate validates the BLAS addresses it pinned: the swap waits for it.
+        if (!m_candidate && completed(compaction.submissionLifetime, compaction.fence))
+        {
+            AdoptCompactionCopies();
+        }
+
+        return;
+    default:
+        break;
+    }
+
+    if (compaction.scan && !m_candidate)
+    {
+        compaction.scan = RecordCompactionSizes(device, commandList);
+    }
+}
+
+bool RayTracingSceneResources::RecordCompactionSizes(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList)
+{
+    auto& compaction = m_compaction;
+    std::vector<D3D12_GPU_VIRTUAL_ADDRESS> sources;
+    std::uint64_t sourceBytes = 0;
+
+    for (const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+    {
+        auto* blas = index < m_blasRegistry.bottomLevels.size() ? m_blasRegistry.bottomLevels[index].get() : nullptr;
+
+        if (!blas || !blas->IsAwaitingCompaction() || !blas->GetResultAllocation())
+        {
+            continue;
+        }
+
+        const std::uint64_t bytes = blas->GetResultAllocation()->GetSize();
+
+        if (compaction.batch.size() >= CompactionSlots || (!compaction.batch.empty() && sourceBytes + bytes > CompactionBatchBytes))
+        {
+            break;
+        }
+
+        compaction.batch.push_back({mesh, blas, blas->GetResultAllocation(), nullptr});
+        sources.push_back(blas->GetGPUAddress());
+        sourceBytes += bytes;
+    }
+
+    if (compaction.batch.empty())
+    {
+        return false;
+    }
+
+    if (!compaction.sizes)
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC description{};
+        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        description.Width = CompactionSlots * sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC);
+        description.Height = 1;
+        description.DepthOrArraySize = 1;
+        description.MipLevels = 1;
+        description.SampleDesc.Count = 1;
+        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES readbackHeap{};
+        readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readbackDescription = description;
+        readbackDescription.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(&compaction.sizes))) ||
+            FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDescription,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&compaction.readback))))
+        {
+            Log::Warning("BLAS compaction is off: its size buffers could not be created.");
+            compaction.sizes.Reset();
+            compaction.readback.Reset();
+            compaction.batch.clear();
+
+            for (const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+            {
+                if (index < m_blasRegistry.bottomLevels.size() && m_blasRegistry.bottomLevels[index])
+                {
+                    m_blasRegistry.bottomLevels[index]->SkipCompaction();
+                }
+            }
+
+            return false;
+        }
+
+        compaction.sizes->SetName(L"BLAS compaction sizes");
+        compaction.readback->SetName(L"BLAS compaction size readback");
+    }
+
+    // The sizes buffer rests in COMMON between steps (buffers decay to it after each submission).
+    const auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = compaction.sizes.Get();
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before;
+        barrier.Transition.StateAfter = after;
+        commandList->ResourceBarrier(1, &barrier);
+    };
+
+    transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC info{};
+    info.DestBuffer = compaction.sizes->GetGPUVirtualAddress();
+    info.InfoType = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE;
+    commandList->EmitRaytracingAccelerationStructurePostbuildInfo(&info, static_cast<UINT>(sources.size()), sources.data());
+    transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    commandList->CopyBufferRegion(compaction.readback.Get(), 0, compaction.sizes.Get(), 0,
+        sources.size() * sizeof(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC));
+    transition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    compaction.stage = BLASCompaction::Stage::SizesRecorded;
+    // Scanned again after this batch, for what did not fit; a scan that finds nothing ends the scanning.
+    return true;
+}
+
+void RayTracingSceneResources::RecordCompactionCopies(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList)
+{
+    auto& compaction = m_compaction;
+    const std::size_t count = compaction.batch.size();
+    std::vector<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE_DESC> sizes(count);
+    const D3D12_RANGE read{0, count * sizeof(sizes[0])};
+    void* mapped = nullptr;
+
+    if (FAILED(compaction.readback->Map(0, &read, &mapped)))
+    {
+        for (auto& entry : compaction.batch)
+        {
+            if (IsCompactionEntryCurrent(entry))
+            {
+                entry.blas->SkipCompaction();
+            }
+        }
+
+        compaction.batch.clear();
+        compaction.stage = BLASCompaction::Stage::Idle;
+        return;
+    }
+
+    std::memcpy(sizes.data(), mapped, count * sizeof(sizes[0]));
+    const D3D12_RANGE written{0, 0};
+    compaction.readback->Unmap(0, &written);
+    std::vector<BLASCompaction::Entry> copies;
+
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        auto& entry = compaction.batch[index];
+        const std::uint64_t bytes = sizes[index].CompactedSizeInBytes;
+
+        if (!IsCompactionEntryCurrent(entry))
+        {
+            continue; // Rebuilt or no longer resident: nothing to replace.
+        }
+
+        // A compacted copy no smaller than its source (or no size) saves nothing.
+        if (bytes == 0 || bytes >= entry.source->GetSize())
+        {
+            entry.blas->SkipCompaction();
+            continue;
+        }
+
+        entry.compacted = BottomLevelAccelerationStructure::RecordCompactedCopy(device, commandList, m_blasMemoryPool,
+            entry.source->GetGPUAddress(), bytes);
+
+        if (!entry.compacted)
+        {
+            entry.blas->SkipCompaction();
+            continue;
+        }
+
+        copies.push_back(std::move(entry));
+    }
+
+    compaction.batch = std::move(copies);
+    compaction.stage = compaction.batch.empty() ? BLASCompaction::Stage::Idle : BLASCompaction::Stage::CopiesRecorded;
+}
+
+void RayTracingSceneResources::AdoptCompactionCopies()
+{
+    auto& compaction = m_compaction;
+    std::vector<std::size_t> indices;
+
+    for (auto& entry : compaction.batch)
+    {
+        // A copy of a BLAS that was since rebuilt or released is dropped: nothing references it.
+        if (!IsCompactionEntryCurrent(entry))
+        {
+            continue;
+        }
+
+        const std::uint64_t sourceBytes = entry.source->GetSize();
+        const std::uint64_t compactedBytes = entry.compacted->GetSize();
+        compaction.retired.push_back({entry.blas->AdoptCompactedResult(std::move(entry.compacted))});
+        RepinActiveDependency(entry.blas);
+        BLASMemoryPool::RecordCompaction(m_blasMemoryPool, sourceBytes, compactedBytes);
+        indices.push_back(m_blasRegistry.meshToBottomLevel.at(entry.mesh));
+    }
+
+    compaction.batch.clear();
+    compaction.stage = BLASCompaction::Stage::Idle;
+
+    if (indices.empty())
+    {
+        return;
+    }
+
+    // The next TLAS update writes the new addresses (TopLevelAccelerationStructure::Update reads them from the registry).
+    std::sort(indices.begin(), indices.end());
+    auto& membership = *m_membership;
+
+    for (std::size_t instance = 0; instance < membership.instances.size(); ++instance)
+    {
+        const auto& description = membership.instances[instance];
+
+        if (!description.IsPlaceholder() && std::binary_search(indices.begin(), indices.end(), description.bottomLevelIndex))
+        {
+            membership.pendingInstances.push_back(instance);
+        }
+    }
+}
+
+void RayTracingSceneResources::CommitBLASCompactionSubmission(bool executed, std::uint64_t submissionLifetime,
+    std::uint64_t fence)
+{
+    auto& compaction = m_compaction;
+
+    if (compaction.stage != BLASCompaction::Stage::SizesRecorded && compaction.stage != BLASCompaction::Stage::CopiesRecorded)
+    {
+        return;
+    }
+
+    if (!executed)
+    {
+        // The commands may still run: their sources and copies stay pinned until the drained Shutdown. The BLASes stay
+        // awaiting compaction and are scanned again.
+        for (auto& entry : compaction.batch)
+        {
+            compaction.uncertain.push_back(std::move(entry.source));
+
+            if (entry.compacted)
+            {
+                compaction.uncertain.push_back(std::move(entry.compacted));
+            }
+        }
+
+        compaction.batch.clear();
+        compaction.stage = BLASCompaction::Stage::Idle;
+        compaction.scan = true;
+        return;
+    }
+
+    compaction.stage = compaction.stage == BLASCompaction::Stage::SizesRecorded ? BLASCompaction::Stage::SizesSubmitted :
+        BLASCompaction::Stage::CopiesSubmitted;
+    compaction.submissionLifetime = submissionLifetime;
+    compaction.fence = fence;
+}
+
 SceneBLASRetirementBatchIdentity RayTracingSceneResources::GetExclusiveRetirementBatch(const Mesh* mesh) const
 {
     if (!mesh || m_blasRegistry.retirementLifetime == 0)
@@ -816,6 +1135,12 @@ void RayTracingSceneResources::Shutdown()
         }
     }
 
+    // Threads phase 8: drained, so every pinned compaction source, copy and replaced result is released.
+    m_compaction.batch.clear();
+    m_compaction.retired.clear();
+    m_compaction.uncertain.clear();
+    m_compaction.stage = BLASCompaction::Stage::Idle;
+    m_compaction.scan = false;
     m_blasRegistry.Shutdown();
     m_tableCopyJobs.clear();
 

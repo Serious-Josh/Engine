@@ -247,6 +247,18 @@ class RayTracingSceneResources
         const Mesh* mesh,
         const TLASGeometryRecordingEvidence& evidence) const;
 
+    // Threads phase 8: replaces BLASes built with ALLOW_COMPACTION (thread cells) by compacted copies, one step per frame,
+    // recorded into the frame's command list before its TLAS update: read the compacted sizes of up to
+    // CompactionBatchBytes of source BLASes, then copy them (once the sizes are back), then swap each BLAS to its copy
+    // (once the copies completed) and queue its instances for the next TLAS update. Steps wait while a residency candidate
+    // is outstanding (it validates the BLAS addresses it pinned). The old result stays pinned until the TLAS no longer
+    // references it and a later fence completed. CommitBLASCompactionSubmission follows the frame's submission.
+    static constexpr std::uint64_t CompactionBatchBytes = 64ull * 1024ull * 1024ull;
+    static constexpr std::uint32_t CompactionSlots = 256;
+    void AdvanceBLASCompaction(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList,
+        std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
+    void CommitBLASCompactionSubmission(bool executed, std::uint64_t submissionLifetime, std::uint64_t fence);
+
     // Every BLAS built from here on places its result in this pool (null: a committed buffer per BLAS). The pool must
     // outlive every BLAS, so its owner sets it once and shuts it down after this object's final Shutdown.
     void SetBLASMemoryPool(BLASMemoryPool* pool)
@@ -571,6 +583,50 @@ class RayTracingSceneResources
 #endif
 
     BLASMemoryPool* m_blasMemoryPool = nullptr;
+
+    // Threads phase 8 (AdvanceBLASCompaction).
+    struct BLASCompaction
+    {
+        enum class Stage { Idle, SizesRecorded, SizesSubmitted, CopiesRecorded, CopiesSubmitted };
+
+        struct Entry
+        {
+            const Mesh* mesh = nullptr;
+            BottomLevelAccelerationStructure* blas = nullptr;
+            // Pins the source result: its range (and so its address) stays allocated until the entry ends.
+            std::shared_ptr<const BLASMemoryAllocation> source;
+            std::shared_ptr<const BLASMemoryAllocation> compacted;
+        };
+
+        // A replaced result: kept until the TLAS updates that drop it have been submitted and their fence completed.
+        struct Retired
+        {
+            std::shared_ptr<const BLASMemoryAllocation> result;
+            bool stamped = false;
+            std::uint64_t submissionLifetime = 0;
+            std::uint64_t fence = 0;
+        };
+
+        Stage stage = Stage::Idle;
+        std::vector<Entry> batch;
+        std::uint64_t submissionLifetime = 0;
+        std::uint64_t fence = 0;
+        // Set when BLASes awaiting compaction may have joined the registry.
+        bool scan = false;
+        Microsoft::WRL::ComPtr<ID3D12Resource> sizes;
+        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
+        std::vector<Retired> retired;
+        // Pins of steps whose submission is uncertain: kept until the drained Shutdown.
+        std::vector<std::shared_ptr<const BLASMemoryAllocation>> uncertain;
+    };
+    BLASCompaction m_compaction;
+    // The registry entry of `entry` still holds its BLAS at the pinned source address.
+    bool IsCompactionEntryCurrent(const BLASCompaction::Entry& entry) const;
+    bool RecordCompactionSizes(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList);
+    void RecordCompactionCopies(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList);
+    void AdoptCompactionCopies();
+    // The active membership's pin of `blas` (its adopted candidate's geometry dependency) follows its new result.
+    void RepinActiveDependency(const BottomLevelAccelerationStructure* blas);
 
     // ECS phase 9 (9b-3): the placeholder BLAS (one degenerate, finite triangle at the origin) and its mesh, created with the
     // first scene build and kept until Shutdown.

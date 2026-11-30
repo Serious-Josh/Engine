@@ -24,6 +24,7 @@
 #include "Scene/MeshResidencyPublication.h"
 #include "Scene/SceneMembershipPublication.h"
 #include "Scene/SceneMaterialBindingPublication.h"
+#include "Scene/ThreadCellPresenter.h"
 #include "Engine/PhysicsSimulationController.h"
 #include "Audio/AudioSystem.h"
 #include "Engine/GameRuntime.h"
@@ -675,6 +676,9 @@ private:
     // batch on the single publication slot, ahead of the authored scan but never twice in a row while the authored scan has work
     // waiting (they alternate). A slot a publication did not draw is retried; after three such attempts it is left pending.
     void AdvanceSpawnResidency();
+    // Threads: every Thread Set's cells as runtime render slots (ThreadCellPresenter), before the spawn residency draws them.
+    void AdvanceThreadCells();
+    ThreadCellPresenter m_threadCells;
     void PruneSpawnResidency(FileSceneRuntime& runtime);
     // ECS phase 9 (9c-5): awaiting slots' prerequisites. Imports of meshes that are not resident go to the S0.4 import prefetch
     // (integrated only at the spawn residency's idle boundary); a material not admitted is admitted during Play through the
@@ -702,6 +706,11 @@ private:
     // Publications the spawn residency left to waiting authored residency (the fairness rule; diagnostics).
     std::uint64_t m_spawnResidencyYields = 0;
     std::vector<std::pair<RenderObjectID, Ecs::Entity>> m_spawnResidencyBatch;
+    // Slots a spawn batch takes: halved when a batch exceeds the BLAS work budget, doubled again after a publication.
+    std::size_t m_spawnResidencyBatchLimit = FileSceneRuntime::MaxMeshResidencyBatch;
+    // How the outstanding spawn batch ended (set by the publication and rejection paths).
+    bool m_spawnResidencyPublished = false;
+    bool m_spawnResidencyOverBudget = false;
     // failedObjectID names the batch entry responsible for a rejection, when known.
     void FinishAutomaticMeshResidency(MeshResidencyPublication::Status status, std::string_view failedObjectID = {});
     void RejectMeshResidencyRequest(const std::string& message,

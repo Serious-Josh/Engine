@@ -100,6 +100,8 @@ public:
     void Shutdown();
 
     std::string DescribeStatistics() const;
+    // Threads phase 8: one BLAS replaced by its compacted copy (counted in the statistics line). Null pool: nothing.
+    static void RecordCompaction(BLASMemoryPool* pool, std::uint64_t sourceBytes, std::uint64_t compactedBytes);
 
 private:
     std::shared_ptr<BLASMemoryAllocation::PoolState> m_state;

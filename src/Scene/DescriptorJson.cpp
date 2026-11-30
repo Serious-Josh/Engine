@@ -105,6 +105,8 @@ namespace DescriptorJson
                 }
                 case FieldType::Struct:
                     return Write(*field.nested, FieldAddress(field, owner));
+                case FieldType::Custom:
+                    return Json::parse(field.custom->toJson(FieldAddress(field, owner)));
                 case FieldType::Enum:
                 {
                     const std::uint32_t value = DescriptorComponentOps::ReadEnum(field, owner);
@@ -193,6 +195,17 @@ namespace DescriptorJson
                 case FieldType::Struct:
                     ReadStruct(*field.nested, value, FieldAddress(field, owner), context);
                     return;
+                case FieldType::Custom:
+                {
+                    std::string error;
+
+                    if(!field.custom->fromJson(FieldAddress(field, owner), value.dump(), error))
+                    {
+                        throw std::runtime_error("Field '" + std::string(field.name) + "': " + error);
+                    }
+
+                    return;
+                }
                 case FieldType::Enum:
                 {
                     if(!persistence.typeMessage.empty() && !value.is_string())

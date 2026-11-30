@@ -23,13 +23,159 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
+bool FileSceneAssetCatalog::IsGeneratedMeshReference(std::string_view reference) noexcept
+{
+    constexpr std::string_view prefix = "generated:";
+
+    if(!reference.starts_with(prefix) || reference.size() != prefix.size() + 16)
+    {
+        return false;
+    }
+
+    return std::all_of(reference.begin() + prefix.size(), reference.end(),
+        [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(ImportedMesh geometry, std::string* error,
+    const std::vector<float>& widening)
+{
+    const auto fail = [&](const std::string& message) -> std::optional<std::string>
+    {
+        if(error)
+        {
+            *error = message;
+        }
+
+        return std::nullopt;
+    };
+
+    if(m_archiveScene)
+    {
+        return fail("Archive catalogs take no generated geometry (cooked builds bake it).");
+    }
+
+    if(!m_initialized || !m_device || !m_uploader || !m_descriptorHeap)
+    {
+        return fail("Generated geometry requires an initialized catalog.");
+    }
+
+    std::string metadataError;
+
+    if(geometry.vertices.empty() || geometry.indices.empty() || geometry.indices.size() % 3 != 0 ||
+        !ValidateMeshMetadata(geometry.metadata, geometry.indices.size(), metadataError))
+    {
+        return fail("Generated geometry is empty or its metadata is invalid: " + metadataError);
+    }
+
+    for(const std::uint32_t index : geometry.indices)
+    {
+        if(index >= geometry.vertices.size())
+        {
+            return fail("Generated geometry has an index out of range.");
+        }
+    }
+
+    // FNV-1a over the exact bytes: vertices, indices, and the metadata's ranges and slot names.
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&hash](const void* data, std::size_t size)
+    {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+
+        for(std::size_t i = 0; i < size; ++i)
+        {
+            hash = (hash ^ bytes[i]) * 1099511628211ull;
+        }
+    };
+    const auto mixCount = [&](std::uint64_t count) { mix(&count, sizeof(count)); };
+    mixCount(geometry.vertices.size());
+    mix(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
+    mixCount(geometry.indices.size());
+    mix(geometry.indices.data(), geometry.indices.size() * sizeof(std::uint32_t));
+
+    for(const MeshSubmesh& submesh : geometry.metadata.submeshes)
+    {
+        const std::uint32_t range[3] = {submesh.firstIndex, submesh.indexCount, submesh.materialSlot};
+        mix(range, sizeof(range));
+        mixCount(submesh.name.size());
+        mix(submesh.name.data(), submesh.name.size());
+    }
+
+    for(const MeshMaterialSlot& slot : geometry.metadata.materialSlots)
+    {
+        mixCount(slot.id.size());
+        mix(slot.id.data(), slot.id.size());
+        mixCount(slot.name.size());
+        mix(slot.name.data(), slot.name.size());
+    }
+
+    char digits[17] = {};
+    static constexpr char hex[] = "0123456789abcdef";
+
+    for(int i = 0; i < 16; ++i)
+    {
+        digits[i] = hex[(hash >> (60 - 4 * i)) & 0xF];
+    }
+
+    std::string reference = std::string("generated:") + digits;
+
+    if(const auto found = m_generatedMeshes.find(reference); found != m_generatedMeshes.end())
+    {
+        const ImportedMesh& existing = found->second->geometry;
+
+        // Same hash, different content: refuse rather than alias another cell's mesh.
+        if(existing.vertices.size() != geometry.vertices.size() || existing.indices != geometry.indices ||
+            existing.metadata != geometry.metadata ||
+            std::memcmp(existing.vertices.data(), geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex)) != 0)
+        {
+            return fail("Generated geometry hash collision: " + reference);
+        }
+
+        return reference;
+    }
+
+    auto generated = std::make_unique<GeneratedMesh>();
+
+    if(!generated->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap, geometry.vertices.data(), geometry.vertices.size(),
+           m_vertexLayout, geometry.indices.data(), geometry.indices.size()))
+    {
+        return fail("Generated geometry upload failed.");
+    }
+
+    if(!generated->mesh.SetMetadata(geometry.metadata, metadataError))
+    {
+        generated->mesh.Shutdown();
+        return fail("Generated geometry metadata was refused: " + metadataError);
+    }
+
+    // Without it the cell still draws, at its true width and without view culling.
+    if(!widening.empty() && !generated->mesh.InitializeThreadWidening(m_device, *m_uploader, *m_descriptorHeap, widening.data(),
+           widening.size()))
+    {
+        Log::Warning("A generated mesh has no minimum-width buffer (" + std::to_string(widening.size()) + " values for " +
+            std::to_string(geometry.vertices.size()) + " vertices).");
+    }
+
+    generated->geometry = std::move(geometry);
+    generated->geometry.boundsMin = generated->mesh.GetBounds().min;
+    generated->geometry.boundsMax = generated->mesh.GetBounds().max;
+    m_generatedMeshes.emplace(reference, std::move(generated));
+    return reference;
+}
+
 const Mesh* FileSceneAssetCatalog::FindBuiltinMesh(std::string_view reference) const noexcept
 {
+    if(IsGeneratedMeshReference(reference))
+    {
+        const auto found = m_generatedMeshes.find(reference);
+        return found != m_generatedMeshes.end() ? &found->second->mesh : nullptr;
+    }
+
     if (reference == "builtin:sphere")
     {
         return &m_sphereMesh;
@@ -253,6 +399,14 @@ const ImportedMesh* FileSceneAssetCatalog::GetMeshGeometry(const Mesh& mesh) con
     if(m_initialized && &mesh == &m_planeMesh)
     {
         return &m_planeGeometry;
+    }
+
+    for(const auto& [reference, generated] : m_generatedMeshes)
+    {
+        if(&generated->mesh == &mesh)
+        {
+            return &generated->geometry;
+        }
     }
 
     for(const auto& [key, asset] : m_projectMeshes)
@@ -886,6 +1040,13 @@ void FileSceneAssetCatalog::Shutdown()
     m_triangleGeometry = ImportedMesh{};
     m_planeMesh.Shutdown();
     m_planeGeometry = ImportedMesh{};
+
+    for(auto& [reference, generated] : m_generatedMeshes)
+    {
+        generated->mesh.Shutdown();
+    }
+
+    m_generatedMeshes.clear();
     m_pipeline.Shutdown();
 
     m_vertexLayout = VertexLayout{};
@@ -1882,9 +2043,15 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
 
 FileSceneAssetCatalog::MeshReferenceKind FileSceneAssetCatalog::ClassifyMeshReference(std::string_view reference)
 {
-    if (reference == "builtin:sphere" || reference == "builtin:triangle" || reference == "builtin:plane")
+    if (reference == "builtin:sphere" || reference == "builtin:triangle" || reference == "builtin:plane" ||
+        IsGeneratedMeshReference(reference))
     {
         return MeshReferenceKind::Builtin;
+    }
+
+    if (reference.starts_with("generated:"))
+    {
+        return MeshReferenceKind::Invalid;
     }
 
     if (reference.starts_with("builtin:"))
@@ -2075,7 +2242,10 @@ const MeshMetadata* FileSceneAssetCatalog::FindRetainedSlotMetadata(std::string_
 
     if (ClassifyMeshReference(reference) == MeshReferenceKind::Builtin)
     {
-        return &GetMeshGeometry(*FindBuiltinMesh(reference))->metadata;
+        // A generated reference may name geometry this catalog does not hold.
+        const Mesh* builtin = FindBuiltinMesh(reference);
+        const ImportedMesh* geometry = builtin ? GetMeshGeometry(*builtin) : nullptr;
+        return geometry ? &geometry->metadata : nullptr;
     }
 
     const auto id = AssetID::ParseReference(reference);

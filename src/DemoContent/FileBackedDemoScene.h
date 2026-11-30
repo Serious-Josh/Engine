@@ -213,6 +213,8 @@ public:
         const std::optional<AirMotorComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectMistEmitter(const SceneObjectMetadata& selection, const std::optional<MistEmitterComponent>& expected,
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
+    bool SetObjectThreadSet(const SceneObjectMetadata& selection, const std::optional<ThreadSetComponent>& expected,
+        const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectScript(const SceneObjectMetadata& selection, const std::optional<ScriptComponent>& expected,
         const std::optional<ScriptComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectAcoustics(const SceneObjectMetadata& selection, const std::optional<AcousticSettings>& expected,

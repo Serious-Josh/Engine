@@ -114,6 +114,11 @@ struct BLASMemoryAllocation::PoolState
     std::uint64_t reservedBytes = 0;
     std::uint64_t peakReservedBytes = 0;
 
+    // Threads phase 8: BLASes replaced by compacted copies this session, and their result bytes before and after.
+    std::uint64_t compactedResults = 0;
+    std::uint64_t compactedSourceBytes = 0;
+    std::uint64_t compactedBytes = 0;
+
     // The caller holds the mutex in every member below.
     Block* CreateBlock(ID3D12Device* device, std::uint64_t capacity, bool dedicated, std::string& error);
     void ReturnRange(Block& block, std::uint64_t offset, std::uint64_t size);
@@ -218,7 +223,9 @@ std::string BLASMemoryAllocation::PoolState::Describe() const
     return std::to_string(blocks.size()) + " blocks (" + std::to_string(dedicatedBlocks) + " dedicated), " +
         FormatMebibytes(reservedBytes) + " reserved, " + FormatMebibytes(requestedBytes) + " in use by " +
         std::to_string(liveAllocations) + " BLAS results; one committed resource per result would reserve " +
-        FormatMebibytes(committedEquivalentBytes);
+        FormatMebibytes(committedEquivalentBytes) + (compactedResults == 0 ? std::string() :
+            "; compacted " + std::to_string(compactedResults) + " BLAS results, " + FormatMebibytes(compactedSourceBytes) +
+            " -> " + FormatMebibytes(compactedBytes));
 }
 
 std::string BLASMemoryAllocation::PoolState::DescribePeaks() const
@@ -466,6 +473,19 @@ void BLASMemoryPool::Shutdown()
             std::to_string(state.blocks.size()) + " blocks are still referenced at shutdown; their blocks are released "
             "with the last reference.");
     }
+}
+
+void BLASMemoryPool::RecordCompaction(BLASMemoryPool* pool, std::uint64_t sourceBytes, std::uint64_t compactedBytes)
+{
+    if (!pool)
+    {
+        return;
+    }
+
+    const std::lock_guard lock(pool->m_state->mutex);
+    ++pool->m_state->compactedResults;
+    pool->m_state->compactedSourceBytes += sourceBytes;
+    pool->m_state->compactedBytes += compactedBytes;
 }
 
 std::string BLASMemoryPool::DescribeStatistics() const

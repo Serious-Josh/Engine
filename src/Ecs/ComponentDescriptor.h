@@ -61,7 +61,11 @@ namespace Ecs
         StringMap,
         // ECS phase 8 (8d, 19.7): Ecs::EntityRef, a persistent reference (level asset id, GUID). EntityReference above is a
         // runtime handle and is never saved.
-        EntityRef
+        EntityRef,
+        // Threads: a value whose own code compares, copies and persists it (FieldDescriptor::custom), for nested, variable-size data
+        // such as a Thread Set's paths, spans and fills. Persisted as JSON text in scenes and as bytes in the side column of
+        // cooked data. Appended last: FieldType values are persisted.
+        Custom
     };
 
     // Bytes a field of the type occupies, or 0 when its size is the C++ type's own (String, AssetReference).
@@ -123,6 +127,21 @@ namespace Ecs
 
     struct StructDescriptor;
 
+    // The operations a Custom field supplies. Format-neutral: the scene codec hands JSON text, the cooked codec bytes, so the ECS
+    // core never depends on a file format. Every function receives the field's address.
+    struct CustomFieldCodec
+    {
+        bool (*equal)(const void* left, const void* right) = nullptr;
+        void (*copy)(void* target, const void* source) = nullptr;
+        // Compact JSON text of the value.
+        std::string (*toJson)(const void* value) = nullptr;
+        // Replaces the value from JSON text; false and `error` set on bad data (the value may then be partly written).
+        bool (*fromJson)(void* value, std::string_view json, std::string& error) = nullptr;
+        // Deterministic bytes of the value (the same value gives the same bytes).
+        std::vector<std::byte> (*toBytes)(const void* value) = nullptr;
+        bool (*fromBytes)(void* value, std::span<const std::byte> bytes, std::string& error) = nullptr;
+    };
+
     struct FieldDescriptor
     {
         std::string_view name;
@@ -137,6 +156,8 @@ namespace Ecs
         std::uint8_t enumBytes = 4;
         // Struct fields.
         const StructDescriptor* nested = nullptr;
+        // Custom fields.
+        const CustomFieldCodec* custom = nullptr;
         FieldPersistence persistence;
         FieldDuplication duplication = FieldDuplication::Copy;
         // The Inspector's label ("Capsule Radius"); empty uses `name`. The generic drawer adds the axis and the unit.

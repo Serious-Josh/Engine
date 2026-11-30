@@ -482,6 +482,14 @@ bool FileSceneRuntime::SetObjectMistEmitter(const SceneObjectMetadata& selection
     return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
 }
 
+bool FileSceneRuntime::SetObjectThreadSet(const SceneObjectMetadata& selection,
+    const std::optional<ThreadSetComponent>& expected,
+    const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage)
+{
+    const ComponentEditRequest edit{&selection, selection.objectID, expected, replacement};
+    return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
+}
+
 bool FileSceneRuntime::SetObjectScript(const SceneObjectMetadata& selection,
     const std::optional<ScriptComponent>& expected,
     const std::optional<ScriptComponent>& replacement, std::string* errorMessage)

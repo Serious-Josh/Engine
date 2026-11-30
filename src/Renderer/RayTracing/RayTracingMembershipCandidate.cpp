@@ -1588,6 +1588,8 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
         description.geometries.push_back({state.newMeshes[index], true});
         description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
         description.memoryPool = m_blasMemoryPool;
+        // Threads phase 8: thread cells are static (never refit), so their BLAS is compacted after the build.
+        description.allowCompaction = state.newMeshes[index]->IsThreadCell();
 
         auto& bottomLevel = *state.newBLAS[index];
 
@@ -2084,7 +2086,8 @@ RayTracingSceneResources::CandidateStatus RayTracingSceneResources::PollReplacem
             const bool masked = !slots.IsRendered(instance.instanceID) ||
                 (instance.instanceID < maskedSlots.size() && maskedSlots[instance.instanceID] != 0);
 
-            if (std::memcmp(current.m, instance.transform.m, sizeof(current.m)) != 0 || instance.mask != (masked ? 0 : 0xFF))
+            // Visible or hidden only: the check does not depend on which nonzero mask a visible instance carries.
+            if (std::memcmp(current.m, instance.transform.m, sizeof(current.m)) != 0 || (instance.mask == 0) != masked)
             {
                 moved.push_back(index);
             }
@@ -2481,6 +2484,7 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
 
     for (auto& blas : state.newBLAS)
     {
+        m_compaction.scan = m_compaction.scan || blas->IsAwaitingCompaction();
         m_blasRegistry.bottomLevelPointers.push_back(blas.get());
         m_blasRegistry.bottomLevels.push_back(std::move(blas));
     }
@@ -2631,4 +2635,25 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
     state.tableCopy = {};
     state.valid = false;
     m_candidate.reset(); // Active snapshot now retains the candidate dependency owner.
+}
+
+void RayTracingSceneResources::RepinActiveDependency(const BottomLevelAccelerationStructure* blas)
+{
+    if (!m_membership || !m_membership->dependencyOwner)
+    {
+        return;
+    }
+
+    // The adopted state was created non-const (the active snapshot holds it const), and no candidate is outstanding, so a
+    // later incremental candidate copies these pins and addresses.
+    auto& owner = const_cast<CandidateState&>(*m_membership->dependencyOwner);
+
+    for (auto& dependency : owner.dependencies)
+    {
+        if (dependency.blas == blas)
+        {
+            dependency.blasMemory = blas->GetResultAllocation();
+            dependency.blasAddress = blas->GetGPUAddress();
+        }
+    }
 }

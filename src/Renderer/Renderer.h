@@ -2225,6 +2225,8 @@ private:
     bool ResizeSceneResources(const SceneResolution& resolution);
 
     // ECS phase 9 (9a): every per-slot read goes through the render slot view.
+    // Threads (T13): false for a Thread Set cell wholly outside the view (Renderer.cpp).
+    bool ThreadCellInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection) const;
     void Draw(
         ID3D12GraphicsCommandList* commandList,
         const RenderSlotView& slots,

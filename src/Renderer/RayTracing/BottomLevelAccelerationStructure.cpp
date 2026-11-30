@@ -192,6 +192,11 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     buildInputs.pGeometryDescs = geometryDescriptions.data();
     buildInputs.Flags = BLASBuildFlags(description.buildPreference);
 
+    if (description.allowCompaction)
+    {
+        buildInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    }
+
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfo{};
 
     device->GetRaytracingAccelerationStructurePrebuildInfo(&buildInputs, &prebuildInfo);
@@ -280,7 +285,55 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 
     commandList->ResourceBarrier(1, &barrier);
 
+    m_awaitingCompaction = description.allowCompaction;
     return true;
+}
+
+std::shared_ptr<const BLASMemoryAllocation> BottomLevelAccelerationStructure::RecordCompactedCopy(ID3D12Device5* device,
+    ID3D12GraphicsCommandList4* commandList, BLASMemoryPool* pool, D3D12_GPU_VIRTUAL_ADDRESS source,
+    std::uint64_t compactedBytes)
+{
+    if (!device || !commandList || source == 0 || compactedBytes == 0)
+    {
+        return nullptr;
+    }
+
+    // As for a build: a new pool block is placed in Engine-owned memory and activated before its first write.
+    const TextureMemoryAllocator::ActivatedBufferScope placement;
+    std::string allocationError;
+    auto compacted = BLASMemoryPool::Allocate(pool, device, compactedBytes, allocationError);
+
+    if (!compacted)
+    {
+        Log::Warning("BLAS compaction skipped: " + allocationError);
+        return nullptr;
+    }
+
+    TextureMemoryAllocator::RecordActivation(commandList, compacted->GetResource(),
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    commandList->CopyRaytracingAccelerationStructure(compacted->GetGPUAddress(), source,
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = compacted->GetResource();
+    commandList->ResourceBarrier(1, &barrier);
+    return compacted;
+}
+
+std::shared_ptr<const BLASMemoryAllocation> BottomLevelAccelerationStructure::AdoptCompactedResult(
+    std::shared_ptr<const BLASMemoryAllocation> compacted)
+{
+    // The build finished before its size was read back, so its scratch is idle.
+    if (m_scratchResource)
+    {
+        m_scratchResource->Release();
+        m_scratchResource = nullptr;
+    }
+
+    m_awaitingCompaction = false;
+    std::swap(m_result, compacted);
+    return compacted;
 }
 
 bool BottomLevelAccelerationStructure::Rebuild(
@@ -313,6 +366,7 @@ bool BottomLevelAccelerationStructure::Rebuild(
 
     std::swap(m_result, replacement.m_result);
     std::swap(m_scratchResource, replacement.m_scratchResource);
+    m_awaitingCompaction = replacement.m_awaitingCompaction;
 
     // Retain the previous BLAS resources until the renderer
     // establishes that the GPU has finished using them.
@@ -382,6 +436,7 @@ void BottomLevelAccelerationStructure::Shutdown()
 {
     ReleaseRetiredResources();
     m_retirementLifetime = 0;
+    m_awaitingCompaction = false;
 
     if (m_scratchResource)
     {

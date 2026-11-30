@@ -40,6 +40,9 @@ struct RayTracingBottomLevelDescription
 
     // Where the result is placed: a range of this pool, or a committed buffer of its own when null.
     BLASMemoryPool* memoryPool = nullptr;
+
+    // Threads phase 8: built with ALLOW_COMPACTION, for a static BLAS that is later replaced by its compacted copy.
+    bool allowCompaction = false;
 };
 
 // ECS phase 9 (9b-3): the bottom-level index of a slot with nothing to draw: the TLAS's placeholder BLAS (one degenerate,

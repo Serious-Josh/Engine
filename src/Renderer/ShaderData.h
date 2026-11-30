@@ -51,6 +51,10 @@ struct ObjectConstants
     Matrix4 model;
     Matrix4 previousModel;
     Matrix4 normalMatrix;
+    // Threads: the cell mesh's minimum-width buffer (Mesh::GetThreadWideningDescriptorIndex), or UINT_MAX for every other
+    // mesh (Triangle.hlsl's VSMain).
+    std::uint32_t threadWideningIndex = 0xFFFFFFFFu;
+    std::uint32_t objectPadding[3] = {};
 };
 
 struct ReconstructionConstants
@@ -515,7 +519,7 @@ struct RayTracingInstanceData
 static_assert(sizeof(MaterialConstants) == 32);
 static_assert(sizeof(Matrix4) == 64);
 static_assert(sizeof(CameraConstants) == 432);
-static_assert(sizeof(ObjectConstants) == 192);
+static_assert(sizeof(ObjectConstants) == 208);
 static_assert(sizeof(ReconstructionConstants) == 96);
 static_assert(offsetof(ReconstructionConstants, inverseViewProjection) == 0);
 static_assert(offsetof(ReconstructionConstants, cameraPosition) == 64);

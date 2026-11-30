@@ -62,6 +62,7 @@ namespace DescriptorBinary
                 case FieldType::EntityRef:
                 case FieldType::Float3List:
                 case FieldType::StringMap:
+                case FieldType::Custom:
                     return 8;
                 case FieldType::Float3:
                 case FieldType::ColorRgb:
@@ -216,6 +217,21 @@ namespace DescriptorBinary
                 case FieldType::Struct:
                     WriteFields(context, field.nested->fields, FieldAddress(field, owner), nullptr);
                     return;
+                case FieldType::Custom:
+                {
+                    // u32 offset + u32 byte count; the bytes are padded with zeros to a multiple of 4 in the side column.
+                    const std::vector<std::byte> bytes = field.custom->toBytes(FieldAddress(field, owner));
+                    records.U32(static_cast<std::uint32_t>(context.side.Size()));
+                    records.U32(static_cast<std::uint32_t>(bytes.size()));
+                    context.side.Append(bytes);
+
+                    for(std::size_t pad = bytes.size(); pad % 4 != 0; ++pad)
+                    {
+                        context.side.U8(0);
+                    }
+
+                    return;
+                }
                 default:
                     Fail(context.component, "field '" + std::string(field.name) + "' has a type the cooked codec does not persist.");
             }
@@ -490,6 +506,20 @@ namespace DescriptorBinary
                         {
                             Fail(context.component, "field '" + std::string(field.name) + "' repeats key '" + key + "'.");
                         }
+                    }
+
+                    return;
+                }
+                case FieldType::Custom:
+                {
+                    const std::uint32_t offset = record.U32();
+                    const std::uint32_t count = record.U32();
+                    ByteReader side = SideRange(context, offset, count, 1, field);
+                    std::string error;
+
+                    if(!field.custom->fromBytes(FieldAddress(field, owner), side.Take(count), error))
+                    {
+                        Fail(context.component, "field '" + std::string(field.name) + "': " + error);
                     }
 
                     return;

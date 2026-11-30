@@ -555,6 +555,25 @@ public:
     {
         m_pathingStatusProvider = std::move(provider);
     }
+    // Threads: the render slot of the Thread Set object that draws a runtime slot (a cell), or InvalidObjectSelection, so
+    // viewport picking selects the set when a cable is clicked. Set by the Engine.
+    void SetRuntimeSlotOwner(std::function<size_t(size_t)> resolver)
+    {
+        m_runtimeSlotOwner = std::move(resolver);
+    }
+    // Threads: what the cell presenter holds now, for the Threads window.
+    struct ThreadsStatistics
+    {
+        size_t sets = 0;
+        size_t cells = 0;
+        size_t threads = 0;
+        size_t triangles = 0;
+        double lastGenerationMs = 0.0;
+    };
+    void SetThreadsStatistics(const ThreadsStatistics& statistics)
+    {
+        m_threadsStatistics = statistics;
+    }
     // After AudioSystem::Shutdown has stopped and joined the acoustic job: finishes every task it left open as cancelled.
     void StopAcousticWork(std::string_view reason);
 
@@ -1586,6 +1605,109 @@ private:
     };
     void DrawObjectVoxelControls(IDemoScene& scene);
     void DrawVoxelWindow(IDemoScene& scene);
+
+    // Threads (design 3.1, 3.2; ThreadsControls.cpp): the Tools menu's Threads window, its viewport tools and the Inspector's
+    // Thread Set section. Every tool gesture is one Thread Set component edit (one undo step); with no Thread Set selected,
+    // the first drawn thread creates a new Thread Set object.
+    enum class ThreadsTool
+    {
+        Select,
+        Drag,
+        Line,
+        Edit
+    };
+    struct ThreadsToolState
+    {
+        bool windowOpen = false;
+        ThreadsTool tool = ThreadsTool::Select;
+        std::uint32_t style = 0;
+        float tautness = 0.7f;
+        // Line tool.
+        bool guide = false;
+        bool angleSnap = false;
+        int angleStep = 1;
+        bool orthogonal = false;
+        std::vector<Vector3> linePoints;
+        // Drag tool, in world space: the press point while dragging, and the anchor a Shift-release chains from.
+        bool dragging = false;
+        Vector3 dragStart;
+        std::optional<Vector3> chainFrom;
+        std::string chainObject;
+        std::uint32_t chainPath = 0;
+        // The cursor's surface point this frame (world), for the previews.
+        std::optional<Vector3> cursor;
+        // Edit mode: the picked anchor or sag handle, and the draft the drag edits (committed on release).
+        std::string editObject;
+        std::uint32_t editPath = 0;
+        std::optional<size_t> editAnchor;
+        std::optional<size_t> sagSpan;
+        // With sagSpan: 0 drags the span's sag, 1 its first curve handle, 2 its second.
+        int editHandle = 0;
+        // A Run fill's support (its fill and place along the route) or a tie, picked in edit mode.
+        std::optional<std::uint32_t> editFill;
+        float editAlong = 0.0f;
+        std::optional<std::uint32_t> editTie;
+        // Threads clicked in edit mode (Shift adds): what Bundle, Tangle, Run and Tie use.
+        std::vector<Threads::ThreadRef> selectedThreads;
+        // Reroll of a tied fill waits for the user's answer (design 3.4).
+        std::uint32_t rerollAsk = 0;
+        bool editDragging = false;
+        Vector3 dragPlanePoint;
+        Vector3 dragPlaneNormal;
+        std::optional<ThreadSetComponent> editBefore;
+        std::optional<ThreadSetComponent> editDraft;
+        std::string status;
+    };
+    void DrawThreadsWindow(IDemoScene& scene);
+    void DrawObjectThreadSetControls(IDemoScene& scene);
+    bool CommitObjectThreadSet(IDemoScene& scene, const SceneObjectMetadata& selection,
+        const std::optional<ThreadSetComponent>& before, const std::optional<ThreadSetComponent>& after);
+    // True when a Threads tool took this frame's viewport mouse input (object picking and the marquee then stay out).
+    bool HandleThreadsViewportInput(IDemoScene& scene);
+    // Delete in edit mode removes the picked anchor instead of the object; true when it did.
+    bool HandleThreadsDelete(IDemoScene& scene);
+    void DrawThreadsOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin,
+        ImVec2 size) const;
+    void ResetThreadsTool();
+    // The selected object's Thread Set, its inspection and its world matrix; false when the selection has none.
+    struct ThreadsTarget
+    {
+        SceneObjectMetadata selection;
+        ThreadSetComponent component;
+        Matrix4 model;
+    };
+    std::optional<ThreadsTarget> ResolveThreadsTarget(const IDemoScene& scene) const;
+    // A new Thread Set object at `origin` holding `data` (already in the new object's local space), created and selected.
+    bool CreateThreadSetObject(IDemoScene& scene, const Vector3& origin, Threads::ThreadSetData data);
+    // The hand-drawn path of any Thread Set nearest to the screen point (within `maxPixels`): the set and the path id.
+    std::optional<std::pair<SceneObjectMetadata, std::uint32_t>> PickThreadPath(const IDemoScene& scene, ImVec2 mouse,
+        float maxPixels) const;
+    // A material dragged over the viewport onto a hand-drawn thread sets that path's material override (design 3.2); true when a
+    // thread is under the cursor, so the object drop stays out.
+    bool DropMaterialOnThread(IDemoScene& scene, ImVec2 mouse, const std::string& materialReference, bool deliver,
+        std::string& error);
+    ThreadsToolState m_threads;
+    std::optional<ThreadSetComponent> m_threadSetDraft;
+    std::string m_threadSetDraftObject;
+    std::optional<ThreadSetComponent> m_threadSetDraftBase;
+    std::function<size_t(size_t)> m_runtimeSlotOwner;
+    ThreadsStatistics m_threadsStatistics;
+    // The selected set's fill threads (reference and smooth path, local space), regenerated when its data changes: the overlay
+    // highlights and the edit tool picks them.
+    const std::vector<std::pair<Threads::ThreadRef, std::vector<Vector3>>>& ThreadsFillThreads(const Threads::ThreadSetData& data) const;
+    mutable std::optional<Threads::ThreadSetData> m_threadsFillData;
+    mutable std::vector<std::pair<Threads::ThreadRef, std::vector<Vector3>>> m_threadsFillThreads;
+    // Settle (design 3.7): one background settle at a time; its result is applied as one Thread Set edit (the .strands reference)
+    // once it finishes and its set is selected. ThreadsControls.cpp.
+    struct ThreadSettleJob;
+    std::shared_ptr<ThreadSettleJob> m_threadSettle;
+    std::filesystem::path m_threadsProjectRoot;
+    bool StartThreadSettle(IDemoScene& scene);
+    void PollThreadSettle(IDemoScene& scene, const ProjectPaths& paths);
+    // The set's settle state for the Inspector: "" when settled and current, otherwise why not (cached per data).
+    const std::string& ThreadsSettleState(const Threads::ThreadSetData& data) const;
+    mutable std::optional<Threads::ThreadSetData> m_threadsSettleData;
+    mutable std::string m_threadsSettleState;
     bool CommitVoxelSettings(IDemoScene& scene, std::vector<VoxelObjectChange> changes);
     bool CommitVoxelBake(IDemoScene& scene, const std::optional<VoxelBakeSettings>& before, const std::optional<VoxelBakeSettings>& after,
         std::string* error);

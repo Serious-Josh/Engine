@@ -146,7 +146,8 @@ namespace
         float mouseX,
         float mouseY,
         float viewportWidth,
-        float viewportHeight)
+        float viewportHeight,
+        const std::function<size_t(size_t)>& runtimeSlotOwner = {})
     {
         const auto& scene = owner.GetScene();
         PickingRay ray{};
@@ -158,13 +159,22 @@ namespace
 
         const auto& objects = scene.GetSlots();
 
-        return ViewportPicking::PickNearest(objects.size(), ray.maxDistance, [&](size_t index, double& nearest)
+        const size_t picked = ViewportPicking::PickNearest(objects.size(), ray.maxDistance, [&](size_t index, double& nearest)
         {
+            // Runtime slots (gameplay spawns) present no authored object to select; a Thread Set's cells pick their set.
+            if(scene.IsRuntimeSlot(index) &&
+                (!runtimeSlotOwner || runtimeSlotOwner(index) == (std::numeric_limits<size_t>::max)()))
+            {
+                return false;
+            }
+
             const auto& object = objects[index];
             const auto* geometry = object.GetMesh() ? owner.GetMeshGeometry(*object.GetMesh()) : nullptr;
             // Pending/GPU-only geometry is skipped, never promoted from an AABB hit.
             return geometry && RaycastObject(ray, object, *geometry, nearest);
         });
+
+        return picked < objects.size() && scene.IsRuntimeSlot(picked) && runtimeSlotOwner ? runtimeSlotOwner(picked) : picked;
     }
 }
 
@@ -465,6 +475,13 @@ void Editor::DrawMainMenu(
             m_voxelBake->job->Cancel();
         }
 
+        ImGui::EndMenu();
+    }
+
+    // Threads (design 3.1): the Tools menu holds the Editor's authoring tools.
+    if(ImGui::BeginMenu("Tools"))
+    {
+        ImGui::MenuItem("Threads", nullptr, &m_threads.windowOpen);
         ImGui::EndMenu();
     }
 
@@ -1894,6 +1911,7 @@ void Editor::Draw(
                 DrawObjectAcousticControls(demoScene, projectPaths, assetRegistry);
                 DrawObjectVoxelControls(demoScene);
                 DrawObjectProbeVolumeControls(demoScene, projectPaths, assetRegistry);
+                DrawObjectThreadSetControls(demoScene);
                 {
                     EditorPhaseTiming::Scope phase(PhaseTiming(), EditorPhaseTiming::Phase::ComponentAdd);
                     DrawAddComponentControls(demoScene);
@@ -2010,6 +2028,8 @@ void Editor::Draw(
 
     DrawBuildGame(demoScene);
     DrawVoxelWindow(demoScene);
+    PollThreadSettle(demoScene, projectPaths);
+    DrawThreadsWindow(demoScene);
     DrawAirWindow(demoScene, debugUI);
     DrawSkyWindow(demoScene);
     DrawSceneViewport(sceneTextureHandle, sceneWidth, sceneHeight);
@@ -2743,7 +2763,7 @@ void Editor::HandleViewportSelection(
     }
 
     const auto icon = PickViewportIcon(demoScene, io.MousePos);
-    const auto picked = icon ? *icon : PickObject(demoScene, mouse.x, mouse.y, viewportWidth, viewportHeight);
+    const auto picked = icon ? *icon : PickObject(demoScene, mouse.x, mouse.y, viewportWidth, viewportHeight, m_runtimeSlotOwner);
     if(picked != InvalidObjectSelection)
     {
         const bool toggleSelectionMembership = io.KeyShift || io.KeyCtrl;
@@ -3802,7 +3822,22 @@ void Editor::DrawMaterialDropTarget(IDemoScene& scene, const ProjectPaths& paths
             }
             else error = "Invalid material drag payload.";
             std::optional<SceneObjectMetadata> target;
+            // Threads: over a thread, the material goes to that thread (design 3.2) instead of an object's slots.
+            bool threadDrop = false;
             if(material && owner)
+            {
+                std::string threadError;
+                threadDrop = DropMaterialOnThread(scene, mouse, material->id.ToReference(),
+                    payload->IsDelivery() && m_materialDropDeliveryFrame != ImGui::GetFrameCount(), threadError);
+                if(threadDrop)
+                {
+                    if(payload->IsDelivery()) m_materialDropDeliveryFrame = ImGui::GetFrameCount();
+                    if(!threadError.empty()) ImGui::SetTooltip("%s", threadError.c_str());
+                    if(!threadError.empty() && payload->IsDelivery()) m_materialDropStatus = threadError;
+                }
+            }
+            if(threadDrop) {}
+            else if(material && owner)
             {
                 const auto index = PickObject(scene, mouse.x - image.Min.x, mouse.y - image.Min.y,
                     image.GetWidth(), image.GetHeight());
@@ -3984,7 +4019,7 @@ void Editor::CaptureViewportRightClick(const IDemoScene& scene)
 
     const auto mouse = ImGui::GetIO().MousePos;
     const auto index = PickObject(scene, mouse.x - m_viewportImage.position.x,
-        mouse.y - m_viewportImage.position.y, m_viewportImage.size.x, m_viewportImage.size.y);
+        mouse.y - m_viewportImage.position.y, m_viewportImage.size.x, m_viewportImage.size.y, m_runtimeSlotOwner);
 
     if(index != InvalidObjectSelection)
     {
@@ -4022,7 +4057,7 @@ void Editor::FinishViewportRightClick(const IDemoScene& scene)
     }
 
     const auto index = PickObject(scene, io.MousePos.x - m_viewportImage.position.x,
-        io.MousePos.y - m_viewportImage.position.y, m_viewportImage.size.x, m_viewportImage.size.y);
+        io.MousePos.y - m_viewportImage.position.y, m_viewportImage.size.x, m_viewportImage.size.y, m_runtimeSlotOwner);
 
     if(index != current->runtimeIndex)
     {
@@ -4090,7 +4125,7 @@ void Editor::DrawSceneObjectDeletionControls(IDemoScene& scene)
     const bool keyboardAllowed = (ViewportOwnsKeyboard() || hierarchyKeyboardAllowed) &&
         !SceneObjectDeletionBlocked();
 
-    if(keyboardAllowed && ImGui::IsKeyPressed(ImGuiKey_Delete, false))
+    if(keyboardAllowed && ImGui::IsKeyPressed(ImGuiKey_Delete, false) && !(ViewportOwnsKeyboard() && HandleThreadsDelete(scene)))
     {
         const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&scene);
         const auto selected = owner ? SelectedObjectMetadata(*owner) : std::nullopt;
@@ -4641,6 +4676,13 @@ void Editor::ResetComponentInspection(const SceneEcs::ComponentValue& kind)
     case 12:
         m_mistEmitterInspection.reset();
         ++m_mistEmitterControlsRevision;
+        break;
+    case 13:
+        // Threads: the Inspector's draft and an edit gesture in progress start again from the replayed value.
+        m_threadSetDraft.reset();
+        m_threads.editDragging = false;
+        m_threads.editBefore.reset();
+        m_threads.editDraft.reset();
         break;
     default:
         // Physics keeps no inspection between frames.

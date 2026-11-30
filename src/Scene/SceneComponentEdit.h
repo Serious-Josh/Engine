@@ -30,7 +30,8 @@ namespace SceneEcs
         std::optional<ProbeVolumeComponent>,
         std::optional<VoxelSettings>,
         std::optional<AirMotorComponent>,
-        std::optional<MistEmitterComponent>>;
+        std::optional<MistEmitterComponent>,
+        std::optional<ThreadSetComponent>>;
 
     // The document member that stores the component type `Optional` (one of ComponentValue's alternatives).
     template<typename Optional>
@@ -84,10 +85,14 @@ namespace SceneEcs
         {
             return &SceneObjectDocument::airMotor;
         }
+        else if constexpr(std::is_same_v<Optional, std::optional<MistEmitterComponent>>)
+        {
+            return &SceneObjectDocument::mistEmitter;
+        }
         else
         {
-            static_assert(std::is_same_v<Optional, std::optional<MistEmitterComponent>>, "not a ComponentValue alternative");
-            return &SceneObjectDocument::mistEmitter;
+            static_assert(std::is_same_v<Optional, std::optional<ThreadSetComponent>>, "not a ComponentValue alternative");
+            return &SceneObjectDocument::threadSet;
         }
     }
 

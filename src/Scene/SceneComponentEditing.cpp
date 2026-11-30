@@ -150,6 +150,13 @@ namespace
         mistEmitter.sceneMessage = "Mist Emitter editing requires an initialized scene without pending structure changes.";
         mistEmitter.historyLabel = "Mist Emitter";
 
+        Rules& threadSet = table[13];
+        threadSet = Rules::Inspector("SetObjectThreadSet", "Thread Set authoring requires an idle editable scene.",
+            "Thread Set target belongs to a stale scene selection.", "Thread Set changed since inspection; edit rejected.",
+            true, true);
+        threadSet.sceneMessage = "Thread Set editing requires an initialized scene without pending structure changes.";
+        threadSet.historyLabel = "Threads";
+
         return table;
     }
 }

@@ -796,6 +796,7 @@ void Mesh::Shutdown()
     m_vertexBuffer.Shutdown();
     m_indexBuffer.Shutdown();
     m_silhouetteEdges.Shutdown();
+    m_threadWidening.Shutdown();
     m_vertexCount = 0;
     m_indexCount = 0;
     ResetMetadata();
@@ -882,6 +883,32 @@ unsigned int Mesh::GetVertexBufferDescriptorIndex() const
 unsigned int Mesh::GetIndexBufferDescriptorIndex() const
 {
     return m_indexBuffer.GetDescriptorIndex();
+}
+
+bool Mesh::InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const float* widening, size_t floatCount)
+{
+    m_threadWidening.Shutdown();
+
+    if(!widening || floatCount != m_vertexCount * 4 || floatCount == 0)
+    {
+        return false;
+    }
+
+    if(!m_threadWidening.Initialize(device, uploader, widening, floatCount * sizeof(float),
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+        !m_threadWidening.CreateRawSRV(device, descriptorHeap))
+    {
+        m_threadWidening.Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
+unsigned int Mesh::GetThreadWideningDescriptorIndex() const
+{
+    return m_threadWidening.GetDescriptorIndex();
 }
 
 unsigned int Mesh::GetSilhouetteEdgeDescriptorIndex() const

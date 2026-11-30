@@ -72,7 +72,9 @@ void Editor::RefreshViewportMarqueePreview(const IDemoScene& scene)
     for(std::size_t index = 0; index < objects.size(); ++index)
     {
         const auto& object = objects[index];
-        if(!object.GetMesh() || object.AreMaterialsDeferred() || !scene.GetMeshGeometry(*object.GetMesh()))
+        // Runtime slots (gameplay spawns, Thread Set cells) present no authored object to select.
+        if(renderScene.IsRuntimeSlot(index) || !object.GetMesh() || object.AreMaterialsDeferred() ||
+            !scene.GetMeshGeometry(*object.GetMesh()))
         {
             continue;
         }

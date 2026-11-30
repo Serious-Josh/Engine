@@ -912,6 +912,8 @@ namespace
             .gateMessage = "Mist Emitters require scene schema version 23.", .afterKeys = MistModeSchemaHook},
         {.key = "voxel", .gateVersion = SceneDocument::kVoxelSchemaVersion,
             .gateMessage = "Voxel fields require scene schema version 19."},
+        {.key = "thread_set", .gateVersion = SceneDocument::kThreadSetSchemaVersion,
+            .gateMessage = "Thread Sets require scene schema version 35.", .wrapper = "Invalid Thread Set for object {id}: "},
         {.key = "probe_volume"},
         {.key = "audio_source"},
         {.key = "audio_listener"},
@@ -1246,7 +1248,8 @@ namespace
              schemaVersion != SceneDocument::kPhysicalSkySchemaVersion &&
              schemaVersion != SceneDocument::kLightAtmosphereSchemaVersion &&
              schemaVersion != SceneDocument::kHdriRotationSchemaVersion &&
-             schemaVersion != SceneDocument::kCloudSchemaVersion))
+             schemaVersion != SceneDocument::kCloudSchemaVersion &&
+             schemaVersion != SceneDocument::kThreadSetSchemaVersion))
         {
             throw std::runtime_error("Unsupported scene schema version.");
         }
@@ -1887,7 +1890,7 @@ namespace
         {
             ValidateFields(item, {"id", "parentID", "name", "transform", "meshReference", "materialReference",
                 "materialSlotBindings", "physics", "triggerCollider", "characterController", "camera", "light", "script",
-                "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter"});
+                "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet"});
             if (legacySchema && item.contains("physics"))
             {
                 throw std::runtime_error("Physics fields require scene schema version 2.");

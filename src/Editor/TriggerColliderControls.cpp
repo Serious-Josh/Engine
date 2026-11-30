@@ -443,6 +443,16 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
                     // A white 0.5 m sphere at the object by default.
                     committed = CommitObjectMistEmitter(scene, *current, std::nullopt, MistEmitterComponent{});
                 }
+                else if(addKey == "thread_set" && !latest.threadSet)
+                {
+                    // Threads: an empty set with the default Cable style; the Threads window draws into it.
+                    committed = CommitObjectThreadSet(scene, *current, std::nullopt, ThreadSetComponent{});
+
+                    if(committed)
+                    {
+                        m_threads.windowOpen = true;
+                    }
+                }
 
                 if(committed)
                 {

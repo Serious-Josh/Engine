@@ -2419,6 +2419,13 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     {
         return m_gameRuntime.IsActive() ? m_gameRuntime.GetAudioSession().GetSourcePathingStatus(objectID) : std::nullopt;
     });
+    // Threads: a click on a cable's cell selects its Thread Set.
+    m_editor.SetRuntimeSlotOwner([this](size_t slot) -> size_t
+    {
+        const auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+        const auto owner = scene && scene->m_runtime ? m_threadCells.OwnerRenderSlot(*scene->m_runtime, slot) : std::nullopt;
+        return owner ? *owner : (std::numeric_limits<size_t>::max)();
+    });
 
     if(packaged)
     {
@@ -3532,6 +3539,7 @@ void Engine::AcceptPreparedMeshResidencyForFrame(IDemoScene& activeDemo)
             // ECS phase 9 (9c-4): a spawn batch's slots are drawn from this frame (counted now, before a destroy can drop them).
             if (auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo); m_spawnResidencyOutstanding && fileScene)
             {
+                m_spawnResidencyPublished = true;
                 PruneSpawnResidency(*fileScene->m_runtime);
             }
 
@@ -6424,6 +6432,7 @@ void Engine::ProcessMeshResidencyDiagnostics()
 #endif
 
     AdvanceLevelLoads();
+    AdvanceThreadCells();
     AdvanceSpawnResidency();
     AdvanceAutomaticMeshResidency();
     AdvanceDiagnosticMeshPreparation();
@@ -7105,6 +7114,12 @@ void Engine::RejectMeshResidencyRequest(const std::string& message, MeshResidenc
     }
 
     auto& scheduler = m_automaticMeshResidency;
+
+    // A spawn batch over the BLAS work budget is split by AdvanceSpawnResidency rather than failed slot by slot.
+    if (m_spawnResidencyOutstanding && message.find("exceeds its work budget") != std::string::npos)
+    {
+        m_spawnResidencyOverBudget = true;
+    }
 
     if (!m_residencyRequestAutomatic || status != MeshResidencyPublication::Status::Retry || scheduler.backpressure != message)
     {
@@ -7894,6 +7909,30 @@ void Engine::AdvanceSpawnPrerequisites(FileBackedDemoScene& scene, bool idle)
     }
 }
 
+void Engine::AdvanceThreadCells()
+{
+    auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!scene || !scene->m_runtime)
+    {
+        m_threadCells.Reset(nullptr, nullptr);
+        return;
+    }
+
+    FileSceneRuntime& runtime = *scene->m_runtime;
+    // Cells are made and released only at a quiet boundary, as the spawn residency publishes (never while Game Play runs: the
+    // scene cannot grow its slots then, and nothing edits a Thread Set).
+    const bool mayRestructure = !m_gameRuntime.IsRunning() && !m_spawnResidencyOutstanding && !m_pendingEditorMembership &&
+        !m_diagnosticCPUPreparation && !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate() &&
+        !m_pendingEditorSceneOperation && !m_pendingMaterialAssignment && !m_pendingIncrementalMaterial &&
+        !m_demoSceneManager.HasPendingSceneChange() && !runtime.HasStagedMeshResidency() &&
+        MeshResidencyPublication::CanPrepareGeometry(m_renderer, runtime);
+    m_threadCells.Advance(runtime, scene->m_assets, m_renderer, mayRestructure);
+    const ThreadCellPresenter::Statistics& statistics = m_threadCells.GetStatistics();
+    m_editor.SetThreadsStatistics({statistics.sets, statistics.cells, statistics.threads, statistics.triangles,
+        statistics.lastGenerationMs});
+}
+
 void Engine::AdvanceSpawnResidency()
 {
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
@@ -7901,6 +7940,8 @@ void Engine::AdvanceSpawnResidency()
     if(!scene || !scene->m_runtime)
     {
         m_spawnResidencyOutstanding = false;
+        m_spawnResidencyPublished = false;
+        m_spawnResidencyOverBudget = false;
         m_spawnResidencyBatch.clear();
         return;
     }
@@ -7913,6 +7954,7 @@ void Engine::AdvanceSpawnResidency()
     {
         m_spawnResidencyRuntime = scene->GetRuntimeIdentity();
         m_spawnUnavailableReferences.clear();
+        m_spawnResidencyBatchLimit = FileSceneRuntime::MaxMeshResidencyBatch;
 
         if(m_spawnMaterialAdmission)
         {
@@ -7937,13 +7979,34 @@ void Engine::AdvanceSpawnResidency()
     if(m_spawnResidencyOutstanding && !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate())
     {
         m_spawnResidencyOutstanding = false;
+        const std::size_t previousLimit = m_spawnResidencyBatchLimit;
+        // An over-budget batch of several slots is retried in halves; only a single slot that cannot fit counts attempts.
+        const bool split = m_spawnResidencyOverBudget && m_spawnResidencyBatch.size() > 1;
+
+        if(split)
+        {
+            m_spawnResidencyBatchLimit = (std::max<std::size_t>)(m_spawnResidencyBatch.size() / 2, 1);
+        }
+        else if(m_spawnResidencyPublished)
+        {
+            m_spawnResidencyBatchLimit = (std::min)(m_spawnResidencyBatchLimit * 2, FileSceneRuntime::MaxMeshResidencyBatch);
+        }
+
+        if(m_spawnResidencyBatchLimit != previousLimit)
+        {
+            Log::Info("Spawn residency: batch limit " + std::to_string(previousLimit) + " -> " +
+                std::to_string(m_spawnResidencyBatchLimit) + (split ? " (BLAS work budget)." : " (published)."));
+        }
+
+        m_spawnResidencyPublished = false;
+        m_spawnResidencyOverBudget = false;
 
         for(auto& entry : awaiting)
         {
             const bool inBatch = std::ranges::find(m_spawnResidencyBatch, std::make_pair(entry.slot, entry.entity)) !=
                 m_spawnResidencyBatch.end();
 
-            if(inBatch && ++entry.attempts == 3)
+            if(inBatch && !split && ++entry.attempts == 3)
             {
                 Log::Warning("Spawned entity in render slot " + std::to_string(entry.slot) +
                     " was not drawn after three residency publications; it stays undrawn.");
@@ -7985,7 +8048,7 @@ void Engine::AdvanceSpawnResidency()
 
         for(const auto& entry : awaiting)
         {
-            if(!entry.bound || entry.attempts >= 3 || batch.size() >= FileSceneRuntime::MaxMeshResidencyBatch)
+            if(!entry.bound || entry.attempts >= 3 || batch.size() >= m_spawnResidencyBatchLimit)
             {
                 continue;
             }

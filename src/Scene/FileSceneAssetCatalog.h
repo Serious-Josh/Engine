@@ -100,6 +100,11 @@ public:
     bool IsArchiveActivation() const noexcept { return bool(m_archiveScene); }
     const std::shared_ptr<const CookedScene::ArchiveScene>& ArchiveSource() const noexcept { return m_archiveScene; }
     void SetProjectAssets(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    // Threads: where project-relative sidecars (.strands) resolve.
+    const std::filesystem::path& GetProjectRoot() const noexcept
+    {
+        return m_projectRoot;
+    }
     void SetMeshCPUCache(ProjectMeshCPUCache* cache) noexcept { m_meshCPUCache = cache; }
     void SetTextureStreamingEnabled(bool enabled) noexcept { m_textureStreamingEnabled = enabled; }
     void BeginTextureStreaming();
@@ -136,7 +141,23 @@ public:
     }
 
     enum class MeshReferenceKind { RegisteredAsset, Builtin, UnknownBuiltin, Invalid };
+    // A generated reference ("generated:" and 16 hex digits, IsGeneratedMeshReference) classifies as Builtin: like the built-in
+    // primitives it names catalog-owned, immutable geometry with no source file, alive until Shutdown.
     static MeshReferenceKind ClassifyMeshReference(std::string_view reference);
+    static bool IsGeneratedMeshReference(std::string_view reference) noexcept;
+
+    // Threads (design 5.1): registers catalog-owned generated geometry (a thread cell) and returns its reference, the content hash
+    // of its vertices, indices and metadata, so equal geometry (an undo, an unchanged cell regenerated) reuses the mesh it already
+    // has. The residency paths treat it as a built-in. Main thread, outside recording (the upload is synchronous). None, with
+    // `error`, for invalid geometry or in an archive catalog (cooked builds bake thread cells into cooked meshes instead).
+    // `widening` (four floats per vertex, Threads::CellMesh::widening) gives the mesh its minimum-width buffer and marks it a
+    // Thread Set cell; it follows from the vertices, so it isn't part of the hash.
+    std::optional<std::string> RegisterGeneratedMesh(ImportedMesh geometry, std::string* error = nullptr,
+        const std::vector<float>& widening = {});
+    std::size_t GetGeneratedMeshCount() const noexcept
+    {
+        return m_generatedMeshes.size();
+    }
 
     // Synchronous loading outside active recording. Borrows remain stable until Shutdown.
     // Changed source content requires a scene reload; live geometry is never replaced.
@@ -566,6 +587,14 @@ private:
     Mesh m_planeMesh;
     ImportedMesh m_planeGeometry;
     const Mesh* FindBuiltinMesh(std::string_view reference) const noexcept;
+
+    // RegisterGeneratedMesh's meshes by reference (stable addresses: residency and slots borrow them).
+    struct GeneratedMesh
+    {
+        Mesh mesh;
+        ImportedMesh geometry;
+    };
+    std::map<std::string, std::unique_ptr<GeneratedMesh>, std::less<>> m_generatedMeshes;
 
     Texture m_whiteTexture;
 

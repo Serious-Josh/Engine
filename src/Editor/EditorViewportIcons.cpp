@@ -464,7 +464,11 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     EditorPhaseTiming::Scope iconListPhase(PhaseTiming(), EditorPhaseTiming::Phase::TailViewportIconList);
     BuildViewportIcons(scene, icons);
     iconListPhase.End();
-    HandleViewportSelection(scene, m_viewportImage.size.x, m_viewportImage.size.y, viewportWasFocused);
+    // Threads: an active Threads tool takes the viewport's clicks before object picking and the marquee.
+    if(!HandleThreadsViewportInput(scene))
+    {
+        HandleViewportSelection(scene, m_viewportImage.size.x, m_viewportImage.size.y, viewportWasFocused);
+    }
 
     ImGui::Begin("Scene Viewport", nullptr, flags);
     layers.SetCurrentChannel(draw, 0);
@@ -483,6 +487,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         const auto& camera = scene.GetViewSettings().GetCamera();
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawThreadsOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
     }
 
     // Listener facing lines under the icons; the active listener is green, others grey.

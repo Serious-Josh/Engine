@@ -8,6 +8,7 @@
 #include <optional>
 
 #include <d3d12.h>
+#include <climits>
 #include <cstddef>
 
 class DescriptorHeap;
@@ -102,6 +103,14 @@ class Mesh
     // (vertex 0 to 1, 1 to 2, 2 to 0) at which the surface ends or turns sharply, so the relief may cut the outline
     // there (SurfaceDetailSilhouette.hlsli). UINT_MAX for a mesh with no such edge, without indices or GPU-written.
     unsigned int GetSilhouetteEdgeDescriptorIndex() const;
+    // Threads (minimum-width widening): a raw buffer of four floats per vertex (unit direction out from the tube's centre
+    // line, then the radius) that Triangle.hlsl's vertex shader reads to keep a distant thread about a pixel wide. Only Thread
+    // Set cells have one, so it also marks a mesh as a cell (the geometry pass culls cells to the view). Returns whether the
+    // buffer was made; UINT_MAX descriptor without it.
+    bool InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const float* widening, size_t floatCount);
+    unsigned int GetThreadWideningDescriptorIndex() const;
+    bool IsThreadCell() const { return GetThreadWideningDescriptorIndex() != UINT_MAX; }
 
     unsigned int GetVertexBufferUAVDescriptorIndex() const;
     unsigned int GetIndexBufferUAVDescriptorIndex() const;
@@ -148,6 +157,7 @@ class Mesh
     Buffer m_vertexBuffer;
     Buffer m_indexBuffer;
     Buffer m_silhouetteEdges;
+    Buffer m_threadWidening;
 
     VertexLayout m_layout;
 
