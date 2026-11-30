@@ -123,7 +123,10 @@ cbuffer RestirPtConstants : register(b2)
     uint restirPtDiscontinuityCount;
     // ECS phase 9 (9b-2): words of restirPtGeometryChanges (0: no geometry changed since the history frame).
     uint restirPtGeometryChangedWords;
-    uint2 restirPtDiscontinuityPadding;
+    // The initial-sampling split (RT perf rounds 7 and 11) (ReSTIRPTSettings::rtperfSplit): the layered pixels' list (raw UAV) and 1 while
+    // this frame splits initial sampling (RESTIR_PT_SPLIT below).
+    uint restirPtSplitListIndex;
+    uint restirPtSplitFlags;
     float4 restirPtDiscontinuityRegions[RESTIR_PT_MAX_DISCONTINUITY_REGIONS];
 #if defined(RESTIR_PT_SHARC)
 
@@ -200,11 +203,11 @@ static bool g_restirPtHistoryScene = false;
     if(g_restirPtHistoryScene) \
     { \
         RaytracingAccelerationStructure historyScene = ResourceDescriptorHeap[restirPtHistorySceneIndex]; \
-        query.TraceRayInline(historyScene, flags, 0xFF, ray); \
+        query.TraceRayInline(historyScene, flags, PathTraceRayMask(ray.Origin), ray); \
     } \
     else \
     { \
-        query.TraceRayInline(scene, flags, 0xFF, ray); \
+        query.TraceRayInline(scene, flags, PathTraceRayMask(ray.Origin), ray); \
     }
 
 #include "../PsrIdentity.hlsli"
@@ -287,6 +290,34 @@ bool RestirPtPrimaryTangentFromIdentity(uint2 pixel, float3 position, uint mater
 }
 
 #if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+// Secondary parallax march (RT perf round 5, 2026-11-30): a hit runs the parallax march (PathTraceClosestHitBody.hlsli)
+// only at the end of a sharp continuation, one whose sampled lobe is not rough by the reconnection criterion
+// (!RestirPtLobeRough: a delta lobe, or GGX below the reconnection roughness). Rough continuations, the light-traced bounce's
+// emission ray and every vertex rebuild see the mesh with its normal map. The rule is the same in capture and in every
+// shift's replay (RestirPtTraceContinuation), and a reconnection vertex is only ever the hit of a rough continuation, so
+// capture and shifts rebuild the same surfaces. Measured on NeonCity: the march at every hit cost 3.1 ms (bedroom view 4.6 ms)
+// of initial sampling; sharp-only about 0.15 ms.
+// RTPERF diagnostics (timing attribution only; ENGINE_RTPERF_DIAG, restirPtDiagnosticFlags bits 16-19, all 0 while unset):
+// bit 0 the march at every secondary hit (the behaviour before round 5); bit 1 no secondary march at all; bit 2 no relief
+// self-shadow on x1's NEE samples; bit 3 no relief test on x1's continuation and on the shifts' primary connections; bits 2
+// and 3 together also skip loading the primary relief.
+static const uint RESTIR_PT_RTPERF_FULL_SECONDARY_MARCH = 1u << 16;
+static const uint RESTIR_PT_RTPERF_NO_SECONDARY_MARCH = 1u << 17;
+static const uint RESTIR_PT_RTPERF_NO_NEE_RELIEF = 1u << 18;
+static const uint RESTIR_PT_RTPERF_NO_OTHER_RELIEF = 1u << 19;
+// Set around a sharp continuation's trace (RestirPtTraceContinuation).
+static bool g_restirPtSharpContinuation = false;
+
+bool RestirPtRtperfSecondaryMarch()
+{
+    if((restirPtDiagnosticFlags & RESTIR_PT_RTPERF_NO_SECONDARY_MARCH) != 0u)
+    {
+        return false;
+    }
+
+    return g_restirPtSharpContinuation || (restirPtDiagnosticFlags & RESTIR_PT_RTPERF_FULL_SECONDARY_MARCH) != 0u;
+}
+
 // POM B2 (the relief tiers, ShaderVariantTable.inl): a parallax occlusion mapping pixel's depth is the point where the
 // view ray meets the relief, below the mesh, and its decoded vertex is lifted back onto the mesh
 // (PrimarySurfaceLift.hlsli), so no ray from it sees the relief around it. The mesh point straight above the relief point
@@ -300,6 +331,13 @@ PathTracePrimaryRelief RestirPtLoadPrimaryRelief(uint2 pixel, int state, float3 
 
     if(state <= 0 || g_pathTracePrimaryPreviousFrame || restirPtIdentityIndex == 0xFFFFFFFFu ||
        any(pixel >= resolution))
+    {
+        return relief;
+    }
+
+    const uint rtperfNoRelief = RESTIR_PT_RTPERF_NO_NEE_RELIEF | RESTIR_PT_RTPERF_NO_OTHER_RELIEF;
+
+    if((restirPtDiagnosticFlags & rtperfNoRelief) == rtperfNoRelief)
     {
         return relief;
     }
@@ -471,6 +509,19 @@ bool RestirPtPrimaryReliefBlocks(PathTraceRasterFirstVertex vertex, float3 direc
     return false;
 }
 #endif
+
+// RestirPtPrimaryReliefBlocks for x1's continuation and the shifts' primary connections (RTPERF bit 3 skips it).
+bool RestirPtPrimaryReliefBlocksOther(PathTraceRasterFirstVertex vertex, float3 direction)
+{
+#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+    if((restirPtDiagnosticFlags & RESTIR_PT_RTPERF_NO_OTHER_RELIEF) != 0u)
+    {
+        return false;
+    }
+#endif
+
+    return RestirPtPrimaryReliefBlocks(vertex, direction);
+}
 
 RestirPtInstanceTransform RestirPtLoadInstanceTransform(uint instanceID)
 {
@@ -1278,11 +1329,46 @@ RestirPtNeeParts RestirPtNoNeeParts()
 void RestirPtApplyPrimaryRelief(bool primary, PathTraceRasterFirstVertex firstVertex, RestirPtNeeParts parts,
     inout float3 contribution, inout float3 diffuse)
 {
+#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+    if((restirPtDiagnosticFlags & RESTIR_PT_RTPERF_NO_NEE_RELIEF) != 0u)
+    {
+        return;
+    }
+#endif
+
     if(primary && any(contribution != 0.0f) && RestirPtPrimaryReliefBlocks(firstVertex, parts.direction))
     {
         contribution = float3(0.0f, 0.0f, 0.0f);
         diffuse = float3(0.0f, 0.0f, 0.0f);
     }
+}
+
+// RT perf round 5: cheap ranking of the table-light NEE candidates in the layered tiers (experimental, off by default: the
+// ShaderCompiler define RTPERF_CHEAP_NEE_RANKING, ENGINE_RTPERF_CHEAP_NEE_RANKING=1; NeonCity -1.0 ms, Demo Scene +0.3 ms
+// of initial sampling). RIS selects with
+// p_hat_cheap = luminance(f_base cos Li) + 0.003 cos luminance(Li), the base layer alone (PathTraceEvaluateBaseLobesPrepared,
+// whose layered branches fold away in the candidate loop), and the full layered BSDF is evaluated for the selected candidate
+// only. W_RIS = (sum of the candidates' p_hat_cheap / (M q)) / p_hat_cheap(y), so the estimate f_full(y) Li V / p_1 * W_RIS p_1
+// stays unbiased: p_hat_cheap > 0 wherever f_full is (both need the direction above the surface; the floor covers a base
+// with no value under a coat or fuzz). Nothing else reads the RIS target: the candidate's integrand and its reuse target
+// are the full f / p_1, and its sourceWeight (W_RIS p_1) is a black-box weight (decision D1). The base tier keeps the
+// full target, which is the base BSDF there.
+#if OPENPBR_LAYERED_LOBES && defined(RTPERF_CHEAP_NEE_RANKING)
+#define RESTIR_PT_CHEAP_NEE_RANKING 1
+#endif
+
+float RestirPtNeeRankingTarget(PathTraceSurface surface, PathTraceBSDFPrepared prepared, PathTraceLightSample lightSample)
+{
+    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    {
+        return 0.0f;
+    }
+
+    const float cosine = dot(surface.normal, lightSample.direction);
+    const float incident = PathTraceLuminance(lightSample.radiance);
+    const float target = PathTraceLuminance(PathTraceEvaluateBaseLobesPrepared(surface, prepared, lightSample.direction) *
+        lightSample.radiance) * cosine + 0.003f * cosine * incident;
+    return isfinite(target) ? target : 0.0f;
 }
 
 // f_all cos for a direction, and its diffuse part.
@@ -1517,6 +1603,16 @@ uint RestirPtTileBase(uint2 pixel, uint sampleIndex, uint vertex)
 static const uint RESTIR_PT_LIST_ON = 4u;
 static const uint RESTIR_PT_LIST_X1_ONLY = 16u;
 
+// RT perf round 10 (code-size trim, R-05): in the kernels with the adaptive light sampler compiled in (ReGIR +
+// RESTIR_PT_LIST_PROTOTYPE, the production ReGIR kernels), the ReGIR slot draws are dead: the list sampler replaces them at
+// every vertex whenever the lists exist, and its fallback (no lists, or the Editor's "Adaptive x1 light sampling" off)
+// becomes the light tiles. The slot header read at every NEE event, the slot branch of the candidate loop and the slot
+// direct fetch are compiled out, which shrinks the hot kernel (instruction cache, Nsight 2026-11-30). Selections with the
+// lists are unchanged. ENGINE_RTPERF_KEEP_REGIR_SLOTS=1 (ShaderCompiler define RTPERF_KEEP_REGIR_SLOTS) keeps them (A/B).
+#if defined(RESTIR_PT_REGIR) && defined(RESTIR_PT_LIST_PROTOTYPE) && !defined(RTPERF_KEEP_REGIR_SLOTS)
+#define RESTIR_PT_LIST_PRODUCTION 1
+#endif
+
 // Residual boiling P1 (experimental, restirPtRegirPadding.x bit 10, off by default): the first non-delta vertex of a camera
 // mirror chain takes x1's light sampler and candidate count (RestirPtNeeSamplingVertex).
 static const uint RESTIR_PT_MIRROR_CHAIN_X1 = 1024u;
@@ -1724,6 +1820,43 @@ float RestirPtBounceShare(float bsdfDensity, float lightDensity)
 }
 #endif
 
+// RT perf round 8: the environment NEE in the table-light RIS (default since 2026-11-30; ENGINE_RTPERF_SEPARATE_ENVIRONMENT=1,
+// ShaderCompiler define RTPERF_SEPARATE_ENVIRONMENT, restores the separate stream for A/B). Measured (RestirPtInitial,
+// alternating launches): NeonCity -3.6 ms, its bedroom view -1.7, NeonCity at midday -2.0, Demo Scene unchanged; 512-frame
+// converged means unchanged (0.000%) on all of them. Each NEE event adds one environment candidate (the
+// sample the separate environment stream draws, from the importance CDF) to the table-light candidates, and the one
+// selected sample gets the one shadow ray: the environment's own NEE stream, its shadow ray and its candidate are gone.
+// The environment directions and the table lights are disjoint parts of the RIS domain, each drawn by its own proposal
+// (pdf_env(omega) for the one environment candidate, the local sampler's for the lights), so the RIS weight sum stays an
+// unbiased estimate and W_RIS = sum / p_hat(y) an unbiased contribution weight. The environment part's integrand keeps the
+// stream's balance-heuristic weight against BSDF-sampled escapes, pdf_env / (pdf_env + pdf_bsdf) (RestirPtEscapeRadiance
+// gives the escapes the complement), so the weights still sum to one per direction; the target is the unshadowed f cos L
+// (positive wherever that integrand is). A selected environment sample becomes the stream's environment candidate (its
+// parts exactly as RestirPtSingleLightNee forms them; sourceWeight W_RIS pdf_env), so shifts and reuse see it unchanged.
+// With no table lights the separate stream's sample is taken alone.
+#if !defined(RTPERF_SEPARATE_ENVIRONMENT)
+#define RESTIR_PT_MERGED_ENVIRONMENT 1
+#endif
+static const uint RESTIR_PT_DIMENSION_ENVIRONMENT_SELECTION = 12u;
+// Set by RestirPtTableLightNee when its sample is the environment's.
+static bool g_restirPtNeeEnvironment = false;
+
+PathTraceLightSample RestirPtSampleEnvironment(PathTraceEnvironment environment, float4 random);
+float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTraceLightSample lightSample,
+    inout uint shadowRays, out float3 diffuse, out RestirPtNeeParts parts, float cloudShadow = 1.0f);
+
+// The environment NEE sample's random numbers at a vertex (the separate stream's).
+float4 RestirPtEnvironmentRandom(uint seed, uint vertex)
+{
+    return float4(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT),
+        RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT + 1u),
+        RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT + 2u),
+        RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT + 3u));
+}
+
+// RT perf round 5: RestirPtTableLightNee's RIS weight sum (sum p_hat / (M q)), 0 without candidates.
+static float g_restirPtTableLocalEstimate = 0.0f;
+
 // RIS over the light-tile candidates of the finite table lights: one shadow ray for the selected light (lightIndex).
 // The published NEE representation (supplemental section 5, decision D1): the RIS process is a black box, and the
 // candidate's PSS integrand is the single-sample NEE integrand omega_1 f / p_1, here f_all cos E V / p_1 (delta lights:
@@ -1804,6 +1937,8 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     lightIndex = 0xFFFFFFFFu;
     parts = RestirPtNoNeeParts();
     sourceWeight = 1.0f;
+    g_restirPtTableLocalEstimate = 0.0f;
+    g_restirPtNeeEnvironment = false;
     const bool zeroDiagnostics = RestirPtZeroDiagnostics();
     const uint zeroBase = RESTIR_PT_COUNTER_ZERO + (min(vertex, 4u) - 1u) * 12u;
 
@@ -1813,6 +1948,18 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         {
             RestirPtCountOutcome(zeroBase + 6u, 5u, 0u);
         }
+
+#if defined(RESTIR_PT_MERGED_ENVIRONMENT)
+        // No table lights: the environment's sample alone, exactly as its separate stream (sourceWeight 1).
+        const PathTraceEnvironment aloneEnvironment = PathTraceFrameEnvironment();
+
+        if(PathTraceEnvironmentSamplingEnabled(aloneEnvironment) && (restirPtDiagnosticFlags & 2u) == 0u)
+        {
+            g_restirPtNeeEnvironment = true;
+            return RestirPtSingleLightNee(surface, position, RestirPtSampleEnvironment(aloneEnvironment,
+                RestirPtEnvironmentRandom(seed, vertex)), shadowRays, diffuse, parts);
+        }
+#endif
 
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -1846,7 +1993,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     // M5.6 O0.2: the slots hold scene-table indices (header flag REGIR_FLAG_TABLE_INDEX); p_1 is read for the selection only.
     bool regirDirect = false;
 
-#if defined(RESTIR_PT_REGIR)
+#if defined(RESTIR_PT_REGIR) && !defined(RESTIR_PT_LIST_PRODUCTION)
     if(restirPtRegirSlotsIndex != 0xFFFFFFFFu && restirPtRegirLightsIndex != 0xFFFFFFFFu)
     {
         RWByteAddressBuffer header = ResourceDescriptorHeap[restirPtRegirSlotsIndex];
@@ -1974,9 +2121,15 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
                 structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (draw - nominal) * 16u + 12u);
             const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
             const PathTraceLightSample lightSample = PathTraceSampleTableLight(candidateLight, position);
+#if defined(RESTIR_PT_CHEAP_NEE_RANKING)
+            float3 candidateDiffuse = float3(0.0f, 0.0f, 0.0f);
+            const float target = RestirPtNeeRankingTarget(surface, bsdfPrepared, lightSample);
+            const float3 value = float3(0.0f, 0.0f, 0.0f);
+#else
             float3 candidateDiffuse;
             const float3 value = RestirPtUnshadowedPrepared(surface, bsdfPrepared, lightSample, candidateDiffuse);
             const float target = PathTraceLuminance(value);
+#endif
 
             if(!(target > 0.0f) || !all(isfinite(value)))
             {
@@ -2107,9 +2260,15 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
                 queueFront = queueBack;
                 --queued;
 
+#if defined(RESTIR_PT_CHEAP_NEE_RANKING)
+                float3 candidateDiffuse = float3(0.0f, 0.0f, 0.0f);
+                const float target = RestirPtNeeRankingTarget(surface, bsdfPrepared, entry.lightSample);
+                const float3 value = float3(0.0f, 0.0f, 0.0f);
+#else
                 float3 candidateDiffuse;
                 const float3 value = RestirPtUnshadowedPrepared(surface, bsdfPrepared, entry.lightSample, candidateDiffuse);
                 const float target = PathTraceLuminance(value);
+#endif
 
                 if(target > 0.0f && all(isfinite(value)))
                 {
@@ -2147,7 +2306,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         float regirWeight = 0.0f;
         uint candidateSlot = 0xFFFFFFFFu;
 
-#if defined(RESTIR_PT_REGIR)
+#if defined(RESTIR_PT_REGIR) && !defined(RESTIR_PT_LIST_PRODUCTION)
         if(regirCell >= 0)
         {
             RWByteAddressBuffer slots = ResourceDescriptorHeap[restirPtRegirSlotsIndex];
@@ -2227,6 +2386,15 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
 
         const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, entry.x);
         const PathTraceLightSample lightSample = PathTraceSampleTableLight(candidateLight, position);
+#if defined(RESTIR_PT_CHEAP_NEE_RANKING)
+        // Cheap ranking: the target only; the selected candidate's value is evaluated after the loop.
+        float3 candidateDiffuse = float3(0.0f, 0.0f, 0.0f);
+        const float target = RestirPtNeeRankingTarget(surface, bsdfPrepared, lightSample);
+        const float3 value = target.xxx;
+#if !defined(RESTIR_PT_UNFUSED_BSDF)
+        float3 candidateBsdfCos = float3(0.0f, 0.0f, 0.0f);
+#endif
+#else
         float3 candidateDiffuse;
 #if defined(RESTIR_PT_UNFUSED_BSDF)
         const float3 value = RestirPtUnshadowedPrepared(surface, bsdfPrepared, lightSample, candidateDiffuse);
@@ -2236,6 +2404,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
             candidateBsdfCos);
 #endif
         const float target = PathTraceLuminance(value);
+#endif
 
         if(zeroDiagnostics)
         {
@@ -2256,7 +2425,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         }
 
         // Tiles: the source density is p_1 itself (the original expression, unchanged); ReGIR: the slot's W.
-#if defined(RESTIR_PT_REGIR)
+#if defined(RESTIR_PT_REGIR) && !defined(RESTIR_PT_LIST_PRODUCTION)
         const float weight = regirCell >= 0 ? target * regirWeight / float(candidates) :
             target / (float(candidates) * sourcePdf);
 #else
@@ -2326,8 +2495,51 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     }
 #endif
 
+#if defined(RESTIR_PT_MERGED_ENVIRONMENT)
+    // The environment's one candidate (RIS weight p_hat / pdf_env with M = 1 for its part of the domain).
+    const PathTraceEnvironment mergedEnvironment = PathTraceFrameEnvironment();
+
+    if(PathTraceEnvironmentSamplingEnabled(mergedEnvironment) && (restirPtDiagnosticFlags & 2u) == 0u)
+    {
+        const PathTraceLightSample environmentSample = RestirPtSampleEnvironment(mergedEnvironment,
+            RestirPtEnvironmentRandom(seed, vertex));
+        float3 environmentDiffuse;
+#if defined(RESTIR_PT_UNFUSED_BSDF)
+        const float3 environmentValue = RestirPtUnshadowedPrepared(surface, bsdfPrepared, environmentSample,
+            environmentDiffuse);
+#else
+        float3 environmentBsdfCos;
+        const float3 environmentValue = RestirPtUnshadowedWithBsdfPrepared(surface, bsdfPrepared, environmentSample,
+            environmentDiffuse, environmentBsdfCos);
+#endif
+        const float environmentTarget = PathTraceLuminance(environmentValue);
+
+        if(environmentSample.valid && environmentSample.pdf > 0.0f && environmentTarget > 0.0f &&
+            all(isfinite(environmentValue)))
+        {
+            const float weight = environmentTarget / environmentSample.pdf;
+            weightSum += weight;
+
+            if(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT_SELECTION) * weightSum <= weight)
+            {
+                selectedTarget = environmentTarget;
+                selectedValue = environmentValue;
+                selectedDiffuse = environmentDiffuse;
+                selectedSample = environmentSample;
+                selectedTable = false;
+                selectedSourcePdf = environmentSample.pdf;
+                lightIndex = 0xFFFFFFFFu;
+                g_restirPtNeeEnvironment = true;
+#if !defined(RESTIR_PT_UNFUSED_BSDF)
+                selectedBsdfCos = environmentBsdfCos;
+#endif
+            }
+        }
+    }
+#endif
+
 #if defined(RESTIR_PT_SMALL_LIGHTS)
-    if(smallLights && selectedTarget > 0.0f)
+    if(smallLights && selectedTarget > 0.0f && !g_restirPtNeeEnvironment)
     {
         // The sample (direction, distance, radiance) is cheap and needed for the shadow ray and the parts; recomputed.
         const GPULight selectedLight = SceneLightLoad(sceneLightBufferIndex, lightIndex);
@@ -2341,10 +2553,10 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     }
 #endif
 
-#if defined(RESTIR_PT_REGIR)
+#if defined(RESTIR_PT_REGIR) && !defined(RESTIR_PT_LIST_PRODUCTION)
     // M5.6 O0.2 direct fetch: the selected light's p_1 (table-indexed, after the local-indexed map). A light without a global
     // entry (never observed: counter 71) contributes nothing, as the map path's skip does.
-    if(regirCell >= 0 && regirDirect && selectedTarget > 0.0f)
+    if(regirCell >= 0 && regirDirect && selectedTarget > 0.0f && !g_restirPtNeeEnvironment)
     {
         ByteAddressBuffer regirLights = ResourceDescriptorHeap[restirPtRegirLightsIndex];
         selectedSourcePdf = asfloat(regirLights.Load(RESTIR_PT_REGIR_TABLE_P1 + lightIndex * 4u));
@@ -2357,6 +2569,8 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     }
 #endif
 
+    // RT perf round 5: the table lights' unshadowed estimate here, the local term of the distant-light roulette.
+    g_restirPtTableLocalEstimate = isfinite(weightSum) ? weightSum : 0.0f;
     const bool selected = selectedTarget > 0.0f && weightSum > 0.0f;
 
     if(zeroDiagnostics)
@@ -2416,6 +2630,51 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
 
     RestirPtPncLog(vertex, position, surface, lightIndex, pncFlags | 8u, selectedSample.distance, regirCell, selectedSlot,
         selectedSlotWeight, selectedSourcePdf, selectedTarget, weightSum, candidates, zeroHigh.z, weightSum);
+
+#if defined(RESTIR_PT_CHEAP_NEE_RANKING)
+    // Cheap ranking: the selected candidate's full value (the small-light path already holds it, from full targets).
+#if defined(RESTIR_PT_SMALL_LIGHTS)
+    if(!smallLights)
+#endif
+    {
+#if defined(RESTIR_PT_UNFUSED_BSDF)
+        selectedValue = RestirPtUnshadowedPrepared(surface, bsdfPrepared, selectedSample, selectedDiffuse);
+#else
+        selectedValue = RestirPtUnshadowedWithBsdfPrepared(surface, bsdfPrepared, selectedSample, selectedDiffuse,
+            selectedBsdfCos);
+#endif
+
+        if(!all(isfinite(selectedValue)) || !all(isfinite(selectedDiffuse)))
+        {
+            lightIndex = 0xFFFFFFFFu;
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+    }
+#endif
+
+#if defined(RESTIR_PT_MERGED_ENVIRONMENT)
+    // The environment's sample: the separate stream's parts (RestirPtSingleLightNee) and integrand f cos L V m / pdf_env,
+    // with the RIS in its weight (W_RIS pdf_env).
+    if(g_restirPtNeeEnvironment)
+    {
+        const float environmentPdf = selectedSourcePdf;
+        const float mis = RestirPtBalanceHeuristic(environmentPdf, PathTracePdf(surface, selectedSample.direction));
+        const float scale = mis / environmentPdf;
+        sourceWeight = weightSum / selectedTarget * environmentPdf;
+        diffuse = selectedDiffuse * scale;
+        parts.direction = selectedSample.direction;
+#if defined(RESTIR_PT_UNFUSED_BSDF)
+        float3 environmentBsdfDiffuse;
+        parts.bsdfCos = RestirPtBsdfCos(surface, selectedSample.direction, environmentBsdfDiffuse);
+#else
+        parts.bsdfCos = selectedBsdfCos;
+#endif
+        parts.lightPdf = environmentPdf;
+        parts.mis = mis;
+        parts.lightTerm = selectedSample.radiance / environmentPdf;
+        return selectedValue * scale;
+    }
+#endif
 
     // W_RIS = (1 / p_hat(y)) (1 / M) sum_c p_hat(c) / p_tile(c) (specification section 4.2).
     const float risWeight = weightSum / selectedTarget;
@@ -2517,6 +2776,12 @@ uint RestirPtSampleCDF8(StructuredBuffer<float> cdf, uint offset, uint count, fl
 
 PathTraceLightSample RestirPtSampleEnvironment(PathTraceEnvironment environment, float4 random)
 {
+#if !defined(RESTIR_PT_ENV_DIAGNOSTICS)
+    // RT perf round 10 (code-size trim): the shared sampler alone; the 8-ary search and the timing-attribution variants
+    // below compile only with ENGINE_RESTIR_PT_ENV_SEARCH or ENGINE_RESTIR_PT_DIAG_ENV set (ShaderCompiler define
+    // RESTIR_PT_ENV_DIAGNOSTICS).
+    return PathTraceSampleEnvironment(environment, environmentSampler, random);
+#else
     const uint flags = restirPtDiagnosticFlags;
 
     if((flags & (RESTIR_PT_DIAG_ENV_NO_SEARCH | RESTIR_PT_DIAG_ENV_NO_PDF | RESTIR_PT_DIAG_ENV_NO_TEXTURE |
@@ -2570,6 +2835,7 @@ PathTraceLightSample RestirPtSampleEnvironment(PathTraceEnvironment environment,
         PathTraceEnvironmentRadiance(environment, environmentSampler, result.direction);
     result.valid = result.pdf > 0.0f && isfinite(result.pdf);
     return result;
+#endif
 }
 
 // One delta (table directional) or MIS-weighted (sun, environment) light sample: f_all cos Li V m / pdf.
@@ -2577,7 +2843,7 @@ PathTraceLightSample RestirPtSampleEnvironment(PathTraceEnvironment environment,
 // shadow ray's visibility does. Like visibility it is not part of the light term (parts.lightTerm): a shift evaluates it at its
 // own vertex.
 float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTraceLightSample lightSample,
-    inout uint shadowRays, out float3 diffuse, out RestirPtNeeParts parts, float cloudShadow = 1.0f)
+    inout uint shadowRays, out float3 diffuse, out RestirPtNeeParts parts, float cloudShadow)
 {
     float3 unshadowedDiffuse;
 #if defined(RESTIR_PT_UNFUSED_BSDF)
@@ -2628,6 +2894,74 @@ float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTra
     parts.mis = lightSample.pdf > 0.0f ? RestirPtBalanceHeuristic(lightSample.pdf, bsdfPdf) : 1.0f;
     parts.lightTerm = lightSample.pdf > 0.0f ? lightSample.radiance / lightSample.pdf : lightSample.radiance;
     return value * (weight * cloudShadow);
+}
+
+// RT perf round 5: Russian roulette of the sun and environment NEE streams (experimental, off by default: the ShaderCompiler
+// define RTPERF_DISTANT_ROULETTE, ENGINE_RTPERF_DISTANT_ROULETTE=1; it measured slower on every scene, 1.4 ms on NeonCity
+// lane by lane and 3.9 ms with a wave-coherent decision, though unbiased within the 512-frame noise). At each vertex a
+// stream runs with probability p = clamp(E / (E + E_local), p_min, 1), and its candidate carries p in its survival (its
+// initial density, as the path's own roulette does), so its weight is divided by p: unbiased for any p > 0. E is the stream's
+// unshadowed estimate for a white Lambertian surface (the sun: its irradiance times n . l / pi; the environment: its average
+// radiance); E_local is the table lights' RIS weight sum at the vertex (g_restirPtTableLocalEstimate). A dim moon or night
+// sky beside local lights runs rarely; the daytime sun always does. Shifts never re-run these streams' sampling (they
+// rebuild the selected light sample from the stored direction), and the balance-heuristic weights against BSDF-sampled
+// escapes keep their densities: each technique stays unbiased for its own weighted part, so the weights still sum to one.
+// p_min: restirPtDiagnosticFlags bits 24-30 in percent (ENGINE_RTPERF_DISTANT_PMIN, 0 means 10%).
+static const uint RESTIR_PT_DIMENSION_SUN_ROULETTE = 10u;
+static const uint RESTIR_PT_DIMENSION_ENVIRONMENT_ROULETTE = 11u;
+
+float RestirPtDistantProbability(float streamEstimate, float localEstimate)
+{
+    const uint percent = (restirPtDiagnosticFlags >> 24) & 127u;
+    const float minimum = percent != 0u ? min(float(percent) * 0.01f, 1.0f) : 0.1f;
+
+    if(!(localEstimate > 0.0f) || !isfinite(localEstimate))
+    {
+        return 1.0f;
+    }
+
+    const float estimate = isfinite(streamEstimate) ? max(streamEstimate, 0.0f) : 0.0f;
+    return clamp(estimate / (estimate + localEstimate), minimum, 1.0f);
+}
+
+// The environment's average radiance (its last mip): one fetch per wave, once per path tree (the same value for every lane).
+float RestirPtEnvironmentAverageLuminance(PathTraceEnvironment environment)
+{
+    float luminance = 0.0f;
+
+    if(WaveIsFirstLane())
+    {
+        Texture2D<float4> texture = ResourceDescriptorHeap[environment.textureIndex];
+        luminance = PathTraceLuminance(texture.SampleLevel(environmentSampler, float2(0.5f, 0.5f), 16.0f).rgb);
+    }
+
+    luminance = WaveReadLaneFirst(luminance);
+    return isfinite(luminance) ? max(luminance, 0.0f) : 0.0f;
+}
+
+// Counters builds (ENGINE_RESTIR_PT_COUNTERS=1): per stream (0 sun, 1 environment) at RESTIR_PT_COUNTER_ROULETTE + 12 stream:
+// vertices where the stream has energy, those it ran at, the sum of p in 1/64 units (a short window keeps it in 32 bits),
+// and E / E_local in decades
+// (log10 below -4, -4..-3, .., 0..1, 1..2, at least 2, and E_local = 0): 9 bins, 12 words per stream.
+// The counter buffer's last 24 words (ReSTIRPTPass::CounterCount; the PNC event log's tail, written only with its log on).
+static const uint RESTIR_PT_COUNTER_ROULETTE = 14384u + 128u * 68u * 20u - 24u;
+
+void RestirPtCountDistantRoulette(uint stream, bool eligible, bool runs, float probability, float estimate,
+    float localEstimate)
+{
+    const uint base = RESTIR_PT_COUNTER_ROULETTE + 12u * stream;
+    RestirPtCount(base, eligible ? 1u : 0u);
+    RestirPtCount(base + 1u, eligible && runs ? 1u : 0u);
+    RestirPtCount(base + 2u, eligible ? uint(round(saturate(probability) * 64.0f)) : 0u);
+    const float ratio = localEstimate > 0.0f ? estimate / localEstimate : 0.0f;
+    const float decade = ratio > 0.0f ? log10(ratio) : -10.0f;
+    const uint bin = !(localEstimate > 0.0f) ? 8u : decade < -4.0f ? 0u : decade >= 2.0f ? 7u : uint(clamp(floor(decade) + 5.0f,
+        1.0f, 6.0f));
+
+    for(uint index = 0u; index < 9u; ++index)
+    {
+        RestirPtCount(base + 3u + index, eligible && bin == index ? 1u : 0u);
+    }
 }
 
 // BSDF-sampled escape radiance with balance-heuristic weights against the sun and environment light samples.
@@ -2689,19 +3023,10 @@ struct RestirPtHitIdentity
 
 // PathTraceTraceRadianceInline (PathTraceReference.hlsl) with the committed hit's TLAS InstanceID, primitive and
 // barycentrics (B's own copy: the production function is unchanged).
-// POM D2a: how many times a ray continues past a hit where silhouette parallax occlusion mapping lets it through (the ray
-// left that mesh before meeting its relief). After the last, the hit is kept as it is.
-static const uint RESTIR_PT_SILHOUETTE_PASSES = 2u;
 
 void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out RestirPtHitIdentity identity)
 {
     identity = (RestirPtHitIdentity)0;
-    // The relief tiers trace in a loop (the body below is not indented for it, so the other tiers compile it unchanged).
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-    [loop]
-    for(uint pass = 0u; pass <= RESTIR_PT_SILHOUETTE_PASSES; ++pass)
-    {
-#endif
     RayQuery<RAY_FLAG_NONE> query;
     RESTIR_PT_TRACE_INLINE(query, RAY_FLAG_NONE, ray);
 
@@ -2733,24 +3058,12 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
 #undef PATH_TRACE_HIT_OBJECT_TO_WORLD
 #undef PATH_TRACE_HIT_WORLD_RAY_DIRECTION
 #undef PATH_TRACE_HIT_T
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-        // Through the clipped silhouette: on along the same ray, just past this hit.
-        if(reliefClipped && pass < RESTIR_PT_SILHOUETTE_PASSES)
-        {
-            ray.TMin = query.CommittedRayT() * (1.0f + 1.0e-4f) + 1.0e-4f;
-            continue;
-        }
-#endif
     }
     else
     {
         payload.hitDistance = -1.0f;
         identity = (RestirPtHitIdentity)0;
     }
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-    break;
-    }
-#endif
 }
 
 // The reconnection's vertex-to-vertex direction omega' and distance d from y_(k-1) to x_k. Capture and every shift call this
@@ -2827,13 +3140,6 @@ bool RestirPtRebuildVertex(uint instanceID, uint primitive, float2 storedBarycen
 #undef PATH_TRACE_HIT_OBJECT_TO_WORLD
 #undef PATH_TRACE_HIT_WORLD_RAY_DIRECTION
 #undef PATH_TRACE_HIT_T
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-        // POM D2a: from this direction the ray passes the mesh's clipped silhouette, so it would not hit the vertex.
-        if(reliefClipped)
-        {
-            return false;
-        }
-#endif
     }
 
     return true;
@@ -2850,6 +3156,20 @@ bool RestirPtLobeRough(PathTraceSurface surface, uint lobe)
     }
 
     return lobe == RESTIR_PT_LOBE_COSINE || PathTraceGlossyMinimumAlpha(surface) >= restirPtReconnectionRoughness;
+}
+
+// A path continuation's trace (capture and every shift's replay): the hit runs the secondary parallax march only when the
+// sampled lobe is sharp (not rough by RestirPtLobeRough), so capture and replay see the same surfaces.
+void RestirPtTraceContinuation(RayDesc ray, inout PathTracePayload payload, out RestirPtHitIdentity identity,
+    PathTraceSurface surface, uint lobe)
+{
+#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+    g_restirPtSharpContinuation = !RestirPtLobeRough(surface, lobe);
+#endif
+    RestirPtTraceInline(ray, payload, identity);
+#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+    g_restirPtSharpContinuation = false;
+#endif
 }
 
 // The original criteria's x_k test [P 14]: the material's roughness (GGX alpha) reaches alpha_min, never a delta surface.
@@ -3222,7 +3542,9 @@ float3 RestirPtLightTracedBounce(PathTraceSurface surface, float3 position, uint
     diffuse = float3(0.0f, 0.0f, 0.0f);
     lightIndex = g_restirPtBounce.light;
 
-    if(!g_restirPtBounce.enabled || !(g_restirPtBounce.total > 0.0f) || lightIndex >= sceneLightCount)
+    // RT perf round 12 (timing only, biased): ENGINE_RESTIR_PT_LIGHT_BOUNCE_TEST=skip (bit 12) never traces B.
+    if(!g_restirPtBounce.enabled || !(g_restirPtBounce.total > 0.0f) || lightIndex >= sceneLightCount ||
+        (restirPtRegirPadding.x & 4096u) != 0u)
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -3327,6 +3649,12 @@ float3 RestirPtLightTracedBounce(PathTraceSurface surface, float3 position, uint
 }
 #endif
 
+// The initial-sampling split (RT perf rounds 7 and 11): the GPU_MATERIAL_LOBE_* bits of the layered lobes (raw: the base tier folds the names to
+// 0), and, in counters builds, path vertices visited at x1, x2, x3, those with a layered material, and (the split's first
+// kernel) the pixels it listed and those it traced, at the counter buffer's last 32 to 25th words.
+static const uint RESTIR_PT_SPLIT_LAYERED_FLAGS = 15u;
+static const uint RESTIR_PT_COUNTER_LAYERED = 14384u + 128u * 68u * 20u - 32u;
+
 RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTraceRasterFirstVertex firstVertex, uint seed)
 {
     RestirPtTreeResult result;
@@ -3355,6 +3683,11 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
     const PathTraceSun sun = PathTraceFrameSun();
     const PathTraceEnvironment environment = PathTraceFrameEnvironment();
+#if defined(RTPERF_DISTANT_ROULETTE)
+    // RT perf round 5: the environment stream's roulette estimate (RestirPtDistantProbability).
+    const float environmentEstimate = PathTraceEnvironmentSamplingEnabled(environment) ?
+        RestirPtEnvironmentAverageLuminance(environment) : 0.0f;
+#endif
     const LightSamplingConstants sampling = LightSamplingLoadConstants(restirPtLightSamplingIndex);
     const bool samplingValid = restirPtLightSamplingIndex != 0xFFFFFFFFu && sampling.valid != 0u &&
         sampling.tableLightCount == sceneLightCount;
@@ -3381,6 +3714,14 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     for(uint vertex = 1u; vertex <= maxPathDepth; ++vertex)
     {
         const bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
+
+        if(RESTIR_PT_COUNTERS_COMPILED && vertex <= 3u)
+        {
+            // RT perf round 7: how often a path vertex has a layered material (raw lobe bits, which the base tier folds).
+            RestirPtCount(RESTIR_PT_COUNTER_LAYERED + vertex - 1u, 1u);
+            RestirPtCount(RESTIR_PT_COUNTER_LAYERED + 2u + vertex,
+                (surface.material.lobeFlags & RESTIR_PT_SPLIT_LAYERED_FLAGS) != 0u ? 1u : 0u);
+        }
         // A k = 2 candidate's diffuse part is its own lobe split; deeper candidates carry x1's (diffuseShare).
         const bool primary = vertex == 1u;
         // M5.1-4: at the reconnection vertex x_k, x_k as a shift sees it (seen along omega'), for its cached terms. If it
@@ -3424,10 +3765,14 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             }
 #endif
 
+            // RT perf round 8 (RESTIR_PT_MERGED_ENVIRONMENT): the RIS may have selected the environment's candidate.
+            const bool environmentSelected = g_restirPtNeeEnvironment;
             RestirPtCandidate tableCandidate = RestirPtWithReconnection(RestirPtMakeCandidate(throughput * contribution,
-                primary ? diffuse : throughput * contribution * diffuseShare, survival, vertex + 1u, RESTIR_PT_END_TABLE,
-                lightIndex), RestirPtNeeReconnection(prefix, vertex, parts, throughput * contribution,
-                RESTIR_PT_LIGHT_ANALYTIC, lightIndex, reconnectionSurface), prefix.lobes);
+                primary ? diffuse : throughput * contribution * diffuseShare, survival, vertex + 1u,
+                environmentSelected ? RESTIR_PT_END_ENVIRONMENT : RESTIR_PT_END_TABLE, environmentSelected ? 0u : lightIndex),
+                RestirPtNeeReconnection(prefix, vertex, parts, throughput * contribution,
+                environmentSelected ? RESTIR_PT_LIGHT_ENVIRONMENT : RESTIR_PT_LIGHT_ANALYTIC, environmentSelected ? 0u :
+                lightIndex, reconnectionSurface), prefix.lobes);
             tableCandidate.sourceWeight = sourceWeight;
             RestirPtStreamCandidate(result.stream, tableCandidate,
                 RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM));
@@ -3476,7 +3821,36 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
             // The sun and the environment: one MIS-weighted sample each. M5.6 B4 cost attribution (diagnostic only,
             // biased: timing): restirPtDiagnosticFlags bit 0 skips the sun's NEE stream, bit 1 the environment's.
-            if(PathTraceSunHasEnergy(sun) && (restirPtDiagnosticFlags & 1u) == 0u)
+#if !defined(RTPERF_DISTANT_ROULETTE)
+            const float sunProbability = 1.0f;
+            const float environmentProbability = 1.0f;
+            const bool sunRuns = true;
+            const bool environmentRuns = true;
+#else
+            const float localEstimate = g_restirPtTableLocalEstimate;
+            const float sunEstimate = PathTraceLuminance(sun.irradiance) * saturate(dot(surface.normal, sun.directionToSun)) *
+                INV_PI;
+            const float sunProbability = RestirPtDistantProbability(sunEstimate, localEstimate);
+            const float environmentProbability = RestirPtDistantProbability(environmentEstimate, localEstimate);
+            // One uniform per wave (the first active lane's), so a wave skips a stream together: a lane-by-lane decision
+            // leaves almost every wave with some lane running the stream, which then costs the whole wave. Each lane's
+            // uniform stays independent of its own path, so each lane's estimate stays unbiased.
+            const bool sunRuns = sunProbability >= 1.0f ||
+                WaveReadLaneFirst(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_SUN_ROULETTE)) < sunProbability;
+            const bool environmentRuns = environmentProbability >= 1.0f ||
+                WaveReadLaneFirst(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT_ROULETTE)) <
+                environmentProbability;
+
+            if(RESTIR_PT_COUNTERS_COMPILED)
+            {
+                RestirPtCountDistantRoulette(0u, PathTraceSunHasEnergy(sun), sunRuns, sunProbability, sunEstimate,
+                    localEstimate);
+                RestirPtCountDistantRoulette(1u, PathTraceEnvironmentSamplingEnabled(environment), environmentRuns,
+                    environmentProbability, environmentEstimate, localEstimate);
+            }
+#endif
+
+            if(PathTraceSunHasEnergy(sun) && (restirPtDiagnosticFlags & 1u) == 0u && sunRuns)
             {
                 const float2 sunRandom = float2(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_SUN),
                     RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_SUN + 1u));
@@ -3485,14 +3859,16 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                 RestirPtZeroSingleNee(1u);
                 RestirPtApplyPrimaryRelief(primary, firstVertex, parts, contribution, diffuse);
                 RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(
-                    throughput * contribution, primary ? diffuse : throughput * contribution * diffuseShare, survival,
-                    vertex + 1u, RESTIR_PT_END_SUN, 0u), RestirPtNeeReconnection(prefix, vertex, parts,
-                    throughput * contribution, RESTIR_PT_LIGHT_SUN, 0u, reconnectionSurface), prefix.lobes),
+                    throughput * contribution, primary ? diffuse : throughput * contribution * diffuseShare,
+                    survival * sunProbability, vertex + 1u, RESTIR_PT_END_SUN, 0u), RestirPtNeeReconnection(prefix, vertex,
+                    parts, throughput * contribution, RESTIR_PT_LIGHT_SUN, 0u, reconnectionSurface), prefix.lobes),
                     RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 1u));
-                vertexNee += throughput * contribution;
+                vertexNee += throughput * contribution / sunProbability;
             }
 
-            if(PathTraceEnvironmentSamplingEnabled(environment) && (restirPtDiagnosticFlags & 2u) == 0u)
+#if !defined(RESTIR_PT_MERGED_ENVIRONMENT)
+            if(PathTraceEnvironmentSamplingEnabled(environment) && (restirPtDiagnosticFlags & 2u) == 0u &&
+                environmentRuns)
             {
                 const float4 environmentRandom = float4(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT),
                     RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_ENVIRONMENT + 1u),
@@ -3505,12 +3881,13 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                 RestirPtZeroSingleNee(2u);
                 RestirPtApplyPrimaryRelief(primary, firstVertex, parts, contribution, diffuse);
                 RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(
-                    throughput * contribution, primary ? diffuse : throughput * contribution * diffuseShare, survival,
-                    vertex + 1u, RESTIR_PT_END_ENVIRONMENT, 0u), RestirPtNeeReconnection(prefix, vertex, parts,
-                    throughput * contribution, RESTIR_PT_LIGHT_ENVIRONMENT, 0u, reconnectionSurface), prefix.lobes),
-                    RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 2u));
-                vertexNee += throughput * contribution;
+                    throughput * contribution, primary ? diffuse : throughput * contribution * diffuseShare,
+                    survival * environmentProbability, vertex + 1u, RESTIR_PT_END_ENVIRONMENT, 0u),
+                    RestirPtNeeReconnection(prefix, vertex, parts, throughput * contribution, RESTIR_PT_LIGHT_ENVIRONMENT, 0u,
+                    reconnectionSurface), prefix.lobes), RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 2u));
+                vertexNee += throughput * contribution / environmentProbability;
             }
+#endif
 
             if(vertex >= 2u && PathTraceLuminance(vertexNee / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
             {
@@ -3614,7 +3991,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         // the relief, which the acceleration structure does not hold. Its escape to the sun or sky is direct light and
         // is blocked like the NEE it shares MIS weights with; a bounce goes on, standing in for the light the relief's
         // own walls would reflect (inter-reflection inside the relief is not traced).
-        const bool reliefBlocked = primary && RestirPtPrimaryReliefBlocks(firstVertex, lobeSample.direction);
+        const bool reliefBlocked = primary && RestirPtPrimaryReliefBlocksOther(firstVertex, lobeSample.direction);
 
         RayDesc ray;
         ray.Origin = PathTraceOffsetRayOrigin(position, surface.geometricNormal);
@@ -3629,7 +4006,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         payload.uv = float2(0.0f, 0.0f);
         payload.materialIndex = 0u;
         RestirPtHitIdentity identity;
-        RestirPtTraceInline(ray, payload, identity);
+        RestirPtTraceContinuation(ray, payload, identity, surface, lobeSample.lobe);
         ++result.continuationRays;
 
         if(primary)
@@ -4694,7 +5071,7 @@ RestirPtShifted RestirPtShiftSample(PathTraceRasterFirstVertex destination, uint
         PathTracePayload payload = (PathTracePayload)0;
         payload.hitDistance = -1.0f;
         RestirPtHitIdentity identity;
-        RestirPtTraceInline(ray, payload, identity);
+        RestirPtTraceContinuation(ray, payload, identity, surface, lobeSample.lobe);
         RESTIR_PT_SHIFT_COUNT(RestirPtCountShiftWork(2u, 1u));
 
         if(payload.hitDistance < 0.0f)
@@ -4794,7 +5171,7 @@ RestirPtShifted RestirPtShiftSample(PathTraceRasterFirstVertex destination, uint
         }
 
         // POM B2: y_(k-1) is the destination's raster primary, whose relief may hide this direction.
-        if(lastAtPrimary && RestirPtPrimaryReliefBlocks(destination, previousLobe.direction))
+        if(lastAtPrimary && RestirPtPrimaryReliefBlocksOther(destination, previousLobe.direction))
         {
             shifted.reason = RESTIR_PT_SHIFT_REASON_VISIBILITY;
             return shifted;
@@ -4892,7 +5269,7 @@ RestirPtShifted RestirPtShiftSample(PathTraceRasterFirstVertex destination, uint
         }
 
         // POM B2: y_(k-1) is the destination's raster primary, whose relief may hide this direction.
-        if(lastAtPrimary && RestirPtPrimaryReliefBlocks(destination, direction))
+        if(lastAtPrimary && RestirPtPrimaryReliefBlocksOther(destination, direction))
         {
             shifted.reason = RESTIR_PT_SHIFT_REASON_VISIBILITY;
             return shifted;
@@ -4939,7 +5316,7 @@ RestirPtShifted RestirPtShiftSample(PathTraceRasterFirstVertex destination, uint
         }
 
         // POM B2: y_(k-1) is the destination's raster primary, whose relief may hide this direction.
-        if(lastAtPrimary && RestirPtPrimaryReliefBlocks(destination, rc.wi))
+        if(lastAtPrimary && RestirPtPrimaryReliefBlocksOther(destination, rc.wi))
         {
             shifted.reason = RESTIR_PT_SHIFT_REASON_VISIBILITY;
             return shifted;
@@ -5713,7 +6090,7 @@ RestirPtShiftResult RestirPtSelfShift(uint2 pixel, PathTraceRasterFirstVertex fi
         PathTracePayload payload = (PathTracePayload)0;
         payload.hitDistance = -1.0f;
         RestirPtHitIdentity identity;
-        RestirPtTraceInline(ray, payload, identity);
+        RestirPtTraceContinuation(ray, payload, identity, surface, lobeSample.lobe);
 
         if(payload.hitDistance < 0.0f)
         {
@@ -6387,13 +6764,59 @@ float3 RestirPtDebugColor(uint length)
     return colors[min(length, 5u)];
 }
 
+// RT perf rounds 7 and 11, the initial-sampling split (default; ENGINE_RTPERF_SPLIT=0 off): in a layered tier's frame, the
+// tier without the layered lobes runs first over the whole image and lists the pixels whose primary material has a coat,
+// fuzz, thin film or anisotropy (GPU_MATERIAL_LOBE_* bits 0-3, read from the table: the first kernel compiles those flags
+// out); every other pixel it path traces itself, shading a later layered hit with its base lobes only (the accepted approximation, round 11). The layered kernel then runs over the list. The list: two counts (one per frame parity: the second
+// kernel clears the next frame's), then one packed pixel (x | y << 16) per entry.
+
+bool RestirPtPrimaryLayered(uint2 pixel)
+{
+    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+    const float storedMaterial = surfaceTexture.Load(int3(pixel, 0)).a;
+    return storedMaterial >= 0.0f && storedMaterial < float(materialCount) &&
+        (materials[uint(storedMaterial)].lobeFlags & RESTIR_PT_SPLIT_LAYERED_FLAGS) != 0u;
+}
+
 [numthreads(RESTIR_PT_GROUP_SIZE, RESTIR_PT_GROUP_SIZE, 1)]
 void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
 {
-    const uint2 pixel = thread.xy;
+    uint2 pixel = thread.xy;
+    const bool split = restirPtSplitFlags != 0u && restirPtSplitListIndex != 0xFFFFFFFFu;
+    const uint splitParity = restirPtFrameIndex & 1u;
+#if OPENPBR_LAYERED_LOBES
+    // The layered kernel of a split frame: its pixels come from the list.
+    if(split)
+    {
+        RWByteAddressBuffer list = ResourceDescriptorHeap[restirPtSplitListIndex];
+        const uint entry = thread.y * (((resolution.x + RESTIR_PT_GROUP_SIZE - 1u) / RESTIR_PT_GROUP_SIZE) *
+            RESTIR_PT_GROUP_SIZE) + thread.x;
+
+        if(entry == 0u)
+        {
+            list.Store(4u * (1u - splitParity), 0u);
+        }
+
+        if(entry >= list.Load(4u * splitParity))
+        {
+            return;
+        }
+
+        const uint packed = list.Load(8u + 4u * entry);
+        pixel = uint2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    const bool firstKernelWork = !split;
+#else
+    const bool firstKernelWork = true;
+#endif
 
     // M5.4 C6: this frame's instance history (for the next frame's dual motion vectors).
-    if((restirPtFlags & RESTIR_PT_FLAG_DUAL_MOTION) != 0u && restirPtInstanceOutputIndex != 0xFFFFFFFFu &&
+    if(firstKernelWork && (restirPtFlags & RESTIR_PT_FLAG_DUAL_MOTION) != 0u && restirPtInstanceOutputIndex != 0xFFFFFFFFu &&
         restirPtIdentityIndex != 0xFFFFFFFFu && all(pixel < resolution))
     {
         Texture2D<uint2> identity = ResourceDescriptorHeap[restirPtIdentityIndex];
@@ -6406,7 +6829,7 @@ void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
     }
 
     // M5.4 C5: the temporal pass's replay list starts empty (a UAV barrier separates this from the temporal pass).
-    if((restirPtFlags & RESTIR_PT_FLAG_REPLAY_COMPACTION) != 0u && restirPtReplayListIndex != 0xFFFFFFFFu &&
+    if(firstKernelWork && (restirPtFlags & RESTIR_PT_FLAG_REPLAY_COMPACTION) != 0u && restirPtReplayListIndex != 0xFFFFFFFFu &&
         all(thread.xy == 0u))
     {
         RWByteAddressBuffer replayList = ResourceDescriptorHeap[restirPtReplayListIndex];
@@ -6414,6 +6837,27 @@ void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
     }
 
     const bool active = all(pixel < resolution);
+#if !OPENPBR_LAYERED_LOBES
+    // The first kernel of a split frame lists the layered pixels instead of path tracing them.
+    if(split && active && RestirPtPrimaryLayered(pixel))
+    {
+        RWByteAddressBuffer list = ResourceDescriptorHeap[restirPtSplitListIndex];
+        const uint lanes = WaveActiveCountBits(true);
+        uint first = 0u;
+
+        if(WaveIsFirstLane())
+        {
+            list.InterlockedAdd(4u * splitParity, lanes, first);
+        }
+
+        first = WaveReadLaneFirst(first);
+        list.Store(8u + 4u * (first + WavePrefixCountBits(true)), pixel.x | (pixel.y << 16u));
+        RestirPtCount(RESTIR_PT_COUNTER_LAYERED + 6u, 1u);
+        return;
+    }
+
+    RestirPtCount(RESTIR_PT_COUNTER_LAYERED + 7u, split && active ? 1u : 0u);
+#endif
     const bool extract = (restirPtFlags & RESTIR_PT_FLAG_EXTRACT) != 0u;
     const bool reservoirMode = (restirPtFlags & RESTIR_PT_FLAG_RESERVOIR) != 0u;
     // Direct-reservoir mode: a later pass (temporal or resample) forms the image from the reused direct reservoir and adds

@@ -27,12 +27,13 @@
 
 namespace
 {
-    // RayQuery 2L diagnostics (Debug builds, ENGINE_DIAG_PIX_EVENTS set): names a path-trace dispatch as a PIX event
+    // RayQuery 2L diagnostics (Debug builds and diagnostics-on Release builds with the S0 driver, ENGINE_DIAG_PIX_EVENTS
+    // set): names a path-trace dispatch as a PIX event
     // region, so profilers (Nsight GPU Trace regimes) attribute metrics to it. Metadata 0 is the unversioned PIX format
     // (a null-terminated wide string), as MarkDredStage uses. No-ops otherwise.
     void BeginPathTraceEvent([[maybe_unused]] ID3D12GraphicsCommandList* commandList, [[maybe_unused]] const wchar_t* name)
     {
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
         static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr;
 
         if(enabled && commandList)
@@ -44,7 +45,7 @@ namespace
 
     void EndPathTraceEvent([[maybe_unused]] ID3D12GraphicsCommandList* commandList)
     {
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
         static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr;
 
         if(enabled && commandList)
@@ -2915,7 +2916,8 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     const ComputePipeline* spatialResample,
     const ComputePipeline* temporalPass,
     D3D12_GPU_VIRTUAL_ADDRESS replayConstantsAddress,
-    const ComputePipeline* duplication)
+    const ComputePipeline* duplication,
+    const ComputePipeline* splitFirst)
 {
     m_rawDiffuseHitDistanceWritten = false;
     m_splitDirectDiffuseWritten = false;
@@ -2971,6 +2973,20 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     const UINT groupsY = (height + 7u) / 8u;
 
     profiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtInitial);
+
+    // The initial-sampling split (RT perf rounds 7 and 11): the first kernel lists the layered pixels, which the second then path traces.
+    if(splitFirst)
+    {
+        bind(*splitFirst);
+        BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/InitialSamplingSplitBase");
+        commandList->Dispatch(groupsX, groupsY, 1);
+        EndPathTraceEvent(commandList);
+        D3D12_RESOURCE_BARRIER listed{};
+        listed.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        listed.UAV.pResource = nullptr;
+        commandList->ResourceBarrier(1, &listed);
+    }
+
     bind(pipeline);
     BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/InitialSampling");
     commandList->Dispatch(groupsX, groupsY, 1);

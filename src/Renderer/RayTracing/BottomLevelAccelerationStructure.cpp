@@ -119,6 +119,7 @@ bool BottomLevelAccelerationStructure::Initialize(
         return false;
     }
 
+    m_boundingRadius = description.boundingRadius;
     const auto lifetime = AllocateRetirementIdentity();
 
     if (lifetime == 0)
@@ -346,6 +347,7 @@ bool BottomLevelAccelerationStructure::Rebuild(
         return false;
     }
 
+    m_boundingRadius = description.boundingRadius;
     BottomLevelAccelerationStructure replacement;
 
     const auto batchID = AllocateRetirementIdentity();

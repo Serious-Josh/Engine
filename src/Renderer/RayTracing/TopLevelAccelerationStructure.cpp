@@ -9,6 +9,8 @@
 #include "Math/Matrix4.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <atomic>
 #include <cstring>
 #include <string>
@@ -22,6 +24,51 @@ namespace
         return AllocateTLASIdentity(next);
     }
 } // namespace
+
+namespace
+{
+    // RT perf round 9 (small-prop culling, diagnostic, off by default): ENGINE_RTPERF_SMALL_PROP_RADIUS=<metres> gives every
+    // visible instance whose world bounding radius (the BLAS's object-space radius times the transform's largest axis scale)
+    // is below it the instance mask 0x01 instead of 0xFF. Every ray that traces with 0xFF still hits it; the ReSTIR PT
+    // kernels trace with 0xFE from points farther than ENGINE_RTPERF_SMALL_PROP_DISTANCE from the camera
+    // (PathTraceRayMask), so distant surfaces skip small props. Fixed per instance (no per-frame mask changes, which would
+    // count as geometry changes).
+    float SmallPropRadius()
+    {
+        static const float radius = []
+        {
+            const char* value = std::getenv("ENGINE_RTPERF_SMALL_PROP_RADIUS");
+            return value && *value ? static_cast<float>(std::atof(value)) : 0.0f;
+        }();
+        return radius;
+    }
+
+    UINT InstanceMaskFor(const RayTracingInstanceDescription& source, const BottomLevelAccelerationStructure& bottomLevel)
+    {
+        const float limit = SmallPropRadius();
+
+        if (source.mask != 0xFF || !(limit > 0.0f) || !(bottomLevel.GetBoundingRadius() > 0.0f))
+        {
+            return source.mask;
+        }
+
+        float largestScale = 0.0f;
+
+        for (std::size_t column = 0; column < 3; ++column)
+        {
+            float lengthSquared = 0.0f;
+
+            for (std::size_t row = 0; row < 3; ++row)
+            {
+                lengthSquared += source.transform.m[row][column] * source.transform.m[row][column];
+            }
+
+            largestScale = (std::max)(largestScale, std::sqrt(lengthSquared));
+        }
+
+        return bottomLevel.GetBoundingRadius() * largestScale < limit ? 0x01u : source.mask;
+    }
+}
 
 bool TopLevelAccelerationStructure::Initialize(
     ID3D12Device5* device,
@@ -79,7 +126,7 @@ bool TopLevelAccelerationStructure::Initialize(
 
         instance.InstanceID = sourceInstance.instanceID;
 
-        instance.InstanceMask = sourceInstance.mask;
+        instance.InstanceMask = InstanceMaskFor(sourceInstance, *bottomLevel);
 
         instance.InstanceContributionToHitGroupIndex = 0;
         instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
@@ -328,7 +375,7 @@ bool TopLevelAccelerationStructure::Update(
         const D3D12_RAYTRACING_INSTANCE_DESC before = instance;
         instance.InstanceID = sourceInstance.instanceID;
 
-        instance.InstanceMask = sourceInstance.mask;
+        instance.InstanceMask = InstanceMaskFor(sourceInstance, *bottomLevel);
         instance.InstanceContributionToHitGroupIndex = 0;
         instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
 

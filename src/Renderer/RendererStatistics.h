@@ -14,5 +14,16 @@ struct RendererStatistics
     uint64_t renderObjectCount = 0;
     uint64_t tlasInstanceCount = 0;
 
+    // Occlusion culling (2026-11-30). geometryDrawCalls and submittedTriangles count the draws after frustum culling (GPU
+    // occlusion culling's candidates included). The occlusion counters are those of frame occlusionStatisticsSerial (two
+    // frames back, 0 when none): candidates, and how many of them the first and the second pass drew.
+    uint32_t geometryCullingMode = 0;
+    bool occlusionCullingActive = false;
+    uint64_t frustumCulledSlots = 0;
+    uint64_t occlusionStatisticsSerial = 0;
+    uint32_t occlusionCandidates = 0;
+    uint32_t occlusionFirstPass = 0;
+    uint32_t occlusionSecondPass = 0;
+
     GpuTimestampProfiler::Results gpuTimings{};
 };

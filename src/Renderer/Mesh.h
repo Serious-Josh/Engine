@@ -140,6 +140,9 @@ class Mesh
     size_t GetIndexCapacity() const;
 
     const MeshBounds& GetBounds() const;
+    // Occlusion culling C2: the views Bind sets, for indirect draw commands.
+    const D3D12_VERTEX_BUFFER_VIEW& GetVertexBufferView() const { return m_vertexBufferView; }
+    const D3D12_INDEX_BUFFER_VIEW& GetIndexBufferView() const { return m_indexBufferView; }
 
     // Metadata is shared with this Mesh, never owned by individual instances.
     // Geometry changes restore the single full-range procedural default.

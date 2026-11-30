@@ -3224,6 +3224,9 @@ bool Renderer::Initialize(
         // light-traced bounce connections at launch (ReSTIRPTSettings::lightTracedBounce); the Editor checkbox starts
         // from it.
         m_restirPtSettings.lightTracedBounce = environment("ENGINE_RESTIR_PT_LIGHT_BOUNCE") != "0";
+        // RT perf round 7/11: initial sampling as a base and a layered kernel (ReSTIRPTSettings::rtperfSplit; default since
+        // 2026-11-30, Josh's decision; ENGINE_RTPERF_SPLIT=0 restores the single kernel).
+        m_restirPtSettings.rtperfSplit = environment("ENGINE_RTPERF_SPLIT") != "0";
         m_restirPtUiLightBounce = m_restirPtSettings.lightTracedBounce;
         m_debugUI.SetRestirPtLightBounce(m_restirPtUiLightBounce);
         // M5.5-B experiments (unpackaged diagnostics, off by default): ENGINE_RESTIR_PT_DECORRELATE=<p> final-shading
@@ -5151,11 +5154,28 @@ void Renderer::DrawMaterialRange(
     Material& selectedMaterial, unsigned int firstIndex, unsigned int rangeCount,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
+    PreparedDraw prepared{};
+
+    if(PrepareMaterialRange(commandList, slots, renderObjectIndex, selectedMaterial, firstIndex, rangeCount, prepared))
+    {
+        IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+    }
+}
+
+// Occlusion culling C2 (2026-11-30): everything DrawMaterialRange did before its draw, without recording any draw state,
+// so the same draw can be issued directly (IssuePreparedDraw) or become an indirect command (GeometryCulling). Material
+// textures are transitioned here, before the draw that reads them in either case.
+bool Renderer::PrepareMaterialRange(
+    ID3D12GraphicsCommandList* commandList,
+    const RenderSlotView& slots, std::size_t renderObjectIndex,
+    Material& selectedMaterial, unsigned int firstIndex, unsigned int rangeCount,
+    PreparedDraw& prepared)
+{
     Mesh* const mesh = slots.GetMesh(renderObjectIndex);
 
     if (!mesh || !selectedMaterial.pipeline || !selectedMaterial.texture)
     {
-        return;
+        return false;
     }
 
     const PresentationTransform presentation = slots.GetPresentationTransform(renderObjectIndex);
@@ -5173,7 +5193,7 @@ void Renderer::DrawMaterialRange(
     if (objectConstantsAddress == 0)
     {
         Log::Error("Failed to allocate object constants.");
-        return;
+        return false;
     }
 
     const auto materialIndex = selectedMaterial.gpuIndex;
@@ -5181,7 +5201,7 @@ void Renderer::DrawMaterialRange(
     if(materialIndex >= m_materialPublication.desired.size())
     {
         Log::Error("Render object references an invalid material-table index.");
-        return;
+        return false;
     }
 
     // Legacy raster root constants must agree with the table used by deferred/DXR passes.
@@ -5191,8 +5211,9 @@ void Renderer::DrawMaterialRange(
     // A parallax material draws with the pixel shader that writes the relief's depth, decided from the record the
     // shader reads. The pipeline has every material pipeline's layout, and all root arguments are set below.
     const bool parallaxPipeline = m_parallaxGeometryPipeline.IsInitialized() && SurfaceDetailUsesParallax(material);
-    const Pipeline& pipeline = parallaxPipeline ? m_parallaxGeometryPipeline : *selectedMaterial.pipeline;
-    pipeline.Bind(commandList, HasMirroredWinding(objectConstants.model));
+    prepared.pipeline = parallaxPipeline ? &m_parallaxGeometryPipeline : selectedMaterial.pipeline;
+    prepared.mirrored = HasMirroredWinding(objectConstants.model);
+    prepared.objectConstants = objectConstantsAddress;
 
     MaterialConstants materialConstants{};
     materialConstants.textureIndex = material.textureIndex;
@@ -5203,29 +5224,21 @@ void Renderer::DrawMaterialRange(
     materialConstants.roughnessTextureIndex = material.roughnessTextureIndex;
     std::copy(std::begin(material.baseColor), std::end(material.baseColor), materialConstants.baseColor);
 
-    commandList->SetGraphicsRoot32BitConstants(0, 8, &materialConstants, 0);
+    static_assert(sizeof(MaterialConstants) == 8 * sizeof(std::uint32_t), "root constants 0-7");
+    std::memcpy(prepared.rootConstants, &materialConstants, sizeof(MaterialConstants));
+    prepared.rootConstants[8] = m_displacementLODDescriptorIndices[m_frameSlot];
 
-    const unsigned int displacementLODDescriptorIndex =
-        m_displacementLODDescriptorIndices[m_frameSlot];
-
-    commandList->SetGraphicsRoot32BitConstants(0, 1, &displacementLODDescriptorIndex, 8);
-
-    commandList->SetGraphicsRootConstantBufferView(1, cameraConstantsAddress);
-
-    commandList->SetGraphicsRootConstantBufferView(2, objectConstantsAddress);
-
-    DrawGeometryBinding geometry{};
-
-    if (!TryResolveDrawGeometryBinding(commandList, *mesh, geometry))
+    if (!TryResolveDrawGeometryBinding(commandList, *mesh, prepared.geometry))
     {
         if (kEnableFrameIntegratedDisplacement && m_displacementCoverage.enabled)
         {
             m_displacementCoverage.failed = true;
         }
 
-        return;
+        return false;
     }
 
+    const DrawGeometryBinding& geometry = prepared.geometry;
     const auto availableCount = geometry.indexed ? geometry.indexCount : geometry.vertexCount;
 
     if(rangeCount == UINT_MAX)
@@ -5236,8 +5249,11 @@ void Renderer::DrawMaterialRange(
     if(firstIndex > availableCount || rangeCount > availableCount - firstIndex)
     {
         Log::Error("Submesh draw range exceeds the active geometry binding.");
-        return;
+        return false;
     }
+
+    prepared.firstIndex = firstIndex;
+    prepared.rangeCount = rangeCount;
 
     // P5D.2A raster identity: the TLAS InstanceID is the render object index, and each BLAS geometry is the mesh's
     // whole index buffer, so the TLAS primitive is firstIndex / 3 + SV_PrimitiveID. That holds only for the published
@@ -5245,74 +5261,329 @@ void Renderer::DrawMaterialRange(
     const bool exactMapping = geometry.source == DrawGeometrySource::PublishedMesh && geometry.indexed &&
         firstIndex % 3 == 0 && renderObjectIndex < UINT32_MAX - 1 &&
         m_rayTracingScene.GetNativeInstance(renderObjectIndex) != RayTracingSceneResources::InvalidInstanceIndex;
-    const std::uint32_t rasterIdentity[] = {
-        exactMapping ? static_cast<std::uint32_t>(renderObjectIndex) : GBuffer::InvalidIdentity,
-        exactMapping ? firstIndex / 3 : GBuffer::InvalidIdentity};
-    commandList->SetGraphicsRoot32BitConstants(0, 2, rasterIdentity, 9);
+    prepared.rootConstants[9] = exactMapping ? static_cast<std::uint32_t>(renderObjectIndex) : GBuffer::InvalidIdentity;
+    prepared.rootConstants[10] = exactMapping ? firstIndex / 3 : GBuffer::InvalidIdentity;
 
-    BindDrawGeometry(commandList, geometry);
+    const D3D12_RESOURCE_STATES textureState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    selectedMaterial.texture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-
-                                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-    if (selectedMaterial.normalTexture)
+    for(Texture* texture : {selectedMaterial.texture, selectedMaterial.normalTexture, selectedMaterial.roughnessTexture,
+        selectedMaterial.metallicTexture, selectedMaterial.armTexture, selectedMaterial.aoTexture,
+        selectedMaterial.heightTexture})
     {
-        selectedMaterial.normalTexture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-
-                                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if(texture)
+        {
+            texture->Transition(commandList, textureState);
+        }
     }
 
-    if (selectedMaterial.roughnessTexture)
+    return true;
+}
+
+void Renderer::IssuePreparedDraw(ID3D12GraphicsCommandList* commandList, const PreparedDraw& prepared,
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    prepared.pipeline->Bind(commandList, prepared.mirrored);
+    commandList->SetGraphicsRoot32BitConstants(0, GeometryCulling::MaterialRootConstants, prepared.rootConstants, 0);
+    commandList->SetGraphicsRootConstantBufferView(1, cameraConstantsAddress);
+    commandList->SetGraphicsRootConstantBufferView(2, prepared.objectConstants);
+    BindDrawGeometry(commandList, prepared.geometry);
+
+    if (prepared.geometry.indexed)
     {
-        selectedMaterial.roughnessTexture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-
-                                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-
-    if (selectedMaterial.metallicTexture)
-    {
-        selectedMaterial.metallicTexture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-
-    if (selectedMaterial.armTexture)
-    {
-        selectedMaterial.armTexture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-
-                                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-
-    if (selectedMaterial.aoTexture)
-    {
-        selectedMaterial.aoTexture->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-
-    if(selectedMaterial.heightTexture)
-    {
-        selectedMaterial.heightTexture->Transition(commandList,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    }
-
-    if (geometry.indexed)
-    {
-        const uint64_t indexCount = static_cast<uint64_t>(rangeCount);
-
-        commandList->DrawIndexedInstanced(rangeCount, 1, firstIndex, 0, 0);
-
-        ++m_currentFrameStatistics.geometryDrawCalls;
-        m_currentFrameStatistics.submittedTriangles += indexCount / 3;
+        commandList->DrawIndexedInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0, 0);
     }
     else
     {
-        const uint64_t vertexCount = static_cast<uint64_t>(rangeCount);
-
-        commandList->DrawInstanced(rangeCount, 1, firstIndex, 0);
-
-        ++m_currentFrameStatistics.geometryDrawCalls;
-        m_currentFrameStatistics.submittedTriangles += vertexCount / 3;
+        commandList->DrawInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0);
     }
+
+    ++m_currentFrameStatistics.geometryDrawCalls;
+    m_currentFrameStatistics.submittedTriangles += static_cast<std::uint64_t>(prepared.rangeCount) / 3;
+}
+
+// Occlusion culling C1 (2026-11-30): whether a slot's mesh bounds may be in view, for every slot (ThreadCellInView's test).
+// The bounds go through the model and the unjittered view projection; the slot is culled when all eight corners lie beyond
+// one clip plane (left, right, bottom or top, with ThreadCellInView's small margin, or behind the near plane). The far
+// plane is ignored. Also returns the bounds in world space (the box around the transformed corners) when they are valid.
+bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection,
+    SlotWorldBounds& world) const
+{
+    world.valid = false;
+    const Mesh* mesh = slots.GetMesh(renderObjectIndex);
+
+    if(!mesh || !mesh->GetBounds().valid)
+    {
+        return true;
+    }
+
+    const MeshBounds& bounds = mesh->GetBounds();
+    const Matrix4& model = slots.GetPresentationTransform(renderObjectIndex).currentModel;
+    const Matrix4 clip = viewProjection * model;
+    constexpr float margin = 1.02f;
+    std::uint32_t outside[5] = {};
+
+    for(std::uint32_t corner = 0; corner < 8; ++corner)
+    {
+        const float p[3] = {(corner & 1) ? bounds.max.x : bounds.min.x, (corner & 2) ? bounds.max.y : bounds.min.y,
+            (corner & 4) ? bounds.max.z : bounds.min.z};
+        float c[4];
+
+        for(int row = 0; row < 4; ++row)
+        {
+            c[row] = clip.m[row][0] * p[0] + clip.m[row][1] * p[1] + clip.m[row][2] * p[2] + clip.m[row][3];
+        }
+
+        for(int row = 0; row < 3; ++row)
+        {
+            const float w = model.m[row][0] * p[0] + model.m[row][1] * p[1] + model.m[row][2] * p[2] + model.m[row][3];
+            world.min[row] = corner == 0 ? w : (std::min)(world.min[row], w);
+            world.max[row] = corner == 0 ? w : (std::max)(world.max[row], w);
+        }
+
+        const float w = c[3] * margin;
+        outside[0] += c[0] < -w ? 1u : 0u;
+        outside[1] += c[0] > w ? 1u : 0u;
+        outside[2] += c[1] < -w ? 1u : 0u;
+        outside[3] += c[1] > w ? 1u : 0u;
+        outside[4] += c[2] < 0.0f ? 1u : 0u;
+    }
+
+    world.valid = std::isfinite(world.min[0]) && std::isfinite(world.min[1]) && std::isfinite(world.min[2]) &&
+        std::isfinite(world.max[0]) && std::isfinite(world.max[1]) && std::isfinite(world.max[2]);
+    return std::none_of(std::begin(outside), std::end(outside), [](std::uint32_t count) { return count == 8u; });
+}
+
+// Occlusion culling (2026-11-30) mode: ENGINE_GEOMETRY_CULLING = off (only Thread Set cells are frustum-culled, as before),
+// frustum (every slot), occlusion (frustum plus GPU occlusion every frame) or auto (the default: occlusion once a frame has
+// at least ENGINE_OCCLUSION_MIN_DRAWS frustum-visible draws, default 256; frustum below that).
+void Renderer::ReadGeometryCullingSettings()
+{
+    if(m_geometryCullingSettingsRead)
+    {
+        return;
+    }
+
+    m_geometryCullingSettingsRead = true;
+
+    if(const char* mode = std::getenv("ENGINE_GEOMETRY_CULLING"); mode && *mode)
+    {
+        const std::string_view value(mode);
+        m_geometryCullingMode = value == "off" ? GeometryCullingMode::Off : value == "frustum" ?
+            GeometryCullingMode::Frustum : value == "occlusion" ? GeometryCullingMode::Occlusion :
+            GeometryCullingMode::Automatic;
+    }
+
+    if(const char* minimum = std::getenv("ENGINE_OCCLUSION_MIN_DRAWS"); minimum && *minimum)
+    {
+        m_occlusionMinimumDraws = static_cast<std::uint32_t>(std::strtoul(minimum, nullptr, 10));
+    }
+}
+
+void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+    const CameraConstants& cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    ReadGeometryCullingSettings();
+    const GeometryCullingMode mode = m_geometryCullingModeForTesting.value_or(m_geometryCullingMode);
+    m_currentFrameStatistics.geometryCullingMode = static_cast<std::uint32_t>(mode);
+    // The occlusion counters read back at the frame's start are kept only when this frame records occlusion culling too
+    // (they belong to the frame two back).
+    const RendererStatistics readBack = m_currentFrameStatistics;
+    m_currentFrameStatistics.occlusionStatisticsSerial = 0;
+    m_currentFrameStatistics.occlusionCandidates = 0;
+    m_currentFrameStatistics.occlusionFirstPass = 0;
+    m_currentFrameStatistics.occlusionSecondPass = 0;
+
+    if(mode == GeometryCullingMode::Off)
+    {
+        for (std::size_t index = 0; index < slots.Count(); ++index)
+        {
+            // ECS phase 6 (6d): a slot hidden by the render mask is not drawn. Threads (T13): a Thread Set cell outside
+            // the view is not drawn either.
+            if(slots.IsRendered(index) && ThreadCellInView(slots, index, cameraConstants.unjitteredViewProjection))
+            {
+                Draw(commandList, slots, index, cameraConstantsAddress);
+            }
+        }
+
+        return;
+    }
+
+    bool occlusion = mode != GeometryCullingMode::Frustum;
+
+    if(occlusion && !m_geometryCullingAttempted)
+    {
+        m_geometryCullingAttempted = true;
+        m_geometryCulling.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap);
+    }
+
+    occlusion = occlusion && m_geometryCulling.IsInitialized();
+    m_geometryPrepared.clear();
+    m_geometryPreparedSlots.clear();
+    std::uint64_t frustumCulled = 0;
+
+    for (std::size_t index = 0; index < slots.Count(); ++index)
+    {
+        // ECS phase 6 (6d): a slot hidden by the render mask is not drawn.
+        if(!slots.IsRendered(index))
+        {
+            continue;
+        }
+
+        SlotWorldBounds world{};
+
+        if(!SlotInView(slots, index, cameraConstants.unjitteredViewProjection, world))
+        {
+            ++frustumCulled;
+            continue;
+        }
+
+        const Mesh* mesh = slots.GetMesh(index);
+
+        if(!mesh)
+        {
+            continue;
+        }
+
+        const auto& metadata = mesh->GetMetadata();
+
+        for(const auto& submesh : metadata.submeshes)
+        {
+            const auto& materialSlot = metadata.materialSlots[submesh.materialSlot];
+            Material* material = slots.GetSlotMaterial(index, materialSlot.id);
+            // Single-range procedural geometry may have provisional GPU counts this frame (Draw keeps the binding's count).
+            const auto count = metadata.submeshes.size() == 1 ? UINT_MAX : submesh.indexCount;
+            PreparedDraw prepared{};
+
+            if(!material || !PrepareMaterialRange(commandList, slots, index, *material, submesh.firstIndex, count, prepared))
+            {
+                continue;
+            }
+
+            // Only the published indexed geometry becomes an indirect command; everything else (pending displacement
+            // versions, non-indexed meshes) is drawn now, before both culled passes, and never culled.
+            if(occlusion && prepared.geometry.source == DrawGeometrySource::PublishedMesh && prepared.geometry.indexed)
+            {
+                m_geometryPrepared.push_back(prepared);
+                m_geometryPreparedSlots.push_back({static_cast<std::uint32_t>(index), world});
+            }
+            else
+            {
+                IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+            }
+        }
+    }
+
+    m_currentFrameStatistics.frustumCulledSlots = frustumCulled;
+
+    const auto drawPreparedDirectly = [&]()
+    {
+        for(const PreparedDraw& prepared : m_geometryPrepared)
+        {
+            IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+        }
+    };
+
+    if(m_geometryPrepared.empty())
+    {
+        return;
+    }
+
+    if(mode == GeometryCullingMode::Automatic && m_geometryPrepared.size() < m_occlusionMinimumDraws)
+    {
+        drawPreparedDirectly();
+        return;
+    }
+
+    // Buckets: one per pipeline and winding, in order of first use; candidates keep the slot order inside a bucket.
+    std::vector<GeometryCulling::Bucket> buckets;
+    std::vector<std::uint32_t> bucketOf(m_geometryPrepared.size(), 0);
+
+    for(std::size_t draw = 0; draw < m_geometryPrepared.size(); ++draw)
+    {
+        const PreparedDraw& prepared = m_geometryPrepared[draw];
+        auto found = std::find_if(buckets.begin(), buckets.end(), [&](const GeometryCulling::Bucket& bucket)
+        {
+            return bucket.pipeline == prepared.pipeline && bucket.mirrored == prepared.mirrored;
+        });
+
+        if(found == buckets.end())
+        {
+            buckets.push_back({prepared.pipeline, prepared.mirrored, 0, 0});
+            found = buckets.end() - 1;
+        }
+
+        bucketOf[draw] = static_cast<std::uint32_t>(found - buckets.begin());
+        ++found->count;
+    }
+
+    if(buckets.size() > GeometryCulling::MaximumBuckets)
+    {
+        drawPreparedDirectly();
+        return;
+    }
+
+    std::uint32_t first = 0;
+
+    for(GeometryCulling::Bucket& bucket : buckets)
+    {
+        bucket.first = first;
+        first += bucket.count;
+    }
+
+    std::vector<std::uint32_t> next(buckets.size(), 0);
+    m_geometryCandidates.resize(m_geometryPrepared.size());
+    std::uint64_t triangles = 0;
+
+    for(std::size_t draw = 0; draw < m_geometryPrepared.size(); ++draw)
+    {
+        const PreparedDraw& prepared = m_geometryPrepared[draw];
+        const PreparedSlot& slot = m_geometryPreparedSlots[draw];
+        const std::uint32_t bucket = bucketOf[draw];
+        GeometryCulling::Candidate& candidate = m_geometryCandidates[buckets[bucket].first + next[bucket]++];
+        candidate = {};
+        candidate.command.objectConstants[0] = static_cast<std::uint32_t>(prepared.objectConstants);
+        candidate.command.objectConstants[1] = static_cast<std::uint32_t>(prepared.objectConstants >> 32);
+        candidate.command.vertexBuffer = prepared.geometry.publishedMesh->GetVertexBufferView();
+        candidate.command.indexBuffer = prepared.geometry.publishedMesh->GetIndexBufferView();
+        std::copy(std::begin(prepared.rootConstants), std::end(prepared.rootConstants), candidate.command.rootConstants);
+        candidate.command.draw.IndexCountPerInstance = prepared.rangeCount;
+        candidate.command.draw.InstanceCount = 1;
+        candidate.command.draw.StartIndexLocation = prepared.firstIndex;
+        candidate.slot = slot.slot;
+        // Bounds that are missing or not finite: always drawn (first pass), never tested.
+        candidate.flags = slot.world.valid ? 0u : GeometryCulling::FlagAlwaysVisible;
+        std::copy(std::begin(slot.world.min), std::end(slot.world.min), candidate.boundsMin);
+        std::copy(std::begin(slot.world.max), std::end(slot.world.max), candidate.boundsMax);
+        triangles += prepared.rangeCount / 3;
+    }
+
+    GeometryCulling::FrameInput input{};
+    input.candidates = &m_geometryCandidates;
+    input.buckets = &buckets;
+    input.viewProjection = cameraConstants.viewProjection;
+    input.cameraConstants = cameraConstantsAddress;
+    input.slotCount = static_cast<std::uint32_t>(slots.Count());
+    input.frameSlot = m_frameSlot;
+    input.frameSerial = m_gpuProfilerFrameSerial;
+    input.triangles = static_cast<std::uint32_t>((std::min)(triangles, std::uint64_t{UINT32_MAX}));
+
+    if(!m_geometryCulling.Record(commandList, m_graphicsDevice.GetDevice(), m_uploadBuffer, m_resourceDescriptorHeap,
+        m_gBuffer.GetDepth(), input))
+    {
+        drawPreparedDirectly();
+        return;
+    }
+
+    // The candidates count as submitted; how many of them each pass drew is read back two frames later
+    // (RendererStatistics::occlusion*).
+    m_currentFrameStatistics.geometryDrawCalls += m_geometryCandidates.size();
+    m_currentFrameStatistics.submittedTriangles += triangles;
+    m_currentFrameStatistics.occlusionCullingActive = true;
+    m_currentFrameStatistics.occlusionStatisticsSerial = readBack.occlusionStatisticsSerial;
+    m_currentFrameStatistics.occlusionCandidates = readBack.occlusionCandidates;
+    m_currentFrameStatistics.occlusionFirstPass = readBack.occlusionFirstPass;
+    m_currentFrameStatistics.occlusionSecondPass = readBack.occlusionSecondPass;
 }
 
 void Renderer::DrawSelectionMask(
@@ -7785,7 +8056,7 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     static const std::uint32_t lightBounceTestBits = []
     {
         const char* value = std::getenv("ENGINE_RESTIR_PT_LIGHT_BOUNCE_TEST");
-        return value && std::string(value) == "bonly" ? 2048u : 0u;
+        return value && std::string(value) == "bonly" ? 2048u : value && std::string(value) == "skip" ? 4096u : 0u;
     }();
     constants.regirPadding[0] = (regirExact ? 1u : 0u) | (pncLog ? 2u : 0u) |
         (ReGIRListPrototype(m_packagedRuntime) && m_restirPtSettings.regirListPrototype ? listModeBits : 0u) |
@@ -7823,7 +8094,20 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
             (static_cast<std::uint32_t>(std::strtoul(diagnostic, nullptr, 0)) & 15u) << 2 : 0u;
         return eightAry | parts;
     }();
-    constants.diagnosticFlags = skipDistant | environmentFlags;
+    // RT perf diagnostics: ENGINE_RTPERF_DIAG bits 0-3 become bits 16-19 of restirPtDiagnosticFlags (RestirPtInitialBody.hlsli
+    // RESTIR_PT_RTPERF_*, read by the relief tiers: 0 the secondary parallax march at every hit, 1 none, 2/3 no primary relief
+    // tests), and ENGINE_RTPERF_DISTANT_PMIN (percent, 1-100; default 10) bits 24-30, the distant-light roulette's minimum
+    // probability.
+    static const std::uint32_t rtperfFlags = []
+    {
+        const char* value = std::getenv("ENGINE_RTPERF_DIAG");
+        const char* minimum = std::getenv("ENGINE_RTPERF_DISTANT_PMIN");
+        const std::uint32_t bits = value && *value ? (static_cast<std::uint32_t>(std::strtoul(value, nullptr, 0)) & 15u) << 16 : 0u;
+        const std::uint32_t percent = minimum && *minimum ?
+            std::min<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(minimum, nullptr, 0)), 100u) : 0u;
+        return bits | (percent << 24);
+    }();
+    constants.diagnosticFlags = skipDistant | environmentFlags | rtperfFlags;
     // M5.6 C7 reinvestigation: ENGINE_RESTIR_PT_DUPLICATION_RESPONSE="alpha;minCap;threshold" (with ..._DUPLICATION=apply).
     static const std::array<float, 3> duplicationResponse = []
     {
@@ -7935,6 +8219,28 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         constants.geometryChangedWords = static_cast<std::uint32_t>(m_restirPtGeometryChangedBits.size());
     }
 
+    // The initial-sampling split (RT perf rounds 7 and 11): in a layered tier, the same tier without the layered lobes runs first (once adopted).
+    const ComputePipeline* splitFirst = nullptr;
+
+    if(m_restirPtSettings.rtperfSplit && !temporalPass && !m_restirPtSettings.temporal &&
+        m_restirPtPass.EnsureSplitList(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
+    {
+        m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
+        const auto active = static_cast<std::uint32_t>(m_restirPtPass.GetActiveMaterialTier());
+
+        if((active & static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)) != 0u)
+        {
+            splitFirst = m_restirPtPass.GetTierInitialPipeline(m_restirPtSettings,
+                static_cast<ReSTIRPTMaterialTier>(active & ~static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)));
+        }
+
+        if(splitFirst)
+        {
+            constants.splitListIndex = m_restirPtPass.GetSplitListIndex();
+            constants.splitFlags = 1u;
+        }
+    }
+
     const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&constants, sizeof(constants),
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
     // M5.4 C5: the replay dispatch's constants (the same, selecting the list).
@@ -7973,7 +8279,8 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         rawExtraction, spatial ? &m_restirPtPass.GetSpatialPairsPipeline(m_restirPtSettings) : nullptr,
         spatial ? &m_restirPtPass.GetSpatialResamplePipeline() : nullptr,
         temporalPass ? &m_restirPtPass.GetTemporalPassPipeline(m_restirPtSettings) : nullptr, replayAddress,
-        duplicationMap && constants.duplicationOutputIndex != 0xFFFFFFFFu ? &m_restirPtPass.GetDuplicationPipeline() : nullptr);
+        duplicationMap && constants.duplicationOutputIndex != 0xFFFFFFFFu ? &m_restirPtPass.GetDuplicationPipeline() : nullptr,
+        splitFirst);
     m_restirPtFrameLastFrame = true;
 }
 
@@ -8805,7 +9112,11 @@ void Renderer::RequestReSTIRPTTierPipelines()
     {
         ReSTIRPTTierPreparation& smaller = m_restirPtTierPreparations[index];
 
-        if(index != static_cast<std::size_t>(tier) && (index & static_cast<std::size_t>(tier)) == index &&
+        // The initial-sampling split (RT perf rounds 7 and 11): the needed tier without its layered lobes is requested on purpose (below).
+        const bool splitFirstTier = m_restirPtSettings.rtperfSplit &&
+            index == (static_cast<std::size_t>(tier) & ~static_cast<std::size_t>(ReSTIRPTMaterialTier::Layered));
+
+        if(index != static_cast<std::size_t>(tier) && (index & static_cast<std::size_t>(tier)) == index && !splitFirstTier &&
             smaller.preparing && m_restirPtPipelineWorker &&
             m_restirPtPipelineWorker->CancelQueued(ReSTIRPTTierPipelineJobKeys[index]))
         {
@@ -8814,6 +9125,22 @@ void Renderer::RequestReSTIRPTTierPipelines()
             Log::Info(std::string("ReSTIR PT ") + ReSTIRPTMaterialTierDescription(static_cast<ReSTIRPTMaterialTier>(index)) +
                 " pipelines: dropped before they started; the " + ReSTIRPTMaterialTierDescription(tier) +
                 " set supersedes them.");
+        }
+    }
+
+    // The initial-sampling split (RT perf rounds 7 and 11): the needed tier without its layered lobes as well (the relief tier for layered relief;
+    // the base tier is always there), once the needed set is adopted.
+    const auto withoutLayers = static_cast<ReSTIRPTMaterialTier>(static_cast<std::uint32_t>(tier) &
+        ~static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered));
+
+    if(m_restirPtSettings.rtperfSplit && m_restirPtPass.HasTierPipelines(tier) && withoutLayers != tier &&
+        withoutLayers != ReSTIRPTMaterialTier::Base && !m_restirPtPass.HasTierPipelines(withoutLayers))
+    {
+        ReSTIRPTTierPreparation& first = m_restirPtTierPreparations[static_cast<std::size_t>(withoutLayers)];
+
+        if(!first.preparing && !first.failed && !SubmitReSTIRPTTierPipelines(withoutLayers))
+        {
+            first.failed = true;
         }
     }
 
@@ -14489,6 +14816,15 @@ bool Renderer::RecordRenderFrame(
     m_currentFrameStatistics.frameSerial = m_gpuProfilerFrameSerial;
     m_currentFrameStatistics.renderObjectCount = static_cast<uint64_t>(RenderSlotView(scene).Count());
     m_currentFrameStatistics.tlasInstanceCount = static_cast<uint64_t>(m_rayTracingScene.GetInstanceCount());
+    // Occlusion culling: the counters this frame slot recorded two frames ago (its submission has completed).
+    m_geometryCulling.ReadStatistics(frameIndex);
+    {
+        const auto& culling = m_geometryCulling.GetLastStatistics();
+        m_currentFrameStatistics.occlusionStatisticsSerial = culling.valid ? culling.frameSerial : 0;
+        m_currentFrameStatistics.occlusionCandidates = culling.candidates;
+        m_currentFrameStatistics.occlusionFirstPass = culling.firstPass;
+        m_currentFrameStatistics.occlusionSecondPass = culling.secondPass;
+    }
 
     // Acquired-slot reset and diagnostic binding are also displacement eligibility evidence.
     m_uploadBuffer.Reset(frameIndex);
@@ -15779,16 +16115,9 @@ bool Renderer::RecordRenderFrame(
     BeginGeometryPass(commandList);
 
     const RenderSlotView slots(scene);
-
-    for (std::size_t index = 0; index < slots.Count(); ++index)
-    {
-        // ECS phase 6 (6d): a slot hidden by the render mask is not drawn. Threads (T13): a Thread Set cell outside the view
-        // is not drawn either (the only objects culled for now; ray tracing still sees every cell).
-        if(slots.IsRendered(index) && ThreadCellInView(slots, index, cameraConstants.unjitteredViewProjection))
-        {
-            Draw(commandList, slots, index, cameraConstantsAddress);
-        }
-    }
+    // Occlusion culling (C1-C3): frustum culling of every slot, then GPU two-pass Hi-Z occlusion culling of the draws that
+    // remain (RecordGeometryDraws). Ray tracing still sees every slot.
+    RecordGeometryDraws(commandList, slots, cameraConstants, cameraConstantsAddress);
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::Geometry);
     MarkDredStage(commandList, L"Frame: selection mask");
@@ -17421,6 +17750,8 @@ void Renderer::Shutdown()
 
     m_deferredLightingPass.Shutdown();
     m_parallaxGeometryPipeline.Shutdown();
+    m_geometryCulling.Shutdown();
+    m_geometryCullingAttempted = false;
     m_toneMapPass.Shutdown();
     m_editorColliderPass.Shutdown();
     m_editorGridPass.Shutdown();

@@ -1591,6 +1591,14 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
         // Threads phase 8: thread cells are static (never refit), so their BLAS is compacted after the build.
         description.allowCompaction = state.newMeshes[index]->IsThreadCell();
 
+        // RT perf round 9: the object-space bounding radius (small-prop culling).
+        if (const MeshBounds& bounds = state.newMeshes[index]->GetBounds(); bounds.valid)
+        {
+            const Vector3 extent = bounds.max - bounds.min;
+            description.boundingRadius = 0.5f * std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
+        }
+
+
         auto& bottomLevel = *state.newBLAS[index];
 
         if (!bottomLevel.Initialize(device, commands, description))

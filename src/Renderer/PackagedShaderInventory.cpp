@@ -38,6 +38,12 @@ namespace
         {"Triangle.hlsl", "PSMain", Pixel, Feature::Core},
         // Parallax materials' G-buffer pixel shader (Renderer::InitializeParallaxGeometryPipeline).
         {"Triangle.hlsl", "PSMainParallax", Pixel, Feature::Core},
+        // Occlusion culling (2026-11-30): GPU-driven G-buffer draws with two-pass Hi-Z occlusion culling (GeometryCulling).
+        {"GeometryCulling.hlsl", "TestFirst", Compute, Feature::Core},
+        {"GeometryCulling.hlsl", "TestSecond", Compute, Feature::Core},
+        {"GeometryCulling.hlsl", "Compact", Compute, Feature::Core},
+        {"GeometryCulling.hlsl", "HiZFirst", Compute, Feature::Core},
+        {"GeometryCulling.hlsl", "HiZDown", Compute, Feature::Core},
         {"AutoExposure.hlsl", "CSClear", Compute, Feature::Core},
         {"AutoExposure.hlsl", "CSHistogram", Compute, Feature::Core},
         {"AutoExposure.hlsl", "CSAdapt", Compute, Feature::Core},

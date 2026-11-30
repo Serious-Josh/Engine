@@ -30,6 +30,7 @@
 #include "DescriptorHeap.h"
 #include "GraphicsDevice.h"
 #include "GpuTimestampProfiler.h"
+#include "GeometryCulling.h"
 #include "Scene/RenderSlotTable.h"
 #include "RendererStatistics.h"
 #include "SceneLightingEpoch.h"
@@ -2227,6 +2228,15 @@ private:
     // ECS phase 9 (9a): every per-slot read goes through the render slot view.
     // Threads (T13): false for a Thread Set cell wholly outside the view (Renderer.cpp).
     bool ThreadCellInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection) const;
+    // Occlusion culling C1 (2026-11-30): the same test for every slot, also giving the slot's world-space bounds.
+    struct SlotWorldBounds
+    {
+        float min[3] = {};
+        float max[3] = {};
+        bool valid = false;
+    };
+    bool SlotInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection,
+        SlotWorldBounds& world) const;
     void Draw(
         ID3D12GraphicsCommandList* commandList,
         const RenderSlotView& slots,
@@ -2242,6 +2252,32 @@ private:
     void DrawMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
         Material& material, unsigned int firstIndex, unsigned int indexCount,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    // Occlusion culling C2 (2026-11-30): a G-buffer draw resolved on the CPU (DrawMaterialRange = prepare + issue).
+    struct PreparedDraw
+    {
+        const Pipeline* pipeline = nullptr;
+        bool mirrored = false;
+        D3D12_GPU_VIRTUAL_ADDRESS objectConstants = 0;
+        // MaterialConstants (8), the displacement LOD descriptor, the raster identity (2): root parameter 0.
+        std::uint32_t rootConstants[GeometryCulling::MaterialRootConstants] = {};
+        DrawGeometryBinding geometry{};
+        unsigned int firstIndex = 0;
+        unsigned int rangeCount = 0;
+    };
+    struct PreparedSlot
+    {
+        std::uint32_t slot = 0;
+        SlotWorldBounds world{};
+    };
+    bool PrepareMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+        std::size_t renderObjectIndex, Material& material, unsigned int firstIndex, unsigned int indexCount,
+        PreparedDraw& prepared);
+    void IssuePreparedDraw(ID3D12GraphicsCommandList* commandList, const PreparedDraw& prepared,
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    // The G-buffer pass's draws: frustum culling, then GPU occlusion culling (GeometryCulling) per the culling mode.
+    void RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+        const CameraConstants& cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    void ReadGeometryCullingSettings();
     bool ValidateSceneMaterialSlots(const Scene& scene, const std::vector<Material*>& materials) const;
     void BeginGeometryPass(ID3D12GraphicsCommandList* commandList);
     void EndGeometryPass(ID3D12GraphicsCommandList* commandList);
@@ -4112,6 +4148,23 @@ private:
 
     RendererStatistics m_statistics{};
     RendererStatistics m_currentFrameStatistics{};
+    // Occlusion culling (2026-11-30): ENGINE_GEOMETRY_CULLING (Renderer::ReadGeometryCullingSettings).
+    enum class GeometryCullingMode : std::uint32_t
+    {
+        Off,
+        Frustum,
+        Occlusion,
+        Automatic
+    };
+    GeometryCullingMode m_geometryCullingMode = GeometryCullingMode::Automatic;
+    std::optional<GeometryCullingMode> m_geometryCullingModeForTesting;
+    std::uint32_t m_occlusionMinimumDraws = 256;
+    bool m_geometryCullingSettingsRead = false;
+    bool m_geometryCullingAttempted = false;
+    GeometryCulling m_geometryCulling;
+    std::vector<PreparedDraw> m_geometryPrepared;
+    std::vector<PreparedSlot> m_geometryPreparedSlots;
+    std::vector<GeometryCulling::Candidate> m_geometryCandidates;
 
     struct PendingRendererStatistics
     {

@@ -83,11 +83,15 @@
     // same relief as the raster primary. The march follows this ray into the material's height field from the hit's UV,
     // with the triangle's own edges for the UV mapping and the ray cone (the camera pixel's angle times the distance the
     // ray travelled) for the height mip; every later texture read and the normal map use the UV it finds. The hit point
-    // itself stays on the mesh. reliefClipped: with silhouette POM, the ray leaves the mesh before it meets the relief
-    // (SurfaceDetailSilhouette.hlsli); an inline tracer then continues past the hit (RestirPtTraceInline).
-    bool reliefClipped = false;
+    // itself stays on the mesh. Silhouette POM is not applied here: a reflected or bounced view of a parallax mesh keeps the
+    // mesh's own outline (a hard edge). Josh chose this on 2026-11-29 after the black-edge investigation: continuing the ray past
+    // a clipped silhouette cost about 0.5 ms in Demo Scene (FG on), and without skipping the mesh's back faces it shaded the
+    // mesh from inside, a black outline (RAY_FLAG_CULL_BACK_FACING_TRIANGLES on the continued ray fixes that at no extra cost,
+    // if clipping is ever wanted here again). The raster primary keeps silhouette POM (Triangle.hlsl).
 
-    if(materialValid && SurfaceDetailUsesParallax(materials[instance.materialIndex]))
+    // RT perf round 5: only at the end of a sharp continuation (RestirPtRtperfSecondaryMarch, RestirPtInitialBody.hlsli); rough
+    // bounces and vertex rebuilds see the mesh with its normal map.
+    if(materialValid && RestirPtRtperfSecondaryMarch() && SurfaceDetailUsesParallax(materials[instance.materialIndex]))
     {
         GPUMaterial reliefMaterial = materials[instance.materialIndex];
         float3x3 reliefObjectToWorld = (float3x3)PATH_TRACE_HIT_OBJECT_TO_WORLD;
@@ -112,18 +116,17 @@
         if(SurfaceDetailUVPerHeight(worldNormal, reliefTangent, -PATH_TRACE_HIT_WORLD_RAY_DIRECTION, reliefEdge1,
             reliefEdge2, reliefUVEdge1, reliefUVEdge2, uvPerHeight, viewCosine))
         {
-            // The ray cone's width at the hit, in UV: its world width over the triangle's world length per UV.
+            // The ray cone's width at the hit, in UV: its world width over the triangle's world length per UV. The march runs
+            // at the cone's level of detail (SurfaceDetailMarchSecondary).
             float coneWidth = PATH_TRACE_HIT_T * PathTraceCameraPixelAngle(PATH_TRACE_HIT_WORLD_RAY_DIRECTION);
             float uvArea = abs(reliefUVEdge1.x * reliefUVEdge2.y - reliefUVEdge1.y * reliefUVEdge2.x);
             float worldArea = length(cross(reliefEdge1, reliefEdge2));
             float uvFootprint = coneWidth * sqrt(uvArea / max(worldArea, 1.0e-20f));
-            SurfaceDetailResult relief = SurfaceDetailMarch(reliefMaterial, materialSampler, uv,
+            SurfaceDetailResult relief = SurfaceDetailMarchSecondary(reliefMaterial, materialSampler, uv,
                 float2(uvFootprint, 0.0f), float2(0.0f, uvFootprint), uvPerHeight, viewCosine, 0.0f);
 
             if(relief.displaced && all(isfinite(relief.uv)))
             {
-                reliefClipped = (reliefMaterial.lobeFlags & GPU_MATERIAL_PARALLAX_SILHOUETTE) != 0u &&
-                    SurfaceDetailLeavesSilhouette(instance, PATH_TRACE_HIT_PRIMITIVE_INDEX, relief.uv);
                 uv = relief.uv;
             }
         }

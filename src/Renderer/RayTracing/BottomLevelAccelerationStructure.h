@@ -68,6 +68,9 @@ class BottomLevelAccelerationStructure
     std::shared_ptr<const BLASMemoryAllocation> AdoptCompactedResult(std::shared_ptr<const BLASMemoryAllocation> compacted);
     void SkipCompaction() { m_awaitingCompaction = false; }
 
+    // RT perf round 9: the description's object-space bounding radius (0: unknown).
+    float GetBoundingRadius() const { return m_boundingRadius; }
+
     private:
     bool InitializeBuild(
         ID3D12Device5* device,
@@ -76,6 +79,7 @@ class BottomLevelAccelerationStructure
 
     std::shared_ptr<const BLASMemoryAllocation> m_result;
     ID3D12Resource* m_scratchResource = nullptr;
+    float m_boundingRadius = 0.0f;
     bool m_awaitingCompaction = false;
 
     struct RetiredBatch

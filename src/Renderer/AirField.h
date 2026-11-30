@@ -637,6 +637,17 @@ public:
         return m_dormantSteps;
     }
 
+    // Mist-only stepping: whether it holds, and the steps that ran their mist step alone (see m_mistOnlyResting).
+    bool IsMistOnlyResting() const noexcept
+    {
+        return m_mistOnlyResting;
+    }
+
+    std::uint64_t GetMistOnlySteps() const noexcept
+    {
+        return m_mistOnlySteps;
+    }
+
     bool IsWarmAirPossible() const noexcept
     {
         return m_warmAirPossible;
@@ -973,6 +984,8 @@ private:
         std::uint64_t epoch = 0;
         // m_heatEpoch before the frame's emitters were uploaded: ΔT is known to stay 0 only if no heating emitter ran since.
         std::uint64_t heatEpoch = 0;
+        // m_restEpoch when recorded: only readbacks since the latest stir other than mist count toward mist-only stepping.
+        std::uint64_t restEpoch = 0;
         bool counters = false;
     };
 
@@ -984,6 +997,14 @@ private:
     bool m_warmAirPossible = false;
     // Item 2.
     bool m_dormant = false;
+    // Mist-only stepping: unpaused mist is the only thing stirring the air, and DormantQuietFrames readbacks since anything else last
+    // stirred it found every velocity component exactly 0 and ΔT 0 everywhere. A field at exactly 0 stays exactly 0 under the solver
+    // step and the projection, so they are not recorded; the mist steps on, carried by that same zero field. Anything else that stirs
+    // the air (and a maintenance pass) ends it before the frame's steps.
+    bool m_mistOnlyResting = false;
+    std::uint32_t m_restQuietFrames = 0;
+    std::uint64_t m_restEpoch = 0;
+    std::uint64_t m_mistOnlySteps = 0;
     bool m_dormancyZeroPending = false;
     std::uint32_t m_dormantQuietFrames = 0;
     std::uint64_t m_dormantEntries = 0;

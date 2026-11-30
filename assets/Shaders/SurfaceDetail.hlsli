@@ -325,6 +325,169 @@ SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState height
     return result;
 }
 
+// The parallax march at path-tracer hits (bounce and reflection rays) runs at a ray-cone level of detail. At a hit the
+// footprint is the ray cone's (the camera pixel's angle times the distance travelled), usually many height texels wide,
+// so the full march (8-48 steps, up to 32 at grazing angles, 4 bisections, one dependent height read each) spent most of
+// its reads where the relief's offset is a fraction of the footprint. Measured 2026-11-29 (RTX 4080, Release, Demo Scene,
+// one parallax material, FG off): the march at hits cost about 2.6 ms of ReSTIR PT's 15.4 ms; this setting saves about
+// 1.7-1.8 ms of it. It was chosen by Josh (2026-11-29) after a lit mirror check (the parallax material seen only in a PSR
+// mirror): in Demo Scene the presented frame differs from the full march by less than two runs of the unchanged build
+// differ; at grazing angles in the mirror the relief is somewhat flatter, which he accepted for the frame time.
+// The relief fades in between SurfaceDetailSecondaryFadeStart and End (its UV travel over the cone's UV footprint);
+// below the start the hit keeps its plain UV.
+static const float SurfaceDetailSecondaryFadeStart = 1.0f;
+static const float SurfaceDetailSecondaryFadeEnd = 2.0f;
+static const uint SurfaceDetailSecondaryMinimumSteps = 4u;
+static const uint SurfaceDetailSecondaryMaximumSteps = 16u;
+static const uint SurfaceDetailSecondaryRefinements = 2u;
+
+// SurfaceDetailMarch at a path-tracer hit (PathTraceClosestHitBody.hlsli): uvDx/uvDy are the ray cone's footprint at the hit.
+// Only its level of detail differs (SurfaceDetailSecondary*); the raster G-buffer pass and the first vertex keep
+// SurfaceDetailMarch.
+SurfaceDetailResult SurfaceDetailMarchSecondary(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
+    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight)
+{
+    SurfaceDetailResult result;
+    result.uv = uv;
+    result.height = referenceHeight;
+    result.viewCosine = 0.0f;
+    result.fade = 0.0f;
+    result.displaced = false;
+    // Only parallax materials are marched.
+    result.explicitGradients = true;
+    result.uvDx = uvDx;
+    result.uvDy = uvDy;
+
+    // The relief's extent relative to the rendered geometry.
+    float heightEnd = material.heightBias + material.heightScale;
+    float low = min(material.heightBias, heightEnd) - referenceHeight;
+    float high = max(material.heightBias, heightEnd) - referenceHeight;
+    float travel = length(uvPerHeight) * (high - low);
+    float footprintMajor = max(length(uvDx), length(uvDy));
+    float footprintMinor = min(length(uvDx), length(uvDy));
+
+    float fade = smoothstep(SurfaceDetailGrazingFadeStart, SurfaceDetailGrazingFadeEnd, viewCosine);
+    fade *= smoothstep(SurfaceDetailSecondaryFadeStart, SurfaceDetailSecondaryFadeEnd, travel / max(footprintMinor, 1.0e-20f));
+    float maximumOffset = length(uvPerHeight) * max(abs(low), abs(high)) * fade;
+
+    if(maximumOffset > SurfaceDetailMaximumUVOffset)
+    {
+        fade *= SurfaceDetailMaximumUVOffset / maximumOffset;
+    }
+
+    // Also rejects non-finite inputs: every comparison with a NaN is false.
+    if(!(fade > 0.0f) || !(fade <= 1.0f) || !all(isfinite(uv + uvPerHeight * (high * fade))) ||
+        !all(isfinite(uv + uvPerHeight * (low * fade))))
+    {
+        return result;
+    }
+
+    Texture2D<float4> heightTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.heightTextureIndex)];
+    uint width;
+    uint height;
+    heightTexture.GetDimensions(width, height);
+    float texelsPerUV = float(max(width, height));
+    // Texels the ray crosses at the mip SampleGrad selects (mip 0 while the texture is magnified).
+    float texelTravel = travel * fade / max(footprintMajor, 1.0f / max(texelsPerUV, 1.0f));
+    uint stepCount = clamp(uint(ceil(min(texelTravel, float(SurfaceDetailSecondaryMaximumSteps)))),
+        SurfaceDetailSecondaryMinimumSteps, SurfaceDetailSecondaryMaximumSteps);
+
+    float scale = material.heightScale * fade;
+    float offset = (material.heightBias - referenceHeight) * fade;
+    float top = high * fade;
+    float bottom = low * fade;
+
+    // Linear search down from the top of the relief for the first sample under the surface.
+    float previousRay = top;
+    float previousSurface = scale * heightTexture.SampleGrad(heightSampler, uv + uvPerHeight * top, uvDx, uvDy).r +
+        offset;
+    float ray = top;
+    float surface = previousSurface;
+
+    if(previousSurface < previousRay)
+    {
+        [loop]
+        for(uint step = 1u; step <= stepCount; ++step)
+        {
+            ray = lerp(top, bottom, float(step) / float(stepCount));
+            surface = scale * heightTexture.SampleGrad(heightSampler, uv + uvPerHeight * ray, uvDx, uvDy).r + offset;
+
+            if(ray <= surface)
+            {
+                break;
+            }
+
+            previousRay = ray;
+            previousSurface = surface;
+        }
+
+        // Bisection narrows the bracket onto the surface, so the edge of a cliff (a grid bar, a brick) stays an edge.
+        // Without a bracket the ray left the relief's extent above the surface and ends at the bottom.
+        if(ray <= surface)
+        {
+            [unroll]
+            for(uint refinement = 0u; refinement < SurfaceDetailSecondaryRefinements; ++refinement)
+            {
+                float middle = 0.5f * (previousRay + ray);
+                float middleSurface = scale * heightTexture.SampleGrad(heightSampler, uv + uvPerHeight * middle, uvDx,
+                    uvDy).r + offset;
+
+                if(middle <= middleSurface)
+                {
+                    ray = middle;
+                    surface = middleSurface;
+                }
+                else
+                {
+                    previousRay = middle;
+                    previousSurface = middleSurface;
+                }
+            }
+        }
+
+        // Secant across what is left: where the straight lines through the bracket's two samples cross. `above` and
+        // `below` are the ray's clearances over and under the surface at the bracket's ends.
+        float above = max(previousRay - previousSurface, 0.0f);
+        float below = max(surface - ray, 0.0f);
+        ray = lerp(previousRay, ray, above / max(above + below, 1.0e-20f));
+    }
+
+    float2 displacedUV = uv + uvPerHeight * ray;
+
+    if(!all(isfinite(displacedUV)))
+    {
+        return result;
+    }
+
+    result.uv = displacedUV;
+    result.height = referenceHeight + ray;
+    result.viewCosine = viewCosine;
+    result.fade = fade;
+    result.displaced = true;
+
+    // The displaced UV's screen derivatives. With q = uvPerHeight, the hit satisfies uv' = uv + q h and h = H(uv'), H the
+    // height field, so d(uv') = d(uv) + q (grad H . d(uv)) / (1 - grad H . q). The slope is taken across one texel of
+    // the sampled mip. On a side facing the viewer the quotient cancels d(uv) along the view direction (the side is seen
+    // almost face on, so its texture is sharp); on a slope facing away it grows, up to the limit.
+    float texel = max(footprintMajor, 1.0f / max(texelsPerUV, 1.0f));
+    float2 texelU = float2(0.5f * texel, 0.0f);
+    float2 texelV = float2(0.0f, 0.5f * texel);
+    float2 slope = float2(
+        heightTexture.SampleGrad(heightSampler, displacedUV + texelU, uvDx, uvDy).r -
+        heightTexture.SampleGrad(heightSampler, displacedUV - texelU, uvDx, uvDy).r,
+        heightTexture.SampleGrad(heightSampler, displacedUV + texelV, uvDx, uvDy).r -
+        heightTexture.SampleGrad(heightSampler, displacedUV - texelV, uvDx, uvDy).r) * (scale / texel);
+    float foreshortening = min(1.0f / max(1.0f - dot(slope, uvPerHeight), 1.0e-3f), SurfaceDetailMaximumForeshortening);
+
+    if(all(isfinite(slope)))
+    {
+        result.uvDx = uvDx + uvPerHeight * (dot(slope, uvDx) * foreshortening);
+        result.uvDy = uvDy + uvPerHeight * (dot(slope, uvDy) * foreshortening);
+    }
+
+    return result;
+}
+
 // The whole of it for a rasterized pixel. The derivatives must be taken by the caller before any divergent control flow.
 SurfaceDetailResult SurfaceDetailResolve(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
     float2 uvDy, float3 positionDx, float3 positionDy, float3 normal, float4 tangent, float3 viewDirection,

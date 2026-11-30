@@ -727,6 +727,8 @@ float4 StepPiece(int3 cell, uint64_t mask, uint piece)
 // above AirDormantSpeed (AirField::DormantSpeed) is motion; any non-zero ΔT is warm air (exact: 0 stays 0 under advection and relaxation).
 static const uint AirActivityMoving = 1;
 static const uint AirActivityWarm = 2;
+// Any velocity component not exactly 0 (AirField.cpp, ActivityNonZero): mist-only stepping skips the solver only while none is.
+static const uint AirActivityNonZero = 4;
 static const float AirDormantSpeed = 1.0e-4;
 
 // One step's new state of a piece, noted in the activity word: one atomic per wave at most, and none once the word holds the wave's bits.
@@ -734,7 +736,9 @@ void NoteActivity(float4 state0, float4 state1)
 {
     const bool moving = any(abs(state0.xyz) > AirDormantSpeed) || any(abs(state1.xyz) > AirDormantSpeed);
     const bool warm = state0.w != 0.0 || state1.w != 0.0;
-    const uint bits = (WaveActiveAnyTrue(moving) ? AirActivityMoving : 0u) | (WaveActiveAnyTrue(warm) ? AirActivityWarm : 0u);
+    const bool nonZero = any(state0.xyz != 0.0) || any(state1.xyz != 0.0);
+    const uint bits = (WaveActiveAnyTrue(moving) ? AirActivityMoving : 0u) | (WaveActiveAnyTrue(warm) ? AirActivityWarm : 0u) |
+        (WaveActiveAnyTrue(nonZero) ? AirActivityNonZero : 0u);
 
     if(bits != 0 && WaveIsFirstLane())
     {

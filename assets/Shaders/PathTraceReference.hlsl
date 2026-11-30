@@ -30,8 +30,6 @@ static bool g_pathTracePrimaryPreviousFrame = false;
 // POM B2: the relief's own shadow on rays that leave a parallax occlusion mapping pixel's raster primary (the shell
 // march).
 #include "SurfaceDetail.hlsli"
-// POM D2a: the same silhouette test at path-tracer hits (PathTraceClosestHitBody.hlsli).
-#include "SurfaceDetailSilhouette.hlsli"
 #endif
 // PT.2B: who estimates the HDRI at the ReSTIR DI vertex; read by the ReSTIR DI direct pass and by every split indirect pass.
 #include "RtxdiEnvironmentConfig.hlsli"
@@ -521,6 +519,20 @@ void PathTraceCountReferenceRay(uint category)
     }
 }
 
+// RT perf round 9 (small-prop culling, diagnostic; ShaderCompiler define RTPERF_SMALL_PROP_DISTANCE from
+// ENGINE_RTPERF_SMALL_PROP_DISTANCE=<metres>, with ENGINE_RTPERF_SMALL_PROP_RADIUS on the CPU): ReSTIR PT rays leaving a
+// point farther than the distance from the camera skip instances with mask 0x01 (small props,
+// TopLevelAccelerationStructure.cpp InstanceMaskFor). Every other ray, and every mode without the define, traces with 0xFF.
+uint PathTraceRayMask(float3 origin)
+{
+#if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(RTPERF_SMALL_PROP_DISTANCE)
+    const float3 offset = origin - cameraPosition;
+    return dot(offset, offset) > RTPERF_SMALL_PROP_DISTANCE * RTPERF_SMALL_PROP_DISTANCE ? 0xFEu : 0xFFu;
+#else
+    return 0xFFu;
+#endif
+}
+
 bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction, float distance, inout uint rayCount)
 {
     RayDesc ray;
@@ -535,7 +547,7 @@ bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction,
     (defined(PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY))
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     PathTraceCountReferenceRay(2u);
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, PathTraceRayMask(ray.Origin), ray);
     while(query.Proceed())
     {
         if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -1606,6 +1618,9 @@ struct PathTracePrimaryRelief
 // Loads the relief of a decoded pixel (RestirPtInitialBody.hlsli) from the triangle the identity target names for this
 // frame.
 PathTracePrimaryRelief RestirPtLoadPrimaryRelief(uint2 pixel, int state, float3 geometricNormal);
+// RTPERF diagnostic (ENGINE_RTPERF_DIAG bits 0-1, RestirPtInitialBody.hlsli): whether a secondary hit runs the parallax
+// march (PathTraceClosestHitBody.hlsli). Always true while the switch is unset.
+bool RestirPtRtperfSecondaryMarch();
 #endif
 
 struct PathTraceRasterFirstVertex

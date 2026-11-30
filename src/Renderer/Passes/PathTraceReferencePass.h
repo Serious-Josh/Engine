@@ -566,7 +566,10 @@ class PathTraceReferencePass
         // M5.4 C5: the replay dispatch's constants (replay compaction); 0 for none.
         D3D12_GPU_VIRTUAL_ADDRESS replayConstantsAddress = 0,
         // M5.4 C7: the duplication map pass, after the final reservoirs; null for none.
-        const ComputePipeline* duplication = nullptr);
+        const ComputePipeline* duplication = nullptr,
+        // The initial-sampling split (RT perf rounds 7 and 11): the first kernel (the tier without layered lobes, every pixel whose primary
+        // material has none), dispatched before pipeline, which then runs over the other pixels' list; null for one kernel.
+        const ComputePipeline* splitFirst = nullptr);
 
     // PSR.2 Stage 3A (development, default off): creates, on first use, the PSR.2 lighting pair, the PSR.1c-A split
     // pair built with G-buffer storage (PATH_TRACE_PSR_GBUFFER) and its DI.1/GI.6 twins. A failure is sticky.

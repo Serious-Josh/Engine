@@ -1271,6 +1271,41 @@ float3 PathTraceEvaluateBSDFLobesPrepared(PathTraceSurface surface, PathTraceBSD
     return value;
 }
 
+// RT perf round 5: the base layer's non-delta value alone (diffuse, single and multiple scatter), without the layers above
+// it, thin film or anisotropy: PathTraceEvaluateBSDFLobesPrepared with every optional lobe flag cleared, so its layered
+// branches fold away where it is inlined. ReSTIR PT ranks table-light NEE candidates with it in the layered tiers
+// (RestirPtNeeRankingTarget) and evaluates the full BSDF for the selected candidate only. Zero outside both hemispheres.
+float3 PathTraceEvaluateBaseLobesPrepared(PathTraceSurface surface, PathTraceBSDFPrepared prepared, float3 direction)
+{
+    surface.material.lobeFlags &= ~(GPU_MATERIAL_LOBE_COAT | GPU_MATERIAL_LOBE_FUZZ | GPU_MATERIAL_LOBE_THIN_FILM |
+        GPU_MATERIAL_LOBE_ANISOTROPY);
+
+    if(!PathTraceDirectionAboveSurface(surface, direction))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float normalDotLight = dot(surface.normal, direction);
+    bool baseMirror = PathTraceBaseIsMirror(surface);
+    float2 missingBiasLight = baseMirror ? float2(0.0f, 0.0f) :
+        PathTracePreparedMissingEnergyAndBias(surface, prepared, normalDotLight);
+    float3 value = baseMirror ? float3(0.0f, 0.0f, 0.0f) :
+        PathTraceEvaluateBaseSpecularFromTerms(surface, prepared.normalDotView, prepared.alphaSquared,
+        prepared.smithViewRoot, direction);
+
+    if(PathTraceMetalness(surface) < 1.0f)
+    {
+        float3 diffuse = EvaluateEONDiffusePrepared(prepared.diffuse, surface.normal, direction, surface.view);
+        float3 specularAlbedoLight = PathTraceSpecularAlbedoFromTerms(surface, prepared.dielectricF0,
+            prepared.dielectricMultipleScatterFresnel, normalDotLight, missingBiasLight);
+        value = PathTraceDiffuseWeightFromTerms(specularAlbedoLight, prepared.transmittedView,
+            prepared.transmittedAverage) * diffuse + value;
+    }
+
+    return value + PathTraceMultipleScatterFromTerms(surface, prepared.multipleScatterFresnel, prepared.averageMissing,
+        missingBiasLight.x, prepared.missingView);
+}
+
 // Non-delta BSDF value f(l, v) for a single direction, and its diffuse lobe: the same lobe terms and sum as
 // PathTraceEvaluateBSDFLobesPrepared, each lobe through its own helper, so nothing that this direction's lobes skip is
 // prepared (the shift kernels, which evaluate one direction per vertex, measured slower with prepare then evaluate). A

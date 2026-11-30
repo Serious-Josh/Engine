@@ -223,6 +223,13 @@ struct ReSTIRPTSettings
     // signature.
     // Documentation/Rendering/ReSTIR_PT_Wall_Boiling_Investigation.md.
     bool lightTracedBounce = true;
+    // RT perf rounds 7 and 11 (default since 2026-11-30, Josh's decision; ENGINE_RTPERF_SPLIT=0 turns it off): in a layered
+    // tier, initial sampling runs as two kernels: the same tier without the layered lobes for every pixel whose primary
+    // material has none (a later layered hit is shaded with its base lobes only), and the layered kernel over the list of
+    // the other pixels (RestirPtInitialBody.hlsli). Measured: NeonCity RestirPtInitial -2.3 ms, its bedroom view -2.6, Demo
+    // Scene -1.5; bounce light about 3% brighter where coated materials reflect it (round 11: converged image +1.1-2.8%,
+    // median 3% per pixel), accepted as is. Only without temporal reuse (the default).
+    bool rtperfSplit = true;
 };
 
 // M5.2: what the previous frame's reservoirs were computed against. History is reused only when every field matches
@@ -371,7 +378,9 @@ struct ReSTIRPTConstants
     // ECS phase 9 (9b-2): words of the geometry-change bits (t3, one bit per render slot whose ray-traced geometry changed
     // since the history frame); 0: none this frame. Temporal reuse is refused for a pair reconnecting at such a slot.
     std::uint32_t geometryChangedWords = 0;
-    std::uint32_t discontinuityPadding[2]{};
+    // The initial-sampling split (RT perf rounds 7 and 11) (ReSTIRPTSettings::rtperfSplit): the pixel list (raw UAV) and 1 while this frame splits.
+    std::uint32_t splitListIndex = 0xFFFFFFFFu;
+    std::uint32_t splitFlags = 0;
     float discontinuityRegions[ReSTIRPTMaxDiscontinuityRegions][4]{};
 
     // The SHARC radiance cache at x3 (read only by kernels compiled with RESTIR_PT_SHARC): this frame's NVIDIA SHARC buffers
@@ -579,6 +588,13 @@ class ReSTIRPTPass
     bool EnsureSpatialResources(ID3D12Device* device, DescriptorHeap& descriptorHeap);
     // M5.4 C5: the temporal pass's replay list (4 B per pixel + the count), created on first use at this resolution.
     bool EnsureReplayList(ID3D12Device* device, DescriptorHeap& descriptorHeap);
+    // The initial-sampling split (RT perf rounds 7 and 11): the layered pixels' list (two counts, then 4 B per pixel), created on first use.
+    bool EnsureSplitList(ID3D12Device* device, DescriptorHeap& descriptorHeap);
+
+    std::uint32_t GetSplitListIndex() const
+    {
+        return m_splitList.GetResource() ? m_splitList.GetUAVDescriptorIndex() : 0xFFFFFFFFu;
+    }
     // M5.4 C6: the two instance-history buffers (4 B per pixel each, paired with the reservoir sets).
     bool EnsureInstanceHistory(ID3D12Device* device, DescriptorHeap& descriptorHeap);
     // M5.4 C7: the two duplication maps (4 B per pixel each, paired with the reservoir sets).
@@ -704,6 +720,30 @@ class ReSTIRPTPass
         }
 
         return tier ? tier->initial : m_initialPipeline;
+    }
+
+    // The initial-sampling split (RT perf rounds 7 and 11): the production initial kernel of one tier (null while that tier's set is not adopted;
+    // only the plain production paths: no temporal fused kernel, no diagnostics).
+    const ComputePipeline* GetTierInitialPipeline(const ReSTIRPTSettings& settings, ReSTIRPTMaterialTier tier) const
+    {
+        const TierPipelines* set = tier == ReSTIRPTMaterialTier::Base ? nullptr : &m_tierPipelines[static_cast<std::size_t>(tier)];
+
+        if(set && !set->ready)
+        {
+            return nullptr;
+        }
+
+        if(m_regirThisFrame)
+        {
+            if(settings.lightTracedBounce && settings.directReservoir)
+            {
+                return set ? &set->initialReGIRLightBounce : &m_initialReGIRLightBouncePipeline;
+            }
+
+            return set ? &set->initialReGIR : &m_initialReGIRPipeline;
+        }
+
+        return set ? &set->initial : &m_initialPipeline;
     }
 
     // M5.4 C1: the temporal reuse pass (its diagnostics variant with the temporal round trip).
@@ -897,6 +937,7 @@ class ReSTIRPTPass
     Buffer m_spatialScratch;
     Buffer m_pairs;
     Buffer m_replayList;
+    Buffer m_splitList;
     Buffer m_instanceHistory[2];
     Buffer m_duplication[2];
     // Optimization experiment B1a: the smoothed stagnancy maps (paired with the reservoir sets).

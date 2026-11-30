@@ -43,6 +43,10 @@ struct RayTracingBottomLevelDescription
 
     // Threads phase 8: built with ALLOW_COMPACTION, for a static BLAS that is later replaced by its compacted copy.
     bool allowCompaction = false;
+
+    // RT perf round 9 (small-prop culling, ENGINE_RTPERF_SMALL_PROP_RADIUS): the geometry's object-space bounding radius
+    // (half the bounds' diagonal); 0 when unknown, which never counts as small.
+    float boundingRadius = 0.0f;
 };
 
 // ECS phase 9 (9b-3): the bottom-level index of a slot with nothing to draw: the TLAS's placeholder BLAS (one degenerate,

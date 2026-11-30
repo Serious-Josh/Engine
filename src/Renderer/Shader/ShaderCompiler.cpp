@@ -56,6 +56,81 @@ namespace
         return false;
     }
 
+    // RT perf round 5 (A/B switches, defaults off): ENGINE_RTPERF_CHEAP_NEE_RANKING=1 compiles the ReSTIRPT/ tree with
+    // RTPERF_CHEAP_NEE_RANKING (table-light NEE candidates ranked with the base BSDF alone), ENGINE_RTPERF_DISTANT_ROULETTE=1
+    // with RTPERF_DISTANT_ROULETTE (Russian roulette of the sun and environment NEE streams), both experimental, and
+    // ENGINE_RTPERF_SEPARATE_ENVIRONMENT=1 with RTPERF_SEPARATE_ENVIRONMENT (the environment's own NEE stream, as before
+    // round 8; A/B only).
+    bool UsesRtperfSwitch(const std::filesystem::path& shaderPath, const char* name)
+    {
+        const char* value = DevelopmentSwitch(name);
+
+        if(value == nullptr || std::string(value) != "1")
+        {
+            return false;
+        }
+
+        for(const std::filesystem::path& component : shaderPath)
+        {
+            if(component == "ReSTIRPT")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // RT perf round 9 (small-prop culling): ENGINE_RTPERF_SMALL_PROP_DISTANCE=<metres> compiles the ReSTIRPT/ tree with
+    // RTPERF_SMALL_PROP_DISTANCE=<metres> (PathTraceRayMask); empty when unset or not a ReSTIRPT/ shader.
+    const wchar_t* SmallPropDistanceDefine(const std::filesystem::path& shaderPath)
+    {
+        static const std::wstring define = []
+        {
+            const char* value = DevelopmentSwitch("ENGINE_RTPERF_SMALL_PROP_DISTANCE");
+            const double metres = value && *value ? std::atof(value) : 0.0;
+            return metres > 0.0 ? L"RTPERF_SMALL_PROP_DISTANCE=" + std::to_wstring(metres) : std::wstring();
+        }();
+
+        if(define.empty())
+        {
+            return nullptr;
+        }
+
+        for(const std::filesystem::path& component : shaderPath)
+        {
+            if(component == "ReSTIRPT")
+            {
+                return define.c_str();
+            }
+        }
+
+        return nullptr;
+    }
+
+    // RT perf round 10 (code-size trims): ENGINE_RESTIR_PT_ENV_SEARCH or ENGINE_RESTIR_PT_DIAG_ENV set compiles the ReSTIRPT/
+    // tree with RESTIR_PT_ENV_DIAGNOSTICS (the environment sampler's 8-ary search and timing variants).
+    bool UsesEnvironmentDiagnostics(const std::filesystem::path& shaderPath)
+    {
+        const char* search = DevelopmentSwitch("ENGINE_RESTIR_PT_ENV_SEARCH");
+        const char* diagnostic = DevelopmentSwitch("ENGINE_RESTIR_PT_DIAG_ENV");
+
+        if(!(search && *search) && !(diagnostic && *diagnostic))
+        {
+            return false;
+        }
+
+        for(const std::filesystem::path& component : shaderPath)
+        {
+            if(component == "ReSTIRPT")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     std::filesystem::path DependencyPath(const wchar_t* path)
     {
         std::error_code error;
@@ -426,6 +501,42 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RESTIR_PT_LIST_PROTOTYPE=1");
     }
 
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_CHEAP_NEE_RANKING"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_CHEAP_NEE_RANKING=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_DISTANT_ROULETTE"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_DISTANT_ROULETTE=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_SEPARATE_ENVIRONMENT"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_SEPARATE_ENVIRONMENT=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_KEEP_REGIR_SLOTS"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_KEEP_REGIR_SLOTS=1");
+    }
+
+    if(UsesEnvironmentDiagnostics(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_ENV_DIAGNOSTICS=1");
+    }
+
+    if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(smallProps);
+    }
+
     // Shader variants (ShaderVariants) compile from their generated text instead of a file.
     const std::optional<VariantSource> variant = FindVariantSource(description.path, description.shaderRoot);
 
@@ -677,6 +788,42 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RESTIR_PT_LIST_PROTOTYPE=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_CHEAP_NEE_RANKING"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_CHEAP_NEE_RANKING=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_DISTANT_ROULETTE"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_DISTANT_ROULETTE=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_SEPARATE_ENVIRONMENT"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_SEPARATE_ENVIRONMENT=1");
+    }
+
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_KEEP_REGIR_SLOTS"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_KEEP_REGIR_SLOTS=1");
+    }
+
+    if(UsesEnvironmentDiagnostics(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_ENV_DIAGNOSTICS=1");
+    }
+
+    if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(smallProps);
     }
 
     std::error_code sameDirectoryError;

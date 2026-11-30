@@ -393,6 +393,7 @@ add_library(EngineCore OBJECT
     src/Renderer/Buffer.cpp
     src/Renderer/ResourceStateTransaction.cpp
     src/Renderer/Mesh.cpp
+    src/Renderer/GeometryCulling.cpp
     src/Renderer/Pipeline.cpp
     src/Renderer/VertexLayout.cpp
     src/Renderer/Shader/Shader.cpp

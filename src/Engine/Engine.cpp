@@ -4538,6 +4538,17 @@ void Engine::Frame()
     const RenderingConfiguration frameRenderingConfiguration =
         m_renderer.PresentConfiguration(StartupSwitchTestRequest(debugUI.GetRenderingConfiguration()));
     ApplyRenderingConfiguration(frameRenderingConfiguration, m_renderer, rendererOptions);
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    // RT perf round 5 bias check (S0ReleaseDriver.inl, ENGINE_RTPERF_ACCUM): raw path-traced frames, no denoiser or jitter,
+    // so the accumulation is their progressive mean.
+    static const bool rtperfAccumulate = std::getenv("ENGINE_RTPERF_ACCUM") != nullptr;
+
+    if(rtperfAccumulate)
+    {
+        rendererOptions.pathTraceDenoiserMode = PathTraceDenoiserMode::Off;
+        rendererOptions.pathTraceCameraJitter = false;
+    }
+#endif
     rendererOptions.frameDeltaSeconds = m_time.GetDeltaTime();
     // S0.5: observe the scene environment request (failure handling; the exposure snap is applied by the publication).
     PollSceneEnvironment();

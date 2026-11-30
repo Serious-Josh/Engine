@@ -232,6 +232,8 @@ constexpr UINT64 SplitDispatchOffset = 4;
 // buffer's size, and a readback's layout: the activity word, then the pressure solver's cumulative recovery cycles and failures.
 constexpr std::uint32_t ActivityMoving = 1;
 constexpr std::uint32_t ActivityWarm = 2;
+// AirSolver.hlsl's AirActivityNonZero: a velocity component not exactly 0 (below DormantSpeed or not). Not part of the dormancy test.
+constexpr std::uint32_t ActivityNonZero = 4;
 constexpr std::size_t ActivityBytes = 16;
 constexpr std::size_t ActivityReadbackBytes = 16;
 
@@ -2879,6 +2881,7 @@ void AirField::RecordActivityCopy(ID3D12GraphicsCommandList* commandList, unsign
     slot.counters = m_projectionStorage && m_pressure.RecordRecoveryCounterCopy(commandList, slot.readback.Get(), 4);
     slot.epoch = m_activityEpoch;
     slot.heatEpoch = heatEpoch;
+    slot.restEpoch = m_restEpoch;
     slot.recorded = true;
 }
 
@@ -2921,10 +2924,17 @@ void AirField::PollActivity(std::uint64_t completedFence)
                 m_warmAirPossible = false;
             }
 
+            // Mist-only stepping: readbacks since the latest stir other than mist whose steps left every velocity component exactly 0
+            // and no ΔT.
+            if(slot.restEpoch == m_restEpoch)
+            {
+                m_restQuietFrames = (activity & (ActivityNonZero | ActivityWarm)) == 0 ? m_restQuietFrames + 1 : 0;
+            }
+
             // Item 2: quiet frames since the latest stir.
             if(slot.epoch == m_activityEpoch)
             {
-                m_dormantQuietFrames = activity == 0 ? m_dormantQuietFrames + 1 : 0;
+                m_dormantQuietFrames = (activity & (ActivityMoving | ActivityWarm)) == 0 ? m_dormantQuietFrames + 1 : 0;
             }
 
             // Item 4: any recovery cycle used beyond the steps' budgets, or any solve that ran out of budget, since the previous readback.
@@ -3711,10 +3721,25 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         }
 
         const Vector3& wind = request.settings.ambientVelocity;
-        const bool stirring = !request.solver.dormancy || full || m_warmAirPossible || wind.x != 0.0f || wind.y != 0.0f || wind.z != 0.0f ||
-            (m_mistAllocated && !request.mist.paused) || movingSolidsChange || m_wallSourceWritten || m_tangentialPending ||
+        const bool mistStirring = m_mistAllocated && !request.mist.paused;
+        const bool stirringBesidesMist = !request.solver.dormancy || full || m_warmAirPossible || wind.x != 0.0f || wind.y != 0.0f ||
+            wind.z != 0.0f || movingSolidsChange || m_wallSourceWritten || m_tangentialPending ||
             request.movingSolids.applyWithoutStepsForDiagnostics || request.movingSolids.continuousWithoutStepsForDiagnostics ||
             AnyMotorReachesWindow(minimum, request);
+        const bool stirring = stirringBesidesMist || mistStirring;
+
+        // Mist-only stepping (see m_mistOnlyResting). A maintenance pass (a recentre or rebake) ends it too, so the solver's rebuild
+        // and its budgets after one run exactly as without it.
+        if(stirringBesidesMist || maintenance || !mistStirring)
+        {
+            m_mistOnlyResting = false;
+            m_restQuietFrames = 0;
+            ++m_restEpoch;
+        }
+        else if(!m_mistOnlyResting && m_restQuietFrames >= DormantQuietFrames)
+        {
+            m_mistOnlyResting = true;
+        }
 
         if(stirring)
         {
@@ -3986,6 +4011,51 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
             if(m_movingSolidStatistics.boundaryUpdates == boundaryUpdates && m_wallSourceWritten)
             {
                 m_wallSourceWritten = !RecordBoundaryClear(commandList, upload, next, false);
+            }
+
+            // Mist-only stepping: the solver step and its projection would leave the zero field (and phi) as they are. The projection's
+            // conservative mist transport (RecordMistFlux) still runs, on that unchanged field and phi, as it would inside RecordProjection.
+            if(m_mistOnlyResting && request.pressure.enabled && !m_pressure.IsBuiltFor(m_apertureBuilds))
+            {
+                m_mistOnlyResting = false;
+                m_restQuietFrames = 0;
+                ++m_restEpoch;
+            }
+
+            if(m_mistOnlyResting)
+            {
+                ++m_lastStepCount;
+                ++m_mistOnlySteps;
+
+                if(request.pressure.enabled)
+                {
+                    AirFieldBinding current = next;
+                    current.velocityIndex = m_velocity[m_current].GetDescriptorIndex();
+                    current.velocityOtherIndex = m_velocity[1 - m_current].GetDescriptorIndex();
+                    current.velocityPiece1Index = m_piece1Velocity[m_current].GetDescriptorIndex();
+                    current.velocityPiece1OtherIndex = m_piece1Velocity[1 - m_current].GetDescriptorIndex();
+                    AirPressureBuoyancy buoyancy = PressureBuoyancy(request);
+
+                    if(!m_warmAirPossible && !request.pressure.assumeWarmAirForDiagnostics)
+                    {
+                        buoyancy.impulse = 0.0f;
+                    }
+
+                    TransitionStorage(commandList, m_readState);
+                    m_mistTransportedByFlux = mistStepping && request.mist.conservativeTransport &&
+                        RecordMistFlux(commandList, upload, current, m_apertures.GetDescriptorIndex(), request, buoyancy);
+                    TransitionStorage(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    Mark(commandList, "pressure projection");
+                }
+
+                if(mistStepping && !RecordMistStep(commandList, upload, next, request.mist, emitters, emitterCount, step))
+                {
+                    mistStepping = false;
+                }
+
+                Mark(commandList, "mist step");
+                lastStepUploadBytes = upload.GetFrameBytesUsed() - stepUploadStart;
+                continue;
             }
 
             if(!RecordStep(commandList, upload, next, request, motors, motorCount))

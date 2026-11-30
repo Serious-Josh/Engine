@@ -566,6 +566,13 @@ bool RayTracingSceneResources::RebuildMeshBLASInternal(
     description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
     description.memoryPool = m_blasMemoryPool;
 
+    // RT perf round 9: the object-space bounding radius (small-prop culling).
+    if (const MeshBounds& bounds = mesh->GetBounds(); bounds.valid)
+    {
+        const Vector3 extent = bounds.max - bounds.min;
+        description.boundingRadius = 0.5f * std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
+    }
+
     auto& bottomLevel = *m_blasRegistry.bottomLevels[bottomLevelIndex];
 
     return bottomLevel.Rebuild(device, commandList, description);

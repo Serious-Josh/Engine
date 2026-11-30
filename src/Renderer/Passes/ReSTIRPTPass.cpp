@@ -864,6 +864,32 @@ bool ReSTIRPTPass::EnsureReplayList(ID3D12Device* device, DescriptorHeap& descri
     return true;
 }
 
+bool ReSTIRPTPass::EnsureSplitList(ID3D12Device* device, DescriptorHeap& descriptorHeap)
+{
+    if(!m_initialized || m_width == 0 || m_height == 0)
+    {
+        return false;
+    }
+
+    if(m_splitList.GetResource())
+    {
+        return true;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+    const std::uint64_t bytes = (std::uint64_t{m_width} * m_height + 4u) * sizeof(std::uint32_t);
+
+    if(!m_splitList.InitializeGPUWritable(device, static_cast<std::size_t>(bytes)) ||
+        !m_splitList.CreateRawUAV(device, descriptorHeap))
+    {
+        m_splitList.Shutdown();
+        Log::Error("ReSTIR PT (configuration B): the initial-sampling split's pixel list could not be allocated; initial sampling runs as one kernel.");
+        return false;
+    }
+
+    return true;
+}
+
 bool ReSTIRPTPass::EnsureDuplicationMaps(ID3D12Device* device, DescriptorHeap& descriptorHeap)
 {
     if(!m_initialized || m_width == 0 || m_height == 0)
@@ -1111,6 +1137,7 @@ void ReSTIRPTPass::ReleaseTextures()
     m_spatialScratch.Shutdown();
     m_pairs.Shutdown();
     m_replayList.Shutdown();
+    m_splitList.Shutdown();
     m_instanceHistory[0].Shutdown();
     m_instanceHistory[1].Shutdown();
     m_duplication[0].Shutdown();
@@ -1636,7 +1663,7 @@ void ReSTIRPTPass::PrepareInitialPass(ID3D12GraphicsCommandList* commandList)
     }
 
     // M5.3: the scratch reservoirs and pair records (UAV throughout).
-    for(Buffer* spatial : {&m_spatialScratch, &m_pairs, &m_replayList, &m_instanceHistory[0], &m_instanceHistory[1],
+    for(Buffer* spatial : {&m_spatialScratch, &m_pairs, &m_replayList, &m_splitList, &m_instanceHistory[0], &m_instanceHistory[1],
         &m_duplication[0], &m_duplication[1], &m_stagnancy[0], &m_stagnancy[1]})
     {
         if(spatial->GetResource())
