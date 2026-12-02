@@ -228,6 +228,7 @@ bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const 
         resolved.color = light.color;
         resolved.intensity = light.intensity;
         resolved.angularRadius = light.angularRadius;
+        resolved.sourceRadius = light.sourceRadius;
         resolved.affectsAtmosphere = light.affectsAtmosphere;
         resolved.range = light.range;
         resolved.rangeAttenuation = light.rangeAttenuation;
@@ -262,6 +263,7 @@ namespace
             SameBits(&left.direction, &right.direction, sizeof(Vector3)) && SameBits(&left.color, &right.color, sizeof(Vector3)) &&
             SameBits(&left.intensity, &right.intensity, sizeof(float)) &&
             SameBits(&left.angularRadius, &right.angularRadius, sizeof(float)) &&
+            SameBits(&left.sourceRadius, &right.sourceRadius, sizeof(float)) &&
             SameBits(&left.range, &right.range, sizeof(float)) && left.rangeAttenuation == right.rangeAttenuation &&
             SameBits(&left.innerConeAngle, &right.innerConeAngle, sizeof(float)) &&
             SameBits(&left.outerConeAngle, &right.outerConeAngle, sizeof(float)) && left.objectID == right.objectID;

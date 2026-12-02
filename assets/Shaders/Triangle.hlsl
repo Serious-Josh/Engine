@@ -451,7 +451,25 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, out 
         effectiveMetallic = saturate(effectiveMetallic * sampledMetallic);
     }
 
-    output.geometricNormal = float4(normalize(input.worldNormal), effectiveMetallic);
+    // The geometric normal is the triangle's own plane (the screen derivatives of the world position span it), oriented
+    // like the interpolated normal, exactly as the ray tracers' hits build it (PathTraceClosestHitBody.hlsli). Readers use
+    // it for back-face tests and ray offsets: a smoothed normal there tilts away from the camera on curved low-poly
+    // surfaces (corrugated awnings) and turns visible faces black.
+    float3 interpolatedNormal = normalize(input.worldNormal);
+    float3 faceNormal = cross(positionDx, positionDy);
+    float faceLengthSquared = dot(faceNormal, faceNormal);
+
+    if(faceLengthSquared > 1.0e-30f && isfinite(faceLengthSquared))
+    {
+        faceNormal *= rsqrt(faceLengthSquared);
+        faceNormal = dot(faceNormal, interpolatedNormal) < 0.0f ? -faceNormal : faceNormal;
+    }
+    else
+    {
+        faceNormal = interpolatedNormal;
+    }
+
+    output.geometricNormal = float4(faceNormal, effectiveMetallic);
 
     output.motion = float4(0.0f, 0.0f, 0.0f, 0.0f);
     output.identity = rasterInstance == 0xFFFFFFFFu ? uint2(0xFFFFFFFFu, 0xFFFFFFFFu) :

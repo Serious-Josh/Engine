@@ -99,6 +99,27 @@ class RayTracingPipeline
         m_regirVariant = std::move(variant);
     }
 
+    // ReSTIR DI estimator update (split direct pass, default): a direct pass split into dispatches
+    // (PATH_TRACE_RTXDI_STAGE 1 initial sampling, 2 fused reuse, 3 shading, 6 PSR resolve; 4 and 5 unused). Null when
+    // absent.
+    RayTracingPipeline* GetStageVariant(std::uint32_t stage) const
+    {
+        const auto& variant = m_stageVariants[(stage - 1u) % 10u];
+        return variant && variant->IsInitialized() ? variant.get() : nullptr;
+    }
+
+    void SetStageVariant(std::uint32_t stage, std::unique_ptr<RayTracingPipeline> variant)
+    {
+        auto& slot = m_stageVariants[(stage - 1u) % 10u];
+
+        if(slot)
+        {
+            slot->Shutdown();
+        }
+
+        slot = std::move(variant);
+    }
+
     void Bind(ID3D12GraphicsCommandList4* commandList) const;
     // Diagnostics: the stack size the driver reports for one export of the state object (0 when unavailable).
     std::uint64_t GetShaderStackSize(const wchar_t* exportName) const;
@@ -126,4 +147,5 @@ class RayTracingPipeline
     std::string m_identity;
     std::unique_ptr<RayTracingPipeline> m_sampledVariant;
     std::unique_ptr<RayTracingPipeline> m_regirVariant;
+    std::unique_ptr<RayTracingPipeline> m_stageVariants[10];
 };

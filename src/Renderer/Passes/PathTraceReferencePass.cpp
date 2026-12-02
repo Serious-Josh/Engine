@@ -570,6 +570,13 @@ namespace
     // unless ENGINE_REGIR=0 disables ReGIR; nothing else has one.
     std::optional<std::filesystem::path> ReGIRVariantLibraryPath(const std::filesystem::path& path)
     {
+        // ReSTIR DI estimator update (2026-12-01): every direct pass now compiles the local-light hook itself (walk, ReGIR
+        // slots or uniform candidates, chosen at runtime; RtxdiApplicationBridge.hlsli), so no ReGIR permutation is built.
+        if(constexpr bool directPassesCarryTheHook = true; directPassesCarryTheHook)
+        {
+            return std::nullopt;
+        }
+
         if(!PathTraceReferencePass::ReGIRLibrariesRequested() || path.empty() || *path.begin() != "DirectLighting" ||
             path.parent_path() != "DirectLighting")
         {
@@ -577,6 +584,68 @@ namespace
         }
 
         return std::filesystem::path("DirectLighting") / "ReGIR" / path.filename();
+    }
+
+    // ReSTIR DI estimator update (default since 2026-12-01): the direct pass split into dispatches (initial sampling, reuse,
+    // shading, and PSR's resolve first). ENGINE_RTXDI_SPLIT=0 keeps the fused single dispatch (A/B and fallback testing).
+    bool SplitDirectRequested()
+    {
+        static const bool requested = []
+        {
+            const char* value = std::getenv("ENGINE_RTXDI_SPLIT");
+            return !(value && std::string(value) == "0");
+        }();
+
+        return requested;
+    }
+
+    // DIUPD test (ENGINE_DIUPD_SPLIT_REUSE=1): the split pass's reuse as separate temporal and spatial dispatches (stages 4
+    // and 5 instead of 2; NVIDIA FullSample layout).
+    bool SplitReuseRequested()
+    {
+        static const bool requested = []
+        {
+            const char* value = std::getenv("ENGINE_DIUPD_SPLIT_REUSE");
+            return value && std::string(value) == "1";
+        }();
+
+        return requested;
+    }
+
+    // A PSR direct pass library (DirectLighting/[ReGIR/]ReSTIRDIDirectPsr*.hlsl).
+    bool PsrDirectLibrary(const std::filesystem::path& path)
+    {
+        return path.filename().string().starts_with("ReSTIRDIDirectPsr");
+    }
+
+    // The split direct pass's stages of a direct pass library, in dispatch order: a PSR library first resolves PSR once
+    // (stage 6) for the initial-sampling and shading stages.
+    std::vector<std::uint32_t> SplitDirectStages(const std::filesystem::path& path)
+    {
+        std::vector<std::uint32_t> stages = PsrDirectLibrary(path) ? std::vector<std::uint32_t>{6u} :
+            std::vector<std::uint32_t>{};
+        if(SplitReuseRequested())
+        {
+            stages.insert(stages.end(), {1u, 4u, 5u, 3u});
+        }
+        else
+        {
+            stages.insert(stages.end(), {1u, 2u, 3u});
+        }
+        return stages;
+    }
+
+    // A direct pass library's stage permutation: DirectLighting/[ReGIR/]<pass>.hlsl -> DirectLighting/[ReGIR/]Stage<n>/<pass>.hlsl
+    // (PATH_TRACE_RTXDI_STAGE=<n>, ShaderVariantTable.inl), when the split is requested.
+    std::optional<std::filesystem::path> StageVariantLibraryPath(const std::filesystem::path& path, std::uint32_t stage)
+    {
+        if(!SplitDirectRequested() || path.empty() || *path.begin() != "DirectLighting" ||
+            path.parent_path().filename().string().starts_with("Stage"))
+        {
+            return std::nullopt;
+        }
+
+        return path.parent_path() / ("Stage" + std::to_string(stage)) / path.filename();
     }
 
     // ER.1 Phase 4: everything a DXR pipeline is built from besides the library bytes (its path, exports, root signature
@@ -814,7 +883,9 @@ ShaderLibraryPreparation PathTraceReferencePass::PrepareTraceRayFallbacks(Graphi
 
 std::filesystem::path PathTraceReferencePass::SlotLibraryPath(const std::filesystem::path& path) const
 {
-    if(m_rayQueryOnly)
+    // M4.2C sampled permutations (M42A/) are already RayQuery twins (or SHARC update libraries): never mapped to GI6/
+    // (GI6/M42A/... does not exist; mapping it made every sampled image permutation unavailable in RayQuery-only runs).
+    if(m_rayQueryOnly && !path.empty() && *path.begin() != "M42A")
     {
         if(const std::optional<std::filesystem::path> twin = RayQueryTwinLibraryPath(path))
         {
@@ -1284,6 +1355,24 @@ std::vector<PathTraceLibraryRequirement> PathTraceReferencePass::GetRequiredLibr
         {
             libraries.push_back(PathTraceLibraryRequirement{*regirPath, true});
         }
+
+        // ReSTIR DI estimator update (experimental): the split direct pass's stages, of the pass and its ReGIR permutation.
+        for(const std::uint32_t stage : SplitDirectStages(path))
+        {
+            for(const std::optional<std::filesystem::path>& base : {std::optional<std::filesystem::path>(path), regirPath})
+            {
+                if(!base)
+                {
+                    continue;
+                }
+
+                if(const std::optional<std::filesystem::path> stagePath = StageVariantLibraryPath(*base, stage);
+                    stagePath && !listed(*stagePath))
+                {
+                    libraries.push_back(PathTraceLibraryRequirement{*stagePath, true});
+                }
+            }
+        }
     };
 
     // Startup work (4.1): ReSTIR PT Enhanced records only its own compute kernels and, with SHARC, the cache's training
@@ -1418,11 +1507,27 @@ std::vector<PathTraceReferencePass::PipelineRequirement> PathTraceReferencePass:
         }
 
         // M4.3: the ReGIR permutation of a direct pass, optional likewise.
-        if(const std::optional<std::filesystem::path> regirPath = ReGIRVariantLibraryPath(description.shaderPath))
+        const std::optional<std::filesystem::path> regirPath = ReGIRVariantLibraryPath(description.shaderPath);
+
+        if(regirPath)
         {
             RayTracingPipelineDescription regir = description;
             regir.shaderPath = *regirPath;
             pipelines.push_back(PipelineRequirement{std::move(regir), true});
+        }
+
+        // ReSTIR DI estimator update (experimental): the split direct pass's stages, optional likewise.
+        for(const std::uint32_t stage : SplitDirectStages(description.shaderPath))
+        {
+            for(const std::filesystem::path& base : {description.shaderPath, regirPath.value_or(std::filesystem::path())})
+            {
+                if(const std::optional<std::filesystem::path> stagePath = StageVariantLibraryPath(base, stage))
+                {
+                    RayTracingPipelineDescription staged = description;
+                    staged.shaderPath = *stagePath;
+                    pipelines.push_back(PipelineRequirement{std::move(staged), true});
+                }
+            }
         }
     };
     if(needs.psrChain != 0)
@@ -3449,6 +3554,107 @@ unsigned int PathTraceReferencePass::EnsureSplitDirectDiffuse(
         samplesPerFrame, lastSubmissionFence, completedFence);
 }
 
+unsigned int PathTraceReferencePass::EnsureHybridGiSamples(
+    ID3D12Device* device,
+    DescriptorHeap& descriptorHeap,
+    std::uint64_t lastSubmissionFence,
+    std::uint64_t completedFence)
+{
+    // Four planes, and two more for the DIUPD GI probe (ENGINE_DIUPD_GI_PROBE).
+    return EnsureSplitSampleBuffer(m_hybridGiSamples, L"Path Trace Hybrid GI Samples", device, descriptorHeap, 6u,
+        lastSubmissionFence, completedFence);
+}
+
+bool PathTraceReferencePass::ExecuteHybridGiShade(
+    ID3D12GraphicsCommandList4* commandList,
+    DescriptorHeap& descriptorHeap,
+    const RayTracingSceneResources& rayTracingScene,
+    D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
+    D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
+    unsigned int width,
+    unsigned int height,
+    D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress,
+    bool extract,
+    bool giReuse)
+{
+    RayTracingPipeline* const shade = m_hybridDirectPipeline ? m_hybridDirectPipeline->GetStageVariant(7u) : nullptr;
+
+    if(giReuse && (!m_hybridDirectPipeline || !m_hybridDirectPipeline->GetStageVariant(8u) ||
+        !m_hybridDirectPipeline->GetStageVariant(9u)))
+    {
+        return false;
+    }
+
+    if(!m_initialized || !commandList || !shade || width != m_width || height != m_height ||
+        !m_hybridGiSamples.buffer.GetResource() || rtxdiConstantsAddress == 0 || (extract && !m_diffuseTexture.GetResource()))
+    {
+        return false;
+    }
+
+    // The kernel's accumulation, output, diffuse signal and GI samples are complete before the pass reads them.
+    D3D12_RESOURCE_BARRIER all{};
+    all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    commandList->ResourceBarrier(1, &all);
+    m_accumulationTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_outputTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_statisticsTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_hybridGiSamples.buffer.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    if(extract)
+    {
+        m_diffuseTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    const auto dispatchStage = [&](RayTracingPipeline& stage, const wchar_t* event)
+    {
+        stage.Bind(commandList);
+        commandList->SetComputeRootShaderResourceView(0, rayTracingScene.GetTopLevel().GetGPUAddress());
+        commandList->SetComputeRootDescriptorTable(1, descriptorHeap.GetGPUHandle(m_accumulationTexture.GetUAVIndex()));
+        commandList->SetComputeRootDescriptorTable(2, descriptorHeap.GetGPUHandle(m_outputTexture.GetUAVIndex()));
+        commandList->SetComputeRootDescriptorTable(3, descriptorHeap.GetGPUHandle(m_statisticsTexture.GetUAVIndex()));
+        commandList->SetComputeRootConstantBufferView(4, constantsAddress);
+        commandList->SetComputeRootConstantBufferView(5, sceneLightConstantsAddress);
+        commandList->SetComputeRootConstantBufferView(6, rtxdiConstantsAddress);
+        BeginPathTraceEvent(commandList, event);
+        stage.Dispatch(commandList, width, height);
+        EndPathTraceEvent(commandList);
+        commandList->ResourceBarrier(1, &all);
+    };
+
+    // Step 2: GI temporal then spatial reuse (when the renderer bound the GI reservoirs; the pipelines exist together).
+    if(giReuse)
+    {
+        dispatchStage(*m_hybridDirectPipeline->GetStageVariant(8u), L"Engine/PT/ReSTIRDI/HybridGiTemporal");
+        dispatchStage(*m_hybridDirectPipeline->GetStageVariant(9u), L"Engine/PT/ReSTIRDI/HybridGiSpatial");
+    }
+
+    dispatchStage(*shade, L"Engine/PT/ReSTIRDI/HybridGiShade");
+    RecordOutputBarriers(commandList, extract);
+    return true;
+}
+
+unsigned int PathTraceReferencePass::EnsureReuseSurfaceRecord(
+    ID3D12Device* device,
+    DescriptorHeap& descriptorHeap,
+    std::uint64_t lastSubmissionFence,
+    std::uint64_t completedFence)
+{
+    // One slot per RTXDI reservoir array (3), each of seven 12-byte planes (RtxdiBridgeLoadReuseRecord).
+    return EnsureSplitSampleBuffer(m_reuseSurfaceRecord, L"Path Trace ReSTIR DI Reuse Surfaces", device, descriptorHeap, 21u,
+        lastSubmissionFence, completedFence);
+}
+
+unsigned int PathTraceReferencePass::EnsurePsrResolveRecord(
+    ID3D12Device* device,
+    DescriptorHeap& descriptorHeap,
+    std::uint64_t lastSubmissionFence,
+    std::uint64_t completedFence)
+{
+    // Five planes of the split radiance's 12-byte elements: flags, position, view, shading and geometric normal.
+    return EnsureSplitSampleBuffer(m_psrResolveRecord, L"Path Trace PSR Resolve Record", device, descriptorHeap, 5u,
+        lastSubmissionFence, completedFence);
+}
+
 unsigned int PathTraceReferencePass::EnsureSplitSampleBuffer(
     SplitSampleBuffer& target,
     const wchar_t* name,
@@ -3541,6 +3747,9 @@ void PathTraceReferencePass::ReleaseSplitDirectRadiance()
 {
     ReleaseSplitSampleBuffer(m_splitDirectRadiance);
     ReleaseSplitSampleBuffer(m_splitDirectDiffuse);
+    ReleaseSplitSampleBuffer(m_psrResolveRecord);
+    ReleaseSplitSampleBuffer(m_reuseSurfaceRecord);
+    ReleaseSplitSampleBuffer(m_hybridGiSamples);
 }
 
 void PathTraceReferencePass::ExecuteReSTIRDISplit(
@@ -3559,10 +3768,13 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
     PathTraceRadianceCacheLibrary radianceCacheLibrary,
     bool rawDiffuseHitDistance,
     D3D12_GPU_VIRTUAL_ADDRESS psrGBufferConstants,
-    D3D12_GPU_VIRTUAL_ADDRESS psrGBufferTransforms)
+    D3D12_GPU_VIRTUAL_ADDRESS psrGBufferTransforms,
+    bool directOnly)
 {
     m_rawDiffuseHitDistanceWritten = false;
     m_splitDirectDiffuseWritten = false;
+    m_splitDirectRadianceWritten = false;
+    m_hybridDirectPipeline = nullptr;
     m_psrWritten = false;
     m_psrGuidesWritten = false;
     m_psrGBufferWritten = false;
@@ -3608,6 +3820,8 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
     RayTracingPipeline* const regirDirectPipeline = m_regir ? productionDirectPipeline.GetReGIRVariant() : nullptr;
     m_regirRecorded = regirDirectPipeline != nullptr;
     RayTracingPipeline& directPipeline = regirDirectPipeline ? *regirDirectPipeline : productionDirectPipeline;
+    // ReSTIR GI for the hybrid: the pipeline whose stage 7 shades the GI samples after the ReSTIR PT kernel.
+    m_hybridDirectPipeline = directOnly ? &directPipeline : nullptr;
     RayTracingPipeline& indirectPipeline = VisibilityPipeline(cachedIndirect ?
         m_radianceCache[static_cast<size_t>(radianceCacheLibrary)].pipeline :
         (extract ? (gBufferReplacement ? (raw ? m_psrGBufferExtractIndirectRawPipeline : m_psrGBufferExtractIndirectPipeline) :
@@ -3650,11 +3864,89 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
         commandList->SetComputeRootShaderResourceView(8, psrGBufferTransforms);
     }
 
-    BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRDI/DirectLighting");
-    // RayQuery 2M E3: the direct pipelines are compute shaders (DirectPassDescription), dispatched in thread groups.
-    directPipeline.Dispatch(commandList, width, height);
-    LogDirectPassBackend("compute shader, inline RayQuery visibility", extract, gBufferReplacement ? m_psrChain : 0u);
-    EndPathTraceEvent(commandList);
+    // ReSTIR DI estimator update (split direct pass, default): the three stages of the split direct pass,
+    // when the pipeline has all of them. Stage 1 writes the initial reservoirs (RTXDI's spare array) and the reuse flags (the
+    // direct radiance slots), stage 2 the resampled reservoirs, stage 3 the shading; each reads what the previous wrote.
+    // A PSR pipeline resolves PSR first (stage 6), when this frame replaces primary surfaces.
+    std::vector<std::uint32_t> stageOrder = SplitDirectStages(std::filesystem::path());
+
+    // Hybrid (directOnly): no reuse (the renderer publishes no history), so the reuse stages are not dispatched; stage 3
+    // shades stage 1's initial reservoir.
+    if(directOnly)
+    {
+        stageOrder.erase(std::remove_if(stageOrder.begin(), stageOrder.end(), [](std::uint32_t stage)
+        {
+            return stage == 2u || stage == 4u || stage == 5u;
+        }), stageOrder.end());
+    }
+
+    if(gBufferReplacement && directPipeline.GetStageVariant(6u))
+    {
+        stageOrder.insert(stageOrder.begin(), 6u);
+    }
+
+    std::vector<RayTracingPipeline*> stages;
+
+    for(const std::uint32_t stage : stageOrder)
+    {
+        stages.push_back(directPipeline.GetStageVariant(stage));
+    }
+
+    if(std::all_of(stages.begin(), stages.end(), [](const RayTracingPipeline* stage) { return stage != nullptr; }))
+    {
+        // By stage - 1 (4 and 5: the DIUPD test's separate temporal and spatial reuse).
+        static const wchar_t* const stageEvents[6] = {L"Engine/PT/ReSTIRDI/DirectInitial", L"Engine/PT/ReSTIRDI/DirectReuse",
+            L"Engine/PT/ReSTIRDI/DirectShading", L"Engine/PT/ReSTIRDI/DirectTemporal", L"Engine/PT/ReSTIRDI/DirectSpatial",
+            L"Engine/PT/ReSTIRDI/DirectPsrResolve"};
+
+        for(std::uint32_t stage = 0u; stage < stages.size(); ++stage)
+        {
+            if(stage != 0u)
+            {
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barrier.UAV.pResource = nullptr;
+                commandList->ResourceBarrier(1, &barrier);
+                stages[stage]->Bind(commandList);
+                bindSharedRootParameters();
+                commandList->SetComputeRootConstantBufferView(6, rtxdiConstantsAddress);
+
+                if(gBufferReplacement)
+                {
+                    commandList->SetComputeRootConstantBufferView(7, psrGBufferConstants);
+                    commandList->SetComputeRootShaderResourceView(8, psrGBufferTransforms);
+                }
+            }
+            else
+            {
+                stages[0]->Bind(commandList);
+                bindSharedRootParameters();
+                commandList->SetComputeRootConstantBufferView(6, rtxdiConstantsAddress);
+
+                if(gBufferReplacement)
+                {
+                    commandList->SetComputeRootConstantBufferView(7, psrGBufferConstants);
+                    commandList->SetComputeRootShaderResourceView(8, psrGBufferTransforms);
+                }
+            }
+
+            BeginPathTraceEvent(commandList, stageEvents[stageOrder[stage] - 1u]);
+            stages[stage]->Dispatch(commandList, width, height);
+            EndPathTraceEvent(commandList);
+        }
+
+        LogDirectPassBackend(directOnly ? "compute shader, hybrid: initial sampling and shading (no reuse)" :
+            SplitReuseRequested() ? "compute shader, split into four stages (temporal and spatial reuse)" :
+            "compute shader, split into three stages", extract, gBufferReplacement ? m_psrChain : 0u);
+    }
+    else
+    {
+        BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRDI/DirectLighting");
+        // RayQuery 2M E3: the direct pipelines are compute shaders (DirectPassDescription), dispatched in thread groups.
+        directPipeline.Dispatch(commandList, width, height);
+        LogDirectPassBackend("compute shader, inline RayQuery visibility", extract, gBufferReplacement ? m_psrChain : 0u);
+        EndPathTraceEvent(commandList);
+    }
     profiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceSplitDirect);
     m_splitDirectDiffuseWritten = extract;
 
@@ -3666,6 +3958,13 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
     directBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     directBarriers[1].UAV.pResource = m_splitDirectDiffuse.buffer.GetResource();
     commandList->ResourceBarrier(extract ? 2 : 1, directBarriers);
+    m_splitDirectRadianceWritten = true;
+
+    // ReSTIR DI estimator update (experimental hybrid): the ReSTIR PT kernels read the direct radiance instead.
+    if(directOnly)
+    {
+        return;
+    }
 
     // Indirect pass: the path from vertex 0 onwards; accumulates and counts samples.
     profiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceSplitIndirect);
@@ -3757,6 +4056,21 @@ std::uint64_t PathTraceReferencePass::GetResourceBytes() const
     if(m_splitDirectRadiance.buffer.GetResource())
     {
         bytes += pixels * m_splitDirectRadiance.samples * SplitDirectRadianceStride;
+    }
+
+    if(m_psrResolveRecord.buffer.GetResource())
+    {
+        bytes += pixels * m_psrResolveRecord.samples * SplitDirectRadianceStride;
+    }
+
+    if(m_reuseSurfaceRecord.buffer.GetResource())
+    {
+        bytes += pixels * m_reuseSurfaceRecord.samples * SplitDirectRadianceStride;
+    }
+
+    if(m_hybridGiSamples.buffer.GetResource())
+    {
+        bytes += pixels * m_hybridGiSamples.samples * SplitDirectRadianceStride;
     }
 
     // RTXPT D.1B.2 extraction: the per-sample direct diffuse radiance and two RGBA16F outputs.
@@ -4101,6 +4415,7 @@ bool PathTraceReferencePass::InitializeVisibilityPipelines(
         AttachSampledVariant(device, shaders, original, description);
         // M4.3: a ReSTIR DI direct pass's ReGIR permutation.
         AttachReGIRVariant(device, shaders, original, description);
+        AttachStageVariants(device, shaders, original, description);
         return true;
     }
 
@@ -4214,7 +4529,95 @@ void PathTraceReferencePass::AttachReGIRVariant(GraphicsDevice& device, ShaderLi
         return;
     }
 
+    AttachStageVariants(device, shaders, *variant, regirDescription);
     owner.SetReGIRVariant(std::move(variant));
+}
+
+void PathTraceReferencePass::AttachStageVariants(GraphicsDevice& device, ShaderLibrary& shaders, RayTracingPipeline& owner,
+    const RayTracingPipelineDescription& description)
+{
+    std::unique_ptr<RayTracingPipeline> stages[6];
+
+    for(const std::uint32_t stage : SplitDirectStages(description.shaderPath))
+    {
+        const std::optional<std::filesystem::path> stagePath = StageVariantLibraryPath(description.shaderPath, stage);
+
+        if(!stagePath)
+        {
+            return;
+        }
+
+        RayTracingPipelineDescription stageDescription = description;
+        stageDescription.shaderPath = *stagePath;
+        auto variant = std::make_unique<RayTracingPipeline>();
+        const ShaderLibraryCompileResult* library = AcquireLibrary(shaders, stageDescription.shaderPath);
+
+        // All three or none: without them the fused pass runs.
+        if(!library || !CreatePipeline(device, *variant, library->bytecode, stageDescription))
+        {
+            variant->Shutdown();
+            Log::Warning("Split direct pass stage unavailable; the fused pass runs instead: " +
+                stageDescription.shaderPath.generic_string());
+            return;
+        }
+
+        stages[stage - 1u] = std::move(variant);
+    }
+
+    for(const std::uint32_t stage : SplitDirectStages(description.shaderPath))
+    {
+        owner.SetStageVariant(stage, std::move(stages[stage - 1u]));
+    }
+
+    // ReSTIR GI for the hybrid (step 1): the non-PSR direct passes' GI shading stage (the hybrid uses only those).
+    for(std::uint32_t giStage = 7u; giStage <= 9u && HybridGiRequested() && !PsrDirectLibrary(description.shaderPath);
+        ++giStage)
+    {
+        if(const std::optional<std::filesystem::path> stagePath = StageVariantLibraryPath(description.shaderPath, giStage))
+        {
+            RayTracingPipelineDescription stageDescription = description;
+            stageDescription.shaderPath = *stagePath;
+            auto variant = std::make_unique<RayTracingPipeline>();
+            const ShaderLibraryCompileResult* library = AcquireLibrary(shaders, stageDescription.shaderPath);
+
+            if(library && CreatePipeline(device, *variant, library->bytecode, stageDescription))
+            {
+                owner.SetStageVariant(giStage, std::move(variant));
+            }
+            else
+            {
+                variant->Shutdown();
+                Log::Warning("Hybrid GI shading stage unavailable: " + stageDescription.shaderPath.generic_string());
+            }
+        }
+    }
+}
+
+bool PathTraceReferencePass::SplitDirectPassRequested()
+{
+    return SplitDirectRequested();
+}
+
+bool PathTraceReferencePass::HybridGiRequested()
+{
+    static const bool requested = []
+    {
+        const char* value = std::getenv("ENGINE_RESTIR_PT_HYBRID_GI");
+        return value && std::string(value) == "1";
+    }();
+
+    return requested && HybridDirectRequested();
+}
+
+bool PathTraceReferencePass::HybridDirectRequested()
+{
+    static const bool requested = []
+    {
+        const char* value = std::getenv("ENGINE_RESTIR_PT_HYBRID");
+        return value && std::string(value) == "1";
+    }();
+
+    return requested;
 }
 
 bool PathTraceReferencePass::ReGIRLibrariesRequested()
@@ -4232,8 +4635,10 @@ bool PathTraceReferencePass::SampledIndirectNeeLibrariesRequested()
 {
     static const bool requested = []
     {
+        // ReSTIR DI estimator update (2026-11-30): on by default, so bounce NEE no longer scales with the light count;
+        // ENGINE_SAMPLED_NEE=0 restores the exhaustive libraries only.
         const char* value = std::getenv("ENGINE_SAMPLED_NEE");
-        return value && std::string(value) == "1";
+        return !(value && std::string(value) == "0");
     }();
 
     return requested;
@@ -4300,6 +4705,14 @@ RayTracingPipeline& PathTraceReferencePass::VisibilityPipeline(RayTracingPipelin
     if(m_secondaryShadowRayQuery && replacement != m_psrRayQueryPipelines.end() && replacement->second)
     {
         return select(*replacement->second);
+    }
+
+    // RayQuery-only slots (startup work 4.6) hold the twin's pipeline themselves, and InitializeVisibilityPipelines
+    // attaches the sampled permutation to the slot: select it here too (before this, sampled frames ran the exhaustive
+    // permutation whenever the Editor built its slots RayQuery-only).
+    if(m_secondaryShadowRayQuery && m_rayQueryOnly)
+    {
+        return select(original);
     }
 
     return original;

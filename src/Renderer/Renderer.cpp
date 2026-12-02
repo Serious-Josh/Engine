@@ -3377,6 +3377,12 @@ bool Renderer::Initialize(
     // ENGINE_SAMPLED_NEE_CLAMP=nee-off|off (test only).
     m_sampledNeeReport.librariesRequested = PathTraceReferencePass::SampledIndirectNeeLibrariesRequested();
 
+    // DIUPD temporary test switch (hybrid direct noise): RTXDI's initial local candidates.
+    if(const char* local = std::getenv("ENGINE_DIUPD_RTXDI_LOCAL"); local && *local)
+    {
+        m_rtxdiLocalLightSamplesForTesting = static_cast<std::uint32_t>(std::strtoul(local, nullptr, 10));
+    }
+
     if(m_sampledNeeReport.librariesRequested)
     {
         m_lightSamplingEnabled = true;
@@ -3424,6 +3430,11 @@ bool Renderer::Initialize(
                 (trainingClampPolicy == "separate" ? 2u : 1u);
         }
 
+        // ReSTIR DI estimator update: ENGINE_SAMPLED_NEE_PROPOSAL=m42|union|walk (default walk), ENGINE_SAMPLED_NEE_VERTEX_K=0
+        // keeps K at every vertex.
+        const std::string proposal = environment("ENGINE_SAMPLED_NEE_PROPOSAL");
+        m_sampledNeeSettings.proposal = proposal == "m42" ? 0u : (proposal == "union" ? 1u : (proposal == "walkall" ? 3u : 2u));
+        m_sampledNeeSettings.vertexCandidates = environment("ENGINE_SAMPLED_NEE_VERTEX_K") != "0";
         Log::Info("M4.2C experimental sampled NEE permutations (ENGINE_SAMPLED_NEE=1): estimator " +
             std::string(m_sampledNeeSettings.sampled ? "sampled" : "exhaustive") + ", K " +
             std::to_string(m_sampledNeeSettings.candidates) + ", above " + std::to_string(m_sampledNeeSettings.threshold) +
@@ -3883,6 +3894,7 @@ bool Renderer::InitializeParallaxGeometryPipeline()
     description.vertexShader = vertexShader;
     description.pixelShader = pixelShader;
     description.vertexLayout = &vertexLayout;
+    description.sampler = MaterialSamplerDescription();
 
     description.renderTargets.count = 5;
     description.renderTargets.formats[0] = GBuffer::MaterialFormat;
@@ -7159,6 +7171,23 @@ void Renderer::CreateLightingModeResources(RendererLightingMode mode)
         // M5.1: configuration B's pipelines, light tiles and counters. The configuration's preparation normally adopted the
         // pipelines already (prepared on their worker); only a direct Render caller creates them here, blocking.
         EnsureReSTIRPT();
+
+        // ReSTIR DI estimator update (experimental hybrid): the RTXDI direct pass's pipelines (the split pair; extraction
+        // frames add theirs through EnsureSignalExtraction) and resources, which the ReSTIR PT mode otherwise never creates.
+        if(PathTraceReferencePass::HybridDirectRequested())
+        {
+            std::string hybridFailure;
+
+            if(m_pathTraceReferencePass.EnsurePrimaryPipeline(m_graphicsDevice, m_shaderLibrary,
+                PathTracePrimary::RasterReSTIRDI, hybridFailure))
+            {
+                EnsureRtxdiResources();
+            }
+            else
+            {
+                Log::Warning("ReSTIR PT hybrid: the RTXDI direct pass is unavailable: " + hybridFailure);
+            }
+        }
     }
     else if(primary == PathTracePrimary::RasterReSTIRDI && m_pathTraceReferencePass.IsPrimaryReady(primary))
     {
@@ -7969,6 +7998,16 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
             ++m_restirPtUncoveredGeometry;
             Log::Info("ReSTIR PT geometry change: no room for its regions; global history drop.");
         }
+    }
+
+    // ReSTIR DI estimator update (experimental hybrid): no reuse in the ReSTIR PT kernels (the RTXDI direct pass reuses x1's
+    // direct light), so no reservoirs at all: every candidate path is accumulated (the kernels compile the selection out).
+    if(PathTraceReferencePass::HybridDirectRequested())
+    {
+        m_restirPtSettings.temporal = false;
+        m_restirPtSettings.spatial = false;
+        m_restirPtSettings.directReservoir = false;
+        m_restirPtSettings.reservoir = false;
     }
 
     const ReSTIRPTFrame restirPtFrame = m_restirPtPass.BeginFrame(MakeReSTIRPTHistorySignature(settings, frameLighting),
@@ -9458,7 +9497,8 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
     }
     else
     {
-        commandList->Dispatch((slots + 63) / 64, 1, 1);
+        // ReGIRPresample.hlsl REGIR_FLAG_HEADER_ONLY (16): only the header is written, by slot 0.
+        commandList->Dispatch((presampleFlags & 16u) != 0u ? 1u : (slots + 63) / 64, 1, 1);
     }
     // The direct pass reads the slots through the same UAV.
     D3D12_RESOURCE_BARRIER barrier{};
@@ -9536,16 +9576,77 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
 
     rtxdiConstants.runtime = frame.runtimeParameters;
     rtxdiConstants.spatioTemporal = frame.spatioTemporalParameters;
-    rtxdiConstants.historyValid = frame.historyValid ? 1u : 0u;
+    // DIUPD temporary test switch: ENGINE_DIUPD_RTXDI_NOREUSE=1 skips temporal and spatial reuse (history never valid).
+    static const bool noReuse = []
+    {
+        const char* value = std::getenv("ENGINE_DIUPD_RTXDI_NOREUSE");
+        return value && std::string(value) == "1";
+    }();
+    // ReSTIR DI estimator update (hybrid, 2026-12-01, Josh: "make no reuse hybrid's default"): hybrid frames use RTXDI's
+    // initial sampling (RIS) only. Under Ray Reconstruction its temporal and spatial reuse measured no better than none on
+    // NeonCity and about 28% worse on the colored ManyLight fixture (correlated input), and looked worse in Josh's pass.
+    const bool hybridFrame = m_restirPtFrameThisFrame && PathTraceReferencePass::HybridDirectRequested();
+    rtxdiConstants.historyValid = frame.historyValid && !noReuse && !hybridFrame ? 1u : 0u;
+
+    // ReSTIR GI for the hybrid (step 2): the GI reservoirs, and whether last frame's may be reused (RTXDI's history
+    // decision, and the GI reuse passes recorded last frame). ENGINE_DIUPD_GI_NOREUSE=1 keeps step 1 (no reservoirs).
+    static const bool giNoReuse = []
+    {
+        const char* value = std::getenv("ENGINE_DIUPD_GI_NOREUSE");
+        return value && std::string(value) == "1";
+    }();
+
+    if(hybridFrame && PathTraceReferencePass::HybridGiRequested() && !giNoReuse)
+    {
+        rtxdiConstants.giReservoirIndex = m_rtxdiResources.EnsureGIReservoirs(m_graphicsDevice.GetDevice());
+        rtxdiConstants.giHistoryValid = rtxdiConstants.giReservoirIndex != UINT_MAX && frame.historyValid &&
+            m_hybridGiReuseLastFrame ? 1u : 0u;
+    }
+
+    m_hybridGiReuseThisFrame = rtxdiConstants.giReservoirIndex != 0xFFFFFFFFu;
     rtxdiConstants.reuseInitialVisibility = !m_rtxdiReuseInitialVisibility ? 0u :
         m_rtxdiVerifyInitialVisibilityReuseForTesting ? 2u : 1u;
     rtxdiConstants.diagnosticCountersIndex = m_rtxdiDiagnosticCountersIndexForTesting;
+    // ReSTIR DI estimator update: the split direct pass's compact reuse surfaces. Without them the split pass stores none
+    // and reuses no history.
+    if(PathTraceReferencePass::SplitDirectPassRequested() && !hybridFrame)
+    {
+        rtxdiConstants.reuseSurfaceIndex = m_pathTraceReferencePass.EnsureReuseSurfaceRecord(m_graphicsDevice.GetDevice(),
+            m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue());
+
+        if(rtxdiConstants.reuseSurfaceIndex == UINT_MAX)
+        {
+            rtxdiConstants.historyValid = 0u;
+        }
+    }
     rtxdiConstants.neighborOffsetsIndex = m_rtxdiResources.GetNeighborOffsetsSRVIndex();
     // M4.3 ReGIR (experimental): this frame's presampled slots (their UAV, read by the DirectLighting/ReGIR permutation the
     // pass then selects), or none. Production permutations never read padding0.
     m_regirUsedLastFrameForTesting = m_pathTraceReferencePass.RecordedReGIR();
-    rtxdiConstants.padding0 = PrepareReGIRFrame(commandList, frameLighting, constants.cameraPosition);
-    m_pathTraceReferencePass.SelectReGIR(rtxdiConstants.padding0 != UINT_MAX);
+    // ReSTIR DI estimator update (2026-11-30, default; ENGINE_DI_DIRECT_WALK=0 restores the ReGIR slots): on ReGIR frames,
+    // ReSTIR PT's adaptive light walk over the surface's M4.1 cell list and the wide pool replaces the ReGIR slot draws in
+    // RTXDI's initial sampling (RtxdiApplicationBridge.hlsli). The slots' shared per-cell subsets showed as square patches
+    // on lit surfaces; the walk removes them, is unbiased and lowers the direct pass's cost on the NeonCity scenes. The
+    // presampling then writes only the header (REGIR_FLAG_HEADER_ONLY), and padding1 is the published light-sampling buffer,
+    // valid whenever PrepareReGIRFrame returns.
+    static const bool directWalk = []
+    {
+        const char* value = std::getenv("ENGINE_DI_DIRECT_WALK");
+        return !(value && std::string(value) == "0");
+    }();
+    // 2026-12-01: the walk no longer goes through ReGIR. Every direct pass compiles the local-light hook (no separate ReGIR
+    // permutation), and the walk runs above ReGIR's local-light threshold whenever this frame's light table is published:
+    // padding1 is that buffer, padding0 stays empty (no presampling). With ENGINE_DI_DIRECT_WALK=0 ReGIR presamples its
+    // slots into padding0 as before.
+    const bool walkFrame = directWalk &&
+        CountReGIRLocalLights(frameLighting.table) > m_regirSettings.localLightThreshold &&
+        SampledLightStructuresTrusted(m_lightSamplingReport.available, m_lightSamplingPublishedLightCount,
+            frameLighting.table.lightCount) &&
+        m_frameLightSamplingBufferIndex != 0 && m_frameLightSamplingBufferIndex != UINT_MAX;
+    rtxdiConstants.padding0 = directWalk ? UINT_MAX : PrepareReGIRFrame(commandList, frameLighting, constants.cameraPosition);
+    m_pathTraceReferencePass.SelectReGIR(false);
+    rtxdiConstants.padding1 = walkFrame ? m_frameLightSamplingBufferIndex : UINT_MAX;
     rtxdiConstants.motionIndex = m_gBuffer.GetMotion().GetSRVIndex();
 
     // Linear depth along each camera's forward axis (row 2 of a left-handed view, as Matrix4::LookAt builds it).
@@ -9804,6 +9905,9 @@ void Renderer::ApplySharcLightingDiscontinuities(const FrameLighting& lighting)
 
     m_sharcPreviousLighting = std::make_shared<FrameLighting>(lighting);
 }
+
+// ReSTIR PT frames' cap on each SHARC training deposit's luminance (see the training setup in the frame recording).
+static constexpr float SharcReSTIRPTDepositLimit = 0.3f;
 
 SharcCache::Constants Renderer::MakeNvidiaSharcConstants(const Vector3& cameraPosition,
     const PathTraceReferenceSettings& settings)
@@ -11066,8 +11170,11 @@ bool Renderer::RecordPathTraceReference(
         // M5.1: a configuration B frame records the ReSTIR DI primary's targets but neither split pass.
         const bool restirPtFrame = m_restirPtFrameThisFrame && primary == PathTracePrimary::RasterReSTIRDI;
         const bool splitReSTIRDI = primary == PathTracePrimary::RasterReSTIRDI && !restirPtFrame;
+        // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): a ReSTIR PT frame records the RTXDI
+        // direct pass (direct radiance only) before its kernels, which add it as x1's direct light.
+        const bool hybridDirect = restirPtFrame && PathTraceReferencePass::HybridDirectRequested();
 
-        if(splitReSTIRDI)
+        if(splitReSTIRDI || hybridDirect)
         {
             constants.splitDirectRadianceIndex = m_pathTraceReferencePass.EnsureSplitDirectRadiance(
                 m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, settings.samplesPerFrame,
@@ -11076,6 +11183,33 @@ bool Renderer::RecordPathTraceReference(
             if(constants.splitDirectRadianceIndex == UINT_MAX)
             {
                 return false;
+            }
+
+            // ReSTIR GI for the hybrid (step 1): the GI samples the ReSTIR PT kernels write.
+            if(hybridDirect && PathTraceReferencePass::HybridGiRequested())
+            {
+                constants.hybridGiSampleIndex = m_pathTraceReferencePass.EnsureHybridGiSamples(m_graphicsDevice.GetDevice(),
+                    m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
+                    m_commandContext.GetCompletedFenceValue());
+
+                if(constants.hybridGiSampleIndex == UINT_MAX)
+                {
+                    return false;
+                }
+            }
+
+            // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record, in the PSR libraries'
+            // psrRecordIndex word (G-buffer PSR has no PSR.1 records).
+            if(splitReSTIRDI && m_psrGBufferConstantsAddress != 0 && PathTraceReferencePass::SplitDirectPassRequested())
+            {
+                constants.psrRecordIndex = m_pathTraceReferencePass.EnsurePsrResolveRecord(m_graphicsDevice.GetDevice(),
+                    m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
+                    m_commandContext.GetCompletedFenceValue());
+
+                if(constants.psrRecordIndex == UINT_MAX)
+                {
+                    return false;
+                }
             }
         }
 
@@ -11092,7 +11226,7 @@ bool Renderer::RecordPathTraceReference(
 
             // Startup work (4.1): a ReSTIR PT frame writes the extraction outputs from its own kernels; it needs them, not the
             // extraction pipelines.
-            if(restirPtFrame)
+            if(restirPtFrame && !hybridDirect)
             {
                 extract = m_pathTraceReferencePass.EnsureSignalExtractionTargets(m_graphicsDevice.GetDevice(),
                     m_resourceDescriptorHeap);
@@ -11104,7 +11238,7 @@ bool Renderer::RecordPathTraceReference(
                     m_resourceDescriptorHeap, primary, extractionFailure);
             }
 
-            if(extract && splitReSTIRDI)
+            if(extract && (splitReSTIRDI || hybridDirect))
             {
                 constants.splitDirectDiffuseIndex = m_pathTraceReferencePass.EnsureSplitDirectDiffuse(
                     m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, settings.samplesPerFrame,
@@ -11269,12 +11403,33 @@ bool Renderer::RecordPathTraceReference(
 
         // RTXPT.3: the ReSTIR DI variant's RTXDI constants and reservoir buffer.
         D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress = 0;
-        const bool usesRtxdi = primary == PathTracePrimary::RasterReSTIRDI && !restirPtFrame;
+        const bool usesRtxdi = primary == PathTracePrimary::RasterReSTIRDI && (!restirPtFrame || hybridDirect);
+
+        // Hybrid: the ReSTIR PT mode's activation creates no RTXDI resources (creation only, safe while recording).
+        if(hybridDirect)
+        {
+            EnsureRtxdiResources();
+        }
+
+        // DIUPD temporary diagnostic (hybrid noise): RTXDI's history decision on hybrid frames, about once a second.
+        const auto logHybridHistory = [&]()
+        {
+            static std::uint32_t hybridFrames = 0u;
+
+            if(hybridDirect && (hybridFrames++ % 60u) == 0u)
+            {
+                Log::Info("DIUPD hybrid RTXDI history decision " +
+                    std::to_string(static_cast<int>(m_rtxdiResources.LastHistoryDecision())) + " used " +
+                    std::to_string(m_rtxdiResources.LastFrameUsedHistory() ? 1 : 0));
+            }
+        };
 
         if(usesRtxdi && !PrepareRtxdiFrame(commandList, frameLighting, constants, view, rtxdiConstantsAddress))
         {
             return false;
         }
+
+        logHybridHistory();
 
         // The motion vectors are read by the ReSTIR DI variant's reprojection.
         if(usesRtxdi)
@@ -11300,6 +11455,24 @@ bool Renderer::RecordPathTraceReference(
             if(restirPtFrame)
             {
                 sharcConstants.flags |= SharcCache::FlagUnclampedDeposits;
+
+                // Except the rare extreme deposit (2026-12-02, Josh's decision): one very bright training sample (a vertex
+                // a few centimetres from a point light) raised a cache cell for several frames, so every path ending in that
+                // cell brightened together (square blotches in grazing glossy reflections at depth 3). Each deposit's
+                // luminance is capped at SharcReSTIRPTDepositLimit (absolute, in render units; ordinary deposits in the
+                // test scenes are 0.001-0.01). 0.3 is the mildest cap that kept the bedroom headboard clean (Josh's visual
+                // check; 0.1 cost the bedroom 1.95% of its light). ENGINE_SHARC_DEPOSIT_LIMIT=<luminance> overrides it, 0
+                // turns it off.
+                static const float depositLimit = []
+                {
+                    const char* value = std::getenv("ENGINE_SHARC_DEPOSIT_LIMIT");
+                    return value && *value ? static_cast<float>(std::atof(value)) : SharcReSTIRPTDepositLimit;
+                }();
+
+                if(sharcConstants.depositLuminanceLimit <= 0.0f)
+                {
+                    sharcConstants.depositLuminanceLimit = depositLimit;
+                }
             }
 
             PathTraceRadianceCacheLibrary renderLibrary = SharcRenderLibrary(extract, splitReSTIRDI, rawExtraction);
@@ -11373,8 +11546,47 @@ bool Renderer::RecordPathTraceReference(
 
         if(restirPtFrame)
         {
+            // Hybrid: the RTXDI direct pass (non-PSR: ReSTIR PT frames replace primaries only in RR's guides), then the
+            // kernels, which read its direct radiance. Without it the frame records nothing (the kernels would read stale
+            // direct light).
+            if(hybridDirect)
+            {
+                m_pathTraceReferencePass.ExecuteReSTIRDISplit(m_commandContext.GetRayTracingCommandList(),
+                    m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress,
+                    sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight, rtxdiConstantsAddress, extract, 0,
+                    PathTraceRadianceCacheLibrary::RenderSplitIndirect, rawExtraction, 0, 0, true);
+
+                if(!m_pathTraceReferencePass.WroteSplitDirectRadiance())
+                {
+                    static bool logged = false;
+
+                    if(!logged)
+                    {
+                        logged = true;
+                        Log::Warning("ReSTIR PT hybrid: the RTXDI direct pass could not record; the frame is skipped.");
+                    }
+
+                    return false;
+                }
+            }
+
             RecordReSTIRPTFrame(commandList, frameIndex, constantsAddress, sceneLightConstantsAddress, frameLighting,
                 settings, view, projection, extract, rawExtraction);
+
+            // ReSTIR GI for the hybrid (step 1): shade the GI samples the kernels wrote (they left them out of their sums).
+            if(hybridDirect && PathTraceReferencePass::HybridGiRequested() &&
+                !m_pathTraceReferencePass.ExecuteHybridGiShade(m_commandContext.GetRayTracingCommandList(),
+                    m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
+                    m_sceneHeight, rtxdiConstantsAddress, extract, m_hybridGiReuseThisFrame))
+            {
+                static bool logged = false;
+
+                if(!logged)
+                {
+                    logged = true;
+                    Log::Warning("Hybrid GI: the GI shading pass could not record; the diffuse first bounce is missing.");
+                }
+            }
         }
         else if(splitReSTIRDI)
         {
@@ -14388,6 +14600,13 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
     mode |= (std::min)(m_sampledNeeSettings.targetTemper, 2u) << 9;
     mode |= sampledTraining ? 1u << 11 : 0u;
     mode |= (std::min)(m_sampledNeeSettings.trainingClampPolicy, 2u) << 12;
+    // ReSTIR DI estimator update: the proposal and per-vertex K apply to ReSTIR DI (and classic) frames only; ReSTIR PT's
+    // SHARC training keeps the M4.2 fixed allocation, so ReSTIR PT renders exactly as before.
+    if(!m_restirPtFrameThisFrame)
+    {
+        mode |= (std::min)(m_sampledNeeSettings.proposal, 3u) << 14;
+        mode |= m_sampledNeeSettings.vertexCandidates ? 1u << 16 : 0u;
+    }
     constants.padding[0] = sampled || sampledTraining ? m_frameLightSamplingBufferIndex : 0u;
     constants.padding[1] = mode;
 
@@ -17567,6 +17786,9 @@ bool Renderer::RecordRenderFrame(
     m_nrdHybridDispatchedThisFrame = false;
     m_rtxdiResources.CommitFrame();
     m_restirPtPass.CommitFrame();
+    // ReSTIR GI for the hybrid: the committed frame recorded the GI reuse passes (the next frame may read their history).
+    m_hybridGiReuseLastFrame = m_hybridGiReuseThisFrame;
+    m_hybridGiReuseThisFrame = false;
 
     // The committed ReSTIR PT frame's lighting: the next frame's discontinuities are measured against it.
     if(m_restirPtPendingLighting)

@@ -525,6 +525,123 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RTPERF_KEEP_REGIR_SLOTS=1");
     }
 
+    // ReSTIR DI estimator update, measurement 2 (test only): ReSTIR PT without x1's direct lighting.
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_NO_X1_DIRECT"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_NO_X1_DIRECT=1");
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): uniform fresh-sample display probability in stage 3.
+    static const std::wstring freshShow = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_FRESH");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_FRESH_SHOW=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!freshShow.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(freshShow.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): the split reuse stage's bias correction mode (0, 1 or 3).
+    static const std::wstring biasMode = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_BIAS");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_BIAS=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!biasMode.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(biasMode.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): RTXDI's DI boiling filter at this strength in the split reuse stage.
+    static const std::wstring boilingStrength = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_BOILING");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_BOILING_FILTER=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!boilingStrength.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(boilingStrength.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): the direct pass with RTXDI's full OpenPBR target.
+    if(const char* fullTarget = DevelopmentSwitch("ENGINE_DIUPD_FULL_TARGET"); fullTarget && std::string(fullTarget) == "1" &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTXDI_DIUPD_FULL_TARGET=1");
+    }
+
+    // DIUPD temporary GI variants: ENGINE_DIUPD_GI_BOILING=<strength> (1e-6f = off), ENGINE_DIUPD_GI_SPATIAL=0.
+    if(std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        if(const char* giBoiling = DevelopmentSwitch("ENGINE_DIUPD_GI_BOILING"); giBoiling && *giBoiling)
+        {
+            // The arguments hold pointers: the define lives for the process (the switch is read once).
+            static const std::wstring boilingDefine = L"RTXDI_HYBRID_GI_BOILING=" +
+                std::filesystem::path(giBoiling).wstring();
+            arguments.push_back(L"-D");
+            arguments.push_back(boilingDefine.c_str());
+        }
+
+        if(const char* giSpatial = DevelopmentSwitch("ENGINE_DIUPD_GI_SPATIAL"); giSpatial && std::string(giSpatial) == "0")
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RTXDI_HYBRID_GI_SPATIAL=0");
+        }
+    }
+
+    // DIUPD temporary firefly probe (ENGINE_DIUPD_FIREFLY_PROBE=1): the ReSTIR PT kernels write each pixel's brightest
+    // candidate and its class instead of the image.
+    if(const char* fireflyProbe = DevelopmentSwitch("ENGINE_DIUPD_FIREFLY_PROBE"); fireflyProbe && std::string(fireflyProbe) == "1")
+    {
+        if(std::filesystem::path(description.path).generic_string().find("ReSTIRPT/") != std::string::npos)
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RESTIR_PT_FIREFLY_PROBE=1");
+        }
+    }
+
+    // DIUPD temporary GI probe (ENGINE_DIUPD_GI_PROBE=1): the kernels record what they removed, stage 7 compares.
+    if(const char* giProbe = DevelopmentSwitch("ENGINE_DIUPD_GI_PROBE"); giProbe && std::string(giProbe) == "1")
+    {
+        const std::string shaderPath = std::filesystem::path(description.path).generic_string();
+
+        if(shaderPath.find("DirectLighting/") != std::string::npos || shaderPath.find("ReSTIRPT/") != std::string::npos)
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RTXDI_GI_PROBE=1");
+        }
+    }
+
+    // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1): the ReSTIR PT kernels write GI samples.
+    if(UsesRtperfSwitch(description.path, "ENGINE_RESTIR_PT_HYBRID_GI"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_HYBRID_GI=1");
+    }
+
+    // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): the ReSTIR PT kernels without x1's direct
+    // light, which the RTXDI direct pass supplies (PathTraceReferencePass::HybridDirectRequested).
+    if(UsesRtperfSwitch(description.path, "ENGINE_RESTIR_PT_HYBRID"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_HYBRID_DIRECT=1");
+    }
+
     if(UsesEnvironmentDiagnostics(description.path))
     {
         arguments.push_back(L"-D");
@@ -812,6 +929,123 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RTPERF_KEEP_REGIR_SLOTS=1");
+    }
+
+    // ReSTIR DI estimator update, measurement 2 (test only): ReSTIR PT without x1's direct lighting.
+    if(UsesRtperfSwitch(description.path, "ENGINE_RTPERF_NO_X1_DIRECT"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTPERF_NO_X1_DIRECT=1");
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): uniform fresh-sample display probability in stage 3.
+    static const std::wstring freshShow = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_FRESH");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_FRESH_SHOW=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!freshShow.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(freshShow.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): the split reuse stage's bias correction mode (0, 1 or 3).
+    static const std::wstring biasMode = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_BIAS");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_BIAS=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!biasMode.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(biasMode.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): RTXDI's DI boiling filter at this strength in the split reuse stage.
+    static const std::wstring boilingStrength = []
+    {
+        const char* value = DevelopmentSwitch("ENGINE_DIUPD_BOILING");
+        return value && *value ? std::wstring(L"RTXDI_DIUPD_BOILING_FILTER=") + std::wstring(value, value + std::strlen(value)) :
+            std::wstring();
+    }();
+
+    if(!boilingStrength.empty() &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(boilingStrength.c_str());
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): the direct pass with RTXDI's full OpenPBR target.
+    if(const char* fullTarget = DevelopmentSwitch("ENGINE_DIUPD_FULL_TARGET"); fullTarget && std::string(fullTarget) == "1" &&
+        std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RTXDI_DIUPD_FULL_TARGET=1");
+    }
+
+    // DIUPD temporary GI variants: ENGINE_DIUPD_GI_BOILING=<strength> (1e-6f = off), ENGINE_DIUPD_GI_SPATIAL=0.
+    if(std::filesystem::path(description.path).generic_string().find("DirectLighting/") != std::string::npos)
+    {
+        if(const char* giBoiling = DevelopmentSwitch("ENGINE_DIUPD_GI_BOILING"); giBoiling && *giBoiling)
+        {
+            // The arguments hold pointers: the define lives for the process (the switch is read once).
+            static const std::wstring boilingDefine = L"RTXDI_HYBRID_GI_BOILING=" +
+                std::filesystem::path(giBoiling).wstring();
+            arguments.push_back(L"-D");
+            arguments.push_back(boilingDefine.c_str());
+        }
+
+        if(const char* giSpatial = DevelopmentSwitch("ENGINE_DIUPD_GI_SPATIAL"); giSpatial && std::string(giSpatial) == "0")
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RTXDI_HYBRID_GI_SPATIAL=0");
+        }
+    }
+
+    // DIUPD temporary firefly probe (ENGINE_DIUPD_FIREFLY_PROBE=1): the ReSTIR PT kernels write each pixel's brightest
+    // candidate and its class instead of the image.
+    if(const char* fireflyProbe = DevelopmentSwitch("ENGINE_DIUPD_FIREFLY_PROBE"); fireflyProbe && std::string(fireflyProbe) == "1")
+    {
+        if(std::filesystem::path(description.path).generic_string().find("ReSTIRPT/") != std::string::npos)
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RESTIR_PT_FIREFLY_PROBE=1");
+        }
+    }
+
+    // DIUPD temporary GI probe (ENGINE_DIUPD_GI_PROBE=1): the kernels record what they removed, stage 7 compares.
+    if(const char* giProbe = DevelopmentSwitch("ENGINE_DIUPD_GI_PROBE"); giProbe && std::string(giProbe) == "1")
+    {
+        const std::string shaderPath = std::filesystem::path(description.path).generic_string();
+
+        if(shaderPath.find("DirectLighting/") != std::string::npos || shaderPath.find("ReSTIRPT/") != std::string::npos)
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"RTXDI_GI_PROBE=1");
+        }
+    }
+
+    // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1): the ReSTIR PT kernels write GI samples.
+    if(UsesRtperfSwitch(description.path, "ENGINE_RESTIR_PT_HYBRID_GI"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_HYBRID_GI=1");
+    }
+
+    // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): the ReSTIR PT kernels without x1's direct
+    // light, which the RTXDI direct pass supplies (PathTraceReferencePass::HybridDirectRequested).
+    if(UsesRtperfSwitch(description.path, "ENGINE_RESTIR_PT_HYBRID"))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RESTIR_PT_HYBRID_DIRECT=1");
     }
 
     if(UsesEnvironmentDiagnostics(description.path))

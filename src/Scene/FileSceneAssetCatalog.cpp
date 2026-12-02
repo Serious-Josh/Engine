@@ -775,6 +775,7 @@ bool FileSceneAssetCatalog::Initialize(
     description.vertexShader = vertexShader;
     description.pixelShader = pixelShader;
     description.vertexLayout = &m_vertexLayout;
+    description.sampler = MaterialSamplerDescription();
 
     description.renderTargets.count = 5;
     description.renderTargets.formats[0] =

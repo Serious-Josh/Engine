@@ -1227,6 +1227,33 @@ RestirPtCandidate RestirPtWithReconnection(RestirPtCandidate candidate, RestirPt
     return candidate;
 }
 
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+// DIUPD temporary firefly probe (ENGINE_DIUPD_FIREFLY_PROBE=1): this pixel's brightest weighted candidate this frame and
+// its class: endClass | x1 lobe << 3 | x2 lobe << 5 | light-traced << 7 | quantized bounce MIS weight (0-15) << 8 |
+// light index (4095 = none) << 12; and, for an x2 table-light NEE, the distance from x2 to the light.
+static float g_restirPtFireflyMax = 0.0f;
+static uint g_restirPtFireflyCode = 0u;
+static float g_restirPtFireflyDistance = -1.0f;
+static bool g_restirPtFireflyLightTraced = false;
+static uint g_restirPtFireflyPendingLight = 4095u;
+static float g_restirPtFireflyPendingDistance = -1.0f;
+static float g_restirPtFireflyPendingMis = 1.0f;
+#endif
+
+#if defined(RESTIR_PT_HYBRID_GI)
+// ReSTIR GI for the hybrid, step 1 (ENGINE_RESTIR_PT_HYBRID_GI=1; Documentation/Handoff/ReSTIR_GI_Hybrid_Design.md): the
+// current tree's GI sample. While x1's continuation took the broad (diffuse) lobe and hit x2, every candidate streamed is
+// that path's bounce light through x1's sampled lobe (x1's own NEE, its escape and the light-traced bounce come before).
+static bool g_restirPtGiCollect = false;
+static bool g_restirPtGiValid = false;
+static float3 g_restirPtGiSum = float3(0.0f, 0.0f, 0.0f);
+static float3 g_restirPtGiDiffuseSum = float3(0.0f, 0.0f, 0.0f);
+static float3 g_restirPtGiLobeWeight = float3(0.0f, 0.0f, 0.0f);
+static float g_restirPtGiPdf = 0.0f;
+static float3 g_restirPtGiPosition = float3(0.0f, 0.0f, 0.0f);
+static float3 g_restirPtGiNormal = float3(0.0f, 0.0f, 1.0f);
+#endif
+
 RestirPtStream RestirPtEmptyStream()
 {
     RestirPtStream stream;
@@ -1274,8 +1301,29 @@ void RestirPtStreamCandidate(inout RestirPtStream stream, RestirPtCandidate cand
     }
 
     const float candidateWeight = candidate.sourceWeight / candidate.survival;
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+    const float probeLuminance = target * candidateWeight;
+
+    if(probeLuminance > g_restirPtFireflyMax)
+    {
+        g_restirPtFireflyMax = probeLuminance;
+        g_restirPtFireflyCode = min(candidate.endClass, 7u) | ((candidate.lobes & 15u) << 3u) |
+            (g_restirPtFireflyLightTraced ? 128u : 0u) |
+            (uint(saturate(g_restirPtFireflyPendingMis) * 15.0f + 0.5f) << 8u) |
+            (min(g_restirPtFireflyPendingLight, 4095u) << 12u);
+        g_restirPtFireflyDistance = g_restirPtFireflyPendingDistance;
+    }
+#endif
     stream.sum += candidate.contribution * candidateWeight;
     stream.diffuseSum += candidate.diffuse * candidateWeight;
+
+#if defined(RESTIR_PT_HYBRID_GI)
+    if(g_restirPtGiCollect)
+    {
+        g_restirPtGiSum += candidate.contribution * candidateWeight;
+        g_restirPtGiDiffuseSum += candidate.diffuse * candidateWeight;
+    }
+#endif
 
     // Direct-reservoir mode: bounce light is this frame's fresh sum (each candidate already MIS-weighted, so the sum is the
     // path tracer's unbiased estimate of it); only direct candidates compete for the reservoir.
@@ -1285,6 +1333,12 @@ void RestirPtStreamCandidate(inout RestirPtStream stream, RestirPtCandidate cand
         stream.bounceDiffuseSum += candidate.diffuse * candidateWeight;
         return;
     }
+
+#if defined(RESTIR_PT_HYBRID_DIRECT)
+    // Hybrid: nothing reuses a path, so no candidate is selected (every candidate is summed above; the kernel forms the
+    // image from the sum). Compiling the selection out lets the compiler drop the reconnection data only it reads.
+    return;
+#endif
 
     const float weight = target * candidateWeight;
     stream.weightSum += weight;
@@ -2093,6 +2147,37 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     const bool listVertex = (listMode & RESTIR_PT_LIST_X1_ONLY) == 0u || samplingVertex == 1u;
     const bool listsAvailable = restirPtLightSamplingIndex != 0xFFFFFFFFu && restirPtRegirLightsIndex != 0xFFFFFFFFu &&
         listSampling.valid != 0u && listSampling.tableLightCount == sceneLightCount;
+
+#if defined(RTPERF_NO_X1_DIRECT) || defined(RESTIR_PT_HYBRID_DIRECT)
+    // ReSTIR DI estimator update, measurement 2 and the hybrid (RESTIR_PT_HYBRID_DIRECT) (test only, ENGINE_RTPERF_NO_X1_DIRECT=1): x1's direct lighting removed (no
+    // cheap-target sampling, evaluations or shadow ray; the image loses x1's NEE), keeping only the light-traced bounce's
+    // light pick, which the x1 walk otherwise makes on the way (RestirPtBounceSelect over the whole list).
+    if(vertex == 1u)
+    {
+#if defined(RESTIR_PT_LIGHT_BOUNCE_ACTIVE)
+        if(g_restirPtBounce.enabled && listsAvailable)
+        {
+            const LightSamplingPools bouncePools = LightSamplingPoolsAt(listSampling, position);
+            ByteAddressBuffer bounceStructures = LightSamplingBuffer(listSampling);
+            const uint bounceNominal = bouncePools.cell.nominalCount;
+            const uint bounceMembers = bounceNominal + bouncePools.wideCount;
+
+            [loop]
+            for(uint member = 0u; member < bounceMembers; ++member)
+            {
+                const uint light = member < bounceNominal ?
+                    bounceStructures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset +
+                    (bouncePools.cell.offset + member) * 4u) :
+                    bounceStructures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - bounceNominal) *
+                    16u + 12u);
+                RestirPtBounceSelect(RestirPtBounceLightWeight(SceneLightLoad(sceneLightBufferIndex, light), position,
+                    surface.geometricNormal), light);
+            }
+        }
+#endif
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+#endif
 
     // Deeper vertices never draw ReGIR slots: the light tiles unless the uniform list draw below takes over.
     if(listSampler && !listVertex)
@@ -3666,6 +3751,12 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     result.wouldClamp = 0u;
     g_restirPtZeroBits = 0u;
     g_restirPtPixel = pixel;
+#if defined(RESTIR_PT_HYBRID_GI)
+    g_restirPtGiCollect = false;
+    g_restirPtGiValid = false;
+    g_restirPtGiSum = float3(0.0f, 0.0f, 0.0f);
+    g_restirPtGiDiffuseSum = float3(0.0f, 0.0f, 0.0f);
+#endif
 
     if(firstVertex.state == 0)
     {
@@ -3713,6 +3804,15 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     [loop]
     for(uint vertex = 1u; vertex <= maxPathDepth; ++vertex)
     {
+#if defined(RESTIR_PT_HYBRID_GI)
+        // x2 of a GI path: the secondary surface the GI sample stores.
+        if(vertex == 2u && g_restirPtGiCollect)
+        {
+            g_restirPtGiPosition = position;
+            g_restirPtGiNormal = surface.geometricNormal;
+            g_restirPtGiValid = true;
+        }
+#endif
         const bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
 
         if(RESTIR_PT_COUNTERS_COMPILED && vertex <= 3u)
@@ -3760,8 +3860,12 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             // share inside x2's RIS target instead measured no gain: raw noise -0.2%.)
             if(vertex == 2u)
             {
-                contribution *= RestirPtBounceMisWeight(position, surface.geometricNormal, lightIndex, sampling,
+                const float bounceMis = RestirPtBounceMisWeight(position, surface.geometricNormal, lightIndex, sampling,
                     samplingValid);
+                contribution *= bounceMis;
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+                g_restirPtFireflyPendingMis = bounceMis;
+#endif
             }
 #endif
 
@@ -3774,9 +3878,22 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                 environmentSelected ? RESTIR_PT_LIGHT_ENVIRONMENT : RESTIR_PT_LIGHT_ANALYTIC, environmentSelected ? 0u :
                 lightIndex, reconnectionSurface), prefix.lobes);
             tableCandidate.sourceWeight = sourceWeight;
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+            if(vertex == 2u && !environmentSelected && lightIndex < sceneLightCount)
+            {
+                g_restirPtFireflyPendingLight = lightIndex;
+                g_restirPtFireflyPendingDistance = length(SceneLightLoad(sceneLightBufferIndex, lightIndex).position -
+                    position);
+            }
+#endif
             RestirPtStreamCandidate(result.stream, tableCandidate,
                 RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM));
             vertexNee += throughput * contribution * sourceWeight;
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+            g_restirPtFireflyPendingLight = 4095u;
+            g_restirPtFireflyPendingDistance = -1.0f;
+            g_restirPtFireflyPendingMis = 1.0f;
+#endif
 
 #if defined(RESTIR_PT_LIGHT_BOUNCE_ACTIVE)
             // Wall boiling: technique B's sample of x1 -> x2 -> light (the light was selected by the x1 walk above). A
@@ -3790,12 +3907,24 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
                 if(any(bounce > 0.0f))
                 {
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+                    g_restirPtFireflyLightTraced = true;
+#endif
                     RestirPtStreamCandidate(result.stream, RestirPtMakeCandidate(bounce, bounceDiffuse, 1.0f, 3u,
                         RESTIR_PT_END_TABLE, bounceLight), 0.0f);
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+                    g_restirPtFireflyLightTraced = false;
+#endif
                 }
             }
 #endif
 
+#if defined(RESTIR_PT_HYBRID_DIRECT)
+            // Hybrid (ENGINE_RESTIR_PT_HYBRID=1): the RTXDI direct pass estimates all of x1's direct light, so x1 samples
+            // no directional table light, sun or environment here (the table lights' NEE above returned nothing at x1).
+            if(!primary)
+#endif
+            {
             // Directional table lights: enumerated, each its own delta sample and domain.
             const uint directionalCount = samplingValid ? min(sampling.directionalCount, 8u) : 0u;
 
@@ -3888,6 +4017,8 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                 vertexNee += throughput * contribution / environmentProbability;
             }
 #endif
+
+            }
 
             if(vertex >= 2u && PathTraceLuminance(vertexNee / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
             {
@@ -4044,6 +4175,21 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                     lobeSample.pdfAll);
             }
 
+#if defined(RESTIR_PT_HYBRID_DIRECT)
+            // Hybrid: a non-delta continuation leaving x1 that escapes is x1's direct light, which the RTXDI direct pass
+            // estimated (the sun and the table lights through the non-delta lobes). Only the HDRI's BSDF-sampled share
+            // remains, power-heuristic weighted against that pass's HDRI light sample, exactly as ReSTIR DI's indirect pass
+            // adds it (PathTraceMissEnvironmentRadiance). A delta continuation keeps its full radiance.
+            if(primary && lobeSample.lobe != RESTIR_PT_LOBE_DELTA)
+            {
+#if RTXDI_ENVIRONMENT_STRATEGY == RTXDI_ENVIRONMENT_STRATEGY_SEPARATE_MIS
+                radiance = PathTraceMissEnvironmentRadiance(lobeSample.direction, lobeSample.pdfAll);
+#else
+                radiance = float3(0.0f, 0.0f, 0.0f);
+#endif
+            }
+#endif
+
             const float3 contribution = nextThroughput * radiance;
             const float3 diffuse = primary ? throughput * lobeSample.diffuseWeight * radiance : contribution * diffuseShare;
             RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution, diffuse,
@@ -4058,6 +4204,21 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
             break;
         }
+
+#if defined(RESTIR_PT_HYBRID_GI)
+        // x1's continuation took the broad lobe and hit x2: collect the path's bounce light for the GI sample (its lobe
+        // weight and lobe density at x1, as RestirPtSampleLobe computed them).
+        // Grazing bounces (cosine at x1 below 1e-3) stay in this kernel's sum: dividing by their tiny lobe weight would
+        // amplify any reconstruction difference in the GI pass.
+        if(primary && lobeSample.lobe == RESTIR_PT_LOBE_COSINE && !reliefBlocked &&
+            dot(surface.normal, lobeSample.direction) > 1.0e-3f)
+        {
+            g_restirPtGiCollect = true;
+            g_restirPtGiLobeWeight = lobeSample.weight;
+            g_restirPtGiPdf = RestirPtLobeProbability(surface, lobeSample.lobe) *
+                RestirPtLobePdf(surface, lobeSample.lobe, lobeSample.direction);
+        }
+#endif
 
 #if defined(RESTIR_PT_SHARC)
         // SHARC: x2's continuation hit x3 (surface is still x2 here). Every path ends at x3: as the cache candidate where
@@ -6786,6 +6947,8 @@ bool RestirPtPrimaryLayered(uint2 pixel)
 void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
 {
     uint2 pixel = thread.xy;
+    // Light radius plan: the points sampled on sphere lights, per pixel and frame.
+    PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);
     const bool split = restirPtSplitFlags != 0u && restirPtSplitListIndex != 0xFFFFFFFFu;
     const uint splitParity = restirPtFrameIndex & 1u;
 #if OPENPBR_LAYERED_LOBES
@@ -6859,7 +7022,12 @@ void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
     RestirPtCount(RESTIR_PT_COUNTER_LAYERED + 7u, split && active ? 1u : 0u);
 #endif
     const bool extract = (restirPtFlags & RESTIR_PT_FLAG_EXTRACT) != 0u;
+#if defined(RESTIR_PT_HYBRID_DIRECT)
+    // Hybrid: no reservoirs (no reuse); every candidate path is accumulated (the renderer clears the reservoir setting too).
+    const bool reservoirMode = false;
+#else
     const bool reservoirMode = (restirPtFlags & RESTIR_PT_FLAG_RESERVOIR) != 0u;
+#endif
     // Direct-reservoir mode: a later pass (temporal or resample) forms the image from the reused direct reservoir and adds
     // the bounce sum this kernel leaves in the extraction textures.
     const bool directReservoir = reservoirMode && extract && (restirPtFlags & RESTIR_PT_FLAG_DIRECT_RESERVOIR) != 0u;
@@ -7220,8 +7388,64 @@ void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
                 ++rejectedSamples;
             }
 
+#if defined(RESTIR_PT_HYBRID_GI)
+            // GI step 1: the diffuse first bounce leaves this sum and becomes the pixel's GI sample (planes 0 x2, 1 its
+            // normal, 2 the radiance leaving x2 toward x1, 3 (lobe density at x1, valid)); the GI shading pass (direct
+            // library stage 7) shades it after this kernel. One sample per frame only.
+            if(sampleOffset == 0u && hybridGiSampleIndex != 0xFFFFFFFFu)
+            {
+                RWByteAddressBuffer giSamples = ResourceDescriptorHeap[hybridGiSampleIndex];
+                const bool giStored = g_restirPtGiValid && samplesPerFrame == 1u && firstVertex.state > 0 &&
+                    g_restirPtGiPdf > 0.0f && isfinite(g_restirPtGiPdf) && all(isfinite(g_restirPtGiSum)) &&
+                    all(isfinite(g_restirPtGiDiffuseSum));
+
+                if(giStored)
+                {
+                    radiance = max(radiance - g_restirPtGiSum, 0.0f);
+                    diffuse = max(diffuse - g_restirPtGiDiffuseSum, 0.0f);
+                    const float3 giRadiance = select(g_restirPtGiLobeWeight > 0.0f,
+                        g_restirPtGiSum / max(g_restirPtGiLobeWeight, 1.0e-30f), 0.0f);
+                    giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), asuint(g_restirPtGiPosition));
+                    giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 1u), asuint(g_restirPtGiNormal));
+                    giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 2u), asuint(giRadiance));
+#if defined(RTXDI_GI_PROBE)
+                    // DIUPD temporary GI probe (ENGINE_DIUPD_GI_PROBE=1): what this kernel removed and its lobe weight.
+                    giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 4u), asuint(g_restirPtGiSum));
+                    giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 5u), asuint(g_restirPtGiLobeWeight));
+#endif
+                }
+
+                giSamples.Store3(PathTraceSplitDirectRadianceAddress(pixel, 3u),
+                    uint3(asuint(giStored ? g_restirPtGiPdf : 0.0f), giStored ? 1u : 0u, 0u));
+            }
+#endif
+
             sampleSum += radiance;
             diffuseSum += all(isfinite(diffuse)) ? min(max(diffuse, 0.0f), radiance) : float3(0.0f, 0.0f, 0.0f);
+
+#if defined(RESTIR_PT_HYBRID_DIRECT)
+            // Hybrid: x1's direct light, the RTXDI direct pass's estimate for this sample (and, with extraction, its diffuse
+            // part), recorded just before this kernel (PathTraceReferencePass::ExecuteReSTIRDISplit, direct only).
+            if(firstVertex.state > 0)
+            {
+                RWByteAddressBuffer hybridDirect = ResourceDescriptorHeap[splitDirectRadianceIndex];
+                const uint hybridAddress = PathTraceSplitDirectRadianceAddress(pixel, sampleOffset);
+                const float3 direct = asfloat(hybridDirect.Load3(hybridAddress));
+
+                if(all(isfinite(direct)) && all(direct >= 0.0f))
+                {
+                    sampleSum += direct;
+
+                    if(extract)
+                    {
+                        RWByteAddressBuffer hybridDirectDiffuse = ResourceDescriptorHeap[splitDirectDiffuseIndex];
+                        const float3 directDiffuse = asfloat(hybridDirectDiffuse.Load3(hybridAddress));
+                        diffuseSum += all(isfinite(directDiffuse)) ? min(max(directDiffuse, 0.0f), direct) :
+                            float3(0.0f, 0.0f, 0.0f);
+                    }
+                }
+            }
+#endif
 
             if(firstVertex.state > 0 && tree.primaryHitDistance >= 0.0f)
             {
@@ -7268,6 +7492,17 @@ void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
         {
             outputTexture[pixel] = float4(RestirPtDebugColor(selectedLength), 1.0f);
         }
+
+#if defined(RESTIR_PT_FIREFLY_PROBE)
+        // DIUPD temporary firefly probe: (this frame's luminance, the brightest candidate's x2-to-light distance or -1,
+        // its class), not accumulated, so a capture holds the last frame.
+        {
+            const float frameLuminance = PathTraceLuminance(sampleSum) / float(max(samplesPerFrame, 1u));
+            const float4 probe = float4(frameLuminance, g_restirPtFireflyDistance, float(g_restirPtFireflyCode), 1.0f);
+            accumulationTexture[pixel] = probe;
+            outputTexture[pixel] = probe;
+        }
+#endif
 
         // Direct-reservoir mode with a later image pass: the output texture (which that pass overwrites) carries this
         // frame's fresh direct estimate to the resample pass's firefly replacement. Debug views 1 and 2 keep their output.

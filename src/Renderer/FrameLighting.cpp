@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -70,6 +71,15 @@ namespace
         record.radiance[2] = radiance.z;
         record.cosOuterCone = cosOuter;
         record.cosInnerCone = cosInner;
+        // Light radius plan: the emitting sphere's radius (padding[1]; GPULight::padding[0] is the moon flag of Directionals).
+        // ENGINE_LIGHT_SOURCE_RADIUS=<m> (test switch) overrides every Point and Spot light's radius (0: point lights).
+        static const float radiusOverride = []
+        {
+            const char* value = std::getenv("ENGINE_LIGHT_SOURCE_RADIUS");
+            return value && *value ? static_cast<float>(std::atof(value)) : -1.0f;
+        }();
+        record.padding[1] = light.type == LightType::Directional ? 0.0f :
+            radiusOverride >= 0.0f ? radiusOverride : light.sourceRadius;
         return true;
     }
 

@@ -143,10 +143,64 @@ float3 RtxdiBridgeSampleContribution(RAB_LightSample lightSample, RAB_Surface su
     return RtxdiBridgeSampleContributionLobes(lightSample, surface, diffuseContribution);
 }
 
+#ifdef RTXDI_BRIDGE_CHEAP_TARGET
+// ReSTIR DI estimator update (default in the direct pass since 2026-12-01, PathTraceReference.hlsl defines it): RTXDI's
+// target p_hat from a light base-layer model evaluated in one step, with no BSDF preparation or lookup tables (RTXDI calls
+// it once per candidate and per reuse comparison, and re-preparing the BSDF each time cost more than it saved):
+//   EON diffuse (Engine's diffuse model) on the non-metallic base colour, plus one isotropic GGX lobe at the material's
+//   roughness with Schlick Fresnel from F0 = lerp(0.04, base colour, metalness);
+//   p_hat = luminance((diffuse + specular) cos Li) / pdf + 0.003 cos luminance(Li) / pdf.
+// Every RTXDI step reads its target through this function (initial RIS, the light walk's streaming, temporal and spatial
+// reuse, bias correction and the stored weight), so W = sum(w) / (M p_hat(y)) is consistent, and final shading multiplies
+// the full layered OpenPBR contribution by W: unbiased while p_hat > 0 wherever the full contribution is (both need the
+// direction above the surface; the floor covers everything the light model misses: coat, fuzz, thin film, anisotropy).
+float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample lightSample, RAB_Surface surface)
+{
+    const float3 direction = lightSample.sample.direction;
+
+    if(!surface.valid || !lightSample.sample.valid || !PathTraceDirectionAboveSurface(surface.surface, direction))
+    {
+        return 0.0f;
+    }
+
+    const float3 normal = surface.surface.normal;
+    const float3 view = surface.surface.view;
+    const float cosine = saturate(dot(normal, direction));
+    const float normalDotView = saturate(dot(normal, view));
+    const float metalness = PathTraceMetalness(surface.surface);
+    const float roughness = saturate(surface.surface.material.roughness);
+    const float3 baseColor = surface.surface.baseColor;
+    float3 value = EvaluateEONDiffuse(baseColor * (1.0f - metalness), roughness, normal, direction, view);
+
+    if(normalDotView > 0.0f && cosine > 0.0f)
+    {
+        const float alpha = PathTraceGGXAlpha(roughness);
+        const float alphaSquared = alpha * alpha;
+        const float3 halfVector = normalize(direction + view);
+        const float geometry = GeometrySmithGGXPrepared(cosine, normalDotView, alphaSquared,
+            GeometrySmithGGXRoot(normalDotView, alphaSquared));
+        const float3 fresnel = FresnelSchlick(saturate(dot(view, halfVector)), lerp(0.04f.xxx, baseColor, metalness));
+        value += fresnel * (PathTraceDistributionGGXFromAlpha(normal, halfVector, alphaSquared) * geometry /
+            max(4.0f * cosine * normalDotView, 1.0e-6f));
+    }
+
+    float target = PathTraceLuminance(value * lightSample.sample.radiance) * cosine +
+        0.003f * cosine * PathTraceLuminance(lightSample.sample.radiance);
+
+    // Delta lights carry pdf 0 and their irradiance; the sun cone and HDRI divide by the uv Jacobian (as the full value).
+    if(lightSample.sample.pdf > 0.0f)
+    {
+        target /= lightSample.sample.pdf;
+    }
+
+    return target > 0.0f && isfinite(target) ? target : 0.0f;
+}
+#else
 float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample lightSample, RAB_Surface surface)
 {
     return PathTraceLuminance(RtxdiBridgeSampleContribution(lightSample, surface));
 }
+#endif
 
 float RAB_LightSampleSolidAnglePdf(RAB_LightSample lightSample)
 {
@@ -295,6 +349,14 @@ RTXDI_DIInitialSamplingParameters RtxdiBridgeInitialSamplingParameters(uint loca
     return parameters;
 }
 
+// ReSTIR DI estimator update (2026-12-01): every ReSTIR DI direct pass compiles the local-light hook below, which picks at
+// runtime: ReSTIR PT's light walk (rtxdiPadding1, the default above 64 local lights), ReGIR's presampled slots
+// (rtxdiPadding0, ENGINE_DI_DIRECT_WALK=0 only) or RTXDI's uniform candidates. The separate DirectLighting/ReGIR
+// permutations are no longer built.
+#if defined(PATH_TRACE_RESTIR_DI_LIBRARY) && !defined(PATH_TRACE_REGIR)
+#define PATH_TRACE_REGIR 1
+#endif
+
 #ifdef PATH_TRACE_REGIR
 // M4.3 ReGIR (experimental; the M43/DirectLighting variants only): RTXDI_SampleLocalLightsInternal (InitialSampling.hlsli)
 // with RTXDI's ReGIR selection context, reading the slots ReGIRPresample.hlsl wrote this frame (a 64-byte header, then
@@ -303,6 +365,8 @@ RTXDI_DIInitialSamplingParameters RtxdiBridgeInitialSamplingParameters(uint loca
 // coherentRng, then the Grid lookup against the header's window); outside the window, RTXDI's uniform fallback. Each
 // candidate is a stratified slot pick whose W is its inverse source pdf, streamed with the SDK's
 // RTXDI_StreamLocalLightAtUVIntoReservoir and finalized as the SDK does (Documentation/Rendering/ReGIR_M4_3_Math.md).
+#include "LightSampling.hlsli"
+
 static const uint RTXDI_BRIDGE_REGIR_HEADER_BYTES = 64u;
 static const uint RTXDI_BRIDGE_REGIR_MAGIC = 0x52654749u;
 
@@ -338,6 +402,110 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
             {
                 cellIndex = cell.x + (cell.y + cell.z * int(cells.y)) * int(cells.x);
             }
+        }
+    }
+
+    // ReSTIR DI estimator update (default; ENGINE_DI_DIRECT_WALK=0 turns it off): rtxdiPadding1 is the published M4.1
+    // light-sampling buffer (0xFFFFFFFF: off). ReSTIR PT's adaptive systematic walk (RestirPtInitialBody.hlsli, x1) over the
+    // surface's own cell list and the wide pool replaces the ReGIR slots, so neighbouring pixels no longer share one cell's
+    // presampled subset (the square patches). Member l (cheap target t_l > 0, in list order) gets c_l samples with
+    // E[c_l] = t_l / s_l, s_l = (T_{l-1} + t_l) (N / l) / M; each sample weighs p_hat s_l / t_l. Streamed with inverse source
+    // pdf M c_l s_l / t_l, then finalized over the M candidates as the SDK does, so the reservoir's weight sum is the walk's
+    // unbiased estimate of sum p_hat. Every light reaching the point is in exactly one of the two pools; directional lights
+    // (no RTXDI local index) are RTXDI's infinite lights.
+    if(rtxdiPadding1 != 0xFFFFFFFFu)
+    {
+        const LightSamplingConstants sampling = LightSamplingLoadConstants(rtxdiPadding1);
+
+        if(sampling.valid != 0u)
+        {
+            const LightSamplingPools pools = LightSamplingPoolsAt(sampling, RAB_GetSurfaceWorldPos(surface));
+            ByteAddressBuffer structures = LightSamplingBuffer(sampling);
+            const uint nominal = pools.cell.nominalCount;
+            const uint members = nominal + pools.wideCount;
+            const float candidates = float(max(parameters.numLocalLightSamples, 1u));
+            RTXDI_DIReservoir walkState = RTXDI_EmptyDIReservoir();
+            float cumulative = 0.0f;
+            float phase = RTXDI_GetNextRandom(rng);
+            // ReSTIR PT's deferred evaluation (initial-sampling E1q): the cheap scan runs in lockstep across the wave; each
+            // lane queues the members that receive samples (at most two), and one full-evaluation round runs whenever a
+            // lane's queue is full or a lane has finished its list, popping every lane's oldest entry. Each lane still
+            // streams its own members in list order, so the estimator is unchanged.
+            uint queueFrontLight = 0u;
+            float queueFrontWeight = 0.0f;
+            uint queueBackLight = 0u;
+            float queueBackWeight = 0.0f;
+            uint queued = 0u;
+            uint member = 0u;
+
+            [loop]
+            while(member < members || queued != 0u)
+            {
+                if(member < members)
+                {
+                    const uint tableLight = member < nominal ?
+                        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
+                        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
+                    const uint localLight = structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
+                    float cheap = 0.0f;
+
+                    if(localLight != 0xFFFFFFFFu)
+                    {
+                        const RAB_LightSample cheapSample = RAB_SamplePolymorphicLight(RAB_LoadLightInfo(localLight, false),
+                            surface, float2(0.5f, 0.5f));
+                        cheap = cheapSample.sample.valid &&
+                            PathTraceDirectionAboveSurface(surface.surface, cheapSample.sample.direction) ?
+                            PathTraceLuminance(cheapSample.sample.radiance) *
+                            max(dot(surface.surface.normal, cheapSample.sample.direction), 0.05f) : 0.0f;
+                    }
+
+                    if(cheap > 0.0f && isfinite(cheap))
+                    {
+                        cumulative += cheap;
+                        const float spacing = cumulative * (float(members) / float(member + 1u)) / candidates;
+                        const float span = cheap / spacing;
+                        const uint count = span > phase ? uint(ceil(span - phase)) : 0u;
+                        phase = frac(phase + float(count) - span);
+
+                        if(count != 0u)
+                        {
+                            const float weight = candidates * float(count) * spacing / cheap;
+
+                            if(queued == 0u)
+                            {
+                                queueFrontLight = localLight;
+                                queueFrontWeight = weight;
+                            }
+                            else
+                            {
+                                queueBackLight = localLight;
+                                queueBackWeight = weight;
+                            }
+
+                            ++queued;
+                        }
+                    }
+
+                    ++member;
+                }
+
+                const bool listDone = member >= members;
+
+                if(WaveActiveAnyTrue(queued == 2u || (listDone && queued != 0u)) && queued != 0u)
+                {
+                    const float2 uv = RTXDI_RandomlySelectLocalLightUV(rng);
+                    RTXDI_StreamLocalLightAtUVIntoReservoir(rng, misData, surface, parameters.brdfCutoff,
+                        misData.localLightMisWeight, queueFrontLight, uv, queueFrontWeight,
+                        RAB_LoadLightInfo(queueFrontLight, false), walkState, o_selectedSample);
+                    queueFrontLight = queueBackLight;
+                    queueFrontWeight = queueBackWeight;
+                    --queued;
+                }
+            }
+
+            RTXDI_FinalizeResampling(walkState, 1.0f, misData.numMisSamples);
+            walkState.M = 1;
+            return walkState;
         }
     }
 

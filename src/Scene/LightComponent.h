@@ -48,6 +48,10 @@ inline const char* LightTypeName(LightType type)
 //   Neither changes the light's flux definition.
 // - intensity, Directional: illuminance in lux on a surface facing the light.
 // - angularRadius (radians), Directional: the sun disk half-angle (shadow owner only).
+// - sourceRadius (m), Point/Spot: the radius of the emitting sphere (light radius plan, 2026-12-02). The ray-traced lighting
+//   modes sample a point on the sphere, which softens shadows and turns glossy highlights into discs; the flux and the light far
+//   away are unchanged, and the near field is bounded instead of growing without limit. Lights are reached by light sampling
+//   only (never hit by rays or seen in mirrors). 0 is a true point light. Scenes saved before the field read 2.5 cm.
 // - affectsAtmosphere, Directional (physical sky S2, HDRP's "Affect Physically Based Sky"): with a physical sky, the sun owner's
 //   intensity is its illuminance above the atmosphere; the atmosphere attenuates and tints it on the way down and it lights the
 //   sky. Off keeps the authored illuminance at the ground and the light does not light the sky. No effect without a physical sky.
@@ -62,12 +66,14 @@ struct LightComponent
     static constexpr float MaximumRange = 10000.0f;
     static constexpr float MinimumOuterConeAngle = 0.01745329252f; // 1 degree.
     static constexpr float MaximumOuterConeAngle = 1.55334303427f; // 89 degrees.
+    static constexpr float MaximumSourceRadius = 10.0f;
 
     bool enabled = true;
     LightType type = LightType::Point;
     Vector3 color{1.0f, 1.0f, 1.0f};
     float intensity = 1000.0f; // Lumens: roughly a 75 W incandescent bulb.
     float angularRadius = ToRadians(0.27f);
+    float sourceRadius = 0.025f; // A household bulb.
     bool affectsAtmosphere = true;
     float range = 10.0f;
     bool rangeAttenuation = true;
@@ -78,7 +84,8 @@ struct LightComponent
     {
         return enabled == other.enabled && type == other.type && color.x == other.color.x &&
             color.y == other.color.y && color.z == other.color.z && intensity == other.intensity &&
-            angularRadius == other.angularRadius && affectsAtmosphere == other.affectsAtmosphere && range == other.range &&
+            angularRadius == other.angularRadius && sourceRadius == other.sourceRadius &&
+            affectsAtmosphere == other.affectsAtmosphere && range == other.range &&
             rangeAttenuation == other.rangeAttenuation &&
             innerConeAngle == other.innerConeAngle &&
             outerConeAngle == other.outerConeAngle;
@@ -116,7 +123,8 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
 
     const bool finite = std::isfinite(light.color.x) && std::isfinite(light.color.y) &&
         std::isfinite(light.color.z) && std::isfinite(light.intensity) && std::isfinite(light.range) &&
-        std::isfinite(light.innerConeAngle) && std::isfinite(light.outerConeAngle) && std::isfinite(light.angularRadius);
+        std::isfinite(light.innerConeAngle) && std::isfinite(light.outerConeAngle) && std::isfinite(light.angularRadius) &&
+        std::isfinite(light.sourceRadius);
     const char* reason = nullptr;
 
     if(!LightTypeName(light.type))
@@ -140,6 +148,10 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
     else if(light.angularRadius < 0.0f)
     {
         reason = "Angular radius must be nonnegative.";
+    }
+    else if(light.sourceRadius < 0.0f || light.sourceRadius > LightComponent::MaximumSourceRadius)
+    {
+        reason = "Light source radius must be between 0 and 10 meters.";
     }
     else if(light.range < LightComponent::MinimumRange || light.range > LightComponent::MaximumRange)
     {

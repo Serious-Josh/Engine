@@ -403,6 +403,9 @@ namespace SceneEcs
                 .persistence = Labeled("Light outer cone angle")},
             {.name = "angularRadius", .type = FieldType::Float, .offset = offsetof(LightComponent, angularRadius), .units = "rad",
                 .persistence = OptionalLabeled("Angular radius")},
+            // Light radius plan (2026-12-02): absent in older scenes, which read the default (2.5 cm).
+            {.name = "sourceRadius", .type = FieldType::Float, .offset = offsetof(LightComponent, sourceRadius), .units = "m",
+                .range = Range(0.0, LightComponent::MaximumSourceRadius), .persistence = OptionalLabeled("Light source radius")},
             {.name = "rangeAttenuation", .type = FieldType::Bool, .offset = offsetof(LightComponent, rangeAttenuation),
                 .persistence = {.sinceVersion = PhysicalLightingSchema, .typeMessage = "Light rangeAttenuation must be a boolean."}},
             // Physical sky S2: written only when false.

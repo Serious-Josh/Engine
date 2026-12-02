@@ -4,7 +4,8 @@
 // RTXPT.3 R3.2: RTXDI light records (RtxdiLightBridge.h) and how each one is sampled from RTXDI's uv in
 // [0, 1]^2. Used only by the raster-primary ReSTIR DI variant; every light reuses the path tracer's own
 // definitions, so incidence, attenuation and densities are exactly those of PathTraceLights.hlsli.
-// - Point, Spot, Directional (table): delta lights, uv ignored (PathTraceSampleTableLight, pdf 0).
+// - Point, Spot, Directional (table): delta lights (PathTraceSampleTableLightAt, pdf 0); a Point or Spot with a source radius
+//   takes its point on the sphere from uv.
 // - Sun: uv drives PathTraceSampleSun's two randoms; uniform over the cone, or a delta sun.
 // - HDRI: uv drives a continuous inversion of the marginal/conditional CDF. The density is exactly
 //   PathTraceEnvironmentPdf, the one PathTraceSampleEnvironment draws from with four randoms.
@@ -171,7 +172,8 @@ PathTraceLightSample RtxdiSampleLight(GPULight record, PathTraceEnvironment envi
 
     if(record.type <= RTXDI_LIGHT_KIND_DIRECTIONAL)
     {
-        return PathTraceSampleTableLight(record, position);
+        // Light radius plan: a sphere light's point comes from the sample's uv, so RTXDI's reuse replays the same point.
+        return PathTraceSampleTableLightAt(record, position, uv);
     }
 
     PathTraceLightSample invalid = (PathTraceLightSample)0;

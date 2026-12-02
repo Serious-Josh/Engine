@@ -1139,6 +1139,11 @@ class Renderer
         bool trainingSampled = true;
         // M4.2C: the clamp policy of SHARC training's sampled estimate (as clampPolicy).
         std::uint32_t trainingClampPolicy = 1;
+        // ReSTIR DI estimator update (2026-11-30): the finite-light proposal, 0 M4.2 fixed allocation, 1 ReSTIR PT's uniform
+        // draw over the cell list and wide pool, 2 (default) as 1 with ReSTIR PT's adaptive walk at the first bounce.
+        std::uint32_t proposal = 2;
+        // ReSTIR PT's candidate counts per vertex (K at the first bounce, then fewer; default).
+        bool vertexCandidates = true;
     };
 
     struct SampledIndirectNeeReport
@@ -2741,6 +2746,9 @@ private:
     // M5.6 O0: whether the last ReSTIR PT frame drew its table-light candidates from the shared ReGIR slots.
     bool m_restirPtReGIRLastFrame = false;
     bool m_restirPtFrameThisFrame = false;
+    // ReSTIR GI for the hybrid (step 2): this recording and the last committed one ran the GI reuse passes.
+    bool m_hybridGiReuseThisFrame = false;
+    bool m_hybridGiReuseLastFrame = false;
     bool EnsureReSTIRPT();
     // ReSTIR PT's pipelines are prepared on a pipeline worker of their own (ReSTIRPTPass::PreparePipelines), started once the
     // Editor presents a path-traced configuration or by a request for ReSTIR PT Enhanced, and adopted by EnsureReSTIRPT

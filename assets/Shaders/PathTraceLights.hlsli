@@ -228,8 +228,44 @@ PathTraceLightSample PathTraceSampleSun(PathTraceSun sun, float2 random)
     return result;
 }
 
-// Table lights are delta lights; radiance carries the incident irradiance before BRDF and cosine.
-PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
+// Light radius plan (2026-12-02): the random numbers for a point on a sphere light, for callers without one of their own
+// (RTXDI passes its sample's uv). A per-thread stream: the kernel sets the seed per pixel and frame
+// (PathTraceSetLightSampleSeed); every draw advances the counter, so each light sample gets its own point.
+static uint g_pathTraceLightSampleSeed = 0u;
+static uint g_pathTraceLightSampleCounter = 0u;
+
+uint PathTraceLightSampleHash(uint value)
+{
+    // PCG output permutation (as PathTraceHash).
+    uint state = value * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+void PathTraceSetLightSampleSeed(uint2 pixel, uint frameSeed)
+{
+    g_pathTraceLightSampleSeed = PathTraceLightSampleHash(pixel.x ^ PathTraceLightSampleHash(pixel.y ^
+        PathTraceLightSampleHash(frameSeed ^ 0x4C525344u)));
+    g_pathTraceLightSampleCounter = 0u;
+}
+
+float2 PathTraceNextLightSampleUV(float3 position)
+{
+    ++g_pathTraceLightSampleCounter;
+    // The position keeps different vertices of one thread apart even without a seed.
+    const uint first = PathTraceLightSampleHash(g_pathTraceLightSampleSeed ^ PathTraceLightSampleHash(
+        g_pathTraceLightSampleCounter ^ PathTraceLightSampleHash(asuint(position.x) ^ PathTraceLightSampleHash(
+        asuint(position.y) ^ PathTraceLightSampleHash(asuint(position.z))))));
+    const uint second = PathTraceLightSampleHash(first ^ 0x9E3779B9u);
+    return float2(first >> 8u, second >> 8u) * (1.0f / 16777216.0f);
+}
+
+// Table lights are delta lights; radiance carries the incident irradiance before BRDF and cosine. A Point or Spot light with
+// a source radius is a uniformly emitting sphere reached by light sampling only: radiance is its unoccluded incidence
+// (EvaluateSceneLightIncidence, L times the subtended solid angle), and the direction and visibility segment go to a point
+// sampled uniformly within the subtended cone at uv, so radiance * f * cos is an unbiased estimate of the sphere's light.
+// Radius 0 is the point light exactly.
+PathTraceLightSample PathTraceSampleTableLightAt(GPULight light, float3 position, float2 uv)
 {
     PathTraceLightSample result;
     result.pdf = 0.0f;
@@ -242,7 +278,39 @@ PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
     }
 
     result.valid = any(result.radiance > 0.0f) && all(isfinite(result.radiance)) && result.distance > 0.0f;
+    const float radius = SceneLightSourceRadius(light);
+
+    if(result.valid && radius > 0.0f)
+    {
+        const float centreDistance = result.distance;
+        const float3 axis = result.direction;
+        const float sinMaximumSquared = min(radius * radius / (centreDistance * centreDistance), 1.0f);
+        const float cosMaximum = sqrt(1.0f - sinMaximumSquared);
+        // 1 - cos theta = uv.x (1 - cos theta_max), with 1 - cos theta_max = sin^2 / (1 + cos) (exact for small cones).
+        const float oneMinusCos = uv.x * (sinMaximumSquared / (1.0f + cosMaximum));
+        const float cosTheta = 1.0f - oneMinusCos;
+        const float sinTheta = sqrt(max(oneMinusCos * (2.0f - oneMinusCos), 0.0f));
+        const float phi = 2.0f * PI * uv.y;
+        const float signZ = axis.z >= 0.0f ? 1.0f : -1.0f;
+        const float a = -1.0f / (signZ + axis.z);
+        const float b = axis.x * axis.y * a;
+        const float3 tangent = float3(1.0f + signZ * axis.x * axis.x * a, signZ * b, -signZ * axis.x);
+        const float3 bitangent = float3(b, signZ + axis.y * axis.y * a, -axis.y);
+        result.direction = normalize(tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)) + axis * cosTheta);
+        // The near intersection with the sphere (outside it); inside, the far one.
+        const float projection = centreDistance * cosTheta;
+        const float discriminant = max(radius * radius - centreDistance * centreDistance * sinTheta * sinTheta, 0.0f);
+        const float root = sqrt(discriminant);
+        result.distance = centreDistance > radius ? max(projection - root, 1.0e-4f) : max(projection + root, 1.0e-4f);
+    }
+
     return result;
+}
+
+PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
+{
+    const float2 uv = SceneLightSourceRadius(light) > 0.0f ? PathTraceNextLightSampleUV(position) : float2(0.0f, 0.0f);
+    return PathTraceSampleTableLightAt(light, position, uv);
 }
 
 #endif

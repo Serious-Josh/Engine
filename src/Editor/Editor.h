@@ -1549,7 +1549,7 @@ private:
     std::optional<LightComponent> m_lightInspectedValue;
     std::uint64_t m_lightInspectionEpoch = 0;
     // Displayed units (angles in degrees): intensity (lm or lux), range, inner and outer cone angle, angular radius.
-    std::array<float, 5> m_lightDragDrafts{};
+    std::array<float, 6> m_lightDragDrafts{};
     // Color gesture draft: edited live in the widget, committed once when the gesture ends.
     Vector3 m_lightColorDraft{1.0f, 1.0f, 1.0f};
     bool m_lightColorGestureActive = false;

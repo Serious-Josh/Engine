@@ -420,6 +420,18 @@ void main(uint3 thread : SV_DispatchThreadID)
     }
 
     const LightSamplingConstants sampling = LightSamplingLoadConstants(lightSamplingIndex);
+
+    // ReSTIR DI's direct-pass light walk reads only the header (its cell lookup is the M4.1 grid's own).
+    if((headerPadding & REGIR_FLAG_HEADER_ONLY) != 0u)
+    {
+        if(slot == 0u)
+        {
+            ReGIRWriteHeader(sampling);
+        }
+
+        return;
+    }
+
     const ReGIRCellInfo info = ReGIRCellOf(sampling, slot / lightsPerCell);
     RWByteAddressBuffer slots = ResourceDescriptorHeap[outputIndex];
     slots.Store2(REGIR_SLOT_HEADER_BYTES + (outputOffset + slot) * 8u, ReGIRPresampleRISSlot(sampling, info, slot));

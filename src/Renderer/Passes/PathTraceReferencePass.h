@@ -511,6 +511,42 @@ class PathTraceReferencePass
         std::uint64_t lastSubmissionFence,
         std::uint64_t completedFence);
 
+    // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record (five 12-byte planes per pixel,
+    // PathTraceRunPsrResolve), written by its resolve stage and read by its initial-sampling and shading stages. Same
+    // lifetime and return value as EnsureSplitDirectRadiance.
+    // ReSTIR GI for the hybrid (step 1): the per-pixel GI samples the ReSTIR PT kernel writes (four 12-byte planes).
+    unsigned int EnsureHybridGiSamples(
+        ID3D12Device* device,
+        DescriptorHeap& descriptorHeap,
+        std::uint64_t lastSubmissionFence,
+        std::uint64_t completedFence);
+
+    // ReSTIR GI for the hybrid (step 1): the GI shading pass (stage 7 of the direct pipeline the last ExecuteReSTIRDISplit
+    // recorded with directOnly) after the ReSTIR PT kernel. False when it cannot record.
+    bool ExecuteHybridGiShade(
+        ID3D12GraphicsCommandList4* commandList,
+        DescriptorHeap& descriptorHeap,
+        const RayTracingSceneResources& rayTracingScene,
+        D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
+        D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
+        unsigned int width,
+        unsigned int height,
+        D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress,
+        bool extract,
+        bool giReuse);
+
+    unsigned int EnsureReuseSurfaceRecord(
+        ID3D12Device* device,
+        DescriptorHeap& descriptorHeap,
+        std::uint64_t lastSubmissionFence,
+        std::uint64_t completedFence);
+
+    unsigned int EnsurePsrResolveRecord(
+        ID3D12Device* device,
+        DescriptorHeap& descriptorHeap,
+        std::uint64_t lastSubmissionFence,
+        std::uint64_t completedFence);
+
     // Records the split ReSTIR DI frame: the direct pass, a UAV barrier on the direct radiance, then the indirect
     // pass. Records nothing unless both split pipelines and the direct radiance exist. The bindings are those of
     // Execute, plus the RTXDI constants (root b2) for the direct pass; constantsAddress must name the direct
@@ -534,7 +570,8 @@ class PathTraceReferencePass
         PathTraceRadianceCacheLibrary radianceCacheLibrary = PathTraceRadianceCacheLibrary::RenderSplitIndirect,
         bool rawDiffuseHitDistance = false,
         D3D12_GPU_VIRTUAL_ADDRESS psrGBufferConstants = 0,
-        D3D12_GPU_VIRTUAL_ADDRESS psrGBufferTransforms = 0);
+        D3D12_GPU_VIRTUAL_ADDRESS psrGBufferTransforms = 0,
+        bool directOnly = false);
 
     // M5.1 ReSTIR PT Enhanced (configuration B): records the unified initial path sampling in the split passes' place. The
     // pipeline (ReSTIRPTPass::GetInitialPipeline) has this pass's root signature (TLAS, accumulation, output, statistics,
@@ -630,6 +667,13 @@ class PathTraceReferencePass
     bool WroteSplitDirectDiffuse() const
     {
         return m_splitDirectDiffuseWritten;
+    }
+
+    // ReSTIR DI estimator update (experimental hybrid): whether the last ExecuteReSTIRDISplit recorded the direct pass (its
+    // direct radiance, and with extraction its diffuse part, then readable on the same command list).
+    bool WroteSplitDirectRadiance() const
+    {
+        return m_splitDirectRadianceWritten;
     }
 
     unsigned int GetSplitDirectDiffuseUAVIndex() const
@@ -731,6 +775,14 @@ class PathTraceReferencePass
     // M4.3.5: the ReSTIR DI direct passes' ReGIR permutations (DirectLighting/ReGIR) are prepared by default; ENGINE_REGIR=0
     // disables ReGIR entirely (no permutations, no presampling: uniform local-light candidates as before M4.3).
     static bool ReGIRLibrariesRequested();
+    // ReSTIR DI estimator update: the direct pass split into dispatches (default; ENGINE_RTXDI_SPLIT=0 fused).
+    static bool SplitDirectPassRequested();
+    // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): ReSTIR PT frames record the RTXDI direct
+    // pass for x1's direct light, and the ReSTIR PT kernels (compiled with RESTIR_PT_HYBRID_DIRECT) everything else.
+    static bool HybridDirectRequested();
+    // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1 with the hybrid): the kernels write GI samples
+    // (RESTIR_PT_HYBRID_GI) and the GI shading pass shades them.
+    static bool HybridGiRequested();
     // M4.3: whether the next recorded frame's direct pass uses its ReGIR permutation (when it has one), and whether the
     // last recorded frame did.
     void SelectReGIR(bool enabled)
@@ -773,6 +825,9 @@ class PathTraceReferencePass
     void AttachSampledVariant(GraphicsDevice& device, ShaderLibrary& shaders, RayTracingPipeline& owner,
         const RayTracingPipelineDescription& description);
     // M4.3: builds owner's ReGIR permutation from description's DirectLighting/ReGIR library, or clears it.
+    // ReSTIR DI estimator update: the stage pipelines of a direct pass (split direct pass, default).
+    void AttachStageVariants(GraphicsDevice& device, ShaderLibrary& shaders, RayTracingPipeline& owner,
+        const RayTracingPipelineDescription& description);
     void AttachReGIRVariant(GraphicsDevice& device, ShaderLibrary& shaders, RayTracingPipeline& owner,
         const RayTracingPipelineDescription& description);
     RayTracingPipeline& VisibilityPipeline(RayTracingPipeline& original);
@@ -921,6 +976,13 @@ class PathTraceReferencePass
     SplitSampleBuffer m_splitDirectRadiance;
     // RTXPT D.1B.2: the diffuse part of m_splitDirectRadiance (signal extraction only).
     SplitSampleBuffer m_splitDirectDiffuse;
+    // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record.
+    SplitSampleBuffer m_psrResolveRecord;
+    // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces, three slots of seven planes.
+    SplitSampleBuffer m_reuseSurfaceRecord;
+    // ReSTIR GI for the hybrid (step 1): the GI samples, and the direct pipeline whose stage 7 shades them.
+    SplitSampleBuffer m_hybridGiSamples;
+    RayTracingPipeline* m_hybridDirectPipeline = nullptr;
 
     unsigned int EnsureSplitSampleBuffer(
         SplitSampleBuffer& target,
@@ -958,6 +1020,7 @@ class PathTraceReferencePass
     std::string m_extractSplitRawFailure;
     bool m_rawDiffuseHitDistanceWritten = false;
     bool m_splitDirectDiffuseWritten = false;
+    bool m_splitDirectRadianceWritten = false;
 #if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
     bool m_sharcDiagnosticWritten = false;
 #endif

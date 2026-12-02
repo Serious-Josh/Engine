@@ -184,7 +184,10 @@ cbuffer PathTraceConstants : register(b0)
     // ReSTIR PT brightness (2026-11-26), appended: the indirect luminance clamp's threshold (PathTraceIndirectClampScale),
     // PATH_TRACE_INDIRECT_LUMINANCE_CLAMP in the real-time modes and 0 (no clamp) in the reference mode.
     float indirectLuminanceClamp;
-    uint3 indirectLuminanceClampPadding;
+    // ReSTIR GI for the hybrid (step 1, former padding): the raw UAV of the per-pixel GI samples (four 12-byte planes, as
+    // the split direct radiance), or 0xFFFFFFFF.
+    uint hybridGiSampleIndex;
+    uint2 indirectLuminanceClampPadding;
 };
 
 // The raster primary's material AO from the G-buffer (PathTracePrimarySurface.hlsli); 1 without a motion target.
@@ -234,6 +237,16 @@ static const uint PATH_TRACE_SAMPLED_NEE_TEMPER_SHIFT = 9u;
 // M4.2C: SHARC training's own switch and clamp policy, so its estimator is chosen apart from the image's.
 static const uint PATH_TRACE_SAMPLED_NEE_TRAINING = 1u << 11;
 static const uint PATH_TRACE_SAMPLED_NEE_TRAINING_CLAMP_POLICY_SHIFT = 12u;
+// ReSTIR DI estimator update (phase 1, experimental): the finite-light proposal, bits 14-15:
+//   0  M4.2 fixed allocation (K - 1 uniform cell draws + 1 power-weighted wide draw; global outside the grid);
+//   1  ReSTIR PT's deeper-vertex rule: K uniform draws over the union of the cell's nominal list and the wide pool;
+//   2  as 1, but the first bounce (vertex 1) walks the whole union with ReSTIR PT's adaptive systematic sampler.
+// Bit 16: ReSTIR PT's candidate counts per vertex (K at the first bounce, then K 4 / (v + 1)^2: 3 and 2 for K = 8).
+static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_SHIFT = 14u;
+static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_M42 = 0u;
+static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_UNION = 1u;
+static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_WALK = 2u;
+static const uint PATH_TRACE_SAMPLED_NEE_VERTEX_CANDIDATES = 1u << 16;
 
 // The mode bit that enables the sampled estimator in this library: SHARC training's, or the image's.
 #ifdef PATH_TRACE_SHARC_NV_TRAINING
@@ -316,11 +329,15 @@ cbuffer RtxdiConstants : register(b2)
     uint rtxdiPadding1;
 
     float3 rtxdiPreviousCameraPosition;
-    float rtxdiPadding2;
+    // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces (RtxdiBridgeStoreReuseRecord),
+    // or 0xFFFFFFFF.
+    uint rtxdiReuseSurfaceIndex;
     float3 rtxdiCameraForward;
-    float rtxdiPadding3;
+    // ReSTIR GI for the hybrid (step 2, former padding): the GI reservoirs (structured UAV), or 0xFFFFFFFF; whether last
+    // frame's GI reservoirs may be reused.
+    uint rtxdiGiReservoirIndex;
     float3 rtxdiPreviousCameraForward;
-    float rtxdiPadding4;
+    uint rtxdiGiHistoryValid;
 
     row_major float4x4 rtxdiPreviousInverseCameraRelativeViewProjection;
 };
@@ -490,6 +507,11 @@ int RtxdiBridgeTranslateLightIndex(int lightIndex, bool currentToPrevious)
 #define RTXDI_BRIDGE_ENVIRONMENT_SAMPLER environmentSampler
 #define RTXDI_LIGHT_RESERVOIR_BUFFER RtxdiReservoirs()
 #define RTXDI_BRIDGE_TRACED_INITIAL_VISIBILITY 1
+// ReSTIR DI estimator update (2026-12-01, default): RTXDI's target from the light base-layer model
+// (RtxdiApplicationBridge.hlsli). The split pass's compact reuse surface stores only what this target reads.
+#ifndef RTXDI_DIUPD_FULL_TARGET
+#define RTXDI_BRIDGE_CHEAP_TARGET 1
+#endif
 #include "RtxdiApplicationBridge.hlsli"
 #endif
 
@@ -904,15 +926,159 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
     }
 
     const LightSamplingPools pools = LightSamplingPoolsAt(sampling, position);
-    const uint candidates = clamp((mode >> PATH_TRACE_SAMPLED_NEE_CANDIDATE_SHIFT) & PATH_TRACE_SAMPLED_NEE_CANDIDATE_MASK,
+    uint candidates = clamp((mode >> PATH_TRACE_SAMPLED_NEE_CANDIDATE_SHIFT) & PATH_TRACE_SAMPLED_NEE_CANDIDATE_MASK,
         2u, 8u);
-    const LightSamplingAllocation allocation = LightSamplingAllocate(sampling, pools, candidates);
-    const uint candidateCount = LightSamplingCandidateCount(allocation);
+    const uint proposal = (mode >> PATH_TRACE_SAMPLED_NEE_PROPOSAL_SHIFT) & 3u;
+
+    if((mode & PATH_TRACE_SAMPLED_NEE_VERTEX_CANDIDATES) != 0u)
+    {
+        const uint next = g_pathTraceNeeVertex + 1u;
+        candidates = max(4u * candidates / (next * next), 1u);
+    }
+
     float weightSum = 0.0f;
     float selectedTarget = 0.0f;
     float3 selectedValue = float3(0.0f, 0.0f, 0.0f);
     float3 selectedDiffuse = float3(0.0f, 0.0f, 0.0f);
     PathTraceLightSample selected = (PathTraceLightSample)0;
+
+    if(proposal != PATH_TRACE_SAMPLED_NEE_PROPOSAL_M42)
+    {
+        // The union of the cell's nominal list (every binned light reaching the point) and the wide pool; outside the grid
+        // the cell list is empty and the wide pool alone reaches the point. Disjoint, so each light appears once.
+        ByteAddressBuffer structures = LightSamplingBuffer(sampling);
+        const uint nominal = pools.cell.nominalCount;
+        const uint members = nominal + pools.wideCount;
+
+        // Proposal 3 (test only): the walk at every vertex.
+        if((proposal == PATH_TRACE_SAMPLED_NEE_PROPOSAL_WALK && g_pathTraceNeeVertex == 1u) || proposal == 3u)
+        {
+            // ReSTIR PT's adaptive systematic sampler (RestirPtInitialBody.hlsli, x1): member l with cheap target t_l > 0
+            // is crossed with spacing s_l = (T_{l-1} + t_l) (N / l) / M; the phase stays uniform from member to member, so
+            // member l receives c_l samples with E[c_l] = t_l / s_l, each weighing p_hat s_l / t_l. The weight sum is an
+            // unbiased estimate of sum p_hat, and RIS over the samples is unbiased.
+            float cumulative = 0.0f;
+            float phase = PathTraceNextFloat(random);
+            // ReSTIR PT's deferred evaluation (E1q): the cheap scan in lockstep across the wave, at most two queued members
+            // per lane, one full-evaluation round whenever a lane's queue is full or a lane has finished its list.
+            uint queueFrontLight = 0u;
+            float queueFrontScale = 0.0f;
+            uint queueBackLight = 0u;
+            float queueBackScale = 0.0f;
+            uint queued = 0u;
+            uint member = 0u;
+
+            [loop]
+            while(member < members || queued != 0u)
+            {
+                if(member < members)
+                {
+                    const uint light = member < nominal ?
+                        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
+                        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
+                    const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+                        light), position);
+                    const float cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
+                        PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
+                        0.0f;
+
+                    if(cheap > 0.0f && isfinite(cheap))
+                    {
+                        cumulative += cheap;
+                        const float spacing = cumulative * (float(members) / float(member + 1u)) / float(candidates);
+                        const float span = cheap / spacing;
+                        const uint count = span > phase ? uint(ceil(span - phase)) : 0u;
+                        phase = frac(phase + float(count) - span);
+
+                        if(count != 0u)
+                        {
+                            const float scale = float(count) * spacing / cheap;
+
+                            if(queued == 0u)
+                            {
+                                queueFrontLight = light;
+                                queueFrontScale = scale;
+                            }
+                            else
+                            {
+                                queueBackLight = light;
+                                queueBackScale = scale;
+                            }
+
+                            ++queued;
+                        }
+                    }
+
+                    ++member;
+                }
+
+                const bool listDone = member >= members;
+
+                if(WaveActiveAnyTrue(queued == 2u || (listDone && queued != 0u)) && queued != 0u)
+                {
+                    const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+                        queueFrontLight), position);
+                    float3 diffuseValue;
+                    const float3 value = PathTraceUnshadowedLightSampleLobes(surface, lightSample, diffuseValue);
+                    const float target = PathTraceSampledNeeTarget(PathTraceLuminance(value));
+                    const float weight = target * queueFrontScale;
+                    const float selectionRandom = PathTraceNextFloat(random);
+                    queueFrontLight = queueBackLight;
+                    queueFrontScale = queueBackScale;
+                    --queued;
+
+                    if(weight > 0.0f && isfinite(weight) && all(isfinite(value)))
+                    {
+                        weightSum += weight;
+
+                        if(selectionRandom * weightSum < weight)
+                        {
+                            selected = lightSample;
+                            selectedTarget = target;
+                            selectedValue = value;
+                            selectedDiffuse = diffuseValue;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            [loop]
+            for(uint candidateIndex = 0u; candidateIndex < candidates && members != 0u; ++candidateIndex)
+            {
+                const uint draw = LightSamplingMulHi(PathTraceNextUint(random), members);
+                const float selectionRandom = PathTraceNextFloat(random);
+                const uint light = draw < nominal ?
+                    structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + draw) * 4u) :
+                    structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (draw - nominal) * 16u + 12u);
+                const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+                    light), position);
+                float3 diffuseValue;
+                const float3 value = PathTraceUnshadowedLightSampleLobes(surface, lightSample, diffuseValue);
+                const float target = PathTraceSampledNeeTarget(PathTraceLuminance(value));
+                const float weight = target / (float(candidates) * LightSamplingUniformProbability(draw, members));
+
+                if(!(weight > 0.0f) || !isfinite(weight) || !all(isfinite(value)))
+                {
+                    continue;
+                }
+
+                weightSum += weight;
+
+                if(selectionRandom * weightSum < weight)
+                {
+                    selected = lightSample;
+                    selectedTarget = target;
+                    selectedValue = value;
+                    selectedDiffuse = diffuseValue;
+                }
+            }
+        }
+    }
+
+    const LightSamplingAllocation allocation = LightSamplingAllocate(sampling, pools, candidates);
+    const uint candidateCount = proposal == PATH_TRACE_SAMPLED_NEE_PROPOSAL_M42 ? LightSamplingCandidateCount(allocation) : 0u;
 
     [loop]
     for(uint candidateIndex = 0u; candidateIndex < candidateCount; ++candidateIndex)
@@ -1324,6 +1490,51 @@ void RtxdiCountDiagnostic(uint counter, uint value)
 // current TLAS (equal to the previous one whenever history is valid).
 // -----------------------------------------------------------------------------
 
+#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && (PATH_TRACE_RTXDI_STAGE == 1 || PATH_TRACE_RTXDI_STAGE == 2 || \
+    PATH_TRACE_RTXDI_STAGE == 4)
+// ReSTIR DI estimator update (experimental): the compact reuse surface. With the light target, reuse reads only these fields
+// of a neighbour (its target function, similarity tests, light sampling and visibility rays), so stage 1 stores them per
+// pixel, at full precision, exactly as RtxdiBridgeLoadSurface reconstructs the pixel, and next frame's reuse (stage 2) reads
+// them as the previous-frame surface instead of decoding last frame's G-buffer and material. Seven 12-byte planes per slot,
+// laid out like the split direct radiance; one slot per RTXDI reservoir array (written in the frame's output array's
+// slot, read in its temporal input's): 0 position, 1 shading normal, 2 geometric normal, 3 view, 4 base colour,
+// 5 (roughness, metallic, lobe flags | valid << 31), 6 (linear depth, RTXDI frame index). The frame index marks a record
+// as last frame's: a frame on the fused pass (stage variants not ready yet), a reallocation or a lighting mode switch in
+// between leaves an older record in the slot, which reads as no surface (no temporal reuse from it).
+static const uint RTXDI_REUSE_SURFACE_PLANES = 7u;
+
+uint RtxdiBridgeReuseRecordAddress(int2 pixel, uint slot, uint plane)
+{
+    return PathTraceSplitDirectRadianceAddress(uint2(pixel), slot * RTXDI_REUSE_SURFACE_PLANES + plane);
+}
+
+RAB_Surface RtxdiBridgeLoadReuseRecord(int2 pixel)
+{
+    RAB_Surface bridgeSurface = RAB_EmptySurface();
+    RWByteAddressBuffer record = ResourceDescriptorHeap[rtxdiReuseSurfaceIndex];
+    const uint slot = rtxdiBufferIndices.temporalResamplingInputBufferIndex;
+    const uint3 material = record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 5u));
+    const uint2 depthAndFrame = record.Load2(RtxdiBridgeReuseRecordAddress(pixel, slot, 6u));
+
+    if((material.z >> 31) == 0u || depthAndFrame.y + 1u != rtxdiRuntime.frameIndex)
+    {
+        return bridgeSurface;
+    }
+
+    bridgeSurface.valid = true;
+    bridgeSurface.position = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 0u)));
+    bridgeSurface.surface.normal = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 1u)));
+    bridgeSurface.surface.geometricNormal = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 2u)));
+    bridgeSurface.surface.view = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 3u)));
+    bridgeSurface.surface.baseColor = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 4u)));
+    bridgeSurface.surface.material.roughness = asfloat(material.x);
+    bridgeSurface.surface.material.metallic = asfloat(material.y);
+    bridgeSurface.surface.material.lobeFlags = material.z & 0x7FFFFFFFu;
+    bridgeSurface.linearDepth = asfloat(depthAndFrame.x);
+    return bridgeSurface;
+}
+#endif
+
 RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
 {
     RAB_Surface bridgeSurface = RAB_EmptySurface();
@@ -1332,6 +1543,27 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
     {
         return bridgeSurface;
     }
+
+#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && (PATH_TRACE_RTXDI_STAGE == 2 || PATH_TRACE_RTXDI_STAGE == 4)
+    if(previousFrame)
+    {
+        return RtxdiBridgeLoadReuseRecord(pixel);
+    }
+#endif
+
+#if defined(PATH_TRACE_RTXDI_STAGE) && PATH_TRACE_RTXDI_STAGE == 5
+    // DIUPD split reuse: a current-frame neighbour takes part only if stage 1 flagged it for reuse (its reservoir in the
+    // array this pass reads is its temporal result); every other pixel's slot holds an unrelated reservoir.
+    if(!previousFrame)
+    {
+        RWByteAddressBuffer reuseFlags = ResourceDescriptorHeap[splitDirectRadianceIndex];
+
+        if(reuseFlags.Load(PathTraceSplitDirectRadianceAddress(uint2(pixel), 0u)) == 0u)
+        {
+            return bridgeSurface;
+        }
+    }
+#endif
 
     Texture2D<float> depthTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousDepthIndex : gBufferDepthIndex];
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousMaterialIndex :
@@ -1371,6 +1603,38 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
     bridgeSurface.linearDepth = dot(forward, vertex.position - camera.cameraPosition);
     return bridgeSurface;
 }
+
+#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && PATH_TRACE_RTXDI_STAGE == 1
+// Stage 1: this frame's compact reuse surface of the pixel (RtxdiBridgeLoadReuseRecord), in the frame's output array's slot.
+void RtxdiBridgeStoreReuseRecord(uint2 pixel)
+{
+    if(rtxdiReuseSurfaceIndex == 0xFFFFFFFFu)
+    {
+        return;
+    }
+
+    const RAB_Surface bridgeSurface = RtxdiBridgeLoadSurface(int2(pixel), false);
+    RWByteAddressBuffer record = ResourceDescriptorHeap[rtxdiReuseSurfaceIndex];
+    const uint slot = rtxdiBufferIndices.shadingInputBufferIndex;
+    const int2 position = int2(pixel);
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 5u), uint3(asuint(bridgeSurface.surface.material.roughness),
+        asuint(bridgeSurface.surface.material.metallic),
+        (bridgeSurface.surface.material.lobeFlags & 0x7FFFFFFFu) | (bridgeSurface.valid ? 0x80000000u : 0u)));
+
+    if(!bridgeSurface.valid)
+    {
+        return;
+    }
+
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 0u), asuint(bridgeSurface.position));
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 1u), asuint(bridgeSurface.surface.normal));
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 2u), asuint(bridgeSurface.surface.geometricNormal));
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 3u), asuint(bridgeSurface.surface.view));
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 4u), asuint(bridgeSurface.surface.baseColor));
+    record.Store2(RtxdiBridgeReuseRecordAddress(position, slot, 6u), uint2(asuint(bridgeSurface.linearDepth),
+        rtxdiRuntime.frameIndex));
+}
+#endif
 
 bool RtxdiBridgeVisible(RAB_Surface bridgeSurface, RAB_LightSample lightSample)
 {
@@ -1421,6 +1685,110 @@ Buffer<float2> RtxdiNeighborOffsets()
 #define RTXDI_NEIGHBOR_OFFSETS_BUFFER RtxdiNeighborOffsets()
 #include "RtxdiReuseBridge.hlsli"
 
+#if PATH_TRACE_RTXDI_STAGE >= 7 && PATH_TRACE_RTXDI_STAGE <= 9
+// ReSTIR GI for the hybrid, step 2 (Documentation/Handoff/ReSTIR_GI_Hybrid_Design.md): RTXDI's GI reservoirs (three arrays:
+// temporal output alternating 0/1 by RTXDI frame parity, the spatial output in 2) and the GI bridge callbacks. The target is
+// the luminance of x1's broad (diffuse) lobe toward the sample times its radiance, the integrand GI estimates.
+#include "Rtxdi/GI/ReSTIRGIParameters.h"
+
+RWStructuredBuffer<RTXDI_PackedGIReservoir> RtxdiGIReservoirs()
+{
+    return ResourceDescriptorHeap[rtxdiGiReservoirIndex];
+}
+
+#define RTXDI_GI_RESERVOIR_BUFFER RtxdiGIReservoirs()
+// Ray-traced bias correction: neighbours that cannot see the selected secondary vertex do not count in the normalization.
+// Basic correction ignored occlusion and lost light near occluders (bedroom -10.9% against the plain hybrid).
+#define RTXDI_GI_ALLOWED_BIAS_CORRECTION RTXDI_BIAS_CORRECTION_RAY_TRACED
+
+// Tuning (compile-time; SDK defaults where they exist; permutation on as the RR guide asks).
+#ifndef RTXDI_HYBRID_GI_SPATIAL_SAMPLES
+#define RTXDI_HYBRID_GI_SPATIAL_SAMPLES 2
+#endif
+#ifndef RTXDI_HYBRID_GI_SPATIAL_RADIUS
+#define RTXDI_HYBRID_GI_SPATIAL_RADIUS 32.0f
+#endif
+#ifndef RTXDI_HYBRID_GI_BOILING
+#define RTXDI_HYBRID_GI_BOILING 0.2f
+#endif
+#ifndef RTXDI_HYBRID_GI_PERMUTATION
+#define RTXDI_HYBRID_GI_PERMUTATION 1
+#endif
+#ifndef RTXDI_HYBRID_GI_SPATIAL
+#define RTXDI_HYBRID_GI_SPATIAL 1
+#endif
+
+float RAB_GetGISampleTargetPdfForSurface(float3 samplePosition, float3 sampleRadiance, RAB_Surface surface)
+{
+    if(!surface.valid)
+    {
+        return 0.0f;
+    }
+
+    const float3 toSample = samplePosition - surface.position;
+    const float distance = length(toSample);
+
+    if(!(distance > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    const float3 direction = toSample / distance;
+
+    if(!PathTraceDirectionAboveSurface(surface.surface, direction))
+    {
+        return 0.0f;
+    }
+
+    float3 diffuseValue;
+    const float3 value = PathTraceEvaluateBroadLobe(surface.surface, direction, diffuseValue);
+    const float target = PathTraceLuminance(value * saturate(dot(surface.surface.normal, direction)) * sampleRadiance);
+    return isfinite(target) && target > 0.0f ? target : 0.0f;
+}
+
+// Reconnection Jacobians outside [1/10, 10] (grazing or much nearer/farther reuse) are rejected, as NVIDIA's sample does.
+bool RAB_ValidateGISampleWithJacobian(inout float jacobian)
+{
+    return jacobian > 0.1f && jacobian < 10.0f && isfinite(jacobian);
+}
+
+bool RAB_GetConservativeVisibility(RAB_Surface surface, float3 samplePosition)
+{
+    const float3 toSample = samplePosition - surface.position;
+    const float distance = length(toSample);
+    uint rayCount = 0u;
+    return distance > 0.0f && PathTraceVisible(surface.position, surface.surface.geometricNormal, toSample / distance,
+        distance * 0.99f, rayCount);
+}
+
+// The temporal neighbour's visibility of a secondary vertex: from the previous surface through the current TLAS, as the DI
+// temporal callback does (RtxdiReuseBridge.hlsli).
+bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surface previousSurface, float3 samplePosition)
+{
+    return previousSurface.valid && RAB_GetConservativeVisibility(previousSurface, samplePosition);
+}
+
+#include "Rtxdi/GI/Reservoir.hlsli"
+#if PATH_TRACE_RTXDI_STAGE == 8
+#define RTXDI_ENABLE_BOILING_FILTER 1
+#define RTXDI_BOILING_FILTER_GROUP_SIZE 8
+#include "Rtxdi/GI/TemporalResampling.hlsli"
+#include "Rtxdi/GI/BoilingFilter.hlsli"
+#elif PATH_TRACE_RTXDI_STAGE == 9
+#include "Rtxdi/GI/SpatialResampling.hlsli"
+#endif
+
+uint PathTraceHybridGiCurrentArray()
+{
+    return rtxdiRuntime.frameIndex & 1u;
+}
+
+uint PathTraceHybridGiFinalArray()
+{
+    return RTXDI_HYBRID_GI_SPATIAL ? 2u : PathTraceHybridGiCurrentArray();
+}
+#endif
+
 // RTXPT.3 Gate 1: vertex-0 direct light from one RTXDI reservoir, with MIS weight 1: a fresh initial reservoir,
 // then (R3.5/R3.6) fused spatiotemporal reuse of the previous frame's reservoirs when history is valid. The
 // estimate is F(y) * V(y) * W (RtxdiApplicationBridge.hlsli); the indirect pass's non-delta continuation misses
@@ -1429,6 +1797,52 @@ Buffer<float2> RtxdiNeighborOffsets()
 // stream is a placeholder (zero state), so nothing here may use those values.
 // RTXPT D.1B.2: diffuseContribution is the diffuse-lobe part of the returned estimate, F_diffuse(y) V(y) W with the
 // same selected sample and reservoir weight (signal extraction only).
+// ReSTIR DI estimator update (default since 2026-12-01; ENGINE_RTXDI_SPLIT=0 off): the direct pass split into dispatches of
+// this source, so each compiles only its own code and runs at the occupancy its own register count allows (the fused
+// pass ran at ~19% warp occupancy, latency-bound on reuse's scattered reads; Nsight 2026-11-30).
+//   0  fused (ENGINE_RTXDI_SPLIT=0, and frames before the stage pipelines are ready): initial sampling, reuse and
+//      shading in one dispatch;
+//   1  initial sampling: the pixel's initial reservoir into RTXDI's spare reservoir array, and whether stage 2 reuses it;
+//   2  reuse: the fused temporal + spatial resampling of stage 1's reservoir into the frame's output array;
+//   3  shading: the frame's reservoir (stage 2's, or stage 1's when not reused), visibility, the environment sample and
+//      the outputs, exactly as the fused pass shades.
+// The stages draw the same random numbers through the same RTXDI calls in the same order, so they reproduce the fused
+// pass's result (apart from the final ray, which stage 3 always traces instead of reusing the initial-visibility ray).
+#ifndef PATH_TRACE_RTXDI_STAGE
+#define PATH_TRACE_RTXDI_STAGE 0
+#endif
+
+// Fused resampling alternates two of RTXDI's three reservoir arrays (last frame's output, this frame's output); the
+// third holds the split pass's initial reservoirs.
+uint PathTraceRtxdiScratchReservoirArray()
+{
+    return (rtxdiBufferIndices.temporalResamplingInputBufferIndex + 2u) % 3u;
+}
+
+// The light sample a stored reservoir selected, rebuilt at the surface it was formed on (light index and uv).
+void RtxdiBridgeReservoirSample(RTXDI_DIReservoir reservoir, RAB_Surface surface, out RAB_LightSample sample)
+{
+    sample = RAB_EmptyLightSample();
+
+    if(RTXDI_IsValidDIReservoir(reservoir))
+    {
+        sample = RAB_SamplePolymorphicLight(RAB_LoadLightInfo(RTXDI_GetDIReservoirLightIndex(reservoir), false), surface,
+            RTXDI_GetDIReservoirSampleUV(reservoir));
+    }
+}
+
+// Stage 1: whether the pixel's reservoir is resampled in stage 2 (the fused pass's reuseHistory).
+static bool g_rtxdiStage1Reuse = false;
+
+#if PATH_TRACE_RTXDI_STAGE == 3 && defined(RTXDI_DIUPD_FRESH_SHOW)
+// DIUPD test (ENGINE_DIUPD_FRESH=<p>): uniform final-shading decorrelation (as RTXDI's ReSTIR PT decorrelation, uniform
+// mode): with probability p a reusing pixel shades its fresh initial reservoir (stage 1's, in the spare array) instead
+// of the reused one. Both are unbiased estimates of the same direct light, so the mixture is unbiased; the reused
+// reservoir still becomes next frame's history (with its own visibility), so reuse keeps accumulating while RR sees mostly
+// independent samples.
+static bool g_rtxdiShowFresh = false;
+#endif
+
 float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, inout PathTraceRandom random,
     inout uint rayCount, out float3 diffuseContribution)
 {
@@ -1453,15 +1867,41 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
 #if RTXDI_ENVIRONMENT_STRATEGY == RTXDI_ENVIRONMENT_STRATEGY_RESERVOIR
     g_rtxdiBrdfRays = 0u;
 #endif
+#if PATH_TRACE_RTXDI_STAGE == 3
+    // Split stage 3: the frame's reservoir, resampled by stage 2 when the pixel reuses history.
+    bool reuseHistory = rtxdiHistoryValid != 0u && g_rtxdiStoreReservoir;
+#ifdef RTXDI_DIUPD_FRESH_SHOW
+    const uint freshHash = PathTraceHash(g_rtxdiSampleSeed ^ PathTraceHash(g_rtxdiPixel.x + g_rtxdiPixel.y * 65536u +
+        0x46524553u));
+    g_rtxdiShowFresh = reuseHistory && float(freshHash >> 8u) * (1.0f / 16777216.0f) < float(RTXDI_DIUPD_FRESH_SHOW);
+    RTXDI_DIReservoir reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel,
+        reuseHistory && !g_rtxdiShowFresh ? rtxdiBufferIndices.shadingInputBufferIndex :
+        PathTraceRtxdiScratchReservoirArray());
+#else
+    RTXDI_DIReservoir reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel,
+        reuseHistory ? rtxdiBufferIndices.shadingInputBufferIndex : PathTraceRtxdiScratchReservoirArray());
+#endif
+    RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
+#else
     RTXDI_DIReservoir reservoir = RtxdiBridgeSampleInitialReservoir(bridgeSurface, g_rtxdiPixel, g_rtxdiSampleSeed,
         RtxdiBridgeInitialSamplingParameters(rtxdiLocalLightSamples, rtxdiInfiniteLightSamples, rtxdiInitialVisibility,
             rtxdiEnvironmentSamples, rtxdiBrdfSamples), rtxdiLightBuffer, selectedSample);
     rayCount += g_rtxdiReuseRays;
+#endif
+
+#if PATH_TRACE_RTXDI_STAGE == 1
+    // Split stage 1: the initial reservoir only.
+    RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, g_rtxdiPixel, PathTraceRtxdiScratchReservoirArray());
+    g_rtxdiStage1Reuse = rtxdiHistoryValid != 0u && g_rtxdiStoreReservoir;
+    return float3(0.0f, 0.0f, 0.0f);
+#else
 
     // Split history: only sample 0, the sample that publishes the pixel's reservoir, reuses the previous frame. Every
     // later sample of the frame keeps its fresh initial reservoir, so it is independent of that shared history
     // (reusing it from every sample made a frame's samples strongly correlated). Invalid history: no reuse at all;
     // the initial reservoir keeps its own normalization.
+#if PATH_TRACE_RTXDI_STAGE != 3
+    // (Stages 2, 4 and 5 compile this function without calling it.)
     bool reuseHistory = rtxdiHistoryValid != 0u && g_rtxdiStoreReservoir;
 
     if(reuseHistory)
@@ -1482,6 +1922,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
         rayCount += g_rtxdiReuseRays;
         RtxdiCountDiagnostic(RTXDI_DIAGNOSTIC_REUSE_RAYS, g_rtxdiReuseRays);
     }
+#endif
 
     float3 contribution = float3(0.0f, 0.0f, 0.0f);
     bool visible = false;
@@ -1569,6 +2010,18 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
     // (its M kept) before the reservoir becomes history.
     if(g_rtxdiStoreReservoir)
     {
+#if PATH_TRACE_RTXDI_STAGE == 3 && defined(RTXDI_DIUPD_FRESH_SHOW)
+        // The pixel showed its fresh sample: the reused reservoir becomes history, filtered by its own visibility.
+        if(g_rtxdiShowFresh)
+        {
+            reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel, rtxdiBufferIndices.shadingInputBufferIndex);
+            RAB_LightSample reusedSample;
+            RtxdiBridgeReservoirSample(reservoir, bridgeSurface, reusedSample);
+            visible = RTXDI_IsValidDIReservoir(reservoir) && reusedSample.sample.valid &&
+                PathTraceVisible(position, surface.geometricNormal, reusedSample.sample.direction,
+                reusedSample.sample.distance, rayCount);
+        }
+#endif
         if(RTXDI_IsValidDIReservoir(reservoir))
         {
             RTXDI_StoreVisibilityInDIReservoir(reservoir, visible ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f),
@@ -1581,6 +2034,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
     }
 
     return contribution;
+#endif
 }
 #endif
 
@@ -1908,6 +2362,15 @@ uint PathTraceEffectivePrimaryVertex(PathTraceRasterFirstVertex firstVertex)
 }
 
 #ifdef PATH_TRACE_PSR_GBUFFER
+#if PATH_TRACE_RTXDI_STAGE == 6
+// ReSTIR DI estimator update (experimental): the PSR resolve stage records the replacement surface's reflected vectors as
+// they are before PathTraceFinalizeSurface, so stages 1 and 3 rebuild exactly the same surface from the record.
+static PathTraceSurface g_psrResolvedUnfinalized;
+#define PATH_TRACE_PSR_CAPTURE_UNFINALIZED(captured) g_psrResolvedUnfinalized = (captured)
+#else
+#define PATH_TRACE_PSR_CAPTURE_UNFINALIZED(captured)
+#endif
+
 // PSR.2 Stage 3B: the G-buffer's virtual point Bv of a replaced pixel (world space), the surface the denoisers see.
 float3 PathTracePsrVirtualPosition(uint2 pixel)
 {
@@ -1969,6 +2432,7 @@ bool PathTracePsrReplacementSurface(uint2 pixel, PathTraceRasterFirstVertex firs
     const float3 relative = PsrReflectPoint(virtualVertex.cameraRelativePosition, firstVertex.psrPlanePoint, planeNormal) +
         surface.geometricNormal * lift;
     position = psrGBufferCameraPosition + relative;
+    PATH_TRACE_PSR_CAPTURE_UNFINALIZED(surface);
     return all(isfinite(position)) && PathTraceFinalizeSurface(surface);
 }
 
@@ -2033,6 +2497,7 @@ bool PathTracePsrChainSurface(uint2 pixel, PathTraceRasterFirstVertex firstVerte
     exactPoint = psrGBufferCameraPosition + relative;
     position = exactPoint + surface.geometricNormal * PathTracePrimarySurfaceLift(pixel, gBuffer.depth,
         virtualVertex.cameraRelativePosition, virtualVertex.surface.geometricNormal, PathTracePsrMirrorCamera().camera);
+    PATH_TRACE_PSR_CAPTURE_UNFINALIZED(surface);
     return all(isfinite(position)) && pathLength > 0.0f && PathTraceFinalizeSurface(surface);
 }
 
@@ -2202,6 +2667,102 @@ bool PathTraceEffectivePrimaryShadingVertex(uint2 pixel, PathTraceRasterFirstVer
     surface = firstVertex.surface;
     return false;
 }
+
+#if defined(PATH_TRACE_RESTIR_DI_LIBRARY) && defined(PATH_TRACE_PSR_GBUFFER)
+// ReSTIR DI estimator update (split direct pass, default): the split direct pass resolves PSR once, in its
+// own dispatch (stage 6), instead of in both stage 1 and stage 3. The record (the PSR library's psrRecordIndex word, unused
+// by G-buffer PSR) holds five planes laid out like the split direct radiance: 0 the flags, 1 the shading position, 2-4 the
+// replacement surface's view, shading normal and geometric normal before PathTraceFinalizeSurface. Stages 1 and 3 decode
+// the virtual surface from the G-buffer as the resolve did, apply the recorded vectors and finalize: the same surface.
+static const uint PATH_TRACE_PSR_RESOLVED_REPLACED = 1u;
+static const uint PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED = 2u;
+
+#if PATH_TRACE_RTXDI_STAGE == 6
+void PathTraceRunPsrResolve(uint2 pixel)
+{
+    if(!all(pixel < resolution))
+    {
+        return;
+    }
+
+    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
+    // Only a pixel the replacement pass replaced (PathTraceResolveEffectivePrimary's own test) can resolve; every other
+    // pixel records no replacement without decoding its surface.
+    Texture2D<uint2> identityTexture = ResourceDescriptorHeap[psrGBufferIdentityIndex];
+    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
+
+    if(!PsrIdentityEligible(identityTexture.Load(int3(pixel, 0)).x) || !(surfaceTexture.Load(int3(pixel, 0)).w < 0.0f))
+    {
+        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), uint3(0u, 0u, 0u));
+        return;
+    }
+
+    PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+    PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
+    float3 position;
+    PathTraceSurface surface;
+    g_psrResolvedUnfinalized = (PathTraceSurface)0;
+    const bool replacedSurface = PathTraceEffectivePrimaryShadingVertex(pixel, rasterFirstVertex, position, surface);
+    uint flags = replacedSurface ? PATH_TRACE_PSR_RESOLVED_REPLACED : 0u;
+#if PATH_TRACE_PSR_CHAIN >= 2
+#ifdef PATH_TRACE_PSR_CHAIN_FORCE_REJECT
+    // Verification only (tests/PsrK2Reject/): the direct pass also rejects every chain pixel with (x + 2y) % 6 == 3.
+    const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u &&
+        (!replacedSurface || (pixel.x + 2u * pixel.y) % 6u == 3u);
+#else
+    const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u && !replacedSurface;
+#endif
+    flags |= chainRejected ? PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED : 0u;
+#endif
+    record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), uint3(flags, 0u, 0u));
+
+    if(replacedSurface)
+    {
+        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 1u), asuint(position));
+        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 2u), asuint(g_psrResolvedUnfinalized.view));
+        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 3u), asuint(g_psrResolvedUnfinalized.normal));
+        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 4u), asuint(g_psrResolvedUnfinalized.geometricNormal));
+    }
+}
+#else
+uint PathTracePsrResolvedFlags(uint2 pixel)
+{
+    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
+    return record.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u));
+}
+
+// The replacement surface the resolve stage recorded for a replaced pixel.
+bool PathTracePsrResolvedSurface(uint2 pixel, out float3 position, out PathTraceSurface surface)
+{
+    surface = (PathTraceSurface)0;
+    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
+    position = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 1u)));
+
+    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
+    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
+    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
+    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[gBufferGeometricNormalIndex];
+    PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, depthTexture, materialTexture, surfaceTexture,
+        geometricNormalTexture);
+    gBuffer.surface.w = -gBuffer.surface.w - 1.0f;
+
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    PathTracePrimaryVertex virtualVertex;
+
+    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, PathTracePsrMirrorCamera().camera, materials, materialTableIndex,
+        materialAverageTableIndex, materialTableCosineMapping, virtualVertex))
+    {
+        return false;
+    }
+
+    surface = virtualVertex.surface;
+    surface.view = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u)));
+    surface.normal = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u)));
+    surface.geometricNormal = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 4u)));
+    return PathTraceFinalizeSurface(surface);
+}
+#endif
+#endif
 
 // A replaced pixel's hit, read where vertex 1 consumes it.
 PathTracePsrHit PathTracePsrLoadHit(uint2 pixel)
@@ -2934,6 +3495,8 @@ float3 PathTracePrimaryRadiance(uint primary, uint2 pixel, PathTraceRasterFirstV
 void PathTraceRunRayGeneration(uint primary, bool extract)
 {
     uint2 pixel = DispatchRaysIndex().xy;
+    // Light radius plan: the points sampled on sphere lights, per pixel and frame.
+    PathTraceSetLightSampleSeed(pixel, randomSeed);
     bool active = all(pixel < resolution);
     uint rayCount = 0u;
     uint rejectedSamples = 0u;
@@ -3630,6 +4193,9 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
 
     if(active)
     {
+#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && PATH_TRACE_RTXDI_STAGE == 1
+        RtxdiBridgeStoreReuseRecord(pixel);
+#endif
         PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
 
         // The conditions under which PathTraceTracePath calls PathTraceRtxdiDirectLighting at vertex 0: a G-buffer
@@ -3643,9 +4209,26 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
         // it: sample 0 never reuses history (the fused pass would also gather spatial neighbors) and the pixel publishes
         // the empty reservoir the production pass publishes for a pure mirror, so no other pixel's history changes.
         // An ordinary lit vertex is never eligible (a pure-delta mirror has no non-delta lobe), so it reads no record.
-        PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
         float3 directPosition;
         PathTraceSurface directSurface;
+#if defined(PATH_TRACE_PSR_GBUFFER) && (PATH_TRACE_RTXDI_STAGE == 1 || PATH_TRACE_RTXDI_STAGE == 3)
+        // Split direct pass: the resolve stage's record (PathTraceRunPsrResolve) instead of resolving PSR here.
+        const uint resolvedFlags = PathTracePsrResolvedFlags(pixel);
+        bool replacedSurface = (resolvedFlags & PATH_TRACE_PSR_RESOLVED_REPLACED) != 0u &&
+            PathTracePsrResolvedSurface(pixel, directPosition, directSurface);
+
+        if(!replacedSurface)
+        {
+            directPosition = rasterFirstVertex.position;
+            directSurface = rasterFirstVertex.surface;
+        }
+
+        directLighting = directLighting || replacedSurface;
+#if PATH_TRACE_PSR_CHAIN >= 2
+        const bool chainRejected = (resolvedFlags & PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED) != 0u;
+#endif
+#else
+        PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
         bool replacedSurface = PathTraceEffectivePrimaryShadingVertex(pixel, rasterFirstVertex, directPosition,
             directSurface);
         directLighting = directLighting || replacedSurface;
@@ -3661,9 +4244,11 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
 #endif
 #endif
 #endif
+#endif
 
         g_rtxdiPixel = pixel;
         g_rtxdiReservoirStored = false;
+        g_rtxdiStage1Reuse = false;
         RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
 
         for(uint sampleOffset = 0u; sampleOffset < samplesPerFrame; ++sampleOffset)
@@ -3696,6 +4281,11 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
                 sampleDirect = float3(PATH_TRACE_PSR_CHAIN_REJECTED, 0.0f, 0.0f);
             }
 #endif
+#if PATH_TRACE_RTXDI_STAGE == 1
+            // Split stage 1: stage 2's reuse flag in the direct radiance slot (stage 3 writes the radiance).
+            directRadiance.Store3(PathTraceSplitDirectRadianceAddress(pixel, sampleOffset),
+                uint3(directLighting && g_rtxdiStage1Reuse ? 1u : 0u, 0u, 0u));
+#else
             directRadiance.Store3(PathTraceSplitDirectRadianceAddress(pixel, sampleOffset), asuint(sampleDirect));
 
             if(extract)
@@ -3703,13 +4293,16 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
                 RWByteAddressBuffer directDiffuse = ResourceDescriptorHeap[splitDirectDiffuseIndex];
                 directDiffuse.Store3(PathTraceSplitDirectRadianceAddress(pixel, sampleOffset), asuint(sampleDirectDiffuse));
             }
+#endif
         }
 
+#if PATH_TRACE_RTXDI_STAGE != 1
         if(!g_rtxdiReservoirStored)
         {
             RTXDI_StoreDIReservoir(RTXDI_EmptyDIReservoir(), rtxdiReservoirBuffer, pixel,
                 rtxdiBufferIndices.shadingInputBufferIndex);
         }
+#endif
     }
 
     uint waveRays = WaveActiveSum(rayCount);
@@ -3720,6 +4313,449 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
     }
 }
 
+#if PATH_TRACE_RTXDI_STAGE == 2
+// Split stage 2: the fused pass's temporal + spatial resampling of stage 1's reservoir (same random sequence, same
+// surface), for the pixels stage 1 flagged; nothing else, so this dispatch carries no shading or PSR code.
+#ifdef RTXDI_DIUPD_BOILING_FILTER
+// DIUPD temporary test (ENGINE_DIUPD_BOILING=<strength>): RTXDI's DI boiling filter (NVIDIA's ReSTIR DI decorrelation for
+// reservoirs that spread through reuse) at the end of the fused reuse, over each 8 x 8 thread group.
+#define RTXDI_ENABLE_BOILING_FILTER 1
+#define RTXDI_BOILING_FILTER_GROUP_SIZE 8
+#include "Rtxdi/DI/BoilingFilter.hlsli"
+#endif
+
+void PathTraceRunReSTIRDIReuse(uint2 localIndex)
+{
+    uint2 pixel = g_pathTraceDirectComputePixel;
+    // Every thread of the group reaches the boiling filter's barriers; pixels without reuse carry an empty reservoir.
+    bool reuses = all(pixel < resolution);
+    RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
+
+    if(reuses)
+    {
+        reuses = directRadiance.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u)) != 0u;
+    }
+
+    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
+
+    if(reuses)
+    {
+    PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+    RAB_Surface bridgeSurface;
+    bridgeSurface.position = rasterFirstVertex.position;
+    bridgeSurface.surface = rasterFirstVertex.surface;
+    bridgeSurface.valid = true;
+    bridgeSurface.linearDepth = dot(rtxdiCameraForward, rasterFirstVertex.position - cameraPosition);
+    g_rtxdiPixel = pixel;
+    g_rtxdiSampleSeed = PathTraceHash(accumulatedSamples ^ PathTraceHash(randomSeed ^ 0x52545844u));
+
+    reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, pixel, PathTraceRtxdiScratchReservoirArray());
+    RAB_LightSample selectedSample;
+    RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
+
+    Texture2D<float4> motionTexture = ResourceDescriptorHeap[rtxdiMotionIndex];
+    float4 motion = motionTexture.Load(int3(pixel, 0));
+    float3 screenSpaceMotion = float3(-motion.xy * float2(resolution), motion.z);
+    RTXDI_RandomSamplerState reuseRng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
+        RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
+    int2 temporalSamplePixel;
+    g_rtxdiReuseRays = 0u;
+    // The bias correction mode as a compile-time constant (production: ray-traced), so the compiler drops the modes this
+    // pass never runs: the whole pairwise-MIS implementation and the other modes' branches (RTXDI selects among them at
+    // runtime from the constant buffer, which kept them all in the shader and its register budget).
+    RTXDI_DISpatioTemporalResamplingParameters spatioTemporal = rtxdiSpatioTemporal;
+#ifdef RTXDI_DIUPD_BIAS
+    // DIUPD temporary test (ENGINE_DIUPD_BIAS=<0 off, 1 basic, 3 ray-traced>): the reuse stage's bias correction mode.
+    spatioTemporal.biasCorrectionMode = RTXDI_DIUPD_BIAS;
+#else
+    spatioTemporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+#endif
+    reservoir = RTXDI_DISpatioTemporalResampling(pixel, bridgeSurface, reservoir, reuseRng, screenSpaceMotion,
+        rtxdiBufferIndices.temporalResamplingInputBufferIndex, rtxdiRuntime, rtxdiReservoirBuffer, spatioTemporal,
+        temporalSamplePixel, selectedSample);
+    }
+
+#ifdef RTXDI_DIUPD_BOILING_FILTER
+    RTXDI_BoilingFilter(localIndex, RTXDI_DIUPD_BOILING_FILTER, reservoir);
+#endif
+
+    if(reuses)
+    {
+        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, rtxdiBufferIndices.shadingInputBufferIndex);
+    }
+}
+#endif
+
+#if PATH_TRACE_RTXDI_STAGE == 4 || PATH_TRACE_RTXDI_STAGE == 5
+// DIUPD test (ENGINE_DIUPD_SPLIT_REUSE=1, NVIDIA FullSample layout): RTXDI's separate temporal (stage 4) and spatial
+// (stage 5) resampling in place of stage 2's fused pass. Stage 4 resamples the pixel's initial reservoir with last frame's
+// history in place (the spare array); stage 5 resamples it with this frame's temporally resampled neighbours into the
+// frame's output array, which stage 3 shades and the next frame reads as history. Parameters come from the fused set the
+// renderer publishes; ENGINE_DIUPD_BIAS sets stage 5's bias correction, ENGINE_DIUPD_BOILING the filter after stage 4.
+#if PATH_TRACE_RTXDI_STAGE == 4 && defined(RTXDI_DIUPD_BOILING_FILTER)
+#define RTXDI_ENABLE_BOILING_FILTER 1
+#define RTXDI_BOILING_FILTER_GROUP_SIZE 8
+#include "Rtxdi/DI/BoilingFilter.hlsli"
+#endif
+
+void PathTraceRunReSTIRDIReuseStage(uint2 localIndex)
+{
+    uint2 pixel = g_pathTraceDirectComputePixel;
+    bool reuses = all(pixel < resolution);
+    RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
+
+    if(reuses)
+    {
+        reuses = directRadiance.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u)) != 0u;
+    }
+
+    const uint scratch = PathTraceRtxdiScratchReservoirArray();
+    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
+
+    if(reuses)
+    {
+        PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+        RAB_Surface bridgeSurface;
+        bridgeSurface.position = rasterFirstVertex.position;
+        bridgeSurface.surface = rasterFirstVertex.surface;
+        bridgeSurface.valid = true;
+        bridgeSurface.linearDepth = dot(rtxdiCameraForward, rasterFirstVertex.position - cameraPosition);
+        g_rtxdiPixel = pixel;
+        g_rtxdiSampleSeed = PathTraceHash(accumulatedSamples ^ PathTraceHash(randomSeed ^ 0x52545844u));
+        reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, pixel, scratch);
+        RAB_LightSample selectedSample;
+        RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
+        g_rtxdiReuseRays = 0u;
+
+#if PATH_TRACE_RTXDI_STAGE == 4
+        Texture2D<float4> motionTexture = ResourceDescriptorHeap[rtxdiMotionIndex];
+        float4 motion = motionTexture.Load(int3(pixel, 0));
+        float3 screenSpaceMotion = float3(-motion.xy * float2(resolution), motion.z);
+        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
+            RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
+        RTXDI_DITemporalResamplingParameters temporal = (RTXDI_DITemporalResamplingParameters)0;
+        temporal.maxHistoryLength = rtxdiSpatioTemporal.maxHistoryLength;
+        temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+        temporal.depthThreshold = rtxdiSpatioTemporal.depthThreshold;
+        temporal.normalThreshold = rtxdiSpatioTemporal.normalThreshold;
+        temporal.enableVisibilityShortcut = rtxdiSpatioTemporal.enableVisibilityShortcut;
+        temporal.enablePermutationSampling = rtxdiSpatioTemporal.enablePermutationSampling;
+        temporal.uniformRandomNumber = rtxdiSpatioTemporal.uniformRandomNumber;
+        int2 temporalSamplePixel;
+        reservoir = RTXDI_DITemporalResampling(pixel, bridgeSurface, reservoir, rng, rtxdiRuntime, rtxdiReservoirBuffer,
+            screenSpaceMotion, rtxdiBufferIndices.temporalResamplingInputBufferIndex, temporal, temporalSamplePixel,
+            selectedSample);
+#else
+        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
+            RTXDI_DI_SPATIAL_RESAMPLING_RANDOM_SEED);
+        RTXDI_DISpatialResamplingParameters spatial = (RTXDI_DISpatialResamplingParameters)0;
+        spatial.numSamples = rtxdiSpatioTemporal.numSamples;
+        spatial.numDisocclusionBoostSamples = rtxdiSpatioTemporal.numDisocclusionBoostSamples;
+        spatial.samplingRadius = rtxdiSpatioTemporal.samplingRadius;
+#ifdef RTXDI_DIUPD_BIAS
+        spatial.biasCorrectionMode = RTXDI_DIUPD_BIAS;
+#else
+        spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+#endif
+        spatial.depthThreshold = rtxdiSpatioTemporal.depthThreshold;
+        spatial.normalThreshold = rtxdiSpatioTemporal.normalThreshold;
+        spatial.targetHistoryLength = rtxdiSpatioTemporal.maxHistoryLength;
+        spatial.enableMaterialSimilarityTest = rtxdiSpatioTemporal.enableMaterialSimilarityTest;
+        spatial.discountNaiveSamples = rtxdiSpatioTemporal.discountNaiveSamples;
+        reservoir = RTXDI_DISpatialResampling(pixel, bridgeSurface, reservoir, rng, rtxdiRuntime, rtxdiReservoirBuffer,
+            scratch, spatial, selectedSample);
+#endif
+    }
+
+#if PATH_TRACE_RTXDI_STAGE == 4 && defined(RTXDI_DIUPD_BOILING_FILTER)
+    RTXDI_BoilingFilter(localIndex, RTXDI_DIUPD_BOILING_FILTER, reservoir);
+#endif
+
+    if(reuses)
+    {
+#if PATH_TRACE_RTXDI_STAGE == 4
+        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, scratch);
+#else
+        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, rtxdiBufferIndices.shadingInputBufferIndex);
+#endif
+    }
+}
+#endif
+
+#if PATH_TRACE_RTXDI_STAGE == 7
+// ReSTIR GI for the hybrid, step 1 (Documentation/Handoff/ReSTIR_GI_Hybrid_Design.md): the GI shading pass, after the
+// ReSTIR PT kernel. The pixel's GI sample (x2, its radiance toward x1 and x1's broad-lobe density) is shaded at x1 with
+// the broad lobe, as the kernel's lobe weight (value * dot(n, w) / density), after a visibility ray to x2; the result joins
+// the accumulation, the output and, with extraction, the diffuse signal. No reuse yet: in expectation the image equals
+// the kernel's own diffuse first bounce, which the kernel left out of its sum.
+void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
+{
+    if(!all(pixel < resolution) || hybridGiSampleIndex == 0xFFFFFFFFu)
+    {
+        return;
+    }
+
+    float3 secondary;
+    float3 radiance;
+    // The estimate's weight: 1 / density for the pixel's own sample (step 1), the reservoir's W after reuse (step 2).
+    float sampleWeight;
+
+    if(rtxdiGiReservoirIndex != 0xFFFFFFFFu)
+    {
+        const RTXDI_GIReservoir reservoir = RTXDI_LoadGIReservoir(rtxdiReservoirBuffer, pixel, PathTraceHybridGiFinalArray());
+
+        if(!RTXDI_IsValidGIReservoir(reservoir) || !(reservoir.weightSum > 0.0f))
+        {
+            return;
+        }
+
+        secondary = reservoir.position;
+        radiance = reservoir.radiance;
+        sampleWeight = reservoir.weightSum;
+    }
+    else
+    {
+        RWByteAddressBuffer giSamples = ResourceDescriptorHeap[hybridGiSampleIndex];
+        const uint3 meta = giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u));
+        const float density = asfloat(meta.x);
+
+        if(meta.y == 0u || !(density > 0.0f))
+        {
+            return;
+        }
+
+        secondary = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 0u)));
+        radiance = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u)));
+        sampleWeight = 1.0f / density;
+    }
+
+    const PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+
+    if(firstVertex.state <= 0)
+    {
+        return;
+    }
+
+    // The direction from x1's ray origin, offset as the kernel's continuation was, so the reconstructed lobe weight matches
+    // the one the kernel divided the stored radiance by (near contacts the raw position's direction differs noticeably).
+    const float3 origin = PathTraceOffsetRayOrigin(firstVertex.position, firstVertex.surface.geometricNormal);
+    const float3 toSecondary = secondary - origin;
+    const float distance = length(toSecondary);
+
+    if(!(distance > 0.0f))
+    {
+        return;
+    }
+
+    const float3 direction = toSecondary / distance;
+    const PathTraceSurface surface = firstVertex.surface;
+
+    if(!PathTraceDirectionAboveSurface(surface, direction))
+    {
+        return;
+    }
+
+    uint rayCount = 0u;
+
+    // Short of x2 by 1%: x2 lies on the first surface along this segment, so nothing nearer is x2 itself.
+    if(!PathTraceVisible(firstVertex.position, surface.geometricNormal, direction, distance * 0.99f, rayCount))
+    {
+        return;
+    }
+
+    float3 diffuseValue;
+    const float3 value = PathTraceEvaluateBroadLobe(surface, direction, diffuseValue);
+    const float cosine = dot(surface.normal, direction);
+    const float3 contribution = value * cosine * radiance * sampleWeight;
+    const float3 diffuseContribution = diffuseValue * cosine * radiance * sampleWeight;
+
+    if(!all(isfinite(contribution)) || any(contribution < 0.0f))
+    {
+        return;
+    }
+
+    const float totalCount = float(accumulatedSamples + samplesPerFrame);
+    float4 accumulated = accumulationTexture[pixel];
+    accumulated.rgb += contribution / totalCount;
+    accumulationTexture[pixel] = accumulated;
+    outputTexture[pixel] = float4(min(accumulated.rgb, PATH_TRACE_HALF_MAXIMUM), 1.0f);
+
+    if(extract && all(isfinite(diffuseContribution)))
+    {
+        RWTexture2D<float4> diffuseOutput = ResourceDescriptorHeap[diffuseOutputIndex];
+        float4 diffuseSignal = diffuseOutput[pixel];
+        diffuseSignal.rgb = clamp(diffuseSignal.rgb + max(diffuseContribution, 0.0f) / float(samplesPerFrame),
+            -PATH_TRACE_HALF_MAXIMUM, PATH_TRACE_HALF_MAXIMUM);
+        diffuseOutput[pixel] = diffuseSignal;
+    }
+}
+#endif
+
+
+#if PATH_TRACE_RTXDI_STAGE == 8
+// GI step 2, temporal: the pixel's initial GI reservoir (its GI sample, or an empty one-sample reservoir when this frame's
+// first bounce did not feed GI: the diffuse integrand's estimate stays unbiased with M counting that try) resampled with
+// last frame's temporal output, then RTXDI's GI boiling filter over the 8 x 8 group, into this frame's temporal array.
+void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
+{
+    bool active = all(pixel < resolution) && rtxdiGiReservoirIndex != 0xFFFFFFFFu && hybridGiSampleIndex != 0xFFFFFFFFu;
+    RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
+
+    if(active)
+    {
+        const RAB_Surface surface = RtxdiBridgeLoadSurface(int2(pixel), false);
+        active = surface.valid;
+
+        if(active)
+        {
+            RWByteAddressBuffer giSamples = ResourceDescriptorHeap[hybridGiSampleIndex];
+            const uint3 meta = giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u));
+            const float density = asfloat(meta.x);
+
+            if(meta.y != 0u && density > 0.0f)
+            {
+                reservoir = RTXDI_MakeGIReservoir(asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 0u))),
+                    asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 1u))),
+                    asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u))), density);
+            }
+            else
+            {
+                reservoir.M = 1u;
+            }
+
+            if(rtxdiGiHistoryValid != 0u)
+            {
+                Texture2D<float4> motionTexture = ResourceDescriptorHeap[rtxdiMotionIndex];
+                const float4 motion = motionTexture.Load(int3(pixel, 0));
+                const float3 screenSpaceMotion = float3(-motion.xy * float2(resolution), motion.z);
+                RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, rtxdiRuntime.frameIndex,
+                    RTXDI_GI_TEMPORAL_RESAMPLING_RANDOM_SEED);
+                RTXDI_GITemporalResamplingParameters temporal = (RTXDI_GITemporalResamplingParameters)0;
+                temporal.depthThreshold = 0.1f;
+                temporal.normalThreshold = 0.6f;
+                temporal.maxHistoryLength = 8u;
+                temporal.enableFallbackSampling = 1u;
+                temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+                temporal.maxReservoirAge = 30u;
+                temporal.enablePermutationSampling = RTXDI_HYBRID_GI_PERMUTATION;
+                temporal.uniformRandomNumber = rtxdiSpatioTemporal.uniformRandomNumber;
+                reservoir = RTXDI_GITemporalResampling(pixel, surface, screenSpaceMotion,
+                    1u - PathTraceHybridGiCurrentArray(), reservoir, rng, rtxdiRuntime, rtxdiReservoirBuffer, temporal);
+            }
+        }
+    }
+
+    RTXDI_GIBoilingFilter(localIndex, RTXDI_HYBRID_GI_BOILING, reservoir);
+
+    if(all(pixel < resolution) && rtxdiGiReservoirIndex != 0xFFFFFFFFu)
+    {
+        if(!active)
+        {
+            reservoir = RTXDI_EmptyGIReservoir();
+        }
+
+        RTXDI_StoreGIReservoir(reservoir, rtxdiReservoirBuffer, pixel, PathTraceHybridGiCurrentArray());
+    }
+}
+#endif
+
+#if PATH_TRACE_RTXDI_STAGE == 9
+// GI step 2, spatial: this frame's temporal reservoirs resampled with their neighbours (basic bias correction, the SDK
+// default) into array 2, which the GI shading pass reads.
+void PathTraceRunHybridGiSpatial(uint2 pixel)
+{
+    if(!all(pixel < resolution) || rtxdiGiReservoirIndex == 0xFFFFFFFFu)
+    {
+        return;
+    }
+
+    const RTXDI_GIReservoir center = RTXDI_LoadGIReservoir(rtxdiReservoirBuffer, pixel, PathTraceHybridGiCurrentArray());
+    const RAB_Surface surface = RtxdiBridgeLoadSurface(int2(pixel), false);
+    RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
+
+    if(surface.valid)
+    {
+        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, rtxdiRuntime.frameIndex,
+            RTXDI_GI_SPATIAL_RESAMPLING_RANDOM_SEED);
+        RTXDI_GISpatialResamplingParameters spatial = (RTXDI_GISpatialResamplingParameters)0;
+        spatial.depthThreshold = 0.1f;
+        spatial.normalThreshold = 0.6f;
+        spatial.numSamples = RTXDI_HYBRID_GI_SPATIAL_SAMPLES;
+        spatial.samplingRadius = RTXDI_HYBRID_GI_SPATIAL_RADIUS;
+        spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+        reservoir = RTXDI_GISpatialResampling(pixel, surface, PathTraceHybridGiCurrentArray(), center, rng, rtxdiRuntime,
+            rtxdiReservoirBuffer, spatial);
+    }
+
+    RTXDI_StoreGIReservoir(reservoir, rtxdiReservoirBuffer, pixel, 2u);
+}
+#endif
+
+#if PATH_TRACE_RTXDI_STAGE == 7 && defined(RTXDI_GI_PROBE)
+// DIUPD temporary GI probe (ENGINE_DIUPD_GI_PROBE=1): instead of shading, the image holds per pixel
+// (added / removed luminance, rebuilt lobe weight / kernel lobe weight (luminance), flags), or (-1, -1, 0) without a GI
+// sample. Flags: 1 direction below x1's surface, 2 visibility to x2 failed, 4 no raster first vertex. "Added" is computed
+// even when invisible, so the ratio isolates the reconstruction. Ratios are -2 where the denominator is 0.
+void PathTraceHybridGiProbe(uint2 pixel)
+{
+    if(!all(pixel < resolution))
+    {
+        return;
+    }
+
+    float3 probe = float3(-1.0f, -1.0f, 0.0f);
+    RWByteAddressBuffer giSamples = ResourceDescriptorHeap[hybridGiSampleIndex];
+    const uint3 meta = giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u));
+    const float density = asfloat(meta.x);
+
+    if(meta.y != 0u && density > 0.0f)
+    {
+        const PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+        const float3 secondary = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 0u)));
+        const float3 radiance = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u)));
+        const float3 removed = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 4u)));
+        const float3 kernelWeight = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 5u)));
+        float flags = 0.0f;
+
+        if(firstVertex.state <= 0)
+        {
+            flags += 4.0f;
+        }
+
+        const PathTraceSurface surface = firstVertex.surface;
+        const float3 origin = PathTraceOffsetRayOrigin(firstVertex.position, surface.geometricNormal);
+        const float3 toSecondary = secondary - origin;
+        const float distance = length(toSecondary);
+        const float3 direction = toSecondary / max(distance, 1.0e-30f);
+
+        if(!PathTraceDirectionAboveSurface(surface, direction))
+        {
+            flags += 1.0f;
+        }
+
+        uint rayCount = 0u;
+
+        if(!PathTraceVisible(firstVertex.position, surface.geometricNormal, direction, distance * 0.99f, rayCount))
+        {
+            flags += 2.0f;
+        }
+
+        float3 diffuseValue;
+        const float3 value = PathTraceEvaluateBroadLobe(surface, direction, diffuseValue);
+        const float3 rebuiltWeight = value * dot(surface.normal, direction) / density;
+        const float3 added = rebuiltWeight * radiance;
+        const float removedLuminance = PathTraceLuminance(removed);
+        const float kernelWeightLuminance = PathTraceLuminance(kernelWeight);
+        probe.x = removedLuminance > 0.0f ? PathTraceLuminance(added) / removedLuminance : -2.0f;
+        probe.y = kernelWeightLuminance > 0.0f ? PathTraceLuminance(rebuiltWeight) / kernelWeightLuminance : -2.0f;
+        probe.z = flags;
+    }
+
+    accumulationTexture[pixel] = float4(probe, 1.0f);
+    outputTexture[pixel] = float4(probe, 1.0f);
+}
+#endif
+
 // The extraction wrappers (DirectLighting/*Extract.hlsl) define PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY.
 #if defined(PATH_TRACE_DIRECT_COMPUTE)
 // RayQuery 2M E3: the production direct pass, compiled as a compute shader (DirectLighting/, cs_6_6) outside any DXR
@@ -3728,10 +4764,28 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
 static const uint PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE = 8u;
 
 [numthreads(PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE, PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE, 1)]
-void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID)
+void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupThread : SV_GroupThreadID)
 {
     g_pathTraceDirectComputePixel = thread.xy;
-#ifdef PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY
+#if PATH_TRACE_RTXDI_STAGE == 2
+    PathTraceRunReSTIRDIReuse(groupThread.xy);
+#elif PATH_TRACE_RTXDI_STAGE == 6
+    PathTraceRunPsrResolve(g_pathTraceDirectComputePixel);
+#elif PATH_TRACE_RTXDI_STAGE == 4 || PATH_TRACE_RTXDI_STAGE == 5
+    PathTraceRunReSTIRDIReuseStage(groupThread.xy);
+#elif PATH_TRACE_RTXDI_STAGE == 8
+    PathTraceRunHybridGiTemporal(g_pathTraceDirectComputePixel, groupThread.xy);
+#elif PATH_TRACE_RTXDI_STAGE == 9
+    PathTraceRunHybridGiSpatial(g_pathTraceDirectComputePixel);
+#elif PATH_TRACE_RTXDI_STAGE == 7 && defined(RTXDI_GI_PROBE)
+    PathTraceHybridGiProbe(g_pathTraceDirectComputePixel);
+#elif PATH_TRACE_RTXDI_STAGE == 7
+#if defined(PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY)
+    PathTraceRunHybridGiShade(g_pathTraceDirectComputePixel, true);
+#else
+    PathTraceRunHybridGiShade(g_pathTraceDirectComputePixel, false);
+#endif
+#elif defined(PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY)
     PathTraceRunReSTIRDISplitDirect(true);
 #else
     PathTraceRunReSTIRDISplitDirect(false);

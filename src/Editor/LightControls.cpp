@@ -20,17 +20,19 @@ namespace
 
     // Drag speeds only; ValidateLightComponent is the sole value contract. Order matches
     // Editor::m_lightDragDrafts. The intensity label names the unit of the light's type.
-    constexpr std::array<LightNumericField, 5> kLightFields{{
+    constexpr std::array<LightNumericField, 6> kLightFields{{
         {"Luminous Flux (lm)", &LightComponent::intensity, false, 10.0f},
         {"Range (m)", &LightComponent::range, false, 0.1f},
         {"Inner Cone Angle (deg)", &LightComponent::innerConeAngle, true, 0.25f},
         {"Outer Cone Angle (deg)", &LightComponent::outerConeAngle, true, 0.25f},
-        {"Angular Radius (deg)", &LightComponent::angularRadius, true, 0.01f}
+        {"Angular Radius (deg)", &LightComponent::angularRadius, true, 0.01f},
+        {"Source Radius (m)", &LightComponent::sourceRadius, false, 0.001f}
     }};
 
     constexpr size_t kIntensityField = 0;
     constexpr size_t kRangeField = 1;
     constexpr size_t kAngularRadiusField = 4;
+    constexpr size_t kSourceRadiusField = 5;
 
     const char* LightFieldLabel(LightType type, size_t fieldIndex)
     {
@@ -57,6 +59,7 @@ namespace
         }
 
         if(fieldIndex == kAngularRadiusField) return type == LightType::Directional;
+        if(fieldIndex == kSourceRadiusField) return type != LightType::Directional;
         return type == LightType::Spot;
     }
 }

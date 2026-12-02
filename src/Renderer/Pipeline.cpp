@@ -61,7 +61,8 @@ bool Pipeline::Initialize(
 
     sampler.AddressW = description.sampler.addressW;
     sampler.MipLODBias = 0.0f;
-    sampler.MaxAnisotropy = 1;
+    sampler.MaxAnisotropy = description.sampler.filter == D3D12_FILTER_ANISOTROPIC ?
+        description.sampler.maxAnisotropy : 1;
     sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
 
     sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;

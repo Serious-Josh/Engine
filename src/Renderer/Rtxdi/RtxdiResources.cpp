@@ -19,6 +19,40 @@ RTXDI_DISpatioTemporalResamplingParameters RtxdiResources::SpatioTemporalParamet
     // target gradients (a spot light's cone edge) persisted and propagated as bright sparkles; cap 4 removes most
     // of them with no measured bias or cost.
     parameters.maxHistoryLength = 4;
+    // ReSTIR DI estimator update (2026-12-01): 2 disocclusion boost samples (SDK default 8), the extra spatial neighbours
+    // a pixel takes when its temporal history is short. Boost 8 cost the split direct pass 0.3-0.9 ms more on NeonCity
+    // (two alternated A/B pairs, 2026-12-01; Josh chose 2).
+    parameters.numDisocclusionBoostSamples = 2;
+
+    // DIUPD temporary test switches (NVIDIA FullSample settings): disocclusion boost samples, visibility shortcut.
+    if(const char* boost = std::getenv("ENGINE_DIUPD_RTXDI_BOOST"); boost && *boost)
+    {
+        parameters.numDisocclusionBoostSamples = static_cast<std::uint32_t>(std::strtoul(boost, nullptr, 10));
+    }
+
+    if(const char* shortcut = std::getenv("ENGINE_DIUPD_VIS_SHORTCUT"); shortcut && std::string(shortcut) == "1")
+    {
+        parameters.enableVisibilityShortcut = 1;
+    }
+
+    // DIUPD temporary test switch: temporal permutation sampling off (NVIDIA's sample disables it on complex surfaces).
+    if(const char* permutation = std::getenv("ENGINE_DIUPD_PERMUTATION"); permutation && std::string(permutation) == "0")
+    {
+        parameters.enablePermutationSampling = 0;
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): spatial samples.
+    if(const char* spatial = std::getenv("ENGINE_DIUPD_RTXDI_SPATIAL"); spatial && *spatial)
+    {
+        parameters.numSamples = static_cast<std::uint32_t>(std::strtoul(spatial, nullptr, 10));
+    }
+
+    // DIUPD temporary test switch (hybrid direct noise): the spatial sampling radius in pixels (Engine default 32).
+    if(const char* radius = std::getenv("ENGINE_DIUPD_RTXDI_RADIUS"); radius && *radius)
+    {
+        parameters.samplingRadius = std::strtof(radius, nullptr);
+    }
+
     return parameters;
 }
 
@@ -104,6 +138,14 @@ void RtxdiResources::Shutdown()
     {
         m_descriptorHeap->Free(m_reservoirUAVIndex);
     }
+
+    if(m_descriptorHeap && m_giReservoirUAVIndex != UINT_MAX)
+    {
+        m_descriptorHeap->Free(m_giReservoirUAVIndex);
+    }
+
+    m_giReservoirUAVIndex = UINT_MAX;
+    m_giReservoirs.Shutdown();
 
     if(m_descriptorHeap && m_neighborOffsetsSRVIndex != UINT_MAX)
     {
@@ -402,7 +444,51 @@ std::uint64_t RtxdiResources::GetResourceBytes() const noexcept
 
     const std::uint64_t reservoirBytes = ReservoirArrayElements(m_width, m_height) * ReservoirArrayCount *
         ReservoirStride;
-    return reservoirBytes + NeighborOffsetCount * 2 + m_lightDataCapacityBytes;
+    const std::uint64_t giBytes = m_giReservoirUAVIndex != UINT_MAX ?
+        ReservoirArrayElements(m_width, m_height) * GIReservoirArrayCount * GIReservoirStride : 0;
+    return reservoirBytes + giBytes + NeighborOffsetCount * 2 + m_lightDataCapacityBytes;
+}
+
+unsigned int RtxdiResources::EnsureGIReservoirs(ID3D12Device* device)
+{
+    if(m_giReservoirUAVIndex != UINT_MAX)
+    {
+        return m_giReservoirUAVIndex;
+    }
+
+    if(!m_initialized || !m_descriptorHeap || !device)
+    {
+        return UINT_MAX;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+    const std::uint64_t elements = ReservoirArrayElements(m_width, m_height) * GIReservoirArrayCount;
+
+    if(elements > UINT_MAX || !m_giReservoirs.InitializeGPUWritable(device, static_cast<size_t>(elements * GIReservoirStride)))
+    {
+        return UINT_MAX;
+    }
+
+    const unsigned int index = m_descriptorHeap->Allocate();
+
+    if(index == UINT_MAX)
+    {
+        m_giReservoirs.Shutdown();
+        return UINT_MAX;
+    }
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC description{};
+    description.Format = DXGI_FORMAT_UNKNOWN;
+    description.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    description.Buffer.FirstElement = 0;
+    description.Buffer.NumElements = static_cast<UINT>(elements);
+    description.Buffer.StructureByteStride = GIReservoirStride;
+    description.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+    device->CreateUnorderedAccessView(m_giReservoirs.GetResource(), nullptr, &description,
+        m_descriptorHeap->GetCPUHandle(index));
+    m_giReservoirs.GetResource()->SetName(L"RTXDI GI Reservoirs (hybrid)");
+    m_giReservoirUAVIndex = index;
+    return index;
 }
 
 std::uint64_t RtxdiResources::ReservoirArrayElements(unsigned int width, unsigned int height)

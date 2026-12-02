@@ -95,5 +95,10 @@ bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surfa
 }
 
 #include "Rtxdi/DI/SpatioTemporalResampling.hlsli"
+#if defined(PATH_TRACE_RTXDI_STAGE) && (PATH_TRACE_RTXDI_STAGE == 4 || PATH_TRACE_RTXDI_STAGE == 5)
+// DIUPD split reuse (ENGINE_DIUPD_SPLIT_REUSE=1): RTXDI's separate temporal (stage 4) and spatial (stage 5) passes.
+#include "Rtxdi/DI/TemporalResampling.hlsli"
+#include "Rtxdi/DI/SpatialResampling.hlsli"
+#endif
 
 #endif

@@ -39,6 +39,29 @@ GPULight SceneLightLoad(uint lightBufferIndex, uint lightIndex)
 // position receives a large but finite contribution.
 static const float SCENE_LIGHT_MINIMUM_DISTANCE = 0.01f;
 
+// Light radius plan (2026-12-02): a Point or Spot light's source radius (m; GPULight::padding.y, FrameLighting.cpp). 0 is a
+// true point light; Directionals have none (their padding.x is the moon flag).
+float SceneLightSourceRadius(GPULight light)
+{
+    return light.type == SCENE_LIGHT_DIRECTIONAL ? 0.0f : max(light.padding.y, 0.0f);
+}
+
+// A sphere light's unoccluded incidence relative to its intensity, L * Omega / I with L = I / (pi r^2) and the cone it
+// subtends, Omega = 2 pi (1 - cos theta_max): 2 / (d^2 (1 + cos theta_max)) in a form exact for small r / d (1 / d^2 far away,
+// 2 / r^2 at and inside the sphere: bounded).
+float SceneLightSphereFactor(float radius, float distanceSquared)
+{
+    const float radiusSquared = radius * radius;
+
+    if(!(distanceSquared > radiusSquared))
+    {
+        return 2.0f / max(radiusSquared, 1.0e-12f);
+    }
+
+    const float cosMaximum = sqrt(max(1.0f - radiusSquared / distanceSquared, 0.0f));
+    return 2.0f / (distanceSquared * (1.0f + cosMaximum));
+}
+
 // Radiance arriving at a surface from one table Light (before BRDF and N.L), and the direction
 // towards it. Point and Spot: physical inverse-square falloff, zero at and beyond |range| (every path's
 // per-light culling test). With range attenuation (range > 0) it is also windowed smoothly to zero,
@@ -90,6 +113,14 @@ float3 EvaluateSceneLightIncidence(GPULight light, float3 surfacePosition, out f
 
     float clampedDistanceSquared = max(distanceSquared, SCENE_LIGHT_MINIMUM_DISTANCE * SCENE_LIGHT_MINIMUM_DISTANCE);
     float attenuation = window / clampedDistanceSquared;
+    const float sourceRadius = SceneLightSourceRadius(light);
+
+    // Light radius plan: a sphere's incidence (the same far away, bounded near it). The ray tracers aim their shadow rays at a
+    // sampled point of the sphere (PathTraceSampleTableLight); this value is the same for any point.
+    if(sourceRadius > 0.0f)
+    {
+        attenuation = window * SceneLightSphereFactor(sourceRadius, distanceSquared);
+    }
 
     if(light.type == SCENE_LIGHT_SPOT)
     {

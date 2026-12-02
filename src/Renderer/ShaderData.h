@@ -233,7 +233,9 @@ struct PathTraceReferenceConstants
     // The default is the real-time modes' PATH_TRACE_INDIRECT_LUMINANCE_CLAMP; the reference mode sets 0
     // (RecordPathTraceReference).
     float indirectLuminanceClamp = 10.0f;
-    std::uint32_t indirectLuminanceClampPadding[3]{};
+    // ReSTIR GI for the hybrid (step 1, former padding): the raw UAV of the per-pixel GI samples, or 0xFFFFFFFF.
+    std::uint32_t hybridGiSampleIndex = 0xFFFFFFFFu;
+    std::uint32_t indirectLuminanceClampPadding[2]{};
 };
 
 static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 5 * 16);
@@ -356,7 +358,7 @@ struct GPULight
 
     float cosInnerCone;
     // Physical sky S5B: padding[0] is 1 for the physical sky's moon (a Directional the clouds' moon shadow map shadows; SceneLights.hlsli
-    // SCENE_LIGHTS_MOON_CLOUD_SHADOW), else 0.
+    // SCENE_LIGHTS_MOON_CLOUD_SHADOW), else 0. Light radius plan: padding[1] is a Point or Spot light's source radius (m).
     float padding[3];
 
     bool operator==(const GPULight&) const = default;

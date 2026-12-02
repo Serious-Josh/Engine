@@ -25,7 +25,24 @@ struct StaticSamplerDescription
     unsigned int shaderRegister = 0;
 
     D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    // Used only with an anisotropic filter.
+    unsigned int maxAnisotropy = 1;
 };
+
+// The G-buffer's material sampler (Triangle.hlsl s0): tiled UVs wrap, as the ray tracers' material sampler does
+// (RayTracingPipeline.cpp), and 16x anisotropic filtering keeps texture detail along surfaces seen at grazing angles
+// (trilinear filtering blurs it along the view direction).
+inline StaticSamplerDescription MaterialSamplerDescription()
+{
+    StaticSamplerDescription sampler{};
+    sampler.filter = D3D12_FILTER_ANISOTROPIC;
+    sampler.addressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.addressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.addressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.maxAnisotropy = 16;
+    return sampler;
+}
 
 struct PipelineDescription
 {

@@ -212,6 +212,10 @@ class RtxdiResources
         return m_reservoirUAVIndex;
     }
 
+    // ReSTIR GI for the hybrid (step 2): RWStructuredBuffer<RTXDI_PackedGIReservoir> UAV of three arrays (the DI reservoirs'
+    // pitch), created on first use; UINT_MAX when it cannot be.
+    unsigned int EnsureGIReservoirs(ID3D12Device* device);
+
     // Buffer<float2> SRV (R8G8_SNORM) of the SDK's neighbor offsets; upload heap, GENERIC_READ for its lifetime.
     unsigned int GetNeighborOffsetsSRVIndex() const noexcept
     {
@@ -254,6 +258,11 @@ class RtxdiResources
     };
 
     Buffer m_reservoirs;
+    // ReSTIR GI for the hybrid (step 2): the GI reservoirs (32-byte RTXDI_PackedGIReservoir, three arrays).
+    static constexpr std::uint32_t GIReservoirStride = 32;
+    static constexpr std::uint32_t GIReservoirArrayCount = 3;
+    Buffer m_giReservoirs;
+    unsigned int m_giReservoirUAVIndex = UINT_MAX;
     Buffer m_lightData;
     std::uint64_t m_lightDataCapacityBytes = 0;
     std::optional<std::uint64_t> m_lightDataCapacityLimitForTesting;

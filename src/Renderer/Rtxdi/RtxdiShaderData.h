@@ -101,11 +101,14 @@ struct PathTraceRtxdiConstants
 
     // Linear depth is dot(forward, position - camera position) for the current and the previous camera.
     float previousCameraPosition[3]{};
-    float padding2 = 0.0f;
+    // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces (raw UAV), or 0xFFFFFFFF.
+    std::uint32_t reuseSurfaceIndex = 0xFFFFFFFFu;
     float cameraForward[3]{};
-    float padding3 = 0.0f;
+    // ReSTIR GI for the hybrid (step 2, former padding): the GI reservoirs (structured UAV), or 0xFFFFFFFF; 1 when last
+    // frame's GI reservoirs may be reused.
+    std::uint32_t giReservoirIndex = 0xFFFFFFFFu;
     float previousCameraForward[3]{};
-    float padding4 = 0.0f;
+    std::uint32_t giHistoryValid = 0;
 
     Matrix4 previousInverseCameraRelativeViewProjection;
 };
