@@ -95,7 +95,11 @@ struct RtxdiFrame
 class RtxdiResources
 {
     public:
-    static constexpr std::uint32_t ReservoirArrayCount = rtxdi::c_NumReSTIRDIReservoirBuffers;
+    // DI reservoir history (Josh, 2026-12-01): Path Tracing's ReSTIR DI does no reuse, so the DI reservoir buffer holds one
+    // array (the split direct pass's initial reservoirs); the SDK's three only with history. Must match the shaders'
+    // PATH_TRACE_RTXDI_DI_HISTORY (PathTraceReference.hlsl).
+    static constexpr bool DIReservoirHistory = false;
+    static constexpr std::uint32_t ReservoirArrayCount = DIReservoirHistory ? rtxdi::c_NumReSTIRDIReservoirBuffers : 1u;
     static constexpr std::uint32_t ReservoirStride = sizeof(RTXDI_PackedDIReservoir);
     static constexpr std::uint32_t NeighborOffsetCount = 8192;
 

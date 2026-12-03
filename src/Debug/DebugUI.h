@@ -182,58 +182,7 @@ class DebugUI
     void SetExposureDisplay(const ExposureDisplay& display) { m_exposureDisplay = display; }
     const ExposureDisplay& GetExposureDisplay() const { return m_exposureDisplay; }
 
-    // ReSTIR PT Enhanced reuse toggles (Debug UI, Rendering Settings, shown while ReSTIR PT Enhanced is the estimator).
-    // The renderer seeds them from its startup settings (ENGINE_RESTIR_PT_TEMPORAL / _SPATIAL) and applies them only
-    // when the user changes one, so direct callers that set the renderer's settings themselves are never overridden.
-    void SetRestirPtReuse(bool temporal, bool spatial)
-    {
-        m_restirPtTemporalReuse = temporal;
-        m_restirPtSpatialReuse = spatial;
-    }
-
-    bool ConsumeRestirPtReuseChange(bool& temporal, bool& spatial)
-    {
-        temporal = m_restirPtTemporalReuse;
-        spatial = m_restirPtSpatialReuse;
-        const bool changed = m_restirPtReuseChanged;
-        m_restirPtReuseChanged = false;
-        return changed;
-    }
-
-    // Optimization experiment A5: ReSTIR PT's spatial partner count (1-3), shown under "Spatial reuse".
-    void SetRestirPtSpatialPairs(std::uint32_t pairs)
-    {
-        m_restirPtSpatialPairs = static_cast<int>(pairs);
-    }
-
-    std::uint32_t GetRestirPtSpatialPairs() const
-    {
-        return static_cast<std::uint32_t>(m_restirPtSpatialPairs);
-    }
-
-    // Optimization experiment B1a: decorrelation mode (false Uniform, true Stagnancy), shown under the reuse toggles.
-    void SetRestirPtStagnancy(bool stagnancy)
-    {
-        m_restirPtStagnancyMode = stagnancy ? 1 : 0;
-    }
-
-    bool GetRestirPtStagnancy() const
-    {
-        return m_restirPtStagnancyMode != 0;
-    }
-
-    // Optimization experiment B1b: firefly replacement, shown under the reuse toggles.
-    void SetRestirPtFirefly(bool firefly)
-    {
-        m_restirPtFirefly = firefly;
-    }
-
-    bool GetRestirPtFirefly() const
-    {
-        return m_restirPtFirefly;
-    }
-
-    // Residual boiling P1 (experimental): x1's light sampler for camera mirror chains, shown under the reuse toggles.
+    // Residual boiling P1 (experimental): x1's light sampler for camera mirror chains.
     void SetRestirPtMirrorX1(bool mirrorX1)
     {
         m_restirPtMirrorX1 = mirrorX1;
@@ -242,29 +191,6 @@ class DebugUI
     bool GetRestirPtMirrorX1() const
     {
         return m_restirPtMirrorX1;
-    }
-
-    // Residual boiling §5d option 2 (experimental): reuse direct light only, add fresh bounce light (denoiser frames).
-    void SetRestirPtDirectReservoir(bool directReservoir)
-    {
-        m_restirPtDirectReservoir = directReservoir;
-    }
-
-    bool GetRestirPtDirectReservoir() const
-    {
-        return m_restirPtDirectReservoir;
-    }
-
-    // Wall boiling (experimental): light-traced bounce connections, MIS-combined with the BSDF bounce (needs the
-    // direct-light reservoir; above 64 lights only).
-    void SetRestirPtLightBounce(bool lightBounce)
-    {
-        m_restirPtLightBounce = lightBounce;
-    }
-
-    bool GetRestirPtLightBounce() const
-    {
-        return m_restirPtLightBounce;
     }
 
     // M5.6 O0: ReSTIR PT's table-light candidates from the shared ReGIR cells (above 64 local lights).
@@ -366,16 +292,6 @@ class DebugUI
     bool GetRestirPtRegirDirect() const
     {
         return m_restirPtRegirDirect;
-    }
-
-    void SetRestirPtRegirSpatialPairs(std::uint32_t pairs)
-    {
-        m_restirPtRegirSpatialPairs = static_cast<int>(pairs);
-    }
-
-    std::uint32_t GetRestirPtRegirSpatialPairs() const
-    {
-        return static_cast<std::uint32_t>(m_restirPtRegirSpatialPairs);
     }
 
     bool IsShadingNormalCorrectionEnabled() const
@@ -524,10 +440,10 @@ class DebugUI
         m_frameGenerationGeneratedPresents = generatedPresents;
     }
 
-    // The raster-primary capability: the shared prerequisites (the diagnostic exhaustive estimator) and ReSTIR DI's own.
-    void SetPathTraceRasterPrimaryStatus(const PathTraceRasterPrimaryStatus& status)
+    // Path Tracing's (the hybrid's) availability, as the renderer last assessed it.
+    void SetPathTracingAvailability(const PathTraceModeAvailability& availability)
     {
-        m_rasterPrimaryStatus = status;
+        m_pathTracingAvailability = availability;
     }
 
     // Async DXR preparation: the Renderer's transition snapshot from the last recording. Set before the
@@ -719,20 +635,11 @@ class DebugUI
     bool m_skyEditedInLevelSky = false;
     bool m_openSkyWindowRequested = false;
 
-    // ReSTIR PT Enhanced reuse toggles (SetRestirPtReuse / ConsumeRestirPtReuseChange). The Renderer seeds every value at
-    // startup; these initial values match its launch defaults.
-    bool m_restirPtTemporalReuse = false;
-    bool m_restirPtSpatialReuse = true;
-    bool m_restirPtReuseChanged = false;
-    int m_restirPtSpatialPairs = 3;
-    int m_restirPtStagnancyMode = 1;
-    bool m_restirPtFirefly = true;
-    bool m_restirPtMirrorX1 = true;
-    bool m_restirPtDirectReservoir = true;
-    bool m_restirPtLightBounce = true;
+    // Path Tracing's bounce-kernel toggles. The Renderer seeds every value at startup; these initial values match its
+    // launch defaults.
+    bool m_restirPtMirrorX1 = false;
     bool m_restirPtRegir = true;
     bool m_restirPtRegirWindow32 = true;
-    int m_restirPtRegirSpatialPairs = 0;
     int m_restirPtRegirSlots = 512;
     bool m_restirPtRegirCone = true;
     bool m_restirPtRegirExact = true;
@@ -789,7 +696,7 @@ class DebugUI
     std::uint32_t m_pathTraceAccumulatedSamples = 0;
     std::uint64_t m_pathTraceResourceBytes = 0;
 
-    PathTraceRasterPrimaryStatus m_rasterPrimaryStatus;
+    PathTraceModeAvailability m_pathTracingAvailability;
 
     LightingModeTransitionStatus m_lightingTransition;
     // UI time at which the indicator first observed the current preparation; negative when none.

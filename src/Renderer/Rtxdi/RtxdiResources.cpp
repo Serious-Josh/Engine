@@ -23,36 +23,6 @@ RTXDI_DISpatioTemporalResamplingParameters RtxdiResources::SpatioTemporalParamet
     // a pixel takes when its temporal history is short. Boost 8 cost the split direct pass 0.3-0.9 ms more on NeonCity
     // (two alternated A/B pairs, 2026-12-01; Josh chose 2).
     parameters.numDisocclusionBoostSamples = 2;
-
-    // DIUPD temporary test switches (NVIDIA FullSample settings): disocclusion boost samples, visibility shortcut.
-    if(const char* boost = std::getenv("ENGINE_DIUPD_RTXDI_BOOST"); boost && *boost)
-    {
-        parameters.numDisocclusionBoostSamples = static_cast<std::uint32_t>(std::strtoul(boost, nullptr, 10));
-    }
-
-    if(const char* shortcut = std::getenv("ENGINE_DIUPD_VIS_SHORTCUT"); shortcut && std::string(shortcut) == "1")
-    {
-        parameters.enableVisibilityShortcut = 1;
-    }
-
-    // DIUPD temporary test switch: temporal permutation sampling off (NVIDIA's sample disables it on complex surfaces).
-    if(const char* permutation = std::getenv("ENGINE_DIUPD_PERMUTATION"); permutation && std::string(permutation) == "0")
-    {
-        parameters.enablePermutationSampling = 0;
-    }
-
-    // DIUPD temporary test switch (hybrid direct noise): spatial samples.
-    if(const char* spatial = std::getenv("ENGINE_DIUPD_RTXDI_SPATIAL"); spatial && *spatial)
-    {
-        parameters.numSamples = static_cast<std::uint32_t>(std::strtoul(spatial, nullptr, 10));
-    }
-
-    // DIUPD temporary test switch (hybrid direct noise): the spatial sampling radius in pixels (Engine default 32).
-    if(const char* radius = std::getenv("ENGINE_DIUPD_RTXDI_RADIUS"); radius && *radius)
-    {
-        parameters.samplingRadius = std::strtof(radius, nullptr);
-    }
-
     return parameters;
 }
 

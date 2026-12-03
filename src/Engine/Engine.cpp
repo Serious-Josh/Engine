@@ -140,12 +140,8 @@ namespace
         {
         case RendererLightingMode::PathTracedReference:
             return "Reference Path Tracer";
-        case RendererLightingMode::PathTracedRasterPrimary:
-            return "Raster primary (verification)";
-        case RendererLightingMode::PathTracedRasterPrimaryReSTIRDI:
-            return "Path Tracing";
         case RendererLightingMode::PathTracedRasterPrimaryReSTIRPT:
-            return "Path Tracing (ReSTIR PT Enhanced, experimental)";
+            return "Path Tracing";
         case RendererLightingMode::Legacy:
         default:
             return "Legacy";
@@ -1284,25 +1280,25 @@ RenderingConfiguration Engine::ApplyStartupSwitchTest(RenderingConfiguration req
         }
 
         m_startupSwitchTestStage = 1;
-        TransitionTiming::StartupMilestone("switch test: ReSTIR DI requested");
+        TransitionTiming::StartupMilestone("switch test: Reference requested");
     }
 
-    if(m_startupSwitchTestStage == 1 && presented(RendererLightingMode::PathTracedRasterPrimaryReSTIRDI))
+    if(m_startupSwitchTestStage == 1 && presented(RendererLightingMode::PathTracedReference))
     {
         m_startupSwitchTestStage = rayQueryOff ? 2 : 3;
         m_startupSwitchTestRayQueryOff = rayQueryOff;
-        TransitionTiming::StartupMilestone(rayQueryOff ? "switch test: ReSTIR DI presented; RayQuery turned off" :
-            "switch test: ReSTIR DI presented; ReSTIR PT requested");
+        TransitionTiming::StartupMilestone(rayQueryOff ? "switch test: Reference presented; RayQuery turned off" :
+            "switch test: Reference presented; Path Tracing requested");
     }
     else if(m_startupSwitchTestStage == 2 && !m_renderer.GetPathTraceReferenceStatus().secondaryShadowRayQueryActive)
     {
         m_startupSwitchTestStage = 3;
-        TransitionTiming::StartupMilestone("switch test: TraceRay fallback rendering; ReSTIR PT requested");
+        TransitionTiming::StartupMilestone("switch test: TraceRay fallback rendering; Path Tracing requested");
     }
     else if(m_startupSwitchTestStage == 3 && presented(RendererLightingMode::PathTracedRasterPrimaryReSTIRPT))
     {
         m_startupSwitchTestStage = 4;
-        TransitionTiming::StartupMilestone("switch test: ReSTIR PT presented again");
+        TransitionTiming::StartupMilestone("switch test: Path Tracing presented again");
         m_window.Close();
         return requested;
     }
@@ -1315,7 +1311,7 @@ RenderingConfiguration Engine::StartupSwitchTestRequest(RenderingConfiguration r
 {
     if(m_startupSwitchTestStage == 1 || m_startupSwitchTestStage == 2)
     {
-        requested.lightingMode = RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
+        requested.lightingMode = RendererLightingMode::PathTracedReference;
     }
 
     // Stage 2 is reached only with rayqueryoff; RayQuery stays off from then on.
@@ -4161,7 +4157,7 @@ void Engine::Frame()
         resolution.outputHeight, m_renderer.IsDlssActiveLastFrame());
     debugUI.SetPathTraceReferenceStatus(pathTraceStatus.availability, pathTraceStatus.unavailableReason,
         pathTraceStatus.activeLastFrame, pathTraceStatus.accumulatedSamples, pathTraceStatus.resourceBytes);
-    debugUI.SetPathTraceRasterPrimaryStatus(m_renderer.GetPathTraceRasterPrimaryCapability());
+    debugUI.SetPathTracingAvailability(m_renderer.GetPathTracingAvailability());
     debugUI.SetSharcStatus(m_renderer.GetSharcStatus());
     // The snapshot of the last recording; this frame's request reaches the Renderer after the UI is drawn.
     debugUI.SetLightingModeTransitionStatus(m_renderer.GetLightingModeTransitionStatus());

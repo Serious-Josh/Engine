@@ -18,8 +18,8 @@
 #ifndef PATH_TRACE_SHARC_NV_HLSLI
 #define PATH_TRACE_SHARC_NV_HLSLI
 
-#if defined(PATH_TRACE_SHARC_NV_TRAINING) == defined(PATH_TRACE_SHARC_NV_RENDER)
-#error "An NVIDIA SHARC library is either the update (training) or the render library."
+#if !defined(PATH_TRACE_SHARC_NV_TRAINING)
+#error "The NVIDIA SHARC library is the update (training) library (the render libraries were retired on 2026-12-02)."
 #endif
 
 #include "SharcNvCommon.hlsli"
@@ -51,15 +51,9 @@ PathTraceSharcNvPath PathTraceSharcNvBegin(PathTraceRasterFirstVertex rasterFirs
 #ifdef PATH_TRACE_SHARC_NV_TRAINING
     SharcInit(path.state);
     path.vertexOffset = 0u;
-#ifdef PATH_TRACE_PSR_LIBRARY
-    path.vertexOffset = PathTraceEffectivePrimaryVertex(rasterFirstVertex);
-#endif
 #else
     path.queryConeAlpha = -1.0f;
     path.queryVertex = sharcNv.queryVertex;
-#ifdef PATH_TRACE_PSR_LIBRARY
-    path.queryVertex += PathTraceEffectivePrimaryVertex(rasterFirstVertex);
-#endif
 #endif
     return path;
 }

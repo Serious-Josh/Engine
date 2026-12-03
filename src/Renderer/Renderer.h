@@ -574,15 +574,10 @@ class Renderer
     const PsrStatus& GetPsrStatus() const noexcept { return m_psrStatus; }
     // SHARC.4E: the cache's statistics for the Editor (two frames old; valid only with SharcSettings::statistics).
     const SharcStatus& GetSharcStatus() const noexcept { return m_sharcStatus; }
-    // The shared raster-primary prerequisites (PathTracedRasterPrimary), ReSTIR DI's effective availability, and both.
-    const PathTraceModeAvailability& GetPathTraceRasterPrimaryStatus() const noexcept
+    // Path Tracing's (the hybrid's) availability, as the last evaluation assessed it.
+    const PathTraceModeAvailability& GetPathTracingAvailability() const noexcept
     {
-        return m_rasterPrimaryStatus.rasterPrimary;
-    }
-    PathTraceModeAvailability GetPathTraceReSTIRDIStatus() const { return GetReSTIRDIAvailability(m_rasterPrimaryStatus); }
-    const PathTraceRasterPrimaryStatus& GetPathTraceRasterPrimaryCapability() const noexcept
-    {
-        return m_rasterPrimaryStatus;
+        return m_restirPtAvailability;
     }
     // ER.1 Phase 2: why the selected path-tracing denoiser is not active yet; empty otherwise.
     const std::string& GetDenoiserPreparation() const noexcept { return m_denoiserPreparation; }
@@ -1932,7 +1927,6 @@ class Renderer
     // M5.6 O0: the Editor's "ReGIR light candidates" state last applied.
     bool m_restirPtUiRegir = true;
     std::uint32_t m_restirPtUiRegirWindow = 16;
-    std::uint32_t m_restirPtUiRegirSpatialPairs = 0;
     bool m_restirPtUiRegirCone = true;
     bool m_restirPtUiRegirExact = true;
     bool m_restirPtUiRegirSpotTarget = true;
@@ -2515,41 +2509,22 @@ private:
     // RecordPsrInPlaceReplacement on such a frame (0 otherwise).
 #ifndef NDEBUG
     // Verification only: withholds the combined PSR + SHARC path, as a failed preparation does.
-    bool m_psrSharcPreparationFailureForTesting = false;
 #endif
-    bool m_psrLightingThisFrame = false;
-    static bool PsrLightingSupportsDenoiser(PathTraceDenoiserMode mode);
-    // PSR.2 Stage 3B phase 4: an NRD mode's PSR bindings for its preparation pass on a frame whose replaced pixels the path
-    // tracer lit, creating the pass's variant on first use; empty otherwise, or when the variant cannot be created
-    // (failed reports why).
-    NrdPathTracePreparePass::PsrBindings PathTraceNrdPsrBindings(NrdPathTracePreparePass& pass, bool& failed);
-    // The NRD material comparison of a PSR frame (nrd::ReblurSettings or nrd::RelaxSettings); unchanged otherwise.
-    template<typename Settings>
-    void ApplyNrdPsrMaterialSeparation(bool psrFrame, Settings& settings) const;
-    D3D12_GPU_VIRTUAL_ADDRESS m_psrGBufferConstantsAddress = 0;
     D3D12_GPU_VIRTUAL_ADDRESS m_psrGBufferTransformsAddress = 0;
-    // PSR.2 Stage 3B: the denoisers' PSR variants' constants on such a frame (0 otherwise), and whether the last
-    // temporal frame used the PSR variant (a change restarts the history).
+    // Guide-only PSR: RR's PSR constants (PsrDenoiseConstants) on such a frame, 0 otherwise.
     D3D12_GPU_VIRTUAL_ADDRESS m_psrDenoiseConstantsAddress = 0;
-    bool m_psrTemporalLastFrame = false;
     // Whether the last path-traced frame recorded the PSR.2 lighting pair.
-    bool m_psrLightingLastFrame = false;
     // M5.5 guide-only PSR for ReSTIR PT (configuration B): requested and prepared this frame (eligibility marking in the
     // geometry pass, replacement after lighting and the previous G-buffer copy), and whether it replaced the G-buffer for
     // RR's guides this frame. B's lighting estimator never reads the replaced G-buffer.
     bool m_psrGuideOnlyThisFrame = false;
     // Optimization A5: the Editor's last applied spatial pair count (RecordReSTIRPTFrame applies changes only).
-    std::uint32_t m_restirPtUiSpatialPairs = 3;
     // Optimization B1a: the Editor's last applied decorrelation mode (true: stagnancy).
-    bool m_restirPtUiStagnancy = false;
     // Optimization B1b: the Editor's last applied firefly replacement setting.
-    bool m_restirPtUiFirefly = false;
     // Residual boiling P1: the Editor's last applied mirror-chain x1 sampling setting.
     bool m_restirPtUiMirrorX1 = false;
     // Residual boiling §5d option 2: the Editor's last applied direct-light reservoir setting.
-    bool m_restirPtUiDirectReservoir = false;
     // Wall boiling: the Editor's last applied light-traced bounce setting.
-    bool m_restirPtUiLightBounce = false;
     bool m_psrGuideOnlyLastFrame = false;
 
     BRDFIntegrationPass m_brdfIntegrationPass;
@@ -2890,20 +2865,7 @@ private:
     // M5.2: the signature the B frame's reservoirs are computed against (temporal history reuse requires a match). Lights
     // enter by structure (count, stable IDs, types) and the lighting epoch, not by value: a moved or changed light keeps
     // history (its samples are re-evaluated with the current light at shift time).
-    ReSTIRPTHistorySignature MakeReSTIRPTHistorySignature(const PathTraceReferenceSettings& settings,
-        const FrameLighting& frameLighting) const;
-    // History through lighting changes (residual boiling follow-up; consistent with SHARC's ApplySharcLightingDiscontinuities):
-    // compares this frame's lighting with the committed ReSTIR PT frame's (FrameLighting.h DetectLightingDiscontinuities).
-    // A global discontinuity advances m_restirPtLightingEpoch (part of the signature: history is dropped); local ones are
-    // returned as world-space spheres inside which temporal reuse is refused this frame. Sets the pending lighting.
-    std::vector<std::array<float, 4>> DetectReSTIRPTLightingDiscontinuities(const FrameLighting& frameLighting);
-    // The lighting of the committed ReSTIR PT frame (moved from the pending one at CommitFrame; the pending one is dropped
-    // when the frame is abandoned), and the count of global lighting discontinuities.
-    std::shared_ptr<const FrameLighting> m_restirPtCommittedLighting;
-    std::shared_ptr<const FrameLighting> m_restirPtPendingLighting;
-    std::uint64_t m_restirPtLightingEpoch = 0;
-    // M5.2: why the most recent B frame did or did not read history (diagnostics and the harness).
-    ReSTIRPTHistoryDecision m_restirPtHistoryDecision = ReSTIRPTHistoryDecision::NoCommittedFrame;
+
 
     // RTXPT.1A.2 bundled GGX single-scatter complement tables, required by the path tracer only. Loaded and
     // published once during Initialize; immutable afterwards; released in Shutdown after the final drain.
@@ -3046,7 +3008,6 @@ private:
     std::uint32_t m_sharcNvidiaQueryVertexForTesting = 2;
     std::uint32_t m_sharcNvidiaTrainingMaxDepthForTesting = 8;
     // The render library SHARC substitutes cached radiance with (SHARC.4E, 4E.1, 5B; NRD.RELAX.2B raw distance).
-    static PathTraceRadianceCacheLibrary SharcRenderLibrary(bool extract, bool splitReSTIRDI, bool rawDiffuseHitDistance);
     SharcSettings m_sharcSettings;
     SharcStatus m_sharcStatus;
     // RTXDI.1 diagnostics: initial RTXDI candidate counts in place of RtxdiInitialLocalLightSamples and
@@ -3076,8 +3037,6 @@ private:
     // last recorded frame's direct pass used them.
     bool m_regirRequestedForTesting = PathTraceReferencePass::ReGIRLibrariesRequested();
     bool m_regirUsedLastFrameForTesting = false;
-    // M4.3 harness: render requested ReSTIR DI frames in the Raster Primary mode without ReSTIR DI (the exhaustive reference).
-    bool m_rasterPrimaryInsteadOfReSTIRForTesting = false;
     // M4.3.5 harness: the next frame whose direct pass records ReGIR (presampling recorded) is discarded through
     // AbortTrackedRecording before submission, as a recording failure would be; Render then reports it Deferred (nothing
     // executed or presented) instead of Error, so the Editor keeps running. Cleared when it fires; m_abortedFrameForTesting
@@ -3125,23 +3084,6 @@ private:
     bool m_pathTraceSignalExtraction = false;
     // Whether the last recorded path-tracing frame ran the extraction exports.
     bool m_pathTraceExtractedLastFrame = false;
-    // PSR.1a: whether the last path-traced frame recorded primary surface replacement, and the last reported reason it
-    // could not (reported once per distinct reason).
-    bool m_primarySurfaceReplacementLastFrame = false;
-    std::string m_primarySurfaceReplacementFailure;
-    // PSR.1a-P: whether any published material can produce a vertex-0 roughness at or below the delta threshold
-    // (MaterialCanBeDeltaMirror), cached per scene-resource lifetime and material revision.
-    std::pair<std::uint64_t, std::uint64_t> m_primarySurfaceReplacementMaterials{UINT64_MAX, UINT64_MAX};
-    bool m_primarySurfaceReplacementPossible = true;
-    // PSR.1b, captured by RecordRenderFrame when guides are requested: the unjittered previous camera raster motion uses
-    // (before this frame overwrites it) and each render object's current-to-previous world transform, indexed by its
-    // TLAS InstanceID (the render object index).
-    Matrix4 m_psrGuidePreviousView;
-    Matrix4 m_psrGuidePreviousViewProjection;
-    bool m_psrGuidePreviousCameraValid = false;
-    std::vector<PathTracePsrTransform> m_psrGuideTransforms;
-    bool m_primarySurfaceReplacementGuidesLastFrame = false;
-    std::string m_primarySurfaceReplacementGuideFailure;
     // NRD.3: requested by diagnostics only (never by default, any setting or the Editor). Each extraction frame then
     // also prepares REBLUR's inputs from the raw extraction and reconstructs the raw signals through an NRD bypass. It
     // reads the frame's signals and writes only its own textures: the image is unchanged. Frames without extraction
@@ -3221,7 +3163,7 @@ private:
     // compared exactly; a continuous change cannot be told from an abrupt one here, so both invalidate.
     struct PathTraceTemporalKey
     {
-        PathTracePrimary primary = PathTracePrimary::Raster;
+        PathTracePrimary primary = PathTracePrimary::RasterReSTIRDI;
         std::uint32_t samplesPerFrame = 0;
         std::uint32_t maxPathDepth = 0;
         std::uint32_t russianRouletteDepth = 0;
@@ -3263,19 +3205,6 @@ private:
     float m_nrdPathTracePendingJitter[2] = {0.0f, 0.0f};
     std::uint32_t m_nrdPathTraceFrameIndex = 0;
     nrd::AccumulationMode m_nrdPathTraceAccumulationMode = nrd::AccumulationMode::CLEAR_AND_RESTART;
-    // PSR.2 Stage 3B phase 4A: whether this frame's REBLUR runs the PSR prepare/resolve variant (replaced pixels lit by
-    // the path tracer), and whether the last submitted REBLUR frame did. A change restarts history: the history of a
-    // PSR frame holds replaced pixels as their virtual surfaces without the mirror's throughput.
-    bool m_nrdPathTracePsrThisFrame = false;
-    bool m_nrdPathTracePsrLastFrame = false;
-    // Verification only, false in production: PSR frames of every NRD mode run without NRD's material comparison (every
-    // minimum at the SDK default 4), to measure what the separation of replaced and ordinary history prevents.
-    bool m_nrdPathTracePsrSeparationDisabledForTesting = false;
-    // Phases 4B and 4C: as m_nrdPathTracePsrThisFrame / LastFrame, for RELAX and the hybrid.
-    bool m_nrdRelaxPsrThisFrame = false;
-    bool m_nrdRelaxPsrLastFrame = false;
-    bool m_nrdHybridPsrThisFrame = false;
-    bool m_nrdHybridPsrLastFrame = false;
     // Diagnostics, 0 in production: the hybrid's denoised resolve components (as m_nrdPathTraceResolveComponents: 0 both,
     // 1 diffuse only, 2 specular only).
     std::uint32_t m_nrdHybridResolveComponents = 0;
@@ -3502,10 +3431,7 @@ private:
     // The raster-primary modes' capability, evaluated on frames that request them. RTXPT.2: the shared prerequisites
     // (rasterPrimary), which own no resources beyond the Raster Primary pipeline in the reference pass. RTXPT.3: ReSTIR DI
     // re-evaluates them, then its own pipelines and the RTXDI resources (restirDI; allocated on first request).
-    PathTraceRasterPrimaryStatus m_rasterPrimaryStatus;
     std::string RasterPrimaryPrerequisiteFailure();
-    void EvaluatePathTraceRasterPrimary();
-    void EvaluatePathTraceReSTIRDI();
     void EvaluatePathTraceReSTIRPT();
 
     // Prepares this recording's RTXDI frame (light set, SDK buffer indices, reuse inputs, constants b2) and
@@ -3548,16 +3474,8 @@ private:
     // Polls the worker for every library of the configuration that is not prepared yet, never blocking. Failed
     // outranks Compiling, which outranks Queued, which outranks Ready; an optional twin's failure counts as Ready.
     // Startup work (4.1): background marks a speculative warm-up: its pipeline jobs wait behind every ordinary one and it
-    // is not reported as frame preparation (the Editor's ReSTIR DI warm-up while ReSTIR PT is presented).
+    // is not reported as frame preparation.
     ShaderLibraryPreparation PrepareDxrLibraries(const PathTraceLibraryNeeds& needs, bool background = false);
-    // Startup work (4.1): in the Editor, once the first configuration is lit with ReSTIR PT Enhanced, the ReSTIR DI set
-    // (its libraries and DXR pipelines, for the presented denoiser and the requested SHARC) is prepared in the background,
-    // so a later switch to ReSTIR DI rarely waits. Polled each frame until it settles; packaged games never warm it.
-    void WarmReSTIRDISet(const RenderingConfiguration& requested);
-    bool m_restirDiWarmupSettled = false;
-    // When the first lit frame was recorded: the warm-up starts a while after it, so the driver compiles it queues never
-    // contend with the pipelines the first lit frames create on the render thread (NRD's took 4 s behind them).
-    std::chrono::steady_clock::time_point m_firstLitFrameTime{};
     // The same preparation for every lighting mode a frame may record (the requested one and, while it prepares,
     // the active one); Legacy needs none.
     ShaderLibraryPreparation PrepareDxrLibraries(RendererLightingMode requestedMode, PathTraceDenoiserMode denoiser,

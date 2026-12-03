@@ -8,9 +8,9 @@
 // G-buffer encodings (Triangle.hlsl):
 //   material         RGBA8 UNORM: base colour (clamped to [0, 1], 8-bit), final roughness
 //   surface          RGBA16F: shading normal (normal-mapped, unflipped), material index as float
-//   geometric normal RGBA16F: interpolated vertex normal (not the triangle face normal the reference path
-//                    tracer uses) with the pixel's lift scale as its length (PrimarySurfaceLift.hlsli; 1
-//                    on ordinary pixels), effective metalness (textured)
+//   geometric normal RGBA16F: the triangle's face normal, oriented like the interpolated normal (as the
+//                    reference path tracer builds it), with the pixel's lift scale as its length
+//                    (PrimarySurfaceLift.hlsli; 1 on ordinary pixels), effective metalness (textured)
 //   depth            D3D depth, near 0, far 1; 1 is background. A parallax occlusion mapping pixel stores
 //                    the depth of the point the view ray meets on the relief, at or behind the triangle
 // These encodings, and the parallax UV offset the G-buffer applies, are the known differences from an

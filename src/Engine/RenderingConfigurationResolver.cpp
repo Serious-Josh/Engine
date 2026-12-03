@@ -11,7 +11,7 @@ namespace
         case ProjectLightingMode::ReferencePathTracer:
             return RendererLightingMode::PathTracedReference;
         case ProjectLightingMode::PathTracing:
-            return RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
+            return RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
         case ProjectLightingMode::Legacy:
         default:
             return RendererLightingMode::Legacy;
@@ -155,15 +155,9 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     const RenderingDiagnostics& diagnostics)
 {
     const PathTracingRenderingSettings& pathTracing = settings.pathTracing;
-    RendererLightingMode mode = ToRendererLightingMode(settings.lightingMode);
-
-    // M5.1: Path Tracing's estimator selects the experimental ReSTIR PT Enhanced mode, in the Editor and in packaged games
-    // (which cook its production kernels).
-    if(mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI &&
-        pathTracing.estimator == ProjectPathTraceEstimator::ReSTIRPTEnhanced)
-    {
-        mode = RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
-    }
+    // Path Tracing is the hybrid (RTXDI direct light, ReSTIR GI and the bounce kernel; Josh, 2026-12-02), whatever estimator
+    // an older project saved: the renderer's ReSTIR PT mode runs it.
+    const RendererLightingMode mode = ToRendererLightingMode(settings.lightingMode);
 
     const bool isPathTracing = IsRasterPrimaryReSTIRMode(mode);
     const bool isReference = mode == RendererLightingMode::PathTracedReference;

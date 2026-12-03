@@ -277,7 +277,38 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
             RrMaterialReflectance(material, max(materialData.rgb, 0.0f), saturate(geometricNormalData.w), diffuseAlbedo,
                 specularF0);
             specularAlbedo = RrEnvBRDFApprox2(specularF0, roughness * roughness, dot(normal, view));
-            normalRoughness = float4(normal, roughness);
+            // The roughness the reflection-aware motion tests, and the roughness guide RR receives.
+            float motionRoughness = roughness;
+            float guideRoughness = roughness;
+
+            // Coated surfaces (2026-12-02): the sharp reflection is the coat's (wet asphalt: base roughness 0.81 under a 0.04
+            // coat; car paint: 0.27-0.38 under 0.02), but the G-buffer holds the base roughness, so RR saw a rough surface and
+            // those reflections took the surface motion (they smeared while the camera translated). The motion tests the
+            // smoother of the two layers, the roughness guide is the coat's where the coat reflects more than the base, and
+            // the specular albedo sums both layers, each at its own roughness (the guide's coat F0 was evaluated at the base
+            // roughness). Chosen by Josh's visual comparison of the three steps.
+            if((material.lobeFlags & GPU_MATERIAL_LOBE_COAT) != 0u && saturate(material.coatWeight) > 0.0f)
+            {
+                const float coatWeight = saturate(material.coatWeight);
+                const float coatRoughness = saturate(material.coatRoughness);
+                const float coatReflectance = coatWeight * saturate(material.coatF0);
+                const float normalDotView = dot(normal, view);
+                // RrMaterialReflectance's specularF0 is the base's F0 through the coat plus coatWeight coatF0.
+                const float3 coatAlbedo = RrEnvBRDFApprox2(coatReflectance.xxx, coatRoughness * coatRoughness, normalDotView);
+                const float3 baseAlbedo = RrEnvBRDFApprox2(max(specularF0 - coatReflectance, 0.0f), roughness * roughness,
+                    normalDotView);
+                motionRoughness = min(roughness, coatRoughness);
+                const float3 luminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
+
+                if(dot(coatAlbedo, luminanceWeights) >= dot(baseAlbedo, luminanceWeights))
+                {
+                    guideRoughness = coatRoughness;
+                }
+
+                specularAlbedo = baseAlbedo + coatAlbedo;
+            }
+
+            normalRoughness = float4(normal, guideRoughness);
 
             if(replaced)
             {
@@ -303,7 +334,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
             {
                 float2 motion;
 
-                if(RrSpecularMotion(worldPosition.xyz, view, roughness, specular.a, size, motion))
+                if(RrSpecularMotion(worldPosition.xyz, view, motionRoughness, specular.a, size, motion))
                 {
                     specularMotion = motion;
                 }

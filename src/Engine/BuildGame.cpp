@@ -1304,12 +1304,6 @@ void DeployRuntimeFiles(const Request& request, const AssetID& sceneAssetID,
         rendering.pathTracing.denoiser != ProjectPathTraceDenoiser::Off;
     const bool dlssUsable = superResolutionSelected || rayReconstructionSelected || frameGenerationSelected;
 
-    if(pathTracing && rendering.pathTracing.estimator == ProjectPathTraceEstimator::ReSTIRPTEnhanced)
-    {
-        Log::Info("Build Game: the project selects ReSTIR PT Enhanced (experimental); the packaged game renders it from "
-            "its cooked production kernels.");
-    }
-
     // One NGX runtime: required when a selected feature needs it, named in the failure, and deployed beside the game.
     const auto deployDlssRuntime = [&](const char* fileName, const std::string& feature)
     {

@@ -196,18 +196,14 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
     ConfigurationRequirements& requirements = readiness.requirements;
     const RendererLightingMode mode = configuration.lightingMode;
     const bool pathTraced = mode != RendererLightingMode::Legacy;
-    const bool restirDI = mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
-    // M5.1: ReSTIR PT Enhanced is a raster-primary mode (denoisers, DLSS) without PSR or SHARC.
+    // Path Tracing (the hybrid) is the raster-primary mode (denoisers, DLSS); its radiance cache is its own.
     const bool restirPT = mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
-    const bool rasterPrimary = restirDI || restirPT || mode == RendererLightingMode::PathTracedRasterPrimary;
+    const bool rasterPrimary = restirPT;
     const RenderScale requestedScale = static_cast<RenderScale>(configuration.renderScaleIndex);
 
     // Identity: what preparation depends on, as RecordRenderFrame and ResizeScene derive it.
     requirements.lightingMode = mode;
     requirements.denoiser = pathTraced ? configuration.denoiser : PathTraceDenoiserMode::Off;
-    requirements.psrChain = restirDI && configuration.pathTrace.primarySurfaceReplacementInPlace &&
-        configuration.pathTrace.maxPathDepth > 0u ?
-        (configuration.pathTrace.primarySurfaceReplacementChain >= 2u && configuration.pathTrace.maxPathDepth >= 3u ? 2u : 1u) : 0u;
     requirements.sharc = rasterPrimary && !restirPT && configuration.sharc.enabled;
     requirements.nrdReflections = !pathTraced && configuration.reflectionDenoiser == ReflectionDenoiserMode::Nrd;
     requirements.renderScaleIndex = configuration.renderScaleIndex;
@@ -287,8 +283,6 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
         const PathTraceLibraryNeeds baseNeeds = GetPathTraceLibraryNeeds(mode, PathTraceDenoiserMode::Off, false);
         const PathTraceLibraryNeeds denoiserNeeds = GetPathTraceLibraryNeeds(mode, requirements.denoiser, false);
         const PathTraceLibraryNeeds sharcNeeds = GetPathTraceLibraryNeeds(mode, requirements.denoiser, true);
-        PathTraceLibraryNeeds psrNeeds = GetPathTraceLibraryNeeds(mode, requirements.denoiser, requirements.sharc);
-        psrNeeds.psrChain = requirements.psrChain;
 
         const auto baseLibraries = m_pathTraceReferencePass.GetRequiredLibraries(baseNeeds);
         const auto basePipelines = m_pathTraceReferencePass.GetRequiredPipelines(baseNeeds);
@@ -316,18 +310,6 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
         else if(!m_pathTracingResidency.resident)
         {
             resources = Make(ReadinessState::Preparing, "path tracing resources retired; recreated on the next path-traced frame");
-        }
-
-        if(restirDI)
-        {
-            if(m_rtxdiResourcesFailed)
-            {
-                Combine(resources, Make(ReadinessState::Failed, "RTXDI resources could not be allocated"));
-            }
-            else if(!m_rtxdiResources.IsInitialized())
-            {
-                Combine(resources, Make(ReadinessState::Preparing, "RTXDI reservoirs created on activation"));
-            }
         }
 
         // M5.1: ReSTIR PT Enhanced's pipelines, light tiles and counters (its reservoirs follow the render extent).
@@ -396,37 +378,6 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
                 PipelinesNotIn(m_pathTraceReferencePass.GetRequiredPipelines(sharcNeeds), denoiserPipelines));
         }
 
-        // PSR: the auxiliary pipelines, then the PSR lighting set beyond the ordinary one.
-        if(requirements.psrChain != 0)
-        {
-            DependencyReadiness psr = Make(ReadinessState::Ready);
-
-            if(!PsrLightingSupportsDenoiser(requirements.denoiser))
-            {
-                psr = Make(ReadinessState::Unsupported, "PSR lighting requires a supported path-tracing denoiser");
-            }
-            else if(m_psrAuxiliaryFailed || !m_pipelineWorkerRunning)
-            {
-                psr = Make(ReadinessState::Failed, "PSR auxiliary pipelines unavailable");
-            }
-            else if(!m_psrAuxiliaryReady)
-            {
-                psr = Make(ReadinessState::Preparing, "PSR auxiliary pipelines preparing");
-            }
-            else if(requirements.psrChain == 2u && !m_psrInPlaceReplacePass.IsChainAvailable())
-            {
-                psr = Make(ReadinessState::Ready, "two-bounce chain unavailable: single-bounce renders");
-            }
-
-            const PathTraceLibraryNeeds ordinaryNeeds = GetPathTraceLibraryNeeds(mode, requirements.denoiser, requirements.sharc);
-            Combine(psr, ObserveDxrRequirements(
-                LibrariesNotIn(m_pathTraceReferencePass.GetRequiredLibraries(psrNeeds),
-                    m_pathTraceReferencePass.GetRequiredLibraries(ordinaryNeeds)),
-                PipelinesNotIn(m_pathTraceReferencePass.GetRequiredPipelines(psrNeeds),
-                    m_pathTraceReferencePass.GetRequiredPipelines(ordinaryNeeds))));
-            at(ReadinessDependency::Psr) = psr;
-        }
-
         // DLSS: needs a denoiser (IsDlssConfigurationEligible) and the runtime; ready when its feature exists for exactly the
         // current render and output extents (created on the first eligible frame).
         if(requirements.dlss)
@@ -476,7 +427,6 @@ RenderedConfiguration Renderer::GetRenderedConfiguration() const
     rendered.lightingMode = m_lightingModeTransition.GetStatus().active;
     const bool pathTraced = rendered.lightingMode != RendererLightingMode::Legacy;
     rendered.denoiser = pathTraced ? m_pathTraceDenoiserMode : PathTraceDenoiserMode::Off;
-    rendered.psrChain = pathTraced && m_psrLightingLastFrame ? m_psrActiveChain : 0u;
     rendered.lit = m_litLastFrame;
     rendered.sharc = pathTraced && m_sharcRenderedLastFrame;
     rendered.dlss = m_dlssActiveLastFrame;

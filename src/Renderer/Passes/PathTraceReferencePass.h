@@ -44,11 +44,9 @@ enum class PathTraceLibraryVariant
 const char* PathTraceLibraryVariantName(PathTraceLibraryVariant variant);
 
 // SHARC library slots of each variant (NVIDIA SHARC v1.8.3, NvidiaRadianceCacheLibraryPath). Training is the update
-// library's training ray generation, dispatched by ExecuteRadianceCacheTraining. Render substitutes cached radiance;
-// RenderExtraction is the same library's signal-extraction ray generation, for frames the path-tracing denoiser filters.
-// RenderSplitIndirect[Extraction] are its ReSTIR DI indirect-pass exports, for ExecuteReSTIRDISplit. The
-// *RawDiffuseHitDistance entries are the extraction exports of the raw-distance build. Psr* are the PSR.2 combined
-// libraries. (The D6 cache's Deferred, DeferredLate, Query and QueryTermination slots were removed on 2026-11-24.)
+// library's training ray generation, dispatched by ExecuteRadianceCacheTraining; Path Tracing's ReSTIR PT kernels query the
+// cache themselves. (The D6 cache's slots were removed on 2026-11-24; the render slots of the old indirect pass, PSR
+// lighting and the plain raster primary on 2026-12-02.)
 // Which library set serves them: Nvidia, or NvidiaDepthMatched, NVIDIA SHARC's diagnostic update library without cache
 // resampling (PathTraceReferencePass::SetRadianceCacheImplementation selects the set).
 enum class PathTraceRadianceCacheImplementation
@@ -61,16 +59,6 @@ enum class PathTraceRadianceCacheImplementation
 enum class PathTraceRadianceCacheLibrary
 {
     Training,
-    Render,
-    RenderExtraction,
-    RenderSplitIndirect,
-    RenderSplitIndirectExtraction,
-    RenderExtractionRawDiffuseHitDistance,
-    RenderSplitIndirectExtractionRawDiffuseHitDistance,
-    PsrTraining,
-    PsrRenderSplitIndirect,
-    PsrRenderSplitIndirectExtraction,
-    PsrRenderSplitIndirectExtractionRawDiffuseHitDistance,
     Count
 };
 
@@ -79,14 +67,11 @@ struct PathTraceLibraryNeeds
 {
     PathTracePrimary primary = PathTracePrimary::Camera;
     // ER.1 Phase 4: signal extraction (any path-tracing denoiser) records the extraction pipelines.
-    // Zero prepares the ordinary path; 1/2 prepare only the compatible PSR lighting set.
-    std::uint32_t psrChain = 0;
     bool extraction = false;
     // The raw diffuse hit distance extraction (NRD RELAX and the hybrid).
     bool rawDiffuseHitDistance = false;
     // SHARC: the sparse training library and the render library that substitutes cached radiance.
     bool radianceCache = false;
-    PathTraceRadianceCacheLibrary radianceCacheRender = PathTraceRadianceCacheLibrary::Render;
     PathTraceRadianceCacheImplementation radianceCacheImplementation = PathTraceRadianceCacheImplementation::Nvidia;
     // Startup work (4.1): ReSTIR PT Enhanced dispatches none of the primary's DXR pipelines (its own compute kernels render
     // it); with SHARC it needs only the cache's training pipeline. Its frames use the primary's targets, not its pipelines.
@@ -322,12 +307,8 @@ class PathTraceReferencePass
         return m_initialized && m_pipelineReady[static_cast<size_t>(primary)];
     }
 
-    // Records nothing unless the primary's pipeline exists (Initialize, or EnsurePrimaryPipeline), and never for
-    // PathTracePrimary::RasterReSTIRDI, which records through ExecuteReSTIRDISplit. extract records the Raster
-    // Primary extraction pipeline instead (EnsureSignalExtraction), and nothing for any other primary.
-    // NRD.RELAX.2B: rawDiffuseHitDistance (with extract) selects the raw-distance extraction pipeline, or the matching raw
-    // SHARC library, when it and the raw diffuse hit distance texture exist; otherwise the legacy extraction records,
-    // writing no raw distance. WroteRawDiffuseHitDistance reports which.
+    // The Reference mode's dispatch: records nothing unless the primary's pipeline exists (EnsurePrimaryPipeline), and never
+    // for PathTracePrimary::RasterReSTIRDI (Path Tracing records through ExecuteReSTIRDISplit and ExecuteReSTIRPT).
     // Returns whether a DispatchRays was recorded (diagnostic metadata only).
     bool Execute(
         PathTracePrimary primary,
@@ -337,92 +318,7 @@ class PathTraceReferencePass
         D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
         D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
         unsigned int width,
-        unsigned int height,
-        bool extract,
-        D3D12_GPU_VIRTUAL_ADDRESS radianceCacheConstants = 0,
-        PathTraceRadianceCacheLibrary radianceCacheLibrary = PathTraceRadianceCacheLibrary::Render,
-        bool rawDiffuseHitDistance = false,
-        bool primarySurfaceReplacement = false,
-        GpuTimestampProfiler* profiler = nullptr,
-        unsigned int frameIndex = 0,
-        D3D12_GPU_VIRTUAL_ADDRESS guideConstants = 0,
-        D3D12_GPU_VIRTUAL_ADDRESS guideTransforms = 0);
-
-    // PSR.1b (development, default off): creates, on first use, the guide pipeline (the record pass plus virtual guides,
-    // with its own hit group and b3/t1 bindings) and the 32-byte-per-pixel guide buffer. Returns the guide buffer's raw
-    // UAV index (PathTracePsrGuideConstants::guideIndex), or UINT_MAX. Execute with nonzero guide inputs on a PSR frame
-    // then records the guide pass in place of the record pass.
-    unsigned int EnsurePrimarySurfaceReplacementGuides(
-        GraphicsDevice& graphicsDevice,
-        ShaderLibrary& shaderLibrary,
-        DescriptorHeap& descriptorHeap,
-        std::string& failureReason);
-
-    bool WrotePrimarySurfaceReplacementGuides() const
-    {
-        return m_psrGuidesWritten;
-    }
-
-    // Diagnostics only: the guides of the last guide pass (no resource before the first).
-    Buffer& GetPrimarySurfaceReplacementGuides()
-    {
-        return m_psrGuides;
-    }
-
-    // PSR.1a (development, default off): creates, on first use, the PSR library's record and Raster Primary pipelines
-    // and the per-pixel record buffer at the current extent. Returns the record buffer's raw UAV index
-    // (PathTraceReferenceConstants::psrRecordIndex), or UINT_MAX when anything is unavailable; a pipeline failure is
-    // sticky. Execute with primarySurfaceReplacement then records the replacement dispatch and the PSR raster primary in
-    // place of the production one, for Raster Primary without extraction or a SHARC library only.
-    unsigned int EnsurePrimarySurfaceReplacement(
-        GraphicsDevice& graphicsDevice,
-        ShaderLibrary& shaderLibrary,
-        DescriptorHeap& descriptorHeap,
-        std::string& failureReason);
-
-    // Whether the last Execute recorded the replacement (diagnostic metadata only).
-    bool WrotePrimarySurfaceReplacement() const
-    {
-        return m_psrWritten;
-    }
-
-    // Diagnostics only: discards the PSR GI.6 twins, as a failed twin build would leave them.
-    void DropPrimarySurfaceReplacementRayQueryForTesting()
-    {
-        for(auto* twins : {&m_psrRayQueryPipelines})
-        {
-            for(auto& [original, alternate] : *twins)
-            {
-                if(alternate)
-                {
-                    alternate->Shutdown();
-                    alternate.reset();
-                }
-            }
-        }
-    }
-
-    // Diagnostics only: the records of the last replacement dispatch (no resource before the first).
-    Buffer& GetPrimarySurfaceReplacementRecords()
-    {
-        return m_psrRecords;
-    }
-
-    // Development-only preparation: all downstream state objects before in-place replacement.
-    bool EnsurePsrSharcInfrastructure(GraphicsDevice&, ShaderLibrary&, bool extract, bool raw, std::string&);
-
-    // Multibounce PSR: the chain length the PSR.2 lighting libraries handle, 1 or 2 (their PsrK2/ variants, built with
-    // PATH_TRACE_PSR_CHAIN 2). A change parks the live pipelines for later adoption. Identified production
-    // pipelines stay alive until GPU-confirmed shutdown, so switching requires no GPU wait. Returns whether it changed.
-    bool SetPrimarySurfaceReplacementChain(std::uint32_t chain);
-    std::uint32_t GetPrimarySurfaceReplacementChain() const
-    {
-        return m_psrChain;
-    }
-    // Verification only: the directory of the two-bounce libraries in place of PsrK2/ (empty: PsrK2/), with the same
-    // release rules as SetPrimarySurfaceReplacementChain.
-    void SetPrimarySurfaceReplacementChainDirectoryForTesting(const std::filesystem::path& directory);
-    bool PsrSharcInfrastructureReady(bool extract, bool raw);
+        unsigned int height);
 
     // SHARC: creates, on first use, the pipeline of a SHARC library slot (PathTraceRadianceCacheLibrary, with the cache
     // binding at b3) for the selected implementation. A failure is sticky until a new revision of the libraries is
@@ -443,9 +339,7 @@ class PathTraceReferencePass
         D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
         D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
         D3D12_GPU_VIRTUAL_ADDRESS trainingConstants,
-        std::uint32_t threads,
-        D3D12_GPU_VIRTUAL_ADDRESS psrConstants = 0,
-        D3D12_GPU_VIRTUAL_ADDRESS psrTransforms = 0);
+        std::uint32_t threads);
 
     bool IsRadianceCacheLearningReady(PathTraceRadianceCacheLibrary library) const
     {
@@ -462,17 +356,6 @@ class PathTraceReferencePass
     PathTraceRadianceCacheImplementation GetRadianceCacheImplementation() const
     {
         return m_radianceCacheImplementation;
-    }
-
-    // Diagnostics (SHARC.4D-P/4D-Q): the driver's stack size of the Raster Primary ray generation, in the production
-    // or a learning pipeline (0 if that pipeline does not exist).
-    std::uint64_t GetRasterRayGenerationStackSize(bool learning,
-        PathTraceRadianceCacheLibrary library = PathTraceRadianceCacheLibrary::Render) const
-    {
-        const RayTracingPipeline& pipeline = learning ? m_radianceCache[static_cast<size_t>(library)].pipeline :
-            m_pipelines[static_cast<size_t>(PathTracePrimary::Raster)];
-        return pipeline.GetShaderStackSize(learning && library == PathTraceRadianceCacheLibrary::Training ?
-            L"PathTraceSharcNvTrainingRayGeneration" : L"PathTraceRasterPrimaryRayGeneration");
     }
 
     // RTXPT.3 split ReSTIR DI: the direct-pass pipeline (from the ReSTIR DI library) and the indirect-pass
@@ -533,7 +416,9 @@ class PathTraceReferencePass
         unsigned int height,
         D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress,
         bool extract,
-        bool giReuse);
+        bool giReuse,
+        GpuTimestampProfiler& profiler,
+        unsigned int frameIndex);
 
     unsigned int EnsureReuseSurfaceRecord(
         ID3D12Device* device,
@@ -541,19 +426,12 @@ class PathTraceReferencePass
         std::uint64_t lastSubmissionFence,
         std::uint64_t completedFence);
 
-    unsigned int EnsurePsrResolveRecord(
-        ID3D12Device* device,
-        DescriptorHeap& descriptorHeap,
-        std::uint64_t lastSubmissionFence,
-        std::uint64_t completedFence);
-
-    // Records the split ReSTIR DI frame: the direct pass, a UAV barrier on the direct radiance, then the indirect
-    // pass. Records nothing unless both split pipelines and the direct radiance exist. The bindings are those of
-    // Execute, plus the RTXDI constants (root b2) for the direct pass; constantsAddress must name the direct
-    // radiance UAV. Each dispatch is timed in its own profiler region (PathTraceSplitDirect, PathTraceSplitIndirect).
-    // extract records the extraction passes instead, which also need the direct diffuse buffer and the outputs
-    // (constantsAddress names their UAVs too); without them nothing is recorded. NRD.RELAX.2B: rawDiffuseHitDistance
-    // selects the raw-distance indirect pass as Execute does; the direct pass has no continuation and is unchanged.
+    // Records the hybrid's direct pass (RTXDI initial sampling, visibility and shading, no reuse) and a UAV barrier on the
+    // direct radiance, which the ReSTIR PT kernels read next. Records nothing unless the direct pipeline and the direct
+    // radiance exist. The bindings are those of Execute, plus the RTXDI constants (root b2); constantsAddress must name
+    // the direct radiance UAV. Timed in PathTraceSplitDirect. extract records the extraction direct pass instead, which
+    // also needs the direct diffuse buffer and the outputs (constantsAddress names their UAVs too). The old estimator's
+    // indirect pass was retired on 2026-12-02.
     void ExecuteReSTIRDISplit(
         ID3D12GraphicsCommandList4* commandList,
         GpuTimestampProfiler& profiler,
@@ -565,13 +443,7 @@ class PathTraceReferencePass
         unsigned int width,
         unsigned int height,
         D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress,
-        bool extract,
-        D3D12_GPU_VIRTUAL_ADDRESS radianceCacheConstants = 0,
-        PathTraceRadianceCacheLibrary radianceCacheLibrary = PathTraceRadianceCacheLibrary::RenderSplitIndirect,
-        bool rawDiffuseHitDistance = false,
-        D3D12_GPU_VIRTUAL_ADDRESS psrGBufferConstants = 0,
-        D3D12_GPU_VIRTUAL_ADDRESS psrGBufferTransforms = 0,
-        bool directOnly = false);
+        bool extract);
 
     // M5.1 ReSTIR PT Enhanced (configuration B): records the unified initial path sampling in the split passes' place. The
     // pipeline (ReSTIRPTPass::GetInitialPipeline) has this pass's root signature (TLAS, accumulation, output, statistics,
@@ -595,64 +467,8 @@ class PathTraceReferencePass
         D3D12_GPU_VIRTUAL_ADDRESS restirPtGeometryChangesAddress,
         bool extract,
         bool rawDiffuseHitDistance,
-        // M5.3: the spatial pre-pass and resample pipelines (same bindings), dispatched after the initial pass when given.
-        const ComputePipeline* spatialPairs = nullptr,
-        const ComputePipeline* spatialResample = nullptr,
-        // M5.4 C1: the temporal reuse pass (same bindings), dispatched between the initial pass and spatial reuse when given.
-        const ComputePipeline* temporalPass = nullptr,
-        // M5.4 C5: the replay dispatch's constants (replay compaction); 0 for none.
-        D3D12_GPU_VIRTUAL_ADDRESS replayConstantsAddress = 0,
-        // M5.4 C7: the duplication map pass, after the final reservoirs; null for none.
-        const ComputePipeline* duplication = nullptr,
-        // The initial-sampling split (RT perf rounds 7 and 11): the first kernel (the tier without layered lobes, every pixel whose primary
-        // material has none), dispatched before pipeline, which then runs over the other pixels' list; null for one kernel.
         const ComputePipeline* splitFirst = nullptr);
 
-    // PSR.2 Stage 3A (development, default off): creates, on first use, the PSR.2 lighting pair, the PSR.1c-A split
-    // pair built with G-buffer storage (PATH_TRACE_PSR_GBUFFER) and its DI.1/GI.6 twins. A failure is sticky.
-    // ExecuteReSTIRDISplit with both PSR.2 addresses (PathTracePsrGBufferConstants at b4, the replacement pass's object
-    // transforms at t2) then records this pair in place of the production pair and of PSR.1's, without extraction or a
-    // SHARC library only.
-    bool EnsurePrimarySurfaceReplacementGBuffer(
-        GraphicsDevice& graphicsDevice,
-        ShaderLibrary& shaderLibrary,
-        std::string& failureReason);
-    // Whether the pair and the twins the current visibility selections need exist.
-    bool IsPrimarySurfaceReplacementGBufferReady();
-    // PS.5C: the PSR.2 lighting pipelines exist (IsPrimarySurfaceReplacementGBufferReady also needs their RayQuery twins
-    // while the frame selects RayQuery visibility).
-    bool ArePrimarySurfaceReplacementGBufferPipelinesCreated() const { return m_psrGBufferPipelinesReady; }
-    // PSR.2 Stage 3B: the pair's extraction counterparts, on first use: the extraction direct pass and the extraction
-    // (or, with rawDiffuseHitDistance, raw-distance extraction) indirect pass, each split at the effective primary. A
-    // failure is sticky per kind. ExecuteReSTIRDISplit with extraction then records them in place of the production
-    // extraction pair.
-    bool EnsurePrimarySurfaceReplacementGBufferExtraction(GraphicsDevice& graphicsDevice, ShaderLibrary& shaderLibrary,
-        bool rawDiffuseHitDistance, std::string& failureReason);
-    bool IsPrimarySurfaceReplacementGBufferExtractionReady(bool rawDiffuseHitDistance);
-
-    // Whether the last ExecuteReSTIRDISplit recorded the PSR.2 lighting pair.
-    bool WrotePrimarySurfaceReplacementGBuffer() const
-    {
-        return m_psrGBufferWritten;
-    }
-
-    // PSR.2 Stage 3A verification only: with a probe buffer (192 bytes per pixel, PathTracePsrProbeRayGeneration) and
-    // its pipelines, ExecuteReSTIRDISplit dispatches the probe of the PSR pair it recorded (PSR.1's or PSR.2's) after the
-    // indirect pass. The renderer passes PsrProbeUAVIndex in each library's spare constant word. Null in normal rendering.
-    bool EnsurePsrProbePipelinesForTesting(GraphicsDevice& graphicsDevice, ShaderLibrary& shaderLibrary);
-    void SetPsrProbeForTesting(Buffer* probe)
-    {
-        m_psrProbeForTesting = probe;
-    }
-    std::uint32_t PsrProbeUAVIndex() const
-    {
-        return m_psrProbeForTesting ? m_psrProbeForTesting->GetUAVDescriptorIndex() : 0u;
-    }
-    // Multibounce PSR M2-A verification only: the chain probe built from a diagnostic library that includes the PSR.2
-    // indirect pass's production library (raygeneration PsrChainProbeRayGeneration). With the probe buffer set it replaces
-    // the PSR.2 probe after the indirect pass, with that pass's bindings. Uninitialized in normal rendering.
-    bool EnsurePsrChainProbePipelinesForTesting(GraphicsDevice& graphicsDevice, ShaderLibrary& shaderLibrary,
-        const std::filesystem::path& indirectLibrary);
 
     // NRD.RELAX.2B: whether the last Execute or ExecuteReSTIRDISplit recorded a raw-distance extraction, which wrote the
     // raw diffuse hit distance texture. Only then may that frame's texture be read.
@@ -779,7 +595,6 @@ class PathTraceReferencePass
     static bool SplitDirectPassRequested();
     // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): ReSTIR PT frames record the RTXDI direct
     // pass for x1's direct light, and the ReSTIR PT kernels (compiled with RESTIR_PT_HYBRID_DIRECT) everything else.
-    static bool HybridDirectRequested();
     // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1 with the hybrid): the kernels write GI samples
     // (RESTIR_PT_HYBRID_GI) and the GI shading pass shades them.
     static bool HybridGiRequested();
@@ -896,9 +711,6 @@ class PathTraceReferencePass
     bool CreatePipeline(GraphicsDevice& device, RayTracingPipeline& slot, const std::vector<char>& bytecode,
         const RayTracingPipelineDescription& description);
     bool IsPipelineLive(const std::string& identity) const;
-    void RetainPsrPipeline(RayTracingPipeline& pipeline);
-    std::map<std::string, std::unique_ptr<RayTracingPipeline>> m_retainedPsrPipelines;
-    std::vector<std::unique_ptr<RayTracingPipeline>> m_retiredPsrDuplicates;
 
     std::uint64_t m_libraryRevisionCounter = 0;
     std::map<std::string, PreparedPipeline> m_preparedPipelines;
@@ -952,7 +764,6 @@ class PathTraceReferencePass
 
     // RTXPT.3 split ReSTIR DI.
     RayTracingPipeline m_splitDirectPipeline;
-    RayTracingPipeline m_splitIndirectPipeline;
     bool m_splitPipelinesReady = false;
     bool m_splitPipelinesFailed = false;
     std::string m_splitPipelineFailure;
@@ -977,7 +788,6 @@ class PathTraceReferencePass
     // RTXPT D.1B.2: the diffuse part of m_splitDirectRadiance (signal extraction only).
     SplitSampleBuffer m_splitDirectDiffuse;
     // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record.
-    SplitSampleBuffer m_psrResolveRecord;
     // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces, three slots of seven planes.
     SplitSampleBuffer m_reuseSurfaceRecord;
     // ReSTIR GI for the hybrid (step 1): the GI samples, and the direct pipeline whose stage 7 shades them.
@@ -1000,24 +810,10 @@ class PathTraceReferencePass
     void ReleaseSplitDirectRadiance();
 
     // RTXPT D.1B.2 signal extraction, created on first use (EnsureSignalExtraction).
-    RayTracingPipeline m_extractRasterPipeline;
     RayTracingPipeline m_extractSplitDirectPipeline;
-    RayTracingPipeline m_extractSplitIndirectPipeline;
-    bool m_extractRasterReady = false;
-    bool m_extractRasterFailed = false;
     bool m_extractSplitReady = false;
     bool m_extractSplitFailed = false;
-    std::string m_extractRasterFailure;
     std::string m_extractSplitFailure;
-    // NRD.RELAX.2B raw-distance extraction pipelines, created only when requested (EnsureSignalExtraction).
-    RayTracingPipeline m_extractRasterRawPipeline;
-    RayTracingPipeline m_extractSplitIndirectRawPipeline;
-    bool m_extractRasterRawReady = false;
-    bool m_extractRasterRawFailed = false;
-    bool m_extractSplitRawReady = false;
-    bool m_extractSplitRawFailed = false;
-    std::string m_extractRasterRawFailure;
-    std::string m_extractSplitRawFailure;
     bool m_rawDiffuseHitDistanceWritten = false;
     bool m_splitDirectDiffuseWritten = false;
     bool m_splitDirectRadianceWritten = false;
@@ -1031,13 +827,11 @@ class PathTraceReferencePass
     // Creates the extraction outputs at the current extent when they do not exist.
     bool CreateExtractionTextures(ID3D12Device* device, DescriptorHeap& descriptorHeap);
 
-    // Creates the legacy or (NRD.RELAX.2B) raw-distance extraction pipelines of Raster Primary or split ReSTIR DI when
-    // missing. A failure releases every pipeline of that set and is sticky until a new library revision is accepted.
+    // Creates the hybrid direct pass's extraction pipeline when missing. A failure is sticky until a new library revision
+    // is accepted.
     bool EnsureExtractionPipelines(
         GraphicsDevice& graphicsDevice,
         ShaderLibrary& shaderLibrary,
-        bool split,
-        bool rawDiffuseHitDistance,
         std::string& failureReason);
 
     // SHARC.4D learning pipelines by PathTraceRadianceCacheLibrary, each created on first use
@@ -1056,71 +850,11 @@ class PathTraceReferencePass
     RadianceCacheLearningPipeline* m_radianceCache = m_radianceCacheSets[0];
     PathTraceRadianceCacheImplementation m_radianceCacheImplementation = PathTraceRadianceCacheImplementation::Nvidia;
 
-    // PSR.1a, created on first use (EnsurePrimarySurfaceReplacement): the record pass and the raster primary of the PSR
-    // library, and 48 bytes per pixel of records (PATH_TRACE_PSR_RECORD_STRIDE), recreated with the extent.
-    RayTracingPipeline m_psrRecordPipeline;
-    RayTracingPipeline m_psrRasterPipeline;
-    bool m_psrPipelinesReady = false;
-    bool m_psrPipelinesFailed = false;
-    std::string m_psrFailure;
-    Buffer m_psrRecords;
-    bool m_psrWritten = false;
 
-    // PSR.1b, created on first use (EnsurePrimarySurfaceReplacementGuides): the guide pass and 32 bytes per pixel of
-    // guides (PATH_TRACE_PSR_GUIDE_STRIDE), recreated with the extent.
-    RayTracingPipeline m_psrGuidePipeline;
-    bool m_psrGuidePipelineReady = false;
-    bool m_psrGuidePipelineFailed = false;
-    std::string m_psrGuideFailure;
-    Buffer m_psrGuides;
-    bool m_psrGuidesWritten = false;
-
-    // PSR.1a-P: the GI.6 RayQuery twins of the two PSR pipelines, kept apart from m_rayQueryPipelines so their
-    // readiness never gates IsSecondaryShadowRayQueryReady.
-    std::map<RayTracingPipeline*, std::unique_ptr<RayTracingPipeline>> m_psrRayQueryPipelines;
-
-    // PSR.2 Stage 3A: the G-buffer-storage split pair (EnsurePrimarySurfaceReplacementGBuffer); twins in the PSR maps.
-    RayTracingPipeline m_psrGBufferDirectPipeline;
-    RayTracingPipeline m_psrGBufferIndirectPipeline;
-    bool m_psrGBufferPipelinesReady = false;
-    bool m_psrGBufferPipelinesFailed = false;
-    std::string m_psrGBufferFailure;
-    // Multibounce PSR (SetPrimarySurfaceReplacementChain).
-    std::uint32_t m_psrChain = 1;
-    // RayQuery 2M E3: the ReSTIR DI direct pass's pipeline description for a PSR chain (0: PSR off) and NRD signal
-    // extraction: the DirectLighting/ compute shader. It keeps the DXR split description's root signature (so the pass
-    // binds the same root arguments) and checks its hit groups against the compute shader's inline radiance ray.
-    RayTracingPipelineDescription DirectPassDescription(bool extraction, std::uint32_t psrChain) const;
-    std::filesystem::path m_psrChainDirectoryForTesting;
-    // A PSR lighting library's path for m_psrChain: PsrK2/<path> for two-mirror chains.
-    std::filesystem::path PsrChainLibraryPath(const std::filesystem::path& path) const
-    {
-        if(m_psrChain < 2)
-        {
-            return path;
-        }
-
-        return (m_psrChainDirectoryForTesting.empty() ? std::filesystem::path("PsrK2") : m_psrChainDirectoryForTesting) /
-            path;
-    }
-    // Releases every PSR lighting pipeline and its failure, including the combined PSR + SHARC learning pipelines.
-    void ResetPrimarySurfaceReplacementChainPipelines();
-    bool m_psrGBufferWritten = false;
-    // PSR.2 Stage 3B: extraction direct, extraction indirect and raw-distance extraction indirect.
-    RayTracingPipeline m_psrGBufferExtractDirectPipeline;
-    RayTracingPipeline m_psrGBufferExtractIndirectPipeline;
-    RayTracingPipeline m_psrGBufferExtractIndirectRawPipeline;
-    bool m_psrGBufferExtractReady[2] = {};
-    bool m_psrGBufferExtractFailed[2] = {};
-    std::string m_psrGBufferExtractFailure[2];
-    // Verification only: the probe buffer and the probe pipelines of the PSR.1 and PSR.2 libraries.
-    Buffer* m_psrProbeForTesting = nullptr;
-    RayTracingPipeline m_psrProbePipelines[2];
-    // Verification only (M2-A): the chain probe of the PSR.2 indirect library.
-    RayTracingPipeline m_psrChainProbePipeline;
-
-    // Shuts down both PSR pipelines and their GI.6 twins. Caller guarantees the queue is idle.
-    void ReleasePrimarySurfaceReplacementPipelines();
+    // RayQuery 2M E3: the hybrid's direct pass pipeline description, with or without NRD signal extraction: the
+    // DirectLighting/ compute shader. It keeps the DXR split description's root signature (so the pass binds the same root
+    // arguments) and checks its hit groups against the compute shader's inline radiance ray.
+    RayTracingPipelineDescription DirectPassDescription(bool extraction) const;
 
     // The UAV barriers after a frame's last dispatch: accumulation and statistics, plus the extraction outputs.
     void RecordOutputBarriers(ID3D12GraphicsCommandList* commandList, bool extract);

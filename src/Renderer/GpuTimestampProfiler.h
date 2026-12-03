@@ -43,8 +43,9 @@ class GpuTimestampProfiler
         // NVIDIA SHARC: the frame begin (clear), the resolve and the sparse training dispatch.
         RadianceCacheGeneration,
         RadianceCacheResolve,
-        // Unused since the D6 cache was removed (its deferred insertion); kept so diagnostic region tables are unchanged.
-        RadianceCacheInsertion,
+        // The hybrid's ReSTIR GI passes (temporal and spatial reuse, then shading), after RestirPtInitial inside
+        // PathTraceReference (2026-12-02; the slot of the removed D6 cache's insertion, the masks hold 64 regions).
+        HybridGi,
         RadianceCacheTraining,
         // UPSCALING.2C diagnostic presentation resolve (reduced render scale only), before ToneMap.
         PresentationResolve,

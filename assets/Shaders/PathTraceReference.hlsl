@@ -76,23 +76,6 @@ struct PATH_TRACE_RAY_PAYLOAD PathTraceVisibilityPayload
     uint visible PATH_TRACE_PAYLOAD_ACCESS(write(caller, miss) : read(caller));
 };
 
-#ifdef PATH_TRACE_PSR_LIBRARY
-#include "PsrIdentity.hlsli"
-
-// PSR.1b: PathTracePayload plus the hit's identity, traced only by the guide pass (its own hit group and miss).
-struct PATH_TRACE_RAY_PAYLOAD PathTracePsrGuidePayload
-{
-    float hitDistance PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit, miss) : read(caller));
-    float3 geometricNormal PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    float3 shadingNormal PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    float2 uv PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    uint materialIndex PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    uint packedSmoothNormal PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    uint packedTangent PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    uint instanceID PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    uint primitiveIndex PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-};
-#endif
 
 cbuffer PathTraceConstants : register(b0)
 {
@@ -151,24 +134,11 @@ cbuffer PathTraceConstants : register(b0)
     // Ordinary libraries reserve the same row so its offset is always 276.
     uint rawDiffuseHitDistanceIndex;
     uint referenceRayCountIndex;
-#ifdef PATH_TRACE_PSR_LIBRARY
-    // PSR.2 Stage 3B: a PSR library's raw-distance build keeps the PSR words at the same offsets (280, 284).
-    uint psrRecordIndex;
-    uint psrPadding;
-#else
     uint2 rawDiffuseHitDistancePadding;
-#endif
 #else
     uint unusedRawDiffuseHitDistanceIndex;
     uint referenceRayCountIndex;
-#ifdef PATH_TRACE_PSR_LIBRARY
-    // PSR.1a, in the same padding row: the raw UAV of the per-pixel replacement records (PATH_TRACE_PSR_RECORD_STRIDE),
-    // written by PathTracePsrRayGeneration and read by this library's PathTraceRasterPrimaryRayGeneration.
-    uint psrRecordIndex;
-    uint psrPadding;
-#else
     uint2 referenceRayCountPadding;
-#endif
 #endif
 
     // Physical sky S3, appended: the published sky-view map for camera rays and delta-mirror misses, or 0xFFFFFFFF.
@@ -231,7 +201,6 @@ static const uint PATH_TRACE_SAMPLED_NEE_NO_NEE_CLAMP = 1u << 5;
 static const uint PATH_TRACE_SAMPLED_NEE_NO_CLAMP = 1u << 6;
 static const uint PATH_TRACE_SAMPLED_NEE_CLAMP_POLICY_SHIFT = 7u;
 static const uint PATH_TRACE_SAMPLED_NEE_CLAMP_JOINT = 0u;
-static const uint PATH_TRACE_SAMPLED_NEE_CLAMP_EXEMPT = 1u;
 static const uint PATH_TRACE_SAMPLED_NEE_CLAMP_SEPARATE = 2u;
 static const uint PATH_TRACE_SAMPLED_NEE_TEMPER_SHIFT = 9u;
 // M4.2C: SHARC training's own switch and clamp policy, so its estimator is chosen apart from the image's.
@@ -244,7 +213,6 @@ static const uint PATH_TRACE_SAMPLED_NEE_TRAINING_CLAMP_POLICY_SHIFT = 12u;
 // Bit 16: ReSTIR PT's candidate counts per vertex (K at the first bounce, then K 4 / (v + 1)^2: 3 and 2 for K = 8).
 static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_SHIFT = 14u;
 static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_M42 = 0u;
-static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_UNION = 1u;
 static const uint PATH_TRACE_SAMPLED_NEE_PROPOSAL_WALK = 2u;
 static const uint PATH_TRACE_SAMPLED_NEE_VERTEX_CANDIDATES = 1u << 16;
 
@@ -509,9 +477,7 @@ int RtxdiBridgeTranslateLightIndex(int lightIndex, bool currentToPrevious)
 #define RTXDI_BRIDGE_TRACED_INITIAL_VISIBILITY 1
 // ReSTIR DI estimator update (2026-12-01, default): RTXDI's target from the light base-layer model
 // (RtxdiApplicationBridge.hlsli). The split pass's compact reuse surface stores only what this target reads.
-#ifndef RTXDI_DIUPD_FULL_TARGET
 #define RTXDI_BRIDGE_CHEAP_TARGET 1
-#endif
 #include "RtxdiApplicationBridge.hlsli"
 #endif
 
@@ -1490,8 +1456,7 @@ void RtxdiCountDiagnostic(uint counter, uint value)
 // current TLAS (equal to the previous one whenever history is valid).
 // -----------------------------------------------------------------------------
 
-#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && (PATH_TRACE_RTXDI_STAGE == 1 || PATH_TRACE_RTXDI_STAGE == 2 || \
-    PATH_TRACE_RTXDI_STAGE == 4)
+#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && PATH_TRACE_RTXDI_STAGE == 1
 // ReSTIR DI estimator update (experimental): the compact reuse surface. With the light target, reuse reads only these fields
 // of a neighbour (its target function, similarity tests, light sampling and visibility rays), so stage 1 stores them per
 // pixel, at full precision, exactly as RtxdiBridgeLoadSurface reconstructs the pixel, and next frame's reuse (stage 2) reads
@@ -1535,6 +1500,113 @@ RAB_Surface RtxdiBridgeLoadReuseRecord(int2 pixel)
 }
 #endif
 
+#if PATH_TRACE_RTXDI_STAGE == 8 || PATH_TRACE_RTXDI_STAGE == 9
+// GI optimization (2026-12-02): the GI reuse passes' surface. Reuse needs a neighbour's position, normals, linear depth and
+// similarity fields (lobe flags, roughness, metallic), and the diffuse target needs no material (RAB_GetGISampleTargetPdf-
+// ForSurface below), so the surface is decoded and lifted exactly as PathTraceReconstructPrimaryVertex does (position, the
+// geometric normal facing the viewer, the horizon-corrected shading normal) without the OpenPBR material setup and BSDF
+// finalization: the full reconstruction ran for every neighbour and kept the passes at ~20% occupancy (Nsight 2026-12-02).
+RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
+{
+    RAB_Surface bridgeSurface = RAB_EmptySurface();
+
+    if(any(pixel < 0) || any(pixel >= int2(resolution)))
+    {
+        return bridgeSurface;
+    }
+
+    Texture2D<float> depthTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousDepthIndex : gBufferDepthIndex];
+    Texture2D<float4> materialTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousMaterialIndex :
+        gBufferMaterialIndex];
+    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousSurfaceIndex :
+        gBufferSurfaceIndex];
+    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[previousFrame ?
+        rtxdiPreviousGeometricNormalIndex : gBufferGeometricNormalIndex];
+    const PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(uint2(pixel), depthTexture, materialTexture,
+        surfaceTexture, geometricNormalTexture);
+
+    if(!(gBuffer.depth < 1.0f) || !(gBuffer.depth >= 0.0f))
+    {
+        return bridgeSurface;
+    }
+
+    // The material index's validity, as PathTraceDecodePrimaryVertex checks it; only the lobe flags are read.
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+    const float storedIndex = gBuffer.surface.w;
+
+    if(!(isfinite(storedIndex) && storedIndex >= 0.0f && storedIndex == floor(storedIndex) &&
+        storedIndex < PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS && storedIndex < float(materialCount)))
+    {
+        return bridgeSurface;
+    }
+
+    PathTracePrimaryCamera camera;
+    camera.inverseCameraRelativeViewProjection = previousFrame ? rtxdiPreviousInverseCameraRelativeViewProjection :
+        inverseCameraRelativeViewProjection;
+    camera.cameraPosition = previousFrame ? rtxdiPreviousCameraPosition : cameraPosition;
+    camera.resolution = resolution;
+
+    float3 cameraRelative = PathTraceUnprojectCameraRelative(uint2(pixel), gBuffer.depth, camera);
+    const float distanceSquared = dot(cameraRelative, cameraRelative);
+    const float shadingLengthSquared = dot(gBuffer.surface.xyz, gBuffer.surface.xyz);
+    const float geometricLengthSquared = dot(gBuffer.geometricNormal.xyz, gBuffer.geometricNormal.xyz);
+
+    if(!all(isfinite(cameraRelative)) || !(distanceSquared > 0.0f) || !(shadingLengthSquared > 1.0e-8f) ||
+        !isfinite(shadingLengthSquared) || !(geometricLengthSquared > 1.0e-8f) || !isfinite(geometricLengthSquared))
+    {
+        return bridgeSurface;
+    }
+
+    const float3 view = -cameraRelative * rsqrt(distanceSquared);
+    float3 normal = gBuffer.surface.xyz * rsqrt(shadingLengthSquared);
+    float3 geometricNormal = gBuffer.geometricNormal.xyz * rsqrt(geometricLengthSquared);
+
+    // Two-sided, as PathTraceDecodePrimaryVertex; then PathTraceFinalizeSurface's view tests and horizon correction.
+    if(dot(geometricNormal, view) < 0.0f)
+    {
+        geometricNormal = -geometricNormal;
+        normal = -normal;
+    }
+
+    if(!(dot(geometricNormal, view) > 0.0f))
+    {
+        return bridgeSurface;
+    }
+
+    normal = CorrectShadingNormalViewHorizon(normal, geometricNormal, view);
+    const float normalDotView = dot(normal, view);
+
+    if(!(normalDotView > 0.0f))
+    {
+        return bridgeSurface;
+    }
+
+    cameraRelative += geometricNormal * (PathTracePrimarySurfaceLift(uint2(pixel), gBuffer.depth, cameraRelative,
+        geometricNormal, camera) * PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz));
+
+    bridgeSurface.position = camera.cameraPosition + cameraRelative;
+    bridgeSurface.surface.view = view;
+    bridgeSurface.surface.normal = normal;
+    bridgeSurface.surface.geometricNormal = geometricNormal;
+    bridgeSurface.surface.normalDotView = normalDotView;
+    bridgeSurface.surface.baseColor = gBuffer.material.rgb;
+    bridgeSurface.surface.material.lobeFlags = materials[uint(storedIndex)].lobeFlags;
+    bridgeSurface.surface.material.roughness = saturate(gBuffer.material.w);
+    bridgeSurface.surface.material.metallic = saturate(gBuffer.geometricNormal.w);
+    bridgeSurface.valid = true;
+    bridgeSurface.linearDepth = dot(previousFrame ? rtxdiPreviousCameraForward : rtxdiCameraForward,
+        bridgeSurface.position - camera.cameraPosition);
+    return bridgeSurface;
+}
+
+RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
+{
+    return PathTraceHybridGiLoadSurface(pixel, previousFrame);
+}
+#else
 RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
 {
     RAB_Surface bridgeSurface = RAB_EmptySurface();
@@ -1544,26 +1616,7 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
         return bridgeSurface;
     }
 
-#if defined(RTXDI_BRIDGE_CHEAP_TARGET) && (PATH_TRACE_RTXDI_STAGE == 2 || PATH_TRACE_RTXDI_STAGE == 4)
-    if(previousFrame)
-    {
-        return RtxdiBridgeLoadReuseRecord(pixel);
-    }
-#endif
 
-#if defined(PATH_TRACE_RTXDI_STAGE) && PATH_TRACE_RTXDI_STAGE == 5
-    // DIUPD split reuse: a current-frame neighbour takes part only if stage 1 flagged it for reuse (its reservoir in the
-    // array this pass reads is its temporal result); every other pixel's slot holds an unrelated reservoir.
-    if(!previousFrame)
-    {
-        RWByteAddressBuffer reuseFlags = ResourceDescriptorHeap[splitDirectRadianceIndex];
-
-        if(reuseFlags.Load(PathTraceSplitDirectRadianceAddress(uint2(pixel), 0u)) == 0u)
-        {
-            return bridgeSurface;
-        }
-    }
-#endif
 
     Texture2D<float> depthTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousDepthIndex : gBufferDepthIndex];
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[previousFrame ? rtxdiPreviousMaterialIndex :
@@ -1603,6 +1656,7 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
     bridgeSurface.linearDepth = dot(forward, vertex.position - camera.cameraPosition);
     return bridgeSurface;
 }
+#endif
 
 #if defined(RTXDI_BRIDGE_CHEAP_TARGET) && PATH_TRACE_RTXDI_STAGE == 1
 // Stage 1: this frame's compact reuse surface of the pixel (RtxdiBridgeLoadReuseRecord), in the frame's output array's slot.
@@ -1714,6 +1768,10 @@ RWStructuredBuffer<RTXDI_PackedGIReservoir> RtxdiGIReservoirs()
 #ifndef RTXDI_HYBRID_GI_PERMUTATION
 #define RTXDI_HYBRID_GI_PERMUTATION 1
 #endif
+// The GI reuse passes' bias correction (ray-traced: basic correction lost light near occluders; it was only 0.4 ms cheaper).
+#ifndef RTXDI_HYBRID_GI_BIAS_CORRECTION
+#define RTXDI_HYBRID_GI_BIAS_CORRECTION RTXDI_BIAS_CORRECTION_RAY_TRACED
+#endif
 #ifndef RTXDI_HYBRID_GI_SPATIAL
 #define RTXDI_HYBRID_GI_SPATIAL 1
 #endif
@@ -1739,6 +1797,15 @@ float RAB_GetGISampleTargetPdfForSurface(float3 samplePosition, float3 sampleRad
     {
         return 0.0f;
     }
+
+#if PATH_TRACE_RTXDI_STAGE == 8 || PATH_TRACE_RTXDI_STAGE == 9
+    // GI optimization (2026-12-02): the reuse passes' target is the cosine-weighted radiance. The broad lobe is close to
+    // Lambertian (diffuse plus multiple-scattering compensation), and its albedo is the same for every candidate a surface
+    // resamples, so the selection is nearly unchanged; the target is positive wherever the broad lobe is, so the
+    // estimate stays unbiased. The shading pass (stage 7) evaluates the full lobe.
+    const float cosineTarget = PathTraceLuminance(sampleRadiance) * dot(surface.surface.normal, direction);
+    return isfinite(cosineTarget) && cosineTarget > 0.0f ? cosineTarget : 0.0f;
+#endif
 
     float3 diffuseValue;
     const float3 value = PathTraceEvaluateBroadLobe(surface.surface, direction, diffuseValue);
@@ -1812,11 +1879,22 @@ uint PathTraceHybridGiFinalArray()
 #define PATH_TRACE_RTXDI_STAGE 0
 #endif
 
-// Fused resampling alternates two of RTXDI's three reservoir arrays (last frame's output, this frame's output); the
-// third holds the split pass's initial reservoirs.
+// DI reservoir history (Josh, 2026-12-01: Path Tracing's ReSTIR DI does no reuse; under Ray Reconstruction it measured no
+// better on NeonCity and worse on ManyLight). Off: the DI reservoir buffer holds one array, the split pass's initial
+// reservoirs, and no reservoir is stored as history. Must match RtxdiResources::DIReservoirHistory.
+#ifndef PATH_TRACE_RTXDI_DI_HISTORY
+#define PATH_TRACE_RTXDI_DI_HISTORY 0
+#endif
+
+// With history, fused resampling alternates two of RTXDI's three reservoir arrays (last frame's output, this frame's
+// output) and the third holds the split pass's initial reservoirs; without, the only array does.
 uint PathTraceRtxdiScratchReservoirArray()
 {
+#if PATH_TRACE_RTXDI_DI_HISTORY
     return (rtxdiBufferIndices.temporalResamplingInputBufferIndex + 2u) % 3u;
+#else
+    return 0u;
+#endif
 }
 
 // The light sample a stored reservoir selected, rebuilt at the surface it was formed on (light index and uv).
@@ -1834,14 +1912,6 @@ void RtxdiBridgeReservoirSample(RTXDI_DIReservoir reservoir, RAB_Surface surface
 // Stage 1: whether the pixel's reservoir is resampled in stage 2 (the fused pass's reuseHistory).
 static bool g_rtxdiStage1Reuse = false;
 
-#if PATH_TRACE_RTXDI_STAGE == 3 && defined(RTXDI_DIUPD_FRESH_SHOW)
-// DIUPD test (ENGINE_DIUPD_FRESH=<p>): uniform final-shading decorrelation (as RTXDI's ReSTIR PT decorrelation, uniform
-// mode): with probability p a reusing pixel shades its fresh initial reservoir (stage 1's, in the spare array) instead
-// of the reused one. Both are unbiased estimates of the same direct light, so the mixture is unbiased; the reused
-// reservoir still becomes next frame's history (with its own visibility), so reuse keeps accumulating while RR sees mostly
-// independent samples.
-static bool g_rtxdiShowFresh = false;
-#endif
 
 float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, inout PathTraceRandom random,
     inout uint rayCount, out float3 diffuseContribution)
@@ -1870,17 +1940,8 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
 #if PATH_TRACE_RTXDI_STAGE == 3
     // Split stage 3: the frame's reservoir, resampled by stage 2 when the pixel reuses history.
     bool reuseHistory = rtxdiHistoryValid != 0u && g_rtxdiStoreReservoir;
-#ifdef RTXDI_DIUPD_FRESH_SHOW
-    const uint freshHash = PathTraceHash(g_rtxdiSampleSeed ^ PathTraceHash(g_rtxdiPixel.x + g_rtxdiPixel.y * 65536u +
-        0x46524553u));
-    g_rtxdiShowFresh = reuseHistory && float(freshHash >> 8u) * (1.0f / 16777216.0f) < float(RTXDI_DIUPD_FRESH_SHOW);
-    RTXDI_DIReservoir reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel,
-        reuseHistory && !g_rtxdiShowFresh ? rtxdiBufferIndices.shadingInputBufferIndex :
-        PathTraceRtxdiScratchReservoirArray());
-#else
     RTXDI_DIReservoir reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel,
         reuseHistory ? rtxdiBufferIndices.shadingInputBufferIndex : PathTraceRtxdiScratchReservoirArray());
-#endif
     RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
 #else
     RTXDI_DIReservoir reservoir = RtxdiBridgeSampleInitialReservoir(bridgeSurface, g_rtxdiPixel, g_rtxdiSampleSeed,
@@ -2010,18 +2071,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
     // (its M kept) before the reservoir becomes history.
     if(g_rtxdiStoreReservoir)
     {
-#if PATH_TRACE_RTXDI_STAGE == 3 && defined(RTXDI_DIUPD_FRESH_SHOW)
-        // The pixel showed its fresh sample: the reused reservoir becomes history, filtered by its own visibility.
-        if(g_rtxdiShowFresh)
-        {
-            reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, g_rtxdiPixel, rtxdiBufferIndices.shadingInputBufferIndex);
-            RAB_LightSample reusedSample;
-            RtxdiBridgeReservoirSample(reservoir, bridgeSurface, reusedSample);
-            visible = RTXDI_IsValidDIReservoir(reservoir) && reusedSample.sample.valid &&
-                PathTraceVisible(position, surface.geometricNormal, reusedSample.sample.direction,
-                reusedSample.sample.distance, rayCount);
-        }
-#endif
+#if PATH_TRACE_RTXDI_DI_HISTORY
         if(RTXDI_IsValidDIReservoir(reservoir))
         {
             RTXDI_StoreVisibilityInDIReservoir(reservoir, visible ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f),
@@ -2029,6 +2079,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
         }
 
         RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, g_rtxdiPixel, rtxdiBufferIndices.shadingInputBufferIndex);
+#endif
         g_rtxdiStoreReservoir = false;
         g_rtxdiReservoirStored = true;
     }
@@ -2040,17 +2091,6 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
 
 // RTXPT.2 raster primary: this pixel's first vertex, decoded once per pixel before the sample loop (it is the
 // same for every sample; only the random numbers differ). state: 1 surface, 0 background, -1 unusable sample.
-#ifdef PATH_TRACE_PSR_LIBRARY
-// PSR.1a: the closest-hit payload of the vertex-0 mirror's specular continuation, as PathTracePayload carries it.
-struct PathTracePsrHit
-{
-    float hitDistance;
-    float3 geometricNormal;
-    float3 shadingNormal;
-    float2 uv;
-    uint materialIndex;
-};
-#endif
 
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
 // POM B2: a parallax occlusion mapping pixel's point on its relief, which lies below the mesh that is in the
@@ -2085,21 +2125,6 @@ struct PathTraceRasterFirstVertex
     float3 backgroundDirection;
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
     PathTracePrimaryRelief relief;
-#endif
-#ifdef PATH_TRACE_PSR_LIBRARY
-    // PSR.1a: PATH_TRACE_PSR_* of this pixel's record. PSR.1a-P: the replaced hit itself is read at vertex 1
-    // (PathTracePsrLoadHit), so only this word stays live through the sample loop.
-    uint psrState;
-    // Selected image pixel, independent of the sparse training dispatch index.
-    uint2 psrPixel;
-#ifdef PATH_TRACE_PSR_GBUFFER
-    // PSR.2: a replaced pixel's mirror plane point (its exact camera-ray intersection, camera-relative).
-    float3 psrPlanePoint;
-#if PATH_TRACE_PSR_CHAIN >= 2
-    // Multibounce PSR: a replaced pixel's chain length, motion.w (1, or 2 for a two-mirror chain).
-    uint psrChain;
-#endif
-#endif
 #endif
 };
 
@@ -2156,631 +2181,9 @@ PathTraceRasterFirstVertex PathTraceDecodeRasterFirstVertex(uint2 pixel)
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
     firstVertex.relief = RestirPtLoadPrimaryRelief(pixel, firstVertex.state, firstVertex.surface.geometricNormal);
 #endif
-#ifdef PATH_TRACE_PSR_LIBRARY
-    firstVertex.psrState = 0u;
-    firstVertex.psrPixel = pixel;
-#ifdef PATH_TRACE_PSR_GBUFFER
-    firstVertex.psrPlanePoint = float3(0.0f, 0.0f, 0.0f);
-#if PATH_TRACE_PSR_CHAIN >= 2
-    firstVertex.psrChain = 1u;
-#endif
-#endif
-#endif
     return firstVertex;
 }
 
-#ifdef PATH_TRACE_PSR_LIBRARY
-// -----------------------------------------------------------------------------
-// PSR.1a primary surface replacement (Raster Primary, denoiser Off). PathTracePsrRayGeneration traces the specular
-// continuation of every pure-delta vertex-0 mirror once per pixel and records its closest-hit payload. This library's
-// raster primary then takes vertex 1 from that record instead of tracing it. Vertex 0 itself is unchanged: its delta
-// event (Fresnel weight, randoms, roulette, depth) is still evaluated by the path loop, which applies the mirror
-// throughput exactly once. Only the traversal moves, so the transport is the production loop's.
-// -----------------------------------------------------------------------------
-
-// Not a pure-delta mirror (or no path continues past vertex 0): the production loop, untouched.
-static const uint PATH_TRACE_PSR_NONE = 0u;
-// Replaced: the continuation hit a surface with a non-delta lobe.
-static const uint PATH_TRACE_PSR_SURFACE = 1u;
-// Replaced: the continuation missed all geometry (the mirror shows the environment).
-static const uint PATH_TRACE_PSR_SKY = 2u;
-// Fallbacks to the production loop, which traces the continuation itself: the replacement is another delta surface
-// (mirror chains are out of scope), cannot form a surface, or the delta sample is invalid (reflection below the
-// geometric surface).
-static const uint PATH_TRACE_PSR_FALLBACK_MIRROR = 3u;
-static const uint PATH_TRACE_PSR_FALLBACK_SURFACE = 4u;
-static const uint PATH_TRACE_PSR_FALLBACK_DIRECTION = 5u;
-
-// PSR.1a-P: 10 words per pixel. Word 0 is the state (3 bits) and the material index (29 bits; Raster Primary refuses
-// tables above PathTraceRasterPrimaryMaximumMaterials); then hitDistance, geometricNormal, shadingNormal, uv, all at full
-// precision, because vertex 1's PathTraceBuildSurface must see exactly the payload. Ineligible pixels write word 0 only;
-// the other words are read only for a replaced state.
-static const uint PATH_TRACE_PSR_RECORD_STRIDE = 40u;
-static const uint PATH_TRACE_PSR_STATE_BITS = 3u;
-static const uint PATH_TRACE_PSR_STATE_MASK = (1u << PATH_TRACE_PSR_STATE_BITS) - 1u;
-static const uint PATH_TRACE_PSR_MAXIMUM_MATERIAL_INDEX = (1u << (32u - PATH_TRACE_PSR_STATE_BITS)) - 1u;
-
-bool PathTracePsrReplaced(uint state)
-{
-    return state == PATH_TRACE_PSR_SURFACE || state == PATH_TRACE_PSR_SKY;
-}
-
-// The production BSDF's own definition of a pure-delta mirror: the delta lobe is the only strategy (no diffuse or
-// multiple-scatter energy). Mixed smooth dielectrics, which choose the delta lobe stochastically, are not eligible.
-bool PathTracePsrEligible(PathTraceRasterFirstVertex firstVertex)
-{
-    return firstVertex.state > 0 && maxPathDepth > 0u && firstVertex.surface.deltaSpecular &&
-        firstVertex.surface.deltaProbability >= 1.0f;
-}
-
-uint PathTracePsrRecordAddress(uint2 pixel)
-{
-    return (pixel.y * resolution.x + pixel.x) * PATH_TRACE_PSR_RECORD_STRIDE;
-}
-
-// An ineligible pixel's record: word 0 only.
-void PathTracePsrStoreState(uint2 pixel, uint state)
-{
-    RWByteAddressBuffer records = ResourceDescriptorHeap[psrRecordIndex];
-    records.Store(PathTracePsrRecordAddress(pixel), state);
-}
-
-void PathTracePsrStoreRecord(uint2 pixel, uint state, PathTracePayload payload)
-{
-    RWByteAddressBuffer records = ResourceDescriptorHeap[psrRecordIndex];
-    uint address = PathTracePsrRecordAddress(pixel);
-    records.Store(address, state | (payload.materialIndex << PATH_TRACE_PSR_STATE_BITS));
-    records.Store4(address + 4u, uint4(asuint(payload.hitDistance), asuint(payload.geometricNormal)));
-    records.Store4(address + 20u, uint4(asuint(payload.shadingNormal), asuint(payload.uv.x)));
-    records.Store(address + 36u, asuint(payload.uv.y));
-}
-
-void PathTracePsrLoadRecord(uint2 pixel, inout PathTraceRasterFirstVertex firstVertex)
-{
-    RWByteAddressBuffer records = ResourceDescriptorHeap[psrRecordIndex];
-    firstVertex.psrState = records.Load(PathTracePsrRecordAddress(pixel)) & PATH_TRACE_PSR_STATE_MASK;
-}
-
-PathTracePsrHit PathTracePsrLoadHit(uint2 pixel);
-
-// -----------------------------------------------------------------------------
-// PSR.2a effective primary surface. The only interface through which path-tracing consumers see PSR; the record
-// functions above are its storage and are called from nowhere else. The effective primary surface of a pixel is its
-// raster vertex 0, or for a replaced pure-delta mirror the physical surface B its reflection reaches. Physical B is
-// what shading uses; the virtual guides (PathTracePsrGuideRayGeneration) are a separate, reprojection-only view of it.
-// The mirror stays the path's vertex 0: its delta event (Fresnel, randoms, roulette, depth) is still evaluated by the
-// path loop, so B is the path's vertex 1.
-// -----------------------------------------------------------------------------
-
-#ifdef PATH_TRACE_PSR_GBUFFER
-// -----------------------------------------------------------------------------
-// PSR.2 Stage 3A storage (PathTraceReSTIRDIPsrGBuffer*, PathTraceReferencePsrGBuffer*): the G-buffer itself. A replaced
-// pixel (identity.x's eligibility flag and surface.w = -(materialIndex + 1), PsrInPlaceReplace.hlsl) holds the virtual
-// image Bv of its reflected surface B; the mirror is recovered from the identity (PsrMirrorRecovery.hlsli) with the
-// replacement pass's camera and transforms, and B is Bv reflected back through the mirror plane the replacement pass
-// used. An eligible pixel whose replacement fell back still holds its mirror and takes the production path.
-// -----------------------------------------------------------------------------
-
-// Defined with the closest-hit shader below.
-float3 PathTraceLoadPosition(ByteAddressBuffer vertexBuffer, uint vertexIndex, uint vertexStride);
-float3 PathTraceLoadNormal(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance);
-float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance);
-float4 PathTraceLoadTangent(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance);
-uint3 PathTraceTriangleIndices(RayTracingInstanceData instance, uint primitiveIndex);
-
-#include "PsrMirrorRecovery.hlsli"
-
-// b4: the replacement pass's camera (PsrInPlaceReplacePass::Constants) and the identity target; t2: its object
-// transforms; s2: Triangle.hlsl's material sampler (trilinear clamp), which the mirror's textures were sampled with.
-cbuffer PathTracePsrGBufferConstants : register(b4)
-{
-    row_major float4x4 psrGBufferCameraRelativeViewProjection;
-    row_major float4x4 psrGBufferInverseCameraRelativeViewProjection;
-    float3 psrGBufferCameraPosition;
-    uint psrGBufferIdentityIndex;
-    uint psrGBufferTransformCount;
-    // x: the verification probe's UAV (PATH_TRACE_PSR_PROBE_INDEX); y: the geometry pass's texture mip bias
-    // (PsrRecoverMirror), as a float's bits.
-    uint3 psrGBufferPadding;
-};
-
-StructuredBuffer<PsrObjectTransform> psrObjectTransforms : register(t2);
-SamplerState psrMirrorSampler : register(s2);
-
-PsrMirrorCamera PathTracePsrMirrorCamera()
-{
-    PsrMirrorCamera mirrorCamera;
-    mirrorCamera.camera.inverseCameraRelativeViewProjection = psrGBufferInverseCameraRelativeViewProjection;
-    mirrorCamera.camera.cameraPosition = psrGBufferCameraPosition;
-    mirrorCamera.camera.resolution = resolution;
-    mirrorCamera.cameraRelativeViewProjection = psrGBufferCameraRelativeViewProjection;
-    return mirrorCamera;
-}
-
-// A replaced pixel becomes its recovered mirror with state SURFACE (the production decode rejects its negative material
-// index); every other pixel is left as decoded. A replaced pixel whose mirror cannot be recovered stays unusable.
-void PathTraceResolveEffectivePrimary(uint2 pixel, inout PathTraceRasterFirstVertex firstVertex)
-{
-    Texture2D<uint2> identityTexture = ResourceDescriptorHeap[psrGBufferIdentityIndex];
-    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
-    const uint2 identity = identityTexture.Load(int3(pixel, 0));
-
-    if(!PsrIdentityEligible(identity.x) || !(surfaceTexture.Load(int3(pixel, 0)).w < 0.0f))
-    {
-        return;
-    }
-
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    PsrRecoveredMirror mirror;
-
-    if(!PsrRecoverMirror(pixel, identity, PathTracePsrMirrorCamera(), psrObjectTransforms, psrGBufferTransformCount,
-        instanceDataIndex, materials, materialTableIndex, materialAverageTableIndex, materialTableCosineMapping,
-        psrMirrorSampler, asfloat(psrGBufferPadding.y), true, mirror))
-    {
-        return;
-    }
-
-    firstVertex.state = 1;
-    firstVertex.position = mirror.vertex.position;
-    firstVertex.surface = mirror.vertex.surface;
-#if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-    // The replacement is the mirror's reflection, not the pixel's own surface.
-    firstVertex.relief = (PathTracePrimaryRelief)0;
-#endif
-    firstVertex.psrState = PATH_TRACE_PSR_SURFACE;
-    firstVertex.psrPlanePoint = mirror.mirrorPoint;
-#if PATH_TRACE_PSR_CHAIN >= 2
-    // psrGBufferPadding.z: the motion target's SRV, whose w the replacement pass sets to the chain length.
-    Texture2D<float4> motionTexture = ResourceDescriptorHeap[psrGBufferPadding.z];
-    firstVertex.psrChain = motionTexture.Load(int3(pixel, 0)).w == 2.0f ? 2u : 1u;
-#endif
-}
-#else
-// Sets firstVertex.psrState. Only eligible vertices read storage: both record producers decode the same G-buffer
-// vertex and write PATH_TRACE_PSR_NONE for every vertex PathTracePsrEligible rejects, so an ineligible vertex's
-// state is NONE without reading it.
-void PathTraceResolveEffectivePrimary(uint2 pixel, inout PathTraceRasterFirstVertex firstVertex)
-{
-    if(PathTracePsrEligible(firstVertex))
-    {
-        PathTracePsrLoadRecord(pixel, firstVertex);
-    }
-}
-#endif
-
-// The path vertex at which the effective primary surface is shaded: 1 for a replaced surface the path reaches (vertex 1
-// is shaded only below maxPathDepth), otherwise 0.
-uint PathTraceEffectivePrimaryVertex(PathTraceRasterFirstVertex firstVertex)
-{
-#if PATH_TRACE_PSR_CHAIN >= 2
-    // Multibounce PSR: the terminal surface D of a two-mirror chain is vertex 2.
-    return firstVertex.psrState == PATH_TRACE_PSR_SURFACE && maxPathDepth > firstVertex.psrChain ? firstVertex.psrChain :
-        0u;
-#else
-    return firstVertex.psrState == PATH_TRACE_PSR_SURFACE && maxPathDepth > 1u ? 1u : 0u;
-#endif
-}
-
-#ifdef PATH_TRACE_PSR_GBUFFER
-#if PATH_TRACE_RTXDI_STAGE == 6
-// ReSTIR DI estimator update (experimental): the PSR resolve stage records the replacement surface's reflected vectors as
-// they are before PathTraceFinalizeSurface, so stages 1 and 3 rebuild exactly the same surface from the record.
-static PathTraceSurface g_psrResolvedUnfinalized;
-#define PATH_TRACE_PSR_CAPTURE_UNFINALIZED(captured) g_psrResolvedUnfinalized = (captured)
-#else
-#define PATH_TRACE_PSR_CAPTURE_UNFINALIZED(captured)
-#endif
-
-// PSR.2 Stage 3B: the G-buffer's virtual point Bv of a replaced pixel (world space), the surface the denoisers see.
-float3 PathTracePsrVirtualPosition(uint2 pixel)
-{
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    return psrGBufferCameraPosition + PathTraceUnprojectCameraRelative(pixel, depthTexture.Load(int3(pixel, 0)),
-        PathTracePsrMirrorCamera().camera);
-}
-
-// PSR.2 keeps no hit: vertex 1 is built by PathTracePsrReplacementSurface. A non-negative distance only marks the hit.
-PathTracePayload PathTraceEffectivePrimaryReplacementPayload(uint2 pixel)
-{
-    PathTracePayload payload;
-    payload.hitDistance = 0.0f;
-    payload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.uv = float2(0.0f, 0.0f);
-    payload.materialIndex = 0u;
-    return payload;
-}
-
-// PSR.2: the physical replacement surface B of a SURFACE pixel. The G-buffer's virtual surface Bv (decoded with its
-// material index -(i + 1) restored, from the replacement pass's camera, which projected it) is reflected back through
-// the plane the replacement pass reflected B through: the mirror's finalized shading normal at the exact intersection.
-// Position, both normals and the view reflect; the view becomes the reflected ray's -d (camera, mirror point and Bv are
-// collinear). The two-sided facing and the horizon correction use only dot products, so they commute with the
-// reflection, and the lift uses Bv's camera distance, the path length camera-mirror-B.
-bool PathTracePsrReplacementSurface(uint2 pixel, PathTraceRasterFirstVertex firstVertex, out float3 position,
-    out PathTraceSurface surface)
-{
-    position = float3(0.0f, 0.0f, 0.0f);
-    surface = (PathTraceSurface)0;
-
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
-    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
-    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[gBufferGeometricNormalIndex];
-    PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, depthTexture, materialTexture, surfaceTexture,
-        geometricNormalTexture);
-    gBuffer.surface.w = -gBuffer.surface.w - 1.0f;
-
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    PathTracePrimaryVertex virtualVertex;
-
-    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, PathTracePsrMirrorCamera().camera, materials, materialTableIndex,
-        materialAverageTableIndex, materialTableCosineMapping, virtualVertex))
-    {
-        return false;
-    }
-
-    const float3 planeNormal = firstVertex.surface.normal;
-    surface = virtualVertex.surface;
-    surface.view = PsrReflectDirection(surface.view, planeNormal);
-    surface.normal = PsrReflectDirection(surface.normal, planeNormal);
-    surface.geometricNormal = PsrReflectDirection(surface.geometricNormal, planeNormal);
-    // The virtual image is decoded from the depth target too, so it takes the decode's lift (reflection keeps the angle
-    // between the normal and the view ray).
-    const float lift = PathTracePrimarySurfaceLift(pixel, gBuffer.depth, virtualVertex.cameraRelativePosition,
-        virtualVertex.surface.geometricNormal, PathTracePsrMirrorCamera().camera);
-    const float3 relative = PsrReflectPoint(virtualVertex.cameraRelativePosition, firstVertex.psrPlanePoint, planeNormal) +
-        surface.geometricNormal * lift;
-    position = psrGBufferCameraPosition + relative;
-    PATH_TRACE_PSR_CAPTURE_UNFINALIZED(surface);
-    return all(isfinite(position)) && PathTraceFinalizeSurface(surface);
-}
-
-#if PATH_TRACE_PSR_CHAIN >= 2
-// -----------------------------------------------------------------------------
-// Multibounce PSR (K = 2). The G-buffer holds Dv = R_A(R_B(D)) of a two-mirror chain A -> B -> D. Nothing stores B, so
-// each lighting pass retraces A -> B with the replacement pass's convention (origin: A's exact intersection with A's
-// geometric-normal offset; direction: A's delta sample) and reconstructs D from Dv through A's and B's planes. The
-// verification (M2-A.1, the same tolerances: production's lift 2e-4 L and 0.5 degrees) accepts only when the retraced
-// chain physically reaches the guides' surface:
-//   direct pass    B is a pure-delta mirror and D lies on B's delta ray, in front of it;
-//   indirect pass  additionally, the path loop's own B -> D ray hits a non-delta surface at D's distance with the
-//                  G-buffer's material and virtual face normal.
-// A rejection by either pass makes the indirect pass's path the ordinary production path for the pixel (its traced hits,
-// its own next-event estimation, the direct pass's value unused), with the extraction still split at vertex 2.
-// -----------------------------------------------------------------------------
-static const float PATH_TRACE_PSR_CHAIN_TOLERANCE = 2.0e-4f;
-static const float PATH_TRACE_PSR_CHAIN_NORMAL_COSINE = 0.99996192f;
-
-// The direct pass's split-direct value of a sample whose chain it rejected (x < 0; valid values are non-negative).
-static const float PATH_TRACE_PSR_CHAIN_REJECTED = -1.0f;
-
-// D reconstructed from the G-buffer's Dv through A's plane, then the plane of B (its exact hit point and finalized shading
-// normal, camera-relative): its lifted shading position, its exact point (both world space), the surface, the unfolded
-// path length L = |Dv - camera| and the stored material index and virtual geometric normal.
-bool PathTracePsrChainSurface(uint2 pixel, PathTraceRasterFirstVertex firstVertex, float3 chainPoint, float3 chainNormal,
-    out float3 position, out float3 exactPoint, out PathTraceSurface surface, out float pathLength,
-    out uint storedMaterial, out float3 storedNormal)
-{
-    position = float3(0.0f, 0.0f, 0.0f);
-    exactPoint = float3(0.0f, 0.0f, 0.0f);
-    surface = (PathTraceSurface)0;
-    pathLength = 0.0f;
-
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
-    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
-    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[gBufferGeometricNormalIndex];
-    PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, depthTexture, materialTexture, surfaceTexture,
-        geometricNormalTexture);
-    gBuffer.surface.w = -gBuffer.surface.w - 1.0f;
-    storedMaterial = uint(gBuffer.surface.w);
-    storedNormal = gBuffer.geometricNormal.xyz;
-
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    PathTracePrimaryVertex virtualVertex;
-
-    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, PathTracePsrMirrorCamera().camera, materials, materialTableIndex,
-        materialAverageTableIndex, materialTableCosineMapping, virtualVertex))
-    {
-        return false;
-    }
-
-    const float3 planeNormal = firstVertex.surface.normal;
-    surface = virtualVertex.surface;
-    surface.view = PsrReflectDirection(PsrReflectDirection(surface.view, planeNormal), chainNormal);
-    surface.normal = PsrReflectDirection(PsrReflectDirection(surface.normal, planeNormal), chainNormal);
-    surface.geometricNormal = PsrReflectDirection(PsrReflectDirection(surface.geometricNormal, planeNormal), chainNormal);
-    pathLength = length(virtualVertex.cameraRelativePosition);
-    const float3 relative = PsrReflectPoint(PsrReflectPoint(virtualVertex.cameraRelativePosition,
-        firstVertex.psrPlanePoint, planeNormal), chainPoint, chainNormal);
-    exactPoint = psrGBufferCameraPosition + relative;
-    position = exactPoint + surface.geometricNormal * PathTracePrimarySurfaceLift(pixel, gBuffer.depth,
-        virtualVertex.cameraRelativePosition, virtualVertex.surface.geometricNormal, PathTracePsrMirrorCamera().camera);
-    PATH_TRACE_PSR_CAPTURE_UNFINALIZED(surface);
-    return all(isfinite(position)) && pathLength > 0.0f && PathTraceFinalizeSurface(surface);
-}
-
-// The first chain segment's ray: A's exact intersection, offset along A's geometric normal, in A's delta direction.
-bool PathTracePsrChainFirstRay(PathTraceRasterFirstVertex firstVertex, out RayDesc ray)
-{
-    float3 diffuseShare;
-    bool specularStrategy;
-    const PathTraceBSDFSample mirrorSample = PathTraceSampleBSDFLobes(firstVertex.surface, float3(0.0f, 0.0f, 0.0f),
-        diffuseShare, specularStrategy);
-    ray.Origin = PathTraceOffsetRayOrigin(psrGBufferCameraPosition + firstVertex.psrPlanePoint,
-        firstVertex.surface.geometricNormal);
-    ray.Direction = mirrorSample.direction;
-    ray.TMin = 0.0f;
-    ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-    return mirrorSample.valid && mirrorSample.delta;
-}
-
-// B's delta ray towards D, and whether D (exact) lies on it, in front of its origin, within the tolerance. along is D's
-// distance along the ray.
-bool PathTracePsrChainOnRay(float3 chainHit, PathTraceSurface chainSurface, float3 exactPoint, float pathLength,
-    out RayDesc terminalRay, out float along)
-{
-    float3 diffuseShare;
-    bool specularStrategy;
-    const PathTraceBSDFSample chainSample = PathTraceSampleBSDFLobes(chainSurface, float3(0.0f, 0.0f, 0.0f), diffuseShare,
-        specularStrategy);
-    terminalRay.Origin = PathTraceOffsetRayOrigin(chainHit, chainSurface.geometricNormal);
-    terminalRay.Direction = chainSample.direction;
-    terminalRay.TMin = 0.0f;
-    terminalRay.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-    const float3 toPoint = exactPoint - terminalRay.Origin;
-    along = dot(toPoint, terminalRay.Direction);
-    return chainSample.valid && chainSample.delta && along > 0.0f &&
-        length(toPoint - terminalRay.Direction * along) <= PATH_TRACE_PSR_CHAIN_TOLERANCE * pathLength;
-}
-
-bool PathTracePsrPureMirror(PathTraceSurface surface)
-{
-    return surface.deltaSpecular && surface.deltaProbability >= 1.0f;
-}
-
-// The direct pass's K = 2 shading vertex: retraces A -> B (one ray) and accepts D if it lies on B's delta ray.
-bool PathTracePsrChainDirectSurface(uint2 pixel, PathTraceRasterFirstVertex firstVertex, out float3 position,
-    out PathTraceSurface surface)
-{
-    position = float3(0.0f, 0.0f, 0.0f);
-    surface = (PathTraceSurface)0;
-    RayDesc ray;
-
-    if(!PathTracePsrChainFirstRay(firstVertex, ray))
-    {
-        return false;
-    }
-
-    PathTracePayload payload;
-    payload.hitDistance = -1.0f;
-    payload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.uv = float2(0.0f, 0.0f);
-    payload.materialIndex = 0u;
-#if defined(PATH_TRACE_DIRECT_COMPUTE)
-    // The compute direct pass: the same ray and closest-hit evaluation with inline RayQuery.
-    PathTraceTraceRadianceInline(ray, 0xFF, payload);
-#elif defined(PATH_TRACE_SER)
-    PathTraceTraceRadianceReordered(ray, 0xFF, false, payload);
-#else
-    TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
-#endif
-    PathTraceSurface chainSurface;
-
-    if(payload.hitDistance < 0.0f || !PathTraceBuildSurface(payload, ray.Direction, chainSurface) ||
-        !PathTracePsrPureMirror(chainSurface))
-    {
-        return false;
-    }
-
-    const float3 chainHit = ray.Origin + ray.Direction * payload.hitDistance;
-    float3 exactPoint;
-    float pathLength;
-    uint storedMaterial;
-    float3 storedNormal;
-    RayDesc terminalRay;
-    float along;
-    return PathTracePsrChainSurface(pixel, firstVertex, chainHit - psrGBufferCameraPosition, chainSurface.normal,
-        position, exactPoint, surface, pathLength, storedMaterial, storedNormal) &&
-        PathTracePsrChainOnRay(chainHit, chainSurface, exactPoint, pathLength, terminalRay, along);
-}
-
-// The indirect pass's terminal check of its traced B -> D hit against the reconstruction.
-bool PathTracePsrChainTerminalMatches(PathTracePayload payload, RayDesc terminalRay, float along, float pathLength,
-    uint storedMaterial, float3 storedNormal, float3 chainNormal, float3 planeNormal)
-{
-    if(payload.hitDistance < 0.0f || payload.materialIndex != storedMaterial ||
-        !(abs(payload.hitDistance - along) <= PATH_TRACE_PSR_CHAIN_TOLERANCE * pathLength))
-    {
-        return false;
-    }
-
-    const float facing = dot(payload.geometricNormal, -terminalRay.Direction) < 0.0f ? -1.0f : 1.0f;
-    const float3 virtualNormal = PsrReflectDirection(PsrReflectDirection(payload.geometricNormal * facing, chainNormal),
-        planeNormal);
-    return dot(normalize(virtualNormal), normalize(storedNormal)) >= PATH_TRACE_PSR_CHAIN_NORMAL_COSINE;
-}
-#endif
-#else
-// The closest-hit payload of a replaced pixel's vertex 1, as the path loop's continuation would have returned it.
-PathTracePayload PathTraceEffectivePrimaryReplacementPayload(uint2 pixel)
-{
-    PathTracePsrHit hit = PathTracePsrLoadHit(pixel);
-    PathTracePayload payload;
-    payload.hitDistance = hit.hitDistance;
-    payload.geometricNormal = hit.geometricNormal;
-    payload.shadingNormal = hit.shadingNormal;
-    payload.uv = hit.uv;
-    payload.materialIndex = hit.materialIndex;
-    payload.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
-    payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
-    return payload;
-}
-
-// PSR.1c-A: the physical replacement surface of a SURFACE pixel and its position, built from the record exactly as the
-// path loop builds vertex 1: the vertex-0 delta sample's direction (independent of the randoms), the loop's origin
-// offset, the recorded payload and PathTraceBuildSurface, whose view is the reflected direction -d.
-bool PathTracePsrReplacementSurface(uint2 pixel, PathTraceRasterFirstVertex firstVertex, out float3 position,
-    out PathTraceSurface surface)
-{
-    position = float3(0.0f, 0.0f, 0.0f);
-    surface = (PathTraceSurface)0;
-    float3 diffuseShare;
-    bool specularStrategy;
-    PathTraceBSDFSample mirrorSample = PathTraceSampleBSDFLobes(firstVertex.surface, float3(0.0f, 0.0f, 0.0f),
-        diffuseShare, specularStrategy);
-
-    if(!mirrorSample.valid || !mirrorSample.delta)
-    {
-        return false;
-    }
-
-    PathTracePayload payload = PathTraceEffectivePrimaryReplacementPayload(pixel);
-    float3 origin = PathTraceOffsetRayOrigin(firstVertex.position, firstVertex.surface.geometricNormal);
-    position = origin + mirrorSample.direction * payload.hitDistance;
-    return PathTraceBuildSurface(payload, mirrorSample.direction, surface);
-}
-#endif
-
-// The physical vertex at which the effective primary surface is shaded. True for a replaced surface (position and
-// surface are B's); otherwise position and surface are the raster vertex 0's.
-bool PathTraceEffectivePrimaryShadingVertex(uint2 pixel, PathTraceRasterFirstVertex firstVertex, out float3 position,
-    out PathTraceSurface surface)
-{
-#if PATH_TRACE_PSR_CHAIN >= 2
-    // Multibounce PSR: a two-mirror chain's D, if the retraced chain verifies; otherwise the mirror (nothing is lit).
-    if(PathTraceEffectivePrimaryVertex(firstVertex) == 2u &&
-        PathTracePsrChainDirectSurface(pixel, firstVertex, position, surface))
-    {
-        return true;
-    }
-#endif
-    if(PathTraceEffectivePrimaryVertex(firstVertex) == 1u &&
-        PathTracePsrReplacementSurface(pixel, firstVertex, position, surface))
-    {
-        return true;
-    }
-
-    position = firstVertex.position;
-    surface = firstVertex.surface;
-    return false;
-}
-
-#if defined(PATH_TRACE_RESTIR_DI_LIBRARY) && defined(PATH_TRACE_PSR_GBUFFER)
-// ReSTIR DI estimator update (split direct pass, default): the split direct pass resolves PSR once, in its
-// own dispatch (stage 6), instead of in both stage 1 and stage 3. The record (the PSR library's psrRecordIndex word, unused
-// by G-buffer PSR) holds five planes laid out like the split direct radiance: 0 the flags, 1 the shading position, 2-4 the
-// replacement surface's view, shading normal and geometric normal before PathTraceFinalizeSurface. Stages 1 and 3 decode
-// the virtual surface from the G-buffer as the resolve did, apply the recorded vectors and finalize: the same surface.
-static const uint PATH_TRACE_PSR_RESOLVED_REPLACED = 1u;
-static const uint PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED = 2u;
-
-#if PATH_TRACE_RTXDI_STAGE == 6
-void PathTraceRunPsrResolve(uint2 pixel)
-{
-    if(!all(pixel < resolution))
-    {
-        return;
-    }
-
-    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
-    // Only a pixel the replacement pass replaced (PathTraceResolveEffectivePrimary's own test) can resolve; every other
-    // pixel records no replacement without decoding its surface.
-    Texture2D<uint2> identityTexture = ResourceDescriptorHeap[psrGBufferIdentityIndex];
-    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
-
-    if(!PsrIdentityEligible(identityTexture.Load(int3(pixel, 0)).x) || !(surfaceTexture.Load(int3(pixel, 0)).w < 0.0f))
-    {
-        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), uint3(0u, 0u, 0u));
-        return;
-    }
-
-    PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-    PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
-    float3 position;
-    PathTraceSurface surface;
-    g_psrResolvedUnfinalized = (PathTraceSurface)0;
-    const bool replacedSurface = PathTraceEffectivePrimaryShadingVertex(pixel, rasterFirstVertex, position, surface);
-    uint flags = replacedSurface ? PATH_TRACE_PSR_RESOLVED_REPLACED : 0u;
-#if PATH_TRACE_PSR_CHAIN >= 2
-#ifdef PATH_TRACE_PSR_CHAIN_FORCE_REJECT
-    // Verification only (tests/PsrK2Reject/): the direct pass also rejects every chain pixel with (x + 2y) % 6 == 3.
-    const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u &&
-        (!replacedSurface || (pixel.x + 2u * pixel.y) % 6u == 3u);
-#else
-    const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u && !replacedSurface;
-#endif
-    flags |= chainRejected ? PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED : 0u;
-#endif
-    record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), uint3(flags, 0u, 0u));
-
-    if(replacedSurface)
-    {
-        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 1u), asuint(position));
-        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 2u), asuint(g_psrResolvedUnfinalized.view));
-        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 3u), asuint(g_psrResolvedUnfinalized.normal));
-        record.Store3(PathTraceSplitDirectRadianceAddress(pixel, 4u), asuint(g_psrResolvedUnfinalized.geometricNormal));
-    }
-}
-#else
-uint PathTracePsrResolvedFlags(uint2 pixel)
-{
-    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
-    return record.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u));
-}
-
-// The replacement surface the resolve stage recorded for a replaced pixel.
-bool PathTracePsrResolvedSurface(uint2 pixel, out float3 position, out PathTraceSurface surface)
-{
-    surface = (PathTraceSurface)0;
-    RWByteAddressBuffer record = ResourceDescriptorHeap[psrRecordIndex];
-    position = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 1u)));
-
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
-    Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[gBufferSurfaceIndex];
-    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[gBufferGeometricNormalIndex];
-    PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, depthTexture, materialTexture, surfaceTexture,
-        geometricNormalTexture);
-    gBuffer.surface.w = -gBuffer.surface.w - 1.0f;
-
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    PathTracePrimaryVertex virtualVertex;
-
-    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, PathTracePsrMirrorCamera().camera, materials, materialTableIndex,
-        materialAverageTableIndex, materialTableCosineMapping, virtualVertex))
-    {
-        return false;
-    }
-
-    surface = virtualVertex.surface;
-    surface.view = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u)));
-    surface.normal = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u)));
-    surface.geometricNormal = asfloat(record.Load3(PathTraceSplitDirectRadianceAddress(pixel, 4u)));
-    return PathTraceFinalizeSurface(surface);
-}
-#endif
-#endif
-
-// A replaced pixel's hit, read where vertex 1 consumes it.
-PathTracePsrHit PathTracePsrLoadHit(uint2 pixel)
-{
-    RWByteAddressBuffer records = ResourceDescriptorHeap[psrRecordIndex];
-    uint address = PathTracePsrRecordAddress(pixel);
-    uint header = records.Load(address);
-    uint4 first = records.Load4(address + 4u);
-    uint4 second = records.Load4(address + 20u);
-    PathTracePsrHit hit;
-    hit.materialIndex = header >> PATH_TRACE_PSR_STATE_BITS;
-    hit.hitDistance = asfloat(first.x);
-    hit.geometricNormal = asfloat(first.yzw);
-    hit.shadingNormal = asfloat(second.xyz);
-    hit.uv = float2(asfloat(second.w), asfloat(records.Load(address + 36u)));
-    return hit;
-}
-#endif
 
 // RTXPT D.1B.2 signal extraction for the raster primaries. A sample's radiance splits exactly into the parts its
 // vertex-0 BSDF lobes carry: vertex-0 direct light is evaluated per lobe with the full estimator's MIS weights and
@@ -2857,7 +2260,7 @@ PathTraceExtraction PathTraceEmptyExtraction()
 
 // NVIDIA SHARC v1.8.3 (the SharcNv/ libraries only, PathTraceSharcNv.hlsli): its update and render hooks. In every other
 // library PATH_TRACE_SHARC_NV expands to nothing, the loop's depth is maxPathDepth and every vertex is shaded.
-#if defined(PATH_TRACE_SHARC_NV_TRAINING) || defined(PATH_TRACE_SHARC_NV_RENDER)
+#if defined(PATH_TRACE_SHARC_NV_TRAINING)
 #include "PathTraceSharcNv.hlsli"
 #define PATH_TRACE_SHARC_NV(statement) statement
 #define PATH_TRACE_LOOP_MAX_DEPTH PATH_TRACE_SHARC_NV_MAX_DEPTH
@@ -2876,44 +2279,7 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
     bool previousDelta = true;
     float previousPdf = 0.0f;
     PATH_TRACE_SHARC_NV(PathTraceSharcNvPath sharcNvPath = PathTraceSharcNvBegin(rasterFirstVertex));
-#ifdef PATH_TRACE_PSR_LIBRARY
-    // PSR.1c-A: the vertex whose direct light RTXDI estimated (the direct pass's split direct radiance).
-    uint rtxdiVertex = primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT ?
-        PathTraceEffectivePrimaryVertex(rasterFirstVertex) : 0u;
-#endif
-#if PATH_TRACE_PSR_CHAIN >= 2
-    // Multibounce PSR: a two-mirror chain traces A -> B (vertex 1) and B -> D (vertex 2) as ordinary vertices, from the
-    // replacement pass's first origin, and verifies D (PathTracePsrChainTerminalMatches). Accepted, vertex 2 is the
-    // guides' D, lit by RTXDI; rejected here or by the direct pass, rtxdiVertex becomes 0 (mirror A, which has no
-    // non-delta lobe) and the path is the ordinary one. The extraction splits at vertex 2 either way.
-    const bool psrChain = primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT && rtxdiVertex == 2u;
-    const uint psrExtractionVertex = rtxdiVertex;
-    bool psrChainValid = psrChain;
-    float3 psrChainPoint = float3(0.0f, 0.0f, 0.0f);
-    PathTraceSurface psrChainSurface = (PathTraceSurface)0;
-
-    if(psrChain)
-    {
-        RWByteAddressBuffer chainDirect = ResourceDescriptorHeap[splitDirectRadianceIndex];
-
-        if(asfloat(chainDirect.Load(PathTraceSplitDirectRadianceAddress(g_splitPixel, g_splitSampleOffset))) < 0.0f)
-        {
-            psrChainValid = false;
-            rtxdiVertex = 0u;
-        }
-    }
-#endif
-#ifdef PATH_TRACE_PSR_GBUFFER
-    // PSR.2 Stage 3B: the vertex whose lobes the extraction splits by, the effective primary: B (vertex 1) for a replaced
-    // pixel, which the denoisers filter as the G-buffer's virtual surface, and the mirror's throughput only scales it.
-#if PATH_TRACE_PSR_CHAIN >= 2
-#define PATH_TRACE_EXTRACTION_VERTEX psrExtractionVertex
-#else
-#define PATH_TRACE_EXTRACTION_VERTEX rtxdiVertex
-#endif
-#else
 #define PATH_TRACE_EXTRACTION_VERTEX 0u
-#endif
 
     // vertex counts surface interactions. The ray traced after the last allowed vertex is still
     // traced so distant lights reached by BSDF sampling pair with that vertex's light samples.
@@ -2936,45 +2302,12 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
             payload.uv = float2(0.0f, 0.0f);
             payload.materialIndex = 0u;
-#ifdef PATH_TRACE_PSR_LIBRARY
-            // PSR.1a: a replaced pixel's vertex 1 is its recorded hit. The call site stays uniform (R3-F): the ray is
-            // the loop's own continuation with mask 0, so nothing is traversed, and the payload is then the record's.
-#if PATH_TRACE_PSR_CHAIN >= 2
-            // Multibounce PSR: a chain's replacement vertex is D (vertex 2), traced for its verification.
-            bool replacementVertex = (primary == PATH_TRACE_PRIMARY_RASTER ||
-                primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT) && vertex == (psrChain ? 2u : 1u) &&
-                PathTracePsrReplaced(rasterFirstVertex.psrState);
-            bool untracedVertex = gBufferVertex || (replacementVertex && !psrChain);
-#else
-            bool replacementVertex = (primary == PATH_TRACE_PRIMARY_RASTER ||
-                primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT) && vertex == 1u &&
-                PathTracePsrReplaced(rasterFirstVertex.psrState);
-            bool untracedVertex = gBufferVertex || replacementVertex;
-#endif
-            // PSR.1a-P: the call stays unconditional. A wave-uniform skip (WaveActiveAllTrue(replacementVertex)) is
-            // equivalent, but placing the call under a branch made this pass 0.5-1.8 ms slower (PSR1aPPerformance.md).
-#ifdef PATH_TRACE_SER
-            PathTraceTraceRadianceReordered(ray, untracedVertex ? 0x00 : 0xFF, !untracedVertex, payload);
-#else
-            TraceRay(scene, RAY_FLAG_NONE, untracedVertex ? 0x00 : 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
-#endif
-
-#if PATH_TRACE_PSR_CHAIN >= 2
-            if(replacementVertex && !psrChain)
-#else
-            if(replacementVertex)
-#endif
-            {
-                payload = PathTraceEffectivePrimaryReplacementPayload(rasterFirstVertex.psrPixel);
-            }
-#else
 #ifdef PATH_TRACE_SER
             // SER S5A: the same single call site, as a HitObject. The empty vertex-0 ray keeps mask 0 and is never
             // reordered (it misses without traversal, exactly as before); continuation rays reorder.
             PathTraceTraceRadianceReordered(ray, gBufferVertex ? 0x00 : 0xFF, !gBufferVertex, payload);
 #else
             TraceRay(scene, RAY_FLAG_NONE, gBufferVertex ? 0x00 : 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
-#endif
 #endif
 
             if(gBufferVertex)
@@ -3019,15 +2352,8 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                     // the non-delta lobes, so a non-delta continuation that misses adds nothing. A delta-lobe
                     // continuation keeps its full radiance, as no light sample can produce it. The indirect pass's
                     // vertex 0 is that RTXDI estimate, made by the direct pass.
-#ifdef PATH_TRACE_PSR_LIBRARY
-                    // PSR.1c-A: the first non-delta continuation leaving the RTXDI vertex, which is vertex 1 (the
-                    // replacement surface) for a SURFACE pixel. The mirror's own delta continuation keeps its radiance.
-                    bool directFromRtxdi = primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT &&
-                        vertex == rtxdiVertex + 1u && !previousDelta;
-#else
                     bool directFromRtxdi = primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT && vertex == 1u &&
                         !previousDelta;
-#endif
 
                     if(!directFromRtxdi)
                     {
@@ -3073,56 +2399,6 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                     break;
                 }
 
-#if PATH_TRACE_PSR_CHAIN >= 2
-                // Multibounce PSR: the chain's traced D. Verified, it becomes the guides' D; otherwise the traced hit.
-                if(replacementVertex && psrChain)
-                {
-                    bool accepted = false;
-
-                    if(psrChainValid)
-                    {
-                        float3 exactPoint;
-                        float pathLength;
-                        uint storedMaterial;
-                        float3 storedNormal;
-                        RayDesc terminalRay;
-                        float along;
-                        accepted = PathTracePsrChainSurface(rasterFirstVertex.psrPixel, rasterFirstVertex,
-                            psrChainPoint - psrGBufferCameraPosition, psrChainSurface.normal, position, exactPoint, surface,
-                            pathLength, storedMaterial, storedNormal) &&
-                            PathTracePsrChainOnRay(psrChainPoint, psrChainSurface, exactPoint, pathLength, terminalRay,
-                            along) && PathTracePsrChainTerminalMatches(payload, terminalRay, along, pathLength,
-                            storedMaterial, storedNormal, psrChainSurface.normal, rasterFirstVertex.surface.normal);
-                    }
-#ifdef PATH_TRACE_PSR_CHAIN_FORCE_REJECT
-                    // Verification only: the indirect pass also rejects every chain pixel with (x + 2y) % 6 == 0.
-                    accepted = accepted && (rasterFirstVertex.psrPixel.x + 2u * rasterFirstVertex.psrPixel.y) % 6u != 0u;
-#endif
-
-                    if(!accepted)
-                    {
-                        rtxdiVertex = 0u;
-                        position = ray.Origin + ray.Direction * payload.hitDistance;
-
-                        if(!PathTraceBuildSurface(payload, ray.Direction, surface))
-                        {
-                            break;
-                        }
-                    }
-                }
-                else
-#endif
-#ifdef PATH_TRACE_PSR_GBUFFER
-                // PSR.2: a replaced pixel's vertex 1 is B reconstructed from the G-buffer, not a hit.
-                if(replacementVertex)
-                {
-                    if(!PathTracePsrReplacementSurface(rasterFirstVertex.psrPixel, rasterFirstVertex, position, surface))
-                    {
-                        break;
-                    }
-                }
-                else
-#endif
                 {
                     position = ray.Origin + ray.Direction * payload.hitDistance;
 
@@ -3186,28 +2462,6 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             }
         }
 
-#if PATH_TRACE_PSR_CHAIN >= 2
-        // Multibounce PSR: the chain's B, which must be a pure-delta mirror.
-        if(psrChain && vertex == 1u)
-        {
-            psrChainPoint = position;
-            psrChainSurface = surface;
-
-            if(!PathTracePsrPureMirror(surface))
-            {
-                psrChainValid = false;
-                rtxdiVertex = 0u;
-            }
-        }
-#endif
-#ifdef PATH_TRACE_SHARC_NV_RENDER
-        // NVIDIA SHARC: an admitted, cached vertex supplies everything from its own next-event estimation on.
-        if(PathTraceSharcNvQuery(sharcNvPath, primary, vertex, position, ray.Origin, surface, throughput, radiance, extract,
-            extraction))
-        {
-            break;
-        }
-#endif
         bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
 
         if(hasNonDeltaLobe && PATH_TRACE_SHARC_NV_SHADES(vertex))
@@ -3215,12 +2469,7 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             float3 direct;
             float3 directDiffuse = float3(0.0f, 0.0f, 0.0f);
 
-#ifdef PATH_TRACE_PSR_LIBRARY
-            // PSR.1c-A: the RTXDI estimate at the RTXDI vertex, drawing and discarding the randoms exhaustive NEE draws.
-            if(primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT && vertex == rtxdiVertex)
-#else
             if(primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT && vertex == 0u)
-#endif
             {
                 direct = PathTraceSplitDirectLighting(random);
 
@@ -3313,13 +2562,8 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
         {
             if(vertex == PATH_TRACE_EXTRACTION_VERTEX)
             {
-#ifdef PATH_TRACE_PSR_GBUFFER
-                // PSR.2: the throughput before B's sample is the mirror's delta weight.
-                extraction.diffuseThroughput = throughput * diffuseShare * bsdfSample.weight;
-#else
                 // The throughput before vertex 0's sample is 1.
                 extraction.diffuseThroughput = diffuseShare * bsdfSample.weight;
-#endif
                 extraction.hitDistance = specularStrategy ? PATH_TRACE_EXTRACTION_SPECULAR_PENDING :
                     PATH_TRACE_EXTRACTION_NO_SPECULAR;
                 extraction.diffuseHitDistance = specularStrategy ? PATH_TRACE_EXTRACTION_NO_DIFFUSE :
@@ -3367,14 +2611,6 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
         }
 
         ray.Origin = PathTraceOffsetRayOrigin(position, surface.geometricNormal);
-#if PATH_TRACE_PSR_CHAIN >= 2
-        // Multibounce PSR: A -> B leaves A's exact intersection, as the replacement pass's ray does.
-        if(psrChain && vertex == 0u)
-        {
-            ray.Origin = PathTraceOffsetRayOrigin(psrGBufferCameraPosition + rasterFirstVertex.psrPlanePoint,
-                surface.geometricNormal);
-        }
-#endif
         ray.Direction = bsdfSample.direction;
         ray.TMin = 0.0f;
         ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
@@ -3524,18 +2760,6 @@ void PathTraceRunRayGeneration(uint primary, bool extract)
             rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
         }
 
-#ifdef PATH_TRACE_PSR_LIBRARY
-        // PSR.1a: Raster Primary; PSR.1c-A: and the split ReSTIR DI indirect pass. Extraction never runs from a PSR.1
-        // library; PSR.2 Stage 3B extracts at the effective primary.
-#ifdef PATH_TRACE_PSR_GBUFFER
-        if(primary == PATH_TRACE_PRIMARY_RASTER || primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT)
-#else
-        if((primary == PATH_TRACE_PRIMARY_RASTER || primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT) && !extract)
-#endif
-        {
-            PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
-        }
-#endif
 
         if(primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT)
         {
@@ -3546,14 +2770,7 @@ void PathTraceRunRayGeneration(uint primary, bool extract)
 
         if(extract && rasterFirstVertex.state > 0)
         {
-#ifdef PATH_TRACE_PSR_GBUFFER
-            // PSR.2: the view Z of the surface the denoisers see, the G-buffer's virtual point.
-            diffuseNormalization = PathTraceExtractionDiffuseNormalization(
-                rasterFirstVertex.psrState == PATH_TRACE_PSR_SURFACE ? PathTracePsrVirtualPosition(pixel) :
-                rasterFirstVertex.position);
-#else
             diffuseNormalization = PathTraceExtractionDiffuseNormalization(rasterFirstVertex.position);
-#endif
         }
 
         for(uint sampleOffset = 0u; sampleOffset < samplesPerFrame; ++sampleOffset)
@@ -3699,478 +2916,6 @@ void PathTraceRayGeneration()
     PathTraceRunRayGeneration(PATH_TRACE_PRIMARY_CAMERA, false);
 }
 
-// RTXPT.2 raster-primary mode.
-[shader("raygeneration")]
-void PathTraceRasterPrimaryRayGeneration()
-{
-    PathTraceRunRayGeneration(PATH_TRACE_PRIMARY_RASTER, false);
-}
-
-#ifdef PATH_TRACE_PSR_LIBRARY
-// PSR.1a: one record per pixel, before this library's raster primary. The continuation is built exactly as the path
-// loop builds vertex 0's: the delta sample of the decoded G-buffer vertex (its direction does not depend on the
-// randoms; random.x = 0 selects the delta lobe, whose probability is 1), the same origin offset and interval. Pixels
-// that are not pure-delta mirrors trace nothing.
-[shader("raygeneration")]
-void PathTracePsrRayGeneration()
-{
-    uint2 pixel = DispatchRaysIndex().xy;
-
-    if(any(pixel >= resolution))
-    {
-        return;
-    }
-
-    // PSR.1a-P: exact early rejection before the full decode. An eligible vertex is a surface (depth below 1) whose
-    // finalized roughness is at most PATH_TRACE_DELTA_ROUGHNESS, and the 8-bit G-buffer roughness holds only k / 255,
-    // so only 0 can be eligible.
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
-
-    if(maxPathDepth == 0u || !(depthTexture.Load(int3(pixel, 0)) < 1.0f) || materialTexture.Load(int3(pixel, 0)).w > 0.0f)
-    {
-        PathTracePsrStoreState(pixel, PATH_TRACE_PSR_NONE);
-        return;
-    }
-
-    PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-    PathTracePayload payload;
-    payload.hitDistance = -1.0f;
-    payload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.uv = float2(0.0f, 0.0f);
-    payload.materialIndex = 0u;
-    uint state = PATH_TRACE_PSR_NONE;
-
-    if(PathTracePsrEligible(firstVertex))
-    {
-        float3 diffuseShare;
-        bool specularStrategy;
-        PathTraceBSDFSample mirrorSample = PathTraceSampleBSDFLobes(firstVertex.surface, float3(0.0f, 0.0f, 0.0f),
-            diffuseShare, specularStrategy);
-        state = PATH_TRACE_PSR_FALLBACK_DIRECTION;
-
-        if(mirrorSample.valid && mirrorSample.delta)
-        {
-            RayDesc ray;
-            ray.Origin = PathTraceOffsetRayOrigin(firstVertex.position, firstVertex.surface.geometricNormal);
-            ray.Direction = mirrorSample.direction;
-            ray.TMin = 0.0f;
-            ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-            TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
-
-            PathTraceSurface replacement;
-
-            if(payload.hitDistance < 0.0f)
-            {
-                state = PATH_TRACE_PSR_SKY;
-            }
-            else if(!PathTraceBuildSurface(payload, ray.Direction, replacement))
-            {
-                state = PATH_TRACE_PSR_FALLBACK_SURFACE;
-            }
-            else if(payload.materialIndex > PATH_TRACE_PSR_MAXIMUM_MATERIAL_INDEX)
-            {
-                state = PATH_TRACE_PSR_FALLBACK_SURFACE;
-            }
-            else
-            {
-                state = replacement.deltaSpecular ? PATH_TRACE_PSR_FALLBACK_MIRROR : PATH_TRACE_PSR_SURFACE;
-            }
-        }
-    }
-
-    if(PathTracePsrReplaced(state))
-    {
-        PathTracePsrStoreRecord(pixel, state, payload);
-    }
-    else
-    {
-        PathTracePsrStoreState(pixel, state);
-    }
-}
-
-// -----------------------------------------------------------------------------
-// NVIDIA SHARC's libraries bind their cache constants at b3, which the guides use.
-#if !defined(PATH_TRACE_SHARC_NV_TRAINING) && !defined(PATH_TRACE_SHARC_NV_RENDER)
-// PSR.1b virtual surface guides (diagnostic consumers only). PathTracePsrGuideRayGeneration replaces the record pass on
-// guide frames: it writes the identical record, from the identical ray and closest-hit evaluation, and in addition one
-// guide per pixel. Physical coordinates (lighting, visibility) stay in the record and the raster vertex 0; the guide
-// holds only virtual coordinates (reprojection) and identity.
-//
-// Conventions (single planar mirror at vertex 0; P the unlifted raster mirror point, n its viewer-facing geometric
-// normal; B = origin + d t the physical replacement hit):
-//   reflect(X)     = X - 2 n dot(n, X - P), the mirror image of a point; normals reflect as m - 2 n dot(n, m)
-//   virtual point  Bv = reflect(B), on the pixel's camera ray
-//   virtual normal reflect of B's shading normal, after facing it towards the incoming ray -d (so it faces the camera)
-//   viewZ          dot(view row 2, Bv), +Z forward, linear, as Triangle.hlsl's view depth
-//   motion         Triangle.hlsl's convention: currentUV - previousUV of the unjittered projections, and
-//                  previous view depth - current view depth. The previous virtual point is reflect(T B), with T the
-//                  replacement instance's current-to-previous world transform and the current plane (static mirror).
-//   sky            a mirror-to-sky pixel's virtual image is the camera direction v at infinity: motion of the direction
-//                  only (w = 0, rotation), viewZ 0.
-// -----------------------------------------------------------------------------
-
-cbuffer PathTracePsrGuideConstants : register(b3)
-{
-    // Unjittered current and previous view-projection; row 2 of the current and previous views (view depth).
-    row_major float4x4 psrViewProjection;
-    row_major float4x4 psrPreviousViewProjection;
-    float4 psrViewDepthRow;
-    float4 psrPreviousViewDepthRow;
-    uint psrGuideIndex;
-    // 1 when the previous camera and the previous instance transforms describe the immediately previous frame.
-    uint psrHistoryValid;
-    uint psrTransformCount;
-    uint psrIdentityIndex;
-};
-
-// Current-to-previous world transform of each render object (TLAS InstanceID), rows of a 3x4 matrix; valid is 0 for
-// objects without a resident instance.
-struct PathTracePsrTransform
-{
-    float4 row0;
-    float4 row1;
-    float4 row2;
-    uint valid;
-    uint3 padding;
-};
-
-StructuredBuffer<PathTracePsrTransform> psrTransforms : register(t1);
-
-// Guide states (word 2 bits 24-31).
-static const uint PATH_TRACE_PSR_GUIDE_NONE = 0u;
-static const uint PATH_TRACE_PSR_GUIDE_VALID = 1u;
-static const uint PATH_TRACE_PSR_GUIDE_SKY = 2u;
-// Current-frame guides valid, motion invalid:
-static const uint PATH_TRACE_PSR_GUIDE_HISTORY_INVALID = 3u;
-static const uint PATH_TRACE_PSR_GUIDE_TRANSFORM_INVALID = 4u;
-static const uint PATH_TRACE_PSR_GUIDE_MIRROR_MOVED = 5u;
-static const uint PATH_TRACE_PSR_GUIDE_PROJECTION_INVALID = 6u;
-// replacement instance, replacement primitive, mirror identity | state << 24, viewZ, motion xyz, virtual normal (oct).
-static const uint PATH_TRACE_PSR_GUIDE_STRIDE = 32u;
-
-float2 PathTracePsrOctEncode(float3 normal)
-{
-    float2 projected = normal.xy / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-
-    if(normal.z < 0.0f)
-    {
-        projected = (1.0f - abs(projected.yx)) * select(projected.xy >= 0.0f, 1.0f, -1.0f);
-    }
-
-    return projected * 0.5f + 0.5f;
-}
-
-float3 PathTracePsrReflectPoint(float3 position, float3 planePoint, float3 planeNormal)
-{
-    return position - 2.0f * planeNormal * dot(planeNormal, position - planePoint);
-}
-
-float3 PathTracePsrReflectDirection(float3 direction, float3 planeNormal)
-{
-    return direction - 2.0f * planeNormal * dot(planeNormal, direction);
-}
-
-float3 PathTracePsrTransformPoint(PathTracePsrTransform transform, float3 position)
-{
-    float4 homogeneous = float4(position, 1.0f);
-    return float3(dot(transform.row0, homogeneous), dot(transform.row1, homogeneous), dot(transform.row2, homogeneous));
-}
-
-bool PathTracePsrIsIdentity(PathTracePsrTransform transform)
-{
-    float4 difference = abs(transform.row0 - float4(1.0f, 0.0f, 0.0f, 0.0f)) + abs(transform.row1 -
-        float4(0.0f, 1.0f, 0.0f, 0.0f)) + abs(transform.row2 - float4(0.0f, 0.0f, 1.0f, 0.0f));
-    return transform.valid != 0u && all(difference < 1.0e-6f);
-}
-
-// Projects a point (w = 1) or direction (w = 0) to unjittered texture coordinates; false behind the camera.
-bool PathTracePsrProject(float4x4 viewProjection, float4 position, out float2 uv)
-{
-    float4 clip = mul(viewProjection, position);
-    uv = float2(0.0f, 0.0f);
-
-    if(!(clip.w > 1.0e-6f) || !all(isfinite(clip)))
-    {
-        return false;
-    }
-
-    uv = clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
-    return true;
-}
-
-void PathTracePsrStoreGuide(uint2 pixel, uint replacementInstance, uint replacementPrimitive, uint mirrorIdentity,
-    uint guideState, float viewZ, float3 motion, float3 virtualNormal)
-{
-    RWByteAddressBuffer guides = ResourceDescriptorHeap[psrGuideIndex];
-    uint address = (pixel.y * resolution.x + pixel.x) * PATH_TRACE_PSR_GUIDE_STRIDE;
-    uint2 octal = uint2(round(saturate(PathTracePsrOctEncode(virtualNormal)) * 65535.0f));
-    guides.Store4(address, uint4(replacementInstance, replacementPrimitive,
-        (mirrorIdentity & 0x00FFFFFFu) | (guideState << 24), asuint(viewZ)));
-    guides.Store4(address + 16u, uint4(asuint(motion), octal.x | (octal.y << 16)));
-}
-
-void PathTracePsrStoreGuideState(uint2 pixel, uint guideState)
-{
-    RWByteAddressBuffer guides = ResourceDescriptorHeap[psrGuideIndex];
-    guides.Store((pixel.y * resolution.x + pixel.x) * PATH_TRACE_PSR_GUIDE_STRIDE + 8u, guideState << 24);
-}
-
-[shader("raygeneration")]
-void PathTracePsrGuideRayGeneration()
-{
-    uint2 pixel = DispatchRaysIndex().xy;
-
-    if(any(pixel >= resolution))
-    {
-        return;
-    }
-
-    // The record pass, statement for statement, with the guide payload.
-    Texture2D<float> depthTexture = ResourceDescriptorHeap[gBufferDepthIndex];
-    Texture2D<float4> materialTexture = ResourceDescriptorHeap[gBufferMaterialIndex];
-
-    if(maxPathDepth == 0u || !(depthTexture.Load(int3(pixel, 0)) < 1.0f) || materialTexture.Load(int3(pixel, 0)).w > 0.0f)
-    {
-        PathTracePsrStoreState(pixel, PATH_TRACE_PSR_NONE);
-        PathTracePsrStoreGuideState(pixel, PATH_TRACE_PSR_GUIDE_NONE);
-        return;
-    }
-
-    PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-    PathTracePsrGuidePayload guidePayload;
-    guidePayload.hitDistance = -1.0f;
-    guidePayload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    guidePayload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    guidePayload.uv = float2(0.0f, 0.0f);
-    guidePayload.materialIndex = 0u;
-    guidePayload.instanceID = 0xFFFFFFFFu;
-    guidePayload.primitiveIndex = 0xFFFFFFFFu;
-    PathTracePayload payload;
-    payload.hitDistance = -1.0f;
-    payload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.uv = float2(0.0f, 0.0f);
-    payload.materialIndex = 0u;
-    uint state = PATH_TRACE_PSR_NONE;
-    RayDesc ray;
-    ray.Origin = float3(0.0f, 0.0f, 0.0f);
-    ray.Direction = float3(0.0f, 0.0f, 1.0f);
-    ray.TMin = 0.0f;
-    ray.TMax = 0.0f;
-
-    if(PathTracePsrEligible(firstVertex))
-    {
-        float3 diffuseShare;
-        bool specularStrategy;
-        PathTraceBSDFSample mirrorSample = PathTraceSampleBSDFLobes(firstVertex.surface, float3(0.0f, 0.0f, 0.0f),
-            diffuseShare, specularStrategy);
-        state = PATH_TRACE_PSR_FALLBACK_DIRECTION;
-
-        if(mirrorSample.valid && mirrorSample.delta)
-        {
-            ray.Origin = PathTraceOffsetRayOrigin(firstVertex.position, firstVertex.surface.geometricNormal);
-            ray.Direction = mirrorSample.direction;
-            ray.TMin = 0.0f;
-            ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-            TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, guidePayload);
-            payload.hitDistance = guidePayload.hitDistance;
-            payload.geometricNormal = guidePayload.geometricNormal;
-            payload.shadingNormal = guidePayload.shadingNormal;
-            payload.uv = guidePayload.uv;
-            payload.materialIndex = guidePayload.materialIndex;
-            payload.packedSmoothNormal = guidePayload.packedSmoothNormal;
-            payload.packedTangent = guidePayload.packedTangent;
-
-            PathTraceSurface replacement;
-
-            if(payload.hitDistance < 0.0f)
-            {
-                state = PATH_TRACE_PSR_SKY;
-            }
-            else if(!PathTraceBuildSurface(payload, ray.Direction, replacement))
-            {
-                state = PATH_TRACE_PSR_FALLBACK_SURFACE;
-            }
-            else if(payload.materialIndex > PATH_TRACE_PSR_MAXIMUM_MATERIAL_INDEX)
-            {
-                state = PATH_TRACE_PSR_FALLBACK_SURFACE;
-            }
-            else
-            {
-                state = replacement.deltaSpecular ? PATH_TRACE_PSR_FALLBACK_MIRROR : PATH_TRACE_PSR_SURFACE;
-            }
-        }
-    }
-
-    if(!PathTracePsrReplaced(state))
-    {
-        PathTracePsrStoreState(pixel, state);
-        PathTracePsrStoreGuideState(pixel, PATH_TRACE_PSR_GUIDE_NONE);
-        return;
-    }
-
-    PathTracePsrStoreRecord(pixel, state, payload);
-
-    // The mirror plane: the raster point before the decode's lift, and its viewer-facing geometric normal.
-    float3 planeNormal = firstVertex.surface.geometricNormal;
-    // The lift is along n, so the lifted point's camera distance differs from the raster point's only to second order.
-    PathTracePrimaryCamera liftCamera;
-    liftCamera.inverseCameraRelativeViewProjection = inverseCameraRelativeViewProjection;
-    liftCamera.cameraPosition = cameraPosition;
-    liftCamera.resolution = resolution;
-    Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[gBufferGeometricNormalIndex];
-    float lift = PathTracePrimarySurfaceLift(pixel, depthTexture.Load(int3(pixel, 0)), firstVertex.position - cameraPosition,
-        planeNormal, liftCamera) * PathTracePrimaryLiftScale(geometricNormalTexture.Load(int3(pixel, 0)).xyz);
-    float3 planePoint = firstVertex.position - planeNormal * lift;
-    Texture2D<uint2> identityTexture = ResourceDescriptorHeap[psrIdentityIndex];
-    uint mirrorIdentity = PsrIdentityInstance(identityTexture.Load(int3(pixel, 0)).x);
-    uint mirrorInstance = mirrorIdentity - 1u;
-    bool mirrorStatic = mirrorIdentity != 0u && mirrorIdentity != 0xFFFFFFFFu && mirrorInstance < psrTransformCount &&
-        PathTracePsrIsIdentity(psrTransforms[mirrorInstance]);
-
-    if(state == PATH_TRACE_PSR_SKY)
-    {
-        // The virtual image is the camera direction at infinity; with a static mirror its motion is that of the
-        // direction under the camera's rotation.
-        float3 virtualDirection = -firstVertex.surface.view;
-        float2 currentUV;
-        float2 previousUV;
-        uint skyState = PATH_TRACE_PSR_GUIDE_SKY;
-        float3 skyMotion = float3(0.0f, 0.0f, 0.0f);
-
-        if(psrHistoryValid == 0u)
-        {
-            skyState = PATH_TRACE_PSR_GUIDE_HISTORY_INVALID;
-        }
-        else if(!mirrorStatic)
-        {
-            skyState = PATH_TRACE_PSR_GUIDE_MIRROR_MOVED;
-        }
-        else if(!PathTracePsrProject(psrViewProjection, float4(virtualDirection, 0.0f), currentUV) ||
-            !PathTracePsrProject(psrPreviousViewProjection, float4(virtualDirection, 0.0f), previousUV))
-        {
-            skyState = PATH_TRACE_PSR_GUIDE_PROJECTION_INVALID;
-        }
-        else
-        {
-            skyMotion = float3(currentUV - previousUV, 0.0f);
-        }
-
-        PathTracePsrStoreGuide(pixel, 0xFFFFFFFFu, 0xFFFFFFFFu, mirrorIdentity, skyState, 0.0f, skyMotion,
-            -virtualDirection);
-        return;
-    }
-
-    float3 replacementPoint = ray.Origin + ray.Direction * payload.hitDistance;
-    float3 virtualPoint = PathTracePsrReflectPoint(replacementPoint, planePoint, planeNormal);
-    float3 replacementNormal = dot(payload.shadingNormal, ray.Direction) > 0.0f ? -payload.shadingNormal :
-        payload.shadingNormal;
-    float3 virtualNormal = PathTracePsrReflectDirection(replacementNormal, planeNormal);
-    float viewZ = dot(psrViewDepthRow, float4(virtualPoint, 1.0f));
-    uint guideState = PATH_TRACE_PSR_GUIDE_VALID;
-    float3 motion = float3(0.0f, 0.0f, 0.0f);
-    uint replacementInstance = guidePayload.instanceID;
-
-    if(psrHistoryValid == 0u)
-    {
-        guideState = PATH_TRACE_PSR_GUIDE_HISTORY_INVALID;
-    }
-    else if(replacementInstance >= psrTransformCount || psrTransforms[replacementInstance].valid == 0u)
-    {
-        guideState = PATH_TRACE_PSR_GUIDE_TRANSFORM_INVALID;
-    }
-    else if(!mirrorStatic)
-    {
-        guideState = PATH_TRACE_PSR_GUIDE_MIRROR_MOVED;
-    }
-    else
-    {
-        float3 previousPoint = PathTracePsrTransformPoint(psrTransforms[replacementInstance], replacementPoint);
-        float3 previousVirtualPoint = PathTracePsrReflectPoint(previousPoint, planePoint, planeNormal);
-        float2 currentUV;
-        float2 previousUV;
-
-        if(!PathTracePsrProject(psrViewProjection, float4(virtualPoint, 1.0f), currentUV) ||
-            !PathTracePsrProject(psrPreviousViewProjection, float4(previousVirtualPoint, 1.0f), previousUV))
-        {
-            guideState = PATH_TRACE_PSR_GUIDE_PROJECTION_INVALID;
-        }
-        else
-        {
-            motion = float3(currentUV - previousUV,
-                dot(psrPreviousViewDepthRow, float4(previousVirtualPoint, 1.0f)) - viewZ);
-        }
-    }
-
-    PathTracePsrStoreGuide(pixel, replacementInstance, guidePayload.primitiveIndex, mirrorIdentity, guideState, viewZ,
-        motion, virtualNormal);
-}
-
-#endif // PSR.1 guide b3 is not part of the combined PSR.2 library.
-
-// PSR.2 Stage 3A verification probe (development; dispatched only by a test hook after the split pair): per pixel, what
-// the split passes see through the effective primary surface interface, with this library's storage (PSR.1's records
-// or PSR.2's G-buffer). 48 words: flags (1 vertex 0 is a surface, 2 SURFACE, 4 B shaded, 8 delta sample valid), the
-// vertex-0 position, shading normal, geometric normal, base colour, delta weight and direction, then B's position,
-// shading normal, geometric normal, view, base colour, roughness, metallic, specular probability, normal dot view, and
-// the vertex-0 view. The raw UAV is the library's spare constant word.
-#ifdef PATH_TRACE_PSR_GBUFFER
-#define PATH_TRACE_PSR_PROBE_INDEX psrGBufferPadding.x
-#else
-#define PATH_TRACE_PSR_PROBE_INDEX psrPadding
-#endif
-
-void PathTracePsrProbe(uint2 pixel)
-{
-
-    if(any(pixel >= resolution))
-    {
-        return;
-    }
-
-    PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-    PathTraceResolveEffectivePrimary(pixel, firstVertex);
-    float3 diffuseShare;
-    bool specularStrategy;
-    PathTraceBSDFSample mirrorSample = (PathTraceBSDFSample)0;
-
-    if(firstVertex.state > 0)
-    {
-        mirrorSample = PathTraceSampleBSDFLobes(firstVertex.surface, float3(0.0f, 0.0f, 0.0f), diffuseShare,
-            specularStrategy);
-    }
-
-    float3 position = float3(0.0f, 0.0f, 0.0f);
-    PathTraceSurface surface = (PathTraceSurface)0;
-    bool shaded = firstVertex.state > 0 && PathTraceEffectivePrimaryShadingVertex(pixel, firstVertex, position, surface);
-    uint flags = (firstVertex.state > 0 ? 1u : 0u) | (firstVertex.psrState == PATH_TRACE_PSR_SURFACE ? 2u : 0u) |
-        (shaded ? 4u : 0u) | (mirrorSample.valid && mirrorSample.delta ? 8u : 0u);
-
-    RWByteAddressBuffer probe = ResourceDescriptorHeap[PATH_TRACE_PSR_PROBE_INDEX];
-    uint address = (pixel.y * resolution.x + pixel.x) * 192u;
-    probe.Store4(address, uint4(flags, asuint(firstVertex.position)));
-    probe.Store4(address + 16u, uint4(asuint(firstVertex.surface.normal), asuint(firstVertex.surface.geometricNormal.x)));
-    probe.Store4(address + 32u, uint4(asuint(firstVertex.surface.geometricNormal.yz), asuint(firstVertex.surface.baseColor.xy)));
-    probe.Store4(address + 48u, uint4(asuint(firstVertex.surface.baseColor.z), asuint(mirrorSample.weight)));
-    probe.Store4(address + 64u, uint4(asuint(mirrorSample.direction), asuint(position.x)));
-    probe.Store4(address + 80u, uint4(asuint(position.yz), asuint(surface.normal.xy)));
-    probe.Store4(address + 96u, uint4(asuint(surface.normal.z), asuint(surface.geometricNormal)));
-    probe.Store4(address + 112u, uint4(asuint(surface.view), asuint(surface.baseColor.x)));
-    probe.Store4(address + 128u, uint4(asuint(surface.baseColor.yz), asuint(surface.material.roughness),
-        asuint(surface.material.metallic)));
-    probe.Store4(address + 144u, uint4(asuint(surface.specularProbability), asuint(surface.normalDotView),
-        asuint(firstVertex.surface.view.xy)));
-    probe.Store4(address + 160u, uint4(asuint(firstVertex.surface.view.z), 0u, 0u, 0u));
-}
-
-[shader("raygeneration")]
-void PathTracePsrProbeRayGeneration()
-{
-    PathTracePsrProbe(DispatchRaysIndex().xy);
-}
-#endif
 
 #ifdef PATH_TRACE_RESTIR_DI_LIBRARY
 // RTXPT.3 ReSTIR DI direct pass (DirectLighting/ only): the RTXDI work of vertex 0 for every sample of this
@@ -4203,48 +2948,6 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
         bool hasNonDeltaLobe = !rasterFirstVertex.surface.deltaSpecular ||
             rasterFirstVertex.surface.deltaProbability < 1.0f;
         bool directLighting = rasterFirstVertex.state > 0 && maxPathDepth > 0u && hasNonDeltaLobe;
-#ifdef PATH_TRACE_PSR_LIBRARY
-        // PSR.1c-A: a SURFACE pixel (a pure-delta mirror; the production pass computes nothing for it) is lit at its
-        // replacement surface, the path loop's vertex 1, which is shaded only below maxPathDepth. Reuse is disabled for
-        // it: sample 0 never reuses history (the fused pass would also gather spatial neighbors) and the pixel publishes
-        // the empty reservoir the production pass publishes for a pure mirror, so no other pixel's history changes.
-        // An ordinary lit vertex is never eligible (a pure-delta mirror has no non-delta lobe), so it reads no record.
-        float3 directPosition;
-        PathTraceSurface directSurface;
-#if defined(PATH_TRACE_PSR_GBUFFER) && (PATH_TRACE_RTXDI_STAGE == 1 || PATH_TRACE_RTXDI_STAGE == 3)
-        // Split direct pass: the resolve stage's record (PathTraceRunPsrResolve) instead of resolving PSR here.
-        const uint resolvedFlags = PathTracePsrResolvedFlags(pixel);
-        bool replacedSurface = (resolvedFlags & PATH_TRACE_PSR_RESOLVED_REPLACED) != 0u &&
-            PathTracePsrResolvedSurface(pixel, directPosition, directSurface);
-
-        if(!replacedSurface)
-        {
-            directPosition = rasterFirstVertex.position;
-            directSurface = rasterFirstVertex.surface;
-        }
-
-        directLighting = directLighting || replacedSurface;
-#if PATH_TRACE_PSR_CHAIN >= 2
-        const bool chainRejected = (resolvedFlags & PATH_TRACE_PSR_RESOLVED_CHAIN_REJECTED) != 0u;
-#endif
-#else
-        PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
-        bool replacedSurface = PathTraceEffectivePrimaryShadingVertex(pixel, rasterFirstVertex, directPosition,
-            directSurface);
-        directLighting = directLighting || replacedSurface;
-#if PATH_TRACE_PSR_CHAIN >= 2
-        // Multibounce PSR: a two-mirror chain this pass rejected publishes the sentinel, so the indirect pass takes the
-        // ordinary path (and its own next-event estimation) for the pixel.
-#ifdef PATH_TRACE_PSR_CHAIN_FORCE_REJECT
-        // Verification only (tests/PsrK2Reject/): the direct pass also rejects every chain pixel with (x + 2y) % 6 == 3.
-        const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u &&
-            (!replacedSurface || (pixel.x + 2u * pixel.y) % 6u == 3u);
-#else
-        const bool chainRejected = PathTraceEffectivePrimaryVertex(rasterFirstVertex) == 2u && !replacedSurface;
-#endif
-#endif
-#endif
-#endif
 
         g_rtxdiPixel = pixel;
         g_rtxdiReservoirStored = false;
@@ -4256,9 +2959,6 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
             g_rtxdiSampleSeed = PathTraceHash((accumulatedSamples + sampleOffset) ^ PathTraceHash(randomSeed ^
                 0x52545844u));
             g_rtxdiStoreReservoir = sampleOffset == 0u;
-#ifdef PATH_TRACE_PSR_LIBRARY
-            g_rtxdiStoreReservoir = g_rtxdiStoreReservoir && !replacedSurface;
-#endif
             float3 sampleDirect = float3(0.0f, 0.0f, 0.0f);
             float3 sampleDirectDiffuse = float3(0.0f, 0.0f, 0.0f);
 
@@ -4266,21 +2966,10 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
             {
                 // RTXDI draws from its own sequence; the path randoms it discards are the indirect pass's.
                 PathTraceRandom discardedRandom = (PathTraceRandom)0;
-#ifdef PATH_TRACE_PSR_LIBRARY
-                sampleDirect = PathTraceRtxdiDirectLighting(directSurface, directPosition, discardedRandom, rayCount,
-                    sampleDirectDiffuse);
-#else
                 sampleDirect = PathTraceRtxdiDirectLighting(rasterFirstVertex.surface, rasterFirstVertex.position,
                     discardedRandom, rayCount, sampleDirectDiffuse);
-#endif
             }
 
-#if PATH_TRACE_PSR_CHAIN >= 2
-            if(chainRejected)
-            {
-                sampleDirect = float3(PATH_TRACE_PSR_CHAIN_REJECTED, 0.0f, 0.0f);
-            }
-#endif
 #if PATH_TRACE_RTXDI_STAGE == 1
             // Split stage 1: stage 2's reuse flag in the direct radiance slot (stage 3 writes the radiance).
             directRadiance.Store3(PathTraceSplitDirectRadianceAddress(pixel, sampleOffset),
@@ -4296,7 +2985,7 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
 #endif
         }
 
-#if PATH_TRACE_RTXDI_STAGE != 1
+#if PATH_TRACE_RTXDI_STAGE != 1 && PATH_TRACE_RTXDI_DI_HISTORY
         if(!g_rtxdiReservoirStored)
         {
             RTXDI_StoreDIReservoir(RTXDI_EmptyDIReservoir(), rtxdiReservoirBuffer, pixel,
@@ -4313,174 +3002,7 @@ void PathTraceRunReSTIRDISplitDirect(bool extract)
     }
 }
 
-#if PATH_TRACE_RTXDI_STAGE == 2
-// Split stage 2: the fused pass's temporal + spatial resampling of stage 1's reservoir (same random sequence, same
-// surface), for the pixels stage 1 flagged; nothing else, so this dispatch carries no shading or PSR code.
-#ifdef RTXDI_DIUPD_BOILING_FILTER
-// DIUPD temporary test (ENGINE_DIUPD_BOILING=<strength>): RTXDI's DI boiling filter (NVIDIA's ReSTIR DI decorrelation for
-// reservoirs that spread through reuse) at the end of the fused reuse, over each 8 x 8 thread group.
-#define RTXDI_ENABLE_BOILING_FILTER 1
-#define RTXDI_BOILING_FILTER_GROUP_SIZE 8
-#include "Rtxdi/DI/BoilingFilter.hlsli"
-#endif
 
-void PathTraceRunReSTIRDIReuse(uint2 localIndex)
-{
-    uint2 pixel = g_pathTraceDirectComputePixel;
-    // Every thread of the group reaches the boiling filter's barriers; pixels without reuse carry an empty reservoir.
-    bool reuses = all(pixel < resolution);
-    RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
-
-    if(reuses)
-    {
-        reuses = directRadiance.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u)) != 0u;
-    }
-
-    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
-
-    if(reuses)
-    {
-    PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-    RAB_Surface bridgeSurface;
-    bridgeSurface.position = rasterFirstVertex.position;
-    bridgeSurface.surface = rasterFirstVertex.surface;
-    bridgeSurface.valid = true;
-    bridgeSurface.linearDepth = dot(rtxdiCameraForward, rasterFirstVertex.position - cameraPosition);
-    g_rtxdiPixel = pixel;
-    g_rtxdiSampleSeed = PathTraceHash(accumulatedSamples ^ PathTraceHash(randomSeed ^ 0x52545844u));
-
-    reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, pixel, PathTraceRtxdiScratchReservoirArray());
-    RAB_LightSample selectedSample;
-    RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
-
-    Texture2D<float4> motionTexture = ResourceDescriptorHeap[rtxdiMotionIndex];
-    float4 motion = motionTexture.Load(int3(pixel, 0));
-    float3 screenSpaceMotion = float3(-motion.xy * float2(resolution), motion.z);
-    RTXDI_RandomSamplerState reuseRng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
-        RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
-    int2 temporalSamplePixel;
-    g_rtxdiReuseRays = 0u;
-    // The bias correction mode as a compile-time constant (production: ray-traced), so the compiler drops the modes this
-    // pass never runs: the whole pairwise-MIS implementation and the other modes' branches (RTXDI selects among them at
-    // runtime from the constant buffer, which kept them all in the shader and its register budget).
-    RTXDI_DISpatioTemporalResamplingParameters spatioTemporal = rtxdiSpatioTemporal;
-#ifdef RTXDI_DIUPD_BIAS
-    // DIUPD temporary test (ENGINE_DIUPD_BIAS=<0 off, 1 basic, 3 ray-traced>): the reuse stage's bias correction mode.
-    spatioTemporal.biasCorrectionMode = RTXDI_DIUPD_BIAS;
-#else
-    spatioTemporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
-#endif
-    reservoir = RTXDI_DISpatioTemporalResampling(pixel, bridgeSurface, reservoir, reuseRng, screenSpaceMotion,
-        rtxdiBufferIndices.temporalResamplingInputBufferIndex, rtxdiRuntime, rtxdiReservoirBuffer, spatioTemporal,
-        temporalSamplePixel, selectedSample);
-    }
-
-#ifdef RTXDI_DIUPD_BOILING_FILTER
-    RTXDI_BoilingFilter(localIndex, RTXDI_DIUPD_BOILING_FILTER, reservoir);
-#endif
-
-    if(reuses)
-    {
-        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, rtxdiBufferIndices.shadingInputBufferIndex);
-    }
-}
-#endif
-
-#if PATH_TRACE_RTXDI_STAGE == 4 || PATH_TRACE_RTXDI_STAGE == 5
-// DIUPD test (ENGINE_DIUPD_SPLIT_REUSE=1, NVIDIA FullSample layout): RTXDI's separate temporal (stage 4) and spatial
-// (stage 5) resampling in place of stage 2's fused pass. Stage 4 resamples the pixel's initial reservoir with last frame's
-// history in place (the spare array); stage 5 resamples it with this frame's temporally resampled neighbours into the
-// frame's output array, which stage 3 shades and the next frame reads as history. Parameters come from the fused set the
-// renderer publishes; ENGINE_DIUPD_BIAS sets stage 5's bias correction, ENGINE_DIUPD_BOILING the filter after stage 4.
-#if PATH_TRACE_RTXDI_STAGE == 4 && defined(RTXDI_DIUPD_BOILING_FILTER)
-#define RTXDI_ENABLE_BOILING_FILTER 1
-#define RTXDI_BOILING_FILTER_GROUP_SIZE 8
-#include "Rtxdi/DI/BoilingFilter.hlsli"
-#endif
-
-void PathTraceRunReSTIRDIReuseStage(uint2 localIndex)
-{
-    uint2 pixel = g_pathTraceDirectComputePixel;
-    bool reuses = all(pixel < resolution);
-    RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
-
-    if(reuses)
-    {
-        reuses = directRadiance.Load(PathTraceSplitDirectRadianceAddress(pixel, 0u)) != 0u;
-    }
-
-    const uint scratch = PathTraceRtxdiScratchReservoirArray();
-    RTXDI_DIReservoir reservoir = RTXDI_EmptyDIReservoir();
-
-    if(reuses)
-    {
-        PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-        RAB_Surface bridgeSurface;
-        bridgeSurface.position = rasterFirstVertex.position;
-        bridgeSurface.surface = rasterFirstVertex.surface;
-        bridgeSurface.valid = true;
-        bridgeSurface.linearDepth = dot(rtxdiCameraForward, rasterFirstVertex.position - cameraPosition);
-        g_rtxdiPixel = pixel;
-        g_rtxdiSampleSeed = PathTraceHash(accumulatedSamples ^ PathTraceHash(randomSeed ^ 0x52545844u));
-        reservoir = RTXDI_LoadDIReservoir(rtxdiReservoirBuffer, pixel, scratch);
-        RAB_LightSample selectedSample;
-        RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
-        g_rtxdiReuseRays = 0u;
-
-#if PATH_TRACE_RTXDI_STAGE == 4
-        Texture2D<float4> motionTexture = ResourceDescriptorHeap[rtxdiMotionIndex];
-        float4 motion = motionTexture.Load(int3(pixel, 0));
-        float3 screenSpaceMotion = float3(-motion.xy * float2(resolution), motion.z);
-        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
-            RTXDI_DI_TEMPORAL_RESAMPLING_RANDOM_SEED);
-        RTXDI_DITemporalResamplingParameters temporal = (RTXDI_DITemporalResamplingParameters)0;
-        temporal.maxHistoryLength = rtxdiSpatioTemporal.maxHistoryLength;
-        temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
-        temporal.depthThreshold = rtxdiSpatioTemporal.depthThreshold;
-        temporal.normalThreshold = rtxdiSpatioTemporal.normalThreshold;
-        temporal.enableVisibilityShortcut = rtxdiSpatioTemporal.enableVisibilityShortcut;
-        temporal.enablePermutationSampling = rtxdiSpatioTemporal.enablePermutationSampling;
-        temporal.uniformRandomNumber = rtxdiSpatioTemporal.uniformRandomNumber;
-        int2 temporalSamplePixel;
-        reservoir = RTXDI_DITemporalResampling(pixel, bridgeSurface, reservoir, rng, rtxdiRuntime, rtxdiReservoirBuffer,
-            screenSpaceMotion, rtxdiBufferIndices.temporalResamplingInputBufferIndex, temporal, temporalSamplePixel,
-            selectedSample);
-#else
-        RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, g_rtxdiSampleSeed,
-            RTXDI_DI_SPATIAL_RESAMPLING_RANDOM_SEED);
-        RTXDI_DISpatialResamplingParameters spatial = (RTXDI_DISpatialResamplingParameters)0;
-        spatial.numSamples = rtxdiSpatioTemporal.numSamples;
-        spatial.numDisocclusionBoostSamples = rtxdiSpatioTemporal.numDisocclusionBoostSamples;
-        spatial.samplingRadius = rtxdiSpatioTemporal.samplingRadius;
-#ifdef RTXDI_DIUPD_BIAS
-        spatial.biasCorrectionMode = RTXDI_DIUPD_BIAS;
-#else
-        spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
-#endif
-        spatial.depthThreshold = rtxdiSpatioTemporal.depthThreshold;
-        spatial.normalThreshold = rtxdiSpatioTemporal.normalThreshold;
-        spatial.targetHistoryLength = rtxdiSpatioTemporal.maxHistoryLength;
-        spatial.enableMaterialSimilarityTest = rtxdiSpatioTemporal.enableMaterialSimilarityTest;
-        spatial.discountNaiveSamples = rtxdiSpatioTemporal.discountNaiveSamples;
-        reservoir = RTXDI_DISpatialResampling(pixel, bridgeSurface, reservoir, rng, rtxdiRuntime, rtxdiReservoirBuffer,
-            scratch, spatial, selectedSample);
-#endif
-    }
-
-#if PATH_TRACE_RTXDI_STAGE == 4 && defined(RTXDI_DIUPD_BOILING_FILTER)
-    RTXDI_BoilingFilter(localIndex, RTXDI_DIUPD_BOILING_FILTER, reservoir);
-#endif
-
-    if(reuses)
-    {
-#if PATH_TRACE_RTXDI_STAGE == 4
-        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, scratch);
-#else
-        RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, pixel, rtxdiBufferIndices.shadingInputBufferIndex);
-#endif
-    }
-}
-#endif
 
 #if PATH_TRACE_RTXDI_STAGE == 7
 // ReSTIR GI for the hybrid, step 1 (Documentation/Handoff/ReSTIR_GI_Hybrid_Design.md): the GI shading pass, after the
@@ -4635,7 +3157,7 @@ void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
                 temporal.normalThreshold = 0.6f;
                 temporal.maxHistoryLength = 8u;
                 temporal.enableFallbackSampling = 1u;
-                temporal.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+                temporal.biasCorrectionMode = RTXDI_HYBRID_GI_BIAS_CORRECTION;
                 temporal.maxReservoirAge = 30u;
                 temporal.enablePermutationSampling = RTXDI_HYBRID_GI_PERMUTATION;
                 temporal.uniformRandomNumber = rtxdiSpatioTemporal.uniformRandomNumber;
@@ -4682,7 +3204,7 @@ void PathTraceRunHybridGiSpatial(uint2 pixel)
         spatial.normalThreshold = 0.6f;
         spatial.numSamples = RTXDI_HYBRID_GI_SPATIAL_SAMPLES;
         spatial.samplingRadius = RTXDI_HYBRID_GI_SPATIAL_RADIUS;
-        spatial.biasCorrectionMode = RTXDI_BIAS_CORRECTION_RAY_TRACED;
+        spatial.biasCorrectionMode = RTXDI_HYBRID_GI_BIAS_CORRECTION;
         reservoir = RTXDI_GISpatialResampling(pixel, surface, PathTraceHybridGiCurrentArray(), center, rng, rtxdiRuntime,
             rtxdiReservoirBuffer, spatial);
     }
@@ -4691,70 +3213,6 @@ void PathTraceRunHybridGiSpatial(uint2 pixel)
 }
 #endif
 
-#if PATH_TRACE_RTXDI_STAGE == 7 && defined(RTXDI_GI_PROBE)
-// DIUPD temporary GI probe (ENGINE_DIUPD_GI_PROBE=1): instead of shading, the image holds per pixel
-// (added / removed luminance, rebuilt lobe weight / kernel lobe weight (luminance), flags), or (-1, -1, 0) without a GI
-// sample. Flags: 1 direction below x1's surface, 2 visibility to x2 failed, 4 no raster first vertex. "Added" is computed
-// even when invisible, so the ratio isolates the reconstruction. Ratios are -2 where the denominator is 0.
-void PathTraceHybridGiProbe(uint2 pixel)
-{
-    if(!all(pixel < resolution))
-    {
-        return;
-    }
-
-    float3 probe = float3(-1.0f, -1.0f, 0.0f);
-    RWByteAddressBuffer giSamples = ResourceDescriptorHeap[hybridGiSampleIndex];
-    const uint3 meta = giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 3u));
-    const float density = asfloat(meta.x);
-
-    if(meta.y != 0u && density > 0.0f)
-    {
-        const PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-        const float3 secondary = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 0u)));
-        const float3 radiance = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 2u)));
-        const float3 removed = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 4u)));
-        const float3 kernelWeight = asfloat(giSamples.Load3(PathTraceSplitDirectRadianceAddress(pixel, 5u)));
-        float flags = 0.0f;
-
-        if(firstVertex.state <= 0)
-        {
-            flags += 4.0f;
-        }
-
-        const PathTraceSurface surface = firstVertex.surface;
-        const float3 origin = PathTraceOffsetRayOrigin(firstVertex.position, surface.geometricNormal);
-        const float3 toSecondary = secondary - origin;
-        const float distance = length(toSecondary);
-        const float3 direction = toSecondary / max(distance, 1.0e-30f);
-
-        if(!PathTraceDirectionAboveSurface(surface, direction))
-        {
-            flags += 1.0f;
-        }
-
-        uint rayCount = 0u;
-
-        if(!PathTraceVisible(firstVertex.position, surface.geometricNormal, direction, distance * 0.99f, rayCount))
-        {
-            flags += 2.0f;
-        }
-
-        float3 diffuseValue;
-        const float3 value = PathTraceEvaluateBroadLobe(surface, direction, diffuseValue);
-        const float3 rebuiltWeight = value * dot(surface.normal, direction) / density;
-        const float3 added = rebuiltWeight * radiance;
-        const float removedLuminance = PathTraceLuminance(removed);
-        const float kernelWeightLuminance = PathTraceLuminance(kernelWeight);
-        probe.x = removedLuminance > 0.0f ? PathTraceLuminance(added) / removedLuminance : -2.0f;
-        probe.y = kernelWeightLuminance > 0.0f ? PathTraceLuminance(rebuiltWeight) / kernelWeightLuminance : -2.0f;
-        probe.z = flags;
-    }
-
-    accumulationTexture[pixel] = float4(probe, 1.0f);
-    outputTexture[pixel] = float4(probe, 1.0f);
-}
-#endif
 
 // The extraction wrappers (DirectLighting/*Extract.hlsl) define PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY.
 #if defined(PATH_TRACE_DIRECT_COMPUTE)
@@ -4767,18 +3225,10 @@ static const uint PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE = 8u;
 void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupThread : SV_GroupThreadID)
 {
     g_pathTraceDirectComputePixel = thread.xy;
-#if PATH_TRACE_RTXDI_STAGE == 2
-    PathTraceRunReSTIRDIReuse(groupThread.xy);
-#elif PATH_TRACE_RTXDI_STAGE == 6
-    PathTraceRunPsrResolve(g_pathTraceDirectComputePixel);
-#elif PATH_TRACE_RTXDI_STAGE == 4 || PATH_TRACE_RTXDI_STAGE == 5
-    PathTraceRunReSTIRDIReuseStage(groupThread.xy);
-#elif PATH_TRACE_RTXDI_STAGE == 8
+#if PATH_TRACE_RTXDI_STAGE == 8
     PathTraceRunHybridGiTemporal(g_pathTraceDirectComputePixel, groupThread.xy);
 #elif PATH_TRACE_RTXDI_STAGE == 9
     PathTraceRunHybridGiSpatial(g_pathTraceDirectComputePixel);
-#elif PATH_TRACE_RTXDI_STAGE == 7 && defined(RTXDI_GI_PROBE)
-    PathTraceHybridGiProbe(g_pathTraceDirectComputePixel);
 #elif PATH_TRACE_RTXDI_STAGE == 7
 #if defined(PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY)
     PathTraceRunHybridGiShade(g_pathTraceDirectComputePixel, true);
@@ -4795,27 +3245,6 @@ void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupTh
 #endif
 
 #ifndef PATH_TRACE_RESTIR_DI_LIBRARY
-// RTXPT.3 ReSTIR DI indirect pass (PathTraceReference.hlsl only, so its compiled code contains no RTXDI sampling or
-// reuse): the ReSTIR DI path after the direct pass. It accumulates and counts samples.
-[shader("raygeneration")]
-void PathTraceReSTIRDISplitIndirectRayGeneration()
-{
-    PathTraceRunRayGeneration(PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT, false);
-}
-
-// RTXPT D.1B.2 signal extraction: the ReSTIR DI indirect pass and the raster primary, each also writing the
-// diffuse and specular outputs. Reference library only, like the indirect pass.
-[shader("raygeneration")]
-void PathTraceReSTIRDISplitIndirectExtractRayGeneration()
-{
-    PathTraceRunRayGeneration(PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT, true);
-}
-
-[shader("raygeneration")]
-void PathTraceRasterPrimaryExtractRayGeneration()
-{
-    PathTraceRunRayGeneration(PATH_TRACE_PRIMARY_RASTER, true);
-}
 #endif
 
 // RTXPT.2 diagnostic: unjittered camera rays, for raster-primary agreement measurements.
@@ -4938,124 +3367,3 @@ void PathTraceTraceRadianceInline(RayDesc ray, uint instanceMask, inout PathTrac
 }
 #endif
 
-#ifdef PATH_TRACE_PSR_LIBRARY
-// PSR.1b guide hit group: PathTraceClosestHit plus the hit's TLAS instance and primitive. The evaluation is a verbatim
-// copy (factoring it into a shared function changed every production library's DXIL); it must stay identical, which
-// the PSR bit-identity gates check, because the guide pass writes the records the raster primary consumes.
-[shader("closesthit")]
-void PathTracePsrGuideClosestHit(inout PathTracePsrGuidePayload payload, BuiltInTriangleIntersectionAttributes attributes)
-{
-    StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
-    RayTracingInstanceData instance = instances[InstanceID()];
-    instance.materialIndex = ResolveHitMaterial(instance, PrimitiveIndex());
-
-    ByteAddressBuffer vertexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBufferIndex)];
-    uint3 indices = PathTraceTriangleIndices(instance, PrimitiveIndex());
-    float3 barycentrics = float3(1.0f - attributes.barycentrics.x - attributes.barycentrics.y,
-        attributes.barycentrics.x, attributes.barycentrics.y);
-
-    // Normals use the inverse transpose of object-to-world (row vector times world-to-object).
-    float3x3 normalTransform = (float3x3)WorldToObject3x4();
-    float3 position0 = PathTraceLoadPosition(vertexBuffer, indices.x, instance.vertexStride);
-    float3 position1 = PathTraceLoadPosition(vertexBuffer, indices.y, instance.vertexStride);
-    float3 position2 = PathTraceLoadPosition(vertexBuffer, indices.z, instance.vertexStride);
-    float3 objectGeometricNormal = cross(position1 - position0, position2 - position0);
-    float3 geometricNormal = mul(objectGeometricNormal, normalTransform);
-    float geometricLengthSquared = dot(geometricNormal, geometricNormal);
-
-    float3 objectNormal = PathTraceLoadNormal(vertexBuffer, indices.x, instance) * barycentrics.x +
-        PathTraceLoadNormal(vertexBuffer, indices.y, instance) * barycentrics.y +
-        PathTraceLoadNormal(vertexBuffer, indices.z, instance) * barycentrics.z;
-    float3 worldNormal = mul(objectNormal, normalTransform);
-    float worldNormalLengthSquared = dot(worldNormal, worldNormal);
-
-    float2 uv = PathTraceLoadUV(vertexBuffer, indices.x, instance) * barycentrics.x +
-        PathTraceLoadUV(vertexBuffer, indices.y, instance) * barycentrics.y +
-        PathTraceLoadUV(vertexBuffer, indices.z, instance) * barycentrics.z;
-
-    if(!(geometricLengthSquared > 1.0e-30f) || !isfinite(geometricLengthSquared))
-    {
-        geometricNormal = -WorldRayDirection();
-    }
-    else
-    {
-        geometricNormal *= rsqrt(geometricLengthSquared);
-    }
-
-    if(!(worldNormalLengthSquared > 1.0e-16f) || !isfinite(worldNormalLengthSquared))
-    {
-        worldNormal = geometricNormal;
-    }
-    else
-    {
-        worldNormal *= rsqrt(worldNormalLengthSquared);
-    }
-
-    // Interpolated normals keep the triangle's orientation so two-sided flipping stays consistent.
-    if(dot(worldNormal, geometricNormal) < 0.0f)
-    {
-        geometricNormal = -geometricNormal;
-    }
-
-    float3 shadingNormal = worldNormal;
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    uint materialCount;
-    uint materialStride;
-    materials.GetDimensions(materialCount, materialStride);
-
-    // Tangent-space normal mapping, identical to the RTGI/G-buffer convention.
-    if(instance.materialIndex < materialCount && instance.tangentOffset != 0xFFFFFFFFu &&
-        materials[instance.materialIndex].normalTextureIndex != 0xFFFFFFFFu)
-    {
-        GPUMaterial material = materials[instance.materialIndex];
-        float4 objectTangent = PathTraceLoadTangent(vertexBuffer, indices.x, instance) * barycentrics.x +
-            PathTraceLoadTangent(vertexBuffer, indices.y, instance) * barycentrics.y +
-            PathTraceLoadTangent(vertexBuffer, indices.z, instance) * barycentrics.z;
-        float3 tangent = mul((float3x3)ObjectToWorld3x4(), objectTangent.xyz);
-        tangent -= worldNormal * dot(worldNormal, tangent);
-        float tangentLengthSquared = dot(tangent, tangent);
-        float instanceDeterminant = determinant((float3x3)ObjectToWorld3x4());
-        float handedness = objectTangent.w * (instanceDeterminant < 0.0f ? -1.0f : 1.0f);
-
-        Texture2D<float4> normalTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.normalTextureIndex)];
-        float2 normalXY = normalTexture.SampleLevel(materialSampler, uv, 0.0f).rg * 2.0f - 1.0f;
-        float3 sampledNormal = float3(normalXY, sqrt(saturate(1.0f - dot(normalXY, normalXY))));
-        float sampledLengthSquared = dot(sampledNormal, sampledNormal);
-
-        bool frameValid = all(isfinite(tangent)) && isfinite(tangentLengthSquared) && tangentLengthSquared > 1.0e-8f &&
-            all(isfinite(sampledNormal)) && sampledLengthSquared > 1.0e-8f && isfinite(handedness) &&
-            abs(handedness) > 1.0e-8f && isfinite(instanceDeterminant) && instanceDeterminant != 0.0f;
-
-        if(frameValid)
-        {
-            sampledNormal = normalize(sampledNormal);
-            float3 tangentDirection = normalize(tangent);
-            float3 bitangent = cross(worldNormal, tangentDirection) * handedness;
-            float3 mappedNormal = tangentDirection * sampledNormal.x + bitangent * sampledNormal.y +
-                worldNormal * sampledNormal.z;
-            float mappedLengthSquared = dot(mappedNormal, mappedNormal);
-
-            if(all(isfinite(mappedNormal)) && isfinite(mappedLengthSquared) && mappedLengthSquared > 1.0e-8f)
-            {
-                shadingNormal = mappedNormal * rsqrt(mappedLengthSquared);
-            }
-        }
-    }
-
-    payload.hitDistance = RayTCurrent();
-    payload.geometricNormal = geometricNormal;
-    payload.shadingNormal = shadingNormal;
-    payload.uv = uv;
-    payload.materialIndex = instance.materialIndex;
-    payload.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
-    payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
-    payload.instanceID = InstanceID();
-    payload.primitiveIndex = PrimitiveIndex();
-}
-
-[shader("miss")]
-void PathTracePsrGuideMiss(inout PathTracePsrGuidePayload payload)
-{
-    payload.hitDistance = -1.0f;
-}
-#endif

@@ -14,12 +14,8 @@ namespace
             return "Ray Tracing";
         case RendererLightingMode::PathTracedReference:
             return "Reference";
-        case RendererLightingMode::PathTracedRasterPrimary:
-            return "Raster Primary";
-        case RendererLightingMode::PathTracedRasterPrimaryReSTIRDI:
-            return "Path Tracing (ReSTIR DI)";
         case RendererLightingMode::PathTracedRasterPrimaryReSTIRPT:
-            return "Path Tracing (ReSTIR PT Enhanced)";
+            return "Path Tracing";
         }
 
         return "?";
@@ -46,7 +42,7 @@ namespace
 
     bool IsRasterPrimary(RendererLightingMode mode)
     {
-        return mode == RendererLightingMode::PathTracedRasterPrimary || IsRasterPrimaryReSTIRMode(mode);
+        return IsRasterPrimaryReSTIRMode(mode);
     }
 
     double Seconds(ConfigurationPreparation::Clock::duration duration)
@@ -60,19 +56,10 @@ ConfigurationIdentity MakeConfigurationIdentity(const RenderingConfiguration& co
     ConfigurationIdentity identity;
     identity.lightingMode = configuration.lightingMode;
     const bool rasterPrimary = IsRasterPrimary(configuration.lightingMode);
-    const bool restirDI = configuration.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
     identity.denoiser = rasterPrimary ? configuration.denoiser : PathTraceDenoiserMode::Off;
-    // M5.1: ReSTIR PT Enhanced uses neither SHARC nor PSR (restirDI alone decides the PSR chain below).
+    // M5.1: Path Tracing's radiance cache is its own (ReSTIRPTSettings::sharc), not this configuration's SHARC.
     identity.sharc = rasterPrimary && configuration.sharc.enabled &&
         configuration.lightingMode != RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
-
-    // As RecordRenderFrame decides psrRequested and its chain.
-    const PathTraceReferenceSettings& pathTrace = configuration.pathTrace;
-
-    if(restirDI && pathTrace.primarySurfaceReplacementInPlace && pathTrace.maxPathDepth > 0u)
-    {
-        identity.psrChain = pathTrace.primarySurfaceReplacementChain >= 2u && pathTrace.maxPathDepth >= 3u ? 2u : 1u;
-    }
 
     identity.renderScaleIndex = configuration.renderScaleIndex;
     identity.dlssRequested = configuration.dlssRequested;
@@ -82,8 +69,8 @@ ConfigurationIdentity MakeConfigurationIdentity(const RenderingConfiguration& co
 std::string DescribeConfigurationIdentity(const ConfigurationIdentity& identity)
 {
     char text[192];
-    std::snprintf(text, sizeof(text), "%s, denoiser %s, PSR %u, SHARC %s, scale %d%s", ModeName(identity.lightingMode),
-        DenoiserName(identity.denoiser), identity.psrChain, identity.sharc ? "on" : "off", identity.renderScaleIndex,
+    std::snprintf(text, sizeof(text), "%s, denoiser %s, SHARC %s, scale %d%s", ModeName(identity.lightingMode),
+        DenoiserName(identity.denoiser), identity.sharc ? "on" : "off", identity.renderScaleIndex,
         identity.dlssRequested ? " (DLSS requested)" : "");
     return text;
 }

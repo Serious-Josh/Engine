@@ -246,40 +246,7 @@ static_assert(offsetof(PathTraceReferenceConstants, rawDiffuseHitDistanceIndex) 
 static_assert(offsetof(PathTraceReferenceConstants, referenceRayCountIndex) == 276);
 static_assert(offsetof(PathTraceReferenceConstants, psrRecordIndex) == 280);
 
-// PSR.1b: b3 of the PSR guide pass (PathTracePsrGuideConstants, PathTraceReference.hlsl).
-struct PathTracePsrGuideConstants
-{
-    Matrix4 viewProjection;
-    Matrix4 previousViewProjection;
-    float viewDepthRow[4]{};
-    float previousViewDepthRow[4]{};
-    std::uint32_t guideIndex = 0;
-    std::uint32_t historyValid = 0;
-    std::uint32_t transformCount = 0;
-    std::uint32_t identityIndex = 0;
-};
 
-static_assert(sizeof(PathTracePsrGuideConstants) == 2 * 64 + 3 * 16);
-
-// PSR.2 Stage 3A: b4 of the PSR.2 lighting pair (PathTracePsrGBufferConstants, PathTraceReference.hlsl): the replacement
-// pass's camera (its PsrInPlaceReplacePass::Constants values) and identity target, and its transform count.
-struct PathTracePsrGBufferConstants
-{
-    Matrix4 cameraRelativeViewProjection;
-    Matrix4 inverseCameraRelativeViewProjection;
-    float cameraPosition[3]{};
-    std::uint32_t identityIndex = 0;
-    std::uint32_t transformCount = 0;
-    // [0] the verification probe's UAV; [1] the geometry pass's texture mip bias as a float's bits (SetTextureMipBias).
-    std::uint32_t padding[3]{};
-
-    void SetTextureMipBias(float bias)
-    {
-        std::memcpy(&padding[1], &bias, sizeof(bias));
-    }
-};
-
-static_assert(sizeof(PathTracePsrGBufferConstants) == 2 * 64 + 2 * 16);
 
 // PSR.2 Stage 3B: the denoisers' PSR variants' constants (PsrDenoiseConstantsData, PsrDenoise.hlsli): the replacement
 // pass's camera and identity target, and the path tracer's instance data, materials and material tables.
@@ -303,16 +270,6 @@ struct PsrDenoiseConstants
 
 static_assert(sizeof(PsrDenoiseConstants) == 2 * 64 + 4 * 16);
 
-// PSR.1b: one render object's (TLAS InstanceID's) current-to-previous world transform, rows of a 3x4 matrix
-// (PathTracePsrTransform).
-struct PathTracePsrTransform
-{
-    float rows[3][4]{};
-    std::uint32_t valid = 0;
-    std::uint32_t padding[3]{};
-};
-
-static_assert(sizeof(PathTracePsrTransform) == 64);
 
 struct AOConstants
 {

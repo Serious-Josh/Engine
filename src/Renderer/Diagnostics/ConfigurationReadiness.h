@@ -67,8 +67,6 @@ struct ConfigurationRequirements
 {
     RendererLightingMode lightingMode = RendererLightingMode::Legacy;
     PathTraceDenoiserMode denoiser = PathTraceDenoiserMode::Off;
-    // 0: none; 1 single bounce; 2 two-bounce (as RecordRenderFrame selects it).
-    std::uint32_t psrChain = 0;
     bool sharc = false;
     bool nrdReflections = false;
     int renderScaleIndex = 0;
@@ -96,7 +94,6 @@ struct RenderedConfiguration
     bool lit = true;
     RendererLightingMode lightingMode = RendererLightingMode::Legacy;
     PathTraceDenoiserMode denoiser = PathTraceDenoiserMode::Off;
-    std::uint32_t psrChain = 0;
     bool sharc = false;
     bool dlss = false;
     unsigned int renderWidth = 0;

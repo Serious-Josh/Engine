@@ -14,11 +14,6 @@ void PathTraceSharcNvTrainingRayGeneration()
     }
 
     PathTraceRasterFirstVertex rasterFirstVertex = PathTraceDecodeRasterFirstVertex(pixel);
-#ifdef PATH_TRACE_PSR_GBUFFER
-    // PSR.2: a replaced pixel's G-buffer holds the virtual surface; training traces from the physical mirror, as the
-    // image does (its mirror vertex is delta and is never deposited).
-    PathTraceResolveEffectivePrimary(pixel, rasterFirstVertex);
-#endif
     uint rayCount = 0u;
 
     for(uint sampleOffset = 0u; sampleOffset < samplesPerFrame; ++sampleOffset)

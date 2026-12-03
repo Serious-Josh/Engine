@@ -532,7 +532,7 @@ bool DebugUI::Initialize(
 
 const char* DebugUI::PrimaryDiShadowBackendName() const
 {
-    if(m_lightingTransition.active != RendererLightingMode::PathTracedRasterPrimaryReSTIRDI)
+    if(m_lightingTransition.active != RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
     {
         return "Not in use";
     }
@@ -1631,93 +1631,51 @@ void DebugUI::DrawPathTraceReferenceSettings()
     const bool isPathTracing = lightingMode == ProjectLightingMode::PathTracing;
     const bool reference = lightingMode == ProjectLightingMode::ReferencePathTracer;
 
-    // M5.1: Path Tracing's light-transport estimator. ReSTIR PT Enhanced (configuration B) is experimental and Editor-only.
+    // Path Tracing's bounce-kernel settings (one estimator since 2026-12-02: the hybrid; plain ReSTIR PT's reuse toggles were
+    // retired with it).
     if(isPathTracing)
     {
-        const char* estimators[] = {"ReSTIR DI (production)", "ReSTIR PT Enhanced (experimental)"};
-        ImGui::BeginDisabled(preparing);
-        OverrideCombo("PT estimator", effective.pathTracing.estimator, estimators, IM_ARRAYSIZE(estimators),
-            overrides.estimator, RenderingOverrideField::estimator);
-        ImGui::EndDisabled();
+        ImGui::Indent();
+        // M5.6 O0: range-aware light candidates from the shared ReGIR cells (more than 64 local lights).
+        ImGui::Checkbox("ReGIR light candidates", &m_restirPtRegir);
+        // M5.6 O0.1: ReSTIR PT's ReGIR grid (16 cells: 64 m across at 4 m cells; 32: 128 m).
+        ImGui::Checkbox("ReGIR 32-cell grid", &m_restirPtRegirWindow32);
+        // M5.6 flashing fix: slots per ReGIR cell (more slots: less cell-wide frame-to-frame fluctuation; build cost grows
+        // linearly). 64 is the pre-fix value.
+        ImGui::SliderInt("ReGIR slots per cell", &m_restirPtRegirSlots, 16, 1024);
+        ImGui::Checkbox("ReGIR spot-cone bound", &m_restirPtRegirCone);
+        ImGui::Checkbox("ReGIR direct fetch", &m_restirPtRegirDirect);
+        // Point-light noise fix #1: slots drawn exactly in proportion to the cell target (off: 4-candidate RIS).
+        ImGui::Checkbox("ReGIR exact slot proposal", &m_restirPtRegirExact);
+        // Point-light noise fix #2: spot lights' cell target from their mean cone factor over the cell, not the bound.
+        ImGui::Checkbox("ReGIR representative spot target", &m_restirPtRegirSpotTarget);
 
-        // ReSTIR PT Enhanced's reuse (Debug-only; the startup default comes from ENGINE_RESTIR_PT_TEMPORAL / _SPATIAL).
-        // A change resets ReSTIR PT history (its settings are part of the history signature). Spatial reuse runs at one
-        // sample per frame only.
-        if(effective.pathTracing.estimator == ProjectPathTraceEstimator::ReSTIRPTEnhanced)
+        // ReGIR architecture investigation: per-receiver light-grid list proposals.
+        if(m_restirPtRegirListAvailable)
         {
-            ImGui::Indent();
-            m_restirPtReuseChanged |= ImGui::Checkbox("Temporal reuse", &m_restirPtTemporalReuse);
-            m_restirPtReuseChanged |= ImGui::Checkbox("Spatial reuse", &m_restirPtSpatialReuse);
-
-            // Optimization experiment A5: spatial partners per pixel (3 = published default).
-            if(m_restirPtSpatialReuse)
-            {
-                ImGui::SliderInt("Spatial pairs", &m_restirPtSpatialPairs, 1, 3);
-
-                // Optimization experiment B1a: Uniform (p constant) or Stagnancy (NVIDIA RTXDI, per-pixel by sample age).
-                const char* decorrelationModes[] = {"Uniform", "Stagnancy"};
-                ImGui::Combo("Decorrelation", &m_restirPtStagnancyMode, decorrelationModes, IM_ARRAYSIZE(decorrelationModes));
-                // Optimization experiment B1b: NVIDIA RTXDI firefly replacement (needs temporal + spatial reuse).
-                ImGui::Checkbox("Firefly replacement", &m_restirPtFirefly);
-                // M5.6 O0: range-aware light candidates from the shared ReGIR cells (more than 64 local lights).
-                ImGui::Checkbox("ReGIR light candidates", &m_restirPtRegir);
-                // M5.6 O0.1: ReSTIR PT's ReGIR grid (16 cells: 64 m across at 4 m cells; 32: 128 m), and the spatial
-                // pairs used while ReGIR supplies the candidates (0: the "Spatial pairs" value).
-                ImGui::Checkbox("ReGIR 32-cell grid", &m_restirPtRegirWindow32);
-                ImGui::SliderInt("Spatial pairs with ReGIR (0 = same)", &m_restirPtRegirSpatialPairs, 0, 3);
-                // M5.6 O0.2: spot-cone bound in the ReGIR cell target; slots with scene-table indices (no index map).
-                // M5.6 flashing fix: slots per ReGIR cell (more slots: less cell-wide frame-to-frame fluctuation; build cost
-                // grows linearly). 64 is the pre-fix value.
-                ImGui::SliderInt("ReGIR slots per cell", &m_restirPtRegirSlots, 16, 1024);
-                ImGui::Checkbox("ReGIR spot-cone bound", &m_restirPtRegirCone);
-                ImGui::Checkbox("ReGIR direct fetch", &m_restirPtRegirDirect);
-                // Point-light noise fix #1: slots drawn exactly in proportion to the cell target (off: 4-candidate RIS).
-                ImGui::Checkbox("ReGIR exact slot proposal", &m_restirPtRegirExact);
-                // Point-light noise fix #2: spot lights' cell target from their mean cone factor over the cell, not the bound.
-                ImGui::Checkbox("ReGIR representative spot target", &m_restirPtRegirSpotTarget);
-
-                // ReGIR architecture investigation (experimental): per-receiver light-grid list proposals.
-                if(m_restirPtRegirListAvailable)
-                {
-                    // Off: the three-fix ReGIR baseline; on: adaptive x1 + uniform-list hybrid (history reset on switch).
-                    ImGui::Checkbox("Adaptive x1 light sampling (experimental; off = ReGIR baseline)", &m_restirPtRegirList);
-                }
-                else
-                {
-                    ImGui::TextDisabled("Adaptive x1 light sampling: compiled out (ENGINE_RESTIR_PT_LIST_PROTOTYPE=0)");
-                }
-
-                // The SHARC radiance cache at x3 (off: conventional depth-limited paths). Switching resets the history;
-                // switching on starts from an empty cache (about 100 frames to converge).
-                if(m_restirPtSharcAvailable)
-                {
-                    ImGui::Checkbox("SHARC radiance cache at x3", &m_restirPtSharc);
-                }
-                else
-                {
-                    ImGui::TextDisabled("SHARC radiance cache: unavailable (NVIDIA SHARC is not usable here)");
-                }
-            }
-
-            // Residual boiling P1 (experimental): what a perfect mirror shows is lit with x1's light sampler and candidate
-            // count instead of the deep-vertex ones (proposal only; no history reset).
-            ImGui::Checkbox("Mirror reflections: x1 light sampling (experimental)", &m_restirPtMirrorX1);
-            // Residual boiling §5d option 2 (experimental): with a denoiser, the reservoir carries direct light only and
-            // bounce light is added fresh each frame (no decorrelation swap; firefly replacement uses the fresh direct
-            // estimate). Resets history.
-            ImGui::Checkbox("Reuse direct light only, fresh bounce light (experimental)", &m_restirPtDirectReservoir);
-            // Wall boiling (experimental): each pixel also traces one ray from a nearby light and connects its hit to the
-            // primary surface, MIS-combined with the BSDF bounce, so small bright lit patches no longer reach walls as rare
-            // single-frame spikes. Active with the option above, above 64 lights; no history reset (bounce light is fresh).
-            ImGui::Checkbox("Bounce light: light-traced connections (experimental)", &m_restirPtLightBounce);
-
-            if(m_restirPtSpatialReuse && resolved.pathTrace.samplesPerFrame != 1u)
-            {
-                ImGui::TextDisabled("Spatial reuse runs at 1 sample per frame only.");
-            }
-
-            ImGui::Unindent();
+            // Off: the three-fix ReGIR baseline; on: adaptive x1 + uniform-list hybrid.
+            ImGui::Checkbox("Adaptive light-list sampling (off = ReGIR baseline)", &m_restirPtRegirList);
         }
+        else
+        {
+            ImGui::TextDisabled("Adaptive light-list sampling: compiled out (ENGINE_RESTIR_PT_LIST_PROTOTYPE=0)");
+        }
+
+        // The SHARC radiance cache at x3 (off: conventional depth-limited paths). Switching on starts from an empty cache
+        // (about 100 frames to converge).
+        if(m_restirPtSharcAvailable)
+        {
+            ImGui::Checkbox("SHARC radiance cache at x3", &m_restirPtSharc);
+        }
+        else
+        {
+            ImGui::TextDisabled("SHARC radiance cache: unavailable (NVIDIA SHARC is not usable here)");
+        }
+
+        // Residual boiling P1: what a perfect mirror shows is lit with the adaptive light walk instead of the bounce
+        // vertices' draw (off by default since 2026-12-02).
+        ImGui::Checkbox("Mirror reflections: adaptive light walk", &m_restirPtMirrorX1);
+        ImGui::Unindent();
     }
 
     const char* visibilityModes[] = {"TraceRay (Original)", "RayQuery (GI.6)"};
@@ -1760,9 +1718,8 @@ void DebugUI::DrawPathTraceReferenceSettings()
             overrides.sampleTarget, RenderingOverrideField::sampleTarget);
     }
 
-    // PSR.2: primary surface replacement through pure-delta mirrors, single-bounce (A -> B) or two-bounce
-    // (A -> B -> D). The PSR.1 reference settings (primarySurfaceReplacement, its guides) are set only by the verification
-    // harnesses.
+    // PSR: primary surface replacement through pure-delta mirrors for Ray Reconstruction's guides, single-bounce (A -> B)
+    // or two-bounce (A -> B -> D).
     const char* psrModes[] = {"Off", "Single-bounce", "Two-bounce"};
     const ProjectPsrMode psrMode = OverrideCombo("PT PSR mode", pathTracing.psrMode, psrModes, IM_ARRAYSIZE(psrModes),
         overrides.psrMode, RenderingOverrideField::psrMode);
@@ -1944,10 +1901,9 @@ void DebugUI::DrawPathTraceReferenceSettings()
     {
         // Explained above, next to the selector.
     }
-    else if (const PathTraceModeAvailability pathTracingStatus = GetReSTIRDIAvailability(m_rasterPrimaryStatus);
-        isPathTracing && pathTracingStatus.availability == PathTraceRasterPrimaryAvailability::Unavailable)
+    else if (isPathTracing && m_pathTracingAvailability.availability == PathTraceRasterPrimaryAvailability::Unavailable)
     {
-        ImGui::TextWrapped("Unavailable, rendering Legacy: %s", pathTracingStatus.reason.c_str());
+        ImGui::TextWrapped("Unavailable, rendering Legacy: %s", m_pathTracingAvailability.reason.c_str());
     }
     else if (!isPathTracing && m_pathTraceAvailability == PathTraceReferenceAvailability::Unavailable)
     {

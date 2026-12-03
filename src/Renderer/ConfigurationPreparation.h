@@ -28,8 +28,6 @@ struct ConfigurationIdentity
     PathTraceDenoiserMode denoiser = PathTraceDenoiserMode::Off;
     // Raster-primary path-traced modes only.
     bool sharc = false;
-    // ReSTIR DI only: 0 none, 1 single bounce, 2 two-bounce (as RecordRenderFrame selects it).
-    std::uint32_t psrChain = 0;
     // Renderer::RenderScale index and the DLSS request (applied by the resize in the switching frame).
     int renderScaleIndex = 0;
     bool dlssRequested = false;

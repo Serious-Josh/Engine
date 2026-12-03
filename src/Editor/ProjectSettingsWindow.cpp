@@ -141,14 +141,13 @@ namespace
         return chain == 1u ? "single-bounce" : "off";
     }
 
-    // The Lighting Mode list offers Path Tracing once per estimator. Both Path Tracing entries save lightingMode
-    // "pathTracing"; the entry also saves rendering.pathTracing.estimator, so the project file format is unchanged.
+    // The Lighting Mode list: one Path Tracing entry, the hybrid (2026-12-02). Older projects' saved estimator is kept in
+    // the file and ignored.
     enum class LightingModeChoice
     {
         Legacy,
         ReferencePathTracer,
-        PathTracingReSTIRDI,
-        PathTracingReSTIRPT
+        PathTracing
     };
 
     LightingModeChoice GetLightingModeChoice(const RenderingSettings& rendering)
@@ -163,11 +162,9 @@ namespace
             return LightingModeChoice::ReferencePathTracer;
         }
 
-        const bool restirPt = rendering.pathTracing.estimator == ProjectPathTraceEstimator::ReSTIRPTEnhanced;
-        return restirPt ? LightingModeChoice::PathTracingReSTIRPT : LightingModeChoice::PathTracingReSTIRDI;
+        return LightingModeChoice::PathTracing;
     }
 
-    // Legacy and Reference leave the estimator as it is (every mode's settings are always kept).
     void ApplyLightingModeChoice(LightingModeChoice choice, RenderingSettings& rendering)
     {
         switch(choice)
@@ -178,13 +175,8 @@ namespace
         case LightingModeChoice::ReferencePathTracer:
             rendering.lightingMode = ProjectLightingMode::ReferencePathTracer;
             break;
-        case LightingModeChoice::PathTracingReSTIRDI:
+        case LightingModeChoice::PathTracing:
             rendering.lightingMode = ProjectLightingMode::PathTracing;
-            rendering.pathTracing.estimator = ProjectPathTraceEstimator::ReSTIRDI;
-            break;
-        case LightingModeChoice::PathTracingReSTIRPT:
-            rendering.lightingMode = ProjectLightingMode::PathTracing;
-            rendering.pathTracing.estimator = ProjectPathTraceEstimator::ReSTIRPTEnhanced;
             break;
         }
     }
@@ -583,9 +575,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     using PathTracing = PathTracingRenderingSettings;
 
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game. Built games render every lighting "
-        "mode except Path Tracing (ReSTIR-PT), which is Editor only, and PSR, SHARC and DLSS. DLSS needs nvngx_dlss.dll "
-        "beside the game's executable, which Build Game does not ship yet; without it the game renders at Native.");
+    ImGui::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game, which renders every lighting mode.");
     ImGui::PopTextWrapPos();
     const std::size_t overrides = CountOverrides(debugUI.GetRenderingOverrides());
 
@@ -598,8 +588,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     ImGui::BeginDisabled(!editable);
 
     ImGui::SeparatorText("General");
-    const char* lightingModes[] = {"Legacy", "Reference Path Tracer", "Path Tracing (Raster Primary + ReSTIR DI)",
-        "Path Tracing (ReSTIR-PT)"};
+    const char* lightingModes[] = {"Legacy", "Reference Path Tracer", "Path Tracing"};
     LightingModeChoice lightingModeChoice = GetLightingModeChoice(draft);
 
     if(DraftCombo("Lighting Mode", lightingModeChoice, lightingModes))
@@ -607,12 +596,8 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         ApplyLightingModeChoice(lightingModeChoice, draft);
     }
 
-    Tooltip("Path Tracing (ReSTIR-PT) is the experimental ReSTIR PT Enhanced renderer: one path reservoir for direct and\n"
-        "indirect light. It is Editor only; built games render Path Tracing (Raster Primary + ReSTIR DI) instead.");
-    const bool pathTracingChoice = lightingModeChoice == LightingModeChoice::PathTracingReSTIRDI ||
-        lightingModeChoice == LightingModeChoice::PathTracingReSTIRPT;
-    const bool estimatorOverridden = pathTracingChoice && IsOverridden(debugUI.GetRenderingOverrides(), Field::estimator);
-    SessionOverrideNote(debugUI, estimatorOverridden ? Field::estimator : Field::lightingMode);
+    Tooltip("Path Tracing: ReSTIR DI direct light, ReSTIR GI and a path-traced bounce, with the SHARC radiance cache.");
+    SessionOverrideNote(debugUI, Field::lightingMode);
     const char* toneMappers[] = {"AgX", "GT7"};
     DraftCombo("Tonemapper", draft.toneMapper, toneMappers);
     Tooltip("Final display mapping only; the lighting and accumulation are unchanged.");
@@ -774,17 +759,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         SessionOverrideNote(debugUI, Field::uncertaintyFloorLog10);
 
         ImGui::SeparatorText("SHARC");
-        const bool restirPt = lightingModeChoice == LightingModeChoice::PathTracingReSTIRPT;
-        ImGui::BeginDisabled(restirPt);
-        ImGui::Checkbox("Enable SHARC (experimental)", &pathTracing.sharc);
-        Tooltip("Cached radiance for path continuation. Its tuning stays in the Debug panel.");
-        SessionOverrideNote(debugUI, Field::sharc);
-        ImGui::EndDisabled();
-
-        if(restirPt)
-        {
-            ImGui::TextDisabled("ReSTIR-PT uses its own SHARC radiance cache at x3 (Debug panel, on by default).");
-        }
+        ImGui::TextDisabled("Path Tracing uses the SHARC radiance cache at the third path vertex (Debug panel, on by default).");
     }
 
     ImGui::EndDisabled();
@@ -882,7 +857,7 @@ void Editor::DrawRenderingRuntimeStatus(const DebugUI& debugUI)
     ImGui::Text("Lighting mode: requested %s, rendering %s (%s)", GetLightingModeDisplayName(status.transition.requested),
         GetLightingModeDisplayName(status.transition.active), GetLightingModeStageLabel(status.transition.stage));
 
-    if(status.transition.requested == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI)
+    if(status.transition.requested == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
     {
         ImGui::Text("PSR: %s active", PsrChainName(status.psrActiveChain));
 

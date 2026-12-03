@@ -120,35 +120,6 @@ PreparationStep Renderer::PrepareConfiguration(const ConfigurationIdentity& iden
             4u);
     }
 
-    // PSR: its auxiliary pipelines and its lighting set, as the PSR gate builds it (a two-bounce chain the replacement pass
-    // cannot provide uses single bounce, as the gate does).
-    if(identity.psrChain != 0 && due(8u))
-    {
-        const ShaderLibraryPreparation auxiliary = PreparePsrAuxiliary();
-        note("PSR auxiliary pipelines", auxiliary, 0u);
-        std::uint32_t chain = identity.psrChain;
-
-        if(auxiliary.state == ShaderLibraryPreparationState::Ready && chain == 2u && !m_psrInPlaceReplacePass.IsChainAvailable())
-        {
-            chain = 1u;
-        }
-
-        const PathTraceLibraryNeeds modeNeeds = GetPathTraceLibraryNeeds(mode, identity.denoiser, identity.sharc);
-        PathTraceLibraryNeeds needs{};
-        needs.primary = PathTracePrimary::RasterReSTIRDI;
-        needs.psrChain = chain;
-        needs.extraction = modeNeeds.extraction;
-        needs.rawDiffuseHitDistance = modeNeeds.rawDiffuseHitDistance;
-        needs.radianceCache = identity.sharc;
-        const ShaderLibraryPreparation lighting = PrepareDxrLibraries(needs);
-        note("PSR lighting libraries", lighting, 0u);
-
-        // The chain depends on the auxiliary pipelines, so the PSR step is complete only once both are ready.
-        if(auxiliary.state == ShaderLibraryPreparationState::Ready && lighting.state == ShaderLibraryPreparationState::Ready)
-        {
-            m_preparedSteps |= 8u;
-        }
-    }
 
     // ReSTIR PT Enhanced: its compute pipelines, prepared on their own worker (usually in the background while Path Tracing
     // was presented, in the Editor) and adopted here, and its radiance cache's NVIDIA SHARC libraries (the cache-feedback
@@ -256,8 +227,7 @@ void Renderer::AdvanceConfigurationPreparation()
 // sets already ready (each set's pipelines follow its libraries). An estimate only; readiness is decided by the steps.
 float Renderer::EstimatePreparationProgress(const ConfigurationIdentity& identity) const
 {
-    PathTraceLibraryNeeds needs = GetPathTraceLibraryNeeds(identity.lightingMode, identity.denoiser, identity.sharc);
-    needs.psrChain = identity.psrChain;
+    const PathTraceLibraryNeeds needs = GetPathTraceLibraryNeeds(identity.lightingMode, identity.denoiser, identity.sharc);
     const std::vector<PathTraceLibraryRequirement> libraries = m_pathTraceReferencePass.GetRequiredLibraries(needs);
     std::size_t acceptedLibraries = 0;
 
@@ -272,7 +242,6 @@ float Renderer::EstimatePreparationProgress(const ConfigurationIdentity& identit
     std::uint32_t expectedSets = 4u;
     expectedSets |= identity.denoiser != m_pathTraceDenoiserMode ? 1u : 0u;
     expectedSets |= identity.sharc ? 2u : 0u;
-    expectedSets |= identity.psrChain != 0 ? 8u : 0u;
 
     // ReSTIR PT Enhanced's pipelines and, with its radiance cache on, the cache's libraries (PrepareConfiguration). In a
     // packaged game the cache also needs its cooked SHARC twins (ReSTIRPTSharcAvailable).
@@ -318,14 +287,10 @@ const RenderingConfiguration& Renderer::SelectPresentedConfiguration(const Rende
     // estimator never copies the cooked bootstrap for them.
     const ConfigurationPreparationStatus& status = preparation.GetStatus();
 
+    // (The ReSTIR DI set that warmed behind it was retired with the old estimator on 2026-12-02.)
     if(!m_packagedRuntime && !status.startupPreparing && status.presented.lightingMode != RendererLightingMode::Legacy)
     {
-        // Startup work (4.1): once ReSTIR PT's own set is ready, the ReSTIR DI set warms behind it.
-        if(PrepareReSTIRPTPipelines().state == ShaderLibraryPreparationState::Ready &&
-            status.presented.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
-        {
-            WarmReSTIRDISet(requested);
-        }
+        PrepareReSTIRPTPipelines();
     }
 
     // Layered prep (F1): while ReSTIR PT is requested, the material tier the published table needs is requested here every
@@ -386,66 +351,6 @@ const RenderingConfiguration& Renderer::SelectPresentedConfiguration(const Rende
     const PreparationStep step = PrepareConfiguration(identity, detail);
     preparation.Prepared(requested, step, detail, now);
     return Presented();
-}
-
-void Renderer::WarmReSTIRDISet(const RenderingConfiguration& requested)
-{
-    using namespace std::chrono_literals;
-
-    // Layered prep (F2): never while a ReSTIR PT material tier's set or kernel group prepares: on a driver-cold start its
-    // DXR pipelines (seconds each) would share the CPU with the kernels the materials on screen wait for. Creations already
-    // in flight finish; the warm-up continues once that ReSTIR PT work is done.
-    if(m_restirDiWarmupSettled || !m_asynchronousDxrPreparation || !m_litFramePresented ||
-        std::chrono::steady_clock::now() - m_firstLitFrameTime < 3s || IsReSTIRPTMaterialWorkPreparing())
-    {
-        return;
-    }
-
-    // The identity a switch to ReSTIR DI would request with the project's settings (its denoiser, SHARC and PSR chain).
-    RenderingConfiguration restirDi = requested;
-    restirDi.lightingMode = RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
-    const ConfigurationIdentity identity = MakeConfigurationIdentity(restirDi);
-    const PathTraceLibraryNeeds needs = GetPathTraceLibraryNeeds(identity.lightingMode, identity.denoiser, identity.sharc);
-    ShaderLibraryPreparation preparation = PrepareDxrLibraries(needs, true);
-
-    // Follow-up 3: the PSR set that request uses (PrepareConfiguration's PSR step): its auxiliary pipelines, then its lighting
-    // libraries (a two-bounce chain the replacement pass cannot provide uses single bounce, as there).
-    if(identity.psrChain != 0 && preparation.state != ShaderLibraryPreparationState::Failed)
-    {
-        const ShaderLibraryPreparation auxiliary = PreparePsrAuxiliary();
-        ShaderLibraryPreparation lighting{};
-        lighting.state = ShaderLibraryPreparationState::PreparingPipelines;
-
-        if(auxiliary.state == ShaderLibraryPreparationState::Ready)
-        {
-            const std::uint32_t chain = identity.psrChain == 2u && !m_psrInPlaceReplacePass.IsChainAvailable() ? 1u :
-                identity.psrChain;
-            PathTraceLibraryNeeds psrNeeds{};
-            psrNeeds.primary = PathTracePrimary::RasterReSTIRDI;
-            psrNeeds.psrChain = chain;
-            psrNeeds.extraction = needs.extraction;
-            psrNeeds.rawDiffuseHitDistance = needs.rawDiffuseHitDistance;
-            psrNeeds.radianceCache = identity.sharc;
-            lighting = PrepareDxrLibraries(psrNeeds, true);
-        }
-
-        for(const ShaderLibraryPreparation* step : std::initializer_list<const ShaderLibraryPreparation*>{&auxiliary, &lighting})
-        {
-            if(step->state == ShaderLibraryPreparationState::Failed ||
-                (step->state != ShaderLibraryPreparationState::Ready && preparation.state == ShaderLibraryPreparationState::Ready))
-            {
-                preparation = *step;
-            }
-        }
-    }
-
-    if(preparation.state == ShaderLibraryPreparationState::Ready || preparation.state == ShaderLibraryPreparationState::Failed)
-    {
-        m_restirDiWarmupSettled = true;
-        TransitionTiming::StartupMilestone("ReSTIR DI background warm-up settled");
-        Log::Info(std::string("ReSTIR DI set (PSR ") + std::to_string(identity.psrChain) + ") warmed in the background: " +
-            (preparation.state == ShaderLibraryPreparationState::Ready ? "ready." : "failed; a switch prepares it again."));
-    }
 }
 
 const RenderingConfiguration& Renderer::Presented()

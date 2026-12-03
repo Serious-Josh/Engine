@@ -7,33 +7,23 @@
 // RTXPT.1 renderer lighting mode. Selected per frame through RendererOptions; never serialized into
 // scenes, projects or cooked archives. Legacy is the default everywhere.
 // The Editor offers Legacy, "Reference Path Tracer" (PathTracedReference) and "Path Tracing"
-// (PathTracedRasterPrimaryReSTIRDI). PathTracedRasterPrimary (exhaustive primary direct lighting) is retired from the
-// Editor and kept only for the verification harnesses (RTXPT.2/3 baselines, PSR.1a/1b, the dense SHARC diagnostics); the
-// values are unchanged.
+// (PathTracedRasterPrimaryReSTIRPT). The exhaustive raster-primary mode and the old ReSTIR DI estimator's mode were
+// retired on 2026-12-02.
 enum class RendererLightingMode
 {
     Legacy,
     PathTracedReference,
-    // RTXPT.2: progressive path tracing whose first vertex comes from the raster G-buffer. Shares the
-    // reference mode's loop, settings, accumulation and resets; renders Legacy when unavailable.
-    PathTracedRasterPrimary,
-    // RTXPT.3: the raster-primary mode with RTXDI initial sampling for direct light at the first vertex
-    // (secondary vertices keep exhaustive next-event estimation). Renders Legacy when unavailable.
-    PathTracedRasterPrimaryReSTIRDI,
-    // M5.1 ReSTIR PT Enhanced (configuration B; Editor-only, experimental): the raster-primary mode whose direct and
-    // indirect light come from one unified path-space reservoir (ReSTIRPTPass) instead of ReSTIR DI and the indirect path
-    // tracer. It shares the ReSTIR DI mode's primary (RasterReSTIRDI: raster G-buffer, path-tracing targets, denoisers,
-    // DLSS) but uses neither RTXDI nor PSR. Its paths end at the third vertex in NVIDIA SHARC's cache by default
-    // (ReSTIRPTSettings::sharc, depth 3 or more). Renders Legacy when unavailable.
+    // Path Tracing (the hybrid): the first vertex from the raster G-buffer (PathTracePrimary::RasterReSTIRDI), direct light
+    // from the RTXDI direct pass (initial sampling, no reuse), indirect light from the ReSTIR PT bounce kernel with ReSTIR GI
+    // and NVIDIA SHARC. Renders Legacy when unavailable. (The name is kept from ReSTIR PT Enhanced, configuration B.)
     PathTracedRasterPrimaryReSTIRPT
 };
 
-// M5.1: the raster-primary modes whose first vertex and denoising follow the Path Tracing (ReSTIR) mode: ReSTIR DI and
-// ReSTIR PT Enhanced. Everything that the two share (preparation, DLSS and denoiser eligibility, status) asks this.
+// Whether a mode is Path Tracing (the raster-primary hybrid). Everything it owns (preparation, DLSS and denoiser
+// eligibility, status) asks this.
 inline bool IsRasterPrimaryReSTIRMode(RendererLightingMode mode)
 {
-    return mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI ||
-        mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
+    return mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
 }
 
 // How the path tracer forms the first path vertex.
@@ -44,9 +34,8 @@ enum class PathTracePrimary
     // Diagnostic only (never selected by the Editor): unjittered camera rays through pixel centres,
     // the RT counterpart of the raster G-buffer sample for agreement measurements.
     PixelCenter,
-    // The raster-primary mode: the G-buffer sample at the pixel centre.
-    Raster,
-    // RTXPT.3: Raster, with vertex-0 direct light from one RTXDI initial reservoir per path sample.
+    // Path Tracing (the hybrid): the G-buffer sample at the pixel centre, with vertex-0 direct light from the RTXDI direct
+    // pass. (The plain raster primary, PathTracePrimary::Raster, was retired with PSR.1 on 2026-12-02.)
     RasterReSTIRDI
 };
 
@@ -70,14 +59,6 @@ struct PathTraceReferenceSettings
 
     // Runtime-only selection: RayQuery by default; TraceRay retained for diagnostic comparison.
     bool secondaryShadowRayQuery = true;
-
-    // PSR.1a development toggle: primary surface replacement through pure-delta vertex-0 mirrors, Raster Primary with the
-    // denoiser Off and no SHARC only. Part of the accumulation key, so a change restarts accumulation.
-    bool primarySurfaceReplacement = false;
-
-    // PSR.1b development toggle (requires primarySurfaceReplacement): the guide pass, which writes the same records plus
-    // virtual surface guides and motion. No consumer reads the guides yet, so the image is unchanged.
-    bool primarySurfaceReplacementGuides = false;
 
     // Runtime-only Editor choice, not serialized. Two-bounce is requested by default only in supported
     // ReSTIR DI frames; preparation, path depth and geometric fallback decide the effective mode.
@@ -203,29 +184,4 @@ struct PathTraceModeAvailability
     bool operator==(const PathTraceModeAvailability&) const = default;
 };
 
-// The raster-primary capability of the renderer, for the Editor and diagnostics. Values only. rasterPrimary is every
-// shared prerequisite (it alone gates the exhaustive estimator, PathTracedRasterPrimary); restirDI is what ReSTIR DI
-// needs beyond it (its pipelines, the RTXDI resources and its DXR library preparation), assessed only once
-// rasterPrimary is available.
-struct PathTraceRasterPrimaryStatus
-{
-    PathTraceModeAvailability rasterPrimary;
-    PathTraceModeAvailability restirDI;
-};
 
-// PathTracedRasterPrimaryReSTIRDI's availability: its own failure, else the shared prerequisites' failure, else its own
-// assessment.
-inline PathTraceModeAvailability GetReSTIRDIAvailability(const PathTraceRasterPrimaryStatus& status)
-{
-    if(status.restirDI.availability == PathTraceRasterPrimaryAvailability::Unavailable)
-    {
-        return status.restirDI;
-    }
-
-    if(status.rasterPrimary.availability == PathTraceRasterPrimaryAvailability::Unavailable)
-    {
-        return {PathTraceRasterPrimaryAvailability::Unavailable, "Raster primary unavailable: " + status.rasterPrimary.reason};
-    }
-
-    return status.restirDI;
-}

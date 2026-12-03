@@ -14,12 +14,8 @@ namespace
             return "Ray Tracing (Legacy)";
         case RendererLightingMode::PathTracedReference:
             return "Reference";
-        case RendererLightingMode::PathTracedRasterPrimary:
-            return "Raster Primary";
-        case RendererLightingMode::PathTracedRasterPrimaryReSTIRDI:
-            return "Path Tracing (ReSTIR DI)";
         case RendererLightingMode::PathTracedRasterPrimaryReSTIRPT:
-            return "Path Tracing (ReSTIR PT Enhanced)";
+            return "Path Tracing";
         }
 
         return "?";
@@ -103,9 +99,9 @@ const char* ReadinessDependencyName(ReadinessDependency dependency) noexcept
 std::string DescribeRequirements(const ConfigurationRequirements& requirements)
 {
     char text[256];
-    std::snprintf(text, sizeof(text), "%s, denoiser %s, PSR %u, SHARC %s, %s, scale %d (DLSS %s), output %ux%u",
+    std::snprintf(text, sizeof(text), "%s, denoiser %s, SHARC %s, %s, scale %d (DLSS %s), output %ux%u",
         ModeName(requirements.lightingMode), PathTraced(requirements.lightingMode) ? DenoiserName(requirements.denoiser) : "-",
-        requirements.psrChain, requirements.sharc ? "on" : "off", requirements.nrdReflections ? "NRD reflections" : "native reflections",
+        requirements.sharc ? "on" : "off", requirements.nrdReflections ? "NRD reflections" : "native reflections",
         requirements.renderScaleIndex, requirements.dlss ? "on" : "off", requirements.outputWidth, requirements.outputHeight);
     return text;
 }
@@ -122,8 +118,8 @@ std::string DescribeRendered(const RenderedConfiguration& rendered)
     }
 
     char text[256];
-    std::snprintf(text, sizeof(text), "%s, denoiser %s, PSR %u, SHARC %s, DLSS %s, render %ux%u, output %ux%u",
-        ModeName(rendered.lightingMode), PathTraced(rendered.lightingMode) ? DenoiserName(rendered.denoiser) : "-", rendered.psrChain,
+    std::snprintf(text, sizeof(text), "%s, denoiser %s, SHARC %s, DLSS %s, render %ux%u, output %ux%u",
+        ModeName(rendered.lightingMode), PathTraced(rendered.lightingMode) ? DenoiserName(rendered.denoiser) : "-",
         rendered.sharc ? "on" : "off", rendered.dlss ? "on" : "off", rendered.renderWidth, rendered.renderHeight, rendered.outputWidth,
         rendered.outputHeight);
     return text;
@@ -142,7 +138,7 @@ bool RenderedMatchesRequest(const RenderedConfiguration& rendered, const Configu
         return true;
     }
 
-    return rendered.denoiser == requirements.denoiser && rendered.psrChain == requirements.psrChain &&
+    return rendered.denoiser == requirements.denoiser &&
         rendered.sharc == requirements.sharc && rendered.dlss == requirements.dlss;
 }
 

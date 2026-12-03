@@ -62,17 +62,6 @@
 
 namespace
 {
-    // PSR.1a-P: whether a material can reach the raster primary's delta threshold. The G-buffer roughness is the factor,
-    // or the factor times a roughness or ARM texture value (Triangle.hlsl), so it can only be at most
-    // PATH_TRACE_DELTA_ROUGHNESS when the factor is, or when such a texture is bound. Conservative: base colour, metallic
-    // and model are not inspected, so a material that passes may still produce no pure-delta pixel.
-    bool MaterialCanBeDeltaMirror(const GPUMaterial& material)
-    {
-        constexpr float deltaRoughness = 0.001f;
-        const bool roughnessTexture = material.roughnessTextureIndex != 0xFFFFFFFFu ||
-            (material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u);
-        return material.roughness <= deltaRoughness || roughnessTexture;
-    }
 
     // Scene lifetimes and command recordings share one non-reusing ID source.
     std::uint64_t AllocateRendererIdentity()
@@ -3168,14 +3157,11 @@ bool Renderer::Initialize(
             return std::string(value ? value : "");
         };
         const std::string ris = environment("ENGINE_RESTIR_PT_RIS");
-        const std::string reservoir = environment("ENGINE_RESTIR_PT_RESERVOIR");
         const std::string isolate = environment("ENGINE_RESTIR_PT_ISOLATE");
         const std::string candidates = environment("ENGINE_RESTIR_PT_CANDIDATES");
         const std::string roulette = environment("ENGINE_RESTIR_PT_ROULETTE");
         const std::string debugView = environment("ENGINE_RESTIR_PT_DEBUG_VIEW");
         m_restirPtSettings.ris = ris != "0";
-        m_restirPtSettings.reservoir = reservoir != "0";
-        m_restirPtSettings.normalizationOneOverM = environment("ENGINE_RESTIR_PT_NORMALIZATION") == "onem";
         m_restirPtSettings.directOnly = isolate == "direct";
         m_restirPtSettings.indirectOnly = isolate == "indirect";
         m_restirPtSettings.counters = environment("ENGINE_RESTIR_PT_COUNTERS") == "1";
@@ -3183,98 +3169,19 @@ bool Renderer::Initialize(
         const std::string inject = environment("ENGINE_RESTIR_PT_INJECT");
         m_restirPtSettings.inject = inject == "candidate" ? ReSTIRPTSettings::Inject::CandidateNaN :
             inject == "result" ? ReSTIRPTSettings::Inject::ResultNaN : ReSTIRPTSettings::Inject::None;
-        // M5.1-6 F3 experiment: ENGINE_RESTIR_PT_OUTPUT=sum (the published output, f(Y) W, otherwise).
-        m_restirPtSettings.outputSum = environment("ENGINE_RESTIR_PT_OUTPUT") == "sum";
-        // M5.1-4 T-2.1 test only: ENGINE_RESTIR_PT_SELF_SHIFT=1.
-        m_restirPtSettings.selfShift = environment("ENGINE_RESTIR_PT_SELF_SHIFT") == "1";
-        // M5.2 C0 performance baseline only: ENGINE_RESTIR_PT_VISIBILITY_BENCH=excluding|plain.
-        const std::string visibilityBench = environment("ENGINE_RESTIR_PT_VISIBILITY_BENCH");
-        m_restirPtSettings.visibilityBench = visibilityBench == "excluding" ? ReSTIRPTSettings::VisibilityBench::Excluding :
-            visibilityBench == "plain" ? ReSTIRPTSettings::VisibilityBench::Plain : ReSTIRPTSettings::VisibilityBench::None;
-        // M5.2: temporal reuse, off by default (user decision 2026-11-24, spatial-only reuse with the direct-light
-        // reservoir: reused direct samples persisting over frames made the "tearing" and shadow "wiggle", residual
-        // boiling report §10); ENGINE_RESTIR_PT_TEMPORAL=1 turns it on at launch (the Editor's checkbox starts from it).
-        m_restirPtSettings.temporal = environment("ENGINE_RESTIR_PT_TEMPORAL") == "1";
-        // M5.4 C1: ENGINE_RESTIR_PT_TEMPORAL_PASS=0 keeps the fused M5.2 kernel (comparison and bit-identity runs).
-        m_restirPtSettings.temporalPass = environment("ENGINE_RESTIR_PT_TEMPORAL_PASS") != "0";
         // M5.4 C4: the published criteria by default (validated); ENGINE_RESTIR_PT_CRITERIA=original for the old ones; ENGINE_RESTIR_PT_NEE_INVERSE=proxy (test only, A').
         m_restirPtSettings.footprintCriteria = environment("ENGINE_RESTIR_PT_CRITERIA") != "original";
         m_restirPtSettings.neeInverseProxy = environment("ENGINE_RESTIR_PT_NEE_INVERSE") == "proxy";
-        // M5.4 C5: replay compaction in the temporal pass (exact; measured faster); ENGINE_RESTIR_PT_REPLAY_COMPACTION=0 off.
-        m_restirPtSettings.replayCompaction = environment("ENGINE_RESTIR_PT_REPLAY_COMPACTION") != "0";
-        // M5.4 C6: dual motion vectors in the temporal lookup (unbiased; validated); ENGINE_RESTIR_PT_DUAL_MOTION=0 off.
-        m_restirPtSettings.dualMotion = environment("ENGINE_RESTIR_PT_DUAL_MOTION") != "0";
-        // M5.4 C7: ENGINE_RESTIR_PT_DUPLICATION=measure|apply (off by default; apply is biased).
-        // M5.4 C7 (biased; off by default, restored 2026-11-23 after the M5.6 reinvestigation and audit T1-a):
-        // ENGINE_RESTIR_PT_DUPLICATION=apply applies the duplication response, =measure computes the map only.
-        const std::string duplication = environment("ENGINE_RESTIR_PT_DUPLICATION");
-        m_restirPtSettings.duplication = duplication == "apply" ? ReSTIRPTSettings::Duplication::Apply :
-            duplication == "measure" ? ReSTIRPTSettings::Duplication::Measure : ReSTIRPTSettings::Duplication::Off;
         // Residual boiling P1 (on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_MIRROR_X1=0 turns off x1's light
         // sampler at camera mirror chains' first non-delta vertex (ReSTIRPTSettings::mirrorChainX1Sampling).
-        m_restirPtSettings.mirrorChainX1Sampling = environment("ENGINE_RESTIR_PT_MIRROR_X1") != "0";
+        // Table-light NEE optimization (2026-12-02, Josh's visual check): off by default in the hybrid (=1 turns it on).
+        const std::string mirrorX1 = environment("ENGINE_RESTIR_PT_MIRROR_X1");
+        m_restirPtSettings.mirrorChainX1Sampling = !mirrorX1.empty() && mirrorX1 != "0";
         m_restirPtUiMirrorX1 = m_restirPtSettings.mirrorChainX1Sampling;
         m_debugUI.SetRestirPtMirrorX1(m_restirPtUiMirrorX1);
-        // Residual boiling §5d option 2 (on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_DIRECT_RESERVOIR=0 turns
-        // off direct-only reuse with fresh bounce light on denoiser frames (ReSTIRPTSettings::directReservoir).
-        m_restirPtSettings.directReservoir = environment("ENGINE_RESTIR_PT_DIRECT_RESERVOIR") != "0";
-        m_restirPtUiDirectReservoir = m_restirPtSettings.directReservoir;
-        m_debugUI.SetRestirPtDirectReservoir(m_restirPtUiDirectReservoir);
-        // Wall boiling (experimental, on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_LIGHT_BOUNCE=0 turns off
-        // light-traced bounce connections at launch (ReSTIRPTSettings::lightTracedBounce); the Editor checkbox starts
-        // from it.
-        m_restirPtSettings.lightTracedBounce = environment("ENGINE_RESTIR_PT_LIGHT_BOUNCE") != "0";
         // RT perf round 7/11: initial sampling as a base and a layered kernel (ReSTIRPTSettings::rtperfSplit; default since
         // 2026-11-30, Josh's decision; ENGINE_RTPERF_SPLIT=0 restores the single kernel).
         m_restirPtSettings.rtperfSplit = environment("ENGINE_RTPERF_SPLIT") != "0";
-        m_restirPtUiLightBounce = m_restirPtSettings.lightTracedBounce;
-        m_debugUI.SetRestirPtLightBounce(m_restirPtUiLightBounce);
-        // M5.5-B experiments (unpackaged diagnostics, off by default): ENGINE_RESTIR_PT_DECORRELATE=<p> final-shading
-        // decorrelation probability (0..1); ENGINE_RESTIR_PT_CONFIDENCE_CAP=<n> the temporal confidence cap (20).
-        if(const std::string decorrelate = environment("ENGINE_RESTIR_PT_DECORRELATE"); !decorrelate.empty())
-        {
-            m_restirPtSettings.decorrelation = std::clamp(std::stof(decorrelate), 0.0f, 1.0f);
-        }
-
-        // M5.5 Stage 1 (on by default): ENGINE_RESTIR_PT_HISTORY_SCENE=0 evaluates temporal-domain shifts in the current
-        // scene instead (the pre-Stage 1 behaviour).
-        m_restirPtSettings.historyScene = environment("ENGINE_RESTIR_PT_HISTORY_SCENE") != "0";
-
-        // Optimization experiment A5: ENGINE_RESTIR_PT_SPATIAL_PAIRS=1|2|3 spatial partners (default 1); the Editor's
-        // "Spatial pairs" slider starts from it.
-        if(const std::string pairs = environment("ENGINE_RESTIR_PT_SPATIAL_PAIRS"); !pairs.empty())
-        {
-            m_restirPtSettings.spatialPairs = std::clamp(static_cast<std::uint32_t>(std::stoul(pairs)), 1u, 3u);
-        }
-
-        m_debugUI.SetRestirPtSpatialPairs(m_restirPtSettings.spatialPairs);
-        m_restirPtUiSpatialPairs = m_restirPtSettings.spatialPairs;
-
-        // Optimization experiment B1a: ENGINE_RESTIR_PT_DECORRELATION_MODE=uniform|stagnancy (default stagnancy since
-        // 2026-11-23); ENGINE_RESTIR_PT_STAGNANCY_FACTOR=<f> (default 0.4, RTXDI's). The Editor's "Decorrelation" combo
-        // starts from it.
-        if(const std::string mode = environment("ENGINE_RESTIR_PT_DECORRELATION_MODE"); mode == "stagnancy")
-        {
-            m_restirPtSettings.decorrelationMode = ReSTIRPTSettings::DecorrelationMode::Stagnancy;
-        }
-        else if(mode == "uniform")
-        {
-            m_restirPtSettings.decorrelationMode = ReSTIRPTSettings::DecorrelationMode::Uniform;
-        }
-
-        if(const std::string factor = environment("ENGINE_RESTIR_PT_STAGNANCY_FACTOR"); !factor.empty())
-        {
-            m_restirPtSettings.stagnancyFactor = std::clamp(std::stof(factor), 0.0f, 1.0f);
-        }
-
-        m_restirPtUiStagnancy = m_restirPtSettings.decorrelationMode == ReSTIRPTSettings::DecorrelationMode::Stagnancy;
-        m_debugUI.SetRestirPtStagnancy(m_restirPtUiStagnancy);
-
-        // Optimization B1b (default on): ENGINE_RESTIR_PT_FIREFLY=0 turns it off; the Editor checkbox starts from it.
-        m_restirPtSettings.fireflyReplacement = environment("ENGINE_RESTIR_PT_FIREFLY") != "0";
-        m_restirPtUiFirefly = m_restirPtSettings.fireflyReplacement;
-        m_debugUI.SetRestirPtFirefly(m_restirPtUiFirefly);
-
         // M5.6 O0 (default on): ENGINE_RESTIR_PT_REGIR=0 keeps the global light tiles; the Editor checkbox starts from it.
         m_restirPtSettings.regir = environment("ENGINE_RESTIR_PT_REGIR") != "0";
         m_restirPtUiRegir = m_restirPtSettings.regir;
@@ -3285,11 +3192,6 @@ bool Renderer::Initialize(
         {
             m_restirPtSettings.regirWindow = std::clamp(static_cast<std::uint32_t>(std::stoul(window)), 4u,
                 ReGIRMaximumWindowCells);
-        }
-
-        if(const std::string pairs = environment("ENGINE_RESTIR_PT_REGIR_SPATIAL_PAIRS"); !pairs.empty())
-        {
-            m_restirPtSettings.regirSpatialPairs = std::clamp(static_cast<std::uint32_t>(std::stoul(pairs)), 0u, 3u);
         }
 
         // M5.6 flashing fix: ReSTIR PT's ReGIR slots per cell (default 512; 64 is the pre-fix value); the Editor slider
@@ -3331,30 +3233,17 @@ bool Renderer::Initialize(
         m_restirPtUiSharc = m_restirPtSettings.sharc;
         m_debugUI.SetRestirPtSharc(m_restirPtUiSharc, false);
         m_restirPtUiRegirWindow = m_restirPtSettings.regirWindow;
-        m_restirPtUiRegirSpatialPairs = m_restirPtSettings.regirSpatialPairs;
         m_debugUI.SetRestirPtRegirWindow(m_restirPtUiRegirWindow);
-        m_debugUI.SetRestirPtRegirSpatialPairs(m_restirPtUiRegirSpatialPairs);
-
-        if(const std::string cap = environment("ENGINE_RESTIR_PT_CONFIDENCE_CAP"); !cap.empty())
-        {
-            m_restirPtSettings.temporalConfidenceCap = (std::max)(1u, static_cast<std::uint32_t>(std::stoul(cap)));
-        }
-        // M5.3: paired spatial reuse, on by default (user decision 2026-11-24); ENGINE_RESTIR_PT_SPATIAL=0 turns it off at
-        // launch. ENGINE_RESTIR_PT_SPATIAL_COLOUR=0 shades with F(Y) W in place of colour-noise reduction.
-        m_restirPtSettings.spatial = environment("ENGINE_RESTIR_PT_SPATIAL") != "0";
-        m_restirPtSettings.spatialColourNoiseReduction = environment("ENGINE_RESTIR_PT_SPATIAL_COLOUR") != "0";
-        // The Debug UI's reuse toggles start from these (Rendering Settings, under the PT estimator).
-        m_debugUI.SetRestirPtReuse(m_restirPtSettings.temporal, m_restirPtSettings.spatial);
-
-        if(m_restirPtSettings.outputSum)
-        {
-            Log::Info("ReSTIR PT (configuration B): F3 experiment active: the output is the path tree's sum, not f(Y) W "
-                "(ENGINE_RESTIR_PT_OUTPUT=sum).");
-        }
 
         if(!candidates.empty())
         {
             m_restirPtSettings.primaryCandidates = std::clamp(static_cast<std::uint32_t>(std::stoul(candidates)), 1u, 256u);
+        }
+        else
+        {
+            // Table-light NEE optimization (2026-12-02, Josh's visual check): the hybrid samples no table light at x1, so
+            // this count only sets x2's candidates (count / vertex^2): 4 instead of 8.
+            m_restirPtSettings.primaryCandidates = 16u;
         }
 
         if(roulette == "never")
@@ -3376,12 +3265,6 @@ bool Renderer::Initialize(
     // ENGINE_SAMPLED_NEE_ESTIMATOR=exhaustive, ENGINE_SAMPLED_NEE_K=<2..8>, ENGINE_SAMPLED_NEE_THRESHOLD=<lights>,
     // ENGINE_SAMPLED_NEE_CLAMP=nee-off|off (test only).
     m_sampledNeeReport.librariesRequested = PathTraceReferencePass::SampledIndirectNeeLibrariesRequested();
-
-    // DIUPD temporary test switch (hybrid direct noise): RTXDI's initial local candidates.
-    if(const char* local = std::getenv("ENGINE_DIUPD_RTXDI_LOCAL"); local && *local)
-    {
-        m_rtxdiLocalLightSamplesForTesting = static_cast<std::uint32_t>(std::strtoul(local, nullptr, 10));
-    }
 
     if(m_sampledNeeReport.librariesRequested)
     {
@@ -4706,7 +4589,6 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     }
 
     m_rtxdiResources.InvalidateHistory();
-    m_restirPtPass.InvalidateHistory();
     m_rtxdiResourcesFailed = false;
 
     if(!m_rtxdiResources.Resize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, width, height))
@@ -6224,7 +6106,6 @@ void Renderer::ResetSceneHistory()
     m_upscalerHistoryResetPending = true;
     InvalidatePreviousGBufferHistory();
     m_rtxdiResources.InvalidateHistory();
-    m_restirPtPass.InvalidateHistory();
 }
 
 void Renderer::LoadMaterialTables(std::span<const std::byte> packagedMaterialTables)
@@ -6777,9 +6658,6 @@ PathTracePrimary Renderer::GetLightingModePrimary(RendererLightingMode mode) con
 {
     switch(mode)
     {
-    case RendererLightingMode::PathTracedRasterPrimary:
-        return PathTracePrimary::Raster;
-    case RendererLightingMode::PathTracedRasterPrimaryReSTIRDI:
     case RendererLightingMode::PathTracedRasterPrimaryReSTIRPT:
         return PathTracePrimary::RasterReSTIRDI;
     case RendererLightingMode::PathTracedReference:
@@ -6799,12 +6677,7 @@ bool Renderer::IsLightingModeReady(RendererLightingMode mode) const
         return m_pathTraceReferencePass.IsInitialized() && m_restirPtPass.IsInitialized();
     }
 
-    if(!m_pathTraceReferencePass.IsPrimaryReady(GetLightingModePrimary(mode)))
-    {
-        return false;
-    }
-
-    return mode != RendererLightingMode::PathTracedRasterPrimaryReSTIRDI || m_rtxdiResources.IsInitialized();
+    return m_pathTraceReferencePass.IsPrimaryReady(GetLightingModePrimary(mode));
 }
 
 // Polls the worker for every DXR library the mode needs, never blocking. ER.1 Phase 2: that is the whole set its
@@ -6822,7 +6695,7 @@ PathTraceLibraryNeeds Renderer::GetPathTraceLibraryNeeds(RendererLightingMode mo
     PathTraceLibraryNeeds needs{};
     needs.primary = GetLightingModePrimary(mode);
     const bool split = needs.primary == PathTracePrimary::RasterReSTIRDI;
-    const bool rasterPrimary = needs.primary == PathTracePrimary::Raster || split;
+    const bool rasterPrimary = split;
 
     // RecordPathTraceReference: the denoisers record signal extraction; RELAX, the hybrid and their diagnostics also
     // record the raw diffuse hit distance.
@@ -6832,7 +6705,6 @@ PathTraceLibraryNeeds Renderer::GetPathTraceLibraryNeeds(RendererLightingMode mo
         denoiser == PathTraceDenoiserMode::NrdHybrid || m_nrdHybridDispatchDiagnostic || m_nrdRelaxPrepareDiagnostic ||
         m_nrdRelaxDispatchDiagnostic);
     needs.radianceCache = sharc && rasterPrimary;
-    needs.radianceCacheRender = SharcRenderLibrary(extract, split, needs.rawDiffuseHitDistance);
     needs.radianceCacheImplementation = m_pathTraceReferencePass.GetRadianceCacheImplementation();
     // Startup work (4.1): ReSTIR PT Enhanced prepares only what its frames dispatch (GetRequiredLibraries).
     needs.restirPt = mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
@@ -7174,7 +7046,6 @@ void Renderer::CreateLightingModeResources(RendererLightingMode mode)
 
         // ReSTIR DI estimator update (experimental hybrid): the RTXDI direct pass's pipelines (the split pair; extraction
         // frames add theirs through EnsureSignalExtraction) and resources, which the ReSTIR PT mode otherwise never creates.
-        if(PathTraceReferencePass::HybridDirectRequested())
         {
             std::string hybridFailure;
 
@@ -7213,8 +7084,7 @@ static Matrix4 CameraRelativeInverseViewProjection(const Matrix4& view, const Ma
     return CameraRelativeViewProjection(view, projection).Inverse();
 }
 
-// PSR.2 Stage 3B: the denoiser modes whose passes filter replaced pixels (as the G-buffer's virtual surface, with the
-// mirror's throughput demodulated). Off needs no filtering. Phase 4: the NRD modes through NrdPathTracePreparePsr.hlsl.
+// Guide-only PSR's auxiliary pipelines (the in-place replacement pass), prepared on the pipeline worker.
 ShaderLibraryPreparation Renderer::PreparePsrAuxiliary()
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
@@ -7260,12 +7130,9 @@ ShaderLibraryPreparation Renderer::PreparePsrAuxiliary()
                 ShaderLibrary shaders;
                 const bool shadersReady = packagedShaders ? shaders.InitializePackaged(*packagedShaders) :
                     shaders.Initialize(root);
-                bool ready = shadersReady && prepared->replacement.Initialize(device->GetDevice(), shaders);
-                ready = ready && prepared->temporal.EnsurePsrVariant(*device, shaders) &&
-                    prepared->spatial.EnsureAtrousPsrVariant(*device, shaders) &&
-                    prepared->reblur.PreparePsrVariant(*device, shaders, NrdPathTracePreparePass::Encoding::Reblur) &&
-                    prepared->relax.PreparePsrVariant(*device, shaders, NrdPathTracePreparePass::Encoding::Relax) &&
-                    prepared->hybrid.PreparePsrVariant(*device, shaders, NrdPathTracePreparePass::Encoding::Hybrid);
+                // Guide-only PSR needs the replacement pass alone (the denoisers' PSR variants were retired with PSR's
+                // mirror lighting on 2026-12-02).
+                const bool ready = shadersReady && prepared->replacement.Initialize(device->GetDevice(), shaders);
                 shaders.Shutdown();
                 return ready;
             };
@@ -7274,64 +7141,9 @@ ShaderLibraryPreparation Renderer::PreparePsrAuxiliary()
     }
     if(m_psrAuxiliaryReady)
     {
-        m_pathTraceTemporalPass.AdoptPsrVariant(m_psrPreparedAuxiliary->temporal);
-        m_pathTraceSpatialPass.AdoptPsrVariant(m_psrPreparedAuxiliary->spatial);
-        m_nrdPathTracePreparePass.AdoptPsrVariant(m_psrPreparedAuxiliary->reblur);
-        m_nrdRelaxPreparePass.AdoptPsrVariant(m_psrPreparedAuxiliary->relax);
-        m_nrdHybridPreparePass.AdoptPsrVariant(m_psrPreparedAuxiliary->hybrid);
         result.state = ShaderLibraryPreparationState::Ready;
     }
     return result;
-}
-
-bool Renderer::PsrLightingSupportsDenoiser(PathTraceDenoiserMode mode)
-{
-    return mode == PathTraceDenoiserMode::Off || mode == PathTraceDenoiserMode::Engine ||
-        mode == PathTraceDenoiserMode::NrdReblur || mode == PathTraceDenoiserMode::NrdRelax ||
-        mode == PathTraceDenoiserMode::NrdHybrid;
-}
-
-NrdPathTracePreparePass::PsrBindings Renderer::PathTraceNrdPsrBindings(NrdPathTracePreparePass& pass, bool& failed)
-{
-    failed = false;
-    NrdPathTracePreparePass::PsrBindings bindings;
-
-    if(!m_psrLightingLastFrame || m_psrDenoiseConstantsAddress == 0 || m_psrGBufferTransformsAddress == 0)
-    {
-        return bindings;
-    }
-
-    if(!pass.EnsurePsrVariant(m_graphicsDevice, m_shaderLibrary))
-    {
-        failed = true;
-        return bindings;
-    }
-
-    bindings.constants = m_psrDenoiseConstantsAddress;
-    bindings.transforms = m_psrGBufferTransformsAddress;
-    return bindings;
-}
-
-// PSR.2: replaced pixels carry NRD materialID 2 or 3 (NrdPathTracePrepare.hlsl). On PSR frames a comparison minimum of 1
-// keeps ordinary IDs 0 and 1 equal, as the SDK default 4 does, and never matches replaced with ordinary; an exact
-// comparison (REBLUR's diffuse minimum 0) stays. Ordinary frames keep their settings unchanged.
-template<typename Settings>
-void Renderer::ApplyNrdPsrMaterialSeparation(bool psrFrame, Settings& settings) const
-{
-    if(!psrFrame)
-    {
-        return;
-    }
-
-    if(m_nrdPathTracePsrSeparationDisabledForTesting)
-    {
-        settings.minMaterialForDiffuse = 4.0f;
-        settings.minMaterialForSpecular = 4.0f;
-        return;
-    }
-
-    settings.minMaterialForDiffuse = (std::min)(settings.minMaterialForDiffuse, 1.0f);
-    settings.minMaterialForSpecular = (std::min)(settings.minMaterialForSpecular, 1.0f);
 }
 
 // PSR.2 Stage 2 (development prototype): the in-place replacement pass, after EndGeometryPass, with this frame's
@@ -7393,9 +7205,8 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     // state words are never 1 for the probe's purpose (the harness only uses the probe after a PSR.1 frame).
     if(m_psrDiagnosticHits)
     {
-        Buffer& psr1Records = m_pathTraceReferencePass.GetPrimarySurfaceReplacementRecords();
-        constants.psr1RecordsIndex = psr1Records.GetResource() ? psr1Records.GetUAVDescriptorIndex() :
-            constants.diagnosticHitsIndex;
+        // (PSR.1 was retired on 2026-12-02: the diagnostic variant reads its own buffer.)
+        constants.psr1RecordsIndex = constants.diagnosticHitsIndex;
     }
     constants.cameraPosition[0] = cameraPosition.x;
     constants.cameraPosition[1] = cameraPosition.y;
@@ -7415,23 +7226,10 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(transforms.data(),
         transforms.size() * sizeof(PsrInPlaceReplacePass::ObjectTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
 
-    // PSR.2 Stage 3A: the lighting pair recovers each mirror with this pass's camera and transforms.
-    if((m_psrLightingThisFrame || m_psrGuideOnlyThisFrame) && constantsAddress != 0 && transformsAddress != 0)
+    // Guide-only PSR: RR's inputs recover each mirror with this pass's camera and transforms.
+    if(m_psrGuideOnlyThisFrame && constantsAddress != 0 && transformsAddress != 0)
     {
-        PathTracePsrGBufferConstants lighting{};
-        lighting.cameraRelativeViewProjection = constants.cameraRelativeViewProjection;
-        lighting.inverseCameraRelativeViewProjection = constants.inverseCameraRelativeViewProjection;
-        std::copy(std::begin(constants.cameraPosition), std::end(constants.cameraPosition), lighting.cameraPosition);
-        lighting.identityIndex = constants.identityIndex;
-        lighting.transformCount = constants.transformCount;
-        // Verification only: the PSR probe's UAV.
-        lighting.padding[0] = m_pathTraceReferencePass.PsrProbeUAVIndex();
-        // Multibounce PSR: the motion target, whose w holds each replaced pixel's chain length (PsrK2/ libraries only).
-        lighting.padding[2] = m_gBuffer.GetMotion().GetSRVIndex();
-        lighting.SetTextureMipBias(constants.textureMipBias);
-        m_psrGBufferConstantsAddress = m_uploadBuffer.Allocate(&lighting, sizeof(lighting),
-            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-        m_psrGBufferTransformsAddress = m_psrGBufferConstantsAddress != 0 ? transformsAddress : 0;
+        m_psrGBufferTransformsAddress = transformsAddress;
 
         PsrDenoiseConstants denoise{};
         denoise.cameraRelativeViewProjection = constants.cameraRelativeViewProjection;
@@ -7449,12 +7247,6 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
         denoise.textureMipBias = constants.textureMipBias;
         m_psrDenoiseConstantsAddress = m_psrGBufferTransformsAddress != 0 ? m_uploadBuffer.Allocate(&denoise,
             sizeof(denoise), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) : 0;
-    }
-
-    if(m_psrLightingThisFrame && (m_psrGBufferConstantsAddress == 0 ||
-        m_psrGBufferTransformsAddress == 0 || m_psrDenoiseConstantsAddress == 0))
-    {
-        return false;
     }
     if(!m_psrInPlaceReplacePass.Execute(commandList, m_gBuffer, constantsAddress, transformsAddress, topLevel,
         m_sceneWidth, m_sceneHeight, m_psrDiagnosticHits, m_psrChainThisFrame >= 2u))
@@ -7560,90 +7352,6 @@ std::string Renderer::RasterPrimaryPrerequisiteFailure()
     return {};
 }
 
-void Renderer::EvaluatePathTraceRasterPrimary()
-{
-    PathTraceModeAvailability& status = m_rasterPrimaryStatus.rasterPrimary;
-    const PathTraceModeAvailability previous = status;
-
-    if(std::string prerequisite = RasterPrimaryPrerequisiteFailure(); !prerequisite.empty())
-    {
-        status = {PathTraceRasterPrimaryAvailability::Unavailable, std::move(prerequisite)};
-    }
-    else
-    {
-        // Its own ray-generation entry; a shader bundle from before RTXPT.2 R3 lacks it (sticky failure).
-        std::string pipelineFailure;
-
-        if(m_pathTraceReferencePass.EnsurePrimaryPipeline(m_graphicsDevice, m_shaderLibrary, PathTracePrimary::Raster,
-            pipelineFailure))
-        {
-            status = {PathTraceRasterPrimaryAvailability::Available, std::string()};
-        }
-        else
-        {
-            status = {PathTraceRasterPrimaryAvailability::Unavailable, pipelineFailure};
-        }
-    }
-
-    if(status != previous)
-    {
-        if(status.availability == PathTraceRasterPrimaryAvailability::Available)
-        {
-            Log::Info("Raster-primary prerequisites available.");
-        }
-        else
-        {
-            Log::Info("Raster-primary prerequisites unavailable: " + status.reason);
-        }
-    }
-}
-
-void Renderer::EvaluatePathTraceReSTIRDI()
-{
-    // ReSTIR DI is the raster-primary mode plus RTXDI, so every raster-primary prerequisite applies; its own part is
-    // assessed only once they hold (GetReSTIRDIAvailability reports their failure).
-    EvaluatePathTraceRasterPrimary();
-    PathTraceModeAvailability& status = m_rasterPrimaryStatus.restirDI;
-    const PathTraceModeAvailability previous = status;
-    std::string pipelineFailure;
-
-    if(m_rasterPrimaryStatus.rasterPrimary.availability != PathTraceRasterPrimaryAvailability::Available)
-    {
-        status = {};
-    }
-    else if(!m_pathTraceReferencePass.EnsurePrimaryPipeline(m_graphicsDevice, m_shaderLibrary,
-        PathTracePrimary::RasterReSTIRDI, pipelineFailure))
-    {
-        status = {PathTraceRasterPrimaryAvailability::Unavailable, pipelineFailure};
-    }
-    else
-    {
-        EnsureRtxdiResources();
-
-        if(m_rtxdiResources.IsInitialized())
-        {
-            status = {PathTraceRasterPrimaryAvailability::Available, std::string()};
-        }
-        else
-        {
-            status = {PathTraceRasterPrimaryAvailability::Unavailable, "RTXDI reservoir resources could not be allocated."};
-        }
-    }
-
-    // The shared prerequisites log their own changes.
-    if(status != previous && status.availability != PathTraceRasterPrimaryAvailability::NotRequested)
-    {
-        if(status.availability == PathTraceRasterPrimaryAvailability::Available)
-        {
-            Log::Info("Path Tracing (raster-primary ReSTIR DI) available.");
-        }
-        else
-        {
-            Log::Info("Path Tracing (raster-primary ReSTIR DI) unavailable, rendering Legacy: " + status.reason);
-        }
-    }
-}
-
 // M5.1 ReSTIR PT Enhanced (configuration B): the raster-primary prerequisites (configuration B records the ReSTIR DI
 // primary's G-buffer path, targets and denoisers), then its own pass. Packaged games run it from the
 // cooked production kernels (PackagedShaderInventory's ReSTIR PT rows).
@@ -7671,11 +7379,11 @@ void Renderer::EvaluatePathTraceReSTIRPT()
     {
         if(status.availability == PathTraceRasterPrimaryAvailability::Available)
         {
-            Log::Info("Path Tracing (ReSTIR PT Enhanced, experimental) available.");
+            Log::Info("Path Tracing available.");
         }
         else
         {
-            Log::Info("Path Tracing (ReSTIR PT Enhanced, experimental) unavailable, rendering Legacy: " + status.reason);
+            Log::Info("Path Tracing unavailable, rendering Legacy: " + status.reason);
         }
     }
 }
@@ -7759,47 +7467,12 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
 {
     m_restirPtFrameLastFrame = false;
 
-    // The Debug UI's reuse toggles, applied only when the user changed one (direct callers that set m_restirPtSettings
-    // themselves, such as the verification harness, are never overridden). The history signature includes both, so a
-    // change resets ReSTIR PT history; reuse resources are created on first use.
-    bool temporalReuse = false;
-    bool spatialReuse = false;
-
-    if(m_debugUI.ConsumeRestirPtReuseChange(temporalReuse, spatialReuse))
-    {
-        m_restirPtSettings.temporal = temporalReuse;
-        m_restirPtSettings.spatial = spatialReuse;
-    }
-
-    // B1b: the Editor's firefly replacement, applied only when it changes.
-    if(const bool firefly = m_debugUI.GetRestirPtFirefly(); firefly != m_restirPtUiFirefly)
-    {
-        m_restirPtUiFirefly = firefly;
-        m_restirPtSettings.fireflyReplacement = firefly;
-    }
-
     // Residual boiling P1: the Editor's mirror-chain x1 sampling, applied only when it changes (proposal only, so the
     // history is kept).
     if(const bool mirrorX1 = m_debugUI.GetRestirPtMirrorX1(); mirrorX1 != m_restirPtUiMirrorX1)
     {
         m_restirPtUiMirrorX1 = mirrorX1;
         m_restirPtSettings.mirrorChainX1Sampling = mirrorX1;
-    }
-
-    // Residual boiling §5d option 2: the Editor's direct-light reservoir, applied only when it changes (the history
-    // signature includes it, so the switch resets the reservoirs).
-    if(const bool directReservoir = m_debugUI.GetRestirPtDirectReservoir(); directReservoir != m_restirPtUiDirectReservoir)
-    {
-        m_restirPtUiDirectReservoir = directReservoir;
-        m_restirPtSettings.directReservoir = directReservoir;
-    }
-
-    // Wall boiling: the Editor's light-traced bounce connections, applied only when it changes (bounce light is never
-    // reused, so the history is kept).
-    if(const bool lightBounce = m_debugUI.GetRestirPtLightBounce(); lightBounce != m_restirPtUiLightBounce)
-    {
-        m_restirPtUiLightBounce = lightBounce;
-        m_restirPtSettings.lightTracedBounce = lightBounce;
     }
 
     // M5.6 O0: the Editor's ReGIR light candidates, applied only when it changes.
@@ -7842,7 +7515,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         // accumulation, like the sampler switch below; the cache itself is released while off.
         m_restirPtUiSharc = sharc;
         m_restirPtSettings.sharc = sharc;
-        m_restirPtPass.InvalidateHistory();
         m_upscalerHistoryResetPending = true;
         m_pathTraceResetPending = true;
     }
@@ -7853,7 +7525,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         // never shows one sampler's history under the other.
         m_restirPtUiRegirList = list;
         m_restirPtSettings.regirListPrototype = list;
-        m_restirPtPass.InvalidateHistory();
         m_upscalerHistoryResetPending = true;
         m_pathTraceResetPending = true;
     }
@@ -7864,38 +7535,16 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         m_restirPtSettings.regirDirectFetch = direct;
     }
 
-    // M5.6 O0.1: the Editor's ReGIR grid and spatial pairs with ReGIR, applied only when they change.
+    // M5.6 O0.1: the Editor's ReGIR grid, applied only when it changes.
     if(const std::uint32_t window = m_debugUI.GetRestirPtRegirWindow(); window != m_restirPtUiRegirWindow)
     {
         m_restirPtUiRegirWindow = window;
         m_restirPtSettings.regirWindow = window;
     }
 
-    if(const std::uint32_t pairs = m_debugUI.GetRestirPtRegirSpatialPairs(); pairs != m_restirPtUiRegirSpatialPairs)
-    {
-        m_restirPtUiRegirSpatialPairs = pairs;
-        m_restirPtSettings.regirSpatialPairs = pairs;
-    }
-
-    // B1a: the Editor's decorrelation mode, applied only when it changes.
-    if(const bool stagnancy = m_debugUI.GetRestirPtStagnancy(); stagnancy != m_restirPtUiStagnancy)
-    {
-        m_restirPtUiStagnancy = stagnancy;
-        m_restirPtSettings.decorrelationMode = stagnancy ? ReSTIRPTSettings::DecorrelationMode::Stagnancy :
-            ReSTIRPTSettings::DecorrelationMode::Uniform;
-    }
-
-    // A5: the Editor's spatial pair count, applied only when it changes (direct callers such as the harness keep theirs).
-    if(const std::uint32_t pairs = m_debugUI.GetRestirPtSpatialPairs(); pairs != m_restirPtUiSpatialPairs)
-    {
-        m_restirPtUiSpatialPairs = pairs;
-        m_restirPtSettings.spatialPairs = pairs;
-    }
-
     if(!EnsureReSTIRPT() || !m_restirPtPass.EnsureReservoirs(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap,
         m_sceneWidth, m_sceneHeight))
     {
-        m_restirPtPass.InvalidateHistory();
         return;
     }
 
@@ -7928,7 +7577,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         }
 
         // M5.2: no reservoirs are written, so the committed ones would no longer belong to the immediately preceding frame.
-        m_restirPtPass.InvalidateHistory();
         return;
     }
 
@@ -7968,121 +7616,16 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
 
     m_restirPtReGIRLastFrame = regirSlotsIndex != 0xFFFFFFFFu;
 
-    // M5.2: this recording's reservoir sets and whether the previous frame's may be read.
-    PreviousGBufferView previousGBuffer;
-    const bool previousSurfacesAvailable = TryGetPreviousGBuffer(previousGBuffer);
-    // History through lighting changes: before the signature, which a global discontinuity changes (its epoch).
-    std::vector<std::array<float, 4>> lightingRegions = DetectReSTIRPTLightingDiscontinuities(frameLighting);
 
-    // ECS phase 9 (9b-2): this frame's geometry regions join the lighting ones; when both do not fit, the merged geometry
-    // sphere stands for them, and a merged sphere over most of the scene (or no room even for it) is a global drop.
     const bool geometryThisFrame = m_restirPtGeometryFrame == m_gpuProfilerFrameSerial;
 
-    if(geometryThisFrame && !m_restirPtGeometryRegions.empty())
-    {
-        const std::size_t room = ReSTIRPTMaxDiscontinuityRegions - (std::min)(lightingRegions.size(),
-            static_cast<std::size_t>(ReSTIRPTMaxDiscontinuityRegions));
-
-        if(m_restirPtGeometryRegions.size() <= room)
-        {
-            lightingRegions.insert(lightingRegions.end(), m_restirPtGeometryRegions.begin(), m_restirPtGeometryRegions.end());
-        }
-        else if(room > 0 && m_restirPtGeometryMergedRegion[3] <= GeometryRegionGlobalFraction * m_restirPtGeometrySceneRadius)
-        {
-            lightingRegions.push_back(m_restirPtGeometryMergedRegion);
-            Log::Info("ReSTIR PT geometry change: " + std::to_string(m_restirPtGeometryRegions.size()) +
-                " regions merged into one for the temporal pass.");
-        }
-        else
-        {
-            ++m_restirPtUncoveredGeometry;
-            Log::Info("ReSTIR PT geometry change: no room for its regions; global history drop.");
-        }
-    }
-
-    // ReSTIR DI estimator update (experimental hybrid): no reuse in the ReSTIR PT kernels (the RTXDI direct pass reuses x1's
-    // direct light), so no reservoirs at all: every candidate path is accumulated (the kernels compile the selection out).
-    if(PathTraceReferencePass::HybridDirectRequested())
-    {
-        m_restirPtSettings.temporal = false;
-        m_restirPtSettings.spatial = false;
-        m_restirPtSettings.directReservoir = false;
-        m_restirPtSettings.reservoir = false;
-    }
-
-    const ReSTIRPTFrame restirPtFrame = m_restirPtPass.BeginFrame(MakeReSTIRPTHistorySignature(settings, frameLighting),
-        previousSurfacesAvailable);
-    m_restirPtHistoryDecision = restirPtFrame.decision;
-    // M5.3: spatial reuse needs one sample per frame (the paper's single path tree per pixel) and its buffers.
-    const bool spatial = m_restirPtSettings.reservoir && m_restirPtSettings.spatial && settings.samplesPerFrame == 1u &&
-        m_restirPtPass.EnsureSpatialResources(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-    m_restirPtSpatialLastFrame = spatial;
-    // M5.4 C1: temporal reuse in its own pass at one sample per frame (the fused kernel otherwise: replacing one sample
-    // of a multi-sample mean would need the canonical's diffuse split, which the reservoir does not store).
-    const bool temporalPass = m_restirPtSettings.reservoir && m_restirPtSettings.temporal &&
-        m_restirPtSettings.temporalPass && settings.samplesPerFrame == 1u;
-    // M5.4 C5: the replay list, when replay compaction is on (it falls back to the uncompacted pass if allocation fails).
-    const bool replayCompaction = temporalPass && m_restirPtSettings.replayCompaction &&
-        m_restirPtPass.EnsureReplayList(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-    // M5.4 C7: the duplication maps (before MakeConstants reads them).
-    const bool duplicationMap = m_restirPtSettings.temporal &&
-        m_restirPtSettings.duplication != ReSTIRPTSettings::Duplication::Off &&
-        m_restirPtPass.EnsureDuplicationMaps(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-
-    // M5.6 O0.1: debug view 3's per-pixel buffer (harness only).
-    const bool debugPixels = m_restirPtSettings.debugView == 3u &&
-        m_restirPtPass.EnsureDebugPixels(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-
-    // Optimization experiment B1a: the stagnancy maps (before MakeConstants reads them).
-    if(m_restirPtSettings.decorrelationMode == ReSTIRPTSettings::DecorrelationMode::Stagnancy)
-    {
-        m_restirPtPass.EnsureStagnancyMaps(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-    }
-
-    // M5.4 C6: the instance history for dual motion vectors (before MakeConstants reads it).
-    if(m_restirPtSettings.dualMotion && m_restirPtSettings.temporal)
-    {
-        m_restirPtPass.EnsureInstanceHistory(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-    }
-
+    // Path Tracing (the hybrid): no reservoirs, history or reuse in the bounce kernel (plain ReSTIR PT's were retired on
+    // 2026-12-02): every candidate path is accumulated.
     ReSTIRPTConstants constants = m_restirPtPass.MakeConstants(m_restirPtSettings, extract, rawExtraction,
-        lightSamplingIndex, tableLights, m_restirPtFrame, settings.russianRouletteDepth, restirPtFrame, spatial,
-        temporalPass);
+        lightSamplingIndex, tableLights, m_restirPtFrame, settings.russianRouletteDepth);
     constants.regirSlotsIndex = regirSlotsIndex;
     constants.regirLightsIndex = regirLightsIndex;
 
-    // Local lighting discontinuities since the committed frame: temporal reuse is refused at surfaces inside them.
-    if(restirPtFrame.historyValid)
-    {
-        constants.discontinuityCount = static_cast<std::uint32_t>(
-            (std::min)(lightingRegions.size(), static_cast<std::size_t>(ReSTIRPTMaxDiscontinuityRegions)));
-
-        for(std::uint32_t region = 0; region < constants.discontinuityCount; ++region)
-        {
-            std::memcpy(constants.discontinuityRegions[region], lightingRegions[region].data(),
-                sizeof(constants.discontinuityRegions[region]));
-        }
-    }
-
-    // M5.6 O0.1: the spatial partners on ReGIR frames, when configured separately.
-    if(regirSlotsIndex != 0xFFFFFFFFu && m_restirPtSettings.regirSpatialPairs != 0u)
-    {
-        constants.spatialPairCount = (std::min)(m_restirPtSettings.regirSpatialPairs, ReSTIRPTPass::SpatialNeighbours);
-    }
-    // M5.6 O0 investigation (diagnostics only, counters on): ENGINE_RESTIR_PT_REGIR_EXACT=1 checks each x1 light estimate
-    // against the exact sum over every table light (RESTIR_PT_COUNTER_ZERO2; slow).
-    static const bool regirExact = []
-    {
-        const char* value = std::getenv("ENGINE_RESTIR_PT_REGIR_EXACT");
-        return value && std::string(value) == "1";
-    }();
-    // Point-light noise investigation (counters builds only): ENGINE_RESTIR_PT_PNC_LOG=1 logs the x1 NEE events of a sparse
-    // pixel grid into the counters (RESTIR_PT_COUNTER_PNC_LOG; bit 1).
-    static const bool pncLog = []
-    {
-        const char* value = std::getenv("ENGINE_RESTIR_PT_PNC_LOG");
-        return value && std::string(value) == "1";
-    }();
     // The adaptive light sampler: bit 2 on (the Editor's "Adaptive x1 light sampling"), bit 4 at x1 only (RESTIR_PT_LIST_ON
     // and _X1_ONLY in RestirPtInitialBody.hlsli).
     const ReGIRListMode& listMode = ReGIRListModeFromEnvironment();
@@ -8090,16 +7633,10 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     // Bit 10: residual boiling P1, x1's light sampler at the first non-delta vertex of camera mirror chains (applies to the
     // list sampler and the light tiles alike).
     constexpr std::uint32_t mirrorChainX1Bit = 1024u;
-    // Bit 11, wall boiling test only (the light-traced bounce variant reads it): ENGINE_RESTIR_PT_LIGHT_BOUNCE_TEST=bonly
-    // gives every path the light-traced technique can produce to that technique alone (no MIS), to inspect its own noise.
-    static const std::uint32_t lightBounceTestBits = []
-    {
-        const char* value = std::getenv("ENGINE_RESTIR_PT_LIGHT_BOUNCE_TEST");
-        return value && std::string(value) == "bonly" ? 2048u : value && std::string(value) == "skip" ? 4096u : 0u;
-    }();
-    constants.regirPadding[0] = (regirExact ? 1u : 0u) | (pncLog ? 2u : 0u) |
-        (ReGIRListPrototype(m_packagedRuntime) && m_restirPtSettings.regirListPrototype ? listModeBits : 0u) |
-        (m_restirPtSettings.mirrorChainX1Sampling ? mirrorChainX1Bit : 0u) | lightBounceTestBits;
+    // (Bits 0 and 1, the M5.6 x1 exact check and the point-light-noise log, and bits 11-12, the light-traced bounce test,
+    // belonged to plain ReSTIR PT's investigations and were retired with it on 2026-12-02.)
+    constants.regirPadding[0] = (ReGIRListPrototype(m_packagedRuntime) && m_restirPtSettings.regirListPrototype ? listModeBits : 0u) |
+        (m_restirPtSettings.mirrorChainX1Sampling ? mirrorChainX1Bit : 0u);
 
     // The SHARC radiance cache: this frame's, resolved before configuration B's kernels (sharcCapacity 0: none).
     if(m_restirPtSharcConstants)
@@ -8147,28 +7684,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         return bits | (percent << 24);
     }();
     constants.diagnosticFlags = skipDistant | environmentFlags | rtperfFlags;
-    // M5.6 C7 reinvestigation: ENGINE_RESTIR_PT_DUPLICATION_RESPONSE="alpha;minCap;threshold" (with ..._DUPLICATION=apply).
-    static const std::array<float, 3> duplicationResponse = []
-    {
-        std::array<float, 3> values{};
-        const char* text = std::getenv("ENGINE_RESTIR_PT_DUPLICATION_RESPONSE");
-
-        if(text && *text)
-        {
-            std::stringstream stream(text);
-            std::string part;
-
-            for(std::size_t index = 0; index < values.size() && std::getline(stream, part, ';'); ++index)
-            {
-                values[index] = std::strtof(part.c_str(), nullptr);
-            }
-        }
-
-        return values;
-    }();
-    std::memcpy(constants.duplicationResponse, duplicationResponse.data(), sizeof(constants.duplicationResponse));
-    // M5.6 O0.1: debug view 3's buffer, as descriptor index + 1 (0: none).
-    constants.regirPadding[1] = debugPixels ? m_restirPtPass.GetDebugPixels().GetUAVDescriptorIndex() + 1u : 0u;
 
     constants.motionIndex = m_gBuffer.GetMotion().GetSRVIndex();
     // M5.4 C6: the current camera-relative view-projection and the raster identity (dual motion vectors).
@@ -8180,51 +7695,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     constants.cameraForward[1] = view.m[2][1];
     constants.cameraForward[2] = view.m[2][2];
 
-    // M5.5 temporal correctness, Stage 1 (ENGINE_RESTIR_PT_HISTORY_SCENE=1): shifts into the temporal domain trace the
-    // history scene, a TLAS of the committed frame's instances over this frame's BLASes (same geometry identity only).
-    // This recording's instances become the next frame's history scene when it commits.
-    if(m_restirPtSettings.historyScene && m_restirPtSettings.temporal && constants.historyValid != 0u)
-    {
-        const std::uint32_t historyScene = m_restirPtPass.PrepareHistoryScene(m_graphicsDevice.GetRayTracingDevice(),
-            m_commandContext.GetRayTracingCommandList(), frameIndex, m_resourceDescriptorHeap,
-            m_rayTracingScene.GetTLASGeometryIdentity(), m_rayTracingScene.GetBottomLevelPointers());
-
-        if(historyScene != 0xFFFFFFFFu)
-        {
-            constants.historySceneIndex = historyScene;
-            constants.flags |= 1u << 29;
-        }
-
-        // Diagnostics: one line when it first engages, and whenever it fails to while history is valid.
-        static bool historySceneLogged = false;
-
-        if(!historySceneLogged || historyScene == 0xFFFFFFFFu)
-        {
-            Log::Info(std::string("ReSTIR PT history scene: ") + (historyScene != 0xFFFFFFFFu ? "active" :
-                "unavailable this frame") + " (" + std::to_string(m_rayTracingScene.GetActiveInstances().size()) +
-                " instances).");
-            historySceneLogged = historySceneLogged || historyScene != 0xFFFFFFFFu;
-        }
-    }
-
-    m_restirPtPass.SetPendingScene(m_rayTracingScene.GetActiveInstances(), m_rayTracingScene.GetTLASGeometryIdentity(),
-        m_rayTracingScene.GetPlaceholderBottomLevel());
-
-    if(constants.historyValid != 0u)
-    {
-        constants.previousDepthIndex = previousGBuffer.depthIndex;
-        constants.previousSurfaceIndex = previousGBuffer.surfaceIndex;
-        constants.previousGeometricNormalIndex = previousGBuffer.geometricNormalIndex;
-        constants.previousMaterialIndex = previousGBuffer.materialIndex;
-        constants.previousCameraPosition[0] = previousGBuffer.camera.position.x;
-        constants.previousCameraPosition[1] = previousGBuffer.camera.position.y;
-        constants.previousCameraPosition[2] = previousGBuffer.camera.position.z;
-        constants.previousCameraForward[0] = previousGBuffer.camera.view.m[2][0];
-        constants.previousCameraForward[1] = previousGBuffer.camera.view.m[2][1];
-        constants.previousCameraForward[2] = previousGBuffer.camera.view.m[2][2];
-        std::memcpy(constants.previousInverseCameraRelativeViewProjection,
-            &previousGBuffer.camera.inverseCameraRelativeViewProjection, sizeof(float) * 16);
-    }
 
     if(m_restirPtTransforms.empty())
     {
@@ -8234,35 +7704,13 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     constants.reconnectionMinDistance = m_restirPtReconnectionMinDistance;
     constants.transformCount = static_cast<std::uint32_t>(m_restirPtTransforms.size());
 
-    // ECS phase 9 (9b-2): the geometry-change bits for the temporal pass (only while history is read; none otherwise).
+    // The geometry-change bits were read by temporal reuse only (retired on 2026-12-02): the binding gets a valid root SRV.
     D3D12_GPU_VIRTUAL_ADDRESS geometryChangesAddress = 0;
-    // Cost measurement only (harness): the bit test runs every frame, all bits clear.
-    if(m_restirPtGeometryBitsProbe && (!geometryThisFrame || m_restirPtGeometryChangedBits.empty()))
-    {
-        m_restirPtGeometryChangedBits.assign((m_restirPtTransforms.size() + 31) / 32, 0u);
-        m_restirPtGeometryFrame = m_gpuProfilerFrameSerial;
-    }
-
-    if(restirPtFrame.historyValid && m_restirPtGeometryFrame == m_gpuProfilerFrameSerial && !m_restirPtGeometryChangedBits.empty())
-    {
-        geometryChangesAddress = m_uploadBuffer.Allocate(m_restirPtGeometryChangedBits.data(),
-            m_restirPtGeometryChangedBits.size() * sizeof(std::uint32_t), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
-
-        if(geometryChangesAddress == 0)
-        {
-            Log::Error("ReSTIR PT: the geometry-change bits could not be allocated.");
-            m_restirPtPass.InvalidateHistory();
-            return;
-        }
-
-        constants.geometryChangedWords = static_cast<std::uint32_t>(m_restirPtGeometryChangedBits.size());
-    }
 
     // The initial-sampling split (RT perf rounds 7 and 11): in a layered tier, the same tier without the layered lobes runs first (once adopted).
     const ComputePipeline* splitFirst = nullptr;
 
-    if(m_restirPtSettings.rtperfSplit && !temporalPass && !m_restirPtSettings.temporal &&
-        m_restirPtPass.EnsureSplitList(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
+    if(m_restirPtSettings.rtperfSplit && m_restirPtPass.EnsureSplitList(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
     {
         m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
         const auto active = static_cast<std::uint32_t>(m_restirPtPass.GetActiveMaterialTier());
@@ -8282,23 +7730,12 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
 
     const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&constants, sizeof(constants),
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-    // M5.4 C5: the replay dispatch's constants (the same, selecting the list).
-    D3D12_GPU_VIRTUAL_ADDRESS replayAddress = 0;
-
-    if(replayCompaction && constants.replayListIndex != 0xFFFFFFFFu)
-    {
-        ReSTIRPTConstants replayConstants = constants;
-        replayConstants.replayPass = 1u;
-        replayAddress = m_uploadBuffer.Allocate(&replayConstants, sizeof(replayConstants),
-            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-    }
     const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(m_restirPtTransforms.data(),
         m_restirPtTransforms.size() * sizeof(ReSTIRPTInstanceTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
 
     if(address == 0 || transformsAddress == 0)
     {
         Log::Error("ReSTIR PT (configuration B): its constants or instance transforms could not be allocated.");
-        m_restirPtPass.InvalidateHistory();
         return;
     }
 
@@ -8313,153 +7750,11 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
     m_pathTraceReferencePass.ExecuteReSTIRPT(commandList, m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap,
         m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
-        m_restirPtPass.GetInitialPipeline(m_restirPtSettings, temporalPass), address, transformsAddress,
-        geometryChangesAddress, extract,
-        rawExtraction, spatial ? &m_restirPtPass.GetSpatialPairsPipeline(m_restirPtSettings) : nullptr,
-        spatial ? &m_restirPtPass.GetSpatialResamplePipeline() : nullptr,
-        temporalPass ? &m_restirPtPass.GetTemporalPassPipeline(m_restirPtSettings) : nullptr, replayAddress,
-        duplicationMap && constants.duplicationOutputIndex != 0xFFFFFFFFu ? &m_restirPtPass.GetDuplicationPipeline() : nullptr,
-        splitFirst);
+        m_restirPtPass.GetInitialPipeline(m_restirPtSettings, false), address, transformsAddress,
+        geometryChangesAddress, extract, rawExtraction, splitFirst);
     m_restirPtFrameLastFrame = true;
 }
 
-namespace
-{
-    // FNV-1a over raw bytes (M5.2 history signature hashes).
-    std::uint64_t HashBytes(std::uint64_t hash, const void* data, std::size_t bytes)
-    {
-        const auto* byte = static_cast<const unsigned char*>(data);
-
-        for(std::size_t index = 0; index < bytes; ++index)
-        {
-            hash = (hash ^ byte[index]) * 0x100000001B3ull;
-        }
-
-        return hash;
-    }
-
-    template <typename Value>
-    std::uint64_t HashValue(std::uint64_t hash, const Value& value)
-    {
-        return HashBytes(hash, &value, sizeof(Value));
-    }
-}
-
-// M5.2: what this frame's B reservoirs are computed against (ReSTIRPTHistorySignature). The lighting hash covers the sun,
-// every table light record, the environment's texture, conditional CDF and total weight (the sampling distribution) and
-// its calibrated identity; the settings hash the path-space settings. Read from this frame's accumulation key, which
-// PathTraceReference set before the B frame records.
-std::vector<std::array<float, 4>> Renderer::DetectReSTIRPTLightingDiscontinuities(const FrameLighting& frameLighting)
-{
-    if(!m_restirPtCommittedLighting)
-    {
-        m_restirPtPendingLighting = std::make_shared<FrameLighting>(frameLighting);
-        return {};
-    }
-
-    const FrameLighting& committed = *m_restirPtCommittedLighting;
-    const auto same = [](const Vector3& left, const Vector3& right)
-    {
-        return left.x == right.x && left.y == right.y && left.z == right.z;
-    };
-    // The same inputs as SHARC's test (ApplySharcLightingDiscontinuities): an unchanged frame keeps the committed copy.
-    const bool unchanged = same(committed.sun.direction, frameLighting.sun.direction) &&
-        committed.sun.intensity == frameLighting.sun.intensity && same(committed.sun.color, frameLighting.sun.color) &&
-        committed.table == frameLighting.table && committed.tableLightIDs == frameLighting.tableLightIDs;
-
-    if(unchanged)
-    {
-        m_restirPtPendingLighting = m_restirPtCommittedLighting;
-        return {};
-    }
-
-    m_restirPtPendingLighting = std::make_shared<FrameLighting>(frameLighting);
-    const LightingDiscontinuities changes = DetectLightingDiscontinuities(committed, frameLighting, 0.2f, 5.0f,
-        ReSTIRPTMaxDiscontinuityRegions);
-
-    if(changes.global)
-    {
-        ++m_restirPtLightingEpoch;
-        return {};
-    }
-
-    return changes.regions;
-}
-
-ReSTIRPTHistorySignature Renderer::MakeReSTIRPTHistorySignature(const PathTraceReferenceSettings& settings,
-    const FrameLighting& frameLighting) const
-{
-    ReSTIRPTHistorySignature signature;
-    signature.sceneResourceLifetime = m_sceneResourceLifetime;
-    // ECS phase 9 (9b-2): ray-traced geometry enters through the uncovered-geometry counter instead of the TLAS address and
-    // geometry identity: a change the regions and change bits cover (FinishReSTIRPTGeometryChanges) keeps history, any other
-    // advances the counter.
-    signature.topLevelAddress = 0;
-    signature.topLevelGeometry = m_restirPtUncoveredGeometry;
-    // Material indices are stable (the table is append-only and parameter snapshots keep its size), and every shift
-    // evaluates the current materials, so parameter edits keep history; only the table's size (its topology) counts.
-    signature.materialRevision = m_materialPublication.desired.size();
-    signature.width = m_sceneWidth;
-    signature.height = m_sceneHeight;
-
-    // Lights by structure, not value: a sample's light endpoint is rebuilt from its table index at shift time (with the
-    // current position, radiance and cone; rcRadiance holds 1 / p_1 of the sample's own frame), so moved or changed lights
-    // keep their samples, as ReSTIR DI keeps them through its light translation (PT.2B). Index identity needs the same
-    // lights in the same order (count, stable IDs, types). Sudden changes are handled by DetectReSTIRPTLightingDiscontinuities:
-    // global ones advance the epoch hashed here, local ones refuse temporal reuse inside their regions.
-    std::uint64_t lighting = 0xCBF29CE484222325ull;
-    lighting = HashValue(lighting, m_restirPtLightingEpoch);
-    lighting = HashValue(lighting, frameLighting.table.lightCount);
-
-    for(std::uint32_t light = 0; light < frameLighting.table.lightCount; ++light)
-    {
-        lighting = HashValue(lighting, frameLighting.table.lights[light].type);
-    }
-
-    for(const std::string& identity : frameLighting.tableLightIDs)
-    {
-        lighting = HashBytes(lighting, identity.data(), identity.size());
-        lighting = HashValue(lighting, static_cast<std::uint32_t>(identity.size()));
-    }
-
-    if(m_pathTraceAccumulationKey)
-    {
-        const PathTraceAccumulationKey& key = *m_pathTraceAccumulationKey;
-        lighting = HashValue(lighting, key.environmentTextureIndex);
-        lighting = HashValue(lighting, key.environmentConditionalCDFIndex);
-        lighting = HashValue(lighting, key.environmentTotalWeight);
-        lighting = HashValue(lighting, key.skyGeneration);
-    }
-
-    lighting = HashBytes(lighting, m_environmentIdentity.data(), m_environmentIdentity.size());
-    signature.lightingHash = lighting;
-
-    std::uint64_t path = 0xCBF29CE484222325ull;
-    path = HashValue(path, settings.samplesPerFrame);
-    path = HashValue(path, settings.maxPathDepth);
-    path = HashValue(path, settings.russianRouletteDepth);
-    path = HashValue(path, m_restirPtSettings.ris);
-    path = HashValue(path, m_restirPtSettings.reservoir);
-    path = HashValue(path, m_restirPtSettings.normalizationOneOverM);
-    path = HashValue(path, m_restirPtSettings.directOnly);
-    path = HashValue(path, m_restirPtSettings.indirectOnly);
-    path = HashValue(path, m_restirPtSettings.primaryCandidates);
-    path = HashValue(path, m_restirPtSettings.tileCount);
-    path = HashValue(path, m_restirPtSettings.tileSize);
-    path = HashValue(path, m_restirPtSettings.rouletteFromVertex);
-    path = HashValue(path, m_restirPtSettings.temporal);
-    path = HashValue(path, m_restirPtSettings.temporalConfidenceCap);
-    path = HashValue(path, m_restirPtSettings.spatial);
-    path = HashValue(path, m_restirPtSettings.spatialColourNoiseReduction);
-    path = HashValue(path, m_restirPtSettings.footprintCriteria);
-    path = HashValue(path, m_restirPtSettings.neeInverseProxy);
-    path = HashValue(path, m_restirPtSettings.dualMotion);
-    path = HashValue(path, static_cast<int>(m_restirPtSettings.duplication));
-    // Residual boiling §5d option 2: a direct-light reservoir holds a different class of sample.
-    path = HashValue(path, m_restirPtSettings.directReservoir);
-    signature.settingsHash = path;
-    return signature;
-}
 
 namespace
 {
@@ -8975,8 +8270,8 @@ bool Renderer::SubmitReSTIRPTTierPipelines(ReSTIRPTMaterialTier tier)
     auto prepared = std::make_shared<ReSTIRPTPreparedPipelines>();
     prepared->sharc = sharcAvailable;
     prepared->tier = tier;
-    // Startup work (4.2): a tier's temporal kernels only while temporal reuse is on (else on first use).
-    prepared->groups = ReSTIRPTPass::KernelGroupsFor(m_restirPtSettings) & ReSTIRPTKernelGroupTemporal;
+    // A tier's set has no kernel group (plain ReSTIR PT's temporal reuse was retired on 2026-12-02).
+    prepared->groups = 0u;
     const ReSTIRPTShaderSource shaderSource = GetReSTIRPTShaderSource();
     ID3D12Device* device = m_graphicsDevice.GetDevice();
     RayTracingPipelineRequest request{};
@@ -9314,7 +8609,7 @@ void Renderer::UpdateReSTIRPTKernelGroups()
         preparation.prepared.reset();
     }
 
-    // The base tier's groups, then the temporal kernels of the tier the getters return.
+    // The base tier's groups (material tiers have none since temporal reuse was retired).
     const std::uint32_t needed = ReSTIRPTPass::KernelGroupsFor(m_restirPtSettings);
     ReSTIRPTKernelGroupPreparation& base = m_restirPtKernelGroupPreparations[0];
     const std::uint32_t baseMissing = needed & ~m_restirPtPass.GetAdoptedBaseKernelGroups() & ~base.failedGroups;
@@ -9322,20 +8617,6 @@ void Renderer::UpdateReSTIRPTKernelGroups()
     if(baseMissing != 0u && !base.preparing && !SubmitReSTIRPTKernelGroups(ReSTIRPTMaterialTier::Base, baseMissing))
     {
         base.failedGroups |= baseMissing;
-    }
-
-    const ReSTIRPTMaterialTier tier = m_restirPtPass.GetActiveMaterialTier();
-
-    if(tier != ReSTIRPTMaterialTier::Base && (needed & ReSTIRPTKernelGroupTemporal) != 0u &&
-        !m_restirPtPass.HasTierTemporalKernels(tier))
-    {
-        ReSTIRPTKernelGroupPreparation& preparation = m_restirPtKernelGroupPreparations[static_cast<std::size_t>(tier)];
-
-        if(!preparation.preparing && (preparation.failedGroups & ReSTIRPTKernelGroupTemporal) == 0u &&
-            !SubmitReSTIRPTKernelGroups(tier, ReSTIRPTKernelGroupTemporal))
-        {
-            preparation.failedGroups |= ReSTIRPTKernelGroupTemporal;
-        }
     }
 }
 
@@ -9576,27 +8857,15 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
 
     rtxdiConstants.runtime = frame.runtimeParameters;
     rtxdiConstants.spatioTemporal = frame.spatioTemporalParameters;
-    // DIUPD temporary test switch: ENGINE_DIUPD_RTXDI_NOREUSE=1 skips temporal and spatial reuse (history never valid).
-    static const bool noReuse = []
-    {
-        const char* value = std::getenv("ENGINE_DIUPD_RTXDI_NOREUSE");
-        return value && std::string(value) == "1";
-    }();
     // ReSTIR DI estimator update (hybrid, 2026-12-01, Josh: "make no reuse hybrid's default"): hybrid frames use RTXDI's
     // initial sampling (RIS) only. Under Ray Reconstruction its temporal and spatial reuse measured no better than none on
     // NeonCity and about 28% worse on the colored ManyLight fixture (correlated input), and looked worse in Josh's pass.
-    const bool hybridFrame = m_restirPtFrameThisFrame && PathTraceReferencePass::HybridDirectRequested();
-    rtxdiConstants.historyValid = frame.historyValid && !noReuse && !hybridFrame ? 1u : 0u;
+    const bool hybridFrame = m_restirPtFrameThisFrame;
+    rtxdiConstants.historyValid = frame.historyValid && !hybridFrame && RtxdiResources::DIReservoirHistory ? 1u : 0u;
 
     // ReSTIR GI for the hybrid (step 2): the GI reservoirs, and whether last frame's may be reused (RTXDI's history
-    // decision, and the GI reuse passes recorded last frame). ENGINE_DIUPD_GI_NOREUSE=1 keeps step 1 (no reservoirs).
-    static const bool giNoReuse = []
-    {
-        const char* value = std::getenv("ENGINE_DIUPD_GI_NOREUSE");
-        return value && std::string(value) == "1";
-    }();
-
-    if(hybridFrame && PathTraceReferencePass::HybridGiRequested() && !giNoReuse)
+    // decision, and the GI reuse passes recorded last frame).
+    if(hybridFrame && PathTraceReferencePass::HybridGiRequested())
     {
         rtxdiConstants.giReservoirIndex = m_rtxdiResources.EnsureGIReservoirs(m_graphicsDevice.GetDevice());
         rtxdiConstants.giHistoryValid = rtxdiConstants.giReservoirIndex != UINT_MAX && frame.historyValid &&
@@ -9948,30 +9217,6 @@ SharcCache::Constants Renderer::MakeNvidiaSharcConstants(const Vector3& cameraPo
     return constants;
 }
 
-PathTraceRadianceCacheLibrary Renderer::SharcRenderLibrary(bool extract, bool splitReSTIRDI,
-    bool rawDiffuseHitDistance)
-{
-    const bool raw = extract && rawDiffuseHitDistance;
-
-    if(splitReSTIRDI)
-    {
-        if(raw)
-        {
-            return PathTraceRadianceCacheLibrary::RenderSplitIndirectExtractionRawDiffuseHitDistance;
-        }
-
-        return extract ? PathTraceRadianceCacheLibrary::RenderSplitIndirectExtraction :
-            PathTraceRadianceCacheLibrary::RenderSplitIndirect;
-    }
-
-    if(raw)
-    {
-        return PathTraceRadianceCacheLibrary::RenderExtractionRawDiffuseHitDistance;
-    }
-
-    return extract ? PathTraceRadianceCacheLibrary::RenderExtraction : PathTraceRadianceCacheLibrary::Render;
-}
-
 void Renderer::ApplySharcSettings(const SharcSettings& requested, bool rasterPrimary)
 {
     TransitionTiming::Scope er1Scope("ApplySharcSettings", 0.5);
@@ -10061,7 +9306,6 @@ void Renderer::ApplyCameraJitter(bool requested)
     m_pathTraceTemporalPass.InvalidateHistory();
     InvalidatePreviousGBufferHistory();
     m_rtxdiResources.InvalidateHistory();
-    m_restirPtPass.InvalidateHistory();
 }
 
 std::uint32_t Renderer::DlssJitterPhaseCount(unsigned int renderWidth, unsigned int renderHeight,
@@ -11155,7 +10399,7 @@ bool Renderer::RecordPathTraceReference(
         // EndGeometryPass already left the G-buffer readable; restating it keeps the raster primary's
         // reads independent of that ordering. The motion target's alpha is the material AO the opt-in
         // path-traced AO controls read (OpenPBR report §9.2).
-        if(primary == PathTracePrimary::Raster || primary == PathTracePrimary::RasterReSTIRDI)
+        if(primary == PathTracePrimary::RasterReSTIRDI)
         {
             m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
             m_gBuffer.GetMaterial().Transition(commandList, shaderReadState);
@@ -11165,16 +10409,14 @@ bool Renderer::RecordPathTraceReference(
             constants.gBufferMotionIndex = m_gBuffer.GetMotion().GetSRVIndex();
         }
 
-        // RTXPT.3: the per-sample direct radiance the ReSTIR DI passes exchange, sized for the configured samples
-        // per frame (every frame of a configuration records at most that many). Nothing is recorded without it.
-        // M5.1: a configuration B frame records the ReSTIR DI primary's targets but neither split pass.
+        // Path Tracing (the hybrid): a ReSTIR PT frame records the RTXDI direct pass (direct radiance only) before its
+        // kernels, which add it as x1's direct light. The direct radiance is sized for the configured samples per frame
+        // (every frame of a configuration records at most that many); nothing is recorded without it. The old ReSTIR DI
+        // estimator (its indirect pass and reuse) was retired on 2026-12-02.
         const bool restirPtFrame = m_restirPtFrameThisFrame && primary == PathTracePrimary::RasterReSTIRDI;
-        const bool splitReSTIRDI = primary == PathTracePrimary::RasterReSTIRDI && !restirPtFrame;
-        // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): a ReSTIR PT frame records the RTXDI
-        // direct pass (direct radiance only) before its kernels, which add it as x1's direct light.
-        const bool hybridDirect = restirPtFrame && PathTraceReferencePass::HybridDirectRequested();
+        const bool hybridDirect = restirPtFrame;
 
-        if(splitReSTIRDI || hybridDirect)
+        if(hybridDirect)
         {
             constants.splitDirectRadianceIndex = m_pathTraceReferencePass.EnsureSplitDirectRadiance(
                 m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, settings.samplesPerFrame,
@@ -11186,27 +10428,13 @@ bool Renderer::RecordPathTraceReference(
             }
 
             // ReSTIR GI for the hybrid (step 1): the GI samples the ReSTIR PT kernels write.
-            if(hybridDirect && PathTraceReferencePass::HybridGiRequested())
+            if(PathTraceReferencePass::HybridGiRequested())
             {
                 constants.hybridGiSampleIndex = m_pathTraceReferencePass.EnsureHybridGiSamples(m_graphicsDevice.GetDevice(),
                     m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
                     m_commandContext.GetCompletedFenceValue());
 
                 if(constants.hybridGiSampleIndex == UINT_MAX)
-                {
-                    return false;
-                }
-            }
-
-            // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record, in the PSR libraries'
-            // psrRecordIndex word (G-buffer PSR has no PSR.1 records).
-            if(splitReSTIRDI && m_psrGBufferConstantsAddress != 0 && PathTraceReferencePass::SplitDirectPassRequested())
-            {
-                constants.psrRecordIndex = m_pathTraceReferencePass.EnsurePsrResolveRecord(m_graphicsDevice.GetDevice(),
-                    m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
-                    m_commandContext.GetCompletedFenceValue());
-
-                if(constants.psrRecordIndex == UINT_MAX)
                 {
                     return false;
                 }
@@ -11219,26 +10447,15 @@ bool Renderer::RecordPathTraceReference(
         // NRD.RELAX.2B: whether this frame records the raw-distance extraction pipelines.
         bool rawExtraction = false;
 
-        if(m_pathTraceSignalExtraction &&
-            (primary == PathTracePrimary::Raster || primary == PathTracePrimary::RasterReSTIRDI))
+        if(m_pathTraceSignalExtraction && primary == PathTracePrimary::RasterReSTIRDI)
         {
             std::string extractionFailure;
 
-            // Startup work (4.1): a ReSTIR PT frame writes the extraction outputs from its own kernels; it needs them, not the
-            // extraction pipelines.
-            if(restirPtFrame && !hybridDirect)
-            {
-                extract = m_pathTraceReferencePass.EnsureSignalExtractionTargets(m_graphicsDevice.GetDevice(),
-                    m_resourceDescriptorHeap);
-                extractionFailure = extract ? "" : "The signal extraction outputs could not be allocated.";
-            }
-            else
-            {
-                extract = m_pathTraceReferencePass.EnsureSignalExtraction(m_graphicsDevice, m_shaderLibrary,
-                    m_resourceDescriptorHeap, primary, extractionFailure);
-            }
+            // The hybrid's direct pass records its extraction pipeline; its ReSTIR PT kernels write the rest of the outputs.
+            extract = m_pathTraceReferencePass.EnsureSignalExtraction(m_graphicsDevice, m_shaderLibrary,
+                m_resourceDescriptorHeap, primary, extractionFailure);
 
-            if(extract && (splitReSTIRDI || hybridDirect))
+            if(extract && hybridDirect)
             {
                 constants.splitDirectDiffuseIndex = m_pathTraceReferencePass.EnsureSplitDirectDiffuse(
                     m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, settings.samplesPerFrame,
@@ -11293,102 +10510,6 @@ bool Renderer::RecordPathTraceReference(
 
         m_pathTraceExtractedLastFrame = extract;
 
-        // PSR.1a (development toggle, default off): Raster Primary with the denoiser Off (no extraction) and SHARC off.
-        // Anything it cannot create leaves the frame on the production raster primary.
-        bool primarySurfaceReplacement = false;
-        D3D12_GPU_VIRTUAL_ADDRESS psrGuideConstantsAddress = 0;
-        D3D12_GPU_VIRTUAL_ADDRESS psrGuideTransformsAddress = 0;
-
-        // PSR.1a-P: a frame whose published materials cannot produce a pure-delta vertex 0 skips PSR entirely; it would
-        // replace no pixel, so the production raster primary renders the identical image with no record pass.
-        // Revisions restart with each scene-resource lifetime, so both identify the published table.
-        const std::pair<std::uint64_t, std::uint64_t> materialIdentity{m_sceneResourceLifetime,
-            m_pathTraceAccumulationKey->materialRevision};
-
-        if(m_primarySurfaceReplacementMaterials != materialIdentity)
-        {
-            m_primarySurfaceReplacementMaterials = materialIdentity;
-            m_primarySurfaceReplacementPossible = std::any_of(m_materialPublication.desired.begin(),
-                m_materialPublication.desired.end(), MaterialCanBeDeltaMirror);
-        }
-
-        // PSR.1 runs on the plain Raster Primary only (Stage 3 retired its ReSTIR DI pair, PSR.1c-A, with the DXR direct
-        // pass). PSR.2 lighting takes precedence and skips PSR.1's records.
-        if(settings.primarySurfaceReplacement && m_psrGBufferConstantsAddress == 0 && primary == PathTracePrimary::Raster &&
-            !extract && m_primarySurfaceReplacementPossible)
-        {
-            std::string replacementFailure;
-            const unsigned int recordIndex = m_pathTraceReferencePass.EnsurePrimarySurfaceReplacement(m_graphicsDevice,
-                m_shaderLibrary, m_resourceDescriptorHeap, replacementFailure);
-            primarySurfaceReplacement = recordIndex != UINT_MAX;
-
-            if(primarySurfaceReplacement)
-            {
-                constants.psrRecordIndex = recordIndex;
-                // Verification only: the PSR probe's UAV, in the PSR library's spare word.
-                constants.rawDiffuseHitDistancePadding = m_pathTraceReferencePass.PsrProbeUAVIndex();
-                m_primarySurfaceReplacementFailure.clear();
-            }
-
-            // PSR.1b: the guide pass, when requested and its pipeline and buffer exist; otherwise the record pass.
-            // Raster Primary only (PSR.1c-A records ReSTIR DI frames with the record pass).
-            if(primarySurfaceReplacement && primary == PathTracePrimary::Raster &&
-                settings.primarySurfaceReplacementGuides && !m_psrGuideTransforms.empty())
-            {
-                std::string guideFailure;
-                const unsigned int guideIndex = m_pathTraceReferencePass.EnsurePrimarySurfaceReplacementGuides(
-                    m_graphicsDevice, m_shaderLibrary, m_resourceDescriptorHeap, guideFailure);
-
-                if(guideIndex == UINT_MAX)
-                {
-                    if(guideFailure != m_primarySurfaceReplacementGuideFailure)
-                    {
-                        Log::Error("Primary surface replacement guides are unavailable: " + guideFailure);
-                        m_primarySurfaceReplacementGuideFailure = guideFailure;
-                    }
-                }
-                else
-                {
-                    m_primarySurfaceReplacementGuideFailure.clear();
-                    PreviousGBufferView previousGBuffer;
-                    PathTracePsrGuideConstants guideConstants{};
-                    guideConstants.viewProjection = cameraProjection * view;
-                    guideConstants.previousViewProjection = m_psrGuidePreviousViewProjection;
-
-                    for(int column = 0; column < 4; ++column)
-                    {
-                        guideConstants.viewDepthRow[column] = view.m[2][column];
-                        guideConstants.previousViewDepthRow[column] = m_psrGuidePreviousView.m[2][column];
-                    }
-
-                    guideConstants.guideIndex = guideIndex;
-                    // The raster previous camera and a valid path-traced history (reset with every scene, resize and
-                    // mode boundary) together describe the immediately previous frame.
-                    guideConstants.historyValid = m_psrGuidePreviousCameraValid && TryGetPreviousGBuffer(previousGBuffer) ?
-                        1u : 0u;
-                    guideConstants.transformCount = static_cast<std::uint32_t>(m_psrGuideTransforms.size());
-                    m_gBuffer.GetIdentity().Transition(commandList, shaderReadState);
-                    guideConstants.identityIndex = m_gBuffer.GetIdentity().GetSRVIndex();
-                    psrGuideConstantsAddress = m_uploadBuffer.Allocate(&guideConstants, sizeof(guideConstants),
-                        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-                    psrGuideTransformsAddress = m_uploadBuffer.Allocate(m_psrGuideTransforms.data(),
-                        m_psrGuideTransforms.size() * sizeof(PathTracePsrTransform), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-
-                    if(psrGuideConstantsAddress == 0 || psrGuideTransformsAddress == 0)
-                    {
-                        psrGuideConstantsAddress = 0;
-                        psrGuideTransformsAddress = 0;
-                    }
-                }
-            }
-            else if(replacementFailure != m_primarySurfaceReplacementFailure)
-            {
-                // Reported once per distinct reason, not every frame.
-                Log::Error("Primary surface replacement is unavailable: " + replacementFailure);
-                m_primarySurfaceReplacementFailure = replacementFailure;
-            }
-        }
-
         const D3D12_GPU_VIRTUAL_ADDRESS constantsAddress = m_uploadBuffer.Allocate(
             &constants, sizeof(PathTraceReferenceConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -11403,7 +10524,7 @@ bool Renderer::RecordPathTraceReference(
 
         // RTXPT.3: the ReSTIR DI variant's RTXDI constants and reservoir buffer.
         D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress = 0;
-        const bool usesRtxdi = primary == PathTracePrimary::RasterReSTIRDI && (!restirPtFrame || hybridDirect);
+        const bool usesRtxdi = hybridDirect;
 
         // Hybrid: the ReSTIR PT mode's activation creates no RTXDI resources (creation only, safe while recording).
         if(hybridDirect)
@@ -11411,25 +10532,10 @@ bool Renderer::RecordPathTraceReference(
             EnsureRtxdiResources();
         }
 
-        // DIUPD temporary diagnostic (hybrid noise): RTXDI's history decision on hybrid frames, about once a second.
-        const auto logHybridHistory = [&]()
-        {
-            static std::uint32_t hybridFrames = 0u;
-
-            if(hybridDirect && (hybridFrames++ % 60u) == 0u)
-            {
-                Log::Info("DIUPD hybrid RTXDI history decision " +
-                    std::to_string(static_cast<int>(m_rtxdiResources.LastHistoryDecision())) + " used " +
-                    std::to_string(m_rtxdiResources.LastFrameUsedHistory() ? 1 : 0));
-            }
-        };
-
         if(usesRtxdi && !PrepareRtxdiFrame(commandList, frameLighting, constants, view, rtxdiConstantsAddress))
         {
             return false;
         }
-
-        logHybridHistory();
 
         // The motion vectors are read by the ReSTIR DI variant's reprojection.
         if(usesRtxdi)
@@ -11437,14 +10543,13 @@ bool Renderer::RecordPathTraceReference(
             m_gBuffer.GetMotion().Transition(commandList, shaderReadState);
         }
 
-        // SHARC: the image renders with the reference library unless NVIDIA SHARC supplies a render binding below.
+        // NVIDIA SHARC: the cache this frame's ReSTIR PT kernels query (0 without it).
         D3D12_GPU_VIRTUAL_ADDRESS renderCacheAddress = 0;
-        PathTraceRadianceCacheLibrary renderCacheLibrary = PathTraceRadianceCacheLibrary::Render;
 
         // NVIDIA SHARC: [clear] -> update (sparse training) -> resolve -> the image querying the cache, all in this list and
         // ordered by UAV barriers, so the image reads this frame's resolve. PSR.2 frames use the PSR libraries, whose
         // replaced pixels train from their physical mirror and query two vertices past their replaced surface.
-        const bool nvidiaPrimary = primary == PathTracePrimary::Raster || primary == PathTracePrimary::RasterReSTIRDI;
+        const bool nvidiaPrimary = primary == PathTracePrimary::RasterReSTIRDI;
         std::optional<SharcCache::Constants> nvidiaSharcFrame;
 
         if(NvidiaSharcSelected() && m_sharcNvidia.HasResources() && nvidiaPrimary && m_sceneLightingEpoch.GetStatus().valid)
@@ -11475,22 +10580,10 @@ bool Renderer::RecordPathTraceReference(
                 }
             }
 
-            PathTraceRadianceCacheLibrary renderLibrary = SharcRenderLibrary(extract, splitReSTIRDI, rawExtraction);
-
-            if(m_psrLightingThisFrame)
-            {
-                renderLibrary = !extract ? PathTraceRadianceCacheLibrary::PsrRenderSplitIndirect : rawExtraction ?
-                    PathTraceRadianceCacheLibrary::PsrRenderSplitIndirectExtractionRawDiffuseHitDistance :
-                    PathTraceRadianceCacheLibrary::PsrRenderSplitIndirectExtraction;
-            }
-
-            const PathTraceRadianceCacheLibrary trainingLibrary = m_psrLightingThisFrame ?
-                PathTraceRadianceCacheLibrary::PsrTraining : PathTraceRadianceCacheLibrary::Training;
             std::string failure;
             // ReSTIR PT queries the cache from its own kernels: it needs the update library only.
             const bool pipelines = m_pathTraceReferencePass.EnsureRadianceCacheLearning(m_graphicsDevice, m_shaderLibrary,
-                failure, trainingLibrary) && (restirPtFrame ||
-                m_pathTraceReferencePass.EnsureRadianceCacheLearning(m_graphicsDevice, m_shaderLibrary, failure, renderLibrary));
+                failure, PathTraceRadianceCacheLibrary::Training);
             ApplySharcLightingDiscontinuities(frameLighting);
 
             // ECS phase 9 (9b-2): this frame's ray-traced geometry changes invalidate the cache inside their regions.
@@ -11518,9 +10611,7 @@ bool Renderer::RecordPathTraceReference(
                         GpuTimestampProfiler::Region::RadianceCacheTraining);
                     m_pathTraceReferencePass.ExecuteRadianceCacheTraining(m_commandContext.GetRayTracingCommandList(),
                         m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress,
-                        sharcAddress, sharcConstants.trainingTilesX * sharcConstants.trainingTilesY,
-                        m_psrLightingThisFrame ? m_psrGBufferConstantsAddress : 0,
-                        m_psrLightingThisFrame ? m_psrGBufferTransformsAddress : 0);
+                        sharcAddress, sharcConstants.trainingTilesX * sharcConstants.trainingTilesY);
                     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex,
                         GpuTimestampProfiler::Region::RadianceCacheTraining);
                     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex,
@@ -11535,7 +10626,6 @@ bool Renderer::RecordPathTraceReference(
                 }
 
                 renderCacheAddress = sharcAddress;
-                renderCacheLibrary = renderLibrary;
                 nvidiaSharcFrame = sharcConstants;
             }
         }
@@ -11553,8 +10643,7 @@ bool Renderer::RecordPathTraceReference(
             {
                 m_pathTraceReferencePass.ExecuteReSTIRDISplit(m_commandContext.GetRayTracingCommandList(),
                     m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress,
-                    sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight, rtxdiConstantsAddress, extract, 0,
-                    PathTraceRadianceCacheLibrary::RenderSplitIndirect, rawExtraction, 0, 0, true);
+                    sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight, rtxdiConstantsAddress, extract);
 
                 if(!m_pathTraceReferencePass.WroteSplitDirectRadiance())
                 {
@@ -11577,7 +10666,8 @@ bool Renderer::RecordPathTraceReference(
             if(hybridDirect && PathTraceReferencePass::HybridGiRequested() &&
                 !m_pathTraceReferencePass.ExecuteHybridGiShade(m_commandContext.GetRayTracingCommandList(),
                     m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
-                    m_sceneHeight, rtxdiConstantsAddress, extract, m_hybridGiReuseThisFrame))
+                    m_sceneHeight, rtxdiConstantsAddress, extract, m_hybridGiReuseThisFrame, m_gpuTimestampProfiler,
+                    frameIndex))
             {
                 static bool logged = false;
 
@@ -11588,27 +10678,13 @@ bool Renderer::RecordPathTraceReference(
                 }
             }
         }
-        else if(splitReSTIRDI)
-        {
-            m_pathTraceReferencePass.ExecuteReSTIRDISplit(m_commandContext.GetRayTracingCommandList(),
-                m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress,
-                sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight, rtxdiConstantsAddress, extract,
-                renderCacheAddress, renderCacheLibrary, rawExtraction, m_psrGBufferConstantsAddress,
-                m_psrGBufferTransformsAddress);
-            m_psrLightingLastFrame = m_pathTraceReferencePass.WrotePrimarySurfaceReplacementGBuffer();
-        }
         else
         {
             MarkDredStage(commandList, L"Path tracing: path tracer dispatch");
             referenceDispatched = m_pathTraceReferencePass.Execute(primary, m_commandContext.GetRayTracingCommandList(),
                 m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
-                m_sceneHeight, extract, renderCacheAddress, renderCacheLibrary, rawExtraction, primarySurfaceReplacement,
-                &m_gpuTimestampProfiler, frameIndex, psrGuideConstantsAddress, psrGuideTransformsAddress);
+                m_sceneHeight);
         }
-
-        m_primarySurfaceReplacementLastFrame = m_pathTraceReferencePass.WrotePrimarySurfaceReplacement();
-        m_primarySurfaceReplacementGuidesLastFrame = m_primarySurfaceReplacementLastFrame &&
-            m_pathTraceReferencePass.WrotePrimarySurfaceReplacementGuides();
 
         if(primary == PathTracePrimary::Camera && m_debugUI.ReferenceRayCountsEnabled())
         {
@@ -11702,16 +10778,7 @@ bool Renderer::RecordPathTraceReference(
             m_sharcNvidia.RecordStatisticsReadback(commandList, *nvidiaSharcFrame, frameIndex);
         }
 
-        m_sharcRenderedLastFrame = renderCacheAddress != 0 &&
-            (renderCacheLibrary == PathTraceRadianceCacheLibrary::Render ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::RenderExtraction ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::RenderSplitIndirect ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::RenderSplitIndirectExtraction ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::RenderExtractionRawDiffuseHitDistance ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::RenderSplitIndirectExtractionRawDiffuseHitDistance ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::PsrRenderSplitIndirect ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::PsrRenderSplitIndirectExtraction ||
-            renderCacheLibrary == PathTraceRadianceCacheLibrary::PsrRenderSplitIndirectExtractionRawDiffuseHitDistance);
+        m_sharcRenderedLastFrame = renderCacheAddress != 0;
 
         if(m_pathTraceSpatialRequested && m_pathTraceTemporalRanLastFrame)
         {
@@ -11868,19 +10935,6 @@ bool Renderer::RecordPathTraceTemporal(
 
     m_pathTraceTemporalKey = key;
 
-    // PSR.2 Stage 3B: the PSR variant on frames whose replaced pixels the path tracer lit. Its history holds those pixels
-    // without the mirror's throughput, which the production variant's does not, so a change between them restarts it.
-    const bool psrDenoise = m_psrLightingLastFrame && m_psrDenoiseConstantsAddress != 0 &&
-        m_pathTraceTemporalPass.EnsurePsrVariant(m_graphicsDevice, m_shaderLibrary) &&
-        m_pathTraceSpatialPass.EnsureAtrousPsrVariant(m_graphicsDevice, m_shaderLibrary);
-
-    if(psrDenoise != m_psrTemporalLastFrame)
-    {
-        m_pathTraceTemporalPass.InvalidateHistory();
-    }
-
-    m_psrTemporalLastFrame = psrDenoise;
-
     // Without the previous frame's surfaces no tap can be validated: this frame starts new history.
     PreviousGBufferView previous;
 
@@ -11960,8 +11014,7 @@ bool Renderer::RecordPathTraceTemporal(
         m_pathTraceExtendedFrames = 0;
     }
 
-    m_pathTraceTemporalPass.Execute(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, extended,
-        psrDenoise ? m_psrDenoiseConstantsAddress : 0, psrDenoise ? m_psrGBufferTransformsAddress : 0);
+    m_pathTraceTemporalPass.Execute(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, extended);
     return true;
 }
 
@@ -12019,21 +11072,12 @@ bool Renderer::RecordNrdPathTraceDiagnostic(
 
     const NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view,
         inverseViewProjection, cameraPosition);
-    // PSR.2 Stage 3B phase 4A: the bypass of a PSR frame round-trips its replaced pixels through the PSR variant.
-    bool psrFailed = false;
-    const NrdPathTracePreparePass::PsrBindings psr = PathTraceNrdPsrBindings(m_nrdPathTracePreparePass, psrFailed);
-
-    if(psrFailed)
-    {
-        return false;
-    }
-
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
 
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
-    m_nrdPathTracePreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdPathTracePreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
     return true;
 }
@@ -12057,17 +11101,8 @@ bool Renderer::RecordNrdRelaxPrepareDiagnostic(
     rawDiffuseHitDistance.Transition(commandList,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     constants.rawDiffuseHitDistanceIndex = rawDiffuseHitDistance.GetDescriptorIndex();
-    // PSR.2 Stage 3B phase 4B: the bypass of a PSR frame round-trips its replaced pixels through the PSR variant.
-    bool psrFailed = false;
-    const NrdPathTracePreparePass::PsrBindings psr = PathTraceNrdPsrBindings(m_nrdRelaxPreparePass, psrFailed);
-
-    if(psrFailed)
-    {
-        return false;
-    }
-
-    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
-    m_nrdRelaxPreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
+    m_nrdRelaxPreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
     return true;
 }
 
@@ -12250,23 +11285,12 @@ bool Renderer::BeginNrdHybridFrame(
         return false;
     }
 
-    // PSR.2 Stage 3B phase 4C: as REBLUR's (BeginPathTraceNrdFrame), the PSR variant on frames whose replaced pixels the
-    // path tracer lit; a frame that cannot create it falls back to the Engine stages.
-    bool psrFailed = false;
-    m_nrdHybridPsrThisFrame = PathTraceNrdPsrBindings(m_nrdHybridPreparePass, psrFailed).IsSet();
-
-    if(psrFailed)
-    {
-        ReportNrdHybridUnavailable("the PSR.2 hybrid pipelines could not be created");
-        return false;
-    }
 
     // RESTART sources as REBLUR's: the temporal key, a frame gap and a change between PSR and ordinary frames; the shared
     // invalidations clear the flag directly.
     const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
 
-    if(!m_nrdHybridKey || !SamePathTraceTemporalKey(*m_nrdHybridKey, key) || !m_nrdHybridExecutedLastFrame ||
-        m_nrdHybridPsrThisFrame != m_nrdHybridPsrLastFrame)
+    if(!m_nrdHybridKey || !SamePathTraceTemporalKey(*m_nrdHybridKey, key) || !m_nrdHybridExecutedLastFrame)
     {
         m_nrdHybridHistoryValid = false;
     }
@@ -12301,8 +11325,6 @@ bool Renderer::BeginNrdHybridFrame(
     nrd::RelaxSettings diffuseSettings = m_nrdRelaxSettingsOverride ? *m_nrdRelaxSettingsOverride :
         PathTraceRelaxSettings();
     nrd::ReblurSettings specularSettings = PathTraceNrdSettings();
-    ApplyNrdPsrMaterialSeparation(m_nrdHybridPsrThisFrame, diffuseSettings);
-    ApplyNrdPsrMaterialSeparation(m_nrdHybridPsrThisFrame, specularSettings);
 
     if(!m_nrdHybridDenoiser.SetCommonSettings(frameSettings) ||
         !m_nrdHybridDenoiser.SetDenoiserSettings(PathTraceHybridDiffuseIdentifier, diffuseSettings) ||
@@ -12354,13 +11376,8 @@ bool Renderer::RecordNrdHybrid(
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     constants.rawDiffuseHitDistanceIndex = rawDistance.GetDescriptorIndex();
 
-    // BeginNrdHybridFrame created the variant when this frame needs it, so this cannot fail.
-    bool psrFailed = false;
-    const NrdPathTracePreparePass::PsrBindings psr = m_nrdHybridPsrThisFrame ?
-        PathTraceNrdPsrBindings(m_nrdHybridPreparePass, psrFailed) : NrdPathTracePreparePass::PsrBindings{};
-
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridPrepare);
-    m_nrdHybridPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdHybridPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridPrepare);
 
     NrdDenoiser::Inputs inputs;
@@ -12405,7 +11422,7 @@ bool Renderer::RecordNrdHybrid(
         m_nrdHybridPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, constants,
             m_nrdHybridDenoiser.GetDiffuseOutput(PathTraceHybridDiffuseIdentifier),
             m_nrdHybridDenoiser.GetSpecularOutput(PathTraceHybridSpecularIdentifier), *presentation, m_sceneWidth,
-            m_sceneHeight, psr);
+            m_sceneHeight);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridResolve);
         m_debugUI.SetPathTraceNrdStatus("");
     }
@@ -12674,23 +11691,12 @@ bool Renderer::BeginNrdRelaxFrame(
         m_nrdRelaxResolvedTexture.GetResource()->SetName(L"NRD RELAX Resolved (diagnostic)");
     }
 
-    // PSR.2 Stage 3B phase 4B: as REBLUR's (BeginPathTraceNrdFrame), the PSR variant on frames whose replaced pixels the
-    // path tracer lit; a frame that cannot create it falls back to the Engine stages.
-    bool psrFailed = false;
-    m_nrdRelaxPsrThisFrame = PathTraceNrdPsrBindings(m_nrdRelaxPreparePass, psrFailed).IsSet();
-
-    if(psrFailed)
-    {
-        ReportNrdRelaxUnavailable("the PSR.2 RELAX pipelines could not be created");
-        return false;
-    }
 
     // RESTART sources as REBLUR's: the temporal key, a frame gap and a change between PSR and ordinary frames; the shared
     // invalidations clear the flag directly.
     const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
 
-    if(!m_nrdRelaxKey || !SamePathTraceTemporalKey(*m_nrdRelaxKey, key) || !m_nrdRelaxExecutedLastFrame ||
-        m_nrdRelaxPsrThisFrame != m_nrdRelaxPsrLastFrame)
+    if(!m_nrdRelaxKey || !SamePathTraceTemporalKey(*m_nrdRelaxKey, key) || !m_nrdRelaxExecutedLastFrame)
     {
         m_nrdRelaxHistoryValid = false;
     }
@@ -12753,7 +11759,6 @@ bool Renderer::BeginNrdRelaxFrame(
 
     m_nrdRelaxDenoiser.NewFrame();
     nrd::RelaxSettings relaxSettings = m_nrdRelaxSettingsOverride ? *m_nrdRelaxSettingsOverride : PathTraceRelaxSettings();
-    ApplyNrdPsrMaterialSeparation(m_nrdRelaxPsrThisFrame, relaxSettings);
 
     if(!m_nrdRelaxDenoiser.SetCommonSettings(frameSettings) ||
         !m_nrdRelaxDenoiser.SetDenoiserSettings(PathTraceRelaxIdentifier, relaxSettings))
@@ -12785,13 +11790,8 @@ bool Renderer::RecordNrdRelax(
     rawDiffuseHitDistance.Transition(commandList,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     relaxConstants.rawDiffuseHitDistanceIndex = rawDiffuseHitDistance.GetDescriptorIndex();
-    // BeginNrdRelaxFrame created the variant when this frame needs it, so this cannot fail.
-    bool psrFailed = false;
-    const NrdPathTracePreparePass::PsrBindings psr = m_nrdRelaxPsrThisFrame ?
-        PathTraceNrdPsrBindings(m_nrdRelaxPreparePass, psrFailed) : NrdPathTracePreparePass::PsrBindings{};
-
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxPrepare);
-    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, relaxConstants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, relaxConstants, m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxPrepare);
 
     NrdDenoiser::Inputs inputs;
@@ -12933,7 +11933,7 @@ bool Renderer::RecordNrdRelax(
             }
 
             m_nrdRelaxPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, presentConstants, diffuseOutput,
-                specularOutput, *presentation, m_sceneWidth, m_sceneHeight, psr);
+                specularOutput, *presentation, m_sceneWidth, m_sceneHeight);
         }
     }
 
@@ -12943,7 +11943,7 @@ bool Renderer::RecordNrdRelax(
         NrdPathTracePrepareConstants diagnosticConstants = relaxConstants;
         diagnosticConstants.relaxDiagnosticResolve = 1;
         m_nrdRelaxPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, diagnosticConstants, diffuseOutput,
-            specularOutput, m_nrdRelaxResolvedTexture, m_sceneWidth, m_sceneHeight, psr);
+            specularOutput, m_nrdRelaxResolvedTexture, m_sceneWidth, m_sceneHeight);
     }
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxResolve);
@@ -13117,23 +12117,12 @@ bool Renderer::BeginPathTraceNrdFrame(
         }
     }
 
-    // PSR.2 Stage 3B phase 4A: a frame whose replaced pixels the path tracer lit runs the PSR variant. Without it those
-    // pixels would be presented as background, so a frame that cannot create it falls back to the Engine stages.
-    bool psrFailed = false;
-    m_nrdPathTracePsrThisFrame = PathTraceNrdPsrBindings(m_nrdPathTracePreparePass, psrFailed).IsSet();
-
-    if(psrFailed)
-    {
-        ReportPathTraceNrdUnavailable("the PSR.2 NRD pipelines could not be created");
-        return false;
-    }
 
     // RESTART sources checked here: the temporal key (as the Engine temporal pass), a frame gap, and (PSR.2) a change
     // between PSR and ordinary frames.
     const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
 
-    if(!m_nrdPathTraceKey || !SamePathTraceTemporalKey(*m_nrdPathTraceKey, key) || !m_nrdPathTraceExecutedLastFrame ||
-        m_nrdPathTracePsrThisFrame != m_nrdPathTracePsrLastFrame)
+    if(!m_nrdPathTraceKey || !SamePathTraceTemporalKey(*m_nrdPathTraceKey, key) || !m_nrdPathTraceExecutedLastFrame)
     {
         m_nrdPathTraceHistoryValid = false;
     }
@@ -13168,7 +12157,6 @@ bool Renderer::BeginPathTraceNrdFrame(
     nrd::ReblurSettings reblurSettings = m_nrdPathTraceSettingsOverride ? *m_nrdPathTraceSettingsOverride :
         PathTraceNrdSettings();
 
-    ApplyNrdPsrMaterialSeparation(m_nrdPathTracePsrThisFrame, reblurSettings);
 
     if(!m_nrdPathTraceDenoiser.SetCommonSettings(frameSettings) ||
         !m_nrdPathTraceDenoiser.SetDenoiserSettings(PathTraceNrdIdentifier, reblurSettings))
@@ -13195,13 +12183,8 @@ void Renderer::RecordPathTraceNrd(
 {
     const NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view,
         inverseViewProjection, cameraPosition);
-    // BeginPathTraceNrdFrame created the variant when this frame needs it, so this cannot fail.
-    bool psrFailed = false;
-    const NrdPathTracePreparePass::PsrBindings psr = m_nrdPathTracePsrThisFrame ?
-        PathTraceNrdPsrBindings(m_nrdPathTracePreparePass, psrFailed) : NrdPathTracePreparePass::PsrBindings{};
-
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight, psr);
+    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
 
     NrdDenoiser::Inputs inputs;
@@ -13226,7 +12209,7 @@ void Renderer::RecordPathTraceNrd(
     m_nrdPathTracePreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, resolveConstants,
         m_nrdPathTraceDenoiser.GetDiffuseOutput(PathTraceNrdIdentifier),
         m_nrdPathTraceDenoiser.GetSpecularOutput(PathTraceNrdIdentifier), m_pathTraceReferencePass.GetOutputTexture(),
-        m_sceneWidth, m_sceneHeight, psr);
+        m_sceneWidth, m_sceneHeight);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
 
     m_nrdPathTraceDispatchedThisFrame = true;
@@ -13308,8 +12291,7 @@ void Renderer::RecordPathTraceSpatial(ID3D12GraphicsCommandList* commandList, co
     if(atrous)
     {
         m_pathTraceSpatialPass.ExecuteAtrous(commandList, m_uploadBuffer, constants, iterations, m_sceneWidth,
-            m_sceneHeight, m_psrTemporalLastFrame ? m_psrDenoiseConstantsAddress : 0,
-            m_psrTemporalLastFrame ? m_psrGBufferTransformsAddress : 0);
+            m_sceneHeight);
         m_pathTraceSpatialIterationsLastFrame = iterations;
         return;
     }
@@ -13761,19 +12743,6 @@ Renderer::FrameRenderResult Renderer::Render(
         withheldOptions->airVisualization.reset();
     }
 
-    // M4.3 harness (test only): the Raster Primary mode without ReSTIR DI (every table light shaded with its own shadow ray at
-    // the first vertex) in place of a requested ReSTIR DI frame, the exhaustive direct-light reference.
-    if(m_rasterPrimaryInsteadOfReSTIRForTesting &&
-        requestedOptions.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI)
-    {
-        if(!withheldOptions)
-        {
-            withheldOptions = requestedOptions;
-        }
-
-        withheldOptions->lightingMode = RendererLightingMode::PathTracedRasterPrimary;
-    }
-
     const RendererOptions& options = withheldOptions ? *withheldOptions : requestedOptions;
     // M0c.5 Stage 5.5: a finished NGX initialization is adopted here, between frames, without waiting.
     PollDlssBackend();
@@ -13887,7 +12856,6 @@ Renderer::FrameRenderResult Renderer::Render(
         m_pathTracePendingSamples = 0;
         InvalidatePreviousGBufferHistory();
         m_rtxdiResources.InvalidateHistory();
-        m_restirPtPass.InvalidateHistory();
 
         if(m_injectedFrameFailureForTesting)
         {
@@ -14466,18 +13434,12 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
                 }
             }
 
-            if(weightsChanged && m_restirPtSettings.temporal)
-            {
-                ++m_restirPtLightingEpoch;
-            }
-
-            if(weightsChanged)
+                    if(weightsChanged)
             {
                 Log::Info("Light sampling camera weighting: " + std::to_string(cameraUpdate.farLights) + " of " +
                     std::to_string(data->incremental.globalMembers.size()) + " global lights far, " +
                     std::to_string(cameraUpdate.changedLights) + " reclassified, " +
-                    std::to_string(cameraUpdate.milliseconds) + " ms" +
-                    (m_restirPtSettings.temporal ? " (ReSTIR PT history dropped)." : "."));
+                    std::to_string(cameraUpdate.milliseconds) + " ms.");
             }
         }
     }
@@ -14927,8 +13889,7 @@ bool Renderer::RecordRenderFrame(
     ID3D12GraphicsCommandList* commandList = m_commandContext.GetCommandList();
     // SHARC.4C: before the material table and the scene-lighting latch, whose inputs include the cache identity.
     // SHARC and the denoiser option cover both raster-primary path-traced modes (SHARC.5B adds ReSTIR DI).
-    const bool rasterPrimaryMode = options.lightingMode == RendererLightingMode::PathTracedRasterPrimary ||
-        IsRasterPrimaryReSTIRMode(options.lightingMode);
+    const bool rasterPrimaryMode = IsRasterPrimaryReSTIRMode(options.lightingMode);
     // ER.1 Phase 2: the requested denoiser and SHARC become effective only once their DXR libraries are prepared.
     const PathTraceDenoiserMode denoiser = GateDenoiserRequest(options.lightingMode,
         rasterPrimaryMode ? options.pathTraceDenoiserMode : PathTraceDenoiserMode::Off);
@@ -15275,40 +14236,16 @@ bool Renderer::RecordRenderFrame(
     const auto evaluateLightingMode = [&](RendererLightingMode mode, PathTracePrimary& primary, std::string& failure)
     {
         const bool referenceRequested = mode == RendererLightingMode::PathTracedReference;
-        const bool rasterPrimaryRequested = mode == RendererLightingMode::PathTracedRasterPrimary;
-        const bool restirDIRequested = mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI;
-        // M5.1: ReSTIR PT Enhanced (configuration B) records the ReSTIR DI mode's primary without RTXDI.
+        // Path Tracing (the hybrid) records the raster primary with the RTXDI direct pass and the ReSTIR PT kernels. The old
+        // raster-primary modes were retired on 2026-12-02 (their requests are redirected to it before this point).
         const bool restirPTRequested = mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
-
-        if(rasterPrimaryRequested)
-        {
-            EvaluatePathTraceRasterPrimary();
-        }
-
-        if(restirDIRequested)
-        {
-            EvaluatePathTraceReSTIRDI();
-        }
 
         if(restirPTRequested)
         {
             EvaluatePathTraceReSTIRPT();
         }
 
-        const bool rasterPrimaryAvailable =
-            m_rasterPrimaryStatus.rasterPrimary.availability == PathTraceRasterPrimaryAvailability::Available;
-        const bool restirDIAvailable =
-            GetReSTIRDIAvailability(m_rasterPrimaryStatus).availability == PathTraceRasterPrimaryAvailability::Available;
-        primary = m_pathTraceReferencePrimary;
-
-        if(rasterPrimaryRequested)
-        {
-            primary = PathTracePrimary::Raster;
-        }
-        else if(restirDIRequested || restirPTRequested)
-        {
-            primary = PathTracePrimary::RasterReSTIRDI;
-        }
+        primary = restirPTRequested ? PathTracePrimary::RasterReSTIRDI : m_pathTraceReferencePrimary;
 
         std::string referenceFailure;
         const auto referenceRunnable = [&]()
@@ -15318,8 +14255,7 @@ bool Renderer::RecordRenderFrame(
                     referenceFailure);
         };
         bool runnable = pathTraceSettingsValid &&
-            ((referenceRequested && referenceRunnable()) || (rasterPrimaryRequested && rasterPrimaryAvailable) ||
-            (restirDIRequested && restirDIAvailable) ||
+            ((referenceRequested && referenceRunnable()) ||
             (restirPTRequested && m_restirPtAvailability.availability == PathTraceRasterPrimaryAvailability::Available));
 
         // M3.5: a path-traced mode whose estimated exhaustive light work could approach the GPU timeout is not runnable this
@@ -15349,17 +14285,13 @@ bool Renderer::RecordRenderFrame(
             failure = !m_pathTraceStatus.unavailableReason.empty() ? m_pathTraceStatus.unavailableReason :
                 referenceFailure;
         }
-        else if(rasterPrimaryRequested)
-        {
-            failure = m_rasterPrimaryStatus.rasterPrimary.reason;
-        }
         else if(restirPTRequested)
         {
             failure = m_restirPtAvailability.reason;
         }
         else
         {
-            failure = GetReSTIRDIAvailability(m_rasterPrimaryStatus).reason;
+            failure = "The lighting mode was retired.";
         }
 
         return runnable;
@@ -15401,17 +14333,9 @@ bool Renderer::RecordRenderFrame(
             status = failed;
         };
 
-        if(options.lightingMode == RendererLightingMode::PathTracedRasterPrimary)
+        if(options.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
         {
-            publish(m_rasterPrimaryStatus.rasterPrimary, "Raster-primary (verification)");
-        }
-        else if(options.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRDI)
-        {
-            publish(m_rasterPrimaryStatus.restirDI, "Path Tracing (raster-primary ReSTIR DI)");
-        }
-        else if(options.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
-        {
-            publish(m_restirPtAvailability, "Path Tracing (ReSTIR PT Enhanced, experimental)");
+            publish(m_restirPtAvailability, "Path Tracing");
         }
     }
 
@@ -15456,10 +14380,6 @@ bool Renderer::RecordRenderFrame(
     // lighting from ReSTIRPTPass in place of RTXDI and the split passes; no PSR and no SHARC.
     m_restirPtFrameThisFrame = runPathTrace && recordedMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
 
-    if(!m_restirPtFrameThisFrame)
-    {
-        m_restirPtPass.InvalidateHistory();
-    }
 
     // M0c.1/M0c.2: before anything in this recording reads a Legacy pass (constants below, then the Legacy branch), a
     // Legacy recording makes the set resident at the render extent and marks it used; any other recording may retire it.
@@ -15529,8 +14449,6 @@ bool Renderer::RecordRenderFrame(
     m_nrdConfidenceDispatchedThisFrame = false;
     m_previousGBufferAvailableThisFrame = false;
     m_rtxdiResources.AbandonFrame();
-    m_restirPtPass.AbandonFrame();
-    m_restirPtPendingLighting.reset();
 
     const bool pathTracePrimaryChanged = runPathTrace && m_previousGBufferPrimary &&
         *m_previousGBufferPrimary != pathTracePrimary;
@@ -15539,7 +14457,6 @@ bool Renderer::RecordRenderFrame(
     {
         InvalidatePreviousGBufferHistory();
         m_rtxdiResources.InvalidateHistory();
-        m_restirPtPass.InvalidateHistory();
     }
 
     if(runPathTrace)
@@ -15555,7 +14472,7 @@ bool Renderer::RecordRenderFrame(
     // UPSCALING.2B: the unjittered matrices above identify the camera (accumulation key, motion vectors, overlays,
     // previous-frame state); the render matrices rasterize the G-buffer and reconstruct positions from it.
     const bool jitterApplies = runPathTrace &&
-        (pathTracePrimary == PathTracePrimary::Raster || pathTracePrimary == PathTracePrimary::RasterReSTIRDI);
+        pathTracePrimary == PathTracePrimary::RasterReSTIRDI;
     // UPSCALING.3C: DLSS mode jitters and uses the DLSS phase policy. UPSCALING.3C.4: only while DLSS can evaluate
     // (available, and its feature not failed for these extents); otherwise the frame is the plain diagnostic resolve,
     // unjittered unless the experimental jitter option asks for it.
@@ -15648,197 +14565,20 @@ bool Renderer::RecordRenderFrame(
     const Matrix4 renderViewProjection = m_cameraJitterStatus.active ? renderProjection * currentView :
         currentViewProjection;
 
-    // PSR.1b: the guide pass's history, read before this frame replaces it. A transform is valid for every render object
-    // with a mesh; an unchanged object gets the exact identity, so a static mirror is recognized without rounding.
-    m_psrGuidePreviousView = m_previousView;
-    m_psrGuidePreviousViewProjection = m_previousViewProjection;
-    m_psrGuidePreviousCameraValid = m_hasPreviousViewProjection;
-    m_psrGuideTransforms.clear();
-
-    if(options.pathTraceReference.primarySurfaceReplacement && options.pathTraceReference.primarySurfaceReplacementGuides)
-    {
-        const RenderSlotView slots(scene);
-        m_psrGuideTransforms.resize(slots.Count());
-
-        for(std::size_t index = 0; index < slots.Count(); ++index)
-        {
-            const PresentationTransform presentation = slots.GetPresentationTransform(index);
-            PathTracePsrTransform& transform = m_psrGuideTransforms[index];
-            transform.valid = slots.GetMesh(index) ? 1u : 0u;
-            const bool unchanged = std::memcmp(presentation.currentModel.m, presentation.previousModel.m,
-                sizeof(presentation.currentModel.m)) == 0;
-            const Matrix4 currentToPrevious = unchanged ? Matrix4::Identity() :
-                presentation.previousModel * presentation.currentModel.Inverse();
-
-            for(int row = 0; row < 3; ++row)
-            {
-                for(int column = 0; column < 4; ++column)
-                {
-                    transform.rows[row][column] = currentToPrevious.m[row][column];
-                }
-            }
-        }
-    }
-
     CameraConstants cameraConstants = BuildFrameCameraConstants(
         currentView, currentViewProjection, m_previousView, m_previousViewProjection, m_hasPreviousViewProjection);
     cameraConstants.unjitteredViewProjection = currentViewProjection;
     cameraConstants.viewProjection = renderViewProjection;
 
-    // PSR.2 Stage 1 (development prototype): eligibility marking and in-place replacement on Path Tracing (ReSTIR DI)
-    // frames only, with the path tracer's camera. PathTracePsrEligible's maxPathDepth > 0 is checked here.
-    const bool psrRequested = runPathTrace && pathTracePrimary == PathTracePrimary::RasterReSTIRDI &&
-        !m_restirPtFrameThisFrame && options.pathTraceReference.primarySurfaceReplacementInPlace &&
-        options.pathTraceReference.maxPathDepth > 0u;
-    // PSR.2 Stage 3A: only the PSR.2 lighting pair lights replaced pixels, and it needs the denoiser Off (no extraction),
-    // a path that reaches the reflected surface (vertex 1). SHARC remains excluded outside the development-only
-    // infrastructure harness, which prepares the combined set before replacement. Without a diagnostic view the
-    // replacement runs only when it does; otherwise the mirror's G-buffer stays and the production path renders it.
-    m_psrLightingThisFrame = false;
-    m_psrGBufferConstantsAddress = 0;
+    // PSR: guide-only on ReSTIR PT frames with RR (below). PSR's mirror lighting (PSR.2 lighting pair, its SHARC libraries and
+    // denoiser variants) ran on the old ReSTIR DI frames only and was retired with them on 2026-12-02.
     m_psrGBufferTransformsAddress = 0;
     m_psrDenoiseConstantsAddress = 0;
-    m_psrLightingLastFrame = false;
     m_psrGuideOnlyThisFrame = false;
     m_psrGuideOnlyLastFrame = false;
     std::string psrLightingUnavailable;
-    // Prepare a complete chain/lighting/extraction/cache set without touching the currently bound slots.
-    // A compatible last active chain may continue; otherwise the ordinary path renders while preparation runs.
-    std::uint32_t requestedChain = options.pathTraceReference.primarySurfaceReplacementChain >= 2u &&
+    m_psrChainThisFrame = options.pathTraceReference.primarySurfaceReplacementChain >= 2u &&
         options.pathTraceReference.maxPathDepth >= 3u ? 2u : 1u;
-    m_psrChainThisFrame = requestedChain;
-    bool psrPrepared = false;
-    std::string psrPreparation;
-    if(psrRequested)
-    {
-        const std::uint64_t resultsTakenBefore = GetDxrResultsTaken();
-        const auto auxiliary = PreparePsrAuxiliary();
-        RecordDxrPreparation(auxiliary, true, GetDxrResultsTaken() != resultsTakenBefore);
-        if(auxiliary.state == ShaderLibraryPreparationState::Ready && requestedChain == 2u &&
-            !m_psrInPlaceReplacePass.IsChainAvailable())
-        {
-            requestedChain = 1u;
-            psrPreparation = "two-bounce replacement pipeline unavailable; using single-bounce";
-        }
-        PathTraceLibraryNeeds needs{};
-        needs.primary = PathTracePrimary::RasterReSTIRDI;
-        needs.psrChain = requestedChain;
-        needs.extraction = m_pathTraceSignalExtraction;
-        needs.rawDiffuseHitDistance = needs.extraction && (m_nrdHybridDispatchDiagnostic || m_nrdRelaxPrepareDiagnostic ||
-            m_nrdRelaxDispatchDiagnostic || m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax ||
-            m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid);
-        needs.radianceCache = m_sharcSettings.enabled;
-        needs.radianceCacheImplementation = m_pathTraceReferencePass.GetRadianceCacheImplementation();
-        const auto lighting = PrepareDxrLibraries(needs);
-        psrPrepared = auxiliary.state == ShaderLibraryPreparationState::Ready &&
-            lighting.state == ShaderLibraryPreparationState::Ready;
-        m_psrChainThisFrame = requestedChain;
-        if(!psrPrepared)
-        {
-            psrPreparation = auxiliary.state == ShaderLibraryPreparationState::Failed ? auxiliary.diagnostic :
-                lighting.state == ShaderLibraryPreparationState::Failed ? lighting.diagnostic :
-                "requested PSR pipelines preparing in the background";
-            if(m_psrActiveChain != 0 && m_psrActiveChain != requestedChain &&
-                (m_psrActiveChain == 1u || options.pathTraceReference.maxPathDepth >= 3u) &&
-                auxiliary.state == ShaderLibraryPreparationState::Ready)
-            {
-                needs.psrChain = m_psrActiveChain;
-                psrPrepared = PrepareDxrLibraries(needs).state == ShaderLibraryPreparationState::Ready;
-                if(psrPrepared) m_psrChainThisFrame = m_psrActiveChain;
-            }
-        }
-        if(psrPrepared && m_pathTraceReferencePass.GetPrimarySurfaceReplacementChain() != m_psrChainThisFrame)
-        {
-            // Old pipeline objects remain retained through GPU-confirmed shutdown, including every visibility twin.
-            // Switching slots therefore requires no queue drain.
-            m_pathTraceReferencePass.SetPrimarySurfaceReplacementChain(m_psrChainThisFrame);
-        }
-    }
-
-    if(psrRequested && !psrPrepared)
-    {
-        psrLightingUnavailable = psrPreparation;
-    }
-    else if(psrRequested)
-    {
-        std::string failure;
-
-        // PSR.2 Stage 3B: the denoisers that filter replaced pixels as their effective primary. A frame may extract
-        // without one (diagnostics); its extraction pair must then exist, with raw distances when the frame records them.
-        const bool psrExtraction = m_pathTraceSignalExtraction;
-        const bool psrRawExtraction = psrExtraction && (m_nrdHybridDispatchDiagnostic || m_nrdRelaxPrepareDiagnostic ||
-            m_nrdRelaxDispatchDiagnostic || m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax ||
-            m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid);
-
-        if(!PsrLightingSupportsDenoiser(m_pathTraceDenoiserMode))
-        {
-            psrLightingUnavailable = "requires a supported path-tracing denoiser";
-        }
-        else if(m_sharcSettings.enabled)
-        {
-            // PSR.2 + SHARC: replaced pixels trace physical B through the combined libraries, ordinary pixels keep
-            // SHARC. Every pipeline and resource is prepared before replacement; otherwise PSR lighting waits.
-            if(
-#ifndef NDEBUG
-                !m_psrSharcPreparationFailureForTesting &&
-#endif
-                m_sharcSettings.enabled && options.pathTraceReference.maxPathDepth >= 2u && m_sharcNvidia.HasResources() &&
-                [&]()
-                {
-                    const auto submitted = m_commandContext.GetLastSubmissionFenceValue();
-                    const auto completed = m_commandContext.GetCompletedFenceValue();
-                    bool ready = m_pathTraceReferencePass.EnsureSplitDirectRadiance(m_graphicsDevice.GetDevice(),
-                        m_resourceDescriptorHeap, options.pathTraceReference.samplesPerFrame, submitted, completed) != UINT_MAX;
-                    if(ready && psrExtraction)
-                    {
-                        ready = m_pathTraceReferencePass.EnsureSignalExtraction(m_graphicsDevice, m_shaderLibrary,
-                            m_resourceDescriptorHeap, PathTracePrimary::RasterReSTIRDI, failure, psrRawExtraction) &&
-                            m_pathTraceReferencePass.EnsureSplitDirectDiffuse(m_graphicsDevice.GetDevice(),
-                                m_resourceDescriptorHeap, options.pathTraceReference.samplesPerFrame, submitted, completed) != UINT_MAX;
-                    }
-                    if(ready && psrRawExtraction)
-                        ready = m_pathTraceReferencePass.EnsureRawDiffuseHitDistanceTexture(m_graphicsDevice.GetDevice(),
-                            m_resourceDescriptorHeap) != nullptr;
-                    if(!ready && failure.empty()) failure = "PSR + SHARC downstream resources are unavailable.";
-                    return ready;
-                }() &&
-                m_pathTraceReferencePass.EnsurePsrSharcInfrastructure(m_graphicsDevice, m_shaderLibrary,
-                    psrExtraction, psrRawExtraction, failure))
-                m_psrLightingThisFrame = true;
-            else
-                psrLightingUnavailable = options.pathTraceReference.maxPathDepth < 2u ? "requires PT max path depth 2 or more" :
-                    !failure.empty() ? failure :
-                    // PS.5F: a failed cache is sticky, so PSR's combined path will not become ready; say why.
-                    m_sharcNvidiaFailed ?
-                    "PSR with SHARC needs the SHARC cache, which could not be created" :
-                    "PSR + SHARC pipelines are not ready";
-        }
-        else if(options.pathTraceReference.maxPathDepth < 2u)
-        {
-            psrLightingUnavailable = "requires PT max path depth 2 or more";
-        }
-        else if(!m_pathTraceReferencePass.EnsurePrimarySurfaceReplacementGBuffer(m_graphicsDevice, m_shaderLibrary,
-            failure) || !m_pathTraceReferencePass.IsPrimarySurfaceReplacementGBufferReady())
-        {
-            psrLightingUnavailable = !failure.empty() ? failure :
-                m_pathTraceReferencePass.ArePrimarySurfaceReplacementGBufferPipelinesCreated() ?
-                "the RayQuery visibility variants of its lighting pipelines are unavailable" :
-                "lighting pipelines are not ready";
-        }
-        else if(psrExtraction && (!m_pathTraceReferencePass.EnsurePrimarySurfaceReplacementGBufferExtraction(
-            m_graphicsDevice, m_shaderLibrary, false, failure) || (psrRawExtraction &&
-            !m_pathTraceReferencePass.EnsurePrimarySurfaceReplacementGBufferExtraction(m_graphicsDevice, m_shaderLibrary,
-            true, failure)) || !m_pathTraceReferencePass.IsPrimarySurfaceReplacementGBufferExtractionReady(psrRawExtraction)))
-        {
-            psrLightingUnavailable = failure.empty() ? "extraction pipelines are not ready" : failure;
-        }
-        else
-        {
-            m_psrLightingThisFrame = true;
-        }
-    }
-
-    if(m_psrLightingThisFrame && !psrPreparation.empty()) psrLightingUnavailable = psrPreparation;
     // M5.5: guide-only PSR on ReSTIR PT frames with RR. Only the replacement pipeline is needed (no ReSTIR DI lighting
     // libraries): B lights the real mirror primary; the replacement runs after lighting, for RR's guides only.
     const bool psrGuideRequested = runPathTrace && m_restirPtFrameThisFrame &&
@@ -15869,23 +14609,18 @@ bool Renderer::RecordRenderFrame(
         }
     }
 
-    m_psrActiveChain = m_psrLightingThisFrame || m_psrGuideOnlyThisFrame ? m_psrChainThisFrame : 0u;
+    m_psrActiveChain = m_psrGuideOnlyThisFrame ? m_psrChainThisFrame : 0u;
     m_debugUI.SetPsrActiveMode(m_psrActiveChain);
-    m_debugUI.SetPsrLightingStatus(psrRequested || psrGuideRequested, psrLightingUnavailable);
-    m_psrStatus = {psrRequested, m_psrActiveChain, psrLightingUnavailable};
-    // Diagnostic views must not force a virtual G-buffer into an ordinary cache pipeline
-    // after combined preparation failed (or while the development boundary is closed).
-    const bool psrInPlace = psrRequested && psrPrepared &&
-        (m_psrLightingThisFrame || (!m_sharcSettings.enabled &&
-            options.psrDebugView != ToneMapDebugView::None));
+    m_debugUI.SetPsrLightingStatus(psrGuideRequested, psrLightingUnavailable);
+    m_psrStatus = {false, m_psrActiveChain, psrLightingUnavailable};
 
     // On a raster-primary frame the geometry pass measures how far each pixel's decoded point will lie under its surface
     // and stores the lift scale that clears it (PathTracePrimaryRasterLiftScale).
     const bool rasterPrimaryFrame = runPathTrace &&
-        (pathTracePrimary == PathTracePrimary::Raster || pathTracePrimary == PathTracePrimary::RasterReSTIRDI);
+        pathTracePrimary == PathTracePrimary::RasterReSTIRDI;
 
     // M5.5: guide-only PSR marks eligibility too (the identity flag; B's shaders strip it), replacing after lighting.
-    cameraConstants.psrEligibility = psrInPlace || m_psrGuideOnlyThisFrame ? 1u : 0u;
+    cameraConstants.psrEligibility = m_psrGuideOnlyThisFrame ? 1u : 0u;
     cameraConstants.primarySurfaceLiftScale = rasterPrimaryFrame ? 1u : 0u;
     // Silhouette parallax occlusion mapping: parallax draws find their triangle's silhouette edges through the records.
     cameraConstants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
@@ -16049,7 +14784,6 @@ bool Renderer::RecordRenderFrame(
     if(!tablePublished || rtxdiHistoryDropped)
     {
         m_rtxdiResources.InvalidateHistory();
-        m_restirPtPass.InvalidateHistory();
 
         if(!m_sceneLightPublicationFailing)
         {
@@ -16344,15 +15078,6 @@ bool Renderer::RecordRenderFrame(
 
     EndGeometryPass(commandList);
     m_psrInPlaceReplacedLastFrame = false;
-
-    if(psrInPlace)
-    {
-        MarkDredStage(commandList, L"Frame: PSR in-place replacement");
-        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PsrInPlaceReplace);
-        m_psrInPlaceReplacedLastFrame = RecordPsrInPlaceReplacement(commandList, scene, currentView, renderProjection,
-            frameView.position, cameraConstants);
-        m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PsrInPlaceReplace);
-    }
 
     constexpr float nrdDenoisingRange = 1000.0f;
     bool runNrd = false;
@@ -16899,11 +15624,6 @@ bool Renderer::RecordRenderFrame(
         const bool snapAfterUnlitFrames = litThisFrame && m_exposureSnapAfterUnlitFrames;
         m_exposureSnapAfterUnlitFrames = !litThisFrame;
         m_litLastFrame = litThisFrame;
-        if(litThisFrame && !m_litFramePresented)
-        {
-            m_firstLitFrameTime = std::chrono::steady_clock::now();
-        }
-
         m_litFramePresented = m_litFramePresented || litThisFrame;
         exposure.reset = options.exposureReset || snapAfterUnlitFrames ||
             std::exchange(m_exposureSnapAfterEnvironmentPublication, false) || !m_exposureInitialized || !(frameView.identity == m_exposureViewIdentity) ||
@@ -17019,7 +15739,7 @@ bool Renderer::RecordRenderFrame(
     if((m_rrInputPreparationForTesting || m_rrModeThisFrame) && runPathTrace && m_pathTraceExtractedLastFrame &&
         m_upscalerInputs.prepared)
     {
-        const bool psr = (m_psrLightingLastFrame || m_psrGuideOnlyLastFrame) && m_psrDenoiseConstantsAddress != 0 &&
+        const bool psr = m_psrGuideOnlyLastFrame && m_psrDenoiseConstantsAddress != 0 &&
             m_psrGBufferTransformsAddress != 0;
 
         if(m_rrInputPreparationPass.Ensure(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap,
@@ -17324,11 +16044,7 @@ bool Renderer::RecordRenderFrame(
 #endif
         ) ?
         ToneMapDebugView::PathTraceDenoiserScalar : ToneMapDebugView::None;
-    // PSR.2 development views replace the presented image with the G-buffer after in-place replacement; they read it
-    // at render extent, so they also apply at a reduced render scale.
-    const ToneMapDebugView psrDebugView = psrInPlace ? options.psrDebugView : ToneMapDebugView::None;
-    const ToneMapDebugView presentedDebugView = psrDebugView != ToneMapDebugView::None ? psrDebugView :
-        runPathTrace ? pathTraceDebugView : debugView;
+    const ToneMapDebugView presentedDebugView = runPathTrace ? pathTraceDebugView : debugView;
 
     // The one tone mapping of the frame: into the Editor's final image, or (PS.5B) straight into the packaged back
     // buffer below with these same arguments.
@@ -17339,7 +16055,7 @@ bool Renderer::RecordRenderFrame(
                               presentedDebugRenderTarget, presentedSelectionMask, options.selectionOutlineColor,
                               presentedDebugView == ToneMapDebugView::None ? options.selectionOutlineThickness : 0,
                               presentedDepth->GetSRVIndex(), options.toneMapOperator, m_autoExposurePass.GetStateSRVIndex(),
-                              psrDebugView != ToneMapDebugView::None ? &m_gBuffer : nullptr, m_psrInPlaceReplacedLastFrame);
+                              nullptr, m_psrInPlaceReplacedLastFrame);
     };
 
     // Cooked-game port: a packaged frame tone maps into the final scene image too, then copies it to the presentation
@@ -17734,7 +16450,6 @@ bool Renderer::RecordRenderFrame(
         m_nrdPathTracePreviousJitter[1] = m_nrdPathTracePendingJitter[1];
         m_nrdPathTraceHistoryValid = true;
         m_nrdPathTraceInstanceNew = false;
-        m_nrdPathTracePsrLastFrame = m_nrdPathTracePsrThisFrame;
         ++m_nrdPathTraceFrameIndex;
     }
 
@@ -17750,7 +16465,6 @@ bool Renderer::RecordRenderFrame(
         m_nrdRelaxPreviousJitter[1] = m_nrdRelaxPendingJitter[1];
         m_nrdRelaxHistoryValid = true;
         m_nrdRelaxInstanceNew = false;
-        m_nrdRelaxPsrLastFrame = m_nrdRelaxPsrThisFrame;
         ++m_nrdRelaxFrameIndex;
         ++m_nrdRelaxSubmittedDispatches;
     }
@@ -17777,7 +16491,6 @@ bool Renderer::RecordRenderFrame(
         m_nrdHybridPreviousJitter[1] = m_nrdHybridPendingJitter[1];
         m_nrdHybridHistoryValid = true;
         m_nrdHybridInstanceNew = false;
-        m_nrdHybridPsrLastFrame = m_nrdHybridPsrThisFrame;
         ++m_nrdHybridFrameIndex;
         ++m_nrdHybridSubmittedDispatches;
     }
@@ -17785,17 +16498,10 @@ bool Renderer::RecordRenderFrame(
     m_nrdHybridExecutedLastFrame = m_nrdHybridDispatchedThisFrame;
     m_nrdHybridDispatchedThisFrame = false;
     m_rtxdiResources.CommitFrame();
-    m_restirPtPass.CommitFrame();
     // ReSTIR GI for the hybrid: the committed frame recorded the GI reuse passes (the next frame may read their history).
     m_hybridGiReuseLastFrame = m_hybridGiReuseThisFrame;
     m_hybridGiReuseThisFrame = false;
 
-    // The committed ReSTIR PT frame's lighting: the next frame's discontinuities are measured against it.
-    if(m_restirPtPendingLighting)
-    {
-        m_restirPtCommittedLighting = std::move(m_restirPtPendingLighting);
-        m_restirPtPendingLighting.reset();
-    }
 
     m_sharcNvidia.CommitSubmission();
 
@@ -18052,7 +16758,6 @@ void Renderer::Shutdown()
 
     ReleasePreparedReSTIRPTPipelines();
     m_restirPtPipelinePreparation = ReSTIRPTPipelinePreparation::NotSubmitted;
-    m_restirDiWarmupSettled = false;
     for(std::size_t index = 1; index < ReSTIRPTMaterialTierCount; ++index)
     {
         ReleasePreparedReSTIRPTTierPipelines(static_cast<ReSTIRPTMaterialTier>(index));
@@ -18125,7 +16830,6 @@ void Renderer::Shutdown()
     m_lightSamplingCacheTable = {};
     m_lightSamplingRebuildTable = {};
     m_frameLightSamplingConstants = 0;
-    m_rasterPrimaryStatus = {};
     m_materialTables.Shutdown();
     m_materialTableUnavailableReason.clear();
     m_pathTraceAccumulationKey.reset();
