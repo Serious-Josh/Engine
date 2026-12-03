@@ -4538,10 +4538,20 @@ void Engine::Frame()
     // RT perf round 5 bias check (S0ReleaseDriver.inl, ENGINE_RTPERF_ACCUM): raw path-traced frames, no denoiser or jitter,
     // so the accumulation is their progressive mean.
     static const bool rtperfAccumulate = std::getenv("ENGINE_RTPERF_ACCUM") != nullptr;
+    // ENGINE_RTPERF_ACCUM_KEEP_DENOISER=1: keep the project's denoiser, so signal extraction (and the extraction-only hybrid
+    // firefly clamp) runs while the accumulation is measured.
+    static const bool rtperfKeepDenoiser = [] {
+        const char* value = std::getenv("ENGINE_RTPERF_ACCUM_KEEP_DENOISER");
+        return value && std::string(value) == "1";
+    }();
 
     if(rtperfAccumulate)
     {
-        rendererOptions.pathTraceDenoiserMode = PathTraceDenoiserMode::Off;
+        if(!rtperfKeepDenoiser)
+        {
+            rendererOptions.pathTraceDenoiserMode = PathTraceDenoiserMode::Off;
+        }
+
         rendererOptions.pathTraceCameraJitter = false;
     }
 #endif

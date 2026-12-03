@@ -377,6 +377,12 @@ namespace
         return {1u, 3u};
     }
 
+    // The hybrid firefly clamp runs on extraction frames only, so only the extraction direct passes carry its stage 10.
+    bool IsExtractionDirectPass(const std::filesystem::path& path)
+    {
+        return path.filename().string().find("Extract") != std::string::npos;
+    }
+
     // A direct pass library's stage permutation: DirectLighting/[ReGIR/]<pass>.hlsl -> DirectLighting/[ReGIR/]Stage<n>/<pass>.hlsl
     // (PATH_TRACE_RTXDI_STAGE=<n>, ShaderVariantTable.inl), when the split is requested.
     std::optional<std::filesystem::path> StageVariantLibraryPath(const std::filesystem::path& path, std::uint32_t stage)
@@ -1090,6 +1096,12 @@ std::vector<PathTraceLibraryRequirement> PathTraceReferencePass::GetRequiredLibr
             stages.insert(stages.end(), {7u, 8u, 9u});
         }
 
+        // The hybrid firefly clamp: stage 10 of the extraction passes only.
+        if(HybridFireflyRequested() && IsExtractionDirectPass(path))
+        {
+            stages.push_back(10u);
+        }
+
         for(const std::uint32_t stage : stages)
         {
             for(const std::optional<std::filesystem::path>& base : {std::optional<std::filesystem::path>(path), regirPath})
@@ -1243,6 +1255,11 @@ std::vector<PathTraceReferencePass::PipelineRequirement> PathTraceReferencePass:
         if(HybridGiRequested())
         {
             stages.insert(stages.end(), {7u, 8u, 9u});
+        }
+
+        if(HybridFireflyRequested() && IsExtractionDirectPass(description.shaderPath))
+        {
+            stages.push_back(10u);
         }
 
         for(const std::uint32_t stage : stages)
@@ -2423,6 +2440,55 @@ bool PathTraceReferencePass::ExecuteHybridGiShade(
     return true;
 }
 
+bool PathTraceReferencePass::ExecuteHybridFireflyClamp(
+    ID3D12GraphicsCommandList4* commandList,
+    DescriptorHeap& descriptorHeap,
+    const RayTracingSceneResources& rayTracingScene,
+    D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
+    D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
+    unsigned int width,
+    unsigned int height,
+    D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress)
+{
+    RayTracingPipeline* const clamp = m_hybridDirectPipeline ? m_hybridDirectPipeline->GetStageVariant(10u) : nullptr;
+
+    // m_splitDirectDiffuseWritten is cleared by ExecuteReSTIRPT before the clamp runs, so the direct pass's radiance flag
+    // stands in; stage 10 exists only on the extraction pipelines, and the caller runs the clamp on extraction frames only.
+    if(!m_initialized || !commandList || !clamp || width != m_width || height != m_height || rtxdiConstantsAddress == 0 ||
+        !m_splitDirectRadianceWritten || !m_diffuseTexture.GetResource() || !m_specularTexture.GetResource() ||
+        !m_splitDirectRadiance.buffer.GetResource() || !m_splitDirectDiffuse.buffer.GetResource())
+    {
+        return false;
+    }
+
+    // The kernel's and the GI shading pass's accumulation, output and signals are complete before the clamp reads them.
+    D3D12_RESOURCE_BARRIER all{};
+    all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    commandList->ResourceBarrier(1, &all);
+    m_accumulationTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_outputTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_statisticsTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_diffuseTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_specularTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_splitDirectRadiance.buffer.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    m_splitDirectDiffuse.buffer.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    clamp->Bind(commandList);
+    commandList->SetComputeRootShaderResourceView(0, rayTracingScene.GetTopLevel().GetGPUAddress());
+    commandList->SetComputeRootDescriptorTable(1, descriptorHeap.GetGPUHandle(m_accumulationTexture.GetUAVIndex()));
+    commandList->SetComputeRootDescriptorTable(2, descriptorHeap.GetGPUHandle(m_outputTexture.GetUAVIndex()));
+    commandList->SetComputeRootDescriptorTable(3, descriptorHeap.GetGPUHandle(m_statisticsTexture.GetUAVIndex()));
+    commandList->SetComputeRootConstantBufferView(4, constantsAddress);
+    commandList->SetComputeRootConstantBufferView(5, sceneLightConstantsAddress);
+    commandList->SetComputeRootConstantBufferView(6, rtxdiConstantsAddress);
+    BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRDI/HybridFireflyClamp");
+    clamp->Dispatch(commandList, width, height);
+    EndPathTraceEvent(commandList);
+    commandList->ResourceBarrier(1, &all);
+    RecordOutputBarriers(commandList, true);
+    return true;
+}
+
 unsigned int PathTraceReferencePass::EnsureReuseSurfaceRecord(
     ID3D12Device* device,
     DescriptorHeap& descriptorHeap,
@@ -3173,6 +3239,28 @@ void PathTraceReferencePass::AttachStageVariants(GraphicsDevice& device, ShaderL
             }
         }
     }
+
+    // The hybrid firefly clamp (stage 10) of the extraction passes.
+    if(HybridFireflyRequested() && IsExtractionDirectPass(description.shaderPath))
+    {
+        if(const std::optional<std::filesystem::path> stagePath = StageVariantLibraryPath(description.shaderPath, 10u))
+        {
+            RayTracingPipelineDescription stageDescription = description;
+            stageDescription.shaderPath = *stagePath;
+            auto variant = std::make_unique<RayTracingPipeline>();
+            const ShaderLibraryCompileResult* library = AcquireLibrary(shaders, stageDescription.shaderPath);
+
+            if(library && CreatePipeline(device, *variant, library->bytecode, stageDescription))
+            {
+                owner.SetStageVariant(10u, std::move(variant));
+            }
+            else
+            {
+                variant->Shutdown();
+                Log::Warning("Hybrid firefly clamp stage unavailable: " + stageDescription.shaderPath.generic_string());
+            }
+        }
+    }
 }
 
 bool PathTraceReferencePass::SplitDirectPassRequested()
@@ -3187,6 +3275,19 @@ bool PathTraceReferencePass::HybridGiRequested()
         // Default on since 2026-12-02 (ShaderCompiler.cpp UsesHybridGi); ENGINE_RESTIR_PT_HYBRID_GI=0 turns it off.
         const char* value = std::getenv("ENGINE_RESTIR_PT_HYBRID_GI");
         return !(value && std::string(value) == "0");
+    }();
+
+    return requested;
+}
+
+bool PathTraceReferencePass::HybridFireflyRequested()
+{
+    static const bool requested = []
+    {
+        // Off by default (Josh, 2026-12-03: it removed about 3.6% NeonCity / 3.9% bedroom light under RR);
+        // ENGINE_RESTIR_PT_HYBRID_FIREFLY=1 turns it on.
+        const char* value = std::getenv("ENGINE_RESTIR_PT_HYBRID_FIREFLY");
+        return value && std::string(value) == "1";
     }();
 
     return requested;

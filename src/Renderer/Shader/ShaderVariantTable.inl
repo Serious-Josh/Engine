@@ -90,6 +90,9 @@
 {"DirectLighting/ReGIR/Stage9/ReSTIRDIDirect.hlsl", "DirectLighting/ReGIR/ReSTIRDIDirect.hlsl", "PATH_TRACE_RTXDI_STAGE=9", ""},
 {"DirectLighting/ReGIR/Stage8/ReSTIRDIDirectExtract.hlsl", "DirectLighting/ReGIR/ReSTIRDIDirectExtract.hlsl", "PATH_TRACE_RTXDI_STAGE=8", ""},
 {"DirectLighting/ReGIR/Stage9/ReSTIRDIDirectExtract.hlsl", "DirectLighting/ReGIR/ReSTIRDIDirectExtract.hlsl", "PATH_TRACE_RTXDI_STAGE=9", ""},
+// Hybrid firefly clamp (stage 10, 2026-12-03 rebuild): extraction frames only, so only the extraction direct passes.
+{"DirectLighting/Stage10/ReSTIRDIDirectExtract.hlsl", "DirectLighting/ReSTIRDIDirectExtract.hlsl", "PATH_TRACE_RTXDI_STAGE=10", ""},
+{"DirectLighting/ReGIR/Stage10/ReSTIRDIDirectExtract.hlsl", "DirectLighting/ReGIR/ReSTIRDIDirectExtract.hlsl", "PATH_TRACE_RTXDI_STAGE=10", ""},
 
 // ---- GI6 ----
 // Diagnostic GI.6 image-path visibility variant; original wrapper preserves profile and SER.

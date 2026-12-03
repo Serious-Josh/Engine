@@ -404,6 +404,19 @@ class PathTraceReferencePass
         std::uint64_t lastSubmissionFence,
         std::uint64_t completedFence);
 
+    // Hybrid firefly clamp (PathTraceRunHybridFireflyClamp): stage 10 of the extraction direct pipeline the last
+    // ExecuteReSTIRDISplit recorded, after the kernel and the GI shading pass. Extraction frames only. False when it cannot
+    // record (the frame keeps its unclamped bounce light).
+    bool ExecuteHybridFireflyClamp(
+        ID3D12GraphicsCommandList4* commandList,
+        DescriptorHeap& descriptorHeap,
+        const RayTracingSceneResources& rayTracingScene,
+        D3D12_GPU_VIRTUAL_ADDRESS constantsAddress,
+        D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
+        unsigned int width,
+        unsigned int height,
+        D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress);
+
     // ReSTIR GI for the hybrid (step 1): the GI shading pass (stage 7 of the direct pipeline the last ExecuteReSTIRDISplit
     // recorded with directOnly) after the ReSTIR PT kernel. False when it cannot record.
     bool ExecuteHybridGiShade(
@@ -598,6 +611,10 @@ class PathTraceReferencePass
     // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1 with the hybrid): the kernels write GI samples
     // (RESTIR_PT_HYBRID_GI) and the GI shading pass shades them.
     static bool HybridGiRequested();
+    // Hybrid firefly clamp (off by default, Josh, 2026-12-03: it removed about 3.6% NeonCity / 3.9% bedroom light under RR;
+    // ENGINE_RESTIR_PT_HYBRID_FIREFLY=1 turns it on): stage 10 of the extraction direct passes, after the kernel and the GI
+    // shading pass on extraction frames.
+    static bool HybridFireflyRequested();
     // M4.3: whether the next recorded frame's direct pass uses its ReGIR permutation (when it has one), and whether the
     // last recorded frame did.
     void SelectReGIR(bool enabled)

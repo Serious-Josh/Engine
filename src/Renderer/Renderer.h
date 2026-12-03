@@ -1911,6 +1911,9 @@ class Renderer
     // M5.6 flashing fix: the slot buffer's slots per cell (fixed at its creation: the larger of ReSTIR DI's and ReSTIR
     // PT's setting then).
     std::uint32_t m_regirSlotCapacity = 0;
+    // VRAM quick win M-03 (2026-12-02): no shader reads the ReGIR slots in production (ReGIRSlotsRead), so the slot buffer
+    // holds only its header and every presample writes only the header.
+    bool m_regirHeaderOnly = false;
     // The Editor slider's range: the buffer is created with room for this many slots per cell (32-cell window: about
     // 268 MB), so ReSTIR PT's slots can change at run time without reallocation.
     static constexpr std::uint32_t ReGIRMaximumSlotsPerCell = 1024;

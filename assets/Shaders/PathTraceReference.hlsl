@@ -3213,6 +3213,119 @@ void PathTraceRunHybridGiSpatial(uint2 pixel)
 }
 #endif
 
+#if PATH_TRACE_RTXDI_STAGE == 10
+// Hybrid firefly clamp (designed 2026-12-01, Josh chose a local clamp; rebuilt 2026-12-03 after the original edit was lost
+// uncommitted; off by default, Josh, 2026-12-03: it removed about 3.6% NeonCity / 3.9% bedroom light under RR;
+// ENGINE_RESTIR_PT_HYBRID_FIREFLY=1 turns it on): extraction frames only, after the bounce kernel and the GI
+// shading pass. A pixel's bounce light is this frame's extracted signals (diffuse + specular) minus the RTXDI direct
+// estimate the kernel added to them. It is capped at (10 / strength - 9) = 5.29 x the average nonzero bounce luminance of
+// its 8 x 8 group (plain ReSTIR PT's B1b firefly detection, RTXDI's boiling-filter rule, strength 0.7). The trimmed part
+// leaves the diffuse and specular signals (by their share of the bounce light) and the accumulation; direct light is
+// never touched. The hybrid has no reuse, so unlike B1b there is no fresher estimate to swap in: the clamp is the fix.
+static const float PATH_TRACE_HYBRID_FIREFLY_STRENGTH = 0.7f;
+static const uint PATH_TRACE_HYBRID_FIREFLY_GROUP = 8u;
+groupshared float s_hybridFireflyLuminance[PATH_TRACE_HYBRID_FIREFLY_GROUP * PATH_TRACE_HYBRID_FIREFLY_GROUP];
+groupshared float s_hybridFireflyAverage;
+
+void PathTraceRunHybridFireflyClamp(uint2 pixel, uint2 localIndex)
+{
+    const uint lane = localIndex.y * PATH_TRACE_HYBRID_FIREFLY_GROUP + localIndex.x;
+    bool active = all(pixel < resolution) && splitDirectRadianceIndex != 0xFFFFFFFFu &&
+        splitDirectDiffuseIndex != 0xFFFFFFFFu;
+    float3 bounceDiffuse = float3(0.0f, 0.0f, 0.0f);
+    float3 bounceSpecular = float3(0.0f, 0.0f, 0.0f);
+    float luminance = 0.0f;
+
+    if(active)
+    {
+        active = PathTraceDecodeRasterFirstVertex(pixel).state > 0;
+    }
+
+    if(active)
+    {
+        RWTexture2D<float4> diffuseOutput = ResourceDescriptorHeap[diffuseOutputIndex];
+        RWTexture2D<float4> specularOutput = ResourceDescriptorHeap[specularOutputIndex];
+        RWByteAddressBuffer directRadiance = ResourceDescriptorHeap[splitDirectRadianceIndex];
+        RWByteAddressBuffer directDiffuseBuffer = ResourceDescriptorHeap[splitDirectDiffuseIndex];
+        float3 direct = float3(0.0f, 0.0f, 0.0f);
+        float3 directDiffuse = float3(0.0f, 0.0f, 0.0f);
+
+        // The direct light exactly as the kernel added it to its sums (RestirPtInitialBody.hlsli, "Hybrid: x1's direct light").
+        for(uint sampleOffset = 0u; sampleOffset < samplesPerFrame; ++sampleOffset)
+        {
+            const uint address = PathTraceSplitDirectRadianceAddress(pixel, sampleOffset);
+            const float3 sampleDirect = asfloat(directRadiance.Load3(address));
+
+            if(all(isfinite(sampleDirect)) && all(sampleDirect >= 0.0f))
+            {
+                const float3 sampleDiffuse = asfloat(directDiffuseBuffer.Load3(address));
+                direct += sampleDirect;
+                directDiffuse += all(isfinite(sampleDiffuse)) ? min(max(sampleDiffuse, 0.0f), sampleDirect) :
+                    float3(0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        const float frameSamples = float(max(samplesPerFrame, 1u));
+        direct /= frameSamples;
+        directDiffuse /= frameSamples;
+        bounceDiffuse = max(diffuseOutput[pixel].rgb - directDiffuse, 0.0f);
+        bounceSpecular = max(specularOutput[pixel].rgb - (direct - directDiffuse), 0.0f);
+        luminance = PathTraceLuminance(bounceDiffuse + bounceSpecular);
+
+        if(!isfinite(luminance) || !(luminance > 0.0f))
+        {
+            luminance = 0.0f;
+        }
+    }
+
+    s_hybridFireflyLuminance[lane] = luminance;
+    GroupMemoryBarrierWithGroupSync();
+
+    if(lane == 0u)
+    {
+        float sum = 0.0f;
+        float count = 0.0f;
+
+        for(uint index = 0u; index < PATH_TRACE_HYBRID_FIREFLY_GROUP * PATH_TRACE_HYBRID_FIREFLY_GROUP; ++index)
+        {
+            sum += s_hybridFireflyLuminance[index];
+            count += s_hybridFireflyLuminance[index] > 0.0f ? 1.0f : 0.0f;
+        }
+
+        s_hybridFireflyAverage = count > 0.0f ? sum / count : 0.0f;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    const float threshold = s_hybridFireflyAverage * (10.0f / PATH_TRACE_HYBRID_FIREFLY_STRENGTH - 9.0f);
+
+    if(!active || !(threshold > 0.0f) || !(luminance > threshold))
+    {
+        return;
+    }
+
+    const float trim = 1.0f - threshold / luminance;
+    const float3 trimmedDiffuse = bounceDiffuse * trim;
+    const float3 trimmedSpecular = bounceSpecular * trim;
+
+    RWTexture2D<float4> diffuseOutput = ResourceDescriptorHeap[diffuseOutputIndex];
+    RWTexture2D<float4> specularOutput = ResourceDescriptorHeap[specularOutputIndex];
+    float4 diffuseSignal = diffuseOutput[pixel];
+    float4 specularSignal = specularOutput[pixel];
+    diffuseSignal.rgb = max(diffuseSignal.rgb - trimmedDiffuse, 0.0f);
+    specularSignal.rgb = max(specularSignal.rgb - trimmedSpecular, 0.0f);
+    diffuseOutput[pixel] = diffuseSignal;
+    specularOutput[pixel] = specularSignal;
+
+    // The accumulation holds this frame's samples weighted samplesPerFrame / totalCount (the kernel's running mean).
+    const float totalCount = float(accumulatedSamples + samplesPerFrame);
+    float4 accumulated = accumulationTexture[pixel];
+    accumulated.rgb = max(accumulated.rgb - (trimmedDiffuse + trimmedSpecular) * (float(samplesPerFrame) / totalCount),
+        0.0f);
+    accumulationTexture[pixel] = accumulated;
+    outputTexture[pixel] = float4(min(accumulated.rgb, PATH_TRACE_HALF_MAXIMUM), 1.0f);
+}
+#endif
+
 
 // The extraction wrappers (DirectLighting/*Extract.hlsl) define PATH_TRACE_RESTIR_DI_EXTRACTION_LIBRARY.
 #if defined(PATH_TRACE_DIRECT_COMPUTE)
@@ -3225,7 +3338,9 @@ static const uint PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE = 8u;
 void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupThread : SV_GroupThreadID)
 {
     g_pathTraceDirectComputePixel = thread.xy;
-#if PATH_TRACE_RTXDI_STAGE == 8
+#if PATH_TRACE_RTXDI_STAGE == 10
+    PathTraceRunHybridFireflyClamp(g_pathTraceDirectComputePixel, groupThread.xy);
+#elif PATH_TRACE_RTXDI_STAGE == 8
     PathTraceRunHybridGiTemporal(g_pathTraceDirectComputePixel, groupThread.xy);
 #elif PATH_TRACE_RTXDI_STAGE == 9
     PathTraceRunHybridGiSpatial(g_pathTraceDirectComputePixel);

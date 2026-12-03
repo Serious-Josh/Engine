@@ -248,6 +248,9 @@ bool NrdDenoiser::Resize(
     uint32_t width,
     uint32_t height)
 {
+    // 2026-12-02 (Future_Work T-08): a resize recreates the outputs from the caller's scope (ResizeScene's is Core Renderer),
+    // so the outputs are attributed here, as Initialize's callers attribute them.
+    const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
     return Recreate(descriptorHeap, width, height);
 }
 

@@ -56,6 +56,39 @@ namespace
         return enabled;
     }
 
+    // Memory cleanup (2026-12-03), Debug only: ENGINE_TEXTURE_HEAP_TRACE=<file> writes every placement ("A id bytes
+    // category oversized dimension width height flags"), release ("R id") and range return ("F id") under the allocator's
+    // lock, so placement policies can be replayed offline against a real session.
+    std::FILE* TraceFile()
+    {
+#ifdef NDEBUG
+        return nullptr;
+#else
+        static std::FILE* file = []() -> std::FILE*
+        {
+            const char* path = std::getenv("ENGINE_TEXTURE_HEAP_TRACE");
+            std::FILE* opened = nullptr;
+
+            if(path && path[0] != 0 && fopen_s(&opened, path, "w") != 0)
+            {
+                opened = nullptr;
+            }
+
+            return opened;
+        }();
+        return file;
+#endif
+    }
+
+    void TraceEvent(char event, std::uint64_t identifier)
+    {
+        if(std::FILE* file = TraceFile())
+        {
+            std::fprintf(file, "%c %llu\n", event, static_cast<unsigned long long>(identifier));
+            std::fflush(file);
+        }
+    }
+
     std::uint64_t AlignUp(std::uint64_t value, std::uint64_t alignment)
     {
         return (value + alignment - 1) / alignment * alignment;
@@ -169,6 +202,8 @@ namespace
         Heap* heap = nullptr;
         std::uint64_t offset = 0;
         std::uint64_t size = 0;
+        // The allocation's identifier, for the Debug trace.
+        std::uint64_t identifier = 0;
         bool stamped = false;
         std::uint64_t submissionLifetime = 0;
         std::uint64_t reusableAfterFence = 0;
@@ -487,15 +522,17 @@ namespace
             --state.liveTextures[category];
             state.totalLiveBytes -= allocation.size;
             --allocation.heap->liveRanges;
+            TraceEvent('R', m_identifier);
 
             if(state.idle)
             {
                 allocation.heap->ReturnFree(allocation.offset, allocation.size);
+                TraceEvent('F', m_identifier);
                 state.ReleaseUnusedHeaps();
                 return;
             }
 
-            PendingRange range{allocation.heap, allocation.offset, allocation.size};
+            PendingRange range{allocation.heap, allocation.offset, allocation.size, m_identifier};
 
             // Allocator P6a: inside a ReclaimScope, on its thread and with no frame recording open or awaiting submission
             // (it may still use the texture), stamped now and free at once if every tracked queue has completed it.
@@ -510,6 +547,7 @@ namespace
                 if(ReclaimableNow(state, range))
                 {
                     allocation.heap->ReturnFree(allocation.offset, allocation.size);
+                    TraceEvent('F', m_identifier);
                     return;
                 }
             }
@@ -660,10 +698,16 @@ namespace
             DecideHeapKinds(state, device);
             const HeapKind kind = KindFor(category, state.unifiedHeaps);
             std::uint64_t chosenRangeSize = 0;
+            // Memory cleanup (2026-12-03): dedicated heaps serve only resources larger than the kind's heap size, and
+            // regular heaps only the others. Oversized resources are extent-dependent (RTXDI GI reservoirs 278 MiB and
+            // hybrid GI samples 137 MiB at native 2868x1046) and come back at the same sizes; when a regular resource took
+            // part of an idle dedicated heap, the next oversized one found no room and another dedicated heap was created
+            // (lifecycle stress: +278 MiB in its second round, Documentation/Rendering/GPU_Memory_Notes.md §1).
+            const bool oversized = size > HeapBytesFor(kind);
 
             for(const auto& heap : state.heaps)
             {
-                if(heap->kind != kind)
+                if(heap->kind != kind || heap->dedicated != oversized)
                 {
                     continue;
                 }
@@ -681,7 +725,7 @@ namespace
             if(!chosenHeap)
             {
                 const std::uint64_t heapBytes = HeapBytesFor(kind);
-                const bool dedicated = size > heapBytes;
+                const bool dedicated = oversized;
                 const std::uint64_t pendingBytes = state.PendingBytes();
 
                 if(pendingBytes != 0)
@@ -720,6 +764,15 @@ namespace
             chosenHeap->TakeFree(chosenOffset, chosenRangeSize, size);
             ++chosenHeap->liveRanges;
             identifier = state.nextIdentifier++;
+
+            if(std::FILE* file = TraceFile())
+            {
+                std::fprintf(file, "A %llu %llu %u %u %u %llu %u %u\n", static_cast<unsigned long long>(identifier),
+                    static_cast<unsigned long long>(size), static_cast<unsigned>(category), oversized ? 1u : 0u,
+                    static_cast<unsigned>(description.Dimension), static_cast<unsigned long long>(description.Width),
+                    description.Height, static_cast<unsigned>(description.Flags));
+                std::fflush(file);
+            }
         }
 
         ComPtr<ID3D12Resource> placed;
@@ -756,6 +809,8 @@ namespace
             const std::lock_guard lock(state.mutex);
             --chosenHeap->liveRanges;
             chosenHeap->ReturnFree(chosenOffset, size);
+            TraceEvent('R', identifier);
+            TraceEvent('F', identifier);
             return FAILED(result) ? result : E_FAIL;
         }
 
@@ -957,6 +1012,7 @@ namespace
 
             range.heap->ReturnFree(range.offset, range.size);
             --range.heap->pendingRanges;
+            TraceEvent('F', range.identifier);
             return true;
         };
 
@@ -1325,6 +1381,7 @@ void TextureMemoryAllocator::Trim()
     {
         range.heap->ReturnFree(range.offset, range.size);
         --range.heap->pendingRanges;
+        TraceEvent('F', range.identifier);
     }
 
     state.pendingRanges.clear();

@@ -4790,6 +4790,16 @@ void Renderer::UpdateLegacyLightingRetention()
 
     m_legacyLighting.ReleaseTextures();
     m_legacyLighting.retention.resident = false;
+
+    // VRAM quick win M-03 (c) (2026-12-02): Legacy RTGI's signed correction lives outside m_legacyLighting, so it is released
+    // here with Legacy's textures (the same completed fence covers it; only Legacy frames use it). The next Legacy RTGI frame
+    // creates it again, as on first use (RecordRenderFrame, runSignedCorrection); until then no mode resizes it.
+    if(m_giSignedCorrectionInitialized)
+    {
+        m_giSignedCorrectionPass.Shutdown();
+        m_giSignedCorrectionInitialized = false;
+    }
+
     Log::Info(std::string("Retired the inactive Legacy lighting resources (") +
         (decision == ModeResourceDecision::RetireUnderPressure ? "video memory pressure" : "grace period ended") + ").");
 }
@@ -8637,6 +8647,29 @@ void Renderer::ReleasePreparedReSTIRPTTierPipelines(ReSTIRPTMaterialTier tier)
 // table (the presampling pass reads their header and translation; table light indices of this table become RTXDI local
 // indices of the RTXDI light set built from the same table this frame), the table has more lights than the sampled-NEE
 // threshold, and the pipeline and slot buffer exist. The slots are rebuilt every frame, so no slot outlives the frame or
+// ReSTIR DI estimator update (2026-11-30, default; ENGINE_DI_DIRECT_WALK=0 restores the ReGIR slots): the direct pass's
+// light walk over the M4.1 cell lists replaces the ReGIR slot draws (see PrepareRtxdiFrame).
+static bool DIDirectLightWalk()
+{
+    static const bool directWalk = []
+    {
+        const char* value = std::getenv("ENGINE_DI_DIRECT_WALK");
+        return !(value && std::string(value) == "0");
+    }();
+    return directWalk;
+}
+
+// VRAM quick win M-03 (2026-12-02): whether any shader reads the ReGIR slots. In production none does: the direct pass
+// walks the light lists (DIDirectLightWalk) and Path Tracing's bounce kernel compiles the slot draws out next to the
+// adaptive list sampler (RESTIR_PT_LIST_PRODUCTION, RestirPtInitialBody.hlsli). Only the development switches
+// ENGINE_DI_DIRECT_WALK=0, ENGINE_RESTIR_PT_LIST_PROTOTYPE=0 and ENGINE_RTPERF_KEEP_REGIR_SLOTS=1 bring the reads back.
+// Without readers the slot buffer is its 64-byte header instead of 256 MiB.
+static bool ReGIRSlotsRead(bool packaged)
+{
+    const char* keepSlots = packaged ? nullptr : std::getenv("ENGINE_RTPERF_KEEP_REGIR_SLOTS");
+    return !DIDirectLightWalk() || !ReGIRListPrototype(packaged) || (keepSlots && std::string(keepSlots) == "1");
+}
+
 // its table; ReSTIR reservoirs hold lights, never slots, and stay under the existing RTXDI history rules. Otherwise UINT_MAX
 // (the uniform candidates run).
 std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList, const FrameLighting& frameLighting,
@@ -8692,9 +8725,10 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
         // M5.6 flashing fix: room for ReSTIR PT's slots per cell too.
         m_regirSlotCapacity = (std::max)((std::max)(m_regirSettings.lightsPerCell, m_restirPtSettings.regirSlots),
             ReGIRMaximumSlotsPerCell);
-        const std::uint64_t slotBytes = ReGIRSlotHeaderBytes + (std::max)(std::uint64_t{m_regirSettings.windowCells[0]} *
-            m_regirSettings.windowCells[1] * m_regirSettings.windowCells[2], capacityCells * capacityCells * capacityCells) *
-            m_regirSlotCapacity * 8u;
+        m_regirHeaderOnly = !ReGIRSlotsRead(m_packagedRuntime);
+        const std::uint64_t slotBytes = m_regirHeaderOnly ? std::uint64_t{ReGIRSlotHeaderBytes} : ReGIRSlotHeaderBytes +
+            (std::max)(std::uint64_t{m_regirSettings.windowCells[0]} * m_regirSettings.windowCells[1] *
+            m_regirSettings.windowCells[2], capacityCells * capacityCells * capacityCells) * m_regirSlotCapacity * 8u;
 
         // Point-light noise fix #1: ReSTIR PT's exact build, the same root signature (a missing one keeps the RIS build).
         ComputePipelineDescription exactDescription = description;
@@ -8719,7 +8753,8 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
         Log::Info("M4.3 ReGIR presampling: window " + std::to_string(cells) + "^3, " +
             std::to_string(m_regirSettings.lightsPerCell) + " slots per cell, " +
             std::to_string(m_regirSettings.buildSamples) + " candidates, wide fraction " +
-            std::to_string(m_regirSettings.wideFraction) + ", " + std::to_string(slotBytes) + " bytes.");
+            std::to_string(m_regirSettings.wideFraction) + ", " + std::to_string(slotBytes) + " bytes" +
+            (m_regirHeaderOnly ? " (header only: no shader reads the slots)." : "."));
     }
 
     if(!m_regirSlots.GetResource())
@@ -8755,7 +8790,13 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
     presample.lightSamplingIndex = m_frameLightSamplingBufferIndex;
     presample.sceneLightBufferIndex = m_frameSceneLightBufferIndex;
     presample.outputIndex = m_regirSlots.GetUAVDescriptorIndex();
-    // M5.6 O0.2: ReSTIR PT's build options (ReGIRPresample.hlsl REGIR_FLAG_*; 0 for ReSTIR DI).
+    // M5.6 O0.2: ReSTIR PT's build options (ReGIRPresample.hlsl REGIR_FLAG_*; 0 for ReSTIR DI). A header-only buffer takes
+    // REGIR_FLAG_HEADER_ONLY (16) always: there is no room for slots.
+    if(m_regirHeaderOnly)
+    {
+        presampleFlags |= 16u;
+    }
+
     presample.headerPadding = presampleFlags;
     const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&presample, sizeof(presample),
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -8768,7 +8809,9 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
     const std::uint32_t slots = window.CellCount() * settings.lightsPerCell;
     m_regirSlots.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // Point-light noise fix #1 (ReSTIR PT, presample flag 4): one group per window cell draws the cell's slots exactly.
-    const bool exact = (presampleFlags & 4u) != 0u && m_regirPresampleExactPipeline.GetRootSignature() != nullptr;
+    // A header-only build needs one group of the RIS entry point, not one exact group per window cell.
+    const bool exact = (presampleFlags & 4u) != 0u && (presampleFlags & 16u) == 0u &&
+        m_regirPresampleExactPipeline.GetRootSignature() != nullptr;
     (exact ? m_regirPresampleExactPipeline : m_regirPresamplePipeline).Bind(commandList);
     commandList->SetComputeRootConstantBufferView(0, address);
 
@@ -8899,11 +8942,7 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     // on lit surfaces; the walk removes them, is unbiased and lowers the direct pass's cost on the NeonCity scenes. The
     // presampling then writes only the header (REGIR_FLAG_HEADER_ONLY), and padding1 is the published light-sampling buffer,
     // valid whenever PrepareReGIRFrame returns.
-    static const bool directWalk = []
-    {
-        const char* value = std::getenv("ENGINE_DI_DIRECT_WALK");
-        return !(value && std::string(value) == "0");
-    }();
+    const bool directWalk = DIDirectLightWalk();
     // 2026-12-01: the walk no longer goes through ReGIR. Every direct pass compiles the local-light hook (no separate ReGIR
     // permutation), and the walk runs above ReGIR's local-light threshold whenever this frame's light table is published:
     // padding1 is that buffer, padding0 stays empty (no presampling). With ENGINE_DI_DIRECT_WALK=0 ReGIR presamples its
@@ -9176,7 +9215,7 @@ void Renderer::ApplySharcLightingDiscontinuities(const FrameLighting& lighting)
 }
 
 // ReSTIR PT frames' cap on each SHARC training deposit's luminance (see the training setup in the frame recording).
-static constexpr float SharcReSTIRPTDepositLimit = 0.3f;
+static constexpr float SharcReSTIRPTDepositLimit = 0.1f;
 
 SharcCache::Constants Renderer::MakeNvidiaSharcConstants(const Vector3& cameraPosition,
     const PathTraceReferenceSettings& settings)
@@ -10565,9 +10604,10 @@ bool Renderer::RecordPathTraceReference(
                 // a few centimetres from a point light) raised a cache cell for several frames, so every path ending in that
                 // cell brightened together (square blotches in grazing glossy reflections at depth 3). Each deposit's
                 // luminance is capped at SharcReSTIRPTDepositLimit (absolute, in render units; ordinary deposits in the
-                // test scenes are 0.001-0.01). 0.3 is the mildest cap that kept the bedroom headboard clean (Josh's visual
-                // check; 0.1 cost the bedroom 1.95% of its light). ENGINE_SHARC_DEPOSIT_LIMIT=<luminance> overrides it, 0
-                // turns it off.
+                // test scenes are 0.001-0.01). 0.3 was the mildest cap that kept the bedroom headboard clean (Josh's visual
+                // check); Josh chose 0.1 on 2026-12-03 for extra safety against SHARC flicker (0.1 costs the bedroom about
+                // 1.95% of its light, 0.64% below 0.3 in the converged ACCUM). ENGINE_SHARC_DEPOSIT_LIMIT=<luminance>
+                // overrides it, 0 turns it off.
                 static const float depositLimit = []
                 {
                     const char* value = std::getenv("ENGINE_SHARC_DEPOSIT_LIMIT");
@@ -10675,6 +10715,23 @@ bool Renderer::RecordPathTraceReference(
                 {
                     logged = true;
                     Log::Warning("Hybrid GI: the GI shading pass could not record; the diffuse first bounce is missing.");
+                }
+            }
+
+            // Hybrid firefly clamp (extraction frames; off by default, Josh, 2026-12-03: it removed about 3.6% NeonCity / 3.9%
+            // bedroom light under RR; ENGINE_RESTIR_PT_HYBRID_FIREFLY=1 turns it on): bounce light above 5.29 x its 8 x 8
+            // group's average is trimmed, after the kernel and the GI shading pass.
+            if(hybridDirect && extract && PathTraceReferencePass::HybridFireflyRequested() &&
+                !m_pathTraceReferencePass.ExecuteHybridFireflyClamp(m_commandContext.GetRayTracingCommandList(),
+                    m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
+                    m_sceneHeight, rtxdiConstantsAddress))
+            {
+                static bool logged = false;
+
+                if(!logged)
+                {
+                    logged = true;
+                    Log::Warning("Hybrid firefly clamp: the pass could not record; this frame's bounce light is unclamped.");
                 }
             }
         }
