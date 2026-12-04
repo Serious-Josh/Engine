@@ -2,20 +2,31 @@
 #include "assets/CookedScene.h"
 #include "assets/MaterialAssetData.h"
 #include "Renderer/ProjectTextureLoader.h"
+#include <functional>
+#include <optional>
 
 class ProjectPaths;
+namespace JobPool { class Pool; }
 
 namespace CookedSurface
 {
-    inline constexpr std::uint32_t Version = 1;
-    inline constexpr size_t MaterialLimit = 1024 * 1024, TextureLimit = 128 * 1024 * 1024;
+    // 2: M-13 ScalarData texture variants and BC7. Older archives are rejected; Build Game re-cooks them.
+    inline constexpr std::uint32_t Version = 2;
+    // M-14 (decision C4): a cooked texture, all its variants together, holds at most 256 MiB (was 128 MiB). This is the
+    // texture loader's budget; the archive itself has no entry cap.
+    inline constexpr size_t MaterialLimit = 1024 * 1024, TextureLimit = 256 * 1024 * 1024;
+    // A material's texture slots: base colour, normal, roughness, metallic, ARM, AO, height, and (masked materials) the
+    // opacity texture (MaterialOpacityTexture). A cooked material stores the opacity slot's dependency only when the
+    // material has one, so materials cooked before it still decode.
+    inline constexpr size_t TextureSlotCount = 8;
+    inline constexpr size_t OpacityTextureSlot = 7;
     struct Dependency { std::uint64_t generation; EngineAssetPak::Digest sha256; bool operator==(const Dependency&) const = default; };
     struct Material
     {
         AssetID id;
         std::uint64_t generation;
         MaterialAssetData parameters;
-        std::array<std::optional<Dependency>,7> dependencies;
+        std::array<std::optional<Dependency>,TextureSlotCount> dependencies;
     };
     struct Asset
     {
@@ -25,16 +36,39 @@ namespace CookedSurface
         std::vector<std::byte> bytes;
         // ECS phase 9 (9g-4, F11): the pak entry's payload version (the entry's format version, not its generation).
         std::uint32_t payloadVersion = 1;
+        // M-14: the archive entry, when it was already encoded off the appending thread (CookOptions::encode).
+        std::optional<EngineAssetPak::EncodedEntry> encoded;
     };
-    std::array<std::optional<std::string>,7> References(const MaterialAssetData&);
+    std::array<std::optional<std::string>,TextureSlotCount> References(const MaterialAssetData&);
     ProjectTextureInterpretation Interpretation(size_t slot);
     EngineAssetPak::Digest Hash(std::span<const std::byte>);
     std::string Identity(const CookedMeshSource::ArchiveProvider&, const AssetID&);
     bool Matches(const CookedMeshSource::ArchiveProvider&, const AssetID&, EngineAssetPak::Type, std::uint64_t generation, std::string_view identity);
+    // Development only. A source .material (its JSON text) as the cook reads it. Throws when it is invalid or holds a field
+    // the cooker would silently drop (named with `sourceName`). A schema 2 source must match its re-serialization, except
+    // that a field the serializer omits at its default may be stored at that default (M-14: opacityCutoff 0.5, twoSided
+    // false); a schema 1 source is held to the keys the schema 1 reader consumes.
+    MaterialAssetData ReadSourceMaterial(std::string_view text, const std::string& sourceName);
     std::vector<std::byte> EncodeMaterial(const Material&);
     Material DecodeMaterial(std::span<const std::byte>);
     std::vector<std::byte> EncodeTexture(const AssetID&, std::uint64_t, std::span<const PreparedProjectTexture> variants);
     PreparedProjectTexture DecodeTexture(std::span<const std::byte>, const AssetID&, std::uint64_t, ProjectTextureInterpretation);
-    // Development only. Each texture AssetID appears once, with required interpretation variants.
+    // Development only. Each texture AssetID appears once, with required interpretation variants. M-14: every cooked
+    // texture, then every material, is handed to `sink` as soon as it is encoded, so a scene's surfaces are never all in
+    // memory at once (Build Game appends them straight to the archive). Textures before the materials that hash them.
+    using AssetSink = std::function<void(Asset&&)>;
+    // M-14 (decision C6): with a pool, textures are prepared and encoded as pool jobs, each admitted by its estimated peak,
+    // with at most inFlightBytes of them cooked or cooking and not yet handed to the sink; the sink still runs on the calling
+    // thread in AssetID order, so the output does not depend on the pool. With `encode`, each texture's archive entry is
+    // encoded in its job too (Asset::encoded). The calling thread must not be a pool job.
+    struct CookOptions
+    {
+        JobPool::Pool* pool = nullptr;
+        std::uint64_t inFlightBytes = 1024ull * 1024 * 1024;
+        const EngineAssetPak::WriteOptions* encode = nullptr;
+    };
+    void CookDependencies(const CookedScene::Metadata&, const ProjectPaths&, const ProjectAssetRegistry&, const AssetSink& sink,
+        std::uint64_t generation = 1, const CookOptions& options = {});
+    // The same, collected into a vector (tests and small tools).
     std::vector<Asset> CookDependencies(const CookedScene::Metadata&, const ProjectPaths&, const ProjectAssetRegistry&, std::uint64_t generation = 1);
 }

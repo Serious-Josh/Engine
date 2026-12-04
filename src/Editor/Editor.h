@@ -997,6 +997,7 @@ private:
     MaterialLeaveAction m_materialLeaveAction = MaterialLeaveAction::None;
 
     std::filesystem::path m_inspectedAssetSelection;
+    std::uint64_t m_inspectedSelectionRevision = 0; // M-13: AssetBrowser::GetSelectionRevision at the last load.
     std::filesystem::path m_pendingAssetSelection;
 
     bool m_applicationCloseApproved = false;
@@ -1049,6 +1050,12 @@ private:
     void DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable);
     // SA.2B: Steam Audio enablement (audio.steamAudio.enabled) and this session's runtime state.
     void DrawAudioSettingsCategory(const DebugUI& debugUI, bool editable);
+    // M-13: texture import compression facts and the "Clear texture cache" action (ProjectSettingsWindow.cpp).
+    void DrawTextureSettingsCategory(const DebugUI& debugUI, bool editable);
+    std::string m_textureCacheStatus;
+    // Mesh loading P3: the persistent mesh cache (Cache/Meshes) and its "Clear mesh cache" action.
+    void DrawMeshSettingsCategory(const DebugUI& debugUI, bool editable);
+    std::string m_meshCacheStatus;
     void DrawRenderingRuntimeStatus(const DebugUI& debugUI);
     void DrawProjectSettingsCloseConfirmation();
     void RequestProjectSettingsSave(ProjectSettingsCloseAction closeAfterSave);

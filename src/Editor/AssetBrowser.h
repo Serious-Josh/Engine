@@ -71,6 +71,20 @@ public:
         m_selection = selection;
     }
 
+    // M-13: textures Ctrl-clicked alongside a selected texture, so the Inspector edits their import settings together.
+    // Empty when the primary selection is not a texture or has changed since they were added.
+    std::vector<std::filesystem::path> GetAdditionalTextureSelection() const
+    {
+        return m_additionalSelectionPrimary == m_selection && !m_selection.empty() ?
+            m_additionalTextureSelection : std::vector<std::filesystem::path>{};
+    }
+
+    // Changes whenever the additional texture selection changes (the primary selection is compared directly).
+    std::uint64_t GetSelectionRevision() const noexcept
+    {
+        return m_selectionRevision;
+    }
+
     void SetThumbnailCompletedFence(std::uint64_t fence)
     {
         m_thumbnails->SetCompletedFence(fence);
@@ -437,6 +451,9 @@ private:
     std::filesystem::path m_root;
     std::filesystem::path m_directory;
     std::filesystem::path m_selection;
+    std::vector<std::filesystem::path> m_additionalTextureSelection;
+    std::filesystem::path m_additionalSelectionPrimary;
+    std::uint64_t m_selectionRevision = 0;
 
     bool m_selectionIntent = false;
     std::optional<AssetID> m_navigationHighlight;

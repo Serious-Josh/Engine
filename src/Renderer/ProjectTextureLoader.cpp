@@ -6,6 +6,12 @@
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/ImageLoader.h"
 #include "Renderer/DDSLoader.h"
+#include "Renderer/OpacityTexturePreparation.h"
+#include "Renderer/TextureCompression.h"
+#include "Renderer/Preview/MaterialThumbnailValidation.h"
+#include "assets/TextureImportSettings.h"
+#include "stb_image.h"
+#include <iostream>
 #include <algorithm>
 #include <cctype>
 #include <limits>
@@ -27,21 +33,46 @@ namespace
 
         if(image.interpretation != ProjectTextureInterpretation::SRGBColor &&
            image.interpretation != ProjectTextureInterpretation::LinearData &&
-           image.interpretation != ProjectTextureInterpretation::NormalMap)
+           image.interpretation != ProjectTextureInterpretation::NormalMap &&
+           image.interpretation != ProjectTextureInterpretation::Opacity &&
+           image.interpretation != ProjectTextureInterpretation::ScalarData)
         {
             return false;
         }
 
-        const bool srgb = image.interpretation == ProjectTextureInterpretation::SRGBColor;
+        // Opacity is one channel: BC4, or R8 where the size is not a multiple of 4.
+        const bool opacity = image.interpretation == ProjectTextureInterpretation::Opacity;
+
+        if(opacity && image.resourceFormat != DXGI_FORMAT_BC4_UNORM && image.resourceFormat != DXGI_FORMAT_R8_UNORM)
+        {
+            return false;
+        }
+
+        // M-13: colour slots may sample as sRGB or linear (the texture's sRGB import setting); data slots never sRGB.
+        const bool colour = image.interpretation == ProjectTextureInterpretation::SRGBColor ||
+            image.interpretation == ProjectTextureInterpretation::LinearData;
+        const auto srvMatches = [&](DXGI_FORMAT linear, DXGI_FORMAT srgbFormat)
+        {
+            return image.srvFormat == linear || (colour && image.srvFormat == srgbFormat);
+        };
         size_t bytesPerUnit = 0;
         bool compressed = false;
 
         switch(image.resourceFormat)
         {
+        case DXGI_FORMAT_R8_UNORM:
+            bytesPerUnit = 1;
+
+            if(!opacity || image.srvFormat != image.resourceFormat)
+            {
+                return false;
+            }
+
+            break;
         case DXGI_FORMAT_R8G8B8A8_UNORM:
             bytesPerUnit = 4;
 
-            if(image.srvFormat != (srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM))
+            if(!srvMatches(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
             {
                 return false;
             }
@@ -50,7 +81,8 @@ namespace
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
             bytesPerUnit = 16;
 
-            if(image.interpretation != ProjectTextureInterpretation::LinearData ||
+            if((image.interpretation != ProjectTextureInterpretation::LinearData &&
+                image.interpretation != ProjectTextureInterpretation::ScalarData) ||
                image.srvFormat != image.resourceFormat || image.subresources.size() != 1)
             {
                 return false;
@@ -61,7 +93,19 @@ namespace
             compressed = true;
             bytesPerUnit = 8;
 
-            if(image.srvFormat != (srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM))
+            if(!srvMatches(DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC1_UNORM_SRGB))
+            {
+                return false;
+            }
+
+            break;
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC7_UNORM:
+            compressed = true;
+            bytesPerUnit = 16;
+
+            if(!srvMatches(image.resourceFormat, image.resourceFormat == DXGI_FORMAT_BC3_UNORM ?
+                DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM_SRGB))
             {
                 return false;
             }
@@ -72,7 +116,7 @@ namespace
             compressed = true;
             bytesPerUnit = image.resourceFormat == DXGI_FORMAT_BC4_UNORM ? 8 : 16;
 
-            if(srgb || image.srvFormat != image.resourceFormat)
+            if(image.srvFormat != image.resourceFormat)
             {
                 return false;
             }
@@ -118,10 +162,425 @@ namespace
         image.subresources.push_back({image.pixels.size(), rowPitch, slicePitch});
         image.pixels.insert(image.pixels.end(), bytes, bytes + slicePitch);
     }
+
+    // Masked materials: decodes any supported image to RGBA8 mip 0 and whether its format carries alpha.
+    void DecodeOpacitySource(const std::filesystem::path& path, const std::string& extension, std::vector<std::uint8_t>& rgba,
+        unsigned int& width, unsigned int& height, bool& hasAlphaChannel)
+    {
+        if(extension == ".dds")
+        {
+            DirectX::ScratchImage decoded;
+
+            if(!DDSLoader::Load(path, decoded) || !decoded.GetImage(0, 0, 0))
+            {
+                throw std::runtime_error("Cannot decode DDS texture.");
+            }
+
+            const DXGI_FORMAT format = decoded.GetMetadata().format;
+
+            if(format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC1_UNORM_SRGB && format != DXGI_FORMAT_BC4_UNORM &&
+               format != DXGI_FORMAT_BC5_UNORM && format != DXGI_FORMAT_BC3_UNORM && format != DXGI_FORMAT_BC3_UNORM_SRGB &&
+               format != DXGI_FORMAT_BC7_UNORM && format != DXGI_FORMAT_BC7_UNORM_SRGB)
+            {
+                throw std::runtime_error("Unsupported DDS format; supported formats are BC1, BC3, BC4, BC5, and BC7.");
+            }
+
+            DirectX::ScratchImage expanded;
+
+            if(FAILED(DirectX::Decompress(*decoded.GetImage(0, 0, 0), DXGI_FORMAT_R8G8B8A8_UNORM, expanded)) ||
+               !expanded.GetImage(0, 0, 0))
+            {
+                throw std::runtime_error("Cannot decompress DDS texture for opacity.");
+            }
+
+            const DirectX::Image& top = *expanded.GetImage(0, 0, 0);
+            width = static_cast<unsigned int>(top.width);
+            height = static_cast<unsigned int>(top.height);
+            rgba.resize(static_cast<size_t>(width) * height * 4);
+
+            for(unsigned int row = 0; row < height; ++row)
+            {
+                std::memcpy(rgba.data() + static_cast<size_t>(row) * width * 4, top.pixels + row * top.rowPitch,
+                    static_cast<size_t>(width) * 4);
+            }
+
+            // BC1/BC3/BC7 carry alpha; it counts as an alpha channel only where some texel uses it.
+            hasAlphaChannel = false;
+
+            if(format != DXGI_FORMAT_BC4_UNORM && format != DXGI_FORMAT_BC5_UNORM)
+            {
+                for(size_t texel = 3; texel < rgba.size(); texel += 4)
+                {
+                    if(rgba[texel] != 255)
+                    {
+                        hasAlphaChannel = true;
+                        break;
+                    }
+                }
+            }
+
+            return;
+        }
+
+        const bool supported = extension == ".png" || extension == ".jpg" || extension == ".jpeg" ||
+            extension == ".tga" || extension == ".bmp" || extension == ".psd" || extension == ".gif" ||
+            extension == ".pic" || extension == ".pnm" || extension == ".ppm" || extension == ".pgm";
+
+        if(!supported)
+        {
+            throw std::runtime_error("Unsupported opacity texture extension: " + extension);
+        }
+
+        int infoWidth = 0;
+        int infoHeight = 0;
+        int channels = 0;
+
+        if(!stbi_info(path.string().c_str(), &infoWidth, &infoHeight, &channels))
+        {
+            throw std::runtime_error("Cannot inspect texture.");
+        }
+
+        ImageData decoded;
+
+        if(!ImageLoader::Load(path, decoded) || decoded.width == 0 || decoded.height == 0 ||
+           decoded.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || decoded.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+           decoded.pixels.size() != static_cast<size_t>(decoded.width) * decoded.height * 4)
+        {
+            throw std::runtime_error("Cannot decode texture.");
+        }
+
+        width = decoded.width;
+        height = decoded.height;
+        rgba = std::move(decoded.pixels);
+        // stb reports 2 (grey + alpha) or 4 (RGBA) for images with an alpha channel.
+        hasAlphaChannel = channels == 2 || channels == 4;
+    }
+
+    // Masked materials: the opacity map of any image (OpacityTexturePreparation), BC4 when both sides are multiples of 4
+    // (the D3D12 rule for block-compressed top levels), otherwise R8.
+    void PrepareOpacity(const std::filesystem::path& path, const std::string& extension, PreparedProjectTexture& image)
+    {
+        std::vector<std::uint8_t> rgba;
+        unsigned int width = 0;
+        unsigned int height = 0;
+        bool hasAlphaChannel = false;
+        DecodeOpacitySource(path, extension, rgba, width, height, hasAlphaChannel);
+
+        const OpacityTexturePreparation::Source source = OpacityTexturePreparation::ChooseSource(rgba, hasAlphaChannel);
+        const std::vector<OpacityTexturePreparation::Level> levels =
+            OpacityTexturePreparation::BuildMipChain(rgba, width, height, source);
+
+        if(levels.empty())
+        {
+            throw std::runtime_error("Cannot build the opacity mip chain.");
+        }
+
+        image.width = width;
+        image.height = height;
+        const bool blockCompressed = width % 4 == 0 && height % 4 == 0;
+
+        if(!blockCompressed)
+        {
+            image.resourceFormat = image.srvFormat = DXGI_FORMAT_R8_UNORM;
+
+            for(const auto& level : levels)
+            {
+                Append(image, level.values.data(), level.width, level.values.size());
+            }
+
+            return;
+        }
+
+        // M6: Engine's own integer BC4 encoder, so Debug and Release Editors and the cooker produce the same bytes (the
+        // opacity micromap cache keys on mip 0).
+        image.resourceFormat = image.srvFormat = DXGI_FORMAT_BC4_UNORM;
+
+        for(const auto& level : levels)
+        {
+            const std::vector<std::uint8_t> blocks = OpacityTexturePreparation::EncodeBC4(level);
+            const size_t rowPitch = static_cast<size_t>((std::max)(1u, (level.width + 3) / 4)) * 8;
+
+            if(blocks.empty())
+            {
+                throw std::runtime_error("Cannot compress the opacity texture to BC4.");
+            }
+
+            Append(image, blocks.data(), rowPitch, blocks.size());
+        }
+    }
+
+    // ---- M-13 texture import compression (assets/TextureImportSettings.h, Renderer/TextureCompression.h) ----
+
+    void FlipGreen(ImageData& image)
+    {
+        for(size_t texel = 1; texel < image.pixels.size(); texel += 4)
+        {
+            image.pixels[texel] = static_cast<unsigned char>(255 - image.pixels[texel]);
+        }
+    }
+
+    // Max size drops whole top mips (the mip filter already produced them); mipmaps off keeps one level.
+    void ApplyLevelSettings(ImageMipChain& mips, const TextureImport::Effective& settings)
+    {
+        while(settings.maxSize && mips.levels.size() > 1 &&
+              (std::max)(mips.levels.front().width, mips.levels.front().height) > settings.maxSize)
+        {
+            mips.levels.erase(mips.levels.begin());
+        }
+
+        if(!settings.mipmaps && mips.levels.size() > 1)
+        {
+            mips.levels.resize(1);
+        }
+    }
+
+    bool ReadCachedTexture(const std::filesystem::path& file, DXGI_FORMAT resourceFormat, DXGI_FORMAT srvFormat,
+        ProjectTextureInterpretation interpretation, PreparedProjectTexture& image)
+    {
+        std::error_code missing;
+
+        if(!std::filesystem::is_regular_file(file, missing))
+        {
+            return false;
+        }
+
+        try
+        {
+            DirectX::ScratchImage decoded;
+
+            if(!DDSLoader::Load(file, decoded))
+            {
+                return false;
+            }
+
+            const auto& metadata = decoded.GetMetadata();
+
+            if(metadata.format != resourceFormat || metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D ||
+               metadata.arraySize != 1 || metadata.depth != 1 || metadata.mipLevels == 0 ||
+               metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || metadata.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            {
+                return false;
+            }
+
+            PreparedProjectTexture cached;
+            cached.interpretation = interpretation;
+            cached.width = static_cast<unsigned int>(metadata.width);
+            cached.height = static_cast<unsigned int>(metadata.height);
+            cached.resourceFormat = resourceFormat;
+            cached.srvFormat = srvFormat;
+
+            for(size_t mip = 0; mip < metadata.mipLevels; ++mip)
+            {
+                const auto* level = decoded.GetImage(mip, 0, 0);
+
+                if(!level)
+                {
+                    return false;
+                }
+
+                Append(cached, level->pixels, level->rowPitch, level->slicePitch);
+            }
+
+            if(!Validate(cached))
+            {
+                return false;
+            }
+
+            image = std::move(cached);
+            return true;
+        }
+        catch(const std::exception&)
+        {
+            return false; // A damaged cache entry is re-encoded.
+        }
+    }
+
+    // Best effort: a failed write only costs a re-encode next time.
+    void WriteCachedTexture(const std::filesystem::path& file, const PreparedProjectTexture& image)
+    {
+        try
+        {
+            std::error_code ignored;
+            std::filesystem::create_directories(file.parent_path(), ignored);
+            DirectX::ScratchImage scratch;
+
+            if(FAILED(scratch.Initialize2D(image.resourceFormat, image.width, image.height, 1, image.subresources.size())))
+            {
+                return;
+            }
+
+            for(size_t mip = 0; mip < image.subresources.size(); ++mip)
+            {
+                const auto* level = scratch.GetImage(mip, 0, 0);
+                const auto& source = image.subresources[mip];
+
+                if(!level || level->slicePitch != source.slicePitch || level->rowPitch != source.rowPitch)
+                {
+                    return;
+                }
+
+                std::memcpy(level->pixels, image.pixels.data() + source.offset, source.slicePitch);
+            }
+
+            auto temporary = file;
+            temporary += L".tmp" + std::to_wstring(GetCurrentThreadId());
+
+            if(FAILED(DirectX::SaveToDDSFile(scratch.GetImages(), scratch.GetImageCount(), scratch.GetMetadata(),
+                DirectX::DDS_FLAGS_NONE, temporary.c_str())))
+            {
+                std::filesystem::remove(temporary, ignored);
+                return;
+            }
+
+            if(!MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                std::filesystem::remove(temporary, ignored);
+            }
+        }
+        catch(const std::exception&)
+        {
+        }
+    }
+
+    // PNG/JPG/... with M-13 settings. Without an import context (or for a source that has no settings) this is the
+    // pre-M-13 path: RGBA8 with a full mip chain.
+    void PrepareDecodedTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
+        MipFilterMode filter, const ProjectTextureImportContext* import, PreparedProjectTexture& image)
+    {
+        const bool withSettings = import && !import->projectRoot.empty() && TextureImport::IsCompressibleSource(path);
+        TextureImport::Effective settings;
+        settings.srgb = interpretation == ProjectTextureInterpretation::SRGBColor;
+        std::filesystem::path cacheFile;
+
+        if(withSettings)
+        {
+            TextureImportSettings stored;
+            std::string error;
+
+            if(!TextureImport::Load(path, stored, &error))
+            {
+                std::cout << "[TextureImport] " << error << "; using defaults." << std::endl;
+            }
+
+            settings = TextureImport::Resolve(stored, interpretation);
+
+            // T3: the first use in a material slot decides the compression and records it, so later uses in other
+            // slots and the Inspector show the same choice.
+            if(!stored.compressionAssigned && import->persistAutoAssignment)
+            {
+                TextureImportSettings assigned = stored;
+                assigned.compression = settings.compression;
+                assigned.compressionAssigned = true;
+
+                if(TextureImport::SaveIfAbsent(path, assigned))
+                {
+                    std::cout << "[TextureImport] " << path.filename().string() << ": first use assigns "
+                              << TextureImport::Name(settings.compression) << "." << std::endl;
+                }
+            }
+
+            if(settings.compression != TextureCompression::Uncompressed)
+            {
+                std::string digest = import->sourceDigest;
+
+                if(digest.empty())
+                {
+                    MaterialThumbnailValidation hasher;
+                    digest = hasher.Digest(path);
+                }
+
+                if(!digest.empty())
+                {
+                    cacheFile = TextureImport::CacheFile(import->projectRoot, digest, settings, interpretation, import->effort);
+
+                    if(ReadCachedTexture(cacheFile, TextureCompressionEncoder::ResourceFormat(settings.compression),
+                        TextureCompressionEncoder::ShaderFormat(settings.compression, settings.srgb), interpretation, image))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+
+        ImageData decoded;
+        ImageMipChain mips;
+
+        if(!ImageLoader::Load(path, decoded) || decoded.width == 0 || decoded.height == 0 ||
+           decoded.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || decoded.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            throw std::runtime_error("Cannot decode texture.");
+        }
+
+        if(settings.flipGreen)
+        {
+            FlipGreen(decoded);
+        }
+
+        if(!ImageLoader::GenerateMipChain(decoded, filter, mips) || mips.levels.empty())
+        {
+            throw std::runtime_error("Cannot generate the texture's mip chain.");
+        }
+
+        decoded.pixels = {};
+        ApplyLevelSettings(mips, settings);
+        image.width = mips.levels.front().width;
+        image.height = mips.levels.front().height;
+
+        if(settings.compression != TextureCompression::Uncompressed)
+        {
+            std::string error;
+
+            if(!TextureCompressionEncoder::CanCompress(image.width, image.height))
+            {
+                std::cout << "[TextureImport] " << path.filename().string() << ": " << image.width << "x" << image.height
+                          << " is not a multiple of 4; loading uncompressed." << std::endl;
+            }
+            else if(TextureCompressionEncoder::Compress(mips, settings.compression, settings.srgb,
+                import->effort, interpretation, image, error))
+            {
+                if(!cacheFile.empty())
+                {
+                    WriteCachedTexture(cacheFile, image);
+                }
+
+                return;
+            }
+            else
+            {
+                std::cout << "[TextureImport] " << path.filename().string() << ": " << error
+                          << "; loading uncompressed." << std::endl;
+            }
+        }
+
+        image.resourceFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        image.srvFormat = settings.srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        for(const auto& level : mips.levels)
+        {
+            Append(image, level.pixels.data(), static_cast<size_t>(level.width) * 4, level.pixels.size());
+        }
+    }
+
+    bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
+        const ProjectTextureImportContext* import, PreparedProjectTexture& prepared, std::string* errorMessage);
 }
 
 bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
     PreparedProjectTexture& prepared, std::string* errorMessage)
+{
+    return PrepareProjectTextureWith(path, interpretation, nullptr, prepared, errorMessage);
+}
+
+bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
+    const ProjectTextureImportContext& import, PreparedProjectTexture& prepared, std::string* errorMessage)
+{
+    return PrepareProjectTextureWith(path, interpretation, &import, prepared, errorMessage);
+}
+
+namespace
+{
+bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
+    const ProjectTextureImportContext* import, PreparedProjectTexture& prepared, std::string* errorMessage)
 {
     if(errorMessage)
     {
@@ -137,6 +596,8 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
         case ProjectTextureInterpretation::SRGBColor: filter = MipFilterMode::SRGBColor; break;
         case ProjectTextureInterpretation::LinearData: filter = MipFilterMode::LinearData; break;
         case ProjectTextureInterpretation::NormalMap: filter = MipFilterMode::NormalMap; break;
+        case ProjectTextureInterpretation::Opacity: filter = MipFilterMode::LinearData; break;
+        case ProjectTextureInterpretation::ScalarData: filter = MipFilterMode::LinearData; break;
         default: throw std::runtime_error("Unsupported project texture sampling interpretation.");
         }
 
@@ -149,7 +610,11 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
         });
         const bool srgb = interpretation == ProjectTextureInterpretation::SRGBColor;
 
-        if(extension == ".dds")
+        if(interpretation == ProjectTextureInterpretation::Opacity)
+        {
+            PrepareOpacity(path, extension, image);
+        }
+        else if(extension == ".dds")
         {
             DirectX::ScratchImage decoded;
 
@@ -167,6 +632,16 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
                 image.resourceFormat = DXGI_FORMAT_BC1_UNORM;
                 image.srvFormat = srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
                 break;
+            case DXGI_FORMAT_BC3_UNORM:
+            case DXGI_FORMAT_BC3_UNORM_SRGB:
+                image.resourceFormat = DXGI_FORMAT_BC3_UNORM;
+                image.srvFormat = srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+                break;
+            case DXGI_FORMAT_BC7_UNORM:
+            case DXGI_FORMAT_BC7_UNORM_SRGB:
+                image.resourceFormat = DXGI_FORMAT_BC7_UNORM;
+                image.srvFormat = srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+                break;
             case DXGI_FORMAT_BC4_UNORM:
             case DXGI_FORMAT_BC5_UNORM:
 
@@ -178,7 +653,7 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
                 image.resourceFormat = image.srvFormat = metadata.format;
                 break;
             default:
-                throw std::runtime_error("Unsupported DDS format; supported formats are BC1, BC4, and BC5 UNORM.");
+                throw std::runtime_error("Unsupported DDS format; supported formats are BC1, BC3, BC4, BC5, and BC7.");
             }
 
             if(metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
@@ -206,7 +681,8 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
         }
         else if(extension == ".hdr")
         {
-            if(interpretation != ProjectTextureInterpretation::LinearData)
+            if(interpretation != ProjectTextureInterpretation::LinearData &&
+               interpretation != ProjectTextureInterpretation::ScalarData)
             {
                 throw std::runtime_error("HDR textures require linear interpretation; sRGB and normal-map HDR loading are unsupported.");
             }
@@ -236,25 +712,7 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
                 throw std::runtime_error("Unsupported project texture extension: " + extension);
             }
 
-            ImageData decoded;
-            ImageMipChain mips;
-
-            if(!ImageLoader::Load(path, decoded) || decoded.width == 0 || decoded.height == 0 ||
-               decoded.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || decoded.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-               !ImageLoader::GenerateMipChain(decoded, filter, mips))
-            {
-                throw std::runtime_error("Cannot decode texture or generate its mip chain.");
-            }
-
-            image.width = decoded.width;
-            image.height = decoded.height;
-            image.resourceFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-            image.srvFormat = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
-
-            for(const auto& level : mips.levels)
-            {
-                Append(image, level.pixels.data(), static_cast<size_t>(level.width) * 4, level.pixels.size());
-            }
+            PrepareDecodedTexture(path, interpretation, filter, import, image);
         }
 
         if(!Validate(image))
@@ -274,6 +732,7 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
 
         return false;
     }
+}
 }
 
 bool UploadPreparedProjectTexture(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& heap,
@@ -337,12 +796,12 @@ bool UploadPreparedProjectTexture(ID3D12Device* device, ResourceUploader& upload
 
 bool LoadProjectTexture(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& heap,
     const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
-    Texture& texture, std::string* errorMessage)
+    Texture& texture, std::string* errorMessage, const ProjectTextureImportContext* import)
 {
     PreparedProjectTexture prepared;
     return SceneSwitchTiming::MeasureCall(SceneSwitchTiming::Stage::TexturePreparation, [&]()
     {
-        return PrepareProjectTexture(path, interpretation, prepared, errorMessage);
+        return PrepareProjectTextureWith(path, interpretation, import, prepared, errorMessage);
     }) && SceneSwitchTiming::MeasureCall(SceneSwitchTiming::Stage::TextureUpload, [&]()
     {
         return UploadPreparedProjectTexture(device, uploader, heap, prepared, texture, errorMessage);

@@ -1,4 +1,5 @@
 #include "assets/CookedScene.h"
+#include "assets/CookedSurface.h"
 #include "Renderer/Renderer.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/FileSceneRuntime.h"
@@ -26,7 +27,7 @@ struct MaterialAdmissionState
     std::uint64_t table = 0, revision = 0, catalogIdentity = 0, session = 0;
     std::filesystem::path catalogRoot;
     std::vector<Dependency> dependencies;
-    std::array<int, 7> slots{-1, -1, -1, -1, -1, -1, -1};
+    std::array<int, CookedSurface::TextureSlotCount> slots{-1, -1, -1, -1, -1, -1, -1, -1};
     std::chrono::steady_clock::time_point retryAfter{};
 
     bool Matches(Renderer& renderer, FileSceneAssetCatalog& assets, const ProjectAssetRegistry* liveRegistry,
@@ -164,7 +165,8 @@ struct MaterialAdmissionState
         material.texture = &assets.m_whiteTexture;
         MaterialParameterPropagation::Apply(material, candidate->parameters);
         Texture** destinations[] = {&material.texture, &material.normalTexture, &material.roughnessTexture,
-            &material.metallicTexture, &material.armTexture, &material.aoTexture, &material.heightTexture};
+            &material.metallicTexture, &material.armTexture, &material.aoTexture, &material.heightTexture,
+            &material.opacityTexture};
         for(size_t slot = 0; slot < slots.size(); ++slot)
             if(slots[slot] >= 0)
             {
@@ -177,7 +179,8 @@ struct MaterialAdmissionState
             return {Status::Failed, nullptr, "Invalid material append."};
         auto retained = renderer.m_materialDependencies.Desired();
         Texture* textures[] = {material.texture, material.normalTexture, material.roughnessTexture,
-            material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture};
+            material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture,
+            material.opacityTexture};
         for(auto* texture : textures)
             if(texture)
             {

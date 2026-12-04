@@ -144,13 +144,18 @@ class TopLevelAccelerationStructure
     const BottomLevelAccelerationStructure* m_placeholder = nullptr;
     std::size_t m_refitBLASChanges = 0;
 
-    // The BLAS an instance references: its registry entry, or the placeholder.
+    // The BLAS an instance references: its registry entry, its opacity-micromap BLAS (M5), or the placeholder.
     const BottomLevelAccelerationStructure* ResolveBottomLevel(const RayTracingInstanceDescription& instance,
         const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures) const noexcept
     {
         if (instance.IsPlaceholder())
         {
             return m_placeholder;
+        }
+
+        if (instance.opacityMicromapBottomLevel)
+        {
+            return instance.opacityMicromapBottomLevel;
         }
 
         return instance.bottomLevelIndex < bottomLevelStructures.size() ? bottomLevelStructures[instance.bottomLevelIndex] : nullptr;

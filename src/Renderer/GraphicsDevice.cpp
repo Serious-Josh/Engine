@@ -1,10 +1,14 @@
 #include "GraphicsDevice.h"
 #include "Core/Log.h"
+#include "Renderer/PipelineStateCache.h"
 
 #include <Windows.h>
 #include <dxgi1_6.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
+#if defined(ENGINE_HAS_NVAPI)
+#include <nvapi.h>
+#endif
 #include <climits>
 #include <cstdlib>
 #include <filesystem>
@@ -651,6 +655,7 @@ bool GraphicsDevice::Initialize()
     }
 
     QueryShaderCapabilities();
+    EnableOpacityMicromaps();
 
     return true;
 }
@@ -774,4 +779,58 @@ bool GraphicsDevice::SupportsNative16BitShaderOps() const
 bool GraphicsDevice::SupportsAtomicInt64OnDescriptorHeapResources() const
 {
     return m_atomicInt64OnDescriptorHeapResources;
+}
+
+bool GraphicsDevice::SupportsOpacityMicromaps() const
+{
+    return m_opacityMicromaps;
+}
+
+// M5: opacity micromaps through NVAPI at SM 6.6. ENABLE_OMM_SUPPORT is global for the device and must be set before any
+// pipeline is created: a pipeline created without it that meets an OMM triangle is undefined (NVAPI). It is set on every
+// NVIDIA device that reports OMM support, with or without masked content (the M3 A/B measured no cost on an opaque scene),
+// so pipelines never need recreating when masked content arrives. The PSO cache keys on it (PipelineStateCache).
+void GraphicsDevice::EnableOpacityMicromaps()
+{
+#if defined(ENGINE_HAS_NVAPI)
+    if(!m_rayTracingDevice)
+    {
+        return;
+    }
+
+    const NvAPI_Status initialized = NvAPI_Initialize();
+
+    if(initialized != NVAPI_OK)
+    {
+        Log::Info(std::format("Opacity micromaps: off (NvAPI_Initialize status {}).", static_cast<int>(initialized)));
+        return;
+    }
+
+    NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_CAPS caps = NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_CAP_NONE;
+    const NvAPI_Status queried = NvAPI_D3D12_GetRaytracingCaps(m_rayTracingDevice,
+        NVAPI_D3D12_RAYTRACING_CAPS_TYPE_OPACITY_MICROMAP, &caps, sizeof(caps));
+
+    if(queried != NVAPI_OK || (caps & NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_CAP_STANDARD) == 0)
+    {
+        Log::Info(std::format("Opacity micromaps: off (NVAPI caps 0x{:x}, status {}).", static_cast<unsigned int>(caps),
+            static_cast<int>(queried)));
+        return;
+    }
+
+    NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS options{};
+    options.version = NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS_VER;
+    options.flags = NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS_ENABLE_OMM_SUPPORT;
+    const NvAPI_Status set = NvAPI_D3D12_SetCreatePipelineStateOptions(m_rayTracingDevice, &options);
+
+    if(set != NVAPI_OK)
+    {
+        Log::Warning(std::format("Opacity micromaps: off (NVAPI ENABLE_OMM_SUPPORT refused, status {}).",
+            static_cast<int>(set)));
+        return;
+    }
+
+    PipelineStateCache::SetCreationOptionsTag("nvapi-omm");
+    m_opacityMicromaps = true;
+    Log::Info("Opacity micromaps: on (NVAPI, pipelines created with OMM support).");
+#endif
 }

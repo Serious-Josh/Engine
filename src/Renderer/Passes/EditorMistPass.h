@@ -408,11 +408,14 @@ public:
     // `mistSeconds` is the mist's transport time (AirField::GetMistSeconds), which drives the detail's phases.
     // AIR.4F F4.3: a lit request needs `lighting` (with a light table) and an R16G16B16A16_FLOAT HDR `viewportColor`; an unlit one draws
     // into the R8G8B8A8_UNORM final image. Either way the other combination draws nothing.
+    // S-17 fog before upscaling: `viewProjection` is the camera `viewportDepth` was rasterized with (jittered at the render extent);
+    // `volumeViewProjection`, when given, the unjittered camera of the froxel volumes and their history. `ditherFrame` (0: fixed)
+    // advances the march's per-pixel offsets each frame, for the upscaler to average.
     bool Execute(ID3D12GraphicsCommandList* commandList, DescriptorHeap& descriptorHeap, UploadBuffer& upload, RenderTarget& viewportColor,
         DepthBuffer& viewportDepth, const Matrix4& viewProjection, const Vector3& cameraPosition, const AirFieldBinding& field,
         const AirMistBinding& mist, const AirMistRenderRequest& request, double mistSeconds, std::uint64_t lastSubmissionFence,
         std::uint64_t completedFence, ID3D12QueryHeap* timestamps = nullptr, UINT firstQuery = 0,
-        const AirMistLighting* lighting = nullptr);
+        const AirMistLighting* lighting = nullptr, const Matrix4* volumeViewProjection = nullptr, std::uint32_t ditherFrame = 0);
 
     // AIR.4E.5a diagnostics: a timestamp heap that Execute stamps (5 queries from `firstQuery`, as its own parameters) when its caller
     // passes none, so a profiler can time the pass inside real frames; null (no timestamps) in production.
@@ -705,6 +708,10 @@ private:
     bool EnsureFilteredResult(std::size_t bytes, std::uint64_t lastSubmissionFence);
     // The experimental filter's pipeline, created on first use by either path.
     bool EnsureFilterPipeline();
+    // S-18: CSHazeLampTiles' per-tile Light lists for `bytes` (a larger size retires the old buffer after the last submission) and the
+    // kernel's pipeline (a failure is not retried; the march then visits every Light per pixel).
+    bool EnsureHazeLampList(std::size_t bytes, std::uint64_t lastSubmissionFence);
+    bool EnsureHazeLampPipeline();
     // V1a: the froxel volume for `froxels` froxels, allocated only when the diagnostic path runs (retired with the other storage).
     bool EnsureFroxelStorage(std::size_t froxels, std::uint64_t lastSubmissionFence);
     // V1b-1: the two froxel textures at exactly `size`, allocated only when the texture path runs. A new size retires the old pair
@@ -817,6 +824,9 @@ private:
     // V1d experimental filter.
     ComputePipeline m_integratedFilterPipeline;
     bool m_filterPipelineFailed = false;
+    // S-18: the per-tile Light lists' kernel.
+    ComputePipeline m_hazeLampTilesPipeline;
+    bool m_hazeLampPipelineFailed = false;
     bool m_mistPipelinesFailed = false;
     bool m_froxelIntegratedPipelinesFailed = false;
     bool EnsureFroxelIntegratedPipelines();
@@ -927,6 +937,9 @@ private:
     // V1d experimental filter: the reduced result's filtered copy, allocated only while the filter runs (retired with the storage).
     Buffer m_filteredResult;
     std::size_t m_filteredResultBytes = 0;
+    // S-18: the per-tile Light lists (EditorMist.hlsl CSHazeLampTiles), 1 KiB per 8 x 8 tile of reduced pixels (retired with the storage).
+    Buffer m_hazeLampList;
+    std::size_t m_hazeLampListBytes = 0;
     Buffer m_distance;
     Buffer m_occupancy;
     // One uint per window cell slot: AIR.4F.2d.3d's sun coverage, 8 bits per piece (bits 0 to 7 piece 0, 8 to 15 piece 1), and

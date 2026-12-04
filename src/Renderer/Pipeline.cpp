@@ -142,7 +142,7 @@ bool Pipeline::Initialize(
 
     rasterizerDescription.FillMode = D3D12_FILL_MODE_SOLID;
 
-    rasterizerDescription.CullMode = D3D12_CULL_MODE_BACK;
+    rasterizerDescription.CullMode = description.cullMode;
 
     rasterizerDescription.FrontCounterClockwise = FALSE;
     rasterizerDescription.DepthBias = 0;

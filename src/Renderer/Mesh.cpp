@@ -8,7 +8,6 @@
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
 #include <vector>
 #include <limits>
 #include <string_view>
@@ -135,117 +134,110 @@ namespace
             return Vector3{value[0], value[1], value[2]};
         };
 
-        // Positions closer than a millionth of the mesh's size are one point (split vertices of a box corner).
+        for (size_t i = 0; i < indexCount; ++i)
+        {
+            if (indices[i] >= vertexCount)
+            {
+                return {};
+            }
+        }
+
+        // Positions closer than a millionth of the mesh's size are one point (split vertices of a box corner). Points are
+        // numbered by sorting the vertices' quantized positions; sorted arrays instead of hash maps keep this fast enough
+        // for the preparation of meshes with millions of triangles (mesh loading P3).
         const Vector3 extent = bounds.max - bounds.min;
         const float cell = (std::max)((std::max)(extent.x, extent.y), (std::max)(extent.z, 1.0e-6f)) * 1.0e-6f;
-        std::unordered_map<std::uint64_t, std::uint32_t> pointIds;
-        std::vector<std::uint32_t> pointOfVertex(vertexCount, UINT32_MAX);
-
-        const auto pointId = [&](unsigned int index) -> std::uint32_t
+        const auto quantize = [&](float value)
         {
-            if (pointOfVertex[index] != UINT32_MAX)
-            {
-                return pointOfVertex[index];
-            }
-
-            const Vector3 p = position(index);
-            const auto quantize = [&](float value)
-            {
-                return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::llround(value / cell)) & 0x1FFFFF);
-            };
-            const std::uint64_t key = quantize(p.x) | (quantize(p.y) << 21) | (quantize(p.z) << 42);
-            const auto inserted = pointIds.emplace(key, static_cast<std::uint32_t>(pointIds.size()));
-            pointOfVertex[index] = inserted.first->second;
-            return inserted.first->second;
+            return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::llround(value / cell)) & 0x1FFFFF);
         };
 
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> vertexKeys(vertexCount);
+
+        for (size_t vertex = 0; vertex < vertexCount; ++vertex)
+        {
+            const Vector3 p = position(static_cast<unsigned int>(vertex));
+            vertexKeys[vertex] = {quantize(p.x) | (quantize(p.y) << 21) | (quantize(p.z) << 42),
+                static_cast<std::uint32_t>(vertex)};
+        }
+
+        std::sort(vertexKeys.begin(), vertexKeys.end());
+        std::vector<std::uint32_t> pointOfVertex(vertexCount);
+        std::uint32_t points = 0;
+
+        for (size_t i = 0; i < vertexKeys.size(); ++i)
+        {
+            points += i > 0 && vertexKeys[i].first != vertexKeys[i - 1].first ? 1u : 0u;
+            pointOfVertex[vertexKeys[i].second] = points;
+        }
+
+        vertexKeys = {};
+
+        // Each edge use as (edge key by its two points, triangle * 3 + edge). Sorted, the uses of one edge are adjacent and
+        // in triangle order, so the first two are the first two triangles using it.
         const size_t triangleCount = indexCount / 3;
         std::vector<Vector3> faceNormals(triangleCount);
-        std::vector<std::array<std::uint32_t, 3>> trianglePoints(triangleCount);
-
-        // Each edge, by its two points: how many triangles use it and the first two of them (triangle * 3 + edge).
-        struct EdgeUse
-        {
-            std::uint32_t count = 0;
-            std::uint32_t first = UINT32_MAX;
-            std::uint32_t second = UINT32_MAX;
-        };
-
-        std::unordered_map<std::uint64_t, EdgeUse> edges;
-        edges.reserve(indexCount);
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> edgeUses;
+        edgeUses.reserve(indexCount);
 
         for (size_t triangle = 0; triangle < triangleCount; ++triangle)
         {
             const unsigned int* corner = indices + triangle * 3;
-
-            if (corner[0] >= vertexCount || corner[1] >= vertexCount || corner[2] >= vertexCount)
-            {
-                return {};
-            }
-
             const Vector3 a = position(corner[0]);
             const Vector3 b = position(corner[1]);
             const Vector3 c = position(corner[2]);
             faceNormals[triangle] = Vector3::Cross(b - a, c - a).Normalized();
 
-            for (size_t edge = 0; edge < 3; ++edge)
-            {
-                trianglePoints[triangle][edge] = pointId(corner[edge]);
-            }
-
             for (std::uint32_t edge = 0; edge < 3; ++edge)
             {
-                const std::uint32_t from = trianglePoints[triangle][edge];
-                const std::uint32_t to = trianglePoints[triangle][(edge + 1) % 3];
+                const std::uint32_t from = pointOfVertex[corner[edge]];
+                const std::uint32_t to = pointOfVertex[corner[(edge + 1) % 3]];
 
-                if (from == to)
+                if (from != to)
                 {
-                    continue;
+                    const std::uint64_t key = (static_cast<std::uint64_t>((std::min)(from, to)) << 32) | (std::max)(from, to);
+                    edgeUses.emplace_back(key, static_cast<std::uint32_t>(triangle * 3 + edge));
                 }
-
-                const std::uint64_t key = (static_cast<std::uint64_t>((std::min)(from, to)) << 32) | (std::max)(from, to);
-                EdgeUse& use = edges[key];
-                const std::uint32_t reference = static_cast<std::uint32_t>(triangle * 3 + edge);
-                if (use.count == 0)
-                {
-                    use.first = reference;
-                }
-                else if (use.count == 1)
-                {
-                    use.second = reference;
-                }
-
-                ++use.count;
             }
         }
 
+        std::sort(edgeUses.begin(), edgeUses.end());
         std::vector<std::uint32_t> flags(triangleCount, 0u);
         bool any = false;
 
-        for (const auto& [key, use] : edges)
+        for (size_t begin = 0; begin < edgeUses.size();)
         {
-            bool sharp = use.count == 1;
+            size_t end = begin + 1;
 
-            if (use.count == 2)
+            while (end < edgeUses.size() && edgeUses[end].first == edgeUses[begin].first)
             {
-                const Vector3& first = faceNormals[use.first / 3];
-                const Vector3& second = faceNormals[use.second / 3];
-                sharp = Vector3::Dot(first, second) < SilhouetteSharpEdgeCosine;
+                ++end;
             }
 
-            if (!sharp)
+            const size_t count = end - begin;
+            const std::uint32_t first = edgeUses[begin].second;
+            bool sharp = count == 1;
+
+            if (count == 2)
             {
-                continue;
+                sharp = Vector3::Dot(faceNormals[first / 3], faceNormals[edgeUses[begin + 1].second / 3]) <
+                    SilhouetteSharpEdgeCosine;
             }
 
-            flags[use.first / 3] |= 1u << (use.first % 3);
-
-            if (use.count == 2)
+            if (sharp)
             {
-                flags[use.second / 3] |= 1u << (use.second % 3);
+                flags[first / 3] |= 1u << (first % 3);
+
+                if (count == 2)
+                {
+                    const std::uint32_t second = edgeUses[begin + 1].second;
+                    flags[second / 3] |= 1u << (second % 3);
+                }
+
+                any = true;
             }
 
-            any = true;
+            begin = end;
         }
 
         return any ? flags : std::vector<std::uint32_t>{};
@@ -301,7 +293,8 @@ bool Mesh::Initialize(
     size_t vertexCount,
     const VertexLayout& layout,
     const unsigned int* indices,
-    size_t indexCount)
+    size_t indexCount,
+    const std::vector<std::uint32_t>* precomputedSilhouetteEdges)
 {
     if (!indices || indexCount == 0)
     {
@@ -340,8 +333,8 @@ bool Mesh::Initialize(
     m_indexBufferView.Format = DXGI_FORMAT_R32_UINT;
 
     // Without its silhouette edges the mesh still renders; parallax materials then keep its straight outline.
-    const std::vector<std::uint32_t> silhouetteEdges = CalculateSilhouetteEdges(vertices, vertexCount, layout, indices,
-        indexCount, m_bounds);
+    const std::vector<std::uint32_t> silhouetteEdges = precomputedSilhouetteEdges ? *precomputedSilhouetteEdges :
+        ::CalculateSilhouetteEdges(vertices, vertexCount, layout, indices, indexCount, m_bounds);
 
     if (!silhouetteEdges.empty() &&
         (!m_silhouetteEdges.Initialize(device, uploader, silhouetteEdges.data(),
@@ -353,6 +346,13 @@ bool Mesh::Initialize(
     }
 
     return true;
+}
+
+std::vector<std::uint32_t> Mesh::CalculateSilhouetteEdges(const void* vertices, size_t vertexCount,
+    const VertexLayout& layout, const unsigned int* indices, size_t indexCount)
+{
+    return ::CalculateSilhouetteEdges(vertices, vertexCount, layout, indices, indexCount,
+        CalculateBounds(vertices, vertexCount, layout));
 }
 
 bool Mesh::InitializeGPUWritable(
@@ -757,7 +757,7 @@ bool Mesh::ReplaceGeometry(
     // The new geometry's silhouette edges in place of the old ones (the caller has drained GPU work, as above). Instance
     // records keep the descriptor they were built with, so an existing table is replaced in place and a new one waits
     // for the next record build. A table that cannot be prepared is cleared, which only drops the clipping.
-    std::vector<std::uint32_t> silhouetteEdges = CalculateSilhouetteEdges(vertices, vertexCount, m_layout, indices,
+    std::vector<std::uint32_t> silhouetteEdges = ::CalculateSilhouetteEdges(vertices, vertexCount, m_layout, indices,
         indexCount, m_bounds);
 
     if (m_silhouetteEdges.GetDescriptorIndex() != UINT_MAX)

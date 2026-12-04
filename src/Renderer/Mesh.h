@@ -10,6 +10,8 @@
 #include <d3d12.h>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
+#include <vector>
 
 class DescriptorHeap;
 
@@ -44,7 +46,14 @@ class Mesh
         size_t vertexCount,
         const VertexLayout& layout,
         const unsigned int* indices,
-        size_t indexCount);
+        size_t indexCount,
+        const std::vector<std::uint32_t>* precomputedSilhouetteEdges = nullptr);
+
+    // The silhouette edge flags Initialize uploads (see GetSilhouetteEdgeDescriptorIndex); empty when no edge qualifies.
+    // CPU only and thread-safe, so preparation jobs compute it off the main thread and pass it to Initialize
+    // (mesh loading P2: hundreds of milliseconds for a million-vertex mesh).
+    static std::vector<std::uint32_t> CalculateSilhouetteEdges(const void* vertices, size_t vertexCount,
+        const VertexLayout& layout, const unsigned int* indices, size_t indexCount);
 
     bool InitializeGPUWritable(
         ID3D12Device* device,

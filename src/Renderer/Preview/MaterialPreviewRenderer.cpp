@@ -15,6 +15,7 @@
 #include "assets/MaterialAssetSerializer.h"
 #include "Renderer/Material.h"
 #include "Scene/MaterialParameterPropagation.h"
+#include "assets/CookedSurface.h"
 
 #include <exception>
 #include <algorithm>
@@ -55,10 +56,15 @@ namespace
         float heightScale;
         float heightBias;
         unsigned int reserved;
+
+        unsigned int opacityTextureIndex;
+        float opacityCutoff;
+        float geometryOpacity;
+        unsigned int opacityFlags;
     };
 
     constexpr unsigned int PreviewMaterialConstantCount = sizeof(PreviewMaterialConstants) / sizeof(unsigned int);
-    static_assert(sizeof(PreviewMaterialConstants) == 20 * sizeof(unsigned int));
+    static_assert(sizeof(PreviewMaterialConstants) == 24 * sizeof(unsigned int));
 
     PreviewMaterialConstants MakePreviewMaterialConstants(const GPUMaterial& material)
     {
@@ -85,6 +91,10 @@ namespace
         constants.heightTextureIndex = material.heightTextureIndex;
         constants.heightScale = material.heightScale;
         constants.heightBias = material.heightBias;
+        constants.opacityTextureIndex = material.opacityTextureIndex;
+        constants.opacityCutoff = material.opacityCutoff;
+        constants.geometryOpacity = material.geometryOpacity;
+        constants.opacityFlags = material.opacityFlags;
         return constants;
     }
 
@@ -113,8 +123,15 @@ namespace
 
         for(size_t slot = 0; slot < request.textures.size(); ++slot)
         {
+            // Opaque materials have no opacity texture: leaving the empty slot out keeps their saved fingerprints.
+            if(slot == CookedSurface::OpacityTextureSlot && !request.textures[slot])
+            {
+                continue;
+            }
+
             nlohmann::json texture{{"slot", slot}, {"reference", request.textures[slot]},
-                {"interpretation", slot == 0 ? "srgb" : slot == 1 ? "normal" : "linear"}};
+                {"interpretation", slot == 0 ? "srgb" : slot == 1 ? "normal" :
+                    slot == CookedSurface::OpacityTextureSlot ? "opacity" : "linear"}};
             const auto textureID = request.textures[slot] ? AssetID::ParseReference(*request.textures[slot]) : std::nullopt;
             const auto resolved = textureID ? ProjectAssetResolver::Resolve(paths, registry, *textureID) : AssetResolution{};
             texture["status"] = static_cast<int>(resolved.status);
@@ -383,6 +400,7 @@ void MaterialPreviewRenderer::Shutdown()
     m_toneMap.Shutdown();
     m_lightingPipeline.Shutdown();
     m_geometryPipeline.Shutdown();
+    m_twoSidedGeometryPipeline.Shutdown();
 
     m_inspector.displayColor.Shutdown();
     m_thumbnail.displayColor.Shutdown();
@@ -421,12 +439,19 @@ bool MaterialPreviewRenderer::InitializePipelines(
     geometry.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     geometry.depthEnabled = true;
     geometry.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    // 36 geometry DWORDs + 20 preview material DWORDs = 56, within the 64-DWORD root budget.
+    // 36 geometry DWORDs + 24 preview material DWORDs = 60, within the 64-DWORD root budget.
     geometry.rootParameters.push_back({RootParameterType::Constants, 0, 36, D3D12_SHADER_VISIBILITY_ALL});
     geometry.rootParameters.push_back({RootParameterType::Constants, 2, PreviewMaterialConstantCount,
         D3D12_SHADER_VISIBILITY_PIXEL});
 
     if(!m_geometryPipeline.Initialize(device, geometry))
+    {
+        return false;
+    }
+
+    geometry.cullMode = D3D12_CULL_MODE_NONE;
+
+    if(!m_twoSidedGeometryPipeline.Initialize(device, geometry))
     {
         return false;
     }
@@ -535,7 +560,7 @@ bool MaterialPreviewRenderer::RecordJob(
     GPUMaterial material,
     float yaw,
     float pitch,
-    const std::array<Texture*, 7>& textures,
+    const std::array<Texture*, 8>& textures,
     RenderTarget& displayColor)
 {
     // Preserve the material sphere's exact camera and rotation-only model.
@@ -557,13 +582,13 @@ bool MaterialPreviewRenderer::RecordJob(
 }
 
 bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context, GPUMaterial material,
-    const std::array<Texture*, 7>& textures, RenderTarget& displayColor,
+    const std::array<Texture*, 8>& textures, RenderTarget& displayColor,
     const PreviewGeometry& geometry, const PreviewFraming& framing)
 {
     ID3D12GraphicsCommandList* commandList = context.commandList;
     unsigned int* slots[] = {&material.textureIndex, &material.normalTextureIndex,
         &material.roughnessTextureIndex, &material.metallicTextureIndex, &material.armTextureIndex,
-        &material.aoTextureIndex, &material.heightTextureIndex};
+        &material.aoTextureIndex, &material.heightTextureIndex, &material.opacityTextureIndex};
 
     for(size_t index = 0; index < textures.size(); ++index)
     {
@@ -608,7 +633,8 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
     const auto dsv = m_gBuffer.GetDepth().GetDSV();
     commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     commandList->OMSetRenderTargets(4, rtvs, FALSE, &dsv);
-    m_geometryPipeline.Bind(commandList);
+    const bool twoSided = (material.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
+    (twoSided ? m_twoSidedGeometryPipeline : m_geometryPipeline).Bind(commandList);
     const Vector3& eye = framing.eye;
     commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
     commandList->SetGraphicsRoot32BitConstants(0, 16, &geometry.model, 16);
@@ -805,7 +831,8 @@ bool MaterialPreviewRenderer::PrepareSavedThumbnail(
 
         MaterialPreviewRequest request{root, id.ToReference(), m_thumbnail.revision + 1, material.GetGPUData(), 0.0f, 0.0f};
         request.textures = {saved.baseColorTexture, saved.normalTexture, saved.roughnessTexture,
-            saved.metallicTexture, saved.armTexture, saved.aoTexture, saved.heightTexture};
+            saved.metallicTexture, saved.armTexture, saved.aoTexture, saved.heightTexture,
+            MaterialOpacityTexture(saved)};
         const auto fingerprint = ThumbnailFingerprint(paths, registry, request, m_thumbnailValidation);
 
         if(m_thumbnailValidation.Digest(resolved.resolvedPath) != snapshot.digest)
@@ -1500,7 +1527,7 @@ void MaterialPreviewRenderer::PrepareTextures(
         preparation == TexturePreparation::Unchanged;
 }
 
-bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 7>& preparing)
+bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 8>& preparing)
 {
     auto victim = m_textureCache.end();
 
@@ -1590,8 +1617,7 @@ MaterialPreviewRenderer::TexturePreparation MaterialPreviewRenderer::PrepareJobT
                 throw std::runtime_error("Texture is inaccessible or has an unsafe path: " + id->ToReference());
             }
 
-            const auto interpretation = index == 0 ? ProjectTextureInterpretation::SRGBColor :
-                (index == 1 ? ProjectTextureInterpretation::NormalMap : ProjectTextureInterpretation::LinearData);
+            const auto interpretation = CookedSurface::Interpretation(index);
             const TextureKey key{std::filesystem::canonical(paths.GetRoot()), id->ToString(), interpretation,
                 resolved.resolvedPath, std::filesystem::last_write_time(resolved.resolvedPath),
                 std::filesystem::file_size(resolved.resolvedPath), contentVersions ? m_thumbnailValidation.Digest(resolved.resolvedPath) :

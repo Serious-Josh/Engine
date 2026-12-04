@@ -70,8 +70,8 @@ class ShaderLibrary
     bool InitializePackaged(std::span<const std::byte> payload);
 
     // The shader bootstrap limits InitializePackaged admits. Cooked-game port: raised from 256 records and 64 MiB for
-    // ReSTIR PT Enhanced's kernels, their SHARC twins and OpenPBR's larger DXR libraries. 256 MiB is the archive's
-    // largest entry (EngineAssetPak::Limits::payloadBytes).
+    // ReSTIR PT Enhanced's kernels, their SHARC twins and OpenPBR's larger DXR libraries. 256 MiB was the archive's
+    // largest entry before M-14 and stays the bootstrap loader's budget.
     static constexpr std::size_t MaximumBootstrapRecords = 512;
     static constexpr std::size_t MaximumBootstrapRecordBytes = 16 * 1024 * 1024;
     static constexpr std::size_t MaximumBootstrapBytes = 256 * 1024 * 1024;

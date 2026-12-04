@@ -1,5 +1,6 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Debug/StreamingTelemetry.h"
+#include "Debug/MeshLoadTiming.h"
 #include "assets/ProjectCompositeWorld.h"
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 #include <dxgi1_4.h>
@@ -8,8 +9,17 @@
 #include <wrl/client.h>
 #include "Renderer/FrameLighting.h"
 #include "Renderer/ImageLoader.h"
+#include "Renderer/TextureMemoryAllocator.h"
 #include "Scene/CloudPresets.h"
 #include <sstream>
+#endif
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+// S-17 measurement driver (local only): the packaged Main Camera's sideways offset in metres (S17PackagedDriver.inl).
+static float g_s17CameraStrafe = 0.0f;
+// S-17 step 4 views: yaw / pitch (radians, about the camera's own axes) and a view-space offset (right, up, forward metres).
+static float g_s17ViewYaw = 0.0f;
+static float g_s17ViewPitch = 0.0f;
+static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #endif
 #include "Engine/Engine.h"
 #include "Engine/FrameOrder.h"
@@ -22,6 +32,7 @@
 #include "assets/ProjectMeshImportService.h"
 #include "Engine/PackagedBootstrap.h"
 #include "assets/ArchiveCookedMeshProvider.h"
+#include "Engine/PackagedOpacityMicromaps.h"
 #include "Engine/VoxelArchiveStore.h"
 #include "Scene/MovingSolidParticipants.h"
 #include "Engine/VoxelProjectStore.h"
@@ -2429,6 +2440,22 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
         LoadPackagedAudioBanks();
     }
 
+    // M5: the cooked opacity micromaps, looked up by content key when masked instances first need them (the archive is
+    // released once its scene is active, so they are read now). Without them masked meshes keep the exact alpha test.
+    if(packaged && m_startupArchive && m_startupArchive->provider->ArchiveEntry(PackagedOpacityMicromaps::ID()))
+    {
+        try
+        {
+            m_renderer.AddShippedOpacityMicromaps(PackagedOpacityMicromaps::Decode(m_startupArchive->provider->ReadEntry(
+                PackagedOpacityMicromaps::ID(), EngineAssetPak::Type::Resource, PackagedOpacityMicromaps::PayloadVersion,
+                PackagedOpacityMicromaps::MaximumPayloadBytes)));
+        }
+        catch(const std::exception& exception)
+        {
+            Log::Warning(std::string("Packaged opacity micromaps not loaded: ") + exception.what());
+        }
+    }
+
     Log::Info(packaged ? "Initializing archived scene." : "Project-independent Editor services initialized.");
 
     {
@@ -3016,6 +3043,9 @@ bool Engine::InitializeProject()
     }
 
     if(!archiveDiagnostic) m_demoSceneManager.SetProjectAssets(GetActiveProject().GetRoot(), m_projectAssetRegistry);
+
+    // M5: baked opacity micromaps are cached with the project.
+    if(!archiveDiagnostic) m_renderer.SetOpacityMicromapCacheDirectory(GetActiveProject().GetRoot() / "Cache" / "OpacityMicromaps");
 
     // Personal workspace state only after the project context is validated and installed.
     {
@@ -3765,6 +3795,26 @@ void Engine::Frame()
             m_window.Close();
             return;
         }
+
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+        // S-17 measurement driver (S17PackagedDriver.inl): a sideways camera move (view-space translation, basis unchanged).
+        // S-17 step 4: a different view from the same Main Camera (offset in its basis, then yaw and pitch about its own axes).
+        if(options.view && (g_s17ViewYaw != 0.0f || g_s17ViewPitch != 0.0f || g_s17ViewOffset[0] != 0.0f || g_s17ViewOffset[1] != 0.0f || g_s17ViewOffset[2] != 0.0f))
+        {
+            auto& view = *options.view;
+            view.position = view.position + view.right * g_s17ViewOffset[0] + view.up * g_s17ViewOffset[1] + view.forward * g_s17ViewOffset[2];
+            view.view = Matrix4::RotationX(-g_s17ViewPitch) * Matrix4::RotationY(-g_s17ViewYaw) * Matrix4::Translation(Vector3{-g_s17ViewOffset[0], -g_s17ViewOffset[1], -g_s17ViewOffset[2]}) * view.view;
+            view.right = Vector3{view.view.m[0][0], view.view.m[0][1], view.view.m[0][2]};
+            view.up = Vector3{view.view.m[1][0], view.view.m[1][1], view.view.m[1][2]};
+            view.forward = Vector3{view.view.m[2][0], view.view.m[2][1], view.view.m[2][2]};
+        }
+
+        if(options.view && g_s17CameraStrafe != 0.0f)
+        {
+            options.view->view = Matrix4::Translation(Vector3{-g_s17CameraStrafe, 0.0f, 0.0f}) * options.view->view;
+            options.view->position = options.view->position + options.view->right * g_s17CameraStrafe;
+        }
+#endif
 
         // R1.1: the cooked AIR configuration resolves through the shared path (no session override exists here). R1.5b: packaged frames
         // request AIR below when it was initialized for the scene.
@@ -5175,7 +5225,8 @@ void Engine::ProcessSavedMaterialRevisions()
         return !current || !observation.runtime.Matches(*current) || observation.saved.projectIdentity != project ||
             !record || record->relativePath != observation.saved.relativePath;
     });
-    // Keep only the newest receipt per asset, in stable FIFO order, with bounded admission.
+    // Keep only the newest receipt per asset, in stable FIFO order, with bounded admission. M-13: 64 rather than 8, because
+    // one texture import-settings Save re-publishes every material that uses the texture (or textures, multi-select).
     for(auto& notification : pending)
     {
         auto found = std::find_if(m_savedMaterialRevisionQueue.begin(), m_savedMaterialRevisionQueue.end(),
@@ -5189,7 +5240,7 @@ void Engine::ProcessSavedMaterialRevisions()
                 *found = std::move(notification);
             }
         }
-        else if(m_savedMaterialRevisionQueue.size() < 8)
+        else if(m_savedMaterialRevisionQueue.size() < 64)
         {
             m_savedMaterialRevisionQueue.push_back(std::move(notification));
         }
@@ -6448,11 +6499,37 @@ void Engine::ProcessMeshResidencyDiagnostics()
     }
 #endif
 
+    // Mesh loading P5 diagnostics: a frame whose residency work exceeds 8 ms logs its parts.
+    struct ResidencyFrameSplit
+    {
+        MeshLoadTiming::Clock::time_point start = MeshLoadTiming::Clock::now();
+        double automatic = 0.0, preparation = 0.0, candidate = 0.0;
+        ~ResidencyFrameSplit()
+        {
+            const double total = std::chrono::duration<double, std::milli>(MeshLoadTiming::Clock::now() - start).count();
+
+            if (MeshLoadTiming::Enabled() && total > 8.0)
+            {
+                MeshLoadTiming::Log("residencyframe|t=" + std::to_string(MeshLoadTiming::Since()) + "|totalMs=" +
+                    std::to_string(total) + "|automaticMs=" + std::to_string(automatic) + "|preparationMs=" +
+                    std::to_string(preparation) + "|candidateMs=" + std::to_string(candidate));
+            }
+        }
+    } split;
+
     AdvanceLevelLoads();
     AdvanceThreadCells();
     AdvanceSpawnResidency();
-    AdvanceAutomaticMeshResidency();
-    AdvanceDiagnosticMeshPreparation();
+
+    {
+        const MeshLoadTiming::AddScope timing(split.automatic);
+        AdvanceAutomaticMeshResidency();
+    }
+
+    {
+        const MeshLoadTiming::AddScope timing(split.preparation);
+        AdvanceDiagnosticMeshPreparation();
+    }
 
     if (!m_diagnosticMeshToken || m_meshResidencyPublication.HasCandidate())
     {
@@ -6470,6 +6547,7 @@ void Engine::ProcessMeshResidencyDiagnostics()
     }
 
     std::string error;
+    std::optional<MeshLoadTiming::AddScope> candidateTiming(std::in_place, split.candidate);
 
     if (PrepareMeshResidencyAcceptance(*m_diagnosticMeshToken, error))
     {
@@ -6749,7 +6827,7 @@ bool Engine::BeginMeshResidencyRequest(const SceneObjectMetadata& selection, boo
         m_diagnosticMeshReadiness.reset();
 
         const auto request = m_meshPreparation.Request(ProjectPaths(scene->GetProjectRoot()), m_projectAssetRegistry,
-            *asset, m_diagnosticCPUPreparation->generation);
+            *asset, m_diagnosticCPUPreparation->generation, &m_meshCPUCache);
         m_diagnosticCPUPreparation->ticket = request.ticket;
 
         if (request.status != ProjectMeshPreparationService::Status::Accepted &&
@@ -6950,6 +7028,7 @@ void Engine::StartAutomaticMeshResidency()
 
     // Set intent only for this explicitly enabled and committed session.
     m_automaticResidencyIntent = scheduler.runtimeIdentity;
+    MeshLoadTiming::MarkActivation(scheduler.runtimeIdentity, scheduler.eligible);
     Log::Info("Automatic mesh residency enabled: session=" + std::to_string(scheduler.runtimeIdentity) +
         ", eligible pending=" + std::to_string(scheduler.eligible) + ", already resident=" +
         std::to_string(scheduler.initiallyResident) + "; one outstanding CPU/publication request.");
@@ -7028,6 +7107,7 @@ void Engine::FinishAutomaticMeshResidency(MeshResidencyPublication::Status statu
         }
 
         scheduler.backpressure.clear();
+        MeshLoadTiming::BatchPublished(entries.size());
         // W6.4: adapted at this frame's end, once the publication stage's cost is known (ObserveAutomaticResidencyFrame).
         scheduler.batchLimit = scheduler.adaptiveLimit;
         scheduler.completedBatch = entries.size();
@@ -7042,6 +7122,7 @@ void Engine::FinishAutomaticMeshResidency(MeshResidencyPublication::Status statu
     }
 
     m_residencyRequestAutomatic = false;
+    MeshLoadTiming::BatchDropped();
 
     if (status == MeshResidencyPublication::Status::Ready)
     {
@@ -7291,6 +7372,9 @@ void Engine::CancelMeshImportPrefetch() noexcept
 
     m_meshImportPrefetch.clear();
     m_meshImportPrefetchFailed.clear();
+    m_meshImportPrefetchOrder.clear();
+    m_meshImportPrefetchNext = 0;
+    m_meshImportPrefetchOrderRevision = 0;
     m_meshImportPrefetchRuntime = 0;
     m_meshImportPrefetchGeneration = 0;
 }
@@ -7307,9 +7391,8 @@ void Engine::PollMeshImportPrefetch(FileBackedDemoScene& scene)
         return;
     }
 
-    // Every frame, even while a residency transaction is outstanding: Poll advances the service's own stages (worker hash ->
-    // owner-thread CPU cache lookup -> worker import) and collects finished results, so the worker never idles on an
-    // uncollected stage. It touches neither the catalog nor the scene.
+    // Every frame, even while a residency transaction is outstanding: Poll collects finished results, which frees the service's
+    // completed-job capacity so further jobs start. It touches neither the catalog nor the scene.
     const StreamingTelemetry::Scope pollTiming(StreamingTelemetry::Metric::MeshPrefetchPollNs);
     const ProjectPaths paths(scene.GetProjectRoot());
 
@@ -7389,7 +7472,7 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
     }
 }
 
-bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata& selection)
+bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata* selection)
 {
     const auto prefetchable = [&](const std::string& reference)
     {
@@ -7405,12 +7488,17 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
             return prefetch.meshReference == reference;
         });
     };
-    // One new request per frame: Request resolves and pins the source file on this thread (~10 ms per FBX in Release), so
-    // issuing several at once would trade throughput for frame spikes. Imports take longer than a frame, so the queue stays fed.
+    // Mesh loading P2: Request only reads the registry and one file attribute on this thread (resolution, pinning and digests
+    // run in the job), so many requests per frame are cheap.
     size_t newRequests = 0;
+    // Set when the last refusal was capacity (ours or the service's), so the order walk retries the reference later; any other
+    // refusal leaves the reference to the single-request path.
+    bool transientRefusal = false;
     const auto request = [&](const std::string& reference)
     {
         const auto asset = AssetID::ParseReference(reference);
+        transientRefusal = asset && (m_meshImportPrefetch.size() >= MaxMeshImportPrefetch ||
+            newRequests >= MaxMeshImportRequestsPerFrame);
 
         if (!asset || m_meshImportPrefetch.size() >= MaxMeshImportPrefetch || newRequests >= MaxMeshImportRequestsPerFrame)
         {
@@ -7421,11 +7509,12 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
 
         const StreamingTelemetry::Scope requestTiming(StreamingTelemetry::Metric::MeshPrefetchRequestNs);
         const auto result = m_meshPreparation.Request(ProjectPaths(scene.GetProjectRoot()), m_projectAssetRegistry, *asset,
-            m_meshImportPrefetchGeneration);
+            m_meshImportPrefetchGeneration, &m_meshCPUCache);
 
         if (result.status != ProjectMeshPreparationService::Status::Accepted &&
             result.status != ProjectMeshPreparationService::Status::Available)
         {
+            transientRefusal = result.status == ProjectMeshPreparationService::Status::Retry;
             return false;
         }
 
@@ -7433,35 +7522,52 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
         return true;
     };
 
-    if (!prefetchable(selection.meshReference))
+    if (selection && !prefetchable(selection->meshReference))
     {
         return false;
     }
 
-    if (!requested(selection.meshReference) && !request(selection.meshReference))
+    if (selection && !requested(selection->meshReference) && !request(selection->meshReference))
     {
         // Out of prefetch capacity: wait for the queued imports rather than requesting this one alone.
         return !m_meshImportPrefetch.empty();
     }
 
-    // Keep the worker busy: look ahead for further distinct meshes that need an import.
-    const auto& objects = scene.GetScene().GetSlots();
-    const auto end = (std::min)(objects.size(), m_automaticMeshResidency.cursor + MeshImportPrefetchLookAhead);
+    // Keep the pool busy: request the scene's further distinct meshes in object order. The list is collected once per runtime
+    // structure revision; a reference that is retained, requested or failed is skipped, and a refused request (capacity)
+    // stops here until a later frame.
+    const auto revision = scene.GetScene().GetStructureRevision();
 
-    for (size_t index = m_automaticMeshResidency.cursor + 1; index < end && m_meshImportPrefetch.size() < MaxMeshImportPrefetch;
-        ++index)
+    if (m_meshImportPrefetchOrderRevision != revision || (m_meshImportPrefetchOrder.empty() && m_meshImportPrefetchNext == 0))
     {
-        if (objects[index].GetMesh())
+        std::vector<FileSceneRuntime::MeshObject> meshes;
+        scene.m_runtime->CollectMeshObjects(meshes);
+        std::set<std::string> seen;
+        m_meshImportPrefetchOrder.clear();
+
+        for (const auto& object : meshes)
         {
-            continue;
+            if (prefetchable(object.meshReference) && seen.insert(object.meshReference).second)
+            {
+                m_meshImportPrefetchOrder.push_back(object.meshReference);
+            }
         }
 
-        const auto metadata = scene.GetObjectMetadata(index, nullptr);
+        m_meshImportPrefetchNext = 0;
+        m_meshImportPrefetchOrderRevision = revision;
+    }
 
-        if (metadata && prefetchable(metadata->meshReference) && !requested(metadata->meshReference))
+    while (m_meshImportPrefetchNext < m_meshImportPrefetchOrder.size() && m_meshImportPrefetch.size() < MaxMeshImportPrefetch &&
+        newRequests < MaxMeshImportRequestsPerFrame)
+    {
+        const auto& reference = m_meshImportPrefetchOrder[m_meshImportPrefetchNext];
+
+        if (prefetchable(reference) && !requested(reference) && !request(reference) && transientRefusal)
         {
-            request(metadata->meshReference);
+            break;
         }
+
+        ++m_meshImportPrefetchNext;
     }
 
     StreamingTelemetry::Raise(StreamingTelemetry::Gauge::MeshQueueDepth, m_meshImportPrefetch.size());
@@ -7472,6 +7578,7 @@ namespace
 {
     // W6.4 residency batching controls, read once:
     //   ENGINE_RESIDENCY_BUDGET_MS=<ms>           main-thread budget of one residency stage (default 8)
+    //   ENGINE_RESIDENCY_BULK_BUDGET_MS=<ms>      the budget while a scene opens (default 60; mesh loading P5)
     //   ENGINE_RESIDENCY_BATCH=<n>                fixed batch size instead of the adaptive one (32 = the pre-W6.4 behaviour)
     //   ENGINE_RESIDENCY_NEW_GEOMETRY_INDICES=<n> index count of new BLAS geometry one batch may add (default 3,000,000)
     double ResidencyStageBudgetMilliseconds()
@@ -7481,6 +7588,22 @@ namespace
             const char* text = std::getenv("ENGINE_RESIDENCY_BUDGET_MS");
             const double value = text ? std::atof(text) : 0.0;
             return value > 0.0 ? value : 8.0;
+        }();
+
+        return budget;
+    }
+
+    // Mesh loading P5 (T-07 bulk mode): until a scene's automatic residency first settles, the stage budget is this larger
+    // one, so batches grow to a few hundred objects. A stage's cost is mostly per object (selection mask and source
+    // validation about 0.05 ms each, staging about 0.12 ms) plus a fixed membership part, so few large batches publish a
+    // scene in a fraction of the frames 32-object batches need, at the price of slower frames while it opens.
+    double ResidencyBulkStageBudgetMilliseconds()
+    {
+        static const double budget = []
+        {
+            const char* text = std::getenv("ENGINE_RESIDENCY_BULK_BUDGET_MS");
+            const double value = text ? std::atof(text) : 0.0;
+            return value > 0.0 ? value : 60.0;
         }();
 
         return budget;
@@ -7515,12 +7638,15 @@ void Engine::ObserveAutomaticResidencyFrame()
 {
     auto& scheduler = m_automaticMeshResidency;
     const double stage = (std::max)(m_frameCpuTimings.residency, m_frameCpuTimings.acceptResidency);
+    MeshLoadTiming::BatchFrame(m_frameCpuTimings.residency, m_frameCpuTimings.acceptResidency);
 
     if (scheduler.adaptationPending)
     {
         // The published batch's last stage was this frame's publication.
         scheduler.batchWorstStageMilliseconds = (std::max)(scheduler.batchWorstStageMilliseconds, stage);
-        const double budget = ResidencyStageBudgetMilliseconds();
+        const double budget = scheduler.opening ?
+            (std::max)(ResidencyStageBudgetMilliseconds(), ResidencyBulkStageBudgetMilliseconds()) :
+            ResidencyStageBudgetMilliseconds();
 
         if (const auto fixed = FixedResidencyBatch())
         {
@@ -7569,7 +7695,12 @@ void Engine::SubmitAutomaticResidencyBatch(FileBackedDemoScene& scene,
 
         std::string error;
         std::string failedObjectID;
-        m_diagnosticMeshToken = scene.m_runtime->PrepareMeshResidencyBatch(batch, scene.m_assets, &error, &failedObjectID);
+        double stageMilliseconds = 0.0;
+
+        {
+            const MeshLoadTiming::AddScope stageTiming(stageMilliseconds);
+            m_diagnosticMeshToken = scene.m_runtime->PrepareMeshResidencyBatch(batch, scene.m_assets, &error, &failedObjectID);
+        }
 
         if (!m_diagnosticMeshToken)
         {
@@ -7577,6 +7708,8 @@ void Engine::SubmitAutomaticResidencyBatch(FileBackedDemoScene& scene,
                 MeshResidencyPublication::Status::Failed, failedObjectID);
             return;
         }
+
+        MeshLoadTiming::BatchStaged(batch.size(), stageMilliseconds);
 
         m_diagnosticRendererLifetime = m_renderer.GetMaterialTableIdentity();
         m_diagnosticMeshReadiness.reset();
@@ -7775,7 +7908,7 @@ void Engine::AdvanceSpawnPrerequisites(FileBackedDemoScene& scene, bool idle)
             FileSceneAssetCatalog::ClassifyMeshReference(metadata->meshReference) ==
                 FileSceneAssetCatalog::MeshReferenceKind::RegisteredAsset)
         {
-            PrefetchMeshImports(scene, *metadata);
+            PrefetchMeshImports(scene, &*metadata);
         }
 
         if(entry.bound)
@@ -8147,10 +8280,40 @@ void Engine::AdvanceAutomaticMeshResidency()
         return;
     }
 
+    // Mesh loading P0 diagnostics: a frame whose advance exceeds 30 ms logs its parts.
+    struct SlowAdvance
+    {
+        MeshLoadTiming::Clock::time_point start = MeshLoadTiming::Clock::now();
+        double uploads = 0.0, poll = 0.0, integrate = 0.0;
+        ~SlowAdvance()
+        {
+            const double total = std::chrono::duration<double, std::milli>(MeshLoadTiming::Clock::now() - start).count();
+
+            if (MeshLoadTiming::Enabled() && total > 30.0)
+            {
+                MeshLoadTiming::Log("slowadvance|totalMs=" + std::to_string(total) + "|uploadsMs=" + std::to_string(uploads) +
+                    "|pollMs=" + std::to_string(poll) + "|integrateMs=" + std::to_string(integrate));
+            }
+        }
+    } slowAdvance;
+
     // S0.8B: publish geometry whose deferred copies were submitted by an earlier frame.
-    scene->m_assets.PollMeshUploads(m_renderer);
+    {
+        const MeshLoadTiming::AddScope timing(slowAdvance.uploads);
+        scene->m_assets.PollMeshUploads(m_renderer);
+    }
     // S0.4: keep prefetched imports moving every frame (integration itself waits for the idle boundary below).
-    PollMeshImportPrefetch(*scene);
+    {
+        const MeshLoadTiming::AddScope timing(slowAdvance.poll);
+        PollMeshImportPrefetch(*scene);
+    }
+
+    // Mesh loading P2: keep the scene's imports requested ahead of the scheduler every frame, not only when it waits on one,
+    // so the pool never idles while batches publish.
+    if (!scheduler.settled && m_meshImportPrefetchRuntime == scene->GetRuntimeIdentity())
+    {
+        PrefetchMeshImports(*scene, nullptr);
+    }
 
     const bool outstanding = m_diagnosticCPUPreparation || m_diagnosticMeshToken ||
         m_meshResidencyPublication.HasCandidate();
@@ -8183,7 +8346,10 @@ void Engine::AdvanceAutomaticMeshResidency()
     }
 
     // S0.4: completed import prefetches become catalog-retained here, while no residency transaction is outstanding.
-    IntegrateMeshImportPrefetch(*scene);
+    {
+        const MeshLoadTiming::AddScope timing(slowAdvance.integrate);
+        IntegrateMeshImportPrefetch(*scene);
+    }
 
     const auto& objects = scene->GetScene().GetSlots();
     const auto revision = scene->GetScene().GetStructureRevision();
@@ -8317,7 +8483,7 @@ void Engine::AdvanceAutomaticMeshResidency()
             // retained it publishes in a batch. Anything else keeps the single-request path below.
             catalogPass.reset();
 
-            if (PrefetchMeshImports(*scene, *selection))
+            if (PrefetchMeshImports(*scene, &*selection))
             {
                 scheduler.settled = false;
                 return;
@@ -8405,7 +8571,10 @@ void Engine::AdvanceAutomaticMeshResidency()
             Log::Info("  publication retry x" + std::to_string(count) + ": " + reason);
         }
 
+        MeshLoadTiming::ReportHashedBytes("settled");
+
         scheduler.settled = true;
+        scheduler.opening = false;
     }
 
     // Low-frequency discovery resumes to notice binding/source changes after

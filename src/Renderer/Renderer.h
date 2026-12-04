@@ -60,6 +60,7 @@
 #include "Shader/ShaderLibrary.h"
 
 #include "RayTracing/BLASMemoryPool.h"
+#include "RayTracing/OpacityMicromapCache.h"
 #include "RayTracing/RayTracingSceneResources.h"
 
 #include "Passes/ToneMapPass.h"
@@ -607,6 +608,18 @@ class Renderer
     // ReSTIR PT prepares and renders is the union of this and the published table's (NeededReSTIRPTMaterialTier), so a
     // scene asks for layered relief directly. Once a caller gives hints, a tier is requested only while the hint matches
     // the published revision (a table published after the hint waits one frame for its own hint).
+    // M5: where baked opacity micromaps are cached (<project>/Cache/OpacityMicromaps; empty: no disk cache).
+    void SetOpacityMicromapCacheDirectory(std::filesystem::path directory)
+    {
+        m_opacityMicromaps.SetCacheDirectory(std::move(directory));
+    }
+
+    // M5: a cooked game's shipped .omm blobs (PackagedOpacityMicromaps).
+    void AddShippedOpacityMicromaps(std::vector<std::vector<std::byte>> blobs)
+    {
+        m_opacityMicromaps.AddShippedBlobs(std::move(blobs));
+    }
+
     void SetSceneMaterialTierHint(ReSTIRPTMaterialTier tier, std::uint64_t revision)
     {
         m_sceneMaterialTierHint = tier;
@@ -2245,12 +2258,14 @@ private:
         std::size_t renderObjectIndex,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // depthPrepass: the Editor overlay depth prepass variant (UPSCALING.3C.4) instead of the selection mask pipeline.
+    // depthOnly (with depthPrepass): the variant without a colour target (packaged prepass, no mask target bound).
     void DrawSelectionMask(
         ID3D12GraphicsCommandList* commandList,
         const RenderSlotView& slots,
         std::size_t renderObjectIndex,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
-        bool depthPrepass = false);
+        bool depthPrepass = false,
+        bool depthOnly = false);
     void DrawMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
         Material& material, unsigned int firstIndex, unsigned int indexCount,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
@@ -2259,6 +2274,9 @@ private:
     {
         const Pipeline* pipeline = nullptr;
         bool mirrored = false;
+        // Draw order class (GeometryDrawClass): opaque, then two-sided opaque, then masked, so discarding draws are
+        // depth-tested against the opaque depth already written. All opaque scenes keep their order exactly.
+        std::uint8_t drawClass = 0;
         D3D12_GPU_VIRTUAL_ADDRESS objectConstants = 0;
         // MaterialConstants (8), the displacement LOD descriptor, the raster identity (2): root parameter 0.
         std::uint32_t rootConstants[GeometryCulling::MaterialRootConstants] = {};
@@ -2465,11 +2483,23 @@ private:
 
     DeferredLightingPass m_deferredLightingPass;
 
-    // The G-buffer pipeline of draws whose material uses parallax occlusion mapping (Triangle.hlsl PSMainParallax, which
-    // writes the relief's depth); every other draw binds its material's own pipeline. Uninitialized when unavailable:
-    // those draws then keep the material's pipeline and a flat depth.
-    Pipeline m_parallaxGeometryPipeline;
+    // The G-buffer pipelines of draws that cannot use their material's own pipeline, indexed by GeometryPipelineVariant
+    // bits: parallax occlusion mapping (Triangle.hlsl PSMainParallax, which writes the relief's depth), masked (alpha
+    // test) and two-sided (no culling, back faces shaded with their own frame). Variant 0 is unused: those draws bind
+    // their material's own pipeline. An uninitialized parallax variant falls back to its flat-depth twin.
+    enum GeometryPipelineVariant : unsigned int
+    {
+        GeometryVariantParallax = 1u,
+        GeometryVariantMasked = 2u,
+        GeometryVariantTwoSided = 4u,
+        GeometryVariantCount = 8u
+    };
+    Pipeline m_geometryVariantPipelines[GeometryVariantCount];
+    static constexpr std::uint8_t GeometryDrawClassCount = 3;
     bool InitializeParallaxGeometryPipeline();
+    bool InitializeGeometryVariantPipeline(unsigned int variant);
+    // The pipeline a draw of `material` binds: its own, or the variant its parallax, masked and two-sided state needs.
+    Pipeline* SelectGeometryPipeline(const GPUMaterial& material, Pipeline* materialPipeline);
 
     ToneMapPass m_toneMapPass;
     EditorColliderPass m_editorColliderPass;
@@ -3804,8 +3834,20 @@ private:
     // history. Created on the first such frame and released with every scene resize; unjittered frames record nothing.
     DepthBuffer m_overlayDepth;
     RenderTarget m_overlaySelectionMask;
+    // S-17 fog before upscaling: on frames that DLSS reconstructs, the aerial perspective, clouds and lit haze / mist are
+    // composited at the render extent against the jittered G-buffer depth, before Super Resolution (into the scene colour) or Ray
+    // Reconstruction (into m_rrFogColor, a copy of RR's noisy colour that NGX then reads). ENGINE_FOG_PRE_UPSCALE=0 restores the
+    // composite after reconstruction. Unlit mist stays after tone mapping either way.
+    bool m_fogBeforeUpscale = true;
+    RenderTarget m_rrFogColor;
+    // The RR colour NGX reads this frame (null: RR's own noisy colour) and the frame counter of the mist's dither.
+    RenderTarget* m_rrColorOverride = nullptr;
+    std::uint32_t m_fogDitherFrame = 0;
+    // depthOnly (packaged frames, haze depth step 1): depth without the mask target; the mask is only cleared (the tone
+    // map samples it) and no selection is drawn.
     bool RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList, const Scene& scene,
-        const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress);
+        const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress,
+        const Matrix4& unjitteredViewProjection, bool depthOnly = false);
 
     // Diagnostics only (UPSCALING.3C.2): when set, each frame copies the final scene image as it is before the Editor
     // overlays (grid, colliders) into this target of the same extent and format. Null in production: no commands.
@@ -3952,6 +3994,15 @@ private:
 
     std::vector<const Material*> m_publishedMaterialIdentities;
     MaterialTablePublication<CommandContext::FrameCount> m_materialPublication;
+    // Masked materials (UpdateMaskedMaterials): the masked entries of the desired material table, the publication revision
+    // they were read at, and a revision that changes only when the masked set does (0 while nothing is masked).
+    std::vector<std::uint8_t> m_maskedMaterials;
+    std::uint64_t m_maskedMaterialsPublicationRevision = 0;
+    std::uint64_t m_maskedMaterialRevision = 0;
+    // M5: the micromap cache revision the masked revision last followed, and whether the cache was initialized.
+    std::uint64_t m_opacityMicromapRevisionSeen = 0;
+    bool m_opacityMicromapsInitialized = false;
+    void UpdateMaskedMaterials();
     // Retain no more distinct dependencies than the resource heap can describe.
     MaterialDependencyRetention<Texture::Dependency, CommandContext::FrameCount, ResourceDescriptorCapacity>
         m_materialDependencies;
@@ -4024,6 +4075,8 @@ private:
     // Session-lifetime BLAS result memory (BLASMemoryPool.h): declared before the scene resources, whose BLASes and
     // candidate pins hold its ranges, and shut down only after their final Shutdown.
     BLASMemoryPool m_blasMemoryPool;
+    // M5: opacity-micromap BLASes (pool memory, so declared after the pool; the scene resources point at it).
+    OpacityMicromapCache m_opacityMicromaps;
     RayTracingSceneResources m_rayTracingScene;
 
     bool m_geometryUpdateFailed = false;

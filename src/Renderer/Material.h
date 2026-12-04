@@ -37,6 +37,9 @@ struct Material
     Texture* armTexture = nullptr;
     Texture* aoTexture = nullptr;
     Texture* heightTexture = nullptr;
+    // Masked materials: the opacity texture (an opacity map or the base colour's alpha, prepared as
+    // ProjectTextureInterpretation::Opacity); null for opaque materials.
+    Texture* opacityTexture = nullptr;
     // Layered prep (F5): the material's asset names a height texture, resident or still streaming in (heightTexture is the
     // fallback meanwhile), so the ReSTIR PT tier it needs is known from its definition before the texture arrives.
     bool heightTextureAssigned = false;
@@ -90,6 +93,13 @@ struct Material
     float aoDiffuse = 0.0f;
     float aoSpecularWeight = 0.0f;
 
+    // Opacity (masked materials): see MaterialAssetData.
+    MaterialOpacityMode opacityMode = MaterialOpacityMode::Opaque;
+    float geometryOpacity = 1.0f;
+    float opacityCutoff = 0.5f;
+    bool twoSided = false;
+    bool airSolid = false;
+
     unsigned int gpuIndex = 0;
 
     // Writes every parameter field of data (everything but the texture descriptor indices), including the derived
@@ -136,11 +146,37 @@ struct Material
         data.diffuseOcclusion = 1.0f;
         data.reserved1 = 0u;
 
+        data.opacityCutoff = opacityCutoff;
+        data.geometryOpacity = geometryOpacity;
+        data.opacityFlags = OpacityFlags();
+
         // Derived terms.
         data.dielectricF0 = OpenPBRMaterialParameters::DielectricF0(ior, specularWeight, coatWeight, coatIor);
         data.coatF0 = OpenPBRMaterialParameters::CoatF0(coatIor);
         data.coatInternalReflection = OpenPBRMaterialParameters::CoatInternalReflection(coatIor);
         data.lobeFlags = LobeFlags();
+    }
+
+    bool IsMasked() const
+    {
+        return opacityMode == MaterialOpacityMode::Masked;
+    }
+
+    unsigned int OpacityFlags() const
+    {
+        unsigned int flags = static_cast<unsigned int>(opacityMode) & GpuMaterialOpacityFlags::ModeMask;
+
+        if(twoSided)
+        {
+            flags |= GpuMaterialOpacityFlags::TwoSided;
+        }
+
+        if(airSolid)
+        {
+            flags |= GpuMaterialOpacityFlags::AirSolid;
+        }
+
+        return flags;
     }
 
     unsigned int LobeFlags() const
@@ -198,6 +234,7 @@ struct Material
         data.armTextureIndex = armTexture ? armTexture->GetDescriptorIndex() : UINT_MAX;
         data.aoTextureIndex = aoTexture ? aoTexture->GetDescriptorIndex() : UINT_MAX;
         data.heightTextureIndex = heightTexture ? heightTexture->GetDescriptorIndex() : UINT_MAX;
+        data.opacityTextureIndex = opacityTexture ? opacityTexture->GetDescriptorIndex() : UINT_MAX;
 
         return data;
     }

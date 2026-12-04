@@ -39,6 +39,8 @@ cbuffer EditorMistConstants : register(b0)
     AirFieldBinding field;
     uint mist0Index;
     uint mist1Index;
+    // The brick occupancy (CSOccupancy). Bound through its UAV only, so every reader declares RWByteAddressBuffer (S-18 S4: an SRV
+    // declaration over this UAV descriptor is a descriptor type mismatch, GBV id 939).
     uint occupancyIndex;
     uint depthIndex;
     uint2 fullSize;
@@ -226,7 +228,19 @@ cbuffer EditorMistConstants : register(b0)
     float froxelLightFar;
     // Fog step 2b: CSCountFogLights' output (one uint: the table Lights that reach the lit fog), read back for the automatic choice.
     uint fogLightCountIndex;
-    uint fogLightPadding;
+    // S-17 fog before upscaling: the frame's index for PixelOffset (0: the fixed per-pixel dither), so the upscaler averages the
+    // march's sampling offsets over frames.
+    uint ditherFrame;
+    // S-17: the camera of the froxel volumes and their history (unjittered); clipToWorld is the pixels' camera (the depth's, jittered
+    // when the mist is composited before upscaling). The same matrix when they agree.
+    row_major float4x4 froxelClipToWorld;
+    // S-18: the haze-only intervals' lighting (MarchAtmosphere). hazeLampLighting nonzero (production): per Light (AddHazeIntervalLamps);
+    // 0 (ENGINE_S18_HAZE_STEP_LIGHT=0, for comparisons): each subinterval lit at its middle, as before. hazeLampListIndex: CSHazeLampTiles'
+    // per-tile Light lists (a raw UAV; UINT_MAX: none, and the per-pixel loops visit every Light), hazeLampTilesX the tiles per row.
+    uint hazeLampLighting;
+    uint hazeLampListIndex;
+    uint hazeLampTilesX;
+    uint hazeLampPadding;
 };
 
 // AIR.4F F4.3: the scene's Light table (SceneLightConstants), as deferred lighting binds it.
@@ -404,7 +418,7 @@ float3 SunSamplePoint(uint64_t piece, uint sampleIndex, uint count, bool mirror)
 void CSSunVisibility(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     const int3 counts = int3(BrickCounts());
-    ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+    RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
     bool needed = false;
 
     for(int neighbour = 0; neighbour < 27; ++neighbour)
@@ -597,7 +611,7 @@ void CSBuildRenderVolume(uint3 group : SV_GroupID, uint3 thread : SV_GroupThread
     if(threadIndex < 27)
     {
         const int3 counts = int3(BrickCounts());
-        ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+        RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
         const int neighbour = int(threadIndex);
         const int3 brick = (int3(group) + int3(neighbour % 3, (neighbour / 3) % 3, neighbour / 9) - 1 + counts) % counts;
 
@@ -992,7 +1006,7 @@ float3 InScatteredFroxelLights(float3 world, float3 rayDirection, float sunVisib
 // Bayer ranks, so the composite's 4 x 4 tent averages a full set of offsets, and each block's ranks are rotated by a hash of the
 // block, so the pattern does not repeat. F3's interleaved gradient noise is a linear ramp per row and column: against a ray length
 // that changes smoothly across the floor it beat into repeating arcs.
-float PixelOffset(uint2 pixel)
+float PixelOffsetFixed(uint2 pixel)
 {
     static const uint Bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
 
@@ -1015,6 +1029,13 @@ float PixelOffset(uint2 pixel)
     hash *= 0x27d4eb2du;
     hash ^= hash >> 15;
     return frac((float(Bayer[(pixel.x & 3u) + 4u * (pixel.y & 3u)]) + 0.5) / 16.0 + float(hash & 0xFFFFFFu) / 16777216.0);
+}
+
+// S-17: the fixed offset, advanced per frame by the golden ratio when ditherFrame is set (fog composited before upscaling).
+float PixelOffset(uint2 pixel)
+{
+    const float offset = PixelOffsetFixed(pixel);
+    return ditherFrame == 0u ? offset : frac(offset + 0.6180339887 * float(ditherFrame & 1023u));
 }
 
 // The world point at a clip position.
@@ -1113,7 +1134,9 @@ float3 FroxelJitter(uint froxel)
 float3 FroxelRayDirection(float2 uv)
 {
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return normalize(WorldAt(clip, 1.0) - cameraPosition);
+    // S-17: the volumes' own (unjittered) camera.
+    const float4 world = mul(froxelClipToWorld, float4(clip, 1.0, 1.0));
+    return normalize(world.xyz / world.w - cameraPosition);
 }
 
 // Whether a froxel needs a ray: some brick within one brick of the cell under its sample holds mist (CSOccupancy's flags already reach
@@ -1127,7 +1150,7 @@ bool FroxelNeedsRay(float3 world, float radius)
         return true;
     }
 
-    ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+    RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
 
     for(int neighbour = 0; neighbour < 27; ++neighbour)
     {
@@ -1451,7 +1474,7 @@ float OneMinusExp(float x)
 bool BrickNeeded(uint3 group)
 {
     const int3 counts = int3(BrickCounts());
-    ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+    RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
     bool needed = false;
 
     for(int neighbour = 0; neighbour < 27; ++neighbour)
@@ -2070,13 +2093,260 @@ float3 HybridNearLight(uint index, float3 world, float3 rayDirection)
         float3(0.0, 0.0, 0.0);
 }
 
+// ================================================================================================ S-18: per-tile Light lists
+//
+// CSHazeLampTiles runs before the march: for each 8 x 8 tile of reduced pixels (one march thread group), the table Lights that can light
+// any of its rays, in ascending index order. Every Directional is listed. A Point or Spot is listed when its bounding sphere (its range
+// sphere; for a Spot narrower than 90 degrees, the smaller sphere around its cone within that range) lies at least partly inside the
+// tile's four side planes and nearer than the tile's farthest ray end. The test is conservative and the order is the table's, so a
+// listed loop adds exactly the terms an every-Light loop adds that are not zero (a culled Light's incidence is zero on every ray of the
+// tile). A tile with more than HazeLampCapacity Lights stores HazeLampOverflow, and its pixels visit every Light.
+
+static const uint HazeLampTileSize = 8;
+static const uint HazeLampCapacity = 255;
+static const uint HazeLampTileBytes = (1 + HazeLampCapacity) * 4;
+static const uint HazeLampOverflow = 0xFFFFFFFFu;
+static const uint HazeLampNoTile = 0xFFFFFFFFu;
+
+// The thread's tile (RaymarchAtmosphere and RaymarchMist set it), or HazeLampNoTile: every Light.
+static uint g_hazeLampTile = HazeLampNoTile;
+
+groupshared uint g_hazeLampTileEnd;
+groupshared uint g_hazeLampMask[2];
+groupshared uint g_hazeLampCount;
+
+void HazeLampSetTile(uint2 pixel)
+{
+    g_hazeLampTile = hazeLampListIndex != 0xFFFFFFFFu ? pixel.x / HazeLampTileSize + hazeLampTilesX * (pixel.y / HazeLampTileSize) :
+        HazeLampNoTile;
+}
+
+// The pixel's Light list: its length, and in `listBase` the byte offset of its first index (0: no list, the Lights are 0 to count - 1).
+uint HazeLampListOpen(out uint listBase)
+{
+    listBase = 0;
+
+    if(g_hazeLampTile == HazeLampNoTile)
+    {
+        return sceneLightCount;
+    }
+
+    RWByteAddressBuffer lists = ResourceDescriptorHeap[hazeLampListIndex];
+    const uint tileBase = g_hazeLampTile * HazeLampTileBytes;
+    const uint listed = lists.Load(tileBase);
+
+    if(listed == HazeLampOverflow)
+    {
+        return sceneLightCount;
+    }
+
+    listBase = tileBase + 4;
+    return listed;
+}
+
+// The list's `slot`th Light (HazeLampListOpen's `listBase`).
+uint HazeLampListLight(uint listBase, uint slot)
+{
+    if(listBase == 0)
+    {
+        return slot;
+    }
+
+    RWByteAddressBuffer lists = ResourceDescriptorHeap[hazeLampListIndex];
+    return lists.Load(listBase + slot * 4);
+}
+
+// The table Lights from index `first` on, through the pixel's list: HybridNearLight's near share (`nearShare`) or AddSceneLights' full
+// term, the same terms in the same order as the every-Light loops.
+float3 HazeLampListedLights(uint first, bool nearShare, float3 world, float3 rayDirection)
+{
+    float3 light = float3(0.0, 0.0, 0.0);
+    uint listBase;
+    const uint count = HazeLampListOpen(listBase);
+
+    for(uint slot = 0; slot < count; ++slot)
+    {
+        const uint index = HazeLampListLight(listBase, slot);
+
+        if(index < first)
+        {
+            continue;
+        }
+
+        if(nearShare)
+        {
+            light += HybridNearLight(index, world, rayDirection);
+            continue;
+        }
+
+        float3 directionToLight;
+        const float3 incidence = EvaluateSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), world, directionToLight);
+
+        if(any(incidence > 0.0))
+        {
+            light += incidence * HenyeyGreenstein(dot(directionToLight, rayDirection), anisotropy);
+        }
+    }
+
+    return light;
+}
+
+// The camera ray through reduced-image uv (not normalized).
+float3 HazeLampRay(float2 uv)
+{
+    return WorldAt(float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), 1.0) - cameraPosition;
+}
+
+// The side plane through the camera and the rays a and b (a unit normal toward `inside`).
+float3 HazeLampPlane(float3 a, float3 b, float3 inside)
+{
+    const float3 normal = normalize(cross(a, b));
+    return dot(normal, inside) < 0.0 ? -normal : normal;
+}
+
+// Whether a Light can light any ray of the tile (its side planes and farthest ray end). NaN keeps the Light.
+bool HazeLampTouchesTile(GPULight light, float3 left, float3 right, float3 top, float3 bottom, float tileEnd)
+{
+    if(light.type == SCENE_LIGHT_DIRECTIONAL)
+    {
+        return true;
+    }
+
+    float3 centre = light.position;
+    float radius = abs(light.range);
+    const float axisLength = length(light.direction);
+
+    if(light.type == SCENE_LIGHT_SPOT && light.cosOuterCone > 0.0 && axisLength > 0.0)
+    {
+        // The smallest sphere around the cone's sector within the range: through the apex and the rim (narrow cones) or around the rim.
+        const float3 axis = light.direction / axisLength;
+        const float cosine = min(light.cosOuterCone, 1.0);
+
+        if(cosine >= 0.70710678)
+        {
+            const float reach = radius / (2.0 * cosine);
+            centre += axis * reach;
+            radius = reach;
+        }
+        else
+        {
+            centre += axis * (radius * cosine);
+            radius *= sqrt(1.0 - cosine * cosine);
+        }
+    }
+
+    // A margin for rounding: a listed Light that lights nothing costs a little; a missing one would be wrong.
+    radius = radius * 1.01 + 0.01;
+    const float3 relative = centre - cameraPosition;
+    return !(dot(left, relative) < -radius) && !(dot(right, relative) < -radius) && !(dot(top, relative) < -radius) &&
+        !(dot(bottom, relative) < -radius) && !(length(relative) - radius > tileEnd);
+}
+
+[numthreads(8, 8, 1)]
+void CSHazeLampTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uint threadIndex : SV_GroupIndex)
+{
+    if(threadIndex == 0)
+    {
+        g_hazeLampTileEnd = 0;
+        g_hazeLampCount = 0;
+        g_hazeLampMask[0] = 0;
+        g_hazeLampMask[1] = 0;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // The tile's farthest ray end: the geometry, or for the sky the far plane (MarchAtmosphere's rayEnd) or the AIR window's exit
+    // (RaymarchMist's sky rays end there), whichever is farther.
+    const uint2 pixel = group.xy * HazeLampTileSize + thread.xy;
+
+    if(all(pixel < reducedSize))
+    {
+        const float2 uv = (float2(pixel) + 0.5) / float2(reducedSize);
+        const uint2 fullPixel = min(uint2(uv * float2(fullSize)), fullSize - 1);
+        Texture2D<float> depthTexture = ResourceDescriptorHeap[NonUniformResourceIndex(depthIndex)];
+        const float depth = depthTexture.Load(int3(fullPixel, 0));
+        const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        float rayEnd = length(WorldAt(clip, depth < 1.0 ? depth : 1.0) - cameraPosition);
+
+        if(!(depth < 1.0) && mistActive != 0)
+        {
+            const float3 low = float3(field.minimum) * field.cellSize;
+            const float3 high = float3(field.minimum + int3(field.dimensions)) * field.cellSize;
+            const float2 span = BoxSpan(cameraPosition, normalize(WorldAt(clip, 1.0) - cameraPosition), low, high);
+            rayEnd = span.x < span.y ? max(rayEnd, span.y) : rayEnd;
+        }
+
+        InterlockedMax(g_hazeLampTileEnd, asuint(rayEnd));
+    }
+
+    // The tile's side planes (pixel edges, so every pixel centre's ray lies inside).
+    const float2 low = float2(group.xy * HazeLampTileSize) / float2(reducedSize);
+    const float2 high = float2(min((group.xy + 1) * HazeLampTileSize, reducedSize)) / float2(reducedSize);
+    const float3 inside = HazeLampRay(0.5 * (low + high));
+    const float3 lowLow = HazeLampRay(low);
+    const float3 highLow = HazeLampRay(float2(high.x, low.y));
+    const float3 lowHigh = HazeLampRay(float2(low.x, high.y));
+    const float3 highHigh = HazeLampRay(high);
+    const float3 left = HazeLampPlane(lowLow, lowHigh, inside);
+    const float3 right = HazeLampPlane(highLow, highHigh, inside);
+    const float3 top = HazeLampPlane(lowLow, highLow, inside);
+    const float3 bottom = HazeLampPlane(lowHigh, highHigh, inside);
+    RWByteAddressBuffer lists = ResourceDescriptorHeap[hazeLampListIndex];
+    const uint tileBase = (group.x + hazeLampTilesX * group.y) * HazeLampTileBytes;
+    GroupMemoryBarrierWithGroupSync();
+    const float tileEnd = asfloat(g_hazeLampTileEnd) * 1.001 + 0.01;
+    const uint count = sceneLightCount;
+
+    // 64 Lights at a time; each listed one's slot is the count before its chunk plus the listed Lights below it in the chunk.
+    for(uint chunk = 0; chunk < count; chunk += 64)
+    {
+        const uint index = chunk + threadIndex;
+        const bool touches = index < count &&
+            HazeLampTouchesTile(SceneLightLoad(sceneLightBufferIndex, index), left, right, top, bottom, tileEnd);
+
+        if(touches)
+        {
+            InterlockedOr(g_hazeLampMask[threadIndex / 32], 1u << (threadIndex % 32));
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+        const uint mask0 = g_hazeLampMask[0];
+        const uint mask1 = g_hazeLampMask[1];
+        const uint below = threadIndex < 32 ? countbits(mask0 & ((1u << threadIndex) - 1u)) :
+            countbits(mask0) + countbits(mask1 & ((1u << (threadIndex - 32)) - 1u));
+        const uint slot = g_hazeLampCount + below;
+
+        if(touches && slot < HazeLampCapacity)
+        {
+            lists.Store(tileBase + 4 + slot * 4, index);
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+
+        if(threadIndex == 0)
+        {
+            g_hazeLampCount += countbits(mask0) + countbits(mask1);
+            g_hazeLampMask[0] = 0;
+            g_hazeLampMask[1] = 0;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if(threadIndex == 0)
+    {
+        lists.Store(tileBase, g_hazeLampCount <= HazeLampCapacity ? g_hazeLampCount : HazeLampOverflow);
+    }
+}
+
 // The table Lights' in-scattering at a march sample (camera distance t on the pixel ray through uv): the far volume plus the near Lights
-// of the sample's froxel; beyond the froxels, every Light per sample (AddSceneLights).
+// of the sample's froxel; beyond the froxels, every Light per sample (AddSceneLights' term). S-18: the per-sample loops visit the
+// pixel's tile list (HazeLampListedLights), the same terms in the same order.
 float3 HybridSceneLights(float2 uv, float t, float3 world, float3 rayDirection)
 {
     if(!(t <= froxelLightFar))
     {
-        return AddSceneLights(world, rayDirection, float3(0.0, 0.0, 0.0));
+        return HazeLampListedLights(0, false, world, rayDirection);
     }
 
     Texture3D<float4> farVolume = ResourceDescriptorHeap[NonUniformResourceIndex(froxelLocalLightIndex)];
@@ -2096,11 +2366,7 @@ float3 HybridSceneLights(float2 uv, float t, float3 world, float3 rayDirection)
         }
     }
 
-    for(uint index = HybridMaskedLights; index < sceneLightCount; ++index)
-    {
-        light += HybridNearLight(index, world, rayDirection);
-    }
-
+    light += HazeLampListedLights(HybridMaskedLights, true, world, rayDirection);
     return light;
 }
 
@@ -2145,6 +2411,206 @@ void AddHazeIntervalHybrid(float2 uv, float from, float to, uint subintervals, f
         transmittance *= exp(-depth);
         opticalDepth += depth;
     }
+}
+
+// S-18: clips [start, end) on the camera ray to a spot Light's outer cone (its forward nappe). The cone is
+// (dot(p - apex, axis))^2 >= cos^2 |p - apex|^2 with dot(p - apex, axis) >= 0, a quadratic in t; its solution is one interval or two
+// half-lines (the ray within the cone's angle of the axis), of which the forward nappe keeps one side. Returns false when nothing is left.
+bool ClipToSpotCone(GPULight light, float3 rayDirection, inout float start, inout float end)
+{
+    const float3 axis = light.direction;
+    const float cosine = light.cosOuterCone;
+
+    // A cone of 90 degrees or wider is not a single nappe: keep the range clip (the cone factor zeroes the rest).
+    if(!(cosine > 0.0))
+    {
+        return end > start;
+    }
+
+    const float squaredCosine = cosine * cosine;
+    const float3 relative = cameraPosition - light.position;
+    const float axisRay = dot(rayDirection, axis);
+    const float axisRelative = dot(relative, axis);
+    const float a = axisRay * axisRay - squaredCosine;
+    const float b = 2.0 * (axisRay * axisRelative - squaredCosine * dot(rayDirection, relative));
+    const float c = axisRelative * axisRelative - squaredCosine * dot(relative, relative);
+
+    // The forward nappe: axisRelative + t axisRay >= 0.
+    if(abs(axisRay) > 1e-6)
+    {
+        const float apexT = -axisRelative / axisRay;
+
+        if(axisRay > 0.0)
+        {
+            start = max(start, apexT);
+        }
+        else
+        {
+            end = min(end, apexT);
+        }
+    }
+    else if(axisRelative < 0.0)
+    {
+        return false;
+    }
+
+    if(abs(a) < 1e-6)
+    {
+        // Ray parallel to the cone's surface: keep the range and nappe clip (rare; the cone factor zeroes the rest).
+        return end > start;
+    }
+
+    const float discriminant = b * b - 4.0 * a * c;
+
+    if(discriminant < 0.0)
+    {
+        // No crossing: inside everywhere (a > 0) or nowhere (a < 0).
+        return a > 0.0 && end > start;
+    }
+
+    const float root = sqrt(discriminant);
+    const float t1 = (-b - root) / (2.0 * a);
+    const float t2 = (-b + root) / (2.0 * a);
+    const float low = min(t1, t2);
+    const float high = max(t1, t2);
+
+    if(a < 0.0)
+    {
+        // Inside between the roots.
+        start = max(start, low);
+        end = min(end, high);
+    }
+    else
+    {
+        // Inside outside the roots: the forward nappe is one side; keep the side that overlaps (the nearer one if both do).
+        const bool before = start < low;
+        const bool after = end > high;
+
+        if(before)
+        {
+            end = min(end, low);
+        }
+        else if(after)
+        {
+            start = max(start, high);
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    return end > start;
+}
+
+// S-18: a haze-only interval [from, to) lit per Light instead of at one point. The sun, the ambient and directional
+// table Lights do not change along the ray (the haze takes the sun unshadowed), so they are lit once, exactly, at the middle. Each point
+// or spot table Light whose range sphere the ray crosses within the interval adds one equi-angular sample over that crossing (pdf
+// proportional to 1 / distance^2 to the Light, which cancels the inverse-square falloff, so the cone's apex and edges resolve with one
+// sample), weighted by the haze's local extinction and its transmittance from `from`. `jitter` in [0, 1) is the pixel's per-frame
+// offset; each Light shifts it by the golden ratio so the Lights' samples decorrelate. The Lights are the pixel's tile list
+// (CSHazeLampTiles), so the result is the every-Light loop's.
+void AddHazeIntervalLamps(float from, float to, float3 rayDirection, float3 ambientRadiance, bool bounded, float jitter, inout float3 color,
+    inout float transmittance, inout float opticalDepth)
+{
+    if(hazeEnabled == 0 || !(to > from))
+    {
+        return;
+    }
+
+    const float depth = HazeDepth(from, to, rayDirection, bounded);
+
+    if(depth <= 0.0)
+    {
+        return;
+    }
+
+    const float3 albedo = lightingEnabled != 0 ? hazeAlbedo * scatteringTint * scattering : hazeAlbedo;
+    const float meanAlbedo = dot(albedo, float3(1.0, 1.0, 1.0) / 3.0);
+    const float isotropy = ScatteringIsotropy(opticalDepth, meanAlbedo);
+    const float scattered = OneMinusExp(depth);
+
+    if(lightingEnabled == 0)
+    {
+        color += transmittance * scattered * albedo;
+        transmittance *= exp(-depth);
+        opticalDepth += depth;
+        return;
+    }
+
+    // The ray-invariant light, exactly: ambient, sun and directional table Lights.
+    const float3 middle = cameraPosition + rayDirection * (0.5 * (from + to));
+    float3 constant = InScatteredBase(middle, rayDirection, 1.0, ambientRadiance, isotropy, 0.0);
+    float3 local = float3(0.0, 0.0, 0.0);
+    uint listBase;
+    const uint count = HazeLampListOpen(listBase);
+
+    for(uint slot = 0; slot < count; ++slot)
+    {
+        const uint index = HazeLampListLight(listBase, slot);
+        const GPULight light = SceneLightLoad(sceneLightBufferIndex, index);
+        float3 directionToLight;
+
+        if(light.type == SCENE_LIGHT_DIRECTIONAL)
+        {
+            const float3 incidence = EvaluateSceneLightIncidence(light, middle, directionToLight);
+            constant += incidence * HenyeyGreenstein(dot(directionToLight, rayDirection), anisotropy);
+            continue;
+        }
+
+        // The ray's crossing of the Light's range sphere, within the interval.
+        const float3 toLight = light.position - cameraPosition;
+        const float closest = dot(toLight, rayDirection);
+        const float3 perpendicular = toLight - rayDirection * closest;
+        const float squared = dot(perpendicular, perpendicular);
+        const float range = abs(light.range);
+
+        if(!(squared < range * range))
+        {
+            continue;
+        }
+
+        const float chord = sqrt(range * range - squared);
+        float start = max(from, closest - chord);
+        float end = min(to, closest + chord);
+
+        // A spot: also within its outer cone (outside it the Light gives nothing).
+        if(light.type == SCENE_LIGHT_SPOT && !ClipToSpotCone(light, rayDirection, start, end))
+        {
+            continue;
+        }
+
+        if(!(end > start))
+        {
+            continue;
+        }
+
+        // Equi-angular sampling about the Light's foot on the ray (distance h from it).
+        const float h = max(sqrt(squared), 1e-3);
+        const float angleStart = atan2(start - closest, h);
+        const float angleEnd = atan2(end - closest, h);
+        const float u = frac(jitter + 0.6180339887 * float(index));
+        const float t = closest + h * tan(lerp(angleStart, angleEnd, u));
+        const float along = t - closest;
+        const float pdf = h / max((angleEnd - angleStart) * (h * h + along * along), 1e-12);
+        const float3 world = cameraPosition + rayDirection * t;
+        const float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
+
+        if(!any(incidence > 0.0))
+        {
+            continue;
+        }
+
+        // The haze's extinction at t and its transmittance from `from` (both exact for the haze's profile).
+        const float sigma = hazeExtinction * (bounded ? HazeWeight(t, rayDirection) : NearWeight(t, hazeNearDistance, hazeNearTransition));
+        const float throughput = sigma * exp(-HazeDepth(from, t, rayDirection, bounded)) / pdf;
+        local += throughput * incidence * HenyeyGreenstein(dot(directionToLight, rayDirection), anisotropy);
+    }
+
+    const float3 result = transmittance * albedo * (scattered * constant + local);
+    color += all(isfinite(result)) ? result : float3(0.0, 0.0, 0.0);
+    transmittance *= exp(-depth);
+    opticalDepth += depth;
 }
 
 // ================================================================================================ V1c-4: froxel local lights
@@ -2290,7 +2756,7 @@ void CSFroxelIndirect(uint3 froxel : SV_DispatchThreadID)
     if(froxelIndirectSkipEmpty != 0)
     {
         const int3 cell = field.minimum + int3(floor(position));
-        ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+        RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
         empty = !AirContains(field, cell) || occupancy.Load(BrickOf(cell) * 4) == 0;
     }
 
@@ -2336,6 +2802,10 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
     const float3 hazeAmbientRadiance = hazeEnabled != 0 && hazeAmbient > 0.0 ? hazeAmbient * environment : float3(0.0, 0.0, 0.0);
     // Where the haze-only tail starts: the camera, or where the mist march stopped.
     float tailStart = 0.0;
+    // S-18: the haze-only intervals lit per Light (AddHazeIntervalLamps; hazeLampLighting 0: each subinterval at its middle, as before),
+    // each Light's sample at the pixel's per-frame offset (S-17 advances it per frame), or the middle of its angle without the jitter.
+    const bool hazeLamps = hazeLampLighting != 0;
+    const float lampJitter = jitterEnabled != 0 ? PixelOffset(pixel) : 0.5;
 
     if(mistActive != 0)
     {
@@ -2347,7 +2817,11 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
         if(span.x < span.y)
         {
             // Before the window (only when the camera is outside it): haze alone.
-            if(froxelLights)
+            if(hazeLamps)
+            {
+                AddHazeIntervalLamps(0.0, span.x, direction, hazeAmbientRadiance, bounded, lampJitter, color, transmittance, opticalDepth);
+            }
+            else if(froxelLights)
             {
                 AddHazeIntervalHybrid(pixelUV, 0.0, span.x, 1, direction, hazeAmbientRadiance, bounded, color, transmittance, opticalDepth);
             }
@@ -2361,7 +2835,7 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
             const float offset = jitterEnabled != 0 ? PixelOffset(pixel) : 0.0;
             const float3 origin = cameraPosition * field.inverseCellSize - float3(field.minimum);
             const float3 rayCells = direction * field.inverseCellSize;
-            ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+            RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
             const float3 hazeScattering = lightingEnabled != 0 ? hazeAlbedo * scatteringTint * scattering : hazeAlbedo;
             // Fog step 1: the window minimum's slot, for the render volume's texel addresses.
             const uint3 minimumSlot = AirSlotOf(field, field.minimum);
@@ -2398,7 +2872,12 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
                     const float exitT = t + brickSpan.y;
                     index = max(index + 1, uint(ceil((exitT - span.x) / step - offset)));
                     tailStart = min(span.x + float(index) * step, span.y);
-                    if(froxelLights)
+                    if(hazeLamps)
+                    {
+                        AddHazeIntervalLamps(start, tailStart, direction, hazeAmbientRadiance, bounded, lampJitter, color, transmittance,
+                            opticalDepth);
+                    }
+                    else if(froxelLights)
                     {
                         AddHazeIntervalHybrid(pixelUV, start, tailStart, 1, direction, hazeAmbientRadiance, bounded, color, transmittance,
                             opticalDepth);
@@ -2512,7 +2991,11 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
 
     // Beyond the mist march (beyond the window, or after the march stopped): the haze to the geometry or the sky, exactly. After an early
     // stop the mist left on the ray is not marched; the haze still is, so it never ends abruptly.
-    if(froxelLights)
+    if(hazeLamps)
+    {
+        AddHazeIntervalLamps(tailStart, rayEnd, direction, hazeAmbientRadiance, bounded, lampJitter, color, transmittance, opticalDepth);
+    }
+    else if(froxelLights)
     {
         AddHazeIntervalHybrid(pixelUV, tailStart, rayEnd, HazeSubintervals, direction, hazeAmbientRadiance, bounded, color, transmittance,
             opticalDepth);
@@ -2532,6 +3015,8 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
     {
         return;
     }
+
+    HazeLampSetTile(thread.xy);
 
     // The full-resolution pixel under this reduced pixel's centre: its depth ends the ray.
     const float2 uv = (float2(thread.xy) + 0.5) / float2(reducedSize);
@@ -2557,7 +3042,7 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
         const float offset = jitterEnabled != 0 ? PixelOffset(thread.xy) : 0.0;
         const float3 origin = cameraPosition * field.inverseCellSize - float3(field.minimum);
         const float3 rayCells = direction * field.inverseCellSize;
-        ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+        RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
         uint index = 0;
         // AIR.4F.2d.2: the optical depth crossed so far, for the multiple-scattering isotropy.
         float opticalDepth = 0.0;
@@ -2732,6 +3217,7 @@ void RaymarchAtmosphere(uint3 thread, bool bounded, uint sunSource, bool renderV
         return;
     }
 
+    HazeLampSetTile(thread.xy);
     // As CSRaymarch: the full-resolution depth under this reduced pixel's centre ends the ray.
     const float2 uv = (float2(thread.xy) + 0.5) / float2(reducedSize);
     const uint2 fullPixel = min(uint2(uv * float2(fullSize)), fullSize - 1);
@@ -2970,7 +3456,7 @@ void CSFroxelMedium(uint3 froxel : SV_DispatchThreadID)
     // medium like the depth samples (a footprint-averaged medium, integrated once per column).
     const uint laterals = froxelMediumLateral != 0 ? 4u : 1u;
     const bool single = samples == 1 && laterals == 1;
-    ByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+    RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
     float4 medium = float4(0.0, 0.0, 0.0, 0.0);
     float weightedVisibility = 0.0;
     float weightedIndirect = 0.0;

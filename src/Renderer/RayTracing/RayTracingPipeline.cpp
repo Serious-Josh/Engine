@@ -64,7 +64,9 @@ namespace
         for (const RayTracingHitGroupDescription& hitGroup : description.hitGroups)
         {
 
-            if (hitGroup.name.empty() || hitGroup.closestHitShader.empty())
+            // A hit group needs a closest-hit or an any-hit shader (masked materials: visibility hit groups have only the
+            // any-hit alpha test).
+            if (hitGroup.name.empty() || (hitGroup.closestHitShader.empty() && hitGroup.anyHitShader.empty()))
             {
                 return false;
             }
@@ -140,8 +142,10 @@ bool RayTracingPipeline::Initialize(
 
     for (const RayTracingHitGroupDescription& hitGroup : description.hitGroups)
     {
-
-        AddExport(hitGroup.closestHitShader);
+        if (!hitGroup.closestHitShader.empty())
+        {
+            AddExport(hitGroup.closestHitShader);
+        }
 
         if (!hitGroup.anyHitShader.empty())
         {
@@ -168,7 +172,8 @@ bool RayTracingPipeline::Initialize(
         D3D12_HIT_GROUP_DESC hitGroupDescription{};
         hitGroupDescription.HitGroupExport = hitGroup.name.c_str();
         hitGroupDescription.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
-        hitGroupDescription.ClosestHitShaderImport = hitGroup.closestHitShader.c_str();
+        hitGroupDescription.ClosestHitShaderImport = hitGroup.closestHitShader.empty() ? nullptr :
+            hitGroup.closestHitShader.c_str();
 
         if (!hitGroup.anyHitShader.empty())
         {

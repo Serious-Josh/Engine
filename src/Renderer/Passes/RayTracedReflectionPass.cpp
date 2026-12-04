@@ -80,8 +80,8 @@ bool RayTracedReflectionPass::Initialize(
     pipelineDescription.rayGenerationShader = L"RayGeneration";
     pipelineDescription.missShaders = {L"Miss", L"TrackingMiss"};
 
-    pipelineDescription.hitGroups = {{L"HitGroup", L"ClosestHit", L""},
-                                     {L"TrackingHitGroup", L"TrackingClosestHit", L""}};
+    pipelineDescription.hitGroups = {{L"HitGroup", L"ClosestHit", L"AnyHit"},
+                                     {L"TrackingHitGroup", L"TrackingClosestHit", L"TrackingAnyHit"}};
 
     pipelineDescription.rootParameters = {{RootParameterType::ShaderResource, 0},
                                           {RootParameterType::DescriptorTable, 0, 0, D3D12_SHADER_VISIBILITY_ALL,

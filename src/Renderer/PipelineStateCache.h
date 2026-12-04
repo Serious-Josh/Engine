@@ -28,6 +28,10 @@ namespace PipelineStateCache
     // CreateComputePipelineState through the cache. description.CachedPSO must be empty; rootSignature is the serialized
     // root signature description.pRootSignature was created from. Returns the creation's HRESULT (of the normal creation
     // when the cached one failed).
+    // M5: a tag for device-global pipeline creation options that change the compiled pipeline (NVAPI ENABLE_OMM_SUPPORT),
+    // part of every key from then on. Set once, before the first pipeline is created.
+    void SetCreationOptionsTag(std::string tag);
+
     HRESULT CreateComputePipelineState(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& description,
         const void* rootSignature, std::size_t rootSignatureSize, ID3D12PipelineState** pipelineState,
         Outcome* outcome = nullptr);

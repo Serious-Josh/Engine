@@ -5,11 +5,13 @@
 #include "Engine/BuildGame.h"
 #include "Engine/PackagedAudioBanks.h"
 #include "Engine/PackagedBootstrap.h"
+#include "Engine/PackagedOpacityMicromaps.h"
 #include "Engine/PackagedRenderingSettings.h"
 #include "Engine/VoxelArchiveStore.h"
 #include "Engine/VoxelProjectStore.h"
 #include "Engine/VoxelScene.h"
 #include "assets/ArchiveCookedMeshProvider.h"
+#include "assets/CookedMesh.h"
 #include "assets/CookedScene.h"
 #include "assets/CookedLevel.h"
 #include "assets/ImportedMesh.h"
@@ -23,15 +25,24 @@
 #include "assets/CookedSurface.h"
 #include "assets/ModelImporter.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/ProjectMeshDiskCache.h"
+#include "assets/SourceDigestMemo.h"
+#include "Core/JobPoolOrdered.h"
 #include "assets/ProjectScriptAssets.h"
+#include "assets/MaterialAssetSerializer.h"
+#include "Renderer/RayTracing/OpacityMicromapCache.h"
 #include "Renderer/Shader/ShaderLibrary.h"
+#include "Voxel/VoxelAssetStore.h"
 #include "Core/Log.h"
 
 #include <Windows.h>
+#include <psapi.h>
 #include "Platform/Windows/WindowsText.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <cctype>
 #include <fstream>
@@ -240,15 +251,134 @@ struct BuildProgress
         status.progress = value;
         status.message = message;
     }
+
+    // A new message at the current progress value (M-14: per-asset progress with the bytes written).
+    void Detail(const std::string& message) const
+    {
+        std::lock_guard lock(mutex);
+        Require(!cancelled, "Build canceled; previous output preserved.");
+        status.message = message;
+    }
 };
 
-// These are the existing worker-local payloads and source pins, grouped for stage calls.
-// Construct inside the worker try scope so pins still release before failure cleanup.
+// Sizes in cook messages, in MiB rounded up, so a size just over a cap never reads as equal to it.
+std::string Mebibytes(std::uint64_t bytes)
+{
+    const std::uint64_t mebibyte = 1024 * 1024;
+    return std::to_string((bytes + mebibyte - 1) / mebibyte) + " MiB";
+}
+
+std::string RecordName(const AssetRecord& record)
+{
+    return UTF8Path(record.relativePath);
+}
+
+const char* TypeName(EngineAssetPak::Type type)
+{
+    switch(type)
+    {
+    case EngineAssetPak::Type::Mesh: return "mesh";
+    case EngineAssetPak::Type::Texture: return "texture";
+    case EngineAssetPak::Type::Material: return "material";
+    case EngineAssetPak::Type::Scene: return "scene";
+    case EngineAssetPak::Type::Shader: return "shaders";
+    case EngineAssetPak::Type::Resource: return "resource";
+    }
+
+    return "asset";
+}
+
+std::uint64_t PrivateBytes()
+{
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    counters.cb = sizeof(counters);
+    return GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters))
+        ? counters.PrivateUsage : 0;
+}
+
+std::uint64_t FreeBytes(const fs::path& directory)
+{
+    ULARGE_INTEGER available{};
+    return GetDiskFreeSpaceExW(directory.c_str(), &available, nullptr, nullptr) ? available.QuadPart : UINT64_MAX;
+}
+
+// M-14 (decision C6): meshes and textures cook as JobPool jobs. ENGINE_BUILD_GAME_JOBS=0 cooks them one at a time on the
+// build thread instead (with zstd on the appending thread), for measurements against the pool.
+bool CookOnPool()
+{
+    static const bool pool = []
+    {
+        const char* value = std::getenv("ENGINE_BUILD_GAME_JOBS");
+        return !value || std::string_view(value) != "0";
+    }();
+
+    return pool;
+}
+
+double MillisecondsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+// WriteAndVerifyArchives' Commit time (TOC, header, publish) for the stage log; the rest of that stage is the read-back
+// checks. One build runs at a time (Service refuses overlap).
+struct
+{
+    double commit = 0.0;
+} stageMilliseconds;
+
+// Kept free on the output drive while the archive is written, so the build fails with a clear message instead of an IO
+// error, and the PC keeps some room.
+constexpr std::uint64_t outputDriveReserveBytes = 256ull * 1024 * 1024;
+
+// The worker's cook state, grouped for stage calls. Construct inside the worker try scope so pins and the archive's
+// temporary files are released before failure cleanup.
+//
+// M-14 (decision C1): every cooked payload goes straight into the archive writer (Game.toc/Game.eap in staging) and is
+// freed; only small records stay. Memory during a build therefore depends on what is in flight, not on the size of the game,
+// and the former 512 MiB whole-game and per-scene batch limits are gone.
 struct BuildAssets
 {
-    std::vector<CookedSurface::Asset> cookedAssets;
+    BuildAssets(const fs::path& stagingDirectory, const BuildProgress& buildProgress) :
+        progress(buildProgress), staging(stagingDirectory), privateBytesAtStart(PrivateBytes())
+    {
+        writeOptions.compress = true;
+        writeOptions.level = 3;
+        writer = EngineAssetPak::Writer::Begin(staging / "Game.toc", staging / "Game.eap", {}, writeOptions);
+        privateBytesPeak = privateBytesAtStart;
+    }
+
+    const BuildProgress& progress;
+    const fs::path staging;
+    // zstd level 3 where it saves 10% or more (M-14 K1 measurements: level 9 saved under 1% more at a third of the speed).
+    // Cook jobs encode with the same options (CookedSurface::Asset::encoded), so the writer only writes.
+    EngineAssetPak::WriteOptions writeOptions;
+    EngineAssetPak::Writer writer;
+    std::set<std::string> identities;
     std::vector<std::unique_ptr<Pin>> sourcePins;
-    std::uint64_t retainedPayloadBytes = 0;
+
+    // What the scene cook needs of each cooked mesh (CookedLevel reads only its evidence and material slots), by asset ID.
+    struct MeshRecord
+    {
+        std::uint64_t generation = 0;
+        std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
+    };
+    std::map<std::string, MeshRecord> meshes;
+    // Cooked HDRIs, by asset ID: kept until the scene payloads that bind them are cooked (one or two per game).
+    std::map<std::string, std::vector<std::byte>> environments;
+
+    // Totals by type for the build log: entries, zstd entries, decoded and stored bytes.
+    struct Totals
+    {
+        std::size_t entries = 0, compressed = 0;
+        std::uint64_t decodedBytes = 0, storedBytes = 0;
+    };
+    std::map<EngineAssetPak::Type, Totals> totals;
+    std::uint64_t privateBytesAtStart = 0, privateBytesPeak = 0;
+    std::uint64_t nextSpaceCheck = 0;
+    // Build log timings (M-14): time on the build thread inside Append (encoding unless a job did, and writing), and inside
+    // material/texture cooks (CookDependencies, including the Appends it makes).
+    double appendMilliseconds = 0.0, surfaceMilliseconds = 0.0;
 
     // R1.4a: the decoded geometry of every mesh a voxel participant uses, kept from mesh cooking (only for a scene with a bake) so
     // the bake check captures exactly what was cooked. Keyed by mesh asset ID.
@@ -261,14 +391,189 @@ struct BuildAssets
     // Threads (T5): the cooked meshes BakeThreadSets made from Thread Set cells, by asset ID (not registered assets).
     std::set<std::string> bakedThreadMeshes;
 
-    void Append(CookedSurface::Asset asset)
+    // M6 (opacity micromap pruning): what CookOpacityMicromaps needs to form the content key of every masked instance, so
+    // only the cache files the cooked scenes look up are shipped. Kept from the mesh and surface cooks, for masked use only.
+    struct MicromapMesh
     {
-        Require(asset.bytes.size() <= 512ull * 1024 * 1024 - retainedPayloadBytes,
-            "Build payloads exceed 512 MiB batch limit.");
-        retainedPayloadBytes += asset.bytes.size();
-        cookedAssets.push_back(std::move(asset));
+        std::uint32_t vertexCount = 0;
+        std::vector<float> uvs; // two per vertex, as cooked
+        std::vector<std::uint32_t> indices;
+        MeshMetadata metadata;
+    };
+    struct MicromapMaterial
+    {
+        float opacityCutoff = 0.5f;
+        float geometryOpacity = 1.0f;
+        std::string texture; // asset ID of the opacity texture; empty: none
+    };
+    struct MicromapTexture
+    {
+        std::uint32_t format = 0;
+        std::uint32_t width = 0, height = 0, mipLevels = 0;
+        std::uint64_t rowPitch = 0;
+        std::uint32_t rows = 0;
+        std::vector<std::uint8_t> mip0;
+    };
+    // Meshes of objects that use a masked material, and those materials' opacity textures (from the source materials).
+    std::set<std::string> micromapMeshIDs, micromapTextureIDs;
+    // By asset ID, as cooked.
+    std::map<std::string, std::shared_ptr<const MicromapMesh>> micromapMeshes;
+    std::map<std::string, MicromapMaterial> micromapMaterials;
+    std::map<std::string, MicromapTexture> micromapTextures;
+
+    std::size_t EntryCount() const noexcept
+    {
+        return identities.size();
+    }
+
+    bool Contains(const AssetID& id) const
+    {
+        return identities.contains(id.ToString());
+    }
+
+    // Encodes (zstd where it saves 10% or more; unless a cook job already did, asset.encoded) and appends one payload, then
+    // frees it. `name` says what it is in messages (the project file for registered assets).
+    void Append(CookedSurface::Asset asset, const std::string& name = {})
+    {
+        const std::string label = std::string(TypeName(asset.type)) + " " + (name.empty() ? asset.id.ToString() : name);
+        const std::uint64_t entryLimit = EngineAssetPak::Limits{}.entries;
+        Require(identities.size() < entryLimit, "The game needs more than " + std::to_string(entryLimit) + " archive entries (at " + label +
+            ", " + std::to_string(voxelEntries) + " of them voxel assets so far), and a game archive holds at most " +
+            std::to_string(entryLimit) + ". Use larger voxels or bricks per region, bake fewer objects, or split the game, then build again.");
+        Require(!identities.contains(asset.id.ToString()), "The " + label + " is packaged twice under the same asset identity.");
+
+        // The output drive keeps outputDriveReserveBytes free while the archive grows (checked every 64 MiB written).
+        if(writer.PayloadBytes() + asset.bytes.size() >= nextSpaceCheck)
+        {
+            const std::uint64_t free = FreeBytes(staging);
+            Require(free >= asset.bytes.size() + outputDriveReserveBytes, "The output drive is almost full: " + Mebibytes(free) +
+                " free with the game archive at " + Mebibytes(writer.PayloadBytes()) + " and the " + label + " (" +
+                Mebibytes(asset.bytes.size()) + ") still to write. Free space on that drive or choose another output folder.");
+            nextSpaceCheck = writer.PayloadBytes() + 64ull * 1024 * 1024;
+        }
+
+        if(asset.type == EngineAssetPak::Type::Mesh)
+        {
+            auto metadata = CookedMesh::DecodeMetadata(asset.bytes, {});
+            Require(metadata.status == CookedMesh::Status::Success, "The cooked " + label + " does not decode: " + std::string(metadata.message));
+            meshes[asset.id.ToString()] = {asset.generation, std::move(metadata.snapshot)};
+        }
+
+        const auto appendStart = std::chrono::steady_clock::now();
+        const EngineAssetPak::PreparedAsset prepared{asset.id, asset.type, asset.payloadVersion, asset.generation, asset.bytes, 16};
+        const EngineAssetPak::Entry& entry = asset.encoded ? writer.Append(prepared, *asset.encoded) : writer.Append(prepared);
+        appendMilliseconds += MillisecondsSince(appendStart);
+        identities.insert(asset.id.ToString());
+        Totals& total = totals[asset.type];
+        ++total.entries;
+        total.compressed += entry.codec == EngineAssetPak::Codec::Zstd;
+        total.decodedBytes += entry.uncompressedBytes;
+        total.storedBytes += entry.storedBytes;
+        privateBytesPeak = (std::max)(privateBytesPeak, PrivateBytes());
+        progress.Detail("Packaged " + label + ": " + Mebibytes(entry.uncompressedBytes) +
+            (entry.codec == EngineAssetPak::Codec::Zstd ? " (" + Mebibytes(entry.storedBytes) + " compressed)" : std::string()) +
+            "; archive " + Mebibytes(writer.PayloadBytes()) + " so far.");
+    }
+
+    // The build log's archive summary: stored against decoded bytes by asset type.
+    void LogTotals() const
+    {
+        std::uint64_t decoded = 0, stored = 0;
+        std::string lines;
+
+        for(const auto& [type, total] : totals)
+        {
+            decoded += total.decodedBytes;
+            stored += total.storedBytes;
+            char line[256];
+            std::snprintf(line, sizeof(line), "\n  %-9s %6zu entries (%zu zstd): %10.1f MiB decoded, %10.1f MiB stored (%.1f%%)",
+                TypeName(type), total.entries, total.compressed, total.decodedBytes / 1048576.0, total.storedBytes / 1048576.0,
+                total.decodedBytes ? 100.0 * total.storedBytes / total.decodedBytes : 100.0);
+            lines += line;
+        }
+
+        char summary[256];
+        std::snprintf(summary, sizeof(summary), "Build Game archive: %zu entries, %.1f MiB decoded, %.1f MiB stored (%.1f%%), "
+            "Game.eap %.1f MiB. Editor private memory %.0f MiB at the start, peak %.0f MiB.", EntryCount(), decoded / 1048576.0,
+            stored / 1048576.0, decoded ? 100.0 * stored / decoded : 100.0, writer.PayloadBytes() / 1048576.0,
+            privateBytesAtStart / 1048576.0, privateBytesPeak / 1048576.0);
+        Log::Info(summary + lines);
     }
 };
+
+// M-14: a rough size of the game before cooking, from its sources (welded meshes cook to about 1.7x their FBX; textures
+// are taken at twice their source size), plus the shaders. The output drive must have that much free plus a reserve; the
+// archive writer also checks as it goes (BuildAssets::Append).
+std::uint64_t EstimateOutputBytes(const Request& request)
+{
+    const ProjectPaths paths(request.project);
+    std::uint64_t total = 64ull * 1024 * 1024;
+    std::set<std::string> counted;
+    const auto add = [&](const std::string& reference, std::uint64_t factor)
+    {
+        const auto id = AssetID::ParseReference(reference);
+
+        if(!id || !counted.insert(id->ToString()).second)
+        {
+            return;
+        }
+
+        const auto resolved = ProjectAssetResolver::Resolve(paths, request.registry, *id);
+        std::error_code error;
+        const auto size = resolved.status == AssetAvailability::Available ? fs::file_size(resolved.resolvedPath, error) : 0;
+        total += error ? 0 : size * factor;
+
+        // A material's textures.
+        if(const auto* record = request.registry.Find(*id); record && record->type == AssetType::Material && !error)
+        {
+            try
+            {
+                std::ifstream stream(resolved.resolvedPath, std::ios::binary);
+                MaterialAssetData material;
+                std::string ignored;
+
+                if(MaterialAssetSerializer::Deserialize(nlohmann::json::parse(stream), material, &ignored))
+                {
+                    for(const auto& texture : CookedSurface::References(material))
+                    {
+                        if(texture && !counted.contains(*texture))
+                        {
+                            const auto textureID = AssetID::ParseReference(*texture);
+                            const auto textureResolved = textureID ? ProjectAssetResolver::Resolve(paths, request.registry, *textureID) :
+                                decltype(resolved){};
+                            std::error_code textureError;
+
+                            if(textureID && counted.insert(textureID->ToString()).second && textureResolved.status == AssetAvailability::Available)
+                            {
+                                total += 2 * fs::file_size(textureResolved.resolvedPath, textureError);
+                            }
+                        }
+                    }
+                }
+            }
+            catch(const std::exception&)
+            {
+                // The cook reports a bad material by name; the estimate just skips it.
+            }
+        }
+    };
+
+    for(const SceneDocument* document : LevelDocuments(request))
+    {
+        for(const auto& object : document->objects)
+        {
+            add(object.meshReference, 2);
+            add(object.materialReference, 1);
+
+            for(const auto& [slot, reference] : object.materialSlotBindings)
+            {
+                add(reference, 1);
+            }
+        }
+    }
+
+    return total;
+}
 
 fs::path PrepareOutputDirectory(const Request& request)
 {
@@ -415,14 +720,12 @@ void CookBakedPathing(const Request& request, BuildAssets& build)
         Require(!resolved.missing, "Baked pathing " + reference + " cannot be packaged: the file is missing.");
         Require(resolved.data.has_value(), "Baked pathing " + reference + " cannot be packaged: " + resolved.decode.message);
         std::vector<std::byte> encoded = BakedPathingAssets::Encode(*resolved.data);
-        // M9.8: the archive admits at most 256 MiB per entry. Said here, with the asset and its size, rather than as the writer's generic
-        // admission error. Pathing data grows with the square of the probe count (about 5.25 bytes per probe pair).
-        const std::uint64_t limit = EngineAssetPak::Limits{}.payloadBytes;
-        // Rounded up, so an entry just over the limit never reads as equal to it.
-        const std::uint64_t mebibyte = 1024 * 1024;
-        Require(encoded.size() <= limit, "Baked pathing " + reference + " cannot be packaged: it is " +
-            std::to_string((encoded.size() + mebibyte - 1) / mebibyte) + " MiB (" + std::to_string(encoded.size()) + " bytes), and a game archive entry holds at most " + std::to_string(limit / (1024 * 1024)) +
-            " MiB. Use a larger probe spacing or split the Probe Volume, then bake again.");
+        // M9.8, M-14: the archive has no entry cap; the packaged game reads baked pathing up to BakedPathingAssets::MaximumBytes. Said
+        // here, with the asset and its size. Pathing data grows with the square of the probe count (about 5.25 bytes per probe pair).
+        const std::uint64_t limit = BakedPathingAssets::MaximumBytes;
+        Require(encoded.size() <= limit, "Baked pathing " + reference + " cannot be packaged: it is " + Mebibytes(encoded.size()) + " (" +
+            std::to_string(encoded.size()) + " bytes), and the game reads at most " + Mebibytes(limit) +
+            " of baked pathing. Use a larger probe spacing or split the Probe Volume, then bake again.");
         build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, 1, std::move(encoded),
             BakedPathingAssets::PackagedPayloadVersion});
     }
@@ -606,17 +909,13 @@ void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgre
 
             const std::uint64_t entryLimit = EngineAssetPak::Limits{}.entries;
             const std::uint64_t voxelEntries = populated + 1;
-            Require(build.cookedAssets.size() + voxelEntries <= entryLimit, "The scene's voxel bake cannot be packaged: it needs " +
+            Require(build.EntryCount() + voxelEntries <= entryLimit, "The scene's voxel bake cannot be packaged: it needs " +
                 std::to_string(voxelEntries) + " archive entries (its manifest and " + std::to_string(populated) +
-                " populated regions), the game's other assets need " + std::to_string(build.cookedAssets.size()) +
+                " populated regions), the game's other assets need " + std::to_string(build.EntryCount()) +
                 ", and a game archive holds at most " + std::to_string(entryLimit) +
                 ". Use larger voxels or bricks per region (fewer, larger regions), or bake fewer objects, then bake again.");
-
-            const std::uint64_t batchLimit = 512ull * 1024 * 1024;
-            const std::uint64_t voxelBytes = populatedBytes + manifestBytes->size();
-            Require(voxelBytes <= batchLimit - (std::min)(batchLimit, build.retainedPayloadBytes),
-                "The scene's voxel bake cannot be packaged: its " + std::to_string(voxelBytes) +
-                " bytes and the game's other assets exceed the 512 MiB build payload limit. Use larger voxels or bake fewer objects, then bake again.");
+            // M-14: no byte limit here any more; regions stream into the archive one at a time (populatedBytes is only logged).
+            Log::Info("Build Game voxel bake: " + std::to_string(populated) + " populated regions, " + Mebibytes(populatedBytes) + ".");
         }
     }
 
@@ -636,15 +935,18 @@ void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgre
     Require(bool(Voxel::DecodeManifest(manifestBytes, manifest)), "The scene's voxel manifest no longer decodes." + advice);
 
     static_assert(VoxelScene::ArchivedAssetPayloadVersion == 1, "Non-scene archive payloads are written as version 1.");
-    const std::uint64_t entryPayloadLimit = EngineAssetPak::Limits{}.payloadBytes;
+    // M-14: the archive has no entry cap; the packaged game reads a voxel asset up to Voxel::AssetStore::MaximumAssetBytes.
+    const std::uint64_t entryPayloadLimit = Voxel::AssetStore::MaximumAssetBytes;
     std::set<std::string> cooked;
 
     const auto cook = [&](const std::string& reference, std::vector<std::byte> bytes)
     {
         cooked.insert(reference);
-        Require(bytes.size() <= entryPayloadLimit, "Voxel asset " + reference + " cannot be packaged: it is " + std::to_string(bytes.size()) +
-            " bytes, and a game archive entry holds at most " + std::to_string(entryPayloadLimit) + ". Use fewer bricks per region, then bake again.");
-        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, VoxelScene::ArchivedAssetPayloadVersion, std::move(bytes)});
+        Require(bytes.size() <= entryPayloadLimit, "Voxel asset " + reference + " cannot be packaged: it is " + Mebibytes(bytes.size()) +
+            ", and the game reads at most " + Mebibytes(entryPayloadLimit) + " per voxel asset. Use fewer bricks per region, then bake again.");
+        build.Append({*AssetID::ParseReference(reference), EngineAssetPak::Type::Resource, VoxelScene::ArchivedAssetPayloadVersion, std::move(bytes)},
+            "voxel " + reference);
+        ++build.voxelEntries;
     };
 
     cook(manifestReference, std::move(manifestBytes));
@@ -658,20 +960,10 @@ void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgre
         }
     }
 
-    build.voxelEntries = cooked.size();
     build.voxelContentHash = *status.contentHash;
     build.voxelScene = std::move(*captured);
     Log::Info("Build Game voxel bake: " + manifestReference + ", " + std::to_string(status.populated) + " populated and " +
         std::to_string(status.uniformInside) + " Uniform Inside regions, " + std::to_string(cooked.size()) + " archive entries.");
-}
-
-// R1.4a: said before writing, with the voxel share, rather than as the archive writer's generic admission error.
-void CheckArchiveCapacity(const BuildAssets& build)
-{
-    const std::uint64_t entryLimit = EngineAssetPak::Limits{}.entries;
-    Require(build.cookedAssets.size() <= entryLimit, "The game needs " + std::to_string(build.cookedAssets.size()) + " archive entries (" + std::to_string(build.voxelEntries) +
-        " of them voxel assets), and a game archive holds at most " + std::to_string(entryLimit) +
-        ". Use larger voxels or bricks per region, or bake fewer objects, then bake again.");
 }
 
 // Threads: a canonical lower-case UUID from a 128-bit hash, for the baked cells' mesh and object identities. The same input gives the
@@ -803,6 +1095,137 @@ void BakeThreadSets(Request& request, BuildAssets& build, const BuildProgress& p
     }
 }
 
+// M6 (opacity micromap pruning): before the mesh cook, which meshes have masked use and which opacity textures those
+// materials read, from the source materials (the surface cook reads the same files later and reports any that fail; here a
+// material that cannot be read only means no micromap key for it). Over-inclusion is harmless: the keys are formed from the
+// cooked materials and slot bindings in CookOpacityMicromaps.
+void CollectMicromapUse(const Request& request, BuildAssets& build)
+{
+    std::map<std::string, bool> masked;
+    const ProjectPaths paths(request.project);
+
+    const auto isMasked = [&](const std::string& reference)
+    {
+        const auto id = AssetID::ParseReference(reference);
+
+        if(reference.empty() || reference == "builtin:default" || !id)
+        {
+            return false;
+        }
+
+        const auto [found, inserted] = masked.try_emplace(id->ToString(), false);
+
+        if(!inserted)
+        {
+            return found->second;
+        }
+
+        try
+        {
+            const auto* record = request.registry.Find(*id);
+            const auto resolved = ProjectAssetResolver::Resolve(paths, request.registry, *id);
+
+            if(!record || record->type != AssetType::Material || resolved.status != AssetAvailability::Available)
+            {
+                return false;
+            }
+
+            std::ifstream stream(resolved.resolvedPath, std::ios::binary);
+            const std::string source((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+            const MaterialAssetData material = CookedSurface::ReadSourceMaterial(source, RecordName(*record));
+
+            if(material.opacityMode == MaterialOpacityMode::Masked)
+            {
+                found->second = true;
+
+                if(const auto texture = MaterialOpacityTexture(material))
+                {
+                    if(const auto textureID = AssetID::ParseReference(*texture))
+                    {
+                        build.micromapTextureIDs.insert(textureID->ToString());
+                    }
+                }
+            }
+        }
+        catch(const std::exception&)
+        {
+        }
+
+        return found->second;
+    };
+
+    for(const auto& object : request.Content().objects)
+    {
+        if(object.meshReference.empty())
+        {
+            continue;
+        }
+
+        bool any = isMasked(object.materialReference);
+
+        for(const auto& [slot, reference] : object.materialSlotBindings)
+        {
+            any = isMasked(reference) || any;
+        }
+
+        if(any)
+        {
+            if(const auto meshID = AssetID::ParseReference(object.meshReference))
+            {
+                build.micromapMeshIDs.insert(meshID->ToString());
+            }
+        }
+    }
+}
+
+// M6: a cooked surface asset on its way to the archive. A masked material's cooked values, and the mip 0 of each opacity
+// texture CollectMicromapUse found, as the game will publish them.
+void NoteMicromapSurface(const CookedSurface::Asset& asset, BuildAssets& build)
+{
+    const std::string id = asset.id.ToString();
+
+    try
+    {
+        if(asset.type == EngineAssetPak::Type::Material)
+        {
+            const CookedSurface::Material material = CookedSurface::DecodeMaterial(asset.bytes);
+
+            if(material.parameters.opacityMode == MaterialOpacityMode::Masked)
+            {
+                BuildAssets::MicromapMaterial& entry = build.micromapMaterials[id];
+                entry.opacityCutoff = material.parameters.opacityCutoff;
+                entry.geometryOpacity = material.parameters.geometryOpacity;
+                const auto texture = MaterialOpacityTexture(material.parameters);
+                const auto textureID = texture ? AssetID::ParseReference(*texture) : std::nullopt;
+                entry.texture = textureID ? textureID->ToString() : std::string();
+            }
+        }
+        else if(build.micromapTextureIDs.contains(id))
+        {
+            const PreparedProjectTexture texture = CookedSurface::DecodeTexture(asset.bytes, asset.id, asset.generation,
+                ProjectTextureInterpretation::Opacity);
+            const PreparedProjectTexture::Subresource& mip = texture.subresources.at(0);
+
+            if(mip.rowPitch > 0 && mip.slicePitch % mip.rowPitch == 0 && mip.offset + mip.slicePitch <= texture.pixels.size())
+            {
+                BuildAssets::MicromapTexture& entry = build.micromapTextures[id];
+                entry.format = static_cast<std::uint32_t>(texture.resourceFormat);
+                entry.width = texture.width;
+                entry.height = texture.height;
+                entry.mipLevels = static_cast<std::uint32_t>(texture.subresources.size());
+                entry.rowPitch = mip.rowPitch;
+                entry.rows = static_cast<std::uint32_t>(mip.slicePitch / mip.rowPitch);
+                entry.mip0.assign(texture.pixels.begin() + static_cast<std::ptrdiff_t>(mip.offset),
+                    texture.pixels.begin() + static_cast<std::ptrdiff_t>(mip.offset + mip.slicePitch));
+            }
+        }
+    }
+    catch(const std::exception&)
+    {
+        // No key for its users: their cache files are not shipped, and they keep the exact alpha test.
+    }
+}
+
 void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
     std::set<std::string> meshIDs;
@@ -818,6 +1241,8 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         }
     }
 
+    CollectMicromapUse(request, build);
+
     // Meshes the voxel bake check needs: those of participating objects, when the scene references a bake.
     std::set<std::string> voxelMeshIDs;
 
@@ -832,32 +1257,190 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         }
     }
 
+    const CookedMesh::Policy meshPolicy;
+    const std::string meshBudget = "A cooked mesh holds at most " + Mebibytes(meshPolicy.maxDecodedBytes) + " of geometry (" +
+        Mebibytes(meshPolicy.maxPayloadBytes) + " per payload): split it into smaller meshes in your modelling tool, then build again.";
+
+    // M-14 (decision C6): registry and path checks here; each mesh then cooks as a JobPool job and the results are appended
+    // in AssetID order from this thread (the archive does not depend on job timing). A job copies the Editor's prepared mesh
+    // (Cache/Meshes, written by mesh preparation or an earlier build) when its entry decodes in full under the cook policy,
+    // and otherwise imports the source and writes that entry. Both give the same bytes: the entry is CookedMesh::Encode of the
+    // same import (flattened, V flipped, the record's units, the same importer revision), keyed by the source's digest.
+    struct MeshItem
+    {
+        AssetID id;
+        std::string name, source;
+        fs::path path;
+        HANDLE pinned = INVALID_HANDLE_VALUE;
+        MeshImportUnits units;
+        bool keepGeometry = false;
+        bool voxel = false;
+        bool micromaps = false;
+        std::uint64_t estimate = 0;
+    };
+    struct CookedMeshItem
+    {
+        CookedSurface::Asset asset;
+        // The decoded geometry, kept only for a voxel participant: the same import the Editor's scene catalog performs, so the
+        // bake check sees the Editor's triangles.
+        std::shared_ptr<const ImportedMesh> geometry;
+        // M6: the texture coordinates and indices of a mesh with masked use (opacity micromap keys).
+        std::shared_ptr<const BuildAssets::MicromapMesh> micromaps;
+        bool cacheHit = false;
+    };
+
+    JobPool::Pool& pool = JobPool::Pool::Shared();
+    const fs::path projectRoot = ProjectPaths(request.project).GetRoot();
+    std::vector<MeshItem> items;
+
     for (const auto& meshIDText : meshIDs)
     {
-        progress.Report(.1f, "Cooking mesh " + meshIDText);
         const auto assetID = *AssetID::Parse(meshIDText);
         const auto* assetRecord = request.registry.Find(assetID);
         const auto resolvedAsset = ProjectAssetResolver::Resolve(
             ProjectPaths(request.project), request.registry, assetID);
         Require(assetRecord && assetRecord->type == AssetType::Mesh &&
             resolvedAsset.status == AssetAvailability::Available,
-            "Referenced mesh is missing or invalid: " + meshIDText);
-        Require(fs::file_size(resolvedAsset.resolvedPath) <= 64ull * 1024 * 1024,
-            "Mesh source exceeds 64 MiB build limit.");
+            "Referenced mesh " + (assetRecord ? RecordName(*assetRecord) : meshIDText) + " is missing or invalid; restore it or remove it from the scene.");
+        // M-14 (decision C5): no source size check here; the decoded-geometry budget below is the real guard.
+        const std::uint64_t sourceBytes = fs::file_size(resolvedAsset.resolvedPath);
         build.sourcePins.push_back(std::make_unique<Pin>(resolvedAsset.resolvedPath));
-        auto decodedGeometry = ModelImporter::LoadFlattened(resolvedAsset.resolvedPath,
-            MeshUVOrientation::FlipV, CookedMesh::Policy{}.maxDecodedBytes, assetRecord->meshImportUnits);
-        auto encodedMesh = CookedMesh::Encode(decodedGeometry, CookedMesh::Policy{});
-        Require(encodedMesh.status == CookedMesh::Status::Success, std::string(encodedMesh.message));
-        build.Append({assetID, EngineAssetPak::Type::Mesh, 1, std::move(encodedMesh.payload)});
+        // Import peak, as mesh preparation estimates it (12 bytes per source byte plus 8 MiB), within the pool's budget.
+        const bool voxel = voxelMeshIDs.contains(meshIDText);
+        const bool micromaps = build.micromapMeshIDs.contains(meshIDText);
+        items.push_back({assetID, RecordName(*assetRecord), " (" + Mebibytes(sourceBytes) + " source)", resolvedAsset.resolvedPath,
+            build.sourcePins.back()->handle, assetRecord->meshImportUnits, voxel || micromaps, voxel, micromaps,
+            (std::min)(sourceBytes * 12 + 8ull * 1024 * 1024, pool.MemoryBudget())});
+    }
 
-        // The same import the Editor's scene catalog performs (flattened, V flipped, the record's units), so the bake check sees
-        // the Editor's triangles.
-        if(voxelMeshIDs.contains(meshIDText))
+    const auto cook = [&](std::size_t index, const JobPool::Context&)
+    {
+        const MeshItem& item = items[index];
+        CookedMeshItem result{{item.id, EngineAssetPak::Type::Mesh, 1, {}}};
+        const std::string digest = SourceDigestMemo::Digest(item.path, item.pinned);
+        const bool useCache = ProjectMeshDiskCache::Enabled() && !digest.empty();
+        const fs::path entry = useCache ? ProjectMeshDiskCache::EntryPath(projectRoot, digest, ModelImporter::kImportRevision,
+            MeshUVOrientation::FlipV, item.units) : fs::path();
+
+        if (useCache)
         {
-            build.voxelMeshes[meshIDText] = std::make_shared<const ImportedMesh>(std::move(decodedGeometry));
+            std::error_code error;
+            const std::uint64_t bytes = fs::file_size(entry, error);
+
+            if (!error && bytes > 0 && bytes <= meshPolicy.maxPayloadBytes)
+            {
+                std::vector<std::byte> payload(static_cast<std::size_t>(bytes));
+                std::ifstream file(entry, std::ios::binary);
+
+                if (file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size())))
+                {
+                    auto decoded = CookedMesh::Decode(payload, meshPolicy);
+
+                    if (decoded.status == CookedMesh::Status::Success && decoded.geometry)
+                    {
+                        result.asset.bytes = std::move(payload);
+                        result.geometry = item.keepGeometry ? decoded.geometry : nullptr;
+                        result.cacheHit = true;
+                    }
+                }
+            }
+        }
+
+        if (!result.cacheHit)
+        {
+            ImportedMesh geometry;
+
+            try
+            {
+                geometry = ModelImporter::LoadFlattened(item.path, MeshUVOrientation::FlipV, meshPolicy.maxDecodedBytes, item.units);
+            }
+            catch (const std::exception& exception)
+            {
+                throw std::runtime_error("Mesh " + item.name + item.source + " cannot be packaged: " + exception.what() +
+                    " If it is too large: " + meshBudget);
+            }
+
+            auto encodedMesh = CookedMesh::Encode(geometry, meshPolicy);
+            const std::uint64_t geometryBytes = geometry.vertices.size() * sizeof(Vertex) + geometry.indices.size() * sizeof(std::uint32_t);
+            Require(encodedMesh.status == CookedMesh::Status::Success, "Mesh " + item.name + item.source + " cannot be packaged: " +
+                std::string(encodedMesh.message) + " Its geometry is " + Mebibytes(geometryBytes) + " (" + std::to_string(geometry.vertices.size()) +
+                " vertices, " + std::to_string(geometry.indices.size() / 3) + " triangles). " + meshBudget);
+            result.asset.bytes = std::move(encodedMesh.payload);
+
+            if (useCache)
+            {
+                // A failed write only costs a later import.
+                ProjectMeshDiskCache::WriteEncoded(entry, result.asset.bytes);
+            }
+
+            if (item.keepGeometry)
+            {
+                result.geometry = std::make_shared<const ImportedMesh>(std::move(geometry));
+            }
+        }
+
+        if (item.micromaps && result.geometry)
+        {
+            auto micromaps = std::make_shared<BuildAssets::MicromapMesh>();
+            micromaps->vertexCount = static_cast<std::uint32_t>(result.geometry->vertices.size());
+            micromaps->uvs.reserve(result.geometry->vertices.size() * 2);
+
+            for (const Vertex& vertex : result.geometry->vertices)
+            {
+                micromaps->uvs.push_back(vertex.uv[0]);
+                micromaps->uvs.push_back(vertex.uv[1]);
+            }
+
+            micromaps->indices = result.geometry->indices;
+            micromaps->metadata = result.geometry->metadata;
+            result.micromaps = std::move(micromaps);
+        }
+
+        if (!item.voxel)
+        {
+            result.geometry.reset();
+        }
+
+        if (CookOnPool())
+        {
+            result.asset.encoded = EngineAssetPak::Encode(result.asset.bytes, build.writeOptions);
+        }
+
+        return result;
+    };
+
+    std::size_t cacheHits = 0;
+    progress.Report(.1f, "Cooking " + std::to_string(items.size()) + " meshes...");
+    const auto append = [&](std::size_t index, CookedMeshItem&& cooked)
+    {
+        cacheHits += cooked.cacheHit;
+        build.Append(std::move(cooked.asset), items[index].name + items[index].source);
+
+        if (cooked.geometry)
+        {
+            build.voxelMeshes[items[index].id.ToString()] = std::move(cooked.geometry);
+        }
+
+        if (cooked.micromaps)
+        {
+            build.micromapMeshes[items[index].id.ToString()] = std::move(cooked.micromaps);
+        }
+    };
+
+    if (CookOnPool())
+    {
+        JobPool::RunOrdered<CookedMeshItem>(pool, JobPool::Priority::Load, items.size(), 1024ull * 1024 * 1024,
+            [&](std::size_t index) { return items[index].estimate; }, cook, append);
+    }
+    else
+    {
+        for (std::size_t index = 0; index < items.size(); ++index)
+        {
+            append(index, cook(index, JobPool::Context{}));
         }
     }
+    Log::Info("Build Game meshes: " + std::to_string(items.size()) + " cooked, " + std::to_string(cacheHits) +
+        " from the project's mesh cache, " + std::to_string(items.size() - cacheHits) + " imported.");
 }
 
 // ECS phase 9 (9g-4): the scene payloads, cooked v2 (CookedLevel). A standalone scene is one Local payload under its identity; a
@@ -868,14 +1451,14 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     BuildAssets& build, const BuildProgress& progress)
 {
     progress.Report(.35f, "Cooking scene metadata, materials and textures...");
+    // M-14: the meshes' payloads are already in the archive; the scene cook reads only their metadata.
     std::vector<CookedScene::MeshInput> meshInputs;
-    for (const auto& asset : build.cookedAssets)
+    for (const auto& [id, mesh] : build.meshes)
     {
-        meshInputs.push_back({asset.id, asset.generation, asset.bytes});
+        meshInputs.push_back({*AssetID::Parse(id), mesh.generation, {}, mesh.metadata});
     }
 
-    // Indices into build.cookedAssets of the cooked HDRIs, by asset ID.
-    std::map<std::string, std::size_t> environments;
+    auto& environments = build.environments;
     const auto environmentFor = [&](const SceneDocument& document) -> std::optional<CookedScene::EnvironmentInput>
     {
         // Physical sky S0: only an Hdri sky reads an HDRI asset. A physical (or neutral) sky has nothing to cook, pin or validate
@@ -898,11 +1481,12 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
                 resolvedAsset.status == AssetAvailability::Available,
                 "Required scene HDR environment is missing or invalid.");
             auto environmentPayload = CookedEnvironment::Cook(resolvedAsset.resolvedPath, assetID, 1);
-            build.Append({assetID, EngineAssetPak::Type::Resource, 1, std::move(environmentPayload)});
-            found = environments.emplace(assetID.ToString(), build.cookedAssets.size() - 1).first;
+            // The archive gets a copy; the bytes stay until the scene payloads that bind them are cooked.
+            build.Append({assetID, EngineAssetPak::Type::Resource, 1, environmentPayload}, RecordName(*assetRecord));
+            found = environments.emplace(assetID.ToString(), std::move(environmentPayload)).first;
         }
 
-        return CookedScene::EnvironmentInput{assetID, 1, build.cookedAssets[found->second].bytes};
+        return CookedScene::EnvironmentInput{assetID, 1, found->second};
     };
 
     struct ScenePayload
@@ -941,18 +1525,34 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
         }
     }
 
+    build.environments.clear();
     std::set<std::string> dependencies;
 
+    // Each texture and material goes to the archive as soon as it is encoded (M-14: no per-scene surface batch). A World's
+    // levels share surfaces; each is packaged once.
     for (const ScenePayload& payload : payloads)
     {
-        for (auto& asset : CookedSurface::CookDependencies(CookedLevel::Decode(payload.bytes).metadata, ProjectPaths(request.project),
-            request.registry))
+        // M-14 (decision C6): textures cook on the JobPool and arrive here in AssetID order, already encoded.
+        CookedSurface::CookOptions options;
+
+        if (CookOnPool())
         {
-            if (dependencies.insert(asset.id.ToString()).second)
-            {
-                build.Append(std::move(asset));
-            }
+            options.pool = &JobPool::Pool::Shared();
+            options.encode = &build.writeOptions;
         }
+
+        const auto surfaceStart = std::chrono::steady_clock::now();
+        CookedSurface::CookDependencies(CookedLevel::Decode(payload.bytes).metadata, ProjectPaths(request.project), request.registry,
+            [&](CookedSurface::Asset&& asset)
+            {
+                if (dependencies.insert(asset.id.ToString()).second)
+                {
+                    NoteMicromapSurface(asset, build);
+                    const auto* record = request.registry.Find(asset.id);
+                    build.Append(std::move(asset), record ? RecordName(*record) : std::string());
+                }
+            }, 1, options);
+        build.surfaceMilliseconds += MillisecondsSince(surfaceStart);
     }
 
     for (ScenePayload& payload : payloads)
@@ -1061,8 +1661,7 @@ void CookAudioBanks(const Request& request, BuildAssets& build, const BuildProgr
     for(const AssetRecord& bank : registered)
     {
         const std::string name = bank.relativePath.generic_string();
-        Require(bank.id != PackagedAudioBanks::ListID() && std::none_of(build.cookedAssets.begin(),
-            build.cookedAssets.end(), [&](const CookedSurface::Asset& asset) { return asset.id == bank.id; }),
+        Require(bank.id != PackagedAudioBanks::ListID() && !build.Contains(bank.id),
             "Audio bank " + name + " collides with another packaged asset identity.");
 
         const auto resolution = ProjectAssetResolver::Resolve(paths, request.registry, bank.id);
@@ -1085,7 +1684,7 @@ void CookAudioBanks(const Request& request, BuildAssets& build, const BuildProgr
         Require(isBank, "Audio bank " + name + " is invalid: " + error + ". Rebuild the banks in FMOD Studio.");
 
         packagedBytes += bytes.size();
-        build.Append({bank.id, EngineAssetPak::Type::Resource, 1, std::move(bytes)});
+        build.Append({bank.id, EngineAssetPak::Type::Resource, 1, std::move(bytes)}, name);
         packaged.push_back(bank);
     }
 
@@ -1098,6 +1697,230 @@ void CookAudioBanks(const Request& request, BuildAssets& build, const BuildProgr
         PackagedAudioBanks::EncodeList(packaged)});
     Log::Info("Build Game: packaged " + std::to_string(packaged.size()) + " FMOD Studio banks (" +
         std::to_string(packagedBytes) + " bytes).");
+}
+
+// M6: the cache file names the cooked scenes can look up. Every masked instance's content key is formed as the game forms
+// it (OpacityMicromapCache::CandidateFileNames: the cooked texture coordinates and indices, each slot's cooked masked
+// material, and its opacity texture's cooked mip 0), once per distinct (mesh, slot materials). `signatures` counts them.
+std::set<std::string> ReferencedMicromapFiles(const Request& request, const BuildAssets& build, std::vector<std::vector<std::string>>& signatures)
+{
+    std::set<std::string> names;
+    std::set<std::string> seen;
+
+    for(const auto& object : request.Content().objects)
+    {
+        const auto meshID = object.meshReference.empty() ? std::nullopt : AssetID::ParseReference(object.meshReference);
+        const auto mesh = meshID ? build.micromapMeshes.find(meshID->ToString()) : build.micromapMeshes.end();
+
+        if(mesh == build.micromapMeshes.end())
+        {
+            continue;
+        }
+
+        const BuildAssets::MicromapMesh& geometry = *mesh->second;
+        // Each slot's masked material (the object's material unless a binding overrides the slot), as the game binds them.
+        std::vector<const BuildAssets::MicromapMaterial*> slots;
+        std::string signature = mesh->first;
+
+        for(const MeshMaterialSlot& slot : geometry.metadata.materialSlots)
+        {
+            const auto binding = object.materialSlotBindings.find(slot.id);
+            const std::string& reference = binding == object.materialSlotBindings.end() ? object.materialReference : binding->second;
+            const auto materialID = AssetID::ParseReference(reference);
+            const auto material = materialID ? build.micromapMaterials.find(materialID->ToString()) : build.micromapMaterials.end();
+            slots.push_back(material == build.micromapMaterials.end() ? nullptr : &material->second);
+            signature += "|" + (material == build.micromapMaterials.end() ? std::string() : material->first);
+        }
+
+        if(!seen.insert(signature).second)
+        {
+            continue;
+        }
+
+        std::vector<OpacityMicromapCache::KeySubmesh> submeshes;
+        std::vector<OpacityMicromapCache::KeyTexture> textures;
+        std::vector<std::string> textureIDs;
+        bool anyMasked = false;
+        bool anyNonSolid = false;
+        bool complete = true;
+
+        for(const MeshSubmesh& source : geometry.metadata.submeshes)
+        {
+            OpacityMicromapCache::KeySubmesh submesh;
+            submesh.firstIndex = source.firstIndex;
+            submesh.indexCount = source.indexCount;
+            const BuildAssets::MicromapMaterial* material = source.materialSlot < slots.size() ? slots[source.materialSlot] : nullptr;
+
+            if(material)
+            {
+                anyMasked = true;
+                const auto texture = material->texture.empty() ? build.micromapTextures.end() :
+                    build.micromapTextures.find(material->texture);
+                // A masked material whose opacity texture has no cooked mip 0 here cannot be keyed (the game keys it with the
+                // texture it publishes).
+                complete = complete && (material->texture.empty() || texture != build.micromapTextures.end());
+                submesh.rule = OpacityMicromapCache::MaskedSubmeshRule(material->opacityCutoff, material->geometryOpacity,
+                    !material->texture.empty());
+
+                if(submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured && texture != build.micromapTextures.end())
+                {
+                    const auto existing = std::find(textureIDs.begin(), textureIDs.end(), texture->first);
+                    submesh.texture = static_cast<std::uint32_t>(existing - textureIDs.begin());
+
+                    if(existing == textureIDs.end())
+                    {
+                        const BuildAssets::MicromapTexture& data = texture->second;
+                        textureIDs.push_back(texture->first);
+                        textures.push_back({data.format, data.width, data.height, data.mipLevels, data.mip0.data(), data.rowPitch,
+                            data.rowPitch, data.rows});
+                    }
+                }
+
+                anyNonSolid = anyNonSolid || submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured ||
+                    submesh.rule.uniformIndex != -2;
+            }
+
+            submeshes.push_back(submesh);
+        }
+
+        // Uniformly solid instances need no micromaps (the shared BLAS without FORCE_NON_OPAQUE).
+        if(!anyMasked || !anyNonSolid || !complete || geometry.indices.empty() || geometry.indices.size() % 3 != 0)
+        {
+            continue;
+        }
+
+        OpacityMicromapCache::KeyInputs inputs;
+        inputs.vertexCount = geometry.vertexCount;
+        inputs.indexCount = static_cast<std::uint32_t>(geometry.indices.size());
+        inputs.uvs = reinterpret_cast<const std::uint8_t*>(geometry.uvs.data());
+        inputs.uvStride = 2 * sizeof(float);
+        inputs.indices = reinterpret_cast<const std::uint8_t*>(geometry.indices.data());
+        inputs.submeshes = submeshes;
+        inputs.textures = textures;
+        std::vector<std::string> candidates = OpacityMicromapCache::CandidateFileNames(inputs);
+        names.insert(candidates.begin(), candidates.end());
+        signatures.push_back(std::move(candidates));
+    }
+
+    return names;
+}
+
+// M5: the project's baked opacity micromaps (Cache/OpacityMicromaps, written by the Editor when masked instances first needed
+// them) in one Resource entry. The game looks each blob up by its content key, so a blob only serves a mesh whose UVs,
+// indices, opacity texture and cutoffs match what was baked; a mesh without one keeps the exact alpha test (correct,
+// slower). M6: only the files the cooked scenes can look up are shipped (ReferencedMicromapFiles), in name order; stale
+// files from earlier edits stay behind. Files that fail their check are skipped; blobs beyond one entry's limit are left
+// out with a warning.
+void CookOpacityMicromaps(const Request& request, BuildAssets& build, const BuildProgress& progress)
+{
+    std::vector<std::vector<std::string>> signatures;
+    const std::set<std::string> referenced = ReferencedMicromapFiles(request, build, signatures);
+    build.micromapMeshes.clear();
+    build.micromapTextures.clear();
+
+    if(signatures.empty())
+    {
+        return;
+    }
+
+    const fs::path directory = ProjectPaths(request.project).GetRoot() / "Cache" / "OpacityMicromaps";
+    std::error_code error;
+    progress.Report(.54f, "Packaging opacity micromaps...");
+    std::vector<fs::path> files;
+    std::size_t stale = 0;
+
+    for(const auto& item : fs::directory_iterator(directory, error))
+    {
+        if(item.is_regular_file(error) && item.path().extension() == ".omm")
+        {
+            if(referenced.contains(item.path().filename().string()))
+            {
+                files.push_back(item.path());
+            }
+            else
+            {
+                ++stale;
+            }
+        }
+    }
+
+    // Signatures without any cached file: the Editor never baked them (the scene was not shown with them since the last
+    // edit); the game keeps the exact alpha test for those instances.
+    std::size_t unbaked = 0;
+
+    for(const std::vector<std::string>& candidates : signatures)
+    {
+        unbaked += std::none_of(candidates.begin(), candidates.end(), [&](const std::string& name)
+        {
+            return std::any_of(files.begin(), files.end(), [&](const fs::path& file) { return file.filename().string() == name; });
+        });
+    }
+
+    Log::Info("Build Game: opacity micromaps: " + std::to_string(signatures.size()) + " masked mesh signature(s), " +
+        std::to_string(files.size()) + " cache file(s) referenced, " + std::to_string(stale) + " unreferenced file(s) left out, " +
+        std::to_string(unbaked) + " signature(s) not baked yet (exact alpha test in the game; show the scene in the Editor to "
+        "bake them).");
+
+    std::sort(files.begin(), files.end());
+    std::vector<std::vector<std::byte>> blobs;
+    std::uint64_t bytes = 4 + 4;
+    std::size_t invalid = 0;
+    std::size_t omitted = 0;
+
+    for(const fs::path& file : files)
+    {
+        std::ifstream stream(file, std::ios::binary | std::ios::ate);
+        const std::streamoff size = stream ? static_cast<std::streamoff>(stream.tellg()) : -1;
+
+        if(size <= 0 || size > (std::streamoff{1} << 31))
+        {
+            ++invalid;
+            continue;
+        }
+
+        std::vector<std::byte> blob(static_cast<std::size_t>(size));
+        stream.seekg(0);
+
+        if(!stream.read(reinterpret_cast<char*>(blob.data()), size) || !OpacityMicromapCache::IsValidBlob(blob))
+        {
+            ++invalid;
+            continue;
+        }
+
+        if(bytes + 8 + blob.size() > PackagedOpacityMicromaps::MaximumPayloadBytes)
+        {
+            ++omitted;
+            continue;
+        }
+
+        bytes += 8 + blob.size();
+        blobs.push_back(std::move(blob));
+    }
+
+    if(invalid > 0)
+    {
+        Log::Warning("Build Game: " + std::to_string(invalid) + " opacity micromap cache file(s) failed their check and were "
+            "not packaged.");
+    }
+
+    if(omitted > 0)
+    {
+        Log::Warning("Build Game: " + std::to_string(omitted) + " opacity micromap blob(s) exceed the archive entry limit and "
+            "were not packaged; those meshes use the exact alpha test.");
+    }
+
+    if(blobs.empty())
+    {
+        return;
+    }
+
+    const AssetID id = PackagedOpacityMicromaps::ID();
+    Require(!build.Contains(id), "Asset " + id.ToString() + " collides with the reserved opacity micromap identity.");
+    const std::size_t count = blobs.size();
+    build.Append({id, EngineAssetPak::Type::Resource, PackagedOpacityMicromaps::PayloadVersion,
+        PackagedOpacityMicromaps::Encode(blobs)}, "opacity micromaps");
+    Log::Info("Build Game: packaged " + std::to_string(count) + " opacity micromap blobs (" + std::to_string(bytes) +
+        " bytes).");
 }
 
 void CompilePackagedShaders(const Request& request, BuildAssets& build, const BuildProgress& progress)
@@ -1115,7 +1938,7 @@ void CompilePackagedShaders(const Request& request, BuildAssets& build, const Bu
         " optional RayQuery variants; " + std::to_string(statistics.libraryCacheHits) + " from the DXIL cache), " +
         std::to_string(statistics.bytes) + " bytes, largest record " + std::to_string(statistics.largestRecordBytes) +
         " bytes, cooked in " + std::to_string(statistics.seconds) + " s on " + std::to_string(statistics.threads) + " threads.");
-    build.Append({PackagedBootstrap::ShaderID(), EngineAssetPak::Type::Shader, 1, std::move(shaderPayload)});
+    build.Append({PackagedBootstrap::ShaderID(), EngineAssetPak::Type::Shader, 1, std::move(shaderPayload)}, "bootstrap");
 
     // R1.5b (decision D5): with AIR, the mist's three noise volumes, unchanged, under their fixed IDs. A missing file refuses the build:
     // the game would otherwise draw mist without its detail.
@@ -1137,35 +1960,25 @@ void CompilePackagedShaders(const Request& request, BuildAssets& build, const Bu
 
     // PS.4: the saved Project Settings, checked to decode back to exactly what was cooked.
     const AssetID settingsID = PackagedRenderingSettings::ID();
-    Require(std::none_of(build.cookedAssets.begin(), build.cookedAssets.end(),
-        [&](const CookedSurface::Asset& asset) { return asset.id == settingsID; }),
+    Require(!build.Contains(settingsID),
         "Asset " + settingsID.ToString() + " collides with the reserved packaged rendering settings identity.");
     auto settingsPayload = PackagedRenderingSettings::Encode(request.projectSettings);
     const auto decoded = PackagedRenderingSettings::Decode(settingsPayload);
     Require(decoded.source == PackagedRenderingSettings::Source::Cooked &&
         decoded.rendering == request.projectSettings.rendering && decoded.audio == request.projectSettings.audio,
         "Packaged rendering settings do not round-trip; the saved Project Settings may need to be saved again.");
-    build.Append({settingsID, EngineAssetPak::Type::Resource, 1, std::move(settingsPayload)});
-    std::uint64_t totalPayloadBytes = 0;
-    for (const auto& asset : build.cookedAssets)
-    {
-        totalPayloadBytes += asset.bytes.size();
-        Require(totalPayloadBytes <= 512ull * 1024 * 1024,
-            "Build payloads exceed 512 MiB batch limit.");
-    }
+    build.Append({settingsID, EngineAssetPak::Type::Resource, 1, std::move(settingsPayload)}, "rendering settings");
 }
 
 void WriteAndVerifyArchives(const Request& request, const AssetID& sceneAssetID,
-    const fs::path& stagingDirectory, const BuildAssets& build, const BuildProgress& progress)
+    const fs::path& stagingDirectory, BuildAssets& build, const BuildProgress& progress)
 {
     progress.Report(.75f, "Writing and validating matching game archives...");
-    std::vector<EngineAssetPak::PreparedAsset> archiveAssets;
-    for (const auto& asset : build.cookedAssets)
-    {
-        // ECS phase 9 (9g-4, F11): each entry's own payload version (Scene entries: cooked v2, LevelPayloadVersion).
-        archiveAssets.push_back({asset.id, asset.type, asset.payloadVersion, asset.generation, asset.bytes, 16});
-    }
-    EngineAssetPak::Write(stagingDirectory / "Game.toc", stagingDirectory / "Game.eap", archiveAssets);
+    // The payloads are already in Game.eap.writing; this writes the TOC and publishes both (M-14).
+    build.LogTotals();
+    const auto commitStart = std::chrono::steady_clock::now();
+    build.writer.Commit();
+    stageMilliseconds.commit = MillisecondsSince(commitStart);
     {
         auto archiveReader = EngineAssetPak::Reader::Open(
             stagingDirectory / "Game.toc", stagingDirectory / "Game.eap");
@@ -1572,10 +2385,28 @@ bool Service::Start(Request request, std::string& error)
                 Require(fs::create_directory(stagingDirectory), "Cannot create private staging directory.");
                 ownsStagingDirectory = true;
 
-                BuildAssets build;
+                const std::uint64_t estimate = EstimateOutputBytes(request);
+                const std::uint64_t free = FreeBytes(stagingDirectory);
+                Require(free >= estimate + outputDriveReserveBytes, "The output drive has " + Mebibytes(free) +
+                    " free, and this game needs about " + Mebibytes(estimate) + " (estimated from its sources) plus " +
+                    Mebibytes(outputDriveReserveBytes) + " to spare. Free space on that drive or choose another output folder.");
+
+                // M-14: per-stage wall times for the build log.
+                const auto buildStart = std::chrono::steady_clock::now();
+                auto stageStart = buildStart;
+                const auto stage = [&stageStart]
+                {
+                    const double milliseconds = MillisecondsSince(stageStart);
+                    stageStart = std::chrono::steady_clock::now();
+                    return milliseconds;
+                };
+                BuildAssets build(stagingDirectory, progress);
                 BakeThreadSets(request, build, progress);
+                const double threadsMilliseconds = stage();
                 CookMeshAssets(request, build, progress);
+                const double meshMilliseconds = stage();
                 CookSceneAssets(request, sceneAssetID, build, progress);
+                const double sceneMilliseconds = stage();
                 // After the scene: scene cooking treats every earlier asset as a mesh input.
                 CookScriptAssets(request, build, progress);
                 CookAudioBanks(request, build, progress);
@@ -1584,10 +2415,22 @@ bool Service::Start(Request request, std::string& error)
                 CookBakedReflections(request, build);
                 CookBakedPathing(request, build);
                 CookVoxelBake(request, build, progress);
+                CookOpacityMicromaps(request, build, progress);
+                const double otherMilliseconds = stage();
                 CompilePackagedShaders(request, build, progress);
-                CheckArchiveCapacity(build);
+                const double shaderMilliseconds = stage();
                 WriteAndVerifyArchives(request, sceneAssetID, stagingDirectory, build, progress);
+                const double archiveMilliseconds = stage();
                 DeployRuntimeFiles(request, sceneAssetID, stagingDirectory, progress);
+                const double deployMilliseconds = stage();
+                char stages[512];
+                std::snprintf(stages, sizeof(stages), "Build Game stages (ms, %s): threads %.0f, meshes %.0f, scene %.0f (materials "
+                    "and textures %.0f of it), scripts/audio/bakes/voxels %.0f, shaders %.0f, archive commit %.0f, verification "
+                    "read-back %.0f, deploy %.0f; total %.0f. Archive appends on the build thread %.0f (inside the stages above).",
+                    CookOnPool() ? "pool" : "serial", threadsMilliseconds, meshMilliseconds, sceneMilliseconds,
+                    build.surfaceMilliseconds, otherMilliseconds, shaderMilliseconds, stageMilliseconds.commit,
+                    archiveMilliseconds - stageMilliseconds.commit, deployMilliseconds, MillisecondsSince(buildStart), build.appendMilliseconds);
+                Log::Info(stages);
 
                 progress.Report(.98f, "Publishing validated deployment...");
                 // Keep cancellation, destination revalidation, both renames and success reporting

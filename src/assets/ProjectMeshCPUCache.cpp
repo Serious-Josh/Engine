@@ -37,6 +37,11 @@ size_t ProjectMeshCPUCache::GeometryBytes(const ImportedMesh& geometry)
     bytes += geometry.vertices.capacity() * sizeof(Vertex);
     bytes += geometry.indices.capacity() * sizeof(std::uint32_t);
 
+    if(geometry.silhouetteEdges)
+    {
+        bytes += geometry.silhouetteEdges->capacity() * sizeof(std::uint32_t);
+    }
+
     return bytes + MetadataBytes(geometry.metadata);
 }
 

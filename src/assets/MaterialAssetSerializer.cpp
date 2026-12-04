@@ -63,6 +63,34 @@ namespace
         throw std::runtime_error("Invalid surface detail mode");
     }
 
+    std::string_view OpacityModeName(MaterialOpacityMode mode)
+    {
+        switch(mode)
+        {
+        case MaterialOpacityMode::Opaque:
+            return "opaque";
+        case MaterialOpacityMode::Masked:
+            return "masked";
+        }
+
+        throw std::runtime_error("Invalid opacity mode");
+    }
+
+    MaterialOpacityMode ParseOpacityMode(const std::string& value)
+    {
+        if(value == "opaque")
+        {
+            return MaterialOpacityMode::Opaque;
+        }
+
+        if(value == "masked")
+        {
+            return MaterialOpacityMode::Masked;
+        }
+
+        throw std::runtime_error("Invalid opacityMode");
+    }
+
     std::string_view CoatNormalName(bool followsBaseNormal)
     {
         return followsBaseNormal ? "base" : "smooth";
@@ -208,6 +236,10 @@ namespace
         ValidateFloat(material.heightScale, "heightScale");
         ValidateFloat(material.heightBias, "heightBias");
 
+        OpacityModeName(material.opacityMode);
+        ValidateUnitFloat(material.geometryOpacity, "geometry_opacity");
+        ValidateUnitFloat(material.opacityCutoff, "opacityCutoff");
+
         const std::optional<std::string>* textures[] =
         {
             &material.baseColorTexture,
@@ -216,7 +248,8 @@ namespace
             &material.metallicTexture,
             &material.armTexture,
             &material.aoTexture,
-            &material.heightTexture
+            &material.heightTexture,
+            &material.opacityTexture
         };
 
         for (const auto* texture : textures)
@@ -307,6 +340,78 @@ namespace
         staged.heightTexture = ReadTextureReference(textures, "height");
     }
 
+    // Masked materials (2026-12-03), added after schema 2 shipped. Each key is optional and written only when it differs
+    // from its default (WriteOpacityFields), so every material saved before keeps its exact document and loads opaque.
+    void ReadOpacityFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("opacityMode"))
+        {
+            staged.opacityMode = ParseOpacityMode(document.at("opacityMode").get<std::string>());
+        }
+
+        if(document.contains("geometry_opacity"))
+        {
+            staged.geometryOpacity = ReadFiniteFloat(document, "geometry_opacity");
+        }
+
+        if(document.contains("opacityCutoff"))
+        {
+            staged.opacityCutoff = ReadFiniteFloat(document, "opacityCutoff");
+        }
+
+        if(document.contains("twoSided"))
+        {
+            staged.twoSided = document.at("twoSided").get<bool>();
+        }
+
+        if(document.contains("airSolid"))
+        {
+            staged.airSolid = document.at("airSolid").get<bool>();
+        }
+
+        const json& textures = document.at("textures");
+
+        if(textures.contains("opacity"))
+        {
+            staged.opacityTexture = ReadTextureReference(textures, "opacity");
+        }
+    }
+
+    void WriteOpacityFields(const MaterialAssetData& material, json& document)
+    {
+        const MaterialAssetData defaults{};
+
+        if(material.opacityMode != defaults.opacityMode)
+        {
+            document["opacityMode"] = OpacityModeName(material.opacityMode);
+        }
+
+        if(material.geometryOpacity != defaults.geometryOpacity)
+        {
+            document["geometry_opacity"] = material.geometryOpacity;
+        }
+
+        if(material.opacityCutoff != defaults.opacityCutoff)
+        {
+            document["opacityCutoff"] = material.opacityCutoff;
+        }
+
+        if(material.twoSided != defaults.twoSided)
+        {
+            document["twoSided"] = material.twoSided;
+        }
+
+        if(material.airSolid != defaults.airSolid)
+        {
+            document["airSolid"] = material.airSolid;
+        }
+
+        if(material.opacityTexture.has_value())
+        {
+            document["textures"]["opacity"] = *material.opacityTexture;
+        }
+    }
+
     // Schema 1: one of three material models (see the file comment for the migration).
     void ReadSchemaOne(const json& document, MaterialAssetData& staged)
     {
@@ -394,6 +499,7 @@ namespace
         }
 
         ReadSharedFields(document, staged);
+        ReadOpacityFields(document, staged);
     }
 }
 
@@ -412,7 +518,7 @@ nlohmann::json MaterialAssetSerializer::Serialize(
 {
     ValidateMaterial(material);
 
-    return {
+    json document = {
         { "schemaVersion", CurrentSchemaVersion },
         { "base_color", material.baseColor },
         { "base_weight", material.baseWeight },
@@ -453,6 +559,9 @@ nlohmann::json MaterialAssetSerializer::Serialize(
             { "height", material.heightTexture }
         }}
     };
+
+    WriteOpacityFields(material, document);
+    return document;
 }
 
 bool MaterialAssetSerializer::Deserialize(

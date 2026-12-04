@@ -24,6 +24,7 @@
 
 #include "RtxdiLights.hlsli"
 #include "PrimarySurfaceLift.hlsli"
+#include "MaterialAlphaTest.hlsli"
 
 #include "Rtxdi/RtxdiParameters.h"
 #include "Rtxdi/DI/ReSTIRDIParameters.h"
@@ -62,7 +63,9 @@ struct NrdHistoryConfidenceProbeConstants
     uint environmentHeight;
 
     float environmentTotalWeight;
-    uint3 padding1;
+    uint instanceDataIndex;
+    uint materialBufferIndex;
+    uint padding1;
 };
 
 ConstantBuffer<NrdHistoryConfidenceProbeConstants> probeConstants : register(b0);
@@ -196,7 +199,7 @@ float3 NrdConfidenceOffsetRayOrigin(float3 position, float3 normal)
     return select(abs(position) < originThreshold, position + floatScale * normal, integerOffsetPosition);
 }
 
-// Must match PathTraceReference.hlsl PathTraceVisible on its RayQuery path: every candidate hit occludes.
+// Must match PathTraceReference.hlsl PathTraceVisible on its RayQuery path: every solid candidate hit occludes.
 bool NrdConfidenceVisible(float3 position, float3 geometricNormal, float3 direction, float distance)
 {
     RayDesc ray;
@@ -208,15 +211,7 @@ bool NrdConfidenceVisible(float3 position, float3 geometricNormal, float3 direct
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
-
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
-
+    MATERIAL_ALPHA_TEST_PROCEED(query, probeConstants.instanceDataIndex, probeConstants.materialBufferIndex)
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }
 

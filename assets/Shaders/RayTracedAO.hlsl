@@ -1,4 +1,5 @@
 #include "PrimarySurfaceLift.hlsli"
+#include "MaterialAlphaTest.hlsli"
 
 struct AOPayload
 {
@@ -17,7 +18,11 @@ cbuffer AOConstants : register(b0)
     float maxDistance;
     float originBias;
     float rayTMin;
-    float padding1;
+    // Masked materials: the tables the alpha test reads (MaterialAlphaTest.hlsli).
+    uint instanceDataIndex;
+
+    uint materialBufferIndex;
+    uint3 padding2;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -164,4 +169,13 @@ void AOClosestHit(
 {
     // Export required by AOHitGroup; visibility rays skip execution.
     payload.visible = 0u;
+}
+
+// Masked materials: the alpha test (MaterialAlphaTest.hlsli); only instances traced as non-opaque run it.
+[shader("anyhit")]
+void AOAnyHit(
+    inout AOPayload payload,
+    BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
 }

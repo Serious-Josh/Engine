@@ -9,6 +9,7 @@
 #include <vector>
 
 class BLASMemoryPool;
+class BottomLevelAccelerationStructure;
 class Mesh;
 
 enum class RayTracingAccelerationStructureBuildPreference
@@ -23,12 +24,33 @@ struct RayTracingGeometryCounts
     std::size_t indexCount = 0;
 };
 
+// M5: one (subdivision level, format) bucket of an opacity micromap array or of a BLAS geometry's OMM references
+// (NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT; format 1 = OC1 2-state, 2 = OC1 4-state).
+struct RayTracingOpacityMicromapUsage
+{
+    std::uint32_t count = 0;
+    std::uint32_t subdivisionLevel = 0;
+    std::uint32_t format = 0;
+};
+
+// M5: the opacity micromaps a triangle geometry links (NVAPI OMM_TRIANGLES): a built OMM array, and one signed index per
+// triangle (R32: >= 0 an OMM of the array, -1 fully transparent, -2 fully opaque, -3/-4 fully unknown). The caller keeps
+// both buffers alive and unchanged for the BLAS's lifetime.
+struct RayTracingOpacityMicromapAttachment
+{
+    std::uint64_t arrayAddress = 0;
+    std::uint64_t indexBufferAddress = 0;
+    std::vector<RayTracingOpacityMicromapUsage> usage;
+};
+
 struct RayTracingGeometryDescription
 {
     const Mesh* mesh = nullptr;
     bool opaque = true;
     // Optional provisional counts; never publishes Mesh state. Indexed triangles only.
     std::optional<RayTracingGeometryCounts> countOverride;
+    // M5: the geometry's opacity micromaps (built through NVAPI; the geometry must be non-opaque). Null: plain triangles.
+    const RayTracingOpacityMicromapAttachment* opacityMicromaps = nullptr;
 };
 
 struct RayTracingBottomLevelDescription
@@ -61,7 +83,15 @@ struct RayTracingInstanceDescription
 
     std::uint8_t mask = 0xFF;
 
+    // D3D12_RAYTRACING_INSTANCE_FLAGS. Masked materials: FORCE_NON_OPAQUE on instances whose slot materials include a masked
+    // one (RayTracingSceneResources::Update), so their candidates run the alpha test; NONE otherwise.
+    std::uint8_t flags = 0;
+
     std::size_t bottomLevelIndex = 0;
+
+    // M5: a masked instance's BLAS with opacity micromaps (RayTracingSceneResources' OMM entries), used instead of the
+    // registry's shared BLAS while set. Null: the registry entry (bottomLevelIndex).
+    const BottomLevelAccelerationStructure* opacityMicromapBottomLevel = nullptr;
 
     bool IsPlaceholder() const noexcept
     {

@@ -18,6 +18,7 @@
 // RESTIR_PT_FLAG_NORMALIZATION_ONE_OVER_M divides by the streamed candidate count instead, for the Q-2 gate only.
 
 #include "../LightSampling.hlsli"
+#include "../MaterialAlphaTest.hlsli"
 
 // The local lighting discontinuity regions one frame carries (ReSTIRPTMaxDiscontinuityRegions, ReSTIRPTPass.h).
 #define RESTIR_PT_MAX_DISCONTINUITY_REGIONS 16
@@ -2528,15 +2529,9 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
 {
     identity = (RestirPtHitIdentity)0;
     RayQuery<RAY_FLAG_NONE> query;
-    RESTIR_PT_TRACE_INLINE(query, RAY_FLAG_NONE, ray);
+    RESTIR_PT_TRACE_INLINE(query, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, ray);
 
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {

@@ -606,6 +606,8 @@ class PathTraceReferencePass
     static bool ReGIRLibrariesRequested();
     // ReSTIR DI estimator update: the direct pass split into dispatches (default; ENGINE_RTXDI_SPLIT=0 fused).
     static bool SplitDirectPassRequested();
+    // R-48: the compute update shader's thread-group width (PATH_TRACE_SHARC_NV_TRAINING_GROUP_SIZE, PathTraceSharcNvTraining.hlsli).
+    static constexpr std::uint32_t SharcTrainingComputeGroupSize = 64u;
     // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): ReSTIR PT frames record the RTXDI direct
     // pass for x1's direct light, and the ReSTIR PT kernels (compiled with RESTIR_PT_HYBRID_DIRECT) everything else.
     // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1 with the hybrid): the kernels write GI samples

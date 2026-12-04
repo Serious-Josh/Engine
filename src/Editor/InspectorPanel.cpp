@@ -91,8 +91,11 @@ namespace
             a.roughnessTexture == b.roughnessTexture && a.metallicTexture == b.metallicTexture;
         const bool packedTextures = a.armTexture == b.armTexture && a.aoTexture == b.aoTexture &&
             a.heightTexture == b.heightTexture;
+        const bool opacity = a.opacityMode == b.opacityMode && sameFloat(a.geometryOpacity, b.geometryOpacity) &&
+            sameFloat(a.opacityCutoff, b.opacityCutoff) && a.twoSided == b.twoSided && a.airSolid == b.airSolid &&
+            a.opacityTexture == b.opacityTexture;
 
-        return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures;
+        return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity;
     }
 }
 
@@ -153,7 +156,7 @@ const std::optional<MaterialPreviewRequest>& InspectorPanel::GetPreviewRequest()
             m_projectRoot, identity, ++m_previewRevision, material.GetGPUData(), m_previewYaw, m_previewPitch};
         m_previewRequest->textures = {m_material->baseColorTexture, m_material->normalTexture,
             m_material->roughnessTexture, m_material->metallicTexture, m_material->armTexture,
-            m_material->aoTexture, m_material->heightTexture};
+            m_material->aoTexture, m_material->heightTexture, MaterialOpacityTexture(*m_material)};
         m_previewRequest->dependencyRevision = m_previewTextureRefresh;
         m_previewOrientationDirty = false;
     }
@@ -906,6 +909,10 @@ void InspectorPanel::Draw(
         {
             DrawAcousticMaterial(paths, registry, protectedAction);
         }
+        else if(!m_textureImportTargets.empty())
+        {
+            DrawTextureImport(paths, registry, protectedAction);
+        }
         else
         {
             ImGui::TextWrapped("%s", m_status.c_str());
@@ -1021,7 +1028,8 @@ void InspectorPanel::Draw(
 void InspectorPanel::LoadSelection(
     const std::filesystem::path& selection,
     const ProjectPaths& paths,
-    const ProjectAssetRegistry& registry)
+    const ProjectAssetRegistry& registry,
+    const std::vector<std::filesystem::path>& additionalTextures)
 {
     DismissTexturePicker();
     EndWorkingMaterial();
@@ -1048,11 +1056,35 @@ void InspectorPanel::LoadSelection(
     m_acousticMaterial.reset();
     m_savedAcousticMaterial.reset();
     m_savedAcousticBytes.clear();
+    m_textureImportTargets.clear();
+    m_textureImportSelection.clear();
+    m_textureImportTouched = {};
+    m_textureImportStatus.clear();
     m_status = "No asset or scene object selected.";
 
     if(selection.empty())
     {
         return;
+    }
+
+    // M-13: a registered texture shows its import settings.
+    const auto selectionRelative = selection.lexically_relative(paths.GetRoot()).lexically_normal();
+    const auto textures = registry.GetAssets(AssetType::Texture);
+    const bool textureSelected = std::any_of(textures.begin(), textures.end(), [&](const AssetRecord& record)
+    {
+        return record.relativePath.lexically_normal() == selectionRelative;
+    });
+
+    if(textureSelected)
+    {
+        std::vector<std::filesystem::path> textureSelection{selection};
+        textureSelection.insert(textureSelection.end(), additionalTextures.begin(), additionalTextures.end());
+        LoadTextureImportSelection(textureSelection, paths, registry);
+
+        if(!m_textureImportTargets.empty())
+        {
+            return;
+        }
     }
 
     if(_wcsicmp(selection.extension().c_str(), std::wstring(AcousticMaterials::FileExtension).c_str()) == 0)
@@ -1391,6 +1423,38 @@ void InspectorPanel::DrawMaterial(
             "the geometry lacks; 0 is OpenPBR's behaviour.");
     }
 
+    ImGui::SeparatorText("Opacity");
+    int opacityMode = static_cast<int>(material.opacityMode);
+
+    if(ImGui::Combo("Opacity mode", &opacityMode, "Opaque\0Masked\0"))
+    {
+        const bool enteringMasked = material.opacityMode == MaterialOpacityMode::Opaque &&
+            static_cast<MaterialOpacityMode>(opacityMode) == MaterialOpacityMode::Masked;
+        material.opacityMode = static_cast<MaterialOpacityMode>(opacityMode);
+
+        // Leaves and fences are seen from both sides, so a newly masked material starts two-sided.
+        if(enteringMasked)
+        {
+            material.twoSided = true;
+        }
+    }
+
+    ImGui::SetItemTooltip("Masked: opacity below the cutoff is a hole (leaves, fences, grates). Mode, Two-sided and "
+        "Solid for air apply to the scene when the material is saved.");
+
+    if(material.opacityMode == MaterialOpacityMode::Masked)
+    {
+        InspectorDragFloats("Opacity cutoff", &material.opacityCutoff, 1, unitIntervalDrag);
+        InspectorDragFloats("Geometry opacity", &material.geometryOpacity, 1, unitIntervalDrag);
+        ImGui::SetItemTooltip("Multiplies the opacity texture (OpenPBR geometry_opacity).");
+        ImGui::Checkbox("Solid for air", &material.airSolid);
+        ImGui::SetItemTooltip("Masked surfaces let AIR wind and mist through. Set this for surfaces that should block "
+            "them (dense hedges, solid-looking panels).");
+    }
+
+    ImGui::Checkbox("Two-sided", &material.twoSided);
+    ImGui::SetItemTooltip("Draws back faces too (single-plane leaves, fences, cloth).");
+
     ImGui::SeparatorText("Surface detail");
 
     if(ImGui::Combo("Mode", &detail, "NormalOnly\0ParallaxOcclusion\0GeometryWithParallaxFallback\0"))
@@ -1453,6 +1517,13 @@ void InspectorPanel::DrawMaterial(
     DrawTextureReference("ARM", TextureSlot::ARM, material.armTexture, paths, registry, selectionValid);
     DrawTextureReference("AO", TextureSlot::AO, material.aoTexture, paths, registry, selectionValid);
     DrawTextureReference("Height", TextureSlot::Height, material.heightTexture, paths, registry, selectionValid);
+    DrawTextureReference("Opacity", TextureSlot::Opacity, material.opacityTexture, paths, registry, selectionValid);
+
+    if(material.opacityMode == MaterialOpacityMode::Masked && !material.opacityTexture)
+    {
+        ImGui::TextDisabled(material.baseColorTexture ? "None: opacity comes from the base color texture's alpha." :
+            "None, and no base color texture: opacity is Geometry opacity alone.");
+    }
 
     ImGui::PopID();
     ImGui::PopID();
@@ -1691,6 +1762,8 @@ std::optional<std::string>* InspectorPanel::GetTextureSlot(TextureSlot slot)
         return &m_material->aoTexture;
     case TextureSlot::Height:
         return &m_material->heightTexture;
+    case TextureSlot::Opacity:
+        return &m_material->opacityTexture;
     }
 
     return nullptr;
@@ -2410,6 +2483,7 @@ std::vector<MaterialWorkingRevision> InspectorPanel::TakeWorkingMaterialRevision
             data.armTexture.reset();
             data.aoTexture.reset();
             data.heightTexture.reset();
+            data.opacityTexture.reset();
             return data;
         };
         revision.parameters = parametersOnly(*m_material);

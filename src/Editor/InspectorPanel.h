@@ -7,6 +7,7 @@
 #include "Scene/Transform.h"
 #include "Scene/FileSceneRuntime.h"
 #include "assets/MaterialAssetData.h"
+#include "assets/TextureImportSettings.h"
 #include "Renderer/Preview/MaterialPreviewRequest.h"
 
 #include <array>
@@ -117,10 +118,12 @@ public:
     std::vector<MaterialSavedRevision> TakeSavedMaterialRevisions();
     std::vector<MaterialWorkingRevision> TakeWorkingMaterialRevisions(bool active);
     void ResetWorkingMaterialNotifications();
+    // additionalTextures: M-13 textures Ctrl-clicked alongside a selected texture (their import settings edit together).
     void LoadSelection(
         const std::filesystem::path& selection,
         const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
+        const ProjectAssetRegistry& registry,
+        const std::vector<std::filesystem::path>& additionalTextures = {});
 
 private:
 #if defined(ENGINE_HAS_VERIFICATION)
@@ -130,6 +133,34 @@ private:
 #endif
     // M4: an Acoustic Material selected in the Asset Browser. Same autosave and leave rules as a visual material; m_record
     // holds its registration, and m_material stays empty, so no visual preview or texture logic runs.
+    // M-13: the Texture Import section for one or more selected textures (InspectorPanelTextureImport.cpp). Edits stay
+    // pending until Save; m_textureImportTouched marks the fields a Save writes (Compression, sRGB, Max size, Mipmaps,
+    // Flip green), so untouched fields keep each texture's own value in a multi-selection.
+    struct TextureImportTarget
+    {
+        AssetRecord record;
+        std::filesystem::path path;
+        TextureImportSettings saved;
+        std::string settingsError;
+        int sourceWidth = 0;
+        int sourceHeight = 0;
+        int sourceChannels = 0;
+        bool editable = false; // PNG/JPG/TGA/BMP/PSD/GIF; DDS and HDR load as authored.
+        std::vector<std::string> uses;
+        std::vector<AssetID> usingMaterials;
+    };
+    std::vector<TextureImportTarget> m_textureImportTargets;
+    std::vector<std::filesystem::path> m_textureImportSelection;
+    TextureImportSettings m_textureImportEdit;
+    std::array<bool, 5> m_textureImportTouched{};
+    std::string m_textureImportStatus;
+    void LoadTextureImportSelection(const std::vector<std::filesystem::path>& selection, const ProjectPaths& paths,
+        const ProjectAssetRegistry& registry);
+    void DrawTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction);
+    bool SaveTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    void RevertTextureImport();
+    bool HasUnsavedTextureImport() const;
+
     std::optional<AcousticMaterialData> m_acousticMaterial;
     std::optional<AcousticMaterialData> m_savedAcousticMaterial;
     std::string m_savedAcousticBytes;
@@ -217,7 +248,7 @@ private:
         bool overwriteConflict);
     void DrawMaterial(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     void DrawMetalPresets(MaterialAssetData& material);
-    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height };
+    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity };
     struct TexturePickerIdentity
     {
         AssetRecord material;

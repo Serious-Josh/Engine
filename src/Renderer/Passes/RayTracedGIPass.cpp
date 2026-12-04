@@ -37,7 +37,10 @@ bool RayTracedGIPass::Initialize(
     pipelineDescription.rayGenerationShader = L"GIRayGeneration";
     pipelineDescription.missShaders = {L"GIMiss", L"GIVisibilityMiss"};
 
-    pipelineDescription.hitGroups = {{L"GIHitGroup", L"GIClosestHit", L""}};
+    // Masked materials: GIPayload rays use hit group 0, GIVisibilityPayload rays hit group 1, so each any-hit receives its
+    // own payload type.
+    pipelineDescription.hitGroups = {{L"GIHitGroup", L"GIClosestHit", L"GIAnyHit"},
+                                     {L"GIVisibilityHitGroup", L"", L"GIVisibilityAnyHit"}};
 
     pipelineDescription.rootParameters = {{RootParameterType::ShaderResource, 0},
                                           {RootParameterType::DescriptorTable, 0, 0, D3D12_SHADER_VISIBILITY_ALL,

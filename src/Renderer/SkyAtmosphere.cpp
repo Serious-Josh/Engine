@@ -1141,7 +1141,8 @@ bool SkyAtmosphere::CreateAerialComposite(ID3D12Device* device, ShaderLibrary& s
 
 bool SkyAtmosphere::RecordAerialPerspective(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap,
     UploadBuffer& uploadBuffer, RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection,
-    const Vector3& cameraPosition, double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts)
+    const Vector3& cameraPosition, double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts,
+    const Matrix4* compositeViewProjection)
 {
     if(!m_initialized || !m_published || !m_publishedInputs || m_publishedInputs->hdri || !commandList)
     {
@@ -1164,7 +1165,7 @@ bool SkyAtmosphere::RecordAerialPerspective(ID3D12GraphicsCommandList* commandLi
         uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
     AerialCompositeConstants composite{};
-    composite.inverseViewProjection = inverseViewProjection;
+    composite.inverseViewProjection = compositeViewProjection ? compositeViewProjection->Inverse() : inverseViewProjection;
     composite.cameraPosition[0] = cameraPosition.x;
     composite.cameraPosition[1] = cameraPosition.y;
     composite.cameraPosition[2] = cameraPosition.z;
@@ -2617,7 +2618,8 @@ void SkyAtmosphere::RecordFrame(ID3D12GraphicsCommandList* commandList, Descript
 
 bool SkyAtmosphere::RecordClouds(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
     RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
-    double cameraAltitudeMeters, double timeSeconds, const std::function<void(bool)>& betweenParts)
+    double cameraAltitudeMeters, double timeSeconds, const std::function<void(bool)>& betweenParts,
+    const Matrix4* compositeViewProjection)
 {
     CloudCamera& camera = m_cloudCamera;
 
@@ -2667,7 +2669,7 @@ bool SkyAtmosphere::RecordClouds(ID3D12GraphicsCommandList* commandList, Descrip
     clouds.traceDepthIndex = camera.traceDepth.GetDescriptorIndex();
 
     CloudCompositeConstants composite{};
-    composite.inverseViewProjection = inverseViewProjection;
+    composite.inverseViewProjection = compositeViewProjection ? compositeViewProjection->Inverse() : inverseViewProjection;
     composite.cameraPosition[0] = cameraPosition.x;
     composite.cameraPosition[1] = cameraPosition.y;
     composite.cameraPosition[2] = cameraPosition.z;

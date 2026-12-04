@@ -333,11 +333,11 @@ namespace DevelopmentCookedMesh
             return activation;
         }
 
-        // Explicit source-independent allowlist for the C.2.1 recipe. No importer
+        // Explicit source-independent allowlist for the C.2.1 recipe (importer revision 4: ufbx FBX, welded). No importer
         // headers, source files, Assimp invocation or current registry are needed.
         Json SupportedRecipe()
         {
-            return DevelopmentMeshCookRecipe::Describe(3, "6.0.2", 21);
+            return DevelopmentMeshCookRecipe::Describe(4, "6.0.2", 21);
         }
 
         Outcome DecodeOutcome(CookedMesh::Status status, std::string_view message)

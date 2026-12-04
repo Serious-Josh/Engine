@@ -36,8 +36,12 @@ class GraphicsDevice
     bool SupportsInt64ShaderOps() const;
     bool SupportsNative16BitShaderOps() const;
     bool SupportsAtomicInt64OnDescriptorHeapResources() const;
+    // M5 (opacity micromaps): NVAPI reports OMM support and every pipeline created after Initialize honours OMMs
+    // (NVAPI ENABLE_OMM_SUPPORT, set once for the device). False without NVAPI, on other vendors, or when NVAPI refused.
+    bool SupportsOpacityMicromaps() const;
 
     private:
+    void EnableOpacityMicromaps();
     void QueryShaderCapabilities();
 
     IDXGIFactory4* m_factory = nullptr;
@@ -54,4 +58,5 @@ class GraphicsDevice
     bool m_int64ShaderOps = false;
     bool m_native16BitShaderOps = false;
     bool m_atomicInt64OnDescriptorHeapResources = false;
+    bool m_opacityMicromaps = false;
 };

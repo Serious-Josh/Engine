@@ -1,11 +1,13 @@
 #include "Scene/MeshResidencyPublication.h"
 
+#include "Debug/MeshLoadTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Renderer/Renderer.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/FileSceneRuntime.h"
 
 #include <exception>
+#include <optional>
 #include <cassert>
 #include <vector>
 #include <new>
@@ -371,6 +373,22 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
         return false;
     }
 
+    // Mesh loading P5 diagnostics: the parts of one candidate preparation.
+    struct PreparationSplit
+    {
+        double selection = 0.0, validation = 0.0, membership = 0.0;
+        size_t entries = 0;
+        ~PreparationSplit()
+        {
+            if (MeshLoadTiming::Enabled())
+            {
+                MeshLoadTiming::Log("candidate|entries=" + std::to_string(entries) + "|selectionMs=" +
+                    std::to_string(selection) + "|validationMs=" + std::to_string(validation) + "|membershipMs=" +
+                    std::to_string(membership));
+            }
+        }
+    } split;
+
     try
     {
         std::vector<RayTracingSceneResources::ResidencyProposal> proposals;
@@ -382,12 +400,17 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
             // validation serves them (the runtime is const here).
             const FileSceneRuntime::MetadataValidationPass metadataPass(runtime);
 
+            std::optional<MeshLoadTiming::AddScope> selectionTiming(std::in_place, split.selection);
+
             if (!PrepareSelectionMask(renderer, runtime, catalog, sceneToken, error))
             {
                 return false;
             }
 
+            selectionTiming.reset();
+            std::optional<MeshLoadTiming::AddScope> validationTiming(std::in_place, split.validation);
             auto sources = runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error);
+            validationTiming.reset();
 
             if (!sources)
             {
@@ -395,6 +418,7 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
             }
 
             const auto& entries = runtime.m_meshResidency->entries;
+            split.entries = entries.size();
             proposals.reserve(entries.size());
 
             for (const auto& entry : entries)
@@ -403,8 +427,10 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
             }
         } // Release source pins before command recording/submission.
 
+        std::optional<MeshLoadTiming::AddScope> membershipTiming(std::in_place, split.membership);
         auto candidate = renderer.PrepareDXRMembershipCandidate(runtime, catalog, proposals,
             renderer.GetFrameSlot(), error);
+        membershipTiming.reset();
 
         if (!candidate)
         {

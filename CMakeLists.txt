@@ -93,7 +93,8 @@ set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     directxtex
     GIT_REPOSITORY https://github.com/microsoft/DirectXTex.git
-    GIT_TAG main
+    # Pinned (M-13): the main-branch commit Engine was built and benchmarked against (may2026-55-g368b2d8).
+    GIT_TAG 368b2d89c2278fd59bec49b04abb1159183ce1ab
 )
 
 FetchContent_MakeAvailable(directxtex)
@@ -110,8 +111,12 @@ include(cmake/AgilitySDK.cmake)
 include(cmake/DXC.cmake)
 include(cmake/DLSS.cmake)
 include(cmake/NVAPI.cmake)
+include(cmake/OMM.cmake)
 include(cmake/FMOD.cmake)
 include(cmake/SteamAudio.cmake)
+
+include(cmake/UFBX.cmake)
+include(cmake/Zstd.cmake)
 
 include(cmake/Box3D.cmake)
 add_subdirectory(src/Physics)
@@ -134,6 +139,12 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Ecs/test
     add_executable(EcsCoreTests src/Ecs/tests/EcsCoreTests.cpp)
     target_link_libraries(EcsCoreTests PRIVATE EngineEcs)
     target_compile_options(EcsCoreTests PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/W4>)
+endif()
+
+# Shared asset JobPool (M-13 / T-10): priorities, admission, ParallelFor. Local-only diagnostic.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/tests/JobPool/JobPoolTests.cpp")
+    add_executable(JobPoolTests src/Core/tests/JobPool/JobPoolTests.cpp src/Core/JobPool.cpp)
+    target_include_directories(JobPoolTests PRIVATE src)
 endif()
 
 # Threads: curve math, tube and cell meshes, Thread Set data. Local-only diagnostics like the other tests.
@@ -348,6 +359,8 @@ add_library(EngineCore OBJECT
     src/assets/ProjectMaterialPreparationService.cpp
     src/Renderer/MaterialAdmission.cpp
     src/assets/ProjectMeshPreparationService.cpp
+    src/assets/ProjectMeshDiskCache.cpp
+    src/assets/SourceDigestMemo.cpp
     src/assets/CookedSurface.cpp
     src/assets/CookedScene.cpp
     src/assets/CookedValidation.cpp
@@ -387,6 +400,11 @@ add_library(EngineCore OBJECT
     src/Renderer/Preview/MaterialThumbnailDiskCache.cpp
     src/Renderer/Preview/MaterialThumbnailValidation.cpp
     src/Renderer/ProjectTextureLoader.cpp
+    src/Renderer/OpacityTexturePreparation.cpp
+    src/Renderer/TextureCompression.cpp
+    src/assets/TextureImportSettings.cpp
+    src/Core/JobPool.cpp
+    external/bc7e/basisu_bc7e_scalar.cpp
     src/Renderer/Displacement/DisplacementRequestValidation.cpp
     src/Renderer/Diagnostics/FrameHitchDiagnostics.cpp
     src/Renderer/Displacement/DisplacementGeometryBinding.cpp
@@ -423,6 +441,7 @@ add_library(EngineCore OBJECT
     external/ImGuizmo/ImGuizmo.cpp
     src/Debug/DebugUI.cpp
     src/Debug/StreamingTelemetry.cpp
+    src/Debug/MeshLoadTiming.cpp
     src/Scene/Scene.cpp
     src/Scene/RenderSlotTable.cpp
     src/Scene/SceneHierarchyTransforms.cpp
@@ -448,6 +467,8 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/GGXMultiscatterIrradiancePass.cpp
     src/Renderer/RayTracing/BottomLevelAccelerationStructure.cpp
     src/Renderer/RayTracing/BLASMemoryPool.cpp
+    src/Renderer/RayTracing/OpacityMicromapBaker.cpp
+    src/Renderer/RayTracing/OpacityMicromapCache.cpp
     src/Renderer/RayTracing/TopLevelAccelerationStructure.cpp
     src/Renderer/RayTracing/RayTracingPipeline.cpp
     src/Renderer/RayTracing/ShaderTable.cpp
@@ -494,6 +515,7 @@ add_library(EngineCore OBJECT
     src/Editor/EditorViewportIcons.cpp
     src/Editor/SvgIconRasterizer.cpp
     src/Editor/InspectorPanel.cpp
+    src/Editor/InspectorPanelTextureImport.cpp
     src/Editor/InspectorNumericDrag.cpp
     src/assets/ProjectAssetDeletion.cpp
     src/assets/ProjectAssetRename.cpp
@@ -643,6 +665,7 @@ add_library(EngineCore OBJECT
     src/Engine/FrameOrder.cpp
     src/Engine/GameAudioSession.cpp
     src/Engine/PackagedAudioBanks.cpp
+    src/Engine/PackagedOpacityMicromaps.cpp
     src/Engine/EditorGamePlay.cpp
     src/Engine/CharacterDriveScheduling.cpp
     src/Editor/PhysicsSimulationControls.cpp
@@ -767,6 +790,8 @@ if(ENGINE_BUILD_DIAGNOSTICS)
         $<$<CONFIG:Debug>:src/Engine/tests/DescriptorRecoveryVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/ThumbnailSchedulingVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/MeshImportUnitsVerification.cpp>
+        $<$<CONFIG:Debug>:src/assets/tests/FbxImportParityVerification.cpp>
+        $<$<CONFIG:Debug>:src/assets/tests/MeshDiskCacheVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/NormalMapVerification.cpp>
     )
 endif()
@@ -880,6 +905,14 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/t
     target_link_libraries(CookedLevelTests PRIVATE EngineCore)
     # No incremental link file (about 260 MB per Debug test exe).
     target_link_options(CookedLevelTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+# M-14 local-only: the cook's source material key check (CookedSurface::ReadSourceMaterial). Usage: <exe>
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/CookedSurfaceSourceMaterialTests.cpp")
+    add_executable(CookedSurfaceSourceMaterialTests src/assets/tests/CookedSurfaceSourceMaterialTests.cpp)
+    target_link_libraries(CookedSurfaceSourceMaterialTests PRIVATE EngineCore)
+    # No incremental link file (about 260 MB per Debug test exe).
+    target_link_options(CookedSurfaceSourceMaterialTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
 endif()
 
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/CookedArchiveDispatchTests.cpp")
@@ -1199,6 +1232,7 @@ engine_deploy_dlss(EngineRuntime)
 # RR.1A, cooked-game port: DLSS Ray Reconstruction's and Frame Generation's runtimes beside both executables. Build Game
 # ships each from EngineRuntime's directory only in games whose saved settings use it (BuildGame.cpp DeployRuntimeFiles).
 engine_deploy_dlss_rr(Engine)
+engine_deploy_omm(Engine)
 engine_deploy_dlss_rr(EngineRuntime)
 engine_deploy_dlss_fg(Engine)
 engine_deploy_dlss_fg(EngineRuntime)
@@ -1216,8 +1250,12 @@ engine_deploy_steamaudio(EngineRuntime)
 target_include_directories(EngineCore BEFORE PUBLIC "${ENGINE_AGILITY_SDK_INCLUDE_DIR}")
 engine_configure_dlss(EngineCore)
 engine_configure_nvapi(EngineCore)
+engine_configure_omm(EngineCore)
 target_compile_definitions(EngineCore PRIVATE ENGINE_AGILITY_SDK_VERSION=${ENGINE_AGILITY_SDK_VERSION}
     ENGINE_AGILITY_SDK_PACKAGE_VERSION="${ENGINE_AGILITY_SDK_PACKAGE_VERSION}")
+
+# Mesh loading P2b: ModelImporter's ufbx path triangulates polygons with Assimp's earcut header.
+target_include_directories(EngineCore PRIVATE "${assimp_SOURCE_DIR}/contrib/earcut-hpp")
 
 target_include_directories(EngineCore
     PUBLIC
@@ -1225,6 +1263,7 @@ target_include_directories(EngineCore
         external/imgui
         external/ImGuizmo
         external/stb
+        external/bc7e
         external/NRD/Include
         external/NRD/Integration
         external/NRI/Include
@@ -1255,6 +1294,8 @@ target_link_libraries(EngineCore
         "$<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/external/NRI/Lib/Release/NRI.lib>"
 
         assimp
+        ufbx
+        zstd
         DirectXTex
         nlohmann_json
 )

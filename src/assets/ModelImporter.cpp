@@ -1,17 +1,43 @@
 #include "assets/ModelImporter.h"
 
 #include "Renderer/TangentGenerator.h"
+#include "Debug/MeshLoadTiming.h"
 
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/scene.h>
 #include <assimp/material.h>
 
+#include <ufbx.h>
+// Assimp's own polygon triangulator (mapbox earcut, ISC), from Assimp's source tree; the ufbx path splits polygons with it
+// exactly as Assimp's TriangulateProcess does.
+#include <earcut.hpp>
+
+namespace mapbox::util
+{
+    // aiVector2D as an earcut point, as Assimp's TriangulateProcess declares it.
+    template <>
+    struct nth<0, aiVector2D>
+    {
+        static auto get(const aiVector2D& point) { return point.x; }
+    };
+
+    template <>
+    struct nth<1, aiVector2D>
+    {
+        static auto get(const aiVector2D& point) { return point.y; }
+    };
+}
+
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -21,11 +47,26 @@ namespace
     constexpr size_t MaxVertices = UINT32_MAX / sizeof(Vertex);
     constexpr size_t MaxIndices = UINT32_MAX / sizeof(uint32_t);
 
-    void Require(bool condition, const std::string& message)
+    [[noreturn]] void Fail(const std::string& message)
+    {
+        throw std::runtime_error(message);
+    }
+
+    void Require(bool condition, const char* message)
     {
         if (!condition)
         {
-            throw std::runtime_error(message);
+            Fail(message);
+        }
+    }
+
+    // Per-vertex and per-face checks build their message only on failure (P0: building it up front for every vertex and
+    // face was most of the import time).
+    void RequireAt(bool condition, const char* subject, size_t index, const char* problem)
+    {
+        if (!condition)
+        {
+            Fail(std::string(subject) + " " + std::to_string(index) + " " + problem);
         }
     }
 
@@ -93,6 +134,48 @@ namespace
         }
     }
 
+    // Shared by both parsers once a part's vertices and triangles exist: rejects degenerate triangles, generates tangents
+    // and computes bounds. `indices` are already in output winding.
+    void FinishMesh(ImportedMesh& result)
+    {
+        for (size_t triangle = 0; triangle < result.indices.size() / 3; ++triangle)
+        {
+            const auto& p = result.vertices[result.indices[triangle * 3]].position;
+            const auto& q = result.vertices[result.indices[triangle * 3 + 1]].position;
+            const auto& r = result.vertices[result.indices[triangle * 3 + 2]].position;
+
+            const double ux = double(q[0]) - p[0];
+            const double uy = double(q[1]) - p[1];
+            const double uz = double(q[2]) - p[2];
+
+            const double vx = double(r[0]) - p[0];
+            const double vy = double(r[1]) - p[1];
+            const double vz = double(r[2]) - p[2];
+            const double area = std::hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+            RequireAt(std::isfinite(area) && area > 0, "Face", triangle, "is degenerate after transform baking.");
+        }
+
+        // TangentGenerator may split every vertex once at mirrored UV seams.
+        Require(result.vertices.size() <= MaxVertices / 2, "Mesh is too large for safe tangent seam splitting.");
+        MeshLoadTiming::CurrentImport().weldedVertices += result.vertices.size();
+
+        {
+            const MeshLoadTiming::AddScope tangentTiming(MeshLoadTiming::CurrentImport().tangentMilliseconds);
+            TangentGenerator::GenerateTangents(result.vertices, result.indices);
+        }
+
+        for (const Vertex& vertex : result.vertices)
+        {
+            Require(std::isfinite(vertex.tangent[0]) && std::isfinite(vertex.tangent[1]) &&
+                std::isfinite(vertex.tangent[2]) && std::isfinite(vertex.tangent[3]),
+                "Tangent generation produced a nonfinite tangent.");
+        }
+
+        CalculateBounds(result);
+    }
+
+    // ---- Assimp (every format but .fbx, and .fbx as the parity reference) ----
+
     ImportedMesh ConvertMesh(const aiMesh* source, const aiMatrix4x4& transform,
         MeshUVOrientation uvOrientation, double unitScale)
     {
@@ -111,33 +194,29 @@ namespace
 
         for (unsigned int i = 0; i < source->mNumVertices; ++i)
         {
-            Require(Finite(source->mVertices[i]), "Vertex " + std::to_string(i) + " has a nonfinite position.");
+            RequireAt(Finite(source->mVertices[i]), "Vertex", i, "has a nonfinite position.");
             aiVector3D position = transform * source->mVertices[i];
             // Convert after the full node transform: translations and nested occurrences
             // use the same source units. Positive uniform conversion leaves normals intact.
             position.x = static_cast<ai_real>(double(position.x) * unitScale);
             position.y = static_cast<ai_real>(double(position.y) * unitScale);
             position.z = static_cast<ai_real>(double(position.z) * unitScale);
-            Require(Finite(position), "Transformed vertex " + std::to_string(i) + " is nonfinite.");
+            RequireAt(Finite(position), "Transformed vertex", i, "is nonfinite.");
 
             Vertex vertex{};
             vertex.position[0] = position.x;
             vertex.position[1] = position.y;
             vertex.position[2] = position.z;
 
-            if (source->mNormals)
-            {
-                const aiVector3D normal = Normalize(normalTransform * Normalize(source->mNormals[i]));
-                vertex.normal[0] = normal.x;
-                vertex.normal[1] = normal.y;
-                vertex.normal[2] = normal.z;
-            }
+            const aiVector3D normal = Normalize(normalTransform * Normalize(source->mNormals[i]));
+            vertex.normal[0] = normal.x;
+            vertex.normal[1] = normal.y;
+            vertex.normal[2] = normal.z;
 
             if (source->mTextureCoords[0])
             {
                 const aiVector3D uv = source->mTextureCoords[0][i];
-                Require(std::isfinite(uv.x) && std::isfinite(uv.y),
-                    "Vertex " + std::to_string(i) + " has nonfinite UV coordinates.");
+                RequireAt(std::isfinite(uv.x) && std::isfinite(uv.y), "Vertex", i, "has nonfinite UV coordinates.");
                 vertex.uv[0] = uv.x;
                 vertex.uv[1] = uv.y;
             }
@@ -153,51 +232,19 @@ namespace
         for (unsigned int i = 0; i < source->mNumFaces; ++i)
         {
             const aiFace& face = source->mFaces[i];
-            Require(face.mIndices && face.mNumIndices == 3,
-                "Face " + std::to_string(i) + " is not a triangle after triangulation.");
+            RequireAt(face.mIndices && face.mNumIndices == 3, "Face", i, "is not a triangle after triangulation.");
 
             for (unsigned int corner = 0; corner < 3; ++corner)
             {
-                Require(face.mIndices[corner] < result.vertices.size(),
-                    "Face " + std::to_string(i) + " references an out-of-range vertex.");
+                RequireAt(face.mIndices[corner] < result.vertices.size(), "Face", i, "references an out-of-range vertex.");
             }
 
-            const uint32_t a = face.mIndices[0];
-            const uint32_t b = face.mIndices[mirrored ? 2 : 1];
-            const uint32_t c = face.mIndices[mirrored ? 1 : 2];
-            const auto& p = result.vertices[a].position;
-            const auto& q = result.vertices[b].position;
-            const auto& r = result.vertices[c].position;
-
-            const double ux = double(q[0]) - p[0];
-            const double uy = double(q[1]) - p[1];
-            const double uz = double(q[2]) - p[2];
-
-            const double vx = double(r[0]) - p[0];
-            const double vy = double(r[1]) - p[1];
-            const double vz = double(r[2]) - p[2];
-            const double area = std::hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
-            Require(std::isfinite(area) && area > 0,
-                "Face " + std::to_string(i) + " is degenerate after transform baking.");
-
-            result.indices.push_back(a);
-            result.indices.push_back(b);
-            result.indices.push_back(c);
+            result.indices.push_back(face.mIndices[0]);
+            result.indices.push_back(face.mIndices[mirrored ? 2 : 1]);
+            result.indices.push_back(face.mIndices[mirrored ? 1 : 2]);
         }
 
-        // TangentGenerator may split every vertex once at mirrored UV seams.
-        Require(result.vertices.size() <= MaxVertices / 2,
-            "Mesh is too large for safe tangent seam splitting.");
-        TangentGenerator::GenerateTangents(result.vertices, result.indices);
-
-        for (const Vertex& vertex : result.vertices)
-        {
-            Require(std::isfinite(vertex.tangent[0]) && std::isfinite(vertex.tangent[1]) &&
-                std::isfinite(vertex.tangent[2]) && std::isfinite(vertex.tangent[3]),
-                "Tangent generation produced a nonfinite tangent.");
-        }
-
-        CalculateBounds(result);
+        FinishMesh(result);
         return result;
     }
 
@@ -225,17 +272,51 @@ namespace
         return scale;
     }
 
-    std::vector<ImportedMesh> Import(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    enum class FbxImporter { UFBX, Assimp, AssimpLegacy };
+
+    // Fallback switch, read once. ENGINE_FBX_IMPORTER=assimp reads .fbx with Assimp (welded); =assimp-legacy reads every
+    // model with Assimp without welding, as before P2b (for before/after comparisons only).
+    FbxImporter FbxImporterSwitch()
+    {
+        static const FbxImporter importer = []
+        {
+            const char* text = std::getenv("ENGINE_FBX_IMPORTER");
+            if (text && _stricmp(text, "assimp") == 0)
+            {
+                return FbxImporter::Assimp;
+            }
+
+            return text && _stricmp(text, "assimp-legacy") == 0 ? FbxImporter::AssimpLegacy : FbxImporter::UFBX;
+        }();
+
+        return importer;
+    }
+
+    std::vector<ImportedMesh> ImportAssimp(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
         size_t geometryByteLimit, const MeshImportUnits& units)
     {
-        Require(uvOrientation == MeshUVOrientation::PreserveSource || uvOrientation == MeshUVOrientation::FlipV,
-            "Unsupported mesh UV orientation policy.");
-        Require(units.IsValid(), "Invalid mesh import-unit policy.");
-
         Assimp::Importer importer;
-        const aiScene* scene = importer.ReadFile(path.string(),
-            aiProcess_Triangulate | aiProcess_ValidateDataStructure | aiProcess_GenSmoothNormals);
-        Require(scene != nullptr, std::string("Assimp: ") + importer.GetErrorString());
+        const aiScene* scene = nullptr;
+
+        {
+            // Mesh loading P2b: identical vertices are welded before tangent generation (except for the pre-P2b comparison
+            // switch, ENGINE_FBX_IMPORTER=assimp-legacy).
+            const MeshLoadTiming::AddScope parseTiming(MeshLoadTiming::CurrentImport().parseMilliseconds);
+            const unsigned weld = FbxImporterSwitch() == FbxImporter::AssimpLegacy ? 0u : aiProcess_JoinIdenticalVertices;
+            scene = importer.ReadFile(path.string(), aiProcess_Triangulate | aiProcess_ValidateDataStructure |
+                aiProcess_GenSmoothNormals | weld);
+        }
+
+        Require(scene != nullptr, (std::string("Assimp: ") + importer.GetErrorString()).c_str());
+
+        if(MeshLoadTiming::Enabled())
+        {
+            aiMemoryInfo memory;
+            importer.GetMemoryRequirements(memory);
+            MeshLoadTiming::CurrentImport().assimpSceneBytes = memory.total;
+            MeshLoadTiming::CurrentImport().meshes = scene->mNumMeshes;
+        }
+
         Require(scene->mRootNode && scene->mMeshes && scene->mNumMeshes > 0 &&
             !(scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE), "Scene has no complete mesh hierarchy.");
         const double unitScale = units.mode == MeshImportUnitMode::FileUnits ? FileUnitScale(path, *scene) : units.scale;
@@ -257,7 +338,6 @@ namespace
             pending.pop_back();
             const aiNode* node = entry.node;
             Require(node && visited.insert(node).second, "Scene contains a null, repeated, or cyclic node.");
-            const std::string context = "Node '" + std::string(node->mName.C_Str()) + "': ";
 
             try
             {
@@ -285,7 +365,14 @@ namespace
                             "Mesh conversion exceeds the configured geometry budget.");
                         geometryBytes += static_cast<size_t>(required);
 
-                        ImportedMesh mesh = ConvertMesh(source, transform, uvOrientation, unitScale);
+                        // Conversion time includes the nested tangent generation; the P0 report subtracts it.
+                        ImportedMesh mesh;
+
+                        {
+                            const MeshLoadTiming::AddScope convertTiming(MeshLoadTiming::CurrentImport().convertMilliseconds);
+                            mesh = ConvertMesh(source, transform, uvOrientation, unitScale);
+                        }
+
                         Require(scene->mMaterials && source->mMaterialIndex < scene->mNumMaterials &&
                             scene->mMaterials[source->mMaterialIndex], "Mesh references an invalid source material.");
 
@@ -299,12 +386,12 @@ namespace
                         mesh.metadata = {{{0, static_cast<uint32_t>(mesh.indices.size()), 0, meshName}},
                             {{"default", slotName, source->mMaterialIndex}}};
                         std::string metadataError;
-                        Require(ValidateMeshMetadata(mesh.metadata, mesh.indices.size(), metadataError), metadataError);
+                        Require(ValidateMeshMetadata(mesh.metadata, mesh.indices.size(), metadataError), metadataError.c_str());
                         meshes.push_back(std::move(mesh));
                     }
                     catch (const std::exception& error)
                     {
-                        throw std::runtime_error("Mesh " + std::to_string(meshIndex) + ": " + error.what());
+                        Fail("Mesh " + std::to_string(meshIndex) + ": " + error.what());
                     }
                 }
 
@@ -316,21 +403,666 @@ namespace
             }
             catch (const std::exception& error)
             {
-                throw std::runtime_error(context + error.what());
+                Fail("Node '" + std::string(node->mName.C_Str()) + "': " + error.what());
             }
         }
 
         Require(!meshes.empty(), "Scene contains no usable triangle geometry.");
         return meshes;
     }
+
+    // ---- ufbx (.fbx, mesh loading P2b) ----
+    //
+    // Produces what the Assimp path produced for the same file, so existing scenes keep their geometry and material slots:
+    //   - World transforms include Assimp's root axis correction (UpAxis/FrontAxis/CoordAxis with their signs; Assimp
+    //     6.0.2 reads UnitScaleFactor there as a double and so never applies it).
+    //   - Parts are split per node occurrence and per material, in Assimp's order: depth-first over nodes, and within a
+    //     mesh by the first face of each material.
+    //   - Source material indices are numbered by first use in that order, as Assimp's converter numbers them; a mesh
+    //     without materials (or with an out-of-range material index) uses one shared "DefaultMaterial".
+    //   - Polygons are split as Assimp's triangulation splits them: quads fan from the concave corner (if any), larger
+    //     polygons go through the same projection and earcut.
+    // Unlike the old Assimp path, identical vertices (position, normal and UV) are welded within each part before
+    // tangent generation.
+
+    struct UfbxScene
+    {
+        ufbx_scene* scene = nullptr;
+
+        UfbxScene() = default;
+        UfbxScene(const UfbxScene&) = delete;
+        UfbxScene& operator=(const UfbxScene&) = delete;
+
+        ~UfbxScene()
+        {
+            ufbx_free_scene(scene);
+        }
+    };
+
+    void LoadUfbx(const std::filesystem::path& path, bool geometry, UfbxScene& result)
+    {
+        ufbx_load_opts options{};
+        options.ignore_geometry = !geometry;
+        options.ignore_animation = true;
+        options.ignore_embedded = true;
+        options.skip_mesh_parts = true;
+        options.generate_missing_normals = true;
+
+        const auto utf8 = path.u8string();
+        ufbx_error error{};
+        result.scene = ufbx_load_file_len(reinterpret_cast<const char*>(utf8.data()), utf8.size(), &options, &error);
+
+        if (!result.scene)
+        {
+            char message[1024]{};
+            ufbx_format_error(message, sizeof(message), &error);
+            Fail(std::string("ufbx: ") + message);
+        }
+    }
+
+    // The FBX GlobalSettings property as Assimp reads it (property default when absent).
+    int GlobalInt(const ufbx_scene& scene, const char* name, int fallback)
+    {
+        return static_cast<int>(ufbx_find_int(&scene.settings.props, name, fallback));
+    }
+
+    double UfbxFileUnitScale(const std::filesystem::path& path, const ufbx_scene& scene)
+    {
+        Require(_wcsicmp(path.extension().c_str(), L".fbx") == 0, "File Units are supported only for FBX sources.");
+        // Assimp reads UnitScaleFactor as a float (default 1 centimetre); keep its rounding.
+        const double centimetres = static_cast<float>(ufbx_find_real(&scene.settings.props, "UnitScaleFactor", 1.0));
+        Require(std::isfinite(centimetres) && centimetres > 0.0,
+            "FBX source unit metadata is missing, nonfinite or nonpositive; use an explicit Manual scale or Legacy.");
+        const double scale = centimetres * 0.01;
+        Require(std::isfinite(scale) && scale > 0.0, "FBX metre conversion is unrepresentable.");
+        return scale;
+    }
+
+    // Row-major 3x4 affine transform in double precision.
+    struct Affine
+    {
+        double m[3][4]{};
+
+        static Affine From(const ufbx_matrix& matrix)
+        {
+            Affine result;
+
+            for (int row = 0; row < 3; ++row)
+            {
+                for (int column = 0; column < 4; ++column)
+                {
+                    result.m[row][column] = matrix.cols[column].v[row];
+                }
+            }
+
+            return result;
+        }
+
+        Affine operator*(const Affine& other) const
+        {
+            Affine result;
+
+            for (int row = 0; row < 3; ++row)
+            {
+                for (int column = 0; column < 4; ++column)
+                {
+                    double value = column == 3 ? m[row][3] : 0.0;
+
+                    for (int k = 0; k < 3; ++k)
+                    {
+                        value += m[row][k] * other.m[k][column];
+                    }
+
+                    result.m[row][column] = value;
+                }
+            }
+
+            return result;
+        }
+
+        std::array<double, 3> Point(const ufbx_vec3& p) const
+        {
+            return {m[0][0] * p.x + m[0][1] * p.y + m[0][2] * p.z + m[0][3],
+                m[1][0] * p.x + m[1][1] * p.y + m[1][2] * p.z + m[1][3],
+                m[2][0] * p.x + m[2][1] * p.y + m[2][2] * p.z + m[2][3]};
+        }
+
+        double Determinant() const
+        {
+            return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+                m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        }
+
+        // Inverse transpose of the linear part (normals).
+        std::array<std::array<double, 3>, 3> NormalMatrix() const
+        {
+            const double determinant = Determinant();
+            std::array<std::array<double, 3>, 3> result{};
+            // Cofactor matrix / determinant = (inverse)^T.
+            result[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / determinant;
+            result[0][1] = -(m[1][0] * m[2][2] - m[1][2] * m[2][0]) / determinant;
+            result[0][2] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / determinant;
+            result[1][0] = -(m[0][1] * m[2][2] - m[0][2] * m[2][1]) / determinant;
+            result[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / determinant;
+            result[1][2] = -(m[0][0] * m[2][1] - m[0][1] * m[2][0]) / determinant;
+            result[2][0] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / determinant;
+            result[2][1] = -(m[0][0] * m[1][2] - m[0][2] * m[1][0]) / determinant;
+            result[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / determinant;
+            return result;
+        }
+    };
+
+    // Assimp's FBX root correction (correctRootTransform): rows right, up and forward.
+    Affine RootAxisTransform(const ufbx_scene& scene)
+    {
+        const int up = GlobalInt(scene, "UpAxis", 1);
+        const int upSign = GlobalInt(scene, "UpAxisSign", 1);
+        const int front = GlobalInt(scene, "FrontAxis", 2);
+        const int frontSign = GlobalInt(scene, "FrontAxisSign", 1);
+        const int coord = GlobalInt(scene, "CoordAxis", 0);
+        const int coordSign = GlobalInt(scene, "CoordAxisSign", 1);
+        Require(up >= 0 && up < 3 && front >= 0 && front < 3 && coord >= 0 && coord < 3,
+            "FBX axis settings are out of range.");
+
+        Affine result;
+        result.m[0][coord] = static_cast<float>(coordSign);
+        result.m[1][up] = static_cast<float>(upSign);
+        result.m[2][front] = static_cast<float>(frontSign);
+        return result;
+    }
+
+    // Assimp's quad split (TriangulateProcess): fan from the first concave corner, else from corner 0. Positions are the
+    // mesh-local ones, in float, as Assimp sees them.
+    void TriangulateQuad(const ufbx_mesh& mesh, ufbx_face face, uint32_t* triangles)
+    {
+        aiVector3D corners[4];
+
+        for (uint32_t corner = 0; corner < 4; ++corner)
+        {
+            const ufbx_vec3 p = mesh.vertex_position.values.data[mesh.vertex_position.indices.data[face.index_begin + corner]];
+            corners[corner] = aiVector3D(static_cast<ai_real>(p.x), static_cast<ai_real>(p.y), static_cast<ai_real>(p.z));
+        }
+
+        uint32_t start = 0;
+
+        for (uint32_t i = 0; i < 4; ++i)
+        {
+            const aiVector3D& v = corners[i];
+            aiVector3D left = corners[(i + 3) % 4] - v;
+            aiVector3D diagonal = corners[(i + 2) % 4] - v;
+            aiVector3D right = corners[(i + 1) % 4] - v;
+            left.Normalize();
+            diagonal.Normalize();
+            right.Normalize();
+
+            const float angle = std::acos(left * diagonal) + std::acos(right * diagonal);
+
+            if (angle > AI_MATH_PI_F)
+            {
+                start = i;
+                break;
+            }
+        }
+
+        const uint32_t base = face.index_begin;
+        triangles[0] = base + start;
+        triangles[1] = base + (start + 1) % 4;
+        triangles[2] = base + (start + 2) % 4;
+        triangles[3] = base + start;
+        triangles[4] = base + (start + 2) % 4;
+        triangles[5] = base + (start + 3) % 4;
+    }
+
+    // Assimp's split of a polygon with more than four corners (TriangulateProcess): Newell normal, projection onto the
+    // plane of its two smaller components, then earcut. Returns the triangle count written to `triangles`.
+    uint32_t TriangulatePolygon(const ufbx_mesh& mesh, ufbx_face face, std::vector<aiVector3D>& corners3d,
+        std::vector<std::vector<aiVector2D>>& polygon, uint32_t* triangles)
+    {
+        const uint32_t count = face.num_indices;
+        corners3d.resize(count + 2);
+
+        for (uint32_t corner = 0; corner < count; ++corner)
+        {
+            const ufbx_vec3 p = mesh.vertex_position.values.data[mesh.vertex_position.indices.data[face.index_begin + corner]];
+            corners3d[corner] = aiVector3D(static_cast<ai_real>(p.x), static_cast<ai_real>(p.y), static_cast<ai_real>(p.z));
+        }
+
+        // Assimp's NewellNormal<3, 3, 3> over the corners, with the first two repeated at the end.
+        corners3d[count] = corners3d[0];
+        corners3d[count + 1] = corners3d[1];
+        ai_real sumXY = 0.0, sumYZ = 0.0, sumZX = 0.0;
+
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const aiVector3D& low = corners3d[i];
+            const aiVector3D& at = corners3d[i + 1];
+            const aiVector3D& high = corners3d[i + 2];
+            sumXY += at.x * (high.y - low.y);
+            sumYZ += at.y * (high.z - low.z);
+            sumZX += at.z * (high.x - low.x);
+        }
+
+        const aiVector3D normal(sumYZ, sumZX, sumXY);
+        const float ax = normal.x > 0 ? normal.x : -normal.x;
+        const float ay = normal.y > 0 ? normal.y : -normal.y;
+        const float az = normal.z > 0 ? normal.z : -normal.z;
+
+        unsigned int ac = 0, bc = 1;
+        float inverse = normal.z;
+
+        if (ax > ay)
+        {
+            if (ax > az)
+            {
+                ac = 1;
+                bc = 2;
+                inverse = normal.x;
+            }
+        }
+        else if (ay > az)
+        {
+            ac = 2;
+            bc = 0;
+            inverse = normal.y;
+        }
+
+        if (inverse < 0.f)
+        {
+            std::swap(ac, bc);
+        }
+
+        polygon.resize(1);
+        auto& projected = polygon[0];
+        projected.resize(count);
+
+        for (uint32_t corner = 0; corner < count; ++corner)
+        {
+            projected[corner].x = corners3d[corner][ac];
+            projected[corner].y = corners3d[corner][bc];
+        }
+
+        const auto local = mapbox::earcut<uint32_t>(polygon);
+
+        for (size_t i = 0; i < local.size(); ++i)
+        {
+            triangles[i] = face.index_begin + local[i];
+        }
+
+        return static_cast<uint32_t>(local.size() / 3);
+    }
+
+    struct WeldKey
+    {
+        float values[8];
+
+        bool operator==(const WeldKey& other) const
+        {
+            return std::memcmp(values, other.values, sizeof(values)) == 0;
+        }
+    };
+
+    struct WeldHash
+    {
+        size_t operator()(const WeldKey& key) const noexcept
+        {
+            std::uint64_t hash = 1469598103934665603ull;
+            std::uint32_t bits[8];
+            std::memcpy(bits, key.values, sizeof(bits));
+
+            for (std::uint32_t value : bits)
+            {
+                hash = (hash ^ value) * 1099511628211ull;
+            }
+
+            return static_cast<size_t>(hash ^ (hash >> 29));
+        }
+    };
+
+    struct UfbxMaterials
+    {
+        std::unordered_map<const ufbx_material*, uint32_t> indices;
+        std::vector<std::string> names;
+        uint32_t defaultIndex = UINT32_MAX;
+
+        uint32_t Index(const ufbx_material* material)
+        {
+            if (!material)
+            {
+                if (defaultIndex == UINT32_MAX)
+                {
+                    defaultIndex = static_cast<uint32_t>(names.size());
+                    names.push_back("DefaultMaterial");
+                }
+
+                return defaultIndex;
+            }
+
+            const auto [entry, inserted] = indices.emplace(material, static_cast<uint32_t>(names.size()));
+
+            if (inserted)
+            {
+                names.emplace_back(material->name.data, material->name.length);
+            }
+
+            return entry->second;
+        }
+    };
+
+    // One part: `faces` of `mesh` (those of one material), as seen through `transform`. `cornerVertex` has one entry per
+    // mesh index (face corner), UINT32_MAX on entry for this part's corners; each corner belongs to one face and so to one
+    // part, which lets one array serve every part of a mesh occurrence.
+    ImportedMesh ConvertUfbxPart(const ufbx_mesh& mesh, const std::vector<uint32_t>& faces, const Affine& transform,
+        MeshUVOrientation uvOrientation, double unitScale, std::vector<uint32_t>& triangleScratch,
+        std::vector<uint32_t>& cornerVertex)
+    {
+        std::vector<aiVector3D> polygonCorners;
+        std::vector<std::vector<aiVector2D>> polygon;
+
+        const double determinant = transform.Determinant();
+        Require(std::isfinite(determinant) && determinant != 0,
+            "Node transform is singular or its determinant is unrepresentable.");
+        const bool mirrored = determinant < 0;
+        const auto normalMatrix = transform.NormalMatrix();
+
+        for (const auto& row : normalMatrix)
+        {
+            for (double value : row)
+            {
+                Require(std::isfinite(value), "Normal transform is nonfinite.");
+            }
+        }
+
+        Require(mesh.vertex_normal.exists, "Normals are absent even after normal generation.");
+        const bool hasUV = mesh.vertex_uv.exists;
+
+        size_t corners = 0;
+
+        for (const uint32_t faceIndex : faces)
+        {
+            const ufbx_face face = mesh.faces.data[faceIndex];
+            RequireAt(face.num_indices >= 3, "Face", faceIndex, "is not a triangle after triangulation.");
+            corners += (face.num_indices - 2) * 3;
+        }
+
+        Require(corners <= MaxIndices, "Mesh exceeds supported vertex/index buffer sizes.");
+
+        ImportedMesh result;
+        result.indices.reserve(corners);
+        std::unordered_map<WeldKey, uint32_t, WeldHash> welded;
+        welded.reserve(corners / 2 + 1);
+
+        // Each corner is converted and welded once.
+        const auto vertexOf = [&](uint32_t index) -> uint32_t
+        {
+            if (cornerVertex[index] != UINT32_MAX)
+            {
+                return cornerVertex[index];
+            }
+
+            // Welded on the source values as single floats, as Assimp's JoinIdenticalVertices does before the node
+            // transform: a transform can round distinct source vertices together, which would weld more than Assimp.
+            const ufbx_vec3 local = mesh.vertex_position.values.data[mesh.vertex_position.indices.data[index]];
+            const ufbx_vec3 n = mesh.vertex_normal.values.data[mesh.vertex_normal.indices.data[index]];
+            const ufbx_vec2 uv = hasUV ? mesh.vertex_uv.values.data[mesh.vertex_uv.indices.data[index]] : ufbx_vec2{};
+            const WeldKey key{{static_cast<float>(local.x), static_cast<float>(local.y), static_cast<float>(local.z),
+                static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z), static_cast<float>(uv.x),
+                static_cast<float>(uv.y)}};
+
+            if (const auto existing = welded.find(key); existing != welded.end())
+            {
+                cornerVertex[index] = existing->second;
+                return existing->second;
+            }
+
+            RequireAt(std::isfinite(local.x) && std::isfinite(local.y) && std::isfinite(local.z), "Vertex", index,
+                "has a nonfinite position.");
+            const auto world = transform.Point(local);
+
+            Vertex vertex{};
+
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                vertex.position[axis] = static_cast<float>(world[axis] * unitScale);
+            }
+
+            RequireAt(std::isfinite(vertex.position[0]) && std::isfinite(vertex.position[1]) &&
+                std::isfinite(vertex.position[2]), "Transformed vertex", index, "is nonfinite.");
+
+            const double sourceLength = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+            RequireAt(std::isfinite(sourceLength) && sourceLength > 0.0, "Vertex", index, "has a zero or nonfinite normal.");
+            double normal[3];
+
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                normal[axis] = (normalMatrix[axis][0] * n.x + normalMatrix[axis][1] * n.y + normalMatrix[axis][2] * n.z) /
+                    sourceLength;
+            }
+
+            const double length = std::sqrt(normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]);
+            RequireAt(std::isfinite(length) && length > 0.0, "Vertex", index, "has a zero or nonfinite normal.");
+
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                vertex.normal[axis] = static_cast<float>(normal[axis] / length);
+            }
+
+            if (hasUV)
+            {
+                RequireAt(std::isfinite(uv.x) && std::isfinite(uv.y), "Vertex", index, "has nonfinite UV coordinates.");
+                vertex.uv[0] = static_cast<float>(uv.x);
+                vertex.uv[1] = static_cast<float>(uv.y);
+            }
+
+            if (uvOrientation == MeshUVOrientation::FlipV)
+            {
+                vertex.uv[1] = 1.0f - vertex.uv[1];
+            }
+
+            Require(result.vertices.size() < MaxVertices, "Mesh exceeds supported vertex/index buffer sizes.");
+            const auto vertexIndex = static_cast<uint32_t>(result.vertices.size());
+            result.vertices.push_back(vertex);
+            welded.emplace(key, vertexIndex);
+            cornerVertex[index] = vertexIndex;
+            return vertexIndex;
+        };
+
+        for (const uint32_t faceIndex : faces)
+        {
+            const ufbx_face face = mesh.faces.data[faceIndex];
+            uint32_t triangleCount = 1;
+
+            if (face.num_indices == 3)
+            {
+                triangleScratch[0] = face.index_begin;
+                triangleScratch[1] = face.index_begin + 1;
+                triangleScratch[2] = face.index_begin + 2;
+            }
+            else if (face.num_indices == 4)
+            {
+                TriangulateQuad(mesh, face, triangleScratch.data());
+                triangleCount = 2;
+            }
+            else
+            {
+                // Earcut may return fewer triangles for a degenerate polygon, as Assimp does.
+                triangleCount = TriangulatePolygon(mesh, face, polygonCorners, polygon, triangleScratch.data());
+            }
+
+            for (uint32_t triangle = 0; triangle < triangleCount; ++triangle)
+            {
+                const uint32_t* corner = triangleScratch.data() + triangle * 3;
+                const uint32_t a = vertexOf(corner[0]);
+                const uint32_t b = vertexOf(corner[mirrored ? 2 : 1]);
+                const uint32_t c = vertexOf(corner[mirrored ? 1 : 2]);
+                result.indices.push_back(a);
+                result.indices.push_back(b);
+                result.indices.push_back(c);
+            }
+        }
+
+        FinishMesh(result);
+        return result;
+    }
+
+    std::vector<ImportedMesh> ImportUfbx(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+        size_t geometryByteLimit, const MeshImportUnits& units)
+    {
+        UfbxScene loaded;
+
+        {
+            const MeshLoadTiming::AddScope parseTiming(MeshLoadTiming::CurrentImport().parseMilliseconds);
+            LoadUfbx(path, true, loaded);
+        }
+
+        const ufbx_scene& scene = *loaded.scene;
+        MeshLoadTiming::CurrentImport().meshes = scene.meshes.count;
+        Require(scene.root_node != nullptr, "Scene has no complete mesh hierarchy.");
+        const double unitScale = units.mode == MeshImportUnitMode::FileUnits ? UfbxFileUnitScale(path, scene) : units.scale;
+        const Affine root = RootAxisTransform(scene);
+
+        UfbxMaterials materials;
+        // Assimp converts a shared mesh once, with the materials of its first node; later instances reuse them.
+        std::unordered_map<const ufbx_mesh*, const ufbx_node*> firstOwner;
+        std::vector<ImportedMesh> meshes;
+        std::vector<uint32_t> triangleScratch;
+        size_t geometryBytes = 0;
+
+        std::vector<const ufbx_node*> pending{scene.root_node};
+        std::unordered_set<const ufbx_node*> visited;
+
+        while (!pending.empty())
+        {
+            const ufbx_node* node = pending.back();
+            pending.pop_back();
+            Require(node && visited.insert(node).second, "Scene contains a null, repeated, or cyclic node.");
+
+            try
+            {
+                const ufbx_mesh* mesh = node->mesh;
+
+                if (mesh && mesh->num_faces > 0 && mesh->num_indices > 0)
+                {
+                    const ufbx_node* owner = firstOwner.emplace(mesh, node).first->second;
+                    const Affine transform = root * Affine::From(node->geometry_to_world);
+
+                    // Parts in the order of each material's first face.
+                    std::vector<uint32_t> partOrder;
+                    std::unordered_map<uint32_t, std::vector<uint32_t>> partFaces;
+                    const bool hasMaterials = mesh->face_material.count == mesh->num_faces && owner->materials.count > 0;
+
+                    for (uint32_t face = 0; face < mesh->num_faces; ++face)
+                    {
+                        const uint32_t local = hasMaterials ? mesh->face_material.data[face] : 0;
+                        auto& list = partFaces[local];
+
+                        if (list.empty())
+                        {
+                            partOrder.push_back(local);
+                        }
+
+                        list.push_back(face);
+                    }
+
+                    triangleScratch.resize((std::max<size_t>)(mesh->max_face_triangles, 2) * 3);
+                    std::vector<uint32_t> cornerVertex(mesh->num_indices, UINT32_MAX);
+
+                    for (const uint32_t local : partOrder)
+                    {
+                        const auto& faces = partFaces[local];
+                        size_t corners = 0;
+
+                        for (const uint32_t face : faces)
+                        {
+                            corners += mesh->faces.data[face].num_indices;
+                        }
+
+                        const auto required = std::uint64_t(corners) * sizeof(Vertex) +
+                            std::uint64_t(corners) * 3 * sizeof(uint32_t) + 4096;
+                        Require(required <= geometryByteLimit - geometryBytes,
+                            "Mesh conversion exceeds the configured geometry budget.");
+                        geometryBytes += static_cast<size_t>(required);
+
+                        const ufbx_material* material = hasMaterials && local < owner->materials.count ?
+                            owner->materials.data[local] : nullptr;
+                        const uint32_t materialIndex = materials.Index(material);
+
+                        ImportedMesh part;
+
+                        try
+                        {
+                            const MeshLoadTiming::AddScope convertTiming(MeshLoadTiming::CurrentImport().convertMilliseconds);
+                            part = ConvertUfbxPart(*mesh, faces, transform, uvOrientation, unitScale, triangleScratch, cornerVertex);
+                        }
+                        catch (const std::exception& error)
+                        {
+                            Fail("Mesh '" + std::string(mesh->name.data, mesh->name.length) + "': " + error.what());
+                        }
+
+                        const std::string& materialName = materials.names[materialIndex];
+                        const std::string slotName = !materialName.empty() ? materialName :
+                            "Material " + std::to_string(materialIndex);
+                        const std::string meshName = mesh->name.length ? std::string(mesh->name.data, mesh->name.length) :
+                            node->name.length ? std::string(node->name.data, node->name.length) :
+                            "Mesh " + std::to_string(meshes.size());
+
+                        part.metadata = {{{0, static_cast<uint32_t>(part.indices.size()), 0, meshName}},
+                            {{"default", slotName, materialIndex}}};
+                        std::string metadataError;
+                        Require(ValidateMeshMetadata(part.metadata, part.indices.size(), metadataError), metadataError.c_str());
+                        meshes.push_back(std::move(part));
+                    }
+                }
+
+                // Reverse push keeps the depth-first order of the Assimp path.
+                for (size_t i = node->children.count; i > 0; --i)
+                {
+                    pending.push_back(node->children.data[i - 1]);
+                }
+            }
+            catch (const std::exception& error)
+            {
+                Fail("Node '" + std::string(node->name.data, node->name.length) + "': " + error.what());
+            }
+        }
+
+        Require(!meshes.empty(), "Scene contains no usable triangle geometry.");
+        return meshes;
+    }
+
+    bool UseUfbx(const std::filesystem::path& path, ModelImporter::FBXParser parser)
+    {
+        if (_wcsicmp(path.extension().c_str(), L".fbx") != 0 || parser == ModelImporter::FBXParser::Assimp)
+        {
+            return false;
+        }
+
+        if (parser == ModelImporter::FBXParser::UFBX)
+        {
+            return true;
+        }
+
+        return FbxImporterSwitch() == FbxImporter::UFBX;
+    }
+
+    std::vector<ImportedMesh> Import(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+        size_t geometryByteLimit, const MeshImportUnits& units, ModelImporter::FBXParser parser)
+    {
+        Require(uvOrientation == MeshUVOrientation::PreserveSource || uvOrientation == MeshUVOrientation::FlipV,
+            "Unsupported mesh UV orientation policy.");
+        Require(units.IsValid(), "Invalid mesh import-unit policy.");
+
+        return UseUfbx(path, parser) ? ImportUfbx(path, uvOrientation, geometryByteLimit, units) :
+            ImportAssimp(path, uvOrientation, geometryByteLimit, units);
+    }
 }
 
 std::vector<ImportedMesh> ModelImporter::Load(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
-    MeshImportUnits units)
+    MeshImportUnits units, FBXParser parser)
 {
     try
     {
-        return Import(path, uvOrientation, (std::numeric_limits<size_t>::max)(), units);
+        return Import(path, uvOrientation, (std::numeric_limits<size_t>::max)(), units, parser);
     }
     catch (const std::exception& error)
     {
@@ -339,11 +1071,12 @@ std::vector<ImportedMesh> ModelImporter::Load(const std::filesystem::path& path,
 }
 
 ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
-    size_t geometryByteLimit, MeshImportUnits units)
+    size_t geometryByteLimit, MeshImportUnits units, FBXParser parser)
 {
     try
     {
-        const auto meshes = Import(path, uvOrientation, geometryByteLimit, units);
+        const auto meshes = Import(path, uvOrientation, geometryByteLimit, units, parser);
+        const MeshLoadTiming::AddScope flattenTiming(MeshLoadTiming::CurrentImport().flattenMilliseconds);
         size_t vertexCount = 0;
         size_t indexCount = 0;
 
@@ -397,7 +1130,7 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
         }
 
         std::string metadataError;
-        Require(ValidateMeshMetadata(result.metadata, result.indices.size(), metadataError), metadataError);
+        Require(ValidateMeshMetadata(result.metadata, result.indices.size(), metadataError), metadataError.c_str());
         CalculateBounds(result);
         return result;
     }
@@ -407,10 +1140,17 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
     }
 }
 
-double ModelImporter::InspectFBXUnitScale(const std::filesystem::path& path)
+double ModelImporter::InspectFBXUnitScale(const std::filesystem::path& path, FBXParser parser)
 {
+    if (UseUfbx(path, parser))
+    {
+        UfbxScene loaded;
+        LoadUfbx(path, false, loaded);
+        return UfbxFileUnitScale(path, *loaded.scene);
+    }
+
     Assimp::Importer importer;
     const auto* scene = importer.ReadFile(path.string(), aiProcess_ValidateDataStructure);
-    Require(scene != nullptr, std::string("Assimp: ") + importer.GetErrorString());
+    Require(scene != nullptr, (std::string("Assimp: ") + importer.GetErrorString()).c_str());
     return FileUnitScale(path, *scene);
 }

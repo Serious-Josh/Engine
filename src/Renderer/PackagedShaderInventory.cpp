@@ -32,12 +32,25 @@ namespace
         {"GGXMultiscatterIrradiance.hlsl", "PSMain", Pixel, Feature::Core},
         {"SelectionMask.hlsl", "VSMain", Vertex, Feature::Core},
         {"SelectionMask.hlsl", "PSMain", Pixel, Feature::Core},
+        // Masked materials' selection outline and overlay depth (SelectionMaskPass variants).
+        {"SelectionMask.hlsl", "VSMainMasked", Vertex, Feature::Core},
+        {"SelectionMask.hlsl", "PSMainMasked", Pixel, Feature::Core},
+        // The packaged overlay depth prepass (depth only, no mask target).
+        {"SelectionMask.hlsl", "PSDepthOnly", Pixel, Feature::Core},
+        {"SelectionMask.hlsl", "PSDepthOnlyMasked", Pixel, Feature::Core},
         {"ToneMap.hlsl", "VSMain", Vertex, Feature::Core},
         {"ToneMap.hlsl", "PSMain", Pixel, Feature::Core},
         {"Triangle.hlsl", "VSMain", Vertex, Feature::Core},
         {"Triangle.hlsl", "PSMain", Pixel, Feature::Core},
         // Parallax materials' G-buffer pixel shader (Renderer::InitializeParallaxGeometryPipeline).
         {"Triangle.hlsl", "PSMainParallax", Pixel, Feature::Core},
+        // Masked and two-sided materials' G-buffer pixel shaders (Renderer::InitializeGeometryVariantPipeline).
+        {"Triangle.hlsl", "PSMainMasked", Pixel, Feature::Core},
+        {"Triangle.hlsl", "PSMainParallaxMasked", Pixel, Feature::Core},
+        {"Triangle.hlsl", "PSMainTwoSided", Pixel, Feature::Core},
+        {"Triangle.hlsl", "PSMainParallaxTwoSided", Pixel, Feature::Core},
+        {"Triangle.hlsl", "PSMainMaskedTwoSided", Pixel, Feature::Core},
+        {"Triangle.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
         // Occlusion culling (2026-11-30): GPU-driven G-buffer draws with two-pass Hi-Z occlusion culling (GeometryCulling).
         {"GeometryCulling.hlsl", "TestFirst", Compute, Feature::Core},
         {"GeometryCulling.hlsl", "TestSecond", Compute, Feature::Core},
@@ -116,6 +129,9 @@ namespace
         {"NrdPathTracePrepare.hlsl", "CSResolveDenoisedHybrid", Compute, Feature::PathTraceDenoiser},
         // M4.3.5: ReGIR presampling (Renderer::PrepareReGIRFrame), on by default with the ReSTIR DI ReGIR permutations.
         {"ReGIRPresample.hlsl", "main", Compute, Feature::PathTracing},
+        // Point-light noise fix #1: ReSTIR PT's exact cell-proposal build (Renderer::PrepareReGIRFrame loads it beside main;
+        // without it the packaged game logged a missing shader and fell back to the RIS slot build).
+        {"ReGIRPresample.hlsl", "mainExact", Compute, Feature::ReSTIRPT},
 
         // PresentationResolvePass (its SHARC spatial diagnostic pixel shader is a compile-time diagnostic, never packaged).
         {"PresentationResolve.hlsl", "VSMain", Vertex, Feature::Presentation},
@@ -269,7 +285,9 @@ namespace
         {"EditorMist.hlsl", "CSRaymarchAtmosphereVolumeLights", Compute, Feature::Air},
         {"EditorMist.hlsl", "CSRaymarchAtmosphereBoundedVolumeLights", Compute, Feature::Air},
         // Step 2b: the automatic choice's Light count.
-        {"EditorMist.hlsl", "CSCountFogLights", Compute, Feature::Air}};
+        {"EditorMist.hlsl", "CSCountFogLights", Compute, Feature::Air},
+        // S-18: the per-tile Light lists for the march's per-pixel Light loops (EditorMistPass::EnsureHazeLampPipeline).
+        {"EditorMist.hlsl", "CSHazeLampTiles", Compute, Feature::Air}};
 }
 
 const char* PackagedShaderFeatureName(PackagedShaderFeature feature)

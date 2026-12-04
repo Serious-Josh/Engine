@@ -48,13 +48,20 @@ namespace MaterialParameterPropagation
         material.heightBias = data.heightBias;
         material.parallaxSilhouette = data.parallaxSilhouette;
         material.preferARM = data.preferARM;
+
+        material.opacityMode = data.opacityMode;
+        material.geometryOpacity = data.geometryOpacity;
+        material.opacityCutoff = data.opacityCutoff;
+        material.twoSided = data.twoSided;
+        material.airSolid = data.airSolid;
     }
 
     inline bool SameTextures(const MaterialAssetData& left, const MaterialAssetData& right)
     {
         return left.baseColorTexture == right.baseColorTexture && left.normalTexture == right.normalTexture &&
             left.roughnessTexture == right.roughnessTexture && left.metallicTexture == right.metallicTexture &&
-            left.armTexture == right.armTexture && left.aoTexture == right.aoTexture && left.heightTexture == right.heightTexture;
+            left.armTexture == right.armTexture && left.aoTexture == right.aoTexture && left.heightTexture == right.heightTexture &&
+            MaterialOpacityTexture(left) == MaterialOpacityTexture(right);
     }
 
     // Called synchronously inside the checked catalog operation. Targets cannot escape this call.

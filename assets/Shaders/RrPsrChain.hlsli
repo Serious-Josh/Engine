@@ -17,6 +17,8 @@
 // them into a shared header changed every production library's DXIL). The closest-hit evaluation is the shared
 // PathTraceClosestHitBody.hlsli itself.
 
+#include "MaterialAlphaTest.hlsli"
+
 RaytracingAccelerationStructure scene : register(RR_PSR_CHAIN_SCENE_REGISTER);
 SamplerState materialSampler : register(RR_PSR_CHAIN_SAMPLER_REGISTER);
 
@@ -145,13 +147,7 @@ void RrPsrTraceRadiance(RayDesc ray, inout PathTracePayload payload)
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
 
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {

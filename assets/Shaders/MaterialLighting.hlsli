@@ -36,7 +36,14 @@ static const uint GPU_MATERIAL_PATH_TRACED_AO = 32u;
 // (SurfaceDetailSilhouette.hlsli).
 static const uint GPU_MATERIAL_PARALLAX_SILHOUETTE = 64u;
 
-// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 192 bytes in 16-byte rows). The
+// GPUMaterial::opacityFlags (Renderer/ShaderData.h GpuMaterialOpacityFlags): bits 0-2 the opacity mode (0 opaque,
+// 1 masked; 2-4 reserved for forward transparency), then two-sided and solid-for-AIR.
+static const uint GPU_MATERIAL_OPACITY_MODE_MASK = 7u;
+static const uint GPU_MATERIAL_OPACITY_MODE_MASKED = 1u;
+static const uint GPU_MATERIAL_OPACITY_TWO_SIDED = 8u;
+static const uint GPU_MATERIAL_OPACITY_AIR_SOLID = 16u;
+
+// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 208 bytes in 16-byte rows). The
 // authored parameters keep their OpenPBR meaning; dielectricF0, coatF0, coatInternalReflection and lobeFlags are
 // derived on the CPU (Renderer/OpenPBRMaterialParameters.h).
 struct GPUMaterial
@@ -92,6 +99,12 @@ struct GPUMaterial
     float aoSpecularWeight;
     float diffuseOcclusion;     // 1 in the table; the path tracer's surface builders set the AO-to-diffuse factor
     uint reserved1;
+
+    // Masked materials: everything an alpha test reads, in one row (MaterialAlphaTest.hlsli).
+    uint opacityTextureIndex;   // 0xFFFFFFFF for none
+    float opacityCutoff;
+    float geometryOpacity;      // OpenPBR geometry_opacity
+    uint opacityFlags;          // GPU_MATERIAL_OPACITY_*
 };
 
 // The material AO the path-traced AO controls read (OpenPBR report §9.2): ARM red where the material prefers ARM (the

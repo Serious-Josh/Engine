@@ -1781,8 +1781,9 @@ void Editor::Draw(
 
     const bool assetSelectionIntent = m_assetBrowser.TakeSelectionIntent();
 
+    const bool textureSetChanged = m_assetBrowser.GetSelectionRevision() != m_inspectedSelectionRevision;
     const bool assetTargetChanged = m_inspectorTarget != InspectorTarget::Asset ||
-        m_assetBrowser.GetSelection() != m_inspectedAssetSelection;
+        m_assetBrowser.GetSelection() != m_inspectedAssetSelection || textureSetChanged;
 
     if(!m_fileRequest && !m_sceneOperationPending && m_materialLeaveAction == MaterialLeaveAction::None && assetTargetChanged &&
        (assetSelectionIntent || (m_inspectorTarget == InspectorTarget::Asset &&
@@ -1796,7 +1797,9 @@ void Editor::Draw(
         else
         {
             m_inspectedAssetSelection = m_assetBrowser.GetSelection();
-            m_inspectorPanel.LoadSelection(m_inspectedAssetSelection, projectPaths, assetRegistry);
+            m_inspectedSelectionRevision = m_assetBrowser.GetSelectionRevision();
+            m_inspectorPanel.LoadSelection(m_inspectedAssetSelection, projectPaths, assetRegistry,
+                m_assetBrowser.GetAdditionalTextureSelection());
             m_inspectorTarget = m_inspectedAssetSelection.empty() ? InspectorTarget::None : InspectorTarget::Asset;
             m_objectInspectionIdentity.reset();
         }

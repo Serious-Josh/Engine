@@ -121,8 +121,16 @@ class ShaderCompiler
     // The DXC target of a library profile ("lib_6_6", "lib_6_9" or "cs_6_6").
     static const char* GetLibraryTarget(ShaderLibraryProfile profile);
 
-    // The entry point of every Compute66 "library" (DirectLighting/ shaders).
+    // The entry point of the DirectLighting/ Compute66 "libraries".
     static constexpr const wchar_t* ComputeLibraryEntryPoint = L"PathTraceReSTIRDIDirectCS";
+    // R-48: the entry point of NVIDIA SHARC's compute update shaders (SharcNv/PathTraceSharcNvTraining*Compute.hlsl).
+    static constexpr const wchar_t* SharcTrainingComputeEntryPoint = L"PathTraceSharcNvTrainingCS";
+
+    // R-48: whether a path is one of NVIDIA SHARC's compute update shaders (a Compute66 "library").
+    static bool IsSharcTrainingCompute(const std::filesystem::path& libraryPath);
+
+    // The entry point a Compute66 "library" compiles (-E): a pure function of its path, like its profile.
+    static const wchar_t* GetComputeLibraryEntryPoint(const std::filesystem::path& libraryPath);
 
     // NVIDIA SHARC (Documentation/Rendering/NVIDIA_SHARC_Integration_A.md): shaders under a SharcNv/ directory compile with
     // -enable-16bit-types, which SharcTypes.h requires, and so do ReSTIR PT's SHARC twins (ReSTIRPT/...Sharc.hlsl, the

@@ -60,7 +60,13 @@ struct MaterialTablePublication
             GpuMaterialLobeFlags::CoatFollowsBaseNormal | GpuMaterialLobeFlags::PathTracedAO |
             GpuMaterialLobeFlags::ParallaxSilhouette;
 
-        if((material.lobeFlags & ~knownLobeFlags) != 0u || material.preferARM > 1 || material.surfaceDetailMode > 2)
+        constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
+            GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid;
+
+        if((material.lobeFlags & ~knownLobeFlags) != 0u || material.preferARM > 1 || material.surfaceDetailMode > 2 ||
+           (material.opacityFlags & ~knownOpacityFlags) != 0u ||
+           (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) > static_cast<unsigned int>(MaterialOpacityMode::Masked) ||
+           !std::isfinite(material.opacityCutoff) || !std::isfinite(material.geometryOpacity))
         {
             return false;
         }
@@ -116,7 +122,8 @@ struct MaterialTablePublication
                 if(old.textureIndex != next.textureIndex || old.normalTextureIndex != next.normalTextureIndex ||
                    old.roughnessTextureIndex != next.roughnessTextureIndex || old.metallicTextureIndex != next.metallicTextureIndex ||
                    old.armTextureIndex != next.armTextureIndex || old.aoTextureIndex != next.aoTextureIndex ||
-                   old.heightTextureIndex != next.heightTextureIndex)
+                   old.heightTextureIndex != next.heightTextureIndex || old.opacityTextureIndex != next.opacityTextureIndex ||
+                   old.opacityFlags != next.opacityFlags)
                 {
                     return false;
                 }

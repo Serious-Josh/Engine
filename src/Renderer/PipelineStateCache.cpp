@@ -244,6 +244,21 @@ namespace
     }
 }
 
+namespace
+{
+    // M5: SetCreationOptionsTag. Written once at device creation, before any pipeline thread starts.
+    std::string& CreationOptionsTag()
+    {
+        static std::string tag;
+        return tag;
+    }
+}
+
+void PipelineStateCache::SetCreationOptionsTag(std::string tag)
+{
+    CreationOptionsTag() = std::move(tag);
+}
+
 HRESULT PipelineStateCache::CreateComputePipelineState(ID3D12Device* device,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& description, const void* rootSignature, std::size_t rootSignatureSize,
     ID3D12PipelineState** pipelineState, Outcome* outcome)
@@ -257,7 +272,10 @@ HRESULT PipelineStateCache::CreateComputePipelineState(ID3D12Device* device,
     if(!directory.empty() && rootSignature && rootSignatureSize > 0 && description.CS.pShaderBytecode &&
         description.CS.BytecodeLength > 0 && !description.CachedPSO.pCachedBlob)
     {
-        const std::string adapter = AdapterIdentity(device);
+        // The adapter, the driver and the device-global creation options (M5: NVAPI OMM support).
+        const std::string identity = AdapterIdentity(device);
+        const std::string adapter = identity.empty() || CreationOptionsTag().empty() ? identity :
+            identity + "|" + CreationOptionsTag();
         std::string lengths;
         PutInteger(lengths, FormatVersion);
         PutInteger(lengths, static_cast<std::uint32_t>(adapter.size()));

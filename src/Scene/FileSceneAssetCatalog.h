@@ -335,9 +335,13 @@ private:
         std::filesystem::file_time_type modified;
 
         std::string digest;
+
+        // M-13: key of the effective import settings for this use (TextureImport::KeyFor). A settings Save changes it,
+        // so a texture prepared with the old settings is never reused.
+        std::uint64_t importKey = 0;
         bool operator==(const TextureSource&) const = default;
     };
-    static TextureSource InspectTextureSource(const std::filesystem::path& path);
+    static TextureSource InspectTextureSource(const std::filesystem::path& path, ProjectTextureInterpretation interpretation);
     struct MaterialVersion
     {
         Material material;
@@ -398,7 +402,7 @@ private:
 
         std::vector<RevisionDependency> dependencies;
 
-        std::array<int, 7> slots{}; // -1 denotes the existing empty-slot semantics.
+        std::array<int, 8> slots{}; // -1 denotes the existing empty-slot semantics (CookedSurface::TextureSlotCount).
     };
     std::optional<SavedRevisionJob> m_savedRevisionJob;
 

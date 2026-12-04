@@ -192,5 +192,13 @@ bool ProjectAssetDeletion::RemoveFile(
         CloseHandle(directory);
     }
 
+    if(error.empty())
+    {
+        // M-13: the texture's hidden import-settings sidecar goes with it (best effort; a stray sidecar is harmless).
+        auto sidecar = target;
+        sidecar += L".meta";
+        DeleteFileW(sidecar.c_str());
+    }
+
     return error.empty();
 }

@@ -129,7 +129,7 @@ bool TopLevelAccelerationStructure::Initialize(
         instance.InstanceMask = InstanceMaskFor(sourceInstance, *bottomLevel);
 
         instance.InstanceContributionToHitGroupIndex = 0;
-        instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+        instance.Flags = static_cast<D3D12_RAYTRACING_INSTANCE_FLAGS>(sourceInstance.flags);
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
     }
@@ -377,7 +377,7 @@ bool TopLevelAccelerationStructure::Update(
 
         instance.InstanceMask = InstanceMaskFor(sourceInstance, *bottomLevel);
         instance.InstanceContributionToHitGroupIndex = 0;
-        instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+        instance.Flags = static_cast<D3D12_RAYTRACING_INSTANCE_FLAGS>(sourceInstance.flags);
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
         const bool instanceGeometryChanged = instance.InstanceID != before.InstanceID ||

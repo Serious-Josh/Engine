@@ -48,6 +48,11 @@ struct PreviewMaterialConstants
     float heightScale;
     float heightBias;
     uint reserved;
+
+    uint opacityTextureIndex;
+    float opacityCutoff;
+    float geometryOpacity;
+    uint opacityFlags;
 };
 
 ConstantBuffer<PreviewMaterialConstants> previewMaterialConstants : register(b2);
@@ -73,6 +78,10 @@ GPUMaterial PreviewMaterial()
     material.heightTextureIndex = previewMaterialConstants.heightTextureIndex;
     material.heightScale = previewMaterialConstants.heightScale;
     material.heightBias = previewMaterialConstants.heightBias;
+    material.opacityTextureIndex = previewMaterialConstants.opacityTextureIndex;
+    material.opacityCutoff = previewMaterialConstants.opacityCutoff;
+    material.geometryOpacity = previewMaterialConstants.geometryOpacity;
+    material.opacityFlags = previewMaterialConstants.opacityFlags;
     material.specularWeight = 1.0f;
     material.specularColor = float3(1.0f, 1.0f, 1.0f);
     return material;
@@ -115,7 +124,7 @@ struct GBufferOutput
     float4 geometricNormal : SV_Target3;
 };
 
-GBufferOutput SpherePS(SphereOutput input)
+GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
 {
     GBufferOutput output;
 
@@ -147,6 +156,23 @@ GBufferOutput SpherePS(SphereOutput input)
         {
             detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
                 input.normal, input.tangent, toCamera * rsqrt(distanceSquared), 0.0f);
+        }
+    }
+
+    // Masked materials: holes where opacity falls below the cutoff (the background checker shows through).
+    if((previewMaterial.opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_MASKED)
+    {
+        float opacity = previewMaterial.geometryOpacity;
+
+        if(previewMaterial.opacityTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.opacityTextureIndex];
+            opacity *= SurfaceDetailSample(texture, sampler0, detail, 0.0f).r;
+        }
+
+        if(opacity < previewMaterial.opacityCutoff)
+        {
+            discard;
         }
     }
 
@@ -193,6 +219,13 @@ GBufferOutput SpherePS(SphereOutput input)
     }
 
     float3 N = normalize(input.normal);
+
+    // Two-sided materials: a back face (seen through a hole) is shaded with its own facing normal.
+    if(!isFrontFace)
+    {
+        N = -N;
+    }
+
     float3 mappedNormal = N;
 
     if(previewMaterial.normalTextureIndex != 0xFFFFFFFFu)
@@ -241,6 +274,14 @@ float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
 
     if(world.w == 0.0f)
     {
+        // Masked materials show a checker behind them so their holes read as holes.
+        if((previewMaterialConstants.opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_MASKED)
+        {
+            uint2 cell = uint2(position.xy) / 16u;
+            return ((cell.x + cell.y) & 1u) != 0u ? float4(0.045f, 0.045f, 0.045f, 1.0f) :
+                float4(0.018f, 0.018f, 0.018f, 1.0f);
+        }
+
         return float4(0.018f, 0.018f, 0.018f, 1.0f);
     }
 

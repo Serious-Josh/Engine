@@ -53,8 +53,12 @@ namespace
 
             const auto format = compressed.GetMetadata().format;
 
-            if(format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC1_UNORM_SRGB &&
-               format != DXGI_FORMAT_BC4_UNORM && format != DXGI_FORMAT_BC5_UNORM)
+            const bool supported = format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC1_UNORM_SRGB ||
+                format == DXGI_FORMAT_BC3_UNORM || format == DXGI_FORMAT_BC3_UNORM_SRGB ||
+                format == DXGI_FORMAT_BC4_UNORM || format == DXGI_FORMAT_BC5_UNORM ||
+                format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+
+            if(!supported)
             {
                 throw std::runtime_error("Unsupported DDS thumbnail format.");
             }

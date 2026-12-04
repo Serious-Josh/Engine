@@ -41,6 +41,7 @@ class ShaderLibrary;
 class FileSceneRuntime;
 class FileSceneAssetCatalog;
 class BLASMemoryPool;
+class OpacityMicromapCache;
 
 struct SceneBLASRetirementBatchIdentity
 {
@@ -99,6 +100,30 @@ class RayTracingSceneResources
     bool HasPendingInstanceChanges() const noexcept
     {
         return m_membership && !m_membership->pendingInstances.empty();
+    }
+
+    // True while the membership's instance opacity flags do not reflect the current masked materials (SetMaskedMaterials):
+    // the per-frame TLAS update applies them.
+    bool HasPendingOpacityFlags() const noexcept
+    {
+        return m_membership && m_membership->maskedMaterialRevision != m_maskedMaterialRevision;
+    }
+
+    // Masked materials: which material table indices are masked (non-zero entries), and a revision that changes when that
+    // set changes or (M5) when the opacity micromap cache may answer differently (0 while no material is masked). The
+    // per-frame Update gives every instance whose slot materials include a masked one its opacity-micromap BLAS when one
+    // is ready (OpacityMicromapCache::Acquire; flags none, the micromaps decide and unknown micro-triangles run the alpha
+    // test), and otherwise D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE on its shared BLAS, so every candidate runs the
+    // alpha test (MaterialAlphaTest.hlsli); all other instances stay opaque.
+    void SetMaskedMaterials(std::vector<std::uint8_t> maskedMaterials, std::uint64_t revision)
+    {
+        m_maskedMaterials = std::move(maskedMaterials);
+        m_maskedMaterialRevision = revision;
+    }
+
+    std::uint64_t GetMaskedMaterialRevision() const noexcept
+    {
+        return m_maskedMaterialRevision;
     }
 
     // The capacity a membership of `slots` slots builds with.
@@ -264,6 +289,13 @@ class RayTracingSceneResources
     void SetBLASMemoryPool(BLASMemoryPool* pool)
     {
         m_blasMemoryPool = pool;
+    }
+
+    // M5: the opacity micromap cache masked instances take their OMM BLASes from (null or disabled: the exact alpha test
+    // only). Its owner sets it once; this object releases the cache's entries at Shutdown.
+    void SetOpacityMicromaps(OpacityMicromapCache* cache)
+    {
+        m_opacityMicromaps = cache;
     }
 
     // ECS phase 9 (9b-4): the state the lookup tables rest in between uses: shader-readable and a copy source, so a residency
@@ -500,6 +532,9 @@ class RayTracingSceneResources
         // ECS phase 9 (9b-3): instances this snapshot changed in the live TLAS it took over at adoption, applied by the next
         // per-frame update (Update).
         std::vector<std::size_t> pendingInstances;
+        // Masked materials: the SetMaskedMaterials revision this membership's instance flags reflect (0: none masked, the
+        // flags every new membership starts with until its first Update).
+        std::uint64_t maskedMaterialRevision = 0;
 
         // W6.2: shared, immutable metadata copies (a candidate copies the map's pointers, never the metadata).
         std::unordered_map<const Mesh*, std::shared_ptr<const MeshMetadata>> slotGeometry;
@@ -583,6 +618,7 @@ class RayTracingSceneResources
 #endif
 
     BLASMemoryPool* m_blasMemoryPool = nullptr;
+    OpacityMicromapCache* m_opacityMicromaps = nullptr;
 
     // Threads phase 8 (AdvanceBLASCompaction).
     struct BLASCompaction
@@ -602,6 +638,9 @@ class RayTracingSceneResources
         struct Retired
         {
             std::shared_ptr<const BLASMemoryAllocation> result;
+            // M6: a donated result's opacity micromap array, and the builder (its scratch) of a result built this frame.
+            std::shared_ptr<const BLASMemoryAllocation> micromapArray;
+            std::shared_ptr<BottomLevelAccelerationStructure> builder;
             bool stamped = false;
             std::uint64_t submissionLifetime = 0;
             std::uint64_t fence = 0;
@@ -627,6 +666,25 @@ class RayTracingSceneResources
     void AdoptCompactionCopies();
     // The active membership's pin of `blas` (its adopted candidate's geometry dependency) follows its new result.
     void RepinActiveDependency(const BottomLevelAccelerationStructure* blas);
+
+    // M6 (opacity micromap donation): a registry BLAS whose mesh's instances in the active membership all use one ready
+    // opacity-micromap BLAS adopts that BLAS's (compacted) result, so the mesh keeps one BLAS instead of its opaque one plus
+    // the micromap one; its instances then reference the registry BLAS without flags. When that stops holding (another
+    // signature, an unmasked or not-yet-ready instance), the registry BLAS is built opaque again in the same frame
+    // (undonation), before the TLAS update. ENGINE_OMM_DONATE=0 turns donation off.
+    struct MicromapDonation
+    {
+        // The cache entry's BLAS whose result the registry BLAS holds.
+        const BottomLevelAccelerationStructure* source = nullptr;
+        // Keeps the micromap array alive while the registry BLAS references it (the entry may retire first).
+        std::shared_ptr<const BLASMemoryAllocation> array;
+    };
+    std::unordered_map<std::size_t, MicromapDonation> m_micromapDonations;
+    // Donates `source` to registry BLAS `bottomLevelIndex`, or (source null) builds it opaque again. False: unchanged.
+    bool ApplyMicromapDonation(ID3D12GraphicsCommandList4* commandList, std::size_t bottomLevelIndex,
+        const BottomLevelAccelerationStructure* source, std::shared_ptr<const BLASMemoryAllocation> array);
+    // Retires a donation's keep-alive with the fence-stamped compaction retirements (registry BLAS rebuilt or released).
+    void DropMicromapDonation(std::size_t bottomLevelIndex);
 
     // ECS phase 9 (9b-3): the placeholder BLAS (one degenerate, finite triangle at the origin) and its mesh, created with the
     // first scene build and kept until Shutdown.
@@ -792,6 +850,9 @@ private:
     // ECS phase 9 (9e-0): advanced by NoteMaterialIndicesReassigned; a membership's bindings recorded at another stamp are
     // compared whole.
     std::uint64_t m_materialIndexStamp = 1;
+    // Masked materials (SetMaskedMaterials).
+    std::vector<std::uint8_t> m_maskedMaterials;
+    std::uint64_t m_maskedMaterialRevision = 0;
     // The binding journal's answer (reused storage).
     mutable std::vector<std::size_t> m_bindingWrites;
 

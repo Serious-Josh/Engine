@@ -6,6 +6,7 @@
 #include "RayTracingSceneResources.h"
 #include "Renderer/RenderSlotView.h"
 #include "BLASMemoryPool.h"
+#include "OpacityMicromapCache.h"
 
 #include "Renderer/CommandContext.h"
 #include "Renderer/DescriptorHeap.h"
@@ -1131,6 +1132,14 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                         instance.transform = transform;
                         instance.instanceID = static_cast<unsigned int>(index);
                         instance.mask = mask;
+
+                        // M5: an opacity-micromap BLAS belongs to the slot's previous mesh; the adopted membership's first
+                        // update assigns the new one's.
+                        if (instance.bottomLevelIndex != change.bottomLevel)
+                        {
+                            instance.opacityMicromapBottomLevel = nullptr;
+                        }
+
                         instance.bottomLevelIndex = change.bottomLevel;
                     }
 
@@ -2631,6 +2640,13 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
     }
 #endif
     ++m_materialBindingEpoch; // Invalidate prepared binding tables across membership replacement (including ABA).
+
+    // M5: meshes may have left with the old membership; the micromap cache records nothing for an entry until the new
+    // membership's first opacity pass asks for it again.
+    if (m_opacityMicromaps)
+    {
+        m_opacityMicromaps->NoteMembershipReplaced();
+    }
 
     // Candidate copy/build completion was proved before commit. Upload buffers
     // are no longer GPU dependencies; geometry and BLAS pins remain retained.

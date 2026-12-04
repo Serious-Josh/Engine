@@ -1,5 +1,6 @@
 #include "MaterialThumbnailValidation.h"
 #include "assets/MaterialAssetSerializer.h"
+#include "Debug/MeshLoadTiming.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -47,6 +48,8 @@ namespace
         {
             throw std::runtime_error("Cannot read/hash thumbnail source.");
         }
+
+        MeshLoadTiming::AddHashedBytes(static_cast<std::uint64_t>(file.gcount()));
     }
 }
 

@@ -23,14 +23,19 @@ public:
         size_t requests = 16; // Includes subscribers, active and completed requests.
         size_t completed = 4;
         size_t sourceBytes = 64 * 1024 * 1024;
-        size_t preparationBytes = 256 * 1024 * 1024;
+        // M-14 (decision C4): a cooked texture may hold 256 MiB (CookedSurface::TextureLimit, was 128 MiB). Reading one
+        // reserves twice its size (archive bytes and decoded image), so the preparation budget is 512 MiB.
+        size_t preparationBytes = 512 * 1024 * 1024;
         size_t retainedBytes = 512 * 1024 * 1024;
-        size_t archiveBytes = 128 * 1024 * 1024;
+        size_t archiveBytes = 256 * 1024 * 1024;
     };
 
     struct Options
     {
         unsigned int policyRevision = 1; // Existing PrepareProjectTexture policy.
+        // M-13: key of the texture's effective import settings for this interpretation (TextureImport::KeyFor), set by
+        // Request. A settings change gives a new identity, so cached CPU results are not reused.
+        std::uint64_t importKey = 0;
         bool operator==(const Options&) const = default;
     };
 

@@ -1,0 +1,310 @@
+#include "assets/TextureImportSettings.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
+namespace TextureImport
+{
+    namespace
+    {
+        std::string LowerExtension(const std::filesystem::path& path)
+        {
+            auto extension = path.extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+            return extension;
+        }
+
+        const char* SRGBName(TextureSRGBMode mode)
+        {
+            return mode == TextureSRGBMode::On ? "On" : mode == TextureSRGBMode::Off ? "Off" : "Auto";
+        }
+
+        std::uint64_t Fnv1a(std::string_view text)
+        {
+            std::uint64_t hash = 1469598103934665603ull;
+            for(unsigned char character : text)
+            {
+                hash ^= character;
+                hash *= 1099511628211ull;
+            }
+            return hash;
+        }
+    }
+
+    std::filesystem::path MetaPath(const std::filesystem::path& texture)
+    {
+        auto meta = texture;
+        meta += std::string(MetaExtension);
+        return meta;
+    }
+
+    bool IsMetaFile(const std::filesystem::path& path)
+    {
+        return LowerExtension(path) == MetaExtension;
+    }
+
+    bool IsCompressibleSource(const std::filesystem::path& path)
+    {
+        static constexpr std::array<std::string_view, 7> extensions = {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".psd", ".gif"};
+        const auto extension = LowerExtension(path);
+        return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
+    }
+
+    const char* Name(TextureCompression compression)
+    {
+        switch(compression)
+        {
+        case TextureCompression::BC1: return "BC1";
+        case TextureCompression::BC4: return "BC4";
+        case TextureCompression::BC5: return "BC5";
+        case TextureCompression::BC7: return "BC7";
+        default: return "Uncompressed";
+        }
+    }
+
+    std::optional<TextureCompression> ParseCompression(std::string_view name)
+    {
+        for(auto value : {TextureCompression::Uncompressed, TextureCompression::BC1, TextureCompression::BC4,
+                 TextureCompression::BC5, TextureCompression::BC7})
+        {
+            if(name == Name(value))
+            {
+                return value;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool Load(const std::filesystem::path& texture, TextureImportSettings& settings, std::string* error)
+    {
+        settings = {};
+        const auto meta = MetaPath(texture);
+        std::error_code missing;
+
+        if(!std::filesystem::exists(meta, missing))
+        {
+            return true;
+        }
+
+        try
+        {
+            if(std::filesystem::file_size(meta) > 64 * 1024)
+            {
+                throw std::runtime_error("sidecar larger than 64 KiB");
+            }
+
+            std::ifstream stream(meta, std::ios::binary);
+            const auto json = nlohmann::json::parse(stream);
+
+            if(!json.is_object() || json.value("schemaVersion", 0) != static_cast<int>(SchemaVersion))
+            {
+                throw std::runtime_error("unsupported schemaVersion");
+            }
+
+            TextureImportSettings parsed;
+            const auto compression = ParseCompression(json.value("compression", std::string("Uncompressed")));
+            if(!compression)
+            {
+                throw std::runtime_error("unknown compression");
+            }
+            parsed.compression = *compression;
+            parsed.compressionAssigned = json.value("compressionAssigned", false);
+            const auto srgb = json.value("srgb", std::string("Auto"));
+            parsed.srgb = srgb == "On" ? TextureSRGBMode::On : srgb == "Off" ? TextureSRGBMode::Off : TextureSRGBMode::Auto;
+            if(srgb != "On" && srgb != "Off" && srgb != "Auto")
+            {
+                throw std::runtime_error("unknown srgb mode");
+            }
+            parsed.maxSize = json.value("maxSize", 0u);
+            if(parsed.maxSize != 0 && (parsed.maxSize < 4 || parsed.maxSize > 16384 || (parsed.maxSize & (parsed.maxSize - 1))))
+            {
+                throw std::runtime_error("maxSize must be 0 or a power of two from 4 to 16384");
+            }
+            parsed.mipmaps = json.value("mipmaps", true);
+            parsed.flipGreen = json.value("flipGreen", false);
+            settings = parsed;
+            return true;
+        }
+        catch(const std::exception& exception)
+        {
+            if(error)
+            {
+                *error = "Texture import settings " + meta.string() + ": " + exception.what();
+            }
+            settings = {};
+            return false;
+        }
+    }
+
+    namespace
+    {
+        std::string Serialize(const TextureImportSettings& settings)
+        {
+            nlohmann::ordered_json json;
+            json["schemaVersion"] = SchemaVersion;
+            json["compression"] = Name(settings.compression);
+            json["compressionAssigned"] = settings.compressionAssigned;
+            json["srgb"] = SRGBName(settings.srgb);
+            json["maxSize"] = settings.maxSize;
+            json["mipmaps"] = settings.mipmaps;
+            json["flipGreen"] = settings.flipGreen;
+            return json.dump(2) + "\n";
+        }
+
+        bool WriteSidecar(const std::filesystem::path& path, const std::string& bytes, bool replace, std::string* error)
+        {
+#ifdef _WIN32
+            const auto temporary = std::filesystem::path(path).concat(L".tmp");
+            const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                FILE_ATTRIBUTE_HIDDEN, nullptr);
+            if(file == INVALID_HANDLE_VALUE)
+            {
+                if(error)
+                {
+                    *error = "Cannot create " + temporary.string();
+                }
+                return false;
+            }
+            DWORD written = 0;
+            const bool ok = ::WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+                written == bytes.size() && FlushFileBuffers(file);
+            CloseHandle(file);
+            if(ok && replace)
+            {
+                // A hidden destination can refuse replacement; the new file is marked hidden again below.
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+            }
+            if(!ok || !MoveFileExW(temporary.c_str(), path.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0))
+            {
+                DeleteFileW(temporary.c_str());
+                if(error)
+                {
+                    *error = "Cannot write " + path.string();
+                }
+                return false;
+            }
+            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
+            return true;
+#else
+            std::error_code exists;
+            if(!replace && std::filesystem::exists(path, exists))
+            {
+                if(error)
+                {
+                    *error = path.string() + " exists";
+                }
+                return false;
+            }
+            const auto temporary = std::filesystem::path(path).concat(".tmp");
+            {
+                std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+                stream << bytes;
+                if(!stream)
+                {
+                    if(error)
+                    {
+                        *error = "Cannot write " + temporary.string();
+                    }
+                    return false;
+                }
+            }
+            std::filesystem::rename(temporary, path);
+            return true;
+#endif
+        }
+    }
+
+    bool Save(const std::filesystem::path& texture, const TextureImportSettings& settings, std::string* error)
+    {
+        return WriteSidecar(MetaPath(texture), Serialize(settings), true, error);
+    }
+
+    bool SaveIfAbsent(const std::filesystem::path& texture, const TextureImportSettings& settings)
+    {
+        std::error_code exists;
+        if(std::filesystem::exists(MetaPath(texture), exists))
+        {
+            return false;
+        }
+        // MoveFileEx without REPLACE_EXISTING fails if another thread created it meanwhile.
+        return WriteSidecar(MetaPath(texture), Serialize(settings), false, nullptr);
+    }
+
+    TextureCompression AutoCompression(ProjectTextureInterpretation interpretation)
+    {
+        switch(interpretation)
+        {
+        case ProjectTextureInterpretation::NormalMap: return TextureCompression::BC5;
+        case ProjectTextureInterpretation::ScalarData:
+        case ProjectTextureInterpretation::Opacity: return TextureCompression::BC4;
+        default: return TextureCompression::BC1; // Base colour and ARM / packed masks.
+        }
+    }
+
+    Effective Resolve(const TextureImportSettings& settings, ProjectTextureInterpretation interpretation)
+    {
+        Effective effective;
+        effective.compression = settings.compressionAssigned ? settings.compression : AutoCompression(interpretation);
+        const bool colourSlot = interpretation == ProjectTextureInterpretation::SRGBColor ||
+            interpretation == ProjectTextureInterpretation::LinearData;
+        effective.srgb = colourSlot && (settings.srgb == TextureSRGBMode::Auto ?
+            interpretation == ProjectTextureInterpretation::SRGBColor : settings.srgb == TextureSRGBMode::On);
+        // BC4 and BC5 have no sRGB formats.
+        if(effective.compression == TextureCompression::BC4 || effective.compression == TextureCompression::BC5)
+        {
+            effective.srgb = false;
+        }
+        effective.maxSize = settings.maxSize;
+        effective.mipmaps = settings.mipmaps;
+        effective.flipGreen = settings.flipGreen;
+        return effective;
+    }
+
+    std::uint64_t Key(const Effective& effective)
+    {
+        std::ostringstream text;
+        text << Name(effective.compression) << '|' << effective.srgb << '|' << effective.maxSize << '|'
+             << effective.mipmaps << '|' << effective.flipGreen << "|v" << EncoderVersion;
+        return Fnv1a(text.str()) | 1; // Never 0, which means "no settings apply".
+    }
+
+    std::uint64_t KeyFor(const std::filesystem::path& texture, ProjectTextureInterpretation interpretation)
+    {
+        if(interpretation == ProjectTextureInterpretation::Opacity || !IsCompressibleSource(texture))
+        {
+            return 0;
+        }
+        TextureImportSettings settings;
+        Load(texture, settings);
+        return Key(Resolve(settings, interpretation));
+    }
+
+    std::filesystem::path CacheDirectory(const std::filesystem::path& projectRoot)
+    {
+        return projectRoot / "Cache" / "Textures";
+    }
+
+    std::filesystem::path CacheFile(const std::filesystem::path& projectRoot, std::string_view sourceDigestHex,
+        const Effective& effective, ProjectTextureInterpretation interpretation, TextureEncodeEffort effort)
+    {
+        char key[17]{};
+        std::snprintf(key, sizeof(key), "%016llx", static_cast<unsigned long long>(Key(effective)));
+        const std::string digest(sourceDigestHex.substr(0, (std::min<size_t>)(32, sourceDigestHex.size())));
+        return CacheDirectory(projectRoot) / (digest + "-" + key + "-i" + std::to_string(static_cast<int>(interpretation)) +
+            (effort == TextureEncodeEffort::Best ? "-best" : "-fast") + ".dds");
+    }
+}

@@ -6,6 +6,7 @@
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/SourceDigestMemo.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -397,8 +398,8 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
             }
             else
             {
-                MaterialThumbnailValidation validation;
-                digest = validation.Digest(resolution.path);
+                // P4: the digest the preparation job already took of this file identity, or a new one.
+                digest = SourceDigestMemo::Digest(resolution.path, handle);
 
                 if(identified && m_registry)
                 {
@@ -916,7 +917,7 @@ bool FileSceneAssetCatalog::ValidateRetainedResidencyMaterial(std::string_view r
     {
         const auto id = AssetID::ParseReference(effective);
         const auto* entry = id ? m_archiveScene->provider->ArchiveEntry(*id) : nullptr;
-        if(!entry || entry->type != EngineAssetPak::Type::Material || entry->payloadVersion != 1 || !material)
+        if(!entry || entry->type != EngineAssetPak::Type::Material || entry->payloadVersion != CookedSurface::Version || !material)
             return Fail(error,"Packaged material identity/admission missing.");
         const auto cached = m_projectMaterials.find({std::filesystem::path{},id->ToString()});
         const auto digest = m_admittedMaterialDigests.find(id->ToString());

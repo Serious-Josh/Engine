@@ -60,6 +60,15 @@ struct MaterialAssetData
 
     bool preferARM = true;
 
+    // Opacity (masked materials): Opaque, or Masked where opacity (opacityTexture, or the base colour texture's alpha
+    // when none, times geometry_opacity) below opacityCutoff is a hole. twoSided renders both faces in raster (allowed
+    // on opaque materials too). airSolid: masked surfaces are open to AIR wind and mist unless this is set.
+    MaterialOpacityMode opacityMode = MaterialOpacityMode::Opaque;
+    float geometryOpacity = 1.0f;
+    float opacityCutoff = 0.5f;
+    bool twoSided = false;
+    bool airSolid = false;
+
     std::optional<std::string> baseColorTexture;
     std::optional<std::string> normalTexture;
     std::optional<std::string> roughnessTexture;
@@ -67,4 +76,25 @@ struct MaterialAssetData
     std::optional<std::string> armTexture;
     std::optional<std::string> aoTexture;
     std::optional<std::string> heightTexture;
+    // The opacity map (any image: its alpha when the image has one, otherwise its red channel). Empty on a Masked
+    // material means the base colour texture's alpha (MaterialOpacityTexture).
+    std::optional<std::string> opacityTexture;
 };
+
+// The texture a material's opacity comes from: the opacity map, or for a Masked material without one, the base colour
+// texture (prepared as ProjectTextureInterpretation::Opacity, which extracts its alpha). Empty for an opaque material
+// without an opacity map, so opaque materials never load an opacity texture.
+inline std::optional<std::string> MaterialOpacityTexture(const MaterialAssetData& material)
+{
+    if(material.opacityMode != MaterialOpacityMode::Masked)
+    {
+        return std::nullopt;
+    }
+
+    if(material.opacityTexture.has_value())
+    {
+        return material.opacityTexture;
+    }
+
+    return material.baseColorTexture;
+}

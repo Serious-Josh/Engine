@@ -11,6 +11,23 @@
 
 namespace
 {
+    // M-13: a texture's hidden import-settings sidecar "<file>.meta" (assets/TextureImportSettings.h) follows the
+    // texture. Best effort: a sidecar left behind only means the moved texture shows default settings.
+    void CarryTextureImportSidecar(const std::filesystem::path& source, const std::filesystem::path& destination)
+    {
+        auto sourceSidecar = source;
+        sourceSidecar += L".meta";
+        auto destinationSidecar = destination;
+        destinationSidecar += L".meta";
+
+        if(GetFileAttributesW(sourceSidecar.c_str()) == INVALID_FILE_ATTRIBUTES || sourceSidecar == destinationSidecar)
+        {
+            return;
+        }
+
+        MoveFileExW(sourceSidecar.c_str(), destinationSidecar.c_str(), 0);
+    }
+
     std::filesystem::path Filename(std::string_view stem, const std::filesystem::path& extension)
     {
         if(stem.empty() || stem.size() > 1024 || stem.find("..") != std::string_view::npos)
@@ -324,12 +341,26 @@ bool ProjectAssetRename::RenameFile(const ProjectPaths& paths, ProjectAssetRegis
     const std::filesystem::path& source, std::string_view stem,
     std::filesystem::path& renamedPath, std::string& error)
 {
-    return ChangeFileLocation(paths, registry, source, stem, renamedPath, error);
+    const bool renamed = ChangeFileLocation(paths, registry, source, stem, renamedPath, error);
+
+    if(renamed)
+    {
+        CarryTextureImportSidecar(source, renamedPath);
+    }
+
+    return renamed;
 }
 
 bool ProjectAssetRename::MoveAssetFile(const ProjectPaths& paths, ProjectAssetRegistry& registry, const AssetID& id,
     const std::filesystem::path& source, const std::filesystem::path& directory,
     std::filesystem::path& movedPath, std::string& error)
 {
-    return ChangeFileLocation(paths, registry, source, {}, movedPath, error, directory, &id);
+    const bool moved = ChangeFileLocation(paths, registry, source, {}, movedPath, error, directory, &id);
+
+    if(moved)
+    {
+        CarryTextureImportSidecar(source, movedPath);
+    }
+
+    return moved;
 }

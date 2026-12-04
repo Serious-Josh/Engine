@@ -284,7 +284,11 @@ struct AOConstants
     float maxDistance = 1.5f;
     float originBias = 0.01f;
     float rayTMin = 0.001f;
-    float padding1 = 0.0f;
+    // Masked materials: the tables RayTracedAO.hlsl's alpha test reads (MaterialAlphaTest.hlsli).
+    unsigned int instanceDataIndex = 0;
+
+    unsigned int materialBufferIndex = 0;
+    unsigned int padding2[3] = {};
 };
 
 struct DirectionalLightConstants
@@ -392,6 +396,17 @@ namespace GpuMaterialLobeFlags
     inline constexpr unsigned int ParallaxSilhouette = 64u;
 }
 
+// GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold
+// MaterialOpacityMode (Opaque 0, Masked 1; 2-4 reserved for forward transparency).
+namespace GpuMaterialOpacityFlags
+{
+    inline constexpr unsigned int ModeMask = 7u;
+    // Raster renders both faces (cull none, the shading frame flipped on back faces).
+    inline constexpr unsigned int TwoSided = 8u;
+    // AIR treats the surface as solid even where it is masked.
+    inline constexpr unsigned int AirSolid = 16u;
+}
+
 // One material's OpenPBR Surface parameters as the shaders read them (assets/Shaders/MaterialLighting.hlsli), in
 // 16-byte rows so the same layout also packs into a constant buffer. The authored parameters keep their OpenPBR
 // meaning; dielectricF0, coatF0, coatInternalReflection and lobeFlags are derived (Renderer/OpenPBRMaterialParameters.h).
@@ -450,6 +465,14 @@ struct GPUMaterial
     // OpenPBRApplyOcclusion).
     float diffuseOcclusion;
     uint32_t reserved1;
+
+    // Masked materials (2026-12-03): one row holds everything an alpha test reads, so a ray's candidate test is a single
+    // 16-byte load (MaterialAlphaTest.hlsli). opacityTextureIndex is UINT_MAX for none (opaque, or masked by
+    // geometry_opacity alone).
+    uint32_t opacityTextureIndex;
+    float opacityCutoff;
+    float geometryOpacity;
+    uint32_t opacityFlags;
 };
 
 struct RayTracingInstanceData
@@ -487,7 +510,7 @@ static_assert(offsetof(ReconstructionConstants, motionIndex) == 80);
 static_assert(offsetof(ReconstructionConstants, skyViewIndex) == 84);
 static_assert(offsetof(ReconstructionConstants, backgroundEquirectIndex) == 88);
 static_assert(offsetof(ReconstructionConstants, skyFrameInfoIndex) == 92);
-static_assert(sizeof(GPUMaterial) == 192);
+static_assert(sizeof(GPUMaterial) == 208);
 static_assert(offsetof(GPUMaterial, lobeFlags) == 0);
 static_assert(offsetof(GPUMaterial, roughness) == 4);
 static_assert(offsetof(GPUMaterial, ior) == 8);
@@ -528,6 +551,10 @@ static_assert(offsetof(GPUMaterial, aoDiffuse) == 176);
 static_assert(offsetof(GPUMaterial, aoSpecularWeight) == 180);
 static_assert(offsetof(GPUMaterial, diffuseOcclusion) == 184);
 static_assert(offsetof(GPUMaterial, reserved1) == 188);
+static_assert(offsetof(GPUMaterial, opacityTextureIndex) == 192);
+static_assert(offsetof(GPUMaterial, opacityCutoff) == 196);
+static_assert(offsetof(GPUMaterial, geometryOpacity) == 200);
+static_assert(offsetof(GPUMaterial, opacityFlags) == 204);
 static_assert(sizeof(ShadowConstants) == 256);
 static_assert(sizeof(GPULight) == 64);
 static_assert(offsetof(GPULight, direction) == 16);
@@ -544,4 +571,4 @@ static_assert(offsetof(RayTracingInstanceData, triangleSlotBufferIndex) == 32);
 static_assert(offsetof(RayTracingInstanceData, slotMaterialBufferIndex) == 40);
 static_assert(offsetof(GIConstants, importanceConditionalCDFIndex) == 112);
 static_assert(sizeof(GIConstants) == 144);
-static_assert(sizeof(AOConstants) == 96);
+static_assert(sizeof(AOConstants) == 112);

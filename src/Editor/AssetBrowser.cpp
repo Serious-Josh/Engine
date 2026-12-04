@@ -12,6 +12,7 @@
 #include "assets/ProjectTextureImportService.h"
 #include "assets/ProjectMeshImportService.h"
 #include "assets/SupportedAssetImportFormats.h"
+#include "assets/TextureImportSettings.h"
 #include "assets/ModelImporter.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "assets/ProjectAssetResolver.h"
@@ -651,6 +652,12 @@ AssetBrowser::Listing& AssetBrowser::GetListing(const std::filesystem::path& pat
             listing.error = "Cannot inspect " + DisplayName(entryPath) + ": " +
                 std::system_category().message(GetLastError());
         }
+        else if(TextureImport::IsMetaFile(entryPath) ||
+            ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 && !m_root.empty() &&
+             entryPath == TextureImport::CacheDirectory(m_root).parent_path()))
+        {
+            // M-13: texture import sidecars and the disposable texture cache are not assets (T1, T2).
+        }
         else
         {
             const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -1064,8 +1071,11 @@ void AssetBrowser::DrawContents(const ProjectContext* project, const FileBackedD
                 hasThumbnail ? ImVec2(thumbnailSize, thumbnailSize) : ImVec2(0.0f, 48.0f);
             const ImGuiSelectableFlags tileFlags = ImGuiSelectableFlags_AllowDoubleClick |
                 (compactTile ? ImGuiSelectableFlags_NoPadWithHalfSpacing : ImGuiSelectableFlags_None);
+            const bool additionallySelected = isTexture && m_additionalSelectionPrimary == m_selection &&
+                std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(), entry.path) !=
+                    m_additionalTextureSelection.end();
             const bool pressed = ImGui::Selectable(tileLabel,
-                m_selection == entry.path, tileFlags, tileSize);
+                m_selection == entry.path || additionallySelected, tileFlags, tileSize);
             const bool tileVisible = ImGui::IsItemVisible();
 
             if(compactTile && tileVisible)
@@ -1278,8 +1288,43 @@ void AssetBrowser::DrawContents(const ProjectContext* project, const FileBackedD
                 DrawAssetMoveTarget(entry.path);
             }
 
-            if (pressed || (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)))
+            const bool clicked = pressed || (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+            const bool primaryIsTexture = !m_selection.empty() && m_selection != entry.path &&
+                TextureImport::IsCompressibleSource(m_selection);
+
+            if(clicked && ImGui::GetIO().KeyCtrl && isTexture && primaryIsTexture &&
+               TextureImport::IsCompressibleSource(entry.path))
             {
+                // M-13: Ctrl-click adds or removes a texture from the multi-texture import-settings selection.
+                if(m_additionalSelectionPrimary != m_selection)
+                {
+                    m_additionalTextureSelection.clear();
+                    m_additionalSelectionPrimary = m_selection;
+                }
+
+                const auto existing = std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(),
+                    entry.path);
+
+                if(existing != m_additionalTextureSelection.end())
+                {
+                    m_additionalTextureSelection.erase(existing);
+                }
+                else
+                {
+                    m_additionalTextureSelection.push_back(entry.path);
+                }
+
+                ++m_selectionRevision;
+                m_selectionIntent = true;
+            }
+            else if(clicked)
+            {
+                if(!m_additionalTextureSelection.empty())
+                {
+                    m_additionalTextureSelection.clear();
+                    ++m_selectionRevision;
+                }
+
                 m_navigationHighlight.reset(); m_revealPending=false;
                 m_selection = entry.path;
                 m_selectionIntent = true;

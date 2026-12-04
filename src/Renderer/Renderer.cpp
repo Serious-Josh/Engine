@@ -3129,6 +3129,13 @@ bool Renderer::Initialize(
         m_lightSamplingSettings.cameraFrustum = false;
     }
 
+    // S-17: ENGINE_FOG_PRE_UPSCALE=0 composites the aerial perspective, clouds and lit haze / mist after DLSS again.
+    if(const char* fogBeforeUpscale = std::getenv("ENGINE_FOG_PRE_UPSCALE"); fogBeforeUpscale && std::strcmp(fogBeforeUpscale, "0") == 0)
+    {
+        m_fogBeforeUpscale = false;
+        Log::Info("Fog after upscaling (ENGINE_FOG_PRE_UPSCALE=0).");
+    }
+
     // M4.3: ReGIR presampling reads the shared light sampling. M4.3.5: on by default (ENGINE_REGIR=0 disables ReGIR); the
     // structures are built only on frames that use ReGIR (path-traced ReSTIR DI above the local-light threshold).
     if(PathTraceReferencePass::ReGIRLibrariesRequested())
@@ -3751,12 +3758,25 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
 // M0c.5 Stage 5.3: the Legacy (Ray Tracing) passes at the current render extent, once: from InitializeSceneRenderer, or for a
 // project workflow start from EnsureLegacyLightingExtent, before its first Legacy frame reads a pass. A failure is final;
 // Shutdown releases a partial set.
-// The parallax G-buffer pipeline: the layout every material pipeline has (FileSceneAssetCatalog and the demo scenes
-// create identical ones) with Triangle.hlsl's PSMainParallax in place of PSMain. ENGINE_POM_DEPTH_OFFSET=0 leaves it
-// out, for comparisons against the flat depth.
+// The G-buffer variant pipelines: the layout every material pipeline has (FileSceneAssetCatalog and the demo scenes
+// create identical ones) with another Triangle.hlsl pixel shader in place of PSMain. ENGINE_POM_DEPTH_OFFSET=0 leaves the
+// parallax ones out, for comparisons against the flat depth. Returns whether the parallax pipeline exists; a missing
+// masked or two-sided variant is logged (those materials then draw opaque, one-sided).
 bool Renderer::InitializeParallaxGeometryPipeline()
 {
-    m_parallaxGeometryPipeline.Shutdown();
+    for(Pipeline& pipeline : m_geometryVariantPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
+    for(unsigned int variant = 2u; variant < GeometryVariantCount; ++variant)
+    {
+        if((variant & GeometryVariantParallax) == 0u && !InitializeGeometryVariantPipeline(variant))
+        {
+            Log::Warning("Masked/two-sided G-buffer pipeline variant " + std::to_string(variant) + " is unavailable.");
+        }
+    }
+
     const char* depthOffsetSetting = std::getenv("ENGINE_POM_DEPTH_OFFSET");
 
     if(depthOffsetSetting && std::string_view(depthOffsetSetting) == "0")
@@ -3764,8 +3784,31 @@ bool Renderer::InitializeParallaxGeometryPipeline()
         return false;
     }
 
+    bool parallax = InitializeGeometryVariantPipeline(GeometryVariantParallax);
+
+    for(unsigned int variant = GeometryVariantParallax | GeometryVariantMasked; variant < GeometryVariantCount;
+        variant += 2u)
+    {
+        if(!InitializeGeometryVariantPipeline(variant))
+        {
+            Log::Warning("Parallax masked/two-sided G-buffer pipeline variant " + std::to_string(variant) +
+                " is unavailable.");
+        }
+    }
+
+    return parallax;
+}
+
+bool Renderer::InitializeGeometryVariantPipeline(unsigned int variant)
+{
+    static constexpr const char* entryPoints[GeometryVariantCount] = {"PSMain", "PSMainParallax", "PSMainMasked",
+        "PSMainParallaxMasked", "PSMainTwoSided", "PSMainParallaxTwoSided", "PSMainMaskedTwoSided",
+        "PSMainParallaxMaskedTwoSided"};
+    Pipeline& pipeline = m_geometryVariantPipelines[variant];
+    pipeline.Shutdown();
+
     const Shader* vertexShader = m_shaderLibrary.Load({"Triangle.hlsl", "VSMain", ShaderStage::Vertex});
-    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", "PSMainParallax", ShaderStage::Pixel});
+    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", entryPoints[variant], ShaderStage::Pixel});
 
     if(!vertexShader || !pixelShader)
     {
@@ -3792,16 +3835,40 @@ bool Renderer::InitializeParallaxGeometryPipeline()
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
 
     description.depthEnabled = true;
+    // Two-sided pipelines keep the mirrored-winding variant: SV_IsFrontFace follows it.
     description.mirroredWindingVariant = true;
     description.depthFormat = DXGI_FORMAT_D32_FLOAT;
+    description.cullMode = (variant & GeometryVariantTwoSided) != 0u ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
 
-    if(!m_parallaxGeometryPipeline.Initialize(m_graphicsDevice.GetDevice(), description))
+    if(!pipeline.Initialize(m_graphicsDevice.GetDevice(), description))
     {
-        m_parallaxGeometryPipeline.Shutdown();
+        pipeline.Shutdown();
         return false;
     }
 
     return true;
+}
+
+Pipeline* Renderer::SelectGeometryPipeline(const GPUMaterial& material, Pipeline* materialPipeline)
+{
+    unsigned int variant = 0u;
+    variant |= SurfaceDetailUsesParallax(material) ? GeometryVariantParallax : 0u;
+    variant |= (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+        static_cast<unsigned int>(MaterialOpacityMode::Masked) ? GeometryVariantMasked : 0u;
+    variant |= (material.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? GeometryVariantTwoSided : 0u;
+
+    // Without the parallax variant (ENGINE_POM_DEPTH_OFFSET=0 or a failed pipeline), its flat-depth twin.
+    if((variant & GeometryVariantParallax) != 0u && !m_geometryVariantPipelines[variant].IsInitialized())
+    {
+        variant &= ~GeometryVariantParallax;
+    }
+
+    if(variant == 0u || !m_geometryVariantPipelines[variant].IsInitialized())
+    {
+        return materialPipeline;
+    }
+
+    return &m_geometryVariantPipelines[variant];
 }
 
 bool Renderer::InitializeLegacyLighting()
@@ -4611,6 +4678,8 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // UPSCALING.3C.4: output-extent overlay targets; the next jittered Editor frame creates them again.
     m_overlayDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
+    // S-17: the RR fog colour follows the render extent.
+    m_rrFogColor.Shutdown();
     m_dlssEvaluatedLastFrame = false;
 
     m_sceneWidth = width;
@@ -5112,10 +5181,13 @@ bool Renderer::PrepareMaterialRange(
     // Snapshot changes are rejected during recording, so this is the recorded revision.
     const auto& material = m_materialPublication.desired[materialIndex];
 
-    // A parallax material draws with the pixel shader that writes the relief's depth, decided from the record the
-    // shader reads. The pipeline has every material pipeline's layout, and all root arguments are set below.
-    const bool parallaxPipeline = m_parallaxGeometryPipeline.IsInitialized() && SurfaceDetailUsesParallax(material);
-    prepared.pipeline = parallaxPipeline ? &m_parallaxGeometryPipeline : selectedMaterial.pipeline;
+    // A parallax, masked or two-sided material draws with its variant pixel shader and culling, decided from the record
+    // the shader reads. The variants have every material pipeline's layout, and all root arguments are set below.
+    prepared.pipeline = SelectGeometryPipeline(material, selectedMaterial.pipeline);
+    const bool maskedDraw = (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+        static_cast<unsigned int>(MaterialOpacityMode::Masked);
+    const bool twoSidedDraw = (material.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
+    prepared.drawClass = maskedDraw ? 2u : (twoSidedDraw ? 1u : 0u);
     prepared.mirrored = HasMirroredWinding(objectConstants.model);
     prepared.objectConstants = objectConstantsAddress;
 
@@ -5173,7 +5245,7 @@ bool Renderer::PrepareMaterialRange(
 
     for(Texture* texture : {selectedMaterial.texture, selectedMaterial.normalTexture, selectedMaterial.roughnessTexture,
         selectedMaterial.metallicTexture, selectedMaterial.armTexture, selectedMaterial.aoTexture,
-        selectedMaterial.heightTexture})
+        selectedMaterial.heightTexture, selectedMaterial.opacityTexture})
     {
         if(texture)
         {
@@ -5382,9 +5454,16 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
 
     const auto drawPreparedDirectly = [&]()
     {
-        for(const PreparedDraw& prepared : m_geometryPrepared)
+        // In draw class order (opaque, two-sided, masked), each class in slot order.
+        for(std::uint8_t drawClass = 0; drawClass < GeometryDrawClassCount; ++drawClass)
         {
-            IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+            for(const PreparedDraw& prepared : m_geometryPrepared)
+            {
+                if(prepared.drawClass == drawClass)
+                {
+                    IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+                }
+            }
         }
     };
 
@@ -5399,26 +5478,36 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
         return;
     }
 
-    // Buckets: one per pipeline and winding, in order of first use; candidates keep the slot order inside a bucket.
+    // Buckets: one per pipeline and winding, in draw class order (opaque, two-sided, masked) and in order of first use
+    // within a class; candidates keep the slot order inside a bucket. A pipeline belongs to one class only.
     std::vector<GeometryCulling::Bucket> buckets;
     std::vector<std::uint32_t> bucketOf(m_geometryPrepared.size(), 0);
 
-    for(std::size_t draw = 0; draw < m_geometryPrepared.size(); ++draw)
+    for(std::uint8_t drawClass = 0; drawClass < GeometryDrawClassCount; ++drawClass)
     {
-        const PreparedDraw& prepared = m_geometryPrepared[draw];
-        auto found = std::find_if(buckets.begin(), buckets.end(), [&](const GeometryCulling::Bucket& bucket)
+        for(std::size_t draw = 0; draw < m_geometryPrepared.size(); ++draw)
         {
-            return bucket.pipeline == prepared.pipeline && bucket.mirrored == prepared.mirrored;
-        });
+            const PreparedDraw& prepared = m_geometryPrepared[draw];
 
-        if(found == buckets.end())
-        {
-            buckets.push_back({prepared.pipeline, prepared.mirrored, 0, 0});
-            found = buckets.end() - 1;
+            if(prepared.drawClass != drawClass)
+            {
+                continue;
+            }
+
+            auto found = std::find_if(buckets.begin(), buckets.end(), [&](const GeometryCulling::Bucket& bucket)
+            {
+                return bucket.pipeline == prepared.pipeline && bucket.mirrored == prepared.mirrored;
+            });
+
+            if(found == buckets.end())
+            {
+                buckets.push_back({prepared.pipeline, prepared.mirrored, 0, 0});
+                found = buckets.end() - 1;
+            }
+
+            bucketOf[draw] = static_cast<std::uint32_t>(found - buckets.begin());
+            ++found->count;
         }
-
-        bucketOf[draw] = static_cast<std::uint32_t>(found - buckets.begin());
-        ++found->count;
     }
 
     if(buckets.size() > GeometryCulling::MaximumBuckets)
@@ -5495,7 +5584,8 @@ void Renderer::DrawSelectionMask(
     const RenderSlotView& slots,
     std::size_t renderObjectIndex,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
-    bool depthPrepass)
+    bool depthPrepass,
+    bool depthOnly)
 {
     Mesh* const mesh = slots.GetMesh(renderObjectIndex);
 
@@ -5525,7 +5615,7 @@ void Renderer::DrawSelectionMask(
 
     if(depthPrepass)
     {
-        m_selectionMaskPass.BindDepthPrepass(commandList, mirroredWinding);
+        m_selectionMaskPass.BindDepthPrepass(commandList, mirroredWinding, depthOnly);
     }
     else
     {
@@ -5549,13 +5639,82 @@ void Renderer::DrawSelectionMask(
 
     BindDrawGeometry(commandList, geometry);
 
-    if (geometry.indexed)
+    // Masked and two-sided materials: their submeshes draw with the matching variant (alpha test, no culling) so the
+    // outline and the overlay depth follow the holes and the back faces; the rest of the mesh as before. A mesh without
+    // such materials draws in one call, exactly as it always did.
+    const auto& metadata = mesh->GetMetadata();
+
+    // A submesh's variant (0: the base pipeline) and its material-table index.
+    const auto submeshVariant = [&](std::size_t submesh, unsigned int& materialIndex)
     {
-        commandList->DrawIndexedInstanced(static_cast<UINT>(geometry.indexCount), 1, 0, 0, 0);
+        const auto& materialSlot = metadata.materialSlots[metadata.submeshes[submesh].materialSlot];
+        const Material* material = slots.GetSlotMaterial(renderObjectIndex, materialSlot.id);
+
+        if(!geometry.indexed || !material || material->gpuIndex >= m_materialPublication.desired.size())
+        {
+            return 0u;
+        }
+
+        const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
+        unsigned int variant = (record.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+            static_cast<unsigned int>(MaterialOpacityMode::Masked) ? SelectionMaskPass::VariantMasked : 0u;
+        variant |= (record.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? SelectionMaskPass::VariantTwoSided :
+            0u;
+        materialIndex = material->gpuIndex;
+        return m_selectionMaskPass.HasVariant(variant) ? variant : 0u;
+    };
+
+    bool anyVariant = false;
+
+    for(std::size_t submesh = 0; submesh < metadata.submeshes.size() && !anyVariant; ++submesh)
+    {
+        unsigned int materialIndex = 0u;
+        anyVariant = submeshVariant(submesh, materialIndex) != 0u;
     }
-    else
+
+    if(!anyVariant)
     {
-        commandList->DrawInstanced(static_cast<UINT>(geometry.vertexCount), 1, 0, 0);
+        if (geometry.indexed)
+        {
+            commandList->DrawIndexedInstanced(static_cast<UINT>(geometry.indexCount), 1, 0, 0, 0);
+        }
+        else
+        {
+            commandList->DrawInstanced(static_cast<UINT>(geometry.vertexCount), 1, 0, 0);
+        }
+
+        return;
+    }
+
+    for(std::size_t submesh = 0; submesh < metadata.submeshes.size(); ++submesh)
+    {
+        unsigned int materialIndex = 0u;
+        const unsigned int variant = submeshVariant(submesh, materialIndex);
+
+        if(variant == 0u)
+        {
+            depthPrepass ? m_selectionMaskPass.BindDepthPrepass(commandList, mirroredWinding, depthOnly) :
+                m_selectionMaskPass.Bind(commandList, mirroredWinding);
+        }
+        else
+        {
+            m_selectionMaskPass.BindVariant(commandList, variant, depthPrepass, mirroredWinding, depthOnly);
+        }
+
+        commandList->SetGraphicsRootConstantBufferView(0, cameraConstantsAddress);
+        commandList->SetGraphicsRootConstantBufferView(1, objectConstantsAddress);
+
+        if((variant & SelectionMaskPass::VariantMasked) != 0u)
+        {
+            const std::uint32_t constants[2] = {CurrentMaterialBuffer().GetDescriptorIndex(), materialIndex};
+            commandList->SetGraphicsRoot32BitConstants(2, 2, constants, 0);
+        }
+
+        // A single range covers the whole published index count (procedural geometry may change it per frame).
+        const auto& range = metadata.submeshes[submesh];
+        const UINT count = metadata.submeshes.size() == 1 ? static_cast<UINT>(geometry.indexCount) : range.indexCount;
+        const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
+        commandList->DrawIndexedInstanced(count, 1, first, 0, 0);
     }
 }
 
@@ -5796,7 +5955,8 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     for(auto* material : materials)
     {
         Texture* textures[] = {material->texture, material->normalTexture, material->roughnessTexture,
-            material->metallicTexture, material->armTexture, material->aoTexture, material->heightTexture};
+            material->metallicTexture, material->armTexture, material->aoTexture, material->heightTexture,
+            material->opacityTexture};
 
         for(auto* texture : textures)
         {
@@ -5824,6 +5984,8 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     }
 
     m_materialPublication = {};
+    // Masked materials: a new table restarts its revisions, so the masked set (and M5's micromap inputs) is read again.
+    m_maskedMaterialsPublicationRevision = UINT64_MAX;
 
     if(!m_materialPublication.SetSnapshot(gpuMaterials))
     {
@@ -7006,10 +7168,10 @@ bool Renderer::GateSharcRequest(RendererLightingMode requestedMode, PathTraceDen
         status = "Preparing SHARC's shader libraries; SHARC is not active yet.";
         break;
     case ShaderLibraryPreparationState::PreparingPipelines:
-        status = "Preparing SHARC's DXR pipelines; SHARC is not active yet.";
+        status = "Preparing SHARC's pipelines; SHARC is not active yet.";
         break;
     case ShaderLibraryPreparationState::Failed:
-        status = "SHARC unavailable: its shader libraries or DXR pipelines could not be prepared.";
+        status = "SHARC unavailable: its shader libraries or pipelines could not be prepared.";
         break;
     }
 
@@ -9794,7 +9956,8 @@ void Renderer::PublishDlssReadout()
 }
 
 bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList, const Scene& scene,
-    const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress)
+    const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress,
+    const Matrix4& unjitteredViewProjection, bool depthOnly)
 {
     // Stage 1: output-extent targets, created on first use and after each resize.
     ID3D12Device* const device = m_graphicsDevice.GetDevice();
@@ -9822,25 +9985,43 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // Stage 2: depth of every mesh object with the unjittered camera (the mask target takes the pipeline's colour
-    // writes and is cleared afterwards).
+    // Stage 2: depth of every mesh object in view with the unjittered camera (the mask target takes the pipeline's
+    // colour writes and is cleared afterwards). Objects wholly outside the view are skipped with the geometry pass's
+    // frustum test (SlotInView); they cover no pixel, so the depth is unchanged.
+    // Depth only (packaged frames, haze depth step 1): no colour target is bound, so the pass writes depth alone; used only
+    // when every pipeline the slots may need has its depth-only twin.
+    const bool depthOnlyDraws = depthOnly && m_selectionMaskPass.HasDepthOnly();
     m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     m_overlaySelectionMask.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     commandList->ClearDepthStencilView(m_overlayDepth.GetDSV(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     const D3D12_CPU_DESCRIPTOR_HANDLE maskRTV = m_overlaySelectionMask.GetRTV();
     const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = m_overlayDepth.GetDSV();
-    commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &depthDSV);
+    commandList->OMSetRenderTargets(depthOnlyDraws ? 0u : 1u, depthOnlyDraws ? nullptr : &maskRTV, FALSE, &depthDSV);
 
     const RenderSlotView slots(scene);
 
     for(std::size_t slot = 0; slot < slots.Count(); ++slot)
     {
-        DrawSelectionMask(commandList, slots, slot, unjitteredCameraConstantsAddress, true);
+        SlotWorldBounds world{};
+
+        if(SlotInView(slots, slot, unjitteredViewProjection, world))
+        {
+            DrawSelectionMask(commandList, slots, slot, unjitteredCameraConstantsAddress, true, depthOnlyDraws);
+        }
     }
 
     // Stage 3: the selected objects into the mask, depth-tested (LESS_EQUAL, read-only) as the geometry pass's mask.
+    // Packaged frames have no selection: the cleared mask is all the tone map needs.
     const float maskClearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
     commandList->ClearRenderTargetView(maskRTV, maskClearColor, 0, nullptr);
+
+    if(depthOnly)
+    {
+        m_overlaySelectionMask.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return true;
+    }
+
     m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ);
     const D3D12_CPU_DESCRIPTOR_HANDLE readOnlyDSV = m_overlayDepth.GetReadOnlyDSV();
     commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &readOnlyDSV);
@@ -10075,6 +10256,13 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
     constexpr D3D12_RESOURCE_STATES input = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     RrInputPreparationPass& rr = m_rrInputPreparationPass;
     rr.GetColor().Transition(commandList, input);
+
+    // S-17: the noisy colour with this frame's fog composited, when it was (RecordFogBeforeUpscale).
+    if(m_rrColorOverride)
+    {
+        m_rrColorOverride->Transition(commandList, input);
+    }
+
     rr.GetDiffuseAlbedo().Transition(commandList, input);
     rr.GetSpecularAlbedo().Transition(commandList, input);
     rr.GetNormalRoughness().Transition(commandList, input);
@@ -10089,7 +10277,7 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
     const float signX = m_dlssJitterSignForTesting ? (*m_dlssJitterSignForTesting)[0] : DlssJitterSignX;
     const float signY = m_dlssJitterSignForTesting ? (*m_dlssJitterSignForTesting)[1] : DlssJitterSignY;
     DlssRayReconstructionEvaluation evaluation{};
-    evaluation.color = rr.GetColor().GetResource();
+    evaluation.color = m_rrColorOverride ? m_rrColorOverride->GetResource() : rr.GetColor().GetResource();
     evaluation.output = m_presentationColor.GetResource();
     evaluation.depth = inputs.depth->GetResource();
     evaluation.motionVectors = inputs.dlssMotionVectors->GetResource();
@@ -10631,6 +10819,7 @@ bool Renderer::RecordPathTraceReference(
             {
                 m_sharcNvidia.RequestInvalidation(m_restirPtGeometryRegions);
             }
+
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
             const bool usable = pipelines && m_sharcNvidia.RecordFrameBegin(commandList, m_uploadBuffer, sharcConstants);
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
@@ -11531,6 +11720,112 @@ bool Renderer::EnsureNrdRelaxDenoiser()
     return true;
 }
 
+// Masked materials: the ray tracing scene's instance opacity flags follow the desired material table's masked set
+// (RayTracingSceneResources::SetMaskedMaterials). The revision changes only when the set of masked indices does, so
+// parameter edits and appended opaque materials leave every instance as it is, and opaque scenes never touch the TLAS.
+void Renderer::UpdateMaskedMaterials()
+{
+    // M5: the opacity micromap cache, once the device and the queue exist (off without NVAPI OMM support).
+    if (!m_opacityMicromapsInitialized)
+    {
+        m_opacityMicromapsInitialized = true;
+
+        if (m_graphicsDevice.SupportsOpacityMicromaps())
+        {
+            m_opacityMicromaps.Initialize(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetCommandQueue(),
+                &m_blasMemoryPool);
+        }
+
+        m_rayTracingScene.SetOpacityMicromaps(&m_opacityMicromaps);
+    }
+
+    if (m_materialPublication.revision != m_maskedMaterialsPublicationRevision)
+    {
+        m_maskedMaterialsPublicationRevision = m_materialPublication.revision;
+        const std::vector<GPUMaterial>& materials = m_materialPublication.desired;
+        std::vector<std::uint8_t> masked(materials.size(), 0);
+        std::vector<OpacityMicromapCache::MaterialInput> micromapMaterials(
+            m_opacityMicromaps.IsEnabled() ? materials.size() : 0);
+
+        for (std::size_t index = 0; index < materials.size(); ++index)
+        {
+            masked[index] = (materials[index].opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+                static_cast<unsigned int>(MaterialOpacityMode::Masked) ? 1 : 0;
+
+            // M5: what a bake reads, from the published row (the texture through its material, when it still matches).
+            if (masked[index] != 0 && index < micromapMaterials.size())
+            {
+                OpacityMicromapCache::MaterialInput& input = micromapMaterials[index];
+                input.masked = true;
+                input.opacityCutoff = materials[index].opacityCutoff;
+                input.geometryOpacity = materials[index].geometryOpacity;
+
+                if (materials[index].opacityTextureIndex != UINT_MAX)
+                {
+                    const Material* material = index < m_publishedMaterialIdentities.size() ?
+                        m_publishedMaterialIdentities[index] : nullptr;
+                    Texture* texture = material ? material->opacityTexture : nullptr;
+
+                    if (texture && texture->GetResource() &&
+                        texture->GetDescriptorIndex() == materials[index].opacityTextureIndex)
+                    {
+                        input.texture = texture->GetResource();
+                        input.lease = texture->Retain();
+                        input.textureState = texture->GetSubresourceState(0);
+                    }
+
+                    input.textureUnresolved = !input.texture || !input.lease;
+                }
+            }
+        }
+
+        if (m_opacityMicromaps.IsEnabled())
+        {
+            m_opacityMicromaps.SetMaterials(std::move(micromapMaterials));
+        }
+
+        const std::size_t compared = (std::max)(masked.size(), m_maskedMaterials.size());
+        bool sameSet = true;
+
+        for (std::size_t index = 0; index < compared && sameSet; ++index)
+        {
+            const std::uint8_t before = index < m_maskedMaterials.size() ? m_maskedMaterials[index] : 0;
+            const std::uint8_t after = index < masked.size() ? masked[index] : 0;
+            sameSet = before == after;
+        }
+
+        if (!sameSet)
+        {
+            ++m_maskedMaterialRevision;
+        }
+
+        m_maskedMaterials = std::move(masked);
+    }
+
+    // M5: the cache's steps (its own submissions), then the masked revision follows its answers while anything is masked
+    // (opaque scenes never touch the TLAS).
+    if (m_opacityMicromaps.IsEnabled())
+    {
+        m_opacityMicromaps.Advance(m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
+
+        if (m_opacityMicromaps.GetRevision() != m_opacityMicromapRevisionSeen)
+        {
+            m_opacityMicromapRevisionSeen = m_opacityMicromaps.GetRevision();
+
+            if (std::any_of(m_maskedMaterials.begin(), m_maskedMaterials.end(), [](std::uint8_t value) { return value != 0; }))
+            {
+                ++m_maskedMaterialRevision;
+            }
+        }
+    }
+
+    // Also after the ray tracing scene's own state was reset (a scene switch).
+    if (m_rayTracingScene.GetMaskedMaterialRevision() != m_maskedMaterialRevision)
+    {
+        m_rayTracingScene.SetMaskedMaterials(m_maskedMaterials, m_maskedMaterialRevision);
+    }
+}
+
 void Renderer::RecordNrdConfidenceProbes(
     ID3D12GraphicsCommandList* commandList,
     const PathTraceReferenceConstants& constants,
@@ -11626,6 +11921,8 @@ void Renderer::RecordNrdConfidenceProbes(
     probe.environmentWidth = constants.environmentWidth;
     probe.environmentHeight = constants.environmentHeight;
     probe.environmentTotalWeight = constants.environmentTotalWeight;
+    probe.instanceDataIndex = constants.instanceDataIndex;
+    probe.materialBufferIndex = constants.materialBufferIndex;
 
     // The filter measures plane distances from the camera the evaluated records were made with.
     const float* recordCamera = previousValid ? m_nrdConfidenceCommittedCamera : constants.cameraPosition;
@@ -14169,10 +14466,13 @@ bool Renderer::RecordRenderFrame(
             m_commandContext.GetCompletedFenceValue());
     }
 
+    UpdateMaskedMaterials();
+
     // Accepted authored/physics presentation updates TLAS; displacement may already have recorded it.
     // ECS phase 9 (9b-3): also while an adopted membership's changed instances wait for their refit.
     const bool tlasNeedsUpdate = hasRenderableMeshes && (!scene.GetChangedTransforms().empty() ||
-        !scene.GetChangedPresentationTransforms().empty() || m_rayTracingScene.HasPendingInstanceChanges());
+        !scene.GetChangedPresentationTransforms().empty() || m_rayTracingScene.HasPendingInstanceChanges() ||
+        m_rayTracingScene.HasPendingOpacityFlags());
 
     const bool displacementTLASRecorded = m_frameDisplacementPreparation.mergedTLASRecorded;
 
@@ -15287,6 +15587,8 @@ bool Renderer::RecordRenderFrame(
 
             aoConstants.originBias = 0.01f;
             aoConstants.rayTMin = 0.001f;
+            aoConstants.instanceDataIndex = shadowConstants.instanceDataIndex;
+            aoConstants.materialBufferIndex = shadowConstants.materialBufferIndex;
 
             if (!RecordAmbientOcclusionPasses(commandList, frameIndex, aoConstants, shadowConstants, aoWidth, aoHeight))
             {
@@ -15870,6 +16172,166 @@ bool Renderer::RecordRenderFrame(
         }
     }
 
+    // The depth readers' composites: the aerial perspective (physical sky S3, §4.7), the camera clouds (S5, §14.3) and the lit
+    // haze / mist (AIR.4F F4.3), in that order (haze and mist scatter over the sky's). Lit mist scatters the scene's light, so it
+    // is scene radiance: composited into HDR colour before tone mapping (and after exposure metering, which therefore does not
+    // see it). It reads the sun, the Light table and the TLAS as this frame's deferred lighting and sun shadow do. Unlit mist keeps
+    // its place after tone mapping, below. R1.2b: packaged frames draw the haze too (lit or unlit), never the AIR mist or a froxel
+    // path.
+    // S-17: on frames that DLSS reconstructs, they run here at the render extent against the jittered G-buffer depth, before
+    // Super Resolution (into the scene colour, which the fallback resolve presents too) or Ray Reconstruction (into a copy of its
+    // noisy colour, which NGX then reads); `pixelViewProjection` is then the jittered camera (the volumes, the cloud trace and
+    // history and the froxels keep the unjittered one). Otherwise after reconstruction at the output extent, as before.
+    const bool litMist = options.airMist && options.airMist->lighting;
+    m_lastAirMistRequestForTesting = options.airMist;
+    // AIR.4E.5c.2: this frame's render extent, for the Internal resolution basis.
+    std::optional<AirMistRenderRequest> mistRequest = options.airMist;
+
+    if(mistRequest)
+    {
+        mistRequest->internalWidth = m_sceneWidth;
+        mistRequest->internalHeight = m_sceneHeight;
+
+        // R1.2b: a backstop besides the packaged frame's own restriction (no experimental froxel path). R1.5b: and the AIR mist only once
+        // packaged AIR was initialized (its pipelines and noise exist only then).
+        if(m_packagedRuntime)
+        {
+            RestrictToPackagedVolumetrics(*mistRequest);
+            mistRequest->mistVisible = mistRequest->mistVisible && m_airField.IsInitialized();
+        }
+    }
+
+    const auto recordDepthFog = [&](RenderTarget& color, DepthBuffer& depth, const Matrix4* pixelViewProjection,
+        std::uint32_t ditherFrame)
+    {
+        if(m_skyEnvironmentThisFrame && options.physicalSky && options.physicalSky->atmosphericScattering)
+        {
+            MarkDredStage(commandList, L"Frame: aerial perspective");
+            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PhysicalSkyAerialVolume);
+            const auto betweenParts = [&](bool volumeDone)
+            {
+                if(volumeDone)
+                {
+                    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PhysicalSkyAerialVolume);
+                    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex,
+                        GpuTimestampProfiler::Region::PhysicalSkyAerialPerspective);
+                }
+                else
+                {
+                    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex,
+                        GpuTimestampProfiler::Region::PhysicalSkyAerialPerspective);
+                }
+            };
+            m_skyAtmosphere.RecordAerialPerspective(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
+                currentViewProjection, frameView.position,
+                SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), betweenParts,
+                pixelViewProjection);
+        }
+
+        // The clouds' passes are timed by SkyAtmosphere's own queries (ENGINE_DIAG_SKY_PASS_TIMING): the GPU profiler's regions
+        // are full.
+        if(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting)
+        {
+            m_skyAtmosphere.RecordClouds(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
+                currentViewProjection, frameView.position,
+                SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), m_skyTimeSeconds,
+                {}, pixelViewProjection);
+        }
+
+        if(!litMist)
+        {
+            return true;
+        }
+
+        // AIR async compute: the mist and the AIR views below are AIR's readers. When AIR went to the compute queue this frame,
+        // the recording continues from its first reader on a second direct list that waits for AIR's compute work (RecordAirWork,
+        // SplitForAirReaders; later calls change nothing).
+        commandList = SplitForAirReaders(commandList, frameIndex);
+
+        if(commandList == nullptr)
+        {
+            return false;
+        }
+
+        AirMistLighting mistLighting;
+        mistLighting.sunDirection = light.direction;
+        mistLighting.sunRadiance = light.color * light.intensity;
+        mistLighting.lightTable = sceneLightConstantsAddress;
+        mistLighting.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+        mistLighting.environmentIrradiance = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
+        MarkDredStage(commandList, L"Frame: lit mist");
+        m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
+            pixelViewProjection ? *pixelViewProjection : currentViewProjection, frameView.position, m_airField.GetBinding(),
+            m_airField.GetMistBinding(), *mistRequest, m_airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue(), nullptr, 0, &mistLighting, pixelViewProjection ? &currentViewProjection : nullptr,
+            ditherFrame);
+        return true;
+    };
+
+    // S-17: whether this frame reconstructs (the same conditions the presentation block below evaluates DLSS under) and so takes
+    // its fog here. The packaged output-extent prepass is then needed only for what stays after reconstruction (unlit haze / mist).
+    const bool superResolutionThisFrame = m_dlssModeThisFrame && m_upscalerInputs.prepared && PresentationResolveActive();
+    const bool rayReconstructionThisFrame = m_rrModeThisFrame && m_rrInputsPreparedLastFrame;
+    const bool fogBeforeUpscale = m_fogBeforeUpscale && (superResolutionThisFrame || rayReconstructionThisFrame)
+#if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
+        && !m_sharcDiagnosticPresentedThisFrame
+#endif
+        ;
+    m_rrColorOverride = nullptr;
+
+    if(fogBeforeUpscale)
+    {
+        RenderTarget* fogColor = &m_sceneColor;
+
+        // RR's noisy colour is a UAV texture: a render-target copy takes the composites, and NGX reads that.
+        if(rayReconstructionThisFrame)
+        {
+            Texture& noisy = m_rrInputPreparationPass.GetColor();
+
+            if(!m_rrFogColor.GetResource())
+            {
+                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+
+                if(!m_rrFogColor.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
+                {
+                    m_rrFogColor.Shutdown();
+                }
+            }
+
+            fogColor = nullptr;
+
+            if(m_rrFogColor.GetResource())
+            {
+                noisy.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_rrFogColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+                commandList->CopyResource(m_rrFogColor.GetResource(), noisy.GetResource());
+                fogColor = &m_rrFogColor;
+                m_rrColorOverride = &m_rrFogColor;
+            }
+        }
+
+        if(fogColor)
+        {
+            const D3D12_VIEWPORT renderViewport{0.0f, 0.0f, static_cast<float>(m_sceneWidth), static_cast<float>(m_sceneHeight),
+                0.0f, 1.0f};
+            const D3D12_RECT renderScissor{0, 0, static_cast<LONG>(m_sceneWidth), static_cast<LONG>(m_sceneHeight)};
+            commandList->RSSetViewports(1, &renderViewport);
+            commandList->RSSetScissorRects(1, &renderScissor);
+            m_fogDitherFrame = m_fogDitherFrame % 1023u + 1u;
+
+            if(!recordDepthFog(*fogColor, m_gBuffer.GetDepth(), &renderViewProjection, m_fogDitherFrame))
+            {
+                m_abortedFrameForTesting = AbortTrackedRecording();
+                return false;
+            }
+        }
+    }
+
+    // Whether the composites ran before reconstruction (decided after it: an RR frame whose evaluation failed presents the resolve
+    // of the scene colour, which has no fog, so it takes the fog after).
+    bool fogComposited = fogBeforeUpscale && !rayReconstructionThisFrame;
+
     // UPSCALING.2C: at a reduced render extent the diagnostic resolve first brings scene colour, selection mask and
     // depth to the output extent, and everything from tone mapping on runs there as in Native. Debug views that read
     // render-extent textures are not shown then. Native records none of this and keeps its viewport.
@@ -15878,6 +16340,23 @@ bool Renderer::RecordRenderFrame(
     DepthBuffer* presentedDepth = &m_gBuffer.GetDepth();
     Texture* presentedDebugTexture = debugTexture;
     RenderTarget* presentedDebugRenderTarget = debugRenderTarget;
+    // UPSCALING.3C.4 / C-11: the unjittered output-extent depth (and selection mask) of the overlay prepass, on every jittered
+    // Editor frame and on every packaged frame that DLSS reconstructs (Super Resolution or Ray Reconstruction). The resolve's
+    // depth is the jittered render-extent depth, so the passes after reconstruction that read depth at the output extent
+    // (aerial perspective, haze, mist) would follow blocky, jittered render-extent silhouettes instead of the reconstructed
+    // ones, which shows on foliage as speckled leaves.
+    // Haze depth step 1: a packaged frame runs it only when one of those readers draws this frame (their own gates below and
+    // EditorMistPass's mistActive / hazeActive); otherwise the resolve supplies depth and mask as before C-11 (nothing reads
+    // the depth then). The packaged prepass writes depth only (no selection in packaged games).
+    const bool skyReadsDepth = m_skyEnvironmentThisFrame && options.physicalSky &&
+        (options.physicalSky->atmosphericScattering || (m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting));
+    const bool fogReadsDepth = options.airMist &&
+        ((options.airMist->haze && options.airMist->hazeAttenuationDistance > 0.0f) ||
+        (options.airMist->mistVisible && (!m_packagedRuntime || m_airField.IsInitialized())));
+    // S-17: with the fog before reconstruction, only the unlit haze / mist (after tone mapping) still reads it.
+    const bool readsAfterReconstruction = fogBeforeUpscale ? fogReadsDepth && !litMist : skyReadsDepth || fogReadsDepth;
+    const bool outputDepthPrepass = m_cameraJitterStatus.active &&
+        (!m_packagedRuntime || ((m_dlssModeThisFrame || m_rrModeThisFrame) && readsAfterReconstruction));
 
     // RR.1C: Ray Reconstruction presents through the output-extent targets at DLAA too.
     if(!m_rrModeThisFrame)
@@ -15894,11 +16373,11 @@ bool Renderer::RecordRenderFrame(
         commandList->RSSetViewports(1, &outputViewport);
         commandList->RSSetScissorRects(1, &outputScissor);
 
-        // UPSCALING.3D: when the Editor overlay prepass supplies depth and mask (every jittered Editor frame, so every
-        // Editor DLSS frame), DLSS is evaluated first and the resolve, whose colour DLSS would overwrite and whose
-        // depth and mask nothing would read, runs only if DLSS did not evaluate. Otherwise (the packaged runtime) the
-        // resolve runs first for its depth and mask and DLSS replaces its colour. Either way the output is written.
-        const bool overlayPrepass = !m_packagedRuntime && m_cameraJitterStatus.active;
+        // UPSCALING.3D: when the overlay prepass supplies depth and mask (every jittered Editor frame and every packaged DLSS
+        // frame, outputDepthPrepass), DLSS is evaluated first and the resolve, whose colour DLSS would overwrite and whose
+        // depth and mask nothing would read, runs only if DLSS did not evaluate. Otherwise the resolve runs first for its
+        // depth and mask and DLSS replaces its colour. Either way the output is written.
+        const bool overlayPrepass = outputDepthPrepass;
         const auto recordResolve = [&]()
         {
             RestoreDlssGraphicsState(commandList);
@@ -15950,6 +16429,8 @@ bool Renderer::RecordRenderFrame(
         }
 
         m_presentationResolveSkippedLastFrame = dlssFirst && dlssEvaluated;
+        // S-17: an RR frame's fog went into NGX's colour only.
+        fogComposited = fogComposited || (fogBeforeUpscale && m_rrModeThisFrame && dlssEvaluated && m_rrColorOverride);
 
         // RR.1A harness: discard this recording right after an NGX evaluation was recorded in it (as a recording failure).
         if(m_abortFrameAfterDlssEvaluationForTesting && dlssEvaluated &&
@@ -15982,8 +16463,9 @@ bool Renderer::RecordRenderFrame(
         presentedDebugRenderTarget = nullptr;
     }
 
-    // UPSCALING.3C.4: a jittered Editor frame gets unjittered overlay depth and selection mask at the output extent.
-    if(!m_packagedRuntime && m_cameraJitterStatus.active)
+    // UPSCALING.3C.4: a jittered Editor frame (and a packaged DLSS frame) gets unjittered overlay depth and selection mask at
+    // the output extent.
+    if(outputDepthPrepass)
     {
         CameraConstants overlayCamera = cameraConstants;
         overlayCamera.viewProjection = overlayCamera.unjitteredViewProjection;
@@ -15994,7 +16476,8 @@ bool Renderer::RecordRenderFrame(
         MarkDredStage(commandList, L"Frame: Editor overlay prepass");
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::EditorOverlayPrepass);
         const bool prepassed = overlayCameraAddress != 0 &&
-            RecordEditorOverlayPrepass(commandList, scene, options, overlayCameraAddress);
+            RecordEditorOverlayPrepass(commandList, scene, options, overlayCameraAddress,
+                cameraConstants.unjitteredViewProjection, m_packagedRuntime);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::EditorOverlayPrepass);
 
         if(!prepassed)
@@ -16007,86 +16490,20 @@ bool Renderer::RecordRenderFrame(
         presentedDepth = &m_overlayDepth;
     }
 
-    // Physical sky S3 (§4.7): the aerial perspective, over geometry at output resolution, before haze and mist (which then scatter
-    // over it), in every mode and in packaged builds.
-    if(m_skyEnvironmentThisFrame && options.physicalSky && options.physicalSky->atmosphericScattering)
+    // The depth readers' composites after reconstruction (at the output extent), unless they ran before it (S-17).
+    if(!fogComposited && !recordDepthFog(*presentedColor, *presentedDepth, nullptr, 0u))
     {
-        MarkDredStage(commandList, L"Frame: aerial perspective");
-        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PhysicalSkyAerialVolume);
-        const auto betweenParts = [&](bool volumeDone)
-        {
-            if(volumeDone)
-            {
-                m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PhysicalSkyAerialVolume);
-                m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex,
-                    GpuTimestampProfiler::Region::PhysicalSkyAerialPerspective);
-            }
-            else
-            {
-                m_gpuTimestampProfiler.EndRegion(commandList, frameIndex,
-                    GpuTimestampProfiler::Region::PhysicalSkyAerialPerspective);
-            }
-        };
-        m_skyAtmosphere.RecordAerialPerspective(commandList, m_resourceDescriptorHeap, m_uploadBuffer, *presentedColor,
-            *presentedDepth, currentViewProjection, frameView.position,
-            SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), betweenParts);
+        m_abortedFrameForTesting = AbortTrackedRecording();
+        return false;
     }
 
-    // Physical sky S5 (§14.3): the camera clouds over the frame (after the aerial perspective, before haze and mist), in every mode.
-    // Their passes are timed by SkyAtmosphere's own queries (ENGINE_DIAG_SKY_PASS_TIMING): the GPU profiler's regions are full.
-    if(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting)
-    {
-        m_skyAtmosphere.RecordClouds(commandList, m_resourceDescriptorHeap, m_uploadBuffer, *presentedColor, *presentedDepth,
-            currentViewProjection, frameView.position,
-            SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), m_skyTimeSeconds);
-    }
-
-    // AIR.4F F4.3: lit mist scatters the scene's light, so it is scene radiance: composited into the HDR scene colour before tone mapping
-    // (and after exposure metering, which therefore does not see it). It reads the sun, the Light table and the TLAS as this frame's
-    // deferred lighting and sun shadow do. Unlit mist keeps its place after tone mapping, below.
-    // R1.2b: packaged frames draw the haze too (lit or unlit), never the AIR mist or a froxel path.
-    // AIR async compute: the mist and the AIR views below are AIR's readers. When AIR went to the compute queue this frame, the
-    // recording continues from here on a second direct list that waits for AIR's compute work (RecordAirWork, SplitForAirReaders).
+    // AIR async compute: the unlit mist and the AIR views below are AIR's readers too (no change when the split happened above).
     commandList = SplitForAirReaders(commandList, frameIndex);
 
     if(commandList == nullptr)
     {
         m_abortedFrameForTesting = AbortTrackedRecording();
         return false;
-    }
-
-    const bool litMist = options.airMist && options.airMist->lighting;
-    m_lastAirMistRequestForTesting = options.airMist;
-    // AIR.4E.5c.2: this frame's render extent, for the Internal resolution basis.
-    std::optional<AirMistRenderRequest> mistRequest = options.airMist;
-
-    if(mistRequest)
-    {
-        mistRequest->internalWidth = m_sceneWidth;
-        mistRequest->internalHeight = m_sceneHeight;
-
-        // R1.2b: a backstop besides the packaged frame's own restriction (no experimental froxel path). R1.5b: and the AIR mist only once
-        // packaged AIR was initialized (its pipelines and noise exist only then).
-        if(m_packagedRuntime)
-        {
-            RestrictToPackagedVolumetrics(*mistRequest);
-            mistRequest->mistVisible = mistRequest->mistVisible && m_airField.IsInitialized();
-        }
-    }
-
-    if(litMist)
-    {
-        AirMistLighting mistLighting;
-        mistLighting.sunDirection = light.direction;
-        mistLighting.sunRadiance = light.color * light.intensity;
-        mistLighting.lightTable = sceneLightConstantsAddress;
-        mistLighting.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
-        mistLighting.environmentIrradiance = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
-        MarkDredStage(commandList, L"Frame: lit mist");
-        m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, *presentedColor, *presentedDepth,
-            currentViewProjection, frameView.position, m_airField.GetBinding(), m_airField.GetMistBinding(), *mistRequest,
-            m_airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(),
-            nullptr, 0, &mistLighting);
     }
 
     // Final composition precedes collider lines and the distinct Editor/packaged presentation paths.
@@ -16693,6 +17110,8 @@ void Renderer::Shutdown()
 
     Log::Info("Renderer shutdown: releasing ray tracing scene resources.");
     m_rayTracingScene.Shutdown();
+    m_opacityMicromaps.Shutdown();
+    m_opacityMicromapsInitialized = false;
     m_blasMemoryPool.Shutdown();
     // The final drain is the full-idle point at which texture heaps may go back to the OS.
     TextureMemoryAllocator::Trim();
@@ -16734,7 +17153,11 @@ void Renderer::Shutdown()
     m_gBuffer.Shutdown();
 
     m_deferredLightingPass.Shutdown();
-    m_parallaxGeometryPipeline.Shutdown();
+    for(Pipeline& pipeline : m_geometryVariantPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
     m_geometryCulling.Shutdown();
     m_geometryCullingAttempted = false;
     m_toneMapPass.Shutdown();
@@ -16935,6 +17358,7 @@ void Renderer::Shutdown()
     m_presentationResolvePass.Shutdown();
     m_overlayDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
+    m_rrFogColor.Shutdown();
 
     m_brdfIntegrationLUT.Shutdown();
     m_ggxAverageAlbedoLUT.Shutdown();
@@ -18351,6 +18775,8 @@ void Renderer::ShutdownMaterialTables()
 
     for(auto& upload : m_materialUpload) upload.Shutdown();
     m_materialPublication = {};
+    // Masked materials: a new table restarts its revisions, so the masked set (and M5's micromap inputs) is read again.
+    m_maskedMaterialsPublicationRevision = UINT64_MAX;
     m_materialDependencies.ClearAfterGPUDrain();
 
     for(auto& entry : m_preparedTextureUploads)
@@ -18681,7 +19107,8 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
     for(const auto& record : records)
     {
         const unsigned int descriptors[] = {record.textureIndex, record.normalTextureIndex, record.roughnessTextureIndex,
-            record.metallicTextureIndex, record.armTextureIndex, record.aoTextureIndex, record.heightTextureIndex};
+            record.metallicTextureIndex, record.armTextureIndex, record.aoTextureIndex, record.heightTextureIndex,
+            record.opacityTextureIndex};
 
         for(auto descriptor : descriptors)
         {

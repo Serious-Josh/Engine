@@ -104,33 +104,18 @@ namespace
     }
 
     // NVIDIA SHARC v1.8.3: its variant tree (SharcNv/, compiled with -enable-16bit-types). The training slot holds the
-    // update library (with cache resampling, or without it for the depth-matched diagnostic); the four render slots share
-    // one library and the two raw-distance slots another.
-    const char* NvidiaRadianceCacheLibraryPath(PathTraceLibraryVariant variant, PathTraceRadianceCacheLibrary library,
+    // update shader (with cache resampling, or without it for the depth-matched diagnostic). R-48: training is a compute
+    // shader (cs_6_6, inline RayQuery) in every library variant; it has no SM69/SER twins, so the variant is unused.
+    const char* NvidiaRadianceCacheLibraryPath(PathTraceLibraryVariant, PathTraceRadianceCacheLibrary library,
         bool depthMatched)
     {
-        static constexpr const char* training[] = {"SharcNv/PathTraceSharcNvTraining.hlsl",
-            "SharcNv/PathTraceSharcNvTrainingSM69.hlsl", "SharcNv/PathTraceSharcNvTrainingSERSM69.hlsl"};
-        static constexpr const char* trainingDepthMatched[] = {"SharcNv/PathTraceSharcNvTrainingDepthMatched.hlsl",
-            "SharcNv/PathTraceSharcNvTrainingDepthMatchedSM69.hlsl", "SharcNv/PathTraceSharcNvTrainingDepthMatchedSERSM69.hlsl"};
-        size_t column = 0;
-
-        if(variant == PathTraceLibraryVariant::SM69)
+        if(library != PathTraceRadianceCacheLibrary::Training)
         {
-            column = 1;
-        }
-        else if(variant == PathTraceLibraryVariant::SM69SER)
-        {
-            column = 2;
-        }
-
-        switch(library)
-        {
-        case PathTraceRadianceCacheLibrary::Training:
-            return depthMatched ? trainingDepthMatched[column] : training[column];
-        default:
             return nullptr;
         }
+
+        return depthMatched ? "SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl" :
+            "SharcNv/PathTraceSharcNvTrainingCompute.hlsl";
     }
 
     const char* RadianceCacheLibraryPath(PathTraceLibraryVariant variant, PathTraceRadianceCacheLibrary library,
@@ -182,7 +167,10 @@ namespace
         }
 
         pipelineDescription.missShaders = {L"PathTraceMiss", L"PathTraceVisibilityMiss"};
-        pipelineDescription.hitGroups = {{L"PathTraceHitGroup", L"PathTraceClosestHit", L""}};
+        // Masked materials: radiance rays use hit group 0, visibility rays hit group 1 (PathTraceReference.hlsl
+        // PathTraceVisible), so each any-hit shader receives its own payload type.
+        pipelineDescription.hitGroups = {{L"PathTraceHitGroup", L"PathTraceClosestHit", L"PathTraceAnyHit"},
+                                         {L"PathTraceVisibilityHitGroup", L"", L"PathTraceVisibilityAnyHit"}};
 
         pipelineDescription.rootParameters = {{RootParameterType::ShaderResource, 0},
                                               {RootParameterType::DescriptorTable, 0, 0, D3D12_SHADER_VISIBILITY_ALL,
@@ -217,6 +205,8 @@ namespace
         return description;
     }
 
+    bool ComputeRetraceContractHolds(const RayTracingPipelineDescription& description);
+
     // SHARC.4D: the Raster Primary pipeline with a learning library and the cache binding (b3) appended.
     RayTracingPipelineDescription BuildRadianceCachePipelineDescription(PathTraceLibraryVariant variant,
         PathTraceRadianceCacheLibrary library,
@@ -232,6 +222,34 @@ namespace
         }
 
         description.rootParameters.push_back({RootParameterType::ConstantBuffer, 3});
+
+        // R-48: the compute update shader keeps this root signature (the same bindings) and reproduces the radiance and
+        // visibility hit groups inline. If they no longer match its inline rays, it has no shader path, so training fails
+        // visibly (the cache is off) instead of depositing different radiance.
+        if(ShaderCompiler::IsSharcTrainingCompute(description.shaderPath))
+        {
+            if(!ComputeRetraceContractHolds(description))
+            {
+                static bool reported = false;
+
+                if(!reported)
+                {
+                    reported = true;
+                    Log::Error("SHARC training's hit groups no longer match its compute shader's inline rays "
+                        "(PathTraceTraceRadianceInline); SHARC training is unavailable.");
+                }
+
+                description.shaderPath.clear();
+            }
+
+            description.computeShader = true;
+            description.rayGenerationShader = ShaderCompiler::SharcTrainingComputeEntryPoint;
+            description.missShaders.clear();
+            description.hitGroups.clear();
+            description.maxPayloadSize = 0;
+            description.maxAttributeSize = 0;
+        }
+
         return description;
     }
 
@@ -255,12 +273,16 @@ namespace
     }
 
     // RayQuery 2M E3: the compute direct pass traces its one radiance ray (the two-bounce PSR chain retrace) as these DXR
-    // pipelines do only while they have one hit group running PathTraceClosestHit without an any-hit shader and the
-    // radiance miss PathTraceMiss (PathTraceTraceRadianceInline). A description that breaks this has no compute pass.
+    // pipelines do only while radiance rays use one hit group running PathTraceClosestHit with the any-hit PathTraceAnyHit
+    // (the inline loop runs the same alpha test, MaterialAlphaTest.hlsli) and the radiance miss PathTraceMiss
+    // (PathTraceTraceRadianceInline). Hit group 1 serves visibility rays only. A description that breaks this has no
+    // compute pass.
     bool ComputeRetraceContractHolds(const RayTracingPipelineDescription& description)
     {
-        return description.hitGroups.size() == 1 && description.hitGroups[0].closestHitShader == L"PathTraceClosestHit" &&
-            description.hitGroups[0].anyHitShader.empty() && !description.missShaders.empty() &&
+        return description.hitGroups.size() == 2 && description.hitGroups[0].closestHitShader == L"PathTraceClosestHit" &&
+            description.hitGroups[0].anyHitShader == L"PathTraceAnyHit" &&
+            description.hitGroups[1].closestHitShader.empty() &&
+            description.hitGroups[1].anyHitShader == L"PathTraceVisibilityAnyHit" && !description.missShaders.empty() &&
             description.missShaders[0] == L"PathTraceMiss";
     }
 
@@ -1884,7 +1906,7 @@ void PathTraceReferencePass::ExecuteRadianceCacheTraining(
         return;
     }
 
-    // The Raster Primary root signature: the image tables are bound but the training ray generation writes none of them.
+    // The Raster Primary root signature: the image tables are bound but the training shader writes none of them.
     RayTracingPipeline* trainingSelection = &training.pipeline;
 
     // M4.2C: on a sampled-training frame, the update library's sampled permutation where one was built.
@@ -1904,7 +1926,9 @@ void PathTraceReferencePass::ExecuteRadianceCacheTraining(
     commandList->SetComputeRootConstantBufferView(4, constantsAddress);
     commandList->SetComputeRootConstantBufferView(5, sceneLightConstantsAddress);
     commandList->SetComputeRootConstantBufferView(6, trainingConstants);
-    trainingPipeline.Dispatch(commandList, threads, 1);
+
+    // R-48: the compute update shader runs one thread per training tile in 1D groups (PathTraceSharcNvTrainingCS).
+    commandList->Dispatch((threads + SharcTrainingComputeGroupSize - 1u) / SharcTrainingComputeGroupSize, 1u, 1u);
 }
 
 bool PathTraceReferencePass::EnsureRadianceCacheLearning(

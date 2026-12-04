@@ -53,11 +53,15 @@ namespace
             }
 
             const auto format = image.GetMetadata().format;
-            if(format != DXGI_FORMAT_BC1_UNORM && format != DXGI_FORMAT_BC1_UNORM_SRGB &&
-               format != DXGI_FORMAT_BC4_UNORM && format != DXGI_FORMAT_BC5_UNORM)
+            const bool supported = format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC1_UNORM_SRGB ||
+                format == DXGI_FORMAT_BC3_UNORM || format == DXGI_FORMAT_BC3_UNORM_SRGB ||
+                format == DXGI_FORMAT_BC4_UNORM || format == DXGI_FORMAT_BC5_UNORM ||
+                format == DXGI_FORMAT_BC7_UNORM || format == DXGI_FORMAT_BC7_UNORM_SRGB;
+
+            if(!supported)
             {
                 throw std::runtime_error("Unsupported DDS format " + std::to_string(static_cast<unsigned int>(format)) +
-                    ". Supported formats: BC1 UNORM/sRGB, BC4 UNORM, BC5 UNORM.");
+                    ". Supported formats: BC1, BC3 and BC7 UNORM/sRGB, BC4 UNORM, BC5 UNORM.");
             }
 
             return true;
@@ -91,7 +95,7 @@ bool ProjectTextureImportService::Import(
     {
         if(SupportedAssetImportFormats::Lookup(source) != AssetType::Texture)
         {
-            error = "Unsupported texture import format. Use .dds or .hdr.";
+            error = "Unsupported texture import format. Use .png, .jpg, .tga, .bmp, .psd, .gif, .dds or .hdr.";
             return false;
         }
 

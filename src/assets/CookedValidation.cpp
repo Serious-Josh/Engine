@@ -130,7 +130,9 @@ Metadata BuildMetadata(const SceneDocument& document, std::span<const MeshInput>
         auto found = resolved.find(id->ToString());
         if (found == resolved.end())
         {
-            auto metadata = CookedMesh::DecodeMetadata(input->second->payload, {});
+            auto metadata = input->second->metadata
+                ? CookedMesh::MetadataResult{CookedMesh::Status::Success, {}, input->second->metadata}
+                : CookedMesh::DecodeMetadata(input->second->payload, {});
             Require(metadata.status == CookedMesh::Status::Success,
                     "Incompatible or invalid prepared cooked mesh.");
             found = resolved

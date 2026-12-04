@@ -1,6 +1,7 @@
 #include "assets/CookedSurface.h"
 #include "Debug/StreamingTelemetry.h"
 #include "assets/ProjectTexturePreparationService.h"
+#include "assets/TextureImportSettings.h"
 
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
 #include <DirectXTex.h>
@@ -85,11 +86,15 @@ namespace
         {
         case DXGI_FORMAT_BC1_UNORM:
         case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
         case DXGI_FORMAT_BC4_UNORM:
         case DXGI_FORMAT_BC5_UNORM:
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
             break;
         default:
-            throw std::runtime_error("Unsupported DDS preparation format; expected BC1, BC4, or BC5 UNORM.");
+            throw std::runtime_error("Unsupported DDS preparation format; expected BC1, BC3, BC4, BC5, or BC7.");
         }
 
         size_t mipBytes = 0;
@@ -128,7 +133,10 @@ namespace
 
     // Conservative admission estimate, including source bytes, decoder copies,
     // generated mips and prepared-vector growth. Decoder allocator overhead is additional.
-    size_t PreparationBytes(const std::filesystem::path& path, size_t sourceLimit, size_t limit)
+    // An opacity texture (masked materials) decodes even a DDS source to RGBA8 and builds its own mip chain, so it is
+    // charged like a decoded image.
+    size_t PreparationBytes(const std::filesystem::path& path, size_t sourceLimit, size_t limit,
+        ProjectTextureInterpretation interpretation = ProjectTextureInterpretation::LinearData)
     {
         const auto source = std::filesystem::file_size(path);
 
@@ -143,9 +151,30 @@ namespace
             return static_cast<char>(std::tolower(c));
         });
 
-        if(extension == ".dds")
+        if(extension == ".dds" && interpretation != ProjectTextureInterpretation::Opacity)
         {
             return DDSPreparationBytes(path, static_cast<size_t>(source), limit);
+        }
+
+        if(extension == ".dds")
+        {
+            DirectX::TexMetadata metadata{};
+
+            if(FAILED(DirectX::GetMetadataFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, metadata)) ||
+               metadata.width == 0 || metadata.height == 0 || metadata.width > 16384 || metadata.height > 16384)
+            {
+                throw std::runtime_error("Unsupported DDS header for an opacity texture.");
+            }
+
+            const std::uint64_t required = source * 2 + static_cast<std::uint64_t>(metadata.width) * metadata.height * 32;
+
+            if(required > limit)
+            {
+                throw std::runtime_error("Opacity texture preparation requires " + std::to_string(required) +
+                    " reserved bytes; configured limit is " + std::to_string(limit) + " bytes.");
+            }
+
+            return static_cast<size_t>(required);
         }
 
         int w = 0;
@@ -347,9 +376,9 @@ struct ProjectTexturePreparationService::State
                     const auto& identity = job->identity;
                     const auto id = *AssetID::Parse(identity.assetID);
                     const auto* entry = identity.archive->ArchiveEntry(id);
-                    if(!entry || entry->storedBytes > limits.archiveBytes || entry->storedBytes > limits.preparationBytes / 2)
+                    if(!entry || entry->uncompressedBytes > limits.archiveBytes || entry->uncompressedBytes > limits.preparationBytes / 2)
                         throw std::runtime_error("Archive texture exceeds worker reservation.");
-                    reservation = static_cast<size_t>(entry->storedBytes) * 2;
+                    reservation = static_cast<size_t>(entry->uncompressedBytes) * 2;
                     const auto previous = bytes->fetch_add(reservation);
                     if(previous > limits.retainedBytes - reservation)
                     { bytes->fetch_sub(reservation); reservation = 0; throw std::runtime_error("Deferred: retained texture memory exhausted."); }
@@ -358,7 +387,7 @@ struct ProjectTexturePreparationService::State
                     ++decodes;
                     const auto retained = reservation; auto accounting = bytes; reservation = 0;
                     prepared = std::shared_ptr<const PreparedProjectTexture>(image.release(),[accounting,retained](const PreparedProjectTexture* p){ delete p; accounting->fetch_sub(retained); });
-                    evidence = std::make_shared<TextureSourceEvidence>(); evidence->identity = identity; evidence->bytes = entry->storedBytes;
+                    evidence = std::make_shared<TextureSourceEvidence>(); evidence->identity = identity; evidence->bytes = entry->uncompressedBytes;
                     completedIdentity = identity;
                 }
                 else
@@ -392,7 +421,8 @@ struct ProjectTexturePreparationService::State
 #endif
                 if(!prepared)
                 {
-                    reservation = PreparationBytes(identity.path, limits.sourceBytes, limits.preparationBytes);
+                    reservation = PreparationBytes(identity.path, limits.sourceBytes, limits.preparationBytes,
+                        identity.interpretation);
                     const auto previous = bytes->fetch_add(reservation);
                     if(previous > limits.retainedBytes - reservation)
                     {
@@ -402,7 +432,10 @@ struct ProjectTexturePreparationService::State
                     }
                     auto image = std::make_unique<PreparedProjectTexture>();
                     ++decodes;
-                    if(!PrepareProjectTexture(job->identity.path, job->identity.interpretation, *image, &error))
+                    ProjectTextureImportContext import;
+                    import.projectRoot = identity.project;
+                    import.sourceDigest = identity.digest;
+                    if(!PrepareProjectTexture(job->identity.path, job->identity.interpretation, import, *image, &error))
                         throw std::runtime_error(error);
                     if(image->pixels.capacity() > reservation)
                         throw std::runtime_error("Prepared data exceeds reservation.");
@@ -643,7 +676,7 @@ bool ProjectTexturePreparationService::Request(const ProjectPaths& paths, const 
 
         if(!record || record->type != AssetType::Texture || resolved.status != AssetAvailability::Available ||
             options.policyRevision != 1 || generation != state.generation || !state.accepting ||
-            interpretation < ProjectTextureInterpretation::SRGBColor || interpretation > ProjectTextureInterpretation::NormalMap)
+            interpretation < ProjectTextureInterpretation::SRGBColor || interpretation > ProjectTextureInterpretation::ScalarData)
         {
             throw std::runtime_error("Invalid texture request, policy, subscriber generation or project source.");
         }
@@ -656,6 +689,7 @@ bool ProjectTexturePreparationService::Request(const ProjectPaths& paths, const 
                 " bytes; configured source limit is " + std::to_string(state.limits.sourceBytes) + " bytes.");
         }
 
+        options.importKey = TextureImport::KeyFor(resolved.resolvedPath, interpretation);
         Identity identity{std::filesystem::canonical(paths.GetRoot()), resolved.resolvedPath,
             asset.ToString(), {}, interpretation, options};
         return RequestIdentity(std::move(identity),generation,ticket,error);
@@ -731,7 +765,7 @@ bool ProjectTexturePreparationService::RequestArchive(std::shared_ptr<const Cook
     {
         const auto* entry = archive ? archive->ArchiveEntry(id) : nullptr;
         if(!m_state->accepting || generation!=Generation() || !entry || entry->type!=EngineAssetPak::Type::Texture || entry->payloadVersion!=CookedSurface::Version ||
-            entry->storedBytes>m_state->limits.archiveBytes || interpretation<ProjectTextureInterpretation::SRGBColor || interpretation>ProjectTextureInterpretation::NormalMap)
+            entry->uncompressedBytes>m_state->limits.archiveBytes || interpretation<ProjectTextureInterpretation::SRGBColor || interpretation>ProjectTextureInterpretation::ScalarData)
             throw std::runtime_error("Missing/unsupported archive texture or stale request generation.");
         Identity identity; identity.assetID=id.ToString(); identity.digest=CookedSurface::Identity(*archive,id);
         identity.interpretation=interpretation; identity.contentGeneration=entry->generation; identity.archive=std::move(archive);

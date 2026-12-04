@@ -33,6 +33,31 @@ namespace
         return std::getenv(name);
     }
 
+    // M6 (masked materials, decision 7): the ReSTIRPT/ tree (the bounce, GI and SHARC rays; the primary is raster and x1's
+    // direct light comes from the ReSTIR DI pass) compiles with PATH_TRACE_OMM_GI_TWO_STATE: every ray it traces forces
+    // opacity micromaps to two states (NVAPI ray flag), so unknown micro-triangles skip the alpha test. On by default
+    // (measured 0.6-2.2 ms faster on the masked scenes at 3440x1440, final images within run-to-run noise);
+    // ENGINE_OMM_GI_TWO_STATE=0 keeps the exact test on those rays.
+    bool UsesOmmTwoStateGi(const std::filesystem::path& shaderPath)
+    {
+        const char* value = DevelopmentSwitch("ENGINE_OMM_GI_TWO_STATE");
+
+        if(value != nullptr && std::string(value) == "0")
+        {
+            return false;
+        }
+
+        for(const std::filesystem::path& component : shaderPath)
+        {
+            if(component == "ReSTIRPT")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     // The adaptive light sampler (default since the user decision of 2026-11-23): the ReSTIRPT/ tree compiles with
     // RESTIR_PT_LIST_PROTOTYPE (per-receiver light-grid list proposals in the ReGIR kernel) unless
     // ENGINE_RESTIR_PT_LIST_PROTOTYPE=0.
@@ -517,6 +542,15 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RESTIR_PT_NO_SMALL_LIGHTS=1");
     }
 
+    if(UsesOmmTwoStateGi(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"PATH_TRACE_OMM_GI_TWO_STATE=1");
+        // DXC reads bit 10 as DXR 1.2's RAY_FLAG_FORCE_OMM_2_STATE and asks for the SM 6.9 RayQuery opt-in; here it is
+        // NVAPI's NVAPI_RAY_FLAG_FORCE_OMM_2_STATE_EX (the same bit), honoured through NVAPI's OMM support at SM 6.6.
+        arguments.push_back(L"-Wno-hlsl-rayquery-flags");
+    }
+
     if(UsesListPrototype(description.path))
     {
         arguments.push_back(L"-D");
@@ -791,7 +825,7 @@ bool ShaderCompiler::CompileLibrary(
     if(description.profile == ShaderLibraryProfile::Compute66)
     {
         arguments.push_back(L"-E");
-        arguments.push_back(ComputeLibraryEntryPoint);
+        arguments.push_back(GetComputeLibraryEntryPoint(description.path));
     }
 
     // NVIDIA SHARC stores fp16 data (SharcTypes.h): only its own variant tree compiles with native 16-bit types.
@@ -824,6 +858,15 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RESTIR_PT_NO_SMALL_LIGHTS=1");
+    }
+
+    if(UsesOmmTwoStateGi(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"PATH_TRACE_OMM_GI_TWO_STATE=1");
+        // DXC reads bit 10 as DXR 1.2's RAY_FLAG_FORCE_OMM_2_STATE and asks for the SM 6.9 RayQuery opt-in; here it is
+        // NVAPI's NVAPI_RAY_FLAG_FORCE_OMM_2_STATE_EX (the same bit), honoured through NVAPI's OMM support at SM 6.6.
+        arguments.push_back(L"-Wno-hlsl-rayquery-flags");
     }
 
     if(UsesListPrototype(description.path))
@@ -1065,6 +1108,12 @@ ShaderLibraryProfile ShaderCompiler::GetLibraryProfile(const std::filesystem::pa
         return ShaderLibraryProfile::Compute66;
     }
 
+    // R-48: NVIDIA SHARC's compute update shaders.
+    if(IsSharcTrainingCompute(libraryPath))
+    {
+        return ShaderLibraryProfile::Compute66;
+    }
+
     if(fileName == "PathTraceReferenceSM69.hlsl" || fileName == "PathTraceReferenceSERSM69.hlsl" ||
         fileName == "PathTraceReferenceRawDiffuseHitDistanceSM69.hlsl" ||
         fileName == "PathTraceReferenceRawDiffuseHitDistanceSERSM69.hlsl")
@@ -1072,13 +1121,18 @@ ShaderLibraryProfile ShaderCompiler::GetLibraryProfile(const std::filesystem::pa
         return ShaderLibraryProfile::Library69;
     }
 
-    // NVIDIA SHARC's variant tree follows the same naming: SM69 and SERSM69 wrappers are lib_6_9.
-    if(UsesNative16BitTypes(libraryPath) && fileName.string().ends_with("SM69.hlsl"))
-    {
-        return ShaderLibraryProfile::Library69;
-    }
-
     return ShaderLibraryProfile::Library66;
+}
+
+bool ShaderCompiler::IsSharcTrainingCompute(const std::filesystem::path& libraryPath)
+{
+    const std::wstring stem = libraryPath.stem().wstring();
+    return UsesNative16BitTypes(libraryPath) && stem.starts_with(L"PathTraceSharcNvTraining") && stem.ends_with(L"Compute");
+}
+
+const wchar_t* ShaderCompiler::GetComputeLibraryEntryPoint(const std::filesystem::path& libraryPath)
+{
+    return IsSharcTrainingCompute(libraryPath) ? SharcTrainingComputeEntryPoint : ComputeLibraryEntryPoint;
 }
 
 ShaderCompiler::ProductionArgumentsScope::ProductionArgumentsScope() :

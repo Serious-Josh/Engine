@@ -2,6 +2,11 @@
 #include "assets/CookedSurface.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/TextureImportSettings.h"
+#include "Core/JobPoolOrdered.h"
+#include <iterator>
+#include <memory>
+#include <optional>
 #include <Windows.h>
 #include <bcrypt.h>
 #include <algorithm>
@@ -16,6 +21,33 @@ namespace
 {
     void Check(bool ok,const char* why) { if(!ok) throw std::runtime_error(why); }
     void Check(bool ok,const std::string& why) { if(!ok) throw std::runtime_error(why); }
+    // For cook messages: the asset's project-relative file, and sizes in MiB rounded up (a size just over a cap never reads
+    // as equal to it).
+    std::string SourceName(const AssetRecord& record) { const auto text=record.relativePath.generic_u8string(); return std::string(text.begin(),text.end()); }
+    std::string Mebibytes(std::uint64_t bytes) { return std::to_string((bytes+1024*1024-1)/(1024*1024))+" MiB"; }
+
+    // M-14: the serializer omits some fields at their default (masked materials: opacityCutoff 0.5, twoSided false), but a
+    // source written by another tool may store them. Such a key is accepted when the reader consumes it (a different value
+    // changes the material or is refused) and the stored value re-serializes to exactly the material without it. A key the
+    // reader ignores, or a value the cooker would drop, still fails.
+    bool StoredAtOmittedDefault(const nlohmann::json& serialized,const std::string& key,const nlohmann::json& value)
+    {
+        const auto read=[&](const nlohmann::json& stored)->std::optional<nlohmann::json>
+        {
+            auto document=serialized; document[key]=stored; MaterialAssetData material; std::string ignored;
+            if(!MaterialAssetSerializer::Deserialize(document,material,&ignored)) return std::nullopt;
+            return MaterialAssetSerializer::Serialize(material);
+        };
+        nlohmann::json different;
+        if(value.is_boolean()) different=!value.get<bool>();
+        else if(value.is_number()) different=value.get<double>()==0.0 ? 0.5 : value.get<double>()*0.5;
+        else if(value.is_string()) different=value.get<std::string>()+"~";
+        else return false;
+        const auto stored=read(value);
+        if(!stored || *stored!=serialized) return false;
+        const auto changed=read(different);
+        return !changed || *changed!=serialized;
+    }
     struct SourcePin
     {
         HANDLE handle=INVALID_HANDLE_VALUE;
@@ -52,10 +84,27 @@ namespace
     std::string Hex(const EngineAssetPak::Digest& hash)
     { std::string s; constexpr char digits[]="0123456789abcdef"; for(auto b:hash) { const auto n=std::to_integer<unsigned char>(b); s+=digits[n>>4]; s+=digits[n&15]; } return s; }
 }
-std::array<std::optional<std::string>,7> References(const MaterialAssetData& m)
-{ return {m.baseColorTexture,m.normalTexture,m.roughnessTexture,m.metallicTexture,m.armTexture,m.aoTexture,m.heightTexture}; }
+std::array<std::optional<std::string>,TextureSlotCount> References(const MaterialAssetData& m)
+{
+    return {m.baseColorTexture,m.normalTexture,m.roughnessTexture,m.metallicTexture,m.armTexture,m.aoTexture,m.heightTexture,
+        MaterialOpacityTexture(m)};
+}
 ProjectTextureInterpretation Interpretation(size_t slot)
-{ return slot==0?ProjectTextureInterpretation::SRGBColor:slot==1?ProjectTextureInterpretation::NormalMap:ProjectTextureInterpretation::LinearData; }
+{
+    if(slot==OpacityTextureSlot)
+    {
+        return ProjectTextureInterpretation::Opacity;
+    }
+
+    // M-13: roughness (2), metallic (3), AO (5) and height (6) are single-channel ScalarData; ARM (4) stays LinearData.
+    switch(slot)
+    {
+    case 0: return ProjectTextureInterpretation::SRGBColor;
+    case 1: return ProjectTextureInterpretation::NormalMap;
+    case 2: case 3: case 5: case 6: return ProjectTextureInterpretation::ScalarData;
+    default: return ProjectTextureInterpretation::LinearData;
+    }
+}
 EngineAssetPak::Digest Hash(std::span<const std::byte> bytes)
 {
     Check(bytes.size()<=ULONG_MAX,"Surface hash limit."); BCRYPT_ALG_HANDLE h{}; Check(BCryptOpenAlgorithmProvider(&h,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0,"SHA256 unavailable.");
@@ -73,8 +122,15 @@ std::vector<std::byte> EncodeMaterial(const Material& m)
     Check(m.generation && MaterialAssetSerializer::Deserialize(json,validated,&error),"Invalid cooked material parameters.");
     Write w{MaterialLimit,{}}; w.Header("ENGMAT01",m.id,m.generation); const auto text=json.dump(); w.U(text.size(),4); w.Raw({reinterpret_cast<const std::byte*>(text.data()),text.size()});
     const auto refs=References(m.parameters);
-    for(size_t i=0;i<7;++i)
+    for(size_t i=0;i<TextureSlotCount;++i)
     {
+        // The opacity slot is written only when present (it follows from the material JSON), keeping older blobs exact.
+        if(i==OpacityTextureSlot && !refs[i])
+        {
+            Check(!m.dependencies[i],"Opacity dependency without an opacity texture.");
+            continue;
+        }
+
         Check(bool(refs[i])==bool(m.dependencies[i]),"Missing cooked material dependency evidence."); w.U(m.dependencies[i]?1:0,4);
         if(m.dependencies[i]) { Check(AssetID::ParseReference(*refs[i]) && m.dependencies[i]->generation && m.dependencies[i]->sha256!=EngineAssetPak::Digest{},"Invalid cooked texture dependency."); w.U(m.dependencies[i]->generation,8); w.Raw(m.dependencies[i]->sha256); }
     }
@@ -93,8 +149,13 @@ Material DecodeMaterial(std::span<const std::byte> bytes)
         "A cooked material cannot be read by this Engine; the game was probably built by an older Engine. Rebuild the game (" +
         error + ").");
     const auto refs=References(m.parameters);
-    for(size_t i=0;i<7;++i)
+    for(size_t i=0;i<TextureSlotCount;++i)
     {
+        if(i==OpacityTextureSlot && !refs[i])
+        {
+            continue;
+        }
+
         auto present=r.U(4); Check(present<=1 && bool(present)==bool(refs[i]),"Invalid cooked dependency flag.");
         if(present) { Dependency d{r.U(8),{}}; auto b=r.Raw(32); std::copy(b.begin(),b.end(),d.sha256.begin()); Check(d.generation && d.sha256!=EngineAssetPak::Digest{} && AssetID::ParseReference(*refs[i]),"Invalid dependency identity/generation."); m.dependencies[i]=d; }
     }
@@ -102,7 +163,7 @@ Material DecodeMaterial(std::span<const std::byte> bytes)
 }
 std::vector<std::byte> EncodeTexture(const AssetID& id,std::uint64_t generation,std::span<const PreparedProjectTexture> variants)
 {
-    Check(generation && !variants.empty() && variants.size()<=3,"Invalid texture generation/variant count."); Write w{TextureLimit,{}}; w.Header("ENGTEX01",id,generation); w.U(variants.size(),4);
+    Check(generation && !variants.empty() && variants.size()<=5,"Invalid texture generation/variant count."); Write w{TextureLimit,{}}; w.Header("ENGTEX01",id,generation); w.U(variants.size(),4);
     int previous=-1;
     for(const auto& v:variants)
     {
@@ -116,10 +177,10 @@ std::vector<std::byte> EncodeTexture(const AssetID& id,std::uint64_t generation,
 PreparedProjectTexture DecodeTexture(std::span<const std::byte> bytes,const AssetID& expected,std::uint64_t generation,ProjectTextureInterpretation interpretation)
 {
     Check(bytes.size()<=TextureLimit,"Cooked texture byte limit."); Read r{bytes}; const auto [id,gen]=r.Header("ENGTEX01"); Check(id==expected && gen==generation,"Texture identity/generation mismatch.");
-    const auto count=r.U(4); Check(count && count<=3,"Invalid texture variant count."); std::optional<PreparedProjectTexture> selected; int previous=-1;
+    const auto count=r.U(4); Check(count && count<=5,"Invalid texture variant count."); std::optional<PreparedProjectTexture> selected; int previous=-1;
     for(size_t i=0;i<count;++i)
     {
-        PreparedProjectTexture v; const auto kind=r.U(4); Check(kind<=2 && static_cast<int>(kind)>previous,"Invalid texture interpretation/order."); previous=static_cast<int>(kind); v.interpretation=static_cast<ProjectTextureInterpretation>(kind);
+        PreparedProjectTexture v; const auto kind=r.U(4); Check(kind<=4 && static_cast<int>(kind)>previous,"Invalid texture interpretation/order."); previous=static_cast<int>(kind); v.interpretation=static_cast<ProjectTextureInterpretation>(kind);
         v.width=static_cast<unsigned>(r.U(4)); v.height=static_cast<unsigned>(r.U(4)); v.resourceFormat=static_cast<DXGI_FORMAT>(r.U(4)); v.srvFormat=static_cast<DXGI_FORMAT>(r.U(4));
         const auto mips=r.U(4),n=r.U(8); Check(mips && mips<=15 && n<=TextureLimit,"Invalid mip/pixel count.");
         size_t end=0;
@@ -129,7 +190,53 @@ PreparedProjectTexture DecodeTexture(std::span<const std::byte> bytes,const Asse
     }
     Check(r.cursor==bytes.size() && selected.has_value(),"Missing texture interpretation or trailing bytes."); return std::move(*selected);
 }
-std::vector<Asset> CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& paths,const ProjectAssetRegistry& registry,std::uint64_t generation)
+MaterialAssetData ReadSourceMaterial(std::string_view text,const std::string& sourceName)
+{
+    const auto json=nlohmann::json::parse(text);
+    MaterialAssetData m; std::string error; Check(MaterialAssetSerializer::Deserialize(json,m,&error),"Invalid source material.");
+
+    // A source field the cooker would silently drop fails the cook. A schema 2 source must match its re-serialization.
+    // OpenPBR's writer emits schema 2 only while schema 1 files still load (migrated), so a schema 1 source is held to
+    // the keys the schema 1 reader consumes instead; its re-serialization has none of them.
+    const auto schema=MaterialAssetSerializer::Serialize(m);
+    const bool schemaOne=json.at("schemaVersion").get<int>()==1;
+    const auto accepted=[&](const nlohmann::json& serialized,std::span<const std::string_view> schemaOneKeys,const std::string& key)
+    {
+        return schemaOne ? std::find(schemaOneKeys.begin(),schemaOneKeys.end(),key)!=schemaOneKeys.end() : serialized.contains(key);
+    };
+
+    for(auto field=json.begin();field!=json.end();++field)
+    {
+        if(!accepted(schema,MaterialAssetSerializer::SchemaOneDocumentKeys(),field.key()) &&
+            (schemaOne || !StoredAtOmittedDefault(schema,field.key(),field.value())))
+        {
+            throw std::runtime_error("Unsupported source material field '"+field.key()+"' in "+sourceName+".");
+        }
+    }
+
+    // A schema 2 texture slot stored as null (no texture) where the serializer omits it is accepted when the reader
+    // consumes that slot: a reference there reaches the re-serialization.
+    const auto consumedTextureSlot=[&](const std::string& key)
+    {
+        auto document=schema; document["textures"][key]="asset:00000000-0000-4000-8000-000000000001";
+        MaterialAssetData probe; std::string ignored;
+        return MaterialAssetSerializer::Deserialize(document,probe,&ignored) && MaterialAssetSerializer::Serialize(probe).at("textures").contains(key);
+    };
+
+    for(auto field=json.at("textures").begin();field!=json.at("textures").end();++field)
+    {
+        if(!accepted(schema.at("textures"),MaterialAssetSerializer::SchemaOneTextureKeys(),field.key()) &&
+            (schemaOne || !field.value().is_null() || !consumedTextureSlot(field.key())))
+        {
+            throw std::runtime_error("Unsupported source texture dependency '"+field.key()+"' in "+sourceName+".");
+        }
+    }
+
+    return m;
+}
+
+void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& paths,const ProjectAssetRegistry& registry,const AssetSink& sink,std::uint64_t generation,
+    const CookOptions& options)
 {
     Check(generation,"Invalid surface cook generation."); std::set<std::string> required;
     Check(scene.document.objects.size()<=CookedScene::Policy{}.maxObjects && ValidateSceneDocument(scene.document),"Invalid surface cook scene.");
@@ -143,69 +250,121 @@ std::vector<Asset> CookDependencies(const CookedScene::Metadata& scene,const Pro
     for(const auto& text:required)
     {
         const auto id=*AssetID::Parse(text); const auto* record=registry.Find(id); const auto resolved=ProjectAssetResolver::Resolve(paths,registry,id);
-        Check(record && record->type==AssetType::Material && resolved.status==AssetAvailability::Available,"Missing material source.");
+        Check(record && record->type==AssetType::Material && resolved.status==AssetAvailability::Available,
+            "Material "+(record ? SourceName(*record) : text)+" is missing or unreadable; restore it or remove it from the scene.");
         SourcePin pin(resolved.resolvedPath); Check(std::filesystem::file_size(resolved.resolvedPath)<=MaterialLimit,"Oversized material source.");
         std::ifstream stream(resolved.resolvedPath,std::ios::binary);
-        const auto json=nlohmann::json::parse(stream);
-        MaterialAssetData m; Check(MaterialAssetSerializer::Deserialize(json,m,&error),"Invalid source material.");
-
-        // A source field the cooker would silently drop fails the cook. A schema 2 source must match its re-serialization.
-        // OpenPBR's writer emits schema 2 only while schema 1 files still load (migrated), so a schema 1 source is held to
-        // the keys the schema 1 reader consumes instead; its re-serialization has none of them.
-        const auto schema=MaterialAssetSerializer::Serialize(m);
-        const bool schemaOne=json.at("schemaVersion").get<int>()==1;
-        const auto accepted=[&](const nlohmann::json& serialized,std::span<const std::string_view> schemaOneKeys,const std::string& key)
-        {
-            return schemaOne ? std::find(schemaOneKeys.begin(),schemaOneKeys.end(),key)!=schemaOneKeys.end() : serialized.contains(key);
-        };
-        const auto source=record->relativePath.generic_u8string();
-        const std::string sourceText(source.begin(),source.end());
-
-        for(auto field=json.begin();field!=json.end();++field)
-        {
-            if(!accepted(schema,MaterialAssetSerializer::SchemaOneDocumentKeys(),field.key()))
-            {
-                throw std::runtime_error("Unsupported source material field '"+field.key()+"' in "+sourceText+".");
-            }
-        }
-
-        for(auto field=json.at("textures").begin();field!=json.at("textures").end();++field)
-        {
-            if(!accepted(schema.at("textures"),MaterialAssetSerializer::SchemaOneTextureKeys(),field.key()))
-            {
-                throw std::runtime_error("Unsupported source texture dependency '"+field.key()+"' in "+sourceText+".");
-            }
-        }
+        const std::string source((std::istreambuf_iterator<char>(stream)),std::istreambuf_iterator<char>());
+        MaterialAssetData m=ReadSourceMaterial(source,SourceName(*record));
 
         auto refs=References(m);
-        for(size_t i=0;i<7;++i) if(refs[i]) { auto texture=AssetID::ParseReference(*refs[i]); Check(bool(texture),"Unsupported texture source reference."); textures[texture->ToString()].insert(Interpretation(i)); }
+        for(size_t i=0;i<TextureSlotCount;++i) if(refs[i]) { auto texture=AssetID::ParseReference(*refs[i]); Check(bool(texture),"Unsupported texture source reference."); textures[texture->ToString()].insert(Interpretation(i)); }
         materials.emplace(text,std::move(m));
     }
-    Check(textures.size()<=16384,"Texture cook count limit."); std::vector<Asset> result; size_t total=0; std::map<std::string,Dependency> dependencies;
+    Check(textures.size()<=16384,"A scene uses "+std::to_string(textures.size())+" textures and a cook holds at most 16384; split the scene.");
+    std::map<std::string,Dependency> dependencies;
+
+    // Registry and path checks on this thread; each texture's source stays pinned until the cook is done.
+    struct TextureItem
+    {
+        std::string text, name;
+        AssetID id;
+        std::filesystem::path path;
+        std::vector<ProjectTextureInterpretation> kinds;
+        std::uint64_t estimate = 0;
+        std::unique_ptr<SourcePin> pin;
+    };
+    std::vector<TextureItem> items;
+    items.reserve(textures.size());
+
     for(const auto& [text,kinds]:textures)
     {
         const auto id=*AssetID::Parse(text); const auto* record=registry.Find(id); const auto resolved=ProjectAssetResolver::Resolve(paths,registry,id);
-        Check(record && record->type==AssetType::Texture && resolved.status==AssetAvailability::Available,"Missing texture source.");
-        SourcePin pin(resolved.resolvedPath);
-        std::vector<PreparedProjectTexture> variants; size_t pixels=0;
-        ProjectTexturePreparationService::EstimateForCooking(resolved.resolvedPath);
-        for(auto kind:kinds)
+        const std::string name=record ? SourceName(*record) : text;
+        Check(record && record->type==AssetType::Texture && resolved.status==AssetAvailability::Available,
+            "Texture "+name+" is missing or unreadable; restore it or remove it from its materials.");
+        TextureItem item{text,name,id,resolved.resolvedPath,{kinds.begin(),kinds.end()}};
+        item.pin=std::make_unique<SourcePin>(resolved.resolvedPath);
+
+        try
         {
-            PreparedProjectTexture image; Check(PrepareProjectTexture(resolved.resolvedPath,kind,image,&error),"Unsupported texture source.");
-            Check(image.pixels.size()<=TextureLimit-pixels,"Combined texture variants exceed cooked byte admission.");
-            pixels+=image.pixels.size(); variants.push_back(std::move(image));
+            item.estimate=ProjectTexturePreparationService::EstimateForCooking(resolved.resolvedPath);
         }
-        auto bytes=EncodeTexture(id,generation,variants);
-        Check(bytes.size()<=512ull*1024*1024-total,"Cooked surface batch exceeds 512 MiB admission."); total+=bytes.size();
-        dependencies.emplace(text,Dependency{generation,Hash(bytes)}); result.push_back({id,EngineAssetPak::Type::Texture,generation,std::move(bytes)});
+        catch(const std::exception& exception)
+        {
+            throw std::runtime_error("Texture "+name+" ("+Mebibytes(std::filesystem::file_size(resolved.resolvedPath))+" source) cannot be packaged: "+
+                exception.what()+" Reduce its resolution or bit depth, then build again.");
+        }
+
+        items.push_back(std::move(item));
+    }
+
+    // One texture: its variants prepared (M-13: Best effort through the project's texture cache), then encoded. Pure: it
+    // reads only its item, so it may run as a pool job.
+    const std::filesystem::path projectRoot=paths.GetRoot();
+    const auto cook=[&](size_t index)
+    {
+        const TextureItem& item=items[index];
+        std::vector<PreparedProjectTexture> variants; size_t pixels=0; std::string why;
+
+        for(auto kind:item.kinds)
+        {
+            ProjectTextureImportContext import;
+            import.projectRoot = projectRoot;
+            import.effort = TextureEncodeEffort::Best;
+            PreparedProjectTexture image;
+            Check(PrepareProjectTexture(item.path,kind,import,image,&why),"Texture "+item.name+" cannot be packaged: "+why);
+            pixels+=image.pixels.size();
+            Check(pixels<=TextureLimit,"Texture "+item.name+" cannot be packaged: its cooked variants need "+Mebibytes(pixels)+
+                " and a cooked texture holds at most "+Mebibytes(TextureLimit)+". Reduce its resolution, then build again.");
+            variants.push_back(std::move(image));
+        }
+
+        Asset asset{item.id,EngineAssetPak::Type::Texture,generation,EncodeTexture(item.id,generation,variants),Version};
+        variants.clear();
+
+        if(options.encode)
+        {
+            asset.encoded=EngineAssetPak::Encode(asset.bytes,*options.encode);
+        }
+
+        return asset;
+    };
+
+    // M-14: each texture goes to the sink as soon as it is encoded (no per-scene batch); only its digest stays for the
+    // materials that reference it.
+    const auto consume=[&](size_t index,Asset&& asset)
+    {
+        dependencies.emplace(items[index].text,Dependency{generation,asset.encoded ? asset.encoded->sha256 : Hash(asset.bytes)});
+        sink(std::move(asset));
+    };
+
+    if(options.pool)
+    {
+        JobPool::RunOrdered<Asset>(*options.pool,JobPool::Priority::Load,items.size(),options.inFlightBytes,
+            [&](size_t index) { return items[index].estimate; },
+            [&](size_t index,const JobPool::Context&) { return cook(index); },
+            consume);
+    }
+    else
+    {
+        for(size_t index=0;index<items.size();++index)
+        {
+            consume(index,cook(index));
+        }
     }
     for(const auto& [text,parameters]:materials)
     {
         Material m{*AssetID::Parse(text),generation,parameters,{}}; auto refs=References(parameters);
-        for(size_t i=0;i<7;++i) if(refs[i]) m.dependencies[i]=dependencies.at(AssetID::ParseReference(*refs[i])->ToString());
-        auto bytes=EncodeMaterial(m); Check(bytes.size()<=512ull*1024*1024-total,"Cooked surface batch exceeds 512 MiB admission."); total+=bytes.size();
-        result.push_back({m.id,EngineAssetPak::Type::Material,generation,std::move(bytes)});
+        for(size_t i=0;i<TextureSlotCount;++i) if(refs[i]) m.dependencies[i]=dependencies.at(AssetID::ParseReference(*refs[i])->ToString());
+        sink({m.id,EngineAssetPak::Type::Material,generation,EncodeMaterial(m),Version});
     }
+}
+
+std::vector<Asset> CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& paths,const ProjectAssetRegistry& registry,std::uint64_t generation)
+{
+    std::vector<Asset> result;
+    CookDependencies(scene,paths,registry,[&](Asset&& asset) { result.push_back(std::move(asset)); },generation);
     return result;
 }
 }

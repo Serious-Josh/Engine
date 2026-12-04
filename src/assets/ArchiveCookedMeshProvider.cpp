@@ -79,12 +79,12 @@ ArchiveOpenResult ArchiveProvider::Open(const std::filesystem::path& projectRoot
         for(const auto& entry : state->reader.Entries())
         {
             if(entry.type != EngineAssetPak::Type::Mesh || entry.payloadVersion != CookedMesh::V1::Version) continue;
-            if(entry.storedBytes < CookedMesh::V1::HeaderBytes) return {{Status::Corrupt,"Archived mesh is smaller than its header."}};
-            if(entry.storedBytes > policy.mesh.maxPayloadBytes || entry.storedBytes > policy.archive.readBytes)
+            if(entry.uncompressedBytes < CookedMesh::V1::HeaderBytes) return {{Status::Corrupt,"Archived mesh is smaller than its header."}};
+            if(entry.uncompressedBytes > policy.mesh.maxPayloadBytes)
                 return {{Status::AdmissionLimit,"Archived mesh exceeds provider read admission."}};
             CookedMesh::Evidence payload{};
             for(size_t i = 0; i < 32; ++i) payload.payloadSHA256[i] = std::to_integer<std::uint8_t>(entry.sha256[i]);
-            payload.payloadBytes = entry.storedBytes;
+            payload.payloadBytes = entry.uncompressedBytes;
             // Expected v1 compatibility, proved against actual mesh header on Acquire.
             payload.formatVersion = CookedMesh::V1::Version; payload.cookCompatibility = CookedMesh::V1::CookCompatibility;
             auto evidence = std::make_shared<AssetEvidence>(AssetEvidence{entry.id,AssetType::Mesh,payload,state->mapping,
@@ -100,7 +100,7 @@ const EngineAssetPak::Entry* ArchiveProvider::ArchiveEntry(const AssetID& id) co
 std::vector<std::byte> ArchiveProvider::ReadEntry(const AssetID& id, EngineAssetPak::Type type, std::uint32_t version, size_t maxBytes) const
 {
     const auto* entry = ArchiveEntry(id);
-    if(!entry || entry->type != type || entry->payloadVersion != version || entry->storedBytes > maxBytes)
+    if(!entry || entry->type != type || entry->payloadVersion != version || entry->uncompressedBytes > maxBytes)
         throw std::runtime_error("Archive entry missing, unsupported or exceeds consumer admission.");
     return m_state->reader.Read(id);
 }

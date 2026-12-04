@@ -15,9 +15,8 @@ bool FileSceneAssetCatalog::ValidateArchiveMesh(std::string_view reference, cons
     if(!m_initialized || !m_archiveScene || !m_archiveScene->ValidateReferences(error)) return false;
     bool found = false;
     const auto& source = m_archiveScene->metadata;
-    for(size_t i=0;i<source.document.objects.size();++i)
+    for(const size_t i : m_archiveScene->ObjectsWithMesh(reference)) // C-10: indexed once, not a whole-scene scan per call.
     {
-        if(source.document.objects[i].meshReference != reference) continue;
         const auto& binding = source.meshes[i];
         if(!binding) return fail("Missing packaged mesh binding.");
         found = true;

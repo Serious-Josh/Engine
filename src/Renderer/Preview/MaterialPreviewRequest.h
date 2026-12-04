@@ -22,8 +22,9 @@ struct MaterialPreviewRequest
     float yaw = 0.0f;
     float pitch = 0.0f;
 
-    // Base, normal, roughness, metallic, ARM, AO, height (canonical references).
-    std::array<std::optional<std::string>, 7> textures;
+    // Base, normal, roughness, metallic, ARM, AO, height, opacity (canonical references; opacity is
+    // MaterialOpacityTexture, prepared as ProjectTextureInterpretation::Opacity).
+    std::array<std::optional<std::string>, 8> textures;
     unsigned int dependencyRevision = 0;
 };
 

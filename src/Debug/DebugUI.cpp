@@ -885,18 +885,25 @@ void DebugUI::DrawPerformanceWindow(
                     ImGui::Text("  %s: -- (warming up / inactive)", label);
                 }
             };
+            // Path Tracing (hybrid, 2026-12-02): RTXDI direct + bounce kernel + ReSTIR GI + SHARC + DLSS RR. The
+            // PathTraceReference region wraps all path-tracing passes in both Path Tracing and the Reference Path
+            // Tracer; PathTraceSplitDirect is the RTXDI direct pass. The NRD rows only run as the RR fallback.
             drawVisibilityMedian("Total GPU frame", GpuTimestampProfiler::Region::TotalFrame);
-            drawVisibilityMedian("Split indirect", GpuTimestampProfiler::Region::PathTraceSplitIndirect);
-            drawVisibilityMedian("Split direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
+            drawVisibilityMedian("Path tracing (all passes)", GpuTimestampProfiler::Region::PathTraceReference);
+            drawVisibilityMedian("RTXDI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
+            drawVisibilityMedian("Bounce kernel", GpuTimestampProfiler::Region::RestirPtInitial);
+            drawVisibilityMedian("ReSTIR GI", GpuTimestampProfiler::Region::HybridGi);
             drawVisibilityMedian("SHARC training", GpuTimestampProfiler::Region::RadianceCacheTraining);
-            drawVisibilityMedian("NRD denoising", GpuTimestampProfiler::Region::NrdPathTraceDenoise);
-            drawVisibilityMedian("Hybrid diffuse", GpuTimestampProfiler::Region::NrdHybridDiffuse);
-            drawVisibilityMedian("Hybrid specular", GpuTimestampProfiler::Region::NrdHybridSpecular);
+            drawVisibilityMedian("DLSS RR", GpuTimestampProfiler::Region::RrEvaluate);
+            drawVisibilityMedian("NRD hybrid diffuse (RR fallback)", GpuTimestampProfiler::Region::NrdHybridDiffuse);
+            drawVisibilityMedian("NRD hybrid specular (RR fallback)", GpuTimestampProfiler::Region::NrdHybridSpecular);
 
-            ImGui::TextUnformatted("Path traced reference");
-            drawGpuTiming("  Path trace iteration", GpuTimestampProfiler::Region::PathTraceReference);
-            drawGpuTiming("    Split ReSTIR DI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
-            drawGpuTiming("    Split ReSTIR DI indirect", GpuTimestampProfiler::Region::PathTraceSplitIndirect);
+            ImGui::TextUnformatted("Path tracing (this frame)");
+            drawGpuTiming("  All path-tracing passes", GpuTimestampProfiler::Region::PathTraceReference);
+            drawGpuTiming("    RTXDI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
+            drawGpuTiming("    Bounce kernel", GpuTimestampProfiler::Region::RestirPtInitial);
+            drawGpuTiming("    ReSTIR GI", GpuTimestampProfiler::Region::HybridGi);
+            drawGpuTiming("  NRD path-trace denoise (Reference)", GpuTimestampProfiler::Region::NrdPathTraceDenoise);
 
             ImGui::TextUnformatted("Global illumination");
             drawGpuTiming("  Ray-Traced GI", GpuTimestampProfiler::Region::RayTracedGI);

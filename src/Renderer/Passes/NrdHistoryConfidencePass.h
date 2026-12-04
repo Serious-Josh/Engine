@@ -47,7 +47,10 @@ struct NrdHistoryConfidenceProbeConstants
     std::uint32_t environmentHeight = 0;
 
     float environmentTotalWeight = 0.0f;
-    std::uint32_t padding1[3]{};
+    // Masked materials: the tables the probes' visibility rays run the alpha test with (MaterialAlphaTest.hlsli).
+    std::uint32_t instanceDataIndex = 0;
+    std::uint32_t materialBufferIndex = 0;
+    std::uint32_t padding1 = 0;
 };
 
 static_assert(sizeof(NrdHistoryConfidenceProbeConstants) == 64 + 8 * 16);

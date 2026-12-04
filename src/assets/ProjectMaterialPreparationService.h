@@ -24,9 +24,9 @@ public:
         std::uint64_t session = 0;
         std::shared_ptr<const CookedMeshSource::ArchiveProvider> archive;
         std::uint64_t contentGeneration = 0;
-        std::array<std::optional<CookedSurface::Dependency>,7> archiveDependencies;
+        std::array<std::optional<CookedSurface::Dependency>,CookedSurface::TextureSlotCount> archiveDependencies;
         MaterialAssetData parameters;
-        std::array<std::optional<ProjectTexturePreparationService::Completion>, 7> textures;
+        std::array<std::optional<ProjectTexturePreparationService::Completion>, CookedSurface::TextureSlotCount> textures;
         // Revocation observation only; never substitutes for Validate/ownership.
         bool HasPinnedSources() const noexcept;
     private:

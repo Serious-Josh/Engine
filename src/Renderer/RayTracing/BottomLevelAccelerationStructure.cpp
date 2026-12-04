@@ -8,6 +8,12 @@
 
 #include "Renderer/Mesh.h"
 
+#if defined(ENGINE_HAS_NVAPI)
+#include <dxgi1_4.h>
+#include <nvapi.h>
+#endif
+
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <utility>
@@ -200,7 +206,85 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfo{};
 
-    device->GetRaytracingAccelerationStructurePrebuildInfo(&buildInputs, &prebuildInfo);
+    // M5: a geometry with opacity micromaps is an NVAPI OMM triangle geometry, so the whole BLAS is described, sized and
+    // built through NVAPI's Ex calls (the D3D12 geometry descriptions above are its triangle parts; the build flags are the
+    // same bits). Compaction is the ordinary D3D12 copy.
+    const bool micromaps = std::any_of(description.geometries.begin(), description.geometries.end(),
+        [](const RayTracingGeometryDescription& geometry) { return geometry.opacityMicromaps != nullptr; });
+#if defined(ENGINE_HAS_NVAPI)
+    std::vector<NVAPI_D3D12_RAYTRACING_GEOMETRY_DESC_EX> micromapGeometries;
+    std::vector<std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT>> micromapUsage;
+    NVAPI_D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_EX micromapInputs{};
+#endif
+
+    if (micromaps)
+    {
+#if defined(ENGINE_HAS_NVAPI)
+        micromapGeometries.resize(geometryDescriptions.size());
+        micromapUsage.resize(geometryDescriptions.size());
+
+        for (std::size_t index = 0; index < geometryDescriptions.size(); ++index)
+        {
+            const RayTracingOpacityMicromapAttachment* attachment = description.geometries[index].opacityMicromaps;
+            NVAPI_D3D12_RAYTRACING_GEOMETRY_DESC_EX& geometry = micromapGeometries[index];
+            geometry.flags = geometryDescriptions[index].Flags;
+
+            if (!attachment)
+            {
+                geometry.type = NVAPI_D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES_EX;
+                geometry.triangles = geometryDescriptions[index].Triangles;
+                continue;
+            }
+
+            if (attachment->indexBufferAddress == 0)
+            {
+                return false;
+            }
+
+            for (const RayTracingOpacityMicromapUsage& usage : attachment->usage)
+            {
+                NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT count{};
+                count.count = usage.count;
+                count.subdivisionLevel = usage.subdivisionLevel;
+                count.format = static_cast<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT>(usage.format);
+                micromapUsage[index].push_back(count);
+            }
+
+            geometry.type = NVAPI_D3D12_RAYTRACING_GEOMETRY_TYPE_OMM_TRIANGLES_EX;
+            geometry.ommTriangles.triangles = geometryDescriptions[index].Triangles;
+            auto& linkage = geometry.ommTriangles.ommAttachment;
+            linkage.opacityMicromapIndexBuffer = {attachment->indexBufferAddress, sizeof(std::int32_t)};
+            linkage.opacityMicromapIndexFormat = DXGI_FORMAT_R32_UINT;
+            linkage.opacityMicromapBaseLocation = 0;
+            linkage.opacityMicromapArray = attachment->arrayAddress;
+            linkage.numOMMUsageCounts = static_cast<NvU32>(micromapUsage[index].size());
+            linkage.pOMMUsageCounts = micromapUsage[index].empty() ? nullptr : micromapUsage[index].data();
+        }
+
+        micromapInputs.type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        micromapInputs.flags = static_cast<NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS_EX>(buildInputs.Flags);
+        micromapInputs.numDescs = static_cast<NvU32>(micromapGeometries.size());
+        micromapInputs.descsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+        micromapInputs.geometryDescStrideInBytes = sizeof(NVAPI_D3D12_RAYTRACING_GEOMETRY_DESC_EX);
+        micromapInputs.pGeometryDescs = micromapGeometries.data();
+
+        NVAPI_GET_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_EX_PARAMS prebuild{};
+        prebuild.version = NVAPI_GET_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_EX_PARAMS_VER;
+        prebuild.pDesc = &micromapInputs;
+        prebuild.pInfo = &prebuildInfo;
+
+        if (NvAPI_D3D12_GetRaytracingAccelerationStructurePrebuildInfoEx(device, &prebuild) != NVAPI_OK)
+        {
+            return false;
+        }
+#else
+        return false;
+#endif
+    }
+    else
+    {
+        device->GetRaytracingAccelerationStructurePrebuildInfo(&buildInputs, &prebuildInfo);
+    }
 
     if (prebuildInfo.ResultDataMaxSizeInBytes == 0 || prebuildInfo.ScratchDataSizeInBytes == 0)
     {
@@ -276,7 +360,29 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 
     buildDescription.DestAccelerationStructureData = m_result->GetGPUAddress();
 
-    commandList->BuildRaytracingAccelerationStructure(&buildDescription, 0, nullptr);
+    if (micromaps)
+    {
+#if defined(ENGINE_HAS_NVAPI)
+        NVAPI_D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC_EX build{};
+        build.destAccelerationStructureData = buildDescription.DestAccelerationStructureData;
+        build.inputs = micromapInputs;
+        build.scratchAccelerationStructureData = buildDescription.ScratchAccelerationStructureData;
+        NVAPI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_EX_PARAMS parameters{};
+        parameters.version = NVAPI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_EX_PARAMS_VER;
+        parameters.pDesc = &build;
+
+        if (NvAPI_D3D12_BuildRaytracingAccelerationStructureEx(commandList, &parameters) != NVAPI_OK)
+        {
+            Log::Error("Failed to record an opacity-micromap BLAS build (NVAPI).");
+            Shutdown();
+            return false;
+        }
+#endif
+    }
+    else
+    {
+        commandList->BuildRaytracingAccelerationStructure(&buildDescription, 0, nullptr);
+    }
 
     // The barrier names the container buffer, so it also orders this build before builds or traversals of other BLASes
     // in the same pool block, which is what NVIDIA's guidance asks for.

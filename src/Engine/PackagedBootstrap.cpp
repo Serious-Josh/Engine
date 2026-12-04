@@ -113,7 +113,7 @@ void Cook(const std::filesystem::path& inputTOC,const std::filesystem::path& inp
     for(const auto& entry:archive.Entries())
     {
         if(entry.id==ShaderID() || entry.id==MaterialTablesID()) throw std::runtime_error("Bootstrap ID already exists in input archive.");
-        if(entry.storedBytes>512*1024*1024-bytes) throw std::runtime_error("Bootstrap cook batch exceeds 512 MiB.");
+        if(entry.uncompressedBytes>512*1024*1024-bytes) throw std::runtime_error("Bootstrap cook batch exceeds 512 MiB.");
         owned.push_back(archive.Read(entry.id)); bytes+=owned.back().size();
         assets.push_back({entry.id,entry.type,entry.payloadVersion,entry.generation,owned.back(),entry.alignment});
     }

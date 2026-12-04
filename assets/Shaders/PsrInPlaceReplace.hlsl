@@ -38,6 +38,7 @@
 #include "PathTracePrimarySurface.hlsli"
 #include "PsrEligibility.hlsli"
 #include "RayTracingInstanceData.hlsli"
+#include "MaterialAlphaTest.hlsli"
 
 cbuffer PsrInPlaceConstants : register(b0)
 {
@@ -579,13 +580,7 @@ PixelOutput PSMain(VertexOutput input)
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
 
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
     if(query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -629,13 +624,7 @@ PixelOutput PSMain(VertexOutput input)
         RayQuery<RAY_FLAG_NONE> terminalQuery;
         terminalQuery.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
 
-        while(terminalQuery.Proceed())
-        {
-            if(terminalQuery.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-            {
-                terminalQuery.CommitNonOpaqueTriangleHit();
-            }
-        }
+        MATERIAL_ALPHA_TEST_PROCEED(terminalQuery, instanceDataIndex, materialBufferIndex)
 
         if(terminalQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {

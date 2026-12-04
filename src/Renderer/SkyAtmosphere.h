@@ -225,9 +225,12 @@ public:
     // geometry pixels, before haze and mist. Builds the frame's volume for the camera, then draws a full-screen blend. The command
     // list's descriptor heaps, pipelines, viewports and render targets are changed; the depth's state is restored.
     // betweenParts, when given, is called after the volume (true) and after the composite (false), for timing.
+    // compositeViewProjection (S-17 fog before upscaling): the camera the depth was rasterized with (jittered, render extent),
+    // for the composite's pixel-to-world mapping; the volume keeps the unjittered viewProjection. Null: viewProjection.
     bool RecordAerialPerspective(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
-        double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts = {});
+        double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts = {},
+        const Matrix4* compositeViewProjection = nullptr);
 
     // S5 (§14.3): the clouds. The camera-cloud targets follow the output size (quarter resolution); they are created and
     // released with the renderer's other screen targets, after its GPU drain (0 releases them).
@@ -263,10 +266,12 @@ public:
 
     // S5: the camera clouds (one pixel of each 4x4 block traced, the rest reprojected) and their composite into the scene colour,
     // after the aerial perspective. betweenParts, when given, is called after the trace and reprojection (true) and after the
-    // composite (false), for timing. False when there is nothing to draw.
+    // composite (false), for timing. False when there is nothing to draw. compositeViewProjection: as the aerial perspective's
+    // (the trace and the history's reprojection keep the unjittered viewProjection).
     bool RecordClouds(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
-        double cameraAltitudeMeters, double timeSeconds, const std::function<void(bool)>& betweenParts = {});
+        double cameraAltitudeMeters, double timeSeconds, const std::function<void(bool)>& betweenParts = {},
+        const Matrix4* compositeViewProjection = nullptr);
 
     // S5 resources' sizes.
     static constexpr unsigned int CloudShapeNoiseSize = 128;

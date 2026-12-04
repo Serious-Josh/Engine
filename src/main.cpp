@@ -62,6 +62,10 @@ int VerifyProjectSystemWorkflow(const std::string& stage, const std::filesystem:
 int VerifyProjectRelaunch(const std::filesystem::path& source, const std::filesystem::path& target, const std::string& mode);
 int VerifyProjectWorkflowRegressions();
 int VerifyMeshImportUnits(const std::filesystem::path& root);
+int VerifyFbxImportParity(const std::filesystem::path& report, const std::vector<std::filesystem::path>& roots);
+int VerifyMeshDiskCache(const std::filesystem::path& work, const std::filesystem::path& sourceA,
+    const std::filesystem::path& sourceB);
+int VerifySilhouetteEdges(const std::vector<std::filesystem::path>& roots);
 int VerifyCookedMesh();
 int VerifyScenePhysicsData();
 int VerifyPrimitiveCreation();
@@ -189,6 +193,23 @@ int main(int argc, char** argv)
 
         engine->Shutdown();
         return success ? 0 : 1;
+    }
+
+    // Mesh loading P2b: ufbx against Assimp on every .fbx under the given roots; writes a CSV report.
+    if(argc >= 4 && std::string_view(argv[1]) == "--verify-fbx-parity")
+    {
+        return VerifyFbxImportParity(std::filesystem::absolute(argv[2]),
+            std::vector<std::filesystem::path>(argv + 3, argv + argc));
+    }
+
+    if(argc == 5 && std::string_view(argv[1]) == "--verify-mesh-disk-cache")
+    {
+        return VerifyMeshDiskCache(argv[2], argv[3], argv[4]);
+    }
+
+    if(argc >= 3 && std::string_view(argv[1]) == "--verify-silhouette-edges")
+    {
+        return VerifySilhouetteEdges(std::vector<std::filesystem::path>(argv + 2, argv + argc));
     }
 
     if(argc == 3 && std::string_view(argv[1]) == "--verify-mesh-import-units")

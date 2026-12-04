@@ -3,6 +3,7 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Renderer/Renderer.h"
 #include "assets/MaterialAssetSerializer.h"
+#include "assets/CookedSurface.h"
 
 #include <algorithm>
 #include <array>
@@ -13,24 +14,20 @@ namespace
 {
     using Clock = std::chrono::steady_clock;
     using TextureMember = Texture* Material::*;
-    constexpr std::array<TextureMember, 7> kTextureMembers = {&Material::texture, &Material::normalTexture,
-        &Material::roughnessTexture, &Material::metallicTexture, &Material::armTexture,
-        &Material::aoTexture, &Material::heightTexture};
+    // The slots follow CookedSurface::References (masked materials add the opacity texture last).
+    constexpr std::array<TextureMember, CookedSurface::TextureSlotCount> kTextureMembers = {&Material::texture,
+        &Material::normalTexture, &Material::roughnessTexture, &Material::metallicTexture, &Material::armTexture,
+        &Material::aoTexture, &Material::heightTexture, &Material::opacityTexture};
+    constexpr size_t kHeightTextureSlot = 6;
 
-    std::array<std::optional<std::string>, 7> TextureReferences(const MaterialAssetData& data)
+    std::array<std::optional<std::string>, CookedSurface::TextureSlotCount> TextureReferences(const MaterialAssetData& data)
     {
-        return {data.baseColorTexture, data.normalTexture, data.roughnessTexture, data.metallicTexture,
-            data.armTexture, data.aoTexture, data.heightTexture};
+        return CookedSurface::References(data);
     }
 
     ProjectTextureInterpretation Interpretation(size_t slot)
     {
-        if(slot == 0)
-        {
-            return ProjectTextureInterpretation::SRGBColor;
-        }
-
-        return slot == 1 ? ProjectTextureInterpretation::NormalMap : ProjectTextureInterpretation::LinearData;
+        return CookedSurface::Interpretation(slot);
     }
 }
 
@@ -44,10 +41,10 @@ void FileSceneAssetCatalog::QueueMaterialTextures(const MaterialCacheKey& key, c
 {
     const auto references = TextureReferences(data);
 
-    // Layered prep (F5): whether the definition names a height texture (the last slot), before it is resident.
+    // Layered prep (F5): whether the definition names a height texture, before it is resident.
     if(const auto material = m_projectMaterials.find(key); material != m_projectMaterials.end())
     {
-        material->second.heightTextureAssigned = references.back().has_value();
+        material->second.heightTextureAssigned = references[kHeightTextureSlot].has_value();
     }
 
     for(size_t slot = 0; slot < references.size(); ++slot)
@@ -230,7 +227,8 @@ FileSceneAssetCatalog::TextureSource FileSceneAssetCatalog::ValidateStreamingSou
         throw std::runtime_error("Texture source evidence became stale: " + error);
     }
     return {texture.completion->identity.path, texture.completion->sourceBytes,
-        texture.completion->sourceModified, texture.completion->identity.digest};
+        texture.completion->sourceModified, texture.completion->identity.digest,
+        texture.completion->identity.options.importKey};
 }
 
 void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationService& preparation, Renderer& renderer,

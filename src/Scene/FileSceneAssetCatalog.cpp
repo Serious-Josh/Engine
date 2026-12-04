@@ -17,8 +17,12 @@
 #include "Renderer/DDSLoader.h"
 #include "Renderer/ProjectTextureLoader.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/SourceDigestMemo.h"
 #include "assets/MaterialAssetSerializer.h"
+#include "assets/CookedSurface.h"
+#include "assets/TextureImportSettings.h"
 #include "assets/ModelImporter.h"
+#include "Debug/MeshLoadTiming.h"
 
 #include <algorithm>
 #include <atomic>
@@ -603,16 +607,17 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
                     }
                     else
                     {
-                        const auto evidence = InspectTextureSource(resolution.resolvedPath);
+                        const auto evidence = InspectTextureSource(resolution.resolvedPath, interpretation);
                         const auto textureSize = std::filesystem::file_size(resolution.resolvedPath);
                         const auto textureTime = std::filesystem::last_write_time(resolution.resolvedPath);
 
+                        const ProjectTextureImportContext import{m_projectRoot};
                         const bool loaded = LoadProjectTexture(m_device, *m_uploader, *m_descriptorHeap,
-                            resolution.resolvedPath, interpretation, entry->second, &error);
+                            resolution.resolvedPath, interpretation, entry->second, &error, &import);
 
                         if(loaded && textureSize == std::filesystem::file_size(resolution.resolvedPath) &&
                            textureTime == std::filesystem::last_write_time(resolution.resolvedPath) &&
-                           evidence == InspectTextureSource(resolution.resolvedPath))
+                           evidence == InspectTextureSource(resolution.resolvedPath, interpretation))
                         {
                             version->textureSources.emplace(textureKey, evidence);
                             texture = &entry->second;
@@ -641,15 +646,16 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
 
         if(!attach(data.baseColorTexture, ProjectTextureInterpretation::SRGBColor, material.texture) ||
            !attach(data.normalTexture, ProjectTextureInterpretation::NormalMap, material.normalTexture) ||
-           !attach(data.roughnessTexture, ProjectTextureInterpretation::LinearData, material.roughnessTexture) ||
-           !attach(data.metallicTexture, ProjectTextureInterpretation::LinearData, material.metallicTexture))
+           !attach(data.roughnessTexture, ProjectTextureInterpretation::ScalarData, material.roughnessTexture) ||
+           !attach(data.metallicTexture, ProjectTextureInterpretation::ScalarData, material.metallicTexture))
         {
             return nullptr;
         }
 
         if(!attach(data.armTexture, ProjectTextureInterpretation::LinearData, material.armTexture) ||
-           !attach(data.aoTexture, ProjectTextureInterpretation::LinearData, material.aoTexture) ||
-           !attach(data.heightTexture, ProjectTextureInterpretation::LinearData, material.heightTexture))
+           !attach(data.aoTexture, ProjectTextureInterpretation::ScalarData, material.aoTexture) ||
+           !attach(data.heightTexture, ProjectTextureInterpretation::ScalarData, material.heightTexture) ||
+           !attach(MaterialOpacityTexture(data), ProjectTextureInterpretation::Opacity, material.opacityTexture))
         {
             return nullptr;
         }
@@ -1088,6 +1094,8 @@ Texture* FileSceneAssetCatalog::ResolveTexture(
     case ProjectTextureInterpretation::SRGBColor:
     case ProjectTextureInterpretation::LinearData:
     case ProjectTextureInterpretation::NormalMap:
+    case ProjectTextureInterpretation::Opacity:
+    case ProjectTextureInterpretation::ScalarData:
         break;
     default:
         return fail("Unsupported project texture sampling interpretation.");
@@ -1146,16 +1154,17 @@ Texture* FileSceneAssetCatalog::ResolveTexture(
             return &cached->second;
         }
 
-        const auto evidence = InspectTextureSource(resolved.resolvedPath);
+        const auto evidence = InspectTextureSource(resolved.resolvedPath, interpretation);
 
+        const ProjectTextureImportContext import{root};
         if(!LoadProjectTexture(m_device, *m_uploader, *m_descriptorHeap,
-                resolved.resolvedPath, interpretation, texture, errorMessage))
+                resolved.resolvedPath, interpretation, texture, errorMessage, &import))
         {
             texture.Shutdown();
             return nullptr;
         }
 
-        if(evidence != InspectTextureSource(resolved.resolvedPath))
+        if(evidence != InspectTextureSource(resolved.resolvedPath, interpretation))
         {
             texture.Shutdown();
             return fail("Texture changed during upload; retry.");
@@ -1227,12 +1236,14 @@ std::optional<RuntimeMaterialVersions> FileSceneAssetCatalog::GetOwnedMaterialVe
     return result;
 }
 
-FileSceneAssetCatalog::TextureSource FileSceneAssetCatalog::InspectTextureSource(const std::filesystem::path& path)
+FileSceneAssetCatalog::TextureSource FileSceneAssetCatalog::InspectTextureSource(const std::filesystem::path& path,
+    ProjectTextureInterpretation interpretation)
 {
     // Reuse the existing checked, streaming SHA-256 utility with a fresh cache so
     // equal timestamps cannot hide a content change. No image decoding or GPU work.
     MaterialThumbnailValidation validation;
-    TextureSource source{path, std::filesystem::file_size(path), std::filesystem::last_write_time(path), validation.Digest(path)};
+    TextureSource source{path, std::filesystem::file_size(path), std::filesystem::last_write_time(path), validation.Digest(path),
+        TextureImport::KeyFor(path, interpretation)};
 
     if(source.size != std::filesystem::file_size(path) || source.modified != std::filesystem::last_write_time(path))
     {
@@ -1267,7 +1278,7 @@ bool FileSceneAssetCatalog::PublishSavedMaterialParameters(const RuntimeMaterial
         MaterialAssetSerializer::Serialize(data); // Existing validation; never writes a file.
         const MaterialCacheKey materialKey{expected.projectIdentity, expected.assetID.ToString()};
         std::vector<Material*> targets;
-        std::map<std::filesystem::path, TextureSource> checkedSources;
+        std::map<std::pair<std::filesystem::path, ProjectTextureInterpretation>, TextureSource> checkedSources;
         const ProjectPaths paths(expected.projectIdentity);
         const auto verify = [&](const MaterialAssetData& source, const auto& findEvidence)
         {
@@ -1276,10 +1287,9 @@ bool FileSceneAssetCatalog::PublishSavedMaterialParameters(const RuntimeMaterial
                 return false;
             }
 
-            const std::optional<std::string> references[] = {source.baseColorTexture, source.normalTexture,
-                source.roughnessTexture, source.metallicTexture, source.armTexture, source.aoTexture, source.heightTexture};
+            const auto references = CookedSurface::References(source);
 
-            for(size_t slot = 0; slot < 7; ++slot)
+            for(size_t slot = 0; slot < references.size(); ++slot)
             {
                 if(!references[slot])
                 {
@@ -1301,14 +1311,14 @@ bool FileSceneAssetCatalog::PublishSavedMaterialParameters(const RuntimeMaterial
                     return false;
                 }
 
-                const auto interpretation = slot == 0 ? ProjectTextureInterpretation::SRGBColor :
-                    slot == 1 ? ProjectTextureInterpretation::NormalMap : ProjectTextureInterpretation::LinearData;
+                const auto interpretation = CookedSurface::Interpretation(slot);
                 const auto* evidence = findEvidence(id->ToString(), interpretation);
-                auto found = checkedSources.find(resolved.resolvedPath);
+                const auto checkedKey = std::pair{resolved.resolvedPath, interpretation};
+                auto found = checkedSources.find(checkedKey);
 
                 if(found == checkedSources.end())
                 {
-                    found = checkedSources.emplace(resolved.resolvedPath, InspectTextureSource(resolved.resolvedPath)).first;
+                    found = checkedSources.emplace(checkedKey, InspectTextureSource(resolved.resolvedPath, interpretation)).first;
                 }
 
                 if(!evidence || *evidence != found->second)
@@ -1501,10 +1511,9 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             MaterialAssetSerializer::Serialize(data);
             SavedRevisionJob job{expected, data, sourceIdentity, &renderer};
             job.slots.fill(-1);
-            const std::optional<std::string> references[] = {data.baseColorTexture, data.normalTexture, data.roughnessTexture,
-                data.metallicTexture, data.armTexture, data.aoTexture, data.heightTexture};
+            const auto references = CookedSurface::References(data);
 
-            for(size_t slot = 0; slot < 7; ++slot)
+            for(size_t slot = 0; slot < references.size(); ++slot)
             {
                 if(!references[slot])
                 {
@@ -1520,8 +1529,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
                     return reject("Saved revision contains a missing, invalid, or unsafe texture reference.");
                 }
 
-                const auto interpretation = slot == 0 ? ProjectTextureInterpretation::SRGBColor :
-                    slot == 1 ? ProjectTextureInterpretation::NormalMap : ProjectTextureInterpretation::LinearData;
+                const auto interpretation = CookedSurface::Interpretation(slot);
                 auto found = std::find_if(job.dependencies.begin(), job.dependencies.end(), [&](const RevisionDependency& entry)
                 {
                     return entry.assetID == id->ToString() && entry.interpretation == interpretation;
@@ -1529,7 +1537,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
 
                 if(found == job.dependencies.end())
                 {
-                    auto source = InspectTextureSource(resolved.resolvedPath);
+                    auto source = InspectTextureSource(resolved.resolvedPath, interpretation);
                     auto* reused = FindReusableTexture(id->ToString(), interpretation, source);
                     job.dependencies.push_back({id->ToString(), interpretation, std::move(source), reused});
                     job.slots[slot] = static_cast<int>(job.dependencies.size() - 1);
@@ -1597,8 +1605,9 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
 
                 PreparedProjectTexture prepared;
 
-                if(!PrepareProjectTexture(dependency.source.path, dependency.interpretation, prepared, &error) ||
-                   dependency.source != InspectTextureSource(dependency.source.path))
+                const ProjectTextureImportContext import{m_projectRoot};
+                if(!PrepareProjectTexture(dependency.source.path, dependency.interpretation, import, prepared, &error) ||
+                   dependency.source != InspectTextureSource(dependency.source.path, dependency.interpretation))
                 {
                     return reject("Texture preparation failed or source changed: " + error);
                 }
@@ -1628,7 +1637,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             const auto resolved = id ? ProjectAssetResolver::Resolve(paths, *m_registry, *id) : AssetResolution{};
 
             if(!record || record->type != AssetType::Texture || resolved.status != AssetAvailability::Available ||
-               dependency.source != InspectTextureSource(resolved.resolvedPath))
+               dependency.source != InspectTextureSource(resolved.resolvedPath, dependency.interpretation))
             {
                 return reject("Texture source changed while preparing the saved revision.");
             }
@@ -1642,9 +1651,10 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             return reject(error);
         }
 
-        Texture* slots[7] = {&m_whiteTexture, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        Texture* slots[CookedSurface::TextureSlotCount] = {&m_whiteTexture, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr};
 
-        for(size_t slot = 0; slot < 7; ++slot)
+        for(size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
         {
             if(job.slots[slot] >= 0)
             {
@@ -1689,6 +1699,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             candidate.armTexture = slots[4];
             candidate.aoTexture = slots[5];
             candidate.heightTexture = slots[6];
+            candidate.opacityTexture = slots[CookedSurface::OpacityTextureSlot];
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate, baseline, job.data});
         }
@@ -1702,7 +1713,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
                 [material](const Candidate& entry) { return entry.target == material; });
             const auto& value = found == candidates.end() ? *material : found->value;
             Texture* textures[] = {value.texture, value.normalTexture, value.roughnessTexture, value.metallicTexture,
-                value.armTexture, value.aoTexture, value.heightTexture};
+                value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture};
 
             for(auto* texture : textures)
             {
@@ -1817,6 +1828,11 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
 
             Material candidate = *target;
             MaterialParameterPropagation::Apply(candidate, parameters ? *parameters : baseline);
+            // Opacity mode and sidedness choose pipelines, draw buckets and acceleration-structure flags, which this
+            // parameter-only path does not rebuild: they keep the live material's values until a save reloads it.
+            candidate.opacityMode = target->opacityMode;
+            candidate.twoSided = target->twoSided;
+            candidate.airSolid = target->airSolid;
             // Texture pointers, pipeline and GPU index remain exactly those of the live material.
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate});
@@ -1851,6 +1867,8 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
     asset->geometry = std::move(prepared);
     asset->cooked = std::move(cooked);
     const auto& geometry = *asset->geometry;
+    // Mesh loading P2: the preparation job computed the silhouette edges off the main thread.
+    const auto* silhouetteEdges = geometry.silhouetteEdges ? &*geometry.silhouetteEdges : nullptr;
     const bool uploaded = SceneSwitchTiming::MeasureCall(SceneSwitchTiming::Stage::MeshUpload, [&]()
     {
         // S0.8B: an ordinary mesh's copies are deferred to the Renderer when it has room; the buffers, views and tracked
@@ -1863,7 +1881,7 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
             m_uploader->SetDeferredBufferBatch(&batch);
             const bool initialized = asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
                 geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
-                geometry.indices.data(), geometry.indices.size());
+                geometry.indices.data(), geometry.indices.size(), silhouetteEdges);
             m_uploader->SetDeferredBufferBatch(nullptr);
 
             if(!initialized)
@@ -1878,7 +1896,7 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
 
         return asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
             geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
-            geometry.indices.data(), geometry.indices.size());
+            geometry.indices.data(), geometry.indices.size(), silhouetteEdges);
     });
 
     if (!uploaded)
@@ -1983,7 +2001,10 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
             return fail("Prepared mesh project, registration or contained source is stale.");
         }
 
+        double validateMilliseconds = 0.0;
+        double createMilliseconds = 0.0;
         {
+            const MeshLoadTiming::AddScope validateTiming(validateMilliseconds);
             HANDLE handle = CreateFileW(identity.path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                 nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 
@@ -1993,10 +2014,10 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
             }
 
             MeshResidencySourceLock source(handle);
-            MaterialThumbnailValidation validation;
 
-            if (ProjectMeshPreparationService::InspectSourceIdentity(identity.path) != identity.sourceIdentity ||
-                validation.Digest(identity.path) != identity.digest)
+            // P4: the preparation job's digest is remembered under this identity, so this normally hashes nothing.
+            if (SourceDigestMemo::Identity(handle) != identity.sourceIdentity ||
+                SourceDigestMemo::Digest(identity.path, handle) != identity.digest)
             {
                 return fail("Prepared mesh source changed before GPU consumption.");
             }
@@ -2027,7 +2048,20 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
             return fail("Prepared mesh geometry/metadata is invalid: " + metadataError);
         }
 
-        Mesh* mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads);
+        Mesh* mesh = nullptr;
+        {
+            const MeshLoadTiming::AddScope createTiming(createMilliseconds);
+            mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads);
+        }
+
+        if (MeshLoadTiming::Enabled())
+        {
+            const double geometryMiB = static_cast<double>(geometry.vertices.size() * sizeof(geometry.vertices[0]) +
+                geometry.indices.size() * sizeof(geometry.indices[0])) / (1024.0 * 1024.0);
+            MeshLoadTiming::Log("resolve|validateMs=" + std::to_string(validateMilliseconds) + "|createMs=" +
+                std::to_string(createMilliseconds) + "|geometryMiB=" + std::to_string(geometryMiB) + "|vertices=" +
+                std::to_string(geometry.vertices.size()));
+        }
 
         if (!mesh)
         {

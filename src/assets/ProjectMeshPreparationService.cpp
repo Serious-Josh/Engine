@@ -1,13 +1,21 @@
 #include "assets/ProjectMeshPreparationService.h"
+#include "assets/ProjectMeshDiskCache.h"
+#include "assets/SourceDigestMemo.h"
+#include "Core/JobPool.h"
+#include "Renderer/Mesh.h"
+#include "Renderer/Vertex.h"
+#include "Debug/MeshLoadTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <Windows.h>
@@ -134,10 +142,8 @@ namespace
                 throw std::runtime_error("Mesh source exceeds the configured source-file limit or is empty.");
             }
 
-            return std::to_string(info.dwVolumeSerialNumber) + ":" + std::to_string(info.nFileIndexHigh) + ":" +
-                std::to_string(info.nFileIndexLow) + ":" + std::to_string(size) + ":" +
-                std::to_string(info.ftLastWriteTime.dwHighDateTime) + ":" +
-                std::to_string(info.ftLastWriteTime.dwLowDateTime);
+            // The same identity the process-wide digest memo uses (P4), so consumers can look digests up by it.
+            return SourceDigestMemo::Identity(handle);
         }
     };
 
@@ -147,24 +153,7 @@ namespace
         return validation.Digest(path);
     }
 
-    struct Reservation
-    {
-        std::shared_ptr<std::atomic_size_t> accounting;
-        size_t bytes = 0;
-        ~Reservation()
-        {
-            if (accounting)
-            {
-                accounting->fetch_sub(bytes);
-            }
-        }
-
-        void Reduce(size_t retained)
-        {
-            accounting->fetch_sub(bytes - retained);
-            bytes = retained;
-        }
-    };
+    using Reservation = ProjectMeshPreparationService::Reservation;
 
     struct GeometryLease
     {
@@ -185,24 +174,130 @@ namespace
         std::shared_ptr<Reservation> reservation;
         std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
     };
+
+    // P0 diagnostics: one worker stage's time split (mesh loading design §8).
+    struct JobTiming
+    {
+        double startedAt = 0.0;
+        double pinMilliseconds = 0.0;
+        double digestMilliseconds = 0.0;
+        double verifyMilliseconds = 0.0;
+        // Persistent cache (P3): reading and decoding the entry, hit or not.
+        double diskMilliseconds = 0.0;
+        bool diskHit = false;
+        MeshLoadTiming::ImportSplit import;
+        std::uint64_t commitPeakBytes = 0;
+
+        void Report(const char* stage, const std::filesystem::path& path, size_t resultBytes, bool succeeded) const
+        {
+            std::error_code ignored;
+            const auto sourceBytes = std::filesystem::file_size(path, ignored);
+            const double toMiB = 1.0 / (1024.0 * 1024.0);
+            const double conversionOnly = import.convertMilliseconds - import.tangentMilliseconds;
+            char text[640]{};
+            std::snprintf(text, sizeof(text), "job|%s|%s|t=%.2f|ok=%d|sourceMiB=%.2f|pinMs=%.2f|digestMs=%.2f|diskMs=%.2f|"
+                "parseMs=%.2f|convertMs=%.2f|tangentMs=%.2f|flattenMs=%.2f|verifyMs=%.2f|totalMs=%.2f|meshes=%llu|"
+                "assimpMiB=%.1f|commitPeakMiB=%.1f|resultMiB=%.1f", diskHit ? "disk" : stage, path.filename().string().c_str(),
+                startedAt, succeeded ? 1 : 0, double(sourceBytes) * toMiB, pinMilliseconds, digestMilliseconds,
+                diskMilliseconds, import.parseMilliseconds, conversionOnly, import.tangentMilliseconds,
+                import.flattenMilliseconds, verifyMilliseconds, MeshLoadTiming::Since() - startedAt,
+                static_cast<unsigned long long>(import.meshes), double(import.assimpSceneBytes) * toMiB,
+                double(commitPeakBytes) * toMiB, double(resultBytes) * toMiB);
+            MeshLoadTiming::Log(text);
+        }
+    };
+}
+
+// A job's charge against the service budget (Limits::retainedBytes): its estimated peak while it is queued or running, then
+// the bytes of the geometry it produced. The worker resizes it before it publishes Done under the state lock; after that only
+// the owner thread touches it (IntegrateCache).
+struct ProjectMeshPreparationService::Reservation
+{
+    std::shared_ptr<std::atomic_size_t> accounting;
+    size_t bytes = 0;
+
+    ~Reservation()
+    {
+        if (accounting)
+        {
+            accounting->fetch_sub(bytes);
+        }
+    }
+
+    // Usually shrinks the estimate to the retained bytes. A result above the estimate (a cache hit's verification job, or an
+    // estimate that was too low) grows the charge instead.
+    void Reduce(size_t retained)
+    {
+        if (retained <= bytes)
+        {
+            accounting->fetch_sub(bytes - retained);
+        }
+        else
+        {
+            accounting->fetch_add(retained - bytes);
+        }
+
+        bytes = retained;
+    }
+};
+
+namespace
+{
+    // Mesh loading P0 (measured on Foliage): a FBX import peaks at about 10x its source size (Assimp scene, converted meshes,
+    // flattened copy). The estimate adds 20 % and a floor so small files still reserve their fixed overheads.
+    constexpr size_t EstimatePerSourceByte = 12;
+    constexpr size_t EstimateFloorBytes = 8 * 1024 * 1024;
+    constexpr size_t VerificationBytes = 1024 * 1024;
+
+    std::string RequestMemoKey(const std::filesystem::path& requestPath, std::uint64_t size, const FILETIME& lastWrite)
+    {
+        return requestPath.string() + "|" + std::to_string(size) + ":" + std::to_string(lastWrite.dwHighDateTime) + ":" +
+            std::to_string(lastWrite.dwLowDateTime);
+    }
 }
 
 struct ProjectMeshPreparationService::State
 {
-    enum class Stage { Hash, HashReady, Import, Verify, Cooked, Done };
+    enum class Stage { Queued, Running, Done };
 
     struct Job
     {
         Identity identity;
-        Stage stage = Stage::Hash;
+        Stage stage = Stage::Queued;
         Status status = Status::Pending;
         bool cacheHit = false;
+        // Done: the result. Before that, for an owner-thread CPU cache hit: the cached geometry the worker verifies.
         std::shared_ptr<const ImportedMesh> geometry;
+        std::string cachedDigest;
         std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
         std::shared_ptr<const CookedMeshSource::Provider> provider;
         std::shared_ptr<Reservation> reservation;
         std::string error;
-        StreamingTelemetry::Clock::time_point queuedAt{}; // S0.0 diagnostics; stamped per stage enqueue.
+        // FBX: what the owner thread captured from the registry. The job resolves, canonicalizes and pins from it, so the
+        // owner thread never touches the source file beyond one attribute query.
+        std::filesystem::path projectRoot;
+        std::optional<AssetRecord> record; // FBX only.
+        std::filesystem::path requestPath; // Project root / registered relative path, not canonical.
+        std::string memoKey;               // requestPath + size + last-write time seen at Request (CPU cache memo).
+        size_t peakBytes = 0;
+        StreamingTelemetry::Clock::time_point queuedAt{}; // S0.0 diagnostics.
+
+        bool SameRequest(const Job& other) const
+        {
+            if (identity.sourceKind != other.identity.sourceKind)
+            {
+                return false;
+            }
+
+            if (identity.sourceKind == MeshPreparationSourceKind::Cooked)
+            {
+                return identity == other.identity;
+            }
+
+            return identity.assetID == other.identity.assetID && identity.units == other.identity.units &&
+                identity.uvPolicy == other.identity.uvPolicy && identity.importerRevision == other.identity.importerRevision &&
+                requestPath == other.requestPath;
+        }
     };
 
     struct Subscriber
@@ -216,15 +311,21 @@ struct ProjectMeshPreparationService::State
     const std::thread::id owner = std::this_thread::get_id();
     std::shared_ptr<std::atomic_size_t> bytes = std::make_shared<std::atomic_size_t>(0);
     std::mutex mutex;
-    std::condition_variable wake;
-    std::thread worker;
-    std::deque<std::shared_ptr<Job>> queue;
+    JobPool::Pool* pool = nullptr;
+    size_t concurrency = 1;
+    size_t running = 0; // Jobs handed to the pool whose Execute has not finished.
+    std::vector<JobPool::Handle> inflight;
+    std::deque<std::shared_ptr<Job>> queue; // Accepted, not yet handed to the pool.
     std::vector<std::weak_ptr<Job>> jobs;
     std::map<std::uint64_t, Subscriber> subscribers;
     std::map<std::uint64_t, std::weak_ptr<std::atomic_bool>> tokens;
+    // Owner thread: CPU cache keys of delivered FBX completions, by request memo key (path, size, last-write time). Lets a
+    // Request find a CPU cache hit without hashing; the worker still verifies the digest before the hit is delivered.
+    std::map<std::string, ProjectMeshCPUCache::Key> cacheKeys;
 
     std::uint64_t generation = 1;
     std::uint64_t nextTicket = 1;
+    bool started = false;
     bool accepting = false;
     bool stop = false;
 
@@ -244,8 +345,7 @@ struct ProjectMeshPreparationService::State
 
         for (const auto& weak : jobs)
         {
-            if (const auto job = weak.lock(); job &&
-                (job->stage == Stage::HashReady || job->stage == Stage::Done))
+            if (const auto job = weak.lock(); job && job->stage == Stage::Done)
             {
                 ++count;
             }
@@ -254,9 +354,34 @@ struct ProjectMeshPreparationService::State
         return count;
     }
 
-    RequestResult Submit(Identity identity, std::uint64_t generation,
-        std::shared_ptr<const CookedMeshSource::Provider> provider = {},
-        std::shared_ptr<const ImportedMesh> cached = {})
+    // Caller holds `mutex`. Hands queued jobs to the shared pool while fewer than `concurrency` are there and fewer than
+    // `limits.completed` finished jobs wait for delivery (backpressure). The pool's own memory gate then admits each job by
+    // its estimated peak. A pool entry holds only a weak reference: a job nobody wants any more is skipped when it starts.
+    void Dispatch()
+    {
+        std::erase_if(inflight, [](const JobPool::Handle& handle) { return handle.Finished(); });
+
+        // Running jobs count against the completed limit too: each becomes an undelivered completion when it finishes.
+        while (!stop && !queue.empty() && running < concurrency && running + Completed() < limits.completed)
+        {
+            auto job = queue.front();
+            queue.pop_front();
+
+            if (!Wanted(job))
+            {
+                continue;
+            }
+
+            std::weak_ptr<Job> weak = job;
+            inflight.push_back(pool->Submit(JobPool::Priority::Load, job->peakBytes, [this, weak](const JobPool::Context&)
+            {
+                Execute(weak);
+            }));
+            ++running;
+        }
+    }
+
+    RequestResult Submit(std::shared_ptr<Job> candidate, std::uint64_t generation)
     {
         std::lock_guard lock(mutex);
         std::erase_if(tokens, [](const auto& entry) { return entry.second.expired(); });
@@ -279,10 +404,7 @@ struct ProjectMeshPreparationService::State
                     ++pending;
                 }
 
-                auto comparable = existing->identity;
-                comparable.digest.clear();
-
-                if (comparable == identity && Wanted(existing))
+                if (existing->SameRequest(*candidate) && Wanted(existing))
                 {
                     job = existing;
                 }
@@ -293,22 +415,30 @@ struct ProjectMeshPreparationService::State
 
         if (!job)
         {
-            if (pending >= limits.pending || Completed() >= limits.completed ||
-                bytes->load() > limits.retainedBytes - limits.preparationBytes)
+            const size_t accounted = bytes->load();
+            const size_t estimate = candidate->peakBytes;
+            const bool overBudget = estimate > limits.retainedBytes || accounted > limits.retainedBytes - estimate;
+
+            if (overBudget && jobs.empty())
+            {
+                // Nothing this service holds can release budget: every accounted byte belongs to completions that a
+                // consumer kept without handing them to IntegrateCache. Waiting would never end, so refuse for good.
+                return {Status::AdmissionLimit, 0, "Mesh preparation budget exhausted by geometry held outside the CPU "
+                    "cache (" + std::to_string(accounted >> 20) + " MiB accounted, this job needs " +
+                    std::to_string(estimate >> 20) + " MiB of " + std::to_string(limits.retainedBytes >> 20) +
+                    " MiB); no import can free it."};
+            }
+
+            if (pending >= limits.pending || Completed() >= limits.completed || overBudget)
             {
                 return {Status::Retry, 0, "Mesh pending/completed capacity or consumer-held memory budget exhausted."};
             }
 
-            job = std::make_shared<Job>();
-            job->identity = std::move(identity);
-            job->provider = std::move(provider);
-            job->geometry = std::move(cached);
-            job->cacheHit = bool(job->geometry);
-            job->stage = job->provider ? Stage::Cooked : Stage::Hash;
+            job = std::move(candidate);
             job->reservation = std::make_shared<Reservation>();
             job->reservation->accounting = bytes;
-            job->reservation->bytes = limits.preparationBytes;
-            bytes->fetch_add(limits.preparationBytes);
+            job->reservation->bytes = job->peakBytes;
+            bytes->fetch_add(job->peakBytes);
             jobs.push_back(job);
             created = true;
         }
@@ -334,7 +464,7 @@ struct ProjectMeshPreparationService::State
             throw;
         }
 
-        wake.notify_one();
+        Dispatch();
         return {job->stage == Stage::Done && (job->geometry || job->metadata) ? Status::Available : Status::Accepted, ticket, {}};
     }
 
@@ -442,154 +572,211 @@ struct ProjectMeshPreparationService::State
         if(lease->geometry) { geometry = {lease, lease->geometry.get()}; }
     }
 
-    void Run()
+    // One FBX job, start to finish on a pool worker: resolve the captured registry record, pin and identify the source, digest
+    // it once, then either verify an owner-thread CPU cache hit against that digest, decode the persistent cache entry for
+    // that digest (Cache/Meshes), or import and queue the entry's write. The live registry, cache, scene and renderer are
+    // never accessed; the owner thread revalidates everything on delivery.
+    void PrepareFBX(Job& job, Identity& identity, const std::shared_ptr<const ImportedMesh>& cached, Status& status,
+        std::shared_ptr<const ImportedMesh>& geometry, size_t& retainedBytes, JobTiming& timing)
     {
-        for (;;)
-        {
-            std::unique_lock lock(mutex);
-            wake.wait(lock, [&] { return stop || (!queue.empty() && Completed() < limits.completed); });
+        std::optional<MeshLoadTiming::AddScope> pinTiming(std::in_place, timing.pinMilliseconds);
+        ProjectAssetRegistry single;
 
-            if (stop)
+        if (!job.record || !single.Register(*job.record))
+        {
+            status = Status::Invalid;
+            throw std::runtime_error("Mesh request requires an accessible registered FBX within the project.");
+        }
+
+        const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(job.projectRoot), single, job.record->id);
+
+        if (resolved.status != AssetAvailability::Available || _wcsicmp(resolved.resolvedPath.extension().c_str(), L".fbx") != 0)
+        {
+            status = Status::Invalid;
+            throw std::runtime_error("Mesh request requires an accessible registered FBX within the project.");
+        }
+
+        SourcePin source(resolved.resolvedPath);
+        identity.project = std::filesystem::canonical(job.projectRoot);
+        identity.path = std::filesystem::canonical(resolved.resolvedPath);
+        identity.sourceIdentity = source.Identity(limits.sourceBytes);
+        pinTiming.reset();
+
+        {
+            // Once per process for this file identity (P4); later consumers read it from the memo under their own pins.
+            const MeshLoadTiming::AddScope digestTiming(timing.digestMilliseconds);
+            identity.digest = SourceDigestMemo::Digest(identity.path, source.handle);
+        }
+
+        if (cached && identity.digest == job.cachedDigest)
+        {
+            auto lease = std::make_shared<GeometryLease>();
+            lease->reservation = job.reservation;
+            lease->cached = cached;
+            geometry = std::shared_ptr<const ImportedMesh>(lease, lease->cached.get());
+            retainedBytes = ProjectMeshCPUCache::GeometryBytes(*geometry);
+            return;
+        }
+
+        auto lease = std::make_shared<GeometryLease>();
+        lease->reservation = job.reservation;
+        const auto diskEntry = ProjectMeshDiskCache::EntryPath(identity.project, identity.digest, identity.importerRevision,
+            identity.uvPolicy, identity.units);
+
+        if (ProjectMeshDiskCache::Enabled())
+        {
+            const MeshLoadTiming::AddScope diskTiming(timing.diskMilliseconds);
+
+            if (auto stored = ProjectMeshDiskCache::Read(diskEntry, limits.geometryBytes))
             {
+                lease->imported = std::move(*stored);
+                timing.diskHit = true;
+            }
+        }
+
+        if (!timing.diskHit)
+        {
+            const MeshLoadTiming::CommitPeakSampler commitPeak;
+            MeshLoadTiming::BeginImport();
+            // ModelImporter uses a separate Assimp::Importer per call;
+            // it installs no global logger, IO handler, or shared scene.
+            lease->imported = ModelImporter::LoadFlattened(identity.path, identity.uvPolicy, limits.geometryBytes, identity.units);
+            timing.import = MeshLoadTiming::TakeImport();
+            timing.commitPeakBytes = commitPeak.PeakGrowthBytes();
+        }
+
+        // Off the main thread: the upload would otherwise compute the silhouette edges (CreateProjectMesh).
+        {
+            auto& imported = lease->imported;
+            imported.silhouetteEdges = Mesh::CalculateSilhouetteEdges(imported.vertices.data(), imported.vertices.size(),
+                CreateVertexLayout(), imported.indices.data(), imported.indices.size());
+        }
+
+        if (ProjectMeshCPUCache::GeometryBytes(lease->imported) > limits.geometryBytes)
+        {
+            throw std::runtime_error("Prepared mesh exceeds the configured geometry limit.");
+        }
+
+        std::optional<MeshLoadTiming::AddScope> verifyTiming(std::in_place, timing.verifyMilliseconds);
+
+        // The pin has excluded writers since the digest, so the same identity means the same bytes (P4: no second digest).
+        if (source.Identity(limits.sourceBytes) != identity.sourceIdentity)
+        {
+            status = Status::Stale;
+            throw std::runtime_error("Mesh source changed during import.");
+        }
+
+        verifyTiming.reset();
+        geometry = std::shared_ptr<const ImportedMesh>(lease, &lease->imported);
+        retainedBytes = ProjectMeshCPUCache::GeometryBytes(*geometry);
+
+        if (!timing.diskHit && ProjectMeshDiskCache::Enabled())
+        {
+            // Off the Load path: the entry is written by a Background job, which keeps this geometry (and its reservation)
+            // until it is done. A write that is cancelled at exit or fails only costs a later import.
+            const size_t geometryLimit = limits.geometryBytes;
+            pool->Submit(JobPool::Priority::Background, retainedBytes,
+                [geometry, diskEntry, geometryLimit](const JobPool::Context&)
+                {
+                    ProjectMeshDiskCache::Write(diskEntry, *geometry, geometryLimit);
+                });
+        }
+    }
+
+    void Execute(const std::weak_ptr<Job>& weak)
+    {
+        const auto job = weak.lock();
+        Identity identity;
+        std::shared_ptr<const ImportedMesh> cached;
+
+        {
+            std::lock_guard lock(mutex);
+
+            if (stop || !job || !Wanted(job))
+            {
+                --running;
+                Dispatch();
                 return;
             }
 
-            auto job = queue.front();
-            queue.pop_front();
-
-            if (!Wanted(job))
-            {
-                continue;
-            }
-
+            job->stage = Stage::Running;
+            identity = job->identity;
+            cached = job->geometry;
             StreamingTelemetry::RecordJobStart(job->queuedAt, StreamingTelemetry::Metric::MeshJobQueueNs,
-                StreamingTelemetry::Gauge::MeshQueueDepth, queue.size() + 1);
-            const auto stage = job->stage;
-            lock.unlock();
-            const StreamingTelemetry::Scope workTiming(StreamingTelemetry::Metric::MeshJobWorkNs,
-                StreamingTelemetry::Metric::MeshJobs);
-            std::string digest;
-            std::string error;
-            Status status = Status::Available;
-            std::shared_ptr<const ImportedMesh> geometry;
-            std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
-            size_t retainedBytes = 0;
+                StreamingTelemetry::Gauge::MeshQueueDepth, queue.size() + running);
+        }
 
-            try
+        const StreamingTelemetry::Scope workTiming(StreamingTelemetry::Metric::MeshJobWorkNs,
+            StreamingTelemetry::Metric::MeshJobs);
+        std::string error;
+        Status status = Status::Available;
+        std::shared_ptr<const ImportedMesh> geometry;
+        std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
+        size_t retainedBytes = 0;
+        // P0 diagnostics (ENGINE_MESH_LOAD_TIMING): this job's split, logged once it finishes.
+        JobTiming timing;
+        timing.startedAt = MeshLoadTiming::Since();
+
+        try
+        {
+            if (identity.sourceKind == MeshPreparationSourceKind::Cooked)
             {
-                if(job->identity.sourceKind == MeshPreparationSourceKind::Cooked)
-                {
-                    PrepareCooked(job, status, error, geometry, metadata, retainedBytes);
-                }
-                else
-                {
-                    // Only copied, canonical source information reaches this worker.
-                    // The live registry, cache, scene, and renderer are never accessed.
-                    SourcePin source(job->identity.path);
-
-                    if (std::filesystem::canonical(job->identity.path) != job->identity.path ||
-                        source.Identity(limits.sourceBytes) != job->identity.sourceIdentity)
-                    {
-                        status = Status::Stale;
-                        throw std::runtime_error("Mesh source identity changed before preparation.");
-                    }
-
-                    digest = Digest(job->identity.path);
-
-                    if (stage == Stage::Verify)
-                    {
-                        if (digest != job->identity.digest)
-                        {
-                            status = Status::Stale;
-                            throw std::runtime_error("Cached mesh source digest changed before completion.");
-                        }
-
-                        geometry = job->geometry;
-                    }
-
-                    if (stage == Stage::Import)
-                    {
-                        if (digest != job->identity.digest)
-                        {
-                            status = Status::Stale;
-                            throw std::runtime_error("Mesh source digest changed before import.");
-                        }
-
-                        auto lease = std::make_shared<GeometryLease>();
-                        lease->reservation = job->reservation;
-                        // ModelImporter uses a separate Assimp::Importer per call;
-                        // it installs no global logger, IO handler, or shared scene.
-                        lease->imported = ModelImporter::LoadFlattened(job->identity.path, job->identity.uvPolicy,
-                            limits.geometryBytes, job->identity.units);
-
-                        if (ProjectMeshCPUCache::GeometryBytes(lease->imported) > limits.geometryBytes)
-                        {
-                            throw std::runtime_error("Prepared mesh exceeds the configured geometry limit.");
-                        }
-
-                        if (Digest(job->identity.path) != digest ||
-                            source.Identity(limits.sourceBytes) != job->identity.sourceIdentity)
-                        {
-                            status = Status::Stale;
-                            throw std::runtime_error("Mesh source changed during import.");
-                        }
-
-                        geometry = std::shared_ptr<const ImportedMesh>(lease, &lease->imported);
-                    }
-
-                    if (geometry)
-                    {
-                        retainedBytes = ProjectMeshCPUCache::GeometryBytes(*geometry);
-                    }
-                }
-            }
-            catch (const std::bad_alloc&)
-            {
-                status = job->identity.sourceKind == MeshPreparationSourceKind::Cooked ? Status::AllocationFailure : Status::Failed;
-                error = "Allocation"; // SSO diagnostic remains available on allocation failure.
-            }
-            catch (const std::exception& exception)
-            {
-                if (status != Status::Stale)
-                {
-                    status = Status::Failed;
-                }
-
-                error = exception.what();
-            }
-            catch (...)
-            {
-                status = Status::Failed;
-                error = "Unknown mesh preparation failure.";
-            }
-
-            lock.lock();
-
-            if (stop || !Wanted(job))
-            {
-                continue;
-            }
-
-            job->identity.digest = std::move(digest);
-            job->error = std::move(error);
-            job->status = status;
-
-            if (stage == Stage::Hash && status == Status::Available)
-            {
-                job->stage = Stage::HashReady;
+                PrepareCooked(job, status, error, geometry, metadata, retainedBytes);
             }
             else
             {
-                if (geometry || metadata)
-                {
-                    job->reservation->Reduce(retainedBytes);
-                }
-
-                job->geometry = std::move(geometry);
-                job->metadata = std::move(metadata);
-                job->stage = Stage::Done;
+                PrepareFBX(*job, identity, cached, status, geometry, retainedBytes, timing);
             }
         }
+        catch (const std::bad_alloc&)
+        {
+            status = identity.sourceKind == MeshPreparationSourceKind::Cooked ? Status::AllocationFailure : Status::Failed;
+            error = "Allocation"; // SSO diagnostic remains available on allocation failure.
+        }
+        catch (const std::exception& exception)
+        {
+            if (status != Status::Stale && status != Status::Invalid)
+            {
+                status = Status::Failed;
+            }
+
+            error = exception.what();
+        }
+        catch (...)
+        {
+            status = Status::Failed;
+            error = "Unknown mesh preparation failure.";
+        }
+
+        // A cooked job keeps the cache-hit flag it was submitted with; an FBX hit counts only once the digest matched.
+        const bool cooked = identity.sourceKind == MeshPreparationSourceKind::Cooked;
+        const bool cacheHit = cooked ? job->cacheHit : cached && geometry && identity.digest == job->cachedDigest;
+
+        if (MeshLoadTiming::Enabled() && !cooked)
+        {
+            timing.Report(cacheHit ? "verify" : "import", identity.path, retainedBytes, status == Status::Available);
+        }
+
+        std::lock_guard lock(mutex);
+        --running;
+
+        if (!stop && Wanted(job))
+        {
+            if (geometry || metadata)
+            {
+                job->reservation->Reduce(retainedBytes);
+            }
+
+            job->identity = std::move(identity);
+            job->error = std::move(error);
+            job->status = status;
+            job->cacheHit = cacheHit;
+            job->geometry = std::move(geometry);
+            job->metadata = std::move(metadata);
+            job->stage = Stage::Done;
+        }
+
+        Dispatch();
     }
 };
 
@@ -613,7 +800,7 @@ bool ProjectMeshPreparationService::Start(const Limits& limits, std::string& err
     auto& state = *m_state;
     error.clear();
 
-    if (!state.OnOwner() || state.worker.joinable() || !limits.requests || !limits.pending || !limits.completed ||
+    if (!state.OnOwner() || state.started || !limits.requests || !limits.pending || !limits.completed ||
         !limits.sourceBytes || !limits.geometryBytes || limits.geometryBytes > limits.preparationBytes ||
         limits.sourceBytes > limits.preparationBytes / 2 || limits.preparationBytes > limits.retainedBytes)
     {
@@ -621,26 +808,30 @@ bool ProjectMeshPreparationService::Start(const Limits& limits, std::string& err
         return false;
     }
 
-    state.limits = limits;
-    state.stop = false;
-    state.accepting = true;
-
     try
     {
-        state.worker = std::thread([&state] { state.Run(); });
-        return true;
+        state.pool = &JobPool::Pool::Shared();
     }
     catch (const std::exception& exception)
     {
-        state.accepting = false;
         error = exception.what();
         return false;
     }
+
+    std::lock_guard lock(state.mutex);
+    state.limits = limits;
+    state.concurrency = limits.concurrent ? limits.concurrent : (std::max<size_t>)(1, state.pool->WorkerCount());
+    state.running = 0;
+    state.stop = false;
+    state.accepting = true;
+    state.started = true;
+    return true;
 }
 
 void ProjectMeshPreparationService::Shutdown()
 {
     auto& state = *m_state;
+    std::vector<JobPool::Handle> inflight;
 
     {
         std::lock_guard lock(state.mutex);
@@ -658,16 +849,27 @@ void ProjectMeshPreparationService::Shutdown()
         state.subscribers.clear();
         state.tokens.clear();
         state.queue.clear();
+        inflight = std::move(state.inflight);
+        state.inflight.clear();
     }
 
-    state.wake.notify_all();
-
-    if (state.worker.joinable())
+    // Jobs still waiting in the pool never start; a running import (Assimp cannot be interrupted) is waited for, because it
+    // reports back into this state.
+    for (auto& handle : inflight)
     {
-        state.worker.join();
+        handle.Cancel();
     }
 
+    for (const auto& handle : inflight)
+    {
+        handle.Wait();
+    }
+
+    std::lock_guard lock(state.mutex);
+    state.running = 0;
     state.jobs.clear();
+    state.cacheKeys.clear();
+    state.started = false;
 }
 
 std::uint64_t ProjectMeshPreparationService::Generation() const { return m_state->generation; }
@@ -704,7 +906,7 @@ void ProjectMeshPreparationService::Invalidate()
     state.tokens.clear();
     state.subscribers.clear();
     state.queue.clear();
-    state.wake.notify_all();
+    state.Dispatch();
 }
 
 void ProjectMeshPreparationService::Cancel(std::uint64_t ticket)
@@ -731,11 +933,11 @@ void ProjectMeshPreparationService::Cancel(std::uint64_t ticket)
 
     state.subscribers.erase(ticket);
     std::erase_if(state.queue, [&](const auto& job) { return !state.Wanted(job); });
-    state.wake.notify_all();
+    state.Dispatch();
 }
 
 ProjectMeshPreparationService::RequestResult ProjectMeshPreparationService::Request(const ProjectPaths& paths,
-    const ProjectAssetRegistry& registry, const AssetID& asset, std::uint64_t generation)
+    const ProjectAssetRegistry& registry, const AssetID& asset, std::uint64_t generation, ProjectMeshCPUCache* cache)
 {
     if(m_archiveOnly) { return {Status::Invalid,0,"Loose mesh access rejected by packaged policy."}; }
     auto& state = *m_state;
@@ -747,24 +949,49 @@ ProjectMeshPreparationService::RequestResult ProjectMeshPreparationService::Requ
 
     try
     {
+        // Owner-thread work is registry lookups and one file attribute query. Resolution, canonicalization, the source pin and
+        // every digest happen in the job.
         const auto* record = registry.Find(asset);
-        const auto resolved = ProjectAssetResolver::Resolve(paths, registry, asset);
 
-        if (!record || record->type != AssetType::Mesh || resolved.status != AssetAvailability::Available ||
-            _wcsicmp(resolved.resolvedPath.extension().c_str(), L".fbx") != 0)
+        if (!record || record->type != AssetType::Mesh || _wcsicmp(record->relativePath.extension().c_str(), L".fbx") != 0)
         {
             return {Status::Invalid, 0, "Mesh request requires an accessible registered FBX within the project."};
         }
 
-        SourcePin source(resolved.resolvedPath);
-        Identity identity;
-        identity.project = std::filesystem::canonical(paths.GetRoot());
-        identity.path = std::filesystem::canonical(resolved.resolvedPath);
-        identity.assetID = asset.ToString();
-        identity.sourceIdentity = source.Identity(state.limits.sourceBytes);
-        identity.units = record->meshImportUnits;
+        auto job = std::make_shared<State::Job>();
+        job->projectRoot = paths.GetRoot();
+        job->record = *record;
+        job->requestPath = paths.GetRoot() / record->relativePath;
+        job->identity.assetID = asset.ToString();
+        job->identity.units = record->meshImportUnits;
+        job->peakBytes = EstimateFloorBytes;
+        WIN32_FILE_ATTRIBUTE_DATA attributes{};
 
-        return state.Submit(std::move(identity), generation);
+        if (GetFileAttributesExW(job->requestPath.c_str(), GetFileExInfoStandard, &attributes))
+        {
+            const auto size = (std::uint64_t(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+            const auto estimate = size > (state.limits.preparationBytes - EstimateFloorBytes) / EstimatePerSourceByte ?
+                state.limits.preparationBytes : size_t(size) * EstimatePerSourceByte + EstimateFloorBytes;
+            job->peakBytes = (std::min)(estimate, state.limits.preparationBytes);
+            job->memoKey = RequestMemoKey(job->requestPath, size, attributes.ftLastWriteTime);
+            const auto remembered = state.cacheKeys.find(job->memoKey);
+
+            if (cache && remembered != state.cacheKeys.end())
+            {
+                auto cached = cache->FindVerified(remembered->second);
+
+                if (cached && ProjectMeshCPUCache::GeometryBytes(*cached) <= state.limits.geometryBytes)
+                {
+                    // The worker still digests the source and delivers the hit only if the digest matches.
+                    job->peakBytes = ProjectMeshCPUCache::GeometryBytes(*cached) + VerificationBytes;
+                    job->cachedDigest = std::get<2>(remembered->second);
+                    job->geometry = std::move(cached);
+                    job->cacheHit = true;
+                }
+            }
+        }
+
+        return state.Submit(std::move(job), generation);
     }
     catch (const std::bad_alloc&)
     {
@@ -816,23 +1043,28 @@ ProjectMeshPreparationService::RequestResult ProjectMeshPreparationService::Requ
             return {Status::AdmissionLimit, 0, "Cooked payload/geometry/metadata peak exceeds service preparation budget."};
         }
 
-        Identity identity;
-        identity.sourceKind = MeshPreparationSourceKind::Cooked;
-        identity.mode = request.mode;
-        identity.cooked = lookup.evidence;
-        identity.assetID = request.asset.ToString();
-
-        identity.importerRevision = 0;
-        identity.uvPolicy = MeshUVOrientation::PreserveSource;
-        std::shared_ptr<const ImportedMesh> cached;
+        auto job = std::make_shared<State::Job>();
+        job->identity.sourceKind = MeshPreparationSourceKind::Cooked;
+        job->identity.mode = request.mode;
+        job->identity.cooked = lookup.evidence;
+        job->identity.assetID = request.asset.ToString();
+        job->identity.importerRevision = 0;
+        job->identity.uvPolicy = MeshUVOrientation::PreserveSource;
+        job->provider = request.provider;
+        job->peakBytes = state.limits.preparationBytes;
 
         if(request.mode == PreparationMode::Geometry)
         {
-            cached = cache.FindVerified(identity.CacheKey());
-            if(cached && ProjectMeshCPUCache::GeometryBytes(*cached) > state.limits.geometryBytes) { cached.reset(); }
+            auto cached = cache.FindVerified(job->identity.CacheKey());
+
+            if(cached && ProjectMeshCPUCache::GeometryBytes(*cached) <= state.limits.geometryBytes)
+            {
+                job->geometry = std::move(cached);
+                job->cacheHit = true;
+            }
         }
 
-        return state.Submit(std::move(identity), request.generation, request.provider, std::move(cached));
+        return state.Submit(std::move(job), request.generation);
     }
     catch(const std::bad_alloc&) { return {Status::AllocationFailure, 0, "Allocation"}; }
     catch(const std::exception& error) { return {Status::Invalid, 0, error.what()}; }
@@ -880,9 +1112,14 @@ ProjectMeshPreparationService::DiagnosticStage ProjectMeshPreparationService::Ob
     const auto found = state.subscribers.find(ticket);
     if(found == state.subscribers.end()) { return DiagnosticStage::Missing; }
     const auto& job = found->second.job;
-    if(job->stage == State::Stage::Done) { return DiagnosticStage::Completed; }
-    return std::find(state.queue.begin(), state.queue.end(), job) != state.queue.end() ?
-        DiagnosticStage::Queued : DiagnosticStage::Running;
+
+    if(job->stage == State::Stage::Done)
+    {
+        return DiagnosticStage::Completed;
+    }
+
+    // Queued covers both waiting here and waiting in the job pool; Running means a pool worker has started it.
+    return job->stage == State::Stage::Running ? DiagnosticStage::Running : DiagnosticStage::Queued;
 }
 #endif
 
@@ -929,6 +1166,7 @@ ProjectMeshPreparationService::Completion ProjectMeshPreparationService::PollCoo
         result.provider = job->provider;
         result.geometry = job->geometry;
         result.metadata = job->metadata;
+        result.reservation = job->reservation;
 
         result.cacheHit = job->cacheHit;
         result.status = job->status;
@@ -950,9 +1188,10 @@ ProjectMeshPreparationService::Completion ProjectMeshPreparationService::PollCoo
     {
         std::lock_guard lock(state.mutex);
         state.subscribers.erase(ticket);
+        job.reset();
+        state.Dispatch();
     }
 
-    state.wake.notify_one();
     return result;
 }
 catch(const std::bad_alloc&)
@@ -967,6 +1206,7 @@ catch(const std::bad_alloc&)
 ProjectMeshPreparationService::Completion ProjectMeshPreparationService::Poll(std::uint64_t ticket,
     const ProjectPaths& paths, const ProjectAssetRegistry& registry, ProjectMeshCPUCache& cache)
 {
+    (void)cache; // CPU cache hits are found at Request time and verified by the job.
     auto& state = *m_state;
     Completion result;
     result.ticket = ticket;
@@ -1002,8 +1242,7 @@ ProjectMeshPreparationService::Completion ProjectMeshPreparationService::Poll(st
         result.current = found->second.current;
         result.cacheHit = job->cacheHit;
 
-        if (job->stage == State::Stage::Hash || job->stage == State::Stage::Import ||
-            job->stage == State::Stage::Verify)
+        if (job->stage != State::Stage::Done)
         {
             return result;
         }
@@ -1013,71 +1252,45 @@ ProjectMeshPreparationService::Completion ProjectMeshPreparationService::Poll(st
 
     try
     {
-        // Registry and cheap file-identity rejection on delivery. Worker digests
-        // prove preparation freshness; future residency still rehashes its source.
+        // Registry and cheap file-identity rejection on delivery: the registered record the job resolved must be unchanged and
+        // the pinned source must still be the file the job read. Worker digests prove preparation freshness; the scene catalog
+        // validates the source again before any GPU use.
         result.status = Status::Stale;
         const auto asset = AssetID::Parse(result.identity.assetID);
         const auto* record = asset ? registry.Find(*asset) : nullptr;
-        const auto resolved = asset ? ProjectAssetResolver::Resolve(paths, registry, *asset) : AssetResolution{};
 
         if (!IsCurrent(result) || !record || record->type != AssetType::Mesh ||
-            record->meshImportUnits != result.identity.units ||
-            std::filesystem::canonical(paths.GetRoot()) != result.identity.project ||
-            resolved.status != AssetAvailability::Available || resolved.resolvedPath != result.identity.path)
+            record->meshImportUnits != result.identity.units || !job->record || record->relativePath != job->record->relativePath ||
+            paths.GetRoot() != job->projectRoot)
         {
             result.status = Status::Stale;
             throw std::runtime_error("Mesh completion project, registry or subscriber is stale.");
         }
 
-        SourcePin source(result.identity.path);
-
-        if (source.Identity(state.limits.sourceBytes) != result.identity.sourceIdentity)
+        if (job->status == Status::Available)
         {
-            result.status = Status::Stale;
-            throw std::runtime_error("Mesh completion source identity is stale.");
-        }
+            SourcePin source(result.identity.path);
 
-        result.status = Status::Pending;
-
-        if (job->stage == State::Stage::HashReady)
-        {
-            auto cached = cache.FindVerified(result.identity.CacheKey());
-            std::shared_ptr<const ImportedMesh> geometry;
-
-            if (cached && ProjectMeshCPUCache::GeometryBytes(*cached) <= state.limits.geometryBytes)
+            if (source.Identity(state.limits.sourceBytes) != result.identity.sourceIdentity)
             {
-                auto lease = std::make_shared<GeometryLease>();
-                lease->reservation = job->reservation;
-                lease->cached = std::move(cached);
-                geometry = std::shared_ptr<const ImportedMesh>(lease, lease->cached.get());
+                result.status = Status::Stale;
+                throw std::runtime_error("Mesh completion source identity is stale.");
             }
 
-            std::lock_guard lock(state.mutex);
-
-            // Even cache hits get a fresh worker-side digest check. Never hash
-            // on the main thread and never hold the source pin across frames.
-            job->queuedAt = StreamingTelemetry::QueueStamp();
-            state.queue.push_back(job);
-
-            if (geometry)
+            if (!job->memoKey.empty())
             {
-                job->geometry = std::move(geometry);
-                job->cacheHit = true;
-                job->stage = State::Stage::Verify;
-            }
-            else
-            {
-                job->stage = State::Stage::Import;
-            }
+                if (state.cacheKeys.size() >= 4096)
+                {
+                    state.cacheKeys.clear();
+                }
 
-            result.error = job->cacheHit ? "CPU mesh cache hit; worker freshness verification scheduled." :
-                "CPU mesh cache miss; background FBX import scheduled.";
-            state.wake.notify_one();
-            return result;
+                state.cacheKeys.insert_or_assign(job->memoKey, result.identity.CacheKey());
+            }
         }
 
         result.status = job->status;
         result.geometry = job->geometry;
+        result.reservation = job->reservation;
         result.error = job->error;
     }
     catch (const std::bad_alloc&)
@@ -1100,9 +1313,10 @@ ProjectMeshPreparationService::Completion ProjectMeshPreparationService::Poll(st
     {
         std::lock_guard lock(state.mutex);
         state.subscribers.erase(ticket);
+        job.reset();
+        state.Dispatch();
     }
 
-    state.wake.notify_one();
     return result;
 }
 
@@ -1131,6 +1345,17 @@ bool ProjectMeshPreparationService::IntegrateCache(Completion& completion, Proje
     try
     {
         completion.geometry = cache.StorePreparedVerified(completion.identity.CacheKey(), completion.geometry);
+
+        // The CPU cache now accounts the geometry: drop its preparation-budget charge. Idempotent, so a job shared by
+        // several subscribers is released once.
+        // A cooked completion's metadata snapshot stays with its consumer and stays charged.
+        if (completion.reservation)
+        {
+            const size_t metadataBytes = completion.metadata ?
+                ProjectMeshCPUCache::MetadataBytes(completion.metadata->metadata) : 0;
+            completion.reservation->Reduce((std::min)(metadataBytes, completion.reservation->bytes));
+        }
+
         return true;
     }
     catch (const std::exception& exception)

@@ -15,7 +15,9 @@ foreach(license IN ITEMS
     "${source}/external/NRD/LICENSE.txt" "${source}/external/NRI/LICENSE.txt"
     "@ENGINE_RTXDI_ROOT@/LICENSE.txt"
     "@assimp_SOURCE_DIR@/LICENSE" "@directxtex_SOURCE_DIR@/LICENSE"
-    "@nlohmann_json_SOURCE_DIR@/LICENSE.MIT" "@box3d_SOURCE_DIR@/LICENSE")
+    "@nlohmann_json_SOURCE_DIR@/LICENSE.MIT" "@box3d_SOURCE_DIR@/LICENSE"
+    "@ufbx_SOURCE_DIR@/LICENSE" "@assimp_SOURCE_DIR@/contrib/earcut-hpp/LICENSE"
+    "@zstd_SOURCE_DIR@/LICENSE")
     file(READ "${license}" text)
     get_filename_component(component "${license}" DIRECTORY)
     get_filename_component(component "${component}" NAME)
@@ -38,6 +40,10 @@ endif()
 # Dear ImGui ships no license file in external/imgui; Engine keeps its MIT text beside these scripts.
 file(READ "${source}/cmake/ImGuiLicense.txt" text)
 string(APPEND notices "===== Dear ImGui =====\n${text}\n\n")
+
+# bc7e scalar BC7 encoder from Binomial's basis_universal (Apache-2.0), compiled into Engine for texture import (M-13).
+file(READ "${source}/external/bc7e/LICENSE" text)
+string(APPEND notices "===== bc7e (basis_universal) =====\n${text}\n\n")
 
 # OpenPBR's fuzz lobe uses MaterialX's ltc-sheen fits (Apache-2.0) and is in every game's cooked shaders; Engine keeps the
 # attribution and license text beside these scripts.

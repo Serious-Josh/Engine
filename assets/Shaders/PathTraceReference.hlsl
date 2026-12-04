@@ -26,6 +26,7 @@ uint PathTracePrimaryTangent(uint2 pixel, float3 origin, float3 position, uint m
 static bool g_pathTracePrimaryPreviousFrame = false;
 #include "PathTracePrimarySurface.hlsli"
 #include "RayTracingInstanceData.hlsli"
+#include "MaterialAlphaTest.hlsli"
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
 // POM B2: the relief's own shadow on rays that leave a parallax occlusion mapping pixel's raster primary (the shell
 // march).
@@ -521,6 +522,16 @@ uint PathTraceRayMask(float3 origin)
 #endif
 }
 
+// M6 (masked materials, decision 7; ShaderCompiler UsesOmmTwoStateGi): the ReSTIR PT library's rays (bounce, GI and SHARC)
+// force opacity micromaps to two states (NVAPI_RAY_FLAG_FORCE_OMM_2_STATE_EX, NV_BIT(10)): unknown micro-triangles are taken
+// as their nearer state instead of running the alpha test. Every ray of the library uses it, so a shift's replay traces
+// exactly what its capture traced.
+#if defined(PATH_TRACE_OMM_GI_TWO_STATE) && defined(PATH_TRACE_RESTIR_PT_LIBRARY)
+#define PATH_TRACE_OMM_RAY_FLAGS 0x400u
+#else
+#define PATH_TRACE_OMM_RAY_FLAGS 0u
+#endif
+
 bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction, float distance, inout uint rayCount)
 {
     RayDesc ray;
@@ -535,22 +546,17 @@ bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction,
     (defined(PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY))
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     PathTraceCountReferenceRay(2u);
-    query.TraceRayInline(scene, RAY_FLAG_NONE, PathTraceRayMask(ray.Origin), ray);
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    query.TraceRayInline(scene, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, PathTraceRayMask(ray.Origin), ray);
+    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
     ++rayCount;
     return query.CommittedStatus() == COMMITTED_NOTHING;
 #else
     PathTraceVisibilityPayload payload;
     payload.visible = 0u;
     PathTraceCountReferenceRay(2u);
-    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER, 0xFF, 0, 1,
-        PATH_TRACE_MISS_VISIBILITY, ray, payload);
+    // Hit-group contribution 1: PathTraceVisibilityHitGroup, whose any-hit takes this payload type.
+    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | PATH_TRACE_OMM_RAY_FLAGS, 0xFF,
+        1, 1, PATH_TRACE_MISS_VISIBILITY, ray, payload);
     ++rayCount;
     return payload.visible != 0u;
 #endif
@@ -2306,6 +2312,10 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             // SER S5A: the same single call site, as a HitObject. The empty vertex-0 ray keeps mask 0 and is never
             // reordered (it misses without traversal, exactly as before); continuation rays reorder.
             PathTraceTraceRadianceReordered(ray, gBufferVertex ? 0x00 : 0xFF, !gBufferVertex, payload);
+#elif defined(PATH_TRACE_DIRECT_COMPUTE)
+            // R-48: SHARC training's compute kernel (SharcNv/...Compute.hlsl) traces the same ray inline. Mask 0 over the
+            // empty vertex-0 interval commits nothing, exactly like the TraceRay miss.
+            PathTraceTraceRadianceInline(ray, gBufferVertex ? 0x00 : 0xFF, payload);
 #else
             TraceRay(scene, RAY_FLAG_NONE, gBufferVertex ? 0x00 : 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
 #endif
@@ -2429,6 +2439,10 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             {
                 TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
             }
+#elif defined(PATH_TRACE_DIRECT_COMPUTE)
+            // R-48: a compute build (SHARC training) has no TraceRay; training itself only runs the raster primary above.
+            PathTraceCountReferenceRay(vertex == 0u ? 0u : 1u);
+            PathTraceTraceRadianceInline(ray, 0xFF, payload);
 #else
             PathTraceCountReferenceRay(vertex == 0u ? 0u : 1u);
             TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
@@ -3434,28 +3448,39 @@ void PathTraceClosestHit(inout PathTracePayload payload, BuiltInTriangleIntersec
 #undef PATH_TRACE_HIT_T
 }
 
+// Masked materials: the alpha test (MaterialAlphaTest.hlsli) for radiance rays (PathTraceHitGroup) and visibility rays
+// (PathTraceVisibilityHitGroup, hit-group contribution 1, so each any-hit receives its own payload type). Only instances
+// traced as non-opaque (masked materials) run them.
+[shader("anyhit")]
+void PathTraceAnyHit(inout PathTracePayload payload, BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
+}
+
+[shader("anyhit")]
+void PathTraceVisibilityAnyHit(inout PathTraceVisibilityPayload payload, BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
+}
+
 #ifdef PATH_TRACE_DIRECT_COMPUTE
 // RayQuery 2M E3: a radiance ray exactly as the DXR direct pipelines trace it (TraceRay with PATH_TRACE_MISS_RADIANCE),
-// for the compute direct pass, whose only radiance ray is the two-bounce PSR chain retrace. Equivalence relies on the
+// for the compute direct pass (whose only radiance ray is the two-bounce PSR chain retrace) and, R-48, SHARC training's
+// compute update shader (every path segment; PathTraceSharcNvTraining.hlsli). Equivalence relies on the
 // geometry contract of the direct pipelines (RayQuery_Compute_Direct_Pass_Production_Integration_2M.md):
-// - one hit group, PathTraceHitGroup (PathTraceClosestHit, no any-hit shader), and hit-group contribution 0 on every TLAS
-//   instance, so every hit runs PathTraceClosestHit: the shared PathTraceClosestHitBody.hlsli below;
-// - triangles only: no procedural geometry. Without an any-hit shader DXR accepts every non-opaque candidate, so each is
-//   committed (Engine's geometry is opaque, so none occurs); without ACCEPT_FIRST_HIT the committed hit is the closest;
+// - radiance rays use PathTraceHitGroup (PathTraceClosestHit, any-hit PathTraceAnyHit), and hit-group contribution 0 on
+//   every TLAS instance, so every hit runs PathTraceClosestHit: the shared PathTraceClosestHitBody.hlsli below;
+// - triangles only: no procedural geometry. Non-opaque candidates (masked materials) are committed where
+//   PathTraceAnyHit would accept them: the same MaterialAlphaTestCandidate; without ACCEPT_FIRST_HIT the committed hit
+//   is the closest;
 // - a miss runs PathTraceMiss, which sets only hitDistance.
-// An any-hit (alpha-tested) path, a second hit group or procedural geometry needs matching handling here.
+// A change of the any-hit shader, another hit group for radiance rays or procedural geometry needs matching handling here.
 void PathTraceTraceRadianceInline(RayDesc ray, uint instanceMask, inout PathTracePayload payload)
 {
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, instanceMask, ray);
 
-    while(query.Proceed())
-    {
-        if(query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-        {
-            query.CommitNonOpaqueTriangleHit();
-        }
-    }
+    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {

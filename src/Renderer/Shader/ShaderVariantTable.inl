@@ -119,20 +119,12 @@
     "PATH_TRACE_SAMPLED_NEE=1", ""},
 {"M42A/PathTraceReferenceSERSM69.hlsl", "GI6/PathTraceReferenceSERSM69.hlsl", "PATH_TRACE_SAMPLED_NEE=1", ""},
 {"M42A/PathTraceReferenceSM69.hlsl", "GI6/PathTraceReferenceSM69.hlsl", "PATH_TRACE_SAMPLED_NEE=1", ""},
-// M4.2C sampled SHARC training (ENGINE_SAMPLED_NEE=1): the NVIDIA SHARC update library plus the sampled finite-light
-// estimator for its next-event estimation (PathTraceReference.hlsl, PATH_TRACE_SAMPLED_NEE).
-{"M42A/SharcNv/PathTraceSharcNvTraining.hlsl", "SharcNv/PathTraceSharcNvTraining.hlsl", "PATH_TRACE_SAMPLED_NEE=1", ""},
-{"M42A/SharcNv/PathTraceSharcNvTrainingDepthMatched.hlsl", "SharcNv/PathTraceSharcNvTrainingDepthMatched.hlsl",
+// M4.2C sampled SHARC training: the compute update shaders below plus the sampled finite-light estimator for their
+// next-event estimation (PathTraceReference.hlsl, PATH_TRACE_SAMPLED_NEE). The production training kernel is the first.
+{"M42A/SharcNv/PathTraceSharcNvTrainingCompute.hlsl", "SharcNv/PathTraceSharcNvTrainingCompute.hlsl",
     "PATH_TRACE_SAMPLED_NEE=1", ""},
-{"M42A/SharcNv/PathTraceSharcNvTrainingDepthMatchedSERSM69.hlsl",
-    "SharcNv/PathTraceSharcNvTrainingDepthMatchedSERSM69.hlsl",
-    "PATH_TRACE_SAMPLED_NEE=1", ""},
-{"M42A/SharcNv/PathTraceSharcNvTrainingDepthMatchedSM69.hlsl", "SharcNv/PathTraceSharcNvTrainingDepthMatchedSM69.hlsl",
-    "PATH_TRACE_SAMPLED_NEE=1", ""},
-{"M42A/SharcNv/PathTraceSharcNvTrainingSERSM69.hlsl", "SharcNv/PathTraceSharcNvTrainingSERSM69.hlsl",
-    "PATH_TRACE_SAMPLED_NEE=1", ""},
-{"M42A/SharcNv/PathTraceSharcNvTrainingSM69.hlsl", "SharcNv/PathTraceSharcNvTrainingSM69.hlsl",
-    "PATH_TRACE_SAMPLED_NEE=1", ""},
+{"M42A/SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl",
+    "SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl", "PATH_TRACE_SAMPLED_NEE=1", ""},
 
 // ---- PsrDiagnostics ----
 // PSR.2 Stage 2 diagnostic variant (development only): reflected-ray origin 1 (decoded) with per-pixel hit records. See
@@ -155,35 +147,18 @@
 // ---- PsrK2 ----
 
 // ---- SharcNv ----
-// NVIDIA SHARC v1.8.3 update (training) library: PathTraceReference.hlsl with the SHARC update hooks and cache
-// resampling (NVIDIA's multi-bounce feedback), compiled as lib_6_6 with -enable-16bit-types (SharcNv/ variant tree).
-{"SharcNv/PathTraceSharcNvTraining.hlsl", "PathTraceReference.hlsl",
-    "SHARC_UPDATE=1 PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
-// NVIDIA SHARC v1.8.3 depth-matched diagnostic update library: as PathTraceSharcNvTraining.hlsl without cache
-// resampling, so cached radiance holds only what the traced training paths add (compiled as lib_6_6 with
-// -enable-16bit-types).
-{"SharcNv/PathTraceSharcNvTrainingDepthMatched.hlsl", "PathTraceReference.hlsl",
-    "SHARC_UPDATE=1 SHARC_ENABLE_CACHE_RESAMPLING=0 PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
-// NVIDIA SHARC v1.8.3 depth-matched diagnostic update library: as PathTraceSharcNvTrainingSERSM69.hlsl without cache
-// resampling, so cached radiance holds only what the traced training paths add (compiled as lib_6_9 with shader
-// execution reordering and -enable-16bit-types).
-{"SharcNv/PathTraceSharcNvTrainingDepthMatchedSERSM69.hlsl", "PathTraceReference.hlsl",
-    "PATH_TRACE_SER=1 SHARC_UPDATE=1 SHARC_ENABLE_CACHE_RESAMPLING=0 PATH_TRACE_SHARC_NV_TRAINING=1",
+// NVIDIA SHARC v1.8.3 update (training), R-48: PathTraceReference.hlsl with the SHARC update hooks and cache resampling
+// (NVIDIA's multi-bounce feedback) as a compute shader (cs_6_6, entry PathTraceSharcNvTrainingCS; ShaderCompiler maps
+// SharcNv/...Compute.hlsl to it, with -enable-16bit-types), its path loop tracing inline RayQuery: PATH_TRACE_DIRECT_COMPUTE
+// (radiance rays, PathTraceTraceRadianceInline) and PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY (visibility). It replaced the
+// DXR update libraries (lib_6_6 and the SM69/SER wrappers), removed on 2026-12-04.
+{"SharcNv/PathTraceSharcNvTrainingCompute.hlsl", "PathTraceReference.hlsl",
+    "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 SHARC_UPDATE=1 PATH_TRACE_SHARC_NV_TRAINING=1",
     "PathTraceSharcNvTraining.hlsli"},
-// NVIDIA SHARC v1.8.3 depth-matched diagnostic update library: as PathTraceSharcNvTrainingSM69.hlsl without cache
-// resampling, so cached radiance holds only what the traced training paths add (compiled as lib_6_9 with
-// -enable-16bit-types).
-{"SharcNv/PathTraceSharcNvTrainingDepthMatchedSM69.hlsl", "PathTraceReference.hlsl",
-    "SHARC_UPDATE=1 SHARC_ENABLE_CACHE_RESAMPLING=0 PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
-// NVIDIA SHARC v1.8.3 update (training) library: PathTraceReference.hlsl with the SHARC update hooks and cache
-// resampling (NVIDIA's multi-bounce feedback), compiled as lib_6_9 with shader execution reordering and
-// -enable-16bit-types (SharcNv/ variant tree).
-{"SharcNv/PathTraceSharcNvTrainingSERSM69.hlsl", "PathTraceReference.hlsl",
-    "PATH_TRACE_SER=1 SHARC_UPDATE=1 PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
-// NVIDIA SHARC v1.8.3 update (training) library: PathTraceReference.hlsl with the SHARC update hooks and cache
-// resampling (NVIDIA's multi-bounce feedback), compiled as lib_6_9 with -enable-16bit-types (SharcNv/ variant tree).
-{"SharcNv/PathTraceSharcNvTrainingSM69.hlsl", "PathTraceReference.hlsl",
-    "SHARC_UPDATE=1 PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
+// R-48: the depth-matched diagnostic update (no cache resampling) as the same compute shader.
+{"SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl", "PathTraceReference.hlsl",
+    "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 SHARC_UPDATE=1 SHARC_ENABLE_CACHE_RESAMPLING=0 "
+    "PATH_TRACE_SHARC_NV_TRAINING=1", "PathTraceSharcNvTraining.hlsli"},
 
 // ---- ReSTIRPT ----
 // M5.1 ReSTIR PT Enhanced (configuration B, Editor-only, experimental): the unified initial path sampling as a compute

@@ -283,12 +283,69 @@ MotionInputs GetOffsetMotionInputs(VSOutput input, float3 worldOffset)
     return motionInputs;
 }
 
-// Both pixel shaders. reliefDepth is PSMainParallax's: a parallax pixel then behaves as the point the view ray really
+// Every pixel shader. reliefDepth is PSMainParallax's: a parallax pixel then behaves as the point the view ray really
 // meets (depth, motion vectors and the lift scale that brings ray origins back to the mesh surface) instead of the flat
 // triangle. `depth` is the depth to store, the rasterized one wherever that does not apply.
-PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, out float depth)
+// Masked materials (compile-time per entry point, so PSMain and PSMainParallax are unchanged): masked discards where the
+// opacity falls below the material's cutoff; twoSided shades a back face (isFrontFace false) with its own facing frame.
+// Masked materials, far alpha test (fence fix 2026-12-04): near pixels test the material's fixed cutoff. Where one pixel
+// covers many opacity texels (a chain-link fence a few metres away), filtering averages thin strands below any fixed
+// cutoff and the fence vanishes, whatever the mips keep. There the cutoff fades into per-pixel noise (interleaved gradient
+// noise, moved every frame by the camera jitter), so a pixel passes with probability equal to its filtered opacity and
+// DLSS Ray Reconstruction blends the passing pixels into the fence's true density (dithered opacity mask / hashed alpha,
+// Wyman and McGuire 2017). Only on DLSS frames (non-zero textureMipBias, the frames that jitter and accumulate); the
+// selection mask, the overlay depth and every ray keep the fixed cutoff.
+static const float kMaskedFarStartTexels = 4.0f;   // Footprint (texels per pixel, major axis) where the noise starts.
+static const float kMaskedFarFullTexels = 16.0f;   // ... and where it has fully replaced the fixed cutoff.
+
+float MaskedFarCutoff(Texture2D<float4> opacityTexture, SurfaceDetailResult detail, float2 uvDx, float2 uvDy,
+    float2 pixel, float fixedCutoff)
+{
+    if(textureMipBias == 0.0f)
+    {
+        return fixedCutoff;
+    }
+
+    uint width;
+    uint height;
+    opacityTexture.GetDimensions(width, height);
+    const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float2 gradientX = (detail.explicitGradients ? detail.uvDx : uvDx) * size;
+    const float2 gradientY = (detail.explicitGradients ? detail.uvDy : uvDy) * size;
+    const float footprint = max(length(gradientX), length(gradientY)) * exp2(textureMipBias);
+    const float far = saturate(log2(max(footprint, 1e-6f) / kMaskedFarStartTexels) /
+        log2(kMaskedFarFullTexels / kMaskedFarStartTexels));
+
+    if(far <= 0.0f)
+    {
+        return fixedCutoff;
+    }
+
+    // A per-frame offset from the jitter (the only per-frame value here): the jittered and unjittered projections differ
+    // by it.
+    const uint4 jitterX = asuint(viewProjection[0] - unjitteredViewProjection[0]);
+    const uint4 jitterY = asuint(viewProjection[1] - unjitteredViewProjection[1]);
+    uint seed = (jitterX.x ^ jitterX.y ^ jitterX.z ^ jitterX.w) * 0x9E3779B1u;
+    seed ^= (jitterY.x ^ jitterY.y ^ jitterY.z ^ jitterY.w) * 0x85EBCA77u;
+    seed ^= seed >> 15;
+    const float2 offset = float2(seed & 0xFFu, (seed >> 8) & 0xFFu) * 5.588238f;
+    const float2 p = floor(pixel) + offset;
+    const float noise = frac(52.9829189f * frac(dot(p, float2(0.06711056f, 0.00583715f))));
+    return lerp(fixedCutoff, clamp(noise, 0.002f, 0.998f), far);
+}
+
+PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool masked, bool twoSided, bool isFrontFace,
+    out float depth)
 {
     PSOutput output;
+
+    // A back face of a two-sided material: the surface frame mirrored through the surface (normal reversed, tangent kept,
+    // bitangent kept by reversing the handedness), so normal maps and the geometric normal face the viewer.
+    if(twoSided && !isFrontFace)
+    {
+        input.worldNormal = -input.worldNormal;
+        input.worldTangent.w = -input.worldTangent.w;
+    }
 
     // Derivatives must precede divergent material-dependent control flow.
     float3 positionDx = ddx(input.worldPosition);
@@ -345,6 +402,25 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, out 
                     }
                 }
             }
+        }
+    }
+
+    // The alpha test, at the parallax-shifted UV (opacity texture or base colour alpha, times geometry_opacity).
+    if(masked)
+    {
+        float opacity = material.geometryOpacity;
+        float cutoff = material.opacityCutoff;
+
+        if(material.opacityTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> opacityTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.opacityTextureIndex)];
+            opacity *= SurfaceDetailSample(opacityTexture, sampler0, detail, textureMipBias).r;
+            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff);
+        }
+
+        if(opacity < cutoff)
+        {
+            discard;
         }
     }
 
@@ -556,7 +632,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, out 
 PSOutput PSMain(VSOutput input, uint primitiveID : SV_PrimitiveID)
 {
     float depth;
-    return ResolveGBuffer(input, primitiveID, false, depth);
+    return ResolveGBuffer(input, primitiveID, false, false, false, true, depth);
 }
 
 // Draws whose material uses parallax occlusion mapping (SurfaceDetailUsesParallax; the renderer selects the pipeline per
@@ -564,6 +640,49 @@ PSOutput PSMain(VSOutput input, uint primitiveID : SV_PrimitiveID)
 PSParallaxOutput PSMainParallax(VSOutput input, uint primitiveID : SV_PrimitiveID)
 {
     PSParallaxOutput output;
-    output.targets = ResolveGBuffer(input, primitiveID, true, output.depth);
+    output.targets = ResolveGBuffer(input, primitiveID, true, false, false, true, output.depth);
+    return output;
+}
+
+// Masked and two-sided materials (Renderer::SelectGeometryPipeline): the same G-buffer with the alpha test and/or both
+// faces. Two-sided pipelines cull nothing; the masked ones discard, so only masked draws lose early depth writes.
+PSOutput PSMainMasked(VSOutput input, uint primitiveID : SV_PrimitiveID)
+{
+    float depth;
+    return ResolveGBuffer(input, primitiveID, false, true, false, true, depth);
+}
+
+PSOutput PSMainTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace)
+{
+    float depth;
+    return ResolveGBuffer(input, primitiveID, false, false, true, isFrontFace, depth);
+}
+
+PSOutput PSMainMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace)
+{
+    float depth;
+    return ResolveGBuffer(input, primitiveID, false, true, true, isFrontFace, depth);
+}
+
+PSParallaxOutput PSMainParallaxMasked(VSOutput input, uint primitiveID : SV_PrimitiveID)
+{
+    PSParallaxOutput output;
+    output.targets = ResolveGBuffer(input, primitiveID, true, true, false, true, output.depth);
+    return output;
+}
+
+PSParallaxOutput PSMainParallaxTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+    bool isFrontFace : SV_IsFrontFace)
+{
+    PSParallaxOutput output;
+    output.targets = ResolveGBuffer(input, primitiveID, true, false, true, isFrontFace, output.depth);
+    return output;
+}
+
+PSParallaxOutput PSMainParallaxMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+    bool isFrontFace : SV_IsFrontFace)
+{
+    PSParallaxOutput output;
+    output.targets = ResolveGBuffer(input, primitiveID, true, true, true, isFrontFace, output.depth);
     return output;
 }

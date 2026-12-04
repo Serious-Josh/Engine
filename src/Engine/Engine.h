@@ -745,6 +745,9 @@ private:
         size_t stale = 0;
         bool enabled = false;
         bool settled = false;
+        // Mesh loading P5: true until the session's residency first settles (the scene is opening); batches use the bulk
+        // stage budget meanwhile.
+        bool opening = true;
         // The runtime state (document edit revision, validity epoch, residency revision) when the current scan started, and
         // when the last complete scan started. While settled with no recorded failure, an unchanged state cannot hold new
         // work, so the periodic rescan is skipped.
@@ -792,7 +795,8 @@ private:
     static std::size_t ResidencyNewGeometryBudget();
 
     // S0.4: bounded import prefetch for automatic residency. While the scheduler waits on an object whose FBX mesh is not yet
-    // catalog-retained, the worker is given up to MaxMeshImportPrefetch distinct imports at once instead of one. A completed
+    // catalog-retained, the preparation service is given up to MaxMeshImportPrefetch distinct imports at once instead of one
+    // (mesh loading P2: every unique mesh of the scene, in scene order, since Request is cheap and jobs run on the JobPool). A completed
     // import is turned into catalog-retained GPU geometry by exactly the single-request path's steps (currentness, cache
     // integration, source-validated ResolvePreparedMesh), only at the scheduler's own idle boundary (no residency token, CPU
     // request or candidate outstanding), so no in-flight candidate sees the catalog change. Retained meshes then publish through
@@ -805,18 +809,23 @@ private:
         std::optional<ProjectMeshPreparationService::Completion> completion;
     };
 
-    static constexpr size_t MaxMeshImportPrefetch = 8;
-    static constexpr size_t MeshImportPrefetchLookAhead = 256;
-    static constexpr size_t MaxMeshImportRequestsPerFrame = 1;
+    static constexpr size_t MaxMeshImportPrefetch = 64;
+    static constexpr size_t MaxMeshImportRequestsPerFrame = 64;
     std::vector<MeshImportPrefetch> m_meshImportPrefetch;
+    // The scene's distinct registered mesh references in object order, collected once per runtime structure revision; the
+    // prefetch requests them front to back as capacity allows.
+    std::vector<std::string> m_meshImportPrefetchOrder;
+    size_t m_meshImportPrefetchNext = 0;
+    std::uint64_t m_meshImportPrefetchOrderRevision = 0;
     std::vector<std::string> m_meshImportPrefetchFailed; // References that fall back to the single-request path.
     std::uint64_t m_meshImportPrefetchRuntime = 0;
     std::uint64_t m_meshImportPrefetchGeneration = 0;
     void CancelMeshImportPrefetch() noexcept;
     void PollMeshImportPrefetch(FileBackedDemoScene& scene);
     void IntegrateMeshImportPrefetch(FileBackedDemoScene& scene);
-    // True when `selection`'s mesh is (now) being prefetched, so the scheduler waits instead of requesting it alone.
-    bool PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata& selection);
+    // True when `selection`'s mesh is (now) being prefetched, so the scheduler waits instead of requesting it alone. Without a
+    // selection it only tops up the scene-order requests (every frame while residency is unsettled, mesh loading P2).
+    bool PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata* selection);
     void CountAutomaticPublicationAttempt(const MeshResidencyPublication::AcceptanceResult& result);
     void CountAutomaticRetry(const std::string& reason);
     const char* GetAutomaticResidencyGate(const FileSceneRuntime& runtime) const;

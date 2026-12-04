@@ -9,21 +9,26 @@
 #include <memory>
 #include <optional>
 
-// Owner-thread API; one worker, CPU inputs only. Completions never authorize GPU
-// upload or residency. Consumers must repeat source and scene-binding validation.
+// Owner-thread API; CPU inputs only. Jobs run on the shared JobPool (mesh loading design §6.2): each FBX job resolves, pins,
+// digests and imports (or verifies a CPU cache hit) in one go. Completions never authorize GPU upload or residency.
+// Consumers must repeat source and scene-binding validation.
 class ProjectMeshPreparationService
 {
 public:
     void RestrictToArchive() noexcept { m_archiveOnly=true; }
     struct Limits
     {
-        size_t requests = 16; // Includes delivered, consumer-held cancellation tokens.
-        size_t pending = 4;
-        size_t completed = 4;
+        size_t requests = 512; // Includes delivered, consumer-held cancellation tokens.
+        size_t pending = 256; // Accepted jobs not finished yet (waiting here or in the pool, or running).
+        size_t concurrent = 0; // Jobs handed to the JobPool at once; 0 = the pool's worker count.
+        size_t completed = 64; // Running jobs plus finished ones not delivered by Poll yet; at the limit no further job starts.
         size_t sourceBytes = 32 * 1024 * 1024;
         size_t geometryBytes = 128 * 1024 * 1024;
-        size_t preparationBytes = 384 * 1024 * 1024; // Source, importer estimates and flattening copies.
-        size_t retainedBytes = 1024 * 1024 * 1024;
+        // One job's largest estimated peak: an FBX job reserves 12 x its source + 8 MiB (P0 measured ~10x), capped here;
+        // a cooked job reserves all of it. Also the pool's admission size for the job.
+        size_t preparationBytes = 384 * 1024 * 1024;
+        // Estimates of queued and running jobs plus finished geometry no consumer has handed to IntegrateCache yet.
+        size_t retainedBytes = 2048ull * 1024 * 1024;
     };
 
     enum class Status
@@ -68,6 +73,9 @@ public:
         std::string error;
     };
 
+    // A job's charge against the preparation budget (Limits::retainedBytes); released when its last holder goes.
+    struct Reservation;
+
     struct Completion
     {
         Status status = Status::Pending;
@@ -80,6 +88,10 @@ public:
         std::shared_ptr<const std::atomic_bool> current;
         std::string error;
         bool cacheHit = false;
+        // The budget charge of geometry/metadata. IntegrateCache releases it: from then on the CPU cache accounts the
+        // geometry (cached, or pinned outside the cache by a consumer such as the scene catalog), so geometry a consumer
+        // keeps for the scene's lifetime no longer holds back the preparation of further meshes.
+        std::shared_ptr<Reservation> reservation;
     };
 
     ProjectMeshPreparationService();
@@ -88,18 +100,20 @@ public:
     ProjectMeshPreparationService& operator=(const ProjectMeshPreparationService&) = delete;
 
     bool Start(const Limits& limits, std::string& error);
-    void Shutdown(); // Cancels subscribers, then joins any noninterruptible Assimp import.
+    void Shutdown(); // Cancels subscribers and queued jobs, then waits for any running (noninterruptible) import.
     std::uint64_t Generation() const;
     void Invalidate();
     void Cancel(std::uint64_t ticket);
+    // Cheap on the owner thread: registry lookups and one file attribute query. With `cache`, a CPU cache entry for the same
+    // source (path, size, last-write time) is handed to the job, which delivers it as a hit once the source digest matches.
     RequestResult Request(const ProjectPaths& paths, const ProjectAssetRegistry& registry,
-        const AssetID& asset, std::uint64_t generation);
+        const AssetID& asset, std::uint64_t generation, ProjectMeshCPUCache* cache = nullptr);
     // Development/diagnostic selection only. Same worker/queues/cache; no FBX fallback.
     RequestResult RequestCooked(const CookedRequest& request, ProjectMeshCPUCache& cache);
     Completion PollCooked(std::uint64_t ticket);
     Status ValidateCookedCompletion(const Completion& completion, std::string& error) const;
-    // Also advances the hash -> owner-thread cache lookup -> import handoff.
-    // No hashing, importing or GPU work occurs here. Poll Pending tickets again.
+    // No hashing, importing or GPU work occurs here. Poll Pending tickets again. `cache` is unused (hits are found at
+    // Request time); kept for callers.
     Completion Poll(std::uint64_t ticket, const ProjectPaths& paths,
         const ProjectAssetRegistry& registry, ProjectMeshCPUCache& cache);
     bool IsCurrent(const Completion& completion) const;

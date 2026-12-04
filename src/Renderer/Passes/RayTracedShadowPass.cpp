@@ -92,7 +92,7 @@ bool RayTracedShadowPass::Initialize(
     pipelineDescription.rayGenerationShader = L"RayGeneration";
     pipelineDescription.missShaders = {L"Miss"};
 
-    pipelineDescription.hitGroups = {{L"HitGroup", L"ClosestHit", L""}};
+    pipelineDescription.hitGroups = {{L"HitGroup", L"ClosestHit", L"AnyHit"}};
 
     pipelineDescription.rootParameters = {{RootParameterType::ShaderResource, 0},
                                           {RootParameterType::DescriptorTable, 0, 0, D3D12_SHADER_VISIBILITY_ALL,

@@ -2,7 +2,12 @@
 #include "Scene/SceneDocument.h"
 #include "assets/ArchiveCookedMeshProvider.h"
 #include "assets/ProjectAssetRegistry.h"
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
+#include <string_view>
+#include <unordered_map>
 
 struct CompositeWorld;
 
@@ -138,8 +143,8 @@ namespace CookedScene
     }
     struct Policy
     {
-        // M3.5: the cooked payload bound matches the asset pak's per-entry payload and read limits (EngineAssetPak::Limits),
-        // which a larger scene could not be stored in anyway; the source bound is the JSON the cooker reads. Both bound
+        // M3.5: the cooked payload bound is the scene loader's decode budget (asset pak entries have no format cap since
+        // M-14; World Streaming splits larger levels); the source bound is the JSON the cooker reads. Both bound
         // untrusted input and are checked against actual sizes before reading; nothing is allocated to them.
         size_t maxBytes = 256 * 1024 * 1024, maxObjects = MaximumSceneObjects, maxStringBytes = 4096, maxSlots = 4096;
         std::uintmax_t maxSourceBytes = MaximumSceneSourceBytes;
@@ -149,6 +154,9 @@ namespace CookedScene
         AssetID id;
         std::uint64_t generation;
         std::span<const std::byte> payload;
+        // M-14: Build Game streams mesh payloads into the archive and keeps only their decoded metadata. When set, it is
+        // used instead of decoding `payload` (which may then be empty): the cook reads nothing else from the mesh.
+        std::shared_ptr<const CookedMesh::MetadataSnapshot> metadata;
     };
     struct MeshBinding
     {
@@ -176,8 +184,22 @@ namespace CookedScene
         const Metadata metadata;
         // ECS phase 9 (9g-5): a packaged World's composite (metadata then describes its composite document); null for one scene.
         const std::shared_ptr<const CompositeWorld> composite;
+        // Every member is const and the provider is a pinned snapshot, so the whole-scene result is computed once and reused
+        // (C-10: per-object residency checks called this once per object, O(objects^2) on large packaged scenes).
         bool ValidateReferences(std::string* error = nullptr) const;
+        // Object indices whose authored mesh reference equals `reference` (document order); empty when absent.
+        std::span<const size_t> ObjectsWithMesh(std::string_view reference) const;
     private:
+        struct ReferenceIndex
+        {
+            std::once_flag once;
+            bool valid = false;
+            std::string error;
+            std::unordered_map<std::string, std::vector<size_t>> objectsByMesh;
+        };
+        const ReferenceIndex& References() const;
+        bool ValidateReferencesUncached(std::string* error) const;
+        const std::unique_ptr<ReferenceIndex> m_references = std::make_unique<ReferenceIndex>();
         ArchiveScene(AssetID id, std::uint64_t gen, std::shared_ptr<const CookedMeshSource::ArchiveProvider> source, Metadata data,
             std::shared_ptr<const CompositeWorld> world = nullptr)
             : sceneAsset(std::move(id)), generation(gen), provider(std::move(source)), metadata(std::move(data)),

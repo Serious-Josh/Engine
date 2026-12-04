@@ -17,7 +17,19 @@ class SelectionMaskPass
     void Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false) const;
     // UPSCALING.3C.4: the same shaders and bindings with depth written (LESS) for the Editor overlay depth prepass; its
     // mask output is cleared by the caller afterwards.
-    void BindDepthPrepass(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false) const;
+    // Haze depth step 1: depthOnly binds the twin without a colour target (the packaged prepass), when it was built.
+    void BindDepthPrepass(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false, bool depthOnly = false) const;
+    // Masked materials: variant bits VariantMasked (alpha test; root parameter 2 takes the material buffer descriptor
+    // and material index as two constants) and VariantTwoSided (no culling). Variant 0 is Bind/BindDepthPrepass.
+    static constexpr unsigned int VariantMasked = 1u;
+    static constexpr unsigned int VariantTwoSided = 2u;
+    static constexpr unsigned int VariantCount = 4u;
+    // Whether the variant exists (false for 0 and for one that failed to build: callers then use the base pipeline).
+    bool HasVariant(unsigned int variant) const noexcept;
+    void BindVariant(ID3D12GraphicsCommandList* commandList, unsigned int variant, bool depthPrepass,
+        bool mirroredWinding, bool depthOnly = false) const;
+    // Whether the depth-only prepass can draw every slot (the base pipeline and every built variant's twin exist).
+    bool HasDepthOnly() const noexcept;
     void Shutdown();
     bool IsInitialized() const noexcept { return m_pipeline.IsInitialized(); }
 
@@ -38,4 +50,10 @@ class SelectionMaskPass
     unsigned int m_stride = 0;
     Pipeline m_pipeline;
     Pipeline m_depthPrepassPipeline;
+    Pipeline m_variantPipelines[VariantCount];
+    Pipeline m_variantDepthPrepassPipelines[VariantCount];
+    Pipeline m_depthOnlyPipeline;
+    Pipeline m_variantDepthOnlyPipelines[VariantCount];
+
+    void InitializeVariants(ID3D12Device* device, ShaderLibrary& shaderLibrary, const VertexLayout& vertexLayout);
 };

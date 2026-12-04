@@ -76,6 +76,9 @@ struct PipelineDescription
     // add and, in alpha, the transmittance of what is already drawn (the camera clouds' composite). Takes precedence over alphaBlend.
     bool transmittanceBlend = false;
 
+    // Masked materials: D3D12_CULL_MODE_NONE draws both faces (two-sided materials).
+    D3D12_CULL_MODE cullMode = D3D12_CULL_MODE_BACK;
+
     // Also creates the counterclockwise-front variant that Bind selects for mirrored (negative-determinant)
     // object transforms. Only pipelines that draw scene objects need it.
     bool mirroredWindingVariant = false;

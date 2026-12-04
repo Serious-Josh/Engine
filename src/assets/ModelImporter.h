@@ -12,23 +12,29 @@
 class ModelImporter
 {
     public:
-    static constexpr std::uint32_t kImportRevision = 3; // FlipV-capable import with submesh/material-slot metadata.
+    // 4: .fbx read with ufbx; identical vertices welded before tangent generation (mesh loading P2b).
+    static constexpr std::uint32_t kImportRevision = 4;
 
-    // Default preserves Assimp UVs and existing caller behavior. FlipV applies
+    // Which parser reads .fbx sources. Default is ufbx unless ENGINE_FBX_IMPORTER=assimp; every other format always uses
+    // Assimp. Assimp stays selectable for .fbx as the reference of the ufbx parity check.
+    enum class FBXParser { Default, UFBX, Assimp };
+
+    // Default preserves source UVs and existing caller behavior. FlipV applies
     // v = 1 - v before tangent generation, including every node mesh occurrence.
     static std::vector<ImportedMesh> Load(const std::filesystem::path& path,
         MeshUVOrientation uvOrientation = MeshUVOrientation::PreserveSource,
-        MeshImportUnits units = {});
+        MeshImportUnits units = {}, FBXParser parser = FBXParser::Default);
 
-    // FBX UnitScaleFactor is centimetres per source unit; Assimp exposes the FBX default
-    // (one centimetre) when the property is omitted. Other formats have no FileUnits contract.
-    static double InspectFBXUnitScale(const std::filesystem::path& path);
+    // FBX UnitScaleFactor is centimetres per source unit; the FBX default (one centimetre)
+    // applies when the property is omitted. Other formats have no FileUnits contract.
+    static double InspectFBXUnitScale(const std::filesystem::path& path, FBXParser parser = FBXParser::Default);
 
     // Same static import contract as Load(), with all node occurrences concatenated.
     // Throws std::runtime_error with file/node/mesh context on invalid geometry.
     // Optional service budget bounds Engine-owned conversion/flattening output.
-    // Assimp's parser allocations are external and remain an admission estimate.
+    // The parsers' own allocations are external and remain an admission estimate.
     static ImportedMesh LoadFlattened(const std::filesystem::path& path,
         MeshUVOrientation uvOrientation = MeshUVOrientation::PreserveSource,
-        size_t geometryByteLimit = (std::numeric_limits<size_t>::max)(), MeshImportUnits units = {});
+        size_t geometryByteLimit = (std::numeric_limits<size_t>::max)(), MeshImportUnits units = {},
+        FBXParser parser = FBXParser::Default);
 };

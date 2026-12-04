@@ -26,6 +26,7 @@ struct TrackingPayload
 };
 
 #include "RayTracingInstanceData.hlsli"
+#include "MaterialAlphaTest.hlsli"
 
 struct ReflectionConstants
 {
@@ -1823,6 +1824,24 @@ void TrackingClosestHit(
     BuiltInTriangleIntersectionAttributes attributes)
 {
     payload.hitDistance = RayTCurrent();
+}
+
+// Masked materials: the alpha test (MaterialAlphaTest.hlsli); only instances traced as non-opaque run it.
+[shader("anyhit")]
+void TrackingAnyHit(
+    inout TrackingPayload payload,
+    BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(reflectionConstants.instanceDataIndex, reflectionConstants.materialBufferIndex, attributes)
+}
+
+// Masked materials: the alpha test (MaterialAlphaTest.hlsli); only instances traced as non-opaque run it.
+[shader("anyhit")]
+void AnyHit(
+    inout ReflectionPayload payload,
+    BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(reflectionConstants.instanceDataIndex, reflectionConstants.materialBufferIndex, attributes)
 }
 
 [shader("miss")]

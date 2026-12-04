@@ -37,7 +37,7 @@ bool RayTracedAOPass::Initialize(
     pipelineDescription.rayGenerationShader = L"AORayGeneration";
     pipelineDescription.missShaders = {L"AOMiss"};
 
-    pipelineDescription.hitGroups = {{L"AOHitGroup", L"AOClosestHit", L""}};
+    pipelineDescription.hitGroups = {{L"AOHitGroup", L"AOClosestHit", L"AOAnyHit"}};
 
     pipelineDescription.rootParameters = {{RootParameterType::ShaderResource, 0},
                                           {RootParameterType::DescriptorTable, 0, 0, D3D12_SHADER_VISIBILITY_ALL,

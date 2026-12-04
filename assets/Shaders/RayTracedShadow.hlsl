@@ -1,6 +1,7 @@
 #include "PrimarySurfaceLift.hlsli"
 #include "SurfaceDetail.hlsli"
 #include "RayTracingInstanceData.hlsli"
+#include "MaterialAlphaTest.hlsli"
 
 struct ShadowPayload
 {
@@ -802,4 +803,13 @@ void ClosestHit(
     BuiltInTriangleIntersectionAttributes attributes)
 {
     payload.visible = 0;
+}
+
+// Masked materials: the alpha test (MaterialAlphaTest.hlsli); only instances traced as non-opaque run it.
+[shader("anyhit")]
+void AnyHit(
+    inout ShadowPayload payload,
+    BuiltInTriangleIntersectionAttributes attributes)
+{
+    MATERIAL_ALPHA_TEST_ANY_HIT(shadowConstants.instanceDataIndex, shadowConstants.materialBufferIndex, attributes)
 }

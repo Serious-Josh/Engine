@@ -186,10 +186,20 @@ struct EditorMistConstants
     float froxelLightFar = 0.0f;
     // Fog step 2b: CSCountFogLights' output buffer (UAV).
     std::uint32_t fogLightCountIndex = UINT32_MAX;
-    std::uint32_t fogLightPadding = 0;
+    // S-17 fog before upscaling: PixelOffset's frame (0: fixed) and the froxel volumes' unjittered camera (EditorMist.hlsl).
+    std::uint32_t ditherFrame = 0;
+    Matrix4 froxelClipToWorld;
+    // S-18: the haze-only intervals lit per Light (0: at each subinterval's middle, as before), and CSHazeLampTiles' per-tile Light lists
+    // (raw UAV; UINT32_MAX: none) with their tiles per row (EditorMist.hlsl).
+    std::uint32_t hazeLampLighting = 0;
+    std::uint32_t hazeLampListIndex = UINT32_MAX;
+    std::uint32_t hazeLampTilesX = 0;
+    std::uint32_t hazeLampPadding = 0;
 };
 
-static_assert(sizeof(EditorMistConstants) == 800);
+static_assert(sizeof(EditorMistConstants) == 880);
+static_assert(offsetof(EditorMistConstants, hazeLampLighting) == 864);
+static_assert(offsetof(EditorMistConstants, froxelClipToWorld) == 800);
 static_assert(offsetof(EditorMistConstants, previousWorldToClip) == 512);
 
 // EditorMist.hlsl's froxelJitter values.
@@ -260,6 +270,10 @@ struct RenderVolumeOverrides
     // (metres).
     int froxelLights = -1;
     float froxelLightNear = -1.0f;
+    // S-18: ENGINE_S18_HAZE_STEP_LIGHT=0 lights the haze-only intervals at each subinterval's middle, as before (comparisons; unset or
+    // nonzero: per Light), and ENGINE_S18_HAZE_LAMP_LIST=0 visits every Light per pixel instead of the tile lists (identity checks).
+    bool hazeLampLighting = true;
+    bool hazeLampList = true;
 };
 
 const RenderVolumeOverrides& EnvironmentRenderVolumeOverrides()
@@ -296,6 +310,18 @@ const RenderVolumeOverrides& EnvironmentRenderVolumeOverrides()
         if(const char* value = std::getenv("ENGINE_MIST_FROXEL_LIGHTS_NEAR"); value != nullptr && *value != '\0')
         {
             result.froxelLightNear = static_cast<float>(std::atof(value));
+        }
+
+        if(const char* value = std::getenv("ENGINE_S18_HAZE_STEP_LIGHT"); value != nullptr && *value != '\0' && std::atoi(value) == 0)
+        {
+            result.hazeLampLighting = false;
+            Log::Info("S-18: the haze-only intervals are lit at each subinterval's middle (ENGINE_S18_HAZE_STEP_LIGHT=0).");
+        }
+
+        if(const char* value = std::getenv("ENGINE_S18_HAZE_LAMP_LIST"); value != nullptr && *value != '\0' && std::atoi(value) == 0)
+        {
+            result.hazeLampList = false;
+            Log::Info("S-18: the per-pixel Light loops visit every Light (ENGINE_S18_HAZE_LAMP_LIST=0).");
         }
 
         return result;
@@ -870,6 +896,8 @@ void EditorMistPass::Shutdown()
     m_froxelCapacity = 0;
     m_filteredResult.Shutdown();
     m_filteredResultBytes = 0;
+    m_hazeLampList.Shutdown();
+    m_hazeLampListBytes = 0;
 
     for(RetiredTexture& retired : m_retiredTextures)
     {
@@ -996,6 +1024,15 @@ void EditorMistPass::RetireStorage(std::uint64_t fence)
         retired.fence = fence;
         m_retired.push_back(std::move(retired));
         m_filteredResultBytes = 0;
+    }
+
+    if(m_hazeLampList.GetResource() != nullptr)
+    {
+        RetiredBuffer retired;
+        retired.buffer = std::move(m_hazeLampList);
+        retired.fence = fence;
+        m_retired.push_back(std::move(retired));
+        m_hazeLampListBytes = 0;
     }
 
     RetireFroxelTextures(fence);
@@ -1525,6 +1562,59 @@ bool EditorMistPass::EnsureFilterPipeline()
     return !m_filterPipelineFailed;
 }
 
+bool EditorMistPass::EnsureHazeLampPipeline()
+{
+    if(m_hazeLampTilesPipeline.GetRootSignature() != nullptr)
+    {
+        return true;
+    }
+
+    if(m_hazeLampPipelineFailed || m_shaderLibrary == nullptr)
+    {
+        return false;
+    }
+
+    m_hazeLampPipelineFailed = !MakeComputePipeline(m_device, *m_shaderLibrary, "CSHazeLampTiles", m_hazeLampTilesPipeline, {false, true, false, false});
+
+    if(m_hazeLampPipelineFailed)
+    {
+        Log::Warning("Mist Light lists: their pipeline could not be created; the march visits every Light per pixel.");
+    }
+
+    return !m_hazeLampPipelineFailed;
+}
+
+bool EditorMistPass::EnsureHazeLampList(std::size_t bytes, std::uint64_t lastSubmissionFence)
+{
+    if(m_hazeLampList.GetResource() != nullptr && bytes <= m_hazeLampListBytes)
+    {
+        return true;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::AirVolumetrics);
+
+    // Frames still in flight may read the old lists, so they wait for the last submission.
+    if(m_hazeLampList.GetResource() != nullptr)
+    {
+        RetiredBuffer retired;
+        retired.buffer = std::move(m_hazeLampList);
+        retired.fence = lastSubmissionFence;
+        m_retired.push_back(std::move(retired));
+    }
+
+    m_hazeLampListBytes = 0;
+
+    if(!m_hazeLampList.InitializeGPUWritable(m_device, bytes) || !m_hazeLampList.CreateRawUAV(m_device, *m_descriptorHeap))
+    {
+        // Never recorded into: released at once.
+        m_hazeLampList.Shutdown();
+        return false;
+    }
+
+    m_hazeLampListBytes = bytes;
+    return true;
+}
+
 bool EditorMistPass::EnsureMistPipelines()
 {
     if(m_occupancyPipeline.GetRootSignature() != nullptr)
@@ -1810,7 +1900,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     RenderTarget& viewportColor, DepthBuffer& viewportDepth, const Matrix4& viewProjection, const Vector3& cameraPosition,
     const AirFieldBinding& field, const AirMistBinding& mist, const AirMistRenderRequest& request, double mistSeconds,
     std::uint64_t lastSubmissionFence, std::uint64_t completedFence, ID3D12QueryHeap* timestamps, UINT firstQuery,
-    const AirMistLighting* lighting)
+    const AirMistLighting* lighting, const Matrix4* volumeViewProjection, std::uint32_t ditherFrame)
 {
     CollectRetired(completedFence);
 
@@ -1864,6 +1954,11 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
 
     EditorMistConstants constants;
     constants.clipToWorld = viewProjection.Inverse();
+    // S-17: the froxel volumes and their history keep the unjittered camera when the pixels' is jittered.
+    const Matrix4& froxelViewProjection = volumeViewProjection ? *volumeViewProjection : viewProjection;
+    constants.froxelClipToWorld = volumeViewProjection ? froxelViewProjection.Inverse() : constants.clipToWorld;
+    constants.ditherFrame = ditherFrame;
+    constants.hazeLampLighting = EnvironmentRenderVolumeOverrides().hazeLampLighting ? 1u : 0u;
     constants.cameraPosition[0] = cameraPosition.x;
     constants.cameraPosition[1] = cameraPosition.y;
     constants.cameraPosition[2] = cameraPosition.z;
@@ -2460,6 +2555,21 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         }
     }
 
+    // S-18: the per-tile Light lists (CSHazeLampTiles, recorded just before the march with the march's constants) for the march's
+    // per-pixel Light loops: the per-Light haze and the hybrid's per-sample Lights. Lit marches only; the froxel diagnostics never read them.
+    const std::uint32_t lampTilesX = (width + 7) / 8;
+    const std::uint32_t lampTilesY = (height + 7) / 8;
+    const bool lampList = lit && EnvironmentRenderVolumeOverrides().hazeLampList &&
+        ((hazeActive && constants.hazeLampLighting != 0) || hybridLights) && !froxels && !froxelTexture && !froxelIndirect &&
+        !froxelLocalLights && !froxelIntegrated && EnsureHazeLampPipeline() &&
+        EnsureHazeLampList(std::size_t{lampTilesX} * lampTilesY * 1024, lastSubmissionFence);
+
+    if(lampList)
+    {
+        constants.hazeLampListIndex = m_hazeLampList.GetUAVDescriptorIndex();
+        constants.hazeLampTilesX = lampTilesX;
+    }
+
     const D3D12_GPU_VIRTUAL_ADDRESS marchAddress = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
     // The composite reads the reduced buffers through their read-only views.
     constants.resultIndex = m_result.GetDescriptorIndex();
@@ -2799,6 +2909,17 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         raymarch = constants.heightEnabled != 0 ? &m_boundedIntegratedPipeline : &m_integratedPipeline;
     }
 
+    // S-18: the per-tile Light lists, published to the march by a UAV barrier (inside the 1-to-2 interval).
+    if(lampList)
+    {
+        m_hazeLampList.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_hazeLampTilesPipeline.Bind(commandList);
+        commandList->SetComputeRootConstantBufferView(0, marchAddress);
+        commandList->SetComputeRootConstantBufferView(1, lighting->lightTable);
+        commandList->Dispatch(lampTilesX, lampTilesY, 1);
+        UnorderedAccessBarrier(commandList);
+    }
+
     raymarch->Bind(commandList);
     commandList->SetComputeRootConstantBufferView(0, marchAddress);
     // Unlit, the table is never read; the constants stand in for it so every root parameter is set.
@@ -2855,7 +2976,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     {
         m_froxelLatest = 1 - m_froxelLatest;
         m_froxelHistory.execution = m_executions;
-        m_froxelHistory.worldToClip = viewProjection;
+        m_froxelHistory.worldToClip = froxelViewProjection;
         m_froxelHistory.cameraPosition = cameraPosition;
         m_froxelHistory.sunDirection = Vector3{constants.sunDirection[0], constants.sunDirection[1], constants.sunDirection[2]};
         m_froxelHistory.size = m_froxelSize;

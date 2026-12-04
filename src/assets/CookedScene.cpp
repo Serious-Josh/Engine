@@ -15,9 +15,7 @@
 #include <set>
 #include <stdexcept>
 
-// M3.5: a cooked scene the policy admits must also fit one asset pak entry.
-static_assert(CookedScene::Policy{}.maxBytes <= EngineAssetPak::Limits{}.payloadBytes &&
-    CookedScene::Policy{}.maxBytes <= EngineAssetPak::Limits{}.readBytes, "Cooked scenes must fit an asset pak entry");
+// M-14: asset pak entries have no format size cap; Policy::maxBytes is the scene loader's own decode budget.
 
 namespace CookedScene
 {
@@ -2132,7 +2130,41 @@ Metadata Decode(std::span<const std::byte> bytes, const Policy& policy)
     return sceneMetadata;
 }
 
+const ArchiveScene::ReferenceIndex& ArchiveScene::References() const
+{
+    std::call_once(m_references->once, [this]
+    {
+        auto& index = *m_references;
+        index.valid = ValidateReferencesUncached(&index.error);
+        if (index.valid)
+        {
+            for (size_t object = 0; object < metadata.document.objects.size(); ++object)
+            {
+                index.objectsByMesh[metadata.document.objects[object].meshReference].push_back(object);
+            }
+        }
+    });
+    return *m_references;
+}
+
 bool ArchiveScene::ValidateReferences(std::string* error) const
+{
+    const auto& index = References();
+    if (!index.valid && error)
+    {
+        *error = index.error;
+    }
+    return index.valid;
+}
+
+std::span<const size_t> ArchiveScene::ObjectsWithMesh(std::string_view reference) const
+{
+    const auto& index = References();
+    const auto found = index.objectsByMesh.find(std::string(reference));
+    return found == index.objectsByMesh.end() ? std::span<const size_t>{} : std::span<const size_t>(found->second);
+}
+
+bool ArchiveScene::ValidateReferencesUncached(std::string* error) const
 {
     const auto fail = [&](const char* message)
     {

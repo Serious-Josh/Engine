@@ -52,15 +52,14 @@ bool ProjectMaterialPreparationService::Candidate::HasPinnedSources() const noex
 namespace
 {
     using Service = ProjectMaterialPreparationService;
+    // The material's texture slots and their interpretations (masked materials add the opacity slot), as cooked.
     auto References(const MaterialAssetData& material)
     {
-        return std::array{material.baseColorTexture, material.normalTexture, material.roughnessTexture,
-            material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture};
+        return CookedSurface::References(material);
     }
     ProjectTextureInterpretation Interpretation(size_t slot)
     {
-        return slot == 0 ? ProjectTextureInterpretation::SRGBColor : slot == 1 ?
-            ProjectTextureInterpretation::NormalMap : ProjectTextureInterpretation::LinearData;
+        return CookedSurface::Interpretation(slot);
     }
     void PrepareMaterial(Service::Candidate& candidate, std::shared_ptr<MaterialSourceLease>& source,
         const std::function<void()>& pinned)
@@ -110,7 +109,7 @@ struct ProjectMaterialPreparationService::State
         StreamingTelemetry::Clock::time_point queuedAt{}; // S0.0 diagnostics.
         std::shared_ptr<Candidate> candidate;
         std::shared_ptr<MaterialSourceLease> source;
-        std::array<std::uint64_t, 7> tickets{};
+        std::array<std::uint64_t, CookedSurface::TextureSlotCount> tickets{};
         std::atomic_bool canceled = false;
         bool done = false;
         Result result;
@@ -223,7 +222,7 @@ ProjectMaterialPreparationService::Status ProjectMaterialPreparationService::Req
     try
     {
         const auto* entry=archive ? archive->ArchiveEntry(id) : nullptr;
-        if(!entry || entry->type!=EngineAssetPak::Type::Material || entry->payloadVersion!=CookedSurface::Version || entry->storedBytes>MaterialByteLimit)
+        if(!entry || entry->type!=EngineAssetPak::Type::Material || entry->payloadVersion!=CookedSurface::Version || entry->uncompressedBytes>MaterialByteLimit)
             throw std::runtime_error("Missing/unsupported archive material.");
         auto job=std::make_shared<State::Job>(); auto storage=std::make_unique<Candidate>(); auto retained=state.retained; ++*retained;
         job->candidate=std::shared_ptr<Candidate>(storage.release(),[retained](Candidate* c){ delete c; --*retained; });
@@ -366,7 +365,7 @@ bool ProjectMaterialPreparationService::ValidateArchive(const Candidate& c,std::
         if(!owned || !id || c.session!=session || !c.archive || !c.project.empty() || !c.path.empty() || !c.source || !c.source->valid || c.source->archive!=c.archive ||
             !CookedSurface::Matches(*c.archive,*id,EngineAssetPak::Type::Material,c.contentGeneration,c.digest)) throw std::runtime_error("Archive material snapshot/session/ownership stale.");
         const auto refs=CookedSurface::References(c.parameters);
-        for(size_t i=0;i<7;++i)
+        for(size_t i=0;i<CookedSurface::TextureSlotCount;++i)
         {
             if(bool(refs[i])!=bool(c.archiveDependencies[i])) throw std::runtime_error("Incomplete archive material dependency evidence.");
             if(!refs[i]) continue;

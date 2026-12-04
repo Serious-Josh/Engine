@@ -14,7 +14,25 @@ enum class ProjectTextureInterpretation
 {
     SRGBColor,
     LinearData,
-    NormalMap
+    NormalMap,
+    // Masked materials: one-channel opacity (alpha, else greyscale red) with coverage-preserving mips, BC4 where the size
+    // allows (R8 otherwise). Renderer/OpacityTexturePreparation.h.
+    Opacity,
+    // M-13: single-channel data read from .r (roughness, metallic, AO, height). Linear like LinearData; its own value so
+    // the automatic import compression (T3) can pick BC4 instead of BC1. Appended so cooked values 0-3 keep their meaning.
+    ScalarData
+};
+
+enum class TextureEncodeEffort : std::uint8_t;
+
+// M-13 import compression context for PNG/JPG/TGA/BMP/PSD/GIF sources (assets/TextureImportSettings.h). Without it, or
+// with an empty project root, sources load uncompressed exactly as before.
+struct ProjectTextureImportContext
+{
+    std::filesystem::path projectRoot; // Cache/Textures lives under it.
+    std::string sourceDigest;          // Content digest of the source (cache key); empty disables the cache.
+    TextureEncodeEffort effort{};      // Fast (Editor) by default; Best for Build Game.
+    bool persistAutoAssignment = true; // T3: write the first-use choice into the .meta sidecar.
 };
 
 // Owned CPU image. Offsets refer only to pixels, never to decoder storage.
@@ -43,6 +61,8 @@ struct PreparedProjectTexture
 // Failure preserves the previous output.
 bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
     PreparedProjectTexture& prepared, std::string* errorMessage = nullptr);
+bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
+    const ProjectTextureImportContext& import, PreparedProjectTexture& prepared, std::string* errorMessage = nullptr);
 
 // Validates prepared layout before GPU allocation. Uses the existing checked synchronous uploader.
 // Destination must be empty; failure never replaces a live texture or its retained descriptors.
@@ -58,7 +78,8 @@ bool LoadProjectTexture(
     const std::filesystem::path& path,
     ProjectTextureInterpretation interpretation,
     Texture& texture,
-    std::string* errorMessage);
+    std::string* errorMessage,
+    const ProjectTextureImportContext* import = nullptr); // M-13: null loads without import settings.
 
 // Unpublished, Renderer-owned upload. No independent command queue or submission.
 class PreparedTextureUpload

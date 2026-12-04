@@ -5,6 +5,8 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Engine/RenderingConfigurationResolver.h"
 #include "Engine/RenderingOverrides.h"
+#include "assets/ProjectMeshDiskCache.h"
+#include "assets/TextureImportSettings.h"
 #include "imgui.h"
 
 #include <algorithm>
@@ -367,10 +369,14 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
         const char* name;
         void (Editor::*draw)(const DebugUI&, bool);
     };
-    static constexpr std::array<Category, 2> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
-        {"Audio", &Editor::DrawAudioSettingsCategory}}};
+    static constexpr std::array<Category, 4> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
+        {"Audio", &Editor::DrawAudioSettingsCategory}, {"Textures", &Editor::DrawTextureSettingsCategory},
+        {"Meshes", &Editor::DrawMeshSettingsCategory}}};
     const std::size_t categoryIndex = (std::min)(m_projectSettingsCategory, categories.size() - 1);
     const bool audioCategory = categories[categoryIndex].draw == &Editor::DrawAudioSettingsCategory;
+    // M-13 / mesh loading P3: Textures and Meshes have no saved settings yet, so they have nothing to revert.
+    const bool cacheOnlyCategory = categories[categoryIndex].draw == &Editor::DrawTextureSettingsCategory ||
+        categories[categoryIndex].draw == &Editor::DrawMeshSettingsCategory;
 
     ImGui::SetNextWindowSize(ImVec2(860, 660), ImGuiCond_FirstUseEver);
     bool open = true;
@@ -463,7 +469,7 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
 
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::BeginDisabled(!editable);
+    ImGui::BeginDisabled(!editable || cacheOnlyCategory);
 
     // Resets only the category on screen, so reverting Audio never touches the Rendering draft or the reverse.
     if(ImGui::Button("Revert to Defaults"))
@@ -764,6 +770,61 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
     ImGui::EndDisabled();
     DrawRenderingRuntimeStatus(debugUI);
+}
+
+void Editor::DrawTextureSettingsCategory(const DebugUI&, bool editable)
+{
+    ImGui::SeparatorText("Import compression");
+    ImGui::TextWrapped("PNG, JPG, TGA, BMP, PSD and GIF textures are block-compressed with the settings chosen per texture in "
+        "the Inspector. The Editor encodes BC7 at Fast quality; Build Game encodes at Best quality. BC1, BC4 and BC5 "
+        "use the same encoder for both.");
+
+    ImGui::SeparatorText("Texture cache");
+    const auto cache = TextureImport::CacheDirectory(m_activeProject->GetRoot());
+    ImGui::TextWrapped("Compressed textures are cached in %s. The cache is disposable: anything missing is encoded "
+        "again the next time it loads.", cache.string().c_str());
+
+    ImGui::BeginDisabled(!editable);
+
+    if(ImGui::Button("Clear texture cache"))
+    {
+        std::error_code error;
+        const auto removed = std::filesystem::remove_all(cache, error);
+        m_textureCacheStatus = error ? "Could not clear everything: " + error.message() + " (files in use stay until "
+            "the next clear)." : "Removed " + std::to_string(removed) + " cached files.";
+    }
+
+    ImGui::EndDisabled();
+
+    if(!m_textureCacheStatus.empty())
+    {
+        ImGui::TextWrapped("%s", m_textureCacheStatus.c_str());
+    }
+}
+
+void Editor::DrawMeshSettingsCategory(const DebugUI&, bool editable)
+{
+    ImGui::SeparatorText("Mesh cache");
+    const auto cache = ProjectMeshDiskCache::CacheDirectory(m_activeProject->GetRoot());
+    ImGui::TextWrapped("Imported FBX meshes are cached in %s, so a scene opens without importing them again. The cache is "
+        "disposable: anything missing is imported again the next time it loads.", cache.string().c_str());
+
+    ImGui::BeginDisabled(!editable);
+
+    if(ImGui::Button("Clear mesh cache"))
+    {
+        std::error_code error;
+        const auto removed = std::filesystem::remove_all(cache, error);
+        m_meshCacheStatus = error ? "Could not clear everything: " + error.message() + " (files in use stay until "
+            "the next clear)." : "Removed " + std::to_string(removed) + " cached files.";
+    }
+
+    ImGui::EndDisabled();
+
+    if(!m_meshCacheStatus.empty())
+    {
+        ImGui::TextWrapped("%s", m_meshCacheStatus.c_str());
+    }
 }
 
 void Editor::DrawAudioSettingsCategory(const DebugUI&, bool editable)
