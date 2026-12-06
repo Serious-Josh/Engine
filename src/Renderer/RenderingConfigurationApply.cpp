@@ -32,6 +32,7 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.forwardFrostedDiffuseRay = configuration.forwardFrostedDiffuseRay;
     options.forwardMultipleCopies = configuration.forwardMultipleCopies;
     options.forwardMirrorAllTileLights = configuration.forwardMirrorAllTileLights;
+    options.maskedDistantCutoutOverride = configuration.maskedDistantCutoutOverride;
     options.pathTraceDenoiserMode = configuration.denoiser;
     options.pathTraceDenoiserStages = configuration.denoiserStages;
     options.pathTraceDenoiserVisualization = configuration.denoiserVisualization;

@@ -656,7 +656,8 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
            !attach(data.aoTexture, ProjectTextureInterpretation::ScalarData, material.aoTexture) ||
            !attach(data.heightTexture, ProjectTextureInterpretation::ScalarData, material.heightTexture) ||
            !attach(MaterialOpacityTexture(data), ProjectTextureInterpretation::Opacity, material.opacityTexture) ||
-           !attach(data.emissionTexture, ProjectTextureInterpretation::SRGBColor, material.emissionTexture))
+           !attach(data.emissionTexture, ProjectTextureInterpretation::SRGBColor, material.emissionTexture) ||
+           !attach(data.subsurfaceTexture, ProjectTextureInterpretation::SRGBColor, material.subsurfaceTexture))
         {
             return nullptr;
         }
@@ -1655,7 +1656,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
         }
 
         Texture* slots[CookedSurface::TextureSlotCount] = {&m_whiteTexture, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr};
+            nullptr, nullptr, nullptr};
 
         for(size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
         {
@@ -1704,6 +1705,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             candidate.heightTexture = slots[6];
             candidate.opacityTexture = slots[CookedSurface::OpacityTextureSlot];
             candidate.emissionTexture = slots[CookedSurface::EmissionTextureSlot];
+            candidate.subsurfaceTexture = slots[CookedSurface::SubsurfaceTextureSlot];
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate, baseline, job.data});
         }
@@ -1717,7 +1719,8 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
                 [material](const Candidate& entry) { return entry.target == material; });
             const auto& value = found == candidates.end() ? *material : found->value;
             Texture* textures[] = {value.texture, value.normalTexture, value.roughnessTexture, value.metallicTexture,
-                value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture, value.emissionTexture};
+                value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture, value.emissionTexture,
+                value.subsurfaceTexture};
 
             for(auto* texture : textures)
             {
@@ -1848,6 +1851,16 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
 
             if(candidate.IsForward() != target->IsForward())
             {
+                candidate.transmissionWeight = target->transmissionWeight;
+            }
+
+            // Thin-walled translucency draws both faces, so the subsurface fields that switch it on or off (weight and
+            // colour crossing 0, metalness reaching 1, transmission) keep the live values until a save reloads it.
+            if(candidate.IsThinTranslucent() != target->IsThinTranslucent())
+            {
+                candidate.subsurfaceWeight = target->subsurfaceWeight;
+                std::copy(std::begin(target->subsurfaceColor), std::end(target->subsurfaceColor), candidate.subsurfaceColor);
+                candidate.metallic = target->metallic;
                 candidate.transmissionWeight = target->transmissionWeight;
             }
             // Texture pointers, pipeline and GPU index remain exactly those of the live material.

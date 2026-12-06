@@ -1179,7 +1179,25 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         ForwardSurface surface;
         surface.position = input.worldPosition;
         surface.viewDirection = distance > 0.0f ? toCamera / distance : float3(0.0f, 0.0f, 1.0f);
-        surface.baseColor = baseColor * SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+        const float3 baseTexel = SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+        surface.baseColor = baseColor * baseTexel;
+
+        // P-13: a subsurface material's diffuse colour is its front colour (not thin-walled here: forward materials are
+        // never translucent, so this is the lerp(base_color, S, w) diffuse).
+        if(MaterialHasSubsurface(material))
+        {
+            float3 subsurfaceTextureValue = float3(1.0f, 1.0f, 1.0f);
+
+            if(material.subsurfaceTextureIndex != 0xFFFFFFFFu)
+            {
+                Texture2D<float4> subsurfaceTexture =
+                    ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
+                subsurfaceTextureValue = SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb;
+            }
+
+            surface.baseColor = MaterialSubsurfaceFrontColor(material, surface.baseColor,
+                MaterialSubsurfaceTexel(material, baseTexel, subsurfaceTextureValue));
+        }
         const bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
         float2 armRoughnessMetallic = float2(1.0f, 1.0f);
 

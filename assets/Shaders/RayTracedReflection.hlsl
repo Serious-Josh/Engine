@@ -874,13 +874,24 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
             )
         ];
 
-    float3 baseColor =
-        material.baseColor *
+    const float textureLOD = ReflectionTextureLOD(materialTexture, surface.coneWidth, surface.textureDensity);
+    const float3 baseTexel =
         materialTexture.SampleLevel(
             materialSampler,
             hitUV,
-            ReflectionTextureLOD(materialTexture, surface.coneWidth, surface.textureDensity)
+            textureLOD
         ).rgb;
+
+    float3 baseColor =
+        material.baseColor *
+        baseTexel;
+
+    // P-13: a subsurface material's diffuse colour is its front colour.
+    if(MaterialHasSubsurface(material))
+    {
+        baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,
+            MaterialSubsurfaceTextureValue(material, materialSampler, hitUV, textureLOD)));
+    }
 
     float3 directionToLight =
         -lightConstants.lightDirection;
@@ -1161,8 +1172,16 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
 float3 EvaluateSecondaryMirrorFresnel(GPUMaterial material, ReflectionPayload surface, float cosine)
 {
     Texture2D<float4> texture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseColor = material.baseColor * texture.SampleLevel(materialSampler, surface.uv,
-        ReflectionTextureLOD(texture, surface.coneWidth, surface.textureDensity)).rgb;
+    const float textureLOD = ReflectionTextureLOD(texture, surface.coneWidth, surface.textureDensity);
+    const float3 baseTexel = texture.SampleLevel(materialSampler, surface.uv, textureLOD).rgb;
+    float3 baseColor = material.baseColor * baseTexel;
+
+    // P-13: the front colour, as the G-buffer stores it.
+    if(MaterialHasSubsurface(material))
+    {
+        baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,
+            MaterialSubsurfaceTextureValue(material, materialSampler, surface.uv, textureLOD)));
+    }
     float3 F0 = LegacyMaterialF0(material, baseColor, saturate(material.metallic));
     return FresnelSchlick(cosine, F0);
 }

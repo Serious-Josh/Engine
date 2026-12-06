@@ -70,6 +70,8 @@ struct RenderingConfiguration
     bool forwardFrostedDiffuseRay = false;
     bool forwardMultipleCopies = false;
     bool forwardMirrorAllTileLights = false;
+    // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride).
+    std::uint32_t maskedDistantCutoutOverride = 0;
 
     // R1.3: the volumetric fog's quality preset and resolution basis, in every lighting mode (RenderingSettings::volumetrics).
     AirMistQuality volumetricQuality = AirMistQuality::Medium;
@@ -101,6 +103,8 @@ struct RenderingDiagnostics
     bool forwardFrostedDiffuseRay = false;
     bool forwardMultipleCopies = false;
     bool forwardMirrorAllTileLights = false;
+    // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride).
+    std::uint32_t maskedDistantCutoutOverride = 0;
 
     // Reference quality requested by the Debug panel, whose quality sliders both path-traced modes share
     // until PS.2C. Absent: Reference's fixed internal quality.

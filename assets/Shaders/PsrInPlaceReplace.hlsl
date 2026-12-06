@@ -395,6 +395,13 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     g_psrSampling.rawBaseColor = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
 #endif
 
+    if(MaterialHasSubsurface(material))
+    {
+        float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+        surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
+            payload.uv, 0.0f), 0.0f);
+    }
+
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
     float2 armRoughnessMetallic = float2(1.0f, 1.0f);
 

@@ -93,7 +93,7 @@ namespace
             a.heightTexture == b.heightTexture;
         const bool opacity = a.opacityMode == b.opacityMode && sameFloat(a.geometryOpacity, b.geometryOpacity) &&
             sameFloat(a.opacityCutoff, b.opacityCutoff) && a.twoSided == b.twoSided && a.airSolid == b.airSolid &&
-            a.opacityTexture == b.opacityTexture;
+            a.distantCutout == b.distantCutout && a.opacityTexture == b.opacityTexture;
         const bool transmission = sameFloat(a.transmissionWeight, b.transmissionWeight) &&
             sameVector(a.transmissionColor, b.transmissionColor) && sameFloat(a.transmissionDepth, b.transmissionDepth) &&
             a.thinWalled == b.thinWalled && a.refractionModel == b.refractionModel && a.screenRefraction == b.screenRefraction &&
@@ -101,9 +101,13 @@ namespace
         const bool emission = sameFloat(a.emissionLuminance, b.emissionLuminance) &&
             sameVector(a.emissionColor, b.emissionColor) && a.emissionTexture == b.emissionTexture;
         const bool forward = a.shadowMode == b.shadowMode && a.renderOrder == b.renderOrder && a.passOrder == b.passOrder;
+        const bool subsurface = sameFloat(a.subsurfaceWeight, b.subsurfaceWeight) &&
+            sameVector(a.subsurfaceColor, b.subsurfaceColor) && sameFloat(a.subsurfaceAnisotropy, b.subsurfaceAnisotropy) &&
+            sameFloat(a.subsurfaceRadius, b.subsurfaceRadius) && sameVector(a.subsurfaceRadiusScale, b.subsurfaceRadiusScale) &&
+            a.subsurfaceTintByBaseTexture == b.subsurfaceTintByBaseTexture && a.subsurfaceTexture == b.subsurfaceTexture;
 
         return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity &&
-            transmission && emission && forward;
+            transmission && emission && forward && subsurface;
     }
 }
 
@@ -1319,6 +1323,40 @@ bool InspectorPanel::SaveAcousticMaterial(const ProjectPaths& paths, const Proje
     return true;
 }
 
+namespace
+{
+    // Starting values for thin-walled translucency (design §2.1). They are by eye, not measured materials. Presets that
+    // need the base colour texture leave base_color alone; all of them tint the transmitted light by that texture.
+    struct SubsurfacePreset
+    {
+        const char* name;
+        bool setsBaseColor;
+        std::array<float, 3> baseColor;
+        float weight;
+        std::array<float, 3> color;
+        float anisotropy;
+    };
+
+    constexpr SubsurfacePreset SubsurfacePresets[] = {
+        {"Leaf", false, {}, 0.5f, {0.55f, 0.75f, 0.2f}, 0.3f},
+        {"Paper", true, {0.85f, 0.85f, 0.85f}, 0.6f, {0.9f, 0.9f, 0.9f}, 0.0f},
+        {"Canvas awning", false, {}, 0.3f, {1.0f, 1.0f, 1.0f}, 0.0f},
+        {"Fabric lampshade", true, {0.9f, 0.85f, 0.7f}, 0.7f, {0.9f, 0.8f, 0.65f}, 0.2f},
+        {"Curtain / blind", false, {}, 0.4f, {0.9f, 0.9f, 0.9f}, 0.0f},
+        {"Poster on a lightbox", false, {}, 0.8f, {1.0f, 1.0f, 1.0f}, 0.4f},
+    };
+
+    // Mirrors Material::IsThinTranslucent for the asset being edited.
+    bool IsThinTranslucent(const MaterialAssetData& material)
+    {
+        const float brightest = (std::max)({material.subsurfaceColor[0], material.subsurfaceColor[1],
+            material.subsurfaceColor[2]});
+
+        return material.thinWalled && material.subsurfaceWeight > 0.0f && material.transmissionWeight <= 0.0f &&
+            !MaterialRendersForward(material.opacityMode, material.transmissionWeight) && brightest > 0.0f;
+    }
+}
+
 void InspectorPanel::DrawMaterial(
     const ProjectPaths& paths,
     const ProjectAssetRegistry& registry)
@@ -1337,6 +1375,8 @@ void InspectorPanel::DrawMaterial(
     InspectorDragFloats("Base weight", &material.baseWeight, 1, unitIntervalDrag);
     InspectorDragFloats("Metalness", &material.metallic, 1, unitIntervalDrag);
     InspectorDragFloats("Diffuse roughness", &material.diffuseRoughness, 1, unitIntervalDrag);
+
+    DrawSubsurface(material);
 
     ImGui::SeparatorText("Specular");
     InspectorDragFloats("Roughness", &material.roughness, 1, unitIntervalDrag);
@@ -1472,10 +1512,31 @@ void InspectorPanel::DrawMaterial(
         ImGui::Checkbox("Solid for air", &material.airSolid);
         ImGui::SetItemTooltip("Masked surfaces let AIR wind and mist through. Set this for surfaces that should block "
             "them (dense hedges, solid-looking panels).");
+        int distantCutout = static_cast<int>(material.distantCutout);
+
+        if(ImGui::Combo("Distant cutout", &distantCutout, "Dithered\0Dithered late\0Fixed\0"))
+        {
+            material.distantCutout = static_cast<MaterialDistantCutout>(distantCutout);
+        }
+
+        ImGui::SetItemTooltip("The alpha test far away, with DLSS. Dithered: once many texels share a pixel the cutoff "
+            "turns to noise DLSS blends, so thin strands (chain-link fences) keep their density. Dithered late: the same, "
+            "from further away. Fixed: the cutoff at every distance (foliage: small leaves stay solid instead of grainy).");
     }
 
-    ImGui::Checkbox("Two-sided", &material.twoSided);
-    ImGui::SetItemTooltip("Draws back faces too (single-plane leaves, fences, cloth).");
+    if(IsThinTranslucent(material))
+    {
+        // A sheet light passes through is seen and lit from both sides, so the renderer always draws both faces.
+        bool alwaysTwoSided = true;
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Two-sided (required by thin-walled translucency)", &alwaysTwoSided);
+        ImGui::EndDisabled();
+    }
+    else
+    {
+        ImGui::Checkbox("Two-sided", &material.twoSided);
+        ImGui::SetItemTooltip("Draws back faces too (single-plane leaves, fences, cloth).");
+    }
 
     if(ImGui::CollapsingHeader("Transmission", material.transmissionWeight > 0.0f ? ImGuiTreeNodeFlags_DefaultOpen : 0))
     {
@@ -1493,10 +1554,8 @@ void InspectorPanel::DrawMaterial(
 
         ImGui::SetItemTooltip("OpenPBR transmission_depth: the distance at which the transmitted light takes the colour. "
             "0 makes the colour a constant tint.");
-        ImGui::Checkbox("Thin-walled", &material.thinWalled);
-        ImGui::SetItemTooltip("OpenPBR geometry_thin_walled: a sheet with no inside (windows, shopfronts, bottles "
-            "modelled as one shell). No refraction offset.");
 
+        // Thin-walled is a Geometry setting (OpenPBR geometry_thin_walled), shown with Subsurface above.
         if(!material.thinWalled)
         {
             int refractionModel = static_cast<int>(material.refractionModel);
@@ -1640,6 +1699,8 @@ void InspectorPanel::DrawMaterial(
     DrawTextureReference("AO", TextureSlot::AO, material.aoTexture, paths, registry, selectionValid);
     DrawTextureReference("Height", TextureSlot::Height, material.heightTexture, paths, registry, selectionValid);
     DrawTextureReference("Emission", TextureSlot::Emission, material.emissionTexture, paths, registry, selectionValid);
+    DrawTextureReference("Subsurface", TextureSlot::Subsurface, material.subsurfaceTexture, paths, registry,
+        selectionValid);
     DrawTextureReference("Opacity", TextureSlot::Opacity, material.opacityTexture, paths, registry, selectionValid);
 
     if(coverageOpacity && !material.opacityTexture)
@@ -1650,6 +1711,72 @@ void InspectorPanel::DrawMaterial(
 
     ImGui::PopID();
     ImGui::PopID();
+    ImGui::PopID();
+}
+
+void InspectorPanel::DrawSubsurface(MaterialAssetData& material)
+{
+    constexpr InspectorDragSpec unitIntervalDrag{0.005f, 0.0f, 1.0f, true, "%.4f"};
+    constexpr InspectorDragSpec anisotropyDrag{0.005f, -1.0f, 1.0f, true, "%.3f"};
+
+    // OpenPBR geometry_thin_walled: shared by glass (no refraction offset) and subsurface (thin translucent sheet).
+    ImGui::SeparatorText("Geometry");
+    ImGui::Checkbox("Thin-walled", &material.thinWalled);
+    ImGui::SetItemTooltip("OpenPBR geometry_thin_walled: a sheet with no inside. Glass: windows, shopfronts, bottles "
+        "modelled as one shell, with no refraction offset. Subsurface: leaves, paper, fabric and awnings that light "
+        "shines through.");
+
+    ImGui::SeparatorText("Subsurface");
+    ImGui::PushID("Subsurface");
+
+    if(ImGui::BeginCombo("Preset", "Choose..."))
+    {
+        for(const SubsurfacePreset& preset : SubsurfacePresets)
+        {
+            if(ImGui::Selectable(preset.name))
+            {
+                if(preset.setsBaseColor)
+                {
+                    material.baseColor = preset.baseColor;
+                }
+
+                material.subsurfaceWeight = preset.weight;
+                material.subsurfaceColor = preset.color;
+                material.subsurfaceAnisotropy = preset.anisotropy;
+                material.subsurfaceTintByBaseTexture = true;
+                material.thinWalled = true;
+            }
+        }
+
+        ImGui::EndCombo();
+    }
+
+    ImGui::SetItemTooltip("Fills thin-walled translucency starting values (tune by eye). Nothing about the choice is "
+        "stored.");
+
+    InspectorDragFloats("Weight", &material.subsurfaceWeight, 1, unitIntervalDrag);
+    ImGui::SetItemTooltip("OpenPBR subsurface_weight. Thin-walled: the share of the diffuse base that scatters through "
+        "the sheet. Not thin-walled: blends the diffuse colour toward Color (volumetric subsurface is future work).");
+    ImGui::ColorEdit3("Color", material.subsurfaceColor.data());
+    InspectorDragFloats("Anisotropy", &material.subsurfaceAnisotropy, 1, anisotropyDrag);
+    ImGui::SetItemTooltip("Share sent through the surface: -1 all reflected, 0 half, +1 all transmitted.");
+    ImGui::Checkbox("Tint by base colour texture", &material.subsurfaceTintByBaseTexture);
+    ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture (leaf veins, printed paper). Off "
+        "is pure OpenPBR.");
+
+    ImGui::BeginDisabled();
+    float radius = material.subsurfaceRadius;
+    std::array<float, 3> radiusScale = material.subsurfaceRadiusScale;
+    ImGui::DragFloat("Radius", &radius);
+    ImGui::DragFloat3("Radius scale", radiusScale.data());
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("Radius is used when Thin-walled is off; volumetric subsurface is future work.");
+
+    if(material.subsurfaceWeight > 0.0f && material.transmissionWeight > 0.0f)
+    {
+        ImGui::TextDisabled("Ignored: the material has transmission (glass).");
+    }
+
     ImGui::PopID();
 }
 
@@ -1889,6 +2016,8 @@ std::optional<std::string>* InspectorPanel::GetTextureSlot(TextureSlot slot)
         return &m_material->opacityTexture;
     case TextureSlot::Emission:
         return &m_material->emissionTexture;
+    case TextureSlot::Subsurface:
+        return &m_material->subsurfaceTexture;
     }
 
     return nullptr;
@@ -2610,6 +2739,7 @@ std::vector<MaterialWorkingRevision> InspectorPanel::TakeWorkingMaterialRevision
             data.heightTexture.reset();
             data.opacityTexture.reset();
             data.emissionTexture.reset();
+            data.subsurfaceTexture.reset();
             return data;
         };
         revision.parameters = parametersOnly(*m_material);

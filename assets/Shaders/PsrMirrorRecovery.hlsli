@@ -262,9 +262,29 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
     if(tint)
     {
         Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(mirrorMaterial.textureIndex)];
-        const float3 written = mirrorMaterial.baseColor * (derivatives ?
+        const float3 baseTexel = (derivatives ?
             baseColorTexture.SampleGrad(mirrorSampler, mirrorUV, uvDx, uvDy) :
             baseColorTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb;
+        float3 written = mirrorMaterial.baseColor * baseTexel;
+
+        // P-13: a subsurface material's stored colour is its front colour.
+        if(MaterialHasSubsurface(mirrorMaterial))
+        {
+            float3 subsurfaceTextureValue = float3(1.0f, 1.0f, 1.0f);
+
+            if(mirrorMaterial.subsurfaceTextureIndex != 0xFFFFFFFFu)
+            {
+                Texture2D<float4> subsurfaceTexture =
+                    ResourceDescriptorHeap[NonUniformResourceIndex(mirrorMaterial.subsurfaceTextureIndex)];
+                subsurfaceTextureValue = (derivatives ?
+                    subsurfaceTexture.SampleGrad(mirrorSampler, mirrorUV, uvDx, uvDy) :
+                    subsurfaceTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb;
+            }
+
+            written = MaterialSubsurfaceFrontColor(mirrorMaterial, written,
+                MaterialSubsurfaceTexel(mirrorMaterial, baseTexel, subsurfaceTextureValue));
+        }
+
         baseColor = float3(PsrStoredSrgb8(written.r), PsrStoredSrgb8(written.g), PsrStoredSrgb8(written.b));
     }
 

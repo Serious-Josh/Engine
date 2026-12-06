@@ -213,6 +213,7 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.forwardFrostedDiffuseRay = diagnostics.forwardFrostedDiffuseRay;
     configuration.forwardMultipleCopies = diagnostics.forwardMultipleCopies;
     configuration.forwardMirrorAllTileLights = diagnostics.forwardMirrorAllTileLights;
+    configuration.maskedDistantCutoutOverride = diagnostics.maskedDistantCutoutOverride;
     // M5.1: ReSTIR PT Enhanced runs without SHARC (and without PSR; the renderer ignores its PSR request).
     configuration.sharc.enabled = isPathTracing && mode != RendererLightingMode::PathTracedRasterPrimaryReSTIRPT &&
         pathTracing.sharc;

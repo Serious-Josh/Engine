@@ -384,7 +384,8 @@ PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
 // bounding sphere (clamped inside it) times the receiver's cosine towards its centre, floored at 0.05 and never rejected at
 // the horizon. It is positive for every receiver within the light's range, wherever a point of the light could reach it, so
 // the walks keep their support; the sampled point is evaluated in full afterwards.
-float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal)
+// bothSides (P-13): the point is a translucent sheet, lit from either side (|cosine|).
+float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal, bool bothSides = false)
 {
     const float3 toCentre = light.position - position;
     const float distanceSquared = dot(toCentre, toCentre);
@@ -395,7 +396,8 @@ float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal)
     }
 
     const float radius = max(light.cosInnerCone, 0.01f);
-    const float cosine = distanceSquared > 0.0f ? dot(normal, toCentre) * rsqrt(distanceSquared) : 1.0f;
+    float cosine = distanceSquared > 0.0f ? dot(normal, toCentre) * rsqrt(distanceSquared) : 1.0f;
+    cosine = bothSides ? abs(cosine) : cosine;
     const float power = dot(max(light.radiance, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
     return power / max(distanceSquared, radius * radius) * max(cosine, 0.05f);
 }

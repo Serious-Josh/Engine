@@ -97,7 +97,10 @@ cbuffer CameraConstants : register(b1)
     // Silhouette parallax occlusion mapping: the ray tracing instance records, or 0xFFFFFFFF
     // (SurfaceDetailSilhouette.hlsli).
     uint instanceDataIndex;
-    uint3 cameraPadding;
+    // Debug panel "Masked distant cutout" (session only): 0 each material's own setting, else every masked material uses
+    // mode - 1 (MaterialDistantCutout: 0 dithered, 1 dithered late, 2 fixed).
+    uint maskedDistantCutoutOverride;
+    uint2 cameraPadding;
 }
 
 cbuffer ObjectConstants : register(b2)
@@ -298,16 +301,31 @@ MotionInputs GetOffsetMotionInputs(VSOutput input, float3 worldOffset)
 // DLSS Ray Reconstruction blends the passing pixels into the fence's true density (dithered opacity mask / hashed alpha,
 // Wyman and McGuire 2017). Only on DLSS frames (non-zero textureMipBias, the frames that jitter and accumulate); the
 // selection mask, the overlay depth and every ray keep the fixed cutoff.
+// Foliage far-cutoff fix (2026-12-06): per material (MaterialDistantCutout, opacity flag bits 13-14). Small leaflets far
+// away turned into a grain DLSS cannot average (sub-pixel holes move every frame), so foliage keeps the fixed cutoff
+// (its opacity mips preserve coverage), or starts the noise later; the chain-link fence keeps the default.
 static const float kMaskedFarStartTexels = 4.0f;   // Footprint (texels per pixel, major axis) where the noise starts.
 static const float kMaskedFarFullTexels = 16.0f;   // ... and where it has fully replaced the fixed cutoff.
+static const float kMaskedFarLateStartTexels = 16.0f;  // Dithered late: the same ramp, two mip levels further.
+static const float kMaskedFarLateFullTexels = 64.0f;
+static const uint kMaskedDistantDithered = 0u;
+static const uint kMaskedDistantDitheredLate = 1u;
+static const uint kMaskedDistantFixed = 2u;
 
 float MaskedFarCutoff(Texture2D<float4> opacityTexture, SurfaceDetailResult detail, float2 uvDx, float2 uvDy,
-    float2 pixel, float fixedCutoff)
+    float2 pixel, float fixedCutoff, uint opacityFlags)
 {
-    if(textureMipBias == 0.0f)
+    const uint distantMode = maskedDistantCutoutOverride != 0u ? maskedDistantCutoutOverride - 1u :
+        (opacityFlags >> GPU_MATERIAL_OPACITY_DISTANT_CUTOUT_SHIFT) & GPU_MATERIAL_OPACITY_DISTANT_CUTOUT_MASK;
+
+    if(textureMipBias == 0.0f || distantMode == kMaskedDistantFixed)
     {
         return fixedCutoff;
     }
+
+    const bool late = distantMode == kMaskedDistantDitheredLate;
+    const float startTexels = late ? kMaskedFarLateStartTexels : kMaskedFarStartTexels;
+    const float fullTexels = late ? kMaskedFarLateFullTexels : kMaskedFarFullTexels;
 
     uint width;
     uint height;
@@ -316,8 +334,7 @@ float MaskedFarCutoff(Texture2D<float4> opacityTexture, SurfaceDetailResult deta
     const float2 gradientX = (detail.explicitGradients ? detail.uvDx : uvDx) * size;
     const float2 gradientY = (detail.explicitGradients ? detail.uvDy : uvDy) * size;
     const float footprint = max(length(gradientX), length(gradientY)) * exp2(textureMipBias);
-    const float far = saturate(log2(max(footprint, 1e-6f) / kMaskedFarStartTexels) /
-        log2(kMaskedFarFullTexels / kMaskedFarStartTexels));
+    const float far = saturate(log2(max(footprint, 1e-6f) / startTexels) / log2(fullTexels / startTexels));
 
     if(far <= 0.0f)
     {
@@ -418,7 +435,8 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         {
             Texture2D<float4> opacityTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.opacityTextureIndex)];
             opacity *= SurfaceDetailSample(opacityTexture, sampler0, detail, textureMipBias).r;
-            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff);
+            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff,
+                material.opacityFlags);
         }
 
         if(opacity < cutoff)
@@ -446,6 +464,23 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     float3 finalBaseColor =
         baseColor *
         sampledBaseColor;
+
+    // P-13: a subsurface material stores its front colour (MaterialSubsurfaceFrontColor); the path tracer recovers the
+    // transmitted albedo from it.
+    if(MaterialHasSubsurface(material))
+    {
+        float3 subsurfaceTextureValue = 1.0f.xxx;
+
+        if(material.subsurfaceTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> subsurfaceTexture =
+                ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
+            subsurfaceTextureValue = SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb;
+        }
+
+        finalBaseColor = MaterialSubsurfaceFrontColor(material, finalBaseColor,
+            MaterialSubsurfaceTexel(material, sampledBaseColor, subsurfaceTextureValue));
+    }
 
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
     float2 armRoughnessMetallic = float2(1.0f, 1.0f);
@@ -741,7 +776,8 @@ float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target
         {
             Texture2D<float4> opacityTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.opacityTextureIndex)];
             opacity *= SurfaceDetailSample(opacityTexture, sampler0, detail, textureMipBias).r;
-            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff);
+            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff,
+                material.opacityFlags);
         }
 
         if(opacity < cutoff)

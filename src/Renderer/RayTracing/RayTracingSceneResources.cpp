@@ -2486,9 +2486,9 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
             const GPUMaterial& record2 = publishedMaterials[material];
             const unsigned int textures[] = {record2.textureIndex, record2.normalTextureIndex, record2.roughnessTextureIndex,
                 record2.metallicTextureIndex, record2.armTextureIndex, record2.aoTextureIndex, record2.heightTextureIndex,
-                record2.opacityTextureIndex, record2.emissionTextureIndex};
+                record2.opacityTextureIndex, record2.emissionTextureIndex, record2.subsurfaceTextureIndex};
             const char* names[] = {"base colour", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity",
-                "emission"};
+                "emission", "subsurface"};
 
             for(std::size_t index = 0; index < std::size(textures); ++index)
             {

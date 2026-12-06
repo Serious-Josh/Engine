@@ -56,7 +56,9 @@ namespace
         unsigned int heightTextureIndex;
         float heightScale;
         float heightBias;
-        unsigned int reserved;
+        // Subsurface (P-13): the reflected subsurface albedo added to the textured base colour (10-bit unorm per
+        // channel; 0 without subsurface or when the base colour texture tints it, which baseColor then carries).
+        unsigned int subsurfaceReflection;
 
         unsigned int opacityTextureIndex;
         float opacityCutoff;
@@ -119,6 +121,26 @@ namespace
 
         constants.emissionTextureIndex = material.emissionTextureIndex;
         std::copy(std::begin(material.uvTransform), std::end(material.uvTransform), constants.uvTransform);
+
+        // Subsurface (P-13): thumbnails show the front (reflected) diffuse colour, (1 - w) base colour plus the reflected
+        // subsurface albedo, without the subsurface colour texture (the constants have no room for its index). Tinted by
+        // the base colour texture, the whole colour scales with that texture; otherwise the subsurface part is added.
+        if((material.lobeFlags & GpuMaterialLobeFlags::Subsurface) != 0u)
+        {
+            const bool tinted = (material.lobeFlags & GpuMaterialLobeFlags::SubsurfaceTint) != 0u;
+            unsigned int packed = 0u;
+
+            for(size_t component = 0; component < 3; ++component)
+            {
+                const float reflection = std::clamp(material.subsurfaceReflection[component], 0.0f, 1.0f);
+                constants.baseColor[component] = (1.0f - material.subsurfaceWeight) * material.baseColor[component] +
+                    (tinted ? reflection : 0.0f);
+                packed |= (tinted ? 0u : static_cast<unsigned int>(std::lround(reflection * 1023.0f))) << (10 * component);
+            }
+
+            constants.subsurfaceReflection = packed;
+        }
+
         return constants;
     }
 

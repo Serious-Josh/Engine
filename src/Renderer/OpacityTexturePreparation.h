@@ -6,7 +6,8 @@
 // Masked materials (2026-12-03): the opacity texture a masked material samples (ProjectTextureInterpretation::Opacity).
 // One channel, built from any source image: its alpha when the source has an alpha channel, its red channel when the
 // source is greyscale, and fully opaque for a colour image without alpha (a masked material whose base colour has no
-// alpha stays solid rather than taking red as opacity).
+// alpha stays solid rather than taking red as opacity). A greyscale image whose alpha channel cuts nothing (every alpha
+// passes the reference cutoff) but whose red does is a mask saved as RGBA, and takes red too.
 //
 // Mip 0 is the source exactly, because ray tracing and opacity micromaps test against mip 0. Each smaller mip is the box
 // average of the one above, then scaled so the fraction of texels at or above the reference cutoff matches mip 0
@@ -34,7 +35,8 @@ namespace OpacityTexturePreparation
     };
 
     // Which channel of an RGBA8 image (4 bytes per texel) holds opacity. hasAlphaChannel: whether the source format had
-    // one (an image whose alpha is all 255 still counts, and gives a fully opaque map).
+    // one (an image whose alpha is all 255 still counts, and gives a fully opaque map, unless the image is a greyscale
+    // mask: see above).
     Source ChooseSource(const std::vector<std::uint8_t>& rgba, bool hasAlphaChannel);
 
     // The full mip chain (largest first) of the opacity in rgba, as 8-bit values.

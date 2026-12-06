@@ -1331,6 +1331,7 @@ RenderingDiagnostics DebugUI::GetRenderingDiagnostics() const
     diagnostics.forwardFrostedDiffuseRay = m_forwardFrostedDiffuseRay;
     diagnostics.forwardMultipleCopies = m_forwardMultipleCopies;
     diagnostics.forwardMirrorAllTileLights = m_forwardMirrorAllTileLights;
+    diagnostics.maskedDistantCutoutOverride = static_cast<std::uint32_t>(m_maskedDistantCutoutOverride);
 
     ApplyReferenceOverrides(m_renderingOverrides, diagnostics);
 
@@ -1701,6 +1702,32 @@ void DebugUI::DrawPathTraceReferenceSettings()
         // Residual boiling P1: what a perfect mirror shows is lit with the adaptive light walk instead of the bounce
         // vertices' draw (off by default since 2026-12-02).
         ImGui::Checkbox("Mirror reflections: adaptive light walk", &m_restirPtMirrorX1);
+
+        // ReSTIR GI outlier (boiling) filter by camera distance (2026-12-06): lower strength nearby keeps bright bounce light
+        // from nearby lit surfaces; the far strength keeps the distant-tower noise fix. Off: the fixed 0.5 everywhere.
+        GiBoilingDistanceSettings& boiling = m_giBoilingDistance;
+        ImGui::Checkbox("GI outlier filter by distance", &boiling.enabled);
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On: the GI boiling filter's strength rises from Near to Far between the Start and End\n"
+                "camera distances (lower strength drops fewer bright GI samples).\n"
+                "Off: the fixed strength 0.5 everywhere (ENGINE_GI_BOILING_BY_DISTANCE=0 starts it off).");
+        }
+        ImGui::BeginDisabled(!boiling.enabled);
+        ImGui::SliderFloat("GI filter strength near", &boiling.nearStrength, 0.01f, 1.0f, "%.2f");
+        ImGui::SliderFloat("GI filter strength far", &boiling.farStrength, 0.01f, 1.0f, "%.2f");
+        ImGui::SliderFloat("GI filter start distance (m)", &boiling.startDistance, 0.0f, 200.0f, "%.1f");
+        ImGui::SliderFloat("GI filter end distance (m)", &boiling.endDistance, 0.0f, 200.0f, "%.1f");
+        boiling.endDistance = (std::max)(boiling.endDistance, boiling.startDistance);
+        ImGui::EndDisabled();
+
+        // SHARC training's per-deposit luminance cap (on: today's behaviour; off: the cache trains unclamped).
+        ImGui::Checkbox("SHARC training clamp", &m_sharcTrainingClamp);
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On: each SHARC training deposit is capped (0.1 luminance, ENGINE_SHARC_DEPOSIT_LIMIT).\n"
+                "Off: the radiance cache trains unclamped (brighter bounce light, more risk of cache flicker).");
+        }
         ImGui::Unindent();
     }
 
@@ -1801,6 +1828,17 @@ void DebugUI::DrawPathTraceReferenceSettings()
     if(dlssEnabled && m_dlssCanRetry && ImGui::Button("Retry DLSS"))
     {
         m_dlssRetry = true;
+    }
+
+    // Foliage far-cutoff fix (2026-12-06): compare the masked alpha test far away (Triangle.hlsl MaskedFarCutoff).
+    const char* distantCutouts[] = {"Per material", "All dithered", "All dithered late", "All fixed"};
+    ImGui::Combo("Masked distant cutout", &m_maskedDistantCutoutOverride, distantCutouts, IM_ARRAYSIZE(distantCutouts));
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Masked materials far away, on DLSS frames. Per material (default): each material's \"Distant cutout\"\n"
+            "(foliage Fixed, the chain-link fence Dithered). Dithered: the cutoff turns to per-pixel noise from 4 texels per\n"
+            "pixel; Dithered late: from 16; Fixed: the plain cutoff at every distance. Session only.");
     }
 
     // RR.1D: selected as the PT denoiser ("DLSS Ray Reconstruction (experimental)"). Its quality is the DLSS control above:

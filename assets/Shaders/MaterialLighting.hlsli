@@ -37,6 +37,13 @@ static const uint GPU_MATERIAL_PATH_TRACED_AO = 32u;
 static const uint GPU_MATERIAL_PARALLAX_SILHOUETTE = 64u;
 // Forward transparency F0: the material emits; only then is the emission row read (MaterialEmission).
 static const uint GPU_MATERIAL_EMISSION = 128u;
+// P-13 subsurface (Renderer/ShaderData.h): the material has subsurface_weight > 0 and no transmission. Its diffuse colour
+// is the front colour (MaterialSubsurfaceFrontColor). SUBSURFACE_TINT: the base colour texture also tints the subsurface
+// colour (Engine option, decision D3). TRANSLUCENT: thin-walled translucency is on (light passes diffusely through the
+// sheet; only then is subsurfaceTransmission non-zero and the BSDF's far-side lobe active).
+static const uint GPU_MATERIAL_TRANSLUCENT = 256u;
+static const uint GPU_MATERIAL_SUBSURFACE = 512u;
+static const uint GPU_MATERIAL_SUBSURFACE_TINT = 1024u;
 
 // GPUMaterial::opacityFlags (Renderer/ShaderData.h GpuMaterialOpacityFlags): bits 0-2 the opacity mode (0 opaque,
 // 1 masked, 2 blend, 3 additive; 4 unused), then two-sided, solid-for-AIR, thin-walled, shadow cutout, after
@@ -59,10 +66,14 @@ static const uint GPU_MATERIAL_OPACITY_REFRACTION_SPHERE = 1024u;
 static const uint GPU_MATERIAL_OPACITY_SCREEN_REFRACTION = 2048u;
 // P-03: path-traced transmission (opt-in; only the PATH_TRACE_TRANSMISSION variants see it).
 static const uint GPU_MATERIAL_OPACITY_PATH_TRACED = 4096u;
+// Masked materials, distant cutout (foliage far-cutoff fix 2026-12-06; MaterialDistantCutout): bits 13-14, 0 dithered (from 4 texels
+// per pixel), 1 dithered late (from 16), 2 fixed (the cutoff at every distance).
+static const uint GPU_MATERIAL_OPACITY_DISTANT_CUTOUT_SHIFT = 13u;
+static const uint GPU_MATERIAL_OPACITY_DISTANT_CUTOUT_MASK = 3u;
 // P-03 phase 4: path-traced glass at or above this specular_roughness is rough (GGX microfacet transmission); below it, smooth.
 static const float PATH_TRACE_GLASS_SMOOTH_ROUGHNESS = 0.02f;
 
-// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 240 bytes in 16-byte rows). The
+// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 288 bytes in 16-byte rows). The
 // authored parameters keep their OpenPBR meaning; dielectricF0, coatF0, coatInternalReflection and lobeFlags are
 // derived on the CPU (Renderer/OpenPBRMaterialParameters.h).
 struct GPUMaterial
@@ -132,6 +143,14 @@ struct GPUMaterial
     uint emissionTextureIndex;  // 0xFFFFFFFF for none; multiplies emission (sRGB colour)
 
     float4 uvTransform;         // engine extension: (tiling u, tiling v, offset u, offset v); identity (1, 1, 0, 0)
+
+    // P-13 subsurface (read only where GPU_MATERIAL_SUBSURFACE is set): premultiplied w*S*(1-g)/2 reflected (w*S when
+    // not thin-walled) and w*S*(1+g)/2 transmitted (0 unless thin-walled translucent), and the optional subsurface_color
+    // texture (sRGB; 0xFFFFFFFF for none).
+    float3 subsurfaceReflection;
+    float subsurfaceWeight;
+    float3 subsurfaceTransmission;
+    uint subsurfaceTextureIndex;
 };
 
 // The texture coordinate transform (engine extension; MaterialX's texcoord transform): every texture of the material is
@@ -182,6 +201,85 @@ float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, floa
     }
 
     return emission;
+}
+
+// P-13 subsurface. A subsurface material keeps one diffuse colour everywhere the base colour went (the G-buffer, every
+// hit builder): the front colour D = (1 - w) * base_color * base texel + reflected subsurface * subsurface texel, where
+// the subsurface texel is the subsurface_color texture (1 without one) times the base colour texel when the material
+// tints by it (decision D3). Not thin-walled, D is OpenPBR's lerp(base_color, S, w) (decision D2); thin-walled, it is
+// the sheet's reflected albedo (1 - w) * base + w * S * (1 - g) / 2. base_weight still scales D in the BSDF.
+bool MaterialHasSubsurface(GPUMaterial material)
+{
+    return (material.lobeFlags & GPU_MATERIAL_SUBSURFACE) != 0u;
+}
+
+bool MaterialIsTranslucent(GPUMaterial material)
+{
+    return (material.lobeFlags & GPU_MATERIAL_TRANSLUCENT) != 0u;
+}
+
+// The subsurface texel from an already sampled subsurface_color texture value (1 without the texture).
+float3 MaterialSubsurfaceTexel(GPUMaterial material, float3 baseTexel, float3 subsurfaceTextureValue)
+{
+    return (material.lobeFlags & GPU_MATERIAL_SUBSURFACE_TINT) != 0u ? subsurfaceTextureValue * baseTexel :
+        subsurfaceTextureValue;
+}
+
+// The subsurface_color texture at a hit (SampleLevel), 1 without one.
+float3 MaterialSubsurfaceTextureValue(GPUMaterial material, SamplerState materialSampler, float2 uv, float mipLevel)
+{
+    if(material.subsurfaceTextureIndex == 0xFFFFFFFFu)
+    {
+        return 1.0f.xxx;
+    }
+
+    Texture2D<float4> subsurfaceTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
+    return subsurfaceTexture.SampleLevel(materialSampler, uv, mipLevel).rgb;
+}
+
+// D from base_color x base texel (the colour every site already computes) and the subsurface texel.
+float3 MaterialSubsurfaceFrontColor(GPUMaterial material, float3 tintedBaseColor, float3 subsurfaceTexel)
+{
+    return (1.0f - material.subsurfaceWeight) * tintedBaseColor + material.subsurfaceReflection * subsurfaceTexel;
+}
+
+// The transmitted albedo w * S * (1 + g) / 2 at a hit where the texels are known (0 unless translucent).
+float3 MaterialSubsurfaceTransmission(GPUMaterial material, float3 subsurfaceTexel)
+{
+    return MaterialIsTranslucent(material) ? material.subsurfaceTransmission * subsurfaceTexel : 0.0f.xxx;
+}
+
+// A traced hit's subsurface resolve: returns D and leaves the texel-scaled transmitted albedo in
+// material.subsurfaceTransmission (what the BSDF reads). Callers test MaterialHasSubsurface first.
+float3 MaterialResolveSubsurfaceAtHit(inout GPUMaterial material, float3 tintedBaseColor, float3 baseTexel,
+    SamplerState materialSampler, float2 uv, float mipLevel)
+{
+    float3 texel = MaterialSubsurfaceTexel(material, baseTexel,
+        MaterialSubsurfaceTextureValue(material, materialSampler, uv, mipLevel));
+    material.subsurfaceTransmission = MaterialSubsurfaceTransmission(material, texel);
+    return MaterialSubsurfaceFrontColor(material, tintedBaseColor, texel);
+}
+
+// The transmitted albedo at a raster primary, where only D survives the G-buffer: D divided by its untextured value
+// recovers the texel (exact when only the base texture tints both terms; a blend when a subsurface texture differs
+// from the base texture). Without any texture the constant is exact.
+float3 MaterialSubsurfaceTransmissionFromFront(GPUMaterial material, float3 frontColor)
+{
+    if(!MaterialIsTranslucent(material))
+    {
+        return 0.0f.xxx;
+    }
+
+    bool textured = (material.lobeFlags & GPU_MATERIAL_SUBSURFACE_TINT) != 0u ||
+        material.subsurfaceTextureIndex != 0xFFFFFFFFu;
+
+    if(!textured)
+    {
+        return material.subsurfaceTransmission;
+    }
+
+    float3 untextured = (1.0f - material.subsurfaceWeight) * material.baseColor + material.subsurfaceReflection;
+    return material.subsurfaceTransmission * saturate(frontColor / max(untextured, 1.0e-4f));
 }
 
 // The material AO the path-traced AO controls read (OpenPBR report §9.2): ARM red where the material prefers ARM (the

@@ -247,22 +247,34 @@ namespace OpacityTexturePreparation
 {
     Source ChooseSource(const std::vector<std::uint8_t>& rgba, bool hasAlphaChannel)
     {
+        // A texel passes the alpha test at the reference cutoff when its value is at least this (Coverage's rule).
+        const std::uint8_t firstPassingValue =
+            static_cast<std::uint8_t>(std::ceil(ReferenceCutoff * 255.0f));
+        bool greyscale = true;
+        bool redCuts = false;
+        bool alphaCuts = false;
+
+        for(std::size_t texel = 0; texel + 3 < rgba.size(); texel += 4)
+        {
+            greyscale = greyscale && rgba[texel] == rgba[texel + 1] && rgba[texel] == rgba[texel + 2];
+            redCuts = redCuts || rgba[texel] < firstPassingValue;
+            alphaCuts = alphaCuts || rgba[texel + 3] < firstPassingValue;
+        }
+
+        // A greyscale mask saved as RGBA with an unused, (near-)opaque alpha (Poly Haven's
+        // jacaranda_tree_leaves_alpha_2k.png: mask in RGB, alpha 224..255) holds its opacity in red, like the same mask
+        // saved without alpha. Taking its alpha made every leaf card solid.
+        if(hasAlphaChannel && !alphaCuts && greyscale && redCuts)
+        {
+            return Source::Red;
+        }
+
         if(hasAlphaChannel)
         {
             return Source::Alpha;
         }
 
-        for(std::size_t texel = 0; texel + 3 < rgba.size(); texel += 4)
-        {
-            const bool greyscale = rgba[texel] == rgba[texel + 1] && rgba[texel] == rgba[texel + 2];
-
-            if(!greyscale)
-            {
-                return Source::Opaque;
-            }
-        }
-
-        return Source::Red;
+        return greyscale ? Source::Red : Source::Opaque;
     }
 
     std::vector<Level> BuildMipChain(const std::vector<std::uint8_t>& rgba, unsigned int width, unsigned int height,

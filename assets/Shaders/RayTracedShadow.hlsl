@@ -520,9 +520,24 @@ void RayGeneration()
             randomSample
         );
 
+    // P-13 thin-walled translucency (design section 8.2, decision D5): when the sun is behind a translucent sheet (the
+    // stored geometric normal faces the viewer), the ray leaves from the sheet's far side, so the visibility is the far
+    // side's and Legacy's back-light term (DeferredLighting.hlsl) uses it. The front term is zero there (n.l <= 0).
+    bool backSide = false;
+    {
+        Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[shadowConstants.surfaceIndex];
+        StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[shadowConstants.materialBufferIndex];
+        uint materialCount;
+        uint materialStride;
+        materials.GetDimensions(materialCount, materialStride);
+        const float materialWord = round(surfaceTexture.Load(int3(pixelIndex, 0)).a);
+        backSide = materialWord >= 0.0f && materialWord < float(materialCount) &&
+            MaterialIsTranslucent(materials[uint(materialWord)]) && dot(geometricNormal, sampledDirectionToLight) < 0.0f;
+    }
+
     RayDesc ray;
 
-    ray.Origin =
+    ray.Origin = backSide ? worldPosition.xyz - geometricNormal * 0.001f :
         worldPosition.xyz +
         geometricNormal * (0.001f + surfaceLift);
 
@@ -555,7 +570,7 @@ void RayGeneration()
             : 0.0f;
 
     // A parallax pixel is also shadowed by its own relief, which the traced ray cannot see.
-    if(surfaceLift > 0.0f)
+    if(surfaceLift > 0.0f && !backSide)
     {
         currentVisibility *=
             GetReliefVisibility(

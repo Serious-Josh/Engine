@@ -77,6 +77,10 @@ struct MaterialAssetData
 
     // Transmission (forward transparency F0): transmission_weight, transmission_color, transmission_depth (centimetres;
     // 0 means the colour is a constant tint) and geometry_thin_walled. specular_ior and specular_roughness are the
+    // Masked only (foliage far-cutoff fix 2026-12-06, Engine extension): the alpha test far away on DLSS frames
+    // (MaterialDistantCutout). Dithered keeps thin strands (fences) from vanishing; foliage uses Fixed.
+    MaterialDistantCutout distantCutout = MaterialDistantCutout::Dithered;
+
     // fields above. Any transmission makes the material forward (MaterialRendersForward).
     float transmissionWeight = 0.0f;
     std::array<float, 3> transmissionColor = {1.0f, 1.0f, 1.0f};
@@ -91,6 +95,20 @@ struct MaterialAssetData
     // Engine extension (P-03, Josh 2026-12-05): the path tracer traces this glass (real refraction, absorption, tinted shadows)
     // when the project's path-traced transparency is on. Otherwise, and in the other lighting modes, the forward layer draws it.
     bool pathTracedTransmission = false;
+
+    // Subsurface (P-13): subsurface_weight, subsurface_color, subsurface_scatter_anisotropy, subsurface_radius (scene
+    // length units) and subsurface_radius_scale, OpenPBR names and defaults. With geometry_thin_walled the sheet reflects
+    // w S (1 - g) / 2 and transmits w S (1 + g) / 2 diffusely (OpenPBR Eq. 84; thin-walled translucency); without it,
+    // until volumetric subsurface exists, the material is diffuse with albedo lerp(base_color, S, w) (decision D2). The
+    // radius fields are stored for OpenPBR round trips only. A material with transmission ignores subsurface.
+    float subsurfaceWeight = 0.0f;
+    std::array<float, 3> subsurfaceColor = {0.8f, 0.8f, 0.8f};
+    float subsurfaceAnisotropy = 0.0f;
+    float subsurfaceRadius = 1.0f;
+    std::array<float, 3> subsurfaceRadiusScale = {1.0f, 0.5f, 0.25f};
+    // Engine extension (decision D3): the subsurface colour is also multiplied by the base colour texture (foliage, printed
+    // paper). Off is pure OpenPBR; the Inspector presets turn it on.
+    bool subsurfaceTintByBaseTexture = false;
 
     // Emission (decision N2): emission_luminance in nits times emission_color (times the emission texture when set).
     float emissionLuminance = 0.0f;
@@ -114,6 +132,8 @@ struct MaterialAssetData
     std::optional<std::string> opacityTexture;
     // The emission colour texture (sRGB colour like the base colour; it multiplies emission_color).
     std::optional<std::string> emissionTexture;
+    // The subsurface colour texture (P-13, decision D3; sRGB colour like the base colour; it multiplies subsurface_color).
+    std::optional<std::string> subsurfaceTexture;
 };
 
 // The texture a material's opacity comes from: the opacity map, or for a Masked or Blend material without one, the base

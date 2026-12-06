@@ -236,6 +236,9 @@ struct RendererOptions
     // list (else its strongest few, ForwardTransparencyFlags::MirrorStrongLights).
     bool forwardMultipleCopies = false;
     bool forwardMirrorAllTileLights = false;
+    // Debug panel "Masked distant cutout" (never saved): 0 each material's MaterialDistantCutout, else every masked material
+    // uses value - 1 (CameraConstants::maskedDistantCutoutOverride).
+    std::uint32_t maskedDistantCutoutOverride = 0;
     // P-03: materials with GpuMaterialOpacityFlags::PathTraced are traced by the path tracer (Path Tracing, Reference) and left
     // out of the forward layer; their shader variants are built only while this is on and such a material is in the table.
     bool pathTracedTransparency = false;

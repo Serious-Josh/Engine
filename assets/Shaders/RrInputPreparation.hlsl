@@ -285,6 +285,8 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
             float3 specularF0;
             RrMaterialReflectance(material, max(materialData.rgb, 0.0f), saturate(geometricNormalData.w), diffuseAlbedo,
                 specularF0);
+            diffuseAlbedo += RrTranslucencyDiffuseAlbedo(material, max(materialData.rgb, 0.0f),
+                saturate(geometricNormalData.w));
             specularAlbedo = RrEnvBRDFApprox2(specularF0, roughness * roughness, dot(normal, view));
             // The roughness the reflection-aware motion tests, and the roughness guide RR receives.
             float motionRoughness = roughness;

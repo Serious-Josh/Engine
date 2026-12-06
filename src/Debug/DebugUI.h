@@ -193,6 +193,38 @@ class DebugUI
         return m_restirPtMirrorX1;
     }
 
+    // Path Tracing's ReSTIR GI outlier (boiling) filter strength by camera distance (2026-12-06). The Renderer seeds it at
+    // startup (ENGINE_GI_BOILING_BY_DISTANCE=0 starts it off) and reads it every frame.
+    struct GiBoilingDistanceSettings
+    {
+        bool enabled = true;
+        float nearStrength = 0.2f;
+        float farStrength = 0.5f;
+        float startDistance = 30.0f;
+        float endDistance = 50.0f;
+    };
+
+    void SetGiBoilingDistance(const GiBoilingDistanceSettings& settings)
+    {
+        m_giBoilingDistance = settings;
+    }
+
+    const GiBoilingDistanceSettings& GetGiBoilingDistance() const
+    {
+        return m_giBoilingDistance;
+    }
+
+    // Path Tracing's SHARC training clamp (the per-deposit luminance cap, on by default; off trains the cache unclamped).
+    void SetSharcTrainingClamp(bool clamp)
+    {
+        m_sharcTrainingClamp = clamp;
+    }
+
+    bool GetSharcTrainingClamp() const
+    {
+        return m_sharcTrainingClamp;
+    }
+
     // P-03: path-traced glass's reflection is sampled at least a quarter of the time (less smear on its reflections).
     void SetRestirPtGlassReflectionFloor(bool floor)
     {
@@ -651,6 +683,8 @@ class DebugUI
     bool m_restirPtMirrorX1 = false;
     bool m_restirPtRegir = true;
     bool m_restirPtGlassReflectionFloor = true;
+    GiBoilingDistanceSettings m_giBoilingDistance;
+    bool m_sharcTrainingClamp = true;
     bool m_restirPtRegirWindow32 = true;
     int m_restirPtRegirSlots = 512;
     bool m_restirPtRegirCone = true;
@@ -687,6 +721,8 @@ class DebugUI
     // Glass cost (Josh 2026-12-06): the old paths, for A/B (both off by default).
     bool m_forwardMultipleCopies = false;
     bool m_forwardMirrorAllTileLights = false;
+    // Masked distant cutout override (session only): 0 per material, 1 all dithered, 2 all dithered late, 3 all fixed.
+    int m_maskedDistantCutoutOverride = 0;
     std::uint32_t m_sharcResetRequest = 0;
     // NVIDIA SHARC: capacity index into 2^20..2^22 (default 2^20).
     int m_sharcNvidiaCapacity = 0;

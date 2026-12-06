@@ -365,6 +365,14 @@ cbuffer RtxdiConstants : register(b2)
     uint rtxdiGiHistoryValid;
 
     row_major float4x4 rtxdiPreviousInverseCameraRelativeViewProjection;
+
+    // ReSTIR GI boiling filter by distance (2026-12-06, appended; PathTraceHybridGiBoilingStrength).
+    float rtxdiGiBoilingNear;
+    float rtxdiGiBoilingFar;
+    float rtxdiGiBoilingStart;
+    float rtxdiGiBoilingEnd;
+    uint rtxdiGiBoilingByDistance;
+    uint3 rtxdiGiBoilingPadding;
 };
 #endif
 
@@ -550,6 +558,20 @@ float3 PathTraceOffsetRayOrigin(float3 position, float3 normal)
     return select(abs(position) < originThreshold, position + floatScale * normal, integerOffsetPosition);
 }
 
+// P-13: the origin of a ray leaving a surface point. A direction below a translucent sheet leaves through the far side:
+// the point first moves surface.rayBackLift under its geometric normal (a raster primary sits lifted above the surface),
+// then the offset runs along -n_g. Every other ray keeps the view-side offset (PathTraceOffsetRayOrigin along n_g).
+float3 PathTraceSurfaceRayOrigin(float3 position, PathTraceSurface surface, float3 direction)
+{
+    if(PathTraceTranslucent(surface) && dot(surface.geometricNormal, direction) < 0.0f)
+    {
+        return PathTraceOffsetRayOrigin(position - surface.geometricNormal * surface.rayBackLift,
+            -surface.geometricNormal);
+    }
+
+    return PathTraceOffsetRayOrigin(position, surface.geometricNormal);
+}
+
 // Enabled only by the Reference raygen. Other modes never write these counters.
 static bool g_referenceRayCounts = false;
 void PathTraceCountReferenceRay(uint category)
@@ -634,10 +656,11 @@ bool PathTraceGlassShadowTint(uint instanceID, uint primitiveIndex, out float3 t
 }
 #endif
 
-bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction, float distance, inout uint rayCount)
+// A shadow ray from an offset origin (PathTraceOffsetRayOrigin or PathTraceSurfaceRayOrigin) toward a light.
+bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout uint rayCount)
 {
     RayDesc ray;
-    ray.Origin = PathTraceOffsetRayOrigin(position, geometricNormal);
+    ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.0f;
     // A positional light is reached when nothing intersects before it; stop just short of it.
@@ -698,6 +721,18 @@ bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction,
 #endif
 }
 
+bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction, float distance, inout uint rayCount)
+{
+    return PathTraceVisibleFrom(PathTraceOffsetRayOrigin(position, geometricNormal), direction, distance, rayCount);
+}
+
+// P-13: a shadow ray from a surface point, on the side the direction leaves through (PathTraceSurfaceRayOrigin).
+bool PathTraceSurfaceVisible(float3 position, PathTraceSurface surface, float3 direction, float distance,
+    inout uint rayCount)
+{
+    return PathTraceVisibleFrom(PathTraceSurfaceRayOrigin(position, surface, direction), direction, distance, rayCount);
+}
+
 float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic)
 {
     float metallic = saturate(material.metallic);
@@ -752,6 +787,13 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
     surface.baseColor = max(material.baseColor * baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb, 0.0f);
+
+    if(MaterialHasSubsurface(material))
+    {
+        float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+        surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
+            payload.uv, 0.0f), 0.0f);
+    }
 
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
     float2 armRoughnessMetallic = float2(1.0f, 1.0f);
@@ -984,13 +1026,13 @@ float3 PathTraceShadeLightSampleLobes(PathTraceSurface surface, float3 position,
 {
     diffuseRadiance = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseValue;
-    float cosine = dot(surface.normal, lightSample.direction);
+    float cosine = PathTraceSurfaceCosine(surface, lightSample.direction);
     float3 value = PathTraceEvaluateBSDFLobes(surface, lightSample.direction, diffuseValue) * cosine *
         lightSample.radiance;
 
@@ -1006,7 +1048,7 @@ float3 PathTraceShadeLightSampleLobes(PathTraceSurface surface, float3 position,
         weight = PathTracePowerHeuristic(lightSample.pdf, PathTracePdf(surface, lightSample.direction)) / lightSample.pdf;
     }
 
-    if(!PathTraceVisible(position, surface.geometricNormal, lightSample.direction, lightSample.distance, rayCount))
+    if(!PathTraceSurfaceVisible(position, surface, lightSample.direction, lightSample.distance, rayCount))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -1036,13 +1078,13 @@ float3 PathTraceUnshadowedLightSampleLobes(PathTraceSurface surface, PathTraceLi
 {
     diffuseValue = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseLobe;
-    const float cosine = dot(surface.normal, lightSample.direction);
+    const float cosine = PathTraceSurfaceCosine(surface, lightSample.direction);
     const float3 value = PathTraceEvaluateBSDFLobes(surface, lightSample.direction, diffuseLobe) * cosine *
         lightSample.radiance;
 
@@ -1147,14 +1189,15 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
                     // the point-free proposal (positive wherever any of its points may contribute).
                     if(scanLight.type == SCENE_LIGHT_MESH)
                     {
-                        cheap = PathTraceMeshLightCheap(scanLight, position, surface.normal);
+                        cheap = PathTraceMeshLightCheap(scanLight, position, surface.normal,
+                            PathTraceTranslucent(surface));
                     }
                     else
                     {
                         const PathTraceLightSample lightSample = PathTraceSampleTableLight(scanLight, position);
-                        cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
-                            PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
-                            0.0f;
+                        cheap = lightSample.valid && PathTraceDirectionOnSurface(surface, lightSample.direction) ?
+                            PathTraceLuminance(lightSample.radiance) *
+                            max(PathTraceSurfaceCosine(surface, lightSample.direction), 0.05f) : 0.0f;
                     }
 
                     if(cheap > 0.0f && isfinite(cheap))
@@ -1294,7 +1337,7 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
     }
 
     if(weightSum > 0.0f && isfinite(weightSum) &&
-        PathTraceVisible(position, surface.geometricNormal, selected.direction, selected.distance, rayCount))
+        PathTraceSurfaceVisible(position, surface, selected.direction, selected.distance, rayCount))
     {
 #if defined(PATH_TRACE_TRANSMISSION)
         const float3 scale = weightSum / selectedTarget * g_pathTraceShadowTint;
@@ -1679,7 +1722,9 @@ void RtxdiCountDiagnostic(uint counter, uint value)
 // them as the previous-frame surface instead of decoding last frame's G-buffer and material. Seven 12-byte planes per slot,
 // laid out like the split direct radiance; one slot per RTXDI reservoir array (written in the frame's output array's
 // slot, read in its temporal input's): 0 position, 1 shading normal, 2 geometric normal, 3 view, 4 base colour,
-// 5 (roughness, metallic, lobe flags | valid << 31), 6 (linear depth, RTXDI frame index). The frame index marks a record
+// 5 (roughness, metallic, lobe flags | back lift << 12 | valid << 31), 6 (linear depth, RTXDI frame index, transmitted
+// albedo). P-13: the lobe flags take bits 0-10; a translucent surface's ray back lift rides as a half in bits 12-27 and its
+// transmitted albedo as 10-bit unorm channels (RtxdiBridgePackUnorm10). The frame index marks a record
 // as last frame's: a frame on the fused pass (stage variants not ready yet), a reallocation or a lighting mode switch in
 // between leaves an older record in the slot, which reads as no surface (no temporal reuse from it).
 static const uint RTXDI_REUSE_SURFACE_PLANES = 7u;
@@ -1689,13 +1734,26 @@ uint RtxdiBridgeReuseRecordAddress(int2 pixel, uint slot, uint plane)
     return PathTraceSplitDirectRadianceAddress(uint2(pixel), slot * RTXDI_REUSE_SURFACE_PLANES + plane);
 }
 
+static const uint RTXDI_REUSE_LOBE_FLAG_MASK = 0x7FFu;
+
+uint RtxdiBridgePackUnorm10(float3 value)
+{
+    const uint3 bits = uint3(round(saturate(value) * 1023.0f));
+    return bits.x | (bits.y << 10) | (bits.z << 20);
+}
+
+float3 RtxdiBridgeUnpackUnorm10(uint packed)
+{
+    return float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0f;
+}
+
 RAB_Surface RtxdiBridgeLoadReuseRecord(int2 pixel)
 {
     RAB_Surface bridgeSurface = RAB_EmptySurface();
     RWByteAddressBuffer record = ResourceDescriptorHeap[rtxdiReuseSurfaceIndex];
     const uint slot = rtxdiBufferIndices.temporalResamplingInputBufferIndex;
     const uint3 material = record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 5u));
-    const uint2 depthAndFrame = record.Load2(RtxdiBridgeReuseRecordAddress(pixel, slot, 6u));
+    const uint3 depthAndFrame = record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 6u));
 
     if((material.z >> 31) == 0u || depthAndFrame.y + 1u != rtxdiRuntime.frameIndex)
     {
@@ -1710,7 +1768,14 @@ RAB_Surface RtxdiBridgeLoadReuseRecord(int2 pixel)
     bridgeSurface.surface.baseColor = asfloat(record.Load3(RtxdiBridgeReuseRecordAddress(pixel, slot, 4u)));
     bridgeSurface.surface.material.roughness = asfloat(material.x);
     bridgeSurface.surface.material.metallic = asfloat(material.y);
-    bridgeSurface.surface.material.lobeFlags = material.z & 0x7FFFFFFFu;
+    bridgeSurface.surface.material.lobeFlags = material.z & RTXDI_REUSE_LOBE_FLAG_MASK;
+
+    if(PathTraceTranslucent(bridgeSurface.surface))
+    {
+        bridgeSurface.surface.rayBackLift = f16tof32((material.z >> 12) & 0xFFFFu);
+        bridgeSurface.surface.material.subsurfaceTransmission = RtxdiBridgeUnpackUnorm10(depthAndFrame.z);
+    }
+
     bridgeSurface.linearDepth = asfloat(depthAndFrame.x);
     return bridgeSurface;
 }
@@ -1800,8 +1865,9 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
         return bridgeSurface;
     }
 
-    cameraRelative += geometricNormal * (PathTracePrimarySurfaceLift(uint2(pixel), gBuffer.depth, cameraRelative,
-        geometricNormal, camera) * PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz));
+    const float lift = PathTracePrimarySurfaceLift(uint2(pixel), gBuffer.depth, cameraRelative, geometricNormal, camera) *
+        PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz);
+    cameraRelative += geometricNormal * lift;
 
     bridgeSurface.position = camera.cameraPosition + cameraRelative;
     bridgeSurface.surface.view = view;
@@ -1815,6 +1881,15 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     bridgeSurface.surface.material.lobeFlags = materials[uint(storedIndex)].lobeFlags;
     bridgeSurface.surface.material.roughness = saturate(gBuffer.material.w);
     bridgeSurface.surface.material.metallic = saturate(gBuffer.geometricNormal.w);
+
+    // P-13: a translucent sheet's far side (the GI target weighs both sides, visibility leaves through the far side).
+    if(PathTraceTranslucent(bridgeSurface.surface))
+    {
+        bridgeSurface.surface.rayBackLift = 2.0f * lift;
+        bridgeSurface.surface.material.subsurfaceTransmission = MaterialSubsurfaceTransmissionFromFront(
+            materials[uint(storedIndex)], gBuffer.material.rgb);
+    }
+
     bridgeSurface.valid = true;
     bridgeSurface.linearDepth = dot(previousFrame ? rtxdiPreviousCameraForward : rtxdiCameraForward,
         bridgeSurface.position - camera.cameraPosition);
@@ -1890,9 +1965,12 @@ void RtxdiBridgeStoreReuseRecord(uint2 pixel)
     RWByteAddressBuffer record = ResourceDescriptorHeap[rtxdiReuseSurfaceIndex];
     const uint slot = rtxdiBufferIndices.shadingInputBufferIndex;
     const int2 position = int2(pixel);
+    const bool translucent = bridgeSurface.valid && PathTraceTranslucent(bridgeSurface.surface);
+    const uint backLift = translucent ? f32tof16(bridgeSurface.surface.rayBackLift) << 12 : 0u;
     record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 5u), uint3(asuint(bridgeSurface.surface.material.roughness),
         asuint(bridgeSurface.surface.material.metallic),
-        (bridgeSurface.surface.material.lobeFlags & 0x7FFFFFFFu) | (bridgeSurface.valid ? 0x80000000u : 0u)));
+        (bridgeSurface.surface.material.lobeFlags & RTXDI_REUSE_LOBE_FLAG_MASK) | backLift |
+        (bridgeSurface.valid ? 0x80000000u : 0u)));
 
     if(!bridgeSurface.valid)
     {
@@ -1904,15 +1982,16 @@ void RtxdiBridgeStoreReuseRecord(uint2 pixel)
     record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 2u), asuint(bridgeSurface.surface.geometricNormal));
     record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 3u), asuint(bridgeSurface.surface.view));
     record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 4u), asuint(bridgeSurface.surface.baseColor));
-    record.Store2(RtxdiBridgeReuseRecordAddress(position, slot, 6u), uint2(asuint(bridgeSurface.linearDepth),
-        rtxdiRuntime.frameIndex));
+    record.Store3(RtxdiBridgeReuseRecordAddress(position, slot, 6u), uint3(asuint(bridgeSurface.linearDepth),
+        rtxdiRuntime.frameIndex, translucent ?
+        RtxdiBridgePackUnorm10(bridgeSurface.surface.material.subsurfaceTransmission) : 0u));
 }
 #endif
 
 bool RtxdiBridgeVisible(RAB_Surface bridgeSurface, RAB_LightSample lightSample)
 {
-    return PathTraceVisible(bridgeSurface.position, bridgeSurface.surface.geometricNormal,
-        lightSample.sample.direction, lightSample.sample.distance, g_rtxdiReuseRays);
+    return PathTraceSurfaceVisible(bridgeSurface.position, bridgeSurface.surface, lightSample.sample.direction,
+        lightSample.sample.distance, g_rtxdiReuseRays);
 }
 
 // WNP.2 initial visibility: the same shadow ray shading uses, from the current surface, counted with the reuse rays.
@@ -1943,7 +2022,7 @@ static uint g_rtxdiBrdfRays;
 bool RtxdiBridgeEscapes(RAB_Surface bridgeSurface, float3 direction)
 {
     ++g_rtxdiBrdfRays;
-    return PathTraceVisible(bridgeSurface.position, bridgeSurface.surface.geometricNormal, direction,
+    return PathTraceSurfaceVisible(bridgeSurface.position, bridgeSurface.surface, direction,
         PATH_TRACE_DISTANT_LIGHT_DISTANCE, g_rtxdiReuseRays);
 }
 #endif
@@ -2017,12 +2096,24 @@ float RAB_GetGISampleTargetPdfForSurface(float3 samplePosition, float3 sampleRad
 
     const float3 direction = toSample / distance;
 
-    if(!PathTraceDirectionAboveSurface(surface.surface, direction))
+    if(!PathTraceDirectionOnSurface(surface.surface, direction))
     {
         return 0.0f;
     }
 
 #if PATH_TRACE_RTXDI_STAGE == 8 || PATH_TRACE_RTXDI_STAGE == 9
+    // P-13: on a translucent sheet each side's cosine is weighted by that side's albedo (the front colour, or the
+    // transmitted albedo), with a floor so the target stays positive wherever the broad lobe is (its multiple scatter).
+    if(PathTraceTranslucent(surface.surface))
+    {
+        const bool below = PathTraceDirectionBelowSurface(surface.surface, direction);
+        const float albedo = PathTraceLuminance(below ? surface.surface.material.subsurfaceTransmission :
+            surface.surface.baseColor) + 0.02f;
+        const float sideTarget = PathTraceLuminance(sampleRadiance) * PathTraceSurfaceCosine(surface.surface, direction) *
+            albedo;
+        return isfinite(sideTarget) && sideTarget > 0.0f ? sideTarget : 0.0f;
+    }
+
     // GI optimization (2026-12-02): the reuse passes' target is the cosine-weighted radiance. The broad lobe is close to
     // Lambertian (diffuse plus multiple-scattering compensation), and its albedo is the same for every candidate a surface
     // resamples, so the selection is nearly unchanged; the target is positive wherever the broad lobe is, so the
@@ -2033,7 +2124,8 @@ float RAB_GetGISampleTargetPdfForSurface(float3 samplePosition, float3 sampleRad
 
     float3 diffuseValue;
     const float3 value = PathTraceEvaluateBroadLobe(surface.surface, direction, diffuseValue);
-    const float target = PathTraceLuminance(value * saturate(dot(surface.surface.normal, direction)) * sampleRadiance);
+    const float target = PathTraceLuminance(value * saturate(PathTraceSurfaceCosine(surface.surface, direction)) *
+        sampleRadiance);
     return isfinite(target) && target > 0.0f ? target : 0.0f;
 }
 
@@ -2048,7 +2140,7 @@ bool RAB_GetConservativeVisibility(RAB_Surface surface, float3 samplePosition)
     const float3 toSample = samplePosition - surface.position;
     const float distance = length(toSample);
     uint rayCount = 0u;
-    return distance > 0.0f && PathTraceVisible(surface.position, surface.surface.geometricNormal, toSample / distance,
+    return distance > 0.0f && PathTraceSurfaceVisible(surface.position, surface.surface, toSample / distance,
         distance * 0.99f, rayCount);
 }
 
@@ -2250,7 +2342,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
                 if(rtxdiReuseInitialVisibility == 2u)
                 {
                     uint verificationRays = 0u;
-                    bool traced = PathTraceVisible(position, surface.geometricNormal, selectedSample.sample.direction,
+                    bool traced = PathTraceSurfaceVisible(position, surface, selectedSample.sample.direction,
                         selectedSample.sample.distance, verificationRays);
                     finalReuseMismatches = traced != visible ? 1u : 0u;
                     visible = traced;
@@ -2258,7 +2350,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
             }
             else
             {
-                visible = PathTraceVisible(position, surface.geometricNormal, selectedSample.sample.direction,
+                visible = PathTraceSurfaceVisible(position, surface, selectedSample.sample.direction,
                     selectedSample.sample.distance, rayCount);
                 finalRays = 1u;
             }
@@ -3179,7 +3271,7 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             break;
         }
 
-        ray.Origin = PathTraceOffsetRayOrigin(position, surface.geometricNormal);
+        ray.Origin = PathTraceSurfaceRayOrigin(position, surface, bsdfSample.direction);
         ray.Direction = bsdfSample.direction;
         ray.TMin = 0.0f;
         ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
@@ -3629,7 +3721,10 @@ void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
 
     // The direction from x1's ray origin, offset as the kernel's continuation was, so the reconstructed lobe weight matches
     // the one the kernel divided the stored radiance by (near contacts the raw position's direction differs noticeably).
-    const float3 origin = PathTraceOffsetRayOrigin(firstVertex.position, firstVertex.surface.geometricNormal);
+    // P-13: a continuation through a translucent sheet left from its far side (PathTraceSurfaceRayOrigin), chosen by the
+    // side x2 lies on.
+    const PathTraceSurface surface = firstVertex.surface;
+    const float3 origin = PathTraceSurfaceRayOrigin(firstVertex.position, surface, secondary - firstVertex.position);
     const float3 toSecondary = secondary - origin;
     const float distance = length(toSecondary);
 
@@ -3639,9 +3734,8 @@ void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
     }
 
     const float3 direction = toSecondary / distance;
-    const PathTraceSurface surface = firstVertex.surface;
 
-    if(!PathTraceDirectionAboveSurface(surface, direction))
+    if(!PathTraceDirectionOnSurface(surface, direction))
     {
         return;
     }
@@ -3649,14 +3743,14 @@ void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
     uint rayCount = 0u;
 
     // Short of x2 by 1%: x2 lies on the first surface along this segment, so nothing nearer is x2 itself.
-    if(!PathTraceVisible(firstVertex.position, surface.geometricNormal, direction, distance * 0.99f, rayCount))
+    if(!PathTraceSurfaceVisible(firstVertex.position, surface, direction, distance * 0.99f, rayCount))
     {
         return;
     }
 
     float3 diffuseValue;
     const float3 value = PathTraceEvaluateBroadLobe(surface, direction, diffuseValue);
-    const float cosine = dot(surface.normal, direction);
+    const float cosine = PathTraceSurfaceCosine(surface, direction);
     const float3 contribution = value * cosine * radiance * sampleWeight;
     const float3 diffuseContribution = diffuseValue * cosine * radiance * sampleWeight;
 
@@ -3684,6 +3778,23 @@ void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
 
 
 #if PATH_TRACE_RTXDI_STAGE == 8
+// The GI boiling filter's strength for a pixel whose surface is `distance` metres from the camera (2026-12-06): with
+// rtxdiGiBoilingByDistance, the near strength up close (bright GI from nearby lit surfaces, such as a lit awning onto the
+// wall below, survives) rising to the far strength beyond the end distance (the distant-tower noise fix keeps its 0.5);
+// otherwise the fixed RTXDI_HYBRID_GI_BOILING. RTXDI's filter reads the strength per thread only (its group average is of
+// the reservoir weights), so it may differ per pixel.
+float PathTraceHybridGiBoilingStrength(bool valid, float3 position)
+{
+    if(rtxdiGiBoilingByDistance == 0u)
+    {
+        return RTXDI_HYBRID_GI_BOILING;
+    }
+
+    const float distance = valid ? length(position - cameraPosition) : rtxdiGiBoilingEnd;
+    const float range = max(rtxdiGiBoilingEnd - rtxdiGiBoilingStart, 1.0e-3f);
+    return lerp(rtxdiGiBoilingNear, rtxdiGiBoilingFar, saturate((distance - rtxdiGiBoilingStart) / range));
+}
+
 // GI step 2, temporal: the pixel's initial GI reservoir (its GI sample, or an empty one-sample reservoir when this frame's
 // first bounce did not feed GI: the diffuse integrand's estimate stays unbiased with M counting that try) resampled with
 // last frame's temporal output, then RTXDI's GI boiling filter over the 8 x 8 group, into this frame's temporal array.
@@ -3691,11 +3802,13 @@ void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
 {
     bool active = all(pixel < resolution) && rtxdiGiReservoirIndex != 0xFFFFFFFFu && hybridGiSampleIndex != 0xFFFFFFFFu;
     RTXDI_GIReservoir reservoir = RTXDI_EmptyGIReservoir();
+    float boilingStrength = RTXDI_HYBRID_GI_BOILING;
 
     if(active)
     {
         const RAB_Surface surface = RtxdiBridgeLoadSurface(int2(pixel), false);
         active = surface.valid;
+        boilingStrength = PathTraceHybridGiBoilingStrength(surface.valid, surface.position);
 
         if(active)
         {
@@ -3737,7 +3850,7 @@ void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
         }
     }
 
-    RTXDI_GIBoilingFilter(localIndex, RTXDI_HYBRID_GI_BOILING, reservoir);
+    RTXDI_GIBoilingFilter(localIndex, boilingStrength, reservoir);
 
     if(all(pixel < resolution) && rtxdiGiReservoirIndex != 0xFFFFFFFFu)
     {

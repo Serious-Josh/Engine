@@ -68,18 +68,22 @@ struct MaterialTablePublication
         constexpr unsigned int knownLobeFlags = GpuMaterialLobeFlags::Coat | GpuMaterialLobeFlags::Fuzz |
             GpuMaterialLobeFlags::ThinFilm | GpuMaterialLobeFlags::Anisotropy |
             GpuMaterialLobeFlags::CoatFollowsBaseNormal | GpuMaterialLobeFlags::PathTracedAO |
-            GpuMaterialLobeFlags::ParallaxSilhouette | GpuMaterialLobeFlags::Emission;
+            GpuMaterialLobeFlags::ParallaxSilhouette | GpuMaterialLobeFlags::Emission | GpuMaterialLobeFlags::Translucent |
+            GpuMaterialLobeFlags::Subsurface | GpuMaterialLobeFlags::SubsurfaceTint;
 
         constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
             GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid |
             GpuMaterialOpacityFlags::ThinWalled | GpuMaterialOpacityFlags::ShadowCutout |
             GpuMaterialOpacityFlags::AfterUpscaling | GpuMaterialOpacityFlags::Forward |
             GpuMaterialOpacityFlags::UvTransform | GpuMaterialOpacityFlags::RefractionSphere |
-            GpuMaterialOpacityFlags::ScreenRefraction | GpuMaterialOpacityFlags::PathTraced;
+            GpuMaterialOpacityFlags::ScreenRefraction | GpuMaterialOpacityFlags::PathTraced |
+            GpuMaterialOpacityFlags::DistantCutoutMask;
 
         if((material.lobeFlags & ~knownLobeFlags) != 0u || material.preferARM > 1 || material.surfaceDetailMode > 2 ||
            (material.opacityFlags & ~knownOpacityFlags) != 0u ||
            (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) > static_cast<unsigned int>(MaterialOpacityMode::Additive) ||
+           ((material.opacityFlags & GpuMaterialOpacityFlags::DistantCutoutMask) >> GpuMaterialOpacityFlags::DistantCutoutShift) >
+               static_cast<unsigned int>(MaterialDistantCutout::Fixed) ||
            !std::isfinite(material.opacityCutoff) || !std::isfinite(material.geometryOpacity))
         {
             return false;
@@ -92,7 +96,7 @@ struct MaterialTablePublication
             material.coatInternalReflection, material.fuzzWeight, material.fuzzRoughness, material.thinFilmWeight,
             material.thinFilmThickness, material.thinFilmIor, material.aoDiffuse, material.aoSpecularWeight,
             material.diffuseOcclusion, material.transmissionDepth, material.transmissionWeight, material.uvTransform[0],
-            material.uvTransform[1], material.uvTransform[2], material.uvTransform[3]};
+            material.uvTransform[1], material.uvTransform[2], material.uvTransform[3], material.subsurfaceWeight};
 
         for(float value : scalars)
         {
@@ -106,7 +110,8 @@ struct MaterialTablePublication
         {
             if(!std::isfinite(material.baseColor[index]) || !std::isfinite(material.specularColor[index]) ||
                !std::isfinite(material.coatColor[index]) || !std::isfinite(material.fuzzColor[index]) ||
-               !std::isfinite(material.transmissionColor[index]) || !std::isfinite(material.emission[index]))
+               !std::isfinite(material.transmissionColor[index]) || !std::isfinite(material.emission[index]) ||
+               !std::isfinite(material.subsurfaceReflection[index]) || !std::isfinite(material.subsurfaceTransmission[index]))
             {
                 return false;
             }
@@ -139,7 +144,8 @@ struct MaterialTablePublication
                    old.roughnessTextureIndex != next.roughnessTextureIndex || old.metallicTextureIndex != next.metallicTextureIndex ||
                    old.armTextureIndex != next.armTextureIndex || old.aoTextureIndex != next.aoTextureIndex ||
                    old.heightTextureIndex != next.heightTextureIndex || old.opacityTextureIndex != next.opacityTextureIndex ||
-                   old.opacityFlags != next.opacityFlags || old.emissionTextureIndex != next.emissionTextureIndex)
+                   old.opacityFlags != next.opacityFlags || old.emissionTextureIndex != next.emissionTextureIndex ||
+                   old.subsurfaceTextureIndex != next.subsurfaceTextureIndex)
                 {
                     return false;
                 }

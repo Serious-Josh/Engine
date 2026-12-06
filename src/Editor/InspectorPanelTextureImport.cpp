@@ -22,7 +22,7 @@
 namespace
 {
     constexpr std::array<const char*, CookedSurface::TextureSlotCount> SlotNames = {
-        "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission"};
+        "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface"};
 
     constexpr std::array<TextureCompression, 5> CompressionChoices = {
         TextureCompression::Uncompressed, TextureCompression::BC1, TextureCompression::BC4, TextureCompression::BC5,

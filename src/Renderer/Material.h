@@ -8,8 +8,21 @@
 #include <climits>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 class Pipeline;
+
+// Thin-walled translucency (P-13) A/B switch: ENGINE_THIN_TRANSLUCENCY=0 turns all of P-13's subsurface off (every
+// material publishes as if subsurface_weight were 0: the pre-P-13 look). Read once per process, at first use.
+inline bool ThinTranslucencyEnabled()
+{
+    static const bool enabled = []()
+    {
+        const char* value = std::getenv("ENGINE_THIN_TRANSLUCENCY");
+        return !(value && value[0] == '0');
+    }();
+    return enabled;
+}
 
 // Whether a published material renders with parallax occlusion mapping: SurfaceDetailUsesParallax in
 // assets/Shaders/SurfaceDetail.hlsli, which this must match (the renderer picks the G-buffer pipeline with it).
@@ -42,6 +55,8 @@ struct Material
     Texture* opacityTexture = nullptr;
     // Emission (forward transparency F0): the emission colour texture (sRGB colour), or null.
     Texture* emissionTexture = nullptr;
+    // Subsurface (P-13): the subsurface colour texture (sRGB colour), or null.
+    Texture* subsurfaceTexture = nullptr;
     // Layered prep (F5): the material's asset names a height texture, resident or still streaming in (heightTexture is the
     // fallback meanwhile), so the ReSTIR PT tier it needs is known from its definition before the texture arrives.
     bool heightTextureAssigned = false;
@@ -105,6 +120,7 @@ struct Material
     float opacityCutoff = 0.5f;
     bool twoSided = false;
     bool airSolid = false;
+    MaterialDistantCutout distantCutout = MaterialDistantCutout::Dithered;
 
     // Transmission, emission and the forward materials' settings: see MaterialAssetData. Emission is
     // emission_luminance (nits) x emission_color.
@@ -120,6 +136,14 @@ struct Material
     MaterialShadowMode shadowMode = MaterialShadowMode::None;
     int renderOrder = 0;
     MaterialPassOrder passOrder = MaterialPassOrder::Default;
+
+    // Subsurface (P-13): see MaterialAssetData. The radius fields are not uploaded.
+    float subsurfaceWeight = 0.0f;
+    float subsurfaceColor[3] = {0.8f, 0.8f, 0.8f};
+    float subsurfaceAnisotropy = 0.0f;
+    float subsurfaceRadius = 1.0f;
+    float subsurfaceRadiusScale[3] = {1.0f, 0.5f, 0.25f};
+    bool subsurfaceTintByBaseTexture = false;
 
     unsigned int gpuIndex = 0;
 
@@ -179,6 +203,23 @@ struct Material
 
         data.transmissionWeight = transmissionWeight;
 
+        // Subsurface (P-13), premultiplied by subsurface_weight: OpenPBR Eq. 84 splits the thin-walled sheet's albedo S into
+        // S (1 - g) / 2 reflected and S (1 + g) / 2 transmitted; a material that is not thin-walled is diffuse with
+        // lerp(base_color, S, w) (decision D2), and one without the translucency flag transmits nothing.
+        const float weight = HasSubsurface() ? std::clamp(subsurfaceWeight, 0.0f, 1.0f) : 0.0f;
+        const float scatter = std::clamp(subsurfaceAnisotropy, -1.0f, 1.0f);
+        const float reflected = thinWalled ? 0.5f * (1.0f - scatter) : 1.0f;
+        const float transmitted = IsThinTranslucent() ? 0.5f * (1.0f + scatter) : 0.0f;
+
+        for(size_t component = 0; component < 3; ++component)
+        {
+            const float color = std::clamp(subsurfaceColor[component], 0.0f, 1.0f);
+            data.subsurfaceReflection[component] = weight * color * reflected;
+            data.subsurfaceTransmission[component] = weight * color * transmitted;
+        }
+
+        data.subsurfaceWeight = weight;
+
         data.uvTransform[0] = uvTiling[0];
         data.uvTransform[1] = uvTiling[1];
         data.uvTransform[2] = uvOffset[0];
@@ -201,6 +242,24 @@ struct Material
         return MaterialRendersForward(opacityMode, transmissionWeight);
     }
 
+    // Subsurface (P-13): subsurface_weight > 0 on a material without transmission (glass ignores subsurface). Off for
+    // every material under ENGINE_THIN_TRANSLUCENCY=0, which renders as before P-13 (no front colour change, no forced
+    // two-sided draw, no transmission).
+    bool HasSubsurface() const
+    {
+        return ThinTranslucencyEnabled() && subsurfaceWeight > 0.0f && transmissionWeight <= 0.0f;
+    }
+
+    // Thin-walled translucency: light passes diffusely through a thin-walled, non-forward subsurface sheet that is not a
+    // pure metal and whose subsurface colour is not black. Such a material always renders both faces. Metalness is not
+    // tested here: base_metalness 1 is also the multiplier of a metallic or ARM texture (all Foliage leaves), so the
+    // shaders scale the far side by (1 - metalness) per texel instead, which leaves a pure metal transmitting nothing.
+    bool IsThinTranslucent() const
+    {
+        return thinWalled && HasSubsurface() && !IsForward() &&
+            (std::max)({subsurfaceColor[0], subsurfaceColor[1], subsurfaceColor[2]}) > 0.0f;
+    }
+
     bool IsEmissive() const
     {
         return emissionLuminance > 0.0f &&
@@ -217,7 +276,8 @@ struct Material
     {
         unsigned int flags = static_cast<unsigned int>(opacityMode) & GpuMaterialOpacityFlags::ModeMask;
 
-        if(twoSided)
+        // Thin-walled translucency needs a sheet the light can enter from either side (design §6).
+        if(twoSided || IsThinTranslucent())
         {
             flags |= GpuMaterialOpacityFlags::TwoSided;
         }
@@ -251,6 +311,8 @@ struct Material
         {
             flags |= GpuMaterialOpacityFlags::ShadowCutout;
         }
+
+        flags |= static_cast<unsigned int>(distantCutout) << GpuMaterialOpacityFlags::DistantCutoutShift;
 
         if(passOrder == MaterialPassOrder::AfterUpscaling)
         {
@@ -314,6 +376,22 @@ struct Material
             flags |= GpuMaterialLobeFlags::Emission;
         }
 
+        if(HasSubsurface())
+        {
+            flags |= GpuMaterialLobeFlags::Subsurface;
+
+            if(subsurfaceTintByBaseTexture)
+            {
+                flags |= GpuMaterialLobeFlags::SubsurfaceTint;
+            }
+
+            // ENGINE_THIN_TRANSLUCENCY=0 (A/B switch) keeps every other subsurface term but transmits nothing.
+            if(IsThinTranslucent() && ThinTranslucencyEnabled())
+            {
+                flags |= GpuMaterialLobeFlags::Translucent;
+            }
+        }
+
         return flags;
     }
 
@@ -332,6 +410,7 @@ struct Material
         data.heightTextureIndex = heightTexture ? heightTexture->GetDescriptorIndex() : UINT_MAX;
         data.opacityTextureIndex = opacityTexture ? opacityTexture->GetDescriptorIndex() : UINT_MAX;
         data.emissionTextureIndex = emissionTexture ? emissionTexture->GetDescriptorIndex() : UINT_MAX;
+        data.subsurfaceTextureIndex = subsurfaceTexture ? subsurfaceTexture->GetDescriptorIndex() : UINT_MAX;
 
         return data;
     }
@@ -348,4 +427,10 @@ inline bool GpuMaterialRendersForward(const GPUMaterial& material)
 inline bool GpuMaterialEmits(const GPUMaterial& material)
 {
     return (material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u;
+}
+
+// Thin-walled translucency (P-13): whether a published material transmits light through its sheet.
+inline bool GpuMaterialTranslucent(const GPUMaterial& material)
+{
+    return (material.lobeFlags & GpuMaterialLobeFlags::Translucent) != 0u;
 }

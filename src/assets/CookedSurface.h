@@ -19,13 +19,15 @@ namespace CookedSurface
     // opacity texture (MaterialOpacityTexture) and (forward transparency F0) the emission texture. A cooked material
     // stores an optional slot's dependency (opacity, emission) only when the material has one, so materials cooked
     // before them still decode and keep their bytes.
-    inline constexpr size_t TextureSlotCount = 9;
+    // (P-13) The subsurface colour texture is a tenth optional slot, stored the same way.
+    inline constexpr size_t TextureSlotCount = 10;
     inline constexpr size_t OpacityTextureSlot = 7;
     inline constexpr size_t EmissionTextureSlot = 8;
+    inline constexpr size_t SubsurfaceTextureSlot = 9;
 
     inline constexpr bool OptionalTextureSlot(size_t slot)
     {
-        return slot == OpacityTextureSlot || slot == EmissionTextureSlot;
+        return slot == OpacityTextureSlot || slot == EmissionTextureSlot || slot == SubsurfaceTextureSlot;
     }
     struct Dependency { std::uint64_t generation; EngineAssetPak::Digest sha256; bool operator==(const Dependency&) const = default; };
     struct Material

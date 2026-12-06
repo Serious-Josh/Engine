@@ -92,7 +92,7 @@ namespace
 std::array<std::optional<std::string>,TextureSlotCount> References(const MaterialAssetData& m)
 {
     return {m.baseColorTexture,m.normalTexture,m.roughnessTexture,m.metallicTexture,m.armTexture,m.aoTexture,m.heightTexture,
-        MaterialOpacityTexture(m),m.emissionTexture};
+        MaterialOpacityTexture(m),m.emissionTexture,m.subsurfaceTexture};
 }
 ProjectTextureInterpretation Interpretation(size_t slot)
 {
@@ -102,10 +102,10 @@ ProjectTextureInterpretation Interpretation(size_t slot)
     }
 
     // M-13: roughness (2), metallic (3), AO (5) and height (6) are single-channel ScalarData; ARM (4) stays LinearData.
-    // The emission texture (8) is sRGB colour like the base colour (BC1).
+    // The emission texture (8) and the subsurface colour texture (9) are sRGB colour like the base colour (BC1).
     switch(slot)
     {
-    case 0: case EmissionTextureSlot: return ProjectTextureInterpretation::SRGBColor;
+    case 0: case EmissionTextureSlot: case SubsurfaceTextureSlot: return ProjectTextureInterpretation::SRGBColor;
     case 1: return ProjectTextureInterpretation::NormalMap;
     case 2: case 3: case 5: case 6: return ProjectTextureInterpretation::ScalarData;
     default: return ProjectTextureInterpretation::LinearData;

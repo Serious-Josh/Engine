@@ -48,7 +48,8 @@ struct PreviewMaterialConstants
     uint heightTextureIndex;
     float heightScale;
     float heightBias;
-    uint reserved;
+    // Subsurface (P-13): the reflected subsurface albedo added to the textured base colour, 10-bit unorm per channel.
+    uint subsurfaceReflection;
 
     uint opacityTextureIndex;
     float opacityCutoff;
@@ -210,6 +211,13 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
     {
         Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.textureIndex];
         baseColor *= SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+    }
+
+    // Subsurface (P-13): the front colour (the reflected part only; thumbnails show no transmission).
+    if(previewMaterialConstants.subsurfaceReflection != 0u)
+    {
+        const uint packed = previewMaterialConstants.subsurfaceReflection;
+        baseColor += float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0f;
     }
 
     bool useARM = previewMaterial.armTextureIndex != 0xFFFFFFFFu && previewMaterial.preferARM != 0u;

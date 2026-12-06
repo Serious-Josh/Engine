@@ -80,6 +80,41 @@ namespace
         throw std::runtime_error("Invalid opacity mode");
     }
 
+    std::string_view DistantCutoutName(MaterialDistantCutout mode)
+    {
+        switch(mode)
+        {
+        case MaterialDistantCutout::Dithered:
+            return "dithered";
+        case MaterialDistantCutout::DitheredLate:
+            return "ditheredLate";
+        case MaterialDistantCutout::Fixed:
+            return "fixed";
+        }
+
+        throw std::runtime_error("Invalid distant cutout");
+    }
+
+    MaterialDistantCutout ParseDistantCutout(const std::string& value)
+    {
+        if(value == "dithered")
+        {
+            return MaterialDistantCutout::Dithered;
+        }
+
+        if(value == "ditheredLate")
+        {
+            return MaterialDistantCutout::DitheredLate;
+        }
+
+        if(value == "fixed")
+        {
+            return MaterialDistantCutout::Fixed;
+        }
+
+        throw std::runtime_error("Invalid distantCutout");
+    }
+
     std::string_view ShadowModeName(MaterialShadowMode mode)
     {
         switch(mode)
@@ -378,7 +413,29 @@ namespace
         ValidateNonnegativeFloat(material.transmissionDepth, "transmission_depth");
         ValidateNonnegativeFloat(material.emissionLuminance, "emission_luminance");
         ValidateUnitColor(material.emissionColor, "emission_color");
+        ValidateUnitFloat(material.subsurfaceWeight, "subsurface_weight");
+        ValidateUnitColor(material.subsurfaceColor, "subsurface_color");
+        ValidateFloat(material.subsurfaceAnisotropy, "subsurface_scatter_anisotropy");
+
+        if(material.subsurfaceAnisotropy < -1.0f || material.subsurfaceAnisotropy > 1.0f)
+        {
+            throw std::runtime_error("subsurface_scatter_anisotropy must be in [-1, 1]");
+        }
+
+        ValidateNonnegativeFloat(material.subsurfaceRadius, "subsurface_radius");
+
+        for(const float scale : material.subsurfaceRadiusScale)
+        {
+            ValidateFloat(scale, "subsurface_radius_scale");
+
+            if(scale < 0.0f)
+            {
+                throw std::runtime_error("subsurface_radius_scale must not be negative");
+            }
+        }
+
         ShadowModeName(material.shadowMode);
+        DistantCutoutName(material.distantCutout);
         PassOrderName(material.passOrder);
         RefractionModelName(material.refractionModel);
 
@@ -392,7 +449,8 @@ namespace
             &material.aoTexture,
             &material.heightTexture,
             &material.opacityTexture,
-            &material.emissionTexture
+            &material.emissionTexture,
+            &material.subsurfaceTexture
         };
 
         for (const auto* texture : textures)
@@ -512,6 +570,11 @@ namespace
             staged.airSolid = document.at("airSolid").get<bool>();
         }
 
+        if(document.contains("distantCutout"))
+        {
+            staged.distantCutout = ParseDistantCutout(document.at("distantCutout").get<std::string>());
+        }
+
         const json& textures = document.at("textures");
 
         if(textures.contains("opacity"))
@@ -547,6 +610,11 @@ namespace
         if(material.airSolid != defaults.airSolid)
         {
             document["airSolid"] = material.airSolid;
+        }
+
+        if(material.distantCutout != defaults.distantCutout)
+        {
+            document["distantCutout"] = DistantCutoutName(material.distantCutout);
         }
 
         if(material.opacityTexture.has_value())
@@ -632,6 +700,88 @@ namespace
         if(textures.contains("emission"))
         {
             staged.emissionTexture = ReadTextureReference(textures, "emission");
+        }
+    }
+
+    // Subsurface (P-13): OpenPBR subsurface_* and the Engine's base-colour tint option, plus the subsurface colour texture.
+    // Optional keys written only when they differ from their defaults, so every earlier material keeps its exact document.
+    void ReadSubsurfaceFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("subsurface_weight"))
+        {
+            staged.subsurfaceWeight = ReadFiniteFloat(document, "subsurface_weight");
+        }
+
+        if(document.contains("subsurface_color"))
+        {
+            staged.subsurfaceColor = ReadFloat3(document, "subsurface_color");
+        }
+
+        if(document.contains("subsurface_scatter_anisotropy"))
+        {
+            staged.subsurfaceAnisotropy = ReadFiniteFloat(document, "subsurface_scatter_anisotropy");
+        }
+
+        if(document.contains("subsurface_radius"))
+        {
+            staged.subsurfaceRadius = ReadFiniteFloat(document, "subsurface_radius");
+        }
+
+        if(document.contains("subsurface_radius_scale"))
+        {
+            staged.subsurfaceRadiusScale = ReadFloat3(document, "subsurface_radius_scale");
+        }
+
+        if(document.contains("subsurfaceTintByBaseTexture"))
+        {
+            staged.subsurfaceTintByBaseTexture = document.at("subsurfaceTintByBaseTexture").get<bool>();
+        }
+
+        const json& textures = document.at("textures");
+
+        if(textures.contains("subsurface"))
+        {
+            staged.subsurfaceTexture = ReadTextureReference(textures, "subsurface");
+        }
+    }
+
+    void WriteSubsurfaceFields(const MaterialAssetData& material, json& document)
+    {
+        const MaterialAssetData defaults{};
+
+        if(material.subsurfaceWeight != defaults.subsurfaceWeight)
+        {
+            document["subsurface_weight"] = material.subsurfaceWeight;
+        }
+
+        if(material.subsurfaceColor != defaults.subsurfaceColor)
+        {
+            document["subsurface_color"] = material.subsurfaceColor;
+        }
+
+        if(material.subsurfaceAnisotropy != defaults.subsurfaceAnisotropy)
+        {
+            document["subsurface_scatter_anisotropy"] = material.subsurfaceAnisotropy;
+        }
+
+        if(material.subsurfaceRadius != defaults.subsurfaceRadius)
+        {
+            document["subsurface_radius"] = material.subsurfaceRadius;
+        }
+
+        if(material.subsurfaceRadiusScale != defaults.subsurfaceRadiusScale)
+        {
+            document["subsurface_radius_scale"] = material.subsurfaceRadiusScale;
+        }
+
+        if(material.subsurfaceTintByBaseTexture != defaults.subsurfaceTintByBaseTexture)
+        {
+            document["subsurfaceTintByBaseTexture"] = material.subsurfaceTintByBaseTexture;
+        }
+
+        if(material.subsurfaceTexture.has_value())
+        {
+            document["textures"]["subsurface"] = *material.subsurfaceTexture;
         }
     }
 
@@ -805,6 +955,7 @@ namespace
         ReadSharedFields(document, staged);
         ReadOpacityFields(document, staged);
         ReadTransmissionAndEmissionFields(document, staged);
+        ReadSubsurfaceFields(document, staged);
     }
 }
 
@@ -880,6 +1031,7 @@ nlohmann::json MaterialAssetSerializer::Serialize(
 
     WriteOpacityFields(material, document);
     WriteTransmissionAndEmissionFields(material, document);
+    WriteSubsurfaceFields(material, document);
     return document;
 }
 

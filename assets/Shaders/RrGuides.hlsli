@@ -42,4 +42,28 @@ void RrMaterialReflectance(GPUMaterial material, float3 baseColor, float metalli
     OpenPBRMaterialReflectanceGuide(material, baseColor, metallic, diffuseAlbedo, specularF0);
 }
 
+// P-13 (design section 5.6): the diffuse albedo guide of a thin-walled translucent sheet is its total diffuse albedo:
+// the reflected part (RrMaterialReflectance from the front colour) plus the far side's (1 - M) base_weight rho_T, seen
+// through the coat as the BSDF's view-only layer factor sees it, so RR does not re-tint light that came through the sheet
+// by the front colour. The path tracer's diffuse extraction already counts the far side as diffuse. frontColor is the
+// G-buffer colour (rho_T is recovered from it, MaterialSubsurfaceTransmissionFromFront). Zero for every other material.
+float3 RrTranslucencyDiffuseAlbedo(GPUMaterial material, float3 frontColor, float metallic)
+{
+    if(!MaterialIsTranslucent(material))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 albedo = (1.0f - saturate(metallic)) * saturate(material.baseWeight) *
+        MaterialSubsurfaceTransmissionFromFront(material, frontColor);
+
+    if((material.lobeFlags & GPU_MATERIAL_LOBE_COAT) != 0u)
+    {
+        albedo *= lerp(float3(1.0f, 1.0f, 1.0f), (1.0f - saturate(material.coatF0)) * saturate(material.coatColor),
+            saturate(material.coatWeight));
+    }
+
+    return albedo;
+}
+
 #endif

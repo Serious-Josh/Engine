@@ -799,7 +799,7 @@ RestirPtLobeSample RestirPtSampleLobe(PathTraceSurface surface, float3 random)
         result.direction = PathTraceSampleBroadDirection(surface, selection, random.yz);
     }
 
-    if(!PathTraceDirectionAboveSurface(surface, result.direction))
+    if(!PathTraceDirectionOnSurface(surface, result.direction))
     {
         return result;
     }
@@ -814,7 +814,7 @@ RestirPtLobeSample RestirPtSampleLobe(PathTraceSurface surface, float3 random)
 
     float3 diffuseValue;
     const float3 value = RestirPtEvaluateLobe(surface, result.lobe, result.direction, diffuseValue);
-    const float cosine = dot(surface.normal, result.direction);
+    const float cosine = PathTraceSurfaceCosine(surface, result.direction);
     result.weight = value * cosine / lobePdf;
     result.diffuseWeight = diffuseValue * cosine / lobePdf;
     result.pdfAll = PathTracePdf(surface, result.direction);
@@ -1144,12 +1144,12 @@ void RestirPtApplyPrimaryRelief(bool primary, PathTraceRasterFirstVertex firstVe
 
 float RestirPtNeeRankingTarget(PathTraceSurface surface, PathTraceBSDFPrepared prepared, PathTraceLightSample lightSample)
 {
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return 0.0f;
     }
 
-    const float cosine = dot(surface.normal, lightSample.direction);
+    const float cosine = PathTraceSurfaceCosine(surface, lightSample.direction);
     const float incident = PathTraceLuminance(lightSample.radiance);
     const float target = PathTraceLuminance(PathTraceEvaluateBaseLobesPrepared(surface, prepared, lightSample.direction) *
         lightSample.radiance) * cosine + 0.003f * cosine * incident;
@@ -1161,13 +1161,13 @@ float3 RestirPtBsdfCos(PathTraceSurface surface, float3 direction, out float3 di
 {
     diffuse = float3(0.0f, 0.0f, 0.0f);
 
-    if(!PathTraceDirectionAboveSurface(surface, direction))
+    if(!PathTraceDirectionOnSurface(surface, direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseValue;
-    const float cosine = dot(surface.normal, direction);
+    const float cosine = PathTraceSurfaceCosine(surface, direction);
     const float3 value = PathTraceEvaluateBSDFLobes(surface, direction, diffuseValue) * cosine;
     diffuse = diffuseValue * cosine;
     return value;
@@ -1182,13 +1182,13 @@ float3 RestirPtUnshadowedWithBsdfPrepared(PathTraceSurface surface, PathTraceBSD
     diffuse = float3(0.0f, 0.0f, 0.0f);
     bsdfCos = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseValue;
-    const float cosine = dot(surface.normal, lightSample.direction);
+    const float cosine = PathTraceSurfaceCosine(surface, lightSample.direction);
     bsdfCos = PathTraceEvaluateBSDFLobesPrepared(surface, prepared, lightSample.direction, diffuseValue) * cosine;
     const float3 value = bsdfCos * lightSample.radiance;
     diffuse = diffuseValue * cosine * lightSample.radiance;
@@ -1201,7 +1201,7 @@ float3 RestirPtUnshadowedWithBsdf(PathTraceSurface surface, PathTraceLightSample
     diffuse = float3(0.0f, 0.0f, 0.0f);
     bsdfCos = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -1215,13 +1215,13 @@ float3 RestirPtUnshadowedPrepared(PathTraceSurface surface, PathTraceBSDFPrepare
 {
     diffuse = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseValue;
-    const float cosine = dot(surface.normal, lightSample.direction);
+    const float cosine = PathTraceSurfaceCosine(surface, lightSample.direction);
     const float3 value = PathTraceEvaluateBSDFLobesPrepared(surface, prepared, lightSample.direction, diffuseValue) *
         cosine * lightSample.radiance;
     diffuse = diffuseValue * cosine * lightSample.radiance;
@@ -1232,7 +1232,7 @@ float3 RestirPtUnshadowed(PathTraceSurface surface, PathTraceLightSample lightSa
 {
     diffuse = float3(0.0f, 0.0f, 0.0f);
 
-    if(!lightSample.valid || !PathTraceDirectionAboveSurface(surface, lightSample.direction))
+    if(!lightSample.valid || !PathTraceDirectionOnSurface(surface, lightSample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
@@ -1777,9 +1777,9 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
                 const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
                 // Emissive mesh lights yield no sample here (g_meshLightSampling), so no cheap target either.
                 const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
-                const float cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
-                    PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
-                    0.0f;
+                const float cheap = lightSample.valid && PathTraceDirectionOnSurface(surface, lightSample.direction) ?
+                    PathTraceLuminance(lightSample.radiance) * max(PathTraceSurfaceCosine(surface, lightSample.direction),
+                    0.05f) : 0.0f;
 
                 // Members without a cheap target take no part in the sampler.
                 uint count = 0u;
@@ -1982,7 +1982,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
             const bool outOfRange = candidateLight.type != SCENE_LIGHT_DIRECTIONAL &&
                 !(length(candidateLight.position - position) < abs(candidateLight.range));
             const bool zeroEmission = !outOfRange && !lightSample.valid;
-            const bool belowHorizon = lightSample.valid && !PathTraceDirectionAboveSurface(surface, lightSample.direction);
+            const bool belowHorizon = lightSample.valid && !PathTraceDirectionOnSurface(surface, lightSample.direction);
             const bool nonzero = target > 0.0f && all(isfinite(value));
             const bool zeroTarget = lightSample.valid && !belowHorizon && !nonzero;
             zeroLow += uint3(0u, outOfRange ? 1u : 0u, zeroEmission ? 1u : 0u);
@@ -2132,8 +2132,8 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     }
 
     uint rays = 0u;
-    const bool visible = PathTraceVisible(position, surface.geometricNormal, selectedSample.direction,
-        selectedSample.distance, rays);
+    const bool visible = PathTraceSurfaceVisible(position, surface, selectedSample.direction, selectedSample.distance,
+        rays);
     shadowRays += rays;
 #if defined(PATH_TRACE_TRANSMISSION)
     const float3 restirPtShadowTint = g_pathTraceShadowTint;
@@ -2409,8 +2409,8 @@ float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTra
 #if defined(PATH_TRACE_TRANSMISSION)
     g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
 #endif
-    const bool visible = g_restirPtSkipVisibility || PathTraceVisible(position, surface.geometricNormal,
-        lightSample.direction, lightSample.distance, rays);
+    const bool visible = g_restirPtSkipVisibility || PathTraceSurfaceVisible(position, surface, lightSample.direction,
+        lightSample.distance, rays);
     shadowRays += rays;
     g_restirPtNeeOutcome = visible ? 2u : 1u;
 
@@ -3675,7 +3675,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             {
                 float3 diffuseValue;
                 prefix.continuationWeight = RestirPtEvaluateLobe(reconnectionSurface, lobeSample.lobe, lobeSample.direction,
-                    diffuseValue) * dot(reconnectionSurface.normal, lobeSample.direction) / storedLobeDensity;
+                    diffuseValue) * PathTraceSurfaceCosine(reconnectionSurface, lobeSample.direction) / storedLobeDensity;
             }
 
             // M5.4 C4: the inverse ray footprint for the BSDF-sampled omega_k (this continuation, or the escape it becomes),
@@ -3730,7 +3730,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         const bool reliefBlocked = primary && RestirPtPrimaryReliefBlocksOther(firstVertex, lobeSample.direction);
 
         RayDesc ray;
-        ray.Origin = PathTraceOffsetRayOrigin(position, surface.geometricNormal);
+        ray.Origin = PathTraceSurfaceRayOrigin(position, surface, lobeSample.direction);
 #if defined(PATH_TRACE_TRANSMISSION)
         if(primaryTransmit)
         {
@@ -3836,7 +3836,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         // Grazing bounces (cosine at x1 below 1e-3) stay in this kernel's sum: dividing by their tiny lobe weight would
         // amplify any reconstruction difference in the GI pass.
         if(primary && lobeSample.lobe == RESTIR_PT_LOBE_COSINE && !reliefBlocked &&
-            dot(surface.normal, lobeSample.direction) > 1.0e-3f)
+            PathTraceSurfaceCosine(surface, lobeSample.direction) > 1.0e-3f)
         {
             g_restirPtGiCollect = true;
 #if defined(PATH_TRACE_TRANSMISSION)
@@ -3960,7 +3960,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             if(reconnectionDensity > 0.0f)
             {
                 float3 diffuseValue;
-                reconnectionCosine = dot(surface.normal, reconnectionDirection);
+                reconnectionCosine = PathTraceSurfaceCosine(surface, reconnectionDirection);
                 reconnectionWeight = RestirPtEvaluateLobe(surface, lobeSample.lobe, reconnectionDirection, diffuseValue) *
                     reconnectionCosine / reconnectionDensity;
             }

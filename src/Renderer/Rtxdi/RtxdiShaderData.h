@@ -111,6 +111,16 @@ struct PathTraceRtxdiConstants
     std::uint32_t giHistoryValid = 0;
 
     Matrix4 previousInverseCameraRelativeViewProjection;
+
+    // ReSTIR GI boiling filter by distance (2026-12-06, appended): the filter strength is lerp(near, far, t) with
+    // t = saturate((camera distance - start) / (end - start)) when giBoilingByDistance is 1; 0 keeps the fixed
+    // RTXDI_HYBRID_GI_BOILING (PathTraceReference.hlsl). Read only by the GI temporal pass (stage 8).
+    float giBoilingNear = 0.2f;
+    float giBoilingFar = 0.5f;
+    float giBoilingStart = 30.0f;
+    float giBoilingEnd = 50.0f;
+    std::uint32_t giBoilingByDistance = 0;
+    std::uint32_t giBoilingPadding[3]{};
 };
 
 static_assert(sizeof(RTXDI_LightBufferParameters) == 48);
@@ -132,4 +142,5 @@ static_assert(offsetof(PathTraceRtxdiConstants, reuseInitialVisibility) == 224);
 static_assert(offsetof(PathTraceRtxdiConstants, previousCameraPosition) == 240);
 static_assert(offsetof(PathTraceRtxdiConstants, previousInverseCameraRelativeViewProjection) == 288);
 // Matches the HLSL cbuffer size DXC reflects for RtxdiConstants.
-static_assert(sizeof(PathTraceRtxdiConstants) == 352);
+static_assert(offsetof(PathTraceRtxdiConstants, giBoilingNear) == 352);
+static_assert(sizeof(PathTraceRtxdiConstants) == 384);

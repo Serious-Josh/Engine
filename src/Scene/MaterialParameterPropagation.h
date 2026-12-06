@@ -56,6 +56,7 @@ namespace MaterialParameterPropagation
         material.opacityCutoff = data.opacityCutoff;
         material.twoSided = data.twoSided;
         material.airSolid = data.airSolid;
+        material.distantCutout = data.distantCutout;
 
         material.transmissionWeight = data.transmissionWeight;
         std::copy(data.transmissionColor.begin(), data.transmissionColor.end(), material.transmissionColor);
@@ -69,6 +70,13 @@ namespace MaterialParameterPropagation
         material.shadowMode = data.shadowMode;
         material.renderOrder = data.renderOrder;
         material.passOrder = data.passOrder;
+
+        material.subsurfaceWeight = data.subsurfaceWeight;
+        std::copy(data.subsurfaceColor.begin(), data.subsurfaceColor.end(), material.subsurfaceColor);
+        material.subsurfaceAnisotropy = data.subsurfaceAnisotropy;
+        material.subsurfaceRadius = data.subsurfaceRadius;
+        std::copy(data.subsurfaceRadiusScale.begin(), data.subsurfaceRadiusScale.end(), material.subsurfaceRadiusScale);
+        material.subsurfaceTintByBaseTexture = data.subsurfaceTintByBaseTexture;
     }
 
     inline bool SameTextures(const MaterialAssetData& left, const MaterialAssetData& right)
@@ -77,7 +85,7 @@ namespace MaterialParameterPropagation
             left.roughnessTexture == right.roughnessTexture && left.metallicTexture == right.metallicTexture &&
             left.armTexture == right.armTexture && left.aoTexture == right.aoTexture && left.heightTexture == right.heightTexture &&
             MaterialOpacityTexture(left) == MaterialOpacityTexture(right) &&
-            left.emissionTexture == right.emissionTexture;
+            left.emissionTexture == right.emissionTexture && left.subsurfaceTexture == right.subsurfaceTexture;
     }
 
     // Called synchronously inside the checked catalog operation. Targets cannot escape this call.

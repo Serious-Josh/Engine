@@ -926,6 +926,21 @@ float4 PSMain(VSOutput input) : SV_Target0
         NdotL *
         shadowVisibility;
 
+    // P-13 thin-walled translucency (design section 8.2, decision D5): the front shades with the reflected albedo (the
+    // G-buffer's front colour); a translucent sheet also lets direct light through from behind, the Lambertian
+    // back-light term (1 - M) base_weight rho_T max(-n.l, 0) / pi per light. The sun's visibility is the far side's when
+    // the sun is behind the sheet (RayTracedShadow.hlsl), table Lights stay unshadowed. RT GI and reflections ignore it.
+    const bool translucent = MaterialIsTranslucent(gpuMaterial);
+    float3 translucencyAlbedo = float3(0.0f, 0.0f, 0.0f);
+
+    if(translucent)
+    {
+        translucencyAlbedo = (1.0f - saturate(gpuMaterial.metallic)) * saturate(gpuMaterial.baseWeight) *
+            MaterialSubsurfaceTransmissionFromFront(gpuMaterial, baseColor) * INV_PI;
+        directional += translucencyAlbedo * lightColor * lightIntensity * saturate(-dot(normal, directionToLight)) *
+            shadowVisibility;
+    }
+
     // LIGHT.1 table Lights: unshadowed direct light only. They are not RTGI inputs, so nothing
     // here is also counted as indirect light, and material AO stays indirect-only as for the sun.
     float3 sceneLightDirect = float3(0.0f, 0.0f, 0.0f);
@@ -938,6 +953,12 @@ float4 PSMain(VSOutput input) : SV_Target0
         float3 directionToSceneLight;
         float3 incidentRadiance = EvaluateSceneLightIncidence(sceneLight, worldPosition.xyz, directionToSceneLight);
         float sceneLightNdotL = saturate(dot(normal, directionToSceneLight));
+
+        if(translucent && all(isfinite(incidentRadiance)))
+        {
+            sceneLightDirect += translucencyAlbedo * max(incidentRadiance, 0.0f) *
+                saturate(-dot(normal, directionToSceneLight));
+        }
 
         if(sceneLightNdotL <= 0.0f || all(incidentRadiance <= 0.0f))
         {

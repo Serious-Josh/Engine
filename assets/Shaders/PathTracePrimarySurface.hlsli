@@ -298,6 +298,12 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
 #if defined(PATH_TRACE_TRANSMISSION)
     surface.baseColor *= PathTraceGlassDiffuseScale(material);
 #endif
+
+    // P-13: the G-buffer keeps only the front colour; the transmitted albedo is recovered from it.
+    if(MaterialIsTranslucent(material))
+    {
+        surface.material.subsurfaceTransmission = MaterialSubsurfaceTransmissionFromFront(material, surface.baseColor);
+    }
     surface.materialTableIndex = materialTableIndex;
     surface.materialAverageTableIndex = materialAverageTableIndex;
     surface.materialTableCosineMapping = materialTableCosineMapping;
@@ -326,6 +332,7 @@ bool PathTraceReconstructPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuff
     float lift = PathTracePrimarySurfaceLift(pixel, gBuffer.depth, vertex.cameraRelativePosition,
         vertex.surface.geometricNormal, camera) * PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz);
     vertex.lift = lift;
+    vertex.surface.rayBackLift = 2.0f * lift;
     vertex.cameraRelativePosition += vertex.surface.geometricNormal * lift;
     vertex.position = camera.cameraPosition + vertex.cameraRelativePosition;
     return PathTraceFinalizeSurface(vertex.surface);

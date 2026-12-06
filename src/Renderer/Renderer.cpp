@@ -3207,6 +3207,13 @@ bool Renderer::Initialize(
         m_restirPtSettings.glassReflectionFloor = environment("ENGINE_PT_GLASS_REFLECTION") != "off";
         m_restirPtUiGlassReflectionFloor = m_restirPtSettings.glassReflectionFloor;
         m_debugUI.SetRestirPtGlassReflectionFloor(m_restirPtUiGlassReflectionFloor);
+        // ReSTIR GI boiling filter by distance (2026-12-06, on by default): ENGINE_GI_BOILING_BY_DISTANCE=0 starts the
+        // Rendering Settings checkbox off (the fixed RTXDI_HYBRID_GI_BOILING everywhere, as before).
+        {
+            DebugUI::GiBoilingDistanceSettings boiling;
+            boiling.enabled = environment("ENGINE_GI_BOILING_BY_DISTANCE") != "0";
+            m_debugUI.SetGiBoilingDistance(boiling);
+        }
         // Residual boiling P1 (on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_MIRROR_X1=0 turns off x1's light
         // sampler at camera mirror chains' first non-delta vertex (ReSTIRPTSettings::mirrorChainX1Sampling).
         // Table-light NEE optimization (2026-12-02, Josh's visual check): off by default in the hybrid (=1 turns it on).
@@ -5313,7 +5320,8 @@ bool Renderer::PrepareMaterialRange(
 
     for(Texture* texture : {selectedMaterial.texture, selectedMaterial.normalTexture, selectedMaterial.roughnessTexture,
         selectedMaterial.metallicTexture, selectedMaterial.armTexture, selectedMaterial.aoTexture,
-        selectedMaterial.heightTexture, selectedMaterial.opacityTexture, selectedMaterial.emissionTexture})
+        selectedMaterial.heightTexture, selectedMaterial.opacityTexture, selectedMaterial.emissionTexture,
+        selectedMaterial.subsurfaceTexture})
     {
         if(texture)
         {
@@ -7056,7 +7064,7 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     {
         Texture* textures[] = {material->texture, material->normalTexture, material->roughnessTexture,
             material->metallicTexture, material->armTexture, material->aoTexture, material->heightTexture,
-            material->opacityTexture, material->emissionTexture};
+            material->opacityTexture, material->emissionTexture, material->subsurfaceTexture};
 
         for(auto* texture : textures)
         {
@@ -10185,6 +10193,16 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     }
 
     m_hybridGiReuseThisFrame = rtxdiConstants.giReservoirIndex != 0xFFFFFFFFu;
+
+    // ReSTIR GI boiling filter by distance (Rendering Settings > Path Tracing; read by the GI temporal pass only).
+    {
+        const DebugUI::GiBoilingDistanceSettings& boiling = m_debugUI.GetGiBoilingDistance();
+        rtxdiConstants.giBoilingByDistance = boiling.enabled ? 1u : 0u;
+        rtxdiConstants.giBoilingNear = boiling.nearStrength;
+        rtxdiConstants.giBoilingFar = boiling.farStrength;
+        rtxdiConstants.giBoilingStart = boiling.startDistance;
+        rtxdiConstants.giBoilingEnd = boiling.endDistance;
+    }
     rtxdiConstants.reuseInitialVisibility = !m_rtxdiReuseInitialVisibility ? 0u :
         m_rtxdiVerifyInitialVisibilityReuseForTesting ? 2u : 1u;
     rtxdiConstants.diagnosticCountersIndex = m_rtxdiDiagnosticCountersIndexForTesting;
@@ -11984,7 +12002,9 @@ bool Renderer::RecordPathTraceReference(
                     return value && *value ? static_cast<float>(std::atof(value)) : SharcReSTIRPTDepositLimit;
                 }();
 
-                if(sharcConstants.depositLuminanceLimit <= 0.0f)
+                // Rendering Settings > Path Tracing "SHARC training clamp" (on by default): off leaves the deposits
+                // unclamped, to see the cap's effect live.
+                if(sharcConstants.depositLuminanceLimit <= 0.0f && m_debugUI.GetSharcTrainingClamp())
                 {
                     sharcConstants.depositLuminanceLimit = depositLimit;
                 }
@@ -16259,6 +16279,7 @@ bool Renderer::RecordRenderFrame(
     cameraConstants.psrCameraPosition[2] = frameView.position.z;
     // UPSCALING.3D: DLSS reconstructs output-resolution texture detail from biased render samples.
     cameraConstants.textureMipBias = 0.0f;
+    cameraConstants.maskedDistantCutoutOverride = (std::min)(options.maskedDistantCutoutOverride, 3u);
 
     // RR.1C: RR frames reconstruct output-resolution detail the same way (log2(render / output), 0 at DLAA).
     if(m_dlssModeThisFrame || m_rrModeThisFrame)
@@ -20778,7 +20799,7 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
     {
         const unsigned int descriptors[] = {record.textureIndex, record.normalTextureIndex, record.roughnessTextureIndex,
             record.metallicTextureIndex, record.armTextureIndex, record.aoTextureIndex, record.heightTextureIndex,
-            record.opacityTextureIndex, record.emissionTextureIndex};
+            record.opacityTextureIndex, record.emissionTextureIndex, record.subsurfaceTextureIndex};
 
         for(auto descriptor : descriptors)
         {

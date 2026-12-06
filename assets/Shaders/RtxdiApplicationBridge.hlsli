@@ -114,13 +114,13 @@ float3 RtxdiBridgeSampleContributionLobes(RAB_LightSample lightSample, RAB_Surfa
     diffuseContribution = float3(0.0f, 0.0f, 0.0f);
 
     if(!surface.valid || !lightSample.sample.valid ||
-        !PathTraceDirectionAboveSurface(surface.surface, lightSample.sample.direction))
+        !PathTraceDirectionOnSurface(surface.surface, lightSample.sample.direction))
     {
         return float3(0.0f, 0.0f, 0.0f);
     }
 
     float3 diffuseValue;
-    float cosine = dot(surface.surface.normal, lightSample.sample.direction);
+    float cosine = PathTraceSurfaceCosine(surface.surface, lightSample.sample.direction);
     float3 value = PathTraceEvaluateBSDFLobes(surface.surface, lightSample.sample.direction, diffuseValue) * cosine *
         lightSample.sample.radiance;
     float3 diffuse = diffuseValue * cosine * lightSample.sample.radiance;
@@ -162,7 +162,33 @@ float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample lightSample, RAB_Sur
 {
     const float3 direction = lightSample.sample.direction;
 
-    if(!surface.valid || !lightSample.sample.valid || !PathTraceDirectionAboveSurface(surface.surface, direction))
+    if(!surface.valid || !lightSample.sample.valid)
+    {
+        return 0.0f;
+    }
+
+    // P-13: below a translucent sheet the light model is the far side's diffuse alone (EON on the transmitted albedo at
+    // the mirrored direction, as the BSDF evaluates f_T), with the same floor.
+    if(PathTraceTranslucent(surface.surface) && PathTraceDirectionBelowSurface(surface.surface, direction))
+    {
+        const float3 farNormal = surface.surface.normal;
+        const float farCosine = saturate(-dot(farNormal, direction));
+        const float3 mirrored = direction + 2.0f * farCosine * farNormal;
+        const float3 farValue = EvaluateEONDiffuse(surface.surface.material.subsurfaceTransmission *
+            (1.0f - PathTraceMetalness(surface.surface)), saturate(surface.surface.material.roughness), farNormal, mirrored,
+            surface.surface.view);
+        float farTarget = PathTraceLuminance(farValue * lightSample.sample.radiance) * farCosine +
+            0.003f * farCosine * PathTraceLuminance(lightSample.sample.radiance);
+
+        if(lightSample.sample.pdf > 0.0f)
+        {
+            farTarget /= lightSample.sample.pdf;
+        }
+
+        return farTarget > 0.0f && isfinite(farTarget) ? farTarget : 0.0f;
+    }
+
+    if(!PathTraceDirectionAboveSurface(surface.surface, direction))
     {
         return 0.0f;
     }
@@ -461,16 +487,17 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
                         // weight must not depend on one point being above the horizon).
                         if(cheapLight.light.type == SCENE_LIGHT_MESH)
                         {
-                            cheap = PathTraceMeshLightCheap(cheapLight.light, surface.position, surface.surface.normal);
+                            cheap = PathTraceMeshLightCheap(cheapLight.light, surface.position, surface.surface.normal,
+                                PathTraceTranslucent(surface.surface));
                         }
                         else
                         {
                             const RAB_LightSample cheapSample = RAB_SamplePolymorphicLight(cheapLight, surface,
                                 float2(0.5f, 0.5f));
                             cheap = cheapSample.sample.valid &&
-                                PathTraceDirectionAboveSurface(surface.surface, cheapSample.sample.direction) ?
+                                PathTraceDirectionOnSurface(surface.surface, cheapSample.sample.direction) ?
                                 PathTraceLuminance(cheapSample.sample.radiance) *
-                                max(dot(surface.surface.normal, cheapSample.sample.direction), 0.05f) : 0.0f;
+                                max(PathTraceSurfaceCosine(surface.surface, cheapSample.sample.direction), 0.05f) : 0.0f;
                         }
                     }
 

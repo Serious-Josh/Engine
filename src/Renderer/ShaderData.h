@@ -43,7 +43,10 @@ struct CameraConstants
     // Silhouette parallax occlusion mapping: the ray tracing instance records (RayTracingInstanceData), through which
     // Triangle.hlsl finds a parallax pixel's triangle and its silhouette edges, or 0xFFFFFFFF.
     std::uint32_t instanceDataIndex = 0xFFFFFFFFu;
-    std::uint32_t cameraPadding[3] = {};
+    // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride): 0 each material's own
+    // MaterialDistantCutout, else every masked material uses value - 1.
+    std::uint32_t maskedDistantCutoutOverride = 0;
+    std::uint32_t cameraPadding[2] = {};
 };
 
 struct ObjectConstants
@@ -402,6 +405,15 @@ namespace GpuMaterialLobeFlags
     // Forward transparency F0: the material emits (emission row non-zero). Shaders test this bit before reading the
     // emission row, so materials without emission never add a term.
     inline constexpr unsigned int Emission = 128u;
+    // Thin-walled translucency (P-13): a thin-walled, non-forward material with subsurface_weight > 0, a non-black
+    // subsurface_color transmits diffusely through the sheet (GPUMaterial::subsurfaceTransmission), scaled by
+    // (1 - metalness) per texel in the shaders. Shaders test this bit before reading that row.
+    inline constexpr unsigned int Translucent = 256u;
+    // The material has subsurface (subsurface_weight > 0 and no transmission): its diffuse colour is the subsurface mix,
+    // (1 - w) base colour + GPUMaterial::subsurfaceReflection (MaterialSubsurfaceFrontColor in MaterialLighting.hlsli).
+    inline constexpr unsigned int Subsurface = 512u;
+    // Engine option: the subsurface colour is also multiplied by the base colour texture.
+    inline constexpr unsigned int SubsurfaceTint = 1024u;
 }
 
 // GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold
@@ -432,6 +444,9 @@ namespace GpuMaterialOpacityFlags
     // P-03: the path tracer traces this transmissive material (MaterialAssetData::pathTracedTransmission) when the project's
     // path-traced transparency is on; the forward layer then leaves it out.
     inline constexpr unsigned int PathTraced = 4096u;
+    // Masked materials: MaterialDistantCutout in bits 13-14 (Triangle.hlsl MaskedFarCutoff).
+    inline constexpr unsigned int DistantCutoutShift = 13u;
+    inline constexpr unsigned int DistantCutoutMask = 3u << DistantCutoutShift;
 }
 
 // One material's OpenPBR Surface parameters as the shaders read them (assets/Shaders/MaterialLighting.hlsli), in
@@ -515,6 +530,17 @@ struct GPUMaterial
     // material is sampled at uv * tiling + offset; (1, 1, 0, 0) is the identity (MaterialUV in MaterialLighting.hlsli),
     // also the default of a value-initialized record.
     float uvTransform[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+
+    // Subsurface (P-13; read only where lobeFlags has GpuMaterialLobeFlags::Subsurface or Translucent), derived on the
+    // CPU from OpenPBR subsurface_weight w, subsurface_color S and subsurface_scatter_anisotropy g (Material::WriteParameters):
+    // the reflected subsurface albedo (thin-walled: w S (1 - g) / 2, otherwise w S) and w, which leaves (1 - w) of the base
+    // colour; then the transmitted albedo (thin-walled translucency: w S (1 + g) / 2, otherwise 0) and the subsurface colour
+    // texture (UINT_MAX for none). The path tracer's surface builders replace subsurfaceTransmission by its textured value.
+    float subsurfaceReflection[3];
+    float subsurfaceWeight;
+
+    float subsurfaceTransmission[3];
+    uint32_t subsurfaceTextureIndex = 0xFFFFFFFFu;
 };
 
 struct RayTracingInstanceData
@@ -552,7 +578,7 @@ static_assert(offsetof(ReconstructionConstants, motionIndex) == 80);
 static_assert(offsetof(ReconstructionConstants, skyViewIndex) == 84);
 static_assert(offsetof(ReconstructionConstants, backgroundEquirectIndex) == 88);
 static_assert(offsetof(ReconstructionConstants, skyFrameInfoIndex) == 92);
-static_assert(sizeof(GPUMaterial) == 256);
+static_assert(sizeof(GPUMaterial) == 288);
 static_assert(offsetof(GPUMaterial, lobeFlags) == 0);
 static_assert(offsetof(GPUMaterial, roughness) == 4);
 static_assert(offsetof(GPUMaterial, ior) == 8);
@@ -602,6 +628,10 @@ static_assert(offsetof(GPUMaterial, transmissionWeight) == 220);
 static_assert(offsetof(GPUMaterial, emission) == 224);
 static_assert(offsetof(GPUMaterial, emissionTextureIndex) == 236);
 static_assert(offsetof(GPUMaterial, uvTransform) == 240);
+static_assert(offsetof(GPUMaterial, subsurfaceReflection) == 256);
+static_assert(offsetof(GPUMaterial, subsurfaceWeight) == 268);
+static_assert(offsetof(GPUMaterial, subsurfaceTransmission) == 272);
+static_assert(offsetof(GPUMaterial, subsurfaceTextureIndex) == 284);
 static_assert(sizeof(ShadowConstants) == 256);
 static_assert(sizeof(GPULight) == 64);
 static_assert(offsetof(GPULight, direction) == 16);

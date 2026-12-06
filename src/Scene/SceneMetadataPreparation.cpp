@@ -197,7 +197,7 @@ bool FileSceneAssetCatalog::ValidateMetadataMaterialReferenceOnDisk(std::string_
 
         const std::array references = {data.baseColorTexture, data.normalTexture, data.roughnessTexture,
             data.metallicTexture, data.armTexture, data.aoTexture, data.heightTexture, MaterialOpacityTexture(data),
-            data.emissionTexture};
+            data.emissionTexture, data.subsurfaceTexture};
 
         for(const auto& texture : references)
         {

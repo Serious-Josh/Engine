@@ -30,6 +30,17 @@ enum class MaterialShadowMode : std::uint32_t
     Cutout = 1
 };
 
+// Masked materials (foliage far-cutoff fix 2026-12-06): the alpha test far away, on DLSS frames (Triangle.hlsl
+// MaskedFarCutoff). Dithered: past 4 opacity texels per pixel the cutoff fades into per-pixel noise so thin strands (chain-link
+// fences) keep their density instead of vanishing. Dithered late: the same from 16 texels. Fixed: the cutoff at every distance
+// (foliage, whose coverage-preserving mips keep the leaves; the noise turned small leaflets into a grain).
+enum class MaterialDistantCutout : std::uint32_t
+{
+    Dithered = 0,
+    DitheredLate = 1,
+    Fixed = 2
+};
+
 // Forward transparency: when a forward material is drawn. Default: at render resolution after the fog composite, before
 // DLSS. AfterUpscaling: at output resolution after DLSS (thin lines, wires; opt-in).
 enum class MaterialPassOrder : std::uint32_t

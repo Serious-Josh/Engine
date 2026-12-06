@@ -295,6 +295,15 @@ float3 ShadeGISecondaryEnvironmentOnly(GIPayload surface, float3 secondaryPositi
 
     float3 diffuseColor = max(saturate(material.baseWeight) * material.baseColor * sampledColor, 0.0f);
 
+    // P-13: a subsurface material's diffuse colour is its front colour.
+    if(MaterialHasSubsurface(material))
+    {
+        float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
+            MaterialSubsurfaceTexel(material, sampledColor, MaterialSubsurfaceTextureValue(material, materialSampler,
+            surface.uv, 0.0f)));
+        diffuseColor = max(saturate(material.baseWeight) * frontColor, 0.0f);
+    }
+
     {
         float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv);
         if(!isfinite(effectiveMetallic))
@@ -364,6 +373,15 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     }
 
     float3 diffuseColor = max(saturate(material.baseWeight) * material.baseColor * sampledColor, 0.0f);
+
+    // P-13: a subsurface material's diffuse colour is its front colour.
+    if(MaterialHasSubsurface(material))
+    {
+        float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
+            MaterialSubsurfaceTexel(material, sampledColor, MaterialSubsurfaceTextureValue(material, materialSampler,
+            surface.uv, 0.0f)));
+        diffuseColor = max(saturate(material.baseWeight) * frontColor, 0.0f);
+    }
 
     {
         float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv);

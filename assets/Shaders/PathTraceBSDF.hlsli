@@ -96,6 +96,11 @@ struct PathTraceSurface
     uint materialTableIndex;          // Texture2D<float2> (M, B) by (cosine coordinate, roughness).
     uint materialAverageTableIndex;   // Texture2D<float2> (Mavg, Bavg) by roughness.
     uint materialTableCosineMapping;  // PATH_TRACE_TABLE_COSINE_*.
+
+    // P-13: how far below its point a ray leaving through the far side of a translucent sheet starts
+    // (PathTraceSurfaceRayOrigin): twice the lift at a raster primary (whose point sits lifted off the surface), 0 at a
+    // traced hit. Read only for translucent surfaces.
+    float rayBackLift;
 };
 
 struct PathTraceBSDFSample
@@ -585,6 +590,15 @@ PathTraceLayerTerms PathTraceLayerViewTerms(PathTraceSurface surface)
             saturate(baseRoughness));
         float3 baseAlbedo = lerp(saturate(surface.material.baseWeight) * surface.baseColor,
             PathTraceMetalF0(surface) * saturate(surface.material.specularWeight), metalness);
+
+        // P-13: a translucent sheet's base also sends rho_T out of its far side, which never returns to the coat, so
+        // its albedo for the darkening estimate is rho_R + rho_T (a white sheet is not darkened: the furnace holds).
+        // (PathTraceTranslucent and PathTraceTranslucencyAlbedo, spelled out: they are declared further down.)
+        if((surface.material.lobeFlags & GPU_MATERIAL_TRANSLUCENT) != 0u)
+        {
+            baseAlbedo += (1.0f - metalness) * saturate(surface.material.baseWeight) *
+                max(surface.material.subsurfaceTransmission, 0.0f);
+        }
         float3 darkening = (1.0f - internalReflection) / max(1.0f - baseAlbedo * internalReflection, 1.0e-6f);
         float3 modulatedDarkening = lerp(float3(1.0f, 1.0f, 1.0f), darkening, saturate(surface.material.coatDarkening));
 
@@ -1093,6 +1107,71 @@ float PathTraceGlossyProbability(PathTraceSurface surface)
 }
 
 // -----------------------------------------------------------------------------
+// Thin-walled translucency (P-13; build/translucency/Thin_Surface_Translucency_Design.md §4)
+// -----------------------------------------------------------------------------
+// OpenPBR's thin-walled subsurface (Eq. 84) splits the subsurface share of the diffuse base into a reflected lobe,
+// already in the base colour (the front colour, MaterialSubsurfaceFrontColor), and a transmitted lobe on the far side:
+//
+//   f_T(l, v) = (1 - M) base_weight rho_T f_EON(l*, v) (1 - Es(|n.l|)) (1 - Es(v)) / (1 - Es_avg) A_v
+//
+// with rho_T = w S (1 + g) / 2 (texel-scaled; surface.material.subsurfaceTransmission), l* = l mirrored through the
+// tangent plane (so EON sees an upper-hemisphere direction), the Kelemen diffuse weight at |n.l| and A_v the layers'
+// view-only factor (uncoated + throughCoat: the coat and fuzz on the far side are not modelled, OpenPBR's convenient
+// approximation). The far side has no specular or fuzz lobe. Only materials with GPU_MATERIAL_TRANSLUCENT reach any of
+// this, so every other material keeps its code path. Each BSDF evaluation computes f_T with its own diffuse code
+// (farSide: the mirrored direction, rho_T for the albedo, |n.l| for the weight, A_v for the layers) rather than with a
+// separate copy of the diffuse lobe: one inlined copy per call site instead of two keeps the path kernels' registers,
+// and so their occupancy, close to before P-13 (p13-opt step 1). The broad strategy samples the far side by mirroring
+// its cosine sample with probability PathTraceTranslucencySelection. Callers weight a direction with |n.l|
+// (PathTraceSurfaceCosine) and trace from the side the direction leaves (PathTraceSurfaceRayOrigin).
+bool PathTraceTranslucent(PathTraceSurface surface)
+{
+    return (surface.material.lobeFlags & GPU_MATERIAL_TRANSLUCENT) != 0u;
+}
+
+bool PathTraceDirectionBelowSurface(PathTraceSurface surface, float3 direction)
+{
+    return dot(surface.normal, direction) < 0.0f && dot(surface.geometricNormal, direction) < 0.0f;
+}
+
+// The directions the BSDF can be non-zero for: above the surface, or below a translucent sheet.
+bool PathTraceDirectionOnSurface(PathTraceSurface surface, float3 direction)
+{
+    return PathTraceDirectionAboveSurface(surface, direction) ||
+        (PathTraceTranslucent(surface) && PathTraceDirectionBelowSurface(surface, direction));
+}
+
+// The cosine a direction is weighted with: n.l, or |n.l| on a translucent sheet.
+float PathTraceSurfaceCosine(PathTraceSurface surface, float3 direction)
+{
+    float cosine = dot(surface.normal, direction);
+    return PathTraceTranslucent(surface) ? abs(cosine) : cosine;
+}
+
+// The far side's albedo before the diffuse weight: (1 - M) base_weight rho_T.
+float3 PathTraceTranslucencyAlbedo(PathTraceSurface surface)
+{
+    return (1.0f - PathTraceMetalness(surface)) * saturate(surface.material.baseWeight) *
+        max(surface.material.subsurfaceTransmission, 0.0f);
+}
+
+// Within the cosine part of the broad strategy, P(far side): the far side's share of the diffuse albedo, kept in
+// [0.1, 0.9] so neither side starves. 0 without a far side.
+float PathTraceTranslucencySelection(PathTraceSurface surface)
+{
+    float transmitted = PathTraceLuminance(PathTraceTranslucencyAlbedo(surface));
+
+    if(!PathTraceTranslucent(surface) || !(transmitted > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    float reflected = PathTraceLuminance(PathTraceDiffuseAlbedo(surface));
+    return clamp(transmitted / max(reflected + transmitted, 1.0e-6f), PATH_TRACE_MINIMUM_SELECTION,
+        1.0f - PATH_TRACE_MINIMUM_SELECTION);
+}
+
+// -----------------------------------------------------------------------------
 // Prepare / evaluate split (2026-11-24; Documentation/Rendering/ReSTIR_PT_Initial_Sampling_Optimization.md)
 // -----------------------------------------------------------------------------
 // Everything the BSDF value needs that does not depend on the light direction, computed once per shading point. A
@@ -1229,25 +1308,50 @@ float3 PathTraceEvaluateBSDFLobesPrepared(PathTraceSurface surface, PathTraceBSD
 {
     diffuseValue = float3(0.0f, 0.0f, 0.0f);
 
+    // P-13: below a translucent sheet only the diffuse lobe remains, f_T: evaluated at the mirrored direction on the
+    // transmitted albedo with the view-only layer factor, through this function's own diffuse code.
+    bool farSide = false;
+
     if(!PathTraceDirectionAboveSurface(surface, direction))
     {
-        return float3(0.0f, 0.0f, 0.0f);
+        if(!(PathTraceTranslucent(surface) && PathTraceDirectionBelowSurface(surface, direction)))
+        {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        farSide = true;
     }
 
     float normalDotLight = dot(surface.normal, direction);
+    float3 lobeDirection = direction;
+
+    if(farSide)
+    {
+        lobeDirection = direction - 2.0f * normalDotLight * surface.normal;
+        normalDotLight = -normalDotLight;
+    }
+
     bool baseMirror = PathTraceBaseIsMirror(surface);
     // The light's (M, B) read, shared by the multiple-scatter lobe and the diffuse weight's Es(l).
     float2 missingBiasLight = baseMirror ? float2(0.0f, 0.0f) :
         PathTracePreparedMissingEnergyAndBias(surface, prepared, normalDotLight);
 
     // A delta mirror removes the single-scatter density; its energy is the delta event in PathTraceSampleBSDF.
-    float3 value = baseMirror ? float3(0.0f, 0.0f, 0.0f) :
+    float3 value = baseMirror || farSide ? float3(0.0f, 0.0f, 0.0f) :
         PathTraceEvaluateBaseSpecularFromTerms(surface, prepared.normalDotView, prepared.alphaSquared,
         prepared.smithViewRoot, direction);
 
     if(PathTraceMetalness(surface) < 1.0f)
     {
-        float3 diffuse = EvaluateEONDiffusePrepared(prepared.diffuse, surface.normal, direction, surface.view);
+        EONDiffusePrepared diffusePrepared = prepared.diffuse;
+
+        if(farSide)
+        {
+            diffusePrepared = PrepareEONDiffuse(PathTraceTranslucencyAlbedo(surface), surface.material.diffuseRoughness,
+                surface.normal, surface.view);
+        }
+
+        float3 diffuse = EvaluateEONDiffusePrepared(diffusePrepared, surface.normal, lobeDirection, surface.view);
         float3 specularAlbedoLight = PathTraceSpecularAlbedoFromTerms(surface, prepared.dielectricF0,
             prepared.dielectricMultipleScatterFresnel, normalDotLight, missingBiasLight);
         float3 diffuseWeight = PathTraceDiffuseWeightFromTerms(specularAlbedoLight, prepared.transmittedView,
@@ -1256,16 +1360,29 @@ float3 PathTraceEvaluateBSDFLobesPrepared(PathTraceSurface surface, PathTraceBSD
         value = diffuseWeight * diffuse + value;
     }
 
-    value = value + PathTraceMultipleScatterFromTerms(surface, prepared.multipleScatterFresnel, prepared.averageMissing,
-        missingBiasLight.x, prepared.missingView);
+    if(!farSide)
+    {
+        value = value + PathTraceMultipleScatterFromTerms(surface, prepared.multipleScatterFresnel,
+            prepared.averageMissing, missingBiasLight.x, prepared.missingView);
+    }
 
-    // The layers above the base, and their own lobes (none for most materials).
+    // The layers above the base, and their own lobes (none for most materials). The far side takes the view factor only.
     if(prepared.coatScale > 0.0f || PathTraceFuzzWeight(surface) > 0.0f)
     {
         PathTraceLayerTerms layers = PathTracePreparedLayers(surface, prepared);
-        float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
-        diffuseValue *= layerFactor;
-        value = value * layerFactor + PathTraceEvaluateUpperLobes(surface, layers, direction);
+
+        if(farSide)
+        {
+            float3 viewFactor = layers.uncoated + layers.throughCoat;
+            diffuseValue *= viewFactor;
+            value *= viewFactor;
+        }
+        else
+        {
+            float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
+            diffuseValue *= layerFactor;
+            value = value * layerFactor + PathTraceEvaluateUpperLobes(surface, layers, direction);
+        }
     }
 
     return value;
@@ -1280,26 +1397,55 @@ float3 PathTraceEvaluateBaseLobesPrepared(PathTraceSurface surface, PathTraceBSD
     surface.material.lobeFlags &= ~(GPU_MATERIAL_LOBE_COAT | GPU_MATERIAL_LOBE_FUZZ | GPU_MATERIAL_LOBE_THIN_FILM |
         GPU_MATERIAL_LOBE_ANISOTROPY);
 
+    // P-13: the far side of a translucent sheet through the diffuse code (no layers in this tier).
+    bool farSide = false;
+
     if(!PathTraceDirectionAboveSurface(surface, direction))
     {
-        return float3(0.0f, 0.0f, 0.0f);
+        if(!(PathTraceTranslucent(surface) && PathTraceDirectionBelowSurface(surface, direction)))
+        {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        farSide = true;
     }
 
     float normalDotLight = dot(surface.normal, direction);
+    float3 lobeDirection = direction;
+
+    if(farSide)
+    {
+        lobeDirection = direction - 2.0f * normalDotLight * surface.normal;
+        normalDotLight = -normalDotLight;
+    }
+
     bool baseMirror = PathTraceBaseIsMirror(surface);
     float2 missingBiasLight = baseMirror ? float2(0.0f, 0.0f) :
         PathTracePreparedMissingEnergyAndBias(surface, prepared, normalDotLight);
-    float3 value = baseMirror ? float3(0.0f, 0.0f, 0.0f) :
+    float3 value = baseMirror || farSide ? float3(0.0f, 0.0f, 0.0f) :
         PathTraceEvaluateBaseSpecularFromTerms(surface, prepared.normalDotView, prepared.alphaSquared,
         prepared.smithViewRoot, direction);
 
     if(PathTraceMetalness(surface) < 1.0f)
     {
-        float3 diffuse = EvaluateEONDiffusePrepared(prepared.diffuse, surface.normal, direction, surface.view);
+        EONDiffusePrepared diffusePrepared = prepared.diffuse;
+
+        if(farSide)
+        {
+            diffusePrepared = PrepareEONDiffuse(PathTraceTranslucencyAlbedo(surface), surface.material.diffuseRoughness,
+                surface.normal, surface.view);
+        }
+
+        float3 diffuse = EvaluateEONDiffusePrepared(diffusePrepared, surface.normal, lobeDirection, surface.view);
         float3 specularAlbedoLight = PathTraceSpecularAlbedoFromTerms(surface, prepared.dielectricF0,
             prepared.dielectricMultipleScatterFresnel, normalDotLight, missingBiasLight);
         value = PathTraceDiffuseWeightFromTerms(specularAlbedoLight, prepared.transmittedView,
             prepared.transmittedAverage) * diffuse + value;
+    }
+
+    if(farSide)
+    {
+        return value;
     }
 
     return value + PathTraceMultipleScatterFromTerms(surface, prepared.multipleScatterFresnel, prepared.averageMissing,
@@ -1316,27 +1462,45 @@ float3 PathTraceEvaluateBSDFLobes(PathTraceSurface surface, float3 direction, ou
 {
     diffuseValue = float3(0.0f, 0.0f, 0.0f);
 
+    // P-13: the far side of a translucent sheet through the diffuse code (mirrored direction, transmitted albedo,
+    // view-only layer factor).
+    bool farSide = false;
+
     if(!PathTraceDirectionAboveSurface(surface, direction))
     {
-        return float3(0.0f, 0.0f, 0.0f);
+        if(!(PathTraceTranslucent(surface) && PathTraceDirectionBelowSurface(surface, direction)))
+        {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        farSide = true;
     }
 
     float normalDotLight = dot(surface.normal, direction);
+    float3 lobeDirection = direction;
+
+    if(farSide)
+    {
+        lobeDirection = direction - 2.0f * normalDotLight * surface.normal;
+        normalDotLight = -normalDotLight;
+    }
+
     bool baseMirror = PathTraceBaseIsMirror(surface);
 
     // A delta mirror removes the single-scatter density; its energy is the delta event in PathTraceSampleBSDF.
-    float3 value = baseMirror ? float3(0.0f, 0.0f, 0.0f) : PathTraceEvaluateBaseSpecular(surface, direction);
+    float3 value = baseMirror || farSide ? float3(0.0f, 0.0f, 0.0f) : PathTraceEvaluateBaseSpecular(surface, direction);
 
     if(PathTraceMetalness(surface) < 1.0f)
     {
-        float3 diffuse = EvaluateEONDiffuse(PathTraceDiffuseAlbedo(surface), surface.material.diffuseRoughness,
-            surface.normal, direction, surface.view);
+        float3 diffuse = EvaluateEONDiffuse(farSide ? PathTraceTranslucencyAlbedo(surface) :
+            PathTraceDiffuseAlbedo(surface), surface.material.diffuseRoughness, surface.normal, lobeDirection,
+            surface.view);
         float3 diffuseWeight = PathTraceDiffuseWeight(surface, normalDotLight);
         diffuseValue = diffuseWeight * diffuse;
         value = diffuseWeight * diffuse + value;
     }
 
-    if(!baseMirror)
+    if(!baseMirror && !farSide)
     {
         float averageMissing = PathTraceAverageMissingEnergyAndBias(surface).x;
 
@@ -1353,9 +1517,19 @@ float3 PathTraceEvaluateBSDFLobes(PathTraceSurface surface, float3 direction, ou
     if(PathTraceCoatWeight(surface) > 0.0f || PathTraceFuzzWeight(surface) > 0.0f)
     {
         PathTraceLayerTerms layers = PathTraceSurfaceLayers(surface);
-        float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
-        diffuseValue *= layerFactor;
-        value = value * layerFactor + PathTraceEvaluateUpperLobes(surface, layers, direction);
+
+        if(farSide)
+        {
+            float3 viewFactor = layers.uncoated + layers.throughCoat;
+            diffuseValue *= viewFactor;
+            value *= viewFactor;
+        }
+        else
+        {
+            float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
+            diffuseValue *= layerFactor;
+            value = value * layerFactor + PathTraceEvaluateUpperLobes(surface, layers, direction);
+        }
     }
 
     return value;
@@ -1402,15 +1576,32 @@ float3 PathTraceEvaluateBroadLobe(PathTraceSurface surface, float3 direction, ou
 {
     diffuseValue = float3(0.0f, 0.0f, 0.0f);
 
+    // P-13: the far side of a translucent sheet belongs to the broad strategy, through its diffuse code (mirrored
+    // direction, transmitted albedo, view-only layer factor).
+    bool farSide = false;
+
     if(!PathTraceDirectionAboveSurface(surface, direction))
     {
-        return float3(0.0f, 0.0f, 0.0f);
+        if(!(PathTraceTranslucent(surface) && PathTraceDirectionBelowSurface(surface, direction)))
+        {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        farSide = true;
     }
 
     float normalDotLight = dot(surface.normal, direction);
+    float3 lobeDirection = direction;
+
+    if(farSide)
+    {
+        lobeDirection = direction - 2.0f * normalDotLight * surface.normal;
+        normalDotLight = -normalDotLight;
+    }
+
     float3 value = float3(0.0f, 0.0f, 0.0f);
 
-    if(!PathTraceBaseIsMirror(surface))
+    if(!PathTraceBaseIsMirror(surface) && !farSide)
     {
         float averageMissing = PathTraceAverageMissingEnergyAndBias(surface).x;
 
@@ -1425,18 +1616,20 @@ float3 PathTraceEvaluateBroadLobe(PathTraceSurface surface, float3 direction, ou
     if(PathTraceMetalness(surface) < 1.0f)
     {
         diffuseValue = PathTraceDiffuseWeight(surface, normalDotLight) * EvaluateEONDiffuse(
-            PathTraceDiffuseAlbedo(surface), surface.material.diffuseRoughness, surface.normal, direction, surface.view);
+            farSide ? PathTraceTranslucencyAlbedo(surface) : PathTraceDiffuseAlbedo(surface),
+            surface.material.diffuseRoughness, surface.normal, lobeDirection, surface.view);
         value = diffuseValue + value;
     }
 
     if(PathTraceCoatWeight(surface) > 0.0f || PathTraceFuzzWeight(surface) > 0.0f)
     {
         PathTraceLayerTerms layers = PathTraceSurfaceLayers(surface);
-        float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
+        float3 layerFactor = farSide ? layers.uncoated + layers.throughCoat :
+            PathTraceBaseLayerFactor(surface, layers, direction);
         diffuseValue *= layerFactor;
         value *= layerFactor;
 
-        if(PathTraceFuzzWeight(surface) > 0.0f)
+        if(PathTraceFuzzWeight(surface) > 0.0f && !farSide)
         {
             value += PathTraceEvaluateFuzz(surface, direction);
         }
@@ -1497,6 +1690,28 @@ float PathTraceVisibleNormalPdf(PathTraceSurface surface, float3 direction)
 float PathTraceBroadPdf(PathTraceSurface surface, float3 direction)
 {
     float density = 0.0f;
+
+    // P-13: a translucent sheet's cosine part covers both sides, the far side (mirrored cosine) with probability
+    // PathTraceTranslucencySelection. The fuzz LTC stays on the near side.
+    if(PathTraceTranslucent(surface))
+    {
+        float transmission = PathTraceTranslucencySelection(surface);
+        float cosine = dot(surface.normal, direction);
+        float sideCosine = PathTraceDirectionBelowSurface(surface, direction) ? transmission * -cosine :
+            (1.0f - transmission) * max(cosine, 0.0f);
+        density = (1.0f - surface.fuzzSelection) * sideCosine * INV_PI;
+
+        if(surface.fuzzSelection > 0.0f && cosine > 0.0f)
+        {
+            float3 axisX;
+            float2 inverseLtc;
+            PathTraceFuzzTerms(surface, axisX, inverseLtc);
+            density += surface.fuzzSelection * OpenPBRFuzzDistributionFromTerms(surface.normal, axisX, inverseLtc,
+                direction);
+        }
+
+        return density;
+    }
 
     if(surface.fuzzSelection < 1.0f)
     {
@@ -1588,7 +1803,21 @@ float3 PathTraceSampleBroadDirection(PathTraceSurface surface, float selection, 
         return OpenPBRSampleFuzzFromTerms(surface.normal, axisX, inverseLtc, random);
     }
 
-    return PathTraceSampleCosine(surface, random);
+    float3 direction = PathTraceSampleCosine(surface, random);
+
+    // P-13: the far side of a translucent sheet, by the rest of the selection variable.
+    if(PathTraceTranslucent(surface))
+    {
+        float cosineSelection = surface.fuzzSelection < 1.0f ?
+            saturate((selection - surface.fuzzSelection) / (1.0f - surface.fuzzSelection)) : 0.0f;
+
+        if(cosineSelection < PathTraceTranslucencySelection(surface))
+        {
+            direction -= 2.0f * dot(surface.normal, direction) * surface.normal;
+        }
+    }
+
+    return direction;
 }
 
 // random.x selects the strategy (and, rescaled, the lobe within it); random.yz drive the chosen lobe. Also returns, for
@@ -1638,7 +1867,7 @@ PathTraceBSDFSample PathTraceSampleBSDFLobes(PathTraceSurface surface, float3 ra
         result.direction = PathTraceSampleBroadDirection(surface, selection, random.yz);
     }
 
-    if(!PathTraceDirectionAboveSurface(surface, result.direction))
+    if(!PathTraceDirectionOnSurface(surface, result.direction))
     {
         // A zero-valued event: the density still counts it, so no renormalization is applied.
         return result;
@@ -1653,7 +1882,7 @@ PathTraceBSDFSample PathTraceSampleBSDFLobes(PathTraceSurface surface, float3 ra
 
     float3 diffuseValue;
     float3 value = PathTraceEvaluateBSDFLobes(surface, result.direction, diffuseValue);
-    result.weight = value * dot(surface.normal, result.direction) / result.pdf;
+    result.weight = value * PathTraceSurfaceCosine(surface, result.direction) / result.pdf;
     result.valid = all(isfinite(result.weight));
     diffuseShare = select(value > 0.0f, saturate(diffuseValue / max(value, 1.0e-30f)), 0.0f);
     return result;
