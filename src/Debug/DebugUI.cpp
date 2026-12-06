@@ -1319,6 +1319,18 @@ RenderingDiagnostics DebugUI::GetRenderingDiagnostics() const
     sharc.resetRequest = m_sharcResetRequest;
     sharc.nvidiaCacheFeedback = m_sharcNvidiaFeedback;
     sharc.nvidiaCapacityLog2 = SharcNvidiaCapacities[m_sharcNvidiaCapacity];
+    diagnostics.forwardMirror = m_forwardMirror;
+    diagnostics.forwardDiffuseRay = m_forwardDiffuseRay;
+    diagnostics.forwardRefraction = m_forwardRefraction;
+    diagnostics.forwardStableCache = m_forwardStableCache;
+    diagnostics.forwardSmoothedRefraction = m_forwardSmoothedRefraction;
+    diagnostics.forwardSmoothedDiffuse = m_forwardSmoothedDiffuse;
+    diagnostics.forwardMirrorCacheLighting = m_forwardMirrorCacheLighting;
+    diagnostics.forwardMirrorCacheBounce = m_forwardMirrorCacheBounce;
+    diagnostics.forwardThickRefraction = m_forwardThickRefraction;
+    diagnostics.forwardFrostedDiffuseRay = m_forwardFrostedDiffuseRay;
+    diagnostics.forwardMultipleCopies = m_forwardMultipleCopies;
+    diagnostics.forwardMirrorAllTileLights = m_forwardMirrorAllTileLights;
 
     ApplyReferenceOverrides(m_renderingOverrides, diagnostics);
 
@@ -1643,6 +1655,13 @@ void DebugUI::DrawPathTraceReferenceSettings()
     if(isPathTracing)
     {
         ImGui::Indent();
+        // P-03: path-traced glass samples its reflection at least a quarter of the time (sharper reflections in motion).
+        ImGui::Checkbox("Path-traced glass: reflection floor", &m_restirPtGlassReflectionFloor);
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On: the reflection on path-traced glass is traced at least 1 frame in 4 (less smear).\n"
+                "Off: chosen by Fresnel only (about 1 frame in 25 on clear glass).");
+        }
         // M5.6 O0: range-aware light candidates from the shared ReGIR cells (more than 64 local lights).
         ImGui::Checkbox("ReGIR light candidates", &m_restirPtRegir);
         // M5.6 O0.1: ReSTIR PT's ReGIR grid (16 cells: 64 m across at 4 m cells; 32: 128 m).
@@ -1902,6 +1921,94 @@ void DebugUI::DrawPathTraceReferenceSettings()
         }
 
         DrawSharcSettings();
+
+        // Glass feature switches (live, not saved; for isolating glass noise).
+        ImGui::SeparatorText("Transparency");
+        OverrideCheckbox("Path-traced transparency (P-03)", GetEffectiveRenderingSettings().pathTracing.pathTracedTransparency,
+            m_renderingOverrides.pathTracedTransparency, RenderingOverrideField::pathTracedTransparency);
+        ImGui::Checkbox("Glass mirror ray", &m_forwardMirror);
+        ImGui::SameLine();
+        ImGui::Checkbox("Glass diffuse ray", &m_forwardDiffuseRay);
+        ImGui::SameLine();
+        ImGui::Checkbox("Glass refraction", &m_forwardRefraction);
+        ImGui::Checkbox("Glass: stable cache read", &m_forwardStableCache);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Glass reflections and the glass diffuse ray read a slow running mean of the radiance cache (32 frames)\n"
+                "instead of its fast resolved value, which flickers as blobs because nothing denoises the glass layer.");
+        }
+
+        ImGui::Checkbox("Glass refraction: all thick glass", &m_forwardThickRefraction);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Every thick glass object (bottles, jars) refracts the screen behind it, not only materials with\n"
+                "\"Screen refraction\" on. Off (default): they blend over the denoised frame like thin glass; the refraction\n"
+                "copy is taken before denoising, so it speckles.");
+        }
+
+        ImGui::Checkbox("Glass diffuse ray: frosted glass", &m_forwardFrostedDiffuseRay);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Frosted and translucent glass (doors, lamp lenses) trace the glass diffuse ray too. Off (default):\n"
+                "they take the environment's light instead (the ray sparkled on them).");
+        }
+
+        ImGui::Checkbox("Glass refraction: up to 4 copies", &m_forwardMultipleCopies);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Refracting glass may take up to 4 copies of the screen a frame, so frosted glass shows other glass drawn\n"
+                "between it and the first copy. Off (default, Josh 2026-12-06): one copy, as Unreal and Unity HDRP take; glass drawn\n"
+                "after it is missing behind refracting glass (about 0.3 ms less on NeonCity).");
+        }
+
+        ImGui::Checkbox("Glass mirror: all tile Lights", &m_forwardMirrorAllTileLights);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Glass reflection hits are lit by every Light of their screen tile. Off (default, Josh 2026-12-06): only\n"
+                "the tile's strongest few Lights (the list is ordered by an importance estimate), so dim far Lights drop out of\n"
+                "reflections.");
+        }
+
+        ImGui::Checkbox("Glass refraction: smoothed background", &m_forwardSmoothedRefraction);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Thick and frosted glass refract a running mean of the scene behind them (reprojected, 16 frames) instead\n"
+                "of the path tracer's raw one-sample image. Only refraction reads it; the frame Ray Reconstruction denoises\n"
+                "stays raw. Off (default): the raw image. It mattered for thick glass, which no longer refracts by default; on\n"
+                "frosted glass the blur hides most of the noise (about 0.4 ms).");
+        }
+
+        ImGui::Checkbox("Glass diffuse: smoothed", &m_forwardSmoothedDiffuse);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("The glass diffuse ray's light is a running mean per pixel over up to 12 frames (it follows camera and\n"
+                "object motion and restarts where the glass at a pixel changes). Off: one ray's light per frame.");
+        }
+
+        ImGui::Checkbox("Glass mirror: cache lighting", &m_forwardMirrorCacheLighting);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("What the glass mirror ray hits is lit from the radiance cache (stable read), like the diffuse ray's\n"
+                "hits, instead of the nearby Lights' list (unshadowed) plus a bounce, which switches to the cache from pixel to\n"
+                "pixel where the hit is hidden on screen. Noisier than the default (Josh 20:21Z).");
+        }
+
+        ImGui::Checkbox("Glass mirror: cache bounce (old)", &m_forwardMirrorCacheBounce);
+
+        if (ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("The old mirror hit lighting: the nearby Lights plus a bounce ray read from the radiance cache, and the\n"
+                "cache where the hit is hidden on screen. Off (default): the Lights and sun with an environment fill, no cache\n"
+                "(calmer and about 2 ms cheaper in NeonCity; a little darker).");
+        }
     }
 
     if (preparing || transitionFailed)

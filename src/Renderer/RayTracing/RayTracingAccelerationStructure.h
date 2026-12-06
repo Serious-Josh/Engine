@@ -87,6 +87,10 @@ struct RayTracingInstanceDescription
     // one (RayTracingSceneResources::Update), so their candidates run the alpha test; NONE otherwise.
     std::uint8_t flags = 0;
 
+    // F4 Cutout shadows (decision N4): every slot material is forward and at least one has shadow mode Cutout, so only shadow
+    // rays (SHADOW_RAY_MASK) may meet the instance: the TLAS gives a visible one mask 0x04 (InstanceMaskFor).
+    bool shadowRaysOnly = false;
+
     std::size_t bottomLevelIndex = 0;
 
     // M5: a masked instance's BLAS with opacity micromaps (RayTracingSceneResources' OMM entries), used instead of the

@@ -154,6 +154,10 @@ struct PathTracingRenderingSettings
 
     bool sharc = false;
 
+    // P-03 (Josh, 2026-12-05): glass materials with "Path-traced transmission" are traced by the path tracer (Path Tracing and
+    // Reference) instead of drawn by the forward layer. Off per project; serialized as rendering.pathTracing.transparency.pathTraced.
+    bool pathTracedTransparency = false;
+
     // M5.1: serialized as rendering.pathTracing.estimator ("restirDI" | "restirPTEnhanced"); older files keep ReSTIRDI.
     ProjectPathTraceEstimator estimator = ProjectPathTraceEstimator::ReSTIRDI;
 

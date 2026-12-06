@@ -146,6 +146,8 @@ bool SharcCache::EnsureResources(ID3D12Device* device, ShaderLibrary& shaderLibr
             AccumulationStride, L"NVIDIA SHARC accumulation") &&
         CreateStructuredBuffer(device, descriptorHeap, resources.resolved, entries * ResolvedStride, ResolvedStride,
             L"NVIDIA SHARC resolved") &&
+        CreateStructuredBuffer(device, descriptorHeap, resources.stable, entries * StableStride, StableStride,
+            L"NVIDIA SHARC stable (glass)") &&
         resources.statistics.InitializeGPUWritable(device, 4 * StatisticWords) &&
         resources.statistics.CreateRawUAV(device, descriptorHeap);
 
@@ -209,7 +211,7 @@ void SharcCache::ReleaseRetired(std::uint64_t completedFence)
             };
             const RetiredResources& retired = m_retired[index];
             Log::Info("SHARC hang trace: released " + std::to_string(bytes(retired.resources.hashEntries) +
-                bytes(retired.resources.accumulation) + bytes(retired.resources.resolved) +
+                bytes(retired.resources.accumulation) + bytes(retired.resources.resolved) + bytes(retired.resources.stable) +
                 bytes(retired.resources.statistics)) + " bytes of a set retired behind fence " +
                 std::to_string(retired.lastUseFence) + " (completed fence " + std::to_string(completedFence) + ").");
 #endif
@@ -314,6 +316,8 @@ SharcCache::Constants SharcCache::MakeConstants() const
     constants.hashEntriesIndex = m_resources->hashEntries.GetUAVDescriptorIndex();
     constants.accumulationIndex = m_resources->accumulation.GetUAVDescriptorIndex();
     constants.resolvedIndex = m_resources->resolved.GetUAVDescriptorIndex();
+    constants.stableIndex = m_resources->stable.GetUAVDescriptorIndex();
+    constants.stableFrames = StableFrames;
     constants.capacity = 1u << m_settings.capacityLog2;
     constants.sceneScale = m_settings.sceneScale;
     constants.radianceScale = m_settings.radianceScale;
@@ -336,7 +340,7 @@ bool SharcCache::RecordFrameBegin(ID3D12GraphicsCommandList* commandList, Upload
 
     Resources& resources = *m_resources;
 
-    for(Buffer* buffer : {&resources.hashEntries, &resources.accumulation, &resources.resolved, &resources.statistics})
+    for(Buffer* buffer : {&resources.hashEntries, &resources.accumulation, &resources.resolved, &resources.stable, &resources.statistics})
     {
         buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
@@ -399,9 +403,10 @@ void SharcCache::RecordUAVBarrier(ID3D12GraphicsCommandList* commandList)
         return;
     }
 
-    D3D12_RESOURCE_BARRIER barriers[4]{};
+    D3D12_RESOURCE_BARRIER barriers[5]{};
     ID3D12Resource* resources[] = {m_resources->hashEntries.GetResource(), m_resources->accumulation.GetResource(),
-        m_resources->resolved.GetResource(), m_resources->statistics.GetResource()};
+        m_resources->resolved.GetResource(), m_resources->stable.GetResource(), m_resources->statistics.GetResource()};
+    static_assert(std::size(barriers) == std::size(resources));
 
     for(size_t index = 0; index < std::size(barriers); ++index)
     {
@@ -520,6 +525,7 @@ void SharcCache::ReleaseResources(Resources& resources)
     resources.hashEntries.Shutdown();
     resources.accumulation.Shutdown();
     resources.resolved.Shutdown();
+    resources.stable.Shutdown();
     resources.statistics.Shutdown();
 }
 

@@ -156,6 +156,13 @@ class ShaderCompiler
     // IEEE: no reassociation or contraction), so a shift evaluates exactly what capture cached. Since optimization A1 this
     // applies only with ENGINE_RESTIR_PT_STRICT_FP=1 (default relaxed). Every other shader keeps its arguments.
     static bool UsesStrictFloatingPoint(const std::filesystem::path& shaderPath);
+    // P-03: the project's path-traced transparency (RenderingConfiguration::pathTracedTransparencyRequested). The path
+    // tracer's libraries compile with PATH_TRACE_TRANSMISSION when it was on at their first compile of the run; the value is
+    // latched then, so a change takes effect on the next start. PathTracedTransparencyEffective: the latched value, or the
+    // requested one before the first such compile.
+    static void RequestPathTracedTransparency(bool enabled);
+    static bool UsesPathTracedTransparency(const std::filesystem::path& shaderPath);
+    static bool PathTracedTransparencyEffective();
     // M5.6 B3a: ReSTIRPT/ shaders compile with RESTIR_PT_UNFUSED_BSDF (pre-B3a evaluation) unless ENGINE_RESTIR_PT_FUSED_BSDF=1.
     static bool UsesUnfusedBsdf(const std::filesystem::path& shaderPath);
     // Audit T1-c: ReSTIRPT/ shaders compile their diagnostic counters only for ENGINE_RESTIR_PT_COUNTERS=1 or

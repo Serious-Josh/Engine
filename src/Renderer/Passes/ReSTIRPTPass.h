@@ -61,6 +61,9 @@ struct ReSTIRPTSettings
     // leaving x_k takes the inverse footprint with the BSDF density toward the light (the default, Option B, skips it).
     bool footprintCriteria = true;
     bool neeInverseProxy = false;
+    // P-03 glass reflection smear: x1 takes path-traced glass's reflection at least a quarter of the time
+    // (RESTIR_PT_FLAG_GLASS_REFLECTION_FLOOR).
+    bool glassReflectionFloor = false;
     // M5.6 O0 (ENGINE_RESTIR_PT_REGIR=0 or the Editor's "ReGIR light candidates" turns it off; ENGINE_REGIR=0 disables
     // ReGIR for both estimators): above ReGIRSettings::localLightThreshold local lights, the table-light NEE candidates
     // come from the shared ReGIR cells (Renderer::PrepareReGIRFrame) instead of the global light tiles. Proposal only:
@@ -334,6 +337,7 @@ struct ReSTIRPTPreparedPipelines
     ComputePipeline initialReGIRTier;
     ComputePipeline lightTiles;
     ComputePipeline regirLights;
+    ComputePipeline meshLightCdf;
     // Whether the kernels are the SHARC twins (ShaderVariantTable.inl, the SHARC radiance cache at x3 compiled in), set by
     // the caller before preparing from NVIDIA SHARC's capability; a set prepared for the other choice is not adopted.
     bool sharc = false;
@@ -530,6 +534,12 @@ class ReSTIRPTPass
         return m_lightTiles;
     }
 
+    // Emissive mesh lights: the CDF build (MeshLightBuffer::RecordCdf; one constant buffer).
+    const ComputePipeline& GetMeshLightCdfPipeline() const
+    {
+        return m_meshLightCdfPipeline;
+    }
+
     unsigned int GetWidth() const
     {
         return m_width;
@@ -549,6 +559,7 @@ class ReSTIRPTPass
 
     ComputePipeline m_initialPipeline;
     ComputePipeline m_lightTilePipeline;
+    ComputePipeline m_meshLightCdfPipeline;
     Buffer m_lightTiles;
     // M5.6 O0: the ReGIR light map (ReGIRLightCapacity x 8 bytes, then O0.2's table-indexed p_1, 4 bytes each; raw UAV +
     // SRV, rebuilt on frames that use ReGIR).

@@ -15,11 +15,18 @@ namespace CookedSurface
     // M-14 (decision C4): a cooked texture, all its variants together, holds at most 256 MiB (was 128 MiB). This is the
     // texture loader's budget; the archive itself has no entry cap.
     inline constexpr size_t MaterialLimit = 1024 * 1024, TextureLimit = 256 * 1024 * 1024;
-    // A material's texture slots: base colour, normal, roughness, metallic, ARM, AO, height, and (masked materials) the
-    // opacity texture (MaterialOpacityTexture). A cooked material stores the opacity slot's dependency only when the
-    // material has one, so materials cooked before it still decode.
-    inline constexpr size_t TextureSlotCount = 8;
+    // A material's texture slots: base colour, normal, roughness, metallic, ARM, AO, height, (masked materials) the
+    // opacity texture (MaterialOpacityTexture) and (forward transparency F0) the emission texture. A cooked material
+    // stores an optional slot's dependency (opacity, emission) only when the material has one, so materials cooked
+    // before them still decode and keep their bytes.
+    inline constexpr size_t TextureSlotCount = 9;
     inline constexpr size_t OpacityTextureSlot = 7;
+    inline constexpr size_t EmissionTextureSlot = 8;
+
+    inline constexpr bool OptionalTextureSlot(size_t slot)
+    {
+        return slot == OpacityTextureSlot || slot == EmissionTextureSlot;
+    }
     struct Dependency { std::uint64_t generation; EngineAssetPak::Digest sha256; bool operator==(const Dependency&) const = default; };
     struct Material
     {

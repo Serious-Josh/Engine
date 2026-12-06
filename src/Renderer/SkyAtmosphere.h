@@ -227,6 +227,11 @@ public:
     // betweenParts, when given, is called after the volume (true) and after the composite (false), for timing.
     // compositeViewProjection (S-17 fog before upscaling): the camera the depth was rasterized with (jittered, render extent),
     // for the composite's pixel-to-world mapping; the volume keeps the unjittered viewProjection. Null: viewProjection.
+    // Forward transparency F1: the aerial-perspective volume's SRV (valid for the frame after RecordAerialPerspective built it).
+    unsigned int GetAerialVolumeIndex() const
+    {
+        return m_aerialVolume.GetDescriptorIndex();
+    }
     bool RecordAerialPerspective(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
         double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts = {},

@@ -655,7 +655,8 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
         if(!attach(data.armTexture, ProjectTextureInterpretation::LinearData, material.armTexture) ||
            !attach(data.aoTexture, ProjectTextureInterpretation::ScalarData, material.aoTexture) ||
            !attach(data.heightTexture, ProjectTextureInterpretation::ScalarData, material.heightTexture) ||
-           !attach(MaterialOpacityTexture(data), ProjectTextureInterpretation::Opacity, material.opacityTexture))
+           !attach(MaterialOpacityTexture(data), ProjectTextureInterpretation::Opacity, material.opacityTexture) ||
+           !attach(data.emissionTexture, ProjectTextureInterpretation::SRGBColor, material.emissionTexture))
         {
             return nullptr;
         }
@@ -795,11 +796,12 @@ bool FileSceneAssetCatalog::Initialize(
     description.renderTargets.formats[4] =
         GBuffer::IdentityFormat;
 
+    // MaterialConstants: the vertex shader reads the material's UV transform through them too (Triangle.hlsl VSMain).
     description.rootParameters.push_back({
         RootParameterType::Constants,
         0,
         11,
-        D3D12_SHADER_VISIBILITY_PIXEL
+        D3D12_SHADER_VISIBILITY_ALL
     });
 
     description.rootParameters.push_back({
@@ -1510,6 +1512,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
         {
             MaterialAssetSerializer::Serialize(data);
             SavedRevisionJob job{expected, data, sourceIdentity, &renderer};
+            static_assert(std::tuple_size_v<decltype(job.slots)> == CookedSurface::TextureSlotCount);
             job.slots.fill(-1);
             const auto references = CookedSurface::References(data);
 
@@ -1652,7 +1655,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
         }
 
         Texture* slots[CookedSurface::TextureSlotCount] = {&m_whiteTexture, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr};
+            nullptr, nullptr};
 
         for(size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
         {
@@ -1700,6 +1703,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             candidate.aoTexture = slots[5];
             candidate.heightTexture = slots[6];
             candidate.opacityTexture = slots[CookedSurface::OpacityTextureSlot];
+            candidate.emissionTexture = slots[CookedSurface::EmissionTextureSlot];
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate, baseline, job.data});
         }
@@ -1713,7 +1717,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
                 [material](const Candidate& entry) { return entry.target == material; });
             const auto& value = found == candidates.end() ? *material : found->value;
             Texture* textures[] = {value.texture, value.normalTexture, value.roughnessTexture, value.metallicTexture,
-                value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture};
+                value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture, value.emissionTexture};
 
             for(auto* texture : textures)
             {
@@ -1833,6 +1837,19 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
             candidate.opacityMode = target->opacityMode;
             candidate.twoSided = target->twoSided;
             candidate.airSolid = target->airSolid;
+            // Forward transparency: the flags packed with the opacity mode, and whether the material is forward at all
+            // (transmission_weight crossing 0), stay live for the same reason.
+            candidate.thinWalled = target->thinWalled;
+            candidate.refractionModel = target->refractionModel;
+            candidate.screenRefraction = target->screenRefraction;
+            candidate.pathTracedTransmission = target->pathTracedTransmission;
+            candidate.shadowMode = target->shadowMode;
+            candidate.passOrder = target->passOrder;
+
+            if(candidate.IsForward() != target->IsForward())
+            {
+                candidate.transmissionWeight = target->transmissionWeight;
+            }
             // Texture pointers, pipeline and GPU index remain exactly those of the live material.
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate});

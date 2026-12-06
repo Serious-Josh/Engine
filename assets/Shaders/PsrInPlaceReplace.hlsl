@@ -37,6 +37,7 @@
 
 #include "PathTracePrimarySurface.hlsli"
 #include "PsrEligibility.hlsli"
+#include "SceneRayMask.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
 
@@ -268,6 +269,12 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
+
+    // The material's texture coordinate transform (MaterialUV), as PathTraceClosestHit applies it.
+    if(instance.materialIndex < materialCount)
+    {
+        uv = MaterialUV(materials[instance.materialIndex], uv);
+    }
 
     // Tangent-space normal mapping, identical to the RTGI/G-buffer convention.
     if(instance.materialIndex < materialCount && instance.tangentOffset != 0xFFFFFFFFu &&
@@ -578,7 +585,7 @@ PixelOutput PSMain(VertexOutput input)
     ray.TMin = 0.0f;
     ray.TMax = PSR_REFLECTED_RAY_MAXIMUM_DISTANCE;
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
@@ -622,7 +629,7 @@ PixelOutput PSMain(VertexOutput input)
         ray.Origin = PathTraceOffsetRayOrigin(chainHit, replacement.geometricNormal);
         ray.Direction = chainSample.direction;
         RayQuery<RAY_FLAG_NONE> terminalQuery;
-        terminalQuery.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+        terminalQuery.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
         MATERIAL_ALPHA_TEST_PROCEED(terminalQuery, instanceDataIndex, materialBufferIndex)
 

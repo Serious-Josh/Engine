@@ -232,8 +232,11 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
         input.tangent.w * modelOrientation
     );
 
-    output.uv =
-        input.uv;
+    // The material's texture coordinate transform (MaterialUV), applied per vertex: every pixel shader here (the G-buffer
+    // variants with parallax and the alpha test, and the emission pass) samples, differentiates and marches in the
+    // transformed UV space. The identity passes the mesh UV through unchanged, so the pixel shaders are as before.
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    output.uv = MaterialUV(materials[materialIndex], input.uv);
 
     return output;
 }
@@ -396,7 +399,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
                     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
 
                     if(SurfaceDetailLeavesSilhouette(instances[rasterInstance], rasterPrimitiveBase + primitiveID,
-                        detail.uv))
+                        detail.uv, material.uvTransform))
                     {
                         discard;
                     }
@@ -685,4 +688,77 @@ PSParallaxOutput PSMainParallaxMaskedTwoSided(VSOutput input, uint primitiveID :
     PSParallaxOutput output;
     output.targets = ResolveGBuffer(input, primitiveID, true, true, true, isFrontFace, output.depth);
     return output;
+}
+
+// Forward transparency F0 (decision N2): the emissive pass (Renderer::RecordEmissionPass). After the G-buffer pass, every
+// emissive submesh the G-buffer drew is drawn again with this pixel shader into the R11G11B10 emission target, against
+// the G-buffer depth (LESS_EQUAL, no depth writes, no other state). A pixel keeps the emission only where the G-buffer
+// shows this triangle: with an exact TLAS mapping its identity must match (exact under parallax depth, silhouettes and
+// the alpha test); a draw without one relies on the depth test and repeats the alpha test. The emission is read at the
+// flat (unparallaxed) UV.
+cbuffer EmissionConstants : register(b3)
+{
+    // The G-buffer identity target's SRV.
+    uint gBufferIdentityIndex;
+    // GPU value per nit (the reference exposure's render scale): materials author emission in nits.
+    float emissionScale;
+}
+
+float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+{
+    float2 uvDx = ddx(input.uv);
+    float2 uvDy = ddy(input.uv);
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    GPUMaterial material = materials[materialIndex];
+
+    if(rasterInstance != 0xFFFFFFFFu)
+    {
+        Texture2D<uint2> identityTexture = ResourceDescriptorHeap[gBufferIdentityIndex];
+        uint2 identity = identityTexture.Load(int3(int2(input.position.xy), 0));
+        identity.x = PsrIdentityInstance(identity.x);
+
+        if(any(identity != uint2(rasterInstance + 1u, rasterPrimitiveBase + primitiveID)))
+        {
+            discard;
+        }
+    }
+    else if((material.opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_MASKED)
+    {
+        // ResolveGBuffer's alpha test at the flat UV.
+        SurfaceDetailResult detail;
+        detail.uv = input.uv;
+        detail.height = 0.0f;
+        detail.viewCosine = 0.0f;
+        detail.fade = 0.0f;
+        detail.displaced = false;
+        detail.explicitGradients = false;
+        detail.uvDx = uvDx;
+        detail.uvDy = uvDy;
+        float opacity = material.geometryOpacity;
+        float cutoff = material.opacityCutoff;
+
+        if(material.opacityTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> opacityTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.opacityTextureIndex)];
+            opacity *= SurfaceDetailSample(opacityTexture, sampler0, detail, textureMipBias).r;
+            cutoff = MaskedFarCutoff(opacityTexture, detail, uvDx, uvDy, input.position.xy, material.opacityCutoff);
+        }
+
+        if(opacity < cutoff)
+        {
+            discard;
+        }
+    }
+
+    float3 emission = material.emission;
+
+    if(material.emissionTextureIndex != 0xFFFFFFFFu)
+    {
+        // The derivatives come from before the discards; the DLSS mip bias as the G-buffer's samples use it.
+        Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
+        float gradientScale = exp2(textureMipBias);
+        emission *= emissionTexture.SampleGrad(sampler0, input.uv, uvDx * gradientScale, uvDy * gradientScale).rgb;
+    }
+
+    return float4(max(emission, 0.0f) * emissionScale, 1.0f);
 }

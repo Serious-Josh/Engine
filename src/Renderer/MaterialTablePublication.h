@@ -31,10 +31,20 @@ struct MaterialTablePublication
     // kernels (the relief's own shadow at the raster primary, ReSTIRPTPass::SetMaterialTier).
     bool parallax = false;
 
+    // Forward transparency F0: whether a desired material emits (GpuMaterialLobeFlags::Emission), so the renderer
+    // creates and records the emission target and pass. Without one, frames record nothing new.
+    bool emissive = false;
+
     static bool UsesParallax(const std::vector<GPUMaterial>& materials)
     {
         return std::any_of(materials.begin(), materials.end(),
             [](const GPUMaterial& material) { return SurfaceDetailUsesParallax(material); });
+    }
+
+    static bool UsesEmission(const std::vector<GPUMaterial>& materials)
+    {
+        return std::any_of(materials.begin(), materials.end(),
+            [](const GPUMaterial& material) { return GpuMaterialEmits(material); });
     }
 
     static bool UsesLayeredLobes(const std::vector<GPUMaterial>& materials)
@@ -58,14 +68,18 @@ struct MaterialTablePublication
         constexpr unsigned int knownLobeFlags = GpuMaterialLobeFlags::Coat | GpuMaterialLobeFlags::Fuzz |
             GpuMaterialLobeFlags::ThinFilm | GpuMaterialLobeFlags::Anisotropy |
             GpuMaterialLobeFlags::CoatFollowsBaseNormal | GpuMaterialLobeFlags::PathTracedAO |
-            GpuMaterialLobeFlags::ParallaxSilhouette;
+            GpuMaterialLobeFlags::ParallaxSilhouette | GpuMaterialLobeFlags::Emission;
 
         constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
-            GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid;
+            GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid |
+            GpuMaterialOpacityFlags::ThinWalled | GpuMaterialOpacityFlags::ShadowCutout |
+            GpuMaterialOpacityFlags::AfterUpscaling | GpuMaterialOpacityFlags::Forward |
+            GpuMaterialOpacityFlags::UvTransform | GpuMaterialOpacityFlags::RefractionSphere |
+            GpuMaterialOpacityFlags::ScreenRefraction | GpuMaterialOpacityFlags::PathTraced;
 
         if((material.lobeFlags & ~knownLobeFlags) != 0u || material.preferARM > 1 || material.surfaceDetailMode > 2 ||
            (material.opacityFlags & ~knownOpacityFlags) != 0u ||
-           (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) > static_cast<unsigned int>(MaterialOpacityMode::Masked) ||
+           (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) > static_cast<unsigned int>(MaterialOpacityMode::Additive) ||
            !std::isfinite(material.opacityCutoff) || !std::isfinite(material.geometryOpacity))
         {
             return false;
@@ -77,7 +91,8 @@ struct MaterialTablePublication
             material.coatRoughness, material.coatIor, material.coatDarkening, material.coatF0,
             material.coatInternalReflection, material.fuzzWeight, material.fuzzRoughness, material.thinFilmWeight,
             material.thinFilmThickness, material.thinFilmIor, material.aoDiffuse, material.aoSpecularWeight,
-            material.diffuseOcclusion};
+            material.diffuseOcclusion, material.transmissionDepth, material.transmissionWeight, material.uvTransform[0],
+            material.uvTransform[1], material.uvTransform[2], material.uvTransform[3]};
 
         for(float value : scalars)
         {
@@ -90,7 +105,8 @@ struct MaterialTablePublication
         for(size_t index = 0; index < 3; ++index)
         {
             if(!std::isfinite(material.baseColor[index]) || !std::isfinite(material.specularColor[index]) ||
-               !std::isfinite(material.coatColor[index]) || !std::isfinite(material.fuzzColor[index]))
+               !std::isfinite(material.coatColor[index]) || !std::isfinite(material.fuzzColor[index]) ||
+               !std::isfinite(material.transmissionColor[index]) || !std::isfinite(material.emission[index]))
             {
                 return false;
             }
@@ -123,7 +139,7 @@ struct MaterialTablePublication
                    old.roughnessTextureIndex != next.roughnessTextureIndex || old.metallicTextureIndex != next.metallicTextureIndex ||
                    old.armTextureIndex != next.armTextureIndex || old.aoTextureIndex != next.aoTextureIndex ||
                    old.heightTextureIndex != next.heightTextureIndex || old.opacityTextureIndex != next.opacityTextureIndex ||
-                   old.opacityFlags != next.opacityFlags)
+                   old.opacityFlags != next.opacityFlags || old.emissionTextureIndex != next.emissionTextureIndex)
                 {
                     return false;
                 }
@@ -139,6 +155,7 @@ struct MaterialTablePublication
         desired.swap(copy);
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
+        emissive = UsesEmission(desired);
         ++revision;
         return true;
     }
@@ -161,6 +178,7 @@ struct MaterialTablePublication
         desired.swap(copy);
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
+        emissive = UsesEmission(desired);
         ++revision;
         return true;
     }

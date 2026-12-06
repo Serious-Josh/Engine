@@ -558,6 +558,7 @@ add_library(EngineCore OBJECT
     src/Renderer/EditorColliderOverlay.cpp
     src/Renderer/FrameLighting.cpp
     src/Renderer/SceneLightBuffer.cpp
+    src/Renderer/MeshLights.cpp
     src/Renderer/LightSampling/LightSamplingData.cpp
     src/Renderer/LightSampling/LightSamplingBuffer.cpp
     src/Renderer/LightSampling/ReGIRPresampling.cpp
@@ -565,6 +566,7 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/EditorVoxelPass.cpp
     src/Renderer/Passes/EditorAirPass.cpp
     src/Renderer/Passes/EditorMistPass.cpp
+    src/Renderer/Passes/ForwardTransparencyPass.cpp
     src/Renderer/VoxelResidencyResources.cpp
     src/Renderer/AirField.cpp
     src/Renderer/AirPressure.cpp

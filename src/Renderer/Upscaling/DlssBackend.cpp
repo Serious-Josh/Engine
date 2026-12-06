@@ -1400,6 +1400,19 @@ bool DlssBackend::EvaluateRayReconstruction(ID3D12GraphicsCommandList* commandLi
     parameters.InMVScaleX = 1.0f;
     parameters.InMVScaleY = 1.0f;
     parameters.InFrameTimeDeltaInMsec = evaluation.frameTimeDeltaMilliseconds;
+    // Forward transparency F2: the helper sets the transparency overlay's three parameters on every evaluation (null without it).
+    parameters.pInTransparencyLayer = evaluation.transparencyLayer;
+    parameters.pInTransparencyLayerOpacity = evaluation.transparencyLayer ? evaluation.transparencyLayerOpacity : nullptr;
+    parameters.pInTransparencyLayerMvecs = evaluation.transparencyLayer ? evaluation.transparencyLayerMotionVectors : nullptr;
+    // Forward transparency F1: the helper has no field for the guide; the slot's parameter map keeps values between
+    // evaluations, so the first frame without transparents after one with them clears it (frames that never had one never
+    // touch the map).
+    if(evaluation.colorBeforeTransparency || rayReconstructionColorBeforeTransparencySet)
+    {
+        NVSDK_NGX_Parameter_SetD3d12Resource(static_cast<NVSDK_NGX_Parameter*>(slot.parameters),
+            NVSDK_NGX_Parameter_DLSSD_ColorBeforeTransparency, evaluation.colorBeforeTransparency);
+        rayReconstructionColorBeforeTransparencySet = evaluation.colorBeforeTransparency != nullptr;
+    }
 
     const NgxCommandListScope ngxCommandList(commandList);
     const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(commandList,

@@ -10,6 +10,8 @@
 
 // Physical sky S5B: table lights through the clouds' moon shadow (SceneLights.hlsli; SceneLightMoonCloudShadow is defined below).
 #define SCENE_LIGHTS_MOON_CLOUD_SHADOW 1
+// Emissive mesh lights: table lights of type SCENE_LIGHT_MESH are sampled here (PathTraceSampleMeshLight, defined below).
+#define PATH_TRACE_MESH_LIGHTS 1
 #include "PathTraceBSDF.hlsli"
 #include "PathTraceLights.hlsli"
 #include "SkyFrame.hlsli"
@@ -27,6 +29,7 @@ static bool g_pathTracePrimaryPreviousFrame = false;
 #include "PathTracePrimarySurface.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
 // POM B2: the relief's own shadow on rays that leave a parallax occlusion mapping pixel's raster primary (the shell
 // march).
@@ -75,6 +78,10 @@ struct PATH_TRACE_RAY_PAYLOAD PathTracePayload
 struct PATH_TRACE_RAY_PAYLOAD PathTraceVisibilityPayload
 {
     uint visible PATH_TRACE_PAYLOAD_ACCESS(write(caller, miss) : read(caller));
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: the opted-in glass the ray crossed (PathTraceVisibilityAnyHit).
+    float3 tint PATH_TRACE_PAYLOAD_ACCESS(write(caller, anyhit) : read(caller, anyhit));
+#endif
 };
 
 
@@ -158,7 +165,14 @@ cbuffer PathTraceConstants : register(b0)
     // ReSTIR GI for the hybrid (step 1, former padding): the raw UAV of the per-pixel GI samples (four 12-byte planes, as
     // the split direct radiance), or 0xFFFFFFFF.
     uint hybridGiSampleIndex;
-    uint2 indirectLuminanceClampPadding;
+    // Forward transparency F0 (former padding): GPU value per nit of material emission (the reference exposure's render
+    // scale) when the published material table has an emissive material (PathTraceHitEmission reads hit materials only
+    // then), 0 otherwise.
+    float sceneEmissionScale;
+    // Emissive mesh lights (former padding): the frame's mesh light count (high 16 bits) and the descriptor index of their
+    // buffer (low 16 bits; MeshLightBuffer), 0 on frames without them (every frame but hybrid path-traced ones). The mesh
+    // lights follow the scene's Lights in the light table, so the path tracer reads count + scene lights (sceneLightCount).
+    uint pathTraceMeshLights;
 };
 
 // The raster primary's material AO from the G-buffer (PathTracePrimarySurface.hlsli); 1 without a motion target.
@@ -175,10 +189,52 @@ float PathTracePrimaryOcclusion(uint2 pixel)
 
 cbuffer SceneLightConstants : register(b1)
 {
-    uint sceneLightCount;
+    // The scene's Lights (every consumer's count); the path tracer's table continues with this frame's mesh lights.
+    uint sceneLightTableCount;
     uint sceneLightBufferIndex;
     uint2 sceneLightPadding;
 };
+
+// Emissive mesh lights: the path tracer's light count (the scene's Lights, then the mesh lights), read by every table-light
+// loop, light list check and RTXDI bridge below.
+#define sceneLightCount (sceneLightTableCount + (pathTraceMeshLights >> 16u))
+
+uint PathTraceMeshLightCount()
+{
+    return pathTraceMeshLights >> 16u;
+}
+
+bool PathTraceMeshLightsActive()
+{
+    return PathTraceMeshLightCount() != 0u;
+}
+
+// The mesh light buffer header's tuning (MeshLights.h): x the range scale (metres per sqrt(nit)), y the MIS reference area
+// (square metres). Read only while mesh lights are active.
+float2 PathTraceMeshLightTuning()
+{
+    ByteAddressBuffer meshLights = ResourceDescriptorHeap[pathTraceMeshLights & 0xFFFFu];
+    return asfloat(meshLights.Load2(4u));
+}
+
+// A light sample as the shading vertex `surface` uses it: a mesh light's point carries its MIS weight against BSDF-sampled
+// hits, w = p / (p + q) (PathTraceLights.hlsli), in its radiance; every other sample is unchanged. Every caller that shades,
+// ranks or stores a table-light sample applies it once, right after sampling.
+PathTraceLightSample PathTraceWeightMeshLightSample(PathTraceSurface surface, PathTraceLightSample lightSample)
+{
+    if(lightSample.valid && lightSample.misDensity > 0.0f && !g_meshLightCandidate)
+    {
+        const float bsdfPdf = max(PathTracePdf(surface, lightSample.direction), 0.0f);
+        lightSample.radiance *= lightSample.misDensity / (lightSample.misDensity + bsdfPdf);
+    }
+
+    return lightSample;
+}
+
+PathTraceLightSample PathTraceSampleTableLightFor(PathTraceSurface surface, GPULight light, float3 position)
+{
+    return PathTraceWeightMeshLightSample(surface, PathTraceSampleTableLight(light, position));
+}
 
 #ifdef PATH_TRACE_SAMPLED_NEE
 // M4.2A experimental sampled indirect NEE: compiled only into the M42A twin libraries (ENGINE_SAMPLED_NEE=1); production
@@ -511,14 +567,16 @@ void PathTraceCountReferenceRay(uint category)
 // RT perf round 9 (small-prop culling, diagnostic; ShaderCompiler define RTPERF_SMALL_PROP_DISTANCE from
 // ENGINE_RTPERF_SMALL_PROP_DISTANCE=<metres>, with ENGINE_RTPERF_SMALL_PROP_RADIUS on the CPU): ReSTIR PT rays leaving a
 // point farther than the distance from the camera skip instances with mask 0x01 (small props,
-// TopLevelAccelerationStructure.cpp InstanceMaskFor). Every other ray, and every mode without the define, traces with 0xFF.
+// TopLevelAccelerationStructure.cpp InstanceMaskFor). Every other ray, and every mode without the define, traces with
+// SCENE_RAY_MASK (forward transparency F0: every bit but the forward instances' 0x04).
 uint PathTraceRayMask(float3 origin)
 {
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(RTPERF_SMALL_PROP_DISTANCE)
     const float3 offset = origin - cameraPosition;
-    return dot(offset, offset) > RTPERF_SMALL_PROP_DISTANCE * RTPERF_SMALL_PROP_DISTANCE ? 0xFEu : 0xFFu;
+    return dot(offset, offset) > RTPERF_SMALL_PROP_DISTANCE * RTPERF_SMALL_PROP_DISTANCE ? SCENE_RAY_MASK & ~0x01u :
+        SCENE_RAY_MASK;
 #else
-    return 0xFFu;
+    return SCENE_RAY_MASK;
 #endif
 }
 
@@ -530,6 +588,50 @@ uint PathTraceRayMask(float3 origin)
 #define PATH_TRACE_OMM_RAY_FLAGS 0x400u
 #else
 #define PATH_TRACE_OMM_RAY_FLAGS 0u
+#endif
+
+#if defined(PATH_TRACE_TRANSMISSION)
+// P-03 tinted shadows (P03_DESIGN.md §3.4): the straight-through transmittance of the opted-in glass a shadow ray crossed, set
+// by PathTraceVisible (1 without glass). Callers multiply their light by it. Refraction is ignored (no caustics); each face
+// passes (1 - F0) and the tint: thin-walled glass its slab sum and the full tint per face, thick glass the tint's square
+// root per face, so a crossing (two faces) passes transmission_color, as an object about transmission_depth thick would.
+static float3 g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
+
+// Whether the candidate is opted-in glass, and its face transmittance.
+bool PathTraceGlassShadowTint(uint instanceID, uint primitiveIndex, out float3 tint)
+{
+    tint = float3(1.0f, 1.0f, 1.0f);
+    StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
+    const uint materialIndex = ResolveHitMaterial(instances[instanceID], primitiveIndex);
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+
+    if(materialIndex >= materialCount)
+    {
+        return false;
+    }
+
+    const uint flags = materials[materialIndex].opacityFlags;
+
+    if((flags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD)) !=
+        (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD))
+    {
+        return false;
+    }
+
+    const GPUMaterial material = materials[materialIndex];
+    const float ior = max(material.ior, 1.0001f);
+    const float f0 = (ior - 1.0f) * (ior - 1.0f) / ((ior + 1.0f) * (ior + 1.0f));
+    const bool thin = (flags & GPU_MATERIAL_OPACITY_THIN_WALLED) != 0u;
+    const float3 color = saturate(material.transmissionColor);
+    const float3 face = thin ? color * (1.0f - f0) / (1.0f + f0) : sqrt(color) * (1.0f - f0);
+    const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic));
+    const float coverage = saturate(material.geometryOpacity);
+    tint = (1.0f - coverage) + coverage * transmissionWeight * face;
+    return true;
+}
 #endif
 
 bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction, float distance, inout uint rayCount)
@@ -546,18 +648,52 @@ bool PathTraceVisible(float3 position, float3 geometricNormal, float3 direction,
     (defined(PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY))
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     PathTraceCountReferenceRay(2u);
-    query.TraceRayInline(scene, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, PathTraceRayMask(ray.Origin), ray);
-    MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
+    // F4 Cutout shadows: shadow rays also meet the Cutout transparents' instances (0x04).
+    query.TraceRayInline(scene, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, PathTraceRayMask(ray.Origin) | 0x04u, ray);
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: opted-in glass tints instead of blocking (its micromaps are off, so every glass candidate reaches this loop).
+    g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
+
+    while(query.Proceed())
+    {
+        if(query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            continue;
+        }
+
+        float3 glassTint;
+
+        if(PathTraceGlassShadowTint(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), glassTint))
+        {
+            g_pathTraceShadowTint *= glassTint;
+            continue;
+        }
+
+        if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
+            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), true))
+        {
+            query.CommitNonOpaqueTriangleHit();
+        }
+    }
+#else
+    MATERIAL_ALPHA_TEST_PROCEED_SHADOW(query, instanceDataIndex, materialBufferIndex)
+#endif
     ++rayCount;
     return query.CommittedStatus() == COMMITTED_NOTHING;
 #else
     PathTraceVisibilityPayload payload;
     payload.visible = 0u;
+#if defined(PATH_TRACE_TRANSMISSION)
+    payload.tint = float3(1.0f, 1.0f, 1.0f);
+#endif
     PathTraceCountReferenceRay(2u);
     // Hit-group contribution 1: PathTraceVisibilityHitGroup, whose any-hit takes this payload type.
-    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | PATH_TRACE_OMM_RAY_FLAGS, 0xFF,
+    TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | PATH_TRACE_OMM_RAY_FLAGS, SHADOW_RAY_MASK,
         1, 1, PATH_TRACE_MISS_VISIBILITY, ray, payload);
     ++rayCount;
+#if defined(PATH_TRACE_TRANSMISSION)
+    g_pathTraceShadowTint = payload.tint;
+#endif
     return payload.visible != 0u;
 #endif
 }
@@ -658,6 +794,57 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     }
 
     return PathTraceFinalizeSurface(surface);
+}
+
+// Forward transparency F0 (decision N2): the radiance a traced hit's material emits toward the ray (MaterialEmission at
+// the hit's UV, level 0, nits scaled by sceneEmissionScale), or 0 on frames whose material table has no emissive material. Emissive
+// surfaces are not sampled as lights, so a path that hits one adds its emission with weight 1 (no MIS). Emission is
+// two-sided, like the path tracer's surfaces.
+float3 PathTraceHitEmission(PathTracePayload payload)
+{
+    if(sceneEmissionScale <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+
+    if(payload.materialIndex >= materialCount || !all(isfinite(payload.uv)))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    return max(MaterialEmission(materials[payload.materialIndex], materialSampler, payload.uv, 0.0f), 0.0f) *
+        sceneEmissionScale;
+}
+
+// Emissive mesh lights: the MIS weight of an emissive hit found by a BSDF-sampled ray (direction, from a vertex whose light
+// sampling took the frame's mesh lights) against light sampling of the same point, w = q / (q + p) with q that vertex's
+// PathTracePdf for the ray (bsdfPdf). 1 where light sampling cannot take the point: frames without mesh lights, a delta or
+// zero-density continuation (bsdfPdf 0) and hits beyond the material's emission range. Callers pass lightSampled = false for
+// a vertex whose light sampling did not run.
+float PathTraceMeshLightHitWeight(PathTracePayload payload, float3 direction, float bsdfPdf, bool lightSampled)
+{
+    if(!lightSampled || !PathTraceMeshLightsActive() || !(bsdfPdf > 0.0f) || !isfinite(bsdfPdf))
+    {
+        return 1.0f;
+    }
+
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    const float2 tuning = PathTraceMeshLightTuning();
+    const float range = PathTraceMeshLightRange(materials[payload.materialIndex].emission, tuning.x);
+
+    if(!(payload.hitDistance < range))
+    {
+        return 1.0f;
+    }
+
+    const float lightDensity = PathTraceMeshLightMisDensity(payload.hitDistance * payload.hitDistance,
+        abs(dot(payload.geometricNormal, direction)), tuning.y);
+    return bsdfPdf / (bsdfPdf + lightDensity);
 }
 
 // -----------------------------------------------------------------------------
@@ -824,8 +1011,13 @@ float3 PathTraceShadeLightSampleLobes(PathTraceSurface surface, float3 position,
         return float3(0.0f, 0.0f, 0.0f);
     }
 
+#if defined(PATH_TRACE_TRANSMISSION)
+    diffuseRadiance = diffuseValue * cosine * lightSample.radiance * weight * g_pathTraceShadowTint;
+    return value * weight * g_pathTraceShadowTint;
+#else
     diffuseRadiance = diffuseValue * cosine * lightSample.radiance * weight;
     return value * weight;
+#endif
 }
 
 float3 PathTraceShadeLightSample(PathTraceSurface surface, float3 position, PathTraceLightSample lightSample,
@@ -891,7 +1083,7 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
     for(uint directional = 0u; directional < sampling.directionalCount; ++directional)
     {
         const uint lightIndex = LightSamplingDirectionalLight(sampling, directional);
-        PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex, lightIndex),
+        PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex, lightIndex),
             position);
         radiance += PathTraceShadeLightSampleLobes(surface, position, lightSample, rayCount, sampleDiffuse);
         diffuseRadiance += sampleDiffuse;
@@ -948,11 +1140,22 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
                     const uint light = member < nominal ?
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
-                    const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
-                        light), position);
-                    const float cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
-                        PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
-                        0.0f;
+                    const GPULight scanLight = SceneLightLoad(sceneLightBufferIndex, light);
+                    float cheap;
+
+                    // A mesh light's full evaluation below samples a new point, so its cheap weight cannot depend on one:
+                    // the point-free proposal (positive wherever any of its points may contribute).
+                    if(scanLight.type == SCENE_LIGHT_MESH)
+                    {
+                        cheap = PathTraceMeshLightCheap(scanLight, position, surface.normal);
+                    }
+                    else
+                    {
+                        const PathTraceLightSample lightSample = PathTraceSampleTableLight(scanLight, position);
+                        cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
+                            PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
+                            0.0f;
+                    }
 
                     if(cheap > 0.0f && isfinite(cheap))
                     {
@@ -988,7 +1191,7 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
 
                 if(WaveActiveAnyTrue(queued == 2u || (listDone && queued != 0u)) && queued != 0u)
                 {
-                    const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+                    const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex,
                         queueFrontLight), position);
                     float3 diffuseValue;
                     const float3 value = PathTraceUnshadowedLightSampleLobes(surface, lightSample, diffuseValue);
@@ -1024,7 +1227,7 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
                 const uint light = draw < nominal ?
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + draw) * 4u) :
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (draw - nominal) * 16u + 12u);
-                const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+                const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex,
                     light), position);
                 float3 diffuseValue;
                 const float3 value = PathTraceUnshadowedLightSampleLobes(surface, lightSample, diffuseValue);
@@ -1066,7 +1269,7 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
             continue;
         }
 
-        const PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex,
+        const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex,
             candidate.light), position);
         float3 diffuseValue;
         const float3 value = PathTraceUnshadowedLightSampleLobes(surface, lightSample, diffuseValue);
@@ -1093,7 +1296,11 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
     if(weightSum > 0.0f && isfinite(weightSum) &&
         PathTraceVisible(position, surface.geometricNormal, selected.direction, selected.distance, rayCount))
     {
+#if defined(PATH_TRACE_TRANSMISSION)
+        const float3 scale = weightSum / selectedTarget * g_pathTraceShadowTint;
+#else
         const float scale = weightSum / selectedTarget;
+#endif
 
         // M4.2B: with the exempt or separate clamp policy the vertex loop clamps this estimate apart from the rest.
         if(PathTraceSampledNeeClampPolicy() == PATH_TRACE_SAMPLED_NEE_CLAMP_JOINT)
@@ -1146,7 +1353,7 @@ float3 PathTraceDirectLightingLobes(PathTraceSurface surface, float3 position, i
 
     for(uint lightIndex = 0u; lightIndex < lightCount; ++lightIndex)
     {
-        PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex, lightIndex), position);
+        PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex, lightIndex), position);
         radiance += PathTraceShadeLightSampleLobes(surface, position, lightSample, rayCount, sampleDiffuse);
         diffuseRadiance += sampleDiffuse;
     }
@@ -1208,7 +1415,7 @@ float3 PathTraceSharcNvTrainingDirectLighting(PathTraceSurface surface, float3 p
 
     for(uint lightIndex = 0u; lightIndex < lightCount; ++lightIndex)
     {
-        PathTraceLightSample lightSample = PathTraceSampleTableLight(SceneLightLoad(sceneLightBufferIndex, lightIndex), position);
+        PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, SceneLightLoad(sceneLightBufferIndex, lightIndex), position);
         float weight = lightSample.valid ? PathTraceLuminance(lightSample.radiance) : 0.0f;
 
         if(!(weight > 0.0f) || !isfinite(weight))
@@ -1347,9 +1554,9 @@ uint PathTracePrimaryTangent(uint2 pixel, float3 origin, float3 position, uint m
     payload.hitDistance = -1.0f;
     payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
 #if defined(PATH_TRACE_DIRECT_COMPUTE)
-    PathTraceTraceRadianceInline(ray, 0xFF, payload);
+    PathTraceTraceRadianceInline(ray, SCENE_RAY_MASK, payload);
 #else
-    TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
+    TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
 #endif
 
     if(payload.hitDistance < 0.0f || payload.materialIndex != materialIndex)
@@ -1420,6 +1627,9 @@ static bool g_rtxdiInitialRayKnown;
 static float3 g_rtxdiInitialRayDirection;
 static float g_rtxdiInitialRayDistance;
 static bool g_rtxdiInitialRayVisible;
+#if defined(PATH_TRACE_TRANSMISSION)
+static float3 g_rtxdiInitialRayTint;
+#endif
 // PT.2A diagnostics: initial-visibility rays of this path sample.
 static uint g_rtxdiInitialRays;
 
@@ -1599,6 +1809,9 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     bridgeSurface.surface.geometricNormal = geometricNormal;
     bridgeSurface.surface.normalDotView = normalDotView;
     bridgeSurface.surface.baseColor = gBuffer.material.rgb;
+#if defined(PATH_TRACE_TRANSMISSION)
+    bridgeSurface.surface.baseColor *= PathTraceGlassDiffuseScale(materials[uint(storedIndex)]);
+#endif
     bridgeSurface.surface.material.lobeFlags = materials[uint(storedIndex)].lobeFlags;
     bridgeSurface.surface.material.roughness = saturate(gBuffer.material.w);
     bridgeSurface.surface.material.metallic = saturate(gBuffer.geometricNormal.w);
@@ -1713,6 +1926,9 @@ bool RtxdiBridgeInitialVisible(RAB_Surface bridgeSurface, RAB_LightSample lightS
 
     ++g_rtxdiInitialRays;
     g_rtxdiInitialRayVisible = RtxdiBridgeVisible(bridgeSurface, lightSample);
+#if defined(PATH_TRACE_TRANSMISSION)
+    g_rtxdiInitialRayTint = g_pathTraceShadowTint;
+#endif
     g_rtxdiInitialRayDirection = lightSample.sample.direction;
     g_rtxdiInitialRayDistance = lightSample.sample.distance;
     g_rtxdiInitialRayKnown = true;
@@ -1769,7 +1985,9 @@ RWStructuredBuffer<RTXDI_PackedGIReservoir> RtxdiGIReservoirs()
 #define RTXDI_HYBRID_GI_SPATIAL_RADIUS 32.0f
 #endif
 #ifndef RTXDI_HYBRID_GI_BOILING
-#define RTXDI_HYBRID_GI_BOILING 0.2f
+// Distant-tower noise fix (Josh, 2026-12-05): 0.5 (was 0.2) suppresses the rare very bright GI samples that reuse spread
+// into slow blotches under RR (NeonCity tower p99 2.75 -> 0.98, about 5% less GI light; build/ptdistant/review).
+#define RTXDI_HYBRID_GI_BOILING 0.5f
 #endif
 #ifndef RTXDI_HYBRID_GI_PERMUTATION
 #define RTXDI_HYBRID_GI_PERMUTATION 1
@@ -1950,6 +2168,9 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
         reuseHistory ? rtxdiBufferIndices.shadingInputBufferIndex : PathTraceRtxdiScratchReservoirArray());
     RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
 #else
+    // Mesh light candidates are ranked by their cheap value (g_meshLightCandidate); the reservoir's sample (light and uv)
+    // is evaluated again in full below, and in split stage 3 by RtxdiBridgeReservoirSample.
+    g_meshLightCandidate = true;
     RTXDI_DIReservoir reservoir = RtxdiBridgeSampleInitialReservoir(bridgeSurface, g_rtxdiPixel, g_rtxdiSampleSeed,
         RtxdiBridgeInitialSamplingParameters(rtxdiLocalLightSamples, rtxdiInfiniteLightSamples, rtxdiInitialVisibility,
             rtxdiEnvironmentSamples, rtxdiBrdfSamples), rtxdiLightBuffer, selectedSample);
@@ -1958,6 +2179,7 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
 
 #if PATH_TRACE_RTXDI_STAGE == 1
     // Split stage 1: the initial reservoir only.
+    g_meshLightCandidate = false;
     RTXDI_StoreDIReservoir(reservoir, rtxdiReservoirBuffer, g_rtxdiPixel, PathTraceRtxdiScratchReservoirArray());
     g_rtxdiStage1Reuse = rtxdiHistoryValid != 0u && g_rtxdiStoreReservoir;
     return float3(0.0f, 0.0f, 0.0f);
@@ -1988,6 +2210,14 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
             rtxdiReservoirBuffer, rtxdiSpatioTemporal, temporalSamplePixel, selectedSample);
         rayCount += g_rtxdiReuseRays;
         RtxdiCountDiagnostic(RTXDI_DIAGNOSTIC_REUSE_RAYS, g_rtxdiReuseRays);
+    }
+
+    // Reuse ranks with the same cheap mesh light values as initial sampling; the selected sample is shaded in full.
+    g_meshLightCandidate = false;
+
+    if(selectedSample.sample.valid && selectedSample.sample.misDensity > 0.0f)
+    {
+        RtxdiBridgeReservoirSample(reservoir, bridgeSurface, selectedSample);
     }
 #endif
 
@@ -2033,8 +2263,15 @@ float3 PathTraceRtxdiDirectLighting(PathTraceSurface surface, float3 position, i
                 finalRays = 1u;
             }
 
+#if defined(PATH_TRACE_TRANSMISSION)
+            // P-03: the tint of the ray that decided visibility (the remembered initial ray's, or the final ray's).
+            const float3 shadowTint = finalRaysReused != 0u ? g_rtxdiInitialRayTint : g_pathTraceShadowTint;
+            contribution = visible ? unshadowed * weight * shadowTint : float3(0.0f, 0.0f, 0.0f);
+            diffuseContribution = visible ? unshadowedDiffuse * weight * shadowTint : float3(0.0f, 0.0f, 0.0f);
+#else
             contribution = visible ? unshadowed * weight : float3(0.0f, 0.0f, 0.0f);
             diffuseContribution = visible ? unshadowedDiffuse * weight : float3(0.0f, 0.0f, 0.0f);
+#endif
         }
     }
 
@@ -2277,6 +2514,212 @@ PathTraceExtraction PathTraceEmptyExtraction()
 #define PATH_TRACE_SHARC_NV_CLAMPS true
 #endif
 
+#if defined(PATH_TRACE_TRANSMISSION)
+// -----------------------------------------------------------------------------
+// P-03 (build/transparency/P03_DESIGN.md §3.2-3.3): opted-in glass (GPU_MATERIAL_OPACITY_PATH_TRACED) as a dielectric
+// interface (phase 4: rough above PATH_TRACE_GLASS_SMOOTH_ROUGHNESS). A hit on it is not a path vertex: the event picks reflection or transmission by exact Fresnel and the path
+// continues from the interface, up to PATH_TRACE_GLASS_EVENT_LIMIT interfaces. Coverage below 1 passes straight through,
+// and transmission_weight below 1 leaves the rest to the opaque base (shaded as a vertex).
+// -----------------------------------------------------------------------------
+static const uint PATH_TRACE_GLASS_NONE = 0u;     // Not glass, or the opaque base was chosen: shade the hit as a vertex.
+static const uint PATH_TRACE_GLASS_CONTINUE = 1u; // The ray was replaced by the event's continuation.
+static const uint PATH_TRACE_GLASS_STOP = 2u;     // The interface limit was reached.
+static const uint PATH_TRACE_GLASS_EVENT_LIMIT = 12u;
+
+// P-03 phase 4b: path-traced glass's specular_roughness times its ARM or roughness texture at uv (as the G-buffer resolves it).
+float PathTraceGlassRoughness(GPUMaterial material, float2 uv)
+{
+    float roughness = material.roughness;
+
+    if(material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u)
+    {
+        Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
+        roughness *= armTexture.SampleLevel(materialSampler, uv, 0.0f).g;
+    }
+    else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
+    {
+        Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
+        roughness *= roughnessTexture.SampleLevel(materialSampler, uv, 0.0f).r;
+    }
+
+    return saturate(roughness);
+}
+
+// P-03 phase 4: a GGX visible normal for a ray arriving along `incident` at a surface whose normal `normal` faces it, alpha
+// the GGX roughness (Heitz 2018; the spherical-cap form of Dupuy and Benyoub 2023). Rough glass reflects and refracts about
+// it, weighted by Smith G1 of the outgoing direction (the VNDF estimator's weight, Fresnel picking the event).
+float3 PathTraceGlassMicrofacetNormal(float3 normal, float3 incident, float alpha, float2 random)
+{
+    float3 tangent;
+    float3 bitangent;
+    PathTraceBuildFrame(normal, tangent, bitangent);
+    const float3 view = -incident;
+    const float3 local = float3(dot(view, tangent), dot(view, bitangent), max(dot(view, normal), 1.0e-6f));
+    const float3 stretched = normalize(float3(alpha * local.xy, local.z));
+    const float phi = 6.28318530718f * random.x;
+    const float z = (1.0f - random.y) * (1.0f + stretched.z) - stretched.z;
+    const float sinTheta = sqrt(saturate(1.0f - z * z));
+    const float3 halfway = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + stretched;
+    const float3 micro = normalize(float3(alpha * halfway.xy, max(halfway.z, 1.0e-6f)));
+    return normalize(micro.x * tangent + micro.y * bitangent + micro.z * normal);
+}
+
+uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout float3 throughput, inout PathTraceRandom random,
+    inout uint glassEvents, out bool reflected)
+{
+    reflected = false;
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+
+    if(payload.materialIndex >= materialCount)
+    {
+        return PATH_TRACE_GLASS_NONE;
+    }
+
+    const uint flags = materials[payload.materialIndex].opacityFlags;
+
+    if((flags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD)) !=
+        (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD))
+    {
+        return PATH_TRACE_GLASS_NONE;
+    }
+
+    const GPUMaterial material = materials[payload.materialIndex];
+    const bool thin = (flags & GPU_MATERIAL_OPACITY_THIN_WALLED) != 0u;
+    // The geometric normal is oriented like the interpolated normals (outward), so the side tells entering from leaving.
+    const bool entering = dot(payload.geometricNormal, ray.Direction) < 0.0f;
+    const float3 faceNormal = entering ? payload.geometricNormal : -payload.geometricNormal; // Towards the arriving ray.
+    const float3 position = ray.Origin + ray.Direction * payload.hitDistance;
+    const float3 tint = saturate(material.transmissionColor);
+    const bool volumetric = !thin && material.transmissionDepth > 0.0f;
+
+    // Beer-Lambert over the segment just travelled inside thick glass (transmission_color after transmission_depth cm).
+    if(volumetric && !entering)
+    {
+        const float3 extinction = -log(max(tint, 1.0e-4f)) / (material.transmissionDepth * 0.01f);
+        throughput *= exp(-extinction * payload.hitDistance);
+    }
+
+    if(glassEvents >= PATH_TRACE_GLASS_EVENT_LIMIT)
+    {
+        return PATH_TRACE_GLASS_STOP;
+    }
+
+    // Coverage (geometry_opacity): the uncovered share passes straight on, untouched.
+    const float coverage = saturate(material.geometryOpacity);
+    float selection = PathTraceNextFloat(random);
+    float3 direction;
+    float3 originNormal;
+
+    if(selection >= coverage)
+    {
+        direction = ray.Direction;
+        originNormal = -faceNormal;
+    }
+    else
+    {
+        // OpenPBR's dielectric base: transmission_weight of it transmits (metals none); the rest is the opaque base.
+        selection /= max(coverage, 1.0e-6f);
+        const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic));
+
+        if(selection >= transmissionWeight)
+        {
+            return PATH_TRACE_GLASS_NONE;
+        }
+
+        float3 normal = payload.shadingNormal;
+        normal = dot(normal, faceNormal) < 0.0f ? -normal : normal;
+        // P-03 phase 4: rough glass's interface normal is a GGX visible normal (two more random numbers); smooth glass keeps
+        // the shading normal.
+        const float roughness = PathTraceGlassRoughness(material, payload.uv);
+        const bool rough = roughness >= PATH_TRACE_GLASS_SMOOTH_ROUGHNESS;
+        const float alpha = roughness * roughness;
+        const float3 macroNormal = normal;
+
+        if(rough)
+        {
+            const float2 microRandom = float2(PathTraceNextFloat(random), PathTraceNextFloat(random));
+            normal = PathTraceGlassMicrofacetNormal(macroNormal, ray.Direction, alpha, microRandom);
+        }
+
+        const float ior = max(material.ior, 1.0001f);
+        // Exact Fresnel for eta = n_transmitted / n_incident (1 under total internal reflection). Thin-walled glass sums the
+        // slab's two faces: R = 2F / (1 + F), T = (1 - F) / (1 + F).
+        const float cosine = saturate(dot(-ray.Direction, normal));
+        const float fresnel = OpenPBRDielectricFresnel(cosine, thin || entering ? ior : 1.0f / ior);
+        const float reflectance = thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel;
+
+        if(PathTraceNextFloat(random) < reflectance)
+        {
+            // The probability is the reflectance, so the weight is the specular tint.
+            reflected = true;
+            direction = reflect(ray.Direction, normal);
+
+            if(rough)
+            {
+                // Smith G1 of the outgoing direction; a reflection below the surface ends the path.
+                throughput *= dot(direction, faceNormal) > 0.0f ? PathTraceSmithG1(alpha, saturate(dot(direction, macroNormal))) :
+                    0.0f;
+            }
+
+            direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
+            originNormal = faceNormal;
+            throughput *= saturate(material.specularColor);
+        }
+        else
+        {
+            direction = ray.Direction;
+
+            if(!thin)
+            {
+                // HLSL refract takes n_incident / n_transmitted. A normal-mapped normal can disagree with the face: refract
+                // about the face then.
+                const float ratio = entering ? 1.0f / ior : ior;
+                direction = refract(ray.Direction, normal, ratio);
+
+                if(dot(direction, direction) < 1.0e-6f || dot(direction, faceNormal) >= 0.0f)
+                {
+                    direction = refract(ray.Direction, faceNormal, ratio);
+                }
+
+                direction = dot(direction, direction) < 1.0e-6f ? ray.Direction : normalize(direction);
+            }
+
+            if(rough)
+            {
+                if(thin)
+                {
+                    // Thin-walled: the microfacet's reflection mirrored through the face (both faces equally rough).
+                    const float3 mirrored = reflect(ray.Direction, normal);
+                    direction = mirrored - 2.0f * dot(mirrored, faceNormal) * faceNormal;
+                }
+
+                // Smith G1 of the outgoing direction; a transmission that leaves on the arriving side ends the path.
+                throughput *= dot(direction, faceNormal) < 0.0f ? PathTraceSmithG1(alpha, saturate(-dot(direction, macroNormal))) :
+                    0.0f;
+            }
+
+            originNormal = -faceNormal;
+
+            // A surface tint: thin glass at each pass, thick glass without depth on the way in.
+            if(thin || (!volumetric && entering))
+            {
+                throughput *= tint;
+            }
+        }
+    }
+
+    ++glassEvents;
+    ray.Origin = PathTraceOffsetRayOrigin(position, originNormal);
+    ray.Direction = direction;
+    ray.TMin = 0.0f;
+    ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+    return PATH_TRACE_GLASS_CONTINUE;
+}
+#endif
+
 float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex rasterFirstVertex,
     inout PathTraceRandom random, inout uint rayCount, bool extract, inout PathTraceExtraction extraction)
 {
@@ -2284,7 +2727,13 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
     float3 throughput = float3(1.0f, 1.0f, 1.0f);
     bool previousDelta = true;
     float previousPdf = 0.0f;
+    // Emissive mesh lights: whether the previous vertex's light sampling ran (and so took the mesh lights), which gives an
+    // emissive hit of its continuation its MIS weight (PathTraceMeshLightHitWeight).
+    bool previousLightSampled = false;
     PATH_TRACE_SHARC_NV(PathTraceSharcNvPath sharcNvPath = PathTraceSharcNvBegin(rasterFirstVertex));
+#if defined(PATH_TRACE_TRANSMISSION)
+    uint glassEvents = 0u;
+#endif
 #define PATH_TRACE_EXTRACTION_VERTEX 0u
 
     // vertex counts surface interactions. The ray traced after the last allowed vertex is still
@@ -2311,13 +2760,13 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
 #ifdef PATH_TRACE_SER
             // SER S5A: the same single call site, as a HitObject. The empty vertex-0 ray keeps mask 0 and is never
             // reordered (it misses without traversal, exactly as before); continuation rays reorder.
-            PathTraceTraceRadianceReordered(ray, gBufferVertex ? 0x00 : 0xFF, !gBufferVertex, payload);
+            PathTraceTraceRadianceReordered(ray, gBufferVertex ? 0x00 : SCENE_RAY_MASK, !gBufferVertex, payload);
 #elif defined(PATH_TRACE_DIRECT_COMPUTE)
             // R-48: SHARC training's compute kernel (SharcNv/...Compute.hlsl) traces the same ray inline. Mask 0 over the
             // empty vertex-0 interval commits nothing, exactly like the TraceRay miss.
-            PathTraceTraceRadianceInline(ray, gBufferVertex ? 0x00 : 0xFF, payload);
+            PathTraceTraceRadianceInline(ray, gBufferVertex ? 0x00 : SCENE_RAY_MASK, payload);
 #else
-            TraceRay(scene, RAY_FLAG_NONE, gBufferVertex ? 0x00 : 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
+            TraceRay(scene, RAY_FLAG_NONE, gBufferVertex ? 0x00 : SCENE_RAY_MASK, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
 #endif
 
             if(gBufferVertex)
@@ -2404,10 +2853,69 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                     break;
                 }
 
+                // Forward transparency F0: the hit's own emission, added like a miss's radiance (clamped as the ray
+                // leaving vertex - 1 is, extracted with the diffuse signal). SHARC training propagates it to the stored
+                // vertices only: a cached vertex's outgoing radiance excludes its own emission, which every reader adds
+                // at the hit itself.
+                {
+                    float3 emission = PathTraceHitEmission(payload);
+
+                    if(any(emission > 0.0f))
+                    {
+                        emission *= PathTraceMeshLightHitWeight(payload, ray.Direction, previousDelta ? 0.0f : previousPdf,
+                            previousLightSampled);
+
+                        if(PathTraceIndirectClampActive(vertex - 1u) && PATH_TRACE_SHARC_NV_CLAMPS)
+                        {
+                            emission *= PathTraceIndirectClampScale(throughput * emission);
+                        }
+
+                        radiance += throughput * emission;
+                        PATH_TRACE_SHARC_NV(PathTraceSharcNvEmission(sharcNvPath, emission));
+
+                        if(extract)
+                        {
+                            extraction.diffuse += extraction.diffuseThroughput * emission;
+                        }
+                    }
+                }
+
                 if(vertex == PATH_TRACE_LOOP_MAX_DEPTH)
                 {
                     break;
                 }
+
+#if defined(PATH_TRACE_TRANSMISSION)
+                // P-03: glass on a raster-primary path. Counted as a vertex here (vertex 0 is the G-buffer's); the hybrid's
+                // bounce kernel has its own (RestirPtPrimaryTransmission).
+                {
+                    bool glassReflected;
+                    const float3 throughputBefore = throughput;
+                    const uint glassEvent = PathTraceGlassEvent(payload, ray, throughput, random, glassEvents, glassReflected);
+
+                    if(glassEvent == PATH_TRACE_GLASS_STOP)
+                    {
+                        break;
+                    }
+
+                    if(glassEvent == PATH_TRACE_GLASS_CONTINUE)
+                    {
+                        previousDelta = previousDelta || glassReflected;
+
+                        if(extract)
+                        {
+                            extraction.diffuseThroughput *= throughput / max(throughputBefore, 1.0e-20f);
+                        }
+
+                        if(!all(isfinite(throughput)) || !any(throughput > 0.0f))
+                        {
+                            break;
+                        }
+
+                        continue;
+                    }
+                }
+#endif
 
                 {
                     position = ray.Origin + ray.Direction * payload.hitDistance;
@@ -2433,19 +2941,19 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             // still uses this one call site, as all lanes reach it.
             if(primary == PATH_TRACE_PRIMARY_CAMERA)
             {
-                PathTraceTraceRadianceReordered(ray, 0xFF, vertex > 0u, payload);
+                PathTraceTraceRadianceReordered(ray, SCENE_RAY_MASK, vertex > 0u, payload);
             }
             else
             {
-                TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
+                TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
             }
 #elif defined(PATH_TRACE_DIRECT_COMPUTE)
             // R-48: a compute build (SHARC training) has no TraceRay; training itself only runs the raster primary above.
             PathTraceCountReferenceRay(vertex == 0u ? 0u : 1u);
-            PathTraceTraceRadianceInline(ray, 0xFF, payload);
+            PathTraceTraceRadianceInline(ray, SCENE_RAY_MASK, payload);
 #else
             PathTraceCountReferenceRay(vertex == 0u ? 0u : 1u);
-            TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
+            TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, PATH_TRACE_MISS_RADIANCE, ray, payload);
 #endif
             ++rayCount;
 
@@ -2463,6 +2971,51 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                 break;
             }
 
+            // Forward transparency F0: the hit's own emission (the camera ray's unclamped, like its miss).
+            {
+                float3 emission = PathTraceHitEmission(payload);
+
+                if(any(emission > 0.0f))
+                {
+                    emission *= PathTraceMeshLightHitWeight(payload, ray.Direction, previousDelta ? 0.0f : previousPdf,
+                        previousLightSampled);
+
+                    if(vertex >= 1u && PathTraceIndirectClampActive(vertex - 1u))
+                    {
+                        emission *= PathTraceIndirectClampScale(throughput * emission);
+                    }
+
+                    radiance += throughput * emission;
+                }
+            }
+
+#if defined(PATH_TRACE_TRANSMISSION)
+            // P-03: a glass interface is not a path vertex (P03_DESIGN.md §3.3). Refraction keeps the last vertex's MIS state
+            // (its light samples pass the glass); reflection is a delta event.
+            {
+                bool glassReflected;
+                const uint glassEvent = PathTraceGlassEvent(payload, ray, throughput, random, glassEvents, glassReflected);
+
+                if(glassEvent == PATH_TRACE_GLASS_STOP)
+                {
+                    break;
+                }
+
+                if(glassEvent == PATH_TRACE_GLASS_CONTINUE)
+                {
+                    previousDelta = previousDelta || glassReflected;
+
+                    if(!all(isfinite(throughput)) || !any(throughput > 0.0f))
+                    {
+                        break;
+                    }
+
+                    --vertex; // Wraps at the camera vertex; the loop's increment restores it.
+                    continue;
+                }
+            }
+#endif
+
             if(vertex == maxPathDepth)
             {
                 break;
@@ -2477,6 +3030,8 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
         }
 
         bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
+        // Read by the next vertex's emissive hit (the split pass's vertex 0 is RTXDI's, which samples mesh lights too).
+        previousLightSampled = hasNonDeltaLobe && PATH_TRACE_SHARC_NV_SHADES(vertex);
 
         if(hasNonDeltaLobe && PATH_TRACE_SHARC_NV_SHADES(vertex))
         {
@@ -3169,7 +3724,8 @@ void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
                 RTXDI_GITemporalResamplingParameters temporal = (RTXDI_GITemporalResamplingParameters)0;
                 temporal.depthThreshold = 0.1f;
                 temporal.normalThreshold = 0.6f;
-                temporal.maxHistoryLength = 8u;
+                // Distant-tower noise fix (Josh, 2026-12-05): 4 (was 8); with boiling 0.5, fewer stale bright samples persist.
+                temporal.maxHistoryLength = 4u;
                 temporal.enableFallbackSampling = 1u;
                 temporal.biasCorrectionMode = RTXDI_HYBRID_GI_BIAS_CORRECTION;
                 temporal.maxReservoirAge = 30u;
@@ -3252,7 +3808,13 @@ void PathTraceRunHybridFireflyClamp(uint2 pixel, uint2 localIndex)
 
     if(active)
     {
-        active = PathTraceDecodeRasterFirstVertex(pixel).state > 0;
+        const PathTraceRasterFirstVertex firstVertex = PathTraceDecodeRasterFirstVertex(pixel);
+        active = firstVertex.state > 0;
+#if defined(PATH_TRACE_TRANSMISSION)
+        // P-03: what glass shows (the scene behind it, a delta path) is not bounce light: the trim would compare it with
+        // its neighbours' indirect light and darken it. Glass pixels are neither trimmed nor part of the group average.
+        active = active && !(PathTraceGlassTransmissionShare(firstVertex.surface.material) > 0.0f);
+#endif
     }
 
     if(active)
@@ -3351,6 +3913,10 @@ static const uint PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE = 8u;
 [numthreads(PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE, PATH_TRACE_DIRECT_COMPUTE_GROUP_SIZE, 1)]
 void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupThread : SV_GroupThreadID)
 {
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: the direct pass's radiance retrace (the PSR chain) passes opted-in glass, as before P-03.
+    g_pathTraceAdmitGlass = false;
+#endif
     g_pathTraceDirectComputePixel = thread.xy;
 #if PATH_TRACE_RTXDI_STAGE == 10
     PathTraceRunHybridFireflyClamp(g_pathTraceDirectComputePixel, groupThread.xy);
@@ -3427,6 +3993,176 @@ uint3 PathTraceTriangleIndices(RayTracingInstanceData instance, uint primitiveIn
     return indexBuffer.Load3(primitiveIndex * 3u * 4u);
 }
 
+// Emissive mesh lights: the record layout of MeshLightBuffer (MeshLights.h). A 16-byte header, then 64 bytes per mesh light:
+// the object-to-world rows (3 x float4, as the TLAS instance transform; read by the CDF pass only), then (instance =
+// RayTracingInstanceData index = slot, byte offset of its area CDF, triangle count, byte offset of its triangle data). The
+// CDF (RestirPtMeshLightCdf.hlsl, every frame the records change) is the inclusive running sum of the world-space areas of
+// the instance's triangles that emit (zero elsewhere); its last entry is the total. The guide table follows it, then the
+// triangles baked in world space (vertex 0, edge 1, edge 2, emission factor; 48 bytes each).
+static const uint PATH_TRACE_MESH_LIGHT_HEADER_BYTES = 16u;
+static const uint PATH_TRACE_MESH_LIGHT_RECORD_BYTES = 64u;
+static const uint PATH_TRACE_MESH_LIGHT_GUIDE_ENTRIES = 64u; // MeshLightBuffer::GuideEntries
+static const uint PATH_TRACE_MESH_LIGHT_TRIANGLE_BYTES = 48u;
+
+PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, float2 uv)
+{
+    PathTraceLightSample result = (PathTraceLightSample)0;
+    result.valid = false;
+    result.direction = float3(0.0f, 1.0f, 0.0f);
+    result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+
+    if(!PathTraceMeshLightsActive() || sceneEmissionScale <= 0.0f)
+    {
+        return result;
+    }
+
+    ByteAddressBuffer meshLights = ResourceDescriptorHeap[NonUniformResourceIndex(asuint(light.padding.z))];
+    const uint recordOffset = PATH_TRACE_MESH_LIGHT_HEADER_BYTES + asuint(light.cosOuterCone) *
+        PATH_TRACE_MESH_LIGHT_RECORD_BYTES;
+    const uint4 info = meshLights.Load4(recordOffset + 48u);
+    const uint instanceIndex = info.x;
+    const uint cdfOffset = info.y;
+    const uint triangleCount = info.z;
+    const uint triangleOffset = info.w;
+
+    if(triangleCount == 0u)
+    {
+        return result;
+    }
+
+    const float total = asfloat(meshLights.Load(cdfOffset + (triangleCount - 1u) * 4u));
+    const float2 tuning = asfloat(meshLights.Load2(4u));
+
+    if(!(total > 0.0f) || !isfinite(total))
+    {
+        return result;
+    }
+
+    // The first triangle whose running sum exceeds uv.x total (never one without area), searched between the guide
+    // table's entries around uv.x, then where uv.x falls inside it.
+    const float target = uv.x * total;
+    const uint guide = min(uint(uv.x * float(PATH_TRACE_MESH_LIGHT_GUIDE_ENTRIES)), PATH_TRACE_MESH_LIGHT_GUIDE_ENTRIES - 1u);
+    const uint2 bounds = meshLights.Load2(cdfOffset + triangleCount * 4u + guide * 4u);
+    uint low = bounds.x;
+    uint high = min(bounds.y, triangleCount - 1u);
+
+    [loop]
+    while(low < high)
+    {
+        const uint middle = (low + high) >> 1u;
+
+        if(asfloat(meshLights.Load(cdfOffset + middle * 4u)) > target)
+        {
+            high = middle;
+        }
+        else
+        {
+            low = middle + 1u;
+        }
+    }
+
+    const uint primitive = low;
+    const float lower = primitive > 0u ? asfloat(meshLights.Load(cdfOffset + (primitive - 1u) * 4u)) : 0.0f;
+    const float mass = asfloat(meshLights.Load(cdfOffset + primitive * 4u)) - lower;
+
+    if(!(mass > 0.0f))
+    {
+        return result;
+    }
+
+    // Uniform in the triangle: barycentrics (1 - s, s (1 - t), s t) with s = sqrt(remainder).
+    const float remainder = clamp((target - lower) / mass, 0.0f, 0.99999994f);
+    const float s = sqrt(remainder);
+    const float3 barycentrics = float3(1.0f - s, s * (1.0f - uv.y), s * uv.y);
+
+    const uint triangleAddress = triangleOffset + primitive * PATH_TRACE_MESH_LIGHT_TRIANGLE_BYTES;
+    const float4 triangle0 = asfloat(meshLights.Load4(triangleAddress));
+    const float4 triangle1 = asfloat(meshLights.Load4(triangleAddress + 16u));
+    const float4 triangle2 = asfloat(meshLights.Load4(triangleAddress + 32u));
+    const float3 position0 = triangle0.xyz;
+    const float3 edge1 = float3(triangle0.w, triangle1.xy);
+    const float3 edge2 = float3(triangle1.zw, triangle2.x);
+    const float3 emissionFactor = triangle2.yzw;
+    const float3 crossProduct = cross(edge1, edge2);
+    const float doubleArea = length(crossProduct);
+
+    if(!(doubleArea > 0.0f) || !isfinite(doubleArea))
+    {
+        return result;
+    }
+
+    const float3 normal = crossProduct / doubleArea;
+    const float3 emitterPoint = position0 + edge1 * barycentrics.y + edge2 * barycentrics.z;
+    const float3 toPoint = emitterPoint - position;
+    const float distanceSquared = dot(toPoint, toPoint);
+    const float distance = sqrt(distanceSquared);
+
+    // Only within the material's emission range (the BSDF side's weight is 1 beyond it).
+    if(!(distance > 0.0f) || !(distance < PathTraceMeshLightRange(emissionFactor, tuning.x)))
+    {
+        return result;
+    }
+
+    const float3 direction = toPoint / distance;
+    const float emitterCosine = abs(dot(normal, direction));
+
+    if(!(emitterCosine > 0.0f))
+    {
+        return result;
+    }
+
+    float3 emission;
+
+    if(g_meshLightCandidate)
+    {
+        // A RIS candidate (g_meshLightCandidate): the emission factor alone, positive wherever the textured emission is.
+        emission = emissionFactor * sceneEmissionScale;
+    }
+    else
+    {
+        // The full point: the triangle's material as hits read it.
+        StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
+        const RayTracingInstanceData instance = instances[instanceIndex];
+        const uint materialIndex = ResolveHitMaterial(instance, primitive);
+        StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+        uint materialCount;
+        uint materialStride;
+        materials.GetDimensions(materialCount, materialStride);
+
+        if(materialIndex >= materialCount)
+        {
+            return result;
+        }
+
+        // A masked material's cut-out points emit nothing (BSDF rays pass through them).
+        if(!MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, instanceIndex, primitive, barycentrics.yz, false))
+        {
+            return result;
+        }
+
+        const GPUMaterial material = materials[materialIndex];
+        ByteAddressBuffer vertexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBufferIndex)];
+        const uint3 indices = PathTraceTriangleIndices(instance, primitive);
+        float2 textureUV = PathTraceLoadUV(vertexBuffer, indices.x, instance) * barycentrics.x +
+            PathTraceLoadUV(vertexBuffer, indices.y, instance) * barycentrics.y +
+            PathTraceLoadUV(vertexBuffer, indices.z, instance) * barycentrics.z;
+        textureUV = MaterialUV(material, textureUV);
+        emission = max(MaterialEmission(material, materialSampler, textureUV, 0.0f), 0.0f) * sceneEmissionScale;
+    }
+
+    // The point's area density: the triangle's share of the CDF over its own area (doubleArea / 2).
+    const float areaDensity = (mass / total) * 2.0f / doubleArea;
+    result.radiance = emission * (emitterCosine / (distanceSquared * areaDensity));
+    result.direction = direction;
+    // Shadow rays stop just short of the emitter (PathTraceVisible shortens by a further 1e-4).
+    result.distance = distance * 0.999f;
+    result.pdf = 0.0f;
+    result.misDensity = PathTraceMeshLightMisDensity(distanceSquared, emitterCosine, tuning.y);
+    result.valid = any(result.radiance > 0.0f) && all(isfinite(result.radiance)) && result.misDensity > 0.0f &&
+        isfinite(result.misDensity);
+    return result;
+}
+
 [shader("closesthit")]
 void PathTraceClosestHit(inout PathTracePayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
@@ -3460,7 +4196,18 @@ void PathTraceAnyHit(inout PathTracePayload payload, BuiltInTriangleIntersection
 [shader("anyhit")]
 void PathTraceVisibilityAnyHit(inout PathTraceVisibilityPayload payload, BuiltInTriangleIntersectionAttributes attributes)
 {
-    MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
+#if defined(PATH_TRACE_TRANSMISSION)
+    {
+        float3 glassTint;
+
+        if(PathTraceGlassShadowTint(InstanceID(), PrimitiveIndex(), glassTint))
+        {
+            payload.tint *= glassTint;
+            IgnoreHit();
+        }
+    }
+#endif
+    MATERIAL_ALPHA_TEST_ANY_HIT_SHADOW(instanceDataIndex, materialBufferIndex, attributes)
 }
 
 #ifdef PATH_TRACE_DIRECT_COMPUTE

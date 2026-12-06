@@ -1,5 +1,6 @@
 #include "PrimarySurfaceLift.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 struct AOPayload
 {
@@ -151,7 +152,7 @@ void AORayGeneration()
     AOPayload payload;
     payload.visible = 0u; // A hit preserves zero because closest-hit is skipped.
     TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        0xFF, 0, 1, 0, ray, payload);
+        SCENE_RAY_MASK, 0, 1, 0, ray, payload);
 
     aoTexture[aoPixel] = float(payload.visible);
 }

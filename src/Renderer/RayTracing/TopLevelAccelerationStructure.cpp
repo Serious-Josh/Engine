@@ -45,6 +45,13 @@ namespace
 
     UINT InstanceMaskFor(const RayTracingInstanceDescription& source, const BottomLevelAccelerationStructure& bottomLevel)
     {
+        // F4 Cutout shadows: an instance of Cutout transparents is seen by shadow rays only (SceneRayMask.hlsli: every other
+        // ray traces SCENE_RAY_MASK, which leaves out 0x04).
+        if (source.shadowRaysOnly && source.mask != 0)
+        {
+            return 0x04u;
+        }
+
         const float limit = SmallPropRadius();
 
         if (source.mask != 0xFF || !(limit > 0.0f) || !(bottomLevel.GetBoundingRadius() > 0.0f))

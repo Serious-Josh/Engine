@@ -738,6 +738,11 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         ImGui::SeparatorText("Path tracing and denoising");
         ImGui::Checkbox("PT camera jitter (experimental)", &pathTracing.cameraJitter);
         SessionOverrideNote(debugUI, Field::cameraJitter);
+        ImGui::Checkbox("Path-traced transparency (experimental)", &pathTracing.pathTracedTransparency);
+        Tooltip("Glass materials with \"Path-traced transmission\" are traced by the path tracer (real refraction, tinted shadows)\n"
+            "instead of drawn over the image by the forward layer. Other glass, and every other lighting mode, keep the forward\n"
+            "layer. Off: no path-traced glass code is built or run.");
+        SessionOverrideNote(debugUI, Field::pathTracedTransparency);
         const char* denoisers[] = {"Off", "Engine", "NRD REBLUR (experimental)", "NRD RELAX (experimental)",
             "NRD Hybrid (experimental)", "DLSS Ray Reconstruction (experimental)"};
         DraftCombo("PT denoiser", pathTracing.denoiser, denoisers);

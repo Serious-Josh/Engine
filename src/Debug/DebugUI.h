@@ -193,6 +193,17 @@ class DebugUI
         return m_restirPtMirrorX1;
     }
 
+    // P-03: path-traced glass's reflection is sampled at least a quarter of the time (less smear on its reflections).
+    void SetRestirPtGlassReflectionFloor(bool floor)
+    {
+        m_restirPtGlassReflectionFloor = floor;
+    }
+
+    bool GetRestirPtGlassReflectionFloor() const
+    {
+        return m_restirPtGlassReflectionFloor;
+    }
+
     // M5.6 O0: ReSTIR PT's table-light candidates from the shared ReGIR cells (above 64 local lights).
     void SetRestirPtRegir(bool regir)
     {
@@ -639,6 +650,7 @@ class DebugUI
     // launch defaults.
     bool m_restirPtMirrorX1 = false;
     bool m_restirPtRegir = true;
+    bool m_restirPtGlassReflectionFloor = true;
     bool m_restirPtRegirWindow32 = true;
     int m_restirPtRegirSlots = 512;
     bool m_restirPtRegirCone = true;
@@ -661,6 +673,20 @@ class DebugUI
     int m_sharcDensity = 1;
     bool m_sharcFreezeTraining = false;
     bool m_sharcStatistics = false;
+    // Glass feature switches (never saved).
+    bool m_forwardMirror = true;
+    bool m_forwardDiffuseRay = true;
+    bool m_forwardRefraction = true;
+    bool m_forwardStableCache = true;
+    bool m_forwardSmoothedRefraction = false;
+    bool m_forwardSmoothedDiffuse = true;
+    bool m_forwardMirrorCacheLighting = false;
+    bool m_forwardMirrorCacheBounce = false;
+    bool m_forwardThickRefraction = false;
+    bool m_forwardFrostedDiffuseRay = false;
+    // Glass cost (Josh 2026-12-06): the old paths, for A/B (both off by default).
+    bool m_forwardMultipleCopies = false;
+    bool m_forwardMirrorAllTileLights = false;
     std::uint32_t m_sharcResetRequest = 0;
     // NVIDIA SHARC: capacity index into 2^20..2^22 (default 2^20).
     int m_sharcNvidiaCapacity = 0;

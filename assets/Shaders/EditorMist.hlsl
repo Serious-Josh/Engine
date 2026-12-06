@@ -26,6 +26,7 @@
 // scene radiance: the Renderer composites it into the HDR scene colour before tone mapping.
 
 #include "AirPath.hlsli"
+#include "SceneRayMask.hlsli"
 #include "AirMistRender.hlsli"
 #include "SceneLights.hlsli"
 
@@ -458,7 +459,7 @@ void CSSunVisibility(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             ray.TMin = 0.001;
             ray.TMax = 10000.0;
             RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-            query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, 0xFF, ray);
+            query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
             query.Proceed();
 
             if(query.CommittedStatus() == COMMITTED_NOTHING)
@@ -1226,7 +1227,7 @@ void CSFroxelSunVisibility(uint3 froxel : SV_DispatchThreadID)
         ray.TMin = 0.001;
         ray.TMax = 10000.0;
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-        query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, 0xFF, ray);
+        query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
         query.Proceed();
         visibility = query.CommittedStatus() == COMMITTED_NOTHING ? 1.0 : 0.0;
     }
@@ -1561,7 +1562,7 @@ float GatherIndirect(float3 origin, float3 worldOrigin, float3 direction, RWByte
     ray.TMin = 0.001;
     ray.TMax = indirectReach;
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
     while(query.Proceed())
     {
@@ -3940,4 +3941,376 @@ float4 PSComposite(CompositeVertex input) : SV_Target
     }
 
     return float4(mist.rgb / alpha, alpha);
+}
+
+// ================================================================================================ F1: the haze in front of transparents
+//
+// Forward transparency F1 (Forward_Transparency_Design.md §5, §7.2): a transparent fragment at distance t needs the fog between the
+// camera and itself, in-scatter I and transmittance T, so that src0 = T R + (1 - T_surface) I and src1 = T_surface leave the composited
+// background exact. CSTransparentHazeVolume writes, for each froxel column and each of transparentHazeSize.z geometric distances
+// D_k = transparentHazeNear exp(k transparentHazeLogPerSlice), the haze over [0, D_k) as the march's haze-only tail lights it
+// (MarchAtmosphere: the same interval function the march used this frame, each D_k integrated from the camera on its own, so a slice
+// matches the composite's haze for geometry at that distance up to the column's resolution). Dispatched by EditorMistPass after the
+// march, only on frames with visible transparents and lit haze. The AIR mist is not included here (F1); F3 adds the
+// CSTransparentAtmosphereVolume kernels below for frames whose mist is marched.
+
+cbuffer TransparentHazeConstants : register(b2)
+{
+    uint transparentHazeOutputIndex;
+    uint3 transparentHazeSize;
+
+    float transparentHazeNear;
+    float transparentHazeLogPerSlice;
+    // MarchAtmosphere's haze-only interval this frame: 0 AddHazeInterval, 1 AddHazeIntervalLamps (S-18), 2 AddHazeIntervalHybrid.
+    uint transparentHazeMode;
+    uint transparentHazeBounded;
+}
+
+[numthreads(4, 4, 4)]
+void CSTransparentHazeVolume(uint3 froxel : SV_DispatchThreadID)
+{
+    if(any(froxel >= transparentHazeSize))
+    {
+        return;
+    }
+
+    const float2 uv = (float2(froxel.xy) + 0.5) / float2(transparentHazeSize.xy);
+    const uint2 reducedPixel = min(uint2(uv * float2(reducedSize)), reducedSize - 1);
+    HazeLampSetTile(reducedPixel);
+    const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
+    const float distance = transparentHazeNear * exp(float(froxel.z) * transparentHazeLogPerSlice);
+    const bool bounded = transparentHazeBounded != 0;
+
+    // MarchAtmosphere's haze ambient (the mist's own ambient plays no part in the haze).
+    const bool environmentNeeded = lightingEnabled != 0 && hazeEnabled != 0 && hazeAmbient > 0.0;
+    const float3 hazeAmbientRadiance = environmentNeeded ? hazeAmbient * EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+    float3 color = float3(0.0, 0.0, 0.0);
+    float transmittance = 1.0;
+    float opticalDepth = 0.0;
+
+    if(transparentHazeMode == 1)
+    {
+        // The Light samples at the middle of each Light's angle (the march's per-pixel offset averages to it).
+        AddHazeIntervalLamps(0.0, distance, direction, hazeAmbientRadiance, bounded, 0.5, color, transmittance, opticalDepth);
+    }
+    else if(transparentHazeMode == 2)
+    {
+        AddHazeIntervalHybrid(uv, 0.0, distance, HazeSubintervals, direction, hazeAmbientRadiance, bounded, color, transmittance,
+            opticalDepth);
+    }
+    else
+    {
+        AddHazeInterval(0.0, distance, HazeSubintervals, direction, hazeAmbientRadiance, bounded, color, transmittance, opticalDepth);
+    }
+
+    RWTexture3D<float4> volume = ResourceDescriptorHeap[NonUniformResourceIndex(transparentHazeOutputIndex)];
+    volume[froxel] = float4(color, transmittance);
+}
+
+// Forward transparency F3 (design §7.2): the same volume with the AIR mist, on frames whose mist is marched: mist and haze in one, so a
+// transparent inside or behind the mist takes the fog the composite gives geometry at its distance. The six kernels mirror the march's
+// variants EditorMistPass picks (height-bounded haze; the render volume; the render volume with the hybrid froxel lighting), with the
+// sun from the cells as the production march.
+//
+// Transparency perf: one group per froxel column, one thread per slice. The column's ray is marched once with MarchAtmosphere's steps
+// and media: thread k integrates only its own interval [D_(k-1), D_k) (the steps inside it, each cut to the interval), and a prefix scan
+// over the slices composites them front to back. Before, each froxel marched [0, D_k) on its own, 64 marches per column. The ray ends at
+// the first slice at or beyond the column's farthest geometry (the march's reduced distances), so the step is the composite's for the
+// column's farthest pixel; a transparent beyond it is hidden in every pixel of the column, and the slices behind it repeat its state.
+// One approximation: the multiple-scattering isotropy (ScatteringIsotropy) sees the optical depth inside the slice's own interval, not
+// the depth in front of it.
+static const uint TransparentVolumeSlices = 64;
+groupshared float4 transparentSliceState[TransparentVolumeSlices];
+groupshared uint transparentColumnFarthest;
+
+float TransparentSliceDistance(uint k)
+{
+    return transparentHazeNear * exp(float(k) * transparentHazeLogPerSlice);
+}
+
+// One haze interval as MarchAtmosphere lights it: per Light (S-18), the hybrid froxel lighting, or the plain subintervals.
+void TransparentHazePiece(bool hazeLamps, bool froxelLights, float2 pixelUV, float a, float b, float3 direction,
+    float3 hazeAmbientRadiance, bool bounded, float lampJitter, inout float3 color, inout float transmittance, inout float opticalDepth)
+{
+    if(!(a < b))
+    {
+        return;
+    }
+
+    if(hazeLamps)
+    {
+        AddHazeIntervalLamps(a, b, direction, hazeAmbientRadiance, bounded, lampJitter, color, transmittance, opticalDepth);
+    }
+    else if(froxelLights)
+    {
+        AddHazeIntervalHybrid(pixelUV, a, b, 1, direction, hazeAmbientRadiance, bounded, color, transmittance, opticalDepth);
+    }
+    else
+    {
+        AddHazeInterval(a, b, 1, direction, hazeAmbientRadiance, bounded, color, transmittance, opticalDepth);
+    }
+}
+
+void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool renderVolume, bool froxelLights)
+{
+    const uint2 column = group.xy;
+
+    // The column's farthest geometry among its 8 x 8 reduced pixels (one per thread; NoGeometry for the sky).
+    if(slice == 0)
+    {
+        transparentColumnFarthest = 0;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    {
+        const uint2 pixel = column * 8u + uint2(slice % 8u, slice / 8u);
+
+        if(all(pixel < reducedSize))
+        {
+            RWByteAddressBuffer distances = ResourceDescriptorHeap[NonUniformResourceIndex(distanceIndex)];
+            InterlockedMax(transparentColumnFarthest, distances.Load((pixel.x + reducedSize.x * pixel.y) * 4));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const float2 uv = (float2(column) + 0.5) / float2(transparentHazeSize.xy);
+    const uint2 reducedPixel = min(uint2(uv * float2(reducedSize)), reducedSize - 1);
+    HazeLampSetTile(reducedPixel);
+    const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
+    const float2 pixelUV = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+
+    // The ray ends at the first slice at or beyond the farthest geometry (so a slice interpolated against the one behind it is exact).
+    const float farthest = asfloat(transparentColumnFarthest);
+    const float geometryEnd = farthest < NoGeometry ? farthest : length(WorldAt(clip, 1.0) - cameraPosition);
+    const float endIndex = ceil(log(max(geometryEnd, transparentHazeNear) / transparentHazeNear) / transparentHazeLogPerSlice);
+    const uint endSlice = uint(clamp(endIndex, 0.0, float(TransparentVolumeSlices - 1)));
+    const float rayEnd = TransparentSliceDistance(endSlice);
+
+    // This thread's interval.
+    const float a = slice == 0 ? 0.0 : TransparentSliceDistance(slice - 1);
+    const float b = TransparentSliceDistance(slice);
+    float3 color = float3(0.0, 0.0, 0.0);
+    float transmittance = 1.0;
+    float opticalDepth = 0.0;
+
+    if(slice <= endSlice)
+    {
+        const bool environmentNeeded = lightingEnabled != 0 && (ambient > 0.0 || (hazeEnabled != 0 && hazeAmbient > 0.0));
+        const float3 environment = environmentNeeded ? EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+        const float3 ambientRadiance = ambient > 0.0 ? ambient * environment : float3(0.0, 0.0, 0.0);
+        const float3 hazeAmbientRadiance = hazeEnabled != 0 && hazeAmbient > 0.0 ? hazeAmbient * environment : float3(0.0, 0.0, 0.0);
+        const bool hazeLamps = hazeLampLighting != 0;
+        const float lampJitter = jitterEnabled != 0 ? PixelOffset(reducedPixel) : 0.5;
+        // The window's span on the column's ray (empty without mist).
+        float2 span = float2(rayEnd, rayEnd);
+
+        if(mistActive != 0)
+        {
+            const float3 low = float3(field.minimum) * field.cellSize;
+            const float3 high = float3(field.minimum + int3(field.dimensions)) * field.cellSize;
+            span = BoxSpan(cameraPosition, direction, low, high);
+            span.y = min(span.y, rayEnd);
+            span = span.x < span.y ? span : float2(rayEnd, rayEnd);
+        }
+
+        // Before the window: haze alone.
+        TransparentHazePiece(hazeLamps, froxelLights, pixelUV, a, min(b, span.x), direction, hazeAmbientRadiance, bounded, lampJitter,
+            color, transmittance, opticalDepth);
+
+        // Inside the window: the column's march steps overlapping [a, b), each cut to it, sampled where the whole march samples it.
+        const float inside = max(a, span.x);
+        const float insideEnd = min(b, span.y);
+
+        if(inside < insideEnd)
+        {
+            const float step = max(minimumStep, (span.y - span.x) / float(maxSteps));
+            const float offset = jitterEnabled != 0 ? PixelOffset(reducedPixel) : 0.0;
+            const float3 origin = cameraPosition * field.inverseCellSize - float3(field.minimum);
+            const float3 rayCells = direction * field.inverseCellSize;
+            RWByteAddressBuffer occupancy = ResourceDescriptorHeap[NonUniformResourceIndex(occupancyIndex)];
+            const float3 hazeScattering = lightingEnabled != 0 ? hazeAlbedo * scatteringTint * scattering : hazeAlbedo;
+            const uint3 minimumSlot = AirSlotOf(field, field.minimum);
+            uint index = uint(floor((inside - span.x) / step));
+            float covered = inside;
+
+            while(covered < insideEnd)
+            {
+                const float start = span.x + float(index) * step;
+                const float segment = min(step, span.y - start);
+                const float pieceEnd = min(start + segment, insideEnd);
+                const float t = start + offset * segment;
+                const float3 position = origin + rayCells * t;
+                const int3 cell = field.minimum + int3(floor(position));
+
+                if(!(segment > 0.0) || !AirContains(field, cell))
+                {
+                    break;
+                }
+
+                // A clear brick: its haze, exactly, up to the first segment beyond it (cut to the interval).
+                if(occupancy.Load(BrickOf(cell) * 4) == 0)
+                {
+                    const int3 brickMask = int3(~(BrickCells - 1), ~(BrickCells - 1), ~(BrickCells - 1));
+                    const float3 brickLow = float3((cell - field.minimum) & brickMask);
+                    const float2 brickSpan = BoxSpan(position, rayCells, brickLow, brickLow + float(BrickCells));
+                    const float exitT = t + brickSpan.y;
+                    index = max(index + 1, uint(ceil((exitT - span.x) / step - offset)));
+                    const float clearEnd = min(min(span.x + float(index) * step, span.y), insideEnd);
+                    TransparentHazePiece(hazeLamps, froxelLights, pixelUV, covered, clearEnd, direction, hazeAmbientRadiance, bounded,
+                        lampJitter, color, transmittance, opticalDepth);
+                    covered = clearEnd;
+                    continue;
+                }
+
+                AirRenderSample sample;
+
+                if(renderVolume)
+                {
+                    sample = MarchSample(position, t, detailEnabled != 0, lightingEnabled != 0 ? visibilityIndex : AirNoVisibility, false,
+                        minimumSlot);
+                }
+                else
+                {
+                    sample = AirRenderMistAndVelocity(Path(), Mist(), position, detailEnabled != 0,
+                        lightingEnabled != 0 ? visibilityIndex : AirNoVisibility);
+                }
+
+                const float3 world = cameraPosition + direction * t;
+                const float mistWeight = NearWeight(t, mistNearDistance, mistNearTransition);
+                const float mistDensity = sample.mist.a > 0.0 ? DetailedDensity(sample, sample.mist.a, world) : 0.0;
+                const float mistSigma = mistWeight * mistDensity * extinction;
+                float hazeSigma = 0.0;
+
+                if(hazeEnabled != 0)
+                {
+                    const float hazeWeight = bounded ? (HazeWeight(start, direction) + 4.0 * HazeWeight(start + 0.5 * segment, direction) +
+                        HazeWeight(start + segment, direction)) / 6.0 : NearWeight(t, hazeNearDistance, hazeNearTransition);
+                    hazeSigma = hazeWeight * hazeExtinction;
+                }
+
+                const float sigma = mistSigma + hazeSigma;
+                const float pieceLength = pieceEnd - covered;
+
+                if(sigma > 0.0 && pieceLength > 0.0)
+                {
+                    const float absorbed = OneMinusExp(sigma * pieceLength);
+                    const float3 mistAlbedo = sample.mist.a > 0.0 ? sample.mist.rgb / sample.mist.a : float3(0.0, 0.0, 0.0);
+                    const float3 mistScattering = lightingEnabled != 0 ? mistAlbedo * scatteringTint * scattering : mistAlbedo;
+                    const float mistShare = mistSigma / sigma;
+                    const float hazeShare = hazeSigma / sigma;
+                    float3 radiance = mistShare * mistScattering + hazeShare * hazeScattering;
+
+                    if(lightingEnabled != 0)
+                    {
+                        const float meanAlbedo = dot(mistShare * mistScattering + hazeShare * hazeScattering, float3(1.0, 1.0, 1.0) / 3.0);
+                        const float isotropy = ScatteringIsotropy(opticalDepth, meanAlbedo);
+                        radiance = float3(0.0, 0.0, 0.0);
+
+                        if(mistShare > 0.0)
+                        {
+                            if(froxelLights)
+                            {
+                                radiance += mistShare * mistScattering * InScatteredHybrid(pixelUV, t, world, direction, sample.sunVisibility,
+                                    ambientRadiance, isotropy, sample.indirect);
+                            }
+                            else
+                            {
+                                radiance += mistShare * mistScattering * InScattered(world, direction, sample.sunVisibility, ambientRadiance,
+                                    isotropy, sample.indirect);
+                            }
+                        }
+
+                        if(hazeShare > 0.0)
+                        {
+                            if(froxelLights)
+                            {
+                                radiance += hazeShare * hazeScattering * InScatteredHybrid(pixelUV, t, world, direction, 1.0,
+                                    hazeAmbientRadiance, isotropy, 0.0);
+                            }
+                            else
+                            {
+                                radiance += hazeShare * hazeScattering * InScattered(world, direction, 1.0, hazeAmbientRadiance, isotropy,
+                                    0.0);
+                            }
+                        }
+                    }
+
+                    color += transmittance * absorbed * radiance;
+                    transmittance *= 1.0 - absorbed;
+                    opticalDepth += sigma * pieceLength;
+                }
+
+                covered = pieceEnd;
+                ++index;
+            }
+
+            // A march that left the field: the rest of the window's share as haze (the whole march's tail).
+            TransparentHazePiece(hazeLamps, froxelLights, pixelUV, covered, insideEnd, direction, hazeAmbientRadiance, bounded, lampJitter,
+                color, transmittance, opticalDepth);
+        }
+
+        // Beyond the window: haze alone.
+        TransparentHazePiece(hazeLamps, froxelLights, pixelUV, max(a, span.y), b, direction, hazeAmbientRadiance, bounded, lampJitter,
+            color, transmittance, opticalDepth);
+    }
+
+    // Front to back over the slices: an inclusive scan of (colour, transmittance) composites.
+    float4 state = float4(color, transmittance);
+    transparentSliceState[slice] = state;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for(uint stride = 1; stride < TransparentVolumeSlices; stride *= 2)
+    {
+        if(slice >= stride)
+        {
+            const float4 front = transparentSliceState[slice - stride];
+            state = float4(front.rgb + front.a * state.rgb, front.a * state.a);
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+        transparentSliceState[slice] = state;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    RWTexture3D<float4> volume = ResourceDescriptorHeap[NonUniformResourceIndex(transparentHazeOutputIndex)];
+    volume[uint3(column, slice)] = state;
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolume(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, false, false, false);
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolumeBounded(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, true, false, false);
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolumeRender(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, false, true, false);
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolumeRenderBounded(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, true, true, false);
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolumeLights(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, false, true, true);
+}
+
+[numthreads(64, 1, 1)]
+void CSTransparentAtmosphereVolumeLightsBounded(uint3 group : SV_GroupID, uint slice : SV_GroupIndex)
+{
+    TransparentAtmosphereVolume(group, slice, true, true, true);
 }

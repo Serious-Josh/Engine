@@ -76,6 +76,21 @@ struct PipelineDescription
     // add and, in alpha, the transmittance of what is already drawn (the camera clouds' composite). Takes precedence over alphaBlend.
     bool transmittanceBlend = false;
 
+    // Forward transparency F1: dual-source blending on render target 0, destination * SV_Target1 + SV_Target0 (ONE,
+    // SRC1_COLOR): the shader writes the premultiplied light to add and the RGB transmittance of what is already drawn.
+    // Destination alpha is preserved. Takes precedence over the two above.
+    bool dualSourceBlend = false;
+
+    // Forward transparency F2: render target 0 gets source + destination * (1 - source) per channel (ONE, INV_SRC_COLOR), so a
+    // shader that writes a layer's opacity accumulates 1 - (product of transmittances); destination alpha is preserved. Target 1
+    // blends straight-alpha "over"; target 2 accumulates alpha only (a + a' (1 - a), RGB write-masked). Independent blending.
+    // Takes precedence over the three above.
+    bool opacityBlend = false;
+
+    // Forward transparency F3: min(source, destination) on every target (BlendOp MIN; the front-layer depth). Takes precedence over
+    // the four above.
+    bool minBlend = false;
+
     // Masked materials: D3D12_CULL_MODE_NONE draws both faces (two-sided materials).
     D3D12_CULL_MODE cullMode = D3D12_CULL_MODE_BACK;
 

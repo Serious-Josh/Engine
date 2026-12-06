@@ -61,6 +61,9 @@ public:
         D3D12_GPU_VIRTUAL_ADDRESS topLevel = 0;
         // RR.1C exposure experiment: the noisy colour is multiplied by this (1 in production).
         float colorScale = 1.0f;
+        // Forward transparency F0: the emissive pass's target, added to surface pixels' noisy colour (null: none this
+        // frame). Left in shader-read state by the emissive pass.
+        RenderTarget* emission = nullptr;
     };
 
     const std::string& FailureReason() const { return m_failure; }
@@ -203,9 +206,10 @@ public:
             float specularMotionRoughnessThreshold;
             float colorScale;
             std::uint32_t secondMirrorOutputIndex;
+            std::uint32_t emissionIndex;
         };
 
-        static_assert(sizeof(Constants) == 3 * 64 + 24 * 4, "Must match RrInputPreparationConstants");
+        static_assert(sizeof(Constants) == 3 * 64 + 25 * 4, "Must match RrInputPreparationConstants");
 
         Constants constants{};
         constants.inverseViewProjection = inputs.inverseViewProjection;
@@ -235,6 +239,7 @@ public:
         constants.specularMotionRoughnessThreshold = SpecularMotionRoughnessThreshold;
         constants.colorScale = inputs.colorScale;
         constants.secondMirrorOutputIndex = m_secondMirror.GetResource() ? m_secondMirror.GetUAVIndex() : 0xFFFFFFFFu;
+        constants.emissionIndex = inputs.emission ? inputs.emission->GetSRVIndex() : 0xFFFFFFFFu;
 
         const D3D12_GPU_VIRTUAL_ADDRESS address =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -257,6 +262,11 @@ public:
         inputs.specularExtraction->Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         inputs.presentation->Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         inputs.motionVectors->Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+        if(inputs.emission)
+        {
+            inputs.emission->Transition(commandList, shaderRead);
+        }
 
         for(Texture* output : Outputs())
         {

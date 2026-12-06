@@ -79,7 +79,10 @@ public:
         std::uint32_t depositLastVertex = 0;
 
         float depositLuminanceLimit = 0.0f;
-        float padding0[3]{};
+        // Glass (forward transparency): the stable buffer (StableStride per entry) and the frames its running mean covers.
+        std::uint32_t stableIndex = 0;
+        std::uint32_t stableFrames = 0;
+        float padding0 = 0.0f;
 
         float padding1[4]{};
     };
@@ -107,7 +110,11 @@ public:
     static constexpr std::uint32_t KeyStride = 8;
     static constexpr std::uint32_t AccumulationStride = 16;
     static constexpr std::uint32_t ResolvedStride = 16;
-    static constexpr std::uint64_t BytesPerEntry = KeyStride + AccumulationStride + ResolvedStride;
+    // Glass: the stable buffer, a slow running mean of each entry's resolved radiance (CSResolve) that glass reflections read
+    // instead of the resolved value, which follows only the last accumulationFrames frames and flickers when nothing denoises it.
+    static constexpr std::uint32_t StableStride = 16;
+    static constexpr std::uint32_t StableFrames = 32;
+    static constexpr std::uint64_t BytesPerEntry = KeyStride + AccumulationStride + ResolvedStride + StableStride;
 
     // SHARC_NV_STATISTIC_* (SharcNvCommon.hlsli).
     static constexpr std::uint32_t StatisticWords = 16;
@@ -250,6 +257,7 @@ private:
         Buffer hashEntries;
         Buffer accumulation;
         Buffer resolved;
+        Buffer stable;
         Buffer statistics;
     };
 

@@ -1,4 +1,5 @@
 #include "Engine/RenderingConfigurationResolver.h"
+#include "Renderer/Shader/ShaderCompiler.h"
 
 #include <algorithm>
 
@@ -200,9 +201,26 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.dlssInputPreparation = diagnostics.dlssInputPreparation;
 
     configuration.sharc = diagnostics.sharcTuning;
+    configuration.forwardMirror = diagnostics.forwardMirror;
+    configuration.forwardDiffuseRay = diagnostics.forwardDiffuseRay;
+    configuration.forwardRefraction = diagnostics.forwardRefraction;
+    configuration.forwardStableCache = diagnostics.forwardStableCache;
+    configuration.forwardSmoothedRefraction = diagnostics.forwardSmoothedRefraction;
+    configuration.forwardSmoothedDiffuse = diagnostics.forwardSmoothedDiffuse;
+    configuration.forwardMirrorCacheLighting = diagnostics.forwardMirrorCacheLighting;
+    configuration.forwardMirrorCacheBounce = diagnostics.forwardMirrorCacheBounce;
+    configuration.forwardThickRefraction = diagnostics.forwardThickRefraction;
+    configuration.forwardFrostedDiffuseRay = diagnostics.forwardFrostedDiffuseRay;
+    configuration.forwardMultipleCopies = diagnostics.forwardMultipleCopies;
+    configuration.forwardMirrorAllTileLights = diagnostics.forwardMirrorAllTileLights;
     // M5.1: ReSTIR PT Enhanced runs without SHARC (and without PSR; the renderer ignores its PSR request).
     configuration.sharc.enabled = isPathTracing && mode != RendererLightingMode::PathTracedRasterPrimaryReSTIRPT &&
         pathTracing.sharc;
+    // P-03: the project's path-traced transparency reaches both path-traced modes (Reference is the ground truth).
+    configuration.pathTracedTransparency = (isPathTracing || isReference) && pathTracing.pathTracedTransparency;
+    configuration.pathTracedTransparencyRequested = pathTracing.pathTracedTransparency;
+    // Before any preparation this configuration starts: the shader compiler latches it at the first path-tracing compile.
+    ShaderCompiler::RequestPathTracedTransparency(pathTracing.pathTracedTransparency);
 
     if(isPathTracing)
     {

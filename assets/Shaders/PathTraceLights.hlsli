@@ -41,9 +41,23 @@ struct PathTraceLightSample
     float distance;    // Visibility segment length; a large value for distant lights.
     float3 radiance;   // Incident radiance (area/distant lights) or irradiance (delta lights).
     float pdf;         // Solid-angle density; 0 marks a delta light.
+    // Emissive mesh lights: a point sampled on an emissive triangle carries, like a sphere light, its unbiased incidence
+    // L |cos_l| / (d^2 p_area) in radiance with pdf 0, and here the MIS proxy density PathTraceMeshLightMisDensity (> 0) that
+    // weighs it against BSDF-sampled hits of the same point (PathTraceMeshLightNeeWeight). 0 for every other light.
+    float misDensity;
 };
 
 static const float PATH_TRACE_DISTANT_LIGHT_DISTANCE = 1.0e27f;
+
+// Emissive mesh lights: while true, a mesh light's point is a RIS candidate only. Its radiance uses the material's emission
+// factor (no emission texture), no alpha test and no MIS weight against BSDF hits, each of which only lowers the full value,
+// so the cheap target is positive wherever the full integrand is and RIS stays unbiased. The selected candidate is
+// evaluated again in full at the same uv before it is shaded (RTXDI keeps the light and uv in its reservoir).
+static bool g_meshLightCandidate = false;
+
+// Emissive mesh lights: false where light sampling leaves mesh lights to BSDF hits (ReSTIR PT's NEE at x2 and deeper,
+// whose continuation hits then take MIS weight 1). A mesh light then yields no sample.
+static bool g_meshLightSampling = true;
 
 float PathTracePowerHeuristic(float pdfA, float pdfB)
 {
@@ -126,6 +140,7 @@ PathTraceLightSample PathTraceSampleEnvironment(PathTraceEnvironment environment
     result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
     result.radiance = float3(0.0f, 0.0f, 0.0f);
     result.pdf = 0.0f;
+    result.misDensity = 0.0f;
 
     if(!PathTraceEnvironmentSamplingEnabled(environment))
     {
@@ -198,6 +213,7 @@ PathTraceLightSample PathTraceSampleSun(PathTraceSun sun, float2 random)
     result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
     result.radiance = sun.irradiance;
     result.pdf = 0.0f;
+    result.misDensity = 0.0f;
 
     if(!result.valid || PathTraceSunIsDelta(sun))
     {
@@ -260,6 +276,35 @@ float2 PathTraceNextLightSampleUV(float3 position)
     return float2(first >> 8u, second >> 8u) * (1.0f / 16777216.0f);
 }
 
+// Emissive mesh lights (2026-12-05). Light sampling of emissive triangles and BSDF-sampled hits on them are combined by MIS
+// with weighting functions both sides compute from the path alone, so they sum to one for every path and the estimate stays
+// unbiased whatever the weights' quality:
+//   w_light = p / (p + q),  w_bsdf = q / (p + q),
+// with q the shading vertex's BSDF density PathTracePdf towards the point and p the proxy density below, the solid-angle
+// density of uniform sampling over a reference area at the point. Beyond the emission range R of the point's material,
+// light sampling never takes the point (its candidate is invalid) and BSDF hits keep weight 1; a mesh light's range in the
+// light table covers every point within R of a receiver, so the light lists hold it wherever light sampling may take it.
+// The range scale (metres per sqrt(nit)) and the reference area (square metres) are the mesh light buffer header's (words 1
+// and 2, MeshLights.h), so MeshLights.cpp builds the records' ranges with exactly the scale the shaders read.
+
+// R for an emission of `emissionNits` (GPUMaterial::emission, before the render scale and any emission texture).
+float PathTraceMeshLightRange(float3 emissionNits, float rangeScale)
+{
+    return rangeScale * sqrt(max(dot(emissionNits, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f));
+}
+
+// p for a point at squared distance distanceSquared whose surface makes |cos| = emitterCosine with the connection.
+float PathTraceMeshLightMisDensity(float distanceSquared, float emitterCosine, float referenceArea)
+{
+    return distanceSquared / max(emitterCosine * referenceArea, 1.0e-12f);
+}
+
+#if defined(PATH_TRACE_MESH_LIGHTS)
+// PathTraceReference.hlsl: a point of the mesh light at uv (uv.x picks a triangle by area, its remainder and uv.y a uniform
+// point in it). radiance = L |cos_l| / (d^2 p_area) towards position, pdf 0, misDensity p (> 0 when valid).
+PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, float2 uv);
+#endif
+
 // Table lights are delta lights; radiance carries the incident irradiance before BRDF and cosine. A Point or Spot light with
 // a source radius is a uniformly emitting sphere reached by light sampling only: radiance is its unoccluded incidence
 // (EvaluateSceneLightIncidence, L times the subtended solid angle), and the direction and visibility segment go to a point
@@ -268,7 +313,28 @@ float2 PathTraceNextLightSampleUV(float3 position)
 PathTraceLightSample PathTraceSampleTableLightAt(GPULight light, float3 position, float2 uv)
 {
     PathTraceLightSample result;
+
+    if(light.type == SCENE_LIGHT_MESH)
+    {
+#if defined(PATH_TRACE_MESH_LIGHTS)
+        if(g_meshLightSampling)
+        {
+            return PathTraceSampleMeshLight(light, position, uv);
+        }
+
+        result = (PathTraceLightSample)0;
+        result.valid = false;
+        return result;
+#else
+        // Mesh lights are the path tracer's alone; any other reader sees no light.
+        result = (PathTraceLightSample)0;
+        result.valid = false;
+        return result;
+#endif
+    }
+
     result.pdf = 0.0f;
+    result.misDensity = 0.0f;
     result.radiance = EvaluateSceneLightIncidence(light, position, result.direction);
     result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
 
@@ -309,8 +375,29 @@ PathTraceLightSample PathTraceSampleTableLightAt(GPULight light, float3 position
 
 PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
 {
-    const float2 uv = SceneLightSourceRadius(light) > 0.0f ? PathTraceNextLightSampleUV(position) : float2(0.0f, 0.0f);
+    const float2 uv = SceneLightSourceRadius(light) > 0.0f || light.type == SCENE_LIGHT_MESH ?
+        PathTraceNextLightSampleUV(position) : float2(0.0f, 0.0f);
     return PathTraceSampleTableLightAt(light, position, uv);
+}
+
+// The walks' cheap proposal weight for a mesh light (no point sampled): its power proxy over the squared distance to its
+// bounding sphere (clamped inside it) times the receiver's cosine towards its centre, floored at 0.05 and never rejected at
+// the horizon. It is positive for every receiver within the light's range, wherever a point of the light could reach it, so
+// the walks keep their support; the sampled point is evaluated in full afterwards.
+float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal)
+{
+    const float3 toCentre = light.position - position;
+    const float distanceSquared = dot(toCentre, toCentre);
+
+    if(!(distanceSquared < light.range * light.range))
+    {
+        return 0.0f;
+    }
+
+    const float radius = max(light.cosInnerCone, 0.01f);
+    const float cosine = distanceSquared > 0.0f ? dot(normal, toCentre) * rsqrt(distanceSquared) : 1.0f;
+    const float power = dot(max(light.radiance, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    return power / max(distanceSquared, radius * radius) * max(cosine, 0.05f);
 }
 
 #endif

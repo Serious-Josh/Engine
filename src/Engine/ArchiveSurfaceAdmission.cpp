@@ -46,7 +46,8 @@ void ValidateAdmittedMaterial(const Material& material,
                             "Archived material parameters differ from admitted material.");
     const Texture* admittedTextures[] = {
         material.texture,    material.normalTexture, material.roughnessTexture, material.metallicTexture,
-        material.armTexture, material.aoTexture,     material.heightTexture,  material.opacityTexture};
+        material.armTexture, material.aoTexture,     material.heightTexture,  material.opacityTexture,
+        material.emissionTexture};
     for (size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
     {
         if (preparedMaterial.textures[slot])
@@ -78,7 +79,8 @@ void ValidateSharedArchiveTextures(
     const auto textureReferences = CookedSurface::References(decodedMaterial.parameters);
     const Texture* materialTextures[] = {
         material->texture,    material->normalTexture, material->roughnessTexture, material->metallicTexture,
-        material->armTexture, material->aoTexture,     material->heightTexture,  material->opacityTexture};
+        material->armTexture, material->aoTexture,     material->heightTexture,  material->opacityTexture,
+        material->emissionTexture};
     for (size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
     {
         if (textureReferences[slot])

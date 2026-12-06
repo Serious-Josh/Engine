@@ -42,6 +42,11 @@ namespace
         if(value.is_boolean()) different=!value.get<bool>();
         else if(value.is_number()) different=value.get<double>()==0.0 ? 0.5 : value.get<double>()*0.5;
         else if(value.is_string()) different=value.get<std::string>()+"~";
+        // A colour (a number array, e.g. emission_color at its default): its first component changed.
+        else if(value.is_array() && !value.empty() && value.front().is_number())
+        {
+            different=value; const double first=value.front().get<double>(); different.front()=first==0.0 ? 0.5 : first*0.5;
+        }
         else return false;
         const auto stored=read(value);
         if(!stored || *stored!=serialized) return false;
@@ -87,7 +92,7 @@ namespace
 std::array<std::optional<std::string>,TextureSlotCount> References(const MaterialAssetData& m)
 {
     return {m.baseColorTexture,m.normalTexture,m.roughnessTexture,m.metallicTexture,m.armTexture,m.aoTexture,m.heightTexture,
-        MaterialOpacityTexture(m)};
+        MaterialOpacityTexture(m),m.emissionTexture};
 }
 ProjectTextureInterpretation Interpretation(size_t slot)
 {
@@ -97,9 +102,10 @@ ProjectTextureInterpretation Interpretation(size_t slot)
     }
 
     // M-13: roughness (2), metallic (3), AO (5) and height (6) are single-channel ScalarData; ARM (4) stays LinearData.
+    // The emission texture (8) is sRGB colour like the base colour (BC1).
     switch(slot)
     {
-    case 0: return ProjectTextureInterpretation::SRGBColor;
+    case 0: case EmissionTextureSlot: return ProjectTextureInterpretation::SRGBColor;
     case 1: return ProjectTextureInterpretation::NormalMap;
     case 2: case 3: case 5: case 6: return ProjectTextureInterpretation::ScalarData;
     default: return ProjectTextureInterpretation::LinearData;
@@ -124,10 +130,11 @@ std::vector<std::byte> EncodeMaterial(const Material& m)
     const auto refs=References(m.parameters);
     for(size_t i=0;i<TextureSlotCount;++i)
     {
-        // The opacity slot is written only when present (it follows from the material JSON), keeping older blobs exact.
-        if(i==OpacityTextureSlot && !refs[i])
+        // The optional slots (opacity, emission) are written only when present (they follow from the material JSON),
+        // keeping older blobs exact.
+        if(OptionalTextureSlot(i) && !refs[i])
         {
-            Check(!m.dependencies[i],"Opacity dependency without an opacity texture.");
+            Check(!m.dependencies[i],"Optional texture dependency without its texture.");
             continue;
         }
 
@@ -151,7 +158,7 @@ Material DecodeMaterial(std::span<const std::byte> bytes)
     const auto refs=References(m.parameters);
     for(size_t i=0;i<TextureSlotCount;++i)
     {
-        if(i==OpacityTextureSlot && !refs[i])
+        if(OptionalTextureSlot(i) && !refs[i])
         {
             continue;
         }

@@ -206,7 +206,10 @@ bool BuildRtxdiLightSet(const FrameLighting& lighting, const RtxdiEnvironmentSou
 
     for(std::uint32_t index = 0; index < lighting.table.lightCount; ++index)
     {
-        if(lighting.table.lights[index].type > static_cast<std::uint32_t>(RtxdiLightKind::Directional))
+        const std::uint32_t type = lighting.table.lights[index].type;
+
+        if(type > static_cast<std::uint32_t>(RtxdiLightKind::Directional) &&
+            type != static_cast<std::uint32_t>(RtxdiLightKind::Mesh))
         {
             return false;
         }

@@ -85,7 +85,7 @@ namespace
         const bool occlusion = sameFloat(a.aoDiffuse, b.aoDiffuse) && sameFloat(a.aoSpecularWeight, b.aoSpecularWeight);
         const bool detail = a.surfaceDetailMode == b.surfaceDetailMode && sameFloat(a.heightScale, b.heightScale) &&
             sameFloat(a.heightBias, b.heightBias) && a.parallaxSilhouette == b.parallaxSilhouette &&
-            a.preferARM == b.preferARM;
+            a.preferARM == b.preferARM && sameVector(a.uvTiling, b.uvTiling) && sameVector(a.uvOffset, b.uvOffset);
 
         const bool textures = a.baseColorTexture == b.baseColorTexture && a.normalTexture == b.normalTexture &&
             a.roughnessTexture == b.roughnessTexture && a.metallicTexture == b.metallicTexture;
@@ -94,8 +94,16 @@ namespace
         const bool opacity = a.opacityMode == b.opacityMode && sameFloat(a.geometryOpacity, b.geometryOpacity) &&
             sameFloat(a.opacityCutoff, b.opacityCutoff) && a.twoSided == b.twoSided && a.airSolid == b.airSolid &&
             a.opacityTexture == b.opacityTexture;
+        const bool transmission = sameFloat(a.transmissionWeight, b.transmissionWeight) &&
+            sameVector(a.transmissionColor, b.transmissionColor) && sameFloat(a.transmissionDepth, b.transmissionDepth) &&
+            a.thinWalled == b.thinWalled && a.refractionModel == b.refractionModel && a.screenRefraction == b.screenRefraction &&
+            a.pathTracedTransmission == b.pathTracedTransmission;
+        const bool emission = sameFloat(a.emissionLuminance, b.emissionLuminance) &&
+            sameVector(a.emissionColor, b.emissionColor) && a.emissionTexture == b.emissionTexture;
+        const bool forward = a.shadowMode == b.shadowMode && a.renderOrder == b.renderOrder && a.passOrder == b.passOrder;
 
-        return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity;
+        return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity &&
+            transmission && emission && forward;
     }
 }
 
@@ -156,7 +164,8 @@ const std::optional<MaterialPreviewRequest>& InspectorPanel::GetPreviewRequest()
             m_projectRoot, identity, ++m_previewRevision, material.GetGPUData(), m_previewYaw, m_previewPitch};
         m_previewRequest->textures = {m_material->baseColorTexture, m_material->normalTexture,
             m_material->roughnessTexture, m_material->metallicTexture, m_material->armTexture,
-            m_material->aoTexture, m_material->heightTexture, MaterialOpacityTexture(*m_material)};
+            m_material->aoTexture, m_material->heightTexture, MaterialOpacityTexture(*m_material),
+            m_material->emissionTexture};
         m_previewRequest->dependencyRevision = m_previewTextureRefresh;
         m_previewOrientationDirty = false;
     }
@@ -1426,7 +1435,7 @@ void InspectorPanel::DrawMaterial(
     ImGui::SeparatorText("Opacity");
     int opacityMode = static_cast<int>(material.opacityMode);
 
-    if(ImGui::Combo("Opacity mode", &opacityMode, "Opaque\0Masked\0"))
+    if(ImGui::Combo("Opacity mode", &opacityMode, "Opaque\0Masked\0Blend\0Additive (non-OpenPBR)\0"))
     {
         const bool enteringMasked = material.opacityMode == MaterialOpacityMode::Opaque &&
             static_cast<MaterialOpacityMode>(opacityMode) == MaterialOpacityMode::Masked;
@@ -1439,14 +1448,27 @@ void InspectorPanel::DrawMaterial(
         }
     }
 
-    ImGui::SetItemTooltip("Masked: opacity below the cutoff is a hole (leaves, fences, grates). Mode, Two-sided and "
+    ImGui::SetItemTooltip("Masked: opacity below the cutoff is a hole (leaves, fences, grates). Blend: opacity is "
+        "OpenPBR's coverage blend (dirty sheets, holograms, decals). Additive (Engine extension, not OpenPBR): adds the "
+        "emission only, with no coverage (beams, glows). Blend and Additive draw in the forward pass. Mode, Two-sided and "
         "Solid for air apply to the scene when the material is saved.");
+
+    const bool coverageOpacity = material.opacityMode == MaterialOpacityMode::Masked ||
+        material.opacityMode == MaterialOpacityMode::Blend;
+
+    if(coverageOpacity)
+    {
+        if(material.opacityMode == MaterialOpacityMode::Masked)
+        {
+            InspectorDragFloats("Opacity cutoff", &material.opacityCutoff, 1, unitIntervalDrag);
+        }
+
+        InspectorDragFloats("Geometry opacity", &material.geometryOpacity, 1, unitIntervalDrag);
+        ImGui::SetItemTooltip("Multiplies the opacity texture (OpenPBR geometry_opacity).");
+    }
 
     if(material.opacityMode == MaterialOpacityMode::Masked)
     {
-        InspectorDragFloats("Opacity cutoff", &material.opacityCutoff, 1, unitIntervalDrag);
-        InspectorDragFloats("Geometry opacity", &material.geometryOpacity, 1, unitIntervalDrag);
-        ImGui::SetItemTooltip("Multiplies the opacity texture (OpenPBR geometry_opacity).");
         ImGui::Checkbox("Solid for air", &material.airSolid);
         ImGui::SetItemTooltip("Masked surfaces let AIR wind and mist through. Set this for surfaces that should block "
             "them (dense hedges, solid-looking panels).");
@@ -1454,6 +1476,106 @@ void InspectorPanel::DrawMaterial(
 
     ImGui::Checkbox("Two-sided", &material.twoSided);
     ImGui::SetItemTooltip("Draws back faces too (single-plane leaves, fences, cloth).");
+
+    if(ImGui::CollapsingHeader("Transmission", material.transmissionWeight > 0.0f ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+    {
+        ImGui::PushID("Transmission");
+        InspectorDragFloats("Weight", &material.transmissionWeight, 1, unitIntervalDrag);
+        ImGui::SetItemTooltip("OpenPBR transmission_weight: glass. Any transmission draws the material in the forward "
+            "pass. The IOR and roughness are Specular's.");
+        ImGui::ColorEdit3("Color", material.transmissionColor.data());
+        constexpr InspectorDragSpec depthDrag{0.1f, 0.0f, 1000.0f, false, "%.2f cm"};
+
+        if(InspectorDragFloats("Depth", &material.transmissionDepth, 1, depthDrag) != InspectorDragResult::Idle)
+        {
+            material.transmissionDepth = (std::max)(material.transmissionDepth, 0.0f);
+        }
+
+        ImGui::SetItemTooltip("OpenPBR transmission_depth: the distance at which the transmitted light takes the colour. "
+            "0 makes the colour a constant tint.");
+        ImGui::Checkbox("Thin-walled", &material.thinWalled);
+        ImGui::SetItemTooltip("OpenPBR geometry_thin_walled: a sheet with no inside (windows, shopfronts, bottles "
+            "modelled as one shell). No refraction offset.");
+
+        if(!material.thinWalled)
+        {
+            int refractionModel = static_cast<int>(material.refractionModel);
+
+            if(ImGui::Combo("Thickness model", &refractionModel, "Box\0Sphere\0"))
+            {
+                material.refractionModel = static_cast<MaterialRefractionModel>(refractionModel);
+            }
+
+            ImGui::SetItemTooltip("How far light travels inside the object, for the refraction offset and the colour: Box, a "
+                "slab as thick as the object's smallest side; Sphere, a ball that wide.");
+            ImGui::Checkbox("Screen refraction", &material.screenRefraction);
+            ImGui::SetItemTooltip("Refract a copy of the screen behind the object. Off: blend over it (tint and absorption "
+                "kept). In the path-traced modes the copy is taken before denoising, so refraction shows its noise.");
+        }
+
+        ImGui::Checkbox("Path-traced transmission", &material.pathTracedTransmission);
+        ImGui::SetItemTooltip("With the project's Path-traced transparency on (Path Tracing and Reference), the path tracer "
+            "traces this glass: real refraction, absorption and tinted shadows. Otherwise the forward layer draws it.");
+        ImGui::PopID();
+    }
+
+    if(ImGui::CollapsingHeader("Emission", material.emissionLuminance > 0.0f ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+    {
+        ImGui::PushID("Emission");
+        constexpr InspectorDragSpec luminanceDrag{1.0f, 0.0f, 1.0e6f, false, "%.1f nits"};
+
+        if(InspectorDragFloats("Luminance", &material.emissionLuminance, 1, luminanceDrag) != InspectorDragResult::Idle)
+        {
+            material.emissionLuminance = (std::max)(material.emissionLuminance, 0.0f);
+        }
+
+        ImGui::SetItemTooltip("OpenPBR emission_luminance in nits (cd/m2). The emission texture, when set, multiplies "
+            "Color.");
+        ImGui::ColorEdit3("Color", material.emissionColor.data());
+        ImGui::PopID();
+    }
+
+    if(MaterialRendersForward(material.opacityMode, material.transmissionWeight))
+    {
+        ImGui::SeparatorText("Forward pass");
+        int shadowMode = static_cast<int>(material.shadowMode);
+
+        if(ImGui::Combo("Shadows", &shadowMode, "None\0Cutout\0"))
+        {
+            material.shadowMode = static_cast<MaterialShadowMode>(shadowMode);
+        }
+
+        ImGui::SetItemTooltip("Cutout: opacity at or above the cutoff casts a solid shadow.");
+        ImGui::InputInt("Render order", &material.renderOrder);
+        ImGui::SetItemTooltip("Sorts transparent objects at the same distance (higher draws later, on top).");
+        int passOrder = static_cast<int>(material.passOrder);
+
+        if(ImGui::Combo("Pass", &passOrder, "Default\0After upscaling\0"))
+        {
+            material.passOrder = static_cast<MaterialPassOrder>(passOrder);
+        }
+
+        ImGui::SetItemTooltip("After upscaling: drawn at output resolution after DLSS (thin lines, wires).");
+    }
+
+    // Engine extension (OpenPBR leaves texture mapping to the host): one UV transform for every texture of the material.
+    ImGui::SeparatorText("Texture mapping (Engine)");
+    constexpr InspectorDragSpec tilingDrag{0.01f};
+    InspectorDragFloats("UV tiling", material.uvTiling.data(), 2, tilingDrag);
+    ImGui::SetItemTooltip("How many times the textures repeat across the mesh's UV range (U, V). Applies to every texture "
+        "of this material, in raster and path tracing; parallax relief keeps its height.");
+
+    for(float& tiling : material.uvTiling)
+    {
+        // The serializer accepts positive tiling only (0 collapses every texel to one point; mirroring is not supported).
+        if(!(tiling >= 0.001f))
+        {
+            tiling = 0.001f;
+        }
+    }
+
+    InspectorDragFloats("UV offset", material.uvOffset.data(), 2, tilingDrag);
+    ImGui::SetItemTooltip("Shifts the textures across the surface, in texture repeats (U, V).");
 
     ImGui::SeparatorText("Surface detail");
 
@@ -1517,9 +1639,10 @@ void InspectorPanel::DrawMaterial(
     DrawTextureReference("ARM", TextureSlot::ARM, material.armTexture, paths, registry, selectionValid);
     DrawTextureReference("AO", TextureSlot::AO, material.aoTexture, paths, registry, selectionValid);
     DrawTextureReference("Height", TextureSlot::Height, material.heightTexture, paths, registry, selectionValid);
+    DrawTextureReference("Emission", TextureSlot::Emission, material.emissionTexture, paths, registry, selectionValid);
     DrawTextureReference("Opacity", TextureSlot::Opacity, material.opacityTexture, paths, registry, selectionValid);
 
-    if(material.opacityMode == MaterialOpacityMode::Masked && !material.opacityTexture)
+    if(coverageOpacity && !material.opacityTexture)
     {
         ImGui::TextDisabled(material.baseColorTexture ? "None: opacity comes from the base color texture's alpha." :
             "None, and no base color texture: opacity is Geometry opacity alone.");
@@ -1764,6 +1887,8 @@ std::optional<std::string>* InspectorPanel::GetTextureSlot(TextureSlot slot)
         return &m_material->heightTexture;
     case TextureSlot::Opacity:
         return &m_material->opacityTexture;
+    case TextureSlot::Emission:
+        return &m_material->emissionTexture;
     }
 
     return nullptr;
@@ -2484,6 +2609,7 @@ std::vector<MaterialWorkingRevision> InspectorPanel::TakeWorkingMaterialRevision
             data.aoTexture.reset();
             data.heightTexture.reset();
             data.opacityTexture.reset();
+            data.emissionTexture.reset();
             return data;
         };
         revision.parameters = parametersOnly(*m_material);

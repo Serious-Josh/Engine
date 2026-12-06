@@ -17,8 +17,11 @@
 #include "RayTracingInstanceData.hlsli"
 
 // Whether the relief point at displacedUV, found from triangle primitiveIndex of the instance, lies outside the mesh:
-// past one of the triangle's silhouette edges in UV space. False for a mesh without silhouette edges.
-bool SurfaceDetailLeavesSilhouette(RayTracingInstanceData instance, uint primitiveIndex, float2 displacedUV)
+// past one of the triangle's silhouette edges in UV space. False for a mesh without silhouette edges. displacedUV is in
+// the material's transformed UV space (MaterialUV): uvTransform is GPUMaterial::uvTransform, applied to the triangle's
+// UVs here (barycentrics do not change under it).
+bool SurfaceDetailLeavesSilhouette(RayTracingInstanceData instance, uint primitiveIndex, float2 displacedUV,
+    float4 uvTransform)
 {
     if(instance.silhouetteEdgeBufferIndex == 0xFFFFFFFFu || instance.indexed == 0u)
     {
@@ -41,6 +44,14 @@ bool SurfaceDetailLeavesSilhouette(RayTracingInstanceData instance, uint primiti
     float2 uv0 = asfloat(vertexBuffer.Load2(uvAddresses.x));
     float2 uvEdge1 = asfloat(vertexBuffer.Load2(uvAddresses.y)) - uv0;
     float2 uvEdge2 = asfloat(vertexBuffer.Load2(uvAddresses.z)) - uv0;
+
+    if(any(uvTransform != float4(1.0f, 1.0f, 0.0f, 0.0f)))
+    {
+        uvEdge1 *= uvTransform.xy;
+        uvEdge2 *= uvTransform.xy;
+        uv0 = uv0 * uvTransform.xy + uvTransform.zw;
+    }
+
     float2 offset = displacedUV - uv0;
 
     // The point's barycentrics in the triangle's UV space. A degenerate UV triangle cuts nothing.

@@ -80,6 +80,7 @@ PathTraceLightSample RtxdiSampleEnvironmentAtUV(PathTraceEnvironment environment
     result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
     result.radiance = float3(0.0f, 0.0f, 0.0f);
     result.pdf = 0.0f;
+    result.misDensity = 0.0f;
 
     if(!PathTraceEnvironmentSamplingEnabled(environment))
     {
@@ -170,9 +171,10 @@ PathTraceLightSample RtxdiSampleLight(GPULight record, PathTraceEnvironment envi
         return RtxdiSampleEnvironmentAtUV(environment, environmentSampler, uv);
     }
 
-    if(record.type <= RTXDI_LIGHT_KIND_DIRECTIONAL)
+    if(record.type <= RTXDI_LIGHT_KIND_DIRECTIONAL || record.type == SCENE_LIGHT_MESH)
     {
-        // Light radius plan: a sphere light's point comes from the sample's uv, so RTXDI's reuse replays the same point.
+        // Light radius plan: a sphere light's point comes from the sample's uv, so RTXDI's reuse replays the same point
+        // (a mesh light's point too: PathTraceSampleMeshLight).
         return PathTraceSampleTableLightAt(record, position, uv);
     }
 

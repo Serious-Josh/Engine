@@ -405,6 +405,9 @@ struct BuildAssets
         float opacityCutoff = 0.5f;
         float geometryOpacity = 1.0f;
         std::string texture; // asset ID of the opacity texture; empty: none
+        // A non-identity texture coordinate transform: the game never bakes a micromap for its textured submeshes (the
+        // exact any-hit test applies the transform), so there is no cache file to ship.
+        bool uvTransformed = false;
     };
     struct MicromapTexture
     {
@@ -1198,6 +1201,8 @@ void NoteMicromapSurface(const CookedSurface::Asset& asset, BuildAssets& build)
                 const auto texture = MaterialOpacityTexture(material.parameters);
                 const auto textureID = texture ? AssetID::ParseReference(*texture) : std::nullopt;
                 entry.texture = textureID ? textureID->ToString() : std::string();
+                entry.uvTransformed = material.parameters.uvTiling != std::array<float, 2>{1.0f, 1.0f} ||
+                    material.parameters.uvOffset != std::array<float, 2>{0.0f, 0.0f};
             }
         }
         else if(build.micromapTextureIDs.contains(id))
@@ -1758,7 +1763,8 @@ std::set<std::string> ReferencedMicromapFiles(const Request& request, const Buil
                     build.micromapTextures.find(material->texture);
                 // A masked material whose opacity texture has no cooked mip 0 here cannot be keyed (the game keys it with the
                 // texture it publishes).
-                complete = complete && (material->texture.empty() || texture != build.micromapTextures.end());
+                complete = complete && (material->texture.empty() || texture != build.micromapTextures.end()) &&
+                    (material->texture.empty() || !material->uvTransformed);
                 submesh.rule = OpacityMicromapCache::MaskedSubmeshRule(material->opacityCutoff, material->geometryOpacity,
                     !material->texture.empty());
 

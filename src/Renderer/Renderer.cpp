@@ -5,6 +5,7 @@
 #include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneDocument.h"
 #include "Platform/Windows/WindowsWindow.h"
+#include <bit>
 #include <cassert>
 #include "Debug/TransitionTiming.h"
 #include <cstring>
@@ -3098,6 +3099,28 @@ bool Renderer::Initialize(
         return false;
     }
 
+    // Emissive mesh lights (MeshLights.h): on by default; ENGINE_MESH_LIGHTS=0 leaves emissive surfaces to BSDF hits alone.
+    if(const char* meshLights = std::getenv("ENGINE_MESH_LIGHTS"); meshLights && std::strcmp(meshLights, "0") == 0)
+    {
+        m_meshLightsEnabled = false;
+        Log::Info("Emissive mesh lights off (ENGINE_MESH_LIGHTS=0).");
+    }
+    else if(meshLights && std::strcmp(meshLights, "reference") == 0)
+    {
+        // Test only: the Reference path tracer samples them too (its unbiased loop checks the MIS against Reference without).
+        m_meshLightsInReference = true;
+        Log::Info("Emissive mesh lights also in Reference (ENGINE_MESH_LIGHTS=reference).");
+    }
+
+    {
+        const auto tuning = [](const char* name)
+        {
+            const char* value = std::getenv(name);
+            return value && *value ? std::strtof(value, nullptr) : 0.0f;
+        };
+        m_meshLightBuffer.SetTuning(tuning("ENGINE_MESH_LIGHT_RANGE"), tuning("ENGINE_MESH_LIGHT_AREA"));
+    }
+
     // M4.1: the shared light-sampling structures are built only on request until a consumer exists (M4.2).
     if(const char* lightSampling = std::getenv("ENGINE_LIGHT_SAMPLING"); lightSampling && std::strcmp(lightSampling, "1") == 0)
     {
@@ -3179,6 +3202,11 @@ bool Renderer::Initialize(
         // M5.4 C4: the published criteria by default (validated); ENGINE_RESTIR_PT_CRITERIA=original for the old ones; ENGINE_RESTIR_PT_NEE_INVERSE=proxy (test only, A').
         m_restirPtSettings.footprintCriteria = environment("ENGINE_RESTIR_PT_CRITERIA") != "original";
         m_restirPtSettings.neeInverseProxy = environment("ENGINE_RESTIR_PT_NEE_INVERSE") == "proxy";
+        // P-03 glass reflection smear (default on, 2026-12-06): ENGINE_PT_GLASS_REFLECTION=off turns off the reflection floor;
+        // the Editor checkbox starts from it.
+        m_restirPtSettings.glassReflectionFloor = environment("ENGINE_PT_GLASS_REFLECTION") != "off";
+        m_restirPtUiGlassReflectionFloor = m_restirPtSettings.glassReflectionFloor;
+        m_debugUI.SetRestirPtGlassReflectionFloor(m_restirPtUiGlassReflectionFloor);
         // Residual boiling P1 (on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_MIRROR_X1=0 turns off x1's light
         // sampler at camera mirror chains' first non-delta vertex (ReSTIRPTSettings::mirrorChainX1Sampling).
         // Table-light NEE optimization (2026-12-02, Josh's visual check): off by default in the hybrid (=1 turns it on).
@@ -3829,8 +3857,9 @@ bool Renderer::InitializeGeometryVariantPipeline(unsigned int variant)
     description.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.renderTargets.formats[4] = GBuffer::IdentityFormat;
 
-    // MaterialConstants (root constants), CameraConstants and ObjectConstants, as DrawMaterialRange sets them.
-    description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_PIXEL});
+    // MaterialConstants (root constants; the vertex shader reads the material's UV transform through them), CameraConstants
+    // and ObjectConstants, as DrawMaterialRange sets them.
+    description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_ALL});
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
 
@@ -4533,6 +4562,11 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_hybridNrdCreationFailed = false;
     m_hasPreviousNrdCamera = false;
 
+    // Forward transparency F0: created again, at the new size, by the next emissive frame.
+    m_emissionTarget.Shutdown();
+    m_emissionThisFrame = false;
+    // F1: the forward pass's Light lists, likewise by the next frame with transparents.
+    m_forwardTransparencyPass.ReleaseResources();
     m_sceneColor.Shutdown();
 
     if(!m_sceneColor.Initialize(m_graphicsDevice.GetDevice(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -4573,6 +4607,8 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_presentationColor.Shutdown();
     m_presentationSelectionMask.Shutdown();
     m_presentationDepth.Shutdown();
+    // P-03 phase 3: the fog's depth follows the render extent; the next frame with glass creates it again.
+    m_pathTracedGlassFogDepth.Shutdown();
 
     // RR.1C: Ray Reconstruction at DLAA writes its output there too (NGX's output must not alias its colour input).
     const bool presentationResolve = width != resolution.outputWidth || height != resolution.outputHeight ||
@@ -4680,6 +4716,13 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_overlaySelectionMask.Shutdown();
     // S-17: the RR fog colour follows the render extent.
     m_rrFogColor.Shutdown();
+    m_rrColorBeforeTransparency.Shutdown();
+    m_rrTransparencyLayer.Shutdown();
+    m_rrTransparencyLayerOpacity.Shutdown();
+    m_rrTransparencyLayerMotion.Shutdown();
+    m_forwardFrontMotion.Shutdown();
+    m_forwardFrontDepth.Shutdown();
+    ReleaseForwardSceneColor();
     m_dlssEvaluatedLastFrame = false;
 
     m_sceneWidth = width;
@@ -5151,6 +5194,31 @@ bool Renderer::PrepareMaterialRange(
         return false;
     }
 
+    // Forward transparency F0 (decision D7): a forward material (Blend, Additive or transmission) leaves the G-buffer, so it
+    // is neither drawn here nor an occluder nor in a draw bucket. The selection mask still draws it (DrawSelectionMask
+    // draws whole meshes) and picking ignores materials, so an all-forward object stays selectable.
+    // F1: a forward submesh in the view is prepared as below and kept for the forward pass (m_forwardDraws) instead.
+    const bool forwardMaterial = selectedMaterial.gpuIndex < m_materialPublication.desired.size() &&
+        GpuMaterialRendersForward(m_materialPublication.desired[selectedMaterial.gpuIndex]);
+    // P-03 phase 2: on the hybrid's frames opted-in glass is a G-buffer surface (the bounce kernel samples its transmission).
+    const bool pathTracedPrimary = forwardMaterial && m_pathTracedGlassHybridThisFrame &&
+        (m_materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u;
+    const bool forward = forwardMaterial && !pathTracedPrimary;
+    SlotWorldBounds forwardWorld{};
+
+    if(forward && (!m_forwardTransparencyEnabled ||
+        !SlotInView(slots, renderObjectIndex, m_forwardCullViewProjection, forwardWorld)))
+    {
+        return false;
+    }
+
+    // P-03: the path tracer draws opted-in glass on this frame's path-traced image.
+    if(forward && m_pathTracedGlassThisFrame &&
+        (m_materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u)
+    {
+        return false;
+    }
+
     const PresentationTransform presentation = slots.GetPresentationTransform(renderObjectIndex);
     ObjectConstants objectConstants{};
     objectConstants.model = presentation.currentModel;
@@ -5245,12 +5313,69 @@ bool Renderer::PrepareMaterialRange(
 
     for(Texture* texture : {selectedMaterial.texture, selectedMaterial.normalTexture, selectedMaterial.roughnessTexture,
         selectedMaterial.metallicTexture, selectedMaterial.armTexture, selectedMaterial.aoTexture,
-        selectedMaterial.heightTexture, selectedMaterial.opacityTexture})
+        selectedMaterial.heightTexture, selectedMaterial.opacityTexture, selectedMaterial.emissionTexture})
     {
         if(texture)
         {
             texture->Transition(commandList, textureState);
         }
+    }
+
+    // Forward transparency F1: the forward pass draws it (its own emission included), the G-buffer does not.
+    if(forward)
+    {
+        ForwardDraw draw{};
+        draw.prepared = prepared;
+        draw.renderOrder = selectedMaterial.renderOrder;
+        draw.twoSided = twoSidedDraw;
+        draw.afterUpscaling = (material.opacityFlags & GpuMaterialOpacityFlags::AfterUpscaling) != 0u;
+        // F3: the shader refracts transmissive thick glass and frosted glass (its roughness texture only scales roughness down,
+        // so the constant is the bound). The pass's frostedRoughness default.
+        const unsigned int forwardMode = material.opacityFlags & GpuMaterialOpacityFlags::ModeMask;
+        // Josh 21:58Z: thick glass refracts only with screenRefraction (or the Debug panel's all-thick switch, thickGlass).
+        const bool transmits = forwardMode != static_cast<unsigned int>(MaterialOpacityMode::Additive) &&
+            material.transmissionWeight > 0.0f && material.metallic < 1.0f;
+        const bool thick = (material.opacityFlags & GpuMaterialOpacityFlags::ThinWalled) == 0u;
+        const bool frosted = material.roughness >= ForwardTransparencyConstants{}.frostedRoughness;
+        draw.refracts = transmits && (frosted || (thick && (material.opacityFlags & GpuMaterialOpacityFlags::ScreenRefraction) != 0u));
+        draw.thickGlass = transmits && thick && !draw.refracts;
+
+        if(forwardWorld.valid)
+        {
+            for(int axis = 0; axis < 3; ++axis)
+            {
+                draw.centre[axis] = 0.5f * (forwardWorld.min[axis] + forwardWorld.max[axis]);
+            }
+
+            draw.thickness = (std::min)({forwardWorld.max[0] - forwardWorld.min[0], forwardWorld.max[1] - forwardWorld.min[1],
+                forwardWorld.max[2] - forwardWorld.min[2]});
+            std::copy(std::begin(forwardWorld.min), std::end(forwardWorld.min), draw.boundsMin);
+            std::copy(std::begin(forwardWorld.max), std::end(forwardWorld.max), draw.boundsMax);
+            draw.boundsValid = true;
+        }
+        else
+        {
+            const Matrix4& model = objectConstants.model;
+            draw.centre[0] = model.m[0][3];
+            draw.centre[1] = model.m[1][3];
+            draw.centre[2] = model.m[2][3];
+        }
+
+        m_forwardDraws.push_back(draw);
+        return false;
+    }
+
+    // Forward transparency F0: the emissive pass draws it again (RecordEmissionPass).
+    if(GpuMaterialEmits(material))
+    {
+        m_emissionDraws.push_back({prepared, twoSidedDraw});
+    }
+
+    // P-03 phase 3: the hybrid's glass is drawn after everything else (RecordPathTracedGlassDraws).
+    if(pathTracedPrimary)
+    {
+        m_pathTracedGlassDraws.push_back(prepared);
+        return false;
     }
 
     return true;
@@ -5342,6 +5467,70 @@ void Renderer::ReadGeometryCullingSettings()
 
     m_geometryCullingSettingsRead = true;
 
+    if(const char* forward = std::getenv("ENGINE_FORWARD_TRANSPARENCY"); forward && std::string_view(forward) == "0")
+    {
+        m_forwardTransparencyEnabled = false;
+    }
+
+    // Forward transparency F3: each glass feature can be turned off (A/B captures and timings); ENGINE_FORWARD_GLASS=0 turns off all.
+    const auto switchOff = [](const char* name)
+    {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == "0";
+    };
+    const bool glassOff = switchOff("ENGINE_FORWARD_GLASS");
+    m_forwardMirrorEnabled = !glassOff && !switchOff("ENGINE_FORWARD_MIRROR");
+    m_forwardDiffuseRayEnabled = !glassOff && !switchOff("ENGINE_FORWARD_DIFFUSE_RAY");
+    m_forwardRefractionEnabled = !glassOff && !switchOff("ENGINE_FORWARD_REFRACTION");
+
+    const char* allLights = std::getenv("ENGINE_FORWARD_MIRROR_ALL_LIGHTS");
+    m_forwardMirrorAllLights = allLights && std::string_view(allLights) == "1";
+
+    m_forwardStableCacheAllowed = !switchOff("ENGINE_FORWARD_STABLE_CACHE");
+    m_forwardSmoothedRefractionAllowed = !switchOff("ENGINE_FORWARD_SMOOTHED_REFRACTION");
+    m_forwardSmoothedDiffuseAllowed = !switchOff("ENGINE_FORWARD_SMOOTHED_DIFFUSE");
+    m_forwardOutlierAllowed = !switchOff("ENGINE_FORWARD_OUTLIER");
+    const auto switchOn = [](const char* name)
+    {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == "1";
+    };
+    m_forwardThickRefractionForced = switchOn("ENGINE_FORWARD_THICK_REFRACTION");
+    m_forwardFrostedDiffuseRayForced = switchOn("ENGINE_FORWARD_FROSTED_DIFFUSE_RAY");
+    {
+        const char* copies = std::getenv("ENGINE_FORWARD_COPIES");
+        const char* mirrorLights = std::getenv("ENGINE_FORWARD_MIRROR_LIGHTS");
+        m_forwardMultipleCopiesForced = copies && std::string_view(copies) == "4";
+        m_forwardMirrorAllTileLightsForced = mirrorLights && std::string_view(mirrorLights) == "all";
+    }
+
+    if(const char* terms = std::getenv("ENGINE_FORWARD_MIRROR_TERMS"))
+    {
+        const std::string_view value(terms);
+        m_forwardMirrorTermsSet = true;
+        m_forwardMirrorTermsFlags = value == "cache" ? ForwardTransparencyFlags::MirrorCacheLighting :
+            value == "direct" ? ForwardTransparencyFlags::MirrorDirect : value == "nolist" ? ForwardTransparencyFlags::MirrorNoLights : 0u;
+        Log::Info(std::string("Forward transparency mirror terms: ") + std::string(value) + ".");
+    }
+
+    if(!m_forwardMirrorEnabled || !m_forwardDiffuseRayEnabled || !m_forwardRefractionEnabled)
+    {
+        Log::Info(std::string("Forward transparency F3 features: mirror ") + (m_forwardMirrorEnabled ? "on" : "off") +
+            ", diffuse ray " + (m_forwardDiffuseRayEnabled ? "on" : "off") + ", refraction " +
+            (m_forwardRefractionEnabled ? "on" : "off") + ".");
+    }
+
+    // Forward transparency F2: option (a), RR's transparency overlay, for the A/B against the default composite (option b).
+    // 1: the 6-channel form (colour + RGB opacity); 4: the 4-channel form (premultiplied colour, coverage in its alpha).
+    if(const char* layer = std::getenv("ENGINE_RR_TRANSPARENCY_LAYER");
+        layer && (std::string_view(layer) == "1" || std::string_view(layer) == "4"))
+    {
+        m_rrTransparencyLayerEnabled = true;
+        m_rrTransparencyLayerFourChannel = std::string_view(layer) == "4";
+        Log::Info(std::string("Forward transparency: Ray Reconstruction frames pass transparents as RR's transparency layer, ") +
+            (m_rrTransparencyLayerFourChannel ? "4-channel" : "6-channel") + " form (ENGINE_RR_TRANSPARENCY_LAYER=" + layer + ").");
+    }
+
     if(const char* mode = std::getenv("ENGINE_GEOMETRY_CULLING"); mode && *mode)
     {
         const std::string_view value(mode);
@@ -5360,6 +5549,11 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
     const CameraConstants& cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
     ReadGeometryCullingSettings();
+    m_emissionDraws.clear();
+    m_forwardDraws.clear();
+    m_pathTracedGlassDraws.clear();
+    m_pathTracedGlassFogDepthThisFrame = false;
+    m_forwardCullViewProjection = cameraConstants.unjitteredViewProjection;
     const GeometryCullingMode mode = m_geometryCullingModeForTesting.value_or(m_geometryCullingMode);
     m_currentFrameStatistics.geometryCullingMode = static_cast<std::uint32_t>(mode);
     // The occlusion counters read back at the frame's start are kept only when this frame records occlusion culling too
@@ -5784,6 +5978,912 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
     m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
 }
 
+void Renderer::RecordPathTracedGlassDraws(ID3D12GraphicsCommandList* commandList,
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    m_pathTracedGlassFogDepthThisFrame = false;
+
+    if(m_pathTracedGlassDraws.empty())
+    {
+        return;
+    }
+
+    DepthBuffer& depth = m_gBuffer.GetDepth();
+
+    if(!m_pathTracedGlassFogDepth.GetResource())
+    {
+        // Scoped to creation only, so the per-frame path pays nothing for attribution.
+        const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+
+        if(!m_pathTracedGlassFogDepth.Initialize(m_graphicsDevice.GetDevice(), depth.GetWidth(), depth.GetHeight(),
+            m_dsvDescriptorHeap, m_resourceDescriptorHeap))
+        {
+            m_pathTracedGlassFogDepth.Shutdown();
+        }
+    }
+
+    // Without the copy (creation failed) the fog reads the G-buffer depth, as before phase 3.
+    if(m_pathTracedGlassFogDepth.GetResource() && m_pathTracedGlassFogDepth.GetWidth() == depth.GetWidth() &&
+        m_pathTracedGlassFogDepth.GetHeight() == depth.GetHeight())
+    {
+        depth.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_pathTracedGlassFogDepth.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        commandList->CopyResource(m_pathTracedGlassFogDepth.GetResource(), depth.GetResource());
+        m_pathTracedGlassFogDepth.Transition(commandList,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        depth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        m_pathTracedGlassFogDepthThisFrame = true;
+    }
+
+    // BeginGeometryPass's targets again (the copy changed the depth's state, not the bindings; restated for clarity).
+    const D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[] = {m_gBuffer.GetMaterial().GetRTV(), m_gBuffer.GetSurface().GetRTV(),
+        m_gBuffer.GetMotion().GetRTV(), m_gBuffer.GetGeometricNormal().GetRTV(), m_gBuffer.GetIdentity().GetRTV()};
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth.GetDSV();
+    commandList->OMSetRenderTargets(5, renderTargets, FALSE, &dsv);
+
+    for(const PreparedDraw& prepared : m_pathTracedGlassDraws)
+    {
+        IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+    }
+}
+
+bool Renderer::InitializeEmissionPipelines()
+{
+    const Shader* vertexShader = m_shaderLibrary.Load({"Triangle.hlsl", "VSMain", ShaderStage::Vertex});
+    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", "PSEmission", ShaderStage::Pixel});
+    const Shader* compositeVertexShader = m_shaderLibrary.Load({"EmissionComposite.hlsl", "VSComposite", ShaderStage::Vertex});
+    const Shader* compositePixelShader = m_shaderLibrary.Load({"EmissionComposite.hlsl", "PSComposite", ShaderStage::Pixel});
+
+    if(!vertexShader || !pixelShader || !compositeVertexShader || !compositePixelShader)
+    {
+        return false;
+    }
+
+    const VertexLayout vertexLayout = CreateVertexLayout();
+
+    for(unsigned int twoSided = 0u; twoSided < 2u; ++twoSided)
+    {
+        PipelineDescription description{};
+        description.vertexShader = vertexShader;
+        description.pixelShader = pixelShader;
+        description.vertexLayout = &vertexLayout;
+        description.sampler = MaterialSamplerDescription();
+        description.renderTargets.count = 1;
+        description.renderTargets.formats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+        // The G-buffer draw's root arguments (InitializeGeometryVariantPipeline), then the identity target's SRV (b3).
+        description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::Constants, 3, 2, D3D12_SHADER_VISIBILITY_PIXEL});
+        description.depthEnabled = true;
+        description.depthFormat = DXGI_FORMAT_D32_FLOAT;
+        description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        description.mirroredWindingVariant = true;
+        description.cullMode = twoSided != 0u ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+
+        if(!m_emissionPipelines[twoSided].Initialize(m_graphicsDevice.GetDevice(), description))
+        {
+            return false;
+        }
+    }
+
+    // scene x 1 + emission (transmittanceBlend with alpha 1).
+    PipelineDescription composite{};
+    composite.vertexShader = compositeVertexShader;
+    composite.pixelShader = compositePixelShader;
+    composite.renderTargets.count = 1;
+    composite.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    composite.transmittanceBlend = true;
+    composite.rootParameters.push_back({RootParameterType::Constants, 0, 1, D3D12_SHADER_VISIBILITY_PIXEL});
+    return m_emissionCompositePipeline.Initialize(m_graphicsDevice.GetDevice(), composite);
+}
+
+// Forward transparency F0 (decision N2): after EndGeometryPass, which left the identity target readable; the depth is
+// read-only meanwhile. Returns whether m_emissionTarget holds this frame's emission.
+bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    if(m_emissionDraws.empty())
+    {
+        return false;
+    }
+
+    if(!m_emissionPipelinesAttempted)
+    {
+        m_emissionPipelinesAttempted = true;
+
+        if(!InitializeEmissionPipelines())
+        {
+            Log::Error("The emissive pass's pipelines are unavailable; emission is not drawn.");
+        }
+    }
+
+    if(!m_emissionCompositePipeline.IsInitialized())
+    {
+        return false;
+    }
+
+    // Created on the first emissive frame; a resize releases it (the GPU is idle there), so its size is the scene's.
+    if(!m_emissionTarget.GetResource() && !m_emissionTarget.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth,
+        m_sceneHeight, DXGI_FORMAT_R11G11B10_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
+    {
+        Log::Error("Failed to create the emission target.");
+        m_emissionTarget.Shutdown();
+        return false;
+    }
+
+    if(m_emissionTarget.GetWidth() != m_sceneWidth || m_emissionTarget.GetHeight() != m_sceneHeight)
+    {
+        return false;
+    }
+
+    constexpr D3D12_RESOURCE_STATES shaderReadState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    MarkDredStage(commandList, L"Frame: emission");
+    DepthBuffer& depth = m_gBuffer.GetDepth();
+    m_emissionTarget.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    depth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ | shaderReadState);
+
+    const float clearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = m_emissionTarget.GetRTV();
+    const D3D12_CPU_DESCRIPTOR_HANDLE depthView = depth.GetReadOnlyDSV();
+    commandList->ClearRenderTargetView(renderTarget, clearColor, 0, nullptr);
+    commandList->OMSetRenderTargets(1, &renderTarget, FALSE, &depthView);
+    const std::uint32_t emissionConstants[2] = {m_gBuffer.GetIdentity().GetSRVIndex(),
+        std::bit_cast<std::uint32_t>(m_emissionRenderScale)};
+
+    for(const EmissionDraw& draw : m_emissionDraws)
+    {
+        const PreparedDraw& prepared = draw.prepared;
+        m_emissionPipelines[draw.twoSided ? 1 : 0].Bind(commandList, prepared.mirrored);
+        commandList->SetGraphicsRoot32BitConstants(0, GeometryCulling::MaterialRootConstants, prepared.rootConstants, 0);
+        commandList->SetGraphicsRootConstantBufferView(1, cameraConstantsAddress);
+        commandList->SetGraphicsRootConstantBufferView(2, prepared.objectConstants);
+        commandList->SetGraphicsRoot32BitConstants(3, 2, emissionConstants, 0);
+        BindDrawGeometry(commandList, prepared.geometry);
+
+        if(prepared.geometry.indexed)
+        {
+            commandList->DrawIndexedInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0, 0);
+        }
+        else
+        {
+            commandList->DrawInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0);
+        }
+    }
+
+    m_emissionTarget.Transition(commandList, shaderReadState);
+    depth.Transition(commandList, shaderReadState);
+    return true;
+}
+
+// Forward transparency F0: m_emissionTarget added into m_sceneColor (render resolution), before exposure metering.
+void Renderer::RecordEmissionComposite(ID3D12GraphicsCommandList* commandList)
+{
+    MarkDredStage(commandList, L"Frame: emission composite");
+    m_sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    m_emissionTarget.Transition(commandList,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    D3D12_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(m_sceneWidth);
+    viewport.Height = static_cast<float>(m_sceneHeight);
+    viewport.MaxDepth = 1.0f;
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(m_sceneWidth), static_cast<LONG>(m_sceneHeight)};
+    commandList->RSSetViewports(1, &viewport);
+    commandList->RSSetScissorRects(1, &scissor);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = m_sceneColor.GetRTV();
+    commandList->OMSetRenderTargets(1, &renderTarget, FALSE, nullptr);
+    m_emissionCompositePipeline.Bind(commandList);
+    const std::uint32_t emissionIndex = m_emissionTarget.GetSRVIndex();
+    commandList->SetGraphicsRoot32BitConstants(0, 1, &emissionIndex, 0);
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    commandList->DrawInstanced(3, 1, 0, 0);
+}
+
+// Forward transparency F1 (decision D8): the frame's forward draws, render order first (ascending), then back to front by the
+// distance to their bounds' centre (ties keep the slot order). A two-sided material draws its back faces, then its front
+// faces. The depth is read-only: transparents neither write depth nor occlude one another.
+// F2: a recording draws one set of the list (BeforeUpscaling / AfterUpscaling on reconstructed frames, All otherwise). After the
+// light draws, the same draws again write RR's transparency-layer opacity and motion (layerOpacity), or the front layer's motion
+// into DLSS's motion vectors (motionDraws).
+bool Renderer::HasForwardDraws(ForwardDrawSet set) const
+{
+    return std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [set](const ForwardDraw& draw)
+    {
+        return set == ForwardDrawSet::All || draw.afterUpscaling == (set == ForwardDrawSet::AfterUpscaling);
+    });
+}
+
+bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList, const ForwardRecording& recording,
+    const ForwardTransparencyConstants& constants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    if(!recording.color || !recording.depth || !HasForwardDraws(recording.set))
+    {
+        return false;
+    }
+
+    if(!m_forwardTransparencyAttempted)
+    {
+        m_forwardTransparencyAttempted = true;
+
+        // F3: the SHARC twin only where NVIDIA's headers are deployed (a packaged game: where the cook included it).
+        const bool sharc = NvidiaSharcCapabilityFailure().empty() && (!m_shaderLibrary.IsPackaged() ||
+            m_shaderLibrary.HasPackagedShader("ForwardTransparencySharc.hlsl", "PSForward", ShaderStage::Pixel));
+
+        if(!m_forwardTransparencyPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            sharc))
+        {
+            Log::Error("The forward transparency pass's pipelines are unavailable; transparent materials are not drawn.");
+        }
+    }
+
+    if(!m_forwardTransparencyPass.IsInitialized())
+    {
+        return false;
+    }
+
+    for(ForwardDraw& draw : m_forwardDraws)
+    {
+        const float offset[3] = {draw.centre[0] - constants.cameraPosition[0], draw.centre[1] - constants.cameraPosition[1],
+            draw.centre[2] - constants.cameraPosition[2]};
+        draw.distanceSquared = offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2];
+    }
+
+    std::stable_sort(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& a, const ForwardDraw& b)
+    {
+        if(a.renderOrder != b.renderOrder)
+        {
+            return a.renderOrder < b.renderOrder;
+        }
+
+        return a.distanceSquared > b.distanceSquared;
+    });
+
+    RenderTarget& color = *recording.color;
+    DepthBuffer& depth = *recording.depth;
+    MarkDredStage(commandList, L"Frame: forward transparency");
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(color.GetWidth()), static_cast<float>(color.GetHeight()), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(color.GetWidth()), static_cast<LONG>(color.GetHeight())};
+    ID3D12DescriptorHeap* heaps[] = {m_resourceDescriptorHeap.GetHeap()};
+    commandList->SetDescriptorHeaps(1, heaps);
+    ForwardTransparencyConstants passConstants = constants;
+
+    const auto inSet = [&](const ForwardDraw& draw)
+    {
+        return recording.set == ForwardDrawSet::All || draw.afterUpscaling == (recording.set == ForwardDrawSet::AfterUpscaling);
+    };
+
+    // Josh 21:58Z: thick glass without screen refraction refracts only with "Glass refraction: all thick glass".
+    const auto refracts = [&](const ForwardDraw& draw) { return draw.refracts || (draw.thickGlass && recording.thickRefraction); };
+
+    // F3: thick and frosted glass read a copy of the colour behind them, and its blurred levels (only when one is drawn). The copy
+    // is taken in the light draws, just before a refracting draw, so the transparents already drawn behind it are in it.
+    const bool refraction = recording.refraction &&
+        std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [&](const ForwardDraw& draw) { return inSet(draw) && refracts(draw); }) &&
+        EnsureForwardSceneColor(color.GetWidth(), color.GetHeight());
+
+    if(refraction)
+    {
+        passConstants.sceneColorLevels = ForwardTransparencyPass::SceneColorLevels;
+
+        for(unsigned int level = 0; level < ForwardTransparencyPass::SceneColorLevels; ++level)
+        {
+            passConstants.sceneColorIndices[level] = m_forwardSceneColor[level].GetDescriptorIndex();
+        }
+    }
+    else
+    {
+        passConstants.flags &= ~ForwardTransparencyFlags::Refraction;
+    }
+
+    // Glass noise (option a): the smoothed background refraction reads (CSForwardRefractionHistory), from the frame's G-buffer motion.
+    const RenderTarget* const engineMotion = m_upscalerInputs.prepared ? m_upscalerInputs.engineMotion : nullptr;
+    const bool smoothedRefraction = refraction && recording.smoothedRefraction && engineMotion &&
+        engineMotion->GetWidth() == color.GetWidth() && engineMotion->GetHeight() == color.GetHeight() &&
+        color.GetFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT && EnsureForwardRefractionHistory(color.GetWidth(), color.GetHeight());
+
+    // F3: the front-layer depth, for the rays only the nearest transparent traces (and, glass noise, where the smoothed background
+    // goes).
+    bool frontDepth = (recording.frontDepth && (passConstants.flags & (ForwardTransparencyFlags::Mirror |
+        ForwardTransparencyFlags::DiffuseRay)) != 0u) || smoothedRefraction;
+
+    if(frontDepth && (m_forwardFrontDepth.GetWidth() != color.GetWidth() || m_forwardFrontDepth.GetHeight() != color.GetHeight()))
+    {
+        frontDepth = false;
+
+        if(!m_forwardFrontDepth.GetResource())
+        {
+            const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+            const std::array<float, 4> cleared = {1.0f, 1.0f, 1.0f, 1.0f};
+            frontDepth = m_forwardFrontDepth.Initialize(m_graphicsDevice.GetDevice(), color.GetWidth(), color.GetHeight(),
+                ForwardTransparencyPass::FrontDepthFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap, cleared);
+
+            if(!frontDepth)
+            {
+                Log::Error("Failed to create the forward front-layer depth; transparent glass traces no rays.");
+                m_forwardFrontDepth.Shutdown();
+            }
+        }
+    }
+
+    if(frontDepth)
+    {
+        passConstants.flags |= ForwardTransparencyFlags::FrontDepth;
+        passConstants.frontDepthIndex = m_forwardFrontDepth.GetSRVIndex();
+    }
+    else
+    {
+        passConstants.flags &= ~(ForwardTransparencyFlags::FrontDepth | ForwardTransparencyFlags::Mirror |
+            ForwardTransparencyFlags::DiffuseRay);
+    }
+
+    // Glass noise: the front layer's diffuse irradiance as a per-pixel running mean (ForwardDiffuseHistory); the fragments read the
+    // previous history and write the other one, so both are transitioned here, before the draws.
+    const bool smoothedDiffuse = frontDepth && recording.smoothedDiffuse &&
+        (passConstants.flags & ForwardTransparencyFlags::DiffuseRay) != 0u &&
+        EnsureForwardDiffuseHistory(color.GetWidth(), color.GetHeight());
+
+    if(smoothedDiffuse)
+    {
+        constexpr D3D12_RESOURCE_STATES shaderReadState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const std::uint32_t previous = m_forwardDiffuseHistoryIndex;
+        const std::uint32_t next = previous ^ 1u;
+        m_forwardDiffuseColor[previous].Transition(commandList, shaderReadState);
+        m_forwardDiffusePosition[previous].Transition(commandList, shaderReadState);
+        m_forwardDiffuseExcess[previous].Transition(commandList, shaderReadState);
+        m_forwardDiffuseColor[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardDiffusePosition[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardDiffuseExcess[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        passConstants.flags |= ForwardTransparencyFlags::DiffuseSmoothed;
+        passConstants.diffusePreviousColorIndex = m_forwardDiffuseColor[previous].GetDescriptorIndex();
+        passConstants.diffusePreviousPositionIndex = m_forwardDiffusePosition[previous].GetDescriptorIndex();
+        passConstants.diffuseColorUAV = m_forwardDiffuseColor[next].GetUAVIndex();
+        passConstants.diffusePositionUAV = m_forwardDiffusePosition[next].GetUAVIndex();
+        passConstants.diffusePreviousExcessIndex = m_forwardDiffuseExcess[previous].GetDescriptorIndex();
+        passConstants.diffuseExcessUAV = m_forwardDiffuseExcess[next].GetUAVIndex();
+        // The fragments write it in this recording's light draws; the next frame reads it.
+        m_forwardDiffuseHistoryIndex = next;
+    }
+    else
+    {
+        passConstants.flags &= ~ForwardTransparencyFlags::DiffuseSmoothed;
+    }
+
+    if(!m_forwardTransparencyPass.Begin(commandList, m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_uploadBuffer, color,
+        depth, passConstants, cameraConstantsAddress, m_rayTracingScene.GetTopLevel().GetGPUAddress(), recording.tileCapacity))
+    {
+        return false;
+    }
+
+    commandList->RSSetViewports(1, &viewport);
+    commandList->RSSetScissorRects(1, &scissor);
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // F3: a refracting light draw copies the colour first (takeCopy) so the glass drawn behind it shows through it; at most
+    // ForwardSceneColorCopyLimit copies a recording, chosen below (copy budget). Glass cost (Josh 2026-12-06): one by default, as
+    // Unreal and Unity HDRP take (glass drawn after it is missing behind refracting glass); up to 4 with Debug "up to 4 copies".
+    const unsigned int ForwardSceneColorCopyLimit = recording.sceneColorCopyLimit > 1u ? 4u : 1u;
+    unsigned int sceneColorCopies = 0;
+    std::vector<std::uint8_t> takeCopy(m_forwardDraws.size(), 0u);
+    // Set once the smoothed background is built this recording: the copies then select it (see copySceneColor).
+    bool smoothedBackgroundLive = false;
+
+    // Transparency perf: each copy (and its blurred levels) covers only what the refracting draws that read it can read: the union
+    // of their screen rectangles (bounds grown by the farthest a refracted ray exits, 5 thicknesses), grown by the blur levels' reach
+    // and the band their downsample leaves stale at the region's edge, in multiples of the coarsest level's texel. Elsewhere the
+    // copy keeps older pixels that no draw reads. A draw without bounds, or reaching behind the camera, reads the whole screen.
+    const std::uint32_t pixelWidth = color.GetWidth();
+    const std::uint32_t pixelHeight = color.GetHeight();
+    std::vector<std::array<float, 4>> copyRegions;
+
+    if(refraction)
+    {
+        constexpr float Empty = (std::numeric_limits<float>::max)();
+        const std::array<float, 4> wholeScreen{0.0f, 0.0f, static_cast<float>(pixelWidth), static_cast<float>(pixelHeight)};
+        const auto readRect = [&](const ForwardDraw& draw)
+        {
+            if(!draw.boundsValid)
+            {
+                return wholeScreen;
+            }
+
+            const float grow = 5.0f * draw.thickness;
+            const Matrix4& m = m_forwardCullViewProjection;
+            std::array<float, 4> rect{Empty, Empty, -Empty, -Empty};
+
+            for(int corner = 0; corner < 8; ++corner)
+            {
+                const float p[3] = {(corner & 1) ? draw.boundsMax[0] + grow : draw.boundsMin[0] - grow,
+                    (corner & 2) ? draw.boundsMax[1] + grow : draw.boundsMin[1] - grow,
+                    (corner & 4) ? draw.boundsMax[2] + grow : draw.boundsMin[2] - grow};
+                float clip[4];
+
+                for(int row = 0; row < 4; ++row)
+                {
+                    clip[row] = m.m[row][0] * p[0] + m.m[row][1] * p[1] + m.m[row][2] * p[2] + m.m[row][3];
+                }
+
+                if(!(clip[3] > 1.0e-4f))
+                {
+                    return wholeScreen;
+                }
+
+                const float x = (clip[0] / clip[3] * 0.5f + 0.5f) * static_cast<float>(pixelWidth);
+                const float y = (0.5f - clip[1] / clip[3] * 0.5f) * static_cast<float>(pixelHeight);
+                rect = {(std::min)(rect[0], x), (std::min)(rect[1], y), (std::max)(rect[2], x), (std::max)(rect[3], y)};
+            }
+
+            return rect;
+        };
+
+        // Copy budget (glass noise, 2026-12-05: bottles went missing behind the fridge door once the 4 copies were spent on the first
+        // bottles drawn). A refracting draw needs a copy of its own only when a draw since the last copy can show in what it reads (their
+        // screen rectangles overlap; the first refracting draw always copies). With more such points than the limit, the first and the
+        // last (the front-most refractor, which sees everything behind it) are kept, and in between the points serving the largest
+        // screen area; a dropped point's draws read the copy before it (glass drawn in between is missing from their background, as
+        // before, but only for the smaller draws).
+        const auto unite = [](std::array<float, 4>& region, const std::array<float, 4>& rect)
+        {
+            region = {(std::min)(region[0], rect[0]), (std::min)(region[1], rect[1]), (std::max)(region[2], rect[2]),
+                (std::max)(region[3], rect[3])};
+        };
+        const auto overlaps = [](const std::array<float, 4>& a, const std::array<float, 4>& b)
+        {
+            return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+        };
+        const auto area = [&](const std::array<float, 4>& rect)
+        {
+            const float width = (std::min)(rect[2], static_cast<float>(pixelWidth)) - (std::max)(rect[0], 0.0f);
+            const float height = (std::min)(rect[3], static_cast<float>(pixelHeight)) - (std::max)(rect[1], 0.0f);
+            return width > 0.0f && height > 0.0f ? width * height : 0.0f;
+        };
+
+        struct CopyPoint
+        {
+            std::size_t draw = 0;
+            float area = 0.0f;
+            std::array<float, 4> region{};
+        };
+
+        std::vector<CopyPoint> points;
+        std::vector<std::array<float, 4>> drawnSince;
+
+        for(std::size_t index = 0; index < m_forwardDraws.size(); ++index)
+        {
+            const ForwardDraw& draw = m_forwardDraws[index];
+
+            if(!inSet(draw))
+            {
+                continue;
+            }
+
+            const std::array<float, 4> rect = readRect(draw);
+
+            if(refracts(draw))
+            {
+                const bool needed = points.empty() ||
+                    std::any_of(drawnSince.begin(), drawnSince.end(), [&](const std::array<float, 4>& drawn) { return overlaps(drawn, rect); });
+
+                if(needed)
+                {
+                    points.push_back({index, 0.0f, {Empty, Empty, -Empty, -Empty}});
+                    drawnSince.clear();
+                }
+
+                unite(points.back().region, rect);
+                points.back().area += area(rect);
+            }
+
+            drawnSince.push_back(rect);
+        }
+
+        std::vector<std::uint8_t> keep(points.size(), 1u);
+
+        if(points.size() > ForwardSceneColorCopyLimit && ForwardSceneColorCopyLimit == 1u)
+        {
+            // One copy: the first point's (every refracting draw reads it; none can read a copy taken after it is drawn).
+            std::fill(keep.begin() + 1, keep.end(), std::uint8_t{0u});
+        }
+        else if(points.size() > ForwardSceneColorCopyLimit)
+        {
+            std::vector<std::size_t> middle;
+
+            for(std::size_t point = 1; point + 1 < points.size(); ++point)
+            {
+                middle.push_back(point);
+            }
+
+            std::stable_sort(middle.begin(), middle.end(), [&](std::size_t a, std::size_t b) { return points[a].area > points[b].area; });
+
+            for(std::size_t rank = ForwardSceneColorCopyLimit - 2; rank < middle.size(); ++rank)
+            {
+                keep[middle[rank]] = 0u;
+            }
+        }
+
+        for(std::size_t point = 0; point < points.size(); ++point)
+        {
+            if(keep[point])
+            {
+                takeCopy[points[point].draw] = 1u;
+                copyRegions.push_back(points[point].region);
+            }
+            else
+            {
+                // Its draws read the last kept copy before it.
+                unite(copyRegions.back(), points[point].region);
+            }
+        }
+    }
+
+    const auto copySceneColor = [&]()
+    {
+        // The coarsest level's texel in level-0 pixels; the blur reads two of them around a sample (3 x 3 tent plus bilinear) and
+        // each downsample leaves about one texel of its level stale at the region's edge (at most two coarsest texels in all).
+        constexpr std::uint32_t Coarsest = 1u << (ForwardTransparencyPass::SceneColorLevels - 1u);
+        const float margin = static_cast<float>(5u * Coarsest);
+        std::uint32_t region[4] = {0u, 0u, pixelWidth, pixelHeight};
+
+        if(sceneColorCopies < copyRegions.size())
+        {
+            const std::array<float, 4>& rect = copyRegions[sceneColorCopies];
+            const auto snapDown = [&](float value, std::uint32_t limit)
+            {
+                const float clamped = std::clamp(std::floor(value - margin), 0.0f, static_cast<float>(limit));
+                return static_cast<std::uint32_t>(clamped) / Coarsest * Coarsest;
+            };
+            const auto snapUp = [&](float value, std::uint32_t limit)
+            {
+                const float clamped = std::clamp(std::ceil(value + margin), 0.0f, static_cast<float>(limit));
+                return (std::min)((static_cast<std::uint32_t>(clamped) + Coarsest - 1u) / Coarsest * Coarsest, limit);
+            };
+
+            if(rect[0] <= rect[2] && rect[1] <= rect[3])
+            {
+                region[0] = snapDown(rect[0], pixelWidth);
+                region[1] = snapDown(rect[1], pixelHeight);
+                region[2] = snapUp(rect[2], pixelWidth);
+                region[3] = snapUp(rect[3], pixelHeight);
+            }
+        }
+
+        if(smoothedBackgroundLive && region[2] > region[0] && region[3] > region[1])
+        {
+            // The smoothed background where no glass is drawn yet, the colour where it is (CSForwardRefractionHistory, select mode).
+            constexpr D3D12_RESOURCE_STATES shaderReadState =
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            color.Transition(commandList, shaderReadState);
+            m_forwardRefractionComposed.Transition(commandList, shaderReadState);
+            m_forwardRefractionRaw.Transition(commandList, shaderReadState);
+            m_forwardSceneColor[0].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            const std::uint32_t selectConstants[ForwardTransparencyPass::RefractionHistoryConstantCount] = {color.GetSRVIndex(), 0u,
+                m_forwardRefractionComposed.GetDescriptorIndex(), m_forwardRefractionRaw.GetDescriptorIndex(),
+                m_forwardSceneColor[0].GetUAVIndex(), region[2], region[3], ForwardTransparencyPass::RefractionSelectFlag, 0u,
+                region[0], region[1], 0u, 0u, 0u};
+            m_forwardTransparencyPass.RecordRefractionHistory(commandList, selectConstants, region[2] - region[0],
+                region[3] - region[1]);
+        }
+        else if(region[2] > region[0] && region[3] > region[1])
+        {
+            color.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            m_forwardSceneColor[0].Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            if(region[0] == 0u && region[1] == 0u && region[2] == pixelWidth && region[3] == pixelHeight)
+            {
+                commandList->CopyResource(m_forwardSceneColor[0].GetResource(), color.GetResource());
+            }
+            else
+            {
+                D3D12_TEXTURE_COPY_LOCATION destination{};
+                destination.pResource = m_forwardSceneColor[0].GetResource();
+                destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                D3D12_TEXTURE_COPY_LOCATION source{};
+                source.pResource = color.GetResource();
+                source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                const D3D12_BOX box{region[0], region[1], 0u, region[2], region[3], 1u};
+                commandList->CopyTextureRegion(&destination, region[0], region[1], 0, &source, &box);
+            }
+        }
+
+        m_forwardTransparencyPass.RecordColorLevels(commandList, m_forwardSceneColor, ForwardTransparencyPass::SceneColorLevels, region);
+        RenderTarget* const colorTargets[1] = {&color};
+        m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
+        ++sceneColorCopies;
+    };
+
+    const auto drawList = [&](ForwardDrawKind kind)
+    {
+        for(std::size_t index = 0; index < m_forwardDraws.size(); ++index)
+        {
+            const ForwardDraw& draw = m_forwardDraws[index];
+
+            if(!inSet(draw))
+            {
+                continue;
+            }
+
+            if(kind == ForwardDrawKind::Shade && refraction && takeCopy[index] && sceneColorCopies < ForwardSceneColorCopyLimit)
+            {
+                copySceneColor();
+            }
+
+            const PreparedDraw& prepared = draw.prepared;
+
+            for(int pass = draw.twoSided ? 0 : 1; pass < 2; ++pass)
+            {
+                m_forwardTransparencyPass.BindDraw(commandList, kind, pass == 0, prepared.mirrored, draw.thickness);
+                commandList->SetGraphicsRoot32BitConstants(0, GeometryCulling::MaterialRootConstants, prepared.rootConstants, 0);
+                commandList->SetGraphicsRootConstantBufferView(2, prepared.objectConstants);
+                BindDrawGeometry(commandList, prepared.geometry);
+
+                if(prepared.geometry.indexed)
+                {
+                    commandList->DrawIndexedInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0, 0);
+                }
+                else
+                {
+                    commandList->DrawInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0);
+                }
+            }
+        }
+    };
+
+    if(frontDepth)
+    {
+        constexpr float cleared[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        m_forwardFrontDepth.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        commandList->ClearRenderTargetView(m_forwardFrontDepth.GetRTV(), cleared, 0, nullptr);
+        RenderTarget* const frontTargets[1] = {&m_forwardFrontDepth};
+        m_forwardTransparencyPass.BindTargets(commandList, frontTargets, 1u, depth);
+        drawList(ForwardDrawKind::FrontDepth);
+        m_forwardFrontDepth.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        RenderTarget* const colorTargets[1] = {&color};
+        m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
+    }
+
+    // Glass noise (option a): before any light draw, the smoothed background's history (from the colour without glass) and the colour
+    // the draws composite over (the smoothed background around the transparents), copied into the recording's colour.
+    if(smoothedRefraction && frontDepth)
+    {
+        constexpr D3D12_RESOURCE_STATES shaderReadState =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const std::uint32_t previous = m_forwardRefractionHistoryIndex;
+        const std::uint32_t next = previous ^ 1u;
+        const bool historyValid = m_forwardRefractionHistoryValid && !m_upscalerInputs.reset &&
+            m_forwardRefractionHistorySerial + 1u == m_gpuProfilerFrameSerial;
+        RenderTarget& motion = *m_upscalerInputs.engineMotion;
+        color.Transition(commandList, shaderReadState);
+        motion.Transition(commandList, shaderReadState);
+        m_forwardFrontDepth.Transition(commandList, shaderReadState);
+        m_forwardRefractionColor[previous].Transition(commandList, shaderReadState);
+        m_forwardRefractionStatistics[previous].Transition(commandList, shaderReadState);
+        m_forwardRefractionExcess[previous].Transition(commandList, shaderReadState);
+        m_forwardRefractionExcess[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardRefractionColor[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardRefractionStatistics[next].Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardRefractionComposed.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_forwardRefractionRaw.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // At most this many frames in the running mean (about a quarter second at 60 fps; larger changes the depth test misses fall
+        // back to a 4-frame window).
+        constexpr std::uint32_t RefractionHistoryFrames = 16;
+        const std::uint32_t historyConstants[ForwardTransparencyPass::RefractionHistoryConstantCount] = {color.GetSRVIndex(),
+            motion.GetSRVIndex(), m_forwardRefractionColor[previous].GetDescriptorIndex(),
+            m_forwardRefractionStatistics[previous].GetDescriptorIndex(), m_forwardRefractionColor[next].GetUAVIndex(),
+            m_forwardRefractionStatistics[next].GetUAVIndex(), m_forwardRefractionComposed.GetUAVIndex(), historyValid ? 1u : 0u,
+            RefractionHistoryFrames, 0u, 0u, m_forwardRefractionRaw.GetUAVIndex(), m_forwardRefractionExcess[previous].GetDescriptorIndex(),
+            m_forwardRefractionExcess[next].GetUAVIndex()};
+        m_forwardTransparencyPass.RecordRefractionHistory(commandList, historyConstants, color.GetWidth(), color.GetHeight());
+        smoothedBackgroundLive = true;
+        m_forwardFrontDepth.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_forwardRefractionHistoryIndex = next;
+        m_forwardRefractionHistoryValid = true;
+        m_forwardRefractionHistorySerial = m_gpuProfilerFrameSerial;
+        RenderTarget* const colorTargets[1] = {&color};
+        m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
+    }
+
+    drawList(ForwardDrawKind::Shade);
+
+    // F2: the opacity of RR's transparency layer (cleared to none) and its front-layer motion, or the motion alone.
+    if(recording.layerOpacity)
+    {
+        constexpr float noOpacity[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        recording.layerOpacity->Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        commandList->ClearRenderTargetView(recording.layerOpacity->GetRTV(), noOpacity, 0, nullptr);
+        RenderTarget* const targets[3] = {recording.layerOpacity, recording.frontMotion, recording.color};
+        m_forwardTransparencyPass.BindTargets(commandList, targets, 3u, depth);
+        drawList(ForwardDrawKind::LayerOpacity);
+    }
+    else if(recording.frontMotion)
+    {
+        RenderTarget* const targets[1] = {recording.frontMotion};
+        m_forwardTransparencyPass.BindTargets(commandList, targets, 1u, depth);
+        drawList(ForwardDrawKind::Motion);
+    }
+
+    constexpr D3D12_RESOURCE_STATES shaderReadState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    depth.Transition(commandList, shaderReadState);
+    // A frame counts once (its After upscaling recording, when it has one, follows the first).
+    if(recording.set != ForwardDrawSet::AfterUpscaling || !HasForwardDraws(ForwardDrawSet::BeforeUpscaling))
+    {
+        ++m_forwardTransparencyFrames;
+    }
+
+    m_forwardDrawsLastFrame = static_cast<std::uint32_t>(m_forwardDraws.size());
+    return true;
+}
+
+// F3: the scene colour chain at `width` x `height` (level 0; each next level half, rounded up). False when it cannot exist at that
+// size this frame (created for another extent: a resize releases it while the GPU is idle).
+bool Renderer::EnsureForwardSceneColor(std::uint32_t width, std::uint32_t height)
+{
+    if(m_forwardSceneColor[0].GetResource())
+    {
+        const D3D12_RESOURCE_DESC description = m_forwardSceneColor[0].GetResource()->GetDesc();
+        return description.Width == width && description.Height == height;
+    }
+
+    if(m_forwardSceneColorFailed || width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+    std::uint32_t levelWidth = width;
+    std::uint32_t levelHeight = height;
+
+    for(unsigned int level = 0; level < ForwardTransparencyPass::SceneColorLevels; ++level)
+    {
+        Texture& texture = m_forwardSceneColor[level];
+        const bool created = texture.Initialize(m_graphicsDevice.GetDevice(), levelWidth, levelHeight, 1, 1,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST) &&
+            texture.CreateSRV(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap) &&
+            texture.CreateUAV(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
+
+        if(!created)
+        {
+            Log::Error("Failed to create the forward scene colour copy; thick and frosted glass show the background unrefracted.");
+            ReleaseForwardSceneColor();
+            m_forwardSceneColorFailed = true;
+            return false;
+        }
+
+        levelWidth = (std::max)((levelWidth + 1u) / 2u, 1u);
+        levelHeight = (std::max)((levelHeight + 1u) / 2u, 1u);
+    }
+
+    return true;
+}
+
+void Renderer::ReleaseForwardSceneColor()
+{
+    for(Texture& texture : m_forwardSceneColor)
+    {
+        texture.Shutdown();
+    }
+
+    // Glass noise (option a): the smoothed background's history goes with the chain (a resize, or shutdown).
+    for(unsigned int index = 0; index < 2u; ++index)
+    {
+        m_forwardRefractionColor[index].Shutdown();
+        m_forwardRefractionStatistics[index].Shutdown();
+        m_forwardRefractionExcess[index].Shutdown();
+    }
+
+    m_forwardRefractionComposed.Shutdown();
+    m_forwardRefractionRaw.Shutdown();
+    m_forwardRefractionHistoryValid = false;
+
+    for(unsigned int index = 0; index < 2u; ++index)
+    {
+        m_forwardDiffuseColor[index].Shutdown();
+        m_forwardDiffusePosition[index].Shutdown();
+        m_forwardDiffuseExcess[index].Shutdown();
+    }
+}
+
+bool Renderer::EnsureForwardDiffuseHistory(std::uint32_t width, std::uint32_t height)
+{
+    if(m_forwardDiffuseColor[0].GetResource())
+    {
+        const D3D12_RESOURCE_DESC description = m_forwardDiffuseColor[0].GetResource()->GetDesc();
+        return description.Width == width && description.Height == height;
+    }
+
+    if(m_forwardDiffuseHistoryFailed || width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+    const auto create = [&](Texture& texture, DXGI_FORMAT format)
+    {
+        return texture.Initialize(device, width, height, 1, 1, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS) && texture.CreateSRV(device, m_resourceDescriptorHeap) &&
+            texture.CreateUAV(device, m_resourceDescriptorHeap);
+    };
+    // The positions' frame stamps never match a new texture's zeros on the first frames that read it (frame - 1), so no clear.
+    const bool created = create(m_forwardDiffuseColor[0], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardDiffuseColor[1], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardDiffusePosition[0], DXGI_FORMAT_R32G32B32A32_FLOAT) &&
+        create(m_forwardDiffusePosition[1], DXGI_FORMAT_R32G32B32A32_FLOAT) &&
+        create(m_forwardDiffuseExcess[0], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardDiffuseExcess[1], DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+    if(!created)
+    {
+        Log::Error("Failed to create the glass diffuse history; the glass diffuse ray is not smoothed.");
+
+        for(unsigned int index = 0; index < 2u; ++index)
+        {
+            m_forwardDiffuseColor[index].Shutdown();
+            m_forwardDiffusePosition[index].Shutdown();
+            m_forwardDiffuseExcess[index].Shutdown();
+        }
+
+        m_forwardDiffuseHistoryFailed = true;
+        return false;
+    }
+
+    return true;
+}
+
+bool Renderer::EnsureForwardRefractionHistory(std::uint32_t width, std::uint32_t height)
+{
+    if(m_forwardRefractionComposed.GetResource())
+    {
+        const D3D12_RESOURCE_DESC description = m_forwardRefractionComposed.GetResource()->GetDesc();
+        return description.Width == width && description.Height == height;
+    }
+
+    if(m_forwardRefractionHistoryFailed || width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+    const auto create = [&](Texture& texture, DXGI_FORMAT format)
+    {
+        return texture.Initialize(device, width, height, 1, 1, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS) && texture.CreateSRV(device, m_resourceDescriptorHeap) &&
+            texture.CreateUAV(device, m_resourceDescriptorHeap);
+    };
+    const bool created = create(m_forwardRefractionColor[0], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionColor[1], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionStatistics[0], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionStatistics[1], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionComposed, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionRaw, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionExcess[0], DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+        create(m_forwardRefractionExcess[1], DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+    if(!created)
+    {
+        Log::Error("Failed to create the glass refraction history; refraction reads the raw background.");
+
+        for(unsigned int index = 0; index < 2u; ++index)
+        {
+            m_forwardRefractionColor[index].Shutdown();
+            m_forwardRefractionStatistics[index].Shutdown();
+            m_forwardRefractionExcess[index].Shutdown();
+        }
+
+        m_forwardRefractionComposed.Shutdown();
+        m_forwardRefractionRaw.Shutdown();
+        m_forwardRefractionHistoryFailed = true;
+        return false;
+    }
+
+    m_forwardRefractionHistoryValid = false;
+    return true;
+}
+
 // Scene resources and history
 
 bool Renderer::InitializeSceneResources(
@@ -5956,7 +7056,7 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     {
         Texture* textures[] = {material->texture, material->normalTexture, material->roughnessTexture,
             material->metallicTexture, material->armTexture, material->aoTexture, material->heightTexture,
-            material->opacityTexture};
+            material->opacityTexture, material->emissionTexture};
 
         for(auto* texture : textures)
         {
@@ -7645,6 +8745,13 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     {
         m_restirPtUiMirrorX1 = mirrorX1;
         m_restirPtSettings.mirrorChainX1Sampling = mirrorX1;
+    }
+
+    // P-03: the Editor's path-traced glass reflection floor, applied only when it changes.
+    if(const bool floor = m_debugUI.GetRestirPtGlassReflectionFloor(); floor != m_restirPtUiGlassReflectionFloor)
+    {
+        m_restirPtUiGlassReflectionFloor = floor;
+        m_restirPtSettings.glassReflectionFloor = floor;
     }
 
     // M5.6 O0: the Editor's ReGIR light candidates, applied only when it changes.
@@ -10263,6 +11370,25 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
         m_rrColorOverride->Transition(commandList, input);
     }
 
+    // Forward transparency F1: the colour before the transparents (RR guide 3.4.11).
+    const bool colorBeforeTransparency = m_rrColorBeforeTransparencyThisFrame && m_rrColorOverride == &m_rrFogColor;
+
+    if(colorBeforeTransparency)
+    {
+        m_rrColorBeforeTransparency.Transition(commandList, input);
+    }
+
+    // F2, option (a): the transparency layer drawn this frame (RR guide 3.4.10, the 6-channel form). The noisy colour then has no
+    // transparents, so it is its own colour before transparency.
+    const bool transparencyLayer = m_rrTransparencyLayerThisFrame && m_rrColorOverride == &m_rrFogColor;
+
+    if(transparencyLayer)
+    {
+        m_rrTransparencyLayer.Transition(commandList, input);
+        m_rrTransparencyLayerOpacity.Transition(commandList, input);
+        m_rrTransparencyLayerMotion.Transition(commandList, input);
+    }
+
     rr.GetDiffuseAlbedo().Transition(commandList, input);
     rr.GetSpecularAlbedo().Transition(commandList, input);
     rr.GetNormalRoughness().Transition(commandList, input);
@@ -10278,6 +11404,15 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
     const float signY = m_dlssJitterSignForTesting ? (*m_dlssJitterSignForTesting)[1] : DlssJitterSignY;
     DlssRayReconstructionEvaluation evaluation{};
     evaluation.color = m_rrColorOverride ? m_rrColorOverride->GetResource() : rr.GetColor().GetResource();
+    evaluation.colorBeforeTransparency = colorBeforeTransparency ? m_rrColorBeforeTransparency.GetResource() :
+        (transparencyLayer ? m_rrFogColor.GetResource() : nullptr);
+
+    if(transparencyLayer)
+    {
+        evaluation.transparencyLayer = m_rrTransparencyLayer.GetResource();
+        evaluation.transparencyLayerOpacity = m_rrTransparencyLayerFourChannel ? nullptr : m_rrTransparencyLayerOpacity.GetResource();
+        evaluation.transparencyLayerMotionVectors = m_rrTransparencyLayerMotion.GetResource();
+    }
     evaluation.output = m_presentationColor.GetResource();
     evaluation.depth = inputs.depth->GetResource();
     evaluation.motionVectors = inputs.dlssMotionVectors->GetResource();
@@ -10557,6 +11692,9 @@ bool Renderer::RecordPathTraceReference(
         constants.samplesPerFrame = frameSamples;
         constants.maxPathDepth = settings.maxPathDepth;
         constants.russianRouletteDepth = settings.russianRouletteDepth;
+        // Forward transparency F0: hits read their material's emission (nits, at the frame's render scale) only while the
+        // published table has an emissive one.
+        constants.sceneEmissionScale = m_materialPublication.emissive ? m_emissionRenderScale : 0.0f;
         // The reference mode is unclamped ground truth; every other primary keeps the real-time indirect clamp (the default).
         if(primary == PathTracePrimary::Camera && !settings.referenceIndirectLuminanceClamp)
         {
@@ -10577,6 +11715,50 @@ bool Renderer::RecordPathTraceReference(
 
         constants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
         constants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
+
+        // Emissive mesh lights (MeshLights.h): their CDFs are built from this frame's instance data and materials before any
+        // path-tracing pass samples them. Without them (not a Path Tracing frame, none prepared, or the build cannot be
+        // recorded) the constant is 0, so emissive hits keep their whole emission and light sampling skips the records.
+        constants.pathTraceMeshLights = 0;
+
+        const ComputePipeline* meshLightCdfPipeline = &m_restirPtPass.GetMeshLightCdfPipeline();
+
+        // Test only (ENGINE_MESH_LIGHTS=reference): Reference has no ReSTIR PT pass, so the CDF pipeline is created here once.
+        if(m_meshLightsInReference && m_frameMeshLights.count != 0 && !meshLightCdfPipeline->GetRootSignature())
+        {
+            if(!m_referenceMeshLightCdfPipeline.GetRootSignature())
+            {
+                ComputePipelineDescription description{};
+                description.computeShader = m_shaderLibrary.Load({"ReSTIRPT/RestirPtMeshLightCdf.hlsl", "main",
+                    ShaderStage::Compute});
+                RootParameterDescription parameter{};
+                parameter.type = RootParameterType::ConstantBuffer;
+                parameter.shaderRegister = 0;
+                parameter.visibility = D3D12_SHADER_VISIBILITY_ALL;
+                description.rootParameters.push_back(parameter);
+
+                if(!description.computeShader ||
+                    !m_referenceMeshLightCdfPipeline.Initialize(m_graphicsDevice.GetDevice(), description))
+                {
+                    m_referenceMeshLightCdfPipeline.Shutdown();
+                }
+            }
+
+            meshLightCdfPipeline = &m_referenceMeshLightCdfPipeline;
+        }
+
+        if(m_frameMeshLights.count != 0 && (primary != PathTracePrimary::Camera || m_meshLightsInReference) &&
+            m_meshLightBuffer.RecordCdf(commandList, m_uploadBuffer, *meshLightCdfPipeline,
+            constants.instanceDataIndex, constants.materialBufferIndex))
+        {
+            constants.pathTraceMeshLights = m_frameMeshLights.packedConstant;
+        }
+        else if(m_frameMeshLights.count != 0 && !m_meshLightCdfFailureLogged)
+        {
+            Log::Warning("Emissive mesh lights: the CDF build could not be recorded; this frame renders without them.");
+            m_meshLightCdfFailureLogged = true;
+        }
+
         constants.environmentTextureIndex = key.environmentTextureIndex;
         constants.environmentConditionalCDFIndex = key.environmentConditionalCDFIndex;
         constants.environmentMarginalCDFIndex = ActiveEnvironment().GetImportanceMarginalCDF().GetDescriptorIndex();
@@ -10862,6 +12044,9 @@ bool Renderer::RecordPathTraceReference(
         bool referenceDispatched = false;
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceReference);
         m_restirPtSharcConstants = restirPtFrame ? nvidiaSharcFrame : std::nullopt;
+        // F3: the forward pass's rays read this frame's cache (resolved above).
+        m_forwardSharcConstants = nvidiaSharcFrame;
+        m_forwardSharcFrameSerial = m_gpuProfilerFrameSerial;
 
         if(restirPtFrame)
         {
@@ -11739,9 +12924,14 @@ void Renderer::UpdateMaskedMaterials()
         m_rayTracingScene.SetOpacityMicromaps(&m_opacityMicromaps);
     }
 
-    if (m_materialPublication.revision != m_maskedMaterialsPublicationRevision)
+    // P-03: opted-in glass is undecided in the micromaps while path-traced transparency holds (the latched value).
+    const bool pathTracedGlass = ShaderCompiler::PathTracedTransparencyEffective();
+
+    if (m_materialPublication.revision != m_maskedMaterialsPublicationRevision ||
+        pathTracedGlass != m_maskedMaterialsPathTracedGlass)
     {
         m_maskedMaterialsPublicationRevision = m_materialPublication.revision;
+        m_maskedMaterialsPathTracedGlass = pathTracedGlass;
         const std::vector<GPUMaterial>& materials = m_materialPublication.desired;
         std::vector<std::uint8_t> masked(materials.size(), 0);
         std::vector<OpacityMicromapCache::MaterialInput> micromapMaterials(
@@ -11752,11 +12942,57 @@ void Renderer::UpdateMaskedMaterials()
             masked[index] = (materials[index].opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
                 static_cast<unsigned int>(MaterialOpacityMode::Masked) ? 1 : 0;
 
+            // Forward transparency F0 (decision D7): forward materials leave the opaque scene through the masked
+            // machinery. Their instances are traced as non-opaque, the alpha test rejects every forward candidate
+            // (MaterialAlphaTest.hlsli), and their opacity micromaps mark the triangles fully transparent (a uniform
+            // submesh with no opacity), so a ready micromap BLAS excludes them without any-hit work. Mixed meshes (a window
+            // frame and its glass) keep their other submeshes as before.
+            //
+            // F4 Cutout shadows (decision N4): a forward material with shadow mode Cutout is 3 (forward: 2). An instance made
+            // of forward materials only, at least one of them Cutout, is traced by shadow rays alone (instance mask 0x04,
+            // RayTracingSceneResources::Update), and its micromaps bake the Cutout submeshes as a masked material's
+            // (OpacityMicromapCache: in a mesh that also has opaque or masked submeshes they stay undecided instead, so the
+            // any-hit alpha test tells shadow rays from the others).
+            const bool forward = GpuMaterialRendersForward(materials[index]);
+            const bool cutout = forward && (materials[index].opacityFlags & GpuMaterialOpacityFlags::ShadowCutout) != 0u;
+
+            if (forward && !cutout)
+            {
+                masked[index] = MaskedMaterialForward;
+
+                if (index < micromapMaterials.size())
+                {
+                    OpacityMicromapCache::MaterialInput& input = micromapMaterials[index];
+                    input.masked = true;
+                    input.forward = true;
+                    input.opacityCutoff = 0.5f;
+                    input.geometryOpacity = 0.0f;
+
+                    // P-03: path rays of the PATH_TRACE_TRANSMISSION libraries hit opted-in glass and shadow rays are
+                    // tinted by it, so a mesh using it has no micromap: every ray runs the any-hit (MaterialAlphaTest.hlsli,
+                    // PathTraceVisible).
+                    if (pathTracedGlass && (materials[index].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u)
+                    {
+                        input.forward = false;
+                        input.noMicromap = true;
+                    }
+                }
+
+                continue;
+            }
+
+            if (cutout)
+            {
+                masked[index] = MaskedMaterialForwardCutout;
+            }
+
             // M5: what a bake reads, from the published row (the texture through its material, when it still matches).
             if (masked[index] != 0 && index < micromapMaterials.size())
             {
                 OpacityMicromapCache::MaterialInput& input = micromapMaterials[index];
                 input.masked = true;
+                input.forward = cutout;
+                input.cutout = cutout;
                 input.opacityCutoff = materials[index].opacityCutoff;
                 input.geometryOpacity = materials[index].geometryOpacity;
 
@@ -11775,7 +13011,17 @@ void Renderer::UpdateMaskedMaterials()
                     }
 
                     input.textureUnresolved = !input.texture || !input.lease;
+
+                    // A tiled or offset texture: the OMM SDK bakes at the mesh's own UVs, so such a material keeps the
+                    // exact any-hit test (which applies the transform) instead of a micromap.
+                    if ((materials[index].opacityFlags & GpuMaterialOpacityFlags::UvTransform) != 0u)
+                    {
+                        input.textureUnresolved = true;
+                    }
                 }
+
+                std::copy(std::begin(materials[index].uvTransform), std::end(materials[index].uvTransform),
+                    input.uvTransform);
             }
         }
 
@@ -13889,8 +15135,8 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
     // Sampled only for this frame's own published structures (same table and revision) and above the threshold.
     const bool aboveThreshold = lighting.table.lightCount > m_sampledNeeSettings.threshold;
     const bool requested = m_sampledNeeReport.librariesRequested && m_sampledNeeSettings.sampled && aboveThreshold &&
-        constants.lightCount != 0;
-    const bool available = m_lightSamplingReport.available && m_lightSamplingReport.statistics.tableLights == constants.lightCount;
+        lighting.table.lightCount != 0;
+    const bool available = m_lightSamplingReport.available && m_lightSamplingReport.statistics.tableLights == lighting.table.lightCount;
     const bool sampled = requested && available;
 
     if(requested && !available)
@@ -13906,7 +15152,7 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
     }
 
     // M4.2C: SHARC training samples under the same conditions (threshold, published structures) when selected.
-    const bool sampledTraining = m_sampledNeeSettings.trainingSampled && aboveThreshold && constants.lightCount != 0 &&
+    const bool sampledTraining = m_sampledNeeSettings.trainingSampled && aboveThreshold && lighting.table.lightCount != 0 &&
         available;
     std::uint32_t mode = std::clamp(m_sampledNeeSettings.candidates, 2u, 8u) << 1;
     mode |= sampled ? 1u : 0u;
@@ -13948,6 +15194,8 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
         fallbackMilliseconds > PathTraceWorkloadGuardMilliseconds)
     {
         constants.lightCount = 0;
+        // Mesh lights sit after the scene's Lights in the same buffer, so they go too.
+        m_frameMeshLights = {};
         ++m_sampledNeeReport.unsafeFallbackFrames;
         Log::Error("Sampled light structures were unavailable for a frame whose exhaustive light work (" +
             std::to_string(static_cast<int>(fallbackMilliseconds)) + " ms estimated) exceeds the workload guard; that frame "
@@ -13965,6 +15213,7 @@ bool Renderer::RecordRenderFrame(
     // Read by RecordPathTraceReference, which runs inside this frame's recording.
     m_requestedPathTraceVisualization = options.pathTraceDenoiserVisualization;
     m_frameLightSamplingConstants = 0;
+    m_frameMeshLights = {};
 
     FinalSceneImage finalImage{};
     // FG.2: the swap chain's back buffer, or a Frame Generation present composite (acquired before the recording opens);
@@ -14736,6 +15985,23 @@ bool Renderer::RecordRenderFrame(
     // M5.1: this recording's path-traced frame is configuration B (ReSTIR PT Enhanced): the ReSTIR DI mode's primary, its
     // lighting from ReSTIRPTPass in place of RTXDI and the split passes; no PSR and no SHARC.
     m_restirPtFrameThisFrame = runPathTrace && recordedMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT;
+    // P-03 phase 1: Reference traces opted-in glass when the project's path-traced transparency is compiled in.
+    m_pathTracedGlassThisFrame = runPathTrace && recordedMode == RendererLightingMode::PathTracedReference &&
+        options.pathTracedTransparency && ShaderCompiler::PathTracedTransparencyEffective();
+    m_pathTracedGlassHybridThisFrame = m_restirPtFrameThisFrame && options.pathTracedTransparency &&
+        ShaderCompiler::PathTracedTransparencyEffective();
+
+    if(static int loggedPathTracedGlass = -1; loggedPathTracedGlass !=
+        static_cast<int>(m_pathTracedGlassThisFrame) + 2 * static_cast<int>(m_pathTracedGlassHybridThisFrame))
+    {
+        loggedPathTracedGlass = static_cast<int>(m_pathTracedGlassThisFrame) +
+            2 * static_cast<int>(m_pathTracedGlassHybridThisFrame);
+        Log::Info(std::string("P03|frame path-traced glass=") + (m_pathTracedGlassThisFrame ? "1" : "0") + " hybrid=" +
+            (m_pathTracedGlassHybridThisFrame ? "1" : "0") + " option=" +
+            (options.pathTracedTransparency ? "1" : "0") + " compiled=" +
+            (ShaderCompiler::PathTracedTransparencyEffective() ? "1" : "0") + " runPathTrace=" + (runPathTrace ? "1" : "0") +
+            " mode=" + std::to_string(static_cast<int>(recordedMode)));
+    }
 
 
     // M0c.1/M0c.2: before anything in this recording reads a Legacy pass (constants below, then the Legacy branch), a
@@ -15073,10 +16339,54 @@ bool Renderer::RecordRenderFrame(
     // every consumer binds the same small constants: the light count and the buffer's SRV.
     SceneLightConstants sceneLightConstants{};
     std::string lightPublicationError;
+    // Emissive mesh lights (MeshLights.h): on Path Tracing frames, one light per visible emissive object, appended after the
+    // scene's Lights in the uploaded table. Only the path tracer reads them (its light count adds the mesh lights;
+    // SceneLightConstants keeps the scene's), so pathTraceLighting below is the table every path-tracing consumer reads,
+    // and frameLighting the scene's own for everything else.
+    std::optional<FrameLighting> meshLighting;
+    std::uint64_t pathTraceLightingRevision = lightingRevision;
+
+    if(m_meshLightsEnabled && (m_restirPtFrameThisFrame || (m_meshLightsInReference && runPathTrace)) &&
+        m_materialPublication.emissive && m_emissionRenderScale > 0.0f)
+    {
+        std::string meshLightError;
+
+        if(m_meshLightBuffer.Prepare(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commandList, m_uploadBuffer,
+            scene, m_emissionRenderScale, m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue(), m_frameMeshLights, meshLightError))
+        {
+            meshLighting = *activeLighting;
+            meshLighting->table.lights.insert(meshLighting->table.lights.end(), m_frameMeshLights.lights.begin(),
+                m_frameMeshLights.lights.end());
+            meshLighting->table.lightCount += m_frameMeshLights.count;
+            FrameLighting::SharedStringList::Strings ids = meshLighting->tableLightIDs.Get();
+            ids.resize(activeLighting->table.lightCount);
+            ids.insert(ids.end(), m_frameMeshLights.ids.begin(), m_frameMeshLights.ids.end());
+            meshLighting->tableLightIDs = std::move(ids);
+            // The table's content: the scene's revision and the mesh lights' signature (0 stays unknown).
+            pathTraceLightingRevision = lightingRevision == 0 ? 0 :
+                (lightingRevision * 1099511628211ull) ^ m_frameMeshLights.signature;
+            pathTraceLightingRevision = pathTraceLightingRevision == 0 && lightingRevision != 0 ? 1 :
+                pathTraceLightingRevision;
+
+            if(m_meshLightsFailing)
+            {
+                Log::Info("Emissive mesh lights published again (" + std::to_string(m_frameMeshLights.count) + ").");
+                m_meshLightsFailing = false;
+            }
+        }
+        else if(!meshLightError.empty() && !m_meshLightsFailing)
+        {
+            Log::Warning("Emissive mesh lights off: " + meshLightError);
+            m_meshLightsFailing = true;
+        }
+    }
+
+    const FrameLighting* uploadedLighting = meshLighting ? &*meshLighting : activeLighting;
     const SceneLightBuffer::RecordResult lightBufferResult = m_sceneLightBuffer.Record(m_graphicsDevice.GetDevice(),
-        m_resourceDescriptorHeap, commandList, m_uploadBuffer, activeLighting->table,
+        m_resourceDescriptorHeap, commandList, m_uploadBuffer, uploadedLighting->table,
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(), sceneLightConstants,
-        &lightPublicationError, lightingRevision);
+        &lightPublicationError, pathTraceLightingRevision);
 
     if(lightBufferResult == SceneLightBuffer::RecordResult::Failed)
     {
@@ -15085,6 +16395,12 @@ bool Renderer::RecordRenderFrame(
     }
 
     m_frameSceneLightBufferIndex = sceneLightConstants.lightCount != 0 ? sceneLightConstants.lightBufferIndex : UINT_MAX;
+
+    // Every consumer outside the path tracer reads the scene's Lights only.
+    if(meshLighting && lightBufferResult == SceneLightBuffer::RecordResult::Published)
+    {
+        sceneLightConstants.lightCount = activeLighting->table.lightCount;
+    }
 
     // Many-light M3: RTXDI's light data is grown here too, before any consumer reads the frame's lights. It holds this
     // frame's lights (the table plus at most the sun and HDRI) and, for history, the committed previous frame's.
@@ -15096,7 +16412,7 @@ bool Renderer::RecordRenderFrame(
         // The steady state needs room for this frame's lights and a history at least as large, whether or not the previous
         // frame recorded RTXDI (frames that do not, such as Legacy or preparation frames, commit nothing). Reserving for it
         // keeps the decision below stable from frame to frame.
-        const std::size_t currentLights = std::size_t{activeLighting->table.lightCount} + 2;
+        const std::size_t currentLights = std::size_t{uploadedLighting->table.lightCount} + 2;
         const std::size_t previousLights = (std::max)(m_rtxdiResources.GetCommittedLightCount(), currentLights);
         const auto reserve = [&](std::size_t previous)
         {
@@ -15131,6 +16447,9 @@ bool Renderer::RecordRenderFrame(
         unpublishedLighting->sunObjectID = activeLighting->sunObjectID;
         activeLighting = &*unpublishedLighting;
         lightingRevision = 0;
+        pathTraceLightingRevision = 0;
+        meshLighting.reset();
+        m_frameMeshLights = {};
         m_recordedAdditionalLightCount = 0;
         sceneLightConstants.lightCount = 0;
     }
@@ -15159,6 +16478,8 @@ bool Renderer::RecordRenderFrame(
 
     // Every later consumer reads the frame's final lighting.
     const FrameLighting& frameLighting = *activeLighting;
+    // The path tracer's: the scene's with this frame's mesh lights appended (MeshLights.h).
+    const FrameLighting& pathTraceLighting = meshLighting ? *meshLighting : frameLighting;
 
     // Physical sky S1: a re-bake when the effective physical sky, the sun or the camera's altitude moved past the thresholds.
     // It writes the inactive set, which nothing in this frame reads; later passes set their own pipeline state.
@@ -15179,9 +16500,9 @@ bool Renderer::RecordRenderFrame(
     m_frameCameraPosition[0] = frameView.position.x;
     m_frameCameraPosition[1] = frameView.position.y;
     m_frameCameraPosition[2] = frameView.position.z;
-    m_frameLightSamplingConstants = RecordLightSampling(commandList, frameLighting, lightingRevision, regirFrame,
+    m_frameLightSamplingConstants = RecordLightSampling(commandList, pathTraceLighting, pathTraceLightingRevision, regirFrame,
         m_restirPtFrameThisFrame);
-    ApplySampledIndirectNee(frameLighting, sceneLightConstants);
+    ApplySampledIndirectNee(pathTraceLighting, sceneLightConstants);
 
     const D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress = m_uploadBuffer.Allocate(
         &sceneLightConstants, sizeof(SceneLightConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -15428,12 +16749,20 @@ bool Renderer::RecordRenderFrame(
     // Occlusion culling (C1-C3): frustum culling of every slot, then GPU two-pass Hi-Z occlusion culling of the draws that
     // remain (RecordGeometryDraws). Ray tracing still sees every slot.
     RecordGeometryDraws(commandList, slots, cameraConstants, cameraConstantsAddress);
+    RecordPathTracedGlassDraws(commandList, cameraConstantsAddress);
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::Geometry);
     MarkDredStage(commandList, L"Frame: selection mask");
     RecordSceneSelectionMask(commandList, scene, options, cameraConstantsAddress);
 
     EndGeometryPass(commandList);
+    // Forward transparency F0: the emissive pass, on frames whose lighting adds its target (Legacy, Path Tracing's raster
+    // primary); Reference's camera rays add emission at their own hits.
+    // Materials author emission in nits; lights and the environment are stored at the reference exposure's render scale.
+    m_emissionRenderScale = float(Photometry::RenderScale((options.GetLighting() ? options.GetLighting()->lightingSettings :
+        m_frameViewSettings->GetLightingSettings()).referenceEV100));
+    m_emissionThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
+        RecordEmissionPass(commandList, cameraConstantsAddress);
     m_psrInPlaceReplacedLastFrame = false;
 
     constexpr float nrdDenoisingRange = 1000.0f;
@@ -15533,7 +16862,7 @@ bool Renderer::RecordRenderFrame(
         }
 
         if(!RecordPathTraceReference(commandList, frameIndex, pathTracePrimary, currentView, renderProjection,
-            currentProjection, reconstructionConstants.inverseViewProjection, frameView.position, frameLighting,
+            currentProjection, reconstructionConstants.inverseViewProjection, frameView.position, pathTraceLighting,
             sceneLightConstantsAddress, options.pathTraceReference))
         {
             return false;
@@ -15967,6 +17296,13 @@ bool Renderer::RecordRenderFrame(
         m_ggxAverageAlbedoLUT.Transition(commandList, shaderReadState);
     }
 
+    // Forward transparency F0: the emissive pass's target into the lit HDR colour (the path tracer's presentation was copied
+    // into it above), before exposure metering, fog and DLSS. Ray Reconstruction's noisy colour adds it too (below).
+    if(m_emissionThisFrame)
+    {
+        RecordEmissionComposite(commandList);
+    }
+
     // Physical Lighting C2: meter and adapt the camera exposure from the final HDR scene colour, before DLSS and tone
     // mapping (both read its state). Snaps on the first frame, a camera cut, a scene load or an EV_ref change, whose
     // HDR values are not comparable with the adapted history.
@@ -16125,6 +17461,7 @@ bool Renderer::RecordRenderFrame(
             rrInputs.topLevel = psr ? m_rayTracingScene.GetTopLevel().GetGPUAddress() : 0;
             rrInputs.colorScale = m_rrModeThisFrame && m_rrExposureModeForTesting == RayReconstructionExposureMode::PreExposed ?
                 m_rrPreExposureForTesting : 1.0f;
+            rrInputs.emission = m_emissionThisFrame ? &m_emissionTarget : nullptr;
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RrInputPreparation);
             m_rrInputsPreparedLastFrame = m_rrInputPreparationPass.Record(commandList, m_uploadBuffer, rrInputs);
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RrInputPreparation);
@@ -16201,9 +17538,15 @@ bool Renderer::RecordRenderFrame(
         }
     }
 
+    // Forward transparency F1: whether the last depth-fog composite built the aerial-perspective volume (the transparents' fog
+    // reads it).
+    bool aerialVolumeBuilt = false;
+
     const auto recordDepthFog = [&](RenderTarget& color, DepthBuffer& depth, const Matrix4* pixelViewProjection,
         std::uint32_t ditherFrame)
     {
+        aerialVolumeBuilt = false;
+
         if(m_skyEnvironmentThisFrame && options.physicalSky && options.physicalSky->atmosphericScattering)
         {
             MarkDredStage(commandList, L"Frame: aerial perspective");
@@ -16222,8 +17565,8 @@ bool Renderer::RecordRenderFrame(
                         GpuTimestampProfiler::Region::PhysicalSkyAerialPerspective);
                 }
             };
-            m_skyAtmosphere.RecordAerialPerspective(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
-                currentViewProjection, frameView.position,
+            aerialVolumeBuilt = m_skyAtmosphere.RecordAerialPerspective(commandList, m_resourceDescriptorHeap, m_uploadBuffer,
+                color, depth, currentViewProjection, frameView.position,
                 SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), betweenParts,
                 pixelViewProjection);
         }
@@ -16278,37 +17621,283 @@ bool Renderer::RecordRenderFrame(
 #endif
         ;
     m_rrColorOverride = nullptr;
+    m_rrColorBeforeTransparencyThisFrame = false;
+    m_rrTransparencyLayerThisFrame = false;
+
+    // RR's noisy colour is a UAV texture: a render-target copy takes the composites (and F1's transparents), and NGX reads that.
+    // Null when the copy cannot be created.
+    const auto copyRayReconstructionColor = [&]() -> RenderTarget*
+    {
+        Texture& noisy = m_rrInputPreparationPass.GetColor();
+
+        if(!m_rrFogColor.GetResource())
+        {
+            const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+
+            if(!m_rrFogColor.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
+            {
+                m_rrFogColor.Shutdown();
+            }
+        }
+
+        if(!m_rrFogColor.GetResource())
+        {
+            return nullptr;
+        }
+
+        noisy.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_rrFogColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        commandList->CopyResource(m_rrFogColor.GetResource(), noisy.GetResource());
+        m_rrColorOverride = &m_rrFogColor;
+        return &m_rrFogColor;
+    };
+
+    // Forward transparency F1 (decisions D5-D7): the frame's transparents, drawn into `color` (render extent, jittered camera)
+    // right after the fog composites. fogTerms: the fog in front of each fragment is applied (the composites already ran into
+    // `color`); otherwise the fog comes after, over the opaque depth (frames whose fog follows reconstruction).
+    // F2: on a frame that reconstructs, the After upscaling draws wait for DLSS (they are drawn at the output extent below); `set`
+    // says which draws a recording takes, and `camera` / `viewProjection` the camera they are drawn with (the jittered render camera
+    // before reconstruction, the unjittered one after).
+    const bool forwardThisFrame = !m_forwardDraws.empty();
+    const bool reconstructsThisFrame = PresentationResolveActive() || m_rayReconstructionEffective;
+    const ForwardDrawSet forwardBeforeSet = reconstructsThisFrame ? ForwardDrawSet::BeforeUpscaling : ForwardDrawSet::All;
+    const bool forwardBeforeThisFrame = forwardThisFrame && HasForwardDraws(forwardBeforeSet);
+    m_forwardDrawsLastFrame = 0;
+    const auto recordForward = [&](RenderTarget& color, DepthBuffer& depth, bool fogTerms, ForwardDrawSet set,
+        D3D12_GPU_VIRTUAL_ADDRESS camera, const Matrix4& viewProjection)
+    {
+        ForwardTransparencyConstants forward{};
+        forward.inverseViewProjection = viewProjection.Inverse();
+        forward.cameraPosition[0] = frameView.position.x;
+        forward.cameraPosition[1] = frameView.position.y;
+        forward.cameraPosition[2] = frameView.position.z;
+        forward.flags = ForwardTransparencyFlags::SunShadow | ForwardTransparencyFlags::Environment;
+        const Vector3 sunDirection = light.direction.Normalized();
+        const Vector3 sunRadiance = light.color * light.intensity;
+        forward.sunDirectionToLight[0] = -sunDirection.x;
+        forward.sunDirectionToLight[1] = -sunDirection.y;
+        forward.sunDirectionToLight[2] = -sunDirection.z;
+        forward.sunRadiance[0] = sunRadiance.x;
+        forward.sunRadiance[1] = sunRadiance.y;
+        forward.sunRadiance[2] = sunRadiance.z;
+        forward.sceneLightCount = sceneLightConstants.lightCount;
+        forward.sceneLightBufferIndex = sceneLightConstants.lightCount != 0 ? sceneLightConstants.lightBufferIndex : UINT32_MAX;
+        forward.depthIndex = depth.GetSRVIndex();
+        forward.emissionScale = m_emissionRenderScale;
+        forward.environmentIndex = FrameReflectionCube().GetDescriptorIndex();
+        forward.irradianceIndex = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
+        forward.brdfLutIndex = m_brdfIntegrationLUT.GetDescriptorIndex();
+        forward.renderSize[0] = color.GetWidth();
+        forward.renderSize[1] = color.GetHeight();
+
+        if(fogTerms && aerialVolumeBuilt)
+        {
+            forward.flags |= ForwardTransparencyFlags::Aerial;
+            forward.aerialVolumeIndex = m_skyAtmosphere.GetAerialVolumeIndex();
+            forward.aerialSlices = SkyAtmosphere::AerialSlices;
+            forward.aerialTiles = SkyAtmosphere::AerialTiles;
+            forward.aerialMaxDistance = SkyAtmosphere::AerialMaxDistanceKm;
+        }
+
+        if(const EditorMistPass::TransparentHaze haze = m_editorMistPass.GetTransparentHaze(); fogTerms && haze.srv != UINT32_MAX)
+        {
+            forward.flags |= ForwardTransparencyFlags::Haze;
+            forward.hazeIndex = haze.srv;
+            forward.hazeSize[0] = haze.size[0];
+            forward.hazeSize[1] = haze.size[1];
+            forward.hazeSize[2] = haze.size[2];
+            forward.hazeNear = haze.nearDistance;
+            forward.hazeLogPerSlice = haze.logPerSlice;
+        }
+
+        // F3 (design §7.1): on frames with this frame's SHARC cache (Path Tracing), the front layer's mirror and diffuse rays read
+        // it. Ray Tracing frames keep the environment (no cache: a hit would only have its irradiance-lit base colour).
+        // The Debug panel's glass switches (options) and the harness's ENGINE_FORWARD_* switches.
+        const bool mirrorOn = m_forwardMirrorEnabled && options.forwardMirror;
+        const bool diffuseRayOn = m_forwardDiffuseRayEnabled && options.forwardDiffuseRay;
+
+        if(m_forwardSharcConstants && m_forwardSharcFrameSerial == m_gpuProfilerFrameSerial && (mirrorOn || diffuseRayOn))
+        {
+            const SharcCache::Constants& sharc = *m_forwardSharcConstants;
+            forward.flags |= ForwardTransparencyFlags::Sharc;
+            forward.flags |= mirrorOn ? ForwardTransparencyFlags::Mirror : 0u;
+            forward.flags |= mirrorOn && m_forwardMirrorAllLights ? ForwardTransparencyFlags::MirrorAllLights : 0u;
+            forward.flags |= diffuseRayOn ? ForwardTransparencyFlags::DiffuseRay : 0u;
+            forward.sharcHashEntriesIndex = sharc.hashEntriesIndex;
+            forward.sharcAccumulationIndex = sharc.accumulationIndex;
+            forward.sharcResolvedIndex = sharc.resolvedIndex;
+            forward.sharcCapacity = sharc.capacity;
+            forward.sharcCameraPosition[0] = sharc.cameraPosition[0];
+            forward.sharcCameraPosition[1] = sharc.cameraPosition[1];
+            forward.sharcCameraPosition[2] = sharc.cameraPosition[2];
+            forward.sharcSceneScale = sharc.sceneScale;
+            forward.sharcRadianceScale = sharc.radianceScale;
+            forward.sharcStableIndex = sharc.stableIndex;
+            forward.flags |= options.forwardStableCache && m_forwardStableCacheAllowed && sharc.stableIndex != 0 ? ForwardTransparencyFlags::StableCache : 0u;
+            const std::uint32_t mirrorTerms = options.forwardMirrorCacheLighting ? ForwardTransparencyFlags::MirrorCacheLighting :
+                options.forwardMirrorCacheBounce ? 0u : ForwardTransparencyFlags::MirrorDirect;
+            forward.flags |= m_forwardMirrorTermsSet ? m_forwardMirrorTermsFlags : mirrorTerms;
+            forward.flags |= m_forwardOutlierAllowed ? 0u : ForwardTransparencyFlags::NoOutlier;
+            forward.flags |= options.forwardFrostedDiffuseRay || m_forwardFrostedDiffuseRayForced ?
+                ForwardTransparencyFlags::FrostedDiffuseRay : 0u;
+            forward.flags |= options.forwardMirrorAllTileLights || m_forwardMirrorAllTileLightsForced ? 0u :
+                ForwardTransparencyFlags::MirrorStrongLights;
+            forward.frameIndex = static_cast<std::uint32_t>(m_gpuProfilerFrameSerial);
+        }
+
+        ForwardRecording recording{};
+        recording.color = &color;
+        recording.depth = &depth;
+        recording.set = set;
+        // The front-layer depth is created at the render extent; the After upscaling recording (output extent) traces no rays.
+        recording.frontDepth = set != ForwardDrawSet::AfterUpscaling &&
+            (forward.flags & (ForwardTransparencyFlags::Mirror | ForwardTransparencyFlags::DiffuseRay)) != 0u;
+
+        // F3 (design §7.3): thick and frosted glass refract a copy of the colour; not in the After upscaling recording (drawn over
+        // the presentation colour, where the fog and DLSS have already run).
+        recording.smoothedRefraction = options.forwardSmoothedRefraction && m_forwardSmoothedRefractionAllowed;
+        recording.smoothedDiffuse = options.forwardSmoothedDiffuse && m_forwardSmoothedDiffuseAllowed;
+        recording.sceneColorCopyLimit = options.forwardMultipleCopies || m_forwardMultipleCopiesForced ? 4u : 1u;
+
+        if(m_forwardRefractionEnabled && options.forwardRefraction && set != ForwardDrawSet::AfterUpscaling)
+        {
+            forward.flags |= ForwardTransparencyFlags::Refraction;
+            recording.refraction = true;
+            recording.thickRefraction = options.forwardThickRefraction || m_forwardThickRefractionForced;
+            forward.flags |= recording.thickRefraction ? ForwardTransparencyFlags::ThickRefraction : 0u;
+        }
+        recording.tileCapacity[0] = (std::max)(m_outputWidth, color.GetWidth());
+        recording.tileCapacity[1] = (std::max)(m_outputHeight, color.GetHeight());
+        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ForwardTransparency);
+
+        // F2, option (a): RR's transparency layer instead of the noisy colour. The layer's colour starts black (the light draws
+        // accumulate src0 into it as into the colour, so it holds what they would add), its opacity starts at none, and its motion
+        // starts as the frame's DLSS motion (where no transparent covers a pixel, the layer has nothing there).
+        RenderTarget* layerColor = nullptr;
+
+        if(&color == &m_rrFogColor && m_rrTransparencyLayerEnabled && m_upscalerInputs.prepared && m_upscalerInputs.dlssMotionVectors)
+        {
+            if(!m_rrTransparencyLayer.GetResource())
+            {
+                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+                // All clear to 0 in every channel. The colour's alpha gets the coverage (1 - mean T, accumulated): measured
+                // (F2), RR blends the layer by that alpha and the separate RGB opacity changes nothing, so tints are lost.
+                const std::array<float, 4> none = {0.0f, 0.0f, 0.0f, 0.0f};
+                const bool created = m_rrTransparencyLayer.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap, none) &&
+                    m_rrTransparencyLayerOpacity.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap, none) &&
+                    m_rrTransparencyLayerMotion.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    ForwardTransparencyPass::MotionFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap, none);
+
+                if(!created)
+                {
+                    Log::Error("Failed to create the RR transparency layer; transparents are composited into RR's colour instead.");
+                    m_rrTransparencyLayer.Shutdown();
+                    m_rrTransparencyLayerOpacity.Shutdown();
+                    m_rrTransparencyLayerMotion.Shutdown();
+                    m_rrTransparencyLayerEnabled = false;
+                }
+            }
+
+            if(m_rrTransparencyLayer.GetResource())
+            {
+                constexpr float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                m_rrTransparencyLayer.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                commandList->ClearRenderTargetView(m_rrTransparencyLayer.GetRTV(), black, 0, nullptr);
+                Texture& motion = *m_upscalerInputs.dlssMotionVectors;
+                motion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_rrTransparencyLayerMotion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+                commandList->CopyResource(m_rrTransparencyLayerMotion.GetResource(), motion.GetResource());
+                forward.motionThreshold = 0.5f;
+                // F3: the layer starts black, so there is no background to refract (option (a) is a diagnostic).
+                forward.flags &= ~ForwardTransparencyFlags::Refraction;
+                recording.refraction = false;
+                recording.color = &m_rrTransparencyLayer;
+                recording.layerOpacity = &m_rrTransparencyLayerOpacity;
+                recording.frontMotion = &m_rrTransparencyLayerMotion;
+                layerColor = &m_rrTransparencyLayer;
+            }
+        }
+
+        // F2: a Super Resolution frame's front-layer motion goes into DLSS's motion vectors (which Frame Generation reads too). The
+        // motion texture (render extent) has no render-target view, so the draws write a copy of it, copied back afterwards.
+        Texture* superResolutionMotion = nullptr;
+
+        if(&color == &m_sceneColor && set == ForwardDrawSet::BeforeUpscaling && superResolutionThisFrame &&
+            !rayReconstructionThisFrame && m_upscalerInputs.prepared && m_upscalerInputs.dlssMotionVectors)
+        {
+            Texture& motion = *m_upscalerInputs.dlssMotionVectors;
+
+            if(!m_forwardFrontMotion.GetResource())
+            {
+                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+                const std::array<float, 4> none = {0.0f, 0.0f, 0.0f, 0.0f};
+
+                if(!m_forwardFrontMotion.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    ForwardTransparencyPass::MotionFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap, none))
+                {
+                    Log::Error("Failed to create the forward front-layer motion target; Super Resolution keeps the opaque motion.");
+                    m_forwardFrontMotion.Shutdown();
+                }
+            }
+
+            if(m_forwardFrontMotion.GetResource())
+            {
+                motion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_forwardFrontMotion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+                commandList->CopyResource(m_forwardFrontMotion.GetResource(), motion.GetResource());
+                superResolutionMotion = &motion;
+                forward.motionThreshold = 0.5f;
+                recording.frontMotion = &m_forwardFrontMotion;
+            }
+        }
+
+        // RR's guide: the colour before the transparents (the fog already in it, as in the colour NGX reads).
+        if(&color == &m_rrFogColor && !layerColor)
+        {
+            if(!m_rrColorBeforeTransparency.GetResource())
+            {
+                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+
+                if(!m_rrColorBeforeTransparency.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
+                {
+                    m_rrColorBeforeTransparency.Shutdown();
+                }
+            }
+
+            if(m_rrColorBeforeTransparency.GetResource())
+            {
+                m_rrFogColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_rrColorBeforeTransparency.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+                commandList->CopyResource(m_rrColorBeforeTransparency.GetResource(), m_rrFogColor.GetResource());
+                m_rrColorBeforeTransparencyThisFrame = true;
+            }
+        }
+
+        const bool drawn = RecordForwardTransparency(commandList, recording, forward, camera);
+        m_rrTransparencyLayerThisFrame = m_rrTransparencyLayerThisFrame || (drawn && layerColor);
+
+        if(superResolutionMotion)
+        {
+            m_forwardFrontMotion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            superResolutionMotion->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+            commandList->CopyResource(superResolutionMotion->GetResource(), m_forwardFrontMotion.GetResource());
+            superResolutionMotion->Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+
+        m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ForwardTransparency);
+    };
 
     if(fogBeforeUpscale)
     {
         RenderTarget* fogColor = &m_sceneColor;
 
-        // RR's noisy colour is a UAV texture: a render-target copy takes the composites, and NGX reads that.
         if(rayReconstructionThisFrame)
         {
-            Texture& noisy = m_rrInputPreparationPass.GetColor();
-
-            if(!m_rrFogColor.GetResource())
-            {
-                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-
-                if(!m_rrFogColor.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
-                    DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
-                {
-                    m_rrFogColor.Shutdown();
-                }
-            }
-
-            fogColor = nullptr;
-
-            if(m_rrFogColor.GetResource())
-            {
-                noisy.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                m_rrFogColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-                commandList->CopyResource(m_rrFogColor.GetResource(), noisy.GetResource());
-                fogColor = &m_rrFogColor;
-                m_rrColorOverride = &m_rrFogColor;
-            }
+            fogColor = copyRayReconstructionColor();
         }
 
         if(fogColor)
@@ -16320,11 +17909,34 @@ bool Renderer::RecordRenderFrame(
             commandList->RSSetScissorRects(1, &renderScissor);
             m_fogDitherFrame = m_fogDitherFrame % 1023u + 1u;
 
-            if(!recordDepthFog(*fogColor, m_gBuffer.GetDepth(), &renderViewProjection, m_fogDitherFrame))
+            if(forwardThisFrame)
+            {
+                m_editorMistPass.RequestTransparentHaze();
+            }
+
+            // P-03 phase 3: on frames with the hybrid's glass drawn, the depth without it.
+            if(!recordDepthFog(*fogColor, m_pathTracedGlassFogDepthThisFrame ? m_pathTracedGlassFogDepth : m_gBuffer.GetDepth(),
+                &renderViewProjection, m_fogDitherFrame))
             {
                 m_abortedFrameForTesting = AbortTrackedRecording();
                 return false;
             }
+
+            if(forwardBeforeThisFrame)
+            {
+                recordForward(*fogColor, m_gBuffer.GetDepth(), true, forwardBeforeSet, cameraConstantsAddress, renderViewProjection);
+            }
+        }
+    }
+    else if(forwardBeforeThisFrame && reconstructsThisFrame)
+    {
+        // F1: the fog follows reconstruction on this frame, so the transparents go into what is reconstructed (RR's copy, or the
+        // scene colour) without fog terms; the fog then covers them as it covers the opaque surface behind.
+        RenderTarget* forwardColor = rayReconstructionThisFrame ? copyRayReconstructionColor() : &m_sceneColor;
+
+        if(forwardColor)
+        {
+            recordForward(*forwardColor, m_gBuffer.GetDepth(), false, forwardBeforeSet, cameraConstantsAddress, renderViewProjection);
         }
     }
 
@@ -16491,10 +18103,44 @@ bool Renderer::RecordRenderFrame(
     }
 
     // The depth readers' composites after reconstruction (at the output extent), unless they ran before it (S-17).
-    if(!fogComposited && !recordDepthFog(*presentedColor, *presentedDepth, nullptr, 0u))
+    // F1: a frame without reconstruction draws its transparents after these composites, into the same scene colour.
+    const bool forwardAfterFog = forwardThisFrame && !fogComposited && presentedColor == &m_sceneColor &&
+        presentedDepth == &m_gBuffer.GetDepth();
+    // F2: the After upscaling draws of a reconstructed frame, at the output extent into the reconstructed colour, unjittered,
+    // against the output-extent depth (the overlay prepass's or the resolve's), after the fog that follows reconstruction.
+    const bool forwardAfterUpscaling = forwardThisFrame && reconstructsThisFrame && presentedColor == &m_presentationColor &&
+        HasForwardDraws(ForwardDrawSet::AfterUpscaling);
+
+    if(forwardAfterFog || (forwardAfterUpscaling && !fogComposited))
+    {
+        m_editorMistPass.RequestTransparentHaze();
+    }
+
+    if(!fogComposited && !recordDepthFog(*presentedColor, m_pathTracedGlassFogDepthThisFrame &&
+        presentedDepth == &m_gBuffer.GetDepth() ? m_pathTracedGlassFogDepth : *presentedDepth, nullptr, 0u))
     {
         m_abortedFrameForTesting = AbortTrackedRecording();
         return false;
+    }
+
+    if(forwardAfterFog)
+    {
+        recordForward(m_sceneColor, m_gBuffer.GetDepth(), true, ForwardDrawSet::All, cameraConstantsAddress, renderViewProjection);
+    }
+
+    if(forwardAfterUpscaling)
+    {
+        CameraConstants outputCamera = cameraConstants;
+        outputCamera.viewProjection = outputCamera.unjitteredViewProjection;
+        outputCamera.psrEligibility = 0u;
+        const D3D12_GPU_VIRTUAL_ADDRESS outputCameraAddress = m_uploadBuffer.Allocate(&outputCamera, sizeof(CameraConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(outputCameraAddress != 0)
+        {
+            recordForward(m_presentationColor, *presentedDepth, true, ForwardDrawSet::AfterUpscaling, outputCameraAddress,
+                cameraConstants.unjitteredViewProjection);
+        }
     }
 
     // AIR async compute: the unlit mist and the AIR views below are AIR's readers too (no change when the split happened above).
@@ -17292,6 +18938,9 @@ void Renderer::Shutdown()
     m_rtxdiResources.Shutdown();
     m_rtxdiResourcesFailed = false;
     m_sceneLightBuffer.Shutdown();
+    m_meshLightBuffer.Shutdown();
+    m_referenceMeshLightCdfPipeline.Shutdown();
+    m_frameMeshLights = {};
     m_lightSamplingBuffer.Shutdown();
     m_regirSlots.Shutdown();
     m_regirPresamplePipeline.Shutdown();
@@ -17343,6 +18992,18 @@ void Renderer::Shutdown()
     m_environment.Shutdown();
     m_skyAtmosphere.Shutdown();
     m_sceneColor.Shutdown();
+    m_emissionTarget.Shutdown();
+    m_emissionThisFrame = false;
+
+    for(Pipeline& pipeline : m_emissionPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
+    m_emissionCompositePipeline.Shutdown();
+    m_emissionPipelinesAttempted = false;
+    m_forwardTransparencyPass.Shutdown();
+    m_forwardTransparencyAttempted = false;
     m_finalSceneColor.Shutdown();
     // Frame Generation's generated image and HUD-less copy, which outlived the renderer before (26,607,616 bytes in the
     // memory-soak runs, Documentation/Rendering/GPU_Memory_Notes.md §5). After the final drain, as the other targets here.
@@ -17355,10 +19016,19 @@ void Renderer::Shutdown()
     m_presentationColor.Shutdown();
     m_presentationSelectionMask.Shutdown();
     m_presentationDepth.Shutdown();
+    // P-03 phase 3: the fog's depth follows the render extent; the next frame with glass creates it again.
+    m_pathTracedGlassFogDepth.Shutdown();
     m_presentationResolvePass.Shutdown();
     m_overlayDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
     m_rrFogColor.Shutdown();
+    m_rrColorBeforeTransparency.Shutdown();
+    m_rrTransparencyLayer.Shutdown();
+    m_rrTransparencyLayerOpacity.Shutdown();
+    m_rrTransparencyLayerMotion.Shutdown();
+    m_forwardFrontMotion.Shutdown();
+    m_forwardFrontDepth.Shutdown();
+    ReleaseForwardSceneColor();
 
     m_brdfIntegrationLUT.Shutdown();
     m_ggxAverageAlbedoLUT.Shutdown();
@@ -19108,7 +20778,7 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
     {
         const unsigned int descriptors[] = {record.textureIndex, record.normalTextureIndex, record.roughnessTextureIndex,
             record.metallicTextureIndex, record.armTextureIndex, record.aoTextureIndex, record.heightTextureIndex,
-            record.opacityTextureIndex};
+            record.opacityTextureIndex, record.emissionTextureIndex};
 
         for(auto descriptor : descriptors)
         {

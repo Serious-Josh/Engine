@@ -355,6 +355,8 @@ bool RayTracingSceneResources::Update(
             std::uint8_t flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
             const BottomLevelAccelerationStructure* opacityMicromaps = nullptr;
             std::shared_ptr<const BLASMemoryAllocation> array;
+            // F4 Cutout shadows: every slot material forward, at least one Cutout (RayTracingInstanceDescription).
+            bool shadowRaysOnly = false;
         };
         std::vector<Way> ways;
         // Per registry BLAS: the one OMM BLAS all its instances use (null after a disagreement or an instance without one).
@@ -382,15 +384,23 @@ bool RayTracingSceneResources::Update(
             if (!instance.IsPlaceholder())
             {
                 const auto& slotMaterials = m_membership->slotMaterialIndices[object];
+                bool allForward = !slotMaterials.empty();
+                bool anyCutout = false;
 
                 for (const unsigned int material : slotMaterials)
                 {
-                    if (material < m_maskedMaterials.size() && m_maskedMaterials[material] != 0)
+                    const std::uint8_t kind = material < m_maskedMaterials.size() ? m_maskedMaterials[material] : 0;
+
+                    if (kind != 0)
                     {
                         way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
-                        break;
                     }
+
+                    allForward = allForward && (kind == MaskedMaterialForward || kind == MaskedMaterialForwardCutout);
+                    anyCutout = anyCutout || kind == MaskedMaterialForwardCutout;
                 }
+
+                way.shadowRaysOnly = allForward && anyCutout;
 
                 // M5: a ready OMM BLAS replaces the shared one (its geometry is non-opaque, so the instance needs no flag), and
                 // an instance whose masked submeshes are uniformly solid keeps the shared (opaque) BLAS without the flag.
@@ -477,10 +487,12 @@ bool RayTracingSceneResources::Update(
             const bool addressMoved = !instance.IsPlaceholder() &&
                 std::find(moved.begin(), moved.end(), instance.bottomLevelIndex) != moved.end();
 
-            if (instance.flags != flags || instance.opacityMicromapBottomLevel != opacityMicromaps || addressMoved)
+            if (instance.flags != flags || instance.opacityMicromapBottomLevel != opacityMicromaps || addressMoved ||
+                instance.shadowRaysOnly != way.shadowRaysOnly)
             {
                 RayTracingInstanceDescription& changed = m_membership->instances.Mutable(way.instanceIndex);
                 changed.flags = flags;
+                changed.shadowRaysOnly = way.shadowRaysOnly;
                 changed.opacityMicromapBottomLevel = opacityMicromaps;
                 changedInstanceIndices.push_back(way.instanceIndex);
 
@@ -2474,8 +2486,9 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
             const GPUMaterial& record2 = publishedMaterials[material];
             const unsigned int textures[] = {record2.textureIndex, record2.normalTextureIndex, record2.roughnessTextureIndex,
                 record2.metallicTextureIndex, record2.armTextureIndex, record2.aoTextureIndex, record2.heightTextureIndex,
-                record2.opacityTextureIndex};
-            const char* names[] = {"base colour", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity"};
+                record2.opacityTextureIndex, record2.emissionTextureIndex};
+            const char* names[] = {"base colour", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity",
+                "emission"};
 
             for(std::size_t index = 0; index < std::size(textures); ++index)
             {

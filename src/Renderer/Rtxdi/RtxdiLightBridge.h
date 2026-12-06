@@ -27,7 +27,9 @@ enum class RtxdiLightKind : std::uint32_t
     Spot = 1,
     Directional = 2,
     Sun = 3,
-    Environment = 4
+    Environment = 4,
+    // Emissive mesh lights (MeshLights.h): a table type, local (bounded range), sampled by PathTraceSampleMeshLight.
+    Mesh = 5
 };
 
 // PT.2B: who estimates the HDRI's direct light at the ReSTIR DI vertex; the values of RtxdiEnvironmentConfig.hlsli.

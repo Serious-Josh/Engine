@@ -380,9 +380,11 @@ PathTracePrimaryRelief RestirPtLoadPrimaryRelief(uint2 pixel, int state, float3 
         float4(PathTraceLoadPosition(vertexBuffer, indices.y, instance.vertexStride), 1.0f)) - position0;
     const float3 edge2 = mul(transform.objectToWorld,
         float4(PathTraceLoadPosition(vertexBuffer, indices.z, instance.vertexStride), 1.0f)) - position0;
-    const float2 uv0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
-    const float2 uvEdge1 = PathTraceLoadUV(vertexBuffer, indices.y, instance) - uv0;
-    const float2 uvEdge2 = PathTraceLoadUV(vertexBuffer, indices.z, instance) - uv0;
+    // In the material's transformed UV space (MaterialUV), as the G-buffer marched it.
+    const float2 meshUV0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
+    const float2 uv0 = MaterialUV(material, meshUV0);
+    const float2 uvEdge1 = MaterialUVVector(material, PathTraceLoadUV(vertexBuffer, indices.y, instance) - meshUV0);
+    const float2 uvEdge2 = MaterialUVVector(material, PathTraceLoadUV(vertexBuffer, indices.z, instance) - meshUV0);
 
     // The relief point (the pixel's depth) and how far it lies below the triangle's plane along the normal.
     PathTracePrimaryCamera camera;
@@ -542,6 +544,10 @@ static const uint RESTIR_PT_FLAG_INJECT_RESULT_NAN = 1u << 8;
 // adds at shading (passed on in the extraction textures). No decorrelation swap in this mode; firefly replacement shows
 // the fresh direct estimate (passed on in the output texture) in place of a reused direct firefly.
 static const uint RESTIR_PT_FLAG_DIRECT_RESERVOIR = 1u << 12;
+// P-03 glass reflection smear: x1's reflection on path-traced glass is chosen at least RESTIR_PT_GLASS_REFLECTION_FLOOR of the
+// time (the transmission's weight carries P_T over its lowered probability).
+static const uint RESTIR_PT_FLAG_GLASS_REFLECTION_FLOOR = 1u << 13;
+static const float RESTIR_PT_GLASS_REFLECTION_FLOOR = 0.25f;
 // M5.4 C4: the published reconnection criteria (Eq. 5 dual ray footprint + single-vertex roughness [P 7-8; S 2-5]) in
 // place of the original ones (d_min and the roughness of both vertices [P 6]); and, test only, the A' comparison rule for
 // NEE leaving x_k (the inverse footprint with the BSDF density toward the light, a proxy; the default skips it).
@@ -618,6 +624,9 @@ static const uint RESTIR_PT_END_CAMERA = 5u;
 // A path ended at x3 by the SHARC cache (length 3, technique cache; its own domain).
 static const uint RESTIR_PT_END_CACHE = 6u;
 #endif
+// Forward transparency F0: a path that hit an emissive surface (its emission, technique BSDF without MIS; only summed:
+// the hybrid selects no candidate, so no shift ever re-evaluates one).
+static const uint RESTIR_PT_END_EMISSION = 7u;
 
 static const uint RESTIR_PT_RESERVOIR_BYTES = 64u;
 
@@ -1588,6 +1597,10 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         }
     }
 #endif
+    // Emissive mesh lights: this NEE (x2 and deeper) leaves them to BSDF hits, whose emission then takes MIS weight 1 (the
+    // continuation's emission below). Sampling them here cost 1.3 ms of this kernel on NeonCity for no measurable noise
+    // gain; only x1's direct lighting (the RTXDI direct pass) samples mesh lights. Restored before every exit that follows.
+    g_meshLightSampling = false;
     float weightSum = 0.0f;
     float selectedTarget = 0.0f;
     float3 selectedValue = float3(0.0f, 0.0f, 0.0f);
@@ -1617,7 +1630,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         for(uint light = 0u; light < sceneLightCount; ++light)
         {
             const GPULight tableLight = SceneLightLoad(sceneLightBufferIndex, light);
-            const PathTraceLightSample lightSample = PathTraceSampleTableLight(tableLight, position);
+            const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, tableLight, position);
             float3 candidateDiffuse;
 #if defined(RESTIR_PT_UNFUSED_BSDF)
             const float3 value = RestirPtUnshadowedPrepared(surface, bsdfPrepared, lightSample, candidateDiffuse);
@@ -1656,6 +1669,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     // light pick, which the x1 walk otherwise makes on the way (RestirPtBounceSelect over the whole list).
     if(vertex == 1u)
     {
+        g_meshLightSampling = true;
         return float3(0.0f, 0.0f, 0.0f);
     }
 
@@ -1685,7 +1699,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
                 structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + draw) * 4u) :
                 structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (draw - nominal) * 16u + 12u);
             const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
-            const PathTraceLightSample lightSample = PathTraceSampleTableLight(candidateLight, position);
+            const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
 #if defined(RESTIR_PT_CHEAP_NEE_RANKING)
             float3 candidateDiffuse = float3(0.0f, 0.0f, 0.0f);
             const float target = RestirPtNeeRankingTarget(surface, bsdfPrepared, lightSample);
@@ -1761,11 +1775,11 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + member) * 4u) :
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - nominal) * 16u + 12u);
                 const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
-                const PathTraceLightSample lightSample = PathTraceSampleTableLight(candidateLight, position);
+                // Emissive mesh lights yield no sample here (g_meshLightSampling), so no cheap target either.
+                const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
                 const float cheap = lightSample.valid && PathTraceDirectionAboveSurface(surface, lightSample.direction) ?
                     PathTraceLuminance(lightSample.radiance) * max(dot(surface.normal, lightSample.direction), 0.05f) :
                     0.0f;
-
 
                 // Members without a cheap target take no part in the sampler.
                 uint count = 0u;
@@ -1812,7 +1826,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
 
             if(WaveActiveAnyTrue(queued == 2u || (listDone && queued != 0u)) && queued != 0u)
             {
-                const RestirPtWalkEntry entry = queueFront;
+                RestirPtWalkEntry entry = queueFront;
                 queueFront = queueBack;
                 --queued;
 
@@ -1941,7 +1955,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         }
 
         const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, entry.x);
-        const PathTraceLightSample lightSample = PathTraceSampleTableLight(candidateLight, position);
+        const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
 #if defined(RESTIR_PT_CHEAP_NEE_RANKING)
         // Cheap ranking: the target only; the selected candidate's value is evaluated after the loop.
         float3 candidateDiffuse = float3(0.0f, 0.0f, 0.0f);
@@ -2054,7 +2068,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     {
         // The sample (direction, distance, radiance) is cheap and needed for the shadow ray and the parts; recomputed.
         const GPULight selectedLight = SceneLightLoad(sceneLightBufferIndex, lightIndex);
-        selectedSample = PathTraceSampleTableLight(selectedLight, position);
+        selectedSample = PathTraceSampleTableLightFor(surface, selectedLight, position);
         selectedValue = smallValues[lightIndex];
         selectedDiffuse = smallDiffuse[lightIndex];
 #if !defined(RESTIR_PT_UNFUSED_BSDF)
@@ -2079,6 +2093,8 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         }
     }
 #endif
+
+    g_meshLightSampling = true;
 
     // RT perf round 5: the table lights' unshadowed estimate here, the local term of the distant-light roulette.
     g_restirPtTableLocalEstimate = isfinite(weightSum) ? weightSum : 0.0f;
@@ -2119,6 +2135,9 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     const bool visible = PathTraceVisible(position, surface.geometricNormal, selectedSample.direction,
         selectedSample.distance, rays);
     shadowRays += rays;
+#if defined(PATH_TRACE_TRANSMISSION)
+    const float3 restirPtShadowTint = g_pathTraceShadowTint;
+#endif
 
     if(zeroDiagnostics)
     {
@@ -2173,7 +2192,13 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         parts.lightPdf = environmentPdf;
         parts.mis = mis;
         parts.lightTerm = selectedSample.radiance / environmentPdf;
+#if defined(PATH_TRACE_TRANSMISSION)
+        diffuse *= restirPtShadowTint;
+        parts.lightTerm *= restirPtShadowTint;
+        return selectedValue * scale * restirPtShadowTint;
+#else
         return selectedValue * scale;
+#endif
     }
 #endif
 
@@ -2193,7 +2218,15 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     parts.incident = selectedSample.radiance;
     parts.inverseSourcePdf = inverseSourcePdf;
     parts.tableLight = selectedTable;
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: the light crossed opted-in glass (PathTraceVisible's tint).
+    diffuse *= restirPtShadowTint;
+    parts.lightTerm *= restirPtShadowTint;
+    parts.incident *= restirPtShadowTint;
+    return selectedValue * inverseSourcePdf * restirPtShadowTint;
+#else
     return selectedValue * inverseSourcePdf;
+#endif
 }
 
 // M5.6 B4a: environment sampling in ReSTIR PT (the shared PathTraceSampleEnvironment's algorithm), with
@@ -2297,6 +2330,7 @@ PathTraceLightSample RestirPtSampleEnvironment(PathTraceEnvironment environment,
     result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
     result.radiance = float3(0.0f, 0.0f, 0.0f);
     result.pdf = 0.0f;
+    result.misDensity = 0.0f;
 
     if(!PathTraceEnvironmentSamplingEnabled(environment))
     {
@@ -2372,6 +2406,9 @@ float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTra
     }
 
     uint rays = 0u;
+#if defined(PATH_TRACE_TRANSMISSION)
+    g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
+#endif
     const bool visible = g_restirPtSkipVisibility || PathTraceVisible(position, surface.geometricNormal,
         lightSample.direction, lightSample.distance, rays);
     shadowRays += rays;
@@ -2394,7 +2431,14 @@ float3 RestirPtSingleLightNee(PathTraceSurface surface, float3 position, PathTra
     // weight = m / pdf for MIS-weighted samples, 1 for delta lights: lightTerm = Li / pdf (or Li), mis = m.
     parts.mis = lightSample.pdf > 0.0f ? RestirPtBalanceHeuristic(lightSample.pdf, bsdfPdf) : 1.0f;
     parts.lightTerm = lightSample.pdf > 0.0f ? lightSample.radiance / lightSample.pdf : lightSample.radiance;
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: the light crossed opted-in glass (PathTraceVisible's tint; 1 when visibility was skipped).
+    diffuse *= g_pathTraceShadowTint;
+    parts.lightTerm *= g_pathTraceShadowTint;
+    return value * (weight * cloudShadow) * g_pathTraceShadowTint;
+#else
     return value * (weight * cloudShadow);
+#endif
 }
 
 // RT perf round 5: Russian roulette of the sun and environment NEE streams (experimental, off by default: the ShaderCompiler
@@ -2525,13 +2569,60 @@ struct RestirPtHitIdentity
 // PathTraceTraceRadianceInline (PathTraceReference.hlsl) with the committed hit's TLAS InstanceID, primitive and
 // barycentrics (B's own copy: the production function is unchanged).
 
+#if defined(PATH_TRACE_TRANSMISSION)
+// P-03 phase 3: the transmittance of the opted-in glass the last RestirPtTraceInline passed without admitting it (1 when it
+// admitted glass or passed none): every crossing in front of the committed hit, each a face as shadow rays count it
+// (PathTraceGlassShadowTint).
+static float3 g_restirPtPassedGlassTint = float3(1.0f, 1.0f, 1.0f);
+#endif
+
 void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out RestirPtHitIdentity identity)
 {
     identity = (RestirPtHitIdentity)0;
     RayQuery<RAY_FLAG_NONE> query;
     RESTIR_PT_TRACE_INLINE(query, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, ray);
 
+#if defined(PATH_TRACE_TRANSMISSION)
+    // One accumulator: the tints of glass candidates in front of the hit committed when they are met. A later, closer
+    // committed hit could leave some of them behind it; then the segment is left untinted (never tinted by glass behind).
+    float3 passedTint = float3(1.0f, 1.0f, 1.0f);
+    float farthestGlass = 0.0f;
+
+    while(query.Proceed())
+    {
+        if(query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            continue;
+        }
+
+        if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
+            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), false))
+        {
+            query.CommitNonOpaqueTriangleHit();
+            continue;
+        }
+
+        float3 glassTint;
+
+        if(!g_pathTraceAdmitGlass && PathTraceGlassShadowTint(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+            glassTint))
+        {
+            const float t = query.CandidateTriangleRayT();
+            const float committed = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax;
+
+            if(t < committed)
+            {
+                passedTint *= glassTint;
+                farthestGlass = max(farthestGlass, t);
+            }
+        }
+    }
+
+    const float committedT = query.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? query.CommittedRayT() : ray.TMax;
+    g_restirPtPassedGlassTint = farthestGlass < committedT ? passedTint : float3(1.0f, 1.0f, 1.0f);
+#else
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
+#endif
 
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
@@ -3002,6 +3093,207 @@ RestirPtReconnection RestirPtEscapeReconnection(RestirPtPrefixState prefix, uint
 static const uint RESTIR_PT_SPLIT_LAYERED_FLAGS = 15u;
 static const uint RESTIR_PT_COUNTER_LAYERED = 14384u + 128u * 68u * 20u - 32u;
 
+#if defined(PATH_TRACE_TRANSMISSION)
+// -----------------------------------------------------------------------------
+// P-03: opted-in glass in the bounce kernel. At x1 (the raster primary) the transmission share is a delta lobe of its own,
+// sampled with probability share * T(cos) (T = 1 - F, thin-walled glass the slab's (1 - F) / (1 + F)), so its weight is the
+// tint; the other lobes are scaled by 1 / (1 - that probability). Glass met along a continuation is not a vertex: the
+// interfaces are crossed by PathTraceGlassEvent (the Reference's), and the continuation goes on from the last one.
+// -----------------------------------------------------------------------------
+float RestirPtPrimaryTransmitProbability(PathTraceSurface surface)
+{
+    const float share = PathTraceGlassTransmissionShare(surface.material);
+
+    if(!(share > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    const float ior = max(surface.material.ior, 1.0001f);
+    const float fresnel = OpenPBRDielectricFresnel(saturate(dot(surface.view, surface.normal)), ior);
+    const bool thin = (surface.material.opacityFlags & GPU_MATERIAL_OPACITY_THIN_WALLED) != 0u;
+    return share * (thin ? (1.0f - fresnel) / (1.0f + fresnel) : 1.0f - fresnel);
+}
+
+// P-03 phase 4: rough glass (PATH_TRACE_GLASS_SMOOTH_ROUGHNESS) refracts about a GGX visible normal drawn from random (x1's
+// direction numbers: one lobe per vertex). The lobe was chosen with the macro normal's transmittance, so the weight carries
+// the microfacet's over it, and Smith G1 of the outgoing direction. The lobe stays labelled delta (an approximation).
+RestirPtLobeSample RestirPtPrimaryTransmission(PathTraceSurface surface, float2 random)
+{
+    RestirPtLobeSample result;
+    result.lobe = RESTIR_PT_LOBE_DELTA;
+    result.diffuseWeight = float3(0.0f, 0.0f, 0.0f);
+    result.pdfAll = 0.0f;
+    const bool thin = (surface.material.opacityFlags & GPU_MATERIAL_OPACITY_THIN_WALLED) != 0u;
+    const float3 tint = saturate(surface.material.transmissionColor);
+    const float ior = max(surface.material.ior, 1.0001f);
+    const float roughness = saturate(surface.material.roughness);
+    const bool rough = roughness >= PATH_TRACE_GLASS_SMOOTH_ROUGHNESS;
+    const float alpha = roughness * roughness;
+    float3 normal = surface.normal;
+    float scale = 1.0f;
+
+    if(rough)
+    {
+        normal = PathTraceGlassMicrofacetNormal(surface.normal, -surface.view, alpha, random);
+        const float macroFresnel = OpenPBRDielectricFresnel(saturate(dot(surface.view, surface.normal)), ior);
+        const float microFresnel = OpenPBRDielectricFresnel(saturate(dot(surface.view, normal)), ior);
+        const float macroTransmittance = thin ? (1.0f - macroFresnel) / (1.0f + macroFresnel) : 1.0f - macroFresnel;
+        const float microTransmittance = thin ? (1.0f - microFresnel) / (1.0f + microFresnel) : 1.0f - microFresnel;
+        scale = microTransmittance / max(macroTransmittance, 1.0e-6f);
+    }
+
+    // The camera is outside the glass: entering, n_incident / n_transmitted = 1 / ior.
+    float3 direction = -surface.view;
+
+    if(!thin)
+    {
+        direction = refract(-surface.view, normal, 1.0f / ior);
+        direction = dot(direction, direction) > 1.0e-6f ? normalize(direction) : -surface.view;
+    }
+    else if(rough)
+    {
+        // Thin-walled: the microfacet's reflection mirrored through the face.
+        const float3 mirrored = reflect(-surface.view, normal);
+        direction = mirrored - 2.0f * dot(mirrored, surface.normal) * surface.normal;
+    }
+
+    if(rough)
+    {
+        scale *= dot(direction, surface.geometricNormal) < 0.0f ?
+            PathTraceSmithG1(alpha, saturate(-dot(direction, surface.normal))) : 0.0f;
+    }
+
+    result.direction = direction;
+    // A surface tint for thin glass and for thick glass without depth; Beer-Lambert at the exit otherwise.
+    result.weight = (thin || !(surface.material.transmissionDepth > 0.0f) ? tint : float3(1.0f, 1.0f, 1.0f)) * scale;
+    result.valid = dot(direction, surface.geometricNormal) < 0.0f && any(result.weight > 0.0f);
+    return result;
+}
+
+// A continuation's hit on opted-in glass (PathTraceGlassEvent's model: exact Fresnel, thin-walled slab sums, surface tint,
+// Beer-Lambert on exit, coverage and transmission_weight selection, rough glass's GGX visible normal), with random numbers
+// RestirPtRandom(seed, vertex + 32, 4 interface + {0 .. 3}) (a vertex index of their own: none of a vertex's dimensions).
+uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout float3 throughput, uint seed,
+    uint vertex, inout uint interfaces)
+{
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    const uint flags = materials[payload.materialIndex].opacityFlags;
+
+    [branch]
+    if((flags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD)) !=
+        (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD))
+    {
+        return PATH_TRACE_GLASS_NONE;
+    }
+
+    const bool thin = (flags & GPU_MATERIAL_OPACITY_THIN_WALLED) != 0u;
+    const bool entering = dot(payload.geometricNormal, ray.Direction) < 0.0f;
+    const float3 faceNormal = entering ? payload.geometricNormal : -payload.geometricNormal;
+    const float3 tint = saturate(materials[payload.materialIndex].transmissionColor);
+    const float depth = materials[payload.materialIndex].transmissionDepth;
+
+    if(!thin && depth > 0.0f && !entering)
+    {
+        throughput *= exp(log(max(tint, 1.0e-4f)) * (payload.hitDistance / (depth * 0.01f)));
+    }
+
+    if(interfaces >= PATH_TRACE_GLASS_EVENT_LIMIT)
+    {
+        return PATH_TRACE_GLASS_STOP;
+    }
+
+    const uint glassVertex = vertex + 32u;
+    const uint dimension = 4u * interfaces;
+    float selection = RestirPtRandom(seed, glassVertex, dimension);
+    const float coverage = saturate(materials[payload.materialIndex].geometryOpacity);
+    float3 direction = ray.Direction;
+    float3 originNormal = -faceNormal;
+
+    if(selection < coverage)
+    {
+        selection /= max(coverage, 1.0e-6f);
+
+        if(selection >= saturate(materials[payload.materialIndex].transmissionWeight) *
+            (1.0f - saturate(materials[payload.materialIndex].metallic)))
+        {
+            return PATH_TRACE_GLASS_NONE;
+        }
+
+        float3 normal = payload.shadingNormal;
+        normal = dot(normal, faceNormal) < 0.0f ? -normal : normal;
+        const float roughness = PathTraceGlassRoughness(materials[payload.materialIndex], payload.uv);
+        const bool rough = roughness >= PATH_TRACE_GLASS_SMOOTH_ROUGHNESS;
+        const float alpha = roughness * roughness;
+        const float3 macroNormal = normal;
+
+        if(rough)
+        {
+            normal = PathTraceGlassMicrofacetNormal(macroNormal, ray.Direction, alpha,
+                float2(RestirPtRandom(seed, glassVertex, dimension + 2u), RestirPtRandom(seed, glassVertex, dimension + 3u)));
+        }
+
+        const float ior = max(materials[payload.materialIndex].ior, 1.0001f);
+        const float fresnel = OpenPBRDielectricFresnel(saturate(dot(-ray.Direction, normal)), thin || entering ? ior :
+            1.0f / ior);
+
+        if(RestirPtRandom(seed, glassVertex, dimension + 1u) < (thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel))
+        {
+            direction = reflect(ray.Direction, normal);
+
+            if(rough)
+            {
+                throughput *= dot(direction, faceNormal) > 0.0f ? PathTraceSmithG1(alpha, saturate(dot(direction, macroNormal))) :
+                    0.0f;
+            }
+
+            direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
+            originNormal = faceNormal;
+            throughput *= saturate(materials[payload.materialIndex].specularColor);
+        }
+        else
+        {
+            if(!thin)
+            {
+                const float ratio = entering ? 1.0f / ior : ior;
+                direction = refract(ray.Direction, normal, ratio);
+
+                if(dot(direction, direction) < 1.0e-6f || dot(direction, faceNormal) >= 0.0f)
+                {
+                    direction = refract(ray.Direction, faceNormal, ratio);
+                }
+
+                direction = dot(direction, direction) < 1.0e-6f ? ray.Direction : normalize(direction);
+            }
+
+            if(rough)
+            {
+                if(thin)
+                {
+                    const float3 mirrored = reflect(ray.Direction, normal);
+                    direction = mirrored - 2.0f * dot(mirrored, faceNormal) * faceNormal;
+                }
+
+                throughput *= dot(direction, faceNormal) < 0.0f ? PathTraceSmithG1(alpha, saturate(-dot(direction, macroNormal))) :
+                    0.0f;
+            }
+
+            if(thin || (!(depth > 0.0f) && entering))
+            {
+                throughput *= tint;
+            }
+        }
+    }
+
+    ++interfaces;
+    ray.Origin = PathTraceOffsetRayOrigin(ray.Origin + ray.Direction * payload.hitDistance, originNormal);
+    ray.Direction = direction;
+    ray.TMin = 0.0f;
+    ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+    return PATH_TRACE_GLASS_CONTINUE;
+}
+#endif
+
 RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTraceRasterFirstVertex firstVertex, uint seed)
 {
     RestirPtTreeResult result;
@@ -3049,6 +3341,81 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     // M5.4 C4: this path tree's Eq. 5 threshold (its own camera and primary hit).
     const float footprintThreshold = firstVertex.state > 0 ? RestirPtFootprintThreshold(cameraPosition, firstVertex) : 0.0f;
     float3 position = firstVertex.position;
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: x1's transmission (RestirPtPrimaryTransmission, chosen by x1's own lobe random, as the vertex loop reads it),
+    // traced through the glass here: interfaces by RestirPtGlassInterface until the ray leaves the glass, so the vertex
+    // loop's continuation starts at the last interface. The first hit can be x1's own front face again (the raster primary
+    // is lifted off it): passed straight on.
+    float primaryTransmitProbability = firstVertex.state > 0 ? RestirPtPrimaryTransmitProbability(surface) : 0.0f;
+    float primaryTransmitScale = 1.0f;
+
+    if((restirPtFlags & RESTIR_PT_FLAG_GLASS_REFLECTION_FLOOR) != 0u &&
+        primaryTransmitProbability > 1.0f - RESTIR_PT_GLASS_REFLECTION_FLOOR)
+    {
+        primaryTransmitScale = primaryTransmitProbability / (1.0f - RESTIR_PT_GLASS_REFLECTION_FLOOR);
+        primaryTransmitProbability = 1.0f - RESTIR_PT_GLASS_REFLECTION_FLOOR;
+    }
+
+    const bool primaryTransmitChosen = RestirPtRandom(seed, 1u, RESTIR_PT_DIMENSION_LOBE) < primaryTransmitProbability;
+    RayDesc primaryTransmitRay;
+    primaryTransmitRay.Origin = PathTraceOffsetRayOrigin(position, -surface.geometricNormal);
+    primaryTransmitRay.Direction = float3(0.0f, 0.0f, 1.0f);
+    primaryTransmitRay.TMin = 0.0f;
+    primaryTransmitRay.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+    float3 primaryTransmitThroughput = float3(1.0f, 1.0f, 1.0f);
+
+    [branch]
+    if(primaryTransmitChosen)
+    {
+        const RestirPtLobeSample transmission = RestirPtPrimaryTransmission(surface,
+            float2(RestirPtRandom(seed, 1u, RESTIR_PT_DIMENSION_DIRECTION), RestirPtRandom(seed, 1u, RESTIR_PT_DIMENSION_DIRECTION + 1u)));
+        primaryTransmitRay.Direction = transmission.direction;
+        primaryTransmitThroughput = transmission.valid ? primaryTransmitThroughput : float3(0.0f, 0.0f, 0.0f);
+        const float liftBound = 1.0e-3f * length(position - cameraPosition) + 1.0e-4f;
+        uint interfaces = 0u;
+        g_pathTraceAdmitGlass = true;
+
+        [loop]
+        for(uint trace = 0u; trace <= PATH_TRACE_GLASS_EVENT_LIMIT + 1u && any(primaryTransmitThroughput > 0.0f); ++trace)
+        {
+            PathTracePayload probe;
+            probe.hitDistance = -1.0f;
+            probe.geometricNormal = float3(0.0f, 0.0f, 1.0f);
+            probe.shadingNormal = float3(0.0f, 0.0f, 1.0f);
+            probe.uv = float2(0.0f, 0.0f);
+            probe.materialIndex = 0u;
+            RestirPtHitIdentity probeIdentity;
+            RestirPtTraceInline(primaryTransmitRay, probe, probeIdentity);
+            ++result.continuationRays;
+
+            if(probe.hitDistance < 0.0f)
+            {
+                break;
+            }
+
+            if(trace == 0u && probe.hitDistance < liftBound && dot(probe.geometricNormal, primaryTransmitRay.Direction) < 0.0f)
+            {
+                primaryTransmitRay.Origin += primaryTransmitRay.Direction * (probe.hitDistance + 1.0e-4f);
+                continue;
+            }
+
+            const uint glassEvent = RestirPtGlassInterface(probe, primaryTransmitRay, primaryTransmitThroughput, seed, 1u,
+                interfaces);
+
+            if(glassEvent == PATH_TRACE_GLASS_NONE)
+            {
+                break;
+            }
+
+            if(glassEvent == PATH_TRACE_GLASS_STOP)
+            {
+                primaryTransmitThroughput = float3(0.0f, 0.0f, 0.0f);
+            }
+        }
+
+        g_pathTraceAdmitGlass = false;
+    }
+#endif
     float3 throughput = float3(1.0f, 1.0f, 1.0f);
     float3 diffuseShare = float3(1.0f, 1.0f, 1.0f);
     float survival = 1.0f;
@@ -3245,7 +3612,32 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         const float3 lobeRandom = float3(RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_LOBE),
             RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_DIRECTION),
             RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_DIRECTION + 1u));
+#if defined(PATH_TRACE_TRANSMISSION)
+        // P-03: x1's transmission lobe (RestirPtPrimaryTransmission), selected by the lobe random's own interval.
+        RestirPtLobeSample lobeSample;
+        const float transmitProbability = primary ? primaryTransmitProbability : 0.0f;
+        const bool primaryTransmit = primary && primaryTransmitChosen;
+
+        if(primaryTransmit)
+        {
+            // The pre-pass's own random numbers (x1's direction dimensions), so the weight matches its direction.
+            lobeSample = RestirPtPrimaryTransmission(surface, lobeRandom.yz);
+            lobeSample.direction = primaryTransmitRay.Direction;
+            lobeSample.weight *= primaryTransmitThroughput * primaryTransmitScale;
+            lobeSample.valid = lobeSample.valid && any(lobeSample.weight > 0.0f);
+        }
+
+        else
+        {
+            const float otherProbability = 1.0f - transmitProbability;
+            lobeSample = RestirPtSampleLobe(surface, float3((lobeRandom.x - transmitProbability) / otherProbability,
+                lobeRandom.yz));
+            lobeSample.weight /= otherProbability;
+            lobeSample.diffuseWeight /= otherProbability;
+        }
+#else
         const RestirPtLobeSample lobeSample = RestirPtSampleLobe(surface, lobeRandom);
+#endif
 
         if(!lobeSample.valid)
         {
@@ -3310,7 +3702,11 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         }
 
         const bool continuationRough = RestirPtLobeRough(surface, lobeSample.lobe);
+#if defined(PATH_TRACE_TRANSMISSION)
+        float3 nextThroughput = throughput * lobeSample.weight;
+#else
         const float3 nextThroughput = throughput * lobeSample.weight;
+#endif
 
         // Russian roulette after the continuation is sampled, initial sampling only (supplemental section 6): the
         // survival probability enters the candidates' PSS density, never their contribution.
@@ -3335,6 +3731,12 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
         RayDesc ray;
         ray.Origin = PathTraceOffsetRayOrigin(position, surface.geometricNormal);
+#if defined(PATH_TRACE_TRANSMISSION)
+        if(primaryTransmit)
+        {
+            ray.Origin = primaryTransmitRay.Origin;
+        }
+#endif
         ray.Direction = lobeSample.direction;
         ray.TMin = 0.0f;
         ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
@@ -3346,8 +3748,19 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         payload.uv = float2(0.0f, 0.0f);
         payload.materialIndex = 0u;
         RestirPtHitIdentity identity;
+#if defined(PATH_TRACE_TRANSMISSION)
+        // P-03: x1's transmission continues from the glass's last interface (traced before the loop); its hit there is
+        // admitted even when it is glass (the opaque base PathTraceGlassEvent's selection left to shade).
+        g_pathTraceAdmitGlass = primaryTransmit;
+#endif
         RestirPtTraceContinuation(ray, payload, identity, surface, lobeSample.lobe);
         ++result.continuationRays;
+#if defined(PATH_TRACE_TRANSMISSION)
+        g_pathTraceAdmitGlass = false;
+        // P-03 phase 3: glass this segment passed tints everything after it.
+        const float3 passedGlassTint = g_restirPtPassedGlassTint;
+        nextThroughput *= passedGlassTint;
+#endif
 
         if(primary)
         {
@@ -3398,7 +3811,12 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             }
 
             const float3 contribution = nextThroughput * radiance;
+#if defined(PATH_TRACE_TRANSMISSION)
+            const float3 diffuse = primary ? throughput * lobeSample.diffuseWeight * passedGlassTint * radiance :
+                contribution * diffuseShare;
+#else
             const float3 diffuse = primary ? throughput * lobeSample.diffuseWeight * radiance : contribution * diffuseShare;
+#endif
             RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution, diffuse,
                 survival, vertex + 1u, RESTIR_PT_END_ESCAPE, 0u), RestirPtEscapeReconnection(prefix, vertex, surface,
                 lobeSample, radiance, contribution), prefix.lobes),
@@ -3421,11 +3839,52 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             dot(surface.normal, lobeSample.direction) > 1.0e-3f)
         {
             g_restirPtGiCollect = true;
+#if defined(PATH_TRACE_TRANSMISSION)
+            g_restirPtGiLobeWeight = lobeSample.weight * passedGlassTint;
+#else
             g_restirPtGiLobeWeight = lobeSample.weight;
+#endif
             g_restirPtGiPdf = RestirPtLobeProbability(surface, lobeSample.lobe) *
                 RestirPtLobePdf(surface, lobeSample.lobe, lobeSample.direction);
         }
 #endif
+
+        // Forward transparency F0: x_(vertex+1)'s own emission through x_vertex's sampled lobe (k = vertex + 1; no MIS:
+        // emissive surfaces are not lights, so the RTXDI direct pass never estimates it). Streamed before x3's cache ending
+        // (SHARC's entries exclude a vertex's own emission) and before the depth limit, so the last traced ray's hit counts;
+        // at x1 after the GI collection starts, so x2's emission is the GI sample's too. A continuation into the relief
+        // around the raster primary is direct light the relief blocks.
+        if(!reliefBlocked)
+        {
+            // Emissive mesh lights: weighted against x_vertex's light sampling of the same point, which only x1's (RTXDI's)
+            // does; deeper vertices leave mesh lights to these hits (weight 1, the NEE above sets g_meshLightSampling).
+            float3 emission = PathTraceHitEmission(payload);
+
+            if(any(emission > 0.0f))
+            {
+                emission *= PathTraceMeshLightHitWeight(payload, lobeSample.direction,
+                    lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f : lobeSample.pdfAll, hasNonDeltaLobe && vertex == 1u);
+            }
+
+            if(any(emission > 0.0f))
+            {
+                const float3 contribution = nextThroughput * emission;
+#if defined(PATH_TRACE_TRANSMISSION)
+                const float3 diffuse = primary ? throughput * lobeSample.diffuseWeight * passedGlassTint * emission :
+                    contribution * diffuseShare;
+#else
+                const float3 diffuse = primary ? throughput * lobeSample.diffuseWeight * emission : contribution * diffuseShare;
+#endif
+                RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution, diffuse,
+                    survival, vertex + 1u, RESTIR_PT_END_EMISSION, 0u), RestirPtNoReconnection(), prefix.lobes),
+                    RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 5u));
+
+                if(vertex >= 2u && PathTraceLuminance(contribution / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
+                {
+                    ++result.wouldClamp;
+                }
+            }
+        }
 
 #if defined(RESTIR_PT_SHARC)
         // SHARC: x2's continuation hit x3 (surface is still x2 here). Every path ends at x3: as the cache candidate where
@@ -3904,6 +4363,10 @@ bool RestirPtPrimaryLayered(uint2 pixel)
 [numthreads(RESTIR_PT_GROUP_SIZE, RESTIR_PT_GROUP_SIZE, 1)]
 void RestirPtInitialCS(uint3 thread : SV_DispatchThreadID)
 {
+#if defined(PATH_TRACE_TRANSMISSION)
+    // P-03: the kernel's path rays pass opted-in glass, except x1's transmission (RestirPtTracePathTree).
+    g_pathTraceAdmitGlass = false;
+#endif
     uint2 pixel = thread.xy;
     // Light radius plan: the points sampled on sphere lights, per pixel and frame.
     PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);

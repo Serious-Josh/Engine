@@ -65,5 +65,6 @@ inline constexpr const char* GpuTimingRegionNames[] = {"GPU frame",
                                                        "DLSS Frame Generation",
                                                        "Physical sky bake",
                                                        "Physical sky aerial perspective",
-                                                       "Physical sky aerial volume"};
+                                                       "Physical sky aerial volume",
+                                                       "Forward transparency"};
 static_assert(sizeof(GpuTimingRegionNames) / sizeof(GpuTimingRegionNames[0]) == GpuTimingMonitor::RegionCount);

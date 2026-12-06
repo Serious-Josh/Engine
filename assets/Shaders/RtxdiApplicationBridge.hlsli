@@ -100,6 +100,10 @@ RAB_LightSample RAB_SamplePolymorphicLight(RAB_LightInfo lightInfo, RAB_Surface 
     RAB_LightSample lightSample;
     lightSample.sample = RtxdiSampleLight(lightInfo.light, RtxdiBridgeEnvironment(), RTXDI_BRIDGE_ENVIRONMENT_SAMPLER,
         surface.position, uv);
+#if defined(PATH_TRACE_MESH_LIGHTS)
+    // Emissive mesh lights: the point's MIS weight against BSDF-sampled hits (target and shading alike).
+    lightSample.sample = PathTraceWeightMeshLightSample(surface.surface, lightSample.sample);
+#endif
     return lightSample;
 }
 
@@ -451,12 +455,23 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
 
                     if(localLight != 0xFFFFFFFFu)
                     {
-                        const RAB_LightSample cheapSample = RAB_SamplePolymorphicLight(RAB_LoadLightInfo(localLight, false),
-                            surface, float2(0.5f, 0.5f));
-                        cheap = cheapSample.sample.valid &&
-                            PathTraceDirectionAboveSurface(surface.surface, cheapSample.sample.direction) ?
-                            PathTraceLuminance(cheapSample.sample.radiance) *
-                            max(dot(surface.surface.normal, cheapSample.sample.direction), 0.05f) : 0.0f;
+                        const RAB_LightInfo cheapLight = RAB_LoadLightInfo(localLight, false);
+
+                        // Emissive mesh lights: the point-free cheap weight (RTXDI streams the light at a new uv, so the
+                        // weight must not depend on one point being above the horizon).
+                        if(cheapLight.light.type == SCENE_LIGHT_MESH)
+                        {
+                            cheap = PathTraceMeshLightCheap(cheapLight.light, surface.position, surface.surface.normal);
+                        }
+                        else
+                        {
+                            const RAB_LightSample cheapSample = RAB_SamplePolymorphicLight(cheapLight, surface,
+                                float2(0.5f, 0.5f));
+                            cheap = cheapSample.sample.valid &&
+                                PathTraceDirectionAboveSurface(surface.surface, cheapSample.sample.direction) ?
+                                PathTraceLuminance(cheapSample.sample.radiance) *
+                                max(dot(surface.surface.normal, cheapSample.sample.direction), 0.05f) : 0.0f;
+                        }
                     }
 
                     if(cheap > 0.0f && isfinite(cheap))

@@ -15,6 +15,7 @@
 #include "assets/MaterialAssetSerializer.h"
 #include "Renderer/Material.h"
 #include "Scene/MaterialParameterPropagation.h"
+#include "Scene/PhotometricUnits.h"
 #include "assets/CookedSurface.h"
 
 #include <exception>
@@ -61,10 +62,18 @@ namespace
         float opacityCutoff;
         float geometryOpacity;
         unsigned int opacityFlags;
+
+        // Forward transparency F0: emission at the reference exposure's render scale (0 for materials that do not
+        // emit) and its texture.
+        float emission[3];
+        unsigned int emissionTextureIndex;
+
+        // The texture coordinate transform (GPUMaterial::uvTransform).
+        float uvTransform[4];
     };
 
     constexpr unsigned int PreviewMaterialConstantCount = sizeof(PreviewMaterialConstants) / sizeof(unsigned int);
-    static_assert(sizeof(PreviewMaterialConstants) == 24 * sizeof(unsigned int));
+    static_assert(sizeof(PreviewMaterialConstants) == 32 * sizeof(unsigned int));
 
     PreviewMaterialConstants MakePreviewMaterialConstants(const GPUMaterial& material)
     {
@@ -95,6 +104,21 @@ namespace
         constants.opacityCutoff = material.opacityCutoff;
         constants.geometryOpacity = material.geometryOpacity;
         constants.opacityFlags = material.opacityFlags;
+
+        // The studio is lit at the default reference exposure: emission (nits) is stored at its render scale, as the
+        // scene's lights are.
+        if((material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u)
+        {
+            const float renderScale = float(Photometry::RenderScale(Photometry::DefaultReferenceEV100));
+
+            for(size_t component = 0; component < 3; ++component)
+            {
+                constants.emission[component] = material.emission[component] * renderScale;
+            }
+        }
+
+        constants.emissionTextureIndex = material.emissionTextureIndex;
+        std::copy(std::begin(material.uvTransform), std::end(material.uvTransform), constants.uvTransform);
         return constants;
     }
 
@@ -121,16 +145,24 @@ namespace
             {"extent", 256}, {"format", "R8G8B8A8_UNORM-display-encoded"}, {"textures", nlohmann::json::array()}
         };
 
+        // Forward transparency F1: forward materials composite over a checker (their thumbnails before F1 were opaque).
+        if(GpuMaterialRendersForward(request.material))
+        {
+            key["forwardPreview"] = "f1-checker-coverage-transmission";
+        }
+
         for(size_t slot = 0; slot < request.textures.size(); ++slot)
         {
-            // Opaque materials have no opacity texture: leaving the empty slot out keeps their saved fingerprints.
-            if(slot == CookedSurface::OpacityTextureSlot && !request.textures[slot])
+            // Opaque materials have no opacity texture and most have no emission texture: leaving those empty slots out
+            // keeps their saved fingerprints.
+            if((slot == CookedSurface::OpacityTextureSlot || slot == CookedSurface::EmissionTextureSlot) &&
+                !request.textures[slot])
             {
                 continue;
             }
 
             nlohmann::json texture{{"slot", slot}, {"reference", request.textures[slot]},
-                {"interpretation", slot == 0 ? "srgb" : slot == 1 ? "normal" :
+                {"interpretation", slot == 0 || slot == CookedSurface::EmissionTextureSlot ? "srgb" : slot == 1 ? "normal" :
                     slot == CookedSurface::OpacityTextureSlot ? "opacity" : "linear"}};
             const auto textureID = request.textures[slot] ? AssetID::ParseReference(*request.textures[slot]) : std::nullopt;
             const auto resolved = textureID ? ProjectAssetResolver::Resolve(paths, registry, *textureID) : AssetResolution{};
@@ -439,8 +471,9 @@ bool MaterialPreviewRenderer::InitializePipelines(
     geometry.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     geometry.depthEnabled = true;
     geometry.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    // 36 geometry DWORDs + 24 preview material DWORDs = 60, within the 64-DWORD root budget.
-    geometry.rootParameters.push_back({RootParameterType::Constants, 0, 36, D3D12_SHADER_VISIBILITY_ALL});
+    // 32 geometry DWORDs (view-projection, the affine model's top three rows, camera) + 32 preview material DWORDs = 64,
+    // the whole root budget.
+    geometry.rootParameters.push_back({RootParameterType::Constants, 0, 32, D3D12_SHADER_VISIBILITY_ALL});
     geometry.rootParameters.push_back({RootParameterType::Constants, 2, PreviewMaterialConstantCount,
         D3D12_SHADER_VISIBILITY_PIXEL});
 
@@ -464,8 +497,36 @@ bool MaterialPreviewRenderer::InitializePipelines(
     lighting.rootParameters.push_back({RootParameterType::Constants, 1, 9, D3D12_SHADER_VISIBILITY_PIXEL});
     lighting.rootParameters.push_back({RootParameterType::Constants, 2, PreviewMaterialConstantCount,
         D3D12_SHADER_VISIBILITY_PIXEL});
+    // Forward transparency F1: the transmission (weight, colour) forward materials composite with (b3).
+    lighting.rootParameters.push_back({RootParameterType::Constants, 3, 4, D3D12_SHADER_VISIBILITY_PIXEL});
 
-    return m_lightingPipeline.Initialize(device, lighting) && m_toneMap.Initialize(device, shaders);
+    if(!m_lightingPipeline.Initialize(device, lighting))
+    {
+        return false;
+    }
+
+    // Forward transparency F0: the emission pass redraws the geometry against its depth (EQUAL, no writes) and adds
+    // (alpha 1) into the lit colour. No culling: emission is two-sided, and a back face behind the drawn surface fails
+    // the depth test.
+    Shader* emissionPS = shaders.Load({"MaterialPreview.hlsl", "SphereEmissionPS", ShaderStage::Pixel});
+
+    if(!emissionPS)
+    {
+        return false;
+    }
+
+    PipelineDescription emission = geometry;
+    emission.pixelShader = emissionPS;
+    emission.renderTargets.count = 1;
+    emission.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    emission.renderTargets.formats[1] = DXGI_FORMAT_UNKNOWN;
+    emission.renderTargets.formats[2] = DXGI_FORMAT_UNKNOWN;
+    emission.renderTargets.formats[3] = DXGI_FORMAT_UNKNOWN;
+    emission.depthComparison = D3D12_COMPARISON_FUNC_EQUAL;
+    emission.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    emission.transmittanceBlend = true;
+    emission.cullMode = D3D12_CULL_MODE_NONE;
+    return m_emissionPipeline.Initialize(device, emission) && m_toneMap.Initialize(device, shaders);
 }
 
 bool MaterialPreviewRenderer::Record(const RecordingContext& context)
@@ -560,7 +621,7 @@ bool MaterialPreviewRenderer::RecordJob(
     GPUMaterial material,
     float yaw,
     float pitch,
-    const std::array<Texture*, 8>& textures,
+    const std::array<Texture*, 9>& textures,
     RenderTarget& displayColor)
 {
     // Preserve the material sphere's exact camera and rotation-only model.
@@ -582,13 +643,14 @@ bool MaterialPreviewRenderer::RecordJob(
 }
 
 bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context, GPUMaterial material,
-    const std::array<Texture*, 8>& textures, RenderTarget& displayColor,
+    const std::array<Texture*, 9>& textures, RenderTarget& displayColor,
     const PreviewGeometry& geometry, const PreviewFraming& framing)
 {
     ID3D12GraphicsCommandList* commandList = context.commandList;
     unsigned int* slots[] = {&material.textureIndex, &material.normalTextureIndex,
         &material.roughnessTextureIndex, &material.metallicTextureIndex, &material.armTextureIndex,
-        &material.aoTextureIndex, &material.heightTextureIndex, &material.opacityTextureIndex};
+        &material.aoTextureIndex, &material.heightTextureIndex, &material.opacityTextureIndex,
+        &material.emissionTextureIndex};
 
     for(size_t index = 0; index < textures.size(); ++index)
     {
@@ -637,9 +699,9 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
     (twoSided ? m_twoSidedGeometryPipeline : m_geometryPipeline).Bind(commandList);
     const Vector3& eye = framing.eye;
     commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
-    commandList->SetGraphicsRoot32BitConstants(0, 16, &geometry.model, 16);
+    commandList->SetGraphicsRoot32BitConstants(0, 12, &geometry.model, 16);
     const float cameraPosition[4] = {eye.x, eye.y, eye.z, 1.0f};
-    commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 32);
+    commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 28);
     const PreviewMaterialConstants previewMaterial = MakePreviewMaterialConstants(material);
     commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
     commandList->IASetVertexBuffers(0, 1, &geometry.vertices);
@@ -678,7 +740,28 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
         {eye.x, eye.y, eye.z}, m_gBuffer.GetGeometricNormal().GetSRVIndex()};
     commandList->SetGraphicsRoot32BitConstants(0, 9, &lighting, 0);
     commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
+    const float transmission[4] = {material.transmissionWeight, material.transmissionColor[0], material.transmissionColor[1],
+        material.transmissionColor[2]};
+    commandList->SetGraphicsRoot32BitConstants(2, 4, transmission, 0);
     commandList->DrawInstanced(3, 1, 0, 0);
+
+    if((material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u)
+    {
+        const auto previewDepth = m_gBuffer.GetDepth().GetDSV();
+        commandList->OMSetRenderTargets(1, &hdrRTV, FALSE, &previewDepth);
+        m_emissionPipeline.Bind(commandList);
+        commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
+        commandList->SetGraphicsRoot32BitConstants(0, 12, &geometry.model, 16);
+        commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 28);
+        commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
+        commandList->IASetVertexBuffers(0, 1, &geometry.vertices);
+        commandList->IASetIndexBuffer(&geometry.indices);
+
+        for(const auto& range : geometry.ranges)
+        {
+            commandList->DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, 0, 0);
+        }
+    }
 
     displayColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     // The studio is lit at the reference exposure: no camera exposure state. The default exposureStateIndex (0) read
@@ -832,7 +915,7 @@ bool MaterialPreviewRenderer::PrepareSavedThumbnail(
         MaterialPreviewRequest request{root, id.ToReference(), m_thumbnail.revision + 1, material.GetGPUData(), 0.0f, 0.0f};
         request.textures = {saved.baseColorTexture, saved.normalTexture, saved.roughnessTexture,
             saved.metallicTexture, saved.armTexture, saved.aoTexture, saved.heightTexture,
-            MaterialOpacityTexture(saved)};
+            MaterialOpacityTexture(saved), saved.emissionTexture};
         const auto fingerprint = ThumbnailFingerprint(paths, registry, request, m_thumbnailValidation);
 
         if(m_thumbnailValidation.Digest(resolved.resolvedPath) != snapshot.digest)
@@ -1527,7 +1610,7 @@ void MaterialPreviewRenderer::PrepareTextures(
         preparation == TexturePreparation::Unchanged;
 }
 
-bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 8>& preparing)
+bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 9>& preparing)
 {
     auto victim = m_textureCache.end();
 
@@ -1743,6 +1826,13 @@ bool MaterialPreviewRenderer::DescribeGeometry(const Mesh& mesh, const Matrix4& 
                 return false;
             }
         }
+    }
+
+    // The shader receives the top three rows only (row_major float3x4 previewModel).
+    if(model.m[3][0] != 0.0f || model.m[3][1] != 0.0f || model.m[3][2] != 0.0f || model.m[3][3] != 1.0f)
+    {
+        error = "Preview model transform must be affine.";
+        return false;
     }
 
     PreviewGeometry candidate;

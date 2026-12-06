@@ -18,6 +18,7 @@
 // PathTraceClosestHitBody.hlsli itself.
 
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 RaytracingAccelerationStructure scene : register(RR_PSR_CHAIN_SCENE_REGISTER);
 SamplerState materialSampler : register(RR_PSR_CHAIN_SAMPLER_REGISTER);
@@ -145,7 +146,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 void RrPsrTraceRadiance(RayDesc ray, inout PathTracePayload payload)
 {
     RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 

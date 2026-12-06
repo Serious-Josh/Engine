@@ -64,6 +64,13 @@ struct TLASGeometryRecordingEvidence
     unsigned int frameSlot = UINT_MAX;
 };
 
+// SetMaskedMaterials entries: 0 opaque, else traced non-opaque. F4 Cutout shadows (decision N4) tell the forward kinds apart.
+inline constexpr std::uint8_t MaskedMaterialMasked = 1;
+inline constexpr std::uint8_t MaskedMaterialForward = 2;
+// A forward material with shadow mode Cutout: an instance whose slot materials are all forward, at least one of them
+// Cutout, is traced by shadow rays only (RayTracingInstanceDescription::shadowRaysOnly).
+inline constexpr std::uint8_t MaskedMaterialForwardCutout = 3;
+
 class RayTracingSceneResources
 {
     struct CandidateState;
@@ -109,7 +116,7 @@ class RayTracingSceneResources
         return m_membership && m_membership->maskedMaterialRevision != m_maskedMaterialRevision;
     }
 
-    // Masked materials: which material table indices are masked (non-zero entries), and a revision that changes when that
+    // Masked materials: which material table indices are masked (non-zero entries: MaskedMaterial*), and a revision that changes when that
     // set changes or (M5) when the opacity micromap cache may answer differently (0 while no material is masked). The
     // per-frame Update gives every instance whose slot materials include a masked one its opacity-micromap BLAS when one
     // is ready (OpacityMicromapCache::Acquire; flags none, the micromaps decide and unknown micro-triangles run the alpha

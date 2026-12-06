@@ -184,6 +184,26 @@ float PathTracePrimaryReliefLiftScale(uint2 pixel, float depth, float3 surfacePo
 // conventions, such as the horizon correction), so the decoding can be validated on its own. Returns
 // false for background pixels and for any sample that cannot be a valid surface (non-finite data, a
 // material index that is not exact or not in the table, a model the BSDF does not support).
+#if defined(PATH_TRACE_TRANSMISSION)
+// P-03: opted-in glass as a raster primary: its transmission share replaces the diffuse base (OpenPBR's dielectric base), so
+// the surface's own lobes keep the reflection and (1 - share) of the diffuse; the bounce kernel samples the transmission.
+float PathTraceGlassTransmissionShare(GPUMaterial material)
+{
+    if((material.opacityFlags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD)) !=
+        (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD))
+    {
+        return 0.0f;
+    }
+
+    return saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic)) * saturate(material.geometryOpacity);
+}
+
+float PathTraceGlassDiffuseScale(GPUMaterial material)
+{
+    return 1.0f - PathTraceGlassTransmissionShare(material);
+}
+#endif
+
 bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, PathTracePrimaryCamera camera,
     StructuredBuffer<GPUMaterial> materials, uint materialTableIndex, uint materialAverageTableIndex,
     uint materialTableCosineMapping, out PathTracePrimaryVertex vertex)
@@ -275,6 +295,9 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
 
     surface.material = material;
     surface.baseColor = gBuffer.material.rgb;
+#if defined(PATH_TRACE_TRANSMISSION)
+    surface.baseColor *= PathTraceGlassDiffuseScale(material);
+#endif
     surface.materialTableIndex = materialTableIndex;
     surface.materialAverageTableIndex = materialAverageTableIndex;
     surface.materialTableCosineMapping = materialTableCosineMapping;

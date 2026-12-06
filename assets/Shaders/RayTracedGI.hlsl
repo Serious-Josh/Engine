@@ -66,6 +66,7 @@ struct GIVisibilityPayload
 
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 struct DirectionalLightConstants
 {
@@ -402,7 +403,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
             environmentPayload.visible = 0u;
             // Launched from raygen after the primary trace; hit group 1 (visibility: its any-hit only), miss record 1.
             TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-                0xFF, 1, 1, 1, environmentRay, environmentPayload);
+                SHADOW_RAY_MASK, 1, 1, 1, environmentRay, environmentPayload);
             if(environmentPayload.visible != 0u)
             {
                 // Lambertian BRDF times the sampler's cosine/PDF irradiance weight.
@@ -474,7 +475,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
         GIVisibilityPayload localVisibility;
         localVisibility.visible = 0u;
         TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-            0xFF, 1, 1, 1, localRay, localVisibility);
+            SHADOW_RAY_MASK, 1, 1, 1, localRay, localVisibility);
         localRadiance += (diffuseColor / PI) * incidence * cosine * float(localVisibility.visible);
     }
 
@@ -507,7 +508,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     visibilityPayload.visible = 0u; // A hit leaves this unchanged because closest-hit is skipped.
     // Hit group 1 (visibility: its any-hit only), geometry stride 1, visibility miss record 1.
     TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        0xFF, 1, 1, 1, visibilityRay, visibilityPayload);
+        SHADOW_RAY_MASK, 1, 1, 1, visibilityRay, visibilityPayload);
 
     return environmentRadiance + (diffuseColor / PI) * max(lightConstants.lightColor, 0.0f) *
         lightConstants.lightIntensity * NdotL * float(visibilityPayload.visible);
@@ -793,7 +794,7 @@ void GIRayGeneration()
         GIVisibilityPayload visibilityPayload;
         visibilityPayload.visible = 0u;
         TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-            0xFF, 1, 1, 1, visibilityRay, visibilityPayload);
+            SHADOW_RAY_MASK, 1, 1, 1, visibilityRay, visibilityPayload);
         environmentMisses += visibilityPayload.visible;
     }
     const float visibility = float(environmentMisses) / 64.0f;
@@ -995,7 +996,7 @@ void GIRayGeneration()
 
         GIPayload diagnosticPayload = (GIPayload)0;
         diagnosticPayload.hitDistance = -2.0f;
-        TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, diagnosticRay, diagnosticPayload);
+        TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, diagnosticRay, diagnosticPayload);
         // Leave output hit distance at -2: diagnostic colors must not enter valid NRD GI input.
 
         float3 diagnosticEnvironment = SampleGIEnvironment(diagnosticRay.Direction, float(DIFFUSE_HDRI_SOURCE_MIP));
@@ -1085,7 +1086,7 @@ void GIRayGeneration()
 
         GIPayload diagnosticPayload = (GIPayload)0;
         diagnosticPayload.hitDistance = -2.0f;
-        TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, diagnosticRay, diagnosticPayload);
+        TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, diagnosticRay, diagnosticPayload);
         // Keep a representative primary hit distance with the existing sentinel conventions.
 
         if(sample == 0u)
@@ -1157,7 +1158,7 @@ void GIRayGeneration()
     payload.hitDistance = -2.0f;
 
     // Keep tracing in ray generation so later iterative bounces need no recursion.
-    TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, ray, payload);
+    TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, ray, payload);
 
     hitDistanceTexture[pixel] = payload.hitDistance;
 #if GI_DIAGNOSTIC_MODE == GI_MODE_BASELINE_CORRECTION || \
@@ -1307,7 +1308,7 @@ void GIVisibilityAnyHit(
     inout GIVisibilityPayload payload,
     BuiltInTriangleIntersectionAttributes attributes)
 {
-    MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
+    MATERIAL_ALPHA_TEST_ANY_HIT_SHADOW(instanceDataIndex, materialBufferIndex, attributes)
 }
 
 [shader("miss")]
@@ -1440,6 +1441,8 @@ void GIClosestHit(
     StructuredBuffer<GPUMaterial> materialBuffer =
         ResourceDescriptorHeap[materialBufferIndex];
     GPUMaterial material = materialBuffer[instanceData.materialIndex];
+    // The material's texture coordinate transform (MaterialUV): the normal map and every read of payload.uv.
+    hitUV = MaterialUV(material, hitUV);
     if(material.normalTextureIndex != 0xFFFFFFFFu && instanceData.tangentOffset != 0xFFFFFFFFu)
     {
         float4 objectTangent =

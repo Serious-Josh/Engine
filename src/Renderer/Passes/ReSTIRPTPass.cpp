@@ -34,6 +34,7 @@ namespace
     // M5.4 C4: the published reconnection criteria, and the test-only A' rule for NEE leaving x_k.
     constexpr std::uint32_t FlagFootprintCriteria = 1u << 23;
     constexpr std::uint32_t FlagNeeInverseProxy = 1u << 24;
+    constexpr std::uint32_t FlagGlassReflectionFloor = 1u << 13;
 
 
     std::uint64_t SplitMix(std::uint64_t value)
@@ -111,6 +112,8 @@ namespace
         {"ReSTIRPT/RestirPtLightTiles.hlsl", "main", false, &ReSTIRPTPreparedPipelines::lightTiles, true},
         // M5.6 O0: the ReGIR light map.
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", false, &ReSTIRPTPreparedPipelines::regirLights, true},
+        // Emissive mesh lights (2026-12-05): each mesh light's triangle area CDF (MeshLights.h).
+        {"ReSTIRPT/RestirPtMeshLightCdf.hlsl", "main", false, &ReSTIRPTPreparedPipelines::meshLightCdf, true},
     };
 
     // Material tiers: the production kernels of another tier (the OpenPBR layered lobes, the POM relief shadow, or
@@ -461,6 +464,7 @@ void ReSTIRPTPass::AdoptPipelines(const ReSTIRPTPreparedPipelines& prepared)
     m_initialReGIRPipeline.CopyFrom(prepared.initialReGIR);
     m_lightTilePipeline.CopyFrom(prepared.lightTiles);
     m_regirLightsPipeline.CopyFrom(prepared.regirLights);
+    m_meshLightCdfPipeline.CopyFrom(prepared.meshLightCdf);
     // Startup work (4.2): a packaged set holds no group.
     m_kernelGroups = prepared.groups & ReSTIRPTKernelGroupAll;
 }
@@ -632,6 +636,7 @@ void ReSTIRPTPass::Shutdown()
     m_counters.Shutdown();
     m_lightTiles.Shutdown();
     m_lightTilePipeline.Shutdown();
+    m_meshLightCdfPipeline.Shutdown();
     m_regirLights.Shutdown();
     m_regirLightsPipeline.Shutdown();
     m_initialPipeline.Shutdown();
@@ -748,7 +753,8 @@ ReSTIRPTConstants ReSTIRPTPass::MakeConstants(const ReSTIRPTSettings& settings, 
         (settings.inject == ReSTIRPTSettings::Inject::CandidateNaN ? FlagInjectCandidateNaN : 0u) |
         (settings.inject == ReSTIRPTSettings::Inject::ResultNaN ? FlagInjectResultNaN : 0u) |
         (settings.footprintCriteria ? FlagFootprintCriteria : 0u) |
-        (settings.footprintCriteria && settings.neeInverseProxy ? FlagNeeInverseProxy : 0u);
+        (settings.footprintCriteria && settings.neeInverseProxy ? FlagNeeInverseProxy : 0u) |
+        (settings.glassReflectionFloor ? FlagGlassReflectionFloor : 0u);
 
     constants.tileCount = m_tileCount;
     constants.tileSize = m_tileSize;

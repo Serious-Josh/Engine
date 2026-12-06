@@ -248,7 +248,7 @@ private:
         bool overwriteConflict);
     void DrawMaterial(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     void DrawMetalPresets(MaterialAssetData& material);
-    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity };
+    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission };
     struct TexturePickerIdentity
     {
         AssetRecord material;

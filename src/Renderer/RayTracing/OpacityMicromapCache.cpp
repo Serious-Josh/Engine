@@ -112,6 +112,13 @@ namespace
         return bits;
     }
 
+    // A material's texture coordinate transform as two key words: (tiling u, tiling v) and (offset u, offset v).
+    std::pair<std::uint64_t, std::uint64_t> UvTransformKey(const OpacityMicromapCache::MaterialInput& material)
+    {
+        return {(static_cast<std::uint64_t>(FloatBits(material.uvTransform[0])) << 32) | FloatBits(material.uvTransform[1]),
+            (static_cast<std::uint64_t>(FloatBits(material.uvTransform[2])) << 32) | FloatBits(material.uvTransform[3])};
+    }
+
     ComPtr<ID3D12Resource> CreateBuffer(ID3D12Device* device, std::uint64_t bytes, D3D12_HEAP_TYPE heap,
         D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
     {
@@ -377,8 +384,10 @@ void OpacityMicromapCache::SetMaterials(std::vector<MaterialInput> materials)
 {
     auto signature = [](const MaterialInput& material)
     {
-        return std::tuple(material.masked, material.masked ? material.texture : nullptr,
-            material.masked ? FloatBits(material.opacityCutoff) : 0u, material.masked ? FloatBits(material.geometryOpacity) : 0u);
+        return std::tuple(material.masked, material.forward, material.cutout, material.noMicromap,
+            material.masked ? material.texture : nullptr,
+            material.masked ? FloatBits(material.opacityCutoff) : 0u, material.masked ? FloatBits(material.geometryOpacity) : 0u,
+            material.masked ? UvTransformKey(material) : std::pair<std::uint64_t, std::uint64_t>{});
     };
 
     bool changed = materials.size() != m_materials.size();
@@ -413,9 +422,13 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
     // The in-memory identity: mesh, its registry BLAS, and each slot's masked signature. The registry BLAS by identity, not
     // address: M6 donation moves its result (a geometry rebuild retires the mesh's entries, InvalidateMesh).
     std::vector<std::uint64_t> key;
-    key.reserve(2 + slotMaterials.size() * 3);
+    key.reserve(2 + slotMaterials.size() * 5);
     key.push_back(reinterpret_cast<std::uintptr_t>(&mesh));
     key.push_back(reinterpret_cast<std::uintptr_t>(sharedBottomLevel));
+
+    // F4 Cutout shadows: a Cutout material bakes its opacity only where the whole slot list is forward (MaterialInput).
+    const bool allForward = !slotMaterials.empty() && std::all_of(slotMaterials.begin(), slotMaterials.end(),
+        [&](unsigned int material) { return material < m_materials.size() && m_materials[material].forward; });
 
     for(const unsigned int material : slotMaterials)
     {
@@ -426,8 +439,24 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
         }
 
         const MaterialInput& input = m_materials[material];
+
+        if(input.noMicromap)
+        {
+            key.push_back(3);
+            continue;
+        }
+
+        if(input.cutout && !allForward)
+        {
+            key.push_back(2);
+            continue;
+        }
+
         key.push_back(1 + reinterpret_cast<std::uintptr_t>(input.texture));
         key.push_back((static_cast<std::uint64_t>(FloatBits(input.opacityCutoff)) << 32) | FloatBits(input.geometryOpacity));
+        const auto [tiling, offset] = UvTransformKey(input);
+        key.push_back(tiling);
+        key.push_back(offset);
     }
 
     if(auto found = m_entries.find(key); found != m_entries.end())
@@ -494,7 +523,19 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
         const unsigned int material = source.materialSlot < slotMaterials.size() ? slotMaterials[source.materialSlot] :
             UINT_MAX;
 
-        if(material < m_materials.size() && m_materials[material].masked)
+        if(material < m_materials.size() && m_materials[material].noMicromap)
+        {
+            // P-03 path-traced glass: no micromap for the mesh (MaterialInput::noMicromap).
+            eligible = false;
+        }
+        else if(material < m_materials.size() && m_materials[material].cutout && !allForward)
+        {
+            // F4 Cutout shadows in a mixed mesh: undecided (fully unknown transparent), so every ray runs the alpha test.
+            anyMasked = true;
+            submesh.kind = Entry::Kind::Uniform;
+            submesh.uniformIndex = -3;
+        }
+        else if(material < m_materials.size() && m_materials[material].masked)
         {
             const MaterialInput& input = m_materials[material];
             anyMasked = true;

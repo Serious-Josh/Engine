@@ -4,6 +4,7 @@
 #include "Renderer/Passes/EditorVoxelPass.h"
 #include "Renderer/Passes/EditorAirPass.h"
 #include "Renderer/Passes/EditorMistPass.h"
+#include "Renderer/Passes/ForwardTransparencyPass.h"
 #include "Renderer/VoxelResidencyResources.h"
 #include "Renderer/AirField.h"
 #include "Renderer/Passes/PsrInPlaceReplacePass.h"
@@ -23,6 +24,7 @@
 #include "CommandContext.h"
 #include "ReferenceRayCounts.h"
 #include "SceneLightBuffer.h"
+#include "MeshLights.h"
 #include "LightSampling/LightSamplingBuffer.h"
 #include "LightSampling/LightSamplingData.h"
 #include "LightSampling/ReGIRPresampling.h"
@@ -210,6 +212,33 @@ struct RendererOptions
     // SHARC (NVIDIA SHARC v1.8.3) cached-radiance rendering, default off. Off: the reference pipeline, with no SHARC
     // dispatch, lookup or allocation.
     SharcSettings sharc;
+
+    // Debug panel glass switches (never saved; the ENGINE_FORWARD_* switches still turn a feature off for harness runs).
+    bool forwardMirror = true;
+    bool forwardDiffuseRay = true;
+    bool forwardRefraction = true;
+    // Glass reflections read the SHARC cache's stable (slow running mean) values (ForwardTransparencyFlags::StableCache).
+    bool forwardStableCache = true;
+    // Refraction reads the smoothed background (ForwardRecording::smoothedRefraction). Off by default since 2026-12-05 (Josh 21:58Z
+    // compromise): with only frosted glass refracting it gained 0.05 std on the NeonCity door for 0.42 ms.
+    bool forwardSmoothedRefraction = false;
+    // The glass diffuse ray's irradiance is a per-pixel running mean (ForwardRecording::smoothedDiffuse).
+    bool forwardSmoothedDiffuse = true;
+    // The glass mirror ray's hits are lit from the SHARC cache (ForwardTransparencyFlags::MirrorCacheLighting).
+    bool forwardMirrorCacheLighting = false;
+    // The old mirror hit lighting (Lights + cache bounce + cache fallback); off: ForwardTransparencyFlags::MirrorDirect.
+    bool forwardMirrorCacheBounce = false;
+    // Every thick glass refracts (ForwardTransparencyFlags::ThickRefraction), not only screenRefraction materials.
+    bool forwardThickRefraction = false;
+    // Frosted glass traces the glass diffuse ray too (ForwardTransparencyFlags::FrostedDiffuseRay).
+    bool forwardFrostedDiffuseRay = false;
+    // Glass cost (Josh 2026-12-06): refraction may take up to 4 copies a recording (else 1), and mirror hits walk the whole tile
+    // list (else its strongest few, ForwardTransparencyFlags::MirrorStrongLights).
+    bool forwardMultipleCopies = false;
+    bool forwardMirrorAllTileLights = false;
+    // P-03: materials with GpuMaterialOpacityFlags::PathTraced are traced by the path tracer (Path Tracing, Reference) and left
+    // out of the forward layer; their shader variants are built only while this is on and such a material is in the table.
+    bool pathTracedTransparency = false;
 
     // SHARC.4E.1: the path-tracing denoiser (RTXPT D.1B signal extraction, D.2B temporal reconstruction, D.3B spatial
     // filtering) on Path Traced Raster Primary frames (with ReSTIR DI too since SHARC.5B), with or without SHARC. The denoised result is presented in place
@@ -1942,6 +1971,8 @@ class Renderer
     float m_frameCameraPosition[3]{};
     // M5.6 O0: the Editor's "ReGIR light candidates" state last applied.
     bool m_restirPtUiRegir = true;
+    // P-03: the Editor's "Path-traced glass: reflection floor" state last applied.
+    bool m_restirPtUiGlassReflectionFloor = true;
     std::uint32_t m_restirPtUiRegirWindow = 16;
     bool m_restirPtUiRegirCone = true;
     bool m_restirPtUiRegirExact = true;
@@ -2297,6 +2328,9 @@ private:
     // The G-buffer pass's draws: frustum culling, then GPU occlusion culling (GeometryCulling) per the culling mode.
     void RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
         const CameraConstants& cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    // P-03 phase 3: after RecordGeometryDraws, inside the geometry pass: copies the depth (the fog's, without the glass) and
+    // draws the hybrid's opted-in glass (m_pathTracedGlassDraws) into the G-buffer.
+    void RecordPathTracedGlassDraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     void ReadGeometryCullingSettings();
     bool ValidateSceneMaterialSlots(const Scene& scene, const std::vector<Material*>& materials) const;
     void BeginGeometryPass(ID3D12GraphicsCommandList* commandList);
@@ -2498,8 +2532,131 @@ private:
     static constexpr std::uint8_t GeometryDrawClassCount = 3;
     bool InitializeParallaxGeometryPipeline();
     bool InitializeGeometryVariantPipeline(unsigned int variant);
+
+    // Forward transparency F0 (decision N2): the emissive pass. PrepareMaterialRange collects the frame's emissive G-buffer
+    // draws; RecordEmissionPass draws them again after the G-buffer pass (Triangle.hlsl PSEmission) into m_emissionTarget
+    // (R11G11B10, render resolution, created on the first frame with an emissive draw), and RecordEmissionComposite adds
+    // the target into the lit HDR colour (Legacy and Path Tracing; Reference's camera rays add emission at their hits).
+    // Frames without emissive draws record neither.
+    struct EmissionDraw
+    {
+        PreparedDraw prepared;
+        bool twoSided = false;
+    };
+    std::vector<EmissionDraw> m_emissionDraws;
+    // [0] back faces culled, [1] two-sided.
+    Pipeline m_emissionPipelines[2];
+    Pipeline m_emissionCompositePipeline;
+    RenderTarget m_emissionTarget;
+    bool m_emissionPipelinesAttempted = false;
+    // The target holds this frame's emission (RecordEmissionPass ran).
+    bool m_emissionThisFrame = false;
+    // GPU value per nit of emission this frame: Photometry::RenderScale of the scene's reference EV100, the scale every
+    // light and the environment are stored at (set in RecordRenderFrame before the emissive pass and the path tracer).
+    float m_emissionRenderScale = 0.0f;
+    bool InitializeEmissionPipelines();
+    bool RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    void RecordEmissionComposite(ID3D12GraphicsCommandList* commandList);
     // The pipeline a draw of `material` binds: its own, or the variant its parallax, masked and two-sided state needs.
     Pipeline* SelectGeometryPipeline(const GPUMaterial& material, Pipeline* materialPipeline);
+
+    // Forward transparency F1 (decisions D5-D8): the forward materials' draws. PrepareMaterialRange prepares each forward
+    // submesh in the view as a G-buffer draw, keeps it here instead of drawing it, and RecordForwardTransparency draws the frame's
+    // list back to front (render order first) into the fogged scene colour, or RR's copy of its noisy colour, after the fog.
+    struct ForwardDraw
+    {
+        PreparedDraw prepared;
+        // The world bounds' centre (the sort key's distance) and smallest extent (thick glass's assumed thickness).
+        float centre[3] = {};
+        float thickness = 0.0f;
+        // Transparency perf: the world bounds (boundsValid false: unknown), for the screen rectangles a refracting draw reads.
+        float boundsMin[3] = {};
+        float boundsMax[3] = {};
+        bool boundsValid = false;
+        float distanceSquared = 0.0f;
+        int renderOrder = 0;
+        bool twoSided = false;
+        // F2: the material's pass order is After upscaling (drawn at the output extent after DLSS on reconstructed frames).
+        bool afterUpscaling = false;
+        // F3: the material may read the scene colour copy (transmissive, and frosted, or thick with screen refraction).
+        bool refracts = false;
+        // Thick transmissive glass without screen refraction: refracts only with ForwardRecording::thickRefraction.
+        bool thickGlass = false;
+    };
+    std::vector<ForwardDraw> m_forwardDraws;
+    // The camera the forward draws are frustum-culled with (set by RecordGeometryDraws).
+    Matrix4 m_forwardCullViewProjection;
+    ForwardTransparencyPass m_forwardTransparencyPass;
+    bool m_forwardTransparencyAttempted = false;
+    // Diagnostics: ENGINE_FORWARD_TRANSPARENCY=0 leaves the forward draws out (the scene without its transparents, for A/B
+    // timings and the fog check). Read with the culling settings.
+    bool m_forwardTransparencyEnabled = true;
+    // P-03: this recording path traces opted-in glass (GpuMaterialOpacityFlags::PathTraced): Reference with the project's
+    // path-traced transparency compiled in. The forward layer then leaves those materials out.
+    bool m_pathTracedGlassThisFrame = false;
+    // P-03 phase 2: the hybrid (Path Tracing) traces opted-in glass, drawn into the G-buffer as its raster primary.
+    bool m_pathTracedGlassHybridThisFrame = false;
+    // P-03 phase 3: the hybrid's glass draws, held back by PrepareMaterialRange and drawn last (RecordPathTracedGlassDraws).
+    std::vector<PreparedDraw> m_pathTracedGlassDraws;
+    // The G-buffer depth before those draws, at the render extent: what the fog composites read on frames with glass drawn
+    // (m_pathTracedGlassFogDepthThisFrame), so glass pixels are fogged up to the surface behind them, as on Reference frames.
+    // Created on the first such frame, released with every scene resize.
+    DepthBuffer m_pathTracedGlassFogDepth;
+    bool m_pathTracedGlassFogDepthThisFrame = false;
+    // P-03: the path-traced transparency the masked set (UpdateMaskedMaterials) was built for.
+    bool m_maskedMaterialsPathTracedGlass = false;
+    // Frames that drew transparents (diagnostics), and their draws.
+    std::uint64_t m_forwardTransparencyFrames = 0;
+    std::uint32_t m_forwardDrawsLastFrame = 0;
+    // F2: which of the frame's forward draws one recording draws.
+    enum class ForwardDrawSet
+    {
+        // Every draw (frames that do not reconstruct: the After upscaling order has nothing to follow).
+        All,
+        // The draws before reconstruction, and the After upscaling ones after it, at the output extent.
+        BeforeUpscaling,
+        AfterUpscaling
+    };
+    // One recording of the forward list: the colour it draws into against `depth`, and what F2 adds after the light draws.
+    struct ForwardRecording
+    {
+        RenderTarget* color = nullptr;
+        DepthBuffer* depth = nullptr;
+        ForwardDrawSet set = ForwardDrawSet::All;
+        // RR transparency layer (option a): the opacity target the layer-opacity draws accumulate into (cleared first).
+        RenderTarget* layerOpacity = nullptr;
+        // The front-layer motion target (RG16F, holding the opaque motion): the layer-opacity draws' second target with
+        // layerOpacity, else (Super Resolution frames) the motion draws' target.
+        RenderTarget* frontMotion = nullptr;
+        // The largest extent the pass's tile lists must cover (the output extent).
+        std::uint32_t tileCapacity[2] = {};
+        // F3: draw the front-layer depth first (the constants carry Mirror or DiffuseRay), and copy the colour for refraction (the
+        // constants carry Refraction; cleared when no draw of the set refracts or the copy is unavailable).
+        bool frontDepth = false;
+        bool refraction = false;
+        // Every thick glass refracts (Debug "Glass refraction: all thick glass").
+        bool thickRefraction = false;
+        // Glass noise (option a): refraction reads the smoothed background (CSForwardRefractionHistory; needs the frame's G-buffer
+        // motion at the recording's extent and an RGBA16F colour, else the raw copy).
+        bool smoothedRefraction = false;
+        // Glass noise: the front layer's diffuse irradiance is a per-pixel running mean (needs the constants' DiffuseRay flag).
+        bool smoothedDiffuse = false;
+        // Glass cost (Josh 2026-12-06): the scene colour copies a recording may take (1 by default, 4 with Debug "up to 4 copies").
+        std::uint32_t sceneColorCopyLimit = 1;
+    };
+    // Draws the frame's forward list (the recording's set) into its colour against its depth; false when nothing was drawn.
+    bool RecordForwardTransparency(ID3D12GraphicsCommandList* commandList, const ForwardRecording& recording,
+        const ForwardTransparencyConstants& constants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    // Whether the frame's list has a draw of `set`.
+    bool HasForwardDraws(ForwardDrawSet set) const;
+    // F3: the scene colour chain behind refracting glass (m_forwardSceneColor).
+    bool EnsureForwardSceneColor(std::uint32_t width, std::uint32_t height);
+    void ReleaseForwardSceneColor();
+    // Glass noise (option a): the smoothed background's history (two RGBA16F colours with the frame count in alpha, two RGBA16F
+    // statistics: view depth, fast luminance, luminance moments) and the composed colour at `width` x `height`. False when it cannot exist at that size this frame.
+    bool EnsureForwardRefractionHistory(std::uint32_t width, std::uint32_t height);
+    // Glass noise: the glass diffuse history (two RGBA16F colours, two RGBA32F positions with the frame written) at `width` x `height`.
+    bool EnsureForwardDiffuseHistory(std::uint32_t width, std::uint32_t height);
 
     ToneMapPass m_toneMapPass;
     EditorColliderPass m_editorColliderPass;
@@ -3840,6 +3997,73 @@ private:
     // composite after reconstruction. Unlit mist stays after tone mapping either way.
     bool m_fogBeforeUpscale = true;
     RenderTarget m_rrFogColor;
+    // Forward transparency F1 (RR guide 3.4.11, pInColorBeforeTransparency): m_rrFogColor copied just before the transparents are
+    // drawn into it (same format, as the guide requires), on RR frames with transparents only.
+    RenderTarget m_rrColorBeforeTransparency;
+    bool m_rrColorBeforeTransparencyThisFrame = false;
+    // Forward transparency F2, option (a) (design §6): ENGINE_RR_TRANSPARENCY_LAYER=1 gives Ray Reconstruction the transparents as its
+    // transparency overlay (colour, RGB opacity, front-layer motion) instead of composited into its noisy colour (option b, the
+    // default). Render extent, created on first use, released at a resize.
+    bool m_rrTransparencyLayerEnabled = false;
+    bool m_rrTransparencyLayerFourChannel = false;
+    RenderTarget m_rrTransparencyLayer;
+    RenderTarget m_rrTransparencyLayerOpacity;
+    RenderTarget m_rrTransparencyLayerMotion;
+    // F2, Super Resolution frames: a render-target copy of DLSS's motion for the forward motion draws (copied back after them).
+    RenderTarget m_forwardFrontMotion;
+    // Forward transparency F3 (design §7.1, §7.3): the front-layer depth (R32F, render extent) and the scene colour chain behind
+    // refracting glass (RGBA16F, level 0 the render extent), created on first use, released at a resize.
+    RenderTarget m_forwardFrontDepth;
+    Texture m_forwardSceneColor[ForwardTransparencyPass::SceneColorLevels];
+    // Glass noise (option a): EnsureForwardRefractionHistory's textures; m_forwardRefractionHistoryIndex is the one written last, at
+    // frame m_forwardRefractionHistorySerial (m_gpuProfilerFrameSerial).
+    Texture m_forwardRefractionColor[2];
+    Texture m_forwardRefractionStatistics[2];
+    Texture m_forwardRefractionComposed;
+    // The colour before the glass (bit-equal), so a refraction copy can tell where glass was drawn since (20:14Z).
+    Texture m_forwardRefractionRaw;
+    std::uint32_t m_forwardRefractionHistoryIndex = 0;
+    std::uint64_t m_forwardRefractionHistorySerial = 0;
+    bool m_forwardRefractionHistoryValid = false;
+    bool m_forwardRefractionHistoryFailed = false;
+    // Glass noise: EnsureForwardDiffuseHistory's textures; m_forwardDiffuseHistoryIndex is the one written last.
+    Texture m_forwardDiffuseColor[2];
+    Texture m_forwardDiffusePosition[2];
+    // The outlier excess stores (RGBA16F; ForwardOutlierInput), the diffuse ray's and the smoothed background's.
+    Texture m_forwardDiffuseExcess[2];
+    Texture m_forwardRefractionExcess[2];
+    std::uint32_t m_forwardDiffuseHistoryIndex = 0;
+    bool m_forwardDiffuseHistoryFailed = false;
+    bool m_forwardSceneColorFailed = false;
+    // This frame's SHARC cache for the forward rays (valid on the frame m_forwardSharcFrameSerial names).
+    std::optional<SharcCache::Constants> m_forwardSharcConstants;
+    std::uint64_t m_forwardSharcFrameSerial = UINT64_MAX;
+    // F3 features (ENGINE_FORWARD_MIRROR / ENGINE_FORWARD_DIFFUSE_RAY / ENGINE_FORWARD_REFRACTION = 0 turn one off;
+    // ENGINE_FORWARD_GLASS = 0 all of them, the F2 look for before/after captures).
+    bool m_forwardMirrorEnabled = true;
+    bool m_forwardDiffuseRayEnabled = true;
+    bool m_forwardRefractionEnabled = true;
+    // F4: mirror hits outside the tile lists take the whole Light table instead of the SHARC cache (ENGINE_FORWARD_MIRROR_ALL_LIGHTS=1;
+    // off by default, Josh 12:44Z: +1 ms on NeonCity for a modest gain while the general noise remains).
+    bool m_forwardMirrorAllLights = false;
+    // Glass noise measurement (20:21Z): ENGINE_FORWARD_MIRROR_TERMS = cache (cache lighting), direct (the default: Lights, sun and
+    // the environment fill), bounce (the old Lights + cache bounce) or nolist (sun and the cache bounce, no Lights). Unset: the
+    // Debug panel's choice.
+    bool m_forwardMirrorTermsSet = false;
+    std::uint32_t m_forwardMirrorTermsFlags = 0;
+    // Glass cost measurement: ENGINE_FORWARD_STABLE_CACHE / _SMOOTHED_REFRACTION / _SMOOTHED_DIFFUSE = 0 turn the feature off
+    // whatever the Debug panel says.
+    bool m_forwardStableCacheAllowed = true;
+    bool m_forwardSmoothedRefractionAllowed = true;
+    bool m_forwardSmoothedDiffuseAllowed = true;
+    bool m_forwardOutlierAllowed = true;
+    // Glass measurement: ENGINE_FORWARD_THICK_REFRACTION=1 / ENGINE_FORWARD_FROSTED_DIFFUSE_RAY=1 force the Debug switches on.
+    bool m_forwardThickRefractionForced = false;
+    bool m_forwardFrostedDiffuseRayForced = false;
+    // Glass cost measurement: ENGINE_FORWARD_COPIES=4 / ENGINE_FORWARD_MIRROR_LIGHTS=all force the old paths.
+    bool m_forwardMultipleCopiesForced = false;
+    bool m_forwardMirrorAllTileLightsForced = false;
+    bool m_rrTransparencyLayerThisFrame = false;
     // The RR colour NGX reads this frame (null: RR's own noisy colour) and the frame counter of the mist's dither.
     RenderTarget* m_rrColorOverride = nullptr;
     std::uint32_t m_fogDitherFrame = 0;
@@ -4108,6 +4332,16 @@ private:
     std::uint64_t m_previousGILightingRevision = 0;
     // Many-light M2: the GPU scene light table every scene-light consumer reads.
     SceneLightBuffer m_sceneLightBuffer;
+    // Emissive mesh lights (2026-12-05, MeshLights.h): the records and CDFs, and this frame's lights (appended to the scene
+    // light buffer's table on Path Tracing frames; empty otherwise). ENGINE_MESH_LIGHTS=0 turns them off.
+    MeshLightBuffer m_meshLightBuffer;
+    MeshLightFrame m_frameMeshLights;
+    bool m_meshLightsEnabled = true;
+    bool m_meshLightsFailing = false;
+    bool m_meshLightCdfFailureLogged = false;
+    // Test only (ENGINE_MESH_LIGHTS=reference): the Reference path tracer samples them too.
+    bool m_meshLightsInReference = false;
+    ComputePipeline m_referenceMeshLightCdfPipeline;
     // Many-light M3: true while frames render without table lights (the scene light buffer or RTXDI's light data cannot hold
     // the table) or without RTXDI temporal reuse (RTXDI's light data cannot also hold the previous frame's lights). Logged
     // once when an episode starts and once when it ends; episodes are counted for tests.

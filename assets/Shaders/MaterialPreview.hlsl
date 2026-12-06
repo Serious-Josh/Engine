@@ -5,7 +5,8 @@
 cbuffer GeometryConstants : register(b0)
 {
     row_major float4x4 previewViewProjection;
-    row_major float4x4 previewModel;
+    // The model transform's top three rows (it is affine): 12 DWORDs, which leaves room for the material's UV transform.
+    row_major float3x4 previewModel;
     float4 previewCameraPosition;
 };
 
@@ -53,6 +54,14 @@ struct PreviewMaterialConstants
     float opacityCutoff;
     float geometryOpacity;
     uint opacityFlags;
+
+    // Forward transparency F0: emission (nits x colour, already at the reference exposure's render scale) and its
+    // texture.
+    float3 emission;
+    uint emissionTextureIndex;
+
+    // The texture coordinate transform (GPUMaterial::uvTransform).
+    float4 uvTransform;
 };
 
 ConstantBuffer<PreviewMaterialConstants> previewMaterialConstants : register(b2);
@@ -82,6 +91,9 @@ GPUMaterial PreviewMaterial()
     material.opacityCutoff = previewMaterialConstants.opacityCutoff;
     material.geometryOpacity = previewMaterialConstants.geometryOpacity;
     material.opacityFlags = previewMaterialConstants.opacityFlags;
+    material.emission = previewMaterialConstants.emission;
+    material.emissionTextureIndex = previewMaterialConstants.emissionTextureIndex;
+    material.uvTransform = previewMaterialConstants.uvTransform;
     material.specularWeight = 1.0f;
     material.specularColor = float3(1.0f, 1.0f, 1.0f);
     return material;
@@ -107,7 +119,7 @@ struct SphereOutput
 SphereOutput SphereVS(SphereInput input)
 {
     SphereOutput output;
-    float4 worldPosition = mul(previewModel, float4(input.position, 1.0f));
+    float4 worldPosition = float4(mul(previewModel, float4(input.position, 1.0f)), 1.0f);
     output.position = mul(previewViewProjection, worldPosition);
     output.worldPosition = worldPosition.xyz;
     output.normal = mul((float3x3)previewModel, input.normal);
@@ -124,17 +136,21 @@ struct GBufferOutput
     float4 geometricNormal : SV_Target3;
 };
 
-GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
+// The surface detail (parallax UV) of a preview pixel; masked materials discard their holes. Shared by the G-buffer and
+// emission passes, so both see the same surface.
+SurfaceDetailResult PreviewSurface(SphereOutput input, GPUMaterial previewMaterial)
 {
-    GBufferOutput output;
-
     // Match production: derivatives precede material-dependent control flow.
     float3 positionDx = ddx(input.worldPosition);
     float3 positionDy = ddy(input.worldPosition);
     float2 uvDx = ddx(input.uv);
     float2 uvDy = ddy(input.uv);
-    const GPUMaterial previewMaterial = PreviewMaterial();
     GPUMaterial material = previewMaterial;
+
+    // The material's texture coordinate transform, as the scene's G-buffer pass applies it.
+    input.uv = MaterialUV(material, input.uv);
+    uvDx = MaterialUVVector(material, uvDx);
+    uvDy = MaterialUVVector(material, uvDy);
 
     // The same parallax occlusion mapping as the scene's G-buffer pass (SurfaceDetail.hlsli).
     SurfaceDetailResult detail;
@@ -175,6 +191,15 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
             discard;
         }
     }
+
+    return detail;
+}
+
+GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
+{
+    GBufferOutput output;
+    const GPUMaterial previewMaterial = PreviewMaterial();
+    const SurfaceDetailResult detail = PreviewSurface(input, previewMaterial);
 
     float3 baseColor = previewMaterial.baseColor;
     float roughness = previewMaterial.roughness;
@@ -256,9 +281,42 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
     output.material = float4(baseColor, roughness);
     output.surface = float4(mappedNormal, ao);
     // Private preview attachment: world position, not scene motion/history.
-    output.position = float4(input.worldPosition, 1.0f);
+    // Forward transparency F1: a forward material's coverage in w (never 0: 0 marks the background), 1 otherwise.
+    float coverage = 1.0f;
+
+    if((previewMaterial.opacityFlags & GPU_MATERIAL_OPACITY_FORWARD) != 0u)
+    {
+        coverage = saturate(previewMaterial.geometryOpacity);
+
+        if(previewMaterial.opacityTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.opacityTextureIndex];
+            coverage *= saturate(SurfaceDetailSample(texture, sampler0, detail, 0.0f).r);
+        }
+
+        coverage = max(coverage, 1.0f / 1024.0f);
+    }
+
+    output.position = float4(input.worldPosition, coverage);
     output.geometricNormal = float4(N, metallic);
     return output;
+}
+
+// Forward transparency F0: emissive materials' emission, drawn after the lighting pass with the same geometry and depth
+// (EQUAL, additive), so thumbnails show the glow. Emission is two-sided, like the scene's.
+float4 SphereEmissionPS(SphereOutput input) : SV_Target0
+{
+    const GPUMaterial previewMaterial = PreviewMaterial();
+    const SurfaceDetailResult detail = PreviewSurface(input, previewMaterial);
+    float3 emission = previewMaterial.emission;
+
+    if(previewMaterial.emissionTextureIndex != 0xFFFFFFFFu)
+    {
+        Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.emissionTextureIndex];
+        emission *= SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+    }
+
+    return float4(max(emission, 0.0f), 1.0f);
 }
 
 float4 LightingVS(uint vertexID : SV_VertexID) : SV_POSITION
@@ -267,22 +325,37 @@ float4 LightingVS(uint vertexID : SV_VertexID) : SV_POSITION
     return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
 }
 
+// Forward transparency F1: forward materials' transmission (weight, colour), for their thumbnails' composite.
+cbuffer PreviewTransmissionConstants : register(b3)
+{
+    float previewTransmissionWeight;
+    float3 previewTransmissionColor;
+};
+
 float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
 {
     Texture2D<float4> positions = ResourceDescriptorHeap[positionIndex];
     float4 world = positions.Load(int3(int2(position.xy), 0));
+    const uint opacityFlags = previewMaterialConstants.opacityFlags;
+    const bool forward = (opacityFlags & GPU_MATERIAL_OPACITY_FORWARD) != 0u;
+    uint2 cell = uint2(position.xy) / 16u;
+    // Masked and forward materials show a checker behind them so their holes and transparency read as such.
+    const float3 checker = ((cell.x + cell.y) & 1u) != 0u ? float3(0.045f, 0.045f, 0.045f) : float3(0.018f, 0.018f, 0.018f);
 
     if(world.w == 0.0f)
     {
-        // Masked materials show a checker behind them so their holes read as holes.
-        if((previewMaterialConstants.opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_MASKED)
+        if(forward || (opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_MASKED)
         {
-            uint2 cell = uint2(position.xy) / 16u;
-            return ((cell.x + cell.y) & 1u) != 0u ? float4(0.045f, 0.045f, 0.045f, 1.0f) :
-                float4(0.018f, 0.018f, 0.018f, 1.0f);
+            return float4(checker, 1.0f);
         }
 
         return float4(0.018f, 0.018f, 0.018f, 1.0f);
+    }
+
+    // Additive: only its emission (the emission pass adds it), nothing behind is dimmed.
+    if(forward && (opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK) == GPU_MATERIAL_OPACITY_MODE_ADDITIVE)
+    {
+        return float4(checker, 1.0f);
     }
 
     Texture2D<float4> normals = ResourceDescriptorHeap[normalIndex];
@@ -319,6 +392,31 @@ float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
             lightAlbedo.x + lightAlbedo.y, viewAlbedo.x + viewAlbedo.y, averageAlbedo);
 
         radiance += directBRDF * NdotL * strengths[index];
+    }
+
+    // Forward transparency F1: the forward pass's composite over the checker (ForwardTransparency.hlsl PSForward): coverage c, the
+    // transmitting fraction w of the dielectric base, which keeps only its specular reflection.
+    if(forward)
+    {
+        const float coverage = world.w;
+        const float weight = saturate(previewTransmissionWeight) * (1.0f - saturate(material.metallic));
+        GPUMaterial dielectric = material;
+        dielectric.baseColor = float3(0.0f, 0.0f, 0.0f);
+        dielectric.metallic = 0.0f;
+        float3 specular = float3(0.0f, 0.0f, 0.0f);
+
+        for(uint index = 0; index < 3; ++index)
+        {
+            float NdotL = saturate(dot(N, lights[index]));
+            float2 lightAlbedo = brdf.SampleLevel(sampler0, float2(NdotL, material.roughness), 0);
+            specular += EvaluateMetallicRoughnessDirectBRDF(dielectric, dielectric.baseColor, N, lights[index], V,
+                lightAlbedo.x + lightAlbedo.y, viewAlbedo.x + viewAlbedo.y, averageAlbedo) * NdotL * strengths[index];
+        }
+
+        const float specularAlbedo = saturate(material.dielectricF0 * viewAlbedo.x + viewAlbedo.y);
+        const float3 transmittance = (1.0f - coverage) +
+            coverage * weight * (1.0f - specularAlbedo) * saturate(previewTransmissionColor);
+        radiance = checker * transmittance + coverage * lerp(radiance, specular, weight);
     }
 
     return float4(radiance, 1.0f);

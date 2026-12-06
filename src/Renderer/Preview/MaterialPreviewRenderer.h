@@ -242,14 +242,14 @@ class MaterialPreviewRenderer
     static bool FrameMeshBounds(const MeshBounds& bounds, PreviewFraming& framing,
         Matrix4& model, std::string& error);
     bool RecordGeometryJob(const RecordingContext& context, GPUMaterial material,
-        const std::array<Texture*, 8>& textures, RenderTarget& displayColor,
+        const std::array<Texture*, 9>& textures, RenderTarget& displayColor,
         const PreviewGeometry& geometry, const PreviewFraming& framing);
 
     bool InitializePipelines(ID3D12Device* device, ShaderLibrary& shaders);
 
     struct TextureDependencies
     {
-        std::array<Texture*, 8> textures{};
+        std::array<Texture*, 9> textures{};
         std::optional<MaterialPreviewRequest> request;
         std::vector<AssetRecord> registrySnapshot;
         bool ready = false;
@@ -326,7 +326,7 @@ class MaterialPreviewRenderer
         GPUMaterial material,
         float yaw,
         float pitch,
-        const std::array<Texture*, 8>& textures,
+        const std::array<Texture*, 9>& textures,
         RenderTarget& displayColor);
 
     enum class TexturePreparation { Unchanged, Ready, Deferred, Failed };
@@ -335,7 +335,7 @@ class MaterialPreviewRenderer
         const ProjectAssetRegistry& registry,
         TextureDependencies& dependencies,
         bool contentVersions = false);
-    bool ReclaimTexture(const std::array<Texture*, 8>& preparing);
+    bool ReclaimTexture(const std::array<Texture*, 9>& preparing);
     void PollThumbnailReadback(std::uint64_t completedFence);
     void ProcessThumbnailRequest(std::uint64_t completedFence);
     bool PrepareSavedThumbnail(const ThumbnailRequest& queued, std::uint64_t completedFence, std::string& error);
@@ -350,6 +350,8 @@ class MaterialPreviewRenderer
     // Two-sided materials: the same G-buffer pass without back-face culling.
     Pipeline m_twoSidedGeometryPipeline;
     Pipeline m_lightingPipeline;
+    // Forward transparency F0: emissive materials' emission added after lighting (same geometry, depth EQUAL).
+    Pipeline m_emissionPipeline;
     ToneMapPass m_toneMap;
 
     Mesh m_sphere;

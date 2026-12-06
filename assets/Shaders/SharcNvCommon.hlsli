@@ -58,7 +58,11 @@ struct SharcNvConstants
 
     // Diagnostics: a positive value clamps each deposited radiance to this luminance (0: off).
     float depositLuminanceLimit;
-    float3 padding0;
+    // Glass: the stable copy of the resolved radiance (SharcCache stable buffer, uint4 per entry: rg, b + frames as fp16 /
+    // uint16, the entry's 64-bit key) and the frames it averages. 0: none.
+    uint stableIndex;
+    uint stableFrames;
+    float padding0;
 
     float4 padding1;
 };

@@ -235,7 +235,12 @@ struct PathTraceReferenceConstants
     float indirectLuminanceClamp = 10.0f;
     // ReSTIR GI for the hybrid (step 1, former padding): the raw UAV of the per-pixel GI samples, or 0xFFFFFFFF.
     std::uint32_t hybridGiSampleIndex = 0xFFFFFFFFu;
-    std::uint32_t indirectLuminanceClampPadding[2]{};
+    // Forward transparency F0 (former padding): GPU value per nit of material emission (Photometry::RenderScale of the
+    // scene's reference EV100) when the published material table has an emissive material, otherwise 0.
+    float sceneEmissionScale = 0.0f;
+    // Emissive mesh lights (former padding): (mesh light count << 16) | their buffer's SRV index, 0 without them
+    // (MeshLightFrame::PackedConstant). They follow the scene's Lights in the light table on hybrid path-traced frames.
+    std::uint32_t pathTraceMeshLights = 0;
 };
 
 static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 5 * 16);
@@ -394,10 +399,13 @@ namespace GpuMaterialLobeFlags
     // Silhouette parallax occlusion mapping: a parallax pixel whose relief point leaves the mesh across a silhouette edge
     // is discarded (SurfaceDetailSilhouette.hlsli).
     inline constexpr unsigned int ParallaxSilhouette = 64u;
+    // Forward transparency F0: the material emits (emission row non-zero). Shaders test this bit before reading the
+    // emission row, so materials without emission never add a term.
+    inline constexpr unsigned int Emission = 128u;
 }
 
 // GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold
-// MaterialOpacityMode (Opaque 0, Masked 1; 2-4 reserved for forward transparency).
+// MaterialOpacityMode (Opaque 0, Masked 1, Blend 2, Additive 3; 4 unused).
 namespace GpuMaterialOpacityFlags
 {
     inline constexpr unsigned int ModeMask = 7u;
@@ -405,6 +413,25 @@ namespace GpuMaterialOpacityFlags
     inline constexpr unsigned int TwoSided = 8u;
     // AIR treats the surface as solid even where it is masked.
     inline constexpr unsigned int AirSolid = 16u;
+    // Forward transparency: OpenPBR geometry_thin_walled.
+    inline constexpr unsigned int ThinWalled = 32u;
+    // Forward transparency: shadow mode Cutout (MaterialShadowMode).
+    inline constexpr unsigned int ShadowCutout = 64u;
+    // Forward transparency: pass order After upscaling (MaterialPassOrder).
+    inline constexpr unsigned int AfterUpscaling = 128u;
+    // Forward transparency F0 (decision D7): the material renders forward (MaterialRendersForward): not in the G-buffer,
+    // and no ray hits it (MaterialAlphaTest.hlsli; its instances are traced as non-opaque).
+    inline constexpr unsigned int Forward = 256u;
+    // The material's texture coordinate transform is not the identity (GPUMaterial::uvTransform), so an alpha test loads
+    // that row too (identity materials keep the single-row test).
+    inline constexpr unsigned int UvTransform = 512u;
+    // Forward transparency F3: thick transmission's thickness model is Sphere (MaterialRefractionModel; clear: Box).
+    inline constexpr unsigned int RefractionSphere = 1024u;
+    // Forward transparency (Josh 21:58Z): thick transmission refracts the screen copy (MaterialAssetData::screenRefraction).
+    inline constexpr unsigned int ScreenRefraction = 2048u;
+    // P-03: the path tracer traces this transmissive material (MaterialAssetData::pathTracedTransmission) when the project's
+    // path-traced transparency is on; the forward layer then leaves it out.
+    inline constexpr unsigned int PathTraced = 4096u;
 }
 
 // One material's OpenPBR Surface parameters as the shaders read them (assets/Shaders/MaterialLighting.hlsli), in
@@ -464,7 +491,8 @@ struct GPUMaterial
     // 1 in the table; the path tracer's surface builders replace it by the AO-to-diffuse factor (MaterialLighting.hlsli
     // OpenPBRApplyOcclusion).
     float diffuseOcclusion;
-    uint32_t reserved1;
+    // OpenPBR transmission_depth in centimetres (forward transparency F0; was reserved, 0).
+    float transmissionDepth;
 
     // Masked materials (2026-12-03): one row holds everything an alpha test reads, so a ray's candidate test is a single
     // 16-byte load (MaterialAlphaTest.hlsli). opacityTextureIndex is UINT_MAX for none (opaque, or masked by
@@ -473,6 +501,20 @@ struct GPUMaterial
     float opacityCutoff;
     float geometryOpacity;
     uint32_t opacityFlags;
+
+    // Forward transparency F0 (2026-12-04): OpenPBR transmission_color and transmission_weight.
+    float transmissionColor[3];
+    float transmissionWeight;
+
+    // Emission (decision N2): emission_luminance (nits) x emission_color, and the emission colour texture (UINT_MAX for
+    // none) that multiplies it. Read only where lobeFlags has GpuMaterialLobeFlags::Emission.
+    float emission[3];
+    uint32_t emissionTextureIndex;
+
+    // Engine extension: the texture coordinate transform, (tiling u, tiling v, offset u, offset v). Every texture of the
+    // material is sampled at uv * tiling + offset; (1, 1, 0, 0) is the identity (MaterialUV in MaterialLighting.hlsli),
+    // also the default of a value-initialized record.
+    float uvTransform[4] = {1.0f, 1.0f, 0.0f, 0.0f};
 };
 
 struct RayTracingInstanceData
@@ -510,7 +552,7 @@ static_assert(offsetof(ReconstructionConstants, motionIndex) == 80);
 static_assert(offsetof(ReconstructionConstants, skyViewIndex) == 84);
 static_assert(offsetof(ReconstructionConstants, backgroundEquirectIndex) == 88);
 static_assert(offsetof(ReconstructionConstants, skyFrameInfoIndex) == 92);
-static_assert(sizeof(GPUMaterial) == 208);
+static_assert(sizeof(GPUMaterial) == 256);
 static_assert(offsetof(GPUMaterial, lobeFlags) == 0);
 static_assert(offsetof(GPUMaterial, roughness) == 4);
 static_assert(offsetof(GPUMaterial, ior) == 8);
@@ -550,11 +592,16 @@ static_assert(offsetof(GPUMaterial, thinFilmIor) == 172);
 static_assert(offsetof(GPUMaterial, aoDiffuse) == 176);
 static_assert(offsetof(GPUMaterial, aoSpecularWeight) == 180);
 static_assert(offsetof(GPUMaterial, diffuseOcclusion) == 184);
-static_assert(offsetof(GPUMaterial, reserved1) == 188);
+static_assert(offsetof(GPUMaterial, transmissionDepth) == 188);
 static_assert(offsetof(GPUMaterial, opacityTextureIndex) == 192);
 static_assert(offsetof(GPUMaterial, opacityCutoff) == 196);
 static_assert(offsetof(GPUMaterial, geometryOpacity) == 200);
 static_assert(offsetof(GPUMaterial, opacityFlags) == 204);
+static_assert(offsetof(GPUMaterial, transmissionColor) == 208);
+static_assert(offsetof(GPUMaterial, transmissionWeight) == 220);
+static_assert(offsetof(GPUMaterial, emission) == 224);
+static_assert(offsetof(GPUMaterial, emissionTextureIndex) == 236);
+static_assert(offsetof(GPUMaterial, uvTransform) == 240);
 static_assert(sizeof(ShadowConstants) == 256);
 static_assert(sizeof(GPULight) == 64);
 static_assert(offsetof(GPULight, direction) == 16);

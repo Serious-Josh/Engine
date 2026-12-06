@@ -25,6 +25,7 @@
 #include "RtxdiLights.hlsli"
 #include "PrimarySurfaceLift.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 #include "Rtxdi/RtxdiParameters.h"
 #include "Rtxdi/DI/ReSTIRDIParameters.h"
@@ -210,7 +211,7 @@ bool NrdConfidenceVisible(float3 position, float3 geometricNormal, float3 direct
         distance * (1.0f - 1.0e-4f);
 
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
     MATERIAL_ALPHA_TEST_PROCEED(query, probeConstants.instanceDataIndex, probeConstants.materialBufferIndex)
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }

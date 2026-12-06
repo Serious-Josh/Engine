@@ -105,6 +105,8 @@ class GpuTimestampProfiler
         // Physical sky S3: the aerial perspective's composite, and (S4) its volume.
         PhysicalSkyAerialPerspective,
         PhysicalSkyAerialVolume,
+        // Forward transparency F1: the Light lists and the transparent draws, on frames that draw transparents.
+        ForwardTransparency,
         Count
     };
 

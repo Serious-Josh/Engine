@@ -35,15 +35,34 @@ static const uint GPU_MATERIAL_PATH_TRACED_AO = 32u;
 // Silhouette parallax occlusion mapping: the relief may cut the mesh's outline at its silhouette edges
 // (SurfaceDetailSilhouette.hlsli).
 static const uint GPU_MATERIAL_PARALLAX_SILHOUETTE = 64u;
+// Forward transparency F0: the material emits; only then is the emission row read (MaterialEmission).
+static const uint GPU_MATERIAL_EMISSION = 128u;
 
 // GPUMaterial::opacityFlags (Renderer/ShaderData.h GpuMaterialOpacityFlags): bits 0-2 the opacity mode (0 opaque,
-// 1 masked; 2-4 reserved for forward transparency), then two-sided and solid-for-AIR.
+// 1 masked, 2 blend, 3 additive; 4 unused), then two-sided, solid-for-AIR, thin-walled, shadow cutout, after
+// upscaling and forward (the material renders forward: blend, additive or transmission).
 static const uint GPU_MATERIAL_OPACITY_MODE_MASK = 7u;
 static const uint GPU_MATERIAL_OPACITY_MODE_MASKED = 1u;
+static const uint GPU_MATERIAL_OPACITY_MODE_BLEND = 2u;
+static const uint GPU_MATERIAL_OPACITY_MODE_ADDITIVE = 3u;
 static const uint GPU_MATERIAL_OPACITY_TWO_SIDED = 8u;
 static const uint GPU_MATERIAL_OPACITY_AIR_SOLID = 16u;
+static const uint GPU_MATERIAL_OPACITY_THIN_WALLED = 32u;
+static const uint GPU_MATERIAL_OPACITY_SHADOW_CUTOUT = 64u;
+static const uint GPU_MATERIAL_OPACITY_AFTER_UPSCALING = 128u;
+static const uint GPU_MATERIAL_OPACITY_FORWARD = 256u;
+// The texture coordinate transform is not the identity (MaterialUV): alpha tests load that row too.
+static const uint GPU_MATERIAL_OPACITY_UV_TRANSFORM = 512u;
+// Forward transparency F3: thick transmission's thickness model is Sphere (clear: Box).
+static const uint GPU_MATERIAL_OPACITY_REFRACTION_SPHERE = 1024u;
+// Forward transparency: thick transmission refracts the screen copy (opt-in; otherwise it blends like thin glass).
+static const uint GPU_MATERIAL_OPACITY_SCREEN_REFRACTION = 2048u;
+// P-03: path-traced transmission (opt-in; only the PATH_TRACE_TRANSMISSION variants see it).
+static const uint GPU_MATERIAL_OPACITY_PATH_TRACED = 4096u;
+// P-03 phase 4: path-traced glass at or above this specular_roughness is rough (GGX microfacet transmission); below it, smooth.
+static const float PATH_TRACE_GLASS_SMOOTH_ROUGHNESS = 0.02f;
 
-// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 208 bytes in 16-byte rows). The
+// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 240 bytes in 16-byte rows). The
 // authored parameters keep their OpenPBR meaning; dielectricF0, coatF0, coatInternalReflection and lobeFlags are
 // derived on the CPU (Renderer/OpenPBRMaterialParameters.h).
 struct GPUMaterial
@@ -98,14 +117,72 @@ struct GPUMaterial
     float aoDiffuse;
     float aoSpecularWeight;
     float diffuseOcclusion;     // 1 in the table; the path tracer's surface builders set the AO-to-diffuse factor
-    uint reserved1;
+    float transmissionDepth;    // OpenPBR transmission_depth, centimetres
 
     // Masked materials: everything an alpha test reads, in one row (MaterialAlphaTest.hlsli).
     uint opacityTextureIndex;   // 0xFFFFFFFF for none
     float opacityCutoff;
     float geometryOpacity;      // OpenPBR geometry_opacity
     uint opacityFlags;          // GPU_MATERIAL_OPACITY_*
+
+    float3 transmissionColor;   // OpenPBR transmission_color
+    float transmissionWeight;   // OpenPBR transmission_weight
+
+    float3 emission;            // emission_luminance (nits) x emission_color
+    uint emissionTextureIndex;  // 0xFFFFFFFF for none; multiplies emission (sRGB colour)
+
+    float4 uvTransform;         // engine extension: (tiling u, tiling v, offset u, offset v); identity (1, 1, 0, 0)
 };
+
+// The texture coordinate transform (engine extension; MaterialX's texcoord transform): every texture of the material is
+// sampled at MaterialUV(material, mesh uv). A UV difference or derivative (an edge, ddx, a tangent-frame axis) takes
+// MaterialUVVector (the tiling alone). The identity returns its input untouched (not uv * 1 + 0), so untiled materials
+// keep the results they had without the transform. Identity is GPU_MATERIAL_OPACITY_UV_TRANSFORM clear (the CPU sets it
+// exactly when the transform isn't (1, 1, 0, 0)), tested in a branch so only tiled materials load the transform row:
+// comparing the row itself read it at every path-tracer hit (+0.09 ms PathTraceReference, M).
+bool MaterialUVIdentity(GPUMaterial material)
+{
+    return (material.opacityFlags & GPU_MATERIAL_OPACITY_UV_TRANSFORM) == 0u;
+}
+
+float2 MaterialUV(GPUMaterial material, float2 uv)
+{
+    [branch] if(MaterialUVIdentity(material))
+    {
+        return uv;
+    }
+    return uv * material.uvTransform.xy + material.uvTransform.zw;
+}
+
+float2 MaterialUVVector(GPUMaterial material, float2 uvDifference)
+{
+    [branch] if(MaterialUVIdentity(material))
+    {
+        return uvDifference;
+    }
+    return uvDifference * material.uvTransform.xy;
+}
+
+// Emission (forward transparency F0, decision N2): the radiance a surface emits, emission_luminance x emission_color x
+// the emission texture. Zero, without reading the emission row, for materials without GPU_MATERIAL_EMISSION. Emission is
+// isotropic and not scaled by anything else: OpenPBR places it under coat and fuzz, which Engine does not attenuate yet.
+float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, float2 uv, float mipLevel)
+{
+    if((material.lobeFlags & GPU_MATERIAL_EMISSION) == 0u)
+    {
+        return 0.0f.xxx;
+    }
+
+    float3 emission = material.emission;
+
+    if(material.emissionTextureIndex != 0xFFFFFFFFu)
+    {
+        Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
+        emission *= emissionTexture.SampleLevel(materialSampler, uv, mipLevel).rgb;
+    }
+
+    return emission;
+}
 
 // The material AO the path-traced AO controls read (OpenPBR report §9.2): ARM red where the material prefers ARM (the
 // caller already fetched it), otherwise the AO texture, otherwise none.

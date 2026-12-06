@@ -78,6 +78,13 @@
         materials[instance.materialIndex].normalTextureIndex != 0xFFFFFFFFu;
     bool anisotropic = materialValid && hasTangents && (lobeFlags & GPU_MATERIAL_LOBE_ANISOTROPY) != 0u;
 
+    // The material's texture coordinate transform (MaterialUV): the relief march, the normal map and every later read of
+    // payload.uv work in the transformed UV space (exact for the identity).
+    if(materialValid)
+    {
+        uv = MaterialUV(materials[instance.materialIndex], uv);
+    }
+
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
     // POM D2a (the relief kernel tiers): parallax occlusion mapping at the hit, so reflections and bounce light see the
     // same relief as the raster primary. The march follows this ray into the material's height field from the hit's UV,
@@ -98,8 +105,8 @@
         float3 reliefEdge1 = mul(reliefObjectToWorld, position1 - position0);
         float3 reliefEdge2 = mul(reliefObjectToWorld, position2 - position0);
         float2 reliefUV0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
-        float2 reliefUVEdge1 = PathTraceLoadUV(vertexBuffer, indices.y, instance) - reliefUV0;
-        float2 reliefUVEdge2 = PathTraceLoadUV(vertexBuffer, indices.z, instance) - reliefUV0;
+        float2 reliefUVEdge1 = MaterialUVVector(reliefMaterial, PathTraceLoadUV(vertexBuffer, indices.y, instance) - reliefUV0);
+        float2 reliefUVEdge2 = MaterialUVVector(reliefMaterial, PathTraceLoadUV(vertexBuffer, indices.z, instance) - reliefUV0);
         float4 reliefTangent = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
         if(hasTangents)

@@ -66,6 +66,9 @@ struct RrInputPreparationConstants
     // RR.1C: the noisy colour's scale (1 in production) and the second-mirror diagnostic UAV (UINT_MAX: not written).
     float colorScale;
     uint secondMirrorOutputIndex;
+    // Forward transparency F0: the emissive pass's target (Triangle.hlsl PSEmission), added to a surface pixel's noisy
+    // colour (its extraction holds the path tracer's light only), or UINT_MAX on frames without one.
+    uint emissionIndex;
 };
 
 ConstantBuffer<RrInputPreparationConstants> constants : register(b0);
@@ -223,6 +226,12 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
     float3 color = (surfacePixel ? diffuseExtraction.Load(int3(pixel, 0)).rgb + specular.rgb :
         presentation.Load(int3(pixel, 0)).rgb) * constants.colorScale;
 
+    if(surfacePixel && constants.emissionIndex != 0xFFFFFFFFu)
+    {
+        Texture2D<float3> emission = ResourceDescriptorHeap[constants.emissionIndex];
+        color += emission.Load(int3(pixel, 0)) * constants.colorScale;
+    }
+
     if(surfacePixel)
     {
         Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[constants.surfaceIndex];
@@ -307,6 +316,23 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
 
                 specularAlbedo = baseAlbedo + coatAlbedo;
             }
+
+#if defined(PATH_TRACE_TRANSMISSION)
+            // P-03: opted-in glass as the hybrid traces it (RestirPtPrimaryTransmission): its transmission share is a delta
+            // lobe, so RR sees it in the specular albedo (and not in the diffuse one), at the smooth roughness.
+            if((material.opacityFlags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD)) ==
+                (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD))
+            {
+                const float share = saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic)) *
+                    saturate(material.geometryOpacity);
+                diffuseAlbedo *= 1.0f - share;
+                specularAlbedo = lerp(specularAlbedo, float3(1.0f, 1.0f, 1.0f), share);
+                // P-03 phase 4: rough glass keeps its roughness (its transmission is as blurred as its reflection).
+                const float smoothShare = roughness < PATH_TRACE_GLASS_SMOOTH_ROUGHNESS ? share : 0.0f;
+                guideRoughness = lerp(guideRoughness, 0.0f, smoothShare);
+                motionRoughness = lerp(motionRoughness, 0.0f, smoothShare);
+            }
+#endif
 
             normalRoughness = float4(normal, guideRoughness);
 

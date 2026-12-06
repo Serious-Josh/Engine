@@ -4,7 +4,9 @@
 //
 // Transport ownership. NVIDIA SHARC caches a hit vertex's outgoing radiance toward the previous vertex: everything the
 // path adds from that vertex on (its next-event estimation, the MIS-weighted misses of its continuations and all deeper
-// vertices). Engine's path tracer has no emissive surfaces, so a vertex's own emission is zero.
+// vertices). Forward transparency F0: emissive surfaces exist, and a cached vertex's outgoing radiance excludes the
+// vertex's own emission (deeper vertices' emission propagates like a miss, PathTraceSharcNvEmission). Every reader adds a
+// hit's own emission at the hit itself (PathTraceHitEmission), so the cache never blurs it and never counts it twice.
 //   Render: a raster-primary path that reaches vertex queryVertex (x2, the hit of x1's continuation) with an admitted,
 //   cached entry adds throughput * L_o(x2) and ends before x2's next-event estimation. Everything before x2 (x0's
 //   ReSTIR DI or exhaustive direct light and HDRI MIS, x1's next-event estimation, the miss of x0's and x1's
@@ -70,6 +72,14 @@ void PathTraceSharcNvMiss(PathTraceSharcNvPath path, float3 missRadiance)
     SharcParameters parameters = SharcNvParameters(sharcNv);
     SharcUpdateMiss(parameters, path.state, missRadiance);
     SharcNvCount(sharcNv, SHARC_NV_STATISTIC_MISSES, path.state.pathLength > 0u);
+}
+
+// Forward transparency F0: the latest hit's own emission (clamped as the loop clamps it) propagates to the stored vertices,
+// as a miss's radiance does; the hit's own entry never holds it.
+void PathTraceSharcNvEmission(PathTraceSharcNvPath path, float3 emission)
+{
+    SharcParameters parameters = SharcNvParameters(sharcNv);
+    SharcUpdateMiss(parameters, path.state, emission);
 }
 
 // After vertex's next-event estimate `direct` (local, not multiplied by the path throughput). False when the path must
@@ -149,6 +159,10 @@ bool PathTraceSharcNvTrainingPixel(uint thread, out uint2 pixel)
 #define PATH_TRACE_SHARC_NV_CLAMPS true
 
 void PathTraceSharcNvMiss(PathTraceSharcNvPath path, float3 missRadiance)
+{
+}
+
+void PathTraceSharcNvEmission(PathTraceSharcNvPath path, float3 emission)
 {
 }
 

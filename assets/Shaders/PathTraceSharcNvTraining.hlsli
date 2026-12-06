@@ -29,6 +29,8 @@ void PathTraceSharcNvTrainThread(uint thread)
         // A random stream of its own (the top bit of the sample index), so a trained pixel's path is independent of the
         // path the image traces for the same pixel and sample.
         PathTraceRandom random = PathTraceCreateRandom(pixel, (accumulatedSamples + sampleOffset) | 0x80000000u);
+        // Sphere and mesh light points (PathTraceSampleTableLight): a stream of their own per frame, as the image's paths.
+        PathTraceSetLightSampleSeed(pixel, (accumulatedSamples + sampleOffset) | 0x80000000u);
         PathTraceExtraction extraction = PathTraceEmptyExtraction();
         PathTracePrimaryRadiance(PATH_TRACE_PRIMARY_RASTER, pixel, rasterFirstVertex, random, rayCount, false,
             extraction);

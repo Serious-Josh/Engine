@@ -41,7 +41,8 @@ float PSMain(VSOutput input) : SV_Target0
 }
 
 // Masked materials (SelectionMaskPass variants): the selection outline and the overlay depth follow the holes. The
-// material's record, by the same descriptor and index the G-buffer pass reads (flat UV: no parallax shift here).
+// material's record, by the same descriptor and index the G-buffer pass reads (flat UV: no parallax shift here; the
+// material's texture coordinate transform applies).
 cbuffer MaskMaterialConstants : register(b0)
 {
     uint maskMaterialBufferIndex;
@@ -80,7 +81,7 @@ float PSMainMasked(VSOutputMasked input) : SV_Target0
     if(material.opacityTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> opacityTexture = ResourceDescriptorHeap[material.opacityTextureIndex];
-        opacity *= opacityTexture.Sample(maskSampler, input.uv).r;
+        opacity *= opacityTexture.Sample(maskSampler, MaterialUV(material, input.uv)).r;
     }
 
     if(opacity < material.opacityCutoff)
@@ -106,7 +107,7 @@ void PSDepthOnlyMasked(VSOutputMasked input)
     if(material.opacityTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> opacityTexture = ResourceDescriptorHeap[material.opacityTextureIndex];
-        opacity *= opacityTexture.Sample(maskSampler, input.uv).r;
+        opacity *= opacityTexture.Sample(maskSampler, MaterialUV(material, input.uv)).r;
     }
 
     if(opacity < material.opacityCutoff)

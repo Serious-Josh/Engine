@@ -50,6 +50,15 @@ public:
     struct MaterialInput
     {
         bool masked = false;
+        // Forward transparency: the material renders forward (F0: uniform opacity 0, so no ray hits it), and F4 Cutout
+        // shadows: a forward material with shadow mode Cutout, baked with its real opacity where every submesh of the slot
+        // list is forward (the instance is traced by shadow rays only) and left undecided otherwise (-3, the any-hit alpha
+        // test tells shadow rays from the others).
+        bool forward = false;
+        bool cutout = false;
+        // P-03 path-traced glass: no micromap for a mesh using it (the exact any-hit test for every ray: a 2-state micromap,
+        // forced by some libraries, has no undecided state, so it would drop the glass for path rays or for shadow rays).
+        bool noMicromap = false;
         // The opacity texture (null: uniform opacity), its lease and its tracked state at publication.
         ID3D12Resource* texture = nullptr;
         // A texture index the renderer could not resolve to its Texture: the material keeps the exact test.
@@ -58,6 +67,9 @@ public:
         D3D12_RESOURCE_STATES textureState = D3D12_RESOURCE_STATE_COMMON;
         float opacityCutoff = 0.5f;
         float geometryOpacity = 1.0f;
+        // The material's texture coordinate transform (GPUMaterial::uvTransform), part of the entry identity. A textured
+        // material with a non-identity transform is never baked (the renderer marks it textureUnresolved).
+        float uvTransform[4] = {1.0f, 1.0f, 0.0f, 0.0f};
     };
 
     struct Statistics

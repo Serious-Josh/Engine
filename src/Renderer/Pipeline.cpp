@@ -202,6 +202,67 @@ bool Pipeline::Initialize(
         }
     }
 
+    // Dual-source blending reads both outputs of render target 0, the only one it allows.
+    if(description.dualSourceBlend)
+    {
+        blendDescription.RenderTarget[0].BlendEnable = TRUE;
+        blendDescription.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        blendDescription.RenderTarget[0].DestBlend = D3D12_BLEND_SRC1_COLOR;
+        blendDescription.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        blendDescription.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
+        blendDescription.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+        blendDescription.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+
+    // F2: opacity accumulation on render target 0 (the RR transparency layer's opacity); target 1 blends straight-alpha "over"
+    // (the layer's motion: alpha 1 writes, 0 keeps); target 2 accumulates alpha only (the layer colour's coverage, a + a' (1 - a)).
+    if(description.opacityBlend && description.renderTargets.count > 0)
+    {
+        blendDescription.IndependentBlendEnable = description.renderTargets.count > 1 ? TRUE : FALSE;
+
+        for(unsigned int i = 1; i < description.renderTargets.count; ++i)
+        {
+            blendDescription.RenderTarget[i].BlendEnable = TRUE;
+            blendDescription.RenderTarget[i].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            blendDescription.RenderTarget[i].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            blendDescription.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ZERO;
+            blendDescription.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ONE;
+        }
+
+        if(description.renderTargets.count > 2)
+        {
+            blendDescription.RenderTarget[2].SrcBlendAlpha = D3D12_BLEND_ONE;
+            blendDescription.RenderTarget[2].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+            blendDescription.RenderTarget[2].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALPHA;
+        }
+
+        blendDescription.RenderTarget[0].BlendEnable = TRUE;
+        blendDescription.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        blendDescription.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_COLOR;
+        blendDescription.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        blendDescription.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ZERO;
+        blendDescription.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+        blendDescription.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+    }
+
+    // F3: the nearest value wins (MIN ignores the blend factors, which stay ONE).
+    if(description.minBlend)
+    {
+        blendDescription.IndependentBlendEnable = FALSE;
+
+        for(unsigned int i = 0; i < description.renderTargets.count; ++i)
+        {
+            blendDescription.RenderTarget[i].BlendEnable = TRUE;
+            blendDescription.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
+            blendDescription.RenderTarget[i].DestBlend = D3D12_BLEND_ONE;
+            blendDescription.RenderTarget[i].BlendOp = D3D12_BLEND_OP_MIN;
+            blendDescription.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+            blendDescription.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ONE;
+            blendDescription.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_MIN;
+            blendDescription.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+    }
+
     D3D12_DEPTH_STENCIL_DESC depthStencilDescription{};
 
     depthStencilDescription.DepthEnable = description.depthEnabled;

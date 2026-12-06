@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace
 {
@@ -339,6 +340,8 @@ struct ComputeBindings
     bool topLevel = false;
     // V1b-1: the froxel volumes' sampler (s1).
     bool froxelSampler = false;
+    // Forward transparency F1: CSTransparentHazeVolume's own constants (b2), the last root parameter.
+    bool transparentHaze = false;
 };
 
 bool MakeComputePipeline(ID3D12Device* device, ShaderLibrary& shaderLibrary, const char* entryPoint, ComputePipeline& pipeline,
@@ -403,6 +406,15 @@ bool MakeComputePipeline(ID3D12Device* device, ShaderLibrary& shaderLibrary, con
         sampler.ShaderRegister = 1;
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         description.staticSamplers.push_back(sampler);
+    }
+
+    if(bindings.transparentHaze)
+    {
+        RootParameterDescription haze{};
+        haze.type = RootParameterType::ConstantBuffer;
+        haze.shaderRegister = 2;
+        haze.visibility = D3D12_SHADER_VISIBILITY_ALL;
+        description.rootParameters.push_back(haze);
     }
 
     return pipeline.Initialize(device, description);
@@ -898,6 +910,9 @@ void EditorMistPass::Shutdown()
     m_filteredResultBytes = 0;
     m_hazeLampList.Shutdown();
     m_hazeLampListBytes = 0;
+    ReleaseFroxelTexture(m_transparentHazeTexture);
+    m_transparentHazeSize = {0, 0, 0};
+    m_transparentHaze = {};
 
     for(RetiredTexture& retired : m_retiredTextures)
     {
@@ -1150,6 +1165,89 @@ bool EditorMistPass::EnsureHybridLightTextures(const std::array<std::uint32_t, 3
     m_hybridLightSize = size;
     m_hybridLightBytes = bytes;
     return true;
+}
+
+// Forward transparency F1: CSTransparentHazeVolume's pipeline and volume. A new size retires the old volume for the frames that may read it.
+bool EditorMistPass::EnsureTransparentHaze(const std::array<std::uint32_t, 3>& size, std::uint64_t lastSubmissionFence)
+{
+    if(m_transparentHazePipeline.GetRootSignature() == nullptr)
+    {
+        if(m_transparentHazePipelineFailed || m_shaderLibrary == nullptr)
+        {
+            return false;
+        }
+
+        // The march's bindings (Light table, Worley and froxel samplers) and the volume's constants.
+        m_transparentHazePipelineFailed = !MakeComputePipeline(m_device, *m_shaderLibrary, "CSTransparentHazeVolume",
+            m_transparentHazePipeline, {true, true, false, true, true});
+
+        if(m_transparentHazePipelineFailed)
+        {
+            Log::Warning("Forward transparency: the haze volume's pipeline could not be created; transparents take no haze.");
+            return false;
+        }
+    }
+
+    if(m_transparentHazeTexture.resource != nullptr && size == m_transparentHazeSize)
+    {
+        return true;
+    }
+
+    if(m_transparentHazeTexture.resource != nullptr)
+    {
+        RetiredTexture retired;
+        retired.texture = std::move(m_transparentHazeTexture);
+        retired.fence = lastSubmissionFence;
+        m_retiredTextures.push_back(std::move(retired));
+        m_transparentHazeTexture = {};
+    }
+
+    m_transparentHazeSize = {0, 0, 0};
+
+    if(!CreateFroxelTexture(size, DXGI_FORMAT_R16G16B16A16_FLOAT, m_transparentHazeTexture))
+    {
+        ReleaseFroxelTexture(m_transparentHazeTexture);
+        return false;
+    }
+
+    m_transparentHazeSize = size;
+    return true;
+}
+
+// Forward transparency F3: the mist variants of the transparents' fog volume (the march's bindings and the volume's constants).
+bool EditorMistPass::EnsureTransparentAtmospherePipelines()
+{
+    if(m_transparentAtmospherePipelines[5].GetRootSignature() != nullptr)
+    {
+        return true;
+    }
+
+    if(m_transparentAtmospherePipelinesFailed || m_shaderLibrary == nullptr)
+    {
+        return false;
+    }
+
+    static constexpr const char* EntryPoints[6] = {"CSTransparentAtmosphereVolume", "CSTransparentAtmosphereVolumeBounded",
+        "CSTransparentAtmosphereVolumeRender", "CSTransparentAtmosphereVolumeRenderBounded", "CSTransparentAtmosphereVolumeLights",
+        "CSTransparentAtmosphereVolumeLightsBounded"};
+
+    for(std::size_t variant = 0; variant < std::size(EntryPoints) && !m_transparentAtmospherePipelinesFailed; ++variant)
+    {
+        m_transparentAtmospherePipelinesFailed = !MakeComputePipeline(m_device, *m_shaderLibrary, EntryPoints[variant],
+            m_transparentAtmospherePipelines[variant], {true, true, false, true, true});
+    }
+
+    if(m_transparentAtmospherePipelinesFailed)
+    {
+        Log::Warning("Forward transparency: the mist volume's pipelines could not be created; transparents take the haze alone.");
+
+        for(ComputePipeline& pipeline : m_transparentAtmospherePipelines)
+        {
+            pipeline.Shutdown();
+        }
+    }
+
+    return !m_transparentAtmospherePipelinesFailed;
 }
 
 bool EditorMistPass::EnsureFogLightCount()
@@ -1903,6 +2001,10 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     const AirMistLighting* lighting, const Matrix4* volumeViewProjection, std::uint32_t ditherFrame)
 {
     CollectRetired(completedFence);
+    // Forward transparency F1: this Execute's haze volume request (one frame) and result.
+    const bool transparentHazeRequested = m_transparentHazeRequested;
+    m_transparentHazeRequested = false;
+    m_transparentHaze = {};
 
     // AIR.4E.5a: a profiler's timestamps, when the caller brings none.
     if(timestamps == nullptr && m_diagnosticTimestamps != nullptr)
@@ -2926,6 +3028,92 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     commandList->SetComputeRootConstantBufferView(1, lit ? lighting->lightTable : writeAddress);
     commandList->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
     stamp(2);
+
+    // Forward transparency F1: the haze in front of transparents, for frames that draw them (RequestTransparentHaze). Its columns read the
+    // Light lists the march read; its interval function is the one the march's haze-only tail took (MarchAtmosphere).
+    // F3: when the AIR mist is marched, each froxel is the march itself (mist and haze), with the march's variant (height-bounded haze,
+    // render volume, hybrid lighting). The froxel diagnostics' marches keep the haze alone.
+    // ENGINE_FORWARD_MIST=0 (A/B captures): the haze alone, as in F1.
+    static const bool transparentMistAllowed = []
+    {
+        const char* value = std::getenv("ENGINE_FORWARD_MIST");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    const bool transparentMist = transparentMistAllowed && transparentHazeRequested && lit && mistActive && !froxels &&
+        !froxelTexture && !froxelIndirect && !froxelIntegrated && !froxelLocalLights && EnsureTransparentAtmospherePipelines();
+
+    if(transparentHazeRequested && lit && (hazeActive || transparentMist))
+    {
+        constexpr std::uint32_t ColumnPixels = 8;
+        constexpr std::uint32_t Slices = 64;
+        constexpr float Near = 0.25f;
+        constexpr float Far = 4096.0f;
+        const std::array<std::uint32_t, 3> size{(width + ColumnPixels - 1) / ColumnPixels, (height + ColumnPixels - 1) / ColumnPixels,
+            Slices};
+
+        if(EnsureTransparentHaze(size, lastSubmissionFence))
+        {
+            struct
+            {
+                std::uint32_t outputIndex;
+                std::uint32_t size[3];
+                float nearDistance;
+                float logPerSlice;
+                std::uint32_t mode;
+                std::uint32_t bounded;
+            } haze{};
+            haze.outputIndex = m_transparentHazeTexture.uav;
+            std::copy(size.begin(), size.end(), haze.size);
+            haze.nearDistance = Near;
+            haze.logPerSlice = std::log(Far / Near) / static_cast<float>(Slices - 1);
+            haze.mode = constants.hazeLampLighting != 0 ? 1u : (renderVolume && !volumeCounting && hybridLights ? 2u : 0u);
+            haze.bounded = constants.heightEnabled != 0 ? 1u : 0u;
+            const D3D12_GPU_VIRTUAL_ADDRESS hazeAddress = upload.Allocate(&haze, sizeof(haze),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+            if(hazeAddress != 0)
+            {
+                TransitionFroxelTexture(commandList, m_transparentHazeTexture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                ComputePipeline* volumePipeline = &m_transparentHazePipeline;
+
+                if(transparentMist)
+                {
+                    const std::size_t variant = (renderVolume ? (hybridLights && !volumeCounting ? 4u : 2u) : 0u) +
+                        (constants.heightEnabled != 0 ? 1u : 0u);
+                    volumePipeline = &m_transparentAtmospherePipelines[variant];
+
+                    if(!m_transparentAtmosphereLogged)
+                    {
+                        m_transparentAtmosphereLogged = true;
+                        Log::Info("Forward transparency: the transparents' fog volume includes the AIR mist (variant " +
+                            std::to_string(variant) + ").");
+                    }
+                }
+
+                volumePipeline->Bind(commandList);
+                commandList->SetComputeRootConstantBufferView(0, marchAddress);
+                commandList->SetComputeRootConstantBufferView(1, lighting->lightTable);
+                commandList->SetComputeRootConstantBufferView(2, hazeAddress);
+
+                if(transparentMist)
+                {
+                    // Transparency perf: one group per froxel column, one thread per slice (CSTransparentAtmosphereVolume*, so
+                    // Slices must stay 64). The kernels read the march's reduced distances, written by the dispatch above.
+                    UnorderedAccessBarrier(commandList);
+                    commandList->Dispatch(size[0], size[1], 1);
+                }
+                else
+                {
+                    commandList->Dispatch((size[0] + 3) / 4, (size[1] + 3) / 4, (size[2] + 3) / 4);
+                }
+                TransitionFroxelTexture(commandList, m_transparentHazeTexture, ShaderReadState);
+                m_transparentHaze.srv = m_transparentHazeTexture.srv;
+                std::copy(size.begin(), size.end(), m_transparentHaze.size);
+                m_transparentHaze.nearDistance = haze.nearDistance;
+                m_transparentHaze.logPerSlice = haze.logPerSlice;
+            }
+        }
+    }
 
     // 3. The composite, reading the reduced results.
     m_result.Transition(commandList, ShaderReadState);

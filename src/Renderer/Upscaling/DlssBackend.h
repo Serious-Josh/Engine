@@ -216,6 +216,15 @@ struct DlssRayReconstructionEvaluation
 {
     // Noisy linear HDR radiance of this frame (RGBA16F).
     ID3D12Resource* color = nullptr;
+    // Forward transparency F1: the noisy colour before the transparents were drawn into it (RR guide 3.4.11,
+    // DLSSD.ColorBeforeTransparency; the same format as color). Null on frames without transparents.
+    ID3D12Resource* colorBeforeTransparency = nullptr;
+    // Forward transparency F2, option (a) (design §6): RR's transparency overlay (RR guide 3.4.10), the 6-channel form. The
+    // layer's premultiplied colour (RGBA16F, accumulated from black), its RGB opacity (1 - product of the transmittances) and the
+    // front-layer motion vectors (the ordinary motion vectors' convention). All null on frames without the layer.
+    ID3D12Resource* transparencyLayer = nullptr;
+    ID3D12Resource* transparencyLayerOpacity = nullptr;
+    ID3D12Resource* transparencyLayerMotionVectors = nullptr;
     ID3D12Resource* output = nullptr;
     // Hardware depth (the feature is created with NVSDK_NGX_DLSS_Depth_Type_HW).
     ID3D12Resource* depth = nullptr;
@@ -450,6 +459,8 @@ public:
     bool lastFrameGenerationResetForTesting = false;
     // Diagnostics only (RR.1C): the next Ray Reconstruction evaluation reports failure without calling NGX.
     bool failNextRayReconstructionEvaluationForTesting = false;
+    // Forward transparency F1: the RR parameter map holds a colour-before-transparency guide (set by an earlier evaluation).
+    bool rayReconstructionColorBeforeTransparencySet = false;
 
 private:
     // RR.1A: one NGX feature and its lifecycle bookkeeping.

@@ -60,6 +60,12 @@ struct MaterialAssetData
 
     bool preferARM = true;
 
+    // Engine extension: the texture coordinate transform (MaterialX calls it a texcoord transform; OpenPBR leaves texture
+    // mapping to the host). Every texture of the material is sampled at uv * uvTiling + uvOffset, in raster and in every
+    // traced path; parallax relief keeps its world height (the tangent frame follows the tiled UV). Tiling is positive.
+    std::array<float, 2> uvTiling = {1.0f, 1.0f};
+    std::array<float, 2> uvOffset = {0.0f, 0.0f};
+
     // Opacity (masked materials): Opaque, or Masked where opacity (opacityTexture, or the base colour texture's alpha
     // when none, times geometry_opacity) below opacityCutoff is a hole. twoSided renders both faces in raster (allowed
     // on opaque materials too). airSolid: masked surfaces are open to AIR wind and mist unless this is set.
@@ -68,6 +74,33 @@ struct MaterialAssetData
     float opacityCutoff = 0.5f;
     bool twoSided = false;
     bool airSolid = false;
+
+    // Transmission (forward transparency F0): transmission_weight, transmission_color, transmission_depth (centimetres;
+    // 0 means the colour is a constant tint) and geometry_thin_walled. specular_ior and specular_roughness are the
+    // fields above. Any transmission makes the material forward (MaterialRendersForward).
+    float transmissionWeight = 0.0f;
+    std::array<float, 3> transmissionColor = {1.0f, 1.0f, 1.0f};
+    float transmissionDepth = 0.0f;
+    bool thinWalled = false;
+    // Engine extension (forward transparency F3): the thickness model of thick transmission (MaterialRefractionModel).
+    MaterialRefractionModel refractionModel = MaterialRefractionModel::Box;
+    // Engine extension (Josh 2026-12-05 21:58Z): thick transmission refracts a copy of the screen behind it. Off: it blends over
+    // the denoised frame like thin glass (tint and absorption kept); the raster refraction reads the frame before denoising, so
+    // it is noisy in path-traced modes. Until path-traced transparency, refraction is opt-in.
+    bool screenRefraction = false;
+    // Engine extension (P-03, Josh 2026-12-05): the path tracer traces this glass (real refraction, absorption, tinted shadows)
+    // when the project's path-traced transparency is on. Otherwise, and in the other lighting modes, the forward layer draws it.
+    bool pathTracedTransmission = false;
+
+    // Emission (decision N2): emission_luminance in nits times emission_color (times the emission texture when set).
+    float emissionLuminance = 0.0f;
+    std::array<float, 3> emissionColor = {1.0f, 1.0f, 1.0f};
+
+    // Forward materials only: shadow casting (decision N4), the render-order key (sorted after distance) and the pass
+    // they draw in.
+    MaterialShadowMode shadowMode = MaterialShadowMode::None;
+    int renderOrder = 0;
+    MaterialPassOrder passOrder = MaterialPassOrder::Default;
 
     std::optional<std::string> baseColorTexture;
     std::optional<std::string> normalTexture;
@@ -79,14 +112,16 @@ struct MaterialAssetData
     // The opacity map (any image: its alpha when the image has one, otherwise its red channel). Empty on a Masked
     // material means the base colour texture's alpha (MaterialOpacityTexture).
     std::optional<std::string> opacityTexture;
+    // The emission colour texture (sRGB colour like the base colour; it multiplies emission_color).
+    std::optional<std::string> emissionTexture;
 };
 
-// The texture a material's opacity comes from: the opacity map, or for a Masked material without one, the base colour
-// texture (prepared as ProjectTextureInterpretation::Opacity, which extracts its alpha). Empty for an opaque material
-// without an opacity map, so opaque materials never load an opacity texture.
+// The texture a material's opacity comes from: the opacity map, or for a Masked or Blend material without one, the base
+// colour texture (prepared as ProjectTextureInterpretation::Opacity, which extracts its alpha). Empty for an opaque or
+// additive material, so those never load an opacity texture.
 inline std::optional<std::string> MaterialOpacityTexture(const MaterialAssetData& material)
 {
-    if(material.opacityMode != MaterialOpacityMode::Masked)
+    if(material.opacityMode != MaterialOpacityMode::Masked && material.opacityMode != MaterialOpacityMode::Blend)
     {
         return std::nullopt;
     }

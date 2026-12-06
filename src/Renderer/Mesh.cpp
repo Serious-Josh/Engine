@@ -94,6 +94,80 @@ namespace
         return bounds;
     }
 
+    // Emissive mesh lights (MeshLights.cpp): the mesh's total triangle area in object space (indexed when indices are given),
+    // from the same float3 POSITION the bounds read; 0 without one.
+    double CalculateSurfaceArea(
+        const void* vertices,
+        size_t vertexCount,
+        const VertexLayout& layout,
+        const unsigned int* indices,
+        size_t indexCount)
+    {
+        const size_t stride = layout.GetStride();
+
+        if (!vertices || vertexCount == 0 || stride == 0)
+        {
+            return 0.0;
+        }
+
+        const VertexAttribute* positionAttribute = nullptr;
+
+        for (const VertexAttribute& attribute : layout.GetAttributes())
+        {
+            if (std::string_view(attribute.semantic ? attribute.semantic : "") == "POSITION" &&
+                attribute.semanticIndex == 0 && attribute.type == VertexAttributeType::Float3)
+            {
+                positionAttribute = &attribute;
+                break;
+            }
+        }
+
+        if (!positionAttribute || positionAttribute->offset > stride ||
+            sizeof(float) * 3 > stride - positionAttribute->offset)
+        {
+            return 0.0;
+        }
+
+        const auto* vertexBytes = static_cast<const unsigned char*>(vertices);
+        const auto position = [&](size_t vertex, double (&value)[3])
+        {
+            float stored[3];
+            std::memcpy(stored, vertexBytes + vertex * stride + positionAttribute->offset, sizeof(stored));
+            value[0] = stored[0];
+            value[1] = stored[1];
+            value[2] = stored[2];
+        };
+        const size_t corners = indices ? indexCount : vertexCount;
+        double area = 0.0;
+
+        for (size_t corner = 0; corner + 2 < corners; corner += 3)
+        {
+            const size_t a = indices ? indices[corner] : corner;
+            const size_t b = indices ? indices[corner + 1] : corner + 1;
+            const size_t c = indices ? indices[corner + 2] : corner + 2;
+
+            if (a >= vertexCount || b >= vertexCount || c >= vertexCount)
+            {
+                continue;
+            }
+
+            double p0[3];
+            double p1[3];
+            double p2[3];
+            position(a, p0);
+            position(b, p1);
+            position(c, p2);
+            const double e1[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+            const double e2[3] = {p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]};
+            const double cross[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0]};
+            const double doubled = std::sqrt(cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]);
+            area += std::isfinite(doubled) ? 0.5 * doubled : 0.0;
+        }
+
+        return area;
+    }
+
     // Two faces that meet at an edge at more than this angle (30 degrees) form a sharp edge.
     constexpr float SilhouetteSharpEdgeCosine = 0.866f;
 
@@ -260,6 +334,7 @@ bool Mesh::Initialize(
     ResetMetadata();
 
     m_bounds = CalculateBounds(vertices, vertexCount, layout);
+    m_surfaceArea = CalculateSurfaceArea(vertices, vertexCount, layout, nullptr, 0);
 
     const D3D12_RESOURCE_STATES vertexState =
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -326,6 +401,7 @@ bool Mesh::Initialize(
 
     m_indexCount = indexCount;
     ResetMetadata();
+    m_surfaceArea = CalculateSurfaceArea(vertices, vertexCount, layout, indices, indexCount);
 
     m_indexBufferView.BufferLocation = m_indexBuffer.GetGPUAddress();
     m_indexBufferView.SizeInBytes = static_cast<UINT>(indexCount * sizeof(unsigned int));
@@ -744,6 +820,7 @@ bool Mesh::ReplaceGeometry(
     m_indexCount = indexCount;
     ResetMetadata();
     m_bounds = newBounds;
+    m_surfaceArea = CalculateSurfaceArea(vertices, vertexCount, m_layout, indices, indexCount);
 
     m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
     m_vertexBufferView.StrideInBytes = static_cast<UINT>(stride);
@@ -801,6 +878,7 @@ void Mesh::Shutdown()
     m_indexCount = 0;
     ResetMetadata();
     m_bounds = {};
+    m_surfaceArea = 0.0;
 
     m_vertexCapacity = 0;
     m_indexCapacity = 0;

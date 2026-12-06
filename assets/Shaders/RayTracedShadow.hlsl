@@ -2,6 +2,7 @@
 #include "SurfaceDetail.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 struct ShadowPayload
 {
@@ -301,7 +302,7 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
     probe.TMax = 0.002f + 0.5f * surfaceLift;
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
-    query.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, probe);
+    query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, probe);
     query.Proceed();
 
     if(query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
@@ -333,9 +334,11 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
     float3 position0 = asfloat(vertexBuffer.Load3(vertexOffsets.x));
     float3 edge1 = mul(objectToWorld, asfloat(vertexBuffer.Load3(vertexOffsets.y)) - position0);
     float3 edge2 = mul(objectToWorld, asfloat(vertexBuffer.Load3(vertexOffsets.z)) - position0);
-    float2 uv0 = asfloat(vertexBuffer.Load2(vertexOffsets.x + instance.uvOffset));
-    float2 uvEdge1 = asfloat(vertexBuffer.Load2(vertexOffsets.y + instance.uvOffset)) - uv0;
-    float2 uvEdge2 = asfloat(vertexBuffer.Load2(vertexOffsets.z + instance.uvOffset)) - uv0;
+    // UVs in the material's transformed space (MaterialUV), where the G-buffer marched the relief.
+    float2 meshUV0 = asfloat(vertexBuffer.Load2(vertexOffsets.x + instance.uvOffset));
+    float2 uv0 = MaterialUV(material, meshUV0);
+    float2 uvEdge1 = MaterialUVVector(material, asfloat(vertexBuffer.Load2(vertexOffsets.y + instance.uvOffset)) - meshUV0);
+    float2 uvEdge2 = MaterialUVVector(material, asfloat(vertexBuffer.Load2(vertexOffsets.z + instance.uvOffset)) - meshUV0);
     float2 barycentrics = query.CommittedTriangleBarycentrics();
 
     // Without vertex tangents SurfaceDetailUVPerHeight solves the mapping from the edges alone.
@@ -538,7 +541,7 @@ void RayGeneration()
     TraceRay(
         scene,
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-        0xFF,
+        SHADOW_RAY_MASK,
         0,
         1,
         0,
@@ -811,5 +814,5 @@ void AnyHit(
     inout ShadowPayload payload,
     BuiltInTriangleIntersectionAttributes attributes)
 {
-    MATERIAL_ALPHA_TEST_ANY_HIT(shadowConstants.instanceDataIndex, shadowConstants.materialBufferIndex, attributes)
+    MATERIAL_ALPHA_TEST_ANY_HIT_SHADOW(shadowConstants.instanceDataIndex, shadowConstants.materialBufferIndex, attributes)
 }

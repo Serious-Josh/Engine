@@ -495,6 +495,29 @@ public:
         return m_froxelLightsUsed;
     }
 
+    // Forward transparency F1 (Forward_Transparency_Design.md §7.2): the next Execute also writes the haze in front of transparents
+    // (EditorMist.hlsl CSTransparentHazeVolume) when it marches lit haze; F3: the mist and haze (CSTransparentAtmosphereVolume*) when
+    // it marches the AIR mist. One frame: Execute clears the request.
+    void RequestTransparentHaze() noexcept
+    {
+        m_transparentHazeRequested = true;
+    }
+
+    // The haze volume the last Execute wrote: per froxel column (x, y over the screen) and distance slice k, the haze's (in-scatter,
+    // transmittance) over [0, near exp(k logPerSlice)). srv is UINT32_MAX when the last Execute wrote none.
+    struct TransparentHaze
+    {
+        unsigned int srv = UINT32_MAX;
+        std::uint32_t size[3]{};
+        float nearDistance = 0.0f;
+        float logPerSlice = 0.0f;
+    };
+
+    const TransparentHaze& GetTransparentHaze() const noexcept
+    {
+        return m_transparentHaze;
+    }
+
     std::uint64_t GetFroxelLightBytes() const noexcept
     {
         return m_hybridLightBytes;
@@ -881,6 +904,21 @@ private:
     std::array<FroxelTexture, 2> m_hybridLights;
     std::array<std::uint32_t, 3> m_hybridLightSize{0, 0, 0};
     std::uint64_t m_hybridLightBytes = 0;
+    // Forward transparency F1: CSTransparentHazeVolume's pipeline and its RGBA16F volume (retired like the hybrid light volumes).
+    ComputePipeline m_transparentHazePipeline;
+    bool m_transparentHazePipelineFailed = false;
+    FroxelTexture m_transparentHazeTexture;
+    std::array<std::uint32_t, 3> m_transparentHazeSize{0, 0, 0};
+    bool m_transparentHazeRequested = false;
+    TransparentHaze m_transparentHaze;
+    bool EnsureTransparentHaze(const std::array<std::uint32_t, 3>& size, std::uint64_t lastSubmissionFence);
+    // F3: CSTransparentAtmosphereVolume's variants for frames whose AIR mist is marched ([0] plain, [1] Bounded, [2] Render, [3]
+    // RenderBounded, [4] Lights, [5] LightsBounded: the march's height-bounded haze, render volume and hybrid lighting), on first use.
+    ComputePipeline m_transparentAtmospherePipelines[6];
+    bool m_transparentAtmospherePipelinesFailed = false;
+    // F3: the first frame whose transparents' fog volume includes the mist is logged once.
+    bool m_transparentAtmosphereLogged = false;
+    bool EnsureTransparentAtmospherePipelines();
     bool m_froxelLightsUsed = false;
     // Step 2b: the automatic choice. CSCountFogLights writes m_fogLightCountBuffer; each counting frame copies it into one of
     // FogLightCountSlots readback slots, read once the GPU passes the fence after the frame's last submission.

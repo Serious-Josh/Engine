@@ -53,6 +53,23 @@ struct RenderingConfiguration
     bool rayReconstructionRequested = false;
     bool dlssInputPreparation = false;
     SharcSettings sharc{};
+    // P-03: opted-in glass is path traced (Path Tracing and Reference; false in Legacy).
+    bool pathTracedTransparency = false;
+    // The project's toggle in every lighting mode: the shader compiler latches it at the first path-tracing compile.
+    bool pathTracedTransparencyRequested = false;
+    // Glass feature switches (Debug panel): RendererOptions::forwardMirror etc.
+    bool forwardMirror = true;
+    bool forwardDiffuseRay = true;
+    bool forwardRefraction = true;
+    bool forwardStableCache = true;
+    bool forwardSmoothedRefraction = false;
+    bool forwardSmoothedDiffuse = true;
+    bool forwardMirrorCacheLighting = false;
+    bool forwardMirrorCacheBounce = false;
+    bool forwardThickRefraction = false;
+    bool forwardFrostedDiffuseRay = false;
+    bool forwardMultipleCopies = false;
+    bool forwardMirrorAllTileLights = false;
 
     // R1.3: the volumetric fog's quality preset and resolution basis, in every lighting mode (RenderingSettings::volumetrics).
     AirMistQuality volumetricQuality = AirMistQuality::Medium;
@@ -71,6 +88,19 @@ struct RenderingDiagnostics
     PathTraceDenoiserStages denoiserStages{};
     // SHARC tuning; enabled comes from the settings.
     SharcSettings sharcTuning{};
+    // Glass features (Debug panel, never saved): the mirror ray, the diffuse ray and refraction.
+    bool forwardMirror = true;
+    bool forwardDiffuseRay = true;
+    bool forwardRefraction = true;
+    bool forwardStableCache = true;
+    bool forwardSmoothedRefraction = false;
+    bool forwardSmoothedDiffuse = true;
+    bool forwardMirrorCacheLighting = false;
+    bool forwardMirrorCacheBounce = false;
+    bool forwardThickRefraction = false;
+    bool forwardFrostedDiffuseRay = false;
+    bool forwardMultipleCopies = false;
+    bool forwardMirrorAllTileLights = false;
 
     // Reference quality requested by the Debug panel, whose quality sliders both path-traced modes share
     // until PS.2C. Absent: Reference's fixed internal quality.

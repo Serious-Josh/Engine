@@ -149,6 +149,12 @@ class Mesh
     size_t GetIndexCapacity() const;
 
     const MeshBounds& GetBounds() const;
+    // Emissive mesh lights: the total triangle area in object space of a mesh initialized from CPU data (0 for GPU-written
+    // geometry), for a mesh light's power estimate (MeshLights.cpp).
+    double GetSurfaceArea() const noexcept
+    {
+        return m_surfaceArea;
+    }
     // Occlusion culling C2: the views Bind sets, for indirect draw commands.
     const D3D12_VERTEX_BUFFER_VIEW& GetVertexBufferView() const { return m_vertexBufferView; }
     const D3D12_INDEX_BUFFER_VIEW& GetIndexBufferView() const { return m_indexBufferView; }
@@ -185,4 +191,5 @@ class Mesh
     D3D12_INDEX_BUFFER_VIEW m_indexBufferView{};
 
     MeshBounds m_bounds;
+    double m_surfaceArea = 0.0;
 };

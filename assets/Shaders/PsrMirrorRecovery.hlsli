@@ -193,9 +193,10 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
     const float4 mirrorClip = mul(mirrorCamera.cameraRelativeViewProjection, float4(mirrorPoint, 1.0f));
     const float3 interpolatedNormal = normalize(normals[0] * barycentric0 + normals[1] * hitResult.x +
         normals[2] * hitResult.y);
-    const float2 mirrorUV = PsrInterpolate(uvs, hitResult.xy);
     const uint mirrorMaterialIndex = ResolveHitMaterial(instance, identity.y);
     const GPUMaterial mirrorMaterial = materials[mirrorMaterialIndex];
+    // In the material's transformed UV space (MaterialUV), as the geometry pass samples it.
+    const float2 mirrorUV = MaterialUV(mirrorMaterial, PsrInterpolate(uvs, hitResult.xy));
 
     // The UV derivatives of the pixel's quad, for every texture the geometry pass sampled here.
     const bool normalMapped = mirrorMaterial.normalTextureIndex != 0xFFFFFFFFu;
@@ -216,8 +217,8 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
             PsrIntersectPlane(PsrPixelDirection(float2(pixel.x, quad.y), camera), corners, y0) &&
             PsrIntersectPlane(PsrPixelDirection(float2(pixel.x, quad.y + 1u), camera), corners, y1);
         const float biasScale = exp2(textureMipBias);
-        uvDx = (PsrInterpolate(uvs, x1.xy) - PsrInterpolate(uvs, x0.xy)) * biasScale;
-        uvDy = (PsrInterpolate(uvs, y1.xy) - PsrInterpolate(uvs, y0.xy)) * biasScale;
+        uvDx = MaterialUVVector(mirrorMaterial, PsrInterpolate(uvs, x1.xy) - PsrInterpolate(uvs, x0.xy)) * biasScale;
+        uvDy = MaterialUVVector(mirrorMaterial, PsrInterpolate(uvs, y1.xy) - PsrInterpolate(uvs, y0.xy)) * biasScale;
     }
 
     // The mirror's shading normal as Triangle.hlsl computes it.

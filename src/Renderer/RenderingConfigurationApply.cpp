@@ -1,6 +1,7 @@
 #include "Renderer/RenderingConfiguration.h"
 
 #include "Renderer/Renderer.h"
+#include "Renderer/Shader/ShaderCompiler.h"
 
 #include <algorithm>
 
@@ -19,10 +20,24 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.pathTraceReference = configuration.pathTrace;
     options.psrDebugView = configuration.psrDebugView;
     options.sharc = configuration.sharc;
+    options.forwardMirror = configuration.forwardMirror;
+    options.forwardDiffuseRay = configuration.forwardDiffuseRay;
+    options.forwardRefraction = configuration.forwardRefraction;
+    options.forwardStableCache = configuration.forwardStableCache;
+    options.forwardSmoothedRefraction = configuration.forwardSmoothedRefraction;
+    options.forwardSmoothedDiffuse = configuration.forwardSmoothedDiffuse;
+    options.forwardMirrorCacheLighting = configuration.forwardMirrorCacheLighting;
+    options.forwardMirrorCacheBounce = configuration.forwardMirrorCacheBounce;
+    options.forwardThickRefraction = configuration.forwardThickRefraction;
+    options.forwardFrostedDiffuseRay = configuration.forwardFrostedDiffuseRay;
+    options.forwardMultipleCopies = configuration.forwardMultipleCopies;
+    options.forwardMirrorAllTileLights = configuration.forwardMirrorAllTileLights;
     options.pathTraceDenoiserMode = configuration.denoiser;
     options.pathTraceDenoiserStages = configuration.denoiserStages;
     options.pathTraceDenoiserVisualization = configuration.denoiserVisualization;
     options.pathTraceCameraJitter = configuration.cameraJitter;
+    options.pathTracedTransparency = configuration.pathTracedTransparency;
+    ShaderCompiler::RequestPathTracedTransparency(configuration.pathTracedTransparencyRequested);
     options.dlssInputPreparation = configuration.dlssInputPreparation;
 }
 

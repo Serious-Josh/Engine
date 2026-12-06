@@ -71,9 +71,97 @@ namespace
             return "opaque";
         case MaterialOpacityMode::Masked:
             return "masked";
+        case MaterialOpacityMode::Blend:
+            return "blend";
+        case MaterialOpacityMode::Additive:
+            return "additive";
         }
 
         throw std::runtime_error("Invalid opacity mode");
+    }
+
+    std::string_view ShadowModeName(MaterialShadowMode mode)
+    {
+        switch(mode)
+        {
+        case MaterialShadowMode::None:
+            return "none";
+        case MaterialShadowMode::Cutout:
+            return "cutout";
+        }
+
+        throw std::runtime_error("Invalid shadow mode");
+    }
+
+    MaterialShadowMode ParseShadowMode(const std::string& value)
+    {
+        if(value == "none")
+        {
+            return MaterialShadowMode::None;
+        }
+
+        if(value == "cutout")
+        {
+            return MaterialShadowMode::Cutout;
+        }
+
+        throw std::runtime_error("Invalid shadowMode");
+    }
+
+    std::string_view PassOrderName(MaterialPassOrder order)
+    {
+        switch(order)
+        {
+        case MaterialPassOrder::Default:
+            return "default";
+        case MaterialPassOrder::AfterUpscaling:
+            return "afterUpscaling";
+        }
+
+        throw std::runtime_error("Invalid pass order");
+    }
+
+    std::string_view RefractionModelName(MaterialRefractionModel model)
+    {
+        switch(model)
+        {
+        case MaterialRefractionModel::Box:
+            return "box";
+        case MaterialRefractionModel::Sphere:
+            return "sphere";
+        }
+
+        throw std::runtime_error("Invalid refraction model");
+    }
+
+    MaterialRefractionModel ParseRefractionModel(const std::string& value)
+    {
+        if(value == "box")
+        {
+            return MaterialRefractionModel::Box;
+        }
+
+        if(value == "sphere")
+        {
+            return MaterialRefractionModel::Sphere;
+        }
+
+        throw std::runtime_error("Invalid refractionModel");
+    }
+
+    MaterialPassOrder ParsePassOrder(const std::string& value)
+    {
+        if(value == "default")
+        {
+            return MaterialPassOrder::Default;
+        }
+
+        if(value == "afterUpscaling")
+        {
+            return MaterialPassOrder::AfterUpscaling;
+        }
+
+        throw std::runtime_error("Invalid passOrder");
     }
 
     MaterialOpacityMode ParseOpacityMode(const std::string& value)
@@ -86,6 +174,16 @@ namespace
         if(value == "masked")
         {
             return MaterialOpacityMode::Masked;
+        }
+
+        if(value == "blend")
+        {
+            return MaterialOpacityMode::Blend;
+        }
+
+        if(value == "additive")
+        {
+            return MaterialOpacityMode::Additive;
         }
 
         throw std::runtime_error("Invalid opacityMode");
@@ -123,6 +221,25 @@ namespace
 
         if(!std::isfinite(result)){
             throw std::runtime_error(std::string(key) + " must be finite");
+        }
+
+        return result;
+    }
+
+    std::array<float, 2> ReadFloat2(const json& object, const char* key)
+    {
+        const json& value = object.at(key);
+
+        if(!value.is_array() || value.size() != 2 || !value[0].is_number() || !value[1].is_number())
+        {
+            throw std::runtime_error(std::string(key) + " must contain 2 numbers");
+        }
+
+        const std::array<float, 2> result = {value[0].get<float>(), value[1].get<float>()};
+
+        if(!std::isfinite(result[0]) || !std::isfinite(result[1]))
+        {
+            throw std::runtime_error(std::string(key) + " contains a non-finite value");
         }
 
         return result;
@@ -236,9 +353,34 @@ namespace
         ValidateFloat(material.heightScale, "heightScale");
         ValidateFloat(material.heightBias, "heightBias");
 
+        for(const float tiling : material.uvTiling)
+        {
+            ValidateFloat(tiling, "uvTiling");
+
+            // Positive only: a mirrored axis would also need the tangent frame flipped (not supported).
+            if(!(tiling > 0.0f))
+            {
+                throw std::runtime_error("uvTiling must be greater than 0");
+            }
+        }
+
+        for(const float offset : material.uvOffset)
+        {
+            ValidateFloat(offset, "uvOffset");
+        }
+
         OpacityModeName(material.opacityMode);
         ValidateUnitFloat(material.geometryOpacity, "geometry_opacity");
         ValidateUnitFloat(material.opacityCutoff, "opacityCutoff");
+
+        ValidateUnitFloat(material.transmissionWeight, "transmission_weight");
+        ValidateUnitColor(material.transmissionColor, "transmission_color");
+        ValidateNonnegativeFloat(material.transmissionDepth, "transmission_depth");
+        ValidateNonnegativeFloat(material.emissionLuminance, "emission_luminance");
+        ValidateUnitColor(material.emissionColor, "emission_color");
+        ShadowModeName(material.shadowMode);
+        PassOrderName(material.passOrder);
+        RefractionModelName(material.refractionModel);
 
         const std::optional<std::string>* textures[] =
         {
@@ -249,7 +391,8 @@ namespace
             &material.armTexture,
             &material.aoTexture,
             &material.heightTexture,
-            &material.opacityTexture
+            &material.opacityTexture,
+            &material.emissionTexture
         };
 
         for (const auto* texture : textures)
@@ -412,6 +555,156 @@ namespace
         }
     }
 
+    // Forward transparency F0 (2026-12-04): OpenPBR transmission and emission plus the forward materials' shadow mode,
+    // render order and pass order. As for the opacity fields, each key is optional and written only when it differs
+    // from its default, so every material saved before keeps its exact document (and its cooked bytes).
+    void ReadTransmissionAndEmissionFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("transmission_weight"))
+        {
+            staged.transmissionWeight = ReadFiniteFloat(document, "transmission_weight");
+        }
+
+        if(document.contains("transmission_color"))
+        {
+            staged.transmissionColor = ReadFloat3(document, "transmission_color");
+        }
+
+        if(document.contains("transmission_depth"))
+        {
+            staged.transmissionDepth = ReadFiniteFloat(document, "transmission_depth");
+        }
+
+        if(document.contains("geometry_thin_walled"))
+        {
+            staged.thinWalled = document.at("geometry_thin_walled").get<bool>();
+        }
+
+        if(document.contains("emission_luminance"))
+        {
+            staged.emissionLuminance = ReadFiniteFloat(document, "emission_luminance");
+        }
+
+        if(document.contains("emission_color"))
+        {
+            staged.emissionColor = ReadFloat3(document, "emission_color");
+        }
+
+        if(document.contains("shadowMode"))
+        {
+            staged.shadowMode = ParseShadowMode(document.at("shadowMode").get<std::string>());
+        }
+
+        if(document.contains("renderOrder"))
+        {
+            const json& value = document.at("renderOrder");
+
+            if(!value.is_number_integer())
+            {
+                throw std::runtime_error("renderOrder must be an integer");
+            }
+
+            staged.renderOrder = value.get<int>();
+        }
+
+        if(document.contains("passOrder"))
+        {
+            staged.passOrder = ParsePassOrder(document.at("passOrder").get<std::string>());
+        }
+
+        if(document.contains("refractionModel"))
+        {
+            staged.refractionModel = ParseRefractionModel(document.at("refractionModel").get<std::string>());
+        }
+
+        if(document.contains("screenRefraction"))
+        {
+            staged.screenRefraction = document.at("screenRefraction").get<bool>();
+        }
+
+        if(document.contains("pathTracedTransmission"))
+        {
+            staged.pathTracedTransmission = document.at("pathTracedTransmission").get<bool>();
+        }
+
+        const json& textures = document.at("textures");
+
+        if(textures.contains("emission"))
+        {
+            staged.emissionTexture = ReadTextureReference(textures, "emission");
+        }
+    }
+
+    void WriteTransmissionAndEmissionFields(const MaterialAssetData& material, json& document)
+    {
+        const MaterialAssetData defaults{};
+
+        if(material.transmissionWeight != defaults.transmissionWeight)
+        {
+            document["transmission_weight"] = material.transmissionWeight;
+        }
+
+        if(material.transmissionColor != defaults.transmissionColor)
+        {
+            document["transmission_color"] = material.transmissionColor;
+        }
+
+        if(material.transmissionDepth != defaults.transmissionDepth)
+        {
+            document["transmission_depth"] = material.transmissionDepth;
+        }
+
+        if(material.thinWalled != defaults.thinWalled)
+        {
+            document["geometry_thin_walled"] = material.thinWalled;
+        }
+
+        if(material.emissionLuminance != defaults.emissionLuminance)
+        {
+            document["emission_luminance"] = material.emissionLuminance;
+        }
+
+        if(material.emissionColor != defaults.emissionColor)
+        {
+            document["emission_color"] = material.emissionColor;
+        }
+
+        if(material.shadowMode != defaults.shadowMode)
+        {
+            document["shadowMode"] = ShadowModeName(material.shadowMode);
+        }
+
+        if(material.renderOrder != defaults.renderOrder)
+        {
+            document["renderOrder"] = material.renderOrder;
+        }
+
+        if(material.passOrder != defaults.passOrder)
+        {
+            document["passOrder"] = PassOrderName(material.passOrder);
+        }
+
+        if(material.refractionModel != defaults.refractionModel)
+        {
+            document["refractionModel"] = RefractionModelName(material.refractionModel);
+        }
+
+        if(material.screenRefraction != defaults.screenRefraction)
+        {
+            document["screenRefraction"] = material.screenRefraction;
+        }
+
+        if(material.pathTracedTransmission != defaults.pathTracedTransmission)
+        {
+            document["pathTracedTransmission"] = material.pathTracedTransmission;
+        }
+
+        if(material.emissionTexture.has_value())
+        {
+            document["textures"]["emission"] = *material.emissionTexture;
+        }
+    }
+
     // Schema 1: one of three material models (see the file comment for the migration).
     void ReadSchemaOne(const json& document, MaterialAssetData& staged)
     {
@@ -498,8 +791,20 @@ namespace
             staged.parallaxSilhouette = document.at("parallaxSilhouette").get<bool>();
         }
 
+        // Engine extension, added after schema 2 shipped: absent means the identity.
+        if(document.contains("uvTiling"))
+        {
+            staged.uvTiling = ReadFloat2(document, "uvTiling");
+        }
+
+        if(document.contains("uvOffset"))
+        {
+            staged.uvOffset = ReadFloat2(document, "uvOffset");
+        }
+
         ReadSharedFields(document, staged);
         ReadOpacityFields(document, staged);
+        ReadTransmissionAndEmissionFields(document, staged);
     }
 }
 
@@ -560,7 +865,21 @@ nlohmann::json MaterialAssetSerializer::Serialize(
         }}
     };
 
+    // The texture coordinate transform only when it is not the identity, so untiled materials save as before.
+    const MaterialAssetData defaults{};
+
+    if(material.uvTiling != defaults.uvTiling)
+    {
+        document["uvTiling"] = material.uvTiling;
+    }
+
+    if(material.uvOffset != defaults.uvOffset)
+    {
+        document["uvOffset"] = material.uvOffset;
+    }
+
     WriteOpacityFields(material, document);
+    WriteTransmissionAndEmissionFields(material, document);
     return document;
 }
 

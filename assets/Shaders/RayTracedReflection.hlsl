@@ -27,6 +27,7 @@ struct TrackingPayload
 
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "SceneRayMask.hlsli"
 
 struct ReflectionConstants
 {
@@ -790,7 +791,7 @@ float HardDirectionalVisibility(float3 worldPosition, float3 worldNormal)
     visibilityPayload.hitDistance = RAW_REFLECTION_RAY_INVALID;
     TraceRay(scene,
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        0xFF, 1, 1, 1, visibilityRay, visibilityPayload);
+        SHADOW_RAY_MASK, 1, 1, 1, visibilityRay, visibilityPayload);
     return visibilityPayload.hitDistance == RAW_REFLECTION_RAY_MISS ? 1.0f : 0.0f;
 }
 
@@ -1504,7 +1505,7 @@ void RayGeneration()
         TraceRay(
             scene,
             RAY_FLAG_NONE,
-            0xFF,
+            SCENE_RAY_MASK,
             0,
             1,
             0,
@@ -1562,7 +1563,7 @@ void RayGeneration()
             trackingRay.Direction = trackingDirection;
             TrackingPayload trackingPayload;
             trackingPayload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-            TraceRay(scene, RAY_FLAG_NONE, 0xFF, 1, 1, 1,
+            TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 1, 1, 1,
                 trackingRay, trackingPayload);
             trackingHitDistance = trackingPayload.hitDistance;
         }
@@ -1599,7 +1600,7 @@ void RayGeneration()
                 bounce2Payload.coneWidth = payload.coneWidth;
                 bounce2Payload.coneSpread = payload.coneSpread;
                 bounce2Payload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-                TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, bounce2Ray, bounce2Payload);
+                TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, bounce2Ray, bounce2Payload);
 
                 float3 tertiaryRadiance = float3(0.0f, 0.0f, 0.0f);
                 if(bounce2Payload.hitDistance > 0.0f)
@@ -1665,7 +1666,7 @@ void RayGeneration()
                         bounce2Payload.coneWidth = payload.coneWidth;
                         bounce2Payload.coneSpread = payload.coneSpread;
                         bounce2Payload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-                        TraceRay(scene, RAY_FLAG_NONE, 0xFF, 0, 1, 0, bounce2Ray, bounce2Payload);
+                        TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, bounce2Ray, bounce2Payload);
 
                         float3 tertiaryRadiance = float3(0.0f, 0.0f, 0.0f);
                         if(bounce2Payload.hitDistance > 0.0f)
@@ -1832,7 +1833,10 @@ void TrackingAnyHit(
     inout TrackingPayload payload,
     BuiltInTriangleIntersectionAttributes attributes)
 {
-    MATERIAL_ALPHA_TEST_ANY_HIT(reflectionConstants.instanceDataIndex, reflectionConstants.materialBufferIndex, attributes)
+    // F4 Cutout shadows: this hit group also serves the tracking ray; the light visibility ray is the one that skips the
+    // closest-hit shader.
+    MATERIAL_ALPHA_TEST_ANY_HIT_RAY(reflectionConstants.instanceDataIndex, reflectionConstants.materialBufferIndex, attributes,
+        (RayFlags() & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0u)
 }
 
 // Masked materials: the alpha test (MaterialAlphaTest.hlsli); only instances traced as non-opaque run it.
@@ -1931,6 +1935,16 @@ void ClosestHit(
             instanceData.vertexStride,
             instanceData.uvOffset
         );
+
+    // The material's texture coordinate transform (MaterialUV) on the triangle's UVs, so the hit UV and the texture
+    // density below both follow the transformed mapping (exact for the identity).
+    {
+        StructuredBuffer<GPUMaterial> uvMaterials = ResourceDescriptorHeap[reflectionConstants.materialBufferIndex];
+        const GPUMaterial uvMaterial = uvMaterials[instanceData.materialIndex];
+        uv0 = MaterialUV(uvMaterial, uv0);
+        uv1 = MaterialUV(uvMaterial, uv1);
+        uv2 = MaterialUV(uvMaterial, uv2);
+    }
 
     float2 hitUV =
         uv0 * barycentric0 +

@@ -24,6 +24,13 @@ struct GPULight
 static const uint SCENE_LIGHT_POINT = 0u;
 static const uint SCENE_LIGHT_SPOT = 1u;
 static const uint SCENE_LIGHT_DIRECTIONAL = 2u;
+// Emissive mesh lights (2026-12-05): one record per emissive object, appended after the scene's Lights on path-traced frames
+// only (MeshLights.h). Only the path tracer reads them: every other consumer reads the scene light count, which excludes
+// them, and their incidence here is zero. position is the object's bounding-sphere centre, range its reach (bounding
+// radius plus the largest emission range of its materials), radiance a power proxy (4 pi luminance = the object's
+// estimated flux), cosOuterCone the record's index (asuint) in the mesh light buffer, cosInnerCone the bounding radius and
+// padding.z (asuint) that buffer's descriptor index. Type 5: RTXDI's sun and environment kinds are 3 and 4.
+static const uint SCENE_LIGHT_MESH = 5u;
 
 // Many-light M2: the scene light table is a structured buffer of GPULight records (stride 64; SceneLightBuffer publishes
 // the matching structured SRV), bound by descriptor index with the light count (SceneLightConstants). Callers read only
@@ -43,7 +50,7 @@ static const float SCENE_LIGHT_MINIMUM_DISTANCE = 0.01f;
 // true point light; Directionals have none (their padding.x is the moon flag).
 float SceneLightSourceRadius(GPULight light)
 {
-    return light.type == SCENE_LIGHT_DIRECTIONAL ? 0.0f : max(light.padding.y, 0.0f);
+    return light.type == SCENE_LIGHT_DIRECTIONAL || light.type == SCENE_LIGHT_MESH ? 0.0f : max(light.padding.y, 0.0f);
 }
 
 // A sphere light's unoccluded incidence relative to its intensity, L * Omega / I with L = I / (pi r^2) and the cone it
@@ -93,6 +100,12 @@ float3 EvaluateSceneLightIncidence(GPULight light, float3 surfacePosition, out f
     float distanceSquared = dot(toLight, toLight);
     float distance = sqrt(distanceSquared);
     directionToLight = distance > 0.0f ? toLight / distance : float3(0.0f, 0.0f, 1.0f);
+
+    // A mesh light has no incidence of its own: the path tracer samples points on its triangles (PathTraceSampleMeshLight).
+    if(light.type == SCENE_LIGHT_MESH)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
 
     float range = abs(light.range);
 

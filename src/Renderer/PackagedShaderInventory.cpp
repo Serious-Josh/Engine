@@ -51,6 +51,21 @@ namespace
         {"Triangle.hlsl", "PSMainParallaxTwoSided", Pixel, Feature::Core},
         {"Triangle.hlsl", "PSMainMaskedTwoSided", Pixel, Feature::Core},
         {"Triangle.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
+        // Forward transparency F0: the emissive pass and its composite (Renderer::InitializeEmissionPipelines).
+        {"Triangle.hlsl", "PSEmission", Pixel, Feature::Core},
+        {"EmissionComposite.hlsl", "VSComposite", Vertex, Feature::Core},
+        {"EmissionComposite.hlsl", "PSComposite", Pixel, Feature::Core},
+        // Forward transparency F1: the forward pass (ForwardTransparencyPass; its vertex shader is Triangle.hlsl VSMain).
+        {"ForwardTransparency.hlsl", "PSForward", Pixel, Feature::Core},
+        // F2: the RR transparency layer's opacity and the front-layer motion draws.
+        {"ForwardTransparency.hlsl", "PSForwardLayerOpacity", Pixel, Feature::Core},
+        {"ForwardTransparency.hlsl", "PSForwardMotion", Pixel, Feature::Core},
+        {"ForwardTransparency.hlsl", "CSForwardLightTiles", Compute, Feature::Core},
+        // F3: the front-layer depth, the scene colour chain behind refracting glass, and PSForward with the SHARC radiance cache.
+        {"ForwardTransparency.hlsl", "PSForwardFrontDepth", Pixel, Feature::Core},
+        {"ForwardTransparency.hlsl", "CSForwardColorDownsample", Compute, Feature::Core},
+        {"ForwardTransparency.hlsl", "CSForwardRefractionHistory", Compute, Feature::Core},
+        {"ForwardTransparencySharc.hlsl", "PSForward", Pixel, Feature::Sharc},
         // Occlusion culling (2026-11-30): GPU-driven G-buffer draws with two-pass Hi-Z occlusion culling (GeometryCulling).
         {"GeometryCulling.hlsl", "TestFirst", Compute, Feature::Core},
         {"GeometryCulling.hlsl", "TestSecond", Compute, Feature::Core},
@@ -168,6 +183,7 @@ namespace
         {"ReSTIRPT/RestirPtInitial.hlsl", "RestirPtInitialCS", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtLightTiles.hlsl", "main", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", Compute, Feature::ReSTIRPT},
+        {"ReSTIRPT/RestirPtMeshLightCdf.hlsl", "main", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtInitialReGIRLayered.hlsl", "RestirPtInitialCS", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtInitialLayered.hlsl", "RestirPtInitialCS", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtInitialReGIRRelief.hlsl", "RestirPtInitialCS", Compute, Feature::ReSTIRPT},
@@ -190,6 +206,15 @@ namespace
         {"EditorMist.hlsl", "CSFilterIntegrated", Compute, Feature::Volumetrics},
         {"EditorMist.hlsl", "VSComposite", Vertex, Feature::Volumetrics},
         {"EditorMist.hlsl", "PSComposite", Pixel, Feature::Volumetrics},
+        // Forward transparency F1: the haze in front of transparents (EditorMistPass::RequestTransparentHaze).
+        {"EditorMist.hlsl", "CSTransparentHazeVolume", Compute, Feature::Volumetrics},
+        // Forward transparency F3: the transparents' fog volume with the AIR mist (the march's variants).
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolume", Compute, Feature::Volumetrics},
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolumeBounded", Compute, Feature::Volumetrics},
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolumeRender", Compute, Feature::Volumetrics},
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolumeRenderBounded", Compute, Feature::Volumetrics},
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolumeLights", Compute, Feature::Volumetrics},
+        {"EditorMist.hlsl", "CSTransparentAtmosphereVolumeLightsBounded", Compute, Feature::Volumetrics},
         // R1.5b: the AIR simulation (Feature::Air, cooked only when the startup scene requests AIR). AirField::Initialize creates the
         // field, solver, mist, mist flux and moving-solid kernels; AirPressure::EnsurePipelines its 34 (eagerly when packaged).
         {"AirField.hlsl", "CSInitializeVelocity", Compute, Feature::Air},

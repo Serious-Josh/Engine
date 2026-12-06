@@ -4,7 +4,7 @@
 //   CSInvalidateRegions  before the update: forgets the cached radiance of entries inside this frame's lighting
 //                        discontinuities (SharcNvInvalidationConstants at b1).
 //   CSAccumulationStatistics  before the resolve: occupancy and this frame's accumulation range (overflow headroom).
-//   CSResolve            NVIDIA's SharcResolveEntry for every entry.
+//   CSResolve            NVIDIA's SharcResolveEntry for every entry, then the entry's stable value (glass reflections).
 //   CSResolvedStatistics after the resolve: occupied entries and saturated (fp16-limit) resolved values.
 // One thread per entry; the root parameter is the SharcNvConstants buffer at b0 (CSInvalidateRegions adds b1).
 
@@ -33,6 +33,12 @@ void CSClear(uint3 thread : SV_DispatchThreadID)
     hashEntries[entry] = HASH_GRID_INVALID_HASH_KEY;
     accumulation[entry] = SharcZeroAccumulationData();
     resolved[entry] = SharcZeroPackedData();
+
+    if(sharcNv.stableIndex != 0u)
+    {
+        RWStructuredBuffer<uint4> stable = ResourceDescriptorHeap[sharcNv.stableIndex];
+        stable[entry] = uint4(0u, 0u, 0u, 0u);
+    }
 }
 
 // Must match SharcCache::InvalidationConstants: a count, then spheres (centre xyz, radius w) in world space.
@@ -130,6 +136,71 @@ void CSAccumulationStatistics(uint3 thread : SV_DispatchThreadID)
     }
 }
 
+// Glass: the entry's stable value, a running mean of its resolved radiance over up to stableFrames frames (the resolved value
+// itself follows only the last accumulationFrames frames). Glass reflections read it (ForwardTransparency.hlsl
+// ForwardSharcRadiance): nothing denoises the forward layer, so the resolved value's frame-to-frame changes showed as blobs. It
+// restarts when the slot holds a different key or the entry has no samples (a new entry, or one a lighting discontinuity
+// cleared), and is cleared with the entry.
+void SharcNvResolveStable(uint entry)
+{
+    if(sharcNv.stableIndex == 0u || entry >= sharcNv.capacity)
+    {
+        return;
+    }
+
+    RWStructuredBuffer<uint64_t> hashEntries = ResourceDescriptorHeap[sharcNv.hashEntriesIndex];
+    RWStructuredBuffer<SharcPackedData> resolved = ResourceDescriptorHeap[sharcNv.resolvedIndex];
+    RWStructuredBuffer<uint4> stable = ResourceDescriptorHeap[sharcNv.stableIndex];
+    const uint64_t key = hashEntries[entry];
+    const uint4 stored = stable[entry];
+    const uint storedFrames = stored.y >> 16;
+
+    if(key == HASH_GRID_INVALID_HASH_KEY)
+    {
+        if(storedFrames != 0u)
+        {
+            stable[entry] = uint4(0u, 0u, 0u, 0u);
+        }
+
+        return;
+    }
+
+    const SharcVoxelData voxel = SharcGetVoxelData(resolved, entry);
+
+    if(!(voxel.accumulatedSampleNum > 0.0f))
+    {
+        if(storedFrames != 0u)
+        {
+            stable[entry] = uint4(0u, 0u, 0u, 0u);
+        }
+
+        return;
+    }
+
+    // Without SH encoding the direction is unused.
+    const float3 current = SharcDecodeRadiance(voxel.accumulatedRadiance, float3(0.0f, 0.0f, 1.0f));
+    const bool sameKey = stored.z == uint(key) && stored.w == uint(key >> 32);
+    uint frames = 1u;
+    float3 value = current;
+
+    if(sameKey && storedFrames != 0u && all(isfinite(current)))
+    {
+        frames = min(storedFrames + 1u, max(sharcNv.stableFrames, 1u));
+        const float3 previous = float3(f16tof32(stored.x), f16tof32(stored.x >> 16), f16tof32(stored.y));
+        value = lerp(previous, current, 1.0f / float(frames));
+    }
+
+    if(!all(isfinite(value)))
+    {
+        stable[entry] = uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+
+    value = min(value, 65504.0f);
+    stable[entry] = uint4(f32tof16(value.r) | (f32tof16(value.g) << 16), f32tof16(value.b) | (frames << 16), uint(key),
+        uint(key >> 32));
+}
+
 [numthreads(SHARC_NV_GROUP_SIZE, 1, 1)]
 void CSResolve(uint3 thread : SV_DispatchThreadID)
 {
@@ -140,6 +211,7 @@ void CSResolve(uint3 thread : SV_DispatchThreadID)
     resolveParameters.staleFrameNumMax = sharcNv.staleFrames;
     resolveParameters.frameIndex = sharcNv.frameIndex;
     SharcResolveEntry(thread.x, SharcNvParameters(sharcNv), resolveParameters);
+    SharcNvResolveStable(thread.x);
 }
 
 [numthreads(SHARC_NV_GROUP_SIZE, 1, 1)]

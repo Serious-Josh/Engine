@@ -14,10 +14,11 @@ namespace
 {
     using Clock = std::chrono::steady_clock;
     using TextureMember = Texture* Material::*;
-    // The slots follow CookedSurface::References (masked materials add the opacity texture last).
+    // The slots follow CookedSurface::References (masked materials add the opacity texture, forward transparency F0
+    // the emission texture).
     constexpr std::array<TextureMember, CookedSurface::TextureSlotCount> kTextureMembers = {&Material::texture,
         &Material::normalTexture, &Material::roughnessTexture, &Material::metallicTexture, &Material::armTexture,
-        &Material::aoTexture, &Material::heightTexture, &Material::opacityTexture};
+        &Material::aoTexture, &Material::heightTexture, &Material::opacityTexture, &Material::emissionTexture};
     constexpr size_t kHeightTextureSlot = 6;
 
     std::array<std::optional<std::string>, CookedSurface::TextureSlotCount> TextureReferences(const MaterialAssetData& data)

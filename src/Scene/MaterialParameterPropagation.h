@@ -48,12 +48,27 @@ namespace MaterialParameterPropagation
         material.heightBias = data.heightBias;
         material.parallaxSilhouette = data.parallaxSilhouette;
         material.preferARM = data.preferARM;
+        std::copy(data.uvTiling.begin(), data.uvTiling.end(), material.uvTiling);
+        std::copy(data.uvOffset.begin(), data.uvOffset.end(), material.uvOffset);
 
         material.opacityMode = data.opacityMode;
         material.geometryOpacity = data.geometryOpacity;
         material.opacityCutoff = data.opacityCutoff;
         material.twoSided = data.twoSided;
         material.airSolid = data.airSolid;
+
+        material.transmissionWeight = data.transmissionWeight;
+        std::copy(data.transmissionColor.begin(), data.transmissionColor.end(), material.transmissionColor);
+        material.transmissionDepth = data.transmissionDepth;
+        material.thinWalled = data.thinWalled;
+        material.refractionModel = data.refractionModel;
+        material.screenRefraction = data.screenRefraction;
+        material.pathTracedTransmission = data.pathTracedTransmission;
+        material.emissionLuminance = data.emissionLuminance;
+        std::copy(data.emissionColor.begin(), data.emissionColor.end(), material.emissionColor);
+        material.shadowMode = data.shadowMode;
+        material.renderOrder = data.renderOrder;
+        material.passOrder = data.passOrder;
     }
 
     inline bool SameTextures(const MaterialAssetData& left, const MaterialAssetData& right)
@@ -61,7 +76,8 @@ namespace MaterialParameterPropagation
         return left.baseColorTexture == right.baseColorTexture && left.normalTexture == right.normalTexture &&
             left.roughnessTexture == right.roughnessTexture && left.metallicTexture == right.metallicTexture &&
             left.armTexture == right.armTexture && left.aoTexture == right.aoTexture && left.heightTexture == right.heightTexture &&
-            MaterialOpacityTexture(left) == MaterialOpacityTexture(right);
+            MaterialOpacityTexture(left) == MaterialOpacityTexture(right) &&
+            left.emissionTexture == right.emissionTexture;
     }
 
     // Called synchronously inside the checked catalog operation. Targets cannot escape this call.

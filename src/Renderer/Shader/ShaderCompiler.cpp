@@ -22,6 +22,12 @@ namespace
     // environment the Editor ran Build Game in.
     thread_local bool t_productionArguments = false;
 
+    // P-03: the project's path-traced transparency as last requested (ShaderCompiler::RequestPathTracedTransparency), and
+    // the value the first path-tracing library compile latched: 0 not latched, 1 off, 2 on. Libraries are compiled once per
+    // run, so one value holds for the run and the toggle takes effect on the next start.
+    std::atomic<bool> g_pathTracedTransparencyRequested{false};
+    std::atomic<int> g_pathTracedTransparencyLatched{0};
+
     // A development switch's environment value, or null while a production scope is active on this thread.
     const char* DevelopmentSwitch(const char* name)
     {
@@ -542,6 +548,13 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RESTIR_PT_NO_SMALL_LIGHTS=1");
     }
 
+    // P-03: path-traced transmission in the path tracer's own libraries while the project asks for it (UsesPathTracedTransparency).
+    if(UsesPathTracedTransparency(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"PATH_TRACE_TRANSMISSION=1");
+    }
+
     if(UsesOmmTwoStateGi(description.path))
     {
         arguments.push_back(L"-D");
@@ -860,6 +873,13 @@ bool ShaderCompiler::CompileLibrary(
         arguments.push_back(L"RESTIR_PT_NO_SMALL_LIGHTS=1");
     }
 
+    // P-03: path-traced transmission in the path tracer's own libraries while the project asks for it (UsesPathTracedTransparency).
+    if(UsesPathTracedTransparency(description.path))
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"PATH_TRACE_TRANSMISSION=1");
+    }
+
     if(UsesOmmTwoStateGi(description.path))
     {
         arguments.push_back(L"-D");
@@ -1163,9 +1183,63 @@ bool ShaderCompiler::UsesNative16BitTypes(const std::filesystem::path& shaderPat
         }
     }
 
+    // Forward transparency F3: the forward pass's SHARC twin reads the cache's packed fp16 data.
+    if(shaderPath.filename() == "ForwardTransparencySharc.hlsl")
+    {
+        return true;
+    }
+
     // Cooked-game port: ReSTIR PT's SHARC twins (ShaderVariantTable.inl, "ReSTIRPT/...Sharc.hlsl") read and write NVIDIA
     // SHARC's packed fp16 data like its own shaders.
     return restirPtTree && shaderPath.stem().wstring().ends_with(L"Sharc");
+}
+
+void ShaderCompiler::RequestPathTracedTransparency(bool enabled)
+{
+    g_pathTracedTransparencyRequested.store(enabled);
+}
+
+bool ShaderCompiler::PathTracedTransparencyEffective()
+{
+    const int latched = g_pathTracedTransparencyLatched.load();
+    return latched != 0 ? latched == 2 : g_pathTracedTransparencyRequested.load();
+}
+
+bool ShaderCompiler::UsesPathTracedTransparency(const std::filesystem::path& shaderPath)
+{
+    // The Reference libraries (PathTraceReference*, their GI6/ and M42A/ twins), and the hybrid's bounce kernels (ReSTIRPT/)
+    // and direct pass (DirectLighting/), and NVIDIA SHARC's training (SharcNv/), whose paths then meet glass as the Reference's
+    // do. The kernel's bounces past x1 are tinted by the glass they pass (Josh's pick, about +0.3-0.4 ms with SHARC).
+    const std::wstring name = shaderPath.filename().wstring();
+    bool hybrid = false;
+
+    for(const std::filesystem::path& component : shaderPath)
+    {
+        // P-03 phase 3: SHARC's training (SharcNv/) runs the Reference's path loop, which meets glass as the Reference does.
+        hybrid = hybrid || component == "ReSTIRPT" || component == "DirectLighting" || component == "SharcNv";
+    }
+
+    // RR's input preparation (RrInputPreparation*) describes path-traced glass pixels to RR.
+    if(!name.starts_with(L"PathTraceReference") && !name.starts_with(L"RrInputPreparation") && !hybrid)
+    {
+        return false;
+    }
+
+    int latched = g_pathTracedTransparencyLatched.load();
+
+    if(latched == 0)
+    {
+        const int requested = g_pathTracedTransparencyRequested.load() ? 2 : 1;
+        if(g_pathTracedTransparencyLatched.compare_exchange_strong(latched, requested))
+        {
+            Log::Info(std::string("P03|path-traced transparency latched ") + (requested == 2 ? "on" : "off") + " at " +
+                shaderPath.generic_string());
+        }
+
+        latched = g_pathTracedTransparencyLatched.load();
+    }
+
+    return latched == 2;
 }
 
 bool ShaderCompiler::UsesStrictFloatingPoint(const std::filesystem::path& shaderPath)

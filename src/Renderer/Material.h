@@ -40,6 +40,8 @@ struct Material
     // Masked materials: the opacity texture (an opacity map or the base colour's alpha, prepared as
     // ProjectTextureInterpretation::Opacity); null for opaque materials.
     Texture* opacityTexture = nullptr;
+    // Emission (forward transparency F0): the emission colour texture (sRGB colour), or null.
+    Texture* emissionTexture = nullptr;
     // Layered prep (F5): the material's asset names a height texture, resident or still streaming in (heightTexture is the
     // fallback meanwhile), so the ReSTIR PT tier it needs is known from its definition before the texture arrives.
     bool heightTextureAssigned = false;
@@ -50,6 +52,10 @@ struct Material
     float heightBias = 0.0f;
 
     bool preferARM = true;
+
+    // The texture coordinate transform (see MaterialAssetData): uv * uvTiling + uvOffset.
+    float uvTiling[2] = {1.0f, 1.0f};
+    float uvOffset[2] = {0.0f, 0.0f};
 
     // Base: base_color, base_weight, base_metalness, base_diffuse_roughness.
     float baseColor[3] = {1.0f, 1.0f, 1.0f};
@@ -100,6 +106,21 @@ struct Material
     bool twoSided = false;
     bool airSolid = false;
 
+    // Transmission, emission and the forward materials' settings: see MaterialAssetData. Emission is
+    // emission_luminance (nits) x emission_color.
+    float transmissionWeight = 0.0f;
+    float transmissionColor[3] = {1.0f, 1.0f, 1.0f};
+    float transmissionDepth = 0.0f;
+    bool thinWalled = false;
+    MaterialRefractionModel refractionModel = MaterialRefractionModel::Box;
+    bool screenRefraction = false;
+    bool pathTracedTransmission = false;
+    float emissionLuminance = 0.0f;
+    float emissionColor[3] = {1.0f, 1.0f, 1.0f};
+    MaterialShadowMode shadowMode = MaterialShadowMode::None;
+    int renderOrder = 0;
+    MaterialPassOrder passOrder = MaterialPassOrder::Default;
+
     unsigned int gpuIndex = 0;
 
     // Writes every parameter field of data (everything but the texture descriptor indices), including the derived
@@ -144,11 +165,24 @@ struct Material
         data.aoDiffuse = aoDiffuse;
         data.aoSpecularWeight = aoSpecularWeight;
         data.diffuseOcclusion = 1.0f;
-        data.reserved1 = 0u;
+        data.transmissionDepth = transmissionDepth;
 
         data.opacityCutoff = opacityCutoff;
         data.geometryOpacity = geometryOpacity;
         data.opacityFlags = OpacityFlags();
+
+        for(size_t component = 0; component < 3; ++component)
+        {
+            data.transmissionColor[component] = transmissionColor[component];
+            data.emission[component] = emissionLuminance * emissionColor[component];
+        }
+
+        data.transmissionWeight = transmissionWeight;
+
+        data.uvTransform[0] = uvTiling[0];
+        data.uvTransform[1] = uvTiling[1];
+        data.uvTransform[2] = uvOffset[0];
+        data.uvTransform[3] = uvOffset[1];
 
         // Derived terms.
         data.dielectricF0 = OpenPBRMaterialParameters::DielectricF0(ior, specularWeight, coatWeight, coatIor);
@@ -160,6 +194,23 @@ struct Material
     bool IsMasked() const
     {
         return opacityMode == MaterialOpacityMode::Masked;
+    }
+
+    bool IsForward() const
+    {
+        return MaterialRendersForward(opacityMode, transmissionWeight);
+    }
+
+    bool IsEmissive() const
+    {
+        return emissionLuminance > 0.0f &&
+            (emissionColor[0] > 0.0f || emissionColor[1] > 0.0f || emissionColor[2] > 0.0f);
+    }
+
+    // Whether the texture coordinate transform is anything but the identity (tiling 1, offset 0).
+    bool HasUvTransform() const
+    {
+        return uvTiling[0] != 1.0f || uvTiling[1] != 1.0f || uvOffset[0] != 0.0f || uvOffset[1] != 0.0f;
     }
 
     unsigned int OpacityFlags() const
@@ -174,6 +225,46 @@ struct Material
         if(airSolid)
         {
             flags |= GpuMaterialOpacityFlags::AirSolid;
+        }
+
+        if(thinWalled)
+        {
+            flags |= GpuMaterialOpacityFlags::ThinWalled;
+        }
+
+        if(refractionModel == MaterialRefractionModel::Sphere)
+        {
+            flags |= GpuMaterialOpacityFlags::RefractionSphere;
+        }
+
+        if(screenRefraction)
+        {
+            flags |= GpuMaterialOpacityFlags::ScreenRefraction;
+        }
+
+        if(pathTracedTransmission && transmissionWeight > 0.0f)
+        {
+            flags |= GpuMaterialOpacityFlags::PathTraced;
+        }
+
+        if(shadowMode == MaterialShadowMode::Cutout)
+        {
+            flags |= GpuMaterialOpacityFlags::ShadowCutout;
+        }
+
+        if(passOrder == MaterialPassOrder::AfterUpscaling)
+        {
+            flags |= GpuMaterialOpacityFlags::AfterUpscaling;
+        }
+
+        if(IsForward())
+        {
+            flags |= GpuMaterialOpacityFlags::Forward;
+        }
+
+        if(HasUvTransform())
+        {
+            flags |= GpuMaterialOpacityFlags::UvTransform;
         }
 
         return flags;
@@ -218,6 +309,11 @@ struct Material
             flags |= GpuMaterialLobeFlags::ParallaxSilhouette;
         }
 
+        if(IsEmissive())
+        {
+            flags |= GpuMaterialLobeFlags::Emission;
+        }
+
         return flags;
     }
 
@@ -235,7 +331,21 @@ struct Material
         data.aoTextureIndex = aoTexture ? aoTexture->GetDescriptorIndex() : UINT_MAX;
         data.heightTextureIndex = heightTexture ? heightTexture->GetDescriptorIndex() : UINT_MAX;
         data.opacityTextureIndex = opacityTexture ? opacityTexture->GetDescriptorIndex() : UINT_MAX;
+        data.emissionTextureIndex = emissionTexture ? emissionTexture->GetDescriptorIndex() : UINT_MAX;
 
         return data;
     }
 };
+
+// Forward transparency: whether a published material renders in the forward pass instead of the opaque paths (the
+// GPU-record form of MaterialRendersForward).
+inline bool GpuMaterialRendersForward(const GPUMaterial& material)
+{
+    return (material.opacityFlags & GpuMaterialOpacityFlags::Forward) != 0u;
+}
+
+// Emission: whether a published material emits light (Material::IsEmissive, recorded as GpuMaterialLobeFlags::Emission).
+inline bool GpuMaterialEmits(const GPUMaterial& material)
+{
+    return (material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u;
+}
