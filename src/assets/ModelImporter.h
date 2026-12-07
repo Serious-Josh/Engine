@@ -14,7 +14,8 @@ class ModelImporter
     public:
     // 4: .fbx read with ufbx; identical vertices welded before tangent generation (mesh loading P2b).
     // 5: vertex colours.
-    static constexpr std::uint32_t kImportRevision = 5;
+    // 6: triangles and vertices reordered for the vertex cache (meshoptimizer).
+    static constexpr std::uint32_t kImportRevision = 6;
 
     // Which parser reads .fbx sources. Default is ufbx unless ENGINE_FBX_IMPORTER=assimp; every other format always uses
     // Assimp. Assimp stays selectable for .fbx as the reference of the ufbx parity check.

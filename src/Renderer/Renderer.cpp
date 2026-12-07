@@ -5863,24 +5863,9 @@ void Renderer::DrawSelectionMask(
     // such materials draws in one call, exactly as it always did.
     const auto& metadata = mesh->GetMetadata();
 
-    // A submesh's variant (0: the base pipeline) and its material-table index.
     const auto submeshVariant = [&](std::size_t submesh, unsigned int& materialIndex)
     {
-        const auto& materialSlot = metadata.materialSlots[metadata.submeshes[submesh].materialSlot];
-        const Material* material = slots.GetSlotMaterial(renderObjectIndex, materialSlot.id);
-
-        if(!geometry.indexed || !material || material->gpuIndex >= m_materialPublication.desired.size())
-        {
-            return 0u;
-        }
-
-        const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
-        unsigned int variant = (record.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
-            static_cast<unsigned int>(MaterialOpacityMode::Masked) ? SelectionMaskPass::VariantMasked : 0u;
-        variant |= (record.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? SelectionMaskPass::VariantTwoSided :
-            0u;
-        materialIndex = material->gpuIndex;
-        return m_selectionMaskPass.HasVariant(variant) ? variant : 0u;
+        return geometry.indexed ? SelectionMaskVariant(slots, renderObjectIndex, submesh, materialIndex) : 0u;
     };
 
     bool anyVariant = false;
@@ -5934,6 +5919,212 @@ void Renderer::DrawSelectionMask(
         const UINT count = metadata.submeshes.size() == 1 ? static_cast<UINT>(geometry.indexCount) : range.indexCount;
         const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
         commandList->DrawIndexedInstanced(count, 1, first, 0, 0);
+    }
+}
+
+unsigned int Renderer::SelectionMaskVariant(const RenderSlotView& slots, std::size_t renderObjectIndex,
+    std::size_t submesh, unsigned int& materialIndex) const
+{
+    const auto& metadata = slots.GetMesh(renderObjectIndex)->GetMetadata();
+    const auto& materialSlot = metadata.materialSlots[metadata.submeshes[submesh].materialSlot];
+    const Material* material = slots.GetSlotMaterial(renderObjectIndex, materialSlot.id);
+
+    if(!material || material->gpuIndex >= m_materialPublication.desired.size())
+    {
+        return 0u;
+    }
+
+    const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
+    unsigned int variant = (record.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+        static_cast<unsigned int>(MaterialOpacityMode::Masked) ? SelectionMaskPass::VariantMasked : 0u;
+    variant |= (record.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? SelectionMaskPass::VariantTwoSided : 0u;
+    materialIndex = material->gpuIndex;
+    return m_selectionMaskPass.HasVariant(variant) ? variant : 0u;
+}
+
+// The G-buffer's occlusion culling tested the jittered render-extent depth, whose samples miss gaps the output extent
+// shows (leaves), so the overlay depth gets its own two passes: what it showed last frame, then whatever its own pyramid
+// cannot hide. The depth is the one drawing every slot in view gives.
+void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress, const Matrix4& viewProjection, bool depthOnly)
+{
+    const GeometryCullingMode mode = m_geometryCullingModeForTesting.value_or(m_geometryCullingMode);
+    bool occlusion = mode == GeometryCullingMode::Occlusion || mode == GeometryCullingMode::Automatic;
+
+    if(occlusion && !m_overlayCullingAttempted)
+    {
+        const MemoryCategoryScope memoryScope(MemoryCategory::Editor);
+        m_overlayCullingAttempted = true;
+        m_overlayCulling.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap);
+    }
+
+    occlusion = occlusion && m_overlayCulling.IsInitialized();
+
+    // Stage 1: the slots in view. Only published indexed geometry becomes an indirect command; the rest is drawn now.
+    std::vector<std::pair<std::size_t, SlotWorldBounds>> culledSlots;
+
+    for(std::size_t slot = 0; slot < slots.Count(); ++slot)
+    {
+        SlotWorldBounds world{};
+
+        if(!SlotInView(slots, slot, viewProjection, world))
+        {
+            continue;
+        }
+
+        const Mesh* mesh = slots.GetMesh(slot);
+        DrawGeometryBinding geometry{};
+        const bool indirect = occlusion && mesh && !mesh->GetMetadata().submeshes.empty() &&
+            TryResolveDrawGeometryBinding(commandList, *mesh, geometry) &&
+            geometry.source == DrawGeometrySource::PublishedMesh && geometry.indexed;
+
+        if(indirect)
+        {
+            culledSlots.emplace_back(slot, world);
+        }
+        else
+        {
+            DrawSelectionMask(commandList, slots, slot, cameraConstantsAddress, true, depthOnly);
+        }
+    }
+
+    const auto drawDirectly = [&]()
+    {
+        for(const auto& [slot, world] : culledSlots)
+        {
+            DrawSelectionMask(commandList, slots, slot, cameraConstantsAddress, true, depthOnly);
+        }
+    };
+
+    if(mode == GeometryCullingMode::Automatic && culledSlots.size() < m_occlusionMinimumDraws)
+    {
+        drawDirectly();
+        return;
+    }
+
+    // Stage 2: the draws, as DrawSelectionMask splits them: one for the whole mesh, or one per submesh where any of its
+    // materials is masked or two-sided.
+    m_overlayDepthDraws.clear();
+
+    for(const auto& [slot, world] : culledSlots)
+    {
+        const Mesh* mesh = slots.GetMesh(slot);
+        const auto& submeshes = mesh->GetMetadata().submeshes;
+        const PresentationTransform presentation = slots.GetPresentationTransform(slot);
+        ObjectConstants objectConstants{};
+        objectConstants.model = presentation.currentModel;
+        objectConstants.previousModel = presentation.previousModel;
+        objectConstants.normalMatrix = objectConstants.model.Inverse().Transpose();
+
+        OverlayDepthDraw draw{};
+        draw.slot = static_cast<std::uint32_t>(slot);
+        draw.world = world;
+        draw.mesh = mesh;
+        draw.mirrored = HasMirroredWinding(objectConstants.model);
+        draw.objectConstants = m_uploadBuffer.Allocate(&objectConstants, sizeof(ObjectConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(draw.objectConstants == 0)
+        {
+            Log::Error("Failed to allocate overlay depth object constants.");
+            continue;
+        }
+
+        bool anyVariant = false;
+
+        for(std::size_t submesh = 0; submesh < submeshes.size() && !anyVariant; ++submesh)
+        {
+            unsigned int materialIndex = 0u;
+            anyVariant = SelectionMaskVariant(slots, slot, submesh, materialIndex) != 0u;
+        }
+
+        // A single range covers the whole published index count (procedural geometry may change it per frame).
+        const bool perSubmesh = anyVariant && submeshes.size() > 1;
+        const std::size_t drawCount = perSubmesh ? submeshes.size() : 1;
+
+        for(std::size_t submesh = 0; submesh < drawCount; ++submesh)
+        {
+            unsigned int materialIndex = 0u;
+            draw.variant = anyVariant ? SelectionMaskVariant(slots, slot, submesh, materialIndex) : 0u;
+            draw.materialConstants[0] = CurrentMaterialBuffer().GetDescriptorIndex();
+            draw.materialConstants[1] = materialIndex;
+            draw.firstIndex = perSubmesh ? submeshes[submesh].firstIndex : 0u;
+            draw.indexCount = perSubmesh ? submeshes[submesh].indexCount : static_cast<unsigned int>(mesh->GetIndexCount());
+            m_overlayDepthDraws.push_back(draw);
+        }
+    }
+
+    if(m_overlayDepthDraws.empty())
+    {
+        return;
+    }
+
+    // Stage 3: one bucket per pipeline variant and winding, the unmasked ones first (they cover the most depth).
+    constexpr unsigned int variantOrder[SelectionMaskPass::VariantCount] = {0u, SelectionMaskPass::VariantTwoSided,
+        SelectionMaskPass::VariantMasked, SelectionMaskPass::VariantMasked | SelectionMaskPass::VariantTwoSided};
+    std::vector<GeometryCulling::Bucket> buckets;
+    m_overlayCandidates.clear();
+
+    for(const unsigned int variant : variantOrder)
+    {
+        const bool masked = (variant & SelectionMaskPass::VariantMasked) != 0u;
+
+        for(const bool mirrored : {false, true})
+        {
+            GeometryCulling::Bucket bucket{};
+            bucket.pipeline = &m_selectionMaskPass.DepthPrepassPipeline(variant, depthOnly);
+            bucket.mirrored = mirrored;
+            bucket.first = static_cast<std::uint32_t>(m_overlayCandidates.size());
+            bucket.layout = masked ? GeometryCulling::CommandLayout::DepthMasked : GeometryCulling::CommandLayout::Depth;
+
+            for(const OverlayDepthDraw& draw : m_overlayDepthDraws)
+            {
+                if(draw.variant != variant || draw.mirrored != mirrored)
+                {
+                    continue;
+                }
+
+                D3D12_DRAW_INDEXED_ARGUMENTS arguments{};
+                arguments.IndexCountPerInstance = draw.indexCount;
+                arguments.InstanceCount = 1;
+                arguments.StartIndexLocation = draw.firstIndex;
+
+                GeometryCulling::Candidate candidate{};
+                GeometryCulling::SetDepthCommand(candidate, draw.mesh->GetVertexBufferView(),
+                    draw.mesh->GetIndexBufferView(), draw.objectConstants, masked ? draw.materialConstants : nullptr,
+                    arguments);
+                candidate.slot = draw.slot;
+                // Bounds that are missing or not finite: always drawn, never tested.
+                candidate.flags = draw.world.valid ? 0u : GeometryCulling::FlagAlwaysVisible;
+                std::copy(std::begin(draw.world.min), std::end(draw.world.min), candidate.boundsMin);
+                std::copy(std::begin(draw.world.max), std::end(draw.world.max), candidate.boundsMax);
+                m_overlayCandidates.push_back(candidate);
+            }
+
+            bucket.count = static_cast<std::uint32_t>(m_overlayCandidates.size()) - bucket.first;
+
+            if(bucket.count != 0)
+            {
+                buckets.push_back(bucket);
+            }
+        }
+    }
+
+    // Stage 4: both culled passes.
+    GeometryCulling::FrameInput input{};
+    input.candidates = &m_overlayCandidates;
+    input.buckets = &buckets;
+    input.viewProjection = viewProjection;
+    input.cameraConstants = cameraConstantsAddress;
+    input.cameraRootParameter = 0;
+    input.slotCount = static_cast<std::uint32_t>(slots.Count());
+    input.frameSlot = m_frameSlot;
+    input.frameSerial = m_gpuProfilerFrameSerial;
+
+    if(!m_overlayCulling.Record(commandList, m_graphicsDevice.GetDevice(), m_uploadBuffer, m_resourceDescriptorHeap,
+        m_overlayDepth, input))
+    {
+        drawDirectly();
     }
 }
 
@@ -8164,7 +8355,11 @@ bool Renderer::IsLightingModeReady(RendererLightingMode mode) const
     // targets, not the ReSTIR DI primary's pipelines, which it never records.
     if(mode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
     {
-        return m_pathTraceReferencePass.IsInitialized() && m_restirPtPass.IsInitialized();
+        // Side fix 3 (2026-12-07): and the RTXDI direct pass's non-extraction pipeline. After Reference initialized the path
+        // tracer and the configuration preparation adopted ReSTIR PT's pipelines, this was true without it, so the activation
+        // skipped CreateLightingModeResources and a denoiser-off frame (no extraction pipeline) could not record.
+        return m_pathTraceReferencePass.IsInitialized() && m_restirPtPass.IsInitialized() &&
+            m_pathTraceReferencePass.IsReSTIRDISplitReady();
     }
 
     return m_pathTraceReferencePass.IsPrimaryReady(GetLightingModePrimary(mode));
@@ -11360,8 +11555,8 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // Stage 2: depth of every mesh object in view with the unjittered camera (the mask target takes the pipeline's
-    // colour writes and is cleared afterwards). Objects wholly outside the view are skipped with the geometry pass's
-    // frustum test (SlotInView); they cover no pixel, so the depth is unchanged.
+    // colour writes and is cleared afterwards). Objects wholly outside the view (SlotInView) or behind nearer depth
+    // (RecordOverlayDepthDraws) are skipped; they show in no pixel, so the depth is unchanged.
     // Depth only (packaged frames, haze depth step 1): no colour target is bound, so the pass writes depth alone; used only
     // when every pipeline the slots may need has its depth-only twin.
     const bool depthOnlyDraws = depthOnly && m_selectionMaskPass.HasDepthOnly();
@@ -11373,16 +11568,7 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     commandList->OMSetRenderTargets(depthOnlyDraws ? 0u : 1u, depthOnlyDraws ? nullptr : &maskRTV, FALSE, &depthDSV);
 
     const RenderSlotView slots(scene);
-
-    for(std::size_t slot = 0; slot < slots.Count(); ++slot)
-    {
-        SlotWorldBounds world{};
-
-        if(SlotInView(slots, slot, unjitteredViewProjection, world))
-        {
-            DrawSelectionMask(commandList, slots, slot, unjitteredCameraConstantsAddress, true, depthOnlyDraws);
-        }
-    }
+    RecordOverlayDepthDraws(commandList, slots, unjitteredCameraConstantsAddress, unjitteredViewProjection, depthOnlyDraws);
 
     // Stage 3: the selected objects into the mask, depth-tested (LESS_EQUAL, read-only) as the geometry pass's mask.
     // Packaged frames have no selection: the cleared mask is all the tone map needs.
@@ -12322,6 +12508,25 @@ bool Renderer::RecordPathTraceReference(
             // Hybrid: the RTXDI direct pass (non-PSR: ReSTIR PT frames replace primaries only in RR's guides), then the
             // kernels, which read its direct radiance. Without it the frame records nothing (the kernels would read stale
             // direct light).
+            // Side fix 3: a denoiser change inside Path Tracing (no activation) can reach a non-extraction frame before the
+            // direct pass's own pipeline exists: create it here (its libraries are prepared with the mode; creation only).
+            if(hybridDirect && !extract && !m_pathTraceReferencePass.IsReSTIRDISplitReady())
+            {
+                std::string directFailure;
+
+                if(!m_pathTraceReferencePass.EnsurePrimaryPipeline(m_graphicsDevice, m_shaderLibrary,
+                    PathTracePrimary::RasterReSTIRDI, directFailure))
+                {
+                    static bool loggedDirectFailure = false;
+
+                    if(!loggedDirectFailure)
+                    {
+                        loggedDirectFailure = true;
+                        Log::Warning("ReSTIR PT hybrid: the RTXDI direct pass is unavailable: " + directFailure);
+                    }
+                }
+            }
+
             if(hybridDirect)
             {
                 m_pathTraceReferencePass.ExecuteReSTIRDISplit(m_commandContext.GetRayTracingCommandList(),
@@ -19084,6 +19289,8 @@ void Renderer::Shutdown()
 
     m_geometryCulling.Shutdown();
     m_geometryCullingAttempted = false;
+    m_overlayCulling.Shutdown();
+    m_overlayCullingAttempted = false;
     m_toneMapPass.Shutdown();
     m_editorColliderPass.Shutdown();
     m_editorGridPass.Shutdown();

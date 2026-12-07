@@ -200,14 +200,20 @@ bool SelectionMaskPass::HasVariant(unsigned int variant) const noexcept
 void SelectionMaskPass::BindVariant(ID3D12GraphicsCommandList* commandList, unsigned int variant, bool depthPrepass,
     bool mirroredWinding, bool depthOnly) const
 {
-    if(depthOnly && m_variantDepthOnlyPipelines[variant].IsInitialized())
+    (depthPrepass ? DepthPrepassPipeline(variant, depthOnly) : m_variantPipelines[variant]).Bind(commandList,
+        mirroredWinding);
+}
+
+const Pipeline& SelectionMaskPass::DepthPrepassPipeline(unsigned int variant, bool depthOnly) const noexcept
+{
+    const Pipeline& depthOnlyPipeline = variant == 0u ? m_depthOnlyPipeline : m_variantDepthOnlyPipelines[variant];
+
+    if(depthOnly && depthOnlyPipeline.IsInitialized())
     {
-        m_variantDepthOnlyPipelines[variant].Bind(commandList, mirroredWinding);
-        return;
+        return depthOnlyPipeline;
     }
 
-    (depthPrepass ? m_variantDepthPrepassPipelines[variant] : m_variantPipelines[variant]).Bind(commandList,
-        mirroredWinding);
+    return variant == 0u ? m_depthPrepassPipeline : m_variantDepthPrepassPipelines[variant];
 }
 
 bool SelectionMaskPass::HasDepthOnly() const noexcept
@@ -236,8 +242,7 @@ void SelectionMaskPass::Bind(ID3D12GraphicsCommandList* commandList, bool mirror
 
 void SelectionMaskPass::BindDepthPrepass(ID3D12GraphicsCommandList* commandList, bool mirroredWinding, bool depthOnly) const
 {
-    (depthOnly && m_depthOnlyPipeline.IsInitialized() ? m_depthOnlyPipeline : m_depthPrepassPipeline).Bind(commandList,
-        mirroredWinding);
+    DepthPrepassPipeline(0u, depthOnly).Bind(commandList, mirroredWinding);
 }
 
 void SelectionMaskPass::Shutdown()

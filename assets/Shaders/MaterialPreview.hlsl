@@ -41,14 +41,16 @@ struct PreviewMaterialConstants
     uint normalTextureIndex;
 
     uint armTextureIndex;
-    uint preferARM;
+    // Subsurface (P-13): the subsurface colour texture (0xFFFFFFFF for none). preferARM is bit 31 of surfaceDetailMode.
+    uint subsurfaceTextureIndex;
     uint aoTextureIndex;
     uint surfaceDetailMode;
 
     uint heightTextureIndex;
     float heightScale;
     float heightBias;
-    // Subsurface (P-13): the reflected subsurface albedo added to the textured base colour, 10-bit unorm per channel.
+    // Subsurface (P-13): the reflected subsurface albedo, 10-bit unorm per channel (bits 0-29); bit 30: the base colour
+    // texture tints the subsurface colour; bit 31: the material has subsurface.
     uint subsurfaceReflection;
 
     uint opacityTextureIndex;
@@ -82,9 +84,10 @@ GPUMaterial PreviewMaterial()
     material.metallicTextureIndex = previewMaterialConstants.metallicTextureIndex;
     material.normalTextureIndex = previewMaterialConstants.normalTextureIndex;
     material.armTextureIndex = previewMaterialConstants.armTextureIndex;
-    material.preferARM = previewMaterialConstants.preferARM;
+    material.preferARM = previewMaterialConstants.surfaceDetailMode >> 31;
     material.aoTextureIndex = previewMaterialConstants.aoTextureIndex;
-    material.surfaceDetailMode = previewMaterialConstants.surfaceDetailMode;
+    material.surfaceDetailMode = previewMaterialConstants.surfaceDetailMode & 0x7FFFFFFFu;
+    material.subsurfaceTextureIndex = previewMaterialConstants.subsurfaceTextureIndex;
     material.heightTextureIndex = previewMaterialConstants.heightTextureIndex;
     material.heightScale = previewMaterialConstants.heightScale;
     material.heightBias = previewMaterialConstants.heightBias;
@@ -207,17 +210,34 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
     float metallic = saturate(previewMaterial.metallic);
     float ao = 1.0f;
 
+    float3 baseTexel = 1.0f.xxx;
+
     if(previewMaterial.textureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.textureIndex];
-        baseColor *= SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+        baseTexel = SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+        baseColor *= baseTexel;
     }
 
-    // Subsurface (P-13): the front colour (the reflected part only; thumbnails show no transmission).
-    if(previewMaterialConstants.subsurfaceReflection != 0u)
+    // Subsurface (P-13): the front colour (the reflected part only; thumbnails show no transmission), as
+    // MaterialSubsurfaceFrontColor: baseColor already holds (1 - w) base colour x base texel.
+    if((previewMaterialConstants.subsurfaceReflection & 0x80000000u) != 0u)
     {
         const uint packed = previewMaterialConstants.subsurfaceReflection;
-        baseColor += float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0f;
+        float3 subsurfaceTexel = 1.0f.xxx;
+
+        if(previewMaterial.subsurfaceTextureIndex != 0xFFFFFFFFu)
+        {
+            Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.subsurfaceTextureIndex];
+            subsurfaceTexel = SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+        }
+
+        if((packed & 0x40000000u) != 0u)
+        {
+            subsurfaceTexel *= baseTexel;
+        }
+
+        baseColor += float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0f * subsurfaceTexel;
     }
 
     bool useARM = previewMaterial.armTextureIndex != 0xFFFFFFFFu && previewMaterial.preferARM != 0u;

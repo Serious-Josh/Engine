@@ -700,13 +700,15 @@ float3 ForwardDiffuseHistory(VSOutput input, float3 position, float3 incoming)
     float4 previous = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float3 excess = float3(0.0f, 0.0f, 0.0f);
 
-    if(input.previousClipPosition.w > 1.0e-4f && all(isfinite(incoming)))
+    const float4 previousClipPosition = GetMotionInputs(input).previousClipPosition;
+
+    if(previousClipPosition.w > 1.0e-4f && all(isfinite(incoming)))
     {
         Texture2D<float4> previousColor = ResourceDescriptorHeap[forwardDiffusePreviousColorIndex];
         Texture2D<float4> previousPosition = ResourceDescriptorHeap[forwardDiffusePreviousPositionIndex];
         Texture2D<float4> previousExcess = ResourceDescriptorHeap[forwardDiffusePreviousExcessIndex];
         float3 excessSum = float3(0.0f, 0.0f, 0.0f);
-        const float2 previousUV = input.previousClipPosition.xy / input.previousClipPosition.w * float2(0.5f, -0.5f) + 0.5f;
+        const float2 previousUV = previousClipPosition.xy / previousClipPosition.w * float2(0.5f, -0.5f) + 0.5f;
         const float2 texel = previousUV * float2(forwardRenderSize) - 0.5f;
         const int2 base = int2(floor(texel));
         const float2 fraction = texel - float2(base);
@@ -1158,7 +1160,8 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
 
     emission = max(emission, 0.0f) * forwardEmissionScale;
     const uint mode = material.opacityFlags & GPU_MATERIAL_OPACITY_MODE_MASK;
-    const float3 toCamera = forwardCameraPosition - input.worldPosition;
+    const float3 worldPosition = GetWorldPosition(input);
+    const float3 toCamera = forwardCameraPosition - worldPosition;
     const float distance = length(toCamera);
     float3 radiance;
     float3 transmittance;
@@ -1177,7 +1180,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         // The surface: ResolveGBuffer's base colour, ARM / roughness / metallic and normal map at the flat UV.
         Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[textureIndex];
         ForwardSurface surface;
-        surface.position = input.worldPosition;
+        surface.position = worldPosition;
         surface.viewDirection = distance > 0.0f ? toCamera / distance : float3(0.0f, 0.0f, 1.0f);
         float3 baseTexel = SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
 
@@ -1790,8 +1793,9 @@ void CSForwardColorDownsample(uint3 dispatchThread : SV_DispatchThreadID)
 bool ForwardMotion(VSOutput input, out float2 motion)
 {
     motion = float2(0.0f, 0.0f);
-    const float4 current = input.currentClipPosition;
-    const float4 previous = input.previousClipPosition;
+    const MotionInputs motionInputs = GetMotionInputs(input);
+    const float4 current = motionInputs.currentClipPosition;
+    const float4 previous = motionInputs.previousClipPosition;
 
     if(!all(isfinite(current)) || !all(isfinite(previous)) || abs(current.w) <= 1.0e-6f || abs(previous.w) <= 1.0e-6f)
     {

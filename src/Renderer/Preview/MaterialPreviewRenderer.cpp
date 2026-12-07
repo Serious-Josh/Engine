@@ -49,15 +49,18 @@ namespace
         unsigned int normalTextureIndex;
 
         unsigned int armTextureIndex;
-        unsigned int preferARM;
+        // Subsurface (P-13): the subsurface colour texture (UINT_MAX for none). Its DWORD was preferARM, which now rides in
+        // surfaceDetailMode's top bit (the constants are at the 64-DWORD root signature limit).
+        unsigned int subsurfaceTextureIndex;
         unsigned int aoTextureIndex;
+        // The surface detail mode; bit 31: preferARM.
         unsigned int surfaceDetailMode;
 
         unsigned int heightTextureIndex;
         float heightScale;
         float heightBias;
-        // Subsurface (P-13): the reflected subsurface albedo added to the textured base colour (10-bit unorm per
-        // channel; 0 without subsurface or when the base colour texture tints it, which baseColor then carries).
+        // Subsurface (P-13): the reflected subsurface albedo (10-bit unorm per channel, bits 0-29), bit 30 the base colour
+        // texture tints the subsurface colour, bit 31 the material has subsurface (0 without).
         unsigned int subsurfaceReflection;
 
         unsigned int opacityTextureIndex;
@@ -96,9 +99,9 @@ namespace
         constants.metallicTextureIndex = material.metallicTextureIndex;
         constants.normalTextureIndex = material.normalTextureIndex;
         constants.armTextureIndex = material.armTextureIndex;
-        constants.preferARM = material.preferARM;
+        constants.subsurfaceTextureIndex = material.subsurfaceTextureIndex;
         constants.aoTextureIndex = material.aoTextureIndex;
-        constants.surfaceDetailMode = material.surfaceDetailMode;
+        constants.surfaceDetailMode = (material.surfaceDetailMode & 0x7FFFFFFFu) | (material.preferARM != 0u ? 0x80000000u : 0u);
         constants.heightTextureIndex = material.heightTextureIndex;
         constants.heightScale = material.heightScale;
         constants.heightBias = material.heightBias;
@@ -122,20 +125,19 @@ namespace
         constants.emissionTextureIndex = material.emissionTextureIndex;
         std::copy(std::begin(material.uvTransform), std::end(material.uvTransform), constants.uvTransform);
 
-        // Subsurface (P-13): thumbnails show the front (reflected) diffuse colour, (1 - w) base colour plus the reflected
-        // subsurface albedo, without the subsurface colour texture (the constants have no room for its index). Tinted by
-        // the base colour texture, the whole colour scales with that texture; otherwise the subsurface part is added.
+        // Subsurface (P-13): thumbnails show the front (reflected) diffuse colour, MaterialSubsurfaceFrontColor:
+        // (1 - w) base colour x base texture plus the reflected subsurface albedo x the subsurface colour texture (also x
+        // the base texture when the material tints by it). baseColor carries (1 - w) base colour; the shader adds the rest.
         if((material.lobeFlags & GpuMaterialLobeFlags::Subsurface) != 0u)
         {
             const bool tinted = (material.lobeFlags & GpuMaterialLobeFlags::SubsurfaceTint) != 0u;
-            unsigned int packed = 0u;
+            unsigned int packed = 0x80000000u | (tinted ? 0x40000000u : 0u);
 
             for(size_t component = 0; component < 3; ++component)
             {
                 const float reflection = std::clamp(material.subsurfaceReflection[component], 0.0f, 1.0f);
-                constants.baseColor[component] = (1.0f - material.subsurfaceWeight) * material.baseColor[component] +
-                    (tinted ? reflection : 0.0f);
-                packed |= (tinted ? 0u : static_cast<unsigned int>(std::lround(reflection * 1023.0f))) << (10 * component);
+                constants.baseColor[component] = (1.0f - material.subsurfaceWeight) * material.baseColor[component];
+                packed |= static_cast<unsigned int>(std::lround(reflection * 1023.0f)) << (10 * component);
             }
 
             constants.subsurfaceReflection = packed;
@@ -175,16 +177,17 @@ namespace
 
         for(size_t slot = 0; slot < request.textures.size(); ++slot)
         {
-            // Opaque materials have no opacity texture and most have no emission texture: leaving those empty slots out
-            // keeps their saved fingerprints.
-            if((slot == CookedSurface::OpacityTextureSlot || slot == CookedSurface::EmissionTextureSlot) &&
-                !request.textures[slot])
+            // Opaque materials have no opacity texture and most have no emission or subsurface texture: leaving those empty
+            // slots out keeps their saved fingerprints.
+            if((slot == CookedSurface::OpacityTextureSlot || slot == CookedSurface::EmissionTextureSlot ||
+                slot == CookedSurface::SubsurfaceTextureSlot) && !request.textures[slot])
             {
                 continue;
             }
 
             nlohmann::json texture{{"slot", slot}, {"reference", request.textures[slot]},
-                {"interpretation", slot == 0 || slot == CookedSurface::EmissionTextureSlot ? "srgb" : slot == 1 ? "normal" :
+                {"interpretation", slot == 0 || slot == CookedSurface::EmissionTextureSlot ||
+                    slot == CookedSurface::SubsurfaceTextureSlot ? "srgb" : slot == 1 ? "normal" :
                     slot == CookedSurface::OpacityTextureSlot ? "opacity" : "linear"}};
             const auto textureID = request.textures[slot] ? AssetID::ParseReference(*request.textures[slot]) : std::nullopt;
             const auto resolved = textureID ? ProjectAssetResolver::Resolve(paths, registry, *textureID) : AssetResolution{};
@@ -643,7 +646,7 @@ bool MaterialPreviewRenderer::RecordJob(
     GPUMaterial material,
     float yaw,
     float pitch,
-    const std::array<Texture*, 9>& textures,
+    const std::array<Texture*, 10>& textures,
     RenderTarget& displayColor)
 {
     // Preserve the material sphere's exact camera and rotation-only model.
@@ -665,14 +668,15 @@ bool MaterialPreviewRenderer::RecordJob(
 }
 
 bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context, GPUMaterial material,
-    const std::array<Texture*, 9>& textures, RenderTarget& displayColor,
+    const std::array<Texture*, 10>& textures, RenderTarget& displayColor,
     const PreviewGeometry& geometry, const PreviewFraming& framing)
 {
     ID3D12GraphicsCommandList* commandList = context.commandList;
     unsigned int* slots[] = {&material.textureIndex, &material.normalTextureIndex,
         &material.roughnessTextureIndex, &material.metallicTextureIndex, &material.armTextureIndex,
         &material.aoTextureIndex, &material.heightTextureIndex, &material.opacityTextureIndex,
-        &material.emissionTextureIndex};
+        &material.emissionTextureIndex, &material.subsurfaceTextureIndex};
+    static_assert(std::size(slots) == std::tuple_size_v<std::remove_cvref_t<decltype(textures)>>);
 
     for(size_t index = 0; index < textures.size(); ++index)
     {
@@ -937,7 +941,7 @@ bool MaterialPreviewRenderer::PrepareSavedThumbnail(
         MaterialPreviewRequest request{root, id.ToReference(), m_thumbnail.revision + 1, material.GetGPUData(), 0.0f, 0.0f};
         request.textures = {saved.baseColorTexture, saved.normalTexture, saved.roughnessTexture,
             saved.metallicTexture, saved.armTexture, saved.aoTexture, saved.heightTexture,
-            MaterialOpacityTexture(saved), saved.emissionTexture};
+            MaterialOpacityTexture(saved), saved.emissionTexture, saved.subsurfaceTexture};
         const auto fingerprint = ThumbnailFingerprint(paths, registry, request, m_thumbnailValidation);
 
         if(m_thumbnailValidation.Digest(resolved.resolvedPath) != snapshot.digest)
@@ -1632,7 +1636,7 @@ void MaterialPreviewRenderer::PrepareTextures(
         preparation == TexturePreparation::Unchanged;
 }
 
-bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 9>& preparing)
+bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 10>& preparing)
 {
     auto victim = m_textureCache.end();
 

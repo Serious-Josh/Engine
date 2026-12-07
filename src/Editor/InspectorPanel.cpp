@@ -174,7 +174,7 @@ const std::optional<MaterialPreviewRequest>& InspectorPanel::GetPreviewRequest()
         m_previewRequest->textures = {m_material->baseColorTexture, m_material->normalTexture,
             m_material->roughnessTexture, m_material->metallicTexture, m_material->armTexture,
             m_material->aoTexture, m_material->heightTexture, MaterialOpacityTexture(*m_material),
-            m_material->emissionTexture};
+            m_material->emissionTexture, m_material->subsurfaceTexture};
         m_previewRequest->dependencyRevision = m_previewTextureRefresh;
         m_previewOrientationDirty = false;
     }

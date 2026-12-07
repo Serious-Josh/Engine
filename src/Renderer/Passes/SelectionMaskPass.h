@@ -28,6 +28,8 @@ class SelectionMaskPass
     bool HasVariant(unsigned int variant) const noexcept;
     void BindVariant(ID3D12GraphicsCommandList* commandList, unsigned int variant, bool depthPrepass,
         bool mirroredWinding, bool depthOnly = false) const;
+    // The pipeline BindDepthPrepass (variant 0) and BindVariant (with depthPrepass) bind.
+    const Pipeline& DepthPrepassPipeline(unsigned int variant, bool depthOnly) const noexcept;
     // Whether the depth-only prepass can draw every slot (the base pipeline and every built variant's twin exist).
     bool HasDepthOnly() const noexcept;
     void Shutdown();

@@ -17,7 +17,7 @@ foreach(license IN ITEMS
     "@assimp_SOURCE_DIR@/LICENSE" "@directxtex_SOURCE_DIR@/LICENSE"
     "@nlohmann_json_SOURCE_DIR@/LICENSE.MIT" "@box3d_SOURCE_DIR@/LICENSE"
     "@ufbx_SOURCE_DIR@/LICENSE" "@assimp_SOURCE_DIR@/contrib/earcut-hpp/LICENSE"
-    "@zstd_SOURCE_DIR@/LICENSE")
+    "@zstd_SOURCE_DIR@/LICENSE" "@meshoptimizer_SOURCE_DIR@/LICENSE.md")
     file(READ "${license}" text)
     get_filename_component(component "${license}" DIRECTORY)
     get_filename_component(component "${component}" NAME)

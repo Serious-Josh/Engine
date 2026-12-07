@@ -8,6 +8,7 @@
 #include <assimp/scene.h>
 #include <assimp/material.h>
 
+#include <meshoptimizer.h>
 #include <ufbx.h>
 // Assimp's own polygon triangulator (mapbox earcut, ISC), from Assimp's source tree; the ufbx path splits polygons with it
 // exactly as Assimp's TriangulateProcess does.
@@ -181,8 +182,38 @@ namespace
         }
     }
 
-    // Shared by both parsers once a part's vertices and triangles exist: rejects degenerate triangles, generates tangents
-    // and computes bounds. `indices` are already in output winding.
+    // Reorders a part's triangles for the GPU's vertex cache, then its vertices by first use. The triangles themselves (their
+    // vertices' values and winding) do not change.
+    void OptimizeVertexOrder(ImportedMesh& mesh)
+    {
+        const size_t vertexCount = mesh.vertices.size();
+        meshopt_optimizeVertexCache(mesh.indices.data(), mesh.indices.data(), mesh.indices.size(), vertexCount);
+
+        std::vector<unsigned int> remap(vertexCount);
+        size_t usedVertexCount = meshopt_optimizeVertexFetchRemap(remap.data(), mesh.indices.data(), mesh.indices.size(),
+            vertexCount);
+
+        // Vertices no triangle uses stay, at the end: the bounds include them.
+        for (unsigned int& destination : remap)
+        {
+            if (destination == ~0u)
+            {
+                destination = static_cast<unsigned int>(usedVertexCount++);
+            }
+        }
+
+        meshopt_remapIndexBuffer(mesh.indices.data(), mesh.indices.data(), mesh.indices.size(), remap.data());
+        meshopt_remapVertexBuffer(mesh.vertices.data(), mesh.vertices.data(), vertexCount, sizeof(Vertex), remap.data());
+
+        if (!mesh.vertexColors.empty())
+        {
+            meshopt_remapVertexBuffer(mesh.vertexColors.data(), mesh.vertexColors.data(), vertexCount,
+                sizeof(std::uint32_t), remap.data());
+        }
+    }
+
+    // Shared by both parsers once a part's vertices and triangles exist: rejects degenerate triangles, generates tangents,
+    // orders the geometry for the GPU and computes bounds. `indices` are already in output winding.
     void FinishMesh(ImportedMesh& result)
     {
         for (size_t triangle = 0; triangle < result.indices.size() / 3; ++triangle)
@@ -226,6 +257,7 @@ namespace
                 "Tangent generation produced a nonfinite tangent.");
         }
 
+        OptimizeVertexOrder(result);
         CalculateBounds(result);
     }
 

@@ -32,6 +32,8 @@ class UploadBuffer;
 //
 // The indirect command sets, in this order: vertex buffer (slot 0), index buffer, the 11 material root constants (root
 // parameter 0), object constants (root CBV 2), and the indexed draw. Camera constants (root CBV 1) are set per bucket.
+//
+// The overlay depth prepass has its own instance, with the selection mask pipelines' commands (CommandLayout).
 class GeometryCulling
 {
     public:
@@ -51,6 +53,26 @@ class GeometryCulling
         D3D12_DRAW_INDEXED_ARGUMENTS draw{};
     };
 
+    // What a bucket's commands set (Command, or DepthCommand in the same CommandStride bytes).
+    enum class CommandLayout : std::uint8_t
+    {
+        // Command: the G-buffer pipelines.
+        Geometry,
+        // DepthCommand: the selection mask pipelines, root CBV 1 for the object.
+        Depth,
+        // The same with the masked pipelines' two material constants (root parameter 2) before the draw.
+        DepthMasked
+    };
+
+    // The draw's arguments follow the object constants (Depth) or the material constants (DepthMasked).
+    struct DepthCommand
+    {
+        D3D12_VERTEX_BUFFER_VIEW vertexBuffer{};
+        D3D12_INDEX_BUFFER_VIEW indexBuffer{};
+        std::uint32_t objectConstants[2] = {};
+        std::uint32_t arguments[16] = {};
+    };
+
     struct Candidate
     {
         Command command;
@@ -67,6 +89,7 @@ class GeometryCulling
     static constexpr std::uint32_t CommandStride = 104;
     static constexpr std::uint32_t CandidateStride = 160;
     static_assert(sizeof(Command) == CommandStride, "GeometryCulling.hlsl CommandDwords");
+    static_assert(sizeof(DepthCommand) == CommandStride, "a DepthCommand fills a candidate's Command");
     static_assert(sizeof(Candidate) == CandidateStride, "GeometryCulling.hlsl CandidateStride");
     static_assert(offsetof(Candidate, slot) == 104 && offsetof(Candidate, boundsMin) == 120 &&
         offsetof(Candidate, boundsMax) == 136, "GeometryCulling.hlsl offsets");
@@ -77,6 +100,7 @@ class GeometryCulling
         bool mirrored = false;
         std::uint32_t first = 0;
         std::uint32_t count = 0;
+        CommandLayout layout = CommandLayout::Geometry;
     };
 
     // Counters of a recorded frame, read back when its frame slot comes round again (two frames later).
@@ -98,6 +122,7 @@ class GeometryCulling
         // The rasterization view-projection the depth buffer is drawn with.
         Matrix4 viewProjection;
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstants = 0;
+        std::uint32_t cameraRootParameter = 1;
         // One past the largest slot index of any candidate.
         std::uint32_t slotCount = 0;
         unsigned int frameSlot = 0;
@@ -108,6 +133,11 @@ class GeometryCulling
     GeometryCulling() = default;
     GeometryCulling(const GeometryCulling&) = delete;
     GeometryCulling& operator=(const GeometryCulling&) = delete;
+
+    // Fills a candidate's command for a Depth bucket, or with materialConstants (two values) for a DepthMasked one.
+    static void SetDepthCommand(Candidate& candidate, const D3D12_VERTEX_BUFFER_VIEW& vertexBuffer,
+        const D3D12_INDEX_BUFFER_VIEW& indexBuffer, D3D12_GPU_VIRTUAL_ADDRESS objectConstants,
+        const std::uint32_t* materialConstants, const D3D12_DRAW_INDEXED_ARGUMENTS& draw);
 
     // Creates the compute pipelines; buffers are created on first use. False keeps the CPU draw path.
     bool Initialize(ID3D12Device* device, ShaderLibrary& shaders, DescriptorHeap& resourceHeap);
@@ -156,6 +186,7 @@ class GeometryCulling
 
     struct SignatureEntry
     {
+        CommandLayout layout = CommandLayout::Geometry;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
         Microsoft::WRL::ComPtr<ID3D12CommandSignature> signature;
         std::uint64_t lastUsedSerial = 0;
@@ -163,7 +194,7 @@ class GeometryCulling
 
     bool EnsureCapacity(ID3D12Device* device, DescriptorHeap& resourceHeap, std::uint32_t candidates,
         std::uint32_t slots, std::uint32_t width, std::uint32_t height, std::uint64_t frameSerial);
-    ID3D12CommandSignature* SignatureFor(ID3D12Device* device, ID3D12RootSignature* rootSignature,
+    ID3D12CommandSignature* SignatureFor(ID3D12Device* device, ID3D12RootSignature* rootSignature, CommandLayout layout,
         std::uint64_t frameSerial);
     static void UavBarrier(ID3D12GraphicsCommandList* commandList, ID3D12Resource* resource);
 

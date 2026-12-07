@@ -283,12 +283,33 @@ bool GeometryCulling::EnsureCapacity(ID3D12Device* device, DescriptorHeap& resou
     return true;
 }
 
+void GeometryCulling::SetDepthCommand(Candidate& candidate, const D3D12_VERTEX_BUFFER_VIEW& vertexBuffer,
+    const D3D12_INDEX_BUFFER_VIEW& indexBuffer, D3D12_GPU_VIRTUAL_ADDRESS objectConstants,
+    const std::uint32_t* materialConstants, const D3D12_DRAW_INDEXED_ARGUMENTS& draw)
+{
+    DepthCommand command{};
+    command.vertexBuffer = vertexBuffer;
+    command.indexBuffer = indexBuffer;
+    command.objectConstants[0] = static_cast<std::uint32_t>(objectConstants);
+    command.objectConstants[1] = static_cast<std::uint32_t>(objectConstants >> 32);
+    std::uint32_t* arguments = command.arguments;
+
+    if(materialConstants)
+    {
+        *arguments++ = materialConstants[0];
+        *arguments++ = materialConstants[1];
+    }
+
+    std::memcpy(arguments, &draw, sizeof(draw));
+    std::memcpy(&candidate.command, &command, sizeof(command));
+}
+
 ID3D12CommandSignature* GeometryCulling::SignatureFor(ID3D12Device* device, ID3D12RootSignature* rootSignature,
-    std::uint64_t frameSerial)
+    CommandLayout layout, std::uint64_t frameSerial)
 {
     for(SignatureEntry& entry : m_signatures)
     {
-        if(entry.rootSignature.Get() == rootSignature)
+        if(entry.rootSignature.Get() == rootSignature && entry.layout == layout)
         {
             entry.lastUsedSerial = frameSerial;
             return entry.signature.Get();
@@ -306,20 +327,40 @@ ID3D12CommandSignature* GeometryCulling::SignatureFor(ID3D12Device* device, ID3D
     arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
     arguments[0].VertexBuffer.Slot = 0;
     arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
-    arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-    arguments[2].Constant.RootParameterIndex = 0;
-    arguments[2].Constant.DestOffsetIn32BitValues = 0;
-    arguments[2].Constant.Num32BitValuesToSet = MaterialRootConstants;
-    arguments[3].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
-    arguments[3].ConstantBufferView.RootParameterIndex = 2;
-    arguments[4].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    UINT argumentCount = 2;
+
+    if(layout == CommandLayout::Geometry)
+    {
+        arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        arguments[argumentCount].Constant.RootParameterIndex = 0;
+        arguments[argumentCount].Constant.DestOffsetIn32BitValues = 0;
+        arguments[argumentCount].Constant.Num32BitValuesToSet = MaterialRootConstants;
+        ++argumentCount;
+    }
+
+    arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+    arguments[argumentCount].ConstantBufferView.RootParameterIndex = layout == CommandLayout::Geometry ? 2 : 1;
+    ++argumentCount;
+
+    if(layout == CommandLayout::DepthMasked)
+    {
+        arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        arguments[argumentCount].Constant.RootParameterIndex = 2;
+        arguments[argumentCount].Constant.DestOffsetIn32BitValues = 0;
+        arguments[argumentCount].Constant.Num32BitValuesToSet = 2;
+        ++argumentCount;
+    }
+
+    arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    ++argumentCount;
 
     D3D12_COMMAND_SIGNATURE_DESC description{};
     description.ByteStride = CommandStride;
-    description.NumArgumentDescs = 5;
+    description.NumArgumentDescs = argumentCount;
     description.pArgumentDescs = arguments;
 
     SignatureEntry entry;
+    entry.layout = layout;
     entry.rootSignature = rootSignature;
     entry.lastUsedSerial = frameSerial;
 
@@ -360,7 +401,8 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
     for(std::size_t bucket = 0; bucket < buckets.size(); ++bucket)
     {
         if(!buckets[bucket].pipeline || !buckets[bucket].pipeline->IsInitialized() ||
-            !(signatures[bucket] = SignatureFor(device, buckets[bucket].pipeline->GetRootSignature(), input.frameSerial)))
+            !(signatures[bucket] = SignatureFor(device, buckets[bucket].pipeline->GetRootSignature(), buckets[bucket].layout,
+                input.frameSerial)))
         {
             return false;
         }
@@ -445,7 +487,7 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
         for(std::size_t bucket = 0; bucket < buckets.size(); ++bucket)
         {
             buckets[bucket].pipeline->Bind(commandList, buckets[bucket].mirrored);
-            commandList->SetGraphicsRootConstantBufferView(1, input.cameraConstants);
+            commandList->SetGraphicsRootConstantBufferView(input.cameraRootParameter, input.cameraConstants);
             commandList->ExecuteIndirect(signatures[bucket], buckets[bucket].count, m_commands.GetResource(),
                 (std::uint64_t(pass) * m_candidateCapacity + buckets[bucket].first) * CommandStride,
                 m_counts.GetResource(), (std::uint64_t(pass) * MaximumBuckets + bucket) * sizeof(std::uint32_t));

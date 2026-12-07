@@ -116,6 +116,7 @@ include(cmake/FMOD.cmake)
 include(cmake/SteamAudio.cmake)
 
 include(cmake/UFBX.cmake)
+include(cmake/Meshoptimizer.cmake)
 include(cmake/Zstd.cmake)
 
 include(cmake/Box3D.cmake)
@@ -1297,6 +1298,7 @@ target_link_libraries(EngineCore
 
         assimp
         ufbx
+        meshoptimizer
         zstd
         DirectXTex
         nlohmann_json

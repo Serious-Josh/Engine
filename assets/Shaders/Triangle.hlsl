@@ -21,16 +21,13 @@ struct VSOutput
     linear noperspective centroid float4 position : SV_POSITION;
     float3 worldNormal : NORMAL;
     float2 uv : TEXCOORD;
-    float4 currentClipPosition : TEXCOORD1;
-    float4 previousClipPosition : TEXCOORD2;
-    float2 viewDepths : TEXCOORD3;
-    float4 worldTangent : TEXCOORD4;
-    float3 worldPosition : TEXCOORD5;
-    // The mesh's own position, for the path tracer's lift scale (PathTracePrimaryRasterLiftScale): interpolated here and
-    // transformed in the pixel shader, it keeps the surface's precision on triangles kilometres long.
-    float3 objectPosition : TEXCOORD6;
+    float4 worldTangent : TEXCOORD1;
+    // The mesh's own position. The pixel shaders derive the world position and the motion inputs from it
+    // (GetWorldPosition, GetMotionInputs), which keeps the vertex output small; transformed per pixel, it also keeps the
+    // surface's precision on triangles kilometres long (PathTracePrimaryRasterLiftScale).
+    float3 objectPosition : TEXCOORD2;
     // The mesh's vertex colour as stored, white without one or where the material does not use it.
-    float4 vertexColor : TEXCOORD7;
+    float4 vertexColor : TEXCOORD3;
 };
 
 struct PSOutput
@@ -207,31 +204,7 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
             worldPosition
         );
 
-    output.worldPosition = worldPosition.xyz;
     output.objectPosition = input.position;
-    output.currentClipPosition =
-        mul(
-            unjitteredViewProjection,
-            worldPosition
-        );
-
-    float4 previousWorldPosition =
-        mul(
-            previousModel,
-            float4(input.position, 1.0f)
-        );
-
-    output.previousClipPosition =
-        mul(
-            previousViewProjection,
-            previousWorldPosition
-        );
-
-    output.viewDepths = float2(
-        mul(view, worldPosition).z,
-        mul(previousView, previousWorldPosition).z
-    );
-
     output.worldNormal = mul((float3x3)normalMatrix, input.normal);
     // Tangents are surface directions; only normals use the inverse transpose.
     float modelOrientation = determinant((float3x3)model) < 0.0f ? -1.0f : 1.0f;
@@ -255,6 +228,25 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
     }
 
     return output;
+}
+
+float3 GetWorldPosition(VSOutput input)
+{
+    return mul(model, float4(input.objectPosition, 1.0f)).xyz;
+}
+
+// The current and previous positions take the same steps through their matrices, so a still surface under a still camera
+// has exactly no motion.
+MotionInputs GetMotionInputs(VSOutput input)
+{
+    float4 worldPosition = mul(model, float4(input.objectPosition, 1.0f));
+    float4 previousWorldPosition = mul(previousModel, float4(input.objectPosition, 1.0f));
+
+    MotionInputs motionInputs;
+    motionInputs.currentClipPosition = mul(unjitteredViewProjection, worldPosition);
+    motionInputs.previousClipPosition = mul(previousViewProjection, previousWorldPosition);
+    motionInputs.viewDepths = float2(mul(view, worldPosition).z, mul(previousView, previousWorldPosition).z);
+    return motionInputs;
 }
 
 PathTracePrimaryCamera GetLiftCamera()
@@ -284,19 +276,17 @@ float GetReliefDepth(float3 worldPosition, float rasterizedDepth)
 
 // The motion inputs of the point worldOffset away from the rasterized one (the visible point of a relief). The offset
 // goes back to object space (the inverse of model's 3x3 is the transpose of normalMatrix's) and forward through the
-// previous frame's matrices, as the vertex shader takes the vertex itself. Every term is linear in the offset, so adding
-// to the interpolated values is exact. This is the one place a displaced point's motion is worked out.
+// previous frame's matrices, as GetMotionInputs takes the rasterized point itself. Every term is linear in the offset, so
+// adding to its values is exact. This is the one place a displaced point's motion is worked out.
 MotionInputs GetOffsetMotionInputs(VSOutput input, float3 worldOffset)
 {
     float3 objectOffset = mul(worldOffset, (float3x3)normalMatrix);
     float3 previousWorldOffset = mul((float3x3)previousModel, objectOffset);
 
-    MotionInputs motionInputs;
-    motionInputs.currentClipPosition = input.currentClipPosition +
-        mul(unjitteredViewProjection, float4(worldOffset, 0.0f));
-    motionInputs.previousClipPosition = input.previousClipPosition +
-        mul(previousViewProjection, float4(previousWorldOffset, 0.0f));
-    motionInputs.viewDepths = input.viewDepths + float2(
+    MotionInputs motionInputs = GetMotionInputs(input);
+    motionInputs.currentClipPosition += mul(unjitteredViewProjection, float4(worldOffset, 0.0f));
+    motionInputs.previousClipPosition += mul(previousViewProjection, float4(previousWorldOffset, 0.0f));
+    motionInputs.viewDepths += float2(
         mul(view, float4(worldOffset, 0.0f)).z,
         mul(previousView, float4(previousWorldOffset, 0.0f)).z);
     return motionInputs;
@@ -380,9 +370,11 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         input.worldTangent.w = -input.worldTangent.w;
     }
 
-    // Derivatives must precede divergent material-dependent control flow.
-    float3 positionDx = ddx(input.worldPosition);
-    float3 positionDy = ddy(input.worldPosition);
+    // Derivatives must precede divergent material-dependent control flow. The position's are taken in object space, where
+    // its rounding is smallest.
+    const float3 worldPosition = GetWorldPosition(input);
+    float3 positionDx = mul((float3x3)model, ddx(input.objectPosition));
+    float3 positionDy = mul((float3x3)model, ddy(input.objectPosition));
     float2 uvDx = ddx(input.uv);
     float2 uvDy = ddy(input.uv);
 
@@ -410,7 +402,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     {
         float3 worldViewDirection;
 
-        if(TryGetWorldViewDirection(input.worldPosition, worldViewDirection))
+        if(TryGetWorldViewDirection(worldPosition, worldViewDirection))
         {
             detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
                 input.worldNormal, input.worldTangent, worldViewDirection, 0.0f);
@@ -463,7 +455,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
 
     if(relief)
     {
-        depth = GetReliefDepth(input.worldPosition + reliefOffset, input.position.z);
+        depth = GetReliefDepth(worldPosition + reliefOffset, input.position.z);
     }
 
     Texture2D<float4> baseColorTexture =
@@ -634,29 +626,26 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     {
         // On every frame: the stored depth lies under the mesh, and every pass that traces from it reads this scale to
         // return to the mesh surface. The screen derivatives of the position span the triangle's own plane.
-        float3 surfacePosition = mul(model, float4(input.objectPosition, 1.0f)).xyz;
-
-        output.geometricNormal.xyz *= PathTracePrimaryReliefLiftScale(uint2(input.position.xy), depth, surfacePosition,
+        output.geometricNormal.xyz *= PathTracePrimaryReliefLiftScale(uint2(input.position.xy), depth, worldPosition,
             output.geometricNormal.xyz, cross(positionDx, positionDy), GetLiftCamera());
     }
     else if(primarySurfaceLiftScale != 0u && !PsrIdentityEligible(output.identity.x))
     {
         // The path tracer's lift scale. An eligible mirror keeps its unit normal: PSR recovers the mirror from its
         // triangle, not from this sample.
-        float3 surfacePosition = mul(model, float4(input.objectPosition, 1.0f)).xyz;
-
         output.geometricNormal.xyz *= PathTracePrimaryRasterLiftScale(uint2(input.position.xy), input.position.z,
-            surfacePosition, output.geometricNormal.xyz, GetLiftCamera());
+            worldPosition, output.geometricNormal.xyz, GetLiftCamera());
     }
 
     MotionInputs motionInputs;
-    motionInputs.currentClipPosition = input.currentClipPosition;
-    motionInputs.previousClipPosition = input.previousClipPosition;
-    motionInputs.viewDepths = input.viewDepths;
 
     if(relief)
     {
         motionInputs = GetOffsetMotionInputs(input, reliefOffset);
+    }
+    else
+    {
+        motionInputs = GetMotionInputs(input);
     }
 
     if(all(isfinite(motionInputs.currentClipPosition)) &&
@@ -837,8 +826,9 @@ float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target
 float4 PSLayerMapUV(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace) : SV_Target0
 {
     // Derivatives must precede divergent control flow.
-    float3 positionDx = ddx(input.worldPosition);
-    float3 positionDy = ddy(input.worldPosition);
+    const float3 worldPosition = GetWorldPosition(input);
+    float3 positionDx = mul((float3x3)model, ddx(input.objectPosition));
+    float3 positionDy = mul((float3x3)model, ddy(input.objectPosition));
     float2 uvDx = ddx(input.uv);
     float2 uvDy = ddy(input.uv);
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
@@ -848,7 +838,7 @@ float4 PSLayerMapUV(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFr
     float2 uv = input.uv;
     float3 worldViewDirection;
 
-    if(SurfaceDetailUsesParallax(material) && TryGetWorldViewDirection(input.worldPosition, worldViewDirection))
+    if(SurfaceDetailUsesParallax(material) && TryGetWorldViewDirection(worldPosition, worldViewDirection))
     {
         // A back face's mirrored frame, as ResolveGBuffer's.
         float facing = isFrontFace ? 1.0f : -1.0f;

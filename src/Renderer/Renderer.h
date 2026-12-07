@@ -2300,6 +2300,12 @@ private:
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
         bool depthPrepass = false,
         bool depthOnly = false);
+    // A submesh's SelectionMaskPass variant (0: the base pipeline) and its material-table index.
+    unsigned int SelectionMaskVariant(const RenderSlotView& slots, std::size_t renderObjectIndex, std::size_t submesh,
+        unsigned int& materialIndex) const;
+    // The overlay depth prepass's draws, culled against their own depth as the G-buffer's are (RecordGeometryDraws' modes).
+    void RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress, const Matrix4& viewProjection, bool depthOnly);
     void DrawMaterialRange(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
         Material& material, unsigned int firstIndex, unsigned int indexCount,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
@@ -4418,6 +4424,24 @@ private:
     std::vector<PreparedDraw> m_geometryPrepared;
     std::vector<PreparedSlot> m_geometryPreparedSlots;
     std::vector<GeometryCulling::Candidate> m_geometryCandidates;
+    // The overlay depth prepass (RecordOverlayDepthDraws): its depth is the output's, unjittered.
+    GeometryCulling m_overlayCulling;
+    bool m_overlayCullingAttempted = false;
+    // A draw waiting for its bucket; unmasked draws leave the material constants unused.
+    struct OverlayDepthDraw
+    {
+        std::uint32_t slot = 0;
+        SlotWorldBounds world{};
+        const Mesh* mesh = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS objectConstants = 0;
+        unsigned int variant = 0;
+        bool mirrored = false;
+        std::uint32_t materialConstants[2] = {};
+        unsigned int firstIndex = 0;
+        unsigned int indexCount = 0;
+    };
+    std::vector<OverlayDepthDraw> m_overlayDepthDraws;
+    std::vector<GeometryCulling::Candidate> m_overlayCandidates;
 
     struct PendingRendererStatistics
     {
