@@ -42,7 +42,8 @@ namespace
 
     size_t GeometryBytes(const ImportedMesh& geometry)
     {
-        size_t bytes = geometry.vertices.capacity() * sizeof(Vertex) + geometry.indices.capacity() * sizeof(uint32_t);
+        size_t bytes = geometry.vertices.capacity() * sizeof(Vertex) + geometry.indices.capacity() * sizeof(uint32_t) +
+            geometry.vertexColors.capacity() * sizeof(uint32_t);
         bytes += geometry.metadata.submeshes.capacity() * sizeof(MeshSubmesh);
         bytes += geometry.metadata.materialSlots.capacity() * sizeof(MeshMaterialSlot);
 

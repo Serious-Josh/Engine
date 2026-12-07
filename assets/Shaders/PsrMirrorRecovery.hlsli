@@ -9,6 +9,7 @@
 // carry identical copies).
 
 #include "PsrEligibility.hlsli"
+#include "MaterialVertexColor.hlsli"
 #include "RayTracingInstanceData.hlsli"
 
 // fp16 rounding of the mirror's emulated G-buffer normals (compile-time; the mirror-normal quantization study):
@@ -256,15 +257,30 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
         }
     }
 
+    // The mirror's vertex colour, for its Fresnel.
+    float4 vertexColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    if(tint && (mirrorMaterial.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        vertexColor = VertexColorAtPoint(instance.vertexColorBufferIndex, indices,
+            float3(barycentric0, hitResult.x, hitResult.y));
+    }
+
     // The base colour the material target stored (8-bit sRGB): the factor times the texture, as Triangle.hlsl writes it.
     float3 baseColor = float3(1.0f, 1.0f, 1.0f);
 
     if(tint)
     {
         Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(mirrorMaterial.textureIndex)];
-        const float3 baseTexel = (derivatives ?
+        float3 baseTexel = (derivatives ?
             baseColorTexture.SampleGrad(mirrorSampler, mirrorUV, uvDx, uvDy) :
             baseColorTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb;
+
+        if((mirrorMaterial.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+        {
+            baseTexel *= MaterialVertexColorTint(mirrorMaterial.layerFlags, vertexColor);
+        }
+
         float3 written = mirrorMaterial.baseColor * baseTexel;
 
         // P-13: a subsurface material's stored colour is its front colour.
@@ -297,8 +313,28 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
     gBuffer.geometricNormal = PsrStoredHalfMirror(float4(interpolatedNormal, 1.0f));
     mirror.gBuffer = gBuffer;
     mirror.mirrorPoint = mirrorPoint;
-    return PathTraceReconstructPrimaryVertex(pixel, gBuffer, camera, materials, materialTableIndex,
-        materialAverageTableIndex, materialTableCosineMapping, mirror.vertex);
+
+    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, camera, materials, materialTableIndex, materialAverageTableIndex,
+        materialTableCosineMapping, mirror.vertex))
+    {
+        return false;
+    }
+
+    // The mirror's layer maps at its own UV (the pixel's UV target may hold the replacement's), for its Fresnel.
+    if(tint && MaterialHasLayerMaps(mirror.vertex.surface.material.lobeFlags))
+    {
+        const float logFootprint = derivatives ? MaterialLayerMapFootprint(uvDx, uvDy, 0.0f) :
+            MATERIAL_LAYER_MAP_LEVEL_ZERO;
+        MaterialResolveLayerMaps(mirror.vertex.surface.material, materials, mirrorMaterialIndex, baseColor, mirrorSampler,
+            mirrorUV, logFootprint);
+    }
+
+    if(tint && (mirrorMaterial.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+    {
+        MaterialResolveVertexColorLobes(mirror.vertex.surface.material, mirrorMaterial.layerFlags, vertexColor);
+    }
+
+    return PathTraceFinishPrimaryVertex(pixel, gBuffer, camera, mirror.vertex);
 }
 
 #endif

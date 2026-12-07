@@ -402,9 +402,9 @@ private:
 
         std::vector<RevisionDependency> dependencies;
 
-        // One per CookedSurface::TextureSlotCount slot (base colour .. opacity, emission, subsurface); -1 denotes an
-        // empty slot.
-        std::array<int, 10> slots{};
+        // One per CookedSurface::TextureSlotCount slot (base colour .. opacity, emission, subsurface, layers,
+        // specular, anisotropy); -1 denotes an empty slot.
+        std::array<int, 13> slots{};
     };
     std::optional<SavedRevisionJob> m_savedRevisionJob;
 

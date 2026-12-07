@@ -20,6 +20,16 @@ inline nlohmann::json SerializeMeshImportUnits(const MeshImportUnits& units)
         result["scale"] = units.scale;
     }
 
+    if(units.vertexColors == MeshVertexColorImport::Ignore)
+    {
+        result["vertexColors"] = "Ignore";
+    }
+
+    if(units.vertexColorSpace == MeshVertexColorSpace::Linear)
+    {
+        result["vertexColorSpace"] = "Linear";
+    }
+
     return result;
 }
 
@@ -51,7 +61,34 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
         throw std::runtime_error("Unsupported mesh import-unit mode or missing manual factor.");
     }
 
-    const size_t expectedFields = units.mode == MeshImportUnitMode::Manual ? 2 : 1;
+    size_t expectedFields = units.mode == MeshImportUnitMode::Manual ? 2 : 1;
+
+    // Only non-default vertex colour options are stored.
+    const auto option = [&](const char* name, const char* expected)
+    {
+        if(!value.contains(name))
+        {
+            return false;
+        }
+
+        if(value.at(name) != expected)
+        {
+            throw std::runtime_error("Unsupported mesh vertex colour import option.");
+        }
+
+        ++expectedFields;
+        return true;
+    };
+
+    if(option("vertexColors", "Ignore"))
+    {
+        units.vertexColors = MeshVertexColorImport::Ignore;
+    }
+
+    if(option("vertexColorSpace", "Linear"))
+    {
+        units.vertexColorSpace = MeshVertexColorSpace::Linear;
+    }
 
     if(value.size() != expectedFields || !units.IsValid())
     {

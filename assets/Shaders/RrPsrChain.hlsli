@@ -44,6 +44,8 @@ struct PathTracePayload
     // OpenPBR's packed coat smooth normal and anisotropy tangent (PathTraceReference.hlsl's payload).
     uint packedSmoothNormal;
     uint packedTangent;
+    // The mesh's vertex colour, white where the material does not use it.
+    uint vertexColor;
 };
 
 float3 PathTraceOffsetRayOrigin(float3 position, float3 normal)
@@ -107,11 +109,19 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    surface.baseColor = max(material.baseColor * baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb, 0.0f);
+    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+
+    // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        MaterialResolveVertexColorAtHit(material, materials[payload.materialIndex].layerFlags, payload.vertexColor, baseTexel);
+    }
+
+    surface.baseColor = max(material.baseColor * baseTexel, 0.0f);
 
     if(MaterialHasSubsurface(material))
     {
-        float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
             payload.uv, 0.0f), 0.0f);
     }
@@ -139,6 +149,9 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 
     material.roughness = roughness;
     material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
+        MATERIAL_LAYER_MAP_LEVEL_ZERO);
+
     surface.material = material;
 
     if(!all(isfinite(surface.baseColor)) || !isfinite(material.roughness) || !isfinite(material.metallic))

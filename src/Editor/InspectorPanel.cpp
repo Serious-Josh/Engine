@@ -105,9 +105,14 @@ namespace
             sameVector(a.subsurfaceColor, b.subsurfaceColor) && sameFloat(a.subsurfaceAnisotropy, b.subsurfaceAnisotropy) &&
             sameFloat(a.subsurfaceRadius, b.subsurfaceRadius) && sameVector(a.subsurfaceRadiusScale, b.subsurfaceRadiusScale) &&
             a.subsurfaceTintByBaseTexture == b.subsurfaceTintByBaseTexture && a.subsurfaceTexture == b.subsurfaceTexture;
+        const bool layerMaps = a.coatTintByBaseTexture == b.coatTintByBaseTexture &&
+            a.fuzzTintByBaseTexture == b.fuzzTintByBaseTexture && a.layersTexture == b.layersTexture &&
+            a.specularTexture == b.specularTexture && a.anisotropyTexture == b.anisotropyTexture;
+        const bool vertexColor = a.vertexColorTint == b.vertexColorTint && a.vertexColorRoutes == b.vertexColorRoutes &&
+            a.vertexColorInverts == b.vertexColorInverts;
 
         return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity &&
-            transmission && emission && forward && subsurface;
+            transmission && emission && forward && subsurface && layerMaps && vertexColor;
     }
 }
 
@@ -1370,6 +1375,26 @@ void InspectorPanel::DrawMaterial(
     constexpr InspectorDragSpec unitIntervalDrag{0.005f, 0.0f, 1.0f, true, "%.4f"};
     constexpr InspectorDragSpec iorDrag{0.005f, 1.0f, 3.0f, false, "%.4f"};
 
+    // The layer-map slot rows sit beside their parameters, with the same IDs as the Texture references rows.
+    const bool selectionValid = TextureSelectionValid(paths, registry);
+    const auto rootID = m_projectRoot.generic_string();
+    const auto drawLayerMap = [&](const char* label, TextureSlot slot, std::optional<std::string>& reference,
+        const char* channels)
+    {
+        ImGui::PushID(rootID.c_str());
+        ImGui::PushID(m_record->id.ToString().c_str());
+        ImGui::PushID(static_cast<int>(m_texturePickerGeneration));
+        DrawTextureReference(label, slot, reference, paths, registry, selectionValid);
+        ImGui::PopID();
+        ImGui::PopID();
+        ImGui::PopID();
+
+        if(reference)
+        {
+            ImGui::TextDisabled("%s", channels);
+        }
+    };
+
     ImGui::SeparatorText("Base");
     ImGui::ColorEdit3("Base color", material.baseColor.data());
     InspectorDragFloats("Base weight", &material.baseWeight, 1, unitIntervalDrag);
@@ -1405,10 +1430,16 @@ void InspectorPanel::DrawMaterial(
     InspectorDragFloats("Anisotropy", &material.anisotropy, 1, unitIntervalDrag);
     constexpr InspectorDragSpec rotationDrag{0.5f, -180.0f, 180.0f, false, "%.1f deg"};
     InspectorDragFloats("Anisotropy rotation", &material.anisotropyRotationDegrees, 1, rotationDrag);
+    drawLayerMap("Specular map", TextureSlot::Specular, material.specularTexture,
+        "RGB x Specular color, A x Specular weight");
+    drawLayerMap("Anisotropy map", TextureSlot::Anisotropy, material.anisotropyTexture,
+        "RG direction, B x Anisotropy (path tracing)");
 
     DrawMetalPresets(material);
 
     ImGui::SeparatorText("Layers");
+    drawLayerMap("Layers map", TextureSlot::Layers, material.layersTexture,
+        "R x Coat weight, G x Coat roughness, B x Fuzz weight, A x Film thickness (path tracing)");
 
     if(ImGui::CollapsingHeader("Coat", material.coatWeight > 0.0f ? ImGuiTreeNodeFlags_DefaultOpen : 0))
     {
@@ -1430,6 +1461,8 @@ void InspectorPanel::DrawMaterial(
             material.coatFollowsBaseNormal = coatNormal == 1;
         }
 
+        ImGui::Checkbox("Tint coat colour by base texture", &material.coatTintByBaseTexture);
+        ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture. Off is pure OpenPBR.");
         ImGui::PopID();
     }
 
@@ -1439,6 +1472,8 @@ void InspectorPanel::DrawMaterial(
         InspectorDragFloats("Weight", &material.fuzzWeight, 1, unitIntervalDrag);
         ImGui::ColorEdit3("Color", material.fuzzColor.data());
         InspectorDragFloats("Roughness", &material.fuzzRoughness, 1, unitIntervalDrag);
+        ImGui::Checkbox("Tint fuzz colour by base texture", &material.fuzzTintByBaseTexture);
+        ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture. Off is pure OpenPBR.");
         ImGui::PopID();
     }
 
@@ -1471,6 +1506,8 @@ void InspectorPanel::DrawMaterial(
         ImGui::SetTooltip("Path tracing computes occlusion itself. These let a baked AO map add small-scale occlusion "
             "the geometry lacks; 0 is OpenPBR's behaviour.");
     }
+
+    DrawVertexColor(material);
 
     ImGui::SeparatorText("Opacity");
     int opacityMode = static_cast<int>(material.opacityMode);
@@ -1682,11 +1719,6 @@ void InspectorPanel::DrawMaterial(
     ImGui::Checkbox("Prefer ARM", &material.preferARM);
 
     ImGui::SeparatorText("Texture references");
-    // Do not let a popup edit a draft whose project or material registry identity changed.
-    const AssetRecord* current = m_record ? registry.Find(m_record->id) : nullptr;
-    const bool selectionValid = current && current->type == AssetType::Material &&
-        current->relativePath == m_record->relativePath && paths.GetRoot() == m_projectRoot;
-    const auto rootID = m_projectRoot.generic_string();
     ImGui::PushID(rootID.c_str());
     ImGui::PushID(m_record->id.ToString().c_str());
     ImGui::PushID(static_cast<int>(m_texturePickerGeneration));
@@ -1711,6 +1743,53 @@ void InspectorPanel::DrawMaterial(
 
     ImGui::PopID();
     ImGui::PopID();
+    ImGui::PopID();
+}
+
+// Whether texture rows may edit the draft: never through a popup whose project or material registry identity changed.
+bool InspectorPanel::TextureSelectionValid(const ProjectPaths& paths, const ProjectAssetRegistry& registry) const
+{
+    const AssetRecord* current = m_record ? registry.Find(m_record->id) : nullptr;
+    return current && current->type == AssetType::Material && current->relativePath == m_record->relativePath &&
+        paths.GetRoot() == m_projectRoot;
+}
+
+void InspectorPanel::DrawVertexColor(MaterialAssetData& material)
+{
+    ImGui::SeparatorText("Vertex colour");
+    ImGui::PushID("VertexColor");
+    ImGui::Checkbox("Tint base colour by vertex colour", &material.vertexColorTint);
+    ImGui::SetItemTooltip("Engine option: multiplies the base colour by the mesh's vertex colour RGB. A mesh without vertex "
+        "colours is white.");
+
+    constexpr const char* channels[] = {"Red", "Green", "Blue", "Alpha"};
+
+    for(size_t channel = 0; channel < std::size(channels); ++channel)
+    {
+        ImGui::PushID(static_cast<int>(channel));
+        int route = static_cast<int>(material.vertexColorRoutes[channel]);
+
+        if(ImGui::Combo(channels[channel], &route,
+            "None AO Roughness Coat weight Fuzz weight Specular weight Blend mask (reserved) "))
+        {
+            material.vertexColorRoutes[channel] = static_cast<MaterialVertexColorRoute>(route);
+        }
+
+        ImGui::SetItemTooltip("The value this channel multiplies: white keeps it, black removes it. AO reaches path tracing "
+            "through the AO settings above. Coat, fuzz and specular show in path tracing. A route scales a layer the material "
+            "has; it cannot add one.");
+
+        if(material.vertexColorRoutes[channel] != MaterialVertexColorRoute::None || material.vertexColorInverts[channel])
+        {
+            ImGui::Indent();
+            ImGui::Checkbox("Invert", &material.vertexColorInverts[channel]);
+            ImGui::SetItemTooltip("Uses 1 - channel, so an unpainted (white) mesh reads 0: for example, dry until painted.");
+            ImGui::Unindent();
+        }
+
+        ImGui::PopID();
+    }
+
     ImGui::PopID();
 }
 
@@ -2018,6 +2097,12 @@ std::optional<std::string>* InspectorPanel::GetTextureSlot(TextureSlot slot)
         return &m_material->emissionTexture;
     case TextureSlot::Subsurface:
         return &m_material->subsurfaceTexture;
+    case TextureSlot::Layers:
+        return &m_material->layersTexture;
+    case TextureSlot::Specular:
+        return &m_material->specularTexture;
+    case TextureSlot::Anisotropy:
+        return &m_material->anisotropyTexture;
     }
 
     return nullptr;
@@ -2740,6 +2825,9 @@ std::vector<MaterialWorkingRevision> InspectorPanel::TakeWorkingMaterialRevision
             data.opacityTexture.reset();
             data.emissionTexture.reset();
             data.subsurfaceTexture.reset();
+            data.layersTexture.reset();
+            data.specularTexture.reset();
+            data.anisotropyTexture.reset();
             return data;
         };
         revision.parameters = parametersOnly(*m_material);

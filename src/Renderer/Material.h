@@ -57,6 +57,11 @@ struct Material
     Texture* emissionTexture = nullptr;
     // Subsurface (P-13): the subsurface colour texture (sRGB colour), or null.
     Texture* subsurfaceTexture = nullptr;
+    // Layer maps, or null: layers (coat weight and roughness, fuzz weight, film thickness), specular (colour and weight) and
+    // anisotropy (direction and strength). See GPUMaterial.
+    Texture* layersTexture = nullptr;
+    Texture* specularTexture = nullptr;
+    Texture* anisotropyTexture = nullptr;
     // Layered prep (F5): the material's asset names a height texture, resident or still streaming in (heightTexture is the
     // fallback meanwhile), so the ReSTIR PT tier it needs is known from its definition before the texture arrives.
     bool heightTextureAssigned = false;
@@ -95,6 +100,8 @@ struct Material
     float coatIor = OpenPBRMaterialParameters::DefaultCoatIor;
     float coatDarkening = 1.0f;
     bool coatFollowsBaseNormal = false;
+    // Engine option: the base colour texture also multiplies coat_color.
+    bool coatTintByBaseTexture = false;
     // Silhouette parallax occlusion mapping: with parallax, the relief cuts the mesh's outline at its open and sharp
     // edges (the default; off keeps the mesh's straight outline).
     bool parallaxSilhouette = true;
@@ -103,6 +110,13 @@ struct Material
     float fuzzWeight = 0.0f;
     float fuzzColor[3] = {1.0f, 1.0f, 1.0f};
     float fuzzRoughness = OpenPBRMaterialParameters::DefaultFuzzRoughness;
+    // Engine option: the base colour texture also multiplies fuzz_color.
+    bool fuzzTintByBaseTexture = false;
+
+    // Vertex colours: RGB tints the base colour, and the value each channel (R, G, B, A) multiplies, inverted or not.
+    bool vertexColorTint = false;
+    MaterialVertexColorRoute vertexColorRoutes[4] = {};
+    bool vertexColorInverts[4] = {};
 
     // Thin film: thin_film_weight, thin_film_thickness (micrometres), thin_film_ior.
     float thinFilmWeight = 0.0f;
@@ -230,6 +244,7 @@ struct Material
         data.coatF0 = OpenPBRMaterialParameters::CoatF0(coatIor);
         data.coatInternalReflection = OpenPBRMaterialParameters::CoatInternalReflection(coatIor);
         data.lobeFlags = LobeFlags();
+        data.layerFlags = LayerFlags();
     }
 
     bool IsMasked() const
@@ -392,6 +407,86 @@ struct Material
             }
         }
 
+        if(specularTexture)
+        {
+            flags |= GpuMaterialLobeFlags::SpecularMap;
+        }
+
+        if(HasLayerMaps(flags))
+        {
+            flags |= GpuMaterialLobeFlags::LayerMaps;
+        }
+
+        return flags | VertexColorFlags(flags);
+    }
+
+    // Vertex colours: the lobe flags of the routes that change something. Routes multiply constants, so a coat or fuzz route of
+    // a material without that lobe changes nothing.
+    unsigned int VertexColorFlags(unsigned int flags) const
+    {
+        const bool coat = (flags & GpuMaterialLobeFlags::Coat) != 0u;
+        const bool fuzz = (flags & GpuMaterialLobeFlags::Fuzz) != 0u;
+        unsigned int colorFlags = vertexColorTint ? GpuMaterialLobeFlags::VertexColor : 0u;
+
+        for(const MaterialVertexColorRoute route : vertexColorRoutes)
+        {
+            const bool lobe = (route == MaterialVertexColorRoute::CoatWeight && coat) ||
+                (route == MaterialVertexColorRoute::FuzzWeight && fuzz) ||
+                (route == MaterialVertexColorRoute::SpecularWeight && specularWeight > 0.0f);
+
+            if(lobe)
+            {
+                colorFlags |= GpuMaterialLobeFlags::VertexColor | GpuMaterialLobeFlags::VertexColorLobes;
+            }
+            else if(route == MaterialVertexColorRoute::Occlusion || route == MaterialVertexColorRoute::Roughness)
+            {
+                colorFlags |= GpuMaterialLobeFlags::VertexColor;
+            }
+        }
+
+        return colorFlags;
+    }
+
+    // Layer maps: whether a layered lobe the material has (its lobe flags) reads the layers map, the anisotropy map or a tint.
+    // Maps multiply constants, so a map of a lobe whose constant is 0 changes nothing.
+    bool HasLayerMaps(unsigned int flags) const
+    {
+        const bool coat = (flags & GpuMaterialLobeFlags::Coat) != 0u;
+        const bool fuzz = (flags & GpuMaterialLobeFlags::Fuzz) != 0u;
+        const bool thinFilm = (flags & GpuMaterialLobeFlags::ThinFilm) != 0u;
+        const bool anisotropic = (flags & GpuMaterialLobeFlags::Anisotropy) != 0u;
+
+        return (layersTexture && (coat || fuzz || thinFilm)) || (anisotropyTexture && anisotropic) ||
+            (coatTintByBaseTexture && coat) || (fuzzTintByBaseTexture && fuzz);
+    }
+
+    unsigned int LayerFlags() const
+    {
+        unsigned int flags = 0u;
+
+        if(coatTintByBaseTexture)
+        {
+            flags |= GpuMaterialLayerFlags::CoatTintByBaseTexture;
+        }
+
+        if(fuzzTintByBaseTexture)
+        {
+            flags |= GpuMaterialLayerFlags::FuzzTintByBaseTexture;
+        }
+
+        if(vertexColorTint)
+        {
+            flags |= GpuMaterialLayerFlags::VertexColorTint;
+        }
+
+        for(unsigned int channel = 0u; channel < 4u; ++channel)
+        {
+            const unsigned int bits = static_cast<unsigned int>(vertexColorRoutes[channel]) |
+                (vertexColorInverts[channel] ? GpuMaterialLayerFlags::VertexColorInvert : 0u);
+            flags |= bits << (GpuMaterialLayerFlags::VertexColorRouteShift +
+                channel * GpuMaterialLayerFlags::VertexColorChannelBits);
+        }
+
         return flags;
     }
 
@@ -411,6 +506,9 @@ struct Material
         data.opacityTextureIndex = opacityTexture ? opacityTexture->GetDescriptorIndex() : UINT_MAX;
         data.emissionTextureIndex = emissionTexture ? emissionTexture->GetDescriptorIndex() : UINT_MAX;
         data.subsurfaceTextureIndex = subsurfaceTexture ? subsurfaceTexture->GetDescriptorIndex() : UINT_MAX;
+        data.layersTextureIndex = layersTexture ? layersTexture->GetDescriptorIndex() : UINT_MAX;
+        data.specularTextureIndex = specularTexture ? specularTexture->GetDescriptorIndex() : UINT_MAX;
+        data.anisotropyTextureIndex = anisotropyTexture ? anisotropyTexture->GetDescriptorIndex() : UINT_MAX;
 
         return data;
     }

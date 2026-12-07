@@ -29,6 +29,7 @@ namespace
         constants.shaderRegister = 0;
         constants.visibility = D3D12_SHADER_VISIBILITY_ALL;
         pipelineDescription.rootParameters.push_back(constants);
+        pipelineDescription.staticSamplers.push_back(PathTraceMaterialSampler(0));
 
         if(signalViewConstants)
         {

@@ -20,6 +20,7 @@ namespace MeshCookValidation
     inline bool ExactlyEqual(const ImportedMesh& a, const ImportedMesh& b)
     {
         if(a.vertices.size() != b.vertices.size() || a.indices != b.indices || a.metadata != b.metadata ||
+            a.vertexColors != b.vertexColors ||
             !Same(a.boundsMin, b.boundsMin) || !Same(a.boundsMax, b.boundsMax))
         {
             return false;

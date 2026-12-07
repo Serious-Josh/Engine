@@ -1179,7 +1179,14 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         ForwardSurface surface;
         surface.position = input.worldPosition;
         surface.viewDirection = distance > 0.0f ? toCamera / distance : float3(0.0f, 0.0f, 1.0f);
-        const float3 baseTexel = SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+        float3 baseTexel = SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+
+        // Vertex colours: the tint only, as part of the base colour texture.
+        if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+        {
+            baseTexel *= MaterialVertexColorTint(materials[materialIndex].layerFlags, input.vertexColor);
+        }
+
         surface.baseColor = baseColor * baseTexel;
 
         // P-13: a subsurface material's diffuse colour is its front colour (not thin-walled here: forward materials are
@@ -1262,7 +1269,19 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
 
         // The base dielectric's Schlick F0 (derived on the CPU from specular_ior and specular_weight) tinted by specular_color;
         // metals reflect their base colour.
-        surface.specularF0 = lerp(material.dielectricF0 * material.specularColor, surface.baseColor, surface.metallic);
+        float3 dielectricF0 = material.dielectricF0 * material.specularColor;
+
+        // The Specular map: specular_color and, in alpha, specular_weight (the dielectric F0 is linear in it).
+        [branch]
+        if((material.lobeFlags & GPU_MATERIAL_SPECULAR_MAP) != 0u)
+        {
+            Texture2D<float4> specularTexture =
+                ResourceDescriptorHeap[NonUniformResourceIndex(materials[materialIndex].specularTextureIndex)];
+            const float4 specularTexel = SurfaceDetailSample(specularTexture, sampler0, detail, textureMipBias);
+            dielectricF0 *= specularTexel.rgb * specularTexel.a;
+        }
+
+        surface.specularF0 = lerp(dielectricF0, surface.baseColor, surface.metallic);
         const float NdotV = saturate(dot(surface.normal, surface.viewDirection));
 
         float3 specular = float3(0.0f, 0.0f, 0.0f);

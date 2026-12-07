@@ -65,9 +65,15 @@ struct NrdPathTracePrepareConstants
     // NRD.RELAX.4: CSResolveDenoisedRelax's target semantics (0 the presentation, as CSResolveDenoised; 1 the RELAX.3
     // diagnostic texture, every pixel).
     std::uint32_t relaxDiagnosticResolve = 0;
+
+    // Layer maps: the layer map UV target's SRV, or UINT32_MAX on frames without one.
+    std::uint32_t layerMapUVIndex = 0xFFFFFFFFu;
+    // Vertex colours: the raster primary's vertex colour target (Renderer::RecordVertexColorPass), or UINT32_MAX.
+    std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
+    std::uint32_t layerMapPadding[2] = {};
 };
 
-static_assert(sizeof(NrdPathTracePrepareConstants) == 2 * 64 + 8 * 16);
+static_assert(sizeof(NrdPathTracePrepareConstants) == 2 * 64 + 9 * 16);
 
 // NRD RELAX R.4 diagnostics: CSResolveRelaxSignalView's b1. Must match NrdPathTracePrepare.hlsl.
 struct NrdRelaxSignalViewConstants

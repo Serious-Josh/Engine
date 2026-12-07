@@ -30,10 +30,16 @@ namespace MaterialParameterPropagation
         material.coatIor = data.coatIor;
         material.coatDarkening = data.coatDarkening;
         material.coatFollowsBaseNormal = data.coatFollowsBaseNormal;
+        material.coatTintByBaseTexture = data.coatTintByBaseTexture;
 
         material.fuzzWeight = data.fuzzWeight;
         std::copy(data.fuzzColor.begin(), data.fuzzColor.end(), material.fuzzColor);
         material.fuzzRoughness = data.fuzzRoughness;
+        material.fuzzTintByBaseTexture = data.fuzzTintByBaseTexture;
+
+        material.vertexColorTint = data.vertexColorTint;
+        std::copy(data.vertexColorRoutes.begin(), data.vertexColorRoutes.end(), material.vertexColorRoutes);
+        std::copy(data.vertexColorInverts.begin(), data.vertexColorInverts.end(), material.vertexColorInverts);
 
         material.thinFilmWeight = data.thinFilmWeight;
         material.thinFilmThickness = data.thinFilmThickness;
@@ -85,7 +91,9 @@ namespace MaterialParameterPropagation
             left.roughnessTexture == right.roughnessTexture && left.metallicTexture == right.metallicTexture &&
             left.armTexture == right.armTexture && left.aoTexture == right.aoTexture && left.heightTexture == right.heightTexture &&
             MaterialOpacityTexture(left) == MaterialOpacityTexture(right) &&
-            left.emissionTexture == right.emissionTexture && left.subsurfaceTexture == right.subsurfaceTexture;
+            left.emissionTexture == right.emissionTexture && left.subsurfaceTexture == right.subsurfaceTexture &&
+            left.layersTexture == right.layersTexture && left.specularTexture == right.specularTexture &&
+            left.anisotropyTexture == right.anisotropyTexture;
     }
 
     // Called synchronously inside the checked catalog operation. Targets cannot escape this call.

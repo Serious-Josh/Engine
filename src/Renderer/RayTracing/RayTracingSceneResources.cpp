@@ -2331,6 +2331,7 @@ bool RayTracingSceneResources::BuildInstanceRecord(const Mesh* mesh, const Mater
     record.tangentOffset = tangentOffset;
     record.indexed = mesh->IsIndexed() ? 1u : 0u;
     record.silhouetteEdgeBufferIndex = mesh->GetSilhouetteEdgeDescriptorIndex();
+    record.vertexColorBufferIndex = mesh->GetVertexColorDescriptorIndex();
     return true;
 }
 
@@ -2486,9 +2487,10 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
             const GPUMaterial& record2 = publishedMaterials[material];
             const unsigned int textures[] = {record2.textureIndex, record2.normalTextureIndex, record2.roughnessTextureIndex,
                 record2.metallicTextureIndex, record2.armTextureIndex, record2.aoTextureIndex, record2.heightTextureIndex,
-                record2.opacityTextureIndex, record2.emissionTextureIndex, record2.subsurfaceTextureIndex};
+                record2.opacityTextureIndex, record2.emissionTextureIndex, record2.subsurfaceTextureIndex,
+                record2.layersTextureIndex, record2.specularTextureIndex, record2.anisotropyTextureIndex};
             const char* names[] = {"base colour", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity",
-                "emission", "subsurface"};
+                "emission", "subsurface", "layers", "specular", "anisotropy"};
 
             for(std::size_t index = 0; index < std::size(textures); ++index)
             {

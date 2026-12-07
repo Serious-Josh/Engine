@@ -70,6 +70,10 @@ cbuffer PsrInPlaceConstants : register(b0)
     uint materialTableIndex;
     uint materialAverageTableIndex;
     uint materialTableCosineMapping;
+    // Layer maps: the layer map UV target's UAV (RR's guides read the replacement's maps at its UV), or 0xFFFFFFFF.
+    uint layerMapUVOutputIndex;
+    // Vertex colours: the vertex colour target's UAV, likewise, or 0xFFFFFFFF.
+    uint vertexColorOutputIndex;
 };
 
 RaytracingAccelerationStructure scene : register(t1);
@@ -207,6 +211,8 @@ struct PathTracePayload
     // OpenPBR's packed coat smooth normal and anisotropy tangent (PathTraceReference.hlsl's payload).
     uint packedSmoothNormal;
     uint packedTangent;
+    // The mesh's vertex colour, white where the material does not use it.
+    uint vertexColor;
 };
 
 // PathTraceClosestHit with the committed RayQuery hit in place of the closest-hit intrinsics.
@@ -334,6 +340,14 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
     payload.materialIndex = instance.materialIndex;
     payload.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
     payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
+    payload.vertexColor = VERTEX_COLOR_WHITE;
+
+    if(instance.materialIndex < materialCount && instance.vertexColorBufferIndex != VERTEX_COLOR_NONE &&
+        (materials[instance.materialIndex].lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        payload.vertexColor = VertexColorPack(VertexColorAtPoint(instance.vertexColorBufferIndex, indices, barycentrics));
+    }
+
     return payload;
 }
 
@@ -390,14 +404,22 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    surface.baseColor = max(material.baseColor * baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb, 0.0f);
+    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+
+    // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        MaterialResolveVertexColorAtHit(material, materials[payload.materialIndex].layerFlags, payload.vertexColor, baseTexel);
+    }
+
+    surface.baseColor = max(material.baseColor * baseTexel, 0.0f);
 #if PSR_DIAGNOSTIC_HITS
     g_psrSampling.rawBaseColor = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
 #endif
 
     if(MaterialHasSubsurface(material))
     {
-        float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
             payload.uv, 0.0f), 0.0f);
     }
@@ -425,6 +447,9 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 
     material.roughness = roughness;
     material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
+        MATERIAL_LAYER_MAP_LEVEL_ZERO);
+
 #if PSR_DIAGNOSTIC_HITS
     g_psrSampling.rawRoughness = useARM ? armRoughnessMetallic.x : 1.0f;
     g_psrSampling.rawMetallic = useARM ? armRoughnessMetallic.y : 1.0f;
@@ -761,6 +786,19 @@ PixelOutput PSMain(VertexOutput input)
 #endif
     output.motion = motion;
     output.depth = virtualDepth;
+
+    if(layerMapUVOutputIndex != 0xFFFFFFFFu && MaterialHasLayerMaps(replacement.material.lobeFlags))
+    {
+        RWTexture2D<unorm float4> layerMapUV = ResourceDescriptorHeap[layerMapUVOutputIndex];
+        layerMapUV[pixel] = MaterialEncodeLayerMapUV(payload.uv, MATERIAL_LAYER_MAP_LEVEL_ZERO);
+    }
+
+    if(vertexColorOutputIndex != 0xFFFFFFFFu && (replacement.material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+    {
+        RWTexture2D<unorm float4> vertexColor = ResourceDescriptorHeap[vertexColorOutputIndex];
+        vertexColor[pixel] = VertexColorUnpack(payload.vertexColor);
+    }
+
 #if PSR_DIAGNOSTIC_HITS
     {
         RWByteAddressBuffer hits = ResourceDescriptorHeap[diagnosticHitsIndex];

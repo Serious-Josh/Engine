@@ -44,6 +44,26 @@ static const uint GPU_MATERIAL_EMISSION = 128u;
 static const uint GPU_MATERIAL_TRANSLUCENT = 256u;
 static const uint GPU_MATERIAL_SUBSURFACE = 512u;
 static const uint GPU_MATERIAL_SUBSURFACE_TINT = 1024u;
+// Layer maps: the material has a specular map (any tier), or one of its layered lobes reads a map or tint (layered tier).
+static const uint GPU_MATERIAL_SPECULAR_MAP = 2048u;
+#if OPENPBR_LAYERED_LOBES
+static const uint GPU_MATERIAL_LAYER_MAPS = 4096u;
+#else
+static const uint GPU_MATERIAL_LAYER_MAPS = 0u;
+#endif
+// Vertex colours: the material uses the mesh's vertex colour; a route scales the coat, fuzz or specular weight
+// (MaterialVertexColor.hlsli).
+static const uint GPU_MATERIAL_VERTEX_COLOR = 8192u;
+static const uint GPU_MATERIAL_VERTEX_COLOR_LOBES = 16384u;
+// The flags above that describe where values come from, not what the surface is.
+static const uint GPU_MATERIAL_MAP_FLAGS = 2048u | 4096u | 8192u | 16384u;
+// GPUMaterial::layerFlags: the base colour texture also multiplies coat_color / fuzz_color.
+static const uint GPU_MATERIAL_LAYER_COAT_TINT = 1u;
+static const uint GPU_MATERIAL_LAYER_FUZZ_TINT = 2u;
+// Vertex colours: RGB tints the base colour; from bit 3, 4 bits per channel: the value it multiplies (0 none, 1 AO,
+// 2 roughness, 3 coat_weight, 4 fuzz_weight, 5 specular_weight, 6 reserved) and, in the top bit, whether it is inverted.
+static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_TINT = 4u;
+static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_SHIFT = 3u;
 
 // GPUMaterial::opacityFlags (Renderer/ShaderData.h GpuMaterialOpacityFlags): bits 0-2 the opacity mode (0 opaque,
 // 1 masked, 2 blend, 3 additive; 4 unused), then two-sided, solid-for-AIR, thin-walled, shadow cutout, after
@@ -73,7 +93,7 @@ static const uint GPU_MATERIAL_OPACITY_DISTANT_CUTOUT_MASK = 3u;
 // P-03 phase 4: path-traced glass at or above this specular_roughness is rough (GGX microfacet transmission); below it, smooth.
 static const float PATH_TRACE_GLASS_SMOOTH_ROUGHNESS = 0.02f;
 
-// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 288 bytes in 16-byte rows). The
+// One material's OpenPBR Surface parameters (Renderer/ShaderData.h has the C++ twin; 304 bytes in 16-byte rows). The
 // authored parameters keep their OpenPBR meaning; dielectricF0, coatF0, coatInternalReflection and lobeFlags are
 // derived on the CPU (Renderer/OpenPBRMaterialParameters.h).
 struct GPUMaterial
@@ -151,6 +171,12 @@ struct GPUMaterial
     float subsurfaceWeight;
     float3 subsurfaceTransmission;
     uint subsurfaceTextureIndex;
+
+    // Layer maps (0xFFFFFFFF for none), read only where GPU_MATERIAL_SPECULAR_MAP or GPU_MATERIAL_LAYER_MAPS is set.
+    uint layersTextureIndex;        // R coat_weight, G coat_roughness, B fuzz_weight, A thin_film_thickness
+    uint specularTextureIndex;      // RGB specular_color (sRGB), A specular_weight
+    uint anisotropyTextureIndex;    // RG tangent-space direction, B specular_roughness_anisotropy
+    uint layerFlags;                // GPU_MATERIAL_LAYER_*
 };
 
 // The texture coordinate transform (engine extension; MaterialX's texcoord transform): every texture of the material is

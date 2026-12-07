@@ -86,9 +86,12 @@ namespace TangentGenerator
         return {v.normal[0], v.normal[1], v.normal[2]};
     }
 
+    // `duplicateSources`, when given, receives for each vertex appended at a mirrored UV seam the index of the vertex it
+    // copies, so the caller can extend its other per-vertex streams.
     inline void GenerateTangents(
         std::vector<Vertex>& vertices,
-        std::vector<std::uint32_t>& indices)
+        std::vector<std::uint32_t>& indices,
+        std::vector<std::uint32_t>* duplicateSources = nullptr)
     {
         if (vertices.empty() || indices.empty() || indices.size() % 3 != 0)
         {
@@ -177,6 +180,11 @@ namespace TangentGenerator
 
                         oppositeVertex[source] = destination;
                         vertices.push_back(vertices[source]);
+
+                        if (duplicateSources)
+                        {
+                            duplicateSources->push_back(source);
+                        }
 
                         tangentSum.push_back({0.0f, 0.0f, 0.0f});
                         bitangentSum.push_back({0.0f, 0.0f, 0.0f});

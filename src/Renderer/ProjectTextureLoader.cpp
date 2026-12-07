@@ -35,7 +35,9 @@ namespace
            image.interpretation != ProjectTextureInterpretation::LinearData &&
            image.interpretation != ProjectTextureInterpretation::NormalMap &&
            image.interpretation != ProjectTextureInterpretation::Opacity &&
-           image.interpretation != ProjectTextureInterpretation::ScalarData)
+           image.interpretation != ProjectTextureInterpretation::ScalarData &&
+           image.interpretation != ProjectTextureInterpretation::PackedData &&
+           image.interpretation != ProjectTextureInterpretation::SRGBColorAlpha)
         {
             return false;
         }
@@ -50,7 +52,8 @@ namespace
 
         // M-13: colour slots may sample as sRGB or linear (the texture's sRGB import setting); data slots never sRGB.
         const bool colour = image.interpretation == ProjectTextureInterpretation::SRGBColor ||
-            image.interpretation == ProjectTextureInterpretation::LinearData;
+            image.interpretation == ProjectTextureInterpretation::LinearData ||
+            TextureInterpretationUsesAlpha(image.interpretation);
         const auto srvMatches = [&](DXGI_FORMAT linear, DXGI_FORMAT srgbFormat)
         {
             return image.srvFormat == linear || (colour && image.srvFormat == srgbFormat);
@@ -449,7 +452,7 @@ namespace
     {
         const bool withSettings = import && !import->projectRoot.empty() && TextureImport::IsCompressibleSource(path);
         TextureImport::Effective settings;
-        settings.srgb = interpretation == ProjectTextureInterpretation::SRGBColor;
+        settings.srgb = TextureInterpretationIsSRGB(interpretation);
         std::filesystem::path cacheFile;
 
         if(withSettings)
@@ -598,6 +601,8 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
         case ProjectTextureInterpretation::NormalMap: filter = MipFilterMode::NormalMap; break;
         case ProjectTextureInterpretation::Opacity: filter = MipFilterMode::LinearData; break;
         case ProjectTextureInterpretation::ScalarData: filter = MipFilterMode::LinearData; break;
+        case ProjectTextureInterpretation::PackedData: filter = MipFilterMode::LinearData; break;
+        case ProjectTextureInterpretation::SRGBColorAlpha: filter = MipFilterMode::SRGBColor; break;
         default: throw std::runtime_error("Unsupported project texture sampling interpretation.");
         }
 
@@ -608,7 +613,7 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
         {
             return static_cast<char>(std::tolower(character));
         });
-        const bool srgb = interpretation == ProjectTextureInterpretation::SRGBColor;
+        const bool srgb = TextureInterpretationIsSRGB(interpretation);
 
         if(interpretation == ProjectTextureInterpretation::Opacity)
         {

@@ -23,7 +23,8 @@ namespace TextureCompressionEncoder
         // Block rows handed to one ParallelFor chunk. A 2048 level has 512 rows, so 8 rows give 64 chunks.
         constexpr size_t RowsPerChunk = 8;
 
-        void EncodeBC7Level(const ImageMipLevel& level, bool perceptual, TextureEncodeEffort effort, unsigned char* out)
+        void EncodeBC7Level(const ImageMipLevel& level, bool perceptual, bool keepAlpha, TextureEncodeEffort effort,
+            unsigned char* out)
         {
             static std::once_flag initialized;
             std::call_once(initialized, [] { bc7e_scalar::bc7e_compress_block_init(); });
@@ -40,6 +41,7 @@ namespace TextureCompressionEncoder
 
             const size_t blocksX = (std::max<size_t>)(1, (level.width + 3) / 4);
             const size_t blocksY = (std::max<size_t>)(1, (level.height + 3) / 4);
+            const std::uint32_t forcedAlpha = keepAlpha ? 0u : 0xFF000000u; // RGB only unless alpha is data (see header).
 
             JobPool::Pool::Shared().ParallelFor(blocksY, RowsPerChunk, [&](size_t firstRow, size_t endRow)
             {
@@ -58,7 +60,7 @@ namespace TextureCompressionEncoder
                                 const size_t sx = (std::min<size_t>)(bx * 4 + x, level.width - 1);
                                 std::uint32_t texel = 0;
                                 std::memcpy(&texel, &level.pixels[(sy * level.width + sx) * 4], 4);
-                                pixels[bx * 16 + y * 4 + x] = texel | 0xFF000000u; // RGB only (see header).
+                                pixels[bx * 16 + y * 4 + x] = texel | forcedAlpha;
                             }
                         }
                     }
@@ -194,7 +196,7 @@ namespace TextureCompressionEncoder
 
                 if(compression == TextureCompression::BC7)
                 {
-                    EncodeBC7Level(level, srgb, effort, out);
+                    EncodeBC7Level(level, srgb, TextureInterpretationUsesAlpha(interpretation), effort, out);
                 }
                 else
                 {

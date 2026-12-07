@@ -69,7 +69,13 @@ struct MaterialTablePublication
             GpuMaterialLobeFlags::ThinFilm | GpuMaterialLobeFlags::Anisotropy |
             GpuMaterialLobeFlags::CoatFollowsBaseNormal | GpuMaterialLobeFlags::PathTracedAO |
             GpuMaterialLobeFlags::ParallaxSilhouette | GpuMaterialLobeFlags::Emission | GpuMaterialLobeFlags::Translucent |
-            GpuMaterialLobeFlags::Subsurface | GpuMaterialLobeFlags::SubsurfaceTint;
+            GpuMaterialLobeFlags::Subsurface | GpuMaterialLobeFlags::SubsurfaceTint |
+            GpuMaterialLobeFlags::SpecularMap | GpuMaterialLobeFlags::LayerMaps |
+            GpuMaterialLobeFlags::VertexColor | GpuMaterialLobeFlags::VertexColorLobes;
+
+        constexpr unsigned int knownLayerFlags = GpuMaterialLayerFlags::CoatTintByBaseTexture |
+            GpuMaterialLayerFlags::FuzzTintByBaseTexture | GpuMaterialLayerFlags::VertexColorTint |
+            GpuMaterialLayerFlags::VertexColorChannelsMask;
 
         constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
             GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid |
@@ -80,7 +86,7 @@ struct MaterialTablePublication
             GpuMaterialOpacityFlags::DistantCutoutMask;
 
         if((material.lobeFlags & ~knownLobeFlags) != 0u || material.preferARM > 1 || material.surfaceDetailMode > 2 ||
-           (material.opacityFlags & ~knownOpacityFlags) != 0u ||
+           (material.opacityFlags & ~knownOpacityFlags) != 0u || (material.layerFlags & ~knownLayerFlags) != 0u ||
            (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) > static_cast<unsigned int>(MaterialOpacityMode::Additive) ||
            ((material.opacityFlags & GpuMaterialOpacityFlags::DistantCutoutMask) >> GpuMaterialOpacityFlags::DistantCutoutShift) >
                static_cast<unsigned int>(MaterialDistantCutout::Fixed) ||
@@ -145,7 +151,9 @@ struct MaterialTablePublication
                    old.armTextureIndex != next.armTextureIndex || old.aoTextureIndex != next.aoTextureIndex ||
                    old.heightTextureIndex != next.heightTextureIndex || old.opacityTextureIndex != next.opacityTextureIndex ||
                    old.opacityFlags != next.opacityFlags || old.emissionTextureIndex != next.emissionTextureIndex ||
-                   old.subsurfaceTextureIndex != next.subsurfaceTextureIndex)
+                   old.subsurfaceTextureIndex != next.subsurfaceTextureIndex ||
+                   old.layersTextureIndex != next.layersTextureIndex || old.specularTextureIndex != next.specularTextureIndex ||
+                   old.anisotropyTextureIndex != next.anisotropyTextureIndex)
                 {
                     return false;
                 }

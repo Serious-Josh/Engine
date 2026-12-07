@@ -64,6 +64,11 @@ public:
         // Forward transparency F0: the emissive pass's target, added to surface pixels' noisy colour (null: none this
         // frame). Left in shader-read state by the emissive pass.
         RenderTarget* emission = nullptr;
+        // Layer maps: the layer map UV target (null: none this frame).
+        RenderTarget* layerMapUV = nullptr;
+        // Vertex colours: the vertex colour target's SRV (Renderer::RecordVertexColorPass; UINT32_MAX: none this
+        // frame).
+        std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
     };
 
     const std::string& FailureReason() const { return m_failure; }
@@ -207,9 +212,11 @@ public:
             float colorScale;
             std::uint32_t secondMirrorOutputIndex;
             std::uint32_t emissionIndex;
+            std::uint32_t layerMapUVIndex;
+            std::uint32_t vertexColorPrimaryIndex;
         };
 
-        static_assert(sizeof(Constants) == 3 * 64 + 25 * 4, "Must match RrInputPreparationConstants");
+        static_assert(sizeof(Constants) == 3 * 64 + 27 * 4, "Must match RrInputPreparationConstants");
 
         Constants constants{};
         constants.inverseViewProjection = inputs.inverseViewProjection;
@@ -240,6 +247,8 @@ public:
         constants.colorScale = inputs.colorScale;
         constants.secondMirrorOutputIndex = m_secondMirror.GetResource() ? m_secondMirror.GetUAVIndex() : 0xFFFFFFFFu;
         constants.emissionIndex = inputs.emission ? inputs.emission->GetSRVIndex() : 0xFFFFFFFFu;
+        constants.layerMapUVIndex = inputs.layerMapUV ? inputs.layerMapUV->GetSRVIndex() : 0xFFFFFFFFu;
+        constants.vertexColorPrimaryIndex = inputs.vertexColorPrimaryIndex;
 
         const D3D12_GPU_VIRTUAL_ADDRESS address =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -266,6 +275,11 @@ public:
         if(inputs.emission)
         {
             inputs.emission->Transition(commandList, shaderRead);
+        }
+
+        if(inputs.layerMapUV)
+        {
+            inputs.layerMapUV->Transition(commandList, shaderRead);
         }
 
         for(Texture* output : Outputs())
@@ -391,14 +405,11 @@ private:
             topLevel.shaderRegister = 1;
             topLevel.visibility = D3D12_SHADER_VISIBILITY_ALL;
             pipelineDescription.rootParameters.push_back(topLevel);
-            // The path tracer's material sampler (RayTracingPipeline: trilinear wrap), as PsrInPlaceReplacePass's s1.
-            D3D12_STATIC_SAMPLER_DESC materialSampler = PsrDenoiseMirrorSampler(1);
-            materialSampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            materialSampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            materialSampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-            materialSampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-            pipelineDescription.staticSamplers.push_back(materialSampler);
         }
+
+        // The path tracer's material sampler, as PsrInPlaceReplacePass's s1: the layer maps, and the PSR variant's second
+        // mirror.
+        pipelineDescription.staticSamplers.push_back(PathTraceMaterialSampler(1));
 
         if(!pipeline.Initialize(device, pipelineDescription))
         {

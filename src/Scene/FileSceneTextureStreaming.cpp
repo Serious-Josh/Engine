@@ -19,7 +19,7 @@ namespace
     constexpr std::array<TextureMember, CookedSurface::TextureSlotCount> kTextureMembers = {&Material::texture,
         &Material::normalTexture, &Material::roughnessTexture, &Material::metallicTexture, &Material::armTexture,
         &Material::aoTexture, &Material::heightTexture, &Material::opacityTexture, &Material::emissionTexture,
-        &Material::subsurfaceTexture};
+        &Material::subsurfaceTexture, &Material::layersTexture, &Material::specularTexture, &Material::anisotropyTexture};
     constexpr size_t kHeightTextureSlot = 6;
 
     std::array<std::optional<std::string>, CookedSurface::TextureSlotCount> TextureReferences(const MaterialAssetData& data)

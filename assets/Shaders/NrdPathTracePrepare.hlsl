@@ -44,6 +44,8 @@
 // stays PATH_TRACE_HALF_MAXIMUM (NRD_FP16_MAX), and a hit is its length. The specular diagnostics modes do not apply.
 
 #include "MaterialLighting.hlsli"
+#include "MaterialLayerMaps.hlsli"
+#include "MaterialVertexColor.hlsli"
 #include "ShadingNormal.hlsli"
 
 #define NRD_NORMAL_ENCODING 2
@@ -103,9 +105,17 @@ struct NrdPathTracePrepareConstants
     uint rawDiffuseHitDistanceIndex;
     // NRD.RELAX.4: CSResolveDenoisedRelax's target (0 the presentation, 1 the RELAX.3 diagnostic texture).
     uint relaxDiagnosticResolve;
+
+    // Layer maps: the layer map UV target, or UINT_MAX on frames without one.
+    uint layerMapUVIndex;
+    // Vertex colours: the raster primary's vertex colour target, or UINT_MAX.
+    uint vertexColorPrimaryIndex;
+    uint2 layerMapPadding;
 };
 
 ConstantBuffer<NrdPathTracePrepareConstants> constants : register(b0);
+// The path tracer's material sampler (trilinear wrap).
+SamplerState materialSampler : register(s0);
 
 static const float NRD_PATH_TRACE_HALF_MAXIMUM = 65504.0f;
 // PathTraceBSDF.hlsli: PATH_TRACE_DELTA_ROUGHNESS, at or below which the single-scatter lobe is a delta mirror.
@@ -190,6 +200,27 @@ NrdPathTraceSurface NrdPathTraceLoadSurface(uint2 pixel)
     }
 
     GPUMaterial material = materials[uint(materialIndex)];
+
+    // The surface's layer maps, as the path tracer shaded it.
+    [branch]
+    if(MaterialHasLayerMaps(material.lobeFlags))
+    {
+        float2 mapUV;
+        float mapFootprint;
+
+        if(MaterialLoadLayerMapUV(constants.layerMapUVIndex, pixel, mapUV, mapFootprint))
+        {
+            MaterialResolveLayerMaps(material, materials, uint(materialIndex), max(materialData.rgb, 0.0f), materialSampler,
+                mapUV, mapFootprint);
+        }
+    }
+
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+    {
+        MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, uint(materialIndex),
+            material);
+    }
 
     float3 normal = normalize(surface.xyz);
     float roughness = saturate(materialData.a);

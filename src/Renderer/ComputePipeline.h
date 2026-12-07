@@ -37,6 +37,17 @@ inline D3D12_STATIC_SAMPLER_DESC PsrDenoiseMirrorSampler(UINT shaderRegister)
     return sampler;
 }
 
+// The path tracer's material sampler (RayTracingPipeline: trilinear wrap) at register s<shaderRegister>.
+inline D3D12_STATIC_SAMPLER_DESC PathTraceMaterialSampler(UINT shaderRegister)
+{
+    D3D12_STATIC_SAMPLER_DESC sampler = PsrDenoiseMirrorSampler(shaderRegister);
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
+    return sampler;
+}
+
 class ComputePipeline
 {
     public:

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -95,6 +96,7 @@ namespace CookedMesh
             std::uint32_t indices = 0;
             std::uint32_t submeshes = 0;
             std::uint32_t slots = 0;
+            bool vertexColors = false;
 
             size_t submeshOffset = 0;
             size_t slotOffset = 0;
@@ -102,6 +104,7 @@ namespace CookedMesh
             size_t vertexOffset = 0;
 
             size_t indexOffset = 0;
+            size_t vertexColorOffset = 0;
             size_t stringBytes = 0;
             Vector3 boundsMin{};
             Vector3 boundsMax{};
@@ -167,6 +170,7 @@ namespace CookedMesh
             header.indices = reader.U32(IndexCount);
             header.submeshes = reader.U32(SubmeshCount);
             header.slots = reader.U32(MaterialSlotCount);
+            header.vertexColors = (reader.U32(Flags) & V1::HasVertexColors) != 0;
 
             header.stringBytes = reader.U32(StringBytes);
             header.boundsMin = reader.Vector(BoundsMin);
@@ -187,7 +191,9 @@ namespace CookedMesh
 
             std::uint64_t end = V1::HeaderBytes;
 
-            const auto section = [&](size_t field, std::uint64_t count, std::uint64_t stride,
+            // `field` is the header field that stores the section's offset; the vertex colours have none (their offset
+            // follows from the indices).
+            const auto section = [&](std::optional<size_t> field, std::uint64_t count, std::uint64_t stride,
                 std::uint64_t alignment, size_t& offset) -> bool
             {
                 std::uint64_t aligned = 0;
@@ -201,7 +207,7 @@ namespace CookedMesh
 
                 aligned &= ~(alignment - 1);
 
-                if(reader.U64(field) != aligned || !Multiply(count, stride, sectionBytes) ||
+                if((field && reader.U64(*field) != aligned) || !Multiply(count, stride, sectionBytes) ||
                     !Add(aligned, sectionBytes, next) || next > bytes.size() ||
                     next > (std::numeric_limits<size_t>::max)())
                 {
@@ -225,7 +231,10 @@ namespace CookedMesh
                 !section(MaterialSlots, header.slots, V1::MaterialSlotBytes, V1::SectionAlignment, header.slotOffset) ||
                 !section(Strings, header.stringBytes, 1, V1::SectionAlignment, header.stringOffset) ||
                 !section(Vertices, header.vertices, V1::VertexBytes, V1::VertexAlignment, header.vertexOffset) ||
-                !section(Indices, header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset) || end != bytes.size())
+                !section(Indices, header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset) ||
+                (header.vertexColors && !section(std::nullopt, header.vertices, V1::VertexColorBytes, V1::SectionAlignment,
+                    header.vertexColorOffset)) ||
+                end != bytes.size())
             {
                 return Corrupt("Noncanonical sections, truncation, nonzero padding or trailing bytes.");
             }
@@ -343,6 +352,11 @@ namespace CookedMesh
                 return false;
             }
 
+            if(full && header.vertexColors && !budget.Charge(header.vertices, sizeof(std::uint32_t)))
+            {
+                return false;
+            }
+
             return true;
         }
 
@@ -450,7 +464,8 @@ namespace CookedMesh
             return metadata;
         }
 
-        bool RetainedFits(const MeshMetadata& metadata, size_t vertexCapacity, size_t indexCapacity, const Policy& policy)
+        bool RetainedFits(const MeshMetadata& metadata, size_t vertexCapacity, size_t indexCapacity, size_t colorCapacity,
+            const Policy& policy)
         {
             Budget budget(policy.maxDecodedBytes);
 
@@ -458,7 +473,8 @@ namespace CookedMesh
                 !budget.Charge(vertexCapacity, sizeof(Vertex)) || !budget.Charge(indexCapacity, sizeof(std::uint32_t)) ||
                 !budget.Charge(metadata.submeshes.capacity(), sizeof(MeshSubmesh)) ||
                 !budget.Charge(metadata.materialSlots.capacity(), sizeof(MeshMaterialSlot)) ||
-                !budget.Charge(metadata.materialSlots.size(), 128))
+                !budget.Charge(metadata.materialSlots.size(), 128) ||
+                (colorCapacity && !budget.Charge(colorCapacity, sizeof(std::uint32_t))))
             {
                 return false;
             }
@@ -562,6 +578,11 @@ namespace CookedMesh
 
         Outcome PlanEncoding(const ImportedMesh& mesh, const Policy& policy, Header& header, size_t& total)
         {
+            if(!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.vertices.size())
+            {
+                return Corrupt("Vertex colours do not match the vertices.");
+            }
+
             if(mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 ||
                 mesh.metadata.submeshes.empty() || mesh.metadata.materialSlots.empty() ||
                 !ValidBounds(mesh.boundsMin, mesh.boundsMax))
@@ -580,6 +601,7 @@ namespace CookedMesh
             header.indices = static_cast<std::uint32_t>(mesh.indices.size());
             header.submeshes = static_cast<std::uint32_t>(mesh.metadata.submeshes.size());
             header.slots = static_cast<std::uint32_t>(mesh.metadata.materialSlots.size());
+            header.vertexColors = !mesh.vertexColors.empty();
 
             Budget budget(policy.maxDecodedBytes);
 
@@ -662,7 +684,9 @@ namespace CookedMesh
                 !section(header.slots, V1::MaterialSlotBytes, V1::SectionAlignment, header.slotOffset) ||
                 !section(stringBytes, 1, V1::SectionAlignment, header.stringOffset) ||
                 !section(header.vertices, V1::VertexBytes, V1::VertexAlignment, header.vertexOffset) ||
-                !section(header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset))
+                !section(header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset) ||
+                (header.vertexColors && !section(header.vertices, V1::VertexColorBytes, V1::SectionAlignment,
+                    header.vertexColorOffset)))
             {
                 return Limit();
             }
@@ -724,7 +748,7 @@ namespace CookedMesh
             writer.U32(AssetType, V1::MeshType);
             writer.Integer(PayloadBytes, bytes.size(), 8);
 
-            writer.U32(Flags, V1::SupportedFlags);
+            writer.U32(Flags, header.vertexColors ? V1::HasVertexColors : 0u);
             writer.U32(VertexLayout, V1::VertexLayout);
             writer.U32(VertexCount, header.vertices);
             writer.U32(IndexCount, header.indices);
@@ -795,6 +819,11 @@ namespace CookedMesh
             for(size_t i = 0; i < mesh.indices.size(); ++i)
             {
                 writer.U32(header.indexOffset + i * V1::IndexBytes, mesh.indices[i]);
+            }
+
+            for(size_t i = 0; i < mesh.vertexColors.size(); ++i)
+            {
+                writer.U32(header.vertexColorOffset + i * V1::VertexColorBytes, mesh.vertexColors[i]);
             }
         }
 
@@ -891,7 +920,9 @@ namespace CookedMesh
             auto geometry = std::make_shared<ImportedMesh>();
             geometry->metadata = ReadMetadata(payload, header);
 
-            if(!RetainedFits(geometry->metadata, header.vertices, header.indices, policy))
+            const size_t colorCount = header.vertexColors ? header.vertices : 0;
+
+            if(!RetainedFits(geometry->metadata, header.vertices, header.indices, colorCount, policy))
             {
                 return {Status::AdmissionLimit, "Decoded metadata exceeds the allocation budget."};
             }
@@ -903,8 +934,10 @@ namespace CookedMesh
 
             geometry->vertices.resize(header.vertices);
             geometry->indices.resize(header.indices);
+            geometry->vertexColors.resize(colorCount);
 
-            if(!RetainedFits(geometry->metadata, geometry->vertices.capacity(), geometry->indices.capacity(), policy))
+            if(!RetainedFits(geometry->metadata, geometry->vertices.capacity(), geometry->indices.capacity(),
+                geometry->vertexColors.capacity(), policy))
             {
                 return {Status::AdmissionLimit, "Decoded vector capacities exceed the allocation budget."};
             }
@@ -938,6 +971,11 @@ namespace CookedMesh
             for(size_t i = 0; i < geometry->indices.size(); ++i)
             {
                 geometry->indices[i] = reader.U32(header.indexOffset + i * V1::IndexBytes);
+            }
+
+            for(size_t i = 0; i < geometry->vertexColors.size(); ++i)
+            {
+                geometry->vertexColors[i] = reader.U32(header.vertexColorOffset + i * V1::VertexColorBytes);
             }
 
             if(const auto result = ValidateGeometry(*geometry); !result)
@@ -983,7 +1021,7 @@ namespace CookedMesh
             auto snapshot = std::make_shared<MetadataSnapshot>();
             snapshot->metadata = ReadMetadata(payload, header);
 
-            if(!RetainedFits(snapshot->metadata, 0, 0, policy))
+            if(!RetainedFits(snapshot->metadata, 0, 0, 0, policy))
             {
                 return {Status::AdmissionLimit, "Decoded metadata capacities exceed the allocation budget."};
             }

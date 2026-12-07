@@ -57,7 +57,9 @@ struct ObjectConstants
     // Threads: the cell mesh's minimum-width buffer (Mesh::GetThreadWideningDescriptorIndex), or UINT_MAX for every other
     // mesh (Triangle.hlsl's VSMain).
     std::uint32_t threadWideningIndex = 0xFFFFFFFFu;
-    std::uint32_t objectPadding[3] = {};
+    // Vertex colours: this draw's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
+    std::uint32_t vertexColorIndex = 0xFFFFFFFFu;
+    std::uint32_t objectPadding[2] = {};
 };
 
 struct ReconstructionConstants
@@ -220,7 +222,8 @@ struct PathTraceReferenceConstants
     // PSR.1a, in the first padding word: the raw UAV of the replacement records, read only by the PSR libraries
     // (PathTraceReferencePsr*.hlsl); every other library still declares the word as padding.
     std::uint32_t psrRecordIndex = 0;
-    std::uint32_t rawDiffuseHitDistancePadding = 0;
+    // Layer maps (former padding): the layer map UV target's SRV (Renderer::RecordLayerMapPass), or 0xFFFFFFFF.
+    std::uint32_t gBufferLayerMapUVIndex = 0xFFFFFFFFu;
 
     // Physical sky S3, appended: the published sky-view map for camera rays and delta-mirror misses, or 0xFFFFFFFF.
     std::uint32_t skyBackgroundIndex = 0xFFFFFFFFu;
@@ -244,15 +247,20 @@ struct PathTraceReferenceConstants
     // Emissive mesh lights (former padding): (mesh light count << 16) | their buffer's SRV index, 0 without them
     // (MeshLightFrame::PackedConstant). They follow the scene's Lights in the light table on hybrid path-traced frames.
     std::uint32_t pathTraceMeshLights = 0;
+
+    // Vertex colours: the raster primary's vertex colour target (Renderer::RecordVertexColorPass), or 0xFFFFFFFF.
+    std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
+    std::uint32_t vertexColorPrimaryPadding[3]{};
 };
 
-static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 5 * 16);
+static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 6 * 16);
 static_assert(offsetof(PathTraceReferenceConstants, indirectLuminanceClamp) == 64 + 7 * 16 + 64 + 4 * 16);
 static_assert(offsetof(PathTraceReferenceConstants, sunDirectionToLight) == 64 + 4 * 16);
 static_assert(offsetof(PathTraceReferenceConstants, inverseCameraRelativeViewProjection) == 64 + 7 * 16);
 static_assert(offsetof(PathTraceReferenceConstants, rawDiffuseHitDistanceIndex) == 272);
 static_assert(offsetof(PathTraceReferenceConstants, referenceRayCountIndex) == 276);
 static_assert(offsetof(PathTraceReferenceConstants, psrRecordIndex) == 280);
+static_assert(offsetof(PathTraceReferenceConstants, gBufferLayerMapUVIndex) == 284);
 
 
 
@@ -414,6 +422,30 @@ namespace GpuMaterialLobeFlags
     inline constexpr unsigned int Subsurface = 512u;
     // Engine option: the subsurface colour is also multiplied by the base colour texture.
     inline constexpr unsigned int SubsurfaceTint = 1024u;
+    // Layer maps: the material has a specular map, or a layered lobe it has reads a layer map or tint. Shaders test these bits
+    // before loading GPUMaterial's layer-map row, so materials without maps read nothing new.
+    inline constexpr unsigned int SpecularMap = 2048u;
+    inline constexpr unsigned int LayerMaps = 4096u;
+    // Vertex colours: the material uses the mesh's vertex colour at all; one of its routes scales the coat, fuzz or specular
+    // weight, which the G-buffer does not hold. Shaders test these before reading the routes (GpuMaterialLayerFlags).
+    inline constexpr unsigned int VertexColor = 8192u;
+    inline constexpr unsigned int VertexColorLobes = 16384u;
+}
+
+// GPUMaterial::layerFlags (assets/Shaders/MaterialLighting.hlsli mirrors these values). The other bits are spare.
+namespace GpuMaterialLayerFlags
+{
+    // Engine options: the base colour texture also multiplies coat_color / fuzz_color.
+    inline constexpr unsigned int CoatTintByBaseTexture = 1u;
+    inline constexpr unsigned int FuzzTintByBaseTexture = 2u;
+    // Vertex colours: RGB tints the base colour; then 4 bits per channel (R, G, B, A): its MaterialVertexColorRoute, and
+    // whether it is inverted.
+    inline constexpr unsigned int VertexColorTint = 4u;
+    inline constexpr unsigned int VertexColorRouteShift = 3u;
+    inline constexpr unsigned int VertexColorChannelBits = 4u;
+    inline constexpr unsigned int VertexColorRouteMask = 7u;
+    inline constexpr unsigned int VertexColorInvert = 8u;
+    inline constexpr unsigned int VertexColorChannelsMask = 0xFFFFu << VertexColorRouteShift;
 }
 
 // GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold
@@ -541,6 +573,14 @@ struct GPUMaterial
 
     float subsurfaceTransmission[3];
     uint32_t subsurfaceTextureIndex = 0xFFFFFFFFu;
+
+    // Layer maps (UINT_MAX for none), each multiplying its constants. Layers: R coat_weight, G coat_roughness, B fuzz_weight,
+    // A thin_film_thickness. Specular: RGB specular_color (sRGB), A specular_weight. Anisotropy: RG the tangent-space
+    // direction, B specular_roughness_anisotropy. Read only where lobeFlags has SpecularMap or LayerMaps.
+    uint32_t layersTextureIndex = 0xFFFFFFFFu;
+    uint32_t specularTextureIndex = 0xFFFFFFFFu;
+    uint32_t anisotropyTextureIndex = 0xFFFFFFFFu;
+    uint32_t layerFlags = 0u;
 };
 
 struct RayTracingInstanceData
@@ -563,7 +603,9 @@ struct RayTracingInstanceData
     // Silhouette parallax occlusion mapping: the mesh's per-triangle silhouette edges
     // (Mesh::GetSilhouetteEdgeDescriptorIndex), or UINT_MAX for none.
     unsigned int silhouetteEdgeBufferIndex = 0xFFFFFFFFu;
-    unsigned int padding[3] = {};
+    // Vertex colours: this instance's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
+    unsigned int vertexColorBufferIndex = 0xFFFFFFFFu;
+    unsigned int padding[2] = {};
 };
 
 static_assert(sizeof(MaterialConstants) == 32);
@@ -578,7 +620,7 @@ static_assert(offsetof(ReconstructionConstants, motionIndex) == 80);
 static_assert(offsetof(ReconstructionConstants, skyViewIndex) == 84);
 static_assert(offsetof(ReconstructionConstants, backgroundEquirectIndex) == 88);
 static_assert(offsetof(ReconstructionConstants, skyFrameInfoIndex) == 92);
-static_assert(sizeof(GPUMaterial) == 288);
+static_assert(sizeof(GPUMaterial) == 304);
 static_assert(offsetof(GPUMaterial, lobeFlags) == 0);
 static_assert(offsetof(GPUMaterial, roughness) == 4);
 static_assert(offsetof(GPUMaterial, ior) == 8);
@@ -632,6 +674,10 @@ static_assert(offsetof(GPUMaterial, subsurfaceReflection) == 256);
 static_assert(offsetof(GPUMaterial, subsurfaceWeight) == 268);
 static_assert(offsetof(GPUMaterial, subsurfaceTransmission) == 272);
 static_assert(offsetof(GPUMaterial, subsurfaceTextureIndex) == 284);
+static_assert(offsetof(GPUMaterial, layersTextureIndex) == 288);
+static_assert(offsetof(GPUMaterial, specularTextureIndex) == 292);
+static_assert(offsetof(GPUMaterial, anisotropyTextureIndex) == 296);
+static_assert(offsetof(GPUMaterial, layerFlags) == 300);
 static_assert(sizeof(ShadowConstants) == 256);
 static_assert(sizeof(GPULight) == 64);
 static_assert(offsetof(GPULight, direction) == 16);
@@ -644,6 +690,7 @@ static_assert(sizeof(SceneLightConstants) == 16);
 static_assert(sizeof(ReflectionConstants) == 160);
 static_assert(sizeof(RayTracingInstanceData) == 64);
 static_assert(offsetof(RayTracingInstanceData, silhouetteEdgeBufferIndex) == 48);
+static_assert(offsetof(RayTracingInstanceData, vertexColorBufferIndex) == 52);
 static_assert(offsetof(RayTracingInstanceData, triangleSlotBufferIndex) == 32);
 static_assert(offsetof(RayTracingInstanceData, slotMaterialBufferIndex) == 40);
 static_assert(offsetof(GIConstants, importanceConditionalCDFIndex) == 112);

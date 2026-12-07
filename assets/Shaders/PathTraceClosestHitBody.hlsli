@@ -78,6 +78,17 @@
         materials[instance.materialIndex].normalTextureIndex != 0xFFFFFFFFu;
     bool anisotropic = materialValid && hasTangents && (lobeFlags & GPU_MATERIAL_LOBE_ANISOTROPY) != 0u;
 
+    // Vertex colours, only for a material that uses them. The instance's index of them is read through instances, because a read
+    // through the copy would load its row for every hit.
+    uint vertexColor = VERTEX_COLOR_WHITE;
+
+    [branch]
+    if((lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        vertexColor = VertexColorPack(VertexColorAtPoint(instances[PATH_TRACE_HIT_INSTANCE_ID].vertexColorBufferIndex, indices,
+            barycentrics));
+    }
+
     // The material's texture coordinate transform (MaterialUV): the relief march, the normal map and every later read of
     // payload.uv work in the transformed UV space (exact for the identity).
     if(materialValid)
@@ -161,7 +172,11 @@
 
         if(anisotropic && tangentValid)
         {
-            packedTangent = OpenPBRPackUnitVector(tangent * rsqrt(tangentLengthSquared));
+            // An Anisotropy map turns the tangent here, where the bitangent's handedness is known.
+            float tangentHandedness = objectTangent.w * determinant((float3x3)PATH_TRACE_HIT_OBJECT_TO_WORLD);
+            packedTangent = OpenPBRPackUnitVector(MaterialAnisotropyMapTangent(materials, instance.materialIndex,
+                materialSampler, uv, MATERIAL_LAYER_MAP_LEVEL_ZERO, worldNormal, tangent * rsqrt(tangentLengthSquared),
+                tangentHandedness));
         }
 
         if(normalMapped)
@@ -202,3 +217,4 @@
     payload.materialIndex = instance.materialIndex;
     payload.packedSmoothNormal = packedSmoothNormal;
     payload.packedTangent = packedTangent;
+    payload.vertexColor = vertexColor;

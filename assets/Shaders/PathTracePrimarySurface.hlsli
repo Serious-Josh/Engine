@@ -317,6 +317,19 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
     return true;
 }
 
+// A decoded primary vertex lifted off the surface and finalized.
+bool PathTraceFinishPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, PathTracePrimaryCamera camera,
+    inout PathTracePrimaryVertex vertex)
+{
+    float lift = PathTracePrimarySurfaceLift(pixel, gBuffer.depth, vertex.cameraRelativePosition,
+        vertex.surface.geometricNormal, camera) * PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz);
+    vertex.lift = lift;
+    vertex.surface.rayBackLift = 2.0f * lift;
+    vertex.cameraRelativePosition += vertex.surface.geometricNormal * lift;
+    vertex.position = camera.cameraPosition + vertex.cameraRelativePosition;
+    return PathTraceFinalizeSurface(vertex.surface);
+}
+
 // The primary vertex the raster-primary mode shades: decoded, lifted off the surface (PathTracePrimarySurfaceLift times
 // the pixel's stored lift scale), then finalized exactly as PathTraceBuildSurface finalizes an RT hit.
 bool PathTraceReconstructPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, PathTracePrimaryCamera camera,
@@ -329,13 +342,26 @@ bool PathTraceReconstructPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuff
         return false;
     }
 
-    float lift = PathTracePrimarySurfaceLift(pixel, gBuffer.depth, vertex.cameraRelativePosition,
-        vertex.surface.geometricNormal, camera) * PathTracePrimaryLiftScale(gBuffer.geometricNormal.xyz);
-    vertex.lift = lift;
-    vertex.surface.rayBackLift = 2.0f * lift;
-    vertex.cameraRelativePosition += vertex.surface.geometricNormal * lift;
-    vertex.position = camera.cameraPosition + vertex.cameraRelativePosition;
-    return PathTraceFinalizeSurface(vertex.surface);
+#ifdef PATH_TRACE_PRIMARY_HAS_LAYER_MAPS
+    // The material's layer maps (the includer's PathTracePrimaryLayerMaps). The occlusion the decode applied stays applied:
+    // the specular weight and the dielectric F0 are both linear in it.
+    [branch]
+    if(MaterialHasLayerMaps(vertex.surface.material.lobeFlags))
+    {
+        PathTracePrimaryLayerMaps(pixel, materials, vertex.materialIndex, gBuffer.material.rgb, vertex.surface.material);
+    }
+#endif
+
+#ifdef PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR
+    // The material's vertex colour routes the G-buffer does not hold (the includer's PathTracePrimaryVertexColor).
+    [branch]
+    if((vertex.surface.material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+    {
+        PathTracePrimaryVertexColor(pixel, materials, vertex.materialIndex, vertex.surface.material);
+    }
+#endif
+
+    return PathTraceFinishPrimaryVertex(pixel, gBuffer, camera, vertex);
 }
 
 #endif

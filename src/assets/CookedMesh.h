@@ -27,7 +27,11 @@ namespace CookedMesh
         inline constexpr std::uint32_t MaterialSlotBytes = 24;
         inline constexpr std::uint32_t SectionAlignment = 8;
         inline constexpr std::uint32_t VertexAlignment = 16;
-        inline constexpr std::uint32_t SupportedFlags = 0;
+        // Header flags. HasVertexColors: one RGBA8 value per vertex (R first) follows the indices, section-aligned; a mesh
+        // without colours has neither the flag nor the section.
+        inline constexpr std::uint32_t HasVertexColors = 1;
+        inline constexpr std::uint32_t VertexColorBytes = 4;
+        inline constexpr std::uint32_t SupportedFlags = HasVertexColors;
 
         // Flattened static triangles, baked transforms/winding, normalized normals,
         // UV0 with scene FlipV policy already applied, generated tangent xyz/sign.

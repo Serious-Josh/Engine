@@ -831,6 +831,23 @@ bool Mesh::ReplaceGeometry(
 
     m_indexBufferView.Format = DXGI_FORMAT_R32_UINT;
 
+    // The old colours do not belong to the new vertices: white, in place for the same reason as the edges below.
+    if (m_vertexColors.GetDescriptorIndex() != UINT_MAX)
+    {
+        const std::vector<std::uint32_t> white(vertexCount, 0xFFFFFFFFu);
+        Buffer preparedColors;
+        const bool colorsReplaced = m_vertexColors.PrepareReplacement(device, uploader, white.data(),
+            white.size() * sizeof(std::uint32_t), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, preparedColors) &&
+            m_vertexColors.CommitReplacement(device, preparedColors);
+        preparedColors.Shutdown();
+
+        if (!colorsReplaced)
+        {
+            m_vertexColors.Shutdown();
+        }
+    }
+
     // The new geometry's silhouette edges in place of the old ones (the caller has drained GPU work, as above). Instance
     // records keep the descriptor they were built with, so an existing table is replaced in place and a new one waits
     // for the next record build. A table that cannot be prepared is cleared, which only drops the clipping.
@@ -874,6 +891,7 @@ void Mesh::Shutdown()
     m_indexBuffer.Shutdown();
     m_silhouetteEdges.Shutdown();
     m_threadWidening.Shutdown();
+    m_vertexColors.Shutdown();
     m_vertexCount = 0;
     m_indexCount = 0;
     ResetMetadata();
@@ -987,6 +1005,33 @@ bool Mesh::InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uplo
 unsigned int Mesh::GetThreadWideningDescriptorIndex() const
 {
     return m_threadWidening.GetDescriptorIndex();
+}
+
+bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const std::uint32_t* colors, size_t colorCount)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+    m_vertexColors.Shutdown();
+
+    if(!colors || colorCount != m_vertexCount || colorCount == 0)
+    {
+        return false;
+    }
+
+    if(!m_vertexColors.Initialize(device, uploader, colors, colorCount * sizeof(std::uint32_t),
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+        !m_vertexColors.CreateRawSRV(device, descriptorHeap))
+    {
+        m_vertexColors.Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
+unsigned int Mesh::GetVertexColorDescriptorIndex() const
+{
+    return m_vertexColors.GetDescriptorIndex();
 }
 
 unsigned int Mesh::GetSilhouetteEdgeDescriptorIndex() const

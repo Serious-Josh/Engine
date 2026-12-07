@@ -121,6 +121,12 @@ class Mesh
     unsigned int GetThreadWideningDescriptorIndex() const;
     bool IsThreadCell() const { return GetThreadWideningDescriptorIndex() != UINT_MAX; }
 
+    // Vertex colours: a raw buffer of one RGBA8 value per vertex (ImportedMesh::vertexColors) beside the vertex buffer, only on
+    // meshes with colours. Call after Initialize. Returns whether the buffer was made; UINT_MAX descriptor (white) without it.
+    bool InitializeVertexColors(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const std::uint32_t* colors, size_t colorCount);
+    unsigned int GetVertexColorDescriptorIndex() const;
+
     unsigned int GetVertexBufferUAVDescriptorIndex() const;
     unsigned int GetIndexBufferUAVDescriptorIndex() const;
 
@@ -176,6 +182,7 @@ class Mesh
     Buffer m_indexBuffer;
     Buffer m_silhouetteEdges;
     Buffer m_threadWidening;
+    Buffer m_vertexColors;
 
     VertexLayout m_layout;
 

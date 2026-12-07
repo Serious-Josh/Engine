@@ -2,6 +2,7 @@
 #include "SurfaceDetail.hlsli"
 #include "SurfaceDetailSilhouette.hlsli"
 #include "PsrEligibility.hlsli"
+#include "MaterialVertexColor.hlsli"
 
 #define DEBUG_DISPLACEMENT_TEST_LOD 1
 
@@ -28,6 +29,8 @@ struct VSOutput
     // The mesh's own position, for the path tracer's lift scale (PathTracePrimaryRasterLiftScale): interpolated here and
     // transformed in the pixel shader, it keeps the surface's precision on triangles kilometres long.
     float3 objectPosition : TEXCOORD6;
+    // The mesh's vertex colour as stored, white without one or where the material does not use it.
+    float4 vertexColor : TEXCOORD7;
 };
 
 struct PSOutput
@@ -111,7 +114,9 @@ cbuffer ObjectConstants : register(b2)
     // Threads: a Thread Set cell's minimum-width buffer (four floats per vertex: unit direction out from the tube's centre
     // line, then the radius), or 0xFFFFFFFF for every other mesh.
     uint threadWideningIndex;
-    uint3 objectPadding;
+    // Vertex colours: the draw's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
+    uint vertexColorIndex;
+    uint2 objectPadding;
 }
 
 SamplerState sampler0 : register(s0);
@@ -240,6 +245,14 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
     // transformed UV space. The identity passes the mesh UV through unchanged, so the pixel shaders are as before.
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
     output.uv = MaterialUV(materials[materialIndex], input.uv);
+
+    output.vertexColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    if(vertexColorIndex != VERTEX_COLOR_NONE && (materials[materialIndex].lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        ByteAddressBuffer colors = ResourceDescriptorHeap[vertexColorIndex];
+        output.vertexColor = VertexColorUnpack(colors.Load(vertexId * 4u));
+    }
 
     return output;
 }
@@ -461,6 +474,18 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     float3 sampledBaseColor =
         SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
 
+    // Vertex colours: the tint acts as part of the base colour texture.
+    float vertexColorOcclusion = 1.0f;
+    float vertexColorRoughness = 1.0f;
+
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        const uint layerFlags = materials[materialIndex].layerFlags;
+        sampledBaseColor *= MaterialVertexColorTint(layerFlags, input.vertexColor);
+        vertexColorOcclusion = MaterialVertexColorScale(layerFlags, input.vertexColor, VERTEX_COLOR_ROUTE_OCCLUSION);
+        vertexColorRoughness = MaterialVertexColorScale(layerFlags, input.vertexColor, VERTEX_COLOR_ROUTE_ROUGHNESS);
+    }
+
     float3 finalBaseColor =
         baseColor *
         sampledBaseColor;
@@ -511,6 +536,9 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         float sampledRoughness = SurfaceDetailSample(roughnessTexture, sampler0, detail, textureMipBias).r;
         finalRoughness = saturate(roughness * sampledRoughness);
     }
+
+    finalRoughness *= vertexColorRoughness;
+    materialAO *= vertexColorOcclusion;
 
     output.material =
         float4(
@@ -739,13 +767,9 @@ cbuffer EmissionConstants : register(b3)
     float emissionScale;
 }
 
-float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+// Discards a pixel where the G-buffer does not show this triangle.
+void DiscardHiddenSurface(VSOutput input, uint primitiveID, GPUMaterial material, float2 uvDx, float2 uvDy)
 {
-    float2 uvDx = ddx(input.uv);
-    float2 uvDy = ddy(input.uv);
-    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
-    GPUMaterial material = materials[materialIndex];
-
     if(rasterInstance != 0xFFFFFFFFu)
     {
         Texture2D<uint2> identityTexture = ResourceDescriptorHeap[gBufferIdentityIndex];
@@ -785,6 +809,15 @@ float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target
             discard;
         }
     }
+}
+
+float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+{
+    float2 uvDx = ddx(input.uv);
+    float2 uvDy = ddy(input.uv);
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    GPUMaterial material = materials[materialIndex];
+    DiscardHiddenSurface(input, primitiveID, material, uvDx, uvDy);
 
     float3 emission = material.emission;
 
@@ -797,4 +830,51 @@ float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target
     }
 
     return float4(max(emission, 0.0f) * emissionScale, 1.0f);
+}
+
+// Layer maps (Renderer::RecordLayerMapPass): every submesh of a material with layer maps is drawn again, as the emissive pass
+// draws its own, to store the texture coordinates ResolveGBuffer sampled the material at (MaterialEncodeLayerMapUV).
+float4 PSLayerMapUV(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+{
+    // Derivatives must precede divergent control flow.
+    float3 positionDx = ddx(input.worldPosition);
+    float3 positionDy = ddy(input.worldPosition);
+    float2 uvDx = ddx(input.uv);
+    float2 uvDy = ddy(input.uv);
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    GPUMaterial material = materials[materialIndex];
+    DiscardHiddenSurface(input, primitiveID, material, uvDx, uvDy);
+
+    float2 uv = input.uv;
+    float3 worldViewDirection;
+
+    if(SurfaceDetailUsesParallax(material) && TryGetWorldViewDirection(input.worldPosition, worldViewDirection))
+    {
+        // A back face's mirrored frame, as ResolveGBuffer's.
+        float facing = isFrontFace ? 1.0f : -1.0f;
+        float4 worldTangent = float4(input.worldTangent.xyz, input.worldTangent.w * facing);
+        SurfaceDetailResult detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
+            input.worldNormal * facing, worldTangent, worldViewDirection, 0.0f);
+        uv = detail.uv;
+
+        if(detail.explicitGradients)
+        {
+            uvDx = detail.uvDx;
+            uvDy = detail.uvDy;
+        }
+    }
+
+    return MaterialEncodeLayerMapUV(uv, MaterialLayerMapFootprint(uvDx, uvDy, textureMipBias));
+}
+
+// Vertex colours (Renderer::RecordVertexColorPass): every submesh of a material that routes one to its coat, fuzz or specular
+// is drawn again to store the colour.
+float4 PSVertexColor(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+{
+    // Derivatives must precede divergent control flow.
+    float2 uvDx = ddx(input.uv);
+    float2 uvDy = ddy(input.uv);
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    DiscardHiddenSurface(input, primitiveID, materials[materialIndex], uvDx, uvDy);
+    return saturate(input.vertexColor);
 }

@@ -31,7 +31,8 @@ struct RAB_Material
 RAB_Material RAB_GetMaterial(RAB_Surface surface)
 {
     RAB_Material material;
-    material.lobeFlags = surface.surface.material.lobeFlags;
+    // Without the layer-map presence bits, which the compact reuse record does not keep.
+    material.lobeFlags = surface.surface.material.lobeFlags & ~GPU_MATERIAL_MAP_FLAGS;
     material.roughness = surface.surface.material.roughness;
     material.metallic = surface.surface.material.metallic;
     return material;

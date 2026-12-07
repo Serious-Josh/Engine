@@ -247,9 +247,12 @@ private:
         const ProjectAssetRegistry& registry,
         bool overwriteConflict);
     void DrawMaterial(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    bool TextureSelectionValid(const ProjectPaths& paths, const ProjectAssetRegistry& registry) const;
     void DrawMetalPresets(MaterialAssetData& material);
     void DrawSubsurface(MaterialAssetData& material);
-    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission, Subsurface };
+    void DrawVertexColor(MaterialAssetData& material);
+    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission, Subsurface,
+        Layers, Specular, Anisotropy };
     struct TexturePickerIdentity
     {
         AssetRecord material;

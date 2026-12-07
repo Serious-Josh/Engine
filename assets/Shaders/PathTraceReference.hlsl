@@ -26,8 +26,20 @@ float PathTracePrimaryOcclusion(uint2 pixel);
 #define PATH_TRACE_PRIMARY_HAS_TANGENT 1
 uint PathTracePrimaryTangent(uint2 pixel, float3 origin, float3 position, uint materialIndex);
 static bool g_pathTracePrimaryPreviousFrame = false;
+// Layer maps at the raster primary (PathTracePrimaryLayerMaps, defined below). Off while a previous frame's G-buffer is
+// decoded: the layer map UV target has no history, and the temporal targets ignore layered values.
+#define PATH_TRACE_PRIMARY_HAS_LAYER_MAPS 1
+static bool g_pathTracePrimaryLayerMaps = true;
+void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex, float3 baseColor,
+    inout GPUMaterial material);
+// Vertex colours at the raster primary: the coat, fuzz and specular routes (PathTracePrimaryVertexColor, defined below), off
+// for a previous frame's G-buffer like the layer maps.
+#define PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR 1
+void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
+    inout GPUMaterial material);
 #include "PathTracePrimarySurface.hlsli"
 #include "RayTracingInstanceData.hlsli"
+#include "MaterialVertexColor.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "SceneRayMask.hlsli"
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
@@ -73,6 +85,8 @@ struct PATH_TRACE_RAY_PAYLOAD PathTracePayload
     // (OpenPBRPackUnitVector; OPENPBR_PACKED_VECTOR_NONE otherwise).
     uint packedSmoothNormal PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
     uint packedTangent PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
+    // The mesh's vertex colour (VertexColorPack), white where the material does not use it.
+    uint vertexColor PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
 };
 
 struct PATH_TRACE_RAY_PAYLOAD PathTraceVisibilityPayload
@@ -142,11 +156,14 @@ cbuffer PathTraceConstants : register(b0)
     // Ordinary libraries reserve the same row so its offset is always 276.
     uint rawDiffuseHitDistanceIndex;
     uint referenceRayCountIndex;
-    uint2 rawDiffuseHitDistancePadding;
+    uint rawDiffuseHitDistancePadding;
+    // Layer maps: the layer map UV target (MaterialLoadLayerMapUV), or 0xFFFFFFFF.
+    uint gBufferLayerMapUVIndex;
 #else
     uint unusedRawDiffuseHitDistanceIndex;
     uint referenceRayCountIndex;
-    uint2 referenceRayCountPadding;
+    uint referenceRayCountPadding;
+    uint gBufferLayerMapUVIndex;
 #endif
 
     // Physical sky S3, appended: the published sky-view map for camera rays and delta-mirror misses, or 0xFFFFFFFF.
@@ -173,6 +190,10 @@ cbuffer PathTraceConstants : register(b0)
     // buffer (low 16 bits; MeshLightBuffer), 0 on frames without them (every frame but hybrid path-traced ones). The mesh
     // lights follow the scene's Lights in the light table, so the path tracer reads count + scene lights (sceneLightCount).
     uint pathTraceMeshLights;
+
+    // Vertex colours: the raster primary's vertex colour target, or 0xFFFFFFFF.
+    uint vertexColorPrimaryIndex;
+    uint3 vertexColorPrimaryPadding;
 };
 
 // The raster primary's material AO from the G-buffer (PathTracePrimarySurface.hlsli); 1 without a motion target.
@@ -751,6 +772,27 @@ float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, flo
     return metallic;
 }
 
+void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex, float3 baseColor,
+    inout GPUMaterial material)
+{
+    float2 uv;
+    float logFootprint;
+
+    if(g_pathTracePrimaryLayerMaps && MaterialLoadLayerMapUV(gBufferLayerMapUVIndex, pixel, uv, logFootprint))
+    {
+        MaterialResolveLayerMaps(material, materials, materialIndex, baseColor, materialSampler, uv, logFootprint);
+    }
+}
+
+void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
+    inout GPUMaterial material)
+{
+    if(g_pathTracePrimaryLayerMaps)
+    {
+        MaterialPrimaryVertexColorLobes(vertexColorPrimaryIndex, pixel, materials, materialIndex, material);
+    }
+}
+
 // Resolves the material exactly as the G-buffer pixel shader does (base color, ARM/roughness/metallic
 // textures), at texture LOD 0. Parallax UV offsets are not applied (see the report); material AO only through the
 // opt-in path-traced AO controls (OpenPBRApplyOcclusion).
@@ -786,11 +828,19 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    surface.baseColor = max(material.baseColor * baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb, 0.0f);
+    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+
+    // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        MaterialResolveVertexColorAtHit(material, materials[payload.materialIndex].layerFlags, payload.vertexColor, baseTexel);
+    }
+
+    surface.baseColor = max(material.baseColor * baseTexel, 0.0f);
 
     if(MaterialHasSubsurface(material))
     {
-        float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
             payload.uv, 0.0f), 0.0f);
     }
@@ -821,11 +871,21 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 
     material.roughness = roughness;
     material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
+        MATERIAL_LAYER_MAP_LEVEL_ZERO);
 
     if((material.lobeFlags & GPU_MATERIAL_PATH_TRACED_AO) != 0u)
     {
-        OpenPBRApplyOcclusion(material, OpenPBRMaterialOcclusion(material, materialSampler, payload.uv, useARM,
-            armOcclusion));
+        float occlusion = OpenPBRMaterialOcclusion(material, materialSampler, payload.uv, useARM, armOcclusion);
+
+        [branch]
+        if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+        {
+            occlusion *= MaterialVertexColorScale(materials[payload.materialIndex].layerFlags,
+                VertexColorUnpack(payload.vertexColor), VERTEX_COLOR_ROUTE_OCCLUSION);
+        }
+
+        OpenPBRApplyOcclusion(material, occlusion);
     }
 
     surface.material = material;
@@ -1936,6 +1996,7 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
 
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
     PathTracePrimaryVertex vertex;
+    g_pathTracePrimaryLayerMaps = !previousFrame;
 
     if(!PathTraceReconstructPrimaryVertex(uint2(pixel), gBuffer, camera, materials, materialTableIndex,
         materialAverageTableIndex, materialTableCosineMapping, vertex))
@@ -2758,7 +2819,7 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
 
             direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
             originNormal = faceNormal;
-            throughput *= saturate(material.specularColor);
+            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv);
         }
         else
         {
@@ -3772,6 +3833,19 @@ void PathTraceRunHybridGiShade(uint2 pixel, bool extract)
         diffuseSignal.rgb = clamp(diffuseSignal.rgb + max(diffuseContribution, 0.0f) / float(samplesPerFrame),
             -PATH_TRACE_HALF_MAXIMUM, PATH_TRACE_HALF_MAXIMUM);
         diffuseOutput[pixel] = diffuseSignal;
+
+        // The rest of the broad lobe (fuzz, multiple scatter) joins the specular signal, as the kernels split their own sums:
+        // the denoised image is built from the two signals alone. Alpha (the specular hit distance) is kept.
+        const float3 specularContribution = max(contribution - max(diffuseContribution, 0.0f), 0.0f);
+
+        if(any(specularContribution > 0.0f))
+        {
+            RWTexture2D<float4> specularOutput = ResourceDescriptorHeap[specularOutputIndex];
+            float4 specularSignal = specularOutput[pixel];
+            specularSignal.rgb = clamp(specularSignal.rgb + specularContribution / float(samplesPerFrame),
+                -PATH_TRACE_HALF_MAXIMUM, PATH_TRACE_HALF_MAXIMUM);
+            specularOutput[pixel] = specularSignal;
+        }
     }
 }
 #endif

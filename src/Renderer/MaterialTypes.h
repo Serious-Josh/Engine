@@ -41,6 +41,19 @@ enum class MaterialDistantCutout : std::uint32_t
     Fixed = 2
 };
 
+// Vertex colours: the material value one channel of the mesh's vertex colour multiplies. BlendMask is reserved for material
+// blending and changes nothing yet. GPUMaterial::layerFlags keeps 3 bits for it.
+enum class MaterialVertexColorRoute : std::uint32_t
+{
+    None = 0,
+    Occlusion = 1,
+    Roughness = 2,
+    CoatWeight = 3,
+    FuzzWeight = 4,
+    SpecularWeight = 5,
+    BlendMask = 6
+};
+
 // Forward transparency: when a forward material is drawn. Default: at render resolution after the fog composite, before
 // DLSS. AfterUpscaling: at output resolution after DLSS (thin lines, wires; opt-in).
 enum class MaterialPassOrder : std::uint32_t

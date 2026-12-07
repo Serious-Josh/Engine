@@ -27,7 +27,7 @@ struct MaterialAdmissionState
     std::uint64_t table = 0, revision = 0, catalogIdentity = 0, session = 0;
     std::filesystem::path catalogRoot;
     std::vector<Dependency> dependencies;
-    std::array<int, CookedSurface::TextureSlotCount> slots{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    std::array<int, CookedSurface::TextureSlotCount> slots{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     std::chrono::steady_clock::time_point retryAfter{};
 
     bool Matches(Renderer& renderer, FileSceneAssetCatalog& assets, const ProjectAssetRegistry* liveRegistry,
@@ -166,7 +166,8 @@ struct MaterialAdmissionState
         MaterialParameterPropagation::Apply(material, candidate->parameters);
         Texture** destinations[] = {&material.texture, &material.normalTexture, &material.roughnessTexture,
             &material.metallicTexture, &material.armTexture, &material.aoTexture, &material.heightTexture,
-            &material.opacityTexture, &material.emissionTexture, &material.subsurfaceTexture};
+            &material.opacityTexture, &material.emissionTexture, &material.subsurfaceTexture,
+            &material.layersTexture, &material.specularTexture, &material.anisotropyTexture};
         for(size_t slot = 0; slot < slots.size(); ++slot)
             if(slots[slot] >= 0)
             {
@@ -180,7 +181,8 @@ struct MaterialAdmissionState
         auto retained = renderer.m_materialDependencies.Desired();
         Texture* textures[] = {material.texture, material.normalTexture, material.roughnessTexture,
             material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture,
-            material.opacityTexture, material.emissionTexture, material.subsurfaceTexture};
+            material.opacityTexture, material.emissionTexture, material.subsurfaceTexture,
+            material.layersTexture, material.specularTexture, material.anisotropyTexture};
         for(auto* texture : textures)
             if(texture)
             {

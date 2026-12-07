@@ -33,6 +33,9 @@
 // G-buffer motion, already the virtual image's.
 
 #include "RrGuides.hlsli"
+#include "MaterialLayerMaps.hlsli"
+#include "MaterialVertexColor.hlsli"
+#include "OpenPBRLobes.hlsli"
 #include "ShadingNormal.hlsli"
 
 struct RrInputPreparationConstants
@@ -69,6 +72,10 @@ struct RrInputPreparationConstants
     // Forward transparency F0: the emissive pass's target (Triangle.hlsl PSEmission), added to a surface pixel's noisy
     // colour (its extraction holds the path tracer's light only), or UINT_MAX on frames without one.
     uint emissionIndex;
+    // Layer maps: the layer map UV target, or UINT_MAX on frames without one.
+    uint layerMapUVIndex;
+    // Vertex colours: the raster primary's vertex colour target, or UINT_MAX.
+    uint vertexColorPrimaryIndex;
 };
 
 ConstantBuffer<RrInputPreparationConstants> constants : register(b0);
@@ -139,6 +146,8 @@ bool RrPsrThroughput(uint2 pixel, uint chain, out float3 throughput, out float4 
     return true;
 }
 #else
+// The path tracer's material sampler (trilinear wrap); RrPsrChain.hlsli declares the PSR variant's.
+SamplerState materialSampler : register(s1);
 static const float PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS = 2048.0f;
 #endif
 
@@ -261,7 +270,30 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
         if(decodable)
         {
             worldPosition /= worldPosition.w;
-            const GPUMaterial material = materials[uint(materialIndex)];
+            GPUMaterial material = materials[uint(materialIndex)];
+
+            // The surface's layer maps, as the path tracer shaded it.
+            [branch]
+            if(MaterialHasLayerMaps(material.lobeFlags))
+            {
+                float2 mapUV;
+                float mapFootprint;
+
+                if(MaterialLoadLayerMapUV(constants.layerMapUVIndex, pixel, mapUV, mapFootprint))
+                {
+                    MaterialResolveLayerMaps(material, materials, uint(materialIndex), max(materialData.rgb, 0.0f),
+                        materialSampler, mapUV, mapFootprint);
+                }
+            }
+
+            // Its vertex colour routes (the PSR pass stores a replaced pixel's colour).
+            [branch]
+            if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+            {
+                MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, uint(materialIndex),
+                    material);
+            }
+
             const float3 toCamera = constants.cameraPosition - worldPosition.xyz;
             const float3 view = toCamera * rsqrt(max(dot(toCamera, toCamera), 1.0e-30f));
             float3 normal = normalize(surface.xyz);
@@ -288,6 +320,20 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
             diffuseAlbedo += RrTranslucencyDiffuseAlbedo(material, max(materialData.rgb, 0.0f),
                 saturate(geometricNormalData.w));
             specularAlbedo = RrEnvBRDFApprox2(specularF0, roughness * roughness, dot(normal, view));
+
+            // A Layers map's or vertex colour's fuzz: without it in the guides RR averages the pattern away. Constant fuzz
+            // stays out of the guides (RR carries it as lighting).
+            const bool patternedFuzz = (material.lobeFlags & GPU_MATERIAL_LOBE_FUZZ) != 0u &&
+                (material.lobeFlags & (GPU_MATERIAL_LAYER_MAPS | GPU_MATERIAL_VERTEX_COLOR_LOBES)) != 0u;
+
+            if(patternedFuzz)
+            {
+                const float fuzz = saturate(material.fuzzWeight) *
+                    OpenPBRFuzzAlbedo(dot(normal, view), material.fuzzRoughness);
+                diffuseAlbedo = diffuseAlbedo * (1.0f - fuzz) + fuzz * saturate(material.fuzzColor);
+                specularAlbedo *= 1.0f - fuzz;
+            }
+
             // The roughness the reflection-aware motion tests, and the roughness guide RR receives.
             float motionRoughness = roughness;
             float guideRoughness = roughness;

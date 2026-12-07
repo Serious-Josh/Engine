@@ -38,6 +38,10 @@ class RenderTarget
 
     unsigned int GetSRVIndex() const;
 
+    // An unordered-access view, for a target created with ALLOW_UNORDERED_ACCESS; freed with the target.
+    bool CreateUAV(ID3D12Device* device);
+    unsigned int GetUAVIndex() const;
+
     unsigned int GetWidth() const;
     unsigned int GetHeight() const;
     DXGI_FORMAT GetFormat() const;
@@ -60,6 +64,7 @@ class RenderTarget
 
     unsigned int m_rtvIndex = UINT_MAX;
     unsigned int m_srvIndex = UINT_MAX;
+    unsigned int m_uavIndex = UINT_MAX;
 
     unsigned int m_width = 0;
     unsigned int m_height = 0;

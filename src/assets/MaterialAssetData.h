@@ -110,6 +110,17 @@ struct MaterialAssetData
     // paper). Off is pure OpenPBR; the Inspector presets turn it on.
     bool subsurfaceTintByBaseTexture = false;
 
+    // Engine extension: the base colour texture also multiplies coat_color (stained lacquer) or fuzz_color (dyed velvet). Off
+    // is pure OpenPBR.
+    bool coatTintByBaseTexture = false;
+    bool fuzzTintByBaseTexture = false;
+
+    // Engine extension, vertex colours: the mesh's colour RGB multiplies the base colour (tint), and each channel (R, G, B, A)
+    // may multiply another value, inverted (1 - channel) if asked. A mesh without colours is white.
+    bool vertexColorTint = false;
+    std::array<MaterialVertexColorRoute, 4> vertexColorRoutes = {};
+    std::array<bool, 4> vertexColorInverts = {};
+
     // Emission (decision N2): emission_luminance in nits times emission_color (times the emission texture when set).
     float emissionLuminance = 0.0f;
     std::array<float, 3> emissionColor = {1.0f, 1.0f, 1.0f};
@@ -134,6 +145,13 @@ struct MaterialAssetData
     std::optional<std::string> emissionTexture;
     // The subsurface colour texture (P-13, decision D3; sRGB colour like the base colour; it multiplies subsurface_color).
     std::optional<std::string> subsurfaceTexture;
+    // Layer maps; every channel multiplies its constant. Layers (linear): R coat_weight, G coat_roughness, B fuzz_weight,
+    // A thin_film_thickness. Specular (glTF KHR_materials_specular): RGB specular_color (sRGB), A specular_weight.
+    // Anisotropy (glTF KHR_materials_anisotropy): RG the direction in tangent space, B specular_roughness_anisotropy; the
+    // anisotropy rotation turns that direction.
+    std::optional<std::string> layersTexture;
+    std::optional<std::string> specularTexture;
+    std::optional<std::string> anisotropyTexture;
 };
 
 // The texture a material's opacity comes from: the opacity map, or for a Masked or Blend material without one, the base

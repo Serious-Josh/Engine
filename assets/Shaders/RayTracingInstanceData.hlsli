@@ -21,7 +21,9 @@ struct RayTracingInstanceData
     // Silhouette parallax occlusion mapping: the mesh's per-triangle silhouette edges (SurfaceDetailSilhouette.hlsli),
     // or 0xFFFFFFFF for none.
     uint silhouetteEdgeBufferIndex;
-    uint3 padding;
+    // Vertex colours: the instance's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
+    uint vertexColorBufferIndex;
+    uint2 padding;
 };
 
 uint ResolveHitMaterial(RayTracingInstanceData instance, uint primitiveIndex)

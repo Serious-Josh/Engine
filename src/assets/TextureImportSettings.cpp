@@ -251,6 +251,8 @@ namespace TextureImport
         case ProjectTextureInterpretation::NormalMap: return TextureCompression::BC5;
         case ProjectTextureInterpretation::ScalarData:
         case ProjectTextureInterpretation::Opacity: return TextureCompression::BC4;
+        case ProjectTextureInterpretation::PackedData:
+        case ProjectTextureInterpretation::SRGBColorAlpha: return TextureCompression::BC7; // Layer maps: alpha is data.
         default: return TextureCompression::BC1; // Base colour and ARM / packed masks.
         }
     }
@@ -260,9 +262,9 @@ namespace TextureImport
         Effective effective;
         effective.compression = settings.compressionAssigned ? settings.compression : AutoCompression(interpretation);
         const bool colourSlot = interpretation == ProjectTextureInterpretation::SRGBColor ||
-            interpretation == ProjectTextureInterpretation::LinearData;
+            interpretation == ProjectTextureInterpretation::LinearData || TextureInterpretationUsesAlpha(interpretation);
         effective.srgb = colourSlot && (settings.srgb == TextureSRGBMode::Auto ?
-            interpretation == ProjectTextureInterpretation::SRGBColor : settings.srgb == TextureSRGBMode::On);
+            TextureInterpretationIsSRGB(interpretation) : settings.srgb == TextureSRGBMode::On);
         // BC4 and BC5 have no sRGB formats.
         if(effective.compression == TextureCompression::BC4 || effective.compression == TextureCompression::BC5)
         {

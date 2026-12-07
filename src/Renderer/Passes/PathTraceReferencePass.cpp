@@ -182,9 +182,9 @@ namespace
                                               {RootParameterType::ConstantBuffer, 0},
                                               {RootParameterType::ConstantBuffer, 1}};
 
-        // Hit distance, geometric normal, shading normal, UV, material index, and OpenPBR's packed coat smooth normal and
-        // anisotropy tangent (PathTraceReference.hlsl PathTracePayload).
-        pipelineDescription.maxPayloadSize = 48;
+        // Hit distance, geometric normal, shading normal, UV, material index, OpenPBR's packed coat smooth normal and anisotropy
+        // tangent, and the vertex colour (PathTraceReference.hlsl PathTracePayload).
+        pipelineDescription.maxPayloadSize = 52;
         pipelineDescription.maxAttributeSize = 8;
         // Raygen traces every segment iteratively; closest hit and miss never trace.
         pipelineDescription.maxRecursionDepth = 1;
@@ -2413,12 +2413,13 @@ bool PathTraceReferencePass::ExecuteHybridGiShade(
     }
 
     if(!m_initialized || !commandList || !shade || width != m_width || height != m_height ||
-        !m_hybridGiSamples.buffer.GetResource() || rtxdiConstantsAddress == 0 || (extract && !m_diffuseTexture.GetResource()))
+        !m_hybridGiSamples.buffer.GetResource() || rtxdiConstantsAddress == 0 ||
+        (extract && (!m_diffuseTexture.GetResource() || !m_specularTexture.GetResource())))
     {
         return false;
     }
 
-    // The kernel's accumulation, output, diffuse signal and GI samples are complete before the pass reads them.
+    // The kernel's accumulation, output, signals and GI samples are complete before the pass reads them.
     D3D12_RESOURCE_BARRIER all{};
     all.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     commandList->ResourceBarrier(1, &all);
@@ -2430,6 +2431,7 @@ bool PathTraceReferencePass::ExecuteHybridGiShade(
     if(extract)
     {
         m_diffuseTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_specularTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
     const auto dispatchStage = [&](RayTracingPipeline& stage, const wchar_t* event)

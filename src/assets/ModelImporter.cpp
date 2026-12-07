@@ -134,6 +134,53 @@ namespace
         }
     }
 
+    constexpr std::uint32_t WhiteVertexColor = 0xFFFFFFFFu;
+
+    std::uint32_t ColorByte(double value)
+    {
+        // A nonfinite component reads as "no colour" (1) rather than failing the import.
+        return std::isfinite(value) ? static_cast<std::uint32_t>(std::lround((std::clamp)(value, 0.0, 1.0) * 255.0)) : 255u;
+    }
+
+    // RGBA8 in sRGB-like display values, R in the low byte (ImportedMesh::vertexColors). Linear sources are encoded; alpha
+    // never is.
+    std::uint32_t PackVertexColor(double red, double green, double blue, double alpha, bool linear)
+    {
+        const auto encode = [linear](double value)
+        {
+            if (!linear || !std::isfinite(value))
+            {
+                return value;
+            }
+
+            const double clamped = (std::clamp)(value, 0.0, 1.0);
+            return clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * std::pow(clamped, 1.0 / 2.4) - 0.055;
+        };
+
+        return ColorByte(encode(red)) | (ColorByte(encode(green)) << 8) | (ColorByte(encode(blue)) << 16) |
+            (ColorByte(alpha) << 24);
+    }
+
+    // A colour layer left at its default white costs nothing.
+    void DropWhiteVertexColors(std::vector<ImportedMesh>& meshes)
+    {
+        for (const ImportedMesh& mesh : meshes)
+        {
+            for (const std::uint32_t color : mesh.vertexColors)
+            {
+                if (color != WhiteVertexColor)
+                {
+                    return;
+                }
+            }
+        }
+
+        for (ImportedMesh& mesh : meshes)
+        {
+            mesh.vertexColors = {};
+        }
+    }
+
     // Shared by both parsers once a part's vertices and triangles exist: rejects degenerate triangles, generates tangents
     // and computes bounds. `indices` are already in output winding.
     void FinishMesh(ImportedMesh& result)
@@ -161,7 +208,15 @@ namespace
 
         {
             const MeshLoadTiming::AddScope tangentTiming(MeshLoadTiming::CurrentImport().tangentMilliseconds);
-            TangentGenerator::GenerateTangents(result.vertices, result.indices);
+            std::vector<std::uint32_t> duplicateSources;
+            TangentGenerator::GenerateTangents(result.vertices, result.indices,
+                result.vertexColors.empty() ? nullptr : &duplicateSources);
+
+            for (const std::uint32_t source : duplicateSources)
+            {
+                const std::uint32_t color = result.vertexColors[source];
+                result.vertexColors.push_back(color);
+            }
         }
 
         for (const Vertex& vertex : result.vertices)
@@ -177,7 +232,7 @@ namespace
     // ---- Assimp (every format but .fbx, and .fbx as the parity reference) ----
 
     ImportedMesh ConvertMesh(const aiMesh* source, const aiMatrix4x4& transform,
-        MeshUVOrientation uvOrientation, double unitScale)
+        MeshUVOrientation uvOrientation, double unitScale, bool importColors, bool linearColors)
     {
         Require(source != nullptr, "Mesh pointer is null.");
         Require(source->mVertices && source->mNumVertices > 0, "Mesh has no vertices.");
@@ -227,6 +282,12 @@ namespace
             }
 
             result.vertices.push_back(vertex);
+
+            if (importColors && source->mColors[0])
+            {
+                const aiColor4D& color = source->mColors[0][i];
+                result.vertexColors.push_back(PackVertexColor(color.r, color.g, color.b, color.a, linearColors));
+            }
         }
 
         for (unsigned int i = 0; i < source->mNumFaces; ++i)
@@ -332,6 +393,11 @@ namespace
         std::vector<ImportedMesh> meshes;
         size_t geometryBytes = 0;
 
+        const bool importColors = units.vertexColors == MeshVertexColorImport::Auto;
+        // glTF defines COLOR_0 as linear.
+        const bool gltf = _wcsicmp(path.extension().c_str(), L".gltf") == 0 || _wcsicmp(path.extension().c_str(), L".glb") == 0;
+        const bool linearColors = gltf || units.vertexColorSpace == MeshVertexColorSpace::Linear;
+
         while (!pending.empty())
         {
             const PendingNode entry = pending.back();
@@ -359,7 +425,8 @@ namespace
                         Require(source != nullptr, "Null source mesh.");
                         // Include conservative per-occurrence metadata/name storage
                         // before converting repeated node mesh references.
-                        const auto required = std::uint64_t(source->mNumVertices) * sizeof(Vertex) +
+                        const size_t colorBytes = importColors && source->mColors[0] ? sizeof(std::uint32_t) : 0;
+                        const auto required = std::uint64_t(source->mNumVertices) * (sizeof(Vertex) + colorBytes) +
                             std::uint64_t(source->mNumFaces) * 3 * sizeof(uint32_t) + 4096;
                         Require(required <= geometryByteLimit - geometryBytes,
                             "Mesh conversion exceeds the configured geometry budget.");
@@ -370,7 +437,7 @@ namespace
 
                         {
                             const MeshLoadTiming::AddScope convertTiming(MeshLoadTiming::CurrentImport().convertMilliseconds);
-                            mesh = ConvertMesh(source, transform, uvOrientation, unitScale);
+                            mesh = ConvertMesh(source, transform, uvOrientation, unitScale, importColors, linearColors);
                         }
 
                         Require(scene->mMaterials && source->mMaterialIndex < scene->mNumMaterials &&
@@ -422,7 +489,7 @@ namespace
     //     without materials (or with an out-of-range material index) uses one shared "DefaultMaterial".
     //   - Polygons are split as Assimp's triangulation splits them: quads fan from the concave corner (if any), larger
     //     polygons go through the same projection and earcut.
-    // Unlike the old Assimp path, identical vertices (position, normal and UV) are welded within each part before
+    // Unlike the old Assimp path, identical vertices (position, normal, UV and colour) are welded within each part before
     // tangent generation.
 
     struct UfbxScene
@@ -695,10 +762,12 @@ namespace
     struct WeldKey
     {
         float values[8];
+        // Vertices with different colours stay apart (white for a mesh without colours).
+        std::uint32_t color;
 
         bool operator==(const WeldKey& other) const
         {
-            return std::memcmp(values, other.values, sizeof(values)) == 0;
+            return std::memcmp(values, other.values, sizeof(values)) == 0 && color == other.color;
         }
     };
 
@@ -715,6 +784,7 @@ namespace
                 hash = (hash ^ value) * 1099511628211ull;
             }
 
+            hash = (hash ^ key.color) * 1099511628211ull;
             return static_cast<size_t>(hash ^ (hash >> 29));
         }
     };
@@ -753,8 +823,8 @@ namespace
     // mesh index (face corner), UINT32_MAX on entry for this part's corners; each corner belongs to one face and so to one
     // part, which lets one array serve every part of a mesh occurrence.
     ImportedMesh ConvertUfbxPart(const ufbx_mesh& mesh, const std::vector<uint32_t>& faces, const Affine& transform,
-        MeshUVOrientation uvOrientation, double unitScale, std::vector<uint32_t>& triangleScratch,
-        std::vector<uint32_t>& cornerVertex)
+        MeshUVOrientation uvOrientation, double unitScale, const MeshImportUnits& units,
+        std::vector<uint32_t>& triangleScratch, std::vector<uint32_t>& cornerVertex)
     {
         std::vector<aiVector3D> polygonCorners;
         std::vector<std::vector<aiVector2D>> polygon;
@@ -775,6 +845,9 @@ namespace
 
         Require(mesh.vertex_normal.exists, "Normals are absent even after normal generation.");
         const bool hasUV = mesh.vertex_uv.exists;
+        // The first colour layer.
+        const bool hasColors = units.vertexColors == MeshVertexColorImport::Auto && mesh.vertex_color.exists;
+        const bool linearColors = units.vertexColorSpace == MeshVertexColorSpace::Linear;
 
         size_t corners = 0;
 
@@ -805,9 +878,17 @@ namespace
             const ufbx_vec3 local = mesh.vertex_position.values.data[mesh.vertex_position.indices.data[index]];
             const ufbx_vec3 n = mesh.vertex_normal.values.data[mesh.vertex_normal.indices.data[index]];
             const ufbx_vec2 uv = hasUV ? mesh.vertex_uv.values.data[mesh.vertex_uv.indices.data[index]] : ufbx_vec2{};
+            std::uint32_t color = WhiteVertexColor;
+
+            if (hasColors)
+            {
+                const ufbx_vec4 source = mesh.vertex_color.values.data[mesh.vertex_color.indices.data[index]];
+                color = PackVertexColor(source.x, source.y, source.z, source.w, linearColors);
+            }
+
             const WeldKey key{{static_cast<float>(local.x), static_cast<float>(local.y), static_cast<float>(local.z),
                 static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z), static_cast<float>(uv.x),
-                static_cast<float>(uv.y)}};
+                static_cast<float>(uv.y)}, color};
 
             if (const auto existing = welded.find(key); existing != welded.end())
             {
@@ -862,6 +943,12 @@ namespace
             Require(result.vertices.size() < MaxVertices, "Mesh exceeds supported vertex/index buffer sizes.");
             const auto vertexIndex = static_cast<uint32_t>(result.vertices.size());
             result.vertices.push_back(vertex);
+
+            if (hasColors)
+            {
+                result.vertexColors.push_back(color);
+            }
+
             welded.emplace(key, vertexIndex);
             cornerVertex[index] = vertexIndex;
             return vertexIndex;
@@ -977,7 +1064,9 @@ namespace
                             corners += mesh->faces.data[face].num_indices;
                         }
 
-                        const auto required = std::uint64_t(corners) * sizeof(Vertex) +
+                        const bool hasColors = units.vertexColors == MeshVertexColorImport::Auto && mesh->vertex_color.exists;
+                        const size_t colorBytes = hasColors ? sizeof(std::uint32_t) : 0;
+                        const auto required = std::uint64_t(corners) * (sizeof(Vertex) + colorBytes) +
                             std::uint64_t(corners) * 3 * sizeof(uint32_t) + 4096;
                         Require(required <= geometryByteLimit - geometryBytes,
                             "Mesh conversion exceeds the configured geometry budget.");
@@ -992,7 +1081,8 @@ namespace
                         try
                         {
                             const MeshLoadTiming::AddScope convertTiming(MeshLoadTiming::CurrentImport().convertMilliseconds);
-                            part = ConvertUfbxPart(*mesh, faces, transform, uvOrientation, unitScale, triangleScratch, cornerVertex);
+                            part = ConvertUfbxPart(*mesh, faces, transform, uvOrientation, unitScale, units, triangleScratch,
+                                cornerVertex);
                         }
                         catch (const std::exception& error)
                         {
@@ -1052,8 +1142,10 @@ namespace
             "Unsupported mesh UV orientation policy.");
         Require(units.IsValid(), "Invalid mesh import-unit policy.");
 
-        return UseUfbx(path, parser) ? ImportUfbx(path, uvOrientation, geometryByteLimit, units) :
+        auto meshes = UseUfbx(path, parser) ? ImportUfbx(path, uvOrientation, geometryByteLimit, units) :
             ImportAssimp(path, uvOrientation, geometryByteLimit, units);
+        DropWhiteVertexColors(meshes);
+        return meshes;
     }
 }
 
@@ -1079,6 +1171,7 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
         const MeshLoadTiming::AddScope flattenTiming(MeshLoadTiming::CurrentImport().flattenMilliseconds);
         size_t vertexCount = 0;
         size_t indexCount = 0;
+        bool hasColors = false;
 
         for (const ImportedMesh& mesh : meshes)
         {
@@ -1086,17 +1179,28 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
                 mesh.indices.size() <= MaxIndices - indexCount, "Flattened mesh exceeds supported buffer sizes.");
             vertexCount += mesh.vertices.size();
             indexCount += mesh.indices.size();
+            hasColors = hasColors || !mesh.vertexColors.empty();
         }
 
         ImportedMesh result;
         result.vertices.reserve(vertexCount);
         result.indices.reserve(indexCount);
+        result.vertexColors.reserve(hasColors ? vertexCount : 0);
 
         for (const ImportedMesh& mesh : meshes)
         {
             const uint32_t baseVertex = static_cast<uint32_t>(result.vertices.size());
             const uint32_t firstIndex = static_cast<uint32_t>(result.indices.size());
             result.vertices.insert(result.vertices.end(), mesh.vertices.begin(), mesh.vertices.end());
+
+            if (hasColors && mesh.vertexColors.empty())
+            {
+                result.vertexColors.resize(result.vertices.size(), WhiteVertexColor);
+            }
+            else if (hasColors)
+            {
+                result.vertexColors.insert(result.vertexColors.end(), mesh.vertexColors.begin(), mesh.vertexColors.end());
+            }
 
             const auto& sourceSlot = mesh.metadata.materialSlots.front();
             auto slot = std::find_if(result.metadata.materialSlots.begin(), result.metadata.materialSlots.end(),

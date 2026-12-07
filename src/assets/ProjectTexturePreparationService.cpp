@@ -676,7 +676,7 @@ bool ProjectTexturePreparationService::Request(const ProjectPaths& paths, const 
 
         if(!record || record->type != AssetType::Texture || resolved.status != AssetAvailability::Available ||
             options.policyRevision != 1 || generation != state.generation || !state.accepting ||
-            interpretation < ProjectTextureInterpretation::SRGBColor || interpretation > ProjectTextureInterpretation::ScalarData)
+            interpretation < ProjectTextureInterpretation::SRGBColor || interpretation > ProjectTextureInterpretation::SRGBColorAlpha)
         {
             throw std::runtime_error("Invalid texture request, policy, subscriber generation or project source.");
         }
@@ -765,7 +765,7 @@ bool ProjectTexturePreparationService::RequestArchive(std::shared_ptr<const Cook
     {
         const auto* entry = archive ? archive->ArchiveEntry(id) : nullptr;
         if(!m_state->accepting || generation!=Generation() || !entry || entry->type!=EngineAssetPak::Type::Texture || entry->payloadVersion!=CookedSurface::Version ||
-            entry->uncompressedBytes>m_state->limits.archiveBytes || interpretation<ProjectTextureInterpretation::SRGBColor || interpretation>ProjectTextureInterpretation::ScalarData)
+            entry->uncompressedBytes>m_state->limits.archiveBytes || interpretation<ProjectTextureInterpretation::SRGBColor || interpretation>ProjectTextureInterpretation::SRGBColorAlpha)
             throw std::runtime_error("Missing/unsupported archive texture or stale request generation.");
         Identity identity; identity.assetID=id.ToString(); identity.digest=CookedSurface::Identity(*archive,id);
         identity.interpretation=interpretation; identity.contentGeneration=entry->generation; identity.archive=std::move(archive);

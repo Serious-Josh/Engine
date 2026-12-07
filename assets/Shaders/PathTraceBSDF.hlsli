@@ -45,6 +45,7 @@
 // side. All directions are world space and point away from the surface.
 
 #include "MaterialLighting.hlsli"
+#include "MaterialLayerMaps.hlsli"
 #include "ShadingNormal.hlsli"
 #include "OpenPBRLobes.hlsli"
 

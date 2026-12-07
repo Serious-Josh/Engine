@@ -18,7 +18,7 @@ namespace TextureCompressionEncoder
     DXGI_FORMAT ShaderFormat(TextureCompression compression, bool srgb);
 
     // `mips` holds tightly packed RGBA8 levels (ImageLoader::GenerateMipChain). BC1 and BC7 ignore alpha: Engine samples
-    // colour textures as RGB, and masked opacity has its own BC4 map. On success `prepared` gets the compressed
+    // colour textures as RGB, and masked opacity has its own BC4 map. BC7 keeps the alpha of layer maps, which sample it. On success `prepared` gets the compressed
     // levels, formats and interpretation; on failure it is untouched.
     bool Compress(const ImageMipChain& mips, TextureCompression compression, bool srgb, TextureEncodeEffort effort,
         ProjectTextureInterpretation interpretation, PreparedProjectTexture& prepared, std::string& error);

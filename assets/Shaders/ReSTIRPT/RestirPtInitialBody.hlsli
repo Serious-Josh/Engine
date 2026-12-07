@@ -272,7 +272,31 @@ bool RestirPtPrimaryTangentFromIdentity(uint2 pixel, float3 position, uint mater
 
     if(lengthSquared > 1.0e-16f && isfinite(lengthSquared))
     {
-        packedTangent = OpenPBRPackUnitVector(tangent * rsqrt(lengthSquared));
+        StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+        float3 direction = tangent * rsqrt(lengthSquared);
+        float2 mapUV;
+        float mapFootprint;
+
+        // An Anisotropy map turns the tangent, as it does at a traced hit (PathTraceClosestHitBody.hlsli).
+        [branch]
+        if(MaterialHasLayerMaps(materials[materialIndex].lobeFlags) &&
+            MaterialLoadLayerMapUV(gBufferLayerMapUVIndex, pixel, mapUV, mapFootprint))
+        {
+            // The inverse transpose of object-to-world, up to its determinant: the rows' cross products.
+            const float3x3 linearPart = (float3x3)transform.objectToWorld;
+            const float orientation = determinant(linearPart) < 0.0f ? -1.0f : 1.0f;
+            const float3x3 normalTransform = float3x3(cross(linearPart[1], linearPart[2]),
+                cross(linearPart[2], linearPart[0]), cross(linearPart[0], linearPart[1]));
+            const float3 objectNormal = PathTraceLoadNormal(vertexBuffer, indices.x, instance) * barycentrics.x +
+                PathTraceLoadNormal(vertexBuffer, indices.y, instance) * barycentrics.y +
+                PathTraceLoadNormal(vertexBuffer, indices.z, instance) * barycentrics.z;
+            const float3 normal = normalize(mul(normalTransform, objectNormal)) * orientation;
+            direction = normalize(direction - normal * dot(normal, direction));
+            direction = MaterialAnisotropyMapTangent(materials, materialIndex, materialSampler, mapUV, mapFootprint, normal,
+                direction, objectTangent.w * orientation);
+        }
+
+        packedTangent = OpenPBRPackUnitVector(direction);
     }
 
     return true;
@@ -2968,6 +2992,32 @@ bool RestirPtSharcHitInputs(PathTracePayload payload, float3 rayDirection, out f
 
     PathTraceSurface surface = (PathTraceSurface)0;
     material.roughness = saturate(roughness);
+
+    // The vertex colour routes the mirror tests below read (PathTraceBuildSurface).
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
+    {
+        const uint layerFlags = materials[payload.materialIndex].layerFlags;
+        const float4 vertexColor = VertexColorUnpack(payload.vertexColor);
+        material.roughness *= MaterialVertexColorScale(layerFlags, vertexColor, VERTEX_COLOR_ROUTE_ROUGHNESS);
+        material.coatWeight *= MaterialVertexColorScale(layerFlags, vertexColor, VERTEX_COLOR_ROUTE_COAT);
+    }
+
+    // The coat's layer map, which the mirror tests below read (MaterialResolveLayerMaps).
+    [branch]
+    if((material.lobeFlags & GPU_MATERIAL_LAYER_MAPS) != 0u && (material.lobeFlags & GPU_MATERIAL_LOBE_COAT) != 0u)
+    {
+        const uint layersTexture = materials[payload.materialIndex].layersTextureIndex;
+
+        if(layersTexture != 0xFFFFFFFFu)
+        {
+            const float2 coatMap = MaterialLayerMapTexel(layersTexture, materialSampler, payload.uv,
+                MATERIAL_LAYER_MAP_LEVEL_ZERO).rg;
+            material.coatWeight *= coatMap.r;
+            material.coatRoughness *= coatMap.g;
+        }
+    }
+
     surface.material = material;
     deltaSurface = PathTraceBaseIsMirror(surface) || (PathTraceCoatWeight(surface) > 0.0f && PathTraceCoatIsMirror(surface));
     return true;
@@ -3249,7 +3299,7 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
 
             direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
             originNormal = faceNormal;
-            throughput *= saturate(materials[payload.materialIndex].specularColor);
+            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv);
         }
         else
         {

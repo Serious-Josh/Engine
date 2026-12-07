@@ -22,7 +22,8 @@
 namespace
 {
     constexpr std::array<const char*, CookedSurface::TextureSlotCount> SlotNames = {
-        "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface"};
+        "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface",
+        "Layers", "Specular", "Anisotropy"};
 
     constexpr std::array<TextureCompression, 5> CompressionChoices = {
         TextureCompression::Uncompressed, TextureCompression::BC1, TextureCompression::BC4, TextureCompression::BC5,
@@ -33,7 +34,7 @@ namespace
         "RGB, 0.5 bytes per texel (base colour, ARM)",
         "One channel, 0.5 bytes per texel (roughness, metallic, AO, height)",
         "Two channels, 1 byte per texel (normal maps)",
-        "RGB, 1 byte per texel, best colour quality (slower to encode)"};
+        "RGB (RGBA for layer maps), 1 byte per texel, best quality (slower to encode)"};
 
     constexpr std::array<unsigned, 7> MaxSizeChoices = {0, 8192, 4096, 2048, 1024, 512, 256};
 

@@ -2560,6 +2560,40 @@ private:
     bool InitializeEmissionPipelines();
     bool RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     void RecordEmissionComposite(ID3D12GraphicsCommandList* commandList);
+
+    // Layer maps: the G-buffer draws of materials with layer maps, drawn again after the G-buffer pass (Triangle.hlsl
+    // PSLayerMapUV) into the UV target the raster primary's consumers read the maps at (RGBA16 UNORM, render resolution,
+    // created on the first frame with such a draw). Raster-primary Path Tracing frames only; without such draws a frame
+    // records nothing and every consumer gets no target.
+    std::vector<EmissionDraw> m_layerMapDraws;
+    // [0] back faces culled, [1] two-sided.
+    Pipeline m_layerMapPipelines[2];
+    RenderTarget m_layerMapTarget;
+    bool m_layerMapPipelinesAttempted = false;
+    // The target holds this frame's texture coordinates (RecordLayerMapPass ran).
+    bool m_layerMapsThisFrame = false;
+    // A redraw pass's pipelines (Triangle.hlsl's pixelEntryPoint) and recording: the layer map and vertex colour passes.
+    bool InitializeRedrawPipelines(const char* pixelEntryPoint, DXGI_FORMAT format, Pipeline (&pipelines)[2]);
+    void RecordRedraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
+        const std::vector<EmissionDraw>& draws, Pipeline (&pipelines)[2], RenderTarget& target,
+        const std::array<float, 4>& clearColor);
+    bool EnsureLayerMapTarget();
+    bool RecordLayerMapPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
+    // This frame's target for a pass's constants: its SRV index, or UINT_MAX.
+    unsigned int LayerMapUVIndex() const;
+
+    // Vertex colours: the G-buffer draws of materials that route one to their coat, fuzz or specular, drawn again after the
+    // G-buffer pass (Triangle.hlsl PSVertexColor) into the target the raster primary's consumers read the colour at (RGBA8,
+    // render resolution), under the layer maps' conditions.
+    std::vector<EmissionDraw> m_vertexColorDraws;
+    // [0] back faces culled, [1] two-sided.
+    Pipeline m_vertexColorPipelines[2];
+    RenderTarget m_vertexColorTarget;
+    bool m_vertexColorPipelinesAttempted = false;
+    // This frame's target: its SRV index, or UINT_MAX.
+    unsigned int m_vertexColorPrimaryThisFrame = UINT_MAX;
+    unsigned int RecordVertexColorPass(ID3D12GraphicsCommandList* commandList,
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // The pipeline a draw of `material` binds: its own, or the variant its parallax, masked and two-sided state needs.
     Pipeline* SelectGeometryPipeline(const GPUMaterial& material, Pipeline* materialPipeline);
 

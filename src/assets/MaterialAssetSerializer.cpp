@@ -115,6 +115,39 @@ namespace
         throw std::runtime_error("Invalid distantCutout");
     }
 
+    // Vertex colour routes, in MaterialVertexColorRoute order, and the document keys of the four channels.
+    constexpr std::array<std::string_view, 7> VertexColorRouteNames =
+        {"none", "ao", "roughness", "coat", "fuzz", "specular", "blendMask"};
+    constexpr std::array<const char*, 4> VertexColorRouteKeys =
+        {"vertexColorRed", "vertexColorGreen", "vertexColorBlue", "vertexColorAlpha"};
+    constexpr std::array<const char*, 4> VertexColorInvertKeys =
+        {"vertexColorRedInvert", "vertexColorGreenInvert", "vertexColorBlueInvert", "vertexColorAlphaInvert"};
+
+    std::string_view VertexColorRouteName(MaterialVertexColorRoute route)
+    {
+        const size_t index = static_cast<size_t>(route);
+
+        if(index >= VertexColorRouteNames.size())
+        {
+            throw std::runtime_error("Invalid vertex colour route");
+        }
+
+        return VertexColorRouteNames[index];
+    }
+
+    MaterialVertexColorRoute ParseVertexColorRoute(const std::string& value)
+    {
+        for(size_t index = 0; index < VertexColorRouteNames.size(); ++index)
+        {
+            if(value == VertexColorRouteNames[index])
+            {
+                return static_cast<MaterialVertexColorRoute>(index);
+            }
+        }
+
+        throw std::runtime_error("Invalid vertex colour route");
+    }
+
     std::string_view ShadowModeName(MaterialShadowMode mode)
     {
         switch(mode)
@@ -439,6 +472,11 @@ namespace
         PassOrderName(material.passOrder);
         RefractionModelName(material.refractionModel);
 
+        for(const MaterialVertexColorRoute route : material.vertexColorRoutes)
+        {
+            VertexColorRouteName(route);
+        }
+
         const std::optional<std::string>* textures[] =
         {
             &material.baseColorTexture,
@@ -450,7 +488,10 @@ namespace
             &material.heightTexture,
             &material.opacityTexture,
             &material.emissionTexture,
-            &material.subsurfaceTexture
+            &material.subsurfaceTexture,
+            &material.layersTexture,
+            &material.specularTexture,
+            &material.anisotropyTexture
         };
 
         for (const auto* texture : textures)
@@ -785,6 +826,112 @@ namespace
         }
     }
 
+    // Layer maps: three optional texture slots and the base-colour tint options. As above, a key is written only when it
+    // differs from its default, so every earlier material keeps its exact document.
+    void ReadLayerMapFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("coatTintByBaseTexture"))
+        {
+            staged.coatTintByBaseTexture = document.at("coatTintByBaseTexture").get<bool>();
+        }
+
+        if(document.contains("fuzzTintByBaseTexture"))
+        {
+            staged.fuzzTintByBaseTexture = document.at("fuzzTintByBaseTexture").get<bool>();
+        }
+
+        const json& textures = document.at("textures");
+
+        if(textures.contains("layers"))
+        {
+            staged.layersTexture = ReadTextureReference(textures, "layers");
+        }
+
+        if(textures.contains("specular"))
+        {
+            staged.specularTexture = ReadTextureReference(textures, "specular");
+        }
+
+        if(textures.contains("anisotropy"))
+        {
+            staged.anisotropyTexture = ReadTextureReference(textures, "anisotropy");
+        }
+    }
+
+    void WriteLayerMapFields(const MaterialAssetData& material, json& document)
+    {
+        const MaterialAssetData defaults{};
+
+        if(material.coatTintByBaseTexture != defaults.coatTintByBaseTexture)
+        {
+            document["coatTintByBaseTexture"] = material.coatTintByBaseTexture;
+        }
+
+        if(material.fuzzTintByBaseTexture != defaults.fuzzTintByBaseTexture)
+        {
+            document["fuzzTintByBaseTexture"] = material.fuzzTintByBaseTexture;
+        }
+
+        if(material.layersTexture.has_value())
+        {
+            document["textures"]["layers"] = *material.layersTexture;
+        }
+
+        if(material.specularTexture.has_value())
+        {
+            document["textures"]["specular"] = *material.specularTexture;
+        }
+
+        if(material.anisotropyTexture.has_value())
+        {
+            document["textures"]["anisotropy"] = *material.anisotropyTexture;
+        }
+    }
+
+    // Vertex colours: a key is written only when it differs from its default, so every earlier material keeps its document.
+    void ReadVertexColorFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("vertexColorTint"))
+        {
+            staged.vertexColorTint = document.at("vertexColorTint").get<bool>();
+        }
+
+        for(size_t channel = 0; channel < VertexColorRouteKeys.size(); ++channel)
+        {
+            if(document.contains(VertexColorRouteKeys[channel]))
+            {
+                staged.vertexColorRoutes[channel] =
+                    ParseVertexColorRoute(document.at(VertexColorRouteKeys[channel]).get<std::string>());
+            }
+
+            if(document.contains(VertexColorInvertKeys[channel]))
+            {
+                staged.vertexColorInverts[channel] = document.at(VertexColorInvertKeys[channel]).get<bool>();
+            }
+        }
+    }
+
+    void WriteVertexColorFields(const MaterialAssetData& material, json& document)
+    {
+        if(material.vertexColorTint)
+        {
+            document["vertexColorTint"] = true;
+        }
+
+        for(size_t channel = 0; channel < VertexColorRouteKeys.size(); ++channel)
+        {
+            if(material.vertexColorRoutes[channel] != MaterialVertexColorRoute::None)
+            {
+                document[VertexColorRouteKeys[channel]] = VertexColorRouteName(material.vertexColorRoutes[channel]);
+            }
+
+            if(material.vertexColorInverts[channel])
+            {
+                document[VertexColorInvertKeys[channel]] = true;
+            }
+        }
+    }
+
     void WriteTransmissionAndEmissionFields(const MaterialAssetData& material, json& document)
     {
         const MaterialAssetData defaults{};
@@ -956,6 +1103,8 @@ namespace
         ReadOpacityFields(document, staged);
         ReadTransmissionAndEmissionFields(document, staged);
         ReadSubsurfaceFields(document, staged);
+        ReadLayerMapFields(document, staged);
+        ReadVertexColorFields(document, staged);
     }
 }
 
@@ -1032,6 +1181,8 @@ nlohmann::json MaterialAssetSerializer::Serialize(
     WriteOpacityFields(material, document);
     WriteTransmissionAndEmissionFields(material, document);
     WriteSubsurfaceFields(material, document);
+    WriteLayerMapFields(material, document);
+    WriteVertexColorFields(material, document);
     return document;
 }
 

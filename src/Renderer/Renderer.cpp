@@ -4572,6 +4572,10 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // Forward transparency F0: created again, at the new size, by the next emissive frame.
     m_emissionTarget.Shutdown();
     m_emissionThisFrame = false;
+    m_layerMapTarget.Shutdown();
+    m_layerMapsThisFrame = false;
+    m_vertexColorTarget.Shutdown();
+    m_vertexColorPrimaryThisFrame = UINT_MAX;
     // F1: the forward pass's Light lists, likewise by the next frame with transparents.
     m_forwardTransparencyPass.ReleaseResources();
     m_sceneColor.Shutdown();
@@ -5234,6 +5238,7 @@ bool Renderer::PrepareMaterialRange(
 
     objectConstants.normalMatrix = objectConstants.model.Inverse().Transpose();
     objectConstants.threadWideningIndex = mesh->GetThreadWideningDescriptorIndex();
+    objectConstants.vertexColorIndex = mesh->GetVertexColorDescriptorIndex();
 
     D3D12_GPU_VIRTUAL_ADDRESS objectConstantsAddress = m_uploadBuffer.Allocate(
         &objectConstants, sizeof(ObjectConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -5321,7 +5326,8 @@ bool Renderer::PrepareMaterialRange(
     for(Texture* texture : {selectedMaterial.texture, selectedMaterial.normalTexture, selectedMaterial.roughnessTexture,
         selectedMaterial.metallicTexture, selectedMaterial.armTexture, selectedMaterial.aoTexture,
         selectedMaterial.heightTexture, selectedMaterial.opacityTexture, selectedMaterial.emissionTexture,
-        selectedMaterial.subsurfaceTexture})
+        selectedMaterial.subsurfaceTexture, selectedMaterial.layersTexture, selectedMaterial.specularTexture,
+        selectedMaterial.anisotropyTexture})
     {
         if(texture)
         {
@@ -5377,6 +5383,18 @@ bool Renderer::PrepareMaterialRange(
     if(GpuMaterialEmits(material))
     {
         m_emissionDraws.push_back({prepared, twoSidedDraw});
+    }
+
+    // Layer maps: the layer map UV pass draws it again (RecordLayerMapPass).
+    if((material.lobeFlags & (GpuMaterialLobeFlags::SpecularMap | GpuMaterialLobeFlags::LayerMaps)) != 0u)
+    {
+        m_layerMapDraws.push_back({prepared, twoSidedDraw});
+    }
+
+    // Vertex colours: the vertex colour pass draws it again (RecordVertexColorPass).
+    if((material.lobeFlags & GpuMaterialLobeFlags::VertexColorLobes) != 0u)
+    {
+        m_vertexColorDraws.push_back({prepared, twoSidedDraw});
     }
 
     // P-03 phase 3: the hybrid's glass is drawn after everything else (RecordPathTracedGlassDraws).
@@ -5558,6 +5576,8 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
 {
     ReadGeometryCullingSettings();
     m_emissionDraws.clear();
+    m_layerMapDraws.clear();
+    m_vertexColorDraws.clear();
     m_forwardDraws.clear();
     m_pathTracedGlassDraws.clear();
     m_pathTracedGlassFogDepthThisFrame = false;
@@ -6163,6 +6183,198 @@ bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_
     m_emissionTarget.Transition(commandList, shaderReadState);
     depth.Transition(commandList, shaderReadState);
     return true;
+}
+
+bool Renderer::InitializeRedrawPipelines(const char* pixelEntryPoint, DXGI_FORMAT format, Pipeline (&pipelines)[2])
+{
+    const Shader* vertexShader = m_shaderLibrary.Load({"Triangle.hlsl", "VSMain", ShaderStage::Vertex});
+    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", pixelEntryPoint, ShaderStage::Pixel});
+
+    if(!vertexShader || !pixelShader)
+    {
+        return false;
+    }
+
+    const VertexLayout vertexLayout = CreateVertexLayout();
+
+    for(unsigned int twoSided = 0u; twoSided < 2u; ++twoSided)
+    {
+        PipelineDescription description{};
+        description.vertexShader = vertexShader;
+        description.pixelShader = pixelShader;
+        description.vertexLayout = &vertexLayout;
+        description.sampler = MaterialSamplerDescription();
+        description.renderTargets.count = 1;
+        description.renderTargets.formats[0] = format;
+        // The emissive pass's root arguments and depth test (InitializeEmissionPipelines).
+        description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::Constants, 3, 2, D3D12_SHADER_VISIBILITY_PIXEL});
+        description.depthEnabled = true;
+        description.depthFormat = DXGI_FORMAT_D32_FLOAT;
+        description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        description.mirroredWindingVariant = true;
+        description.cullMode = twoSided != 0u ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+
+        if(!pipelines[twoSided].Initialize(m_graphicsDevice.GetDevice(), description))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// The target at the scene's size. A resize releases it (the GPU is idle there).
+bool Renderer::EnsureLayerMapTarget()
+{
+    if(!m_layerMapTarget.GetResource())
+    {
+        // The UAV is the PSR replacement pass's, which stores its replacements' texture coordinates.
+        if(!m_layerMapTarget.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+            DXGI_FORMAT_R16G16B16A16_UNORM, m_rtvDescriptorHeap, m_resourceDescriptorHeap, {0.0f, 0.0f, 0.0f, 0.0f},
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !m_layerMapTarget.CreateUAV(m_graphicsDevice.GetDevice()))
+        {
+            Log::Error("Failed to create the layer map UV target.");
+            m_layerMapTarget.Shutdown();
+            return false;
+        }
+
+        m_layerMapTarget.GetResource()->SetName(L"Layer Map UV");
+    }
+
+    return m_layerMapTarget.GetWidth() == m_sceneWidth && m_layerMapTarget.GetHeight() == m_sceneHeight;
+}
+
+// Layer maps: after EndGeometryPass, as the emissive pass. Returns whether m_layerMapTarget holds this frame's coordinates.
+bool Renderer::RecordLayerMapPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    if(m_layerMapDraws.empty())
+    {
+        return false;
+    }
+
+    if(!m_layerMapPipelinesAttempted)
+    {
+        m_layerMapPipelinesAttempted = true;
+
+        if(!InitializeRedrawPipelines("PSLayerMapUV", DXGI_FORMAT_R16G16B16A16_UNORM, m_layerMapPipelines))
+        {
+            Log::Error("The layer map pass's pipelines are unavailable; visible surfaces ignore their layer maps.");
+        }
+    }
+
+    if(!m_layerMapPipelines[0].IsInitialized() || !m_layerMapPipelines[1].IsInitialized() || !EnsureLayerMapTarget())
+    {
+        return false;
+    }
+
+    MarkDredStage(commandList, L"Frame: layer maps");
+    RecordRedraws(commandList, cameraConstantsAddress, m_layerMapDraws, m_layerMapPipelines, m_layerMapTarget,
+        {0.0f, 0.0f, 0.0f, 0.0f});
+    return true;
+}
+
+// Vertex colours: after EndGeometryPass, as the layer map pass. Returns the target's SRV index, or UINT_MAX without one.
+unsigned int Renderer::RecordVertexColorPass(ID3D12GraphicsCommandList* commandList,
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    if(m_vertexColorDraws.empty())
+    {
+        return UINT_MAX;
+    }
+
+    constexpr DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr std::array<float, 4> white{1.0f, 1.0f, 1.0f, 1.0f};
+
+    if(!m_vertexColorPipelinesAttempted)
+    {
+        m_vertexColorPipelinesAttempted = true;
+
+        if(!InitializeRedrawPipelines("PSVertexColor", format, m_vertexColorPipelines))
+        {
+            Log::Error("The vertex colour pass's pipelines are unavailable; visible surfaces ignore their coat, fuzz and "
+                "specular vertex colours.");
+        }
+    }
+
+    if(!m_vertexColorPipelines[0].IsInitialized() || !m_vertexColorPipelines[1].IsInitialized())
+    {
+        return UINT_MAX;
+    }
+
+    // A resize releases the target (the GPU is idle there). The UAV is the PSR replacement pass's.
+    if(!m_vertexColorTarget.GetResource())
+    {
+        if(!m_vertexColorTarget.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight, format,
+            m_rtvDescriptorHeap, m_resourceDescriptorHeap, white, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+            !m_vertexColorTarget.CreateUAV(m_graphicsDevice.GetDevice()))
+        {
+            Log::Error("Failed to create the vertex colour target.");
+            m_vertexColorTarget.Shutdown();
+            return UINT_MAX;
+        }
+
+        m_vertexColorTarget.GetResource()->SetName(L"Vertex Color");
+    }
+
+    if(m_vertexColorTarget.GetWidth() != m_sceneWidth || m_vertexColorTarget.GetHeight() != m_sceneHeight)
+    {
+        return UINT_MAX;
+    }
+
+    MarkDredStage(commandList, L"Frame: vertex colours");
+    RecordRedraws(commandList, cameraConstantsAddress, m_vertexColorDraws, m_vertexColorPipelines, m_vertexColorTarget, white);
+    return m_vertexColorTarget.GetSRVIndex();
+}
+
+// G-buffer draws drawn again into a target of their own, which is left readable.
+void Renderer::RecordRedraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
+    const std::vector<EmissionDraw>& draws, Pipeline (&pipelines)[2], RenderTarget& target,
+    const std::array<float, 4>& clearColor)
+{
+    constexpr D3D12_RESOURCE_STATES shaderReadState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    DepthBuffer& depth = m_gBuffer.GetDepth();
+    target.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    depth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ | shaderReadState);
+
+    const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = target.GetRTV();
+    const D3D12_CPU_DESCRIPTOR_HANDLE depthView = depth.GetReadOnlyDSV();
+    commandList->ClearRenderTargetView(renderTarget, clearColor.data(), 0, nullptr);
+    commandList->OMSetRenderTargets(1, &renderTarget, FALSE, &depthView);
+    // PSEmission's constants: the identity target's SRV (the emission scale is unused).
+    const std::uint32_t constants[2] = {m_gBuffer.GetIdentity().GetSRVIndex(), 0u};
+
+    for(const EmissionDraw& draw : draws)
+    {
+        const PreparedDraw& prepared = draw.prepared;
+        pipelines[draw.twoSided ? 1 : 0].Bind(commandList, prepared.mirrored);
+        commandList->SetGraphicsRoot32BitConstants(0, GeometryCulling::MaterialRootConstants, prepared.rootConstants, 0);
+        commandList->SetGraphicsRootConstantBufferView(1, cameraConstantsAddress);
+        commandList->SetGraphicsRootConstantBufferView(2, prepared.objectConstants);
+        commandList->SetGraphicsRoot32BitConstants(3, 2, constants, 0);
+        BindDrawGeometry(commandList, prepared.geometry);
+
+        if(prepared.geometry.indexed)
+        {
+            commandList->DrawIndexedInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0, 0);
+        }
+        else
+        {
+            commandList->DrawInstanced(prepared.rangeCount, 1, prepared.firstIndex, 0);
+        }
+    }
+
+    target.Transition(commandList, shaderReadState);
+    depth.Transition(commandList, shaderReadState);
+}
+
+unsigned int Renderer::LayerMapUVIndex() const
+{
+    return m_layerMapsThisFrame ? m_layerMapTarget.GetSRVIndex() : UINT_MAX;
 }
 
 // Forward transparency F0: m_emissionTarget added into m_sceneColor (render resolution), before exposure metering.
@@ -7064,7 +7276,8 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     {
         Texture* textures[] = {material->texture, material->normalTexture, material->roughnessTexture,
             material->metallicTexture, material->armTexture, material->aoTexture, material->heightTexture,
-            material->opacityTexture, material->emissionTexture, material->subsurfaceTexture};
+            material->opacityTexture, material->emissionTexture, material->subsurfaceTexture, material->layersTexture,
+            material->specularTexture, material->anisotropyTexture};
 
         for(auto* texture : textures)
         {
@@ -8492,6 +8705,9 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     constants.cameraPosition[1] = cameraPosition.y;
     constants.cameraPosition[2] = cameraPosition.z;
     constants.identityIndex = m_gBuffer.GetIdentity().GetSRVIndex();
+    constants.layerMapUVOutputIndex = m_layerMapsThisFrame ? m_layerMapTarget.GetUAVIndex() : UINT32_MAX;
+    const bool vertexColors = m_vertexColorPrimaryThisFrame != UINT_MAX;
+    constants.vertexColorOutputIndex = vertexColors ? m_vertexColorTarget.GetUAVIndex() : UINT32_MAX;
     constants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
     constants.transformCount = static_cast<std::uint32_t>(transforms.size());
     constants.resolution[0] = m_sceneWidth;
@@ -8528,13 +8744,37 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
         m_psrDenoiseConstantsAddress = m_psrGBufferTransformsAddress != 0 ? m_uploadBuffer.Allocate(&denoise,
             sizeof(denoise), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) : 0;
     }
-    if(!m_psrInPlaceReplacePass.Execute(commandList, m_gBuffer, constantsAddress, transformsAddress, topLevel,
-        m_sceneWidth, m_sceneHeight, m_psrDiagnosticHits, m_psrChainThisFrame >= 2u))
+
+    // Layer maps: a replacement of a mapped material stores its own texture coordinates for RR's guides.
+    const D3D12_RESOURCE_STATES layerMapState = m_layerMapTarget.GetState();
+
+    if(m_layerMapsThisFrame)
     {
-        return false;
+        m_layerMapTarget.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
-    return true;
+    // Vertex colours: likewise its colour.
+    const D3D12_RESOURCE_STATES vertexColorState = m_vertexColorTarget.GetState();
+
+    if(vertexColors)
+    {
+        m_vertexColorTarget.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    const bool replaced = m_psrInPlaceReplacePass.Execute(commandList, m_gBuffer, constantsAddress, transformsAddress,
+        topLevel, m_sceneWidth, m_sceneHeight, m_psrDiagnosticHits, m_psrChainThisFrame >= 2u);
+
+    if(m_layerMapsThisFrame)
+    {
+        m_layerMapTarget.Transition(commandList, layerMapState);
+    }
+
+    if(vertexColors)
+    {
+        m_vertexColorTarget.Transition(commandList, vertexColorState);
+    }
+
+    return replaced;
 }
 
 void Renderer::InvalidatePreviousGBufferHistory()
@@ -10162,7 +10402,10 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
         RtxdiInitialLocalLightSamples;
     rtxdiConstants.infiniteLightSamples = m_rtxdiInfiniteLightSamplesForTesting != 0 ?
         m_rtxdiInfiniteLightSamplesForTesting : RtxdiInitialInfiniteLightSamples;
-    rtxdiConstants.initialVisibility = m_rtxdiInitialVisibility ? 1u : 0u;
+    // Hybrid frames reuse no DI reservoir (see hybridFrame below), so the initial shadow ray would only repeat the final one,
+    // which the direct pass always traces. It also tested a point other than the one the reservoir kept on mesh lights, which
+    // discarded visible samples and darkened rooms lit by emissive meshes (measured, build/fuzzpt).
+    rtxdiConstants.initialVisibility = m_rtxdiInitialVisibility && !m_restirPtFrameThisFrame ? 1u : 0u;
     rtxdiConstants.lightDataIndex = m_rtxdiResources.GetLightDataSRVIndex();
     rtxdiConstants.currentLightCount = static_cast<std::uint32_t>(frame.lightRecords.size());
     rtxdiConstants.previousLightCount = frame.previousLightCount;
@@ -11834,6 +12077,8 @@ bool Renderer::RecordPathTraceReference(
             m_gBuffer.GetGeometricNormal().Transition(commandList, shaderReadState);
             m_gBuffer.GetMotion().Transition(commandList, shaderReadState);
             constants.gBufferMotionIndex = m_gBuffer.GetMotion().GetSRVIndex();
+            constants.gBufferLayerMapUVIndex = LayerMapUVIndex();
+            constants.vertexColorPrimaryIndex = m_vertexColorPrimaryThisFrame;
         }
 
         // Path Tracing (the hybrid): a ReSTIR PT frame records the RTXDI direct pass (direct radiance only) before its
@@ -12504,6 +12749,8 @@ NrdPathTracePrepareConstants Renderer::MakeNrdPathTracePrepareConstants(
     constants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
     constants.rawDiffuseIndex = rawDiffuse.GetDescriptorIndex();
     constants.rawSpecularIndex = rawSpecular.GetDescriptorIndex();
+    constants.layerMapUVIndex = LayerMapUVIndex();
+    constants.vertexColorPrimaryIndex = m_vertexColorPrimaryThisFrame;
     return constants;
 }
 
@@ -16215,6 +16462,7 @@ bool Renderer::RecordRenderFrame(
 
     // PSR: guide-only on ReSTIR PT frames with RR (below). PSR's mirror lighting (PSR.2 lighting pair, its SHARC libraries and
     // denoiser variants) ran on the old ReSTIR DI frames only and was retired with them on 2026-12-02.
+    m_vertexColorPrimaryThisFrame = UINT_MAX;
     m_psrGBufferTransformsAddress = 0;
     m_psrDenoiseConstantsAddress = 0;
     m_psrGuideOnlyThisFrame = false;
@@ -16784,6 +17032,9 @@ bool Renderer::RecordRenderFrame(
         m_frameViewSettings->GetLightingSettings()).referenceEV100));
     m_emissionThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
         RecordEmissionPass(commandList, cameraConstantsAddress);
+    m_layerMapsThisFrame = runPathTrace && rasterPrimaryFrame && RecordLayerMapPass(commandList, cameraConstantsAddress);
+    m_vertexColorPrimaryThisFrame = runPathTrace && rasterPrimaryFrame ?
+        RecordVertexColorPass(commandList, cameraConstantsAddress) : UINT_MAX;
     m_psrInPlaceReplacedLastFrame = false;
 
     constexpr float nrdDenoisingRange = 1000.0f;
@@ -17483,6 +17734,8 @@ bool Renderer::RecordRenderFrame(
             rrInputs.colorScale = m_rrModeThisFrame && m_rrExposureModeForTesting == RayReconstructionExposureMode::PreExposed ?
                 m_rrPreExposureForTesting : 1.0f;
             rrInputs.emission = m_emissionThisFrame ? &m_emissionTarget : nullptr;
+            rrInputs.layerMapUV = m_layerMapsThisFrame ? &m_layerMapTarget : nullptr;
+            rrInputs.vertexColorPrimaryIndex = m_vertexColorPrimaryThisFrame;
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RrInputPreparation);
             m_rrInputsPreparedLastFrame = m_rrInputPreparationPass.Record(commandList, m_uploadBuffer, rrInputs);
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RrInputPreparation);
@@ -19015,6 +19268,10 @@ void Renderer::Shutdown()
     m_sceneColor.Shutdown();
     m_emissionTarget.Shutdown();
     m_emissionThisFrame = false;
+    m_layerMapTarget.Shutdown();
+    m_layerMapsThisFrame = false;
+    m_vertexColorTarget.Shutdown();
+    m_vertexColorPrimaryThisFrame = UINT_MAX;
 
     for(Pipeline& pipeline : m_emissionPipelines)
     {
@@ -19023,6 +19280,20 @@ void Renderer::Shutdown()
 
     m_emissionCompositePipeline.Shutdown();
     m_emissionPipelinesAttempted = false;
+
+    for(Pipeline& pipeline : m_layerMapPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
+    m_layerMapPipelinesAttempted = false;
+
+    for(Pipeline& pipeline : m_vertexColorPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
+    m_vertexColorPipelinesAttempted = false;
     m_forwardTransparencyPass.Shutdown();
     m_forwardTransparencyAttempted = false;
     m_finalSceneColor.Shutdown();
@@ -20799,7 +21070,8 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
     {
         const unsigned int descriptors[] = {record.textureIndex, record.normalTextureIndex, record.roughnessTextureIndex,
             record.metallicTextureIndex, record.armTextureIndex, record.aoTextureIndex, record.heightTextureIndex,
-            record.opacityTextureIndex, record.emissionTextureIndex, record.subsurfaceTextureIndex};
+            record.opacityTextureIndex, record.emissionTextureIndex, record.subsurfaceTextureIndex,
+            record.layersTextureIndex, record.specularTextureIndex, record.anisotropyTextureIndex};
 
         for(auto descriptor : descriptors)
         {

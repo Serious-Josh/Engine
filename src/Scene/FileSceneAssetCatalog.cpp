@@ -662,6 +662,13 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
             return nullptr;
         }
 
+        if(!attach(data.layersTexture, ProjectTextureInterpretation::PackedData, material.layersTexture) ||
+           !attach(data.specularTexture, ProjectTextureInterpretation::SRGBColorAlpha, material.specularTexture) ||
+           !attach(data.anisotropyTexture, ProjectTextureInterpretation::PackedData, material.anisotropyTexture))
+        {
+            return nullptr;
+        }
+
         if(fresh)
         {
             if(modified != std::filesystem::last_write_time(resolved.resolvedPath) ||
@@ -1099,6 +1106,8 @@ Texture* FileSceneAssetCatalog::ResolveTexture(
     case ProjectTextureInterpretation::NormalMap:
     case ProjectTextureInterpretation::Opacity:
     case ProjectTextureInterpretation::ScalarData:
+    case ProjectTextureInterpretation::PackedData:
+    case ProjectTextureInterpretation::SRGBColorAlpha:
         break;
     default:
         return fail("Unsupported project texture sampling interpretation.");
@@ -1656,7 +1665,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
         }
 
         Texture* slots[CookedSurface::TextureSlotCount] = {&m_whiteTexture, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-            nullptr, nullptr, nullptr};
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 
         for(size_t slot = 0; slot < CookedSurface::TextureSlotCount; ++slot)
         {
@@ -1706,6 +1715,9 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             candidate.opacityTexture = slots[CookedSurface::OpacityTextureSlot];
             candidate.emissionTexture = slots[CookedSurface::EmissionTextureSlot];
             candidate.subsurfaceTexture = slots[CookedSurface::SubsurfaceTextureSlot];
+            candidate.layersTexture = slots[CookedSurface::LayersTextureSlot];
+            candidate.specularTexture = slots[CookedSurface::SpecularTextureSlot];
+            candidate.anisotropyTexture = slots[CookedSurface::AnisotropyTextureSlot];
             table[target->gpuIndex] = candidate.GetGPUData();
             candidates.push_back({target, candidate, baseline, job.data});
         }
@@ -1720,7 +1732,7 @@ SavedMaterialRevisionResult FileSceneAssetCatalog::AdvanceSavedMaterialRevision(
             const auto& value = found == candidates.end() ? *material : found->value;
             Texture* textures[] = {value.texture, value.normalTexture, value.roughnessTexture, value.metallicTexture,
                 value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture, value.emissionTexture,
-                value.subsurfaceTexture};
+                value.subsurfaceTexture, value.layersTexture, value.specularTexture, value.anisotropyTexture};
 
             for(auto* texture : textures)
             {
@@ -1903,15 +1915,23 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
     {
         // S0.8B: an ordinary mesh's copies are deferred to the Renderer when it has room; the buffers, views and tracked
         // states are created exactly as by the synchronous upload.
-        const size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int);
+        const size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
+            geometry.vertexColors.size() * sizeof(std::uint32_t);
+
+        const auto initialize = [&]()
+        {
+            return asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
+                    geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
+                    geometry.indices.data(), geometry.indices.size(), silhouetteEdges) &&
+                (geometry.vertexColors.empty() || asset->mesh.InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
+                    geometry.vertexColors.data(), geometry.vertexColors.size()));
+        };
 
         if(deferredUploads && deferredUploads->CanQueueGeometryUploads(bytes))
         {
             DeferredBufferUploadBatch batch;
             m_uploader->SetDeferredBufferBatch(&batch);
-            const bool initialized = asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
-                geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
-                geometry.indices.data(), geometry.indices.size(), silhouetteEdges);
+            const bool initialized = initialize();
             m_uploader->SetDeferredBufferBatch(nullptr);
 
             if(!initialized)
@@ -1924,9 +1944,7 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
             return asset->uploadTicket != 0;
         }
 
-        return asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
-            geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
-            geometry.indices.data(), geometry.indices.size(), silhouetteEdges);
+        return initialize();
     });
 
     if (!uploaded)

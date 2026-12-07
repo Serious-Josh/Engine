@@ -70,7 +70,8 @@ namespace TextureImport
     // wrote one.
     bool SaveIfAbsent(const std::filesystem::path& texture, const TextureImportSettings& settings);
 
-    // T3 automatic choice for a slot: BC1 base colour and ARM, BC5 normal, BC4 single-channel maps and opacity.
+    // T3 automatic choice for a slot: BC1 base colour and ARM, BC5 normal, BC4 single-channel maps and opacity, BC7
+    // layer maps (alpha kept).
     TextureCompression AutoCompression(ProjectTextureInterpretation interpretation);
 
     // The settings a prepare actually uses for one slot interpretation: compression resolved (T3), sRGB resolved.

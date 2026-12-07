@@ -8,8 +8,8 @@
 
 RenderTarget::RenderTarget(RenderTarget&& other) noexcept
     : m_resource(other.m_resource), m_rtvHeap(other.m_rtvHeap), m_resourceHeap(other.m_resourceHeap),
-      m_rtvIndex(other.m_rtvIndex), m_srvIndex(other.m_srvIndex), m_width(other.m_width), m_height(other.m_height),
-      m_format(other.m_format)
+      m_rtvIndex(other.m_rtvIndex), m_srvIndex(other.m_srvIndex), m_uavIndex(other.m_uavIndex), m_width(other.m_width),
+      m_height(other.m_height), m_format(other.m_format)
 {
     m_state.TakeFrom(other.m_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     other.m_resource = nullptr;
@@ -18,6 +18,7 @@ RenderTarget::RenderTarget(RenderTarget&& other) noexcept
     other.m_rtvIndex = UINT_MAX;
 
     other.m_srvIndex = UINT_MAX;
+    other.m_uavIndex = UINT_MAX;
     other.m_width = 0;
     other.m_height = 0;
     other.m_format = DXGI_FORMAT_UNKNOWN;
@@ -35,6 +36,7 @@ RenderTarget& RenderTarget::operator=(RenderTarget&& other) noexcept
         m_rtvIndex = other.m_rtvIndex;
 
         m_srvIndex = other.m_srvIndex;
+        m_uavIndex = other.m_uavIndex;
         m_width = other.m_width;
         m_height = other.m_height;
         m_format = other.m_format;
@@ -47,6 +49,7 @@ RenderTarget& RenderTarget::operator=(RenderTarget&& other) noexcept
         other.m_rtvIndex = UINT_MAX;
 
         other.m_srvIndex = UINT_MAX;
+        other.m_uavIndex = UINT_MAX;
         other.m_width = 0;
         other.m_height = 0;
         other.m_format = DXGI_FORMAT_UNKNOWN;
@@ -197,6 +200,11 @@ void RenderTarget::Shutdown()
         m_resourceHeap->Free(m_srvIndex);
     }
 
+    if (m_resourceHeap && m_uavIndex != UINT_MAX)
+    {
+        m_resourceHeap->Free(m_uavIndex);
+    }
+
     if (m_resource)
     {
         m_resource->Release();
@@ -210,6 +218,7 @@ void RenderTarget::Shutdown()
     m_rtvIndex = UINT_MAX;
 
     m_srvIndex = UINT_MAX;
+    m_uavIndex = UINT_MAX;
 
     m_width = 0;
     m_height = 0;
@@ -236,6 +245,34 @@ D3D12_CPU_DESCRIPTOR_HANDLE RenderTarget::GetRTV() const
 unsigned int RenderTarget::GetSRVIndex() const
 {
     return m_srvIndex;
+}
+
+bool RenderTarget::CreateUAV(ID3D12Device* device)
+{
+    if (!m_resource || !m_resourceHeap || m_uavIndex != UINT_MAX)
+    {
+        return m_uavIndex != UINT_MAX;
+    }
+
+    m_uavIndex = m_resourceHeap->Allocate();
+
+    if (m_uavIndex == UINT_MAX)
+    {
+        return false;
+    }
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC description{};
+    description.Format = m_format;
+    description.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+
+    device->CreateUnorderedAccessView(m_resource, nullptr, &description, m_resourceHeap->GetCPUHandle(m_uavIndex));
+
+    return true;
+}
+
+unsigned int RenderTarget::GetUAVIndex() const
+{
+    return m_uavIndex;
 }
 
 unsigned int RenderTarget::GetWidth() const

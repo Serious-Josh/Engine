@@ -49,6 +49,8 @@ namespace
         mix(&unitMode, sizeof(unitMode));
         mix(&units.scale, sizeof(units.scale));
         mix(&cookCompatibility, sizeof(cookCompatibility));
+        mix(&units.vertexColors, sizeof(units.vertexColors));
+        mix(&units.vertexColorSpace, sizeof(units.vertexColorSpace));
         return hash;
     }
 

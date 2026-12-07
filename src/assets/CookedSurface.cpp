@@ -92,7 +92,7 @@ namespace
 std::array<std::optional<std::string>,TextureSlotCount> References(const MaterialAssetData& m)
 {
     return {m.baseColorTexture,m.normalTexture,m.roughnessTexture,m.metallicTexture,m.armTexture,m.aoTexture,m.heightTexture,
-        MaterialOpacityTexture(m),m.emissionTexture,m.subsurfaceTexture};
+        MaterialOpacityTexture(m),m.emissionTexture,m.subsurfaceTexture,m.layersTexture,m.specularTexture,m.anisotropyTexture};
 }
 ProjectTextureInterpretation Interpretation(size_t slot)
 {
@@ -102,12 +102,15 @@ ProjectTextureInterpretation Interpretation(size_t slot)
     }
 
     // M-13: roughness (2), metallic (3), AO (5) and height (6) are single-channel ScalarData; ARM (4) stays LinearData.
-    // The emission texture (8) and the subsurface colour texture (9) are sRGB colour like the base colour (BC1).
+    // The emission texture (8) and the subsurface colour texture (9) are sRGB colour like the base colour (BC1). The layer
+    // maps use their alpha or need exact channels (BC7).
     switch(slot)
     {
     case 0: case EmissionTextureSlot: case SubsurfaceTextureSlot: return ProjectTextureInterpretation::SRGBColor;
     case 1: return ProjectTextureInterpretation::NormalMap;
     case 2: case 3: case 5: case 6: return ProjectTextureInterpretation::ScalarData;
+    case LayersTextureSlot: case AnisotropyTextureSlot: return ProjectTextureInterpretation::PackedData;
+    case SpecularTextureSlot: return ProjectTextureInterpretation::SRGBColorAlpha;
     default: return ProjectTextureInterpretation::LinearData;
     }
 }
@@ -170,7 +173,7 @@ Material DecodeMaterial(std::span<const std::byte> bytes)
 }
 std::vector<std::byte> EncodeTexture(const AssetID& id,std::uint64_t generation,std::span<const PreparedProjectTexture> variants)
 {
-    Check(generation && !variants.empty() && variants.size()<=5,"Invalid texture generation/variant count."); Write w{TextureLimit,{}}; w.Header("ENGTEX01",id,generation); w.U(variants.size(),4);
+    Check(generation && !variants.empty() && variants.size()<=7,"Invalid texture generation/variant count."); Write w{TextureLimit,{}}; w.Header("ENGTEX01",id,generation); w.U(variants.size(),4);
     int previous=-1;
     for(const auto& v:variants)
     {
@@ -184,10 +187,10 @@ std::vector<std::byte> EncodeTexture(const AssetID& id,std::uint64_t generation,
 PreparedProjectTexture DecodeTexture(std::span<const std::byte> bytes,const AssetID& expected,std::uint64_t generation,ProjectTextureInterpretation interpretation)
 {
     Check(bytes.size()<=TextureLimit,"Cooked texture byte limit."); Read r{bytes}; const auto [id,gen]=r.Header("ENGTEX01"); Check(id==expected && gen==generation,"Texture identity/generation mismatch.");
-    const auto count=r.U(4); Check(count && count<=5,"Invalid texture variant count."); std::optional<PreparedProjectTexture> selected; int previous=-1;
+    const auto count=r.U(4); Check(count && count<=7,"Invalid texture variant count."); std::optional<PreparedProjectTexture> selected; int previous=-1;
     for(size_t i=0;i<count;++i)
     {
-        PreparedProjectTexture v; const auto kind=r.U(4); Check(kind<=4 && static_cast<int>(kind)>previous,"Invalid texture interpretation/order."); previous=static_cast<int>(kind); v.interpretation=static_cast<ProjectTextureInterpretation>(kind);
+        PreparedProjectTexture v; const auto kind=r.U(4); Check(kind<=static_cast<unsigned>(ProjectTextureInterpretation::SRGBColorAlpha) && static_cast<int>(kind)>previous,"Invalid texture interpretation/order."); previous=static_cast<int>(kind); v.interpretation=static_cast<ProjectTextureInterpretation>(kind);
         v.width=static_cast<unsigned>(r.U(4)); v.height=static_cast<unsigned>(r.U(4)); v.resourceFormat=static_cast<DXGI_FORMAT>(r.U(4)); v.srvFormat=static_cast<DXGI_FORMAT>(r.U(4));
         const auto mips=r.U(4),n=r.U(8); Check(mips && mips<=15 && n<=TextureLimit,"Invalid mip/pixel count.");
         size_t end=0;

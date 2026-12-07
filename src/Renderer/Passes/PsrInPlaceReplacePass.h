@@ -47,10 +47,13 @@ public:
         std::uint32_t materialTableIndex = UINT32_MAX;
         std::uint32_t materialAverageTableIndex = UINT32_MAX;
         std::uint32_t materialTableCosineMapping = 0;
-        // HLSL packs the three above into one 16-byte register; this keeps the C++ size a whole register.
-        std::uint32_t padding = 0;
+        // Layer maps: the layer map UV target's UAV, or UINT32_MAX without one this frame.
+        std::uint32_t layerMapUVOutputIndex = UINT32_MAX;
+        // Vertex colours: the vertex colour target's UAV, likewise.
+        std::uint32_t vertexColorOutputIndex = UINT32_MAX;
+        std::uint32_t padding[3] = {};
     };
-    static_assert(sizeof(Constants) == 352);
+    static_assert(sizeof(Constants) == 368);
     static_assert(offsetof(Constants, materialTableIndex) == 336);
 
     // PsrInPlaceReplace.hlsl's PsrObjectTransform: the geometry pass's ObjectConstants model and normal matrix, and the

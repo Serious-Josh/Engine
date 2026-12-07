@@ -2164,6 +2164,23 @@ void AssetBrowser::DrawMeshImportUnits()
         InspectorDragFloats("Metres multiplier", &m_unitsManualScale, 1, InspectorDragSpec{});
     }
 
+    int vertexColors = static_cast<int>(m_unitsDraft.vertexColors);
+
+    if(ImGui::Combo("Vertex colours", &vertexColors, "Auto\0Ignore\0"))
+    {
+        m_unitsDraft.vertexColors = static_cast<MeshVertexColorImport>(vertexColors);
+    }
+
+    if(m_unitsDraft.vertexColors == MeshVertexColorImport::Auto)
+    {
+        int vertexColorSpace = static_cast<int>(m_unitsDraft.vertexColorSpace);
+
+        if(ImGui::Combo("Source colours are", &vertexColorSpace, "sRGB\0Linear\0"))
+        {
+            m_unitsDraft.vertexColorSpace = static_cast<MeshVertexColorSpace>(vertexColorSpace);
+        }
+    }
+
     ImGui::TextWrapped("Changing this asset changes imported geometry, bounds and previews. "
         "Scene-object transforms stay unchanged. Open a scene that does not reference this mesh first; "
         "reload the scene before using the updated asset.");

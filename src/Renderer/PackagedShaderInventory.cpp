@@ -53,6 +53,10 @@ namespace
         {"Triangle.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
         // Forward transparency F0: the emissive pass and its composite (Renderer::InitializeEmissionPipelines).
         {"Triangle.hlsl", "PSEmission", Pixel, Feature::Core},
+        // Layer maps: the layer map UV pass (Renderer::RecordLayerMapPass).
+        {"Triangle.hlsl", "PSLayerMapUV", Pixel, Feature::Core},
+        // Vertex colours: the vertex colour pass (Renderer::RecordVertexColorPass).
+        {"Triangle.hlsl", "PSVertexColor", Pixel, Feature::Core},
         {"EmissionComposite.hlsl", "VSComposite", Vertex, Feature::Core},
         {"EmissionComposite.hlsl", "PSComposite", Pixel, Feature::Core},
         // Forward transparency F1: the forward pass (ForwardTransparencyPass; its vertex shader is Triangle.hlsl VSMain).
