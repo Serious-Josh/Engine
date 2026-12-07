@@ -2006,13 +2006,11 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
     unsigned int width,
     unsigned int height,
-    const ComputePipeline& pipeline,
-    D3D12_GPU_VIRTUAL_ADDRESS restirPtConstantsAddress,
+    const BounceSplit& bounceSplit,
     D3D12_GPU_VIRTUAL_ADDRESS restirPtTransformsAddress,
     D3D12_GPU_VIRTUAL_ADDRESS restirPtGeometryChangesAddress,
     bool extract,
-    bool rawDiffuseHitDistance,
-    const ComputePipeline* splitFirst)
+    bool rawDiffuseHitDistance)
 {
     m_rawDiffuseHitDistanceWritten = false;
     m_splitDirectDiffuseWritten = false;
@@ -2023,7 +2021,7 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     const bool extractionReady = !extract || (m_diffuseTexture.GetResource() && m_specularTexture.GetResource());
 
     if(!m_initialized || !commandList || width != m_width || height != m_height || !extractionReady ||
-        restirPtConstantsAddress == 0 || restirPtTransformsAddress == 0 || restirPtGeometryChangesAddress == 0)
+        bounceSplit.constants.empty() || restirPtTransformsAddress == 0 || restirPtGeometryChangesAddress == 0)
     {
         return;
     }
@@ -2045,7 +2043,7 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     }
 
     // Every ReSTIR PT kernel shares one root layout; a pipeline change re-binds it.
-    const auto bind = [&](const ComputePipeline& kernel)
+    const auto bind = [&](const ComputePipeline& kernel, D3D12_GPU_VIRTUAL_ADDRESS kernelConstants)
     {
         kernel.Bind(commandList);
         commandList->SetComputeRootShaderResourceView(0, rayTracingScene.GetTopLevel().GetGPUAddress());
@@ -2054,35 +2052,69 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
         commandList->SetComputeRootDescriptorTable(3, descriptorHeap.GetGPUHandle(m_statisticsTexture.GetUAVIndex()));
         commandList->SetComputeRootConstantBufferView(4, constantsAddress);
         commandList->SetComputeRootConstantBufferView(5, sceneLightConstantsAddress);
-        commandList->SetComputeRootConstantBufferView(6, restirPtConstantsAddress);
+        commandList->SetComputeRootConstantBufferView(6, kernelConstants);
         // M5.1-4: the per-instance transforms (t1); the caller always provides at least one record.
         commandList->SetComputeRootShaderResourceView(7, restirPtTransformsAddress);
         // ECS phase 9 (9b-2): the geometry-change bits (t3); the transforms when there are none (never read then).
         commandList->SetComputeRootShaderResourceView(8, restirPtGeometryChangesAddress);
     };
-    // One thread per pixel in 8 x 8 groups (RESTIR_PT_GROUP_SIZE).
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList2> immediateList;
+
+    if(FAILED(commandList->QueryInterface(IID_PPV_ARGS(&immediateList))))
+    {
+        return;
+    }
+
+    // K1: one thread per pixel in 8 x 8 groups (RESTIR_PT_GROUP_SIZE).
     const UINT groupsX = (width + 7u) / 8u;
     const UINT groupsY = (height + 7u) / 8u;
 
     profiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtInitial);
 
-    // The initial-sampling split (RT perf rounds 7 and 11): the first kernel lists the layered pixels, which the second then path traces.
-    if(splitFirst)
+    // The bounce split: K1 traces x1's ray and lists the pixels whose ray hit, which K2 continues.
+    m_hybridGiSamples.buffer.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    D3D12_RESOURCE_BARRIER written{};
+    written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    written.UAV.pResource = nullptr;
+
+    for(std::size_t sample = 0; sample < bounceSplit.constants.size(); ++sample)
     {
-        bind(*splitFirst);
-        BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/InitialSamplingSplitBase");
+        // The list's counts, and each K2's group counts (K1 raises the second; 128 groups a row, RESTIR_PT_BOUNCE_GROUP_ROW).
+        bounceSplit.list->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        const D3D12_GPU_VIRTUAL_ADDRESS argumentsAddress = bounceSplit.arguments->GetGPUAddress();
+        const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER resets[] = {{bounceSplit.list->GetGPUAddress(), 0u},
+            {bounceSplit.list->GetGPUAddress() + 4u, 0u}, {argumentsAddress, 128u}, {argumentsAddress + 4u, 0u},
+            {argumentsAddress + 8u, 1u}, {argumentsAddress + 16u, 128u}, {argumentsAddress + 20u, 0u},
+            {argumentsAddress + 24u, 1u}};
+        immediateList->WriteBufferImmediate(static_cast<UINT>(std::size(resets)), resets, nullptr);
+        bounceSplit.list->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        bind(*bounceSplit.first, bounceSplit.constants[sample]);
+        BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/BounceFirst");
         commandList->Dispatch(groupsX, groupsY, 1);
         EndPathTraceEvent(commandList);
-        D3D12_RESOURCE_BARRIER listed{};
-        listed.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        listed.UAV.pResource = nullptr;
-        commandList->ResourceBarrier(1, &listed);
+        commandList->ResourceBarrier(1, &written);
+        bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+
+        // The classes touch different pixels, so no barrier between them.
+        for(std::size_t materialClass = 0; materialClass < std::size(bounceSplit.second); ++materialClass)
+        {
+            bind(*bounceSplit.second[materialClass], bounceSplit.constants[sample]);
+            BeginPathTraceEvent(commandList, materialClass == 0 ? L"Engine/PT/ReSTIRPT/BounceSecondPlain" :
+                L"Engine/PT/ReSTIRPT/BounceSecondFull");
+            commandList->ExecuteIndirect(bounceSplit.signature, 1, bounceSplit.arguments->GetResource(),
+                16u * materialClass, nullptr, 0);
+            EndPathTraceEvent(commandList);
+        }
+
+        if(sample + 1 < bounceSplit.constants.size())
+        {
+            commandList->ResourceBarrier(1, &written);
+        }
     }
 
-    bind(pipeline);
-    BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/InitialSampling");
-    commandList->Dispatch(groupsX, groupsY, 1);
-    EndPathTraceEvent(commandList);
     profiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtInitial);
 
     // The reservoirs and pair records are raw buffers reached through the descriptor heap, so a global UAV barrier orders
@@ -3298,7 +3330,7 @@ bool PathTraceReferencePass::HybridGiRequested()
 {
     static const bool requested = []
     {
-        // Default on since 2026-12-02 (ShaderCompiler.cpp UsesHybridGi); ENGINE_RESTIR_PT_HYBRID_GI=0 turns it off.
+        // Default on since 2026-12-02 (ShaderCompiler.cpp HybridGiDefine); ENGINE_RESTIR_PT_HYBRID_GI=0 turns it off.
         const char* value = std::getenv("ENGINE_RESTIR_PT_HYBRID_GI");
         return !(value && std::string(value) == "0");
     }();

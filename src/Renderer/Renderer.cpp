@@ -3221,9 +3221,6 @@ bool Renderer::Initialize(
         m_restirPtSettings.mirrorChainX1Sampling = !mirrorX1.empty() && mirrorX1 != "0";
         m_restirPtUiMirrorX1 = m_restirPtSettings.mirrorChainX1Sampling;
         m_debugUI.SetRestirPtMirrorX1(m_restirPtUiMirrorX1);
-        // RT perf round 7/11: initial sampling as a base and a layered kernel (ReSTIRPTSettings::rtperfSplit; default since
-        // 2026-11-30, Josh's decision; ENGINE_RTPERF_SPLIT=0 restores the single kernel).
-        m_restirPtSettings.rtperfSplit = environment("ENGINE_RTPERF_SPLIT") != "0";
         // M5.6 O0 (default on): ENGINE_RESTIR_PT_REGIR=0 keeps the global light tiles; the Editor checkbox starts from it.
         m_restirPtSettings.regir = environment("ENGINE_RESTIR_PT_REGIR") != "0";
         m_restirPtUiRegir = m_restirPtSettings.regir;
@@ -8982,8 +8979,8 @@ static bool ReGIRListPrototype(bool packaged)
 
 void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex,
     D3D12_GPU_VIRTUAL_ADDRESS constantsAddress, D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
-    const FrameLighting& frameLighting, const PathTraceReferenceSettings& settings, const Matrix4& view,
-    const Matrix4& projection, bool extract, bool rawExtraction)
+    const FrameLighting& frameLighting, const PathTraceReferenceSettings& settings, std::uint32_t frameSamples,
+    const Matrix4& view, const Matrix4& projection, bool extract, bool rawExtraction)
 {
     m_restirPtFrameLastFrame = false;
 
@@ -9234,35 +9231,41 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     // The geometry-change bits were read by temporal reuse only (retired on 2026-12-02): the binding gets a valid root SRV.
     D3D12_GPU_VIRTUAL_ADDRESS geometryChangesAddress = 0;
 
-    // The initial-sampling split (RT perf rounds 7 and 11): in a layered tier, the same tier without the layered lobes runs first (once adopted).
-    const ComputePipeline* splitFirst = nullptr;
-
-    if(m_restirPtSettings.rtperfSplit && m_restirPtPass.EnsureSplitList(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
+    // The bounce split (R-41).
+    if(!m_restirPtPass.EnsureBounceSplit(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
     {
-        m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
-        const auto active = static_cast<std::uint32_t>(m_restirPtPass.GetActiveMaterialTier());
-
-        if((active & static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)) != 0u)
-        {
-            splitFirst = m_restirPtPass.GetTierInitialPipeline(m_restirPtSettings,
-                static_cast<ReSTIRPTMaterialTier>(active & ~static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)));
-        }
-
-        if(splitFirst)
-        {
-            constants.splitListIndex = m_restirPtPass.GetSplitListIndex();
-            constants.splitFlags = 1u;
-        }
+        Log::Error("ReSTIR PT (configuration B): the bounce kernels' pixel list or dispatch arguments could not be created.");
+        return;
     }
 
-    const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&constants, sizeof(constants),
-        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    PathTraceReferencePass::BounceSplit split;
+    constants.bounceListIndex = m_restirPtPass.GetBounceList().GetUAVDescriptorIndex();
+    constants.regirPadding[1] = m_restirPtPass.GetBounceArguments().GetUAVDescriptorIndex();
+    split.signature = m_restirPtPass.GetBounceSignature();
+    split.list = &m_restirPtPass.GetBounceList();
+    split.arguments = &m_restirPtPass.GetBounceArguments();
+
+    for(std::uint32_t sample = 0; sample < frameSamples; ++sample)
+    {
+        constants.bounceSample = sample;
+        const D3D12_GPU_VIRTUAL_ADDRESS sampleAddress = m_uploadBuffer.Allocate(&constants, sizeof(constants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(sampleAddress == 0)
+        {
+            Log::Error("ReSTIR PT (configuration B): its constants could not be allocated.");
+            return;
+        }
+
+        split.constants.push_back(sampleAddress);
+    }
+
     const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(m_restirPtTransforms.data(),
         m_restirPtTransforms.size() * sizeof(ReSTIRPTInstanceTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
 
-    if(address == 0 || transformsAddress == 0)
+    if(transformsAddress == 0)
     {
-        Log::Error("ReSTIR PT (configuration B): its constants or instance transforms could not be allocated.");
+        Log::Error("ReSTIR PT (configuration B): its instance transforms could not be allocated.");
         return;
     }
 
@@ -9275,10 +9278,14 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     // Material tiers: the layered kernels only while this frame's material table has a coat, fuzz, thin film or
     // anisotropic material, the relief kernels only while it has a parallax material (each prepared on first need).
     m_restirPtPass.SetMaterialTier(NeededReSTIRPTMaterialTier());
+
+    split.first = &m_restirPtPass.GetBounceFirstPipeline();
+    split.second[0] = &m_restirPtPass.GetBounceSecondPipeline(true);
+    split.second[1] = &m_restirPtPass.GetBounceSecondPipeline(false);
+
     m_pathTraceReferencePass.ExecuteReSTIRPT(commandList, m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap,
         m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
-        m_restirPtPass.GetInitialPipeline(m_restirPtSettings, false), address, transformsAddress,
-        geometryChangesAddress, extract, rawExtraction, splitFirst);
+        split, transformsAddress, geometryChangesAddress, extract, rawExtraction);
     m_restirPtFrameLastFrame = true;
 }
 
@@ -9973,11 +9980,10 @@ void Renderer::RequestReSTIRPTTierPipelines()
     {
         ReSTIRPTTierPreparation& smaller = m_restirPtTierPreparations[index];
 
-        // The initial-sampling split (RT perf rounds 7 and 11): the needed tier without its layered lobes is requested on purpose (below).
-        const bool splitFirstTier = m_restirPtSettings.rtperfSplit &&
-            index == (static_cast<std::size_t>(tier) & ~static_cast<std::size_t>(ReSTIRPTMaterialTier::Layered));
+        // The needed tier without its layered lobes, which K2 runs, is requested on purpose (below).
+        const bool secondTier = index == (static_cast<std::size_t>(tier) & ~static_cast<std::size_t>(ReSTIRPTMaterialTier::Layered));
 
-        if(index != static_cast<std::size_t>(tier) && (index & static_cast<std::size_t>(tier)) == index && !splitFirstTier &&
+        if(index != static_cast<std::size_t>(tier) && (index & static_cast<std::size_t>(tier)) == index && !secondTier &&
             smaller.preparing && m_restirPtPipelineWorker &&
             m_restirPtPipelineWorker->CancelQueued(ReSTIRPTTierPipelineJobKeys[index]))
         {
@@ -9989,12 +9995,12 @@ void Renderer::RequestReSTIRPTTierPipelines()
         }
     }
 
-    // The initial-sampling split (RT perf rounds 7 and 11): the needed tier without its layered lobes as well (the relief tier for layered relief;
-    // the base tier is always there), once the needed set is adopted.
+    // The bounce split's K2 has no layered lobes: the needed tier without them as well (the relief tier for layered relief; the
+    // base tier is always there), once the needed set is adopted.
     const auto withoutLayers = static_cast<ReSTIRPTMaterialTier>(static_cast<std::uint32_t>(tier) &
         ~static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered));
 
-    if(m_restirPtSettings.rtperfSplit && m_restirPtPass.HasTierPipelines(tier) && withoutLayers != tier &&
+    if(m_restirPtPass.HasTierPipelines(tier) && withoutLayers != tier &&
         withoutLayers != ReSTIRPTMaterialTier::Base && !m_restirPtPass.HasTierPipelines(withoutLayers))
     {
         ReSTIRPTTierPreparation& first = m_restirPtTierPreparations[static_cast<std::size_t>(withoutLayers)];
@@ -10601,7 +10607,7 @@ bool Renderer::ReSTIRPTSharcAvailable()
     // SharcCache::CapabilityFailure does not look at a packaged game's shaders; the twins' presence is the cook's choice.
     if(m_shaderLibrary.IsPackaged())
     {
-        return m_shaderLibrary.HasPackagedShader("ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtInitialCS",
+        return m_shaderLibrary.HasPackagedShader("ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceFirstCS",
             ShaderStage::Compute);
     }
 
@@ -12099,17 +12105,15 @@ bool Renderer::RecordPathTraceReference(
                 return false;
             }
 
-            // ReSTIR GI for the hybrid (step 1): the GI samples the ReSTIR PT kernels write.
-            if(PathTraceReferencePass::HybridGiRequested())
-            {
-                constants.hybridGiSampleIndex = m_pathTraceReferencePass.EnsureHybridGiSamples(m_graphicsDevice.GetDevice(),
-                    m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
-                    m_commandContext.GetCompletedFenceValue());
+            // ReSTIR GI for the hybrid (step 1): the GI samples the ReSTIR PT kernels write. K1 hands x2 to K2 in the same buffer
+            // (R-41), so it exists with GI off too.
+            constants.hybridGiSampleIndex = m_pathTraceReferencePass.EnsureHybridGiSamples(m_graphicsDevice.GetDevice(),
+                m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
+                m_commandContext.GetCompletedFenceValue());
 
-                if(constants.hybridGiSampleIndex == UINT_MAX)
-                {
-                    return false;
-                }
+            if(constants.hybridGiSampleIndex == UINT_MAX)
+            {
+                return false;
             }
         }
 
@@ -12339,7 +12343,7 @@ bool Renderer::RecordPathTraceReference(
             }
 
             RecordReSTIRPTFrame(commandList, frameIndex, constantsAddress, sceneLightConstantsAddress, frameLighting,
-                settings, view, projection, extract, rawExtraction);
+                settings, frameSamples, view, projection, extract, rawExtraction);
 
             // ReSTIR GI for the hybrid (step 1): shade the GI samples the kernels wrote (they left them out of their sums).
             if(hybridDirect && PathTraceReferencePass::HybridGiRequested() &&

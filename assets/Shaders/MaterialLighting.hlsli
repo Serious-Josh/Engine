@@ -14,6 +14,13 @@ static const uint SurfaceDetailModeGeometryWithParallaxFallback = 2u;
 #define OPENPBR_LAYERED_LOBES 1
 #endif
 
+// GPU_MATERIAL_HIT_FEATURES (default 1): with 0, translucency, specular maps and vertex colours are compiled out the same way.
+// Only the bounce split's plain K2 sets it, which shades hits on materials with none of them (GPU_MATERIAL_HIT_FEATURE_FLAGS,
+// RestirPtInitialBody.hlsli).
+#ifndef GPU_MATERIAL_HIT_FEATURES
+#define GPU_MATERIAL_HIT_FEATURES 1
+#endif
+
 // GPUMaterial::lobeFlags (Renderer/ShaderData.h GpuMaterialLobeFlags): which optional OpenPBR lobes a material has, so
 // the BSDF skips a lobe's work entirely where its weight is 0.
 #if OPENPBR_LAYERED_LOBES
@@ -41,11 +48,19 @@ static const uint GPU_MATERIAL_EMISSION = 128u;
 // is the front colour (MaterialSubsurfaceFrontColor). SUBSURFACE_TINT: the base colour texture also tints the subsurface
 // colour (Engine option, decision D3). TRANSLUCENT: thin-walled translucency is on (light passes diffusely through the
 // sheet; only then is subsurfaceTransmission non-zero and the BSDF's far-side lobe active).
+#if GPU_MATERIAL_HIT_FEATURES
 static const uint GPU_MATERIAL_TRANSLUCENT = 256u;
+#else
+static const uint GPU_MATERIAL_TRANSLUCENT = 0u;
+#endif
 static const uint GPU_MATERIAL_SUBSURFACE = 512u;
 static const uint GPU_MATERIAL_SUBSURFACE_TINT = 1024u;
 // Layer maps: the material has a specular map (any tier), or one of its layered lobes reads a map or tint (layered tier).
+#if GPU_MATERIAL_HIT_FEATURES
 static const uint GPU_MATERIAL_SPECULAR_MAP = 2048u;
+#else
+static const uint GPU_MATERIAL_SPECULAR_MAP = 0u;
+#endif
 #if OPENPBR_LAYERED_LOBES
 static const uint GPU_MATERIAL_LAYER_MAPS = 4096u;
 #else
@@ -53,8 +68,15 @@ static const uint GPU_MATERIAL_LAYER_MAPS = 0u;
 #endif
 // Vertex colours: the material uses the mesh's vertex colour; a route scales the coat, fuzz or specular weight
 // (MaterialVertexColor.hlsli).
+#if GPU_MATERIAL_HIT_FEATURES
 static const uint GPU_MATERIAL_VERTEX_COLOR = 8192u;
 static const uint GPU_MATERIAL_VERTEX_COLOR_LOBES = 16384u;
+#else
+static const uint GPU_MATERIAL_VERTEX_COLOR = 0u;
+static const uint GPU_MATERIAL_VERTEX_COLOR_LOBES = 0u;
+#endif
+// The raw bits of the features above, whatever this build compiles in.
+static const uint GPU_MATERIAL_HIT_FEATURE_FLAGS = 256u | 2048u | 8192u | 16384u;
 // The flags above that describe where values come from, not what the surface is.
 static const uint GPU_MATERIAL_MAP_FLAGS = 2048u | 4096u | 8192u | 16384u;
 // GPUMaterial::layerFlags: the base colour texture also multiplies coat_color / fuzz_color.

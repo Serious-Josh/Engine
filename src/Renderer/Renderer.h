@@ -3087,8 +3087,8 @@ private:
     float m_restirPtReconnectionMinDistance = 0.0f;
     void RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex,
         D3D12_GPU_VIRTUAL_ADDRESS constantsAddress, D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
-        const FrameLighting& frameLighting, const PathTraceReferenceSettings& settings, const Matrix4& view,
-        const Matrix4& projection, bool extract, bool rawExtraction);
+        const FrameLighting& frameLighting, const PathTraceReferenceSettings& settings, std::uint32_t frameSamples,
+        const Matrix4& view, const Matrix4& projection, bool extract, bool rawExtraction);
     // M5.2: the signature the B frame's reservoirs are computed against (temporal history reuse requires a match). Lights
     // enter by structure (count, stable IDs, types) and the lighting epoch, not by value: a moved or changed light keeps
     // history (its samples are re-evaluated with the current light at shift time).

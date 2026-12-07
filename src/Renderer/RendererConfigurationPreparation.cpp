@@ -248,7 +248,7 @@ float Renderer::EstimatePreparationProgress(const ConfigurationIdentity& identit
     if(identity.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
     {
         const bool sharcTwinsCooked = !m_shaderLibrary.IsPackaged() || m_shaderLibrary.HasPackagedShader(
-            "ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtInitialCS", ShaderStage::Compute);
+            "ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceFirstCS", ShaderStage::Compute);
         const bool nvidiaSharcUsable = m_sharcNvidiaCapabilityFailure && m_sharcNvidiaCapabilityFailure->empty() &&
             sharcTwinsCooked;
         expectedSets |= 16u;

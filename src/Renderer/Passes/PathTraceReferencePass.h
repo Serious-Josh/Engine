@@ -458,8 +458,22 @@ class PathTraceReferencePass
         D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstantsAddress,
         bool extract);
 
+    // The bounce split (R-41): ExecuteReSTIRPT records K1 and K2 once per sample of the frame.
+    struct BounceSplit
+    {
+        const ComputePipeline* first = nullptr;
+        // K2 for each class of hits: plain, then full (ReSTIRPTPass::GetBounceSecondPipeline).
+        const ComputePipeline* second[2]{};
+        ID3D12CommandSignature* signature = nullptr;
+        // K2's pixel list (the classes' counts first) and dispatch arguments (4 words a class).
+        Buffer* list = nullptr;
+        Buffer* arguments = nullptr;
+        // Each sample's RestirPtConstants.
+        std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constants;
+    };
+
     // M5.1 ReSTIR PT Enhanced (configuration B): records the unified initial path sampling in the split passes' place. The
-    // pipeline (ReSTIRPTPass::GetInitialPipeline) has this pass's root signature (TLAS, accumulation, output, statistics,
+    // pipelines (ReSTIRPTPass's K1 and K2) have this pass's root signature (TLAS, accumulation, output, statistics,
     // b0, b1) plus RestirPtConstants at b2, and writes this pass's accumulation, output and statistics and, with extract,
     // its diffuse and specular extraction textures (and, with rawDiffuseHitDistance, the raw diffuse hit distance), so
     // every consumer of those reads configuration B's frame unchanged. Timed in RestirPtInitial. Records nothing when the
@@ -474,13 +488,11 @@ class PathTraceReferencePass
         D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
         unsigned int width,
         unsigned int height,
-        const ComputePipeline& pipeline,
-        D3D12_GPU_VIRTUAL_ADDRESS restirPtConstantsAddress,
+        const BounceSplit& bounceSplit,
         D3D12_GPU_VIRTUAL_ADDRESS restirPtTransformsAddress,
         D3D12_GPU_VIRTUAL_ADDRESS restirPtGeometryChangesAddress,
         bool extract,
-        bool rawDiffuseHitDistance,
-        const ComputePipeline* splitFirst = nullptr);
+        bool rawDiffuseHitDistance);
 
 
     // NRD.RELAX.2B: whether the last Execute or ExecuteReSTIRDISplit recorded a raw-distance extraction, which wrote the
@@ -610,7 +622,7 @@ class PathTraceReferencePass
     static constexpr std::uint32_t SharcTrainingComputeGroupSize = 64u;
     // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): ReSTIR PT frames record the RTXDI direct
     // pass for x1's direct light, and the ReSTIR PT kernels (compiled with RESTIR_PT_HYBRID_DIRECT) everything else.
-    // ReSTIR GI for the hybrid (step 1, ENGINE_RESTIR_PT_HYBRID_GI=1 with the hybrid): the kernels write GI samples
+    // ReSTIR GI for the hybrid (default on; ENGINE_RESTIR_PT_HYBRID_GI=0 off): the kernels write GI samples
     // (RESTIR_PT_HYBRID_GI) and the GI shading pass shades them.
     static bool HybridGiRequested();
     // Hybrid firefly clamp (off by default, Josh, 2026-12-03: it removed about 3.6% NeonCity / 3.9% bedroom light under RR;

@@ -4,11 +4,13 @@
 #include "Renderer/ComputePipeline.h"
 #include "Renderer/RayTracing/TopLevelAccelerationStructure.h"
 
+#include <wrl/client.h>
 #include <d3d12.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -115,13 +117,6 @@ struct ReSTIRPTSettings
     // deep-vertex ones. Proposal only (each candidate keeps its unbiased weight and p_1), so it is not part of the history
     // signature. Documentation/Rendering/ReSTIR_PT_Residual_Boiling_Investigation.md.
     bool mirrorChainX1Sampling = true;
-    // RT perf rounds 7 and 11 (default since 2026-11-30, Josh's decision; ENGINE_RTPERF_SPLIT=0 turns it off): in a layered
-    // tier, initial sampling runs as two kernels: the same tier without the layered lobes for every pixel whose primary
-    // material has none (a later layered hit is shaded with its base lobes only), and the layered kernel over the list of
-    // the other pixels (RestirPtInitialBody.hlsli). Measured: NeonCity RestirPtInitial -2.3 ms, its bedroom view -2.6, Demo
-    // Scene -1.5; bounce light about 3% brighter where coated materials reflect it (round 11: converged image +1.1-2.8%,
-    // median 3% per pixel), accepted as is. Only without temporal reuse (the default).
-    bool rtperfSplit = true;
 };
 
 // The local lighting discontinuity regions one frame can carry (RESTIR_PT_MAX_DISCONTINUITY_REGIONS in the shader).
@@ -206,6 +201,7 @@ struct ReSTIRPTConstants
     // the light tiles) and, per RTXDI local light, uint2(table index, asuint(global realized probability)) (raw SRV).
     std::uint32_t regirSlotsIndex = 0xFFFFFFFFu;
     std::uint32_t regirLightsIndex = 0xFFFFFFFFu;
+    // 0: the adaptive light sampler's mode bits; 1: the bounce split's dispatch arguments (raw UAV).
     std::uint32_t regirPadding[2]{};
 
     // M5.6 B4 cost attribution (diagnostic only, biased; ENGINE_RESTIR_PT_DIAG_SKIP_DISTANT): bit 0 skips the sun's NEE
@@ -223,9 +219,9 @@ struct ReSTIRPTConstants
     // ECS phase 9 (9b-2): words of the geometry-change bits (t3, one bit per render slot whose ray-traced geometry changed
     // since the history frame); 0: none this frame. Temporal reuse is refused for a pair reconnecting at such a slot.
     std::uint32_t geometryChangedWords = 0;
-    // The initial-sampling split (RT perf rounds 7 and 11) (ReSTIRPTSettings::rtperfSplit): the pixel list (raw UAV) and 1 while this frame splits.
-    std::uint32_t splitListIndex = 0xFFFFFFFFu;
-    std::uint32_t splitFlags = 0;
+    // The bounce split: K2's pixel list, and the frame's sample a dispatch traces.
+    std::uint32_t bounceListIndex = 0xFFFFFFFFu;
+    std::uint32_t bounceSample = 0;
     float discontinuityRegions[ReSTIRPTMaxDiscontinuityRegions][4]{};
 
     // The SHARC radiance cache at x3 (read only by kernels compiled with RESTIR_PT_SHARC): this frame's NVIDIA SHARC buffers
@@ -329,12 +325,20 @@ enum ReSTIRPTKernelGroup : std::uint32_t
 
 struct ReSTIRPTPreparedPipelines
 {
-    ComputePipeline initial;
-    ComputePipeline initialReGIR;
-    // Another material tier's production kernels, filled only in that tier's own set (`tier` below); the members above
-    // are the base tier.
-    ComputePipeline initialTier;
-    ComputePipeline initialReGIRTier;
+    // The bounce kernels (R-41): K1 (x1) and K2 (x2 onward, without and with ReGIR) for hits with translucency, a specular map or
+    // vertex colours (bounceSecond) and without (bouncePlain).
+    ComputePipeline bounceFirst;
+    ComputePipeline bounceSecond;
+    ComputePipeline bounceSecondReGIR;
+    ComputePipeline bouncePlain;
+    ComputePipeline bouncePlainReGIR;
+    // Another material tier's, filled only in that tier's own set (`tier` below); the members above are the base tier. A layered
+    // tier has only K1: K2 has no layered lobes.
+    ComputePipeline bounceFirstTier;
+    ComputePipeline bounceSecondTier;
+    ComputePipeline bounceSecondReGIRTier;
+    ComputePipeline bouncePlainTier;
+    ComputePipeline bouncePlainReGIRTier;
     ComputePipeline lightTiles;
     ComputePipeline regirLights;
     ComputePipeline meshLightCdf;
@@ -400,15 +404,52 @@ class ReSTIRPTPass
     // GetFailure. The caller still releases prepared (Shutdown).
     bool Initialize(ID3D12Device* device, DescriptorHeap& descriptorHeap, ResourceUploader& uploader,
         const ReSTIRPTSettings& settings, ReSTIRPTPreparedPipelines& prepared);
-    // The initial-sampling split (RT perf rounds 7 and 11): the layered pixels' list (two counts, then 4 B per pixel), created on first use.
-    bool EnsureSplitList(ID3D12Device* device, DescriptorHeap& descriptorHeap);
+    // The bounce split (R-41): K1 samples x1's lobe and traces its ray, K2 continues at x2 over the pixels whose ray hit,
+    // dispatched indirectly.
+    // K2's pixel list (two counts, then 4 B per pixel), dispatch arguments and command signature, created on first use.
+    bool EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descriptorHeap);
 
-    std::uint32_t GetSplitListIndex() const
+    Buffer& GetBounceList()
     {
-        return m_splitList.GetResource() ? m_splitList.GetUAVDescriptorIndex() : 0xFFFFFFFFu;
+        return m_bounceList;
     }
 
-    // Records the render extent (the split list is sized for it; released when it changes).
+    Buffer& GetBounceArguments()
+    {
+        return m_bounceArguments;
+    }
+
+    ID3D12CommandSignature* GetBounceSignature() const
+    {
+        return m_bounceSignature.Get();
+    }
+
+    // K1 of the active tier.
+    const ComputePipeline& GetBounceFirstPipeline() const
+    {
+        const TierPipelines* tier = ActiveTierPipelines();
+        return tier ? tier->bounceFirst : m_bounceFirstPipeline;
+    }
+
+    // K2 for a class of hits (plain: the materials without translucency, a specular map or vertex colours), of the active tier
+    // without its layered lobes (later bounces use base lobes): the relief tier once adopted, else the base tier.
+    const ComputePipeline& GetBounceSecondPipeline(bool plain) const
+    {
+        const TierPipelines& relief = m_tierPipelines[static_cast<std::size_t>(ReSTIRPTMaterialTier::Relief)];
+        const bool useRelief = relief.ready && (static_cast<std::uint32_t>(GetActiveMaterialTier()) &
+            static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Relief)) != 0u;
+
+        if(plain)
+        {
+            return m_regirThisFrame ? (useRelief ? relief.bouncePlainReGIR : m_bouncePlainReGIRPipeline) :
+                (useRelief ? relief.bouncePlain : m_bouncePlainPipeline);
+        }
+
+        return m_regirThisFrame ? (useRelief ? relief.bounceSecondReGIR : m_bounceSecondReGIRPipeline) :
+            (useRelief ? relief.bounceSecond : m_bounceSecondPipeline);
+    }
+
+    // Records the render extent (the bounce list is sized for it; released when it changes).
     bool EnsureReservoirs(ID3D12Device* device, DescriptorHeap& descriptorHeap, unsigned int width, unsigned int height);
     void ReleaseTextures();
     void Shutdown();
@@ -444,43 +485,8 @@ class ReSTIRPTPass
     ReSTIRPTConstants MakeConstants(const ReSTIRPTSettings& settings, bool extract, bool rawDiffuseHitDistance,
         std::uint32_t lightSamplingIndex, std::uint32_t tableLightCount, std::uint32_t frameIndex,
         std::uint32_t productionRouletteDepth) const;
-    // Before the initial pass: the split list and counters writable.
+    // Before the bounce kernels: the counters writable.
     void PrepareInitialPass(ID3D12GraphicsCommandList* commandList);
-
-    // The initial-sampling kernel for these settings: production, or a test-only variant when a diagnostic is on (the
-    // T-2.1 self-shift, or the M5.2 C0 visibility bench). temporalPass: temporal reuse runs in its own pass this frame
-    // (GetTemporalPassPipeline), so the production kernel samples and stores the canonical.
-    const ComputePipeline& GetInitialPipeline(const ReSTIRPTSettings& settings, bool temporalPass = false) const
-    {
-        const TierPipelines* tier = ActiveTierPipelines();
-
-        // M5.6 O0: the ReGIR variant only on frames whose ReGIR light map was recorded (RecordReGIRLights).
-        if(m_regirThisFrame)
-        {
-            return tier ? tier->initialReGIR : m_initialReGIRPipeline;
-        }
-
-        return tier ? tier->initial : m_initialPipeline;
-    }
-
-    // The initial-sampling split (RT perf rounds 7 and 11): the production initial kernel of one tier (null while that tier's set is not adopted;
-    // only the plain production paths: no temporal fused kernel, no diagnostics).
-    const ComputePipeline* GetTierInitialPipeline(const ReSTIRPTSettings& settings, ReSTIRPTMaterialTier tier) const
-    {
-        const TierPipelines* set = tier == ReSTIRPTMaterialTier::Base ? nullptr : &m_tierPipelines[static_cast<std::size_t>(tier)];
-
-        if(set && !set->ready)
-        {
-            return nullptr;
-        }
-
-        if(m_regirThisFrame)
-        {
-            return set ? &set->initialReGIR : &m_initialReGIRPipeline;
-        }
-
-        return set ? &set->initial : &m_initialPipeline;
-    }
 
     // Material tiers: the tier this frame's material table needs (ReSTIRPTMaterialTierFor), so the getters above return
     // that tier's kernels once its set was adopted. Until then they return the richest adopted tier it contains, or the
@@ -557,7 +563,6 @@ class ReSTIRPTPass
     bool Fail(const std::string& failure);
     void AdoptPipelines(const ReSTIRPTPreparedPipelines& prepared);
 
-    ComputePipeline m_initialPipeline;
     ComputePipeline m_lightTilePipeline;
     ComputePipeline m_meshLightCdfPipeline;
     Buffer m_lightTiles;
@@ -565,19 +570,25 @@ class ReSTIRPTPass
     // SRV, rebuilt on frames that use ReGIR).
     ComputePipeline m_regirLightsPipeline;
     Buffer m_regirLights;
-    // M5.6 O0: the production initial kernel with RESTIR_PT_REGIR, and whether this frame recorded the ReGIR light map
-    // (reset by RecordLightTiles, which every ReSTIR PT frame records first).
-    ComputePipeline m_initialReGIRPipeline;
-    // Wall boiling (experimental): the ReGIR kernel with light-traced bounce connections (RESTIR_PT_LIGHT_BOUNCE).
+    // M5.6 O0: whether this frame recorded the ReGIR light map, so K2 runs its ReGIR variant (reset by RecordLightTiles, which
+    // every ReSTIR PT frame records first).
     bool m_regirThisFrame = false;
+    ComputePipeline m_bounceFirstPipeline;
+    ComputePipeline m_bounceSecondPipeline;
+    ComputePipeline m_bounceSecondReGIRPipeline;
+    ComputePipeline m_bouncePlainPipeline;
+    ComputePipeline m_bouncePlainReGIRPipeline;
     // Material tiers: the production kernels of each tier but the base (indexed by tier; entry 0 is unused, the
     // members above are the base tier). A tier's set is adopted once and kept until Shutdown, so no recorded frame can
     // still use a replaced pipeline.
     struct TierPipelines
     {
         ReSTIRPTMaterialTier tier = ReSTIRPTMaterialTier::Base;
-        ComputePipeline initial;
-        ComputePipeline initialReGIR;
+        ComputePipeline bounceFirst;
+        ComputePipeline bounceSecond;
+        ComputePipeline bounceSecondReGIR;
+        ComputePipeline bouncePlain;
+        ComputePipeline bouncePlainReGIR;
         bool ready = false;
     };
 
@@ -603,8 +614,10 @@ class ReSTIRPTPass
         return nullptr;
     }
     Buffer m_counters;
-    // The initial-sampling split's per-pixel list.
-    Buffer m_splitList;
+    // The bounce split: K2's pixels and dispatch arguments.
+    Buffer m_bounceList;
+    Buffer m_bounceArguments;
+    Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_bounceSignature;
     std::uint32_t m_tileCount = 0;
     std::uint32_t m_tileSize = 0;
     unsigned int m_width = 0;

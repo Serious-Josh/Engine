@@ -83,6 +83,10 @@ namespace
         return parameter;
     }
 
+    // The bounce split's entry points (R-41), in every kernel's shader.
+    constexpr const char* BounceFirstEntry = "RestirPtBounceFirstCS";
+    constexpr const char* BounceSecondEntry = "RestirPtBounceSecondCS";
+
     // One pipeline of the pass and the shader it is created from.
     struct PipelineSource
     {
@@ -107,8 +111,11 @@ namespace
     // Ordered by the driver's measured cost after a shader change, largest first, so the parallel creation ends sooner.
     // OpenPBR: these are the base tier (coat, fuzz, thin film and anisotropy compiled out, ShaderVariantTable.inl).
     constexpr PipelineSource PipelineSources[] = {
-        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", "RestirPtInitialCS", true, &ReSTIRPTPreparedPipelines::initialReGIR, true},
-        {"ReSTIRPT/RestirPtInitial.hlsl", "RestirPtInitialCS", true, &ReSTIRPTPreparedPipelines::initial, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bounceSecondReGIR, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bounceSecond, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainReGIR, true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlain, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceFirstEntry, true, &ReSTIRPTPreparedPipelines::bounceFirst, true},
         {"ReSTIRPT/RestirPtLightTiles.hlsl", "main", false, &ReSTIRPTPreparedPipelines::lightTiles, true},
         // M5.6 O0: the ReGIR light map.
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", false, &ReSTIRPTPreparedPipelines::regirLights, true},
@@ -121,9 +128,11 @@ namespace
     // (ReSTIRPTPreparedPipelines::tier). The paths are the base tier's; the tier's suffix goes before ".hlsl"
     // (KernelShaderPath). Largest first, as above.
     constexpr PipelineSource TierPipelineSources[] = {
-        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", "RestirPtInitialCS", true, &ReSTIRPTPreparedPipelines::initialReGIRTier,
-            true},
-        {"ReSTIRPT/RestirPtInitial.hlsl", "RestirPtInitialCS", true, &ReSTIRPTPreparedPipelines::initialTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bounceSecondReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bounceSecondTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainTier, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceFirstEntry, true, &ReSTIRPTPreparedPipelines::bounceFirstTier, true},
     };
 
     // At most this many threads create the pipelines (a quarter of the hardware threads, startup work 4.8: up to 8 for a cold
@@ -134,6 +143,13 @@ namespace
     // when the set adds it (never in a packaged game, which cooks no group).
     bool SourceSelected(const PipelineSource& source, const ReSTIRPTPreparedPipelines& prepared, bool packaged)
     {
+        // K2 has base lobes only.
+        if(source.entryPoint == BounceSecondEntry &&
+            (static_cast<std::uint32_t>(prepared.tier) & static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)) != 0u)
+        {
+            return false;
+        }
+
         return source.production ? prepared.production : !packaged && (prepared.groups & source.group) != 0u;
     }
 
@@ -460,8 +476,11 @@ bool ReSTIRPTPass::AdoptKernelGroups(const ReSTIRPTPreparedPipelines& prepared)
 
 void ReSTIRPTPass::AdoptPipelines(const ReSTIRPTPreparedPipelines& prepared)
 {
-    m_initialPipeline.CopyFrom(prepared.initial);
-    m_initialReGIRPipeline.CopyFrom(prepared.initialReGIR);
+    m_bounceFirstPipeline.CopyFrom(prepared.bounceFirst);
+    m_bounceSecondPipeline.CopyFrom(prepared.bounceSecond);
+    m_bounceSecondReGIRPipeline.CopyFrom(prepared.bounceSecondReGIR);
+    m_bouncePlainPipeline.CopyFrom(prepared.bouncePlain);
+    m_bouncePlainReGIRPipeline.CopyFrom(prepared.bouncePlainReGIR);
     m_lightTilePipeline.CopyFrom(prepared.lightTiles);
     m_regirLightsPipeline.CopyFrom(prepared.regirLights);
     m_meshLightCdfPipeline.CopyFrom(prepared.meshLightCdf);
@@ -481,33 +500,65 @@ bool ReSTIRPTPass::AdoptTierPipelines(const ReSTIRPTPreparedPipelines& prepared)
 
     TierPipelines& tier = m_tierPipelines[index];
     tier.tier = prepared.tier;
-    tier.initial.CopyFrom(prepared.initialTier);
-    tier.initialReGIR.CopyFrom(prepared.initialReGIRTier);
+    tier.bounceFirst.CopyFrom(prepared.bounceFirstTier);
+
+    if((index & static_cast<std::size_t>(ReSTIRPTMaterialTier::Layered)) == 0)
+    {
+        tier.bounceSecond.CopyFrom(prepared.bounceSecondTier);
+        tier.bounceSecondReGIR.CopyFrom(prepared.bounceSecondReGIRTier);
+        tier.bouncePlain.CopyFrom(prepared.bouncePlainTier);
+        tier.bouncePlainReGIR.CopyFrom(prepared.bouncePlainReGIRTier);
+    }
+
     tier.ready = true;
     return true;
 }
 
-bool ReSTIRPTPass::EnsureSplitList(ID3D12Device* device, DescriptorHeap& descriptorHeap)
+bool ReSTIRPTPass::EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descriptorHeap)
 {
     if(!m_initialized || m_width == 0 || m_height == 0)
     {
         return false;
     }
 
-    if(m_splitList.GetResource())
+    if(!m_bounceList.GetResource())
     {
-        return true;
+        const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+        const std::uint64_t bytes = (std::uint64_t{m_width} * m_height + 2u) * sizeof(std::uint32_t);
+
+        if(!m_bounceList.InitializeGPUWritable(device, static_cast<std::size_t>(bytes)) ||
+            !m_bounceList.CreateRawUAV(device, descriptorHeap))
+        {
+            m_bounceList.Shutdown();
+            return false;
+        }
     }
 
-    const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
-    const std::uint64_t bytes = (std::uint64_t{m_width} * m_height + 4u) * sizeof(std::uint32_t);
-
-    if(!m_splitList.InitializeGPUWritable(device, static_cast<std::size_t>(bytes)) ||
-        !m_splitList.CreateRawUAV(device, descriptorHeap))
+    if(!m_bounceArguments.GetResource())
     {
-        m_splitList.Shutdown();
-        Log::Error("ReSTIR PT (configuration B): the initial-sampling split's pixel list could not be allocated; initial sampling runs as one kernel.");
-        return false;
+        const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+
+        if(!m_bounceArguments.InitializeGPUWritable(device, 8u * sizeof(std::uint32_t)) ||
+            !m_bounceArguments.CreateRawUAV(device, descriptorHeap))
+        {
+            m_bounceArguments.Shutdown();
+            return false;
+        }
+    }
+
+    if(!m_bounceSignature)
+    {
+        D3D12_INDIRECT_ARGUMENT_DESC argument{};
+        argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC signature{};
+        signature.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+        signature.NumArgumentDescs = 1;
+        signature.pArgumentDescs = &argument;
+
+        if(FAILED(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&m_bounceSignature))))
+        {
+            return false;
+        }
     }
 
     return true;
@@ -624,7 +675,7 @@ bool ReSTIRPTPass::EnsureReservoirs(ID3D12Device* device, DescriptorHeap& descri
 
 void ReSTIRPTPass::ReleaseTextures()
 {
-    m_splitList.Shutdown();
+    m_bounceList.Shutdown();
     m_width = 0;
     m_height = 0;
 }
@@ -639,12 +690,20 @@ void ReSTIRPTPass::Shutdown()
     m_meshLightCdfPipeline.Shutdown();
     m_regirLights.Shutdown();
     m_regirLightsPipeline.Shutdown();
-    m_initialPipeline.Shutdown();
-    m_initialReGIRPipeline.Shutdown();
+    m_bounceFirstPipeline.Shutdown();
+    m_bounceSecondPipeline.Shutdown();
+    m_bounceSecondReGIRPipeline.Shutdown();
+    m_bouncePlainPipeline.Shutdown();
+    m_bouncePlainReGIRPipeline.Shutdown();
+    m_bounceArguments.Shutdown();
+    m_bounceSignature.Reset();
     for(TierPipelines& tier : m_tierPipelines)
     {
-        tier.initial.Shutdown();
-        tier.initialReGIR.Shutdown();
+        tier.bounceFirst.Shutdown();
+        tier.bounceSecond.Shutdown();
+        tier.bounceSecondReGIR.Shutdown();
+        tier.bouncePlain.Shutdown();
+        tier.bouncePlainReGIR.Shutdown();
         tier.ready = false;
     }
 
@@ -781,9 +840,9 @@ ReSTIRPTConstants ReSTIRPTPass::MakeConstants(const ReSTIRPTSettings& settings, 
 
 void ReSTIRPTPass::PrepareInitialPass(ID3D12GraphicsCommandList* commandList)
 {
-    if(m_splitList.GetResource())
+    if(m_bounceList.GetResource())
     {
-        m_splitList.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_bounceList.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
     if(m_counters.GetResource())

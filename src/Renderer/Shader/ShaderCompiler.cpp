@@ -128,10 +128,10 @@ namespace
         return false;
     }
 
-    bool UsesHybridGi(const std::filesystem::path& shaderPath)
+    const wchar_t* HybridGiDefine()
     {
         const char* value = DevelopmentSwitch("ENGINE_RESTIR_PT_HYBRID_GI");
-        return UsesHybridDirect(shaderPath) && !(value != nullptr && std::string(value) == "0");
+        return value != nullptr && std::string(value) == "0" ? L"RESTIR_PT_HYBRID_GI=0" : L"RESTIR_PT_HYBRID_GI=1";
     }
 
     // RT perf round 9 (small-prop culling): ENGINE_RTPERF_SMALL_PROP_DISTANCE=<metres> compiles the ReSTIRPT/ tree with
@@ -600,10 +600,10 @@ bool ShaderCompiler::Compile(
 
     // ReSTIR GI for the hybrid (default on since 2026-12-02; ENGINE_RESTIR_PT_HYBRID_GI=0 off): the ReSTIR PT kernels write
     // GI samples.
-    if(UsesHybridGi(description.path))
+    if(UsesHybridDirect(description.path))
     {
         arguments.push_back(L"-D");
-        arguments.push_back(L"RESTIR_PT_HYBRID_GI=1");
+        arguments.push_back(HybridGiDefine());
     }
 
     // The hybrid (default on since 2026-12-02; ENGINE_RESTIR_PT_HYBRID=0 off): the ReSTIR PT kernels without x1's direct
@@ -925,10 +925,10 @@ bool ShaderCompiler::CompileLibrary(
 
     // ReSTIR GI for the hybrid (default on since 2026-12-02; ENGINE_RESTIR_PT_HYBRID_GI=0 off): the ReSTIR PT kernels write
     // GI samples.
-    if(UsesHybridGi(description.path))
+    if(UsesHybridDirect(description.path))
     {
         arguments.push_back(L"-D");
-        arguments.push_back(L"RESTIR_PT_HYBRID_GI=1");
+        arguments.push_back(HybridGiDefine());
     }
 
     // The hybrid (default on since 2026-12-02; ENGINE_RESTIR_PT_HYBRID=0 off): the ReSTIR PT kernels without x1's direct

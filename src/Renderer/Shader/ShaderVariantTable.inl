@@ -162,7 +162,7 @@
 
 // ---- ReSTIRPT ----
 // M5.1 ReSTIR PT Enhanced (configuration B, Editor-only, experimental): the unified initial path sampling as a compute
-// shader (cs_6_6, entry RestirPtInitialCS), compiled from PathTraceReference.hlsl in its compute form so it shares the
+// shader (cs_6_6, entries RestirPtBounceFirstCS and RestirPtBounceSecondCS), compiled from PathTraceReference.hlsl in its compute form so it shares the
 // surfaces, lights, BSDF primitives and inline radiance tracing: PATH_TRACE_DIRECT_COMPUTE (inline radiance rays),
 // PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY (inline visibility), PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY (the raw-distance
 // constant row). PATH_TRACE_RESTIR_PT_LIBRARY marks the build; the path tree itself is ReSTIRPT/RestirPtInitialBody.hlsli.
@@ -185,9 +185,6 @@
 {"ReSTIRPT/RestirPtInitialLayered.hlsl", "PathTraceReference.hlsl",
     "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY=1 "
     "PATH_TRACE_RESTIR_PT_LIBRARY=1", "ReSTIRPT/RestirPtInitialBody.hlsli"},
-{"ReSTIRPT/RestirPtInitialReGIRLayered.hlsl", "PathTraceReference.hlsl",
-    "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY=1 "
-    "PATH_TRACE_RESTIR_PT_LIBRARY=1 RESTIR_PT_REGIR=1", "ReSTIRPT/RestirPtInitialBody.hlsli"},
 // POM B2 (2026-11-26): the parallax tiers, each production kernel with the relief's own shadow at parallax occlusion
 // mapping pixels compiled in (PATH_TRACE_SURFACE_DETAIL_RELIEF: the shell march for rays leaving the raster primary),
 // without and with the OpenPBR layered lobes. ReSTIRPTPass prepares a tier only once a published material needs it
@@ -204,10 +201,6 @@
     "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY=1 "
     "PATH_TRACE_RESTIR_PT_LIBRARY=1 PATH_TRACE_SURFACE_DETAIL_RELIEF=1",
     "ReSTIRPT/RestirPtInitialBody.hlsli"},
-{"ReSTIRPT/RestirPtInitialReGIRLayeredRelief.hlsl", "PathTraceReference.hlsl",
-    "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY=1 "
-    "PATH_TRACE_RESTIR_PT_LIBRARY=1 RESTIR_PT_REGIR=1 PATH_TRACE_SURFACE_DETAIL_RELIEF=1",
-    "ReSTIRPT/RestirPtInitialBody.hlsli"},
 // M5.2 C0: test-only variants of the same kernel, isolated so production B never compiles their state (it lowered
 // occupancy): the T-2.1 self-shift and its diagnostics (RESTIR_PT_DIAGNOSTICS), and the reconnection visibility bench
 // (RESTIR_PT_VISIBILITY_BENCH). ReSTIRPTPass selects one only when its diagnostic setting is on. Both are base tier
@@ -219,13 +212,27 @@
 {"ReSTIRPT/RestirPtInitialSharc.hlsl", "ReSTIRPT/RestirPtInitial.hlsl", "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialReGIRSharc.hlsl", "ReSTIRPT/RestirPtInitialReGIR.hlsl", "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialLayeredSharc.hlsl", "ReSTIRPT/RestirPtInitialLayered.hlsl", "RESTIR_PT_SHARC=1", ""},
-{"ReSTIRPT/RestirPtInitialReGIRLayeredSharc.hlsl", "ReSTIRPT/RestirPtInitialReGIRLayered.hlsl",
-    "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl",
     "ReSTIRPT/RestirPtInitialRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl",
     "ReSTIRPT/RestirPtInitialReGIRRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialLayeredReliefSharc.hlsl",
     "ReSTIRPT/RestirPtInitialLayeredRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
-{"ReSTIRPT/RestirPtInitialReGIRLayeredReliefSharc.hlsl",
-    "ReSTIRPT/RestirPtInitialReGIRLayeredRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
+// The bounce split's plain K2 (R-41): the kernels above without translucency, specular maps and vertex colours at hits
+// (GPU_MATERIAL_HIT_FEATURES, MaterialLighting.hlsli), for hits on materials with none of them. No layered tier: K2 has base lobes.
+{"ReSTIRPT/RestirPtInitialPlain.hlsl", "ReSTIRPT/RestirPtInitial.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", "ReSTIRPT/RestirPtInitialReGIR.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialPlainRelief.hlsl", "ReSTIRPT/RestirPtInitialRelief.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialReGIRPlainRelief.hlsl", "ReSTIRPT/RestirPtInitialReGIRRelief.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialPlainSharc.hlsl", "ReSTIRPT/RestirPtInitialSharc.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialReGIRPlainSharc.hlsl", "ReSTIRPT/RestirPtInitialReGIRSharc.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "ReSTIRPT/RestirPtInitialReliefSharc.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
+{"ReSTIRPT/RestirPtInitialReGIRPlainReliefSharc.hlsl", "ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl",
+    "GPU_MATERIAL_HIT_FEATURES=0", ""},
