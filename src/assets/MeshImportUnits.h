@@ -25,19 +25,36 @@ enum class MeshVertexColorSpace : std::uint8_t
     Linear
 };
 
+// Levels of detail of an imported mesh. Authored levels win; the modes choose how the missing ones are generated.
+enum class MeshLevelMode : std::uint8_t
+{
+    // Standard or Foliage, whichever suits the mesh.
+    Auto,
+    Standard,
+    Foliage,
+    // Level 0 only, whatever the source holds.
+    Off
+};
+
 // Asset-local conversion, independent of authored object transforms. Missing registry data
 // is Legacy; callers importing external FBX files explicitly select FileUnits.
-// The vertex colour options travel with the units: both are per-mesh import inputs that every cache key must hold.
+// The vertex colour and level options travel with the units: all are per-mesh import inputs that every cache key must hold.
 struct MeshImportUnits
 {
     MeshImportUnitMode mode = MeshImportUnitMode::Legacy;
     double scale = 1.0;
     MeshVertexColorImport vertexColors = MeshVertexColorImport::Auto;
     MeshVertexColorSpace vertexColorSpace = MeshVertexColorSpace::SRGB;
+    MeshLevelMode levels = MeshLevelMode::Auto;
+    // Each step up draws every level of this mesh at half the distance; each step down at twice.
+    float levelBias = 0.0f;
+
+    static constexpr float MaximumLevelBias = 4.0f;
 
     bool IsValid() const noexcept
     {
-        if(vertexColors > MeshVertexColorImport::Ignore || vertexColorSpace > MeshVertexColorSpace::Linear)
+        if(vertexColors > MeshVertexColorImport::Ignore || vertexColorSpace > MeshVertexColorSpace::Linear ||
+            levels > MeshLevelMode::Off || !(std::abs(levelBias) <= MaximumLevelBias))
         {
             return false;
         }

@@ -172,7 +172,7 @@ float3 PathTraceLoadPosition(ByteAddressBuffer vertexBuffer, uint vertexIndex, u
 
 float3 PathTraceLoadNormal(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load3(vertexIndex * instance.vertexStride + instance.normalOffset));
+    return DecodeVertexNormal(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.normalOffset));
 }
 
 float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
@@ -182,7 +182,7 @@ float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTrac
 
 float4 PathTraceLoadTangent(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load4(vertexIndex * instance.vertexStride + instance.tangentOffset));
+    return DecodeVertexTangent(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.tangentOffset));
 }
 
 uint3 PathTraceTriangleIndices(RayTracingInstanceData instance, uint primitiveIndex)
@@ -220,10 +220,10 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
 {
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
-    instance.materialIndex = ResolveHitMaterial(instance, query.CommittedPrimitiveIndex());
+    instance.materialIndex = ResolveHitMaterial(instance, COMMITTED_TRIANGLE_INDEX(query));
 
     ByteAddressBuffer vertexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBufferIndex)];
-    uint3 indices = PathTraceTriangleIndices(instance, query.CommittedPrimitiveIndex());
+    uint3 indices = PathTraceTriangleIndices(instance, COMMITTED_TRIANGLE_INDEX(query));
     float2 attributes = query.CommittedTriangleBarycentrics();
     float3 barycentrics = float3(1.0f - attributes.x - attributes.y, attributes.x, attributes.y);
 
@@ -552,9 +552,12 @@ PixelOutput PSMain(VertexOutput input)
     g_psrSampling.normalTextureIndex = 0xFFFFFFFFu;
 #endif
 
+    // A discarded pixel runs on as a helper: without the returns here and below it would trace a ray of undefined values,
+    // which can take long enough in dense foliage to hang the GPU.
     if(!PsrIdentityEligible(identity.x))
     {
         discard;
+        return (PixelOutput)0;
     }
 
     // The mirror, decoded as PSR.1 decodes its G-buffer sample. The reflection does not depend on its base colour.
@@ -581,6 +584,7 @@ PixelOutput PSMain(VertexOutput input)
     {
         PsrStoreDiagnosticOutcome(pixel, PSR_DIAGNOSTIC_RECOVERY_FAILED);
         discard;
+        return (PixelOutput)0;
     }
 
     const PsrObjectTransform transform = objectTransforms[recovered.instanceID];
@@ -596,6 +600,7 @@ PixelOutput PSMain(VertexOutput input)
     {
         PsrStoreDiagnosticOutcome(pixel, PSR_DIAGNOSTIC_RECOVERY_FAILED);
         discard;
+        return (PixelOutput)0;
     }
 
     // The reflected ray (PSR_REPLACEMENT_ORIGIN), traced inline. No any-hit shaders exist, so every candidate is
@@ -625,12 +630,13 @@ PixelOutput PSMain(VertexOutput input)
     {
         PsrStoreDiagnosticOutcome(pixel, PSR_DIAGNOSTIC_MISS);
         discard;
+        return (PixelOutput)0;
     }
 
     PathTracePayload payload = PsrClosestHit(query);
     PathTraceSurface replacement;
     uint replacementInstance = query.CommittedInstanceID();
-    uint replacementPrimitive = query.CommittedPrimitiveIndex();
+    uint replacementPrimitive = COMMITTED_TRIANGLE_INDEX(query);
     float2 replacementBarycentrics = query.CommittedTriangleBarycentrics();
     bool built = PathTraceBuildSurface(payload, ray.Direction, replacement);
 #if PSR_MAX_CHAIN >= 2
@@ -652,6 +658,7 @@ PixelOutput PSMain(VertexOutput input)
         if(!chainSample.valid || !chainSample.delta)
         {
             discard;
+            return (PixelOutput)0;
         }
 
         const float3 chainHit = ray.Origin + ray.Direction * payload.hitDistance;
@@ -668,11 +675,12 @@ PixelOutput PSMain(VertexOutput input)
         if(terminalQuery.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         {
             discard;
+            return (PixelOutput)0;
         }
 
         payload = PsrClosestHit(terminalQuery);
         replacementInstance = terminalQuery.CommittedInstanceID();
-        replacementPrimitive = terminalQuery.CommittedPrimitiveIndex();
+        replacementPrimitive = COMMITTED_TRIANGLE_INDEX(terminalQuery);
         replacementBarycentrics = terminalQuery.CommittedTriangleBarycentrics();
         built = PathTraceBuildSurface(payload, ray.Direction, replacement);
         chained = true;
@@ -684,6 +692,7 @@ PixelOutput PSMain(VertexOutput input)
         PsrStoreDiagnostic(pixel, PSR_DIAGNOSTIC_REFLECTED_MIRROR_OR_INVALID, replacementInstance, replacementPrimitive,
             payload.hitDistance, replacementBarycentrics, payload.uv);
         discard;
+        return (PixelOutput)0;
     }
 
     // The virtual image, camera-relative: B reflected in the plane of the delta reflection, through the unlifted mirror
@@ -708,6 +717,7 @@ PixelOutput PSMain(VertexOutput input)
         PsrStoreDiagnostic(pixel, PSR_DIAGNOSTIC_DEPTH_RANGE, replacementInstance, replacementPrimitive,
             payload.hitDistance, replacementBarycentrics, payload.uv);
         discard;
+        return (PixelOutput)0;
     }
 
     // Motion: the previous virtual point is the previous B in the previous mirror plane. Both points come from the same

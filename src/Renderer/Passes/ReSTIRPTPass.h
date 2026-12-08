@@ -117,6 +117,15 @@ struct ReSTIRPTSettings
     // deep-vertex ones. Proposal only (each candidate keeps its unbiased weight and p_1), so it is not part of the history
     // signature. Documentation/Rendering/ReSTIR_PT_Residual_Boiling_Investigation.md.
     bool mirrorChainX1Sampling = true;
+    // Window noise (2026-12-08): light sampling takes emissive mesh lights at a surface seen through clear glass or in a mirror
+    // (RESTIR_PT_CHAIN_MESH_LIGHTS). ENGINE_PT_GLASS_MESH_LIGHTS=0 turns it off.
+    bool chainMeshLights = true;
+    // Path regularization: the least specular roughness behind a non-delta bounce, 0 off (ENGINE_PT_PATH_REGULARIZATION;
+    // off by default: no measurable change on NeonCity).
+    float roughnessFloor = 0.0f;
+    // The largest luminance of one indirect contribution, in render units at reference EV100 10, 0 no limit
+    // (ENGINE_PT_INDIRECT_LIMIT).
+    float indirectLimit = 0.0f;
 };
 
 // The local lighting discontinuity regions one frame can carry (RESTIR_PT_MAX_DISCONTINUITY_REGIONS in the shader).
@@ -207,10 +216,10 @@ struct ReSTIRPTConstants
     // M5.6 B4 cost attribution (diagnostic only, biased; ENGINE_RESTIR_PT_DIAG_SKIP_DISTANT): bit 0 skips the sun's NEE
     // stream, bit 1 the environment's. 0 in every rendering mode.
     std::uint32_t diagnosticFlags = 0;
-    // M5.6 C7 reinvestigation: the duplication response cap' = lerp(cap, minCap, pow(saturate((D - threshold) /
-    // (1 - threshold)), alpha)) as {alpha, minCap, threshold}; all 0 = the original M5.4 response (alpha 0.1, minCap 1,
-    // threshold 0). ENGINE_RESTIR_PT_DUPLICATION_RESPONSE="alpha;minCap;threshold". Used only with Duplication::Apply.
-    float duplicationResponse[3]{};
+    // Window noise: ReSTIRPTSettings::roughnessFloor, and indirectLimit in the frame's render units.
+    float roughnessFloor = 0.0f;
+    float indirectLimit = 0.0f;
+    float stabilityPadding = 0.0f;
 
     // History through lighting changes: local lighting discontinuities since the committed frame (world-space spheres,
     // centre xyz and radius w; FrameLighting.h DetectLightingDiscontinuities). Temporal reuse is refused at surfaces inside

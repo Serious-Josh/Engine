@@ -7,6 +7,7 @@
 #include "GraphicsDevice.h"
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <cstdlib>
 #include <string>
@@ -580,7 +581,8 @@ bool ResourceUploader::UploadBuffer(
     ID3D12Resource* destination,
     const void* data,
     size_t dataSize,
-    D3D12_RESOURCE_STATES finalState)
+    D3D12_RESOURCE_STATES finalState,
+    size_t destinationOffset)
 {
     const UploadCallTelemetry telemetry;
 
@@ -607,19 +609,23 @@ bool ResourceUploader::UploadBuffer(
 
     const D3D12_RESOURCE_DESC description = destination->GetDesc();
 
-    if (description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || dataSize > description.Width)
+    if (description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || destinationOffset > description.Width ||
+        dataSize > description.Width - destinationOffset)
     {
         return false;
     }
 
-    ID3D12Resource* uploadBuffer = nullptr;
+    // A deferred batch's shared staging buffer, created by the first upload that fits in it.
+    const bool shared = m_deferredBatch && dataSize <= m_deferredBatch->stagingCapacity - m_deferredBatch->stagingUsed;
+    const size_t stagingOffset = shared ? m_deferredBatch->stagingUsed : 0;
+    ID3D12Resource* uploadBuffer = shared ? m_deferredBatch->staging.Get() : nullptr;
 
     D3D12_HEAP_PROPERTIES heapProperties{};
     heapProperties.Type = D3D12_HEAP_TYPE_UPLOAD;
 
     D3D12_RESOURCE_DESC bufferDescription{};
     bufferDescription.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufferDescription.Width = dataSize;
+    bufferDescription.Width = shared ? m_deferredBatch->stagingCapacity : dataSize;
 
     bufferDescription.Height = 1;
 
@@ -631,20 +637,26 @@ bool ResourceUploader::UploadBuffer(
 
     HRESULT result = S_OK;
 
+    if (!uploadBuffer)
     {
         // S0.0 diagnostics: the per-upload staging allocation and its size.
         const StreamingTelemetry::Scope stagingTiming(StreamingTelemetry::Metric::UploadStagingCreateNs);
         StreamingTelemetry::Add(StreamingTelemetry::Metric::UploadBytes, bufferDescription.Width);
         result = m_device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &bufferDescription,
                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuffer));
-    }
 
-    if (FAILED(result))
-    {
-        return false;
-    }
+        if (FAILED(result))
+        {
+            return false;
+        }
 
-    MemoryRegistry::TrackResource(uploadBuffer, MemoryCategory::UploadReadback);
+        MemoryRegistry::TrackResource(uploadBuffer, MemoryCategory::UploadReadback);
+
+        if (shared)
+        {
+            m_deferredBatch->staging.Attach(uploadBuffer);
+        }
+    }
 
     void* mappedData = nullptr;
 
@@ -653,11 +665,15 @@ bool ResourceUploader::UploadBuffer(
 
     if (FAILED(result))
     {
-        uploadBuffer->Release();
+        if (!shared)
+        {
+            uploadBuffer->Release();
+        }
+
         return false;
     }
 
-    std::memcpy(mappedData, data, dataSize);
+    std::memcpy(static_cast<std::byte*>(mappedData) + stagingOffset, data, dataSize);
     uploadBuffer->Unmap(0, nullptr);
 
     if (m_deferredBatch)
@@ -665,7 +681,20 @@ bool ResourceUploader::UploadBuffer(
         // S0.8B: no submission and no wait; the batch owns the staging buffer from here.
         DeferredBufferUpload deferred;
         deferred.destination = destination;
-        deferred.staging.Attach(uploadBuffer);
+        deferred.destinationOffset = destinationOffset;
+        deferred.stagingOffset = stagingOffset;
+
+        if (shared)
+        {
+            deferred.staging = uploadBuffer;
+            m_deferredBatch->stagingUsed = (std::min)(m_deferredBatch->stagingCapacity,
+                stagingOffset + (dataSize + 15) / 16 * 16);
+        }
+        else
+        {
+            deferred.staging.Attach(uploadBuffer);
+        }
+
         deferred.size = dataSize;
         deferred.finalState = finalState;
         m_deferredBatch->bytes += dataSize;
@@ -695,7 +724,7 @@ bool ResourceUploader::UploadBuffer(
 
     // A placed buffer is activated before the copy that initializes it (TextureMemoryAllocator.h).
     TextureMemoryAllocator::RecordActivation(m_commandList, destination, D3D12_RESOURCE_STATE_COMMON);
-    m_commandList->CopyBufferRegion(destination, 0, uploadBuffer, 0, dataSize);
+    m_commandList->CopyBufferRegion(destination, destinationOffset, uploadBuffer, 0, dataSize);
 
     if (finalState != D3D12_RESOURCE_STATE_COPY_DEST)
     {

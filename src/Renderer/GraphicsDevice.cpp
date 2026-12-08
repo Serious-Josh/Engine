@@ -1,4 +1,5 @@
 #include "GraphicsDevice.h"
+#include "Renderer/RayTracing/RayClusters.h"
 #include "Core/Log.h"
 #include "Renderer/PipelineStateCache.h"
 
@@ -656,6 +657,7 @@ bool GraphicsDevice::Initialize()
 
     QueryShaderCapabilities();
     EnableOpacityMicromaps();
+    EnableRayClusters();
 
     return true;
 }
@@ -833,4 +835,36 @@ void GraphicsDevice::EnableOpacityMicromaps()
     m_opacityMicromaps = true;
     Log::Info("Opacity micromaps: on (NVAPI, pipelines created with OMM support).");
 #endif
+}
+
+void GraphicsDevice::EnableRayClusters()
+{
+    if(!RayClusters::Requested() || RayClusters::Enabled())
+    {
+        return;
+    }
+
+#if defined(ENGINE_HAS_NVAPI)
+    NVAPI_D3D12_RAYTRACING_CLUSTER_OPERATIONS_CAPS caps = NVAPI_D3D12_RAYTRACING_CLUSTER_OPERATIONS_CAP_NONE;
+
+    if(m_rayTracingDevice && NvAPI_Initialize() == NVAPI_OK &&
+        NvAPI_D3D12_GetRaytracingCaps(m_rayTracingDevice, NVAPI_D3D12_RAYTRACING_CAPS_TYPE_CLUSTER_OPERATIONS, &caps,
+            sizeof(caps)) == NVAPI_OK && (caps & NVAPI_D3D12_RAYTRACING_CLUSTER_OPERATIONS_CAP_STANDARD) != 0)
+    {
+        NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS options{};
+        options.version = NVAPI_D3D12_SET_CREATE_PIPELINE_STATE_OPTIONS_PARAMS_VER;
+        options.flags = NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS_ENABLE_CLUSTER_SUPPORT |
+            (m_opacityMicromaps ? NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS_ENABLE_OMM_SUPPORT : 0);
+
+        if(NvAPI_D3D12_SetCreatePipelineStateOptions(m_rayTracingDevice, &options) == NVAPI_OK)
+        {
+            PipelineStateCache::SetCreationOptionsTag(m_opacityMicromaps ? "nvapi-omm-clusters" : "nvapi-clusters");
+            RayClusters::SetAvailable();
+            Log::Info("Mega Geometry: on.");
+            return;
+        }
+    }
+#endif
+
+    Log::Info("Mega Geometry: not supported here; rays trace ordinary triangle BLASes.");
 }

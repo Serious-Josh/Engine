@@ -173,7 +173,7 @@ void RrPsrTraceRadiance(RayDesc ray, inout PathTracePayload payload)
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
 #define PATH_TRACE_HIT_INSTANCE_ID query.CommittedInstanceID()
-#define PATH_TRACE_HIT_PRIMITIVE_INDEX query.CommittedPrimitiveIndex()
+#define PATH_TRACE_HIT_PRIMITIVE_INDEX COMMITTED_TRIANGLE_INDEX(query)
 #define PATH_TRACE_HIT_BARYCENTRICS query.CommittedTriangleBarycentrics()
 #define PATH_TRACE_HIT_WORLD_TO_OBJECT query.CommittedWorldToObject3x4()
 #define PATH_TRACE_HIT_OBJECT_TO_WORLD query.CommittedObjectToWorld3x4()

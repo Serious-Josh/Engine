@@ -41,6 +41,7 @@ class ShaderLibrary;
 class FileSceneRuntime;
 class FileSceneAssetCatalog;
 class BLASMemoryPool;
+class UploadBuffer;
 class OpacityMicromapCache;
 
 struct SceneBLASRetirementBatchIdentity
@@ -341,6 +342,17 @@ class RayTracingSceneResources
     }
 
     unsigned int GetInstanceDataDescriptorIndex() const;
+
+    // Levels of detail (RayTracingLevels.cpp). Ray tracing follows the level the rasterizer draws: each used coarser level has
+    // its own BLAS, and the instance records give shaders that level's buffers. Per frame, before the TLAS update and any
+    // pass: BeginLevels, then SetInstanceLevel for every slot with levels, then RecordLevelRecords.
+    void BeginLevels(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList);
+    // Makes the slot's instance trace `level` (null: level 0). False when it cannot yet (its BLAS is not built: recorded now
+    // within a per-frame budget, usable from the next frame; or the slot has no instance), and nothing changed.
+    bool SetInstanceLevel(std::size_t slot, const Mesh* level);
+    // `leveledSlots`: every slot at a coarser level, ascending.
+    bool RecordLevelRecords(DescriptorHeap& descriptorHeap, UploadBuffer& uploadBuffer,
+        const std::vector<std::uint32_t>& leveledSlots);
 #ifndef NDEBUG
     // M0c.4 diagnostics (Debug only, CPU only): the active membership's staged records, the ones uploaded for the GPU, against
     // the material table this recording published. For every TLAS instance: its instance record exists, its vertex and index
@@ -639,6 +651,8 @@ class RayTracingSceneResources
             // Pins the source result: its range (and so its address) stays allocated until the entry ends.
             std::shared_ptr<const BLASMemoryAllocation> source;
             std::shared_ptr<const BLASMemoryAllocation> compacted;
+            // A coarser level's BLAS (Mesh::GetLevelID; 0: a registry BLAS).
+            std::uint64_t level = 0;
         };
 
         // A replaced result: kept until the TLAS updates that drop it have been submitted and their fence completed.
@@ -674,6 +688,48 @@ class RayTracingSceneResources
     // The active membership's pin of `blas` (its adopted candidate's geometry dependency) follows its new result.
     void RepinActiveDependency(const BottomLevelAccelerationStructure* blas);
 
+    // Levels of detail: the BLASes of the coarser levels, by Mesh::GetLevelID.
+    struct LevelBLAS
+    {
+        std::unique_ptr<BottomLevelAccelerationStructure> blas;
+        // The recording that builds it; 0 once that was submitted, when instances may reference it.
+        std::uint64_t buildGeneration = 0;
+        std::uint64_t lastUsedFrame = 0;
+        // The micromap array of a donated result (MicromapDonation), kept alive with it.
+        std::shared_ptr<const BLASMemoryAllocation> micromapArray;
+    };
+    static constexpr std::size_t LevelTrianglesPerFrame = 1'000'000;
+    static constexpr std::uint64_t UnusedLevelFrames = 600;
+    std::unordered_map<std::uint64_t, LevelBLAS> m_levelBLAS;
+    std::uint64_t m_levelFrame = 0;
+    std::size_t m_levelTrianglesLeft = 0;
+    ID3D12Device5* m_levelDevice = nullptr;
+    ID3D12GraphicsCommandList4* m_levelCommands = nullptr;
+    // Slots whose level changed since the last TLAS update.
+    std::vector<std::uint32_t> m_levelSwaps;
+    // The binding epoch the levels were last applied at: after another one (an adopted membership), the live TLAS may hold
+    // other levels than the instances say.
+    std::uint64_t m_levelEpoch = 0;
+    bool m_levelResync = false;
+    // The membership's instance records with the coarser levels' buffers.
+    std::unique_ptr<StructuredBuffer> m_levelRecords;
+    ID3D12Resource* m_levelRecordsSource = nullptr;
+    std::uint64_t m_levelRecordsEpoch = 0;
+    bool m_levelRecordsValid = false;
+    bool m_levelRecordsActive = false;
+    struct RetiredLevelRecords
+    {
+        std::unique_ptr<StructuredBuffer> records;
+        std::uint64_t frame = 0;
+    };
+    std::vector<RetiredLevelRecords> m_retiredLevelRecords;
+    // `use` keeps it from being released as unused.
+    const BottomLevelAccelerationStructure* FindLevelBLAS(const Mesh& level, bool use = true);
+    RayTracingInstanceData LevelRecord(std::size_t slot) const;
+    void ConfirmLevels(std::uint64_t generation);
+    void DiscardLevels(std::uint64_t generation);
+    void ShutdownLevels();
+
     // M6 (opacity micromap donation): a registry BLAS whose mesh's instances in the active membership all use one ready
     // opacity-micromap BLAS adopts that BLAS's (compacted) result, so the mesh keeps one BLAS instead of its opaque one plus
     // the micromap one; its instances then reference the registry BLAS without flags. When that stops holding (another
@@ -687,9 +743,17 @@ class RayTracingSceneResources
         std::shared_ptr<const BLASMemoryAllocation> array;
     };
     std::unordered_map<std::size_t, MicromapDonation> m_micromapDonations;
+    // ApplyMicromapDonation for a level's BLAS: no source builds it opaque again.
+    bool ApplyLevelDonation(ID3D12GraphicsCommandList4* commandList, const Mesh& mesh, LevelBLAS& level,
+        const BottomLevelAccelerationStructure* source, std::shared_ptr<const BLASMemoryAllocation> array);
+    // A mesh's opaque BLAS, built into this frame's list; null on failure.
+    std::shared_ptr<BottomLevelAccelerationStructure> BuildOpaqueBLAS(ID3D12GraphicsCommandList4* commandList, const Mesh& mesh,
+        float boundingRadius);
     // Donates `source` to registry BLAS `bottomLevelIndex`, or (source null) builds it opaque again. False: unchanged.
     bool ApplyMicromapDonation(ID3D12GraphicsCommandList4* commandList, std::size_t bottomLevelIndex,
         const BottomLevelAccelerationStructure* source, std::shared_ptr<const BLASMemoryAllocation> array);
+    // Runs the opacity pass again at the next update: a BLAS that was waiting for its compaction may take a donation now.
+    void RetryMicromapDonations();
     // Retires a donation's keep-alive with the fence-stamped compaction retirements (registry BLAS rebuilt or released).
     void DropMicromapDonation(std::size_t bottomLevelIndex);
 

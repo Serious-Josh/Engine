@@ -590,7 +590,7 @@ ForwardHit ForwardTraceOpaque(float3 origin, float3 direction)
     result.valid = true;
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     const RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
-    const uint primitive = query.CommittedPrimitiveIndex();
+    const uint primitive = COMMITTED_TRIANGLE_INDEX(query);
     uint3 indices = uint3(primitive * 3u, primitive * 3u + 1u, primitive * 3u + 2u);
 
     if(instance.indexed != 0u)

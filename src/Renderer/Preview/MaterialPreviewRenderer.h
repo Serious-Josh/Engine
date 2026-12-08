@@ -3,6 +3,7 @@
 #include "Renderer/GBuffer.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/RenderTarget.h"
+#include "Renderer/Vertex.h"
 #include "Renderer/Passes/ToneMapPass.h"
 #include "MaterialPreviewRequest.h"
 #include "Renderer/ProjectTextureLoader.h"
@@ -192,6 +193,7 @@ class MaterialPreviewRenderer
         Microsoft::WRL::ComPtr<ID3D12Resource> staging;
         Microsoft::WRL::ComPtr<ID3D12Resource> readback;
         ImportedMesh geometry;
+        std::vector<PackedVertex> packedVertices;
         MaterialThumbnailDiskCache::Image cachedPixels;
         MaterialThumbnailDiskCache::Source diskSource;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};

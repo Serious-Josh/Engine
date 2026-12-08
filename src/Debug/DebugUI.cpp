@@ -757,6 +757,15 @@ void DebugUI::DrawPerformanceWindow(
 
             ImGui::Text("Triangles: %llu", static_cast<unsigned long long>(statistics.submittedTriangles));
 
+            if(statistics.geometryTrianglesDrawn != 0 && statistics.renderPixels != 0)
+            {
+                ImGui::Text("Drawn after culling: %llu (%.1f per pixel)",
+                    static_cast<unsigned long long>(statistics.geometryTrianglesDrawn),
+                    static_cast<double>(statistics.geometryTrianglesDrawn) / static_cast<double>(statistics.renderPixels));
+                ImGui::Text("Geometry overdraw: %.2f",
+                    static_cast<double>(statistics.geometryPixelShaderRuns) / static_cast<double>(statistics.renderPixels));
+            }
+
             ImGui::Text("Render objects: %llu", static_cast<unsigned long long>(statistics.renderObjectCount));
 
             ImGui::Text("TLAS instances: %llu", static_cast<unsigned long long>(statistics.tlasInstanceCount));
@@ -1332,6 +1341,16 @@ RenderingDiagnostics DebugUI::GetRenderingDiagnostics() const
     diagnostics.forwardMultipleCopies = m_forwardMultipleCopies;
     diagnostics.forwardMirrorAllTileLights = m_forwardMirrorAllTileLights;
     diagnostics.maskedDistantCutoutOverride = static_cast<std::uint32_t>(m_maskedDistantCutoutOverride);
+    diagnostics.meshLevels = m_meshLevels;
+    diagnostics.meshLevelColors = m_meshLevelColors;
+    diagnostics.triangleDensity = m_triangleDensity;
+    // Relative to the conifers' import bias, which lets their shape be 8 pixels off; the triangle size goes with the plain 1 pixel.
+    constexpr float NeedleImportBias = 3.0f;
+    constexpr int NeedlesByTriangleSize = 3;
+    const bool needlesByTriangleSize = m_coniferNeedles == NeedlesByTriangleSize;
+    diagnostics.heavyFoliageLevelBias = needlesByTriangleSize ? -NeedleImportBias :
+        static_cast<float>(m_coniferNeedles - DefaultConiferNeedles);
+    diagnostics.foliageTriangleSize = m_foliageTriangleSize ? 2 : needlesByTriangleSize ? 1 : 0;
 
     ApplyReferenceOverrides(m_renderingOverrides, diagnostics);
 
@@ -1703,6 +1722,16 @@ void DebugUI::DrawPathTraceReferenceSettings()
         // vertices' draw (off by default since 2026-12-02).
         ImGui::Checkbox("Mirror reflections: adaptive light walk", &m_restirPtMirrorX1);
 
+        // Window noise (2026-12-08): what the bounce kernel does about rare bright paths.
+        ImGui::Checkbox("Sample glowing signs behind glass", &m_pathStability.chainMeshLights);
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On: surfaces seen through glass or in a mirror are lit by emissive meshes with light sampling.\n"
+                "Off: only bounces that happen to hit them (rooms behind windows flash).");
+        }
+        ImGui::SliderFloat("Path regularization (least bounce roughness)", &m_pathStability.roughnessFloor, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Bounce brightness limit (EV 10 units, 0 = off)", &m_pathStability.indirectLimit, 0.0f, 2.0f, "%.3f");
+
         // ReSTIR GI outlier (boiling) filter by camera distance (2026-12-06): lower strength nearby keeps bright bounce light
         // from nearby lit surfaces; the far strength keeps the distant-tower noise fix. Off: the fixed 0.5 everywhere.
         GiBoilingDistanceSettings& boiling = m_giBoilingDistance;
@@ -1725,7 +1754,8 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::Checkbox("SHARC training clamp", &m_sharcTrainingClamp);
         if(ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("On: each SHARC training deposit is capped (0.1 luminance, ENGINE_SHARC_DEPOSIT_LIMIT).\n"
+            ImGui::SetTooltip("On: each SHARC training deposit is capped (0.1 luminance at Reference Exposure EV 10, scaled to the"
+                " scene's Reference Exposure; ENGINE_SHARC_DEPOSIT_LIMIT).\n"
                 "Off: the radiance cache trains unclamped (brighter bounce light, more risk of cache flicker).");
         }
         ImGui::Unindent();
@@ -1839,6 +1869,46 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::SetTooltip("Masked materials far away, on DLSS frames. Per material (default): each material's \"Distant cutout\"\n"
             "(foliage Fixed, the chain-link fence Dithered). Dithered: the cutoff turns to per-pixel noise from 4 texels per\n"
             "pixel; Dithered late: from 16; Fixed: the plain cutoff at every distance. Session only.");
+    }
+
+    ImGui::Checkbox("Levels of detail", &m_meshLevels);
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Off draws every object at full detail, at every distance. Session only.");
+    }
+
+    ImGui::Checkbox("Colour levels of detail", &m_meshLevelColors);
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Tints every object by the level of detail it is drawn at, in every lighting mode: full detail untinted, then green, blue, yellow,\n"
+            "orange, red, magenta, cyan. Session only.");
+    }
+
+    const char* needleSettings[] = {"A: most detail", "B: simpler 2x sooner", "C: simpler 4x sooner (default)", "D: triangle size"};
+    ImGui::Combo("Conifer needles", &m_coniferNeedles, needleSettings, IM_ARRAYSIZE(needleSettings));
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Foliage_DenseForest: how near the conifers' needles switch to simpler levels of detail. Applies to foliage meshes\n"
+            "of 200,000 triangles or more. Triangle size: simpler once their triangles average under a pixel. Session only.");
+    }
+
+    ImGui::Checkbox("Triangle size, all foliage", &m_foliageTriangleSize);
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("All foliage gets simpler once its triangles average under a pixel, on top of the usual 1 pixel shape limit.\n"
+            "Session only.");
+    }
+
+    ImGui::Checkbox("Triangle density", &m_triangleDensity);
+
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("How many triangles are seen per pixel: blue few, then green, yellow and red (one per 2 pixels), white one per\n"
+            "pixel. Also counts the geometry pass's triangles and overdraw (under Triangles). Session only.");
     }
 
     // RR.1D: selected as the PT denoiser ("DLSS Ray Reconstruction (experimental)"). Its quality is the DLSS control above:
@@ -2018,8 +2088,8 @@ void DebugUI::DrawPathTraceReferenceSettings()
         {
             ImGui::SetTooltip("Thick and frosted glass refract a running mean of the scene behind them (reprojected, 16 frames) instead\n"
                 "of the path tracer's raw one-sample image. Only refraction reads it; the frame Ray Reconstruction denoises\n"
-                "stays raw. Off (default): the raw image. It mattered for thick glass, which no longer refracts by default; on\n"
-                "frosted glass the blur hides most of the noise (about 0.4 ms).");
+                "stays raw. On (default, Josh 2026-12-08): it removes most of the frosted door's flicker in motion (-89%,\n"
+                "about 0.19 ms). Off: the raw image.");
         }
 
         ImGui::Checkbox("Glass diffuse: smoothed", &m_forwardSmoothedDiffuse);

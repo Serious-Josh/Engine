@@ -1,6 +1,20 @@
 #ifndef ENGINE_RAY_TRACING_INSTANCE_DATA
 #define ENGINE_RAY_TRACING_INSTANCE_DATA
 
+#include "VertexPacking.hlsli"
+
+// A hit's triangle in its mesh. Only with Mega Geometry on (RayClusters.h): PrimitiveIndex() then counts from the cluster's
+// first triangle, which is its geometry index (0 in a BLAS of triangles).
+#ifdef RAY_CLUSTERS
+#define HIT_TRIANGLE_INDEX() (PrimitiveIndex() + GeometryIndex())
+#define COMMITTED_TRIANGLE_INDEX(query) ((query).CommittedPrimitiveIndex() + (query).CommittedGeometryIndex())
+#define CANDIDATE_TRIANGLE_INDEX(query) ((query).CandidatePrimitiveIndex() + (query).CandidateGeometryIndex())
+#else
+#define HIT_TRIANGLE_INDEX() PrimitiveIndex()
+#define COMMITTED_TRIANGLE_INDEX(query) (query).CommittedPrimitiveIndex()
+#define CANDIDATE_TRIANGLE_INDEX(query) (query).CandidatePrimitiveIndex()
+#endif
+
 struct RayTracingInstanceData
 {
     uint vertexBufferIndex;

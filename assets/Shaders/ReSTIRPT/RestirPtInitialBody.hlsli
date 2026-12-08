@@ -117,8 +117,11 @@ cbuffer RestirPtConstants : register(b2)
 
     // M5.6 B4 cost attribution (diagnostic only, biased): bit 0 skips the sun's NEE stream, bit 1 the environment's.
     uint restirPtDiagnosticFlags;
-    // M5.6 C7 reinvestigation: {alpha, minCap, threshold} of the duplication response (all 0: the original).
-    float3 restirPtDuplicationResponse;
+    // Window noise (2026-12-08). The path regularization roughness floor (0: off), the largest luminance of one indirect
+    // contribution in render units (0: no limit), unused.
+    float restirPtRoughnessFloor;
+    float restirPtIndirectLimit;
+    float restirPtStabilityPadding;
 
     // History through lighting changes: local lighting discontinuities since the committed frame (centre xyz, radius w);
     // temporal reuse is refused at surfaces inside them (RestirPtInDiscontinuityRegion).
@@ -1054,6 +1057,13 @@ bool RestirPtCandidateInImage(RestirPtCandidate candidate)
     return true;
 }
 
+// The factor that keeps one indirect contribution's luminance within restirPtIndirectLimit (1 while it is off).
+float RestirPtIndirectLimitScale(float3 contribution)
+{
+    const float luminance = PathTraceLuminance(contribution);
+    return restirPtIndirectLimit > 0.0f && luminance > restirPtIndirectLimit ? restirPtIndirectLimit / luminance : 1.0f;
+}
+
 // Weighted reservoir sampling (GRIS) with w = p_hat W_candidate, p_hat = luminance(contribution) (the PSS integrand) and
 // W_candidate = sourceWeight / survival (D1).
 void RestirPtStreamCandidate(inout RestirPtStream stream, RestirPtCandidate candidate, float selectionRandom)
@@ -1072,7 +1082,14 @@ void RestirPtStreamCandidate(inout RestirPtStream stream, RestirPtCandidate cand
         return;
     }
 
-    const float candidateWeight = candidate.sourceWeight / candidate.survival;
+    float candidateWeight = candidate.sourceWeight / candidate.survival;
+
+    // x2's own emission (length 2) is exempt: behind glass it is a light the camera sees.
+    if(candidate.length >= 3u)
+    {
+        candidateWeight *= RestirPtIndirectLimitScale(candidate.contribution * candidateWeight);
+    }
+
     stream.sum += candidate.contribution * candidateWeight;
     stream.diffuseSum += candidate.diffuse * candidateWeight;
 
@@ -1396,23 +1413,33 @@ static const uint RESTIR_PT_LIST_X1_ONLY = 16u;
 // mirror chain takes x1's light sampler and candidate count (RestirPtNeeSamplingVertex).
 static const uint RESTIR_PT_MIRROR_CHAIN_X1 = 1024u;
 
+// True at the first vertex behind a camera chain of delta lobes (mirrors, clear glass): a surface the camera sees directly.
+// lobes holds the sampled lobes of x1 and x2, two bits each.
+bool RestirPtBehindDeltaChain(uint vertex, uint lobes)
+{
+    const uint deltaX1 = RESTIR_PT_LOBE_DELTA;
+    const uint deltaX1X2 = RESTIR_PT_LOBE_DELTA | (RESTIR_PT_LOBE_DELTA << 2u);
+    return (vertex == 2u && (lobes & 3u) == deltaX1) || (vertex == 3u && (lobes & 15u) == deltaX1X2);
+}
+
 // The vertex whose light-sampling rules (sampler and candidate count) apply to table-light NEE at `vertex`: the vertex
 // itself, or 1 where P1 is on and every earlier vertex of the camera path was a delta (mirror) bounce, so this vertex is
 // what the camera sees in the mirror. `lobes` holds the sampled lobes of x1 and x2 (2 bits each, RestirPtPrefixState).
 // Proposal only: candidates keep their unbiased weights and p_1, and the RNG dimensions stay the vertex's own.
 uint RestirPtNeeSamplingVertex(uint vertex, uint lobes)
 {
-    if((restirPtRegirPadding.x & RESTIR_PT_MIRROR_CHAIN_X1) == 0u)
-    {
-        return vertex;
-    }
+    return (restirPtRegirPadding.x & RESTIR_PT_MIRROR_CHAIN_X1) != 0u && RestirPtBehindDeltaChain(vertex, lobes) ? 1u : vertex;
+}
 
-    const uint deltaX1 = RESTIR_PT_LOBE_DELTA;
-    const uint deltaX1X2 = RESTIR_PT_LOBE_DELTA | (RESTIR_PT_LOBE_DELTA << 2u);
-    const bool mirrorAtX2 = vertex == 2u && (lobes & 3u) == deltaX1;
-    const bool mirrorAtX3 = vertex == 3u && (lobes & 15u) == deltaX1X2;
+// Window noise (2026-12-08): light sampling takes emissive mesh lights at a vertex behind a delta chain as it does at x1.
+// BSDF hits alone find a neon sign so rarely that Ray Reconstruction loses a quarter of its light behind NeonCity's windows.
+static const uint RESTIR_PT_CHAIN_MESH_LIGHTS = 2048u;
 
-    return mirrorAtX2 || mirrorAtX3 ? 1u : vertex;
+// Off with P1's x1 rules there, whose list walk proposes no mesh lights.
+bool RestirPtSamplesMeshLights(uint vertex, uint lobes)
+{
+    return (restirPtRegirPadding.x & (RESTIR_PT_CHAIN_MESH_LIGHTS | RESTIR_PT_MIRROR_CHAIN_X1)) ==
+        RESTIR_PT_CHAIN_MESH_LIGHTS && RestirPtBehindDeltaChain(vertex, lobes);
 }
 
 uint RestirPtCandidatesAtVertex(uint vertex)
@@ -1532,7 +1559,7 @@ struct RestirPtWalkEntry
 // samplingVertex: the vertex whose sampler and candidate count apply (RestirPtNeeSamplingVertex; `vertex` itself unless P1
 // gives a mirror chain's first rough vertex x1's rules). `vertex` keeps the random-number dimensions and diagnostics.
 float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint seed, uint vertex, uint samplingVertex,
-    uint tileBase, inout uint shadowRays, out float3 diffuse, out uint lightIndex, out RestirPtNeeParts parts,
+    bool meshLights, uint tileBase, inout uint shadowRays, out float3 diffuse, out uint lightIndex, out RestirPtNeeParts parts,
     out float sourceWeight)
 {
     diffuse = float3(0.0f, 0.0f, 0.0f);
@@ -1644,8 +1671,9 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
 #endif
     // Emissive mesh lights: this NEE (x2 and deeper) leaves them to BSDF hits, whose emission then takes MIS weight 1 (the
     // continuation's emission below). Sampling them here cost 1.3 ms of this kernel on NeonCity for no measurable noise
-    // gain; only x1's direct lighting (the RTXDI direct pass) samples mesh lights. Restored before every exit that follows.
-    g_meshLightSampling = false;
+    // gain; only x1's direct lighting (the RTXDI direct pass) samples mesh lights, and a vertex behind a camera delta chain
+    // (meshLights, RestirPtSamplesMeshLights). Restored before every exit that follows.
+    g_meshLightSampling = meshLights;
     float weightSum = 0.0f;
     float selectedTarget = 0.0f;
     float3 selectedValue = float3(0.0f, 0.0f, 0.0f);
@@ -2679,6 +2707,9 @@ RestirPtPendingNee RestirPtMakePendingNee(RestirPtCandidate candidate, float3 di
 // Adds an already weighted value to the stream's sums (RestirPtStreamCandidate's sums).
 void RestirPtAddToStream(inout RestirPtStream stream, float3 value, float3 diffuse)
 {
+    const float scale = RestirPtIndirectLimitScale(value);
+    value *= scale;
+    diffuse *= scale;
     stream.sum += value;
     stream.diffuseSum += diffuse;
 #if defined(RESTIR_PT_HYBRID_GI)
@@ -2740,7 +2771,7 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
         }
 
         if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), false))
+            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), false))
         {
             query.CommitNonOpaqueTriangleHit();
             continue;
@@ -2748,7 +2779,7 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
 
         float3 glassTint;
 
-        if(!g_pathTraceAdmitGlass && PathTraceGlassShadowTint(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if(!g_pathTraceAdmitGlass && PathTraceGlassShadowTint(query.CandidateInstanceID(), CANDIDATE_TRIANGLE_INDEX(query),
             glassTint))
         {
             const float t = query.CandidateTriangleRayT();
@@ -2771,14 +2802,14 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
         identity.instance = query.CommittedInstanceID();
-        identity.primitive = query.CommittedPrimitiveIndex();
+        identity.primitive = COMMITTED_TRIANGLE_INDEX(query);
         identity.barycentrics = query.CommittedTriangleBarycentrics();
         payload.hitDistance = query.CommittedRayT();
 
         if(evaluate)
         {
 #define PATH_TRACE_HIT_INSTANCE_ID query.CommittedInstanceID()
-#define PATH_TRACE_HIT_PRIMITIVE_INDEX query.CommittedPrimitiveIndex()
+#define PATH_TRACE_HIT_PRIMITIVE_INDEX COMMITTED_TRIANGLE_INDEX(query)
 #define PATH_TRACE_HIT_BARYCENTRICS query.CommittedTriangleBarycentrics()
 #define PATH_TRACE_HIT_WORLD_TO_OBJECT query.CommittedWorldToObject3x4()
 #define PATH_TRACE_HIT_OBJECT_TO_WORLD query.CommittedObjectToWorld3x4()
@@ -3761,7 +3792,12 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             }
         }
 
-        if(maxPathDepth < 2u || !PathTraceBuildSurface(payload, handoff.direction, surface))
+        // Path regularization: x2 behind x1's non-delta bounce. Behind clear glass or a mirror the camera sees x2: unchanged.
+        g_pathTraceRoughnessFloor = handoff.lobe != RESTIR_PT_LOBE_DELTA ? restirPtRoughnessFloor : 0.0f;
+        const bool built = maxPathDepth >= 2u && PathTraceBuildSurface(payload, handoff.direction, surface);
+        g_pathTraceRoughnessFloor = 0.0f;
+
+        if(!built)
         {
             return result;
         }
@@ -3829,7 +3865,8 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             // Finite table lights: RIS over the light tile.
             float sourceWeight;
             float3 contribution = RestirPtTableLightNee(surface, position, seed, vertex,
-                RestirPtNeeSamplingVertex(vertex, prefix.lobes), RestirPtTileBase(pixel, sampleIndex, vertex),
+                RestirPtNeeSamplingVertex(vertex, prefix.lobes), RestirPtSamplesMeshLights(vertex, prefix.lobes),
+                RestirPtTileBase(pixel, sampleIndex, vertex),
                 result.shadowRays, diffuse, lightIndex, parts, sourceWeight);
 
             RestirPtApplyPrimaryRelief(primary, firstVertex, parts, contribution, diffuse);
@@ -4334,14 +4371,15 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         // around the raster primary is direct light the relief blocks.
         if(!reliefBlocked)
         {
-            // Emissive mesh lights: weighted against x_vertex's light sampling of the same point, which only x1's (RTXDI's)
-            // does; deeper vertices leave mesh lights to these hits (weight 1, the NEE above sets g_meshLightSampling).
+            // Emissive mesh lights: weighted against x_vertex's light sampling of the same point, which only x1's (RTXDI's) and
+            // a vertex behind a camera delta chain do; others leave mesh lights to these hits (weight 1).
             float3 emission = PathTraceHitEmission(payload);
 
             if(any(emission > 0.0f))
             {
                 emission *= PathTraceMeshLightHitWeight(payload, lobeSample.direction,
-                    lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f : lobeSample.pdfAll, hasNonDeltaLobe && primary);
+                    lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f : lobeSample.pdfAll, hasNonDeltaLobe && (primary ||
+                    RestirPtSamplesMeshLights(vertex, prefix.lobes)));
             }
 
             if(any(emission > 0.0f))
@@ -4456,7 +4494,14 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             }
         }
 
-        if(!PathTraceBuildSurface(payload, ray.Direction, surface))
+        // Path regularization: the vertex after this one, behind a non-delta bounce here or at x1.
+        const bool onlyDelta = lobeSample.lobe == RESTIR_PT_LOBE_DELTA && (vertex == 1u || (prefix.lobes & 3u) ==
+            RESTIR_PT_LOBE_DELTA);
+        g_pathTraceRoughnessFloor = onlyDelta ? 0.0f : restirPtRoughnessFloor;
+        const bool built = PathTraceBuildSurface(payload, ray.Direction, surface);
+        g_pathTraceRoughnessFloor = 0.0f;
+
+        if(!built)
         {
             break;
         }

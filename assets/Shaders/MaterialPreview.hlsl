@@ -1,6 +1,7 @@
 // Isolated fixed-material preview. No production shader or scene table changes.
 #include "MaterialLighting.hlsli"
 #include "SurfaceDetail.hlsli"
+#include "VertexPacking.hlsli"
 
 cbuffer GeometryConstants : register(b0)
 {
@@ -106,8 +107,8 @@ GPUMaterial PreviewMaterial()
 struct SphereInput
 {
     float3 position : POSITION;
-    float3 normal : NORMAL;
-    float4 tangent : TANGENT;
+    uint normal : NORMAL;
+    uint tangent : TANGENT;
     float2 uv : TEXCOORD0;
 };
 
@@ -126,8 +127,9 @@ SphereOutput SphereVS(SphereInput input)
     float4 worldPosition = float4(mul(previewModel, float4(input.position, 1.0f)), 1.0f);
     output.position = mul(previewViewProjection, worldPosition);
     output.worldPosition = worldPosition.xyz;
-    output.normal = mul((float3x3)previewModel, input.normal);
-    output.tangent = float4(mul((float3x3)previewModel, input.tangent.xyz), input.tangent.w);
+    const float4 tangent = DecodeVertexTangent(input.tangent);
+    output.normal = mul((float3x3)previewModel, DecodeVertexNormal(input.normal));
+    output.tangent = float4(mul((float3x3)previewModel, tangent.xyz), tangent.w);
     output.uv = input.uv;
     return output;
 }

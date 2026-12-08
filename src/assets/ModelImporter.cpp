@@ -1,5 +1,7 @@
 #include "assets/ModelImporter.h"
 
+#include "assets/CookedMesh.h"
+#include "assets/MeshLevels.h"
 #include "Renderer/TangentGenerator.h"
 #include "Debug/MeshLoadTiming.h"
 
@@ -35,7 +37,9 @@ namespace mapbox::util
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -117,7 +121,9 @@ namespace
         return normalTransform;
     }
 
-    void CalculateBounds(ImportedMesh& mesh)
+    // `Geometry` is an ImportedMesh (its level 0) or an ImportedMeshLevel.
+    template <typename Geometry>
+    void CalculateBounds(Geometry& mesh)
     {
         const auto& first = mesh.vertices.front();
         mesh.boundsMin = {first.position[0], first.position[1], first.position[2]};
@@ -162,12 +168,43 @@ namespace
             (ColorByte(alpha) << 24);
     }
 
-    // A colour layer left at its default white costs nothing.
-    void DropWhiteVertexColors(std::vector<ImportedMesh>& meshes)
+    constexpr unsigned int MaximumLevel = CookedMesh::V1::MaximumCoarserLevels;
+
+    // Which authored level of detail a node's geometry is. Nodes of one group are the levels of the same object; geometry
+    // without a group belongs to every level.
+    struct LevelTag
     {
-        for (const ImportedMesh& mesh : meshes)
+        std::string group;
+        unsigned int level = 0;
+    };
+
+    // The level of a name ending in _LOD0 to _LOD7 (any case), as "name" and the number; an empty group otherwise.
+    LevelTag NameLevel(std::string_view name)
+    {
+        constexpr std::string_view Marker = "_LOD";
+
+        if (name.size() <= Marker.size() + 1 || name.back() < '0' || name.back() > '0' + static_cast<int>(MaximumLevel) ||
+            _strnicmp(name.data() + name.size() - 1 - Marker.size(), Marker.data(), Marker.size()) != 0)
         {
-            for (const std::uint32_t color : mesh.vertexColors)
+            return {};
+        }
+
+        return {std::string(name.substr(0, name.size() - 1 - Marker.size())), static_cast<unsigned int>(name.back() - '0')};
+    }
+
+    // One part of a source: a node occurrence's triangles of one material.
+    struct Part
+    {
+        ImportedMesh mesh;
+        LevelTag level;
+    };
+
+    // A colour layer left at its default white costs nothing.
+    void DropWhiteVertexColors(std::vector<Part>& parts)
+    {
+        for (const Part& part : parts)
+        {
+            for (const std::uint32_t color : part.mesh.vertexColors)
             {
                 if (color != WhiteVertexColor)
                 {
@@ -176,9 +213,9 @@ namespace
             }
         }
 
-        for (ImportedMesh& mesh : meshes)
+        for (Part& part : parts)
         {
-            mesh.vertexColors = {};
+            part.mesh.vertexColors = {};
         }
     }
 
@@ -385,7 +422,7 @@ namespace
         return importer;
     }
 
-    std::vector<ImportedMesh> ImportAssimp(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    std::vector<Part> ImportAssimp(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
         size_t geometryByteLimit, const MeshImportUnits& units)
     {
         Assimp::Importer importer;
@@ -418,11 +455,12 @@ namespace
         {
             const aiNode* node;
             aiMatrix4x4 parentTransform;
+            LevelTag parentLevel;
         };
 
-        std::vector<PendingNode> pending{{scene->mRootNode, aiMatrix4x4{}}};
+        std::vector<PendingNode> pending{{scene->mRootNode, aiMatrix4x4{}, {}}};
         std::unordered_set<const aiNode*> visited;
-        std::vector<ImportedMesh> meshes;
+        std::vector<Part> meshes;
         size_t geometryBytes = 0;
 
         const bool importColors = units.vertexColors == MeshVertexColorImport::Auto;
@@ -442,6 +480,7 @@ namespace
                 bool mirrored = false;
                 NormalTransform(node->mTransformation, mirrored);
                 const aiMatrix4x4 transform = entry.parentTransform * node->mTransformation;
+                const LevelTag level = entry.parentLevel.group.empty() ? NameLevel(node->mName.C_Str()) : entry.parentLevel;
                 NormalTransform(transform, mirrored);
                 Require(node->mNumMeshes == 0 || node->mMeshes, "Node mesh array is null.");
                 Require(node->mNumChildren == 0 || node->mChildren, "Node child array is null.");
@@ -486,7 +525,7 @@ namespace
                             {{"default", slotName, source->mMaterialIndex}}};
                         std::string metadataError;
                         Require(ValidateMeshMetadata(mesh.metadata, mesh.indices.size(), metadataError), metadataError.c_str());
-                        meshes.push_back(std::move(mesh));
+                        meshes.push_back({std::move(mesh), level});
                     }
                     catch (const std::exception& error)
                     {
@@ -497,7 +536,7 @@ namespace
                 // Reverse push preserves the legacy depth-first mesh ordering.
                 for (unsigned int i = node->mNumChildren; i > 0; --i)
                 {
-                    pending.push_back({node->mChildren[i - 1], transform});
+                    pending.push_back({node->mChildren[i - 1], transform, level});
                 }
             }
             catch (const std::exception& error)
@@ -1024,7 +1063,7 @@ namespace
         return result;
     }
 
-    std::vector<ImportedMesh> ImportUfbx(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    std::vector<Part> ImportUfbx(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
         size_t geometryByteLimit, const MeshImportUnits& units)
     {
         UfbxScene loaded;
@@ -1043,22 +1082,38 @@ namespace
         UfbxMaterials materials;
         // Assimp converts a shared mesh once, with the materials of its first node; later instances reuse them.
         std::unordered_map<const ufbx_mesh*, const ufbx_node*> firstOwner;
-        std::vector<ImportedMesh> meshes;
+        std::vector<Part> meshes;
         std::vector<uint32_t> triangleScratch;
         size_t geometryBytes = 0;
 
-        std::vector<const ufbx_node*> pending{scene.root_node};
+        struct PendingNode
+        {
+            const ufbx_node* node;
+            LevelTag parentLevel;
+        };
+
+        std::vector<PendingNode> pending{{scene.root_node, {}}};
         std::unordered_set<const ufbx_node*> visited;
 
         while (!pending.empty())
         {
-            const ufbx_node* node = pending.back();
+            const PendingNode entry = pending.back();
+            const ufbx_node* node = entry.node;
             pending.pop_back();
             Require(node && visited.insert(node).second, "Scene contains a null, repeated, or cyclic node.");
 
             try
             {
                 const ufbx_mesh* mesh = node->mesh;
+                LevelTag level = entry.parentLevel;
+
+                if (level.group.empty())
+                {
+                    level = NameLevel({node->name.data, node->name.length});
+                }
+
+                // An LOD group's children are its levels, in order.
+                const bool isLevelGroup = level.group.empty() && node->attrib_type == UFBX_ELEMENT_LOD_GROUP;
 
                 if (mesh && mesh->num_faces > 0 && mesh->num_indices > 0)
                 {
@@ -1132,14 +1187,22 @@ namespace
                             {{"default", slotName, materialIndex}}};
                         std::string metadataError;
                         Require(ValidateMeshMetadata(part.metadata, part.indices.size(), metadataError), metadataError.c_str());
-                        meshes.push_back(std::move(part));
+                        meshes.push_back({std::move(part), level});
                     }
                 }
 
                 // Reverse push keeps the depth-first order of the Assimp path.
                 for (size_t i = node->children.count; i > 0; --i)
                 {
-                    pending.push_back(node->children.data[i - 1]);
+                    LevelTag childLevel = level;
+
+                    if (isLevelGroup)
+                    {
+                        childLevel = {"group:" + std::to_string(node->element_id),
+                            (std::min)(static_cast<unsigned int>(i - 1), MaximumLevel)};
+                    }
+
+                    pending.push_back({node->children.data[i - 1], std::move(childLevel)});
                 }
             }
             catch (const std::exception& error)
@@ -1167,7 +1230,7 @@ namespace
         return FbxImporterSwitch() == FbxImporter::UFBX;
     }
 
-    std::vector<ImportedMesh> Import(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    std::vector<Part> Import(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
         size_t geometryByteLimit, const MeshImportUnits& units, ModelImporter::FBXParser parser)
     {
         Require(uvOrientation == MeshUVOrientation::PreserveSource || uvOrientation == MeshUVOrientation::FlipV,
@@ -1179,48 +1242,65 @@ namespace
         DropWhiteVertexColors(meshes);
         return meshes;
     }
-}
 
-std::vector<ImportedMesh> ModelImporter::Load(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
-    MeshImportUnits units, FBXParser parser)
-{
-    try
+    // The parts drawn at `level`, in source order: per group, its coarsest level up to that one (its finest if it starts
+    // later), and everything outside a group.
+    std::vector<const ImportedMesh*> PartsOfLevel(const std::vector<Part>& parts, unsigned int level)
     {
-        return Import(path, uvOrientation, (std::numeric_limits<size_t>::max)(), units, parser);
-    }
-    catch (const std::exception& error)
-    {
-        throw std::runtime_error("Failed to import model '" + path.string() + "': " + error.what());
-    }
-}
+        std::map<std::string, unsigned int> chosen;
 
-ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
-    size_t geometryByteLimit, MeshImportUnits units, FBXParser parser)
-{
-    try
+        for (const Part& part : parts)
+        {
+            const unsigned int candidate = part.level.level;
+            const auto [entry, inserted] = chosen.emplace(part.level.group, candidate);
+            const unsigned int current = entry->second;
+            const bool better = candidate <= level ? current > level || candidate > current : candidate < current;
+
+            if (!inserted && better)
+            {
+                entry->second = candidate;
+            }
+        }
+
+        std::vector<const ImportedMesh*> result;
+
+        for (const Part& part : parts)
+        {
+            if (part.level.level == chosen.at(part.level.group))
+            {
+                result.push_back(&part.mesh);
+            }
+        }
+
+        return result;
+    }
+
+    // Concatenates parts into `result` (an ImportedMesh or an ImportedMeshLevel). Their materials become slots of `slots`,
+    // found by the source's material index, or by name when they come from a level's own file.
+    template <typename Geometry>
+    void FlattenParts(const std::vector<const ImportedMesh*>& parts, bool slotsByName, std::vector<MeshMaterialSlot>& slots,
+        std::vector<MeshSubmesh>& submeshes, Geometry& result)
     {
-        const auto meshes = Import(path, uvOrientation, geometryByteLimit, units, parser);
-        const MeshLoadTiming::AddScope flattenTiming(MeshLoadTiming::CurrentImport().flattenMilliseconds);
         size_t vertexCount = 0;
         size_t indexCount = 0;
         bool hasColors = false;
 
-        for (const ImportedMesh& mesh : meshes)
+        for (const ImportedMesh* part : parts)
         {
-            Require(mesh.vertices.size() <= MaxVertices - vertexCount &&
-                mesh.indices.size() <= MaxIndices - indexCount, "Flattened mesh exceeds supported buffer sizes.");
-            vertexCount += mesh.vertices.size();
-            indexCount += mesh.indices.size();
-            hasColors = hasColors || !mesh.vertexColors.empty();
+            Require(part->vertices.size() <= MaxVertices - vertexCount && part->indices.size() <= MaxIndices - indexCount,
+                "Flattened mesh exceeds supported buffer sizes.");
+            vertexCount += part->vertices.size();
+            indexCount += part->indices.size();
+            hasColors = hasColors || !part->vertexColors.empty();
         }
 
-        ImportedMesh result;
         result.vertices.reserve(vertexCount);
         result.indices.reserve(indexCount);
         result.vertexColors.reserve(hasColors ? vertexCount : 0);
 
-        for (const ImportedMesh& mesh : meshes)
+        for (const ImportedMesh* part : parts)
         {
+            const ImportedMesh& mesh = *part;
             const uint32_t baseVertex = static_cast<uint32_t>(result.vertices.size());
             const uint32_t firstIndex = static_cast<uint32_t>(result.indices.size());
             result.vertices.insert(result.vertices.end(), mesh.vertices.begin(), mesh.vertices.end());
@@ -1235,22 +1315,27 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
             }
 
             const auto& sourceSlot = mesh.metadata.materialSlots.front();
-            auto slot = std::find_if(result.metadata.materialSlots.begin(), result.metadata.materialSlots.end(),
-                [&](const MeshMaterialSlot& existing)
-                {
-                    return existing.sourceMaterialIndex == sourceSlot.sourceMaterialIndex;
-                });
-
-            if(slot == result.metadata.materialSlots.end())
+            auto slot = std::find_if(slots.begin(), slots.end(), [&](const MeshMaterialSlot& existing)
             {
-                result.metadata.materialSlots.push_back({"material:" + std::to_string(sourceSlot.sourceMaterialIndex),
-                    sourceSlot.name, sourceSlot.sourceMaterialIndex});
-                slot = result.metadata.materialSlots.end() - 1;
+                return slotsByName ? existing.name == sourceSlot.name :
+                    existing.sourceMaterialIndex == sourceSlot.sourceMaterialIndex;
+            });
+
+            if (slot == slots.end() && slotsByName)
+            {
+                // A material index of another file means nothing in this one.
+                slots.push_back({"level-material:" + sourceSlot.name, sourceSlot.name, UINT32_MAX});
+                slot = slots.end() - 1;
+            }
+            else if (slot == slots.end())
+            {
+                slots.push_back({"material:" + std::to_string(sourceSlot.sourceMaterialIndex), sourceSlot.name,
+                    sourceSlot.sourceMaterialIndex});
+                slot = slots.end() - 1;
             }
 
-            const auto materialSlot = static_cast<uint32_t>(slot - result.metadata.materialSlots.begin());
-            result.metadata.submeshes.push_back({firstIndex, static_cast<uint32_t>(mesh.indices.size()),
-                materialSlot, mesh.metadata.submeshes.front().name});
+            submeshes.push_back({firstIndex, static_cast<uint32_t>(mesh.indices.size()),
+                static_cast<uint32_t>(slot - slots.begin()), mesh.metadata.submeshes.front().name});
 
             for (uint32_t index : mesh.indices)
             {
@@ -1260,14 +1345,167 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
             }
         }
 
-        if(result.metadata.materialSlots.size() == 1)
+        CalculateBounds(result);
+    }
+
+    void AddAuthoredLevel(const std::vector<const ImportedMesh*>& parts, bool slotsByName, ImportedMesh& mesh)
+    {
+        ImportedMeshLevel& level = mesh.coarserLevels.emplace_back();
+        FlattenParts(parts, slotsByName, mesh.metadata.materialSlots, level.submeshes, level);
+
+        // As a cooked level reads back: its submeshes are named after their slots.
+        for (MeshSubmesh& submesh : level.submeshes)
+        {
+            submesh.name = mesh.metadata.materialSlots[submesh.materialSlot].name;
+        }
+    }
+}
+
+std::filesystem::path ModelImporter::LevelFile(const std::filesystem::path& path, unsigned int level)
+{
+    auto stem = path.stem().wstring();
+    constexpr std::wstring_view LevelZero = L"_LOD0";
+
+    if (stem.size() > LevelZero.size() && _wcsicmp(stem.c_str() + stem.size() - LevelZero.size(), LevelZero.data()) == 0)
+    {
+        stem.resize(stem.size() - LevelZero.size());
+    }
+
+    return path.parent_path() / (stem + L"_LOD" + std::to_wstring(level) + path.extension().wstring());
+}
+
+std::vector<std::filesystem::path> ModelImporter::LevelFiles(const std::filesystem::path& path)
+{
+    std::vector<std::filesystem::path> result;
+
+    for (unsigned int level = 1; level <= MaximumLevel; ++level)
+    {
+        auto file = LevelFile(path, level);
+        std::error_code error;
+
+        if (!std::filesystem::is_regular_file(file, error))
+        {
+            break;
+        }
+
+        result.push_back(std::move(file));
+    }
+
+    return result;
+}
+
+std::uint64_t ModelImporter::LevelFilesDigest(const std::filesystem::path& path)
+{
+    const auto files = LevelFiles(path);
+
+    if (files.empty())
+    {
+        return 0;
+    }
+
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash](std::uint32_t value)
+    {
+        hash = (hash ^ value) * 1099511628211ull;
+    };
+
+    std::vector<char> buffer(1024 * 1024);
+
+    for (const auto& level : files)
+    {
+        std::ifstream file(level, std::ios::binary);
+
+        while (file.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) || file.gcount() > 0)
+        {
+            std::for_each_n(buffer.begin(), file.gcount(), [&](char byte) { mix(static_cast<unsigned char>(byte)); });
+        }
+
+        // The boundary between files.
+        mix(0x100u);
+    }
+
+    return hash;
+}
+
+std::vector<ImportedMesh> ModelImporter::Load(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    MeshImportUnits units, FBXParser parser)
+{
+    try
+    {
+        const auto parts = Import(path, uvOrientation, (std::numeric_limits<size_t>::max)(), units, parser);
+        std::vector<ImportedMesh> result;
+
+        for (const ImportedMesh* part : PartsOfLevel(parts, 0))
+        {
+            result.push_back(*part);
+        }
+
+        return result;
+    }
+    catch (const std::exception& error)
+    {
+        throw std::runtime_error("Failed to import model '" + path.string() + "': " + error.what());
+    }
+}
+
+ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, MeshUVOrientation uvOrientation,
+    size_t geometryByteLimit, MeshImportUnits units, FBXParser parser)
+{
+    try
+    {
+        const auto parts = Import(path, uvOrientation, geometryByteLimit, units, parser);
+        const MeshLoadTiming::AddScope flattenTiming(MeshLoadTiming::CurrentImport().flattenMilliseconds);
+        ImportedMesh result;
+        auto drawn = PartsOfLevel(parts, 0);
+        FlattenParts(drawn, false, result.metadata.materialSlots, result.metadata.submeshes, result);
+
+        for (unsigned int level = 1; level <= MaximumLevel; ++level)
+        {
+            auto coarser = PartsOfLevel(parts, level);
+
+            if (coarser != drawn)
+            {
+                AddAuthoredLevel(coarser, false, result);
+                drawn = std::move(coarser);
+            }
+        }
+
+        // Levels inside the file win over files beside it.
+        if (result.coarserLevels.empty())
+        {
+            for (const auto& file : LevelFiles(path))
+            {
+                const auto levelParts = Import(file, uvOrientation, geometryByteLimit, units, parser);
+                AddAuthoredLevel(PartsOfLevel(levelParts, 0), true, result);
+            }
+        }
+
+        if (result.metadata.materialSlots.size() == 1)
         {
             result.metadata.materialSlots.front().id = "default";
         }
 
         std::string metadataError;
         Require(ValidateMeshMetadata(result.metadata, result.indices.size(), metadataError), metadataError.c_str());
-        CalculateBounds(result);
+
+        if (units.levels == MeshLevelMode::Off)
+        {
+            result.coarserLevels.clear();
+            OrderForMeshClusters(result.vertices, result.indices, result.metadata.submeshes);
+            return result;
+        }
+
+        MeshLevels::MeasureErrors(result);
+        MeshLevels::Generate(result, units.levels, geometryByteLimit);
+
+        for (ImportedMeshLevel& level : result.coarserLevels)
+        {
+            level.error *= std::exp2(-units.levelBias);
+            OrderForMeshClusters(level.vertices, level.indices, level.submeshes);
+        }
+
+        OrderForMeshClusters(result.vertices, result.indices, result.metadata.submeshes);
+
         return result;
     }
     catch (const std::exception& error)

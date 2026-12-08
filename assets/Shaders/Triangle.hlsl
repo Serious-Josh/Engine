@@ -3,15 +3,17 @@
 #include "SurfaceDetailSilhouette.hlsli"
 #include "PsrEligibility.hlsli"
 #include "MaterialVertexColor.hlsli"
+#include "MeshLevelBlend.hlsli"
+#include "VertexPacking.hlsli"
 
 #define DEBUG_DISPLACEMENT_TEST_LOD 1
 
 struct VSInput
 {
     float3 position : POSITION;
-    float3 normal : NORMAL;
+    uint normal : NORMAL;
     float2 uv : TEXCOORD;
-    float4 tangent : TANGENT;
+    uint tangent : TANGENT;
 };
 
 struct VSOutput
@@ -70,6 +72,10 @@ cbuffer MaterialConstants : register(b0)
     uint displacementLODDescriptorIndex;
     uint rasterInstance;
     uint rasterPrimitiveBase;
+#ifdef TRIANGLE_MESH_SHADERS
+    // Whether the first culling pass drew this object.
+    uint clusterObjectDrawn;
+#endif
 }
 
 cbuffer CameraConstants : register(b1)
@@ -113,7 +119,15 @@ cbuffer ObjectConstants : register(b2)
     uint threadWideningIndex;
     // Vertex colours: the draw's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
     uint vertexColorIndex;
-    uint2 objectPadding;
+    // Levels of detail (MeshLevelBlend.hlsli): the drawn level's morph, or 0xFFFFFFFF, and how far it has turned into the next
+    // coarser one.
+    uint levelMorphIndex;
+    float levelBlend;
+    // Mesh shaders (TriangleMesh.hlsl): the mesh's clusters and vertices, and the draw's clusters.
+    uint clusterBufferIndex;
+    uint vertexBufferIndex;
+    uint firstCluster;
+    uint clusterCount;
 }
 
 SamplerState sampler0 : register(s0);
@@ -180,7 +194,7 @@ float3 WidenThreadVertex(float3 objectPosition, uint vertexId)
     return objectPosition + record.xyz * extra;
 }
 
-VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
+VSOutput TransformVertex(VSInput input, uint vertexId)
 {
     VSOutput output;
 
@@ -189,28 +203,22 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
         input.position = WidenThreadVertex(input.position, vertexId);
     }
 
-    float4 worldPosition =
-        mul(
-            model,
-            float4(
-                input.position,
-                1.0f
-            )
-        );
+    // Ray tracing keeps the level's own leaves: a leaf shrinks and grows in its own plane, so its surface stays where it is.
+    input.position = MeshLevelMorph(input.position, vertexId, levelMorphIndex, levelBlend);
 
-    output.position =
-        mul(
-            viewProjection,
-            worldPosition
-        );
+    // Precise: passes that draw a surface again need its exact depth, and the vertex and the mesh shader may both draw it.
+    precise const float4 worldPosition = mul(model, float4(input.position, 1.0f));
+    precise const float4 clipPosition = mul(viewProjection, worldPosition);
+    output.position = clipPosition;
 
+    const float4 tangent = DecodeVertexTangent(input.tangent);
     output.objectPosition = input.position;
-    output.worldNormal = mul((float3x3)normalMatrix, input.normal);
+    output.worldNormal = mul((float3x3)normalMatrix, DecodeVertexNormal(input.normal));
     // Tangents are surface directions; only normals use the inverse transpose.
     float modelOrientation = determinant((float3x3)model) < 0.0f ? -1.0f : 1.0f;
     output.worldTangent = float4(
-        mul((float3x3)model, input.tangent.xyz),
-        input.tangent.w * modelOrientation
+        mul((float3x3)model, tangent.xyz),
+        tangent.w * modelOrientation
     );
 
     // The material's texture coordinate transform (MaterialUV), applied per vertex: every pixel shader here (the G-buffer
@@ -228,6 +236,11 @@ VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
     }
 
     return output;
+}
+
+VSOutput VSMain(VSInput input, uint vertexId : SV_VertexID)
+{
+    return TransformVertex(input, vertexId);
 }
 
 float3 GetWorldPosition(VSOutput input)

@@ -621,7 +621,7 @@ struct ProjectMeshPreparationService::State
         auto lease = std::make_shared<GeometryLease>();
         lease->reservation = job.reservation;
         const auto diskEntry = ProjectMeshDiskCache::EntryPath(identity.project, identity.digest, identity.importerRevision,
-            identity.uvPolicy, identity.units);
+            identity.uvPolicy, identity.units, ModelImporter::LevelFilesDigest(identity.path));
 
         if (ProjectMeshDiskCache::Enabled())
         {
@@ -645,11 +645,45 @@ struct ProjectMeshPreparationService::State
             timing.commitPeakBytes = commitPeak.PeakGrowthBytes();
         }
 
-        // Off the main thread: the upload would otherwise compute the silhouette edges (CreateProjectMesh).
+        // Off the main thread: the upload would otherwise compute the silhouette edges and clusters (CreateProjectMesh).
         {
             auto& imported = lease->imported;
+
+            // First: it reorders the triangles.
+            if (RayClusters::Enabled())
+            {
+                const auto build = [](auto& geometry, const std::vector<MeshSubmesh>& submeshes)
+                {
+                    geometry.rayClusters = std::make_shared<RayClusters>(
+                        RayClusters::Build(geometry.vertices, geometry.indices, submeshes));
+                };
+                build(imported, imported.metadata.submeshes);
+
+                for (ImportedMeshLevel& level : imported.coarserLevels)
+                {
+                    build(level, level.submeshes);
+                }
+            }
+
             imported.silhouetteEdges = Mesh::CalculateSilhouetteEdges(imported.vertices.data(), imported.vertices.size(),
                 CreateVertexLayout(), imported.indices.data(), imported.indices.size());
+
+            for (ImportedMeshLevel& level : imported.coarserLevels)
+            {
+                level.silhouetteEdges = Mesh::CalculateSilhouetteEdges(level.vertices.data(), level.vertices.size(),
+                    CreateVertexLayout(), level.indices.data(), level.indices.size());
+            }
+
+            if (MeshClusters::Enabled())
+            {
+                imported.clusters = BuildMeshClusters(imported.vertices, imported.indices, imported.metadata.submeshes,
+                    imported.levelMorph);
+
+                for (ImportedMeshLevel& level : imported.coarserLevels)
+                {
+                    level.clusters = BuildMeshClusters(level.vertices, level.indices, level.submeshes, level.levelMorph);
+                }
+            }
         }
 
         if (ProjectMeshCPUCache::GeometryBytes(lease->imported) > limits.geometryBytes)

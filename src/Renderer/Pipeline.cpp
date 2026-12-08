@@ -1,6 +1,70 @@
 #include "Pipeline.h"
 #include "Debug/TransitionTiming.h"
 
+#include <wrl/client.h>
+
+namespace
+{
+    template<typename Value, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type>
+    struct alignas(void*) Subobject
+    {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
+        Value value{};
+    };
+
+    HRESULT CreateMeshPipelineState(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source,
+        const PipelineDescription& description, ID3D12PipelineState** state)
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device2> streamDevice;
+
+        if(const HRESULT result = device->QueryInterface(IID_PPV_ARGS(&streamDevice)); FAILED(result))
+        {
+            return result;
+        }
+
+        struct
+        {
+            Subobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> rootSignature;
+            Subobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS> amplificationShader;
+            Subobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS> meshShader;
+            Subobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> pixelShader;
+            Subobject<D3D12_BLEND_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND> blend;
+            Subobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK> sampleMask;
+            Subobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> rasterizer;
+            Subobject<D3D12_DEPTH_STENCIL_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL> depthStencil;
+            Subobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> renderTargets;
+            Subobject<DXGI_FORMAT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT> depthFormat;
+            Subobject<DXGI_SAMPLE_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC> sampleDescription;
+        } stream;
+
+        stream.rootSignature.value = source.pRootSignature;
+
+        if(description.amplificationShader)
+        {
+            stream.amplificationShader.value = {description.amplificationShader->GetByteCode(),
+                description.amplificationShader->GetBytecodeSize()};
+        }
+
+        stream.meshShader.value = {description.meshShader->GetByteCode(), description.meshShader->GetBytecodeSize()};
+        stream.pixelShader.value = source.PS;
+        stream.blend.value = source.BlendState;
+        stream.sampleMask.value = source.SampleMask;
+        stream.rasterizer.value = source.RasterizerState;
+        stream.depthStencil.value = source.DepthStencilState;
+        stream.renderTargets.value.NumRenderTargets = source.NumRenderTargets;
+
+        for(UINT target = 0; target < source.NumRenderTargets; ++target)
+        {
+            stream.renderTargets.value.RTFormats[target] = source.RTVFormats[target];
+        }
+
+        stream.depthFormat.value = source.DSVFormat;
+        stream.sampleDescription.value = source.SampleDesc;
+        const D3D12_PIPELINE_STATE_STREAM_DESC streamDescription{sizeof(stream), &stream};
+        return streamDevice->CreatePipelineState(&streamDescription, IID_PPV_ARGS(state));
+    }
+}
+
 bool Pipeline::Initialize(
     ID3D12Device* device,
     const PipelineDescription& description)
@@ -115,12 +179,14 @@ bool Pipeline::Initialize(
         return false;
     }
 
-    if (!description.vertexShader || !description.pixelShader)
+    const Shader* const firstShader = description.meshShader ? description.meshShader : description.vertexShader;
+
+    if (!firstShader || !description.pixelShader)
     {
         return false;
     }
 
-    if (description.vertexShader->GetBytecodeSize() == 0 || description.pixelShader->GetBytecodeSize() == 0)
+    if (firstShader->GetBytecodeSize() == 0 || description.pixelShader->GetBytecodeSize() == 0)
     {
         return false;
     }
@@ -278,8 +344,8 @@ bool Pipeline::Initialize(
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pipelineDescription{};
 
     pipelineDescription.pRootSignature = m_rootSignature;
-    pipelineDescription.VS.pShaderBytecode = description.vertexShader->GetByteCode();
-    pipelineDescription.VS.BytecodeLength = description.vertexShader->GetBytecodeSize();
+    pipelineDescription.VS.pShaderBytecode = description.meshShader ? nullptr : firstShader->GetByteCode();
+    pipelineDescription.VS.BytecodeLength = description.meshShader ? 0 : firstShader->GetBytecodeSize();
     pipelineDescription.PS.pShaderBytecode = description.pixelShader->GetByteCode();
 
     pipelineDescription.PS.BytecodeLength = description.pixelShader->GetBytecodeSize();
@@ -303,10 +369,16 @@ bool Pipeline::Initialize(
 
     pipelineDescription.SampleDesc.Count = 1;
 
+    const auto create = [&](ID3D12PipelineState** state)
+    {
+        return description.meshShader ? CreateMeshPipelineState(device, pipelineDescription, description, state) :
+            device->CreateGraphicsPipelineState(&pipelineDescription, IID_PPV_ARGS(state));
+    };
+
     {
         // M0c.5 diagnostics (ENGINE_STARTUP_TIMING): graphics pipeline creation on the startup timeline.
         const TransitionTiming::Scope creationTiming("CreateGraphicsPipelineState", 0.1, TransitionTiming::Startup);
-        result = device->CreateGraphicsPipelineState(&pipelineDescription, IID_PPV_ARGS(&m_pipelineState));
+        result = create(&m_pipelineState);
     }
 
     if (FAILED(result))
@@ -315,7 +387,7 @@ bool Pipeline::Initialize(
     }
 
     // Debug name from the shaders (one string at creation): GPU-based validation messages then name the draw's pipeline.
-    const std::string pipelineName = "PSO " + (description.vertexShader ? description.vertexShader->GetName() : std::string()) +
+    const std::string pipelineName = "PSO " + firstShader->GetName() +
         " / " + (description.pixelShader ? description.pixelShader->GetName() : std::string());
     m_pipelineState->SetName(std::wstring(pipelineName.begin(), pipelineName.end()).c_str());
 
@@ -324,7 +396,7 @@ bool Pipeline::Initialize(
     if (description.mirroredWindingVariant)
     {
         pipelineDescription.RasterizerState.FrontCounterClockwise = TRUE;
-        result = device->CreateGraphicsPipelineState(&pipelineDescription, IID_PPV_ARGS(&m_mirroredPipelineState));
+        result = create(&m_mirroredPipelineState);
 
         if (FAILED(result))
         {

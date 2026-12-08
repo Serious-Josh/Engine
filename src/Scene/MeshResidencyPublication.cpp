@@ -296,7 +296,7 @@ bool MeshResidencyPublication::PrepareSelectionMask(Renderer& renderer, const Fi
         for (const auto& attribute : layout.GetAttributes())
         {
             const auto format = VertexLayout::GetDXGIFormat(attribute.type);
-            const unsigned int size = attribute.type == VertexAttributeType::Float ? 4 :
+            const unsigned int size = attribute.type == VertexAttributeType::Float || attribute.type == VertexAttributeType::UInt ? 4 :
                 attribute.type == VertexAttributeType::Float2 ? 8 :
                 attribute.type == VertexAttributeType::Float3 ? 12 : 16;
 

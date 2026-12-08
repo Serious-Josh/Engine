@@ -2,6 +2,7 @@
 #include "Debug/MemoryRegistry.h"
 #include "Scene/PreparedScene.h"
 #include "Scene/FileSceneAssetCatalog.h"
+#include "Renderer/MeshArena.h"
 #include "Scene/MaterialParameterPropagation.h"
 #include "Core/Log.h"
 #include "Renderer/Renderer.h"
@@ -789,7 +790,8 @@ bool FileSceneAssetCatalog::Initialize(
 
     description.vertexShader = vertexShader;
     description.pixelShader = pixelShader;
-    description.vertexLayout = &m_vertexLayout;
+    const VertexLayout gpuLayout = CreatePackedVertexLayout();
+    description.vertexLayout = &gpuLayout;
     description.sampler = MaterialSamplerDescription();
 
     description.renderTargets.count = 5;
@@ -1899,6 +1901,88 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
     }
 }
 
+bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh& mesh)
+{
+    mesh.SetRayClusters(geometry.rayClusters);
+
+    // A mesh without clusters is drawn by the vertex shader.
+    if(MeshClusters::Enabled())
+    {
+        mesh.InitializeClusters(m_device, *m_uploader, *m_descriptorHeap, geometry.clusters ? *geometry.clusters :
+            BuildMeshClusters(geometry.vertices, geometry.indices, geometry.metadata.submeshes, geometry.levelMorph));
+    }
+
+    // ENGINE_MESH_LODS=0: every mesh renders at full detail.
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_MESH_LODS");
+        return !value || std::string_view(value) != "0";
+    }();
+
+    if(!enabled)
+    {
+        return true;
+    }
+
+    if(!geometry.levelMorph.empty() && !mesh.InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
+        geometry.levelMorph.data(), geometry.levelMorph.size() * sizeof(MeshLevelMorph)))
+    {
+        return false;
+    }
+
+    for(const ImportedMeshLevel& source : geometry.coarserLevels)
+    {
+        auto level = std::make_unique<Mesh>();
+        const bool created = level->Initialize(m_device, *m_uploader, *m_descriptorHeap, source.vertices.data(),
+            source.vertices.size(), m_vertexLayout, source.indices.data(), source.indices.size(),
+            source.silhouetteEdges ? &*source.silhouetteEdges : nullptr) &&
+            (source.vertexColors.empty() || level->InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
+                source.vertexColors.data(), source.vertexColors.size())) &&
+            (source.levelMorph.empty() || level->InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
+                source.levelMorph.data(), source.levelMorph.size() * sizeof(MeshLevelMorph)));
+
+        if(!created)
+        {
+            return false;
+        }
+
+        level->SetRayClusters(source.rayClusters);
+        std::string error;
+
+        if(!level->SetMetadata({source.submeshes, geometry.metadata.materialSlots}, error))
+        {
+            m_meshError = "Mesh level metadata is invalid: " + error;
+            return false;
+        }
+
+        if(source.submeshes.size() > 1 || source.submeshes.front().materialSlot != 0)
+        {
+            std::vector<std::uint32_t> slots;
+            slots.reserve(source.indices.size() / 3);
+
+            for(const MeshSubmesh& submesh : source.submeshes)
+            {
+                slots.insert(slots.end(), submesh.indexCount / 3, submesh.materialSlot);
+            }
+
+            if(!level->InitializeTriangleSlots(m_device, *m_uploader, *m_descriptorHeap, slots))
+            {
+                return false;
+            }
+        }
+
+        if(MeshClusters::Enabled())
+        {
+            level->InitializeClusters(m_device, *m_uploader, *m_descriptorHeap, source.clusters ? *source.clusters :
+                BuildMeshClusters(source.vertices, source.indices, source.submeshes, source.levelMorph));
+        }
+
+        mesh.AddLevel(std::move(level), source.error);
+    }
+
+    return true;
+}
+
 Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
     std::shared_ptr<const ImportedMesh> prepared, std::shared_ptr<const CookedMeshResidencyEvidence> cooked,
     Renderer* deferredUploads)
@@ -1915,8 +1999,16 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
     {
         // S0.8B: an ordinary mesh's copies are deferred to the Renderer when it has room; the buffers, views and tracked
         // states are created exactly as by the synchronous upload.
-        const size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
-            geometry.vertexColors.size() * sizeof(std::uint32_t);
+        size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
+            geometry.vertexColors.size() * sizeof(std::uint32_t) + geometry.levelMorph.size() * sizeof(MeshLevelMorph) +
+            (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
+
+        for(const ImportedMeshLevel& level : geometry.coarserLevels)
+        {
+            bytes += level.vertices.size() * m_vertexLayout.GetStride() + level.indices.size() * sizeof(unsigned int) +
+                level.vertexColors.size() * sizeof(std::uint32_t) + level.levelMorph.size() * sizeof(MeshLevelMorph) +
+                (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
+        }
 
         const auto initialize = [&]()
         {
@@ -1924,12 +2016,14 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
                     geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
                     geometry.indices.data(), geometry.indices.size(), silhouetteEdges) &&
                 (geometry.vertexColors.empty() || asset->mesh.InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
-                    geometry.vertexColors.data(), geometry.vertexColors.size()));
+                    geometry.vertexColors.data(), geometry.vertexColors.size())) &&
+                CreateMeshLevels(geometry, asset->mesh);
         };
 
         if(deferredUploads && deferredUploads->CanQueueGeometryUploads(bytes))
         {
             DeferredBufferUploadBatch batch;
+            batch.stagingCapacity = MeshArena::Enabled() ? bytes + 4096 : 0;
             m_uploader->SetDeferredBufferBatch(&batch);
             const bool initialized = initialize();
             m_uploader->SetDeferredBufferBatch(nullptr);

@@ -77,8 +77,14 @@ class BottomLevelAccelerationStructure
         ID3D12GraphicsCommandList4* commandList,
         const RayTracingBottomLevelDescription& description);
 
+    // Mega Geometry (RayClusters.h). False, with nothing recorded, where it does not apply: build from triangles.
+    bool InitializeClusterBuild(
+        ID3D12Device5* device,
+        ID3D12GraphicsCommandList4* commandList,
+        const RayTracingBottomLevelDescription& description);
+
     std::shared_ptr<const BLASMemoryAllocation> m_result;
-    ID3D12Resource* m_scratchResource = nullptr;
+    std::shared_ptr<const BLASMemoryAllocation> m_scratch;
     float m_boundingRadius = 0.0f;
     bool m_awaitingCompaction = false;
 
@@ -87,7 +93,7 @@ class BottomLevelAccelerationStructure
         BLASRetirementBatchIdentity identity{};
 
         std::shared_ptr<const BLASMemoryAllocation> result;
-        ID3D12Resource* scratch = nullptr;
+        std::shared_ptr<const BLASMemoryAllocation> scratch;
     };
 
     std::uint64_t m_retirementLifetime = 0;

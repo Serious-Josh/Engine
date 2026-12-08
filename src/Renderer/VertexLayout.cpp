@@ -11,6 +11,7 @@ void VertexLayout::Add(
     switch (type)
     {
     case VertexAttributeType::Float:
+    case VertexAttributeType::UInt:
         m_stride = offset + sizeof(float);
         break;
     case VertexAttributeType::Float2:
@@ -47,6 +48,8 @@ DXGI_FORMAT VertexLayout::GetDXGIFormat(VertexAttributeType type)
         return DXGI_FORMAT_R32G32B32_FLOAT;
     case VertexAttributeType::Float4:
         return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case VertexAttributeType::UInt:
+        return DXGI_FORMAT_R32_UINT;
     }
 
     return DXGI_FORMAT_UNKNOWN;

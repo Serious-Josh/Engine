@@ -41,6 +41,9 @@ class GeometryCulling
     static constexpr std::uint32_t MaximumBuckets = 64;
     static constexpr std::uint32_t MaximumHiZLevels = 16;
     static constexpr std::uint32_t FlagAlwaysVisible = 1u;
+    static constexpr std::uint32_t FlagMesh = 2u;
+    // The mesh pipelines' root CBV (TriangleMesh.hlsl b4).
+    static constexpr std::uint32_t MeshCullRootParameter = 3;
 
     // Root arguments must come in increasing root parameter order (constants 0 before the CBV 2); the CBV address is two
     // 32-bit halves so the struct has no padding.
@@ -61,7 +64,9 @@ class GeometryCulling
         // DepthCommand: the selection mask pipelines, root CBV 1 for the object.
         Depth,
         // The same with the masked pipelines' two material constants (root parameter 2) before the draw.
-        DepthMasked
+        DepthMasked,
+        // MeshCommand: the G-buffer's mesh shader pipelines.
+        Mesh
     };
 
     // The draw's arguments follow the object constants (Depth) or the material constants (DepthMasked).
@@ -71,6 +76,16 @@ class GeometryCulling
         D3D12_INDEX_BUFFER_VIEW indexBuffer{};
         std::uint32_t objectConstants[2] = {};
         std::uint32_t arguments[16] = {};
+    };
+
+    struct MeshCommand
+    {
+        std::uint32_t rootConstants[MaterialRootConstants] = {};
+        // Set for the second pass.
+        std::uint32_t drawnInFirstPass = 0;
+        std::uint32_t objectConstants[2] = {};
+        D3D12_DISPATCH_MESH_ARGUMENTS draw{};
+        std::uint32_t padding[9] = {};
     };
 
     struct Candidate
@@ -90,6 +105,7 @@ class GeometryCulling
     static constexpr std::uint32_t CandidateStride = 160;
     static_assert(sizeof(Command) == CommandStride, "GeometryCulling.hlsl CommandDwords");
     static_assert(sizeof(DepthCommand) == CommandStride, "a DepthCommand fills a candidate's Command");
+    static_assert(sizeof(MeshCommand) == CommandStride && offsetof(MeshCommand, drawnInFirstPass) == 44, "GeometryCulling.hlsl MeshDrawnOffset");
     static_assert(sizeof(Candidate) == CandidateStride, "GeometryCulling.hlsl CandidateStride");
     static_assert(offsetof(Candidate, slot) == 104 && offsetof(Candidate, boundsMin) == 120 &&
         offsetof(Candidate, boundsMax) == 136, "GeometryCulling.hlsl offsets");
@@ -184,6 +200,21 @@ class GeometryCulling
         std::uint32_t buckets[MaximumBuckets][4] = {};
     };
 
+    // TriangleMesh.hlsl ClusterCullConstants.
+    struct MeshCullConstants
+    {
+        Matrix4 viewProjection;
+        Matrix4 previousViewProjection;
+        std::uint32_t hizIndex = 0;
+        std::uint32_t previousHizIndex = 0;
+        std::uint32_t hizLevelCount = 0;
+        std::uint32_t secondPass = 0;
+        std::uint32_t hizSize[2] = {};
+        std::uint32_t previousHizValid = 0;
+        std::uint32_t padding = 0;
+        std::uint32_t hizLevels[MaximumHiZLevels][4] = {};
+    };
+
     struct SignatureEntry
     {
         CommandLayout layout = CommandLayout::Geometry;
@@ -210,6 +241,11 @@ class GeometryCulling
     Buffer m_flags;
     Buffer m_history;
     Buffer m_hiz;
+    // Last frame's pyramid, for mesh shader draws.
+    Buffer m_previousHiz;
+    Matrix4 m_previousHizViewProjection;
+    std::uint64_t m_previousHizSerial = 0;
+    bool m_previousHizValid = false;
     std::uint32_t m_candidateCapacity = 0;
     std::uint32_t m_slotCapacity = 0;
     std::uint32_t m_hizWidth = 0;

@@ -484,7 +484,7 @@ bool MaterialPreviewRenderer::InitializePipelines(
         return false;
     }
 
-    const VertexLayout layout = CreateVertexLayout();
+    const VertexLayout layout = CreatePackedVertexLayout();
     PipelineDescription geometry{};
     geometry.vertexShader = geometryVS;
     geometry.pixelShader = geometryPS;
@@ -1789,15 +1789,15 @@ bool MaterialPreviewRenderer::DescribeGeometry(const Mesh& mesh, const Matrix4& 
     auto* indices = mesh.GetIndexBufferResource();
 
     if(!mesh.IsIndexed() || !vertices || !indices || vertexCount == 0 || indexCount == 0 ||
-        mesh.GetVertexStride() != sizeof(Vertex) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT ||
-        vertexCount > UINT_MAX / sizeof(Vertex) || indexCount > UINT_MAX / sizeof(uint32_t) ||
+        mesh.GetVertexStride() != sizeof(PackedVertex) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT ||
+        vertexCount > UINT_MAX / sizeof(PackedVertex) || indexCount > UINT_MAX / sizeof(uint32_t) ||
         mesh.GetVertexBufferAddress() == 0 || mesh.GetIndexBufferAddress() == 0)
     {
         error = "Preview requires populated indexed geometry using the Engine Vertex layout and 32-bit indices.";
         return false;
     }
 
-    const auto expected = CreateVertexLayout();
+    const auto expected = CreatePackedVertexLayout();
     const auto& attributes = mesh.GetVertexLayout().GetAttributes();
     const auto& expectedAttributes = expected.GetAttributes();
 
@@ -1822,7 +1822,7 @@ bool MaterialPreviewRenderer::DescribeGeometry(const Mesh& mesh, const Matrix4& 
 
     if(vertices->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
         indices->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        vertices->GetDesc().Width < vertexCount * sizeof(Vertex) ||
+        vertices->GetDesc().Width < vertexCount * sizeof(PackedVertex) ||
         indices->GetDesc().Width < indexCount * sizeof(uint32_t) ||
         !ValidateMeshMetadata(mesh.GetMetadata(), indexCount, error))
     {
@@ -1862,7 +1862,8 @@ bool MaterialPreviewRenderer::DescribeGeometry(const Mesh& mesh, const Matrix4& 
     }
 
     PreviewGeometry candidate;
-    candidate.vertices = {mesh.GetVertexBufferAddress(), static_cast<UINT>(vertexCount * sizeof(Vertex)), sizeof(Vertex)};
+    candidate.vertices = {mesh.GetVertexBufferAddress(), static_cast<UINT>(vertexCount * sizeof(PackedVertex)),
+        sizeof(PackedVertex)};
     candidate.indices = {mesh.GetIndexBufferAddress(), static_cast<UINT>(indexCount * sizeof(uint32_t)), DXGI_FORMAT_R32_UINT};
     candidate.indexCount = static_cast<unsigned int>(indexCount);
 
@@ -2339,7 +2340,7 @@ void MaterialPreviewRenderer::PrepareMeshGPUJob(std::uint64_t ticket)
     }
 
     const auto& geometry = prepared->geometry;
-    const size_t vertexBytes = geometry.vertices.size() * sizeof(Vertex);
+    const size_t vertexBytes = geometry.vertices.size() * sizeof(PackedVertex);
     const size_t indexBytes = geometry.indices.size() * sizeof(std::uint32_t);
     const MeshBounds bounds{geometry.boundsMin, geometry.boundsMax, true};
 
@@ -2371,6 +2372,10 @@ void MaterialPreviewRenderer::PrepareMeshGPUJob(std::uint64_t ticket)
     {
         job.error = "Prepared mesh geometry became unavailable before upload.";
         job.stale = true;
+    }
+    else
+    {
+        job.packedVertices = PackVertices(job.geometry.vertices);
     }
 
     const auto description = job.color.GetResource()->GetDesc();
@@ -2419,7 +2424,7 @@ bool MaterialPreviewRenderer::RecordMeshJob(const RecordingContext& context)
             continue;
         }
 
-        const size_t vertexBytes = job.geometry.vertices.size() * sizeof(Vertex);
+        const size_t vertexBytes = job.packedVertices.size() * sizeof(PackedVertex);
         const size_t indexBytes = job.geometry.indices.size() * sizeof(std::uint32_t);
         const size_t end = (std::min)(vertexBytes + indexBytes, job.copiedBytes + kMeshUploadBytes);
         const size_t bytes = end - job.copiedBytes;
@@ -2450,7 +2455,7 @@ bool MaterialPreviewRenderer::RecordMeshJob(const RecordingContext& context)
 
         if(vertexCopy)
         {
-            std::memcpy(mapped, reinterpret_cast<const std::byte*>(job.geometry.vertices.data()) + vertexStart,
+            std::memcpy(mapped, reinterpret_cast<const std::byte*>(job.packedVertices.data()) + vertexStart,
                 vertexCopy);
         }
 
@@ -2494,7 +2499,7 @@ bool MaterialPreviewRenderer::RecordMeshJob(const RecordingContext& context)
         context.commandList->ResourceBarrier(2, barriers);
 
         PreviewGeometry geometry;
-        geometry.vertices = {job.vertices->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), sizeof(Vertex)};
+        geometry.vertices = {job.vertices->GetGPUVirtualAddress(), static_cast<UINT>(vertexBytes), sizeof(PackedVertex)};
         geometry.indices = {job.indices->GetGPUVirtualAddress(), static_cast<UINT>(indexBytes), DXGI_FORMAT_R32_UINT};
         geometry.ranges = job.geometry.metadata.submeshes;
         geometry.bounds = {job.geometry.boundsMin, job.geometry.boundsMax, true};
@@ -2540,6 +2545,7 @@ void MaterialPreviewRenderer::PollMeshGPUFences(std::uint64_t completedFence)
             job.vertices.Reset();
             job.indices.Reset();
             job.geometry = {};
+            job.packedVertices = {};
             job.cachedPixels = {};
         }
 

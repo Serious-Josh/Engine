@@ -9,6 +9,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,8 +32,9 @@ namespace
     }
 
     // Acceleration-structure memory must be a buffer that allows unordered access and stays in
-    // RAYTRACING_ACCELERATION_STRUCTURE state.
-    HRESULT CreateResultBuffer(ID3D12Device* device, std::uint64_t bytes, ComPtr<ID3D12Resource>& resource)
+    // RAYTRACING_ACCELERATION_STRUCTURE state (the default settings).
+    HRESULT CreatePoolBuffer(ID3D12Device* device, const BLASMemoryPool::Settings& settings, std::uint64_t bytes,
+        ComPtr<ID3D12Resource>& resource)
     {
         D3D12_HEAP_PROPERTIES heapProperties{};
         heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -46,21 +48,20 @@ namespace
         description.Format = DXGI_FORMAT_UNKNOWN;
         description.SampleDesc.Count = 1;
         description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        description.Flags = settings.flags;
 
         // Engine-owned memory (TextureMemoryAllocator.h), activated by the first BLAS built in it; committed otherwise. A block
         // the pool releases returns its range to that allocator.
         ID3D12Resource* placed = nullptr;
 
-        if(SUCCEEDED(TextureMemoryAllocator::CreateBuffer(device, description,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, &placed)))
+        if(SUCCEEDED(TextureMemoryAllocator::CreateBuffer(device, description, settings.state, &placed)))
         {
             resource.Attach(placed);
             return S_OK;
         }
 
         return device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &description,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, nullptr, IID_PPV_ARGS(&resource));
+            settings.state, nullptr, IID_PPV_ARGS(&resource));
     }
 } // namespace
 
@@ -84,6 +85,10 @@ struct BLASMemoryAllocation::Block
 
 struct BLASMemoryAllocation::PoolState
 {
+    explicit PoolState(const BLASMemoryPool::Settings& poolSettings) : settings(poolSettings)
+    {
+    }
+
     // A freed range that is not reusable yet. Collect stamps it with the last submitted fence the first time it sees
     // it; the range is reusable once that fence has completed.
     struct PendingRange
@@ -96,6 +101,7 @@ struct BLASMemoryAllocation::PoolState
         std::uint64_t reusableAfterFence = 0;
     };
 
+    const BLASMemoryPool::Settings settings;
     mutable std::mutex mutex;
     std::vector<std::unique_ptr<Block>> blocks;
     std::vector<PendingRange> pendingRanges;
@@ -133,17 +139,18 @@ BLASMemoryAllocation::Block* BLASMemoryAllocation::PoolState::CreateBlock(ID3D12
     bool dedicated, std::string& error)
 {
     auto block = std::make_unique<Block>();
-    const HRESULT result = CreateResultBuffer(device, capacity, block->resource);
+    const HRESULT result = CreatePoolBuffer(device, settings, capacity, block->resource);
 
     if(FAILED(result))
     {
-        error = "Failed to allocate a BLAS memory pool block of " + FormatMebibytes(capacity) + ". HRESULT: " +
+        error = "Failed to allocate a " + std::string(settings.name) + " block of " + FormatMebibytes(capacity) + ". HRESULT: " +
             std::to_string(result);
         return nullptr;
     }
 
-    block->resource->SetName(dedicated ? L"BLAS memory pool dedicated block" : L"BLAS memory pool block");
-    MemoryRegistry::TrackResource(block->resource.Get(), MemoryCategory::AccelerationStructures);
+    const std::string_view poolName = settings.name;
+    block->resource->SetName((std::wstring(poolName.begin(), poolName.end()) + (dedicated ? L" dedicated block" : L" block")).c_str());
+    MemoryRegistry::TrackResource(block->resource.Get(), settings.category);
 
     block->address = block->resource->GetGPUVirtualAddress();
     block->capacity = capacity;
@@ -193,7 +200,7 @@ std::uint32_t BLASMemoryAllocation::PoolState::ReleaseUnretainedBlocks(std::uint
             return false;
         }
 
-        const bool retained = !shutDown && !block->dedicated && retainedEmptyBlocks < BLASMemoryPool::RetainedEmptyBlocks;
+        const bool retained = !shutDown && !block->dedicated && retainedEmptyBlocks < settings.retainedEmptyBlocks;
 
         if(retained)
         {
@@ -222,7 +229,7 @@ std::string BLASMemoryAllocation::PoolState::Describe() const
 
     return std::to_string(blocks.size()) + " blocks (" + std::to_string(dedicatedBlocks) + " dedicated), " +
         FormatMebibytes(reservedBytes) + " reserved, " + FormatMebibytes(requestedBytes) + " in use by " +
-        std::to_string(liveAllocations) + " BLAS results; one committed resource per result would reserve " +
+        std::to_string(liveAllocations) + " ranges; one committed resource per range would reserve " +
         FormatMebibytes(committedEquivalentBytes) + (compactedResults == 0 ? std::string() :
             "; compacted " + std::to_string(compactedResults) + " BLAS results, " + FormatMebibytes(compactedSourceBytes) +
             " -> " + FormatMebibytes(compactedBytes));
@@ -231,7 +238,7 @@ std::string BLASMemoryAllocation::PoolState::Describe() const
 std::string BLASMemoryAllocation::PoolState::DescribePeaks() const
 {
     return "peaks " + FormatMebibytes(peakReservedBytes) + " reserved, " + FormatMebibytes(peakRequestedBytes) +
-        " in use by " + std::to_string(peakLiveAllocations) + " BLAS results; one committed resource per result " +
+        " in use by " + std::to_string(peakLiveAllocations) + " ranges; one committed resource per range " +
         "would have peaked at " + FormatMebibytes(peakCommittedEquivalentBytes);
 }
 
@@ -267,11 +274,35 @@ BLASMemoryAllocation::~BLASMemoryAllocation()
 }
 
 BLASMemoryPool::BLASMemoryPool()
-    : m_state(std::make_shared<BLASMemoryAllocation::PoolState>())
+    : BLASMemoryPool(Settings{})
+{
+}
+
+BLASMemoryPool::BLASMemoryPool(const Settings& settings)
+    : m_state(std::make_shared<BLASMemoryAllocation::PoolState>(settings))
 {
 }
 
 BLASMemoryPool::~BLASMemoryPool() = default;
+
+std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::AllocateCommitted(ID3D12Device* device,
+    const Settings& settings, std::uint64_t bytes, std::string& error)
+{
+    std::shared_ptr<BLASMemoryAllocation> allocation(new BLASMemoryAllocation());
+    const HRESULT result = CreatePoolBuffer(device, settings, bytes, allocation->m_resource);
+
+    if(FAILED(result))
+    {
+        error = "Failed to allocate " + std::to_string(bytes) + " bytes. HRESULT: " + std::to_string(result);
+        return nullptr;
+    }
+
+    MemoryRegistry::TrackResource(allocation->m_resource.Get(), settings.category);
+    allocation->m_address = allocation->m_resource->GetGPUVirtualAddress();
+    allocation->m_size = bytes;
+    allocation->m_requestedBytes = bytes;
+    return allocation;
+}
 
 std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryPool* pool, ID3D12Device* device,
     std::uint64_t resultBytes, std::string& error)
@@ -282,25 +313,13 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
         return nullptr;
     }
 
-    std::shared_ptr<BLASMemoryAllocation> allocation(new BLASMemoryAllocation());
-    allocation->m_requestedBytes = resultBytes;
-
-    // Without a pool: one committed buffer per result.
     if(!pool)
     {
-        const HRESULT result = CreateResultBuffer(device, resultBytes, allocation->m_resource);
-
-        if(FAILED(result))
-        {
-            error = "Failed to allocate BLAS result resource. HRESULT: " + std::to_string(result);
-            return nullptr;
-        }
-
-        MemoryRegistry::TrackResource(allocation->m_resource.Get(), MemoryCategory::AccelerationStructures);
-        allocation->m_address = allocation->m_resource->GetGPUVirtualAddress();
-        allocation->m_size = resultBytes;
-        return allocation;
+        return AllocateCommitted(device, Settings{}, resultBytes, error);
     }
+
+    std::shared_ptr<BLASMemoryAllocation> allocation(new BLASMemoryAllocation());
+    allocation->m_requestedBytes = resultBytes;
 
     auto& state = *pool->m_state;
     const std::lock_guard lock(state.mutex);
@@ -311,7 +330,7 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
     std::uint64_t chosenRangeSize = 0;
     bool createdBlock = false;
 
-    if(size > DedicatedThresholdBytes)
+    if(size > state.settings.blockBytes / 2)
     {
         chosenBlock = state.CreateBlock(device, AlignUp(size, CommittedResourceGranularity), true, error);
         createdBlock = true;
@@ -342,7 +361,7 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
 
         if(!chosenBlock)
         {
-            chosenBlock = state.CreateBlock(device, BlockBytes, false, error);
+            chosenBlock = state.CreateBlock(device, state.settings.blockBytes, false, error);
             createdBlock = true;
         }
     }
@@ -384,7 +403,7 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
 
     if(createdBlock)
     {
-        Log::Info("BLAS memory pool: created a " + std::string(chosenBlock->dedicated ? "dedicated " : "") + "block of " +
+        Log::Info(std::string(state.settings.name) + ": created a " + std::string(chosenBlock->dedicated ? "dedicated " : "") + "block of " +
             FormatMebibytes(chosenBlock->capacity) + "; " + state.Describe() + ".");
     }
 
@@ -434,7 +453,7 @@ void BLASMemoryPool::Collect(std::uint64_t submissionLifetime, std::uint64_t las
 
     if(releasedBlocks > 0)
     {
-        Log::Info("BLAS memory pool: released " + std::to_string(releasedBlocks) + " blocks (" +
+        Log::Info(std::string(state.settings.name) + ": released " + std::to_string(releasedBlocks) + " blocks (" +
             FormatMebibytes(releasedBytes) + "); " + state.Describe() + ".");
     }
 }
@@ -444,7 +463,7 @@ void BLASMemoryPool::Shutdown()
     // A later Initialize of the owner starts again from an empty pool. The old state lives on only as long as a
     // leaked allocation still references it, and it releases that allocation's block when the reference drops.
     const std::shared_ptr<BLASMemoryAllocation::PoolState> previous = std::exchange(m_state,
-        std::make_shared<BLASMemoryAllocation::PoolState>());
+        std::make_shared<BLASMemoryAllocation::PoolState>(m_state->settings));
     auto& state = *previous;
     const std::lock_guard lock(state.mutex);
 
@@ -453,7 +472,7 @@ void BLASMemoryPool::Shutdown()
         return;
     }
 
-    Log::Info("BLAS memory pool at shutdown: " + state.Describe() + "; " + state.DescribePeaks() + ".");
+    Log::Info(std::string(state.settings.name) + " at shutdown: " + state.Describe() + "; " + state.DescribePeaks() + ".");
     state.shutDown = true;
 
     for(const auto& range : state.pendingRanges)
@@ -469,7 +488,7 @@ void BLASMemoryPool::Shutdown()
 
     if(!state.blocks.empty())
     {
-        Log::Warning("BLAS memory pool: " + std::to_string(state.liveAllocations) + " BLAS results in " +
+        Log::Warning(std::string(state.settings.name) + ": " + std::to_string(state.liveAllocations) + " ranges in " +
             std::to_string(state.blocks.size()) + " blocks are still referenced at shutdown; their blocks are released "
             "with the last reference.");
     }

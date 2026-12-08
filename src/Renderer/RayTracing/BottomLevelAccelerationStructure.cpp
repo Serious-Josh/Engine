@@ -4,9 +4,11 @@
 #include "Debug/MemoryRegistry.h"
 #include "Debug/StreamingTelemetry.h"
 #include "BLASGeometryDescription.h"
+#include "RayClusters.h"
 #include "Core/Log.h"
 
 #include "Renderer/Mesh.h"
+#include "Renderer/MeshArena.h"
 
 #if defined(ENGINE_HAS_NVAPI)
 #include <dxgi1_4.h>
@@ -14,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <utility>
@@ -113,6 +116,13 @@ namespace
                (mesh.GetVertexCapacity() == 0 || counts.vertexCount <= mesh.GetVertexCapacity()) &&
                (mesh.GetIndexCapacity() == 0 || counts.indexCount <= mesh.GetIndexCapacity());
     }
+
+    std::shared_ptr<const BLASMemoryAllocation> AllocateScratch(ID3D12Device5* device, std::uint64_t bytes, std::string& error)
+    {
+        static const BLASMemoryPool::Settings settings{"BLAS scratch", 0, 0, D3D12_RESOURCE_STATE_COMMON};
+        auto scratch = MeshArena::AllocateScratch(device, bytes);
+        return scratch ? scratch : BLASMemoryPool::AllocateCommitted(device, settings, bytes, error);
+    }
 } // namespace
 
 bool BottomLevelAccelerationStructure::Initialize(
@@ -149,6 +159,12 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 {
     // S0.0 diagnostics: CPU time to allocate and record one BLAS build (not GPU build time).
     const StreamingTelemetry::Scope buildTiming(StreamingTelemetry::Metric::BlasRecordNs, StreamingTelemetry::Metric::BlasBuilds);
+
+    if (InitializeClusterBuild(device, commandList, description))
+    {
+        return true;
+    }
+
     std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geometryDescriptions;
     geometryDescriptions.reserve(description.geometries.size());
 
@@ -291,53 +307,26 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
         return false;
     }
 
-    // Requested sizes: a committed scratch buffer (64 KiB granularity) and a result, which is a 256-byte-aligned range
+    // Requested sizes: the scratch, a range of the scratch pool (MeshArena.h), and a result, which is a 256-byte-aligned range
     // of a BLAS memory pool block, or a committed buffer of its own without a pool.
     StreamingTelemetry::Add(StreamingTelemetry::Metric::BlasAllocations, 2);
     StreamingTelemetry::Add(StreamingTelemetry::Metric::BlasResultBytes, prebuildInfo.ResultDataMaxSizeInBytes);
     StreamingTelemetry::Add(StreamingTelemetry::Metric::BlasScratchBytes, prebuildInfo.ScratchDataSizeInBytes);
 
-    D3D12_HEAP_PROPERTIES heapProperties{};
-    heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-    D3D12_RESOURCE_DESC resourceDescription{};
-
-    resourceDescription.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    resourceDescription.Height = 1;
-    resourceDescription.DepthOrArraySize = 1;
-    resourceDescription.MipLevels = 1;
-
-    resourceDescription.Format = DXGI_FORMAT_UNKNOWN;
-    resourceDescription.SampleDesc.Count = 1;
-    resourceDescription.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    resourceDescription.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-    resourceDescription.Width = prebuildInfo.ScratchDataSizeInBytes;
-
     // Scratch and pool blocks in Engine-owned memory (TextureMemoryAllocator.h), activated below before the build;
     // committed otherwise.
     const TextureMemoryAllocator::ActivatedBufferScope placement;
-    HRESULT result = TextureMemoryAllocator::CreateBuffer(device, resourceDescription, D3D12_RESOURCE_STATE_COMMON,
-        &m_scratchResource);
+    std::string allocationError;
+    m_scratch = AllocateScratch(device, prebuildInfo.ScratchDataSizeInBytes, allocationError);
 
-    if (FAILED(result))
+    if (!m_scratch)
     {
-        m_scratchResource = nullptr;
-        result = device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDescription,
-                                                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&m_scratchResource));
-    }
-
-    if (FAILED(result))
-    {
-        Log::Error("Failed to allocate BLAS scratch resource. HRESULT: " + std::to_string(result));
+        Log::Error("BLAS scratch: " + allocationError);
         Shutdown();
 
         return false;
     }
 
-    MemoryRegistry::TrackResource(m_scratchResource, MemoryCategory::AccelerationStructures);
-
-    std::string allocationError;
     m_result = BLASMemoryPool::Allocate(description.memoryPool, device, prebuildInfo.ResultDataMaxSizeInBytes,
                                         allocationError);
 
@@ -350,13 +339,13 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 
     // A reused range needs only the aliasing barrier: the build writes the scratch and the result in full. A pool block is
     // activated by its first BLAS (later calls do nothing).
-    TextureMemoryAllocator::RecordActivation(commandList, m_scratchResource, D3D12_RESOURCE_STATE_COMMON);
+    TextureMemoryAllocator::RecordActivation(commandList, m_scratch->GetResource(), D3D12_RESOURCE_STATE_COMMON);
     TextureMemoryAllocator::RecordActivation(commandList, m_result->GetResource(),
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDescription{};
     buildDescription.Inputs = buildInputs;
-    buildDescription.ScratchAccelerationStructureData = m_scratchResource->GetGPUVirtualAddress();
+    buildDescription.ScratchAccelerationStructureData = m_scratch->GetGPUAddress();
 
     buildDescription.DestAccelerationStructureData = m_result->GetGPUAddress();
 
@@ -396,6 +385,206 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     return true;
 }
 
+bool BottomLevelAccelerationStructure::InitializeClusterBuild(
+    ID3D12Device5* device,
+    ID3D12GraphicsCommandList4* commandList,
+    const RayTracingBottomLevelDescription& description)
+{
+    if (!RayClusters::Enabled() || description.geometries.size() != 1)
+    {
+        return false;
+    }
+
+    const RayTracingGeometryDescription& geometry = description.geometries.front();
+    const RayClusters* const source = geometry.mesh && !geometry.countOverride ? geometry.mesh->GetRayClusters() : nullptr;
+
+    if (!source || source->clusters.empty() || source->corners.size() != geometry.mesh->GetIndexCount())
+    {
+        return false;
+    }
+
+#if defined(ENGINE_HAS_NVAPI)
+    using ClusterArguments = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_TRIANGLE_CLUSTER_ARGS;
+    using BottomLevelArguments = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_CLUSTER_ARGS;
+    using Operation = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_DESC;
+    using Requirements = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO;
+
+    const auto clusterCount = static_cast<NvU32>(source->clusters.size());
+    const RayTracingOpacityMicromapAttachment* const micromaps = geometry.opacityMicromaps;
+    const auto flags = static_cast<NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAGS>(
+        NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_FAST_TRACE |
+        (micromaps ? NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_ALLOW_OMM : 0));
+
+    // First the clusters, wherever the driver puts them, then the BLAS of them at the start of the result.
+    Operation clusters{};
+    clusters.inputs.maxArgCount = clusterCount;
+    clusters.inputs.flags = flags;
+    clusters.inputs.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+    clusters.inputs.mode = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+    auto& triangles = clusters.inputs.trianglesDesc;
+    triangles.vertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    triangles.maxUniqueGeometryCountPerArg = 1;
+    triangles.maxTotalTriangleCount = static_cast<NvU32>(source->corners.size() / 3);
+    triangles.maxTotalVertexCount = static_cast<NvU32>(source->positions.size() / 3);
+
+    for (const RayClusters::Cluster& cluster : source->clusters)
+    {
+        triangles.maxGeometryIndexValue = (std::max<NvU32>)(triangles.maxGeometryIndexValue, cluster.firstTriangle);
+        triangles.maxTriangleCountPerArg = (std::max<NvU32>)(triangles.maxTriangleCountPerArg, cluster.triangleCount);
+        triangles.maxVertexCountPerArg = (std::max<NvU32>)(triangles.maxVertexCountPerArg, cluster.vertexCount);
+    }
+
+    Operation bottomLevel{};
+    bottomLevel.inputs.maxArgCount = 1;
+    bottomLevel.inputs.flags = flags;
+    bottomLevel.inputs.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+    bottomLevel.inputs.mode = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+    bottomLevel.inputs.clasDesc = {clusterCount, clusterCount};
+
+    const auto query = [&](const Operation& operation, Requirements& requirements)
+    {
+        NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS parameters{};
+        parameters.version = NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS_VER;
+        parameters.pInput = &operation.inputs;
+        parameters.pInfo = &requirements;
+        return NvAPI_D3D12_GetRaytracingMultiIndirectClusterOperationRequirementsInfo(device, &parameters) == NVAPI_OK &&
+            requirements.resultDataMaxSizeInBytes != 0;
+    };
+
+    Requirements clusterNeeds{};
+    Requirements bottomLevelNeeds{};
+
+    if (!query(clusters, clusterNeeds) || !query(bottomLevel, bottomLevelNeeds))
+    {
+        return false;
+    }
+
+    const auto align = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+
+    // The result, the scratch and the CPU-written inputs, each in one allocation.
+    const std::uint64_t clustersInResult = align(bottomLevelNeeds.resultDataMaxSizeInBytes);
+    const std::uint64_t bottomLevelScratch = align(clusterNeeds.scratchDataSizeInBytes);
+    const std::uint64_t addressesInScratch = bottomLevelScratch + align(bottomLevelNeeds.scratchDataSizeInBytes);
+    const std::uint64_t sizesInScratch = addressesInScratch + align(clusterCount * sizeof(std::uint64_t));
+    const std::uint64_t bottomLevelSizeInScratch = sizesInScratch + align(clusterCount * sizeof(std::uint32_t));
+    const std::uint64_t bottomLevelInInputs = align(clusterCount * sizeof(ClusterArguments));
+    const std::uint64_t destinationInInputs = bottomLevelInInputs + align(sizeof(BottomLevelArguments));
+    const std::uint64_t positionsInInputs = destinationInInputs + align(sizeof(std::uint64_t));
+    const std::uint64_t cornersInInputs = positionsInInputs + align(source->positions.size() * sizeof(float));
+
+    const TextureMemoryAllocator::ActivatedBufferScope placement;
+    std::string error;
+    const auto result = BLASMemoryPool::Allocate(description.memoryPool, device,
+        clustersInResult + clusterNeeds.resultDataMaxSizeInBytes, error);
+    const auto scratch = AllocateScratch(device, bottomLevelSizeInScratch + 256, error);
+
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC inputDescription{};
+    inputDescription.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    inputDescription.Width = cornersInInputs + align(source->corners.size());
+    inputDescription.Height = 1;
+    inputDescription.DepthOrArraySize = 1;
+    inputDescription.MipLevels = 1;
+    inputDescription.SampleDesc.Count = 1;
+    inputDescription.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const auto inputs = std::make_shared<Microsoft::WRL::ComPtr<ID3D12Resource>>();
+    std::byte* mapped = nullptr;
+
+    if (!result || !scratch || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &inputDescription,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(inputs->GetAddressOf()))) ||
+        FAILED((*inputs)->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+    {
+        Log::Warning("Mega Geometry: a mesh falls back to a triangle BLAS. " + error);
+        return false;
+    }
+
+    MemoryRegistry::TrackResource(inputs->Get(), MemoryCategory::UploadReadback);
+    const D3D12_GPU_VIRTUAL_ADDRESS inputAddress = (*inputs)->GetGPUVirtualAddress();
+    std::vector<ClusterArguments> arguments(clusterCount);
+
+    for (std::size_t index = 0; index < arguments.size(); ++index)
+    {
+        const RayClusters::Cluster& cluster = source->clusters[index];
+        ClusterArguments& argument = arguments[index];
+        argument.clusterId = static_cast<NvU32>(index);
+        argument.triangleCount = cluster.triangleCount;
+        argument.vertexCount = cluster.vertexCount;
+        argument.indexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_8BIT;
+        argument.baseGeometryIndexAndFlags = cluster.firstTriangle | (geometry.opaque ?
+            static_cast<NvU32>(NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE) : 0u);
+        argument.vertexBufferStride = 3 * sizeof(float);
+        argument.vertexBuffer = inputAddress + positionsInInputs + cluster.firstVertex * 3ull * sizeof(float);
+        argument.indexBuffer = inputAddress + cornersInInputs + cluster.firstTriangle * 3ull;
+
+        if (micromaps)
+        {
+            argument.opacityMicromapIndexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_32BIT;
+            argument.opacityMicromapArray = micromaps->arrayAddress;
+            argument.opacityMicromapIndexBuffer = micromaps->indexBufferAddress + cluster.firstTriangle * 4ull;
+        }
+    }
+
+    const BottomLevelArguments bottomLevelArguments{clusterCount, 0, scratch->GetGPUAddress() + addressesInScratch};
+    const D3D12_GPU_VIRTUAL_ADDRESS destination = result->GetGPUAddress();
+    std::memcpy(mapped, arguments.data(), arguments.size() * sizeof(ClusterArguments));
+    std::memcpy(mapped + bottomLevelInInputs, &bottomLevelArguments, sizeof(bottomLevelArguments));
+    std::memcpy(mapped + destinationInInputs, &destination, sizeof(destination));
+    std::memcpy(mapped + positionsInInputs, source->positions.data(), source->positions.size() * sizeof(float));
+    std::memcpy(mapped + cornersInInputs, source->corners.data(), source->corners.size());
+    (*inputs)->Unmap(0, nullptr);
+
+    TextureMemoryAllocator::RecordActivation(commandList, scratch->GetResource(), D3D12_RESOURCE_STATE_COMMON);
+    TextureMemoryAllocator::RecordActivation(commandList, result->GetResource(),
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+
+    clusters.batchResultData = result->GetGPUAddress() + clustersInResult;
+    clusters.batchScratchData = scratch->GetGPUAddress();
+    clusters.destinationAddressArray = {scratch->GetGPUAddress() + addressesInScratch, sizeof(std::uint64_t)};
+    clusters.resultSizeArray = {scratch->GetGPUAddress() + sizesInScratch, sizeof(std::uint32_t)};
+    clusters.indirectArgArray = {inputAddress, sizeof(ClusterArguments)};
+
+    bottomLevel.batchScratchData = scratch->GetGPUAddress() + bottomLevelScratch;
+    bottomLevel.destinationAddressArray = {inputAddress + destinationInInputs, sizeof(std::uint64_t)};
+    bottomLevel.resultSizeArray = {scratch->GetGPUAddress() + bottomLevelSizeInScratch, sizeof(std::uint32_t)};
+    bottomLevel.indirectArgArray = {inputAddress + bottomLevelInInputs, sizeof(BottomLevelArguments)};
+
+    const auto record = [&](const Operation& operation)
+    {
+        NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS parameters{};
+        parameters.version = NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS_VER;
+        parameters.pDesc = &operation;
+
+        if (NvAPI_D3D12_RaytracingExecuteMultiIndirectClusterOperation(commandList, &parameters) != NVAPI_OK)
+        {
+            return false;
+        }
+
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        commandList->ResourceBarrier(1, &barrier);
+        return true;
+    };
+
+    const bool recorded = record(clusters) && record(bottomLevel);
+    MeshArena::ReleaseAfterRecording(scratch);
+    MeshArena::ReleaseAfterRecording(inputs);
+
+    if (!recorded)
+    {
+        MeshArena::ReleaseAfterRecording(result);
+        Log::Warning("Mega Geometry: NVAPI refused a mesh, which falls back to a triangle BLAS.");
+        return false;
+    }
+
+    m_result = result;
+    m_awaitingCompaction = false;
+    return true;
+#else
+    return false;
+#endif
+}
+
 std::shared_ptr<const BLASMemoryAllocation> BottomLevelAccelerationStructure::RecordCompactedCopy(ID3D12Device5* device,
     ID3D12GraphicsCommandList4* commandList, BLASMemoryPool* pool, D3D12_GPU_VIRTUAL_ADDRESS source,
     std::uint64_t compactedBytes)
@@ -432,11 +621,7 @@ std::shared_ptr<const BLASMemoryAllocation> BottomLevelAccelerationStructure::Ad
     std::shared_ptr<const BLASMemoryAllocation> compacted)
 {
     // The build finished before its size was read back, so its scratch is idle.
-    if (m_scratchResource)
-    {
-        m_scratchResource->Release();
-        m_scratchResource = nullptr;
-    }
+    m_scratch.reset();
 
     m_awaitingCompaction = false;
     std::swap(m_result, compacted);
@@ -473,15 +658,14 @@ bool BottomLevelAccelerationStructure::Rebuild(
     }
 
     std::swap(m_result, replacement.m_result);
-    std::swap(m_scratchResource, replacement.m_scratchResource);
+    std::swap(m_scratch, replacement.m_scratch);
     m_awaitingCompaction = replacement.m_awaitingCompaction;
 
     // Retain the previous BLAS resources until the renderer
     // establishes that the GPU has finished using them.
 
     m_retiredBatches.push_back({{m_retirementLifetime, batchID}, std::move(replacement.m_result),
-        replacement.m_scratchResource});
-    replacement.m_scratchResource = nullptr;
+        std::move(replacement.m_scratch)});
 
     replacement.Shutdown();
 
@@ -492,15 +676,7 @@ void BottomLevelAccelerationStructure::ReleaseRetiredResources()
 {
     StreamingTelemetry::Add(StreamingTelemetry::Metric::BlasRetirementReleases, m_retiredBatches.size());
 
-    // Clearing the batches drops their result references.
-    for (const RetiredBatch& batch : m_retiredBatches)
-    {
-        if (batch.scratch)
-        {
-            batch.scratch->Release();
-        }
-    }
-
+    // Clearing the batches drops their result and scratch references.
     m_retiredBatches.clear();
 }
 
@@ -529,13 +705,6 @@ bool BottomLevelAccelerationStructure::ReleaseRetirementBatch(
     }
 
     // Validation proves exactly one batch; never select an arbitrary batch.
-    const RetiredBatch& batch = m_retiredBatches.front();
-
-    if (batch.scratch)
-    {
-        batch.scratch->Release();
-    }
-
     m_retiredBatches.clear();
     return true;
 }
@@ -546,13 +715,7 @@ void BottomLevelAccelerationStructure::Shutdown()
     m_retirementLifetime = 0;
     m_awaitingCompaction = false;
 
-    if (m_scratchResource)
-    {
-        m_scratchResource->Release();
-
-        m_scratchResource = nullptr;
-    }
-
+    m_scratch.reset();
     m_result.reset();
 }
 

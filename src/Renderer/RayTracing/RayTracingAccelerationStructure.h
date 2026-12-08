@@ -97,6 +97,11 @@ struct RayTracingInstanceDescription
     // registry's shared BLAS while set. Null: the registry entry (bottomLevelIndex).
     const BottomLevelAccelerationStructure* opacityMicromapBottomLevel = nullptr;
 
+    // Levels of detail: the coarser level the rasterizer draws and its BLAS (RayTracingSceneResources' level cache), which
+    // then replaces the registry's. Null: level 0.
+    const Mesh* levelMesh = nullptr;
+    const BottomLevelAccelerationStructure* levelBottomLevel = nullptr;
+
     bool IsPlaceholder() const noexcept
     {
         return bottomLevelIndex == PlaceholderBottomLevel;

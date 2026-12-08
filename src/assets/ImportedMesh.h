@@ -1,15 +1,56 @@
 #pragma once
 
+#include "Renderer/MeshClusters.h"
+#include "Renderer/RayTracing/RayClusters.h"
 #include "Renderer/Vertex.h"
 #include "Math/Vector3.h"
 #include "assets/MeshMetadata.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <vector>
 
+// How a vertex moves while its level turns into the next coarser one: towards `centre` (scale 0: a leaf that the next level
+// lacks) or away from it (above 1: a leaf that grows in its place).
+struct MeshLevelMorph
+{
+    float centre[3]{};
+    float scale = 1.0f;
+
+    bool operator==(const MeshLevelMorph&) const = default;
+};
+
+// A coarser level of detail of an ImportedMesh. Its submeshes index the mesh's own material slots; a submesh that has no
+// triangles left at this level is absent.
+struct ImportedMeshLevel
+{
+    std::vector<Vertex> vertices;
+    std::vector<std::uint32_t> indices;
+
+    // Like ImportedMesh::vertexColors.
+    std::vector<std::uint32_t> vertexColors;
+    // Like ImportedMesh::levelMorph.
+    std::vector<MeshLevelMorph> levelMorph;
+    std::vector<MeshSubmesh> submeshes;
+
+    Vector3 boundsMin{};
+    Vector3 boundsMax{};
+
+    // The largest distance, in mesh units, between this level's surface and level 0's.
+    float error = 0.0f;
+
+    // Like ImportedMesh::silhouetteEdges and clusters.
+    std::optional<std::vector<std::uint32_t>> silhouetteEdges;
+    std::optional<MeshClusters> clusters;
+
+    // Mega Geometry, only while it is on.
+    std::shared_ptr<const RayClusters> rayClusters;
+};
+
 struct ImportedMesh
 {
+    // Level 0, the full-detail geometry. Everything but rendering (physics, AIR, audio, picking) uses only this level.
     std::vector<Vertex> vertices;
 
     std::vector<uint32_t> indices;
@@ -18,12 +59,24 @@ struct ImportedMesh
     // mesh without colours (every vertex reads as white).
     std::vector<std::uint32_t> vertexColors;
 
+    // Foliage: one per vertex, or empty for a level that turns into the next one at once.
+    std::vector<MeshLevelMorph> levelMorph;
+
     MeshMetadata metadata;
 
     Vector3 boundsMin{};
     Vector3 boundsMax{};
 
+    // Levels 1 and up, from finer to coarser, for rendering only.
+    std::vector<ImportedMeshLevel> coarserLevels;
+
     // Mesh::CalculateSilhouetteEdges of this geometry, computed by the preparation job so the main-thread upload skips it
     // (mesh loading P2). Unset: the upload computes it.
     std::optional<std::vector<std::uint32_t>> silhouetteEdges;
+
+    // BuildMeshClusters of this geometry, computed like silhouetteEdges. Unset: the upload computes it.
+    std::optional<MeshClusters> clusters;
+
+    // Mega Geometry, only while it is on.
+    std::shared_ptr<const RayClusters> rayClusters;
 };

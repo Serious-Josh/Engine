@@ -53,6 +53,11 @@ struct SceneObjectInspectorView
     // Derived presentation snapshot only; absent for demos without authored references.
     std::optional<SceneMeshResidency> meshResidency;
     bool materialSlotMetadataAvailable = false;
+
+    // Triangles of each level of detail, full detail first; empty without a mesh.
+    std::vector<std::size_t> levelTriangles;
+    // The level drawn in the last frame.
+    std::size_t drawnLevel = 0;
 };
 
 class InspectorPanel

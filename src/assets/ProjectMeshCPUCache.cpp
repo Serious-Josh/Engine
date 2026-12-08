@@ -37,6 +37,31 @@ size_t ProjectMeshCPUCache::GeometryBytes(const ImportedMesh& geometry)
     bytes += geometry.vertices.capacity() * sizeof(Vertex);
     bytes += geometry.indices.capacity() * sizeof(std::uint32_t);
     bytes += geometry.vertexColors.capacity() * sizeof(std::uint32_t);
+    bytes += geometry.levelMorph.capacity() * sizeof(MeshLevelMorph);
+
+    bytes += geometry.coarserLevels.capacity() * sizeof(ImportedMeshLevel);
+
+    for(const auto& level : geometry.coarserLevels)
+    {
+        bytes += level.vertices.capacity() * sizeof(Vertex);
+        bytes += level.indices.capacity() * sizeof(std::uint32_t);
+        bytes += level.vertexColors.capacity() * sizeof(std::uint32_t);
+        bytes += level.levelMorph.capacity() * sizeof(MeshLevelMorph);
+        bytes += level.submeshes.capacity() * sizeof(MeshSubmesh);
+    }
+
+    const auto addClusters = [&](const std::optional<MeshClusters>& clusters, const auto& rayClusters)
+    {
+        bytes += rayClusters ? rayClusters->Bytes() : 0;
+        bytes += clusters ? clusters->words.capacity() * sizeof(std::uint32_t) +
+            clusters->ranges.capacity() * sizeof(MeshClusters::Range) : 0;
+    };
+    addClusters(geometry.clusters, geometry.rayClusters);
+
+    for(const auto& level : geometry.coarserLevels)
+    {
+        addClusters(level.clusters, level.rayClusters);
+    }
 
     if(geometry.silhouetteEdges)
     {

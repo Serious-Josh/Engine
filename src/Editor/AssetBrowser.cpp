@@ -10,6 +10,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "assets/ProjectTextureImportService.h"
+#include "assets/ModelImporter.h"
 #include "assets/ProjectMeshImportService.h"
 #include "assets/SupportedAssetImportFormats.h"
 #include "assets/TextureImportSettings.h"
@@ -1992,6 +1993,22 @@ void AssetBrowser::ImportFileDrop(
             continue;
         }
 
+        // A coarser level of another dropped mesh: that mesh's import brings it along.
+        const bool isLevelFile = std::any_of(files.begin(), files.end(), [&](const std::filesystem::path& other)
+        {
+            const auto levels = ModelImporter::LevelFiles(other);
+            return std::any_of(levels.begin(), levels.end(), [&](const std::filesystem::path& level)
+            {
+                return _wcsicmp(level.c_str(), source.c_str()) == 0;
+            });
+        });
+
+        if(isLevelFile)
+        {
+            ++successes;
+            continue;
+        }
+
         std::filesystem::path imported;
         std::string error;
         const bool isMesh = *category == AssetType::Mesh;
@@ -2178,6 +2195,24 @@ void AssetBrowser::DrawMeshImportUnits()
         if(ImGui::Combo("Source colours are", &vertexColorSpace, "sRGB\0Linear\0"))
         {
             m_unitsDraft.vertexColorSpace = static_cast<MeshVertexColorSpace>(vertexColorSpace);
+        }
+    }
+
+    int levels = static_cast<int>(m_unitsDraft.levels);
+
+    if(ImGui::Combo("Levels of detail", &levels, "Auto\0Standard\0Foliage\0Off\0"))
+    {
+        m_unitsDraft.levels = static_cast<MeshLevelMode>(levels);
+    }
+
+    if(m_unitsDraft.levels != MeshLevelMode::Off)
+    {
+        ImGui::SliderFloat("LOD bias", &m_unitsDraft.levelBias, -MeshImportUnits::MaximumLevelBias,
+            MeshImportUnits::MaximumLevelBias, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("+1 switches this mesh to coarser levels at half the distance, -1 at twice the distance.");
         }
     }
 

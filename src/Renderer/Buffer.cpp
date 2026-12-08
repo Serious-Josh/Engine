@@ -1,13 +1,15 @@
 #include "Buffer.h"
 #include "Debug/MemoryRegistry.h"
 #include "DescriptorHeap.h"
+#include "MeshArena.h"
 #include "ResourceUploader.h"
 #include "TextureMemoryAllocator.h"
 
 #include <cstdint>
+#include <utility>
 
 Buffer::Buffer(Buffer&& other) noexcept
-    : m_resource(other.m_resource), m_descriptorHeap(other.m_descriptorHeap),
+    : m_resource(other.m_resource), m_meshRange(std::move(other.m_meshRange)), m_descriptorHeap(other.m_descriptorHeap),
       m_descriptorIndex(other.m_descriptorIndex), m_uavDescriptorIndex(other.m_uavDescriptorIndex)
 {
     m_resourceState.TakeFrom(other.m_resourceState, D3D12_RESOURCE_STATE_COMMON);
@@ -24,6 +26,7 @@ Buffer& Buffer::operator=(Buffer&& other) noexcept
         Shutdown();
 
         m_resource = other.m_resource;
+        m_meshRange = std::move(other.m_meshRange);
         m_descriptorHeap = other.m_descriptorHeap;
         m_descriptorIndex = other.m_descriptorIndex;
         m_uavDescriptorIndex = other.m_uavDescriptorIndex;
@@ -45,11 +48,32 @@ bool Buffer::Initialize(
     ResourceUploader& uploader,
     const void* data,
     size_t size,
-    D3D12_RESOURCE_STATES finalState)
+    D3D12_RESOURCE_STATES finalState,
+    bool meshData)
 {
     if (!device || !data || size == 0)
     {
         return false;
+    }
+
+    if (meshData)
+    {
+        m_meshRange = MeshArena::AllocateMeshData(device, size);
+    }
+
+    if (m_meshRange)
+    {
+        m_resource = m_meshRange->GetResource();
+        m_resource->AddRef();
+
+        if (!uploader.UploadBuffer(m_resource, data, size, MeshArena::ReadState, m_meshRange->GetOffset()))
+        {
+            Shutdown();
+            return false;
+        }
+
+        m_resourceState.Reset(MeshArena::ReadState);
+        return true;
     }
 
     D3D12_HEAP_PROPERTIES heapProperties{};
@@ -296,6 +320,7 @@ bool Buffer::CommitReplacement(
     prepared.m_resource = nullptr;
 
     previous->Release();
+    m_meshRange = std::move(prepared.m_meshRange);
 
     return true;
 }
@@ -388,6 +413,7 @@ bool Buffer::ReplaceData(
     m_resource = replacement;
     m_resourceState.Reset(finalState);
     previous->Release();
+    m_meshRange.reset();
 
     return true;
 }
@@ -409,16 +435,14 @@ bool Buffer::CreateRawSRV(
         return false;
     }
 
-    const D3D12_RESOURCE_DESC resourceDescription = m_resource->GetDesc();
-
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDescription{};
     srvDescription.Format = DXGI_FORMAT_R32_TYPELESS;
 
     srvDescription.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srvDescription.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
 
-    srvDescription.Buffer.FirstElement = 0;
-    srvDescription.Buffer.NumElements = static_cast<UINT>(resourceDescription.Width / 4);
+    srvDescription.Buffer.FirstElement = GetOffset() / 4;
+    srvDescription.Buffer.NumElements = static_cast<UINT>(GetSize() / 4);
     srvDescription.Buffer.StructureByteStride = 0;
     srvDescription.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
 
@@ -442,8 +466,8 @@ bool Buffer::CreateStructuredSRV(
 
     const D3D12_RESOURCE_DESC description = m_resource->GetDesc();
 
-    if (description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || description.Width == 0 ||
-        description.Width % stride != 0 || description.Width / stride > UINT_MAX)
+    if (description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || GetSize() == 0 ||
+        GetSize() % stride != 0 || GetOffset() % stride != 0 || GetSize() / stride > UINT_MAX)
     {
         return false;
     }
@@ -459,8 +483,8 @@ bool Buffer::CreateStructuredSRV(
     srvDescription.Format = DXGI_FORMAT_UNKNOWN;
     srvDescription.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srvDescription.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDescription.Buffer.FirstElement = 0;
-    srvDescription.Buffer.NumElements = static_cast<UINT>(description.Width / stride);
+    srvDescription.Buffer.FirstElement = GetOffset() / stride;
+    srvDescription.Buffer.NumElements = static_cast<UINT>(GetSize() / stride);
     srvDescription.Buffer.StructureByteStride = stride;
     srvDescription.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
 
@@ -598,6 +622,7 @@ void Buffer::Shutdown()
         m_resource = nullptr;
     }
 
+    m_meshRange.reset();
     m_resourceState.Reset(D3D12_RESOURCE_STATE_COMMON);
     m_descriptorHeap = nullptr;
     m_descriptorIndex = UINT_MAX;
@@ -612,7 +637,17 @@ D3D12_GPU_VIRTUAL_ADDRESS Buffer::GetGPUAddress() const
         return 0;
     }
 
-    return m_resource->GetGPUVirtualAddress();
+    return m_resource->GetGPUVirtualAddress() + GetOffset();
+}
+
+std::uint64_t Buffer::GetOffset() const
+{
+    return m_meshRange ? m_meshRange->GetOffset() : 0;
+}
+
+std::uint64_t Buffer::GetSize() const
+{
+    return m_meshRange ? m_meshRange->GetRequestedBytes() : m_resource->GetDesc().Width;
 }
 
 ID3D12Resource* Buffer::GetResource() const

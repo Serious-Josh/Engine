@@ -42,6 +42,64 @@ static const float3x3 AgXOutsetMatrix = float3x3(
     -0.141329763498438, -0.110606643096603,  1.251936406595041
 );
 
+// Triangles seen per pixel, over the 8 x 8 render pixels around it: black for no surface, then blue, green, yellow and red as
+// it doubles from 1/16 up to 1/2, and white at 1 (every pixel its own triangle).
+float3 TriangleDensityColor(uint2 pixel)
+{
+    static const uint TileSize = 8;
+    Texture2D<uint2> identityTexture = ResourceDescriptorHeap[toneMapConstants.psrIdentityIndex];
+    Texture2D<float4> outputTexture = ResourceDescriptorHeap[toneMapConstants.sceneColorIndex];
+    uint2 renderSize, outputSize;
+    identityTexture.GetDimensions(renderSize.x, renderSize.y);
+    outputTexture.GetDimensions(outputSize.x, outputSize.y);
+    const uint2 tile = min(pixel * renderSize / max(outputSize, 1u), renderSize - 1u) / TileSize * TileSize;
+
+    uint2 identities[TileSize * TileSize];
+    uint surfacePixels = 0;
+    uint triangles = 0;
+
+    for(uint index = 0; index < TileSize * TileSize; ++index)
+    {
+        const uint2 source = tile + uint2(index % TileSize, index / TileSize);
+
+        if(any(source >= renderSize))
+        {
+            continue;
+        }
+
+        uint2 identity = identityTexture.Load(int3(source, 0));
+
+        // No instance: the sky, or a surface without a ray tracing instance.
+        if(identity.x == 0u || identity.x == 0xFFFFFFFFu)
+        {
+            continue;
+        }
+
+        identity.x &= 0x7FFFFFFFu;
+        bool seen = false;
+
+        for(uint other = 0; other < surfacePixels && !seen; ++other)
+        {
+            seen = all(identities[other] == identity);
+        }
+
+        triangles += seen ? 0u : 1u;
+        identities[surfacePixels] = identity;
+        ++surfacePixels;
+    }
+
+    if(surfacePixels == 0u)
+    {
+        return 0.0f;
+    }
+
+    static const float3 Colors[5] = {float3(0.0f, 0.1f, 0.6f), float3(0.0f, 0.7f, 0.1f), float3(1.0f, 0.9f, 0.0f),
+        float3(1.0f, 0.1f, 0.0f), float3(1.0f, 1.0f, 1.0f)};
+    const float position = clamp(log2(float(triangles) / float(surfacePixels)) + 4.0f, 0.0f, 4.0f);
+    const uint lower = min(uint(position), 3u);
+    return lerp(Colors[lower], Colors[lower + 1u], position - float(lower));
+}
+
 float3 AgXContrastApprox(float3 x)
 {
     float3 x2 = x * x;
@@ -300,6 +358,12 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
 float4 PSMain(VSOutput input) : SV_TARGET
 {
     uint2 pixel = uint2(input.position.xy);
+
+    if(toneMapConstants.debugView == 37u)
+    {
+        return float4(TriangleDensityColor(pixel), 1.0f);
+    }
+
     if(toneMapConstants.debugView >= 34u && toneMapConstants.debugView <= 36u)
     {
         Texture2D<float4> surfaceTexture = ResourceDescriptorHeap[toneMapConstants.psrSurfaceIndex];

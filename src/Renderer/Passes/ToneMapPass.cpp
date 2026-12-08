@@ -149,12 +149,12 @@ void ToneMapPass::Execute(
         debugView == ToneMapDebugView::HDRIDirectIntegralMip4 || debugView == ToneMapDebugView::HDRIDirectIntegralMip6 ||
         debugView == ToneMapDebugView::ShadingNormalViewHorizon ||
         debugView == ToneMapDebugView::PathTraceDenoiserScalar;
-    const bool psrDebug = debugView == ToneMapDebugView::PsrReplacementMask ||
+    const bool gBufferDebug = debugView == ToneMapDebugView::TriangleDensity || debugView == ToneMapDebugView::PsrReplacementMask ||
         debugView == ToneMapDebugView::PsrReflectedNormal || debugView == ToneMapDebugView::PsrReflectedAlbedo;
-    constants.debugView = (psrDebug ? psrGBuffer != nullptr : (debugTexture || debugRenderTarget || lightingDebug)) ?
+    constants.debugView = (gBufferDebug ? psrGBuffer != nullptr : (debugTexture || debugRenderTarget || lightingDebug)) ?
         static_cast<unsigned int>(debugView) : 0;
 
-    if (psrDebug && psrGBuffer)
+    if (gBufferDebug && psrGBuffer)
     {
         constants.psrSurfaceIndex = psrGBuffer->GetSurface().GetSRVIndex();
         constants.psrMaterialIndex = psrGBuffer->GetMaterial().GetSRVIndex();

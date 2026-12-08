@@ -62,7 +62,7 @@ struct RenderingConfiguration
     bool forwardDiffuseRay = true;
     bool forwardRefraction = true;
     bool forwardStableCache = true;
-    bool forwardSmoothedRefraction = false;
+    bool forwardSmoothedRefraction = true;
     bool forwardSmoothedDiffuse = true;
     bool forwardMirrorCacheLighting = false;
     bool forwardMirrorCacheBounce = false;
@@ -72,6 +72,13 @@ struct RenderingConfiguration
     bool forwardMirrorAllTileLights = false;
     // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride).
     std::uint32_t maskedDistantCutoutOverride = 0;
+    // RendererOptions::meshLevels, meshLevelBias, heavyFoliageLevelBias, foliageTriangleSize, meshLevelColors and triangleDensity.
+    bool meshLevels = true;
+    float meshLevelBias = 0.0f;
+    float heavyFoliageLevelBias = 0.0f;
+    int foliageTriangleSize = 0;
+    bool meshLevelColors = false;
+    bool triangleDensity = false;
 
     // R1.3: the volumetric fog's quality preset and resolution basis, in every lighting mode (RenderingSettings::volumetrics).
     AirMistQuality volumetricQuality = AirMistQuality::Medium;
@@ -95,7 +102,7 @@ struct RenderingDiagnostics
     bool forwardDiffuseRay = true;
     bool forwardRefraction = true;
     bool forwardStableCache = true;
-    bool forwardSmoothedRefraction = false;
+    bool forwardSmoothedRefraction = true;
     bool forwardSmoothedDiffuse = true;
     bool forwardMirrorCacheLighting = false;
     bool forwardMirrorCacheBounce = false;
@@ -105,6 +112,12 @@ struct RenderingDiagnostics
     bool forwardMirrorAllTileLights = false;
     // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride).
     std::uint32_t maskedDistantCutoutOverride = 0;
+    // Debug panel "Levels of detail", "Conifer needles", "Triangle size", "Colour levels of detail" and "Triangle density".
+    bool meshLevels = true;
+    float heavyFoliageLevelBias = 0.0f;
+    int foliageTriangleSize = 0;
+    bool meshLevelColors = false;
+    bool triangleDensity = false;
 
     // Reference quality requested by the Debug panel, whose quality sliders both path-traced modes share
     // until PS.2C. Absent: Reference's fixed internal quality.

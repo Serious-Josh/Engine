@@ -39,6 +39,8 @@ class GraphicsDevice
     // M5 (opacity micromaps): NVAPI reports OMM support and every pipeline created after Initialize honours OMMs
     // (NVAPI ENABLE_OMM_SUPPORT, set once for the device). False without NVAPI, on other vendors, or when NVAPI refused.
     bool SupportsOpacityMicromaps() const;
+    // Mega Geometry (RayClusters.h), where requested and supported. Before any pipeline that traces rays is created.
+    void EnableRayClusters();
 
     private:
     void EnableOpacityMicromaps();

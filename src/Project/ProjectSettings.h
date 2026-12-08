@@ -269,6 +269,20 @@ struct FrameGenerationRenderingSettings
     bool operator==(const FrameGenerationRenderingSettings&) const = default;
 };
 
+// Serialized as rendering.levelsOfDetail; an older file keeps 0.
+struct LevelOfDetailRenderingSettings
+{
+    static constexpr float MaximumBias = 4.0f;
+
+    // Each step up draws every mesh's coarser levels at half the distance; each step down at twice.
+    float bias = 0.0f;
+
+    // RTX Mega Geometry (RayClusters.h), from the next launch. An older file keeps it off.
+    bool megaGeometry = false;
+
+    bool operator==(const LevelOfDetailRenderingSettings&) const = default;
+};
+
 struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
@@ -283,6 +297,7 @@ struct RenderingSettings
     FrameGenerationRenderingSettings frameGeneration;
     // Physical sky S4: mode-independent, read at renderer start.
     SkyRenderingSettings sky;
+    LevelOfDetailRenderingSettings levelsOfDetail;
 
     bool operator==(const RenderingSettings&) const = default;
 };

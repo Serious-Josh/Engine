@@ -31,7 +31,18 @@ namespace CookedMesh
         // without colours has neither the flag nor the section.
         inline constexpr std::uint32_t HasVertexColors = 1;
         inline constexpr std::uint32_t VertexColorBytes = 4;
-        inline constexpr std::uint32_t SupportedFlags = HasVertexColors;
+        // HasLevels: coarser levels of detail follow everything above (a mesh with only level 0 has neither the flag nor the
+        // sections, so its bytes are as before levels existed). Header::LevelCount levels: a table of LevelBytes records,
+        // then per level its submeshes, vertices, indices and colours. See the Level offsets.
+        inline constexpr std::uint32_t HasLevels = 2;
+        inline constexpr std::uint32_t MaximumCoarserLevels = 7;
+        inline constexpr std::uint32_t LevelBytes = 64;
+        // First index, index count, material slot, reserved. The name is the material slot's.
+        inline constexpr std::uint32_t LevelSubmeshBytes = 16;
+        // HasLevelMorph: one MeshLevelMorph (four floats) per vertex follows the vertex colours.
+        inline constexpr std::uint32_t HasLevelMorph = 4;
+        inline constexpr std::uint32_t LevelMorphBytes = 16;
+        inline constexpr std::uint32_t SupportedFlags = HasVertexColors | HasLevels | HasLevelMorph;
 
         // Flattened static triangles, baked transforms/winding, normalized normals,
         // UV0 with scene FlipV policy already applied, generated tangent xyz/sign.
@@ -46,7 +57,15 @@ namespace CookedMesh
             inline constexpr size_t VertexCount = 32, IndexCount = 36, SubmeshCount = 40, MaterialSlotCount = 44;
             inline constexpr size_t IndexBytes = 48, CookCompatibility = 52, BoundsMin = 56, BoundsMax = 68;
             inline constexpr size_t Submeshes = 80, MaterialSlots = 88, Strings = 96, Vertices = 104;
-            inline constexpr size_t Indices = 112, StringBytes = 120, Reserved = 124;
+            // LevelCount: coarser levels (0 without HasLevels).
+            inline constexpr size_t Indices = 112, StringBytes = 120, LevelCount = 124;
+        }
+
+        // Offsets in a level record. Flags: HasVertexColors, HasLevelMorph. Reserved is zero.
+        namespace Level
+        {
+            inline constexpr size_t VertexCount = 0, IndexCount = 4, SubmeshCount = 8, Flags = 12, Error = 16;
+            inline constexpr size_t BoundsMin = 20, BoundsMax = 32, Reserved = 44, ReservedBytes = 20;
         }
     }
 

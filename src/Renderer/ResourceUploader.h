@@ -18,7 +18,9 @@ struct TextureSubresourceData
 struct DeferredBufferUpload
 {
     ID3D12Resource* destination = nullptr;
+    size_t destinationOffset = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+    size_t stagingOffset = 0;
     size_t size = 0;
     D3D12_RESOURCE_STATES finalState = D3D12_RESOURCE_STATE_COMMON;
 };
@@ -27,6 +29,11 @@ struct DeferredBufferUploadBatch
 {
     std::vector<DeferredBufferUpload> uploads;
     size_t bytes = 0;
+
+    // Set stagingCapacity to the expected total and the uploads share one staging buffer; what does not fit gets its own.
+    size_t stagingCapacity = 0;
+    size_t stagingUsed = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> staging;
 };
 
 class ResourceUploader
@@ -49,7 +56,8 @@ class ResourceUploader
         ID3D12Resource* destination,
         const void* data,
         size_t dataSize,
-        D3D12_RESOURCE_STATES finalState);
+        D3D12_RESOURCE_STATES finalState,
+        size_t destinationOffset = 0);
     bool UploadTexture(
         ID3D12Resource* destination,
         const void* data,

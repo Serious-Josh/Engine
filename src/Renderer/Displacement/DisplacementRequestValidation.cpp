@@ -1,5 +1,7 @@
 #include "Renderer/Displacement/DisplacementRequestValidation.h"
 
+#include "Renderer/Vertex.h"
+
 #include "Core/Log.h"
 #include "Renderer/DisplacementGPUIndexLayout.h"
 #include "Renderer/Mesh.h"
@@ -27,7 +29,7 @@ bool RendererDisplacement::BuildDisplacementRequestLayout(
     // Bound the side before squaring; also enforce the 32-bit vertex-view limit.
     const std::uint64_t side = gridResolution + 1ull;
 
-    if (gridResolution == 0 || gridResolution >= UINT_MAX || side > (UINT_MAX / 48u) / side)
+    if (gridResolution == 0 || gridResolution >= UINT_MAX || side > (UINT_MAX / sizeof(PackedVertex)) / side)
     {
         Log::Error("Invalid GPU displacement vertex count.");
         return false;
@@ -44,7 +46,7 @@ bool RendererDisplacement::BuildDisplacementRequestLayout(
         return false;
     }
 
-    if (indexCount % 3 != 0 || indexCount > UINT_MAX / sizeof(unsigned int) || mesh.GetVertexStride() != 48 ||
+    if (indexCount % 3 != 0 || indexCount > UINT_MAX / sizeof(unsigned int) || mesh.GetVertexStride() != sizeof(PackedVertex) ||
 
         mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT)
     {
@@ -60,7 +62,7 @@ bool RendererDisplacement::BuildDisplacementRequestLayout(
         return false;
     }
 
-    if (mesh.GetVertexBufferResource()->GetDesc().Width < vertexCount * 48u ||
+    if (mesh.GetVertexBufferResource()->GetDesc().Width < vertexCount * sizeof(PackedVertex) ||
 
         mesh.GetIndexBufferResource()->GetDesc().Width < indexCount * sizeof(unsigned int))
     {

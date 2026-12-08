@@ -17,6 +17,7 @@
 #include "Renderer/Shader/ShaderLibrary.h"
 
 #include <cstring>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -107,7 +108,7 @@ bool RayTracingSceneResources::Initialize(
         bottomLevelDescription.geometries.push_back(geometryDescription);
         bottomLevelDescription.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
         bottomLevelDescription.memoryPool = m_blasMemoryPool;
-        bottomLevelDescription.allowCompaction = mesh->IsThreadCell();
+        bottomLevelDescription.allowCompaction = true;
 
         auto bottomLevel = std::make_unique<BottomLevelAccelerationStructure>();
 
@@ -336,12 +337,121 @@ bool RayTracingSceneResources::Update(
         changedInstanceIndices.push_back(instanceIndex);
     }
 
-    // Masked materials: instance opacity flags and (M5) opacity-micromap BLASes, when the masked set or the micromap cache
-    // changed or this membership has not applied them yet.
+    // Masked materials: each instance's opacity flags and (M5) opacity-micromap BLAS.
+    const bool micromaps = m_opacityMicromaps && m_opacityMicromaps->IsEnabled();
+
+    struct Way
+    {
+        std::size_t instanceIndex = 0;
+        std::uint8_t flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+        const BottomLevelAccelerationStructure* opacityMicromaps = nullptr;
+        std::shared_ptr<const BLASMemoryAllocation> array;
+        // F4 Cutout shadows: every slot material forward, at least one Cutout (RayTracingInstanceDescription).
+        bool shadowRaysOnly = false;
+        // Some slot material is masked or forward.
+        bool masked = false;
+    };
+
+    const auto wayOf = [&](std::size_t object, std::size_t instanceIndex)
+    {
+        Way way;
+        way.instanceIndex = instanceIndex;
+        const RayTracingInstanceDescription& instance = m_membership->instances[instanceIndex];
+
+        if (!instance.IsPlaceholder())
+        {
+            const auto& slotMaterials = m_membership->slotMaterialIndices[object];
+            bool allForward = !slotMaterials.empty();
+            bool anyCutout = false;
+
+            for (const unsigned int material : slotMaterials)
+            {
+                const std::uint8_t kind = material < m_maskedMaterials.size() ? m_maskedMaterials[material] : 0;
+
+                if (kind != 0)
+                {
+                    way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+                }
+
+                allForward = allForward && (kind == MaskedMaterialForward || kind == MaskedMaterialForwardCutout);
+                anyCutout = anyCutout || kind == MaskedMaterialForwardCutout;
+            }
+
+            way.shadowRaysOnly = allForward && anyCutout;
+
+            // M5: a ready OMM BLAS replaces the shared one (its geometry is non-opaque, so the instance needs no flag), and
+            // an instance whose masked submeshes are uniformly solid keeps the shared (opaque) BLAS without the flag.
+            way.masked = way.flags != D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+            const Mesh* const mesh = !way.masked || !micromaps ? nullptr :
+                instance.levelMesh ? instance.levelMesh : slots.GetMesh(object);
+
+            if (mesh && instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size())
+            {
+                OpacityMicromapCache::Answer answer = m_opacityMicromaps->Acquire(*mesh, instance.levelBottomLevel ?
+                    instance.levelBottomLevel : m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex], slotMaterials);
+                way.opacityMicromaps = answer.bottomLevel;
+                way.array = std::move(answer.array);
+
+                if (answer.bottomLevel || answer.opaque)
+                {
+                    way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+                }
+            }
+        }
+
+        return way;
+    };
+
+    const auto applyWay = [&](const Way& way, bool addressMoved)
+    {
+        const RayTracingInstanceDescription& instance = m_membership->instances[way.instanceIndex];
+        std::uint8_t flags = way.flags;
+        const BottomLevelAccelerationStructure* opacityMicromaps = way.opacityMicromaps;
+
+        if (opacityMicromaps && instance.levelMesh)
+        {
+            const auto level = m_levelBLAS.find(instance.levelMesh->GetLevelID());
+
+            if (level != m_levelBLAS.end() && level->second.micromapArray && level->second.micromapArray == way.array)
+            {
+                opacityMicromaps = nullptr;
+                flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+            }
+        }
+        else if (opacityMicromaps && !instance.IsPlaceholder())
+        {
+            const auto donated = m_micromapDonations.find(instance.bottomLevelIndex);
+
+            // The registry BLAS holds this very OMM BLAS's result: reference the registry BLAS (no flag).
+            if (donated != m_micromapDonations.end() && donated->second.array && donated->second.array == way.array)
+            {
+                opacityMicromaps = nullptr;
+                flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+            }
+        }
+
+        if (instance.flags != flags || instance.opacityMicromapBottomLevel != opacityMicromaps || addressMoved ||
+            instance.shadowRaysOnly != way.shadowRaysOnly)
+        {
+            RayTracingInstanceDescription& changed = m_membership->instances.Mutable(way.instanceIndex);
+            changed.flags = flags;
+            changed.shadowRaysOnly = way.shadowRaysOnly;
+            changed.opacityMicromapBottomLevel = opacityMicromaps;
+            changedInstanceIndices.push_back(way.instanceIndex);
+
+            // A moved result's old one is retired once no instance waits for its TLAS update (as for compaction).
+            if (addressMoved)
+            {
+                m_membership->pendingInstances.push_back(way.instanceIndex);
+            }
+        }
+    };
+
+    // All of them when the masked set or the micromap cache changed or this membership has not applied them yet, otherwise
+    // only those whose level of detail changed.
     if (m_membership->maskedMaterialRevision != m_maskedMaterialRevision)
     {
         const std::size_t objects = (std::min)(slots.Count(), m_membership->slotMaterialIndices.size());
-        const bool micromaps = m_opacityMicromaps && m_opacityMicromaps->IsEnabled();
 
         if (micromaps)
         {
@@ -349,15 +459,6 @@ bool RayTracingSceneResources::Update(
         }
 
         // Each instance's way, then (M6) each registry BLAS's donation: an instance first takes its OMM BLAS as in M5.
-        struct Way
-        {
-            std::size_t instanceIndex = 0;
-            std::uint8_t flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-            const BottomLevelAccelerationStructure* opacityMicromaps = nullptr;
-            std::shared_ptr<const BLASMemoryAllocation> array;
-            // F4 Cutout shadows: every slot material forward, at least one Cutout (RayTracingInstanceDescription).
-            bool shadowRaysOnly = false;
-        };
         std::vector<Way> ways;
         // Per registry BLAS: the one OMM BLAS all its instances use (null after a disagreement or an instance without one).
         struct Use
@@ -367,6 +468,26 @@ bool RayTracingSceneResources::Update(
             bool uniform = true;
         };
         std::unordered_map<std::size_t, Use> uses;
+        // The same per built coarser level, over all of the mesh's instances: any of them may take that level later.
+        struct LevelUse : Use
+        {
+            const Mesh* mesh = nullptr;
+        };
+        std::unordered_map<std::uint64_t, LevelUse> levelUses;
+
+        const auto addUse = [](Use& use, bool first, const BottomLevelAccelerationStructure* source,
+            const std::shared_ptr<const BLASMemoryAllocation>& array)
+        {
+            if (first)
+            {
+                use.source = source;
+                use.array = array;
+            }
+
+            use.uniform = use.uniform && source && source == use.source;
+        };
+
+        std::set<std::pair<const Mesh*, std::vector<unsigned int>>> warmed;
 
         for (std::size_t object = 0; object < objects; ++object)
         {
@@ -377,57 +498,50 @@ bool RayTracingSceneResources::Update(
                 continue;
             }
 
-            Way way;
-            way.instanceIndex = instanceIndex;
+            Way way = wayOf(object, instanceIndex);
             const RayTracingInstanceDescription& instance = m_membership->instances[instanceIndex];
 
-            if (!instance.IsPlaceholder())
+            const Mesh* const mesh = instance.IsPlaceholder() || !micromaps ? nullptr : slots.GetMesh(object);
+
+            if (!mesh || mesh->GetLevelCount() == 0)
+            {
+                if (!instance.IsPlaceholder())
+                {
+                    const auto [use, first] = uses.try_emplace(instance.bottomLevelIndex);
+                    addUse(use->second, first, way.opacityMicromaps, way.array);
+                }
+            }
+            // Every built level's micromaps stay wanted, whichever level an instance has now: the cache drops the others.
+            else if (instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size() &&
+                warmed.emplace(mesh, m_membership->slotMaterialIndices[object]).second)
             {
                 const auto& slotMaterials = m_membership->slotMaterialIndices[object];
-                bool allForward = !slotMaterials.empty();
-                bool anyCutout = false;
-
-                for (const unsigned int material : slotMaterials)
+                const auto acquire = [&](const Mesh& geometry, const BottomLevelAccelerationStructure* blas)
                 {
-                    const std::uint8_t kind = material < m_maskedMaterials.size() ? m_maskedMaterials[material] : 0;
+                    return way.masked ? m_opacityMicromaps->Acquire(geometry, blas, slotMaterials) : OpacityMicromapCache::Answer{};
+                };
 
-                    if (kind != 0)
-                    {
-                        way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
-                    }
-
-                    allForward = allForward && (kind == MaskedMaterialForward || kind == MaskedMaterialForwardCutout);
-                    anyCutout = anyCutout || kind == MaskedMaterialForwardCutout;
-                }
-
-                way.shadowRaysOnly = allForward && anyCutout;
-
-                // M5: a ready OMM BLAS replaces the shared one (its geometry is non-opaque, so the instance needs no flag), and
-                // an instance whose masked submeshes are uniformly solid keeps the shared (opaque) BLAS without the flag.
-                Mesh* const mesh = way.flags != D3D12_RAYTRACING_INSTANCE_FLAG_NONE && micromaps ? slots.GetMesh(object) : nullptr;
-
-                if (mesh && instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size())
-                {
-                    OpacityMicromapCache::Answer answer = m_opacityMicromaps->Acquire(*mesh,
-                        m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex], slotMaterials);
-                    way.opacityMicromaps = answer.bottomLevel;
-                    way.array = std::move(answer.array);
-
-                    if (answer.bottomLevel || answer.opaque)
-                    {
-                        way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-                    }
-                }
-
+                OpacityMicromapCache::Answer answer = acquire(*mesh, m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex]);
                 const auto [use, first] = uses.try_emplace(instance.bottomLevelIndex);
+                addUse(use->second, first, answer.bottomLevel, answer.array);
 
-                if (first)
+                for (std::size_t level = 0; level < mesh->GetLevelCount(); ++level)
                 {
-                    use->second.source = way.opacityMicromaps;
-                    use->second.array = way.array;
-                }
+                    const Mesh& geometry = mesh->GetLevel(level);
 
-                use->second.uniform = use->second.uniform && way.opacityMicromaps && way.opacityMicromaps == use->second.source;
+                    if (const auto* blas = FindLevelBLAS(geometry, false))
+                    {
+                        answer = acquire(geometry, blas);
+                        const auto [levelUse, firstLevel] = levelUses.try_emplace(geometry.GetLevelID());
+                        levelUse->second.mesh = &geometry;
+                        addUse(levelUse->second, firstLevel, answer.bottomLevel, answer.array);
+                    }
+                    else if (way.masked && m_opacityMicromaps->CanBakeToDisk())
+                    {
+                        m_opacityMicromaps->Acquire(geometry, m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex],
+                            slotMaterials, true);
+                    }
+                }
             }
 
             ways.push_back(std::move(way));
@@ -463,45 +577,43 @@ bool RayTracingSceneResources::Update(
             }
         }
 
+        std::unordered_set<const BottomLevelAccelerationStructure*> movedLevels;
+
+        for (const auto& [id, use] : levelUses)
+        {
+            LevelBLAS& level = m_levelBLAS.at(id);
+            const bool donate = MicromapDonationEnabled() && use.uniform && use.source && use.array;
+
+            if (level.micromapArray == (donate ? use.array : nullptr))
+            {
+                continue;
+            }
+
+            if (donate && level.blas->IsAwaitingCompaction())
+            {
+                continue;
+            }
+
+            if (donate && m_candidate)
+            {
+                deferred = true;
+                continue;
+            }
+
+            if (ApplyLevelDonation(commandList, *use.mesh, level, donate ? use.source : nullptr, donate ? use.array : nullptr))
+            {
+                movedLevels.insert(level.blas.get());
+            }
+        }
+
         // Registry BLASes whose meshes have no instance in this membership any more keep their donation (the next membership
         // that uses them decides); they are rebuilt or released with the registry.
 
         for (const Way& way : ways)
         {
             const RayTracingInstanceDescription& instance = m_membership->instances[way.instanceIndex];
-            std::uint8_t flags = way.flags;
-            const BottomLevelAccelerationStructure* opacityMicromaps = way.opacityMicromaps;
-
-            if (opacityMicromaps && !instance.IsPlaceholder())
-            {
-                const auto donated = m_micromapDonations.find(instance.bottomLevelIndex);
-
-                // The registry BLAS holds this very OMM BLAS's result: reference the registry BLAS (no flag).
-                if (donated != m_micromapDonations.end() && donated->second.array && donated->second.array == way.array)
-                {
-                    opacityMicromaps = nullptr;
-                    flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-                }
-            }
-
-            const bool addressMoved = !instance.IsPlaceholder() &&
-                std::find(moved.begin(), moved.end(), instance.bottomLevelIndex) != moved.end();
-
-            if (instance.flags != flags || instance.opacityMicromapBottomLevel != opacityMicromaps || addressMoved ||
-                instance.shadowRaysOnly != way.shadowRaysOnly)
-            {
-                RayTracingInstanceDescription& changed = m_membership->instances.Mutable(way.instanceIndex);
-                changed.flags = flags;
-                changed.shadowRaysOnly = way.shadowRaysOnly;
-                changed.opacityMicromapBottomLevel = opacityMicromaps;
-                changedInstanceIndices.push_back(way.instanceIndex);
-
-                // A moved result's old one is retired once no instance waits for its TLAS update (as for compaction).
-                if (addressMoved)
-                {
-                    m_membership->pendingInstances.push_back(way.instanceIndex);
-                }
-            }
+            applyWay(way, !instance.IsPlaceholder() && (movedLevels.contains(instance.levelBottomLevel) ||
+                std::find(moved.begin(), moved.end(), instance.bottomLevelIndex) != moved.end()));
         }
 
         if (micromaps)
@@ -515,6 +627,22 @@ bool RayTracingSceneResources::Update(
             m_membership->maskedMaterialRevision = m_maskedMaterialRevision;
         }
     }
+    else
+    {
+        for (const std::uint32_t slot : m_levelSwaps)
+        {
+            const std::size_t instanceIndex = slot < m_membership->renderObjectToInstance.size() ?
+                m_membership->renderObjectToInstance[slot] : InvalidInstanceIndex;
+
+            if (instanceIndex != InvalidInstanceIndex && instanceIndex < m_membership->instances.size() &&
+                slot < m_membership->slotMaterialIndices.size())
+            {
+                applyWay(wayOf(slot, instanceIndex), false);
+            }
+        }
+    }
+
+    m_levelSwaps.clear();
 
     std::sort(changedInstanceIndices.begin(), changedInstanceIndices.end());
     changedInstanceIndices.erase(std::unique(changedInstanceIndices.begin(), changedInstanceIndices.end()),
@@ -803,6 +931,62 @@ void RayTracingSceneResources::ReleaseRetiredBLASResources()
     }
 }
 
+std::shared_ptr<BottomLevelAccelerationStructure> RayTracingSceneResources::BuildOpaqueBLAS(
+    ID3D12GraphicsCommandList4* commandList, const Mesh& mesh, float boundingRadius)
+{
+    Microsoft::WRL::ComPtr<ID3D12Device5> device;
+
+    if (FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))))
+    {
+        return nullptr;
+    }
+
+    RayTracingBottomLevelDescription description{};
+    description.geometries.push_back({&mesh, true});
+    description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
+    description.memoryPool = m_blasMemoryPool;
+    description.boundingRadius = boundingRadius;
+    std::shared_ptr<BottomLevelAccelerationStructure> builder(new BottomLevelAccelerationStructure(),
+        [](BottomLevelAccelerationStructure* built)
+        {
+            built->Shutdown();
+            delete built;
+        });
+
+    if (!builder->Initialize(device.Get(), commandList, description))
+    {
+        Log::Error("Opacity micromaps: rebuilding a mesh's opaque BLAS after its micromap donation failed.");
+        return nullptr;
+    }
+
+    return builder;
+}
+
+bool RayTracingSceneResources::ApplyLevelDonation(ID3D12GraphicsCommandList4* commandList, const Mesh& mesh, LevelBLAS& level,
+    const BottomLevelAccelerationStructure* source, std::shared_ptr<const BLASMemoryAllocation> array)
+{
+    BLASCompaction::Retired retired;
+
+    if (!source)
+    {
+        retired.builder = BuildOpaqueBLAS(commandList, mesh, level.blas->GetBoundingRadius());
+    }
+
+    const BottomLevelAccelerationStructure* const built = source ? source : retired.builder.get();
+    std::shared_ptr<const BLASMemoryAllocation> result = built ? built->GetResultAllocation() : nullptr;
+
+    if (!result)
+    {
+        return false;
+    }
+
+    retired.result = level.blas->AdoptCompactedResult(std::move(result));
+    retired.micromapArray = std::exchange(level.micromapArray, std::move(array));
+    m_compaction.retired.push_back(std::move(retired));
+    RepinActiveDependency(level.blas.get());
+    return true;
+}
+
 bool RayTracingSceneResources::ApplyMicromapDonation(ID3D12GraphicsCommandList4* commandList, std::size_t bottomLevelIndex,
     const BottomLevelAccelerationStructure* source, std::shared_ptr<const BLASMemoryAllocation> array)
 {
@@ -839,31 +1023,10 @@ bool RayTracingSceneResources::ApplyMicromapDonation(ID3D12GraphicsCommandList4*
             }
         }
 
-        Microsoft::WRL::ComPtr<ID3D12Device5> device;
+        builder = mesh ? BuildOpaqueBLAS(commandList, *mesh, blas.GetBoundingRadius()) : nullptr;
 
-        if (!mesh || FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))))
+        if (!builder)
         {
-            return false;
-        }
-
-        RayTracingBottomLevelDescription description{};
-        RayTracingGeometryDescription geometry{};
-        geometry.mesh = mesh;
-        geometry.opaque = true;
-        description.geometries.push_back(geometry);
-        description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
-        description.memoryPool = m_blasMemoryPool;
-        description.boundingRadius = blas.GetBoundingRadius();
-        builder = std::shared_ptr<BottomLevelAccelerationStructure>(new BottomLevelAccelerationStructure(),
-            [](BottomLevelAccelerationStructure* built)
-            {
-                built->Shutdown();
-                delete built;
-            });
-
-        if (!builder->Initialize(device.Get(), commandList, description))
-        {
-            Log::Error("Opacity micromaps: rebuilding a mesh's opaque BLAS after its micromap donation failed.");
             return false;
         }
 
@@ -904,8 +1067,23 @@ void RayTracingSceneResources::DropMicromapDonation(std::size_t bottomLevelIndex
     }
 }
 
+void RayTracingSceneResources::RetryMicromapDonations()
+{
+    if (m_membership && m_maskedMaterialRevision != 0)
+    {
+        m_membership->maskedMaterialRevision = 0;
+    }
+}
+
 bool RayTracingSceneResources::IsCompactionEntryCurrent(const BLASCompaction::Entry& entry) const
 {
+    if (entry.level != 0)
+    {
+        const auto level = m_levelBLAS.find(entry.level);
+        return level != m_levelBLAS.end() && level->second.blas.get() == entry.blas && entry.source &&
+            entry.blas->GetGPUAddress() == entry.source->GetGPUAddress();
+    }
+
     const auto registered = m_blasRegistry.meshToBottomLevel.find(entry.mesh);
 
     return registered != m_blasRegistry.meshToBottomLevel.end() && registered->second < m_blasRegistry.bottomLevels.size() &&
@@ -985,25 +1163,41 @@ bool RayTracingSceneResources::RecordCompactionSizes(ID3D12Device5* device, ID3D
     std::vector<D3D12_GPU_VIRTUAL_ADDRESS> sources;
     std::uint64_t sourceBytes = 0;
 
-    for (const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+    // False once the batch is full.
+    const auto add = [&](const Mesh* mesh, BottomLevelAccelerationStructure* blas, std::uint64_t level)
     {
-        auto* blas = index < m_blasRegistry.bottomLevels.size() ? m_blasRegistry.bottomLevels[index].get() : nullptr;
-
         if (!blas || !blas->IsAwaitingCompaction() || !blas->GetResultAllocation())
         {
-            continue;
+            return true;
         }
 
         const std::uint64_t bytes = blas->GetResultAllocation()->GetSize();
 
         if (compaction.batch.size() >= CompactionSlots || (!compaction.batch.empty() && sourceBytes + bytes > CompactionBatchBytes))
         {
-            break;
+            return false;
         }
 
-        compaction.batch.push_back({mesh, blas, blas->GetResultAllocation(), nullptr});
+        compaction.batch.push_back({mesh, blas, blas->GetResultAllocation(), nullptr, level});
         sources.push_back(blas->GetGPUAddress());
         sourceBytes += bytes;
+        return true;
+    };
+
+    for (const auto& [mesh, index] : m_blasRegistry.meshToBottomLevel)
+    {
+        if (!add(mesh, index < m_blasRegistry.bottomLevels.size() ? m_blasRegistry.bottomLevels[index].get() : nullptr, 0))
+        {
+            break;
+        }
+    }
+
+    for (const auto& [id, level] : m_levelBLAS)
+    {
+        if (level.buildGeneration == 0 && !add(nullptr, level.blas.get(), id))
+        {
+            break;
+        }
     }
 
     if (compaction.batch.empty())
@@ -1139,12 +1333,14 @@ void RayTracingSceneResources::RecordCompactionCopies(ID3D12Device5* device, ID3
 
     compaction.batch = std::move(copies);
     compaction.stage = compaction.batch.empty() ? BLASCompaction::Stage::Idle : BLASCompaction::Stage::CopiesRecorded;
+    RetryMicromapDonations();
 }
 
 void RayTracingSceneResources::AdoptCompactionCopies()
 {
     auto& compaction = m_compaction;
     std::vector<std::size_t> indices;
+    std::unordered_set<const BottomLevelAccelerationStructure*> levels;
 
     for (auto& entry : compaction.batch)
     {
@@ -1159,13 +1355,22 @@ void RayTracingSceneResources::AdoptCompactionCopies()
         compaction.retired.push_back({entry.blas->AdoptCompactedResult(std::move(entry.compacted))});
         RepinActiveDependency(entry.blas);
         BLASMemoryPool::RecordCompaction(m_blasMemoryPool, sourceBytes, compactedBytes);
-        indices.push_back(m_blasRegistry.meshToBottomLevel.at(entry.mesh));
+
+        if (entry.level != 0)
+        {
+            levels.insert(entry.blas);
+        }
+        else
+        {
+            indices.push_back(m_blasRegistry.meshToBottomLevel.at(entry.mesh));
+        }
     }
 
     compaction.batch.clear();
     compaction.stage = BLASCompaction::Stage::Idle;
+    RetryMicromapDonations();
 
-    if (indices.empty())
+    if (indices.empty() && levels.empty())
     {
         return;
     }
@@ -1178,7 +1383,8 @@ void RayTracingSceneResources::AdoptCompactionCopies()
     {
         const auto& description = membership.instances[instance];
 
-        if (!description.IsPlaceholder() && std::binary_search(indices.begin(), indices.end(), description.bottomLevelIndex))
+        if (!description.IsPlaceholder() && (levels.contains(description.levelBottomLevel) ||
+            std::binary_search(indices.begin(), indices.end(), description.bottomLevelIndex)))
         {
             membership.pendingInstances.push_back(instance);
         }
@@ -1460,6 +1666,7 @@ void RayTracingSceneResources::Shutdown()
     m_compaction.stage = BLASCompaction::Stage::Idle;
     m_compaction.scan = false;
     m_micromapDonations.clear();
+    ShutdownLevels();
     m_blasRegistry.Shutdown();
     m_tableCopyJobs.clear();
 
@@ -1503,7 +1710,7 @@ unsigned int RayTracingSceneResources::GetInstanceDataDescriptorIndex() const
     }
 #endif
 
-    return m_membership->instanceDataBuffer.GetDescriptorIndex();
+    return m_levelRecordsActive ? m_levelRecords->GetDescriptorIndex() : m_membership->instanceDataBuffer.GetDescriptorIndex();
 }
 
 std::size_t RayTracingSceneResources::GetInstanceCount() const
@@ -2062,6 +2269,7 @@ bool RayTracingSceneResources::ConfirmMembershipSubmission(std::uint64_t generat
         }
     }
 
+    ConfirmLevels(generation);
     return true;
 }
 
@@ -2079,6 +2287,7 @@ void RayTracingSceneResources::MembershipNotSubmitted(std::uint64_t generation)
 void RayTracingSceneResources::DiscardMembershipRecording(std::uint64_t generation)
 {
     DiscardCandidateRecording(generation);
+    DiscardLevels(generation);
 
     // ECS phase 9 (9b-4): a discarded recording's table fills are recorded again by the next one.
     for (const auto& job : m_tableCopyJobs)
@@ -2300,7 +2509,7 @@ bool RayTracingSceneResources::BuildInstanceRecord(const Mesh* mesh, const Mater
     for (const VertexAttribute& attribute : mesh->GetVertexLayout().GetAttributes())
     {
         if (std::strcmp(attribute.semantic, "NORMAL") == 0 && attribute.semanticIndex == 0 &&
-            attribute.type == VertexAttributeType::Float3)
+            attribute.type == VertexAttributeType::UInt)
         {
             normalOffset = attribute.offset;
         }
@@ -2312,7 +2521,7 @@ bool RayTracingSceneResources::BuildInstanceRecord(const Mesh* mesh, const Mater
         }
 
         if (std::strcmp(attribute.semantic, "TANGENT") == 0 && attribute.semanticIndex == 0 &&
-            attribute.type == VertexAttributeType::Float4)
+            attribute.type == VertexAttributeType::UInt)
         {
             tangentOffset = attribute.offset;
         }

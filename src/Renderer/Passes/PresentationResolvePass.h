@@ -78,6 +78,45 @@ public:
         return true;
     }
 
+    // ExecuteDepth's pipeline. Editor only: PSDepth is not among the packaged shaders.
+    bool InitializeDepth(ID3D12Device* device, ShaderLibrary& shaderLibrary)
+    {
+        if(m_depthPipeline.IsInitialized())
+        {
+            return true;
+        }
+
+        ShaderDescription vertexDescription{};
+        vertexDescription.path = "PresentationResolve.hlsl";
+        vertexDescription.entryPoint = "VSMain";
+        vertexDescription.stage = ShaderStage::Vertex;
+
+        ShaderDescription pixelDescription{};
+        pixelDescription.path = "PresentationResolve.hlsl";
+        pixelDescription.entryPoint = "PSDepth";
+        pixelDescription.stage = ShaderStage::Pixel;
+
+        PipelineDescription pipelineDescription{};
+        pipelineDescription.vertexShader = shaderLibrary.Load(vertexDescription);
+        pipelineDescription.pixelShader = shaderLibrary.Load(pixelDescription);
+        pipelineDescription.renderTargets.count = 0;
+        pipelineDescription.depthEnabled = true;
+        pipelineDescription.depthFormat = DXGI_FORMAT_D32_FLOAT;
+        pipelineDescription.depthComparison = D3D12_COMPARISON_FUNC_ALWAYS;
+        pipelineDescription.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 0, 9, D3D12_SHADER_VISIBILITY_PIXEL});
+        pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 1, 3, D3D12_SHADER_VISIBILITY_PIXEL});
+
+        if(!pipelineDescription.vertexShader || !pipelineDescription.pixelShader ||
+            !m_depthPipeline.Initialize(device, pipelineDescription))
+        {
+            Log::Error("Failed to initialize the presentation resolve's depth pipeline.");
+            return false;
+        }
+
+        return true;
+    }
+
     // The caller sets the output viewport and scissor. Leaves the outputs shader-readable. jitterX/Y: the frame's camera
     // jitter (render pixels, CameraJitterStatus convention; 0 without jitter), which places each render sample.
     void Execute(ID3D12GraphicsCommandList* commandList, RenderTarget& sceneColor, DepthBuffer& sceneDepth,
@@ -120,9 +159,39 @@ public:
         outputDepth.Transition(commandList, shaderRead);
     }
 
+    // The depth alone, for the Editor overlays, after InitializeDepth. The caller sets the output viewport and scissor.
+    // history: an R32G32_FLOAT unordered-access target of the output extent, kept between frames; historyValid and
+    // allowedMisses as PresentationResolve.hlsl's OverlayHistoryConstants.
+    void ExecuteDepth(ID3D12GraphicsCommandList* commandList, DepthBuffer& sceneDepth, std::uint32_t sceneWidth,
+        std::uint32_t sceneHeight, DepthBuffer& outputDepth, std::uint32_t outputWidth, std::uint32_t outputHeight,
+        float jitterX, float jitterY, RenderTarget& history, bool historyValid, std::uint32_t allowedMisses) const
+    {
+        sceneDepth.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        outputDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        history.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // The previous frame wrote it.
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.UAV.pResource = history.GetResource();
+        commandList->ResourceBarrier(1, &barrier);
+        const D3D12_CPU_DESCRIPTOR_HANDLE depth = outputDepth.GetDSV();
+        commandList->OMSetRenderTargets(0, nullptr, FALSE, &depth);
+        m_depthPipeline.Bind(commandList);
+
+        std::uint32_t constants[9] = {0u, sceneDepth.GetSRVIndex(), 0u, sceneWidth, sceneHeight, outputWidth, outputHeight,
+            0u, 0u};
+        std::memcpy(&constants[7], &jitterX, sizeof(float));
+        std::memcpy(&constants[8], &jitterY, sizeof(float));
+        commandList->SetGraphicsRoot32BitConstants(0, 9, constants, 0);
+        const std::uint32_t historyConstants[3] = {history.GetUAVIndex(), historyValid ? 1u : 0u, allowedMisses};
+        commandList->SetGraphicsRoot32BitConstants(1, 3, historyConstants, 0);
+        commandList->DrawInstanced(3, 1, 0, 0);
+    }
+
     void Shutdown()
     {
         m_pipeline.Shutdown();
+        m_depthPipeline.Shutdown();
 #if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
         m_sharcDiagnosticPipeline.Shutdown();
 #endif
@@ -130,6 +199,7 @@ public:
 
 private:
     Pipeline m_pipeline;
+    Pipeline m_depthPipeline;
 #if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
     Pipeline m_sharcDiagnosticPipeline;
 #endif

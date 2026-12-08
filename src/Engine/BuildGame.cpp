@@ -399,6 +399,8 @@ struct BuildAssets
         std::vector<float> uvs; // two per vertex, as cooked
         std::vector<std::uint32_t> indices;
         MeshMetadata metadata;
+        // Levels of detail 1 and up (of their metadata, only the submeshes).
+        std::vector<MicromapMesh> coarserLevels;
     };
     struct MicromapMaterial
     {
@@ -1325,7 +1327,7 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         const std::string digest = SourceDigestMemo::Digest(item.path, item.pinned);
         const bool useCache = ProjectMeshDiskCache::Enabled() && !digest.empty();
         const fs::path entry = useCache ? ProjectMeshDiskCache::EntryPath(projectRoot, digest, ModelImporter::kImportRevision,
-            MeshUVOrientation::FlipV, item.units) : fs::path();
+            MeshUVOrientation::FlipV, item.units, ModelImporter::LevelFilesDigest(item.path)) : fs::path();
 
         if (useCache)
         {
@@ -1386,18 +1388,31 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
 
         if (item.micromaps && result.geometry)
         {
-            auto micromaps = std::make_shared<BuildAssets::MicromapMesh>();
-            micromaps->vertexCount = static_cast<std::uint32_t>(result.geometry->vertices.size());
-            micromaps->uvs.reserve(result.geometry->vertices.size() * 2);
-
-            for (const Vertex& vertex : result.geometry->vertices)
+            const auto copy = [](const auto& source, BuildAssets::MicromapMesh& target)
             {
-                micromaps->uvs.push_back(vertex.uv[0]);
-                micromaps->uvs.push_back(vertex.uv[1]);
+                target.vertexCount = static_cast<std::uint32_t>(source.vertices.size());
+                target.uvs.reserve(source.vertices.size() * 2);
+
+                for (const Vertex& vertex : source.vertices)
+                {
+                    target.uvs.push_back(vertex.uv[0]);
+                    target.uvs.push_back(vertex.uv[1]);
+                }
+
+                target.indices = source.indices;
+            };
+
+            auto micromaps = std::make_shared<BuildAssets::MicromapMesh>();
+            copy(*result.geometry, *micromaps);
+            micromaps->metadata = result.geometry->metadata;
+
+            for (const ImportedMeshLevel& level : result.geometry->coarserLevels)
+            {
+                BuildAssets::MicromapMesh& target = micromaps->coarserLevels.emplace_back();
+                copy(level, target);
+                target.metadata.submeshes = level.submeshes;
             }
 
-            micromaps->indices = result.geometry->indices;
-            micromaps->metadata = result.geometry->metadata;
             result.micromaps = std::move(micromaps);
         }
 
@@ -1706,7 +1721,8 @@ void CookAudioBanks(const Request& request, BuildAssets& build, const BuildProgr
 
 // M6: the cache file names the cooked scenes can look up. Every masked instance's content key is formed as the game forms
 // it (OpacityMicromapCache::CandidateFileNames: the cooked texture coordinates and indices, each slot's cooked masked
-// material, and its opacity texture's cooked mip 0), once per distinct (mesh, slot materials). `signatures` counts them.
+// material, and its opacity texture's cooked mip 0), once per distinct (mesh, slot materials) and level of detail.
+// `signatures` counts them.
 std::set<std::string> ReferencedMicromapFiles(const Request& request, const BuildAssets& build, std::vector<std::vector<std::string>>& signatures)
 {
     std::set<std::string> names;
@@ -1742,70 +1758,80 @@ std::set<std::string> ReferencedMicromapFiles(const Request& request, const Buil
             continue;
         }
 
-        std::vector<OpacityMicromapCache::KeySubmesh> submeshes;
-        std::vector<OpacityMicromapCache::KeyTexture> textures;
-        std::vector<std::string> textureIDs;
-        bool anyMasked = false;
-        bool anyNonSolid = false;
-        bool complete = true;
-
-        for(const MeshSubmesh& source : geometry.metadata.submeshes)
+        const auto add = [&](const BuildAssets::MicromapMesh& geometry)
         {
-            OpacityMicromapCache::KeySubmesh submesh;
-            submesh.firstIndex = source.firstIndex;
-            submesh.indexCount = source.indexCount;
-            const BuildAssets::MicromapMaterial* material = source.materialSlot < slots.size() ? slots[source.materialSlot] : nullptr;
+            std::vector<OpacityMicromapCache::KeySubmesh> submeshes;
+            std::vector<OpacityMicromapCache::KeyTexture> textures;
+            std::vector<std::string> textureIDs;
+            bool anyMasked = false;
+            bool anyNonSolid = false;
+            bool complete = true;
 
-            if(material)
+            for(const MeshSubmesh& source : geometry.metadata.submeshes)
             {
-                anyMasked = true;
-                const auto texture = material->texture.empty() ? build.micromapTextures.end() :
-                    build.micromapTextures.find(material->texture);
-                // A masked material whose opacity texture has no cooked mip 0 here cannot be keyed (the game keys it with the
-                // texture it publishes).
-                complete = complete && (material->texture.empty() || texture != build.micromapTextures.end()) &&
-                    (material->texture.empty() || !material->uvTransformed);
-                submesh.rule = OpacityMicromapCache::MaskedSubmeshRule(material->opacityCutoff, material->geometryOpacity,
-                    !material->texture.empty());
+                OpacityMicromapCache::KeySubmesh submesh;
+                submesh.firstIndex = source.firstIndex;
+                submesh.indexCount = source.indexCount;
+                const BuildAssets::MicromapMaterial* material = source.materialSlot < slots.size() ? slots[source.materialSlot] : nullptr;
 
-                if(submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured && texture != build.micromapTextures.end())
+                if(material)
                 {
-                    const auto existing = std::find(textureIDs.begin(), textureIDs.end(), texture->first);
-                    submesh.texture = static_cast<std::uint32_t>(existing - textureIDs.begin());
+                    anyMasked = true;
+                    const auto texture = material->texture.empty() ? build.micromapTextures.end() :
+                        build.micromapTextures.find(material->texture);
+                    // A masked material whose opacity texture has no cooked mip 0 here cannot be keyed (the game keys it with the
+                    // texture it publishes).
+                    complete = complete && (material->texture.empty() || texture != build.micromapTextures.end()) &&
+                        (material->texture.empty() || !material->uvTransformed);
+                    submesh.rule = OpacityMicromapCache::MaskedSubmeshRule(material->opacityCutoff, material->geometryOpacity,
+                        !material->texture.empty());
 
-                    if(existing == textureIDs.end())
+                    if(submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured && texture != build.micromapTextures.end())
                     {
-                        const BuildAssets::MicromapTexture& data = texture->second;
-                        textureIDs.push_back(texture->first);
-                        textures.push_back({data.format, data.width, data.height, data.mipLevels, data.mip0.data(), data.rowPitch,
-                            data.rowPitch, data.rows});
+                        const auto existing = std::find(textureIDs.begin(), textureIDs.end(), texture->first);
+                        submesh.texture = static_cast<std::uint32_t>(existing - textureIDs.begin());
+
+                        if(existing == textureIDs.end())
+                        {
+                            const BuildAssets::MicromapTexture& data = texture->second;
+                            textureIDs.push_back(texture->first);
+                            textures.push_back({data.format, data.width, data.height, data.mipLevels, data.mip0.data(), data.rowPitch,
+                                data.rowPitch, data.rows});
+                        }
                     }
+
+                    anyNonSolid = anyNonSolid || submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured ||
+                        submesh.rule.uniformIndex != -2;
                 }
 
-                anyNonSolid = anyNonSolid || submesh.rule.kind == OpacityMicromapCache::SubmeshKind::Textured ||
-                    submesh.rule.uniformIndex != -2;
+                submeshes.push_back(submesh);
             }
 
-            submeshes.push_back(submesh);
-        }
+            // Uniformly solid instances need no micromaps (the shared BLAS without FORCE_NON_OPAQUE).
+            if(!anyMasked || !anyNonSolid || !complete || geometry.indices.empty() || geometry.indices.size() % 3 != 0)
+            {
+                return;
+            }
 
-        // Uniformly solid instances need no micromaps (the shared BLAS without FORCE_NON_OPAQUE).
-        if(!anyMasked || !anyNonSolid || !complete || geometry.indices.empty() || geometry.indices.size() % 3 != 0)
+            OpacityMicromapCache::KeyInputs inputs;
+            inputs.vertexCount = geometry.vertexCount;
+            inputs.indexCount = static_cast<std::uint32_t>(geometry.indices.size());
+            inputs.uvs = reinterpret_cast<const std::uint8_t*>(geometry.uvs.data());
+            inputs.uvStride = 2 * sizeof(float);
+            inputs.indices = reinterpret_cast<const std::uint8_t*>(geometry.indices.data());
+            inputs.submeshes = submeshes;
+            inputs.textures = textures;
+            std::vector<std::string> candidates = OpacityMicromapCache::CandidateFileNames(inputs);
+            names.insert(candidates.begin(), candidates.end());
+            signatures.push_back(std::move(candidates));
+        };
+
+        add(geometry);
+
+        for(const BuildAssets::MicromapMesh& level : geometry.coarserLevels)
         {
-            continue;
+            add(level);
         }
-
-        OpacityMicromapCache::KeyInputs inputs;
-        inputs.vertexCount = geometry.vertexCount;
-        inputs.indexCount = static_cast<std::uint32_t>(geometry.indices.size());
-        inputs.uvs = reinterpret_cast<const std::uint8_t*>(geometry.uvs.data());
-        inputs.uvStride = 2 * sizeof(float);
-        inputs.indices = reinterpret_cast<const std::uint8_t*>(geometry.indices.data());
-        inputs.submeshes = submeshes;
-        inputs.textures = textures;
-        std::vector<std::string> candidates = OpacityMicromapCache::CandidateFileNames(inputs);
-        names.insert(candidates.begin(), candidates.end());
-        signatures.push_back(std::move(candidates));
     }
 
     return names;

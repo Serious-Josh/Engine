@@ -71,7 +71,7 @@ bool ForwardTransparencyPass::Initialize(ID3D12Device* device, ShaderLibrary& sh
         Log::Error("The forward pass's SHARC variant is unavailable; transparent glass's rays do not read the radiance cache.");
     }
 
-    const VertexLayout vertexLayout = CreateVertexLayout();
+    const VertexLayout vertexLayout = CreatePackedVertexLayout();
 
     for(std::size_t kind = 0; kind <= std::size(pixelShaders); ++kind)
     {

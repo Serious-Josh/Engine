@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 
+#include "Debug/MemoryRegistry.h"
+
 class BLASMemoryPool;
 
 // One bottom-level acceleration structure's result memory: a 256-byte-aligned range of a pool block, or a committed
@@ -35,6 +37,17 @@ public:
     std::uint64_t GetSize() const
     {
         return m_size;
+    }
+
+    std::uint64_t GetRequestedBytes() const
+    {
+        return m_requestedBytes;
+    }
+
+    // Where the range starts in GetResource().
+    std::uint64_t GetOffset() const
+    {
+        return m_offset;
     }
 
 private:
@@ -75,10 +88,21 @@ class BLASMemoryPool
 {
 public:
     static constexpr std::uint64_t BlockBytes = 8ull * 1024ull * 1024ull;
-    static constexpr std::uint64_t DedicatedThresholdBytes = BlockBytes / 2;
     static constexpr std::uint32_t RetainedEmptyBlocks = 8;
 
+    // The defaults are for BLAS results. MeshArena sub-allocates its buffers with the same pool.
+    struct Settings
+    {
+        const char* name = "BLAS memory pool";
+        std::uint64_t blockBytes = BlockBytes;
+        std::uint32_t retainedEmptyBlocks = RetainedEmptyBlocks;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+        D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        MemoryCategory category = MemoryCategory::AccelerationStructures;
+    };
+
     BLASMemoryPool();
+    explicit BLASMemoryPool(const Settings& settings);
     BLASMemoryPool(const BLASMemoryPool&) = delete;
     BLASMemoryPool& operator=(const BLASMemoryPool&) = delete;
     ~BLASMemoryPool();
@@ -87,6 +111,10 @@ public:
     // was the only path before the pool. Returns null if the memory cannot be created.
     static std::shared_ptr<const BLASMemoryAllocation> Allocate(BLASMemoryPool* pool, ID3D12Device* device,
         std::uint64_t resultBytes, std::string& error);
+
+    // A buffer of its own.
+    static std::shared_ptr<const BLASMemoryAllocation> AllocateCommitted(ID3D12Device* device, const Settings& settings,
+        std::uint64_t bytes, std::string& error);
 
     // Called once per frame, and after GPU drains, by the owner of the frame queue. It stamps newly freed ranges with
     // the last submitted fence, returns ranges whose fence has completed to their blocks, and releases empty blocks the

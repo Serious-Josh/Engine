@@ -28,7 +28,8 @@ namespace
     }
 
     // FNV-1a over the import inputs other than the source content.
-    std::uint64_t ImportKey(std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units)
+    std::uint64_t ImportKey(std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units,
+        std::uint64_t levelFilesDigest)
     {
         std::uint64_t hash = 1469598103934665603ull;
         const auto mix = [&hash](const void* data, std::size_t bytes)
@@ -51,6 +52,9 @@ namespace
         mix(&cookCompatibility, sizeof(cookCompatibility));
         mix(&units.vertexColors, sizeof(units.vertexColors));
         mix(&units.vertexColorSpace, sizeof(units.vertexColorSpace));
+        mix(&units.levels, sizeof(units.levels));
+        mix(&units.levelBias, sizeof(units.levelBias));
+        mix(&levelFilesDigest, sizeof(levelFilesDigest));
         return hash;
     }
 
@@ -81,11 +85,12 @@ namespace ProjectMeshDiskCache
     }
 
     std::filesystem::path EntryPath(const std::filesystem::path& projectRoot, std::string_view sourceDigestHex,
-        std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units)
+        std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units,
+        std::uint64_t levelFilesDigest)
     {
         char key[17]{};
         std::snprintf(key, sizeof(key), "%016llx",
-            static_cast<unsigned long long>(ImportKey(importerRevision, uvPolicy, units)));
+            static_cast<unsigned long long>(ImportKey(importerRevision, uvPolicy, units, levelFilesDigest)));
         return CacheDirectory(projectRoot) / (std::string(sourceDigestHex) + "-" + key + ".emesh");
     }
 

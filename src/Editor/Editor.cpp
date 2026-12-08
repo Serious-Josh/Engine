@@ -24,6 +24,7 @@
 #include "Project/ProjectPaths.h"
 
 #include "Renderer/Mesh.h"
+#include "Renderer/Renderer.h"
 
 #include "Scene/DirectionalLight.h"
 #include "Scene/Scene.h"
@@ -1556,9 +1557,18 @@ std::optional<SceneObjectInspectorView> Editor::ResolveObjectInspection(
         "Runtime material (document reference unavailable)"};
     const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
 
-    if(object.GetMesh())
+    if(const Mesh* mesh = object.GetMesh())
     {
-        for(const auto& slot : object.GetMesh()->GetMetadata().materialSlots)
+        view.levelTriangles.push_back(mesh->GetIndexCount() / 3);
+
+        for(std::size_t level = 0; level < mesh->GetLevelCount(); ++level)
+        {
+            view.levelTriangles.push_back(mesh->GetLevel(level).GetIndexCount() / 3);
+        }
+
+        view.drawnLevel = m_materialDropRenderer ? m_materialDropRenderer->GetDrawnMeshLevel(*mesh, m_selectedObject) : 0;
+
+        for(const auto& slot : mesh->GetMetadata().materialSlots)
         {
             view.materialSlots.push_back({slot.id, slot.name, "Runtime material", {}, false,
                 object.GetSlotMaterial(slot.id) != nullptr});
@@ -2145,7 +2155,31 @@ void Editor::DrawDirectionalLight(IDemoScene& demoScene, const DebugUI& debugUI)
         // W3: inherited groups show the effective (World or default) value read-only.
         ImGui::BeginDisabled(IsEnvironmentGroupInherited(demoScene, static_cast<int>(FileBackedDemoScene::EnvironmentGroup::Exposure)));
         ImGui::InputFloat("Reference Exposure (EV100)", &settings.referenceEV100, 0.5f, 1.0f, "%.2f");
-        const bool referenceCommitted = ImGui::IsItemDeactivatedAfterEdit();
+        bool referenceCommitted = ImGui::IsItemDeactivatedAfterEdit();
+
+        // Lighting is stored at 2^(reference - camera EV) of its displayed value. Far from the camera, dim scenes sink
+        // to the 16-bit precision floor and boil under Ray Reconstruction (Foliage_DenseForest: EV 15 vs camera EV 3,
+        // 4096x). Warn past 3 EV and offer to match the camera's current effective EV, rounded to whole stops.
+        const DebugUI::ExposureDisplay& live = debugUI.GetExposureDisplay();
+        if(live.valid && std::isfinite(live.effectiveEV100))
+        {
+            const double gap = double(settings.referenceEV100) - double(live.effectiveEV100);
+            if(std::abs(gap) > 3.0)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f),
+                    "Reference is %.1f EV %s the camera (EV %.2f): lighting is stored %.0fx too %s.",
+                    std::abs(gap), gap > 0.0 ? "above" : "below", live.effectiveEV100, std::exp2(std::abs(gap)),
+                    gap > 0.0 ? "small (noise)" : "large (overflow risk)");
+                const float matched = std::clamp(float(std::round(live.effectiveEV100)), Photometry::MinimumReferenceEV100,
+                    Photometry::MaximumReferenceEV100);
+                const std::string label = "Match camera (EV " + std::to_string(int(matched)) + ")##MatchReferenceEV";
+                if(ImGui::SmallButton(label.c_str()))
+                {
+                    settings.referenceEV100 = matched;
+                    referenceCommitted = true;
+                }
+            }
+        }
         ImGui::EndDisabled();
         // Physical sky S4: the environment luminance is the HDRI Sky's intensity, edited in Level > Sky.
         ImGui::TextUnformatted("Environment luminance:");

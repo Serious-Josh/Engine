@@ -18,7 +18,7 @@ bool RendererDisplacement::TryBuildGeometryBinding(
     const UINT stride = mesh.GetVertexStride();
     constexpr size_t indexStride = sizeof(std::uint32_t);
 
-    if (vertexCount == 0 || indexCount == 0 || indexCount % 3 != 0 || stride != sizeof(Vertex))
+    if (vertexCount == 0 || indexCount == 0 || indexCount % 3 != 0 || stride != sizeof(PackedVertex))
     {
         return false;
     }

@@ -126,10 +126,7 @@ float3 LoadVertexNormal(
         vertexIndex * vertexStride +
         normalOffset;
 
-    uint3 packedNormal =
-        vertexBuffer.Load3(address);
-
-    return asfloat(packedNormal);
+    return DecodeVertexNormal(vertexBuffer.Load(address));
 }
 
 float4 LoadVertexTangent(
@@ -138,7 +135,7 @@ float4 LoadVertexTangent(
     uint vertexStride,
     uint tangentOffset)
 {
-    return asfloat(vertexBuffer.Load4(vertexIndex * vertexStride + tangentOffset));
+    return DecodeVertexTangent(vertexBuffer.Load(vertexIndex * vertexStride + tangentOffset));
 }
 
 float2 LoadVertexUV(
@@ -1360,7 +1357,7 @@ void GIClosestHit(
             InstanceID()
         ];
 
-    instanceData.materialIndex = ResolveHitMaterial(instanceData, PrimitiveIndex());
+    instanceData.materialIndex = ResolveHitMaterial(instanceData, HIT_TRIANGLE_INDEX());
 
     ByteAddressBuffer vertexBuffer =
         ResourceDescriptorHeap[
@@ -1375,7 +1372,7 @@ void GIClosestHit(
 
     GetTriangleVertexIndices(
         instanceData,
-        PrimitiveIndex(),
+        HIT_TRIANGLE_INDEX(),
         vertexIndex0,
         vertexIndex1,
         vertexIndex2

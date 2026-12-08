@@ -278,6 +278,10 @@ namespace
         sky.Name("hdriQuality", settings.sky.hdriQuality, kHdriSkyQualities);
         sky.Name("environmentResolution", settings.sky.environmentResolution, kSkyEnvironmentResolutions);
         sky.Name("reflectionCubeSize", settings.sky.reflectionCubeSize, kSkyCubeSizes);
+        const auto levelsOfDetail = rendering.Child("levelsOfDetail");
+        levelsOfDetail.Float("bias", settings.levelsOfDetail.bias,
+            -LevelOfDetailRenderingSettings::MaximumBias, LevelOfDetailRenderingSettings::MaximumBias);
+        levelsOfDetail.Bool("megaGeometry", settings.levelsOfDetail.megaGeometry);
 
         auto& legacy = settings.legacy;
         const auto legacyReader = rendering.Child("legacy");
@@ -418,6 +422,10 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
         Repair(rendering.sky.reflectionCubeSize, defaults.sky.reflectionCubeSize,
             "rendering.sky.reflectionCubeSize was invalid; using 256.", warnings, valid);
     }
+
+    Repair(rendering.levelsOfDetail.bias, ClampFloat(rendering.levelsOfDetail.bias, -LevelOfDetailRenderingSettings::MaximumBias,
+        LevelOfDetailRenderingSettings::MaximumBias, defaults.levelsOfDetail.bias),
+        "rendering.levelsOfDetail.bias was out of range; it was clamped.", warnings, valid);
 
     if(!IsKnown(kReflexModes, rendering.latency.reflex))
     {
@@ -681,6 +689,10 @@ namespace ProjectSettingsFile
         sky["hdriQuality"] = ToSerializedName(source.sky.hdriQuality);
         sky["environmentResolution"] = ToSerializedName(source.sky.environmentResolution);
         sky["reflectionCubeSize"] = ToSerializedName(source.sky.reflectionCubeSize);
+
+        auto& levelsOfDetail = ObjectMember(rendering, "levelsOfDetail");
+        levelsOfDetail["bias"] = source.levelsOfDetail.bias;
+        levelsOfDetail["megaGeometry"] = source.levelsOfDetail.megaGeometry;
 
         auto& legacy = ObjectMember(rendering, "legacy");
         legacy["reflectionDenoiser"] = ToSerializedName(source.legacy.reflectionDenoiser);

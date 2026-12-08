@@ -29,6 +29,8 @@ using Microsoft::WRL::ComPtr;
 namespace
 {
     constexpr std::uint32_t MaximumSubdivisionLevel = 9;
+    // A mesh's coarser levels are drawn small, and their large triangles would fill the scene budget at full subdivision.
+    constexpr std::uint32_t CoarseSubdivisionLevel = 5;
     constexpr float DynamicSubdivisionScale = 2.0f;
     constexpr std::uint64_t SceneBudgetBytes = 64ull << 20;
     constexpr std::uint64_t SceneWarningBytes = 32ull << 20;
@@ -235,6 +237,7 @@ struct OpacityMicromapCache::Entry
     // Inputs, kept alive while any step may read them.
     ComPtr<ID3D12Resource> vertexBuffer;
     ComPtr<ID3D12Resource> indexBuffer;
+    Mesh::GeometryLease geometryLease;
     D3D12_RESOURCE_STATES vertexState = D3D12_RESOURCE_STATE_COMMON;
     D3D12_RESOURCE_STATES indexState = D3D12_RESOURCE_STATE_COMMON;
     std::uint64_t vertexOffset = 0;
@@ -251,6 +254,8 @@ struct OpacityMicromapCache::Entry
     std::string inputs;
     // Ready without a BLAS: every masked submesh uniformly solid (Answer::opaque).
     bool opaque = false;
+    // Ready once its cache file exists (Acquire's bakeOnly).
+    bool bakeOnly = false;
     std::uint64_t lastAcquired = 0;
     std::uint64_t pendingFence = 0;
 
@@ -261,6 +266,7 @@ struct OpacityMicromapCache::Entry
     std::vector<std::uint64_t> keyTextureOffsets;
     Digest inputDigest{};
     Digest key{};
+    std::uint32_t initialLevel = MaximumSubdivisionLevel;
     std::uint32_t level = MaximumSubdivisionLevel;
 
     // Bake step.
@@ -301,7 +307,7 @@ struct OpacityMicromapCache::Entry
 
 OpacityMicromapCache::Answer OpacityMicromapCache::AnswerOf(const Entry& entry)
 {
-    if(entry.step != Entry::Step::Ready)
+    if(entry.step != Entry::Step::Ready || entry.bakeOnly)
     {
         return {};
     }
@@ -410,8 +416,13 @@ void OpacityMicromapCache::BeginAcquire()
     ++m_acquirePass;
 }
 
+bool OpacityMicromapCache::CanBakeToDisk() const
+{
+    return m_enabled && m_baker.IsAvailable() && !m_cacheDirectory.empty();
+}
+
 OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
-    const BottomLevelAccelerationStructure* sharedBottomLevel, std::span<const unsigned int> slotMaterials)
+    const BottomLevelAccelerationStructure* sharedBottomLevel, std::span<const unsigned int> slotMaterials, bool bakeOnly)
 {
     if(!m_enabled || !sharedBottomLevel || sharedBottomLevel->GetGPUAddress() == 0 || mesh.IsThreadCell() ||
         !mesh.IsIndexed() || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT)
@@ -459,6 +470,11 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
         key.push_back(offset);
     }
 
+    if(bakeOnly)
+    {
+        key.push_back(4);
+    }
+
     if(auto found = m_entries.find(key); found != m_entries.end())
     {
         Entry& entry = *found->second;
@@ -469,7 +485,9 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
     // A new entry: snapshot the inputs (the material table and the mesh as published now).
     auto entry = std::make_unique<Entry>();
     entry->identity = key;
+    entry->bakeOnly = bakeOnly;
     entry->mesh = &mesh;
+    entry->initialLevel = mesh.GetLevelID() != 0 ? CoarseSubdivisionLevel : MaximumSubdivisionLevel;
     entry->shared = sharedBottomLevel;
     entry->boundingRadius = sharedBottomLevel->GetBoundingRadius();
     entry->lastAcquired = m_acquirePass;
@@ -489,6 +507,7 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
 
     entry->vertexBuffer = mesh.GetVertexBufferResource();
     entry->indexBuffer = mesh.GetIndexBufferResource();
+    entry->geometryLease = mesh.GetGeometryLease();
     entry->vertexState = mesh.GetVertexBufferState();
     entry->indexState = mesh.GetIndexBufferState();
     entry->vertexStride = mesh.GetVertexStride();
@@ -583,6 +602,7 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
         entry->opaque = true;
         entry->vertexBuffer.Reset();
         entry->indexBuffer.Reset();
+        entry->geometryLease = {};
     }
 
     const Answer answer = AnswerOf(*entry);
@@ -812,10 +832,17 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
         }
     };
 
+    // Bake-only entries wait for all the others.
+    const bool busy = std::any_of(m_entries.begin(), m_entries.end(), [](const auto& item)
+    {
+        const Entry& entry = *item.second;
+        return !entry.bakeOnly && entry.step != Entry::Step::Ready && entry.step != Entry::Step::Failed;
+    });
+
     for(auto& [key, entry] : m_entries)
     {
         // Only entries the latest opacity pass asked for (their mesh is in the active membership).
-        if(entry->lastAcquired != m_acquirePass)
+        if(entry->lastAcquired != m_acquirePass || (entry->bakeOnly && busy))
         {
             continue;
         }
@@ -828,7 +855,9 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
         }
         else if(entry->step == Entry::Step::Keyed && bakes < BakesPerList)
         {
-            if(!m_baker.IsAvailable())
+            // Without a textured submesh there is nothing to bake.
+            if(!m_baker.IsAvailable() && std::any_of(entry->submeshes.begin(), entry->submeshes.end(),
+                    [](const Entry::Submesh& submesh) { return submesh.kind == Entry::Kind::Textured; }))
             {
                 Fail(*entry, "not in the micromap cache and no baker");
                 continue;
@@ -840,6 +869,17 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
             {
                 ++bakes;
             }
+        }
+        else if(entry->step == Entry::Step::Loaded && entry->bakeOnly)
+        {
+            entry->step = Entry::Step::Ready;
+            entry->descs = {};
+            entry->indices = {};
+            entry->data = {};
+            entry->vertexBuffer.Reset();
+            entry->indexBuffer.Reset();
+            entry->geometryLease = {};
+            entry->textures.clear();
         }
         else if(entry->step == Entry::Step::Loaded && builds < BuildsPerList)
         {
@@ -1002,7 +1042,7 @@ void OpacityMicromapCache::CompleteKey(Entry& entry)
         return;
     }
 
-    entry.level = MaximumSubdivisionLevel;
+    entry.level = entry.initialLevel;
     ComputeKey(entry);
     entry.step = Entry::Step::Keyed;
 
@@ -1270,7 +1310,7 @@ void OpacityMicromapCache::CompleteBakes(Entry& entry)
     entry.jobSubmeshes.clear();
 
     // Over the scene budget: bake again two levels lower, down to level 1.
-    if(UsedBytes() + entry.data.size() > SceneBudgetBytes)
+    if(!entry.bakeOnly && UsedBytes() + entry.data.size() > SceneBudgetBytes)
     {
         if(entry.level >= 3)
         {
@@ -1460,7 +1500,7 @@ bool OpacityMicromapCache::LoadFromDisk(Entry& entry)
         return false;
     }
 
-    if(UsedBytes() + blob.data.size() > SceneBudgetBytes)
+    if(!entry.bakeOnly && UsedBytes() + blob.data.size() > SceneBudgetBytes)
     {
         return false;
     }

@@ -52,7 +52,9 @@ enum class ToneMapDebugView : unsigned int
     // PSR.2 development views of the G-buffer after in-place replacement (selected by the renderer; ToneMapPass's psrGBuffer).
     PsrReplacementMask = 34,
     PsrReflectedNormal = 35,
-    PsrReflectedAlbedo = 36
+    PsrReflectedAlbedo = 36,
+    // Visible triangles per pixel, from the G-buffer's identities (selected by the renderer; ToneMapPass's psrGBuffer).
+    TriangleDensity = 37
 };
 
 // Final display tone mapper; values match ToneMap.hlsl. Existing is Engine's AgX; GT7 is Polyphony Digital's GT7 operator.

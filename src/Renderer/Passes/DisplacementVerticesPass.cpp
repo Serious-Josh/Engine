@@ -1,6 +1,8 @@
 
 #include "DisplacementVerticesPass.h"
 
+#include "Renderer/Vertex.h"
+
 #include "Renderer/GraphicsDevice.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/Texture.h"
@@ -109,7 +111,7 @@ bool DisplacementVerticesPass::Execute(
     if (heightmapDescription.SampleDesc.Count != 1 ||
         heightmap.GetDescriptorIndex() == UINT_MAX ||
         mesh.GetVertexBufferUAVDescriptorIndex() == UINT_MAX ||
-        mesh.GetVertexStride() != 48)
+        mesh.GetVertexStride() != sizeof(PackedVertex))
     {
         return false;
     }
@@ -121,13 +123,13 @@ bool DisplacementVerticesPass::Execute(
 
     if (gridResolution == 0 ||
         gridResolution >= UINT_MAX ||
-        side > (std::numeric_limits<UINT>::max)() / 48u ||
+        side > (std::numeric_limits<UINT>::max)() / sizeof(PackedVertex) ||
         vertexCount > mesh.GetVertexCapacity())
     {
         return false;
     }
 
-    if (vertexCount > UINT_MAX / 48u)
+    if (vertexCount > UINT_MAX / sizeof(PackedVertex))
     {
         return false;
     }
@@ -144,7 +146,7 @@ bool DisplacementVerticesPass::Execute(
     if (vertexDescription.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
 
         (vertexDescription.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0 ||
-        vertexDescription.Width < vertexCount * 48u)
+        vertexDescription.Width < vertexCount * sizeof(PackedVertex))
     {
         return false;
     }

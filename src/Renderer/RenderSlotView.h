@@ -69,6 +69,16 @@ public:
         return m_slots->GetPresentationModel(slot);
     }
 
+    const Transform* GetPresentedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetPresentedLocal(slot);
+    }
+
+    const Transform* GetPreviousPresentedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetPreviousPresentedLocal(slot);
+    }
+
     // The physics pose presented for the slot (Play, a simulated body), else none.
     std::optional<Physics::Pose> GetPhysicsPresentationPose(RenderObjectID slot) const noexcept
     {

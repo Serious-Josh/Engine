@@ -11,7 +11,8 @@ enum class VertexAttributeType
     Float,
     Float2,
     Float3,
-    Float4
+    Float4,
+    UInt
 };
 
 struct VertexAttribute

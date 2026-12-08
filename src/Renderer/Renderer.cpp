@@ -17,6 +17,7 @@
 #include "Core/Log.h"
 #include "Core/Assert.h"
 #include "Renderer.h"
+#include "MeshArena.h"
 #include "ResourceStateTransaction.h"
 #include "DisplacementGPUIndexLayout.h"
 #include "Displacement/DisplacementUpdateCoordinator.h"
@@ -2435,7 +2436,7 @@ bool Renderer::FinalizePendingDisplacementUpdate(DisplacementCompletionResult& r
 
     if (vertexCount == 0 || indexCount == 0 || indexCount % 3 != 0 || vertexCount > mesh.GetVertexCapacity() ||
 
-        indexCount > mesh.GetIndexCapacity() || mesh.GetVertexStride() != 48 || vertexCount > UINT_MAX / 48u ||
+        indexCount > mesh.GetIndexCapacity() || mesh.GetVertexStride() != sizeof(PackedVertex) || vertexCount > UINT_MAX / sizeof(PackedVertex) ||
         indexCount > UINT_MAX / sizeof(unsigned int) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT || !vertices ||
         !indices || mesh.GetVertexBufferAddress() == 0 || mesh.GetIndexBufferAddress() == 0 ||
 
@@ -2449,7 +2450,7 @@ bool Renderer::FinalizePendingDisplacementUpdate(DisplacementCompletionResult& r
 
     if (vertexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
 
-        indexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || vertexDesc.Width < vertexCount * 48u ||
+        indexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || vertexDesc.Width < vertexCount * sizeof(PackedVertex) ||
 
         indexDesc.Width < indexCount * sizeof(unsigned int))
     {
@@ -3159,6 +3160,12 @@ bool Renderer::Initialize(
         Log::Info("Fog after upscaling (ENGINE_FOG_PRE_UPSCALE=0).");
     }
 
+    if(const char* redraw = std::getenv("ENGINE_EDITOR_OVERLAY_REDRAW"); redraw && std::strcmp(redraw, "1") == 0)
+    {
+        m_editorOverlayRedraw = true;
+        Log::Info("Editor overlay depth rasterized again (ENGINE_EDITOR_OVERLAY_REDRAW=1).");
+    }
+
     // M4.3: ReGIR presampling reads the shared light sampling. M4.3.5: on by default (ENGINE_REGIR=0 disables ReGIR); the
     // structures are built only on frames that use ReGIR (path-traced ReSTIR DI above the local-light threshold).
     if(PathTraceReferencePass::ReGIRLibrariesRequested())
@@ -3221,6 +3228,26 @@ bool Renderer::Initialize(
         m_restirPtSettings.mirrorChainX1Sampling = !mirrorX1.empty() && mirrorX1 != "0";
         m_restirPtUiMirrorX1 = m_restirPtSettings.mirrorChainX1Sampling;
         m_debugUI.SetRestirPtMirrorX1(m_restirPtUiMirrorX1);
+        // Window noise (2026-12-08): ENGINE_PT_GLASS_MESH_LIGHTS=0, ENGINE_PT_PATH_REGULARIZATION=<roughness floor> (0 off) and
+        // ENGINE_PT_INDIRECT_LIMIT=<luminance> (0 off); the Editor controls start from them.
+        {
+            DebugUI::PathStabilitySettings stability;
+            stability.chainMeshLights = environment("ENGINE_PT_GLASS_MESH_LIGHTS") != "0";
+            stability.roughnessFloor = m_restirPtSettings.roughnessFloor;
+            stability.indirectLimit = m_restirPtSettings.indirectLimit;
+
+            if(const std::string floor = environment("ENGINE_PT_PATH_REGULARIZATION"); !floor.empty())
+            {
+                stability.roughnessFloor = std::clamp(std::strtof(floor.c_str(), nullptr), 0.0f, 1.0f);
+            }
+
+            if(const std::string limit = environment("ENGINE_PT_INDIRECT_LIMIT"); !limit.empty())
+            {
+                stability.indirectLimit = (std::max)(std::strtof(limit.c_str(), nullptr), 0.0f);
+            }
+
+            m_debugUI.SetPathStability(stability);
+        }
         // M5.6 O0 (default on): ENGINE_RESTIR_PT_REGIR=0 keeps the global light tiles; the Editor checkbox starts from it.
         m_restirPtSettings.regir = environment("ENGINE_RESTIR_PT_REGIR") != "0";
         m_restirPtUiRegir = m_restirPtSettings.regir;
@@ -3455,6 +3482,9 @@ bool Renderer::EnsureSceneRenderer()
 bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, std::string environmentIdentity,
     std::span<const std::byte> packagedMaterialTables)
 {
+    // A Project Browser start knows the project's setting only now.
+    m_graphicsDevice.EnableRayClusters();
+
     const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
     const TransitionTiming::Scope sceneRendererTiming("Renderer::InitializeSceneRenderer", 0.0, TransitionTiming::Startup);
 
@@ -3801,6 +3831,8 @@ bool Renderer::InitializeParallaxGeometryPipeline()
         pipeline.Shutdown();
     }
 
+    InitializeGeometryMeshPipelines();
+
     for(unsigned int variant = 2u; variant < GeometryVariantCount; ++variant)
     {
         if((variant & GeometryVariantParallax) == 0u && !InitializeGeometryVariantPipeline(variant))
@@ -3831,47 +3863,98 @@ bool Renderer::InitializeParallaxGeometryPipeline()
     return parallax;
 }
 
+namespace
+{
+    constexpr const char* GeometryPixelShaders[] = {"PSMain", "PSMainParallax", "PSMainMasked", "PSMainParallaxMasked",
+        "PSMainTwoSided", "PSMainParallaxTwoSided", "PSMainMaskedTwoSided", "PSMainParallaxMaskedTwoSided"};
+
+    // All of a G-buffer pipeline but its shaders and vertex layout.
+    PipelineDescription GeometryPipelineDescription(bool twoSided)
+    {
+        PipelineDescription description{};
+        description.sampler = MaterialSamplerDescription();
+        description.renderTargets.count = 5;
+        description.renderTargets.formats[0] = GBuffer::MaterialFormat;
+        description.renderTargets.formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        description.renderTargets.formats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        description.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        description.renderTargets.formats[4] = GBuffer::IdentityFormat;
+        description.depthEnabled = true;
+        // Two-sided pipelines keep the mirrored-winding variant: SV_IsFrontFace follows it.
+        description.mirroredWindingVariant = true;
+        description.depthFormat = DXGI_FORMAT_D32_FLOAT;
+        description.cullMode = twoSided ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+        return description;
+    }
+}
+
+void Renderer::InitializeGeometryMeshPipelines()
+{
+    for(Pipeline& pipeline : m_geometryMeshPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options{};
+
+    // The amplification shader numbers a group's clusters within one wave of at least 32 lanes.
+    if(!MeshClusters::Enabled() ||
+        FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves))) || waves.WaveLaneCountMin < 32 ||
+        FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options, sizeof(options))) ||
+        options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+    {
+        return;
+    }
+
+    for(unsigned int variant = 0; variant < GeometryVariantCount; ++variant)
+    {
+        const bool twoSided = (variant & GeometryVariantTwoSided) != 0u;
+        PipelineDescription description = GeometryPipelineDescription(twoSided);
+        description.amplificationShader = m_shaderLibrary.Load({"TriangleMesh.hlsl", twoSided ? "ASMainTwoSided" : "ASMain",
+            ShaderStage::Amplification});
+        description.meshShader = m_shaderLibrary.Load({"TriangleMesh.hlsl", "MSMain", ShaderStage::Mesh});
+        description.pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", GeometryPixelShaders[variant], ShaderStage::Pixel});
+        description.rootParameters.push_back({RootParameterType::Constants, 0, GeometryCulling::MaterialRootConstants + 1,
+            D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
+        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 4, 0, D3D12_SHADER_VISIBILITY_ALL});
+
+        if(!description.amplificationShader || !description.meshShader || !description.pixelShader ||
+            !m_geometryMeshPipelines[variant].Initialize(device, description))
+        {
+            m_geometryMeshPipelines[variant].Shutdown();
+            Log::Warning("Mesh shader G-buffer pipeline " + std::to_string(variant) + " is unavailable.");
+        }
+    }
+}
+
 bool Renderer::InitializeGeometryVariantPipeline(unsigned int variant)
 {
-    static constexpr const char* entryPoints[GeometryVariantCount] = {"PSMain", "PSMainParallax", "PSMainMasked",
-        "PSMainParallaxMasked", "PSMainTwoSided", "PSMainParallaxTwoSided", "PSMainMaskedTwoSided",
-        "PSMainParallaxMaskedTwoSided"};
     Pipeline& pipeline = m_geometryVariantPipelines[variant];
     pipeline.Shutdown();
 
     const Shader* vertexShader = m_shaderLibrary.Load({"Triangle.hlsl", "VSMain", ShaderStage::Vertex});
-    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", entryPoints[variant], ShaderStage::Pixel});
+    const Shader* pixelShader = m_shaderLibrary.Load({"Triangle.hlsl", GeometryPixelShaders[variant], ShaderStage::Pixel});
 
     if(!vertexShader || !pixelShader)
     {
         return false;
     }
 
-    const VertexLayout vertexLayout = CreateVertexLayout();
-    PipelineDescription description{};
+    const VertexLayout vertexLayout = CreatePackedVertexLayout();
+    PipelineDescription description = GeometryPipelineDescription((variant & GeometryVariantTwoSided) != 0u);
     description.vertexShader = vertexShader;
     description.pixelShader = pixelShader;
     description.vertexLayout = &vertexLayout;
-    description.sampler = MaterialSamplerDescription();
-
-    description.renderTargets.count = 5;
-    description.renderTargets.formats[0] = GBuffer::MaterialFormat;
-    description.renderTargets.formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    description.renderTargets.formats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    description.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    description.renderTargets.formats[4] = GBuffer::IdentityFormat;
 
     // MaterialConstants (root constants; the vertex shader reads the material's UV transform through them), CameraConstants
     // and ObjectConstants, as DrawMaterialRange sets them.
     description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_ALL});
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
-
-    description.depthEnabled = true;
-    // Two-sided pipelines keep the mirrored-winding variant: SV_IsFrontFace follows it.
-    description.mirroredWindingVariant = true;
-    description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    description.cullMode = (variant & GeometryVariantTwoSided) != 0u ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
 
     if(!pipeline.Initialize(m_graphicsDevice.GetDevice(), description))
     {
@@ -4722,6 +4805,7 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // UPSCALING.3C.4: output-extent overlay targets; the next jittered Editor frame creates them again.
     m_overlayDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
+    m_overlayDepthHistory.Shutdown();
     // S-17: the RR fog colour follows the render extent.
     m_rrFogColor.Shutdown();
     m_rrColorBeforeTransparency.Shutdown();
@@ -5151,7 +5235,7 @@ bool Renderer::ThreadCellInView(const RenderSlotView& slots, std::size_t renderO
 void Renderer::Draw(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
-    const Mesh* mesh = slots.GetMesh(renderObjectIndex);
+    const Mesh* mesh = GetDrawnMesh(slots, renderObjectIndex);
 
     if(!mesh)
     {
@@ -5195,7 +5279,7 @@ bool Renderer::PrepareMaterialRange(
     Material& selectedMaterial, unsigned int firstIndex, unsigned int rangeCount,
     PreparedDraw& prepared)
 {
-    Mesh* const mesh = slots.GetMesh(renderObjectIndex);
+    Mesh* const mesh = GetDrawnMesh(slots, renderObjectIndex);
 
     if (!mesh || !selectedMaterial.pipeline || !selectedMaterial.texture)
     {
@@ -5227,15 +5311,29 @@ bool Renderer::PrepareMaterialRange(
         return false;
     }
 
-    const PresentationTransform presentation = slots.GetPresentationTransform(renderObjectIndex);
+    const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, renderObjectIndex);
     ObjectConstants objectConstants{};
-    objectConstants.model = presentation.currentModel;
-
-    objectConstants.previousModel = presentation.previousModel;
-
-    objectConstants.normalMatrix = objectConstants.model.Inverse().Transpose();
+    objectConstants.model = matrices.model;
+    objectConstants.normalMatrix = matrices.normalMatrix;
+    objectConstants.previousModel = m_slotTransforms.GetPrevious(slots, renderObjectIndex);
     objectConstants.threadWideningIndex = mesh->GetThreadWideningDescriptorIndex();
     objectConstants.vertexColorIndex = mesh->GetVertexColorDescriptorIndex();
+    objectConstants.levelMorphIndex = mesh->GetLevelMorphDescriptorIndex();
+
+    if(renderObjectIndex < m_slotMeshLevels.size())
+    {
+        objectConstants.levelBlend = m_slotMeshLevels[renderObjectIndex].blend;
+    }
+
+    const MeshClusters::Range* const clusters = mesh->FindClusters(firstIndex);
+
+    if(clusters)
+    {
+        objectConstants.clusterBufferIndex = mesh->GetClusterDescriptorIndex();
+        objectConstants.vertexBufferIndex = mesh->GetVertexBufferDescriptorIndex();
+        objectConstants.firstCluster = clusters->firstCluster;
+        objectConstants.clusterCount = clusters->clusterCount;
+    }
 
     D3D12_GPU_VIRTUAL_ADDRESS objectConstantsAddress = m_uploadBuffer.Allocate(
         &objectConstants, sizeof(ObjectConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -5261,6 +5359,19 @@ bool Renderer::PrepareMaterialRange(
     // A parallax, masked or two-sided material draws with its variant pixel shader and culling, decided from the record
     // the shader reads. The variants have every material pipeline's layout, and all root arguments are set below.
     prepared.pipeline = SelectGeometryPipeline(material, selectedMaterial.pipeline);
+
+    if(clusters)
+    {
+        unsigned int variant = 0;
+
+        for(unsigned int index = 1; index < GeometryVariantCount; ++index)
+        {
+            variant = prepared.pipeline == &m_geometryVariantPipelines[index] ? index : variant;
+        }
+
+        prepared.meshPipeline = m_geometryMeshPipelines[variant].IsInitialized() ? &m_geometryMeshPipelines[variant] : nullptr;
+        prepared.clusterCount = clusters->clusterCount;
+    }
     const bool maskedDraw = (material.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
         static_cast<unsigned int>(MaterialOpacityMode::Masked);
     const bool twoSidedDraw = (material.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
@@ -5441,8 +5552,8 @@ bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectI
         return true;
     }
 
-    const MeshBounds& bounds = mesh->GetBounds();
-    const Matrix4& model = slots.GetPresentationTransform(renderObjectIndex).currentModel;
+    const MeshBounds bounds = mesh->GetRenderBounds();
+    const Matrix4& model = m_slotTransforms.Get(slots, renderObjectIndex).model;
     const Matrix4 clip = viewProjection * model;
     constexpr float margin = 1.02f;
     std::uint32_t outside[5] = {};
@@ -5633,7 +5744,7 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
             continue;
         }
 
-        const Mesh* mesh = slots.GetMesh(index);
+        const Mesh* mesh = GetDrawnMesh(slots, index);
 
         if(!mesh)
         {
@@ -5715,12 +5826,14 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
 
             auto found = std::find_if(buckets.begin(), buckets.end(), [&](const GeometryCulling::Bucket& bucket)
             {
-                return bucket.pipeline == prepared.pipeline && bucket.mirrored == prepared.mirrored;
+                return bucket.pipeline == (prepared.meshPipeline ? prepared.meshPipeline : prepared.pipeline) &&
+                    bucket.mirrored == prepared.mirrored;
             });
 
             if(found == buckets.end())
             {
-                buckets.push_back({prepared.pipeline, prepared.mirrored, 0, 0});
+                buckets.push_back({prepared.meshPipeline ? prepared.meshPipeline : prepared.pipeline, prepared.mirrored, 0, 0,
+                    prepared.meshPipeline ? GeometryCulling::CommandLayout::Mesh : GeometryCulling::CommandLayout::Geometry});
                 found = buckets.end() - 1;
             }
 
@@ -5767,6 +5880,19 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
         candidate.flags = slot.world.valid ? 0u : GeometryCulling::FlagAlwaysVisible;
         std::copy(std::begin(slot.world.min), std::end(slot.world.min), candidate.boundsMin);
         std::copy(std::begin(slot.world.max), std::end(slot.world.max), candidate.boundsMax);
+
+        if(prepared.meshPipeline)
+        {
+            constexpr std::uint32_t clustersPerGroup = 32; // TriangleMesh.hlsl
+            GeometryCulling::MeshCommand command{};
+            std::copy(std::begin(prepared.rootConstants), std::end(prepared.rootConstants), command.rootConstants);
+            std::copy(std::begin(candidate.command.objectConstants), std::end(candidate.command.objectConstants),
+                command.objectConstants);
+            command.draw = {(prepared.clusterCount + clustersPerGroup - 1) / clustersPerGroup, 1, 1};
+            std::memcpy(&candidate.command, &command, sizeof(command));
+            candidate.flags |= GeometryCulling::FlagMesh;
+        }
+
         triangles += prepared.rangeCount / 3;
     }
 
@@ -5806,7 +5932,7 @@ void Renderer::DrawSelectionMask(
     bool depthPrepass,
     bool depthOnly)
 {
-    Mesh* const mesh = slots.GetMesh(renderObjectIndex);
+    Mesh* const mesh = GetDrawnMesh(slots, renderObjectIndex);
 
     if (!mesh)
     {
@@ -5925,7 +6051,7 @@ void Renderer::DrawSelectionMask(
 unsigned int Renderer::SelectionMaskVariant(const RenderSlotView& slots, std::size_t renderObjectIndex,
     std::size_t submesh, unsigned int& materialIndex) const
 {
-    const auto& metadata = slots.GetMesh(renderObjectIndex)->GetMetadata();
+    const auto& metadata = GetDrawnMesh(slots, renderObjectIndex)->GetMetadata();
     const auto& materialSlot = metadata.materialSlots[metadata.submeshes[submesh].materialSlot];
     const Material* material = slots.GetSlotMaterial(renderObjectIndex, materialSlot.id);
 
@@ -5972,7 +6098,7 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
             continue;
         }
 
-        const Mesh* mesh = slots.GetMesh(slot);
+        const Mesh* mesh = GetDrawnMesh(slots, slot);
         DrawGeometryBinding geometry{};
         const bool indirect = occlusion && mesh && !mesh->GetMetadata().submeshes.empty() &&
             TryResolveDrawGeometryBinding(commandList, *mesh, geometry) &&
@@ -6008,13 +6134,13 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
 
     for(const auto& [slot, world] : culledSlots)
     {
-        const Mesh* mesh = slots.GetMesh(slot);
+        const Mesh* mesh = GetDrawnMesh(slots, slot);
         const auto& submeshes = mesh->GetMetadata().submeshes;
-        const PresentationTransform presentation = slots.GetPresentationTransform(slot);
+        const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, slot);
         ObjectConstants objectConstants{};
-        objectConstants.model = presentation.currentModel;
-        objectConstants.previousModel = presentation.previousModel;
-        objectConstants.normalMatrix = objectConstants.model.Inverse().Transpose();
+        objectConstants.model = matrices.model;
+        objectConstants.normalMatrix = matrices.normalMatrix;
+        objectConstants.previousModel = m_slotTransforms.GetPrevious(slots, slot);
 
         OverlayDepthDraw draw{};
         draw.slot = static_cast<std::uint32_t>(slot);
@@ -6255,7 +6381,7 @@ bool Renderer::InitializeEmissionPipelines()
         return false;
     }
 
-    const VertexLayout vertexLayout = CreateVertexLayout();
+    const VertexLayout vertexLayout = CreatePackedVertexLayout();
 
     for(unsigned int twoSided = 0u; twoSided < 2u; ++twoSided)
     {
@@ -6383,7 +6509,7 @@ bool Renderer::InitializeRedrawPipelines(const char* pixelEntryPoint, DXGI_FORMA
         return false;
     }
 
-    const VertexLayout vertexLayout = CreateVertexLayout();
+    const VertexLayout vertexLayout = CreatePackedVertexLayout();
 
     for(unsigned int twoSided = 0u; twoSided < 2u; ++twoSided)
     {
@@ -8850,14 +8976,13 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
 
     for(std::size_t index = 0; index < slots.Count(); ++index)
     {
-        const PresentationTransform presentation = slots.GetPresentationTransform(index);
-        transforms[index].model = presentation.currentModel;
-        transforms[index].normalMatrix = transforms[index].model.Inverse().Transpose();
+        const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, index);
+        transforms[index].model = matrices.model;
+        transforms[index].normalMatrix = matrices.normalMatrix;
+        const Matrix4 previousModel = m_slotTransforms.GetPrevious(slots, index);
         // An unchanged object gets the exact identity, so static geometry has exactly zero object motion (PSR.1b).
-        const bool unchanged = std::memcmp(presentation.currentModel.m, presentation.previousModel.m,
-            sizeof(presentation.currentModel.m)) == 0;
-        transforms[index].currentToPrevious = unchanged ? Matrix4::Identity() :
-            presentation.previousModel * presentation.currentModel.Inverse();
+        const bool unchanged = std::memcmp(matrices.model.m, previousModel.m, sizeof(previousModel.m)) == 0;
+        transforms[index].currentToPrevious = unchanged ? Matrix4::Identity() : previousModel * matrices.model.Inverse();
     }
 
     PsrInPlaceReplacePass::Constants constants{};
@@ -9179,6 +9304,12 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
 {
     m_restirPtFrameLastFrame = false;
 
+    // Window noise: the Editor's bounce stability settings (the bounce kernel keeps no history, so they apply at once).
+    const DebugUI::PathStabilitySettings& stability = m_debugUI.GetPathStability();
+    m_restirPtSettings.chainMeshLights = stability.chainMeshLights;
+    m_restirPtSettings.roughnessFloor = stability.roughnessFloor;
+    m_restirPtSettings.indirectLimit = stability.indirectLimit;
+
     // Residual boiling P1: the Editor's mirror-chain x1 sampling, applied only when it changes (proposal only, so the
     // history is kept).
     if(const bool mirrorX1 = m_debugUI.GetRestirPtMirrorX1(); mirrorX1 != m_restirPtUiMirrorX1)
@@ -9352,10 +9483,18 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     // Bit 10: residual boiling P1, x1's light sampler at the first non-delta vertex of camera mirror chains (applies to the
     // list sampler and the light tiles alike).
     constexpr std::uint32_t mirrorChainX1Bit = 1024u;
+    // Bit 11: emissive mesh lights sampled there too (RESTIR_PT_CHAIN_MESH_LIGHTS).
+    constexpr std::uint32_t chainMeshLightsBit = 2048u;
     // (Bits 0 and 1, the M5.6 x1 exact check and the point-light-noise log, and bits 11-12, the light-traced bounce test,
     // belonged to plain ReSTIR PT's investigations and were retired with it on 2026-12-02.)
     constants.regirPadding[0] = (ReGIRListPrototype(m_packagedRuntime) && m_restirPtSettings.regirListPrototype ? listModeBits : 0u) |
-        (m_restirPtSettings.mirrorChainX1Sampling ? mirrorChainX1Bit : 0u);
+        (m_restirPtSettings.mirrorChainX1Sampling ? mirrorChainX1Bit : 0u) |
+        (m_restirPtSettings.chainMeshLights ? chainMeshLightsBit : 0u);
+    // Window noise: path regularization, and the indirect limit in this frame's render units.
+    constants.roughnessFloor = m_restirPtSettings.roughnessFloor;
+    constexpr float indirectLimitReferenceEV100 = 10.0f;
+    constants.indirectLimit = m_restirPtSettings.indirectLimit * m_emissionRenderScale /
+        static_cast<float>(Photometry::RenderScale(indirectLimitReferenceEV100));
 
     // The SHARC radiance cache: this frame's, resolved before configuration B's kernels (sharcCapacity 0: none).
     if(m_restirPtSharcConstants)
@@ -10945,8 +11084,11 @@ void Renderer::ApplySharcLightingDiscontinuities(const FrameLighting& lighting)
     m_sharcPreviousLighting = std::make_shared<FrameLighting>(lighting);
 }
 
-// ReSTIR PT frames' cap on each SHARC training deposit's luminance (see the training setup in the frame recording).
+// ReSTIR PT frames' cap on each SHARC training deposit's luminance (see the training setup in the frame recording), in render
+// units at reference EV100 SharcReSTIRPTDepositReferenceEV100 (NeonCity's, where 0.1 was chosen). The frame scales it to its own
+// scene's reference EV100, so the cap is the same scene luminance whatever that is.
 static constexpr float SharcReSTIRPTDepositLimit = 0.1f;
+static constexpr float SharcReSTIRPTDepositReferenceEV100 = 10.0f;
 
 SharcCache::Constants Renderer::MakeNvidiaSharcConstants(const Vector3& cameraPosition,
     const PathTraceReferenceSettings& settings)
@@ -11524,27 +11666,111 @@ void Renderer::PublishDlssReadout()
     }
 }
 
+namespace
+{
+    // viewProjection with every depth moved to that of a point nearer by `fraction` of its view distance. Clip z is
+    // A * w + B for constant A and B, so scaling B does it.
+    Matrix4 PullDepthNearer(const Matrix4& viewProjection, float fraction)
+    {
+        const auto& z = viewProjection.m[2];
+        const auto& w = viewProjection.m[3];
+        const float lengthSquared = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+
+        // Orthographic: w is constant.
+        if(!(lengthSquared > 0.0f))
+        {
+            return viewProjection;
+        }
+
+        const float a = (z[0] * w[0] + z[1] * w[1] + z[2] * w[2]) / lengthSquared;
+        Matrix4 pulled = viewProjection;
+        pulled.m[2][3] += (z[3] - a * w[3]) * fraction;
+        return pulled;
+    }
+}
+
+bool Renderer::EnsureEditorOverlayTargets()
+{
+    if(m_overlayDepth.GetResource())
+    {
+        return true;
+    }
+
+    // Scoped to creation only, so the per-frame path pays nothing for attribution.
+    const MemoryCategoryScope memoryScope(MemoryCategory::Editor);
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+    const bool created = m_overlayDepth.Initialize(device, m_outputWidth, m_outputHeight, m_dsvDescriptorHeap,
+        m_resourceDescriptorHeap) && m_overlaySelectionMask.Initialize(device, m_outputWidth, m_outputHeight,
+        DXGI_FORMAT_R8_UNORM, m_rtvDescriptorHeap, m_resourceDescriptorHeap);
+
+    if(!created)
+    {
+        m_overlayDepth.Shutdown();
+        m_overlaySelectionMask.Shutdown();
+    }
+
+    return created;
+}
+
+void Renderer::ResolveEditorOverlayDepth(ID3D12GraphicsCommandList* commandList, const Matrix4& unjitteredViewProjection,
+    bool objectsMoved)
+{
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+    m_overlayDepthResolvedThisFrame = !m_editorOverlayRedraw && !m_packagedRuntime && m_cameraJitterStatus.active &&
+        EnsureEditorOverlayTargets() && m_presentationResolvePass.InitializeDepth(device, m_shaderLibrary);
+
+    if(m_overlayDepthResolvedThisFrame && !m_overlayDepthHistory.GetResource())
+    {
+        const MemoryCategoryScope memoryScope(MemoryCategory::Editor);
+        m_overlayDepthHistoryValid = false;
+        m_overlayDepthResolvedThisFrame = m_overlayDepthHistory.Initialize(device, m_outputWidth, m_outputHeight,
+            DXGI_FORMAT_R32G32_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap, {0.0f, 0.0f, 0.0f, 1.0f},
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && m_overlayDepthHistory.CreateUAV(device);
+
+        if(!m_overlayDepthResolvedThisFrame)
+        {
+            m_overlayDepthHistory.Shutdown();
+        }
+    }
+
+    if(!m_overlayDepthResolvedThisFrame)
+    {
+        m_overlayDepthHistoryValid = false;
+        return;
+    }
+
+    // Longer than any jitter cycle. A moving object must not leave its old depth behind.
+    constexpr std::uint32_t StillSceneMisses = 80;
+    const std::uint32_t allowedMisses = objectsMoved ? 0u : StillSceneMisses;
+    const bool historyValid = m_overlayDepthHistoryValid &&
+        std::memcmp(m_overlayDepthHistoryView.m, unjitteredViewProjection.m, sizeof(unjitteredViewProjection.m)) == 0;
+    m_overlayDepthHistoryView = unjitteredViewProjection;
+    m_overlayDepthHistoryValid = true;
+
+    const auto setExtent = [&](unsigned int width, unsigned int height)
+    {
+        const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+        const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        commandList->RSSetViewports(1, &viewport);
+        commandList->RSSetScissorRects(1, &scissor);
+    };
+
+    setExtent(m_outputWidth, m_outputHeight);
+    m_presentationResolvePass.ExecuteDepth(commandList, m_gBuffer.GetDepth(), m_sceneWidth, m_sceneHeight, m_overlayDepth,
+        m_outputWidth, m_outputHeight, m_cameraJitterStatus.x, m_cameraJitterStatus.y, m_overlayDepthHistory, historyValid,
+        allowedMisses);
+    setExtent(m_sceneWidth, m_sceneHeight);
+}
+
 bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList, const Scene& scene,
     const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress,
-    const Matrix4& unjitteredViewProjection, bool depthOnly)
+    const Matrix4& unjitteredViewProjection, bool depthOnly, bool reuseDepth,
+    D3D12_GPU_VIRTUAL_ADDRESS selectionCameraConstantsAddress)
 {
     // Stage 1: output-extent targets, created on first use and after each resize.
-    ID3D12Device* const device = m_graphicsDevice.GetDevice();
-
-    if(!m_overlayDepth.GetResource())
+    if(!EnsureEditorOverlayTargets())
     {
-        // Scoped to creation only, so the per-frame path pays nothing for attribution.
-        const MemoryCategoryScope memoryScope(MemoryCategory::Editor);
-        const bool created = m_overlayDepth.Initialize(device, m_outputWidth, m_outputHeight, m_dsvDescriptorHeap,
-            m_resourceDescriptorHeap) && m_overlaySelectionMask.Initialize(device, m_outputWidth, m_outputHeight,
-            DXGI_FORMAT_R8_UNORM, m_rtvDescriptorHeap, m_resourceDescriptorHeap);
-
-        if(!created)
-        {
-            m_overlayDepth.Shutdown();
-            m_overlaySelectionMask.Shutdown();
-            return false;
-        }
+        return false;
     }
 
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(m_outputWidth), static_cast<float>(m_outputHeight),
@@ -11560,15 +11786,18 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     // Depth only (packaged frames, haze depth step 1): no colour target is bound, so the pass writes depth alone; used only
     // when every pipeline the slots may need has its depth-only twin.
     const bool depthOnlyDraws = depthOnly && m_selectionMaskPass.HasDepthOnly();
-    m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     m_overlaySelectionMask.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    commandList->ClearDepthStencilView(m_overlayDepth.GetDSV(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     const D3D12_CPU_DESCRIPTOR_HANDLE maskRTV = m_overlaySelectionMask.GetRTV();
-    const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = m_overlayDepth.GetDSV();
-    commandList->OMSetRenderTargets(depthOnlyDraws ? 0u : 1u, depthOnlyDraws ? nullptr : &maskRTV, FALSE, &depthDSV);
-
     const RenderSlotView slots(scene);
-    RecordOverlayDepthDraws(commandList, slots, unjitteredCameraConstantsAddress, unjitteredViewProjection, depthOnlyDraws);
+
+    if(!reuseDepth)
+    {
+        m_overlayDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        commandList->ClearDepthStencilView(m_overlayDepth.GetDSV(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = m_overlayDepth.GetDSV();
+        commandList->OMSetRenderTargets(depthOnlyDraws ? 0u : 1u, depthOnlyDraws ? nullptr : &maskRTV, FALSE, &depthDSV);
+        RecordOverlayDepthDraws(commandList, slots, unjitteredCameraConstantsAddress, unjitteredViewProjection, depthOnlyDraws);
+    }
 
     // Stage 3: the selected objects into the mask, depth-tested (LESS_EQUAL, read-only) as the geometry pass's mask.
     // Packaged frames have no selection: the cleared mask is all the tone map needs.
@@ -11593,7 +11822,7 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
 
         if(index < slots.Count())
         {
-            DrawSelectionMask(commandList, slots, index, unjitteredCameraConstantsAddress);
+            DrawSelectionMask(commandList, slots, index, selectionCameraConstantsAddress);
         }
     }
 
@@ -12426,11 +12655,12 @@ bool Renderer::RecordPathTraceReference(
                 // Except the rare extreme deposit (2026-12-02, Josh's decision): one very bright training sample (a vertex
                 // a few centimetres from a point light) raised a cache cell for several frames, so every path ending in that
                 // cell brightened together (square blotches in grazing glossy reflections at depth 3). Each deposit's
-                // luminance is capped at SharcReSTIRPTDepositLimit (absolute, in render units; ordinary deposits in the
+                // luminance is capped at SharcReSTIRPTDepositLimit (in render units at reference EV100 10, scaled below to
+                // the scene's: before 2026-12-08 it was not, so at EV100 3 it cut ordinary light; ordinary deposits in the
                 // test scenes are 0.001-0.01). 0.3 was the mildest cap that kept the bedroom headboard clean (Josh's visual
                 // check); Josh chose 0.1 on 2026-12-03 for extra safety against SHARC flicker (0.1 costs the bedroom about
                 // 1.95% of its light, 0.64% below 0.3 in the converged ACCUM). ENGINE_SHARC_DEPOSIT_LIMIT=<luminance>
-                // overrides it, 0 turns it off.
+                // overrides it (same units), 0 turns it off.
                 static const float depositLimit = []
                 {
                     const char* value = std::getenv("ENGINE_SHARC_DEPOSIT_LIMIT");
@@ -12441,7 +12671,8 @@ bool Renderer::RecordPathTraceReference(
                 // unclamped, to see the cap's effect live.
                 if(sharcConstants.depositLuminanceLimit <= 0.0f && m_debugUI.GetSharcTrainingClamp())
                 {
-                    sharcConstants.depositLuminanceLimit = depositLimit;
+                    sharcConstants.depositLuminanceLimit = depositLimit * m_emissionRenderScale /
+                        static_cast<float>(Photometry::RenderScale(SharcReSTIRPTDepositReferenceEV100));
                 }
             }
 
@@ -16169,6 +16400,13 @@ bool Renderer::RecordRenderFrame(
     recordingSetupProbe.reset();
     MarkDredStage(commandList, L"Frame: displacement and TLAS");
 
+    // Before the TLAS update: ray tracing follows the levels drawn.
+    if (hasRenderableMeshes && !SelectMeshLevels(scene, options.view ? *options.view :
+        DefaultFlyRenderView(m_frameViewSettings->GetCamera()), options))
+    {
+        return false;
+    }
+
     if (preparedDisplacement &&
 
         RecordPendingDisplacementForFrame(frameIndex) != FrameDisplacementRecordingResult::Recorded)
@@ -17223,17 +17461,37 @@ bool Renderer::RecordRenderFrame(
     // Selection uses geometry depth before EndGeometryPass transitions the G-buffer for consumers.
     BeginGeometryPass(commandList);
 
+    if(m_triangleDensity)
+    {
+        const auto counters = m_geometryCounters.Begin(m_graphicsDevice.GetDevice(), commandList, frameIndex);
+        m_currentFrameStatistics.geometryTrianglesDrawn = counters.IAPrimitives;
+        m_currentFrameStatistics.geometryTrianglesInFrame = counters.CPrimitives;
+        m_currentFrameStatistics.geometryPixelShaderRuns = counters.PSInvocations;
+        m_currentFrameStatistics.renderPixels = std::uint64_t{m_sceneWidth} * m_sceneHeight;
+    }
+    else
+    {
+        m_geometryCounters.Skip(frameIndex);
+    }
+
     const RenderSlotView slots(scene);
     // Occlusion culling (C1-C3): frustum culling of every slot, then GPU two-pass Hi-Z occlusion culling of the draws that
     // remain (RecordGeometryDraws). Ray tracing still sees every slot.
     RecordGeometryDraws(commandList, slots, cameraConstants, cameraConstantsAddress);
     RecordPathTracedGlassDraws(commandList, cameraConstantsAddress);
 
+    if(m_triangleDensity)
+    {
+        m_geometryCounters.End(commandList, frameIndex);
+    }
+
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::Geometry);
     MarkDredStage(commandList, L"Frame: selection mask");
     RecordSceneSelectionMask(commandList, scene, options, cameraConstantsAddress);
 
     EndGeometryPass(commandList);
+    ResolveEditorOverlayDepth(commandList, cameraConstants.unjitteredViewProjection,
+        !slots.GetChangedTransforms().empty() || !slots.GetChangedPresentationTransforms().empty());
     // Forward transparency F0: the emissive pass, on frames whose lighting adds its target (Legacy, Path Tracing's raster
     // primary); Reference's camera rays add emission at their own hits.
     // Materials author emission in nits; lights and the environment are stored at the reference exposure's render scale.
@@ -18560,6 +18818,8 @@ bool Renderer::RecordRenderFrame(
 
     // UPSCALING.3C.4: a jittered Editor frame (and a packaged DLSS frame) gets unjittered overlay depth and selection mask at
     // the output extent.
+    bool overlayDepthReused = false;
+
     if(outputDepthPrepass)
     {
         CameraConstants overlayCamera = cameraConstants;
@@ -18567,12 +18827,24 @@ bool Renderer::RecordRenderFrame(
         overlayCamera.psrEligibility = 0u;
         const D3D12_GPU_VIRTUAL_ADDRESS overlayCameraAddress = m_uploadBuffer.Allocate(&overlayCamera,
             sizeof(CameraConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+        // The G-buffer's depth does for the overlays alone; composites that follow reconstruction need the exact edges.
+        const bool reuseDepth = m_overlayDepthResolvedThisFrame && !readsAfterReconstruction;
+        D3D12_GPU_VIRTUAL_ADDRESS selectionCameraAddress = overlayCameraAddress;
+
+        if(reuseDepth)
+        {
+            // The selected objects must pass against their own depth, which is now slightly off.
+            constexpr float SelectionPull = 0.004f;
+            overlayCamera.viewProjection = PullDepthNearer(overlayCamera.viewProjection, SelectionPull);
+            selectionCameraAddress = m_uploadBuffer.Allocate(&overlayCamera, sizeof(CameraConstants),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+        }
 
         MarkDredStage(commandList, L"Frame: Editor overlay prepass");
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::EditorOverlayPrepass);
-        const bool prepassed = overlayCameraAddress != 0 &&
+        const bool prepassed = overlayCameraAddress != 0 && selectionCameraAddress != 0 &&
             RecordEditorOverlayPrepass(commandList, scene, options, overlayCameraAddress,
-                cameraConstants.unjitteredViewProjection, m_packagedRuntime);
+                cameraConstants.unjitteredViewProjection, m_packagedRuntime, reuseDepth, selectionCameraAddress);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::EditorOverlayPrepass);
 
         if(!prepassed)
@@ -18583,6 +18855,7 @@ bool Renderer::RecordRenderFrame(
 
         presentedSelectionMask = &m_overlaySelectionMask;
         presentedDepth = &m_overlayDepth;
+        overlayDepthReused = reuseDepth;
     }
 
     // The depth readers' composites after reconstruction (at the output extent), unless they ran before it (S-17).
@@ -18647,7 +18920,8 @@ bool Renderer::RecordRenderFrame(
 #endif
         ) ?
         ToneMapDebugView::PathTraceDenoiserScalar : ToneMapDebugView::None;
-    const ToneMapDebugView presentedDebugView = runPathTrace ? pathTraceDebugView : debugView;
+    const ToneMapDebugView lightingDebugView = runPathTrace ? pathTraceDebugView : debugView;
+    const ToneMapDebugView presentedDebugView = m_triangleDensity ? ToneMapDebugView::TriangleDensity : lightingDebugView;
 
     // The one tone mapping of the frame: into the Editor's final image, or (PS.5B) straight into the packaged back
     // buffer below with these same arguments.
@@ -18658,7 +18932,7 @@ bool Renderer::RecordRenderFrame(
                               presentedDebugRenderTarget, presentedSelectionMask, options.selectionOutlineColor,
                               presentedDebugView == ToneMapDebugView::None ? options.selectionOutlineThickness : 0,
                               presentedDepth->GetSRVIndex(), options.toneMapOperator, m_autoExposurePass.GetStateSRVIndex(),
-                              nullptr, m_psrInPlaceReplacedLastFrame);
+                              m_triangleDensity ? &m_gBuffer : nullptr, m_psrInPlaceReplacedLastFrame);
     };
 
     // Cooked-game port: a packaged frame tone maps into the final scene image too, then copies it to the presentation
@@ -18688,6 +18962,11 @@ bool Renderer::RecordRenderFrame(
     {
         m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
         toneMap(m_finalSceneColor.GetRTV());
+    }
+
+    if(m_meshLevelColors && !m_triangleDensity && !m_packagedRuntime && !lightingSuppressed && hasRenderableMeshes)
+    {
+        RecordMeshLevelColors(commandList, slots);
     }
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ToneMap);
@@ -18773,10 +19052,14 @@ bool Renderer::RecordRenderFrame(
             currentViewProjection, m_airField.GetBinding(), *options.airVisualization);
     }
 
+    // Lines lying on a surface must pass against its depth, which is slightly off when it comes from the G-buffer.
+    constexpr float LinePull = 0.002f;
+    const float linePull = overlayDepthReused ? LinePull : 0.0f;
+
     if (editorOverlayFrame && options.editorGrid)
     {
         m_editorGridPass.Execute(commandList, m_finalSceneColor, *presentedDepth, currentView,
-            currentProjection, frameView.position, *options.editorGrid);
+            PullDepthNearer(currentProjection, linePull), frameView.position, *options.editorGrid);
     }
 
     const EditorColliderOverlay* colliderOverlay = options.editorColliderOverlay;
@@ -18785,7 +19068,7 @@ bool Renderer::RecordRenderFrame(
         if (colliderOverlay->Matches(scene, m_sceneResourceLifetime))
         {
             m_editorColliderPass.Execute(commandList, m_finalSceneColor, *presentedDepth,
-                currentViewProjection, *colliderOverlay);
+                PullDepthNearer(currentViewProjection, linePull), *colliderOverlay);
         }
     }
     m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -19242,6 +19525,7 @@ void Renderer::Shutdown()
     m_opacityMicromaps.Shutdown();
     m_opacityMicromapsInitialized = false;
     m_blasMemoryPool.Shutdown();
+    MeshArena::Shutdown();
     // The final drain is the full-idle point at which texture heaps may go back to the OS.
     TextureMemoryAllocator::Trim();
     Log::Info("Renderer shutdown: ray tracing resources released.");
@@ -19287,6 +19571,11 @@ void Renderer::Shutdown()
         pipeline.Shutdown();
     }
 
+    for(Pipeline& pipeline : m_geometryMeshPipelines)
+    {
+        pipeline.Shutdown();
+    }
+
     m_geometryCulling.Shutdown();
     m_geometryCullingAttempted = false;
     m_overlayCulling.Shutdown();
@@ -19294,6 +19583,7 @@ void Renderer::Shutdown()
     m_toneMapPass.Shutdown();
     m_editorColliderPass.Shutdown();
     m_editorGridPass.Shutdown();
+    m_editorMeshLevelPass.Shutdown();
     // After the GPU drain above: also releases overlay buffers still queued for retirement.
     m_editorVoxelPass.Shutdown();
     m_editorAirPass.Shutdown();
@@ -19522,8 +19812,10 @@ void Renderer::Shutdown()
     // P-03 phase 3: the fog's depth follows the render extent; the next frame with glass creates it again.
     m_pathTracedGlassFogDepth.Shutdown();
     m_presentationResolvePass.Shutdown();
+    m_geometryCounters.Shutdown();
     m_overlayDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
+    m_overlayDepthHistory.Shutdown();
     m_rrFogColor.Shutdown();
     m_rrColorBeforeTransparency.Shutdown();
     m_rrTransparencyLayer.Shutdown();

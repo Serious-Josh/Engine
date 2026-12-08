@@ -263,7 +263,8 @@ namespace
         std::uint32_t heapsCreatedWhilePending = 0;
         std::uint64_t pendingBytesAtHeapCreations = 0;
         std::array<D3D12_RESIDENCY_PRIORITY, HeapKindCount> priorities{D3D12_RESIDENCY_PRIORITY_NORMAL,
-            D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL};
+            D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL,
+            D3D12_RESIDENCY_PRIORITY_NORMAL};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> budgets{};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> liveBytes{};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> peakLiveBytes{};
@@ -347,7 +348,7 @@ namespace
     // Allocator P6: each heap kind's reservation and free memory, and the heaps created while released memory was pending.
     std::string DescribeKinds(const TextureMemoryAllocator::Statistics& statistics)
     {
-        constexpr std::array<const char*, HeapKindCount> names{"textures", "renderable", "buffers", "unified"};
+        constexpr std::array<const char*, HeapKindCount> names{"textures", "renderable", "buffers", "unified", "small buffers"};
         std::string text = "; heap kinds:";
 
         for(std::size_t index = 0; index < HeapKindCount; ++index)
@@ -605,6 +606,7 @@ namespace
             case HeapKind::RenderableTextures:
                 return D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
             case HeapKind::Buffers:
+            case HeapKind::SmallBuffers:
                 return D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
             case HeapKind::Unified:
                 return D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
@@ -621,6 +623,8 @@ namespace
                 return TextureMemoryAllocator::BufferHeapBytes;
             case HeapKind::Unified:
                 return TextureMemoryAllocator::UnifiedHeapBytes;
+            case HeapKind::SmallBuffers:
+                return TextureMemoryAllocator::SmallBufferHeapBytes;
             default:
                 return TextureMemoryAllocator::HeapBytes;
         }
@@ -662,10 +666,10 @@ namespace
     // (a dedicated one above the kind's heap size), with a sentinel that returns the range when the resource is destroyed.
     HRESULT PlaceResource(ID3D12Device* device, const D3D12_RESOURCE_DESC& description, D3D12_RESOURCE_STATES initialState,
         const D3D12_CLEAR_VALUE* optimizedClearValue, std::uint64_t allocationBytes, TextureMemoryAllocator::Category category,
-        ID3D12Resource** resource)
+        ID3D12Resource** resource, bool smallBuffer = false)
     {
         using TextureMemoryAllocator::Category;
-        const std::uint64_t size = AlignUp(allocationBytes, PageBytes);
+        const std::uint64_t size = AlignUp(allocationBytes, smallBuffer ? D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT : PageBytes);
         const bool discarded = description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             (description.Flags & DiscardedFlags) != 0;
         const std::shared_ptr<AllocatorState> stateOwner = GetState();
@@ -696,7 +700,7 @@ namespace
 
             state.idle = false;
             DecideHeapKinds(state, device);
-            const HeapKind kind = KindFor(category, state.unifiedHeaps);
+            const HeapKind kind = smallBuffer ? HeapKind::SmallBuffers : KindFor(category, state.unifiedHeaps);
             std::uint64_t chosenRangeSize = 0;
             // Memory cleanup (2026-12-03): dedicated heaps serve only resources larger than the kind's heap size, and
             // regular heaps only the others. Oversized resources are extent-dependent (RTXDI GI reservoirs 278 MiB and
@@ -1213,6 +1217,23 @@ HRESULT TextureMemoryAllocator::CreateTexture(ID3D12Device* device, const D3D12_
     return result;
 }
 
+namespace
+{
+    bool TightAlignmentSupported(ID3D12Device* device)
+    {
+        static const bool supported = [device]
+        {
+            D3D12_FEATURE_DATA_TIGHT_ALIGNMENT data{};
+            const bool available = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT, &data, sizeof(data))) &&
+                data.SupportTier >= D3D12_TIGHT_ALIGNMENT_TIER_1;
+            Log::Info(available ? "Texture memory: small buffers are tightly aligned." :
+                "Texture memory: tight alignment is not supported.");
+            return available;
+        }();
+        return supported;
+    }
+}
+
 HRESULT TextureMemoryAllocator::CreateBuffer(ID3D12Device* device, const D3D12_RESOURCE_DESC& description,
     D3D12_RESOURCE_STATES initialState, ID3D12Resource** resource)
 {
@@ -1229,15 +1250,24 @@ HRESULT TextureMemoryAllocator::CreateBuffer(ID3D12Device* device, const D3D12_R
         return E_NOTIMPL;
     }
 
-    const D3D12_RESOURCE_ALLOCATION_INFO information = device->GetResourceAllocationInfo(0, 1, &description);
+    const bool tight = description.Width < SmallBufferLimitBytes && TightAlignmentSupported(device);
+    D3D12_RESOURCE_DESC placed = description;
 
-    if(information.SizeInBytes == UINT64_MAX || information.Alignment > PageBytes)
+    if(tight)
+    {
+        placed.Flags |= D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+    }
+
+    const D3D12_RESOURCE_ALLOCATION_INFO information = device->GetResourceAllocationInfo(0, 1, &placed);
+
+    if(information.SizeInBytes == UINT64_MAX ||
+        information.Alignment > (tight ? D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT : PageBytes))
     {
         return E_NOTIMPL;
     }
 
-    const HRESULT result = PlaceResource(device, description, initialState, nullptr, information.SizeInBytes,
-        Category::Buffers, resource);
+    const HRESULT result = PlaceResource(device, placed, initialState, nullptr, information.SizeInBytes,
+        Category::Buffers, resource, tight);
 
     if(FAILED(result) || !renderThreadBuffer)
     {

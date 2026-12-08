@@ -134,6 +134,8 @@ class TopLevelAccelerationStructure
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
 
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> m_instanceDescriptions;
+    // Per instance: it last referenced a coarser level's BLAS.
+    std::vector<std::uint8_t> m_instanceLevels;
     std::vector<bool> m_pendingInstanceUpdates[FrameCount];
     std::vector<std::size_t> m_pendingInstanceIndices[FrameCount];
     uint64_t m_recordingIdentity = 0;
@@ -156,6 +158,11 @@ class TopLevelAccelerationStructure
         if (instance.opacityMicromapBottomLevel)
         {
             return instance.opacityMicromapBottomLevel;
+        }
+
+        if (instance.levelBottomLevel)
+        {
+            return instance.levelBottomLevel;
         }
 
         return instance.bottomLevelIndex < bottomLevelStructures.size() ? bottomLevelStructures[instance.bottomLevelIndex] : nullptr;

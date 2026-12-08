@@ -115,6 +115,7 @@ bool ProjectMeshImportService::Import(
     HANDLE input = INVALID_HANDLE_VALUE;
     HANDLE output = INVALID_HANDLE_VALUE;
     DirectoryLocks directories;
+    std::vector<fs::path> copiedLevels;
 
     importedPath.clear();
     error.clear();
@@ -283,6 +284,21 @@ bool ProjectMeshImportService::Import(
             }
         }
 
+        // The source's level files keep their names relative to the mesh's (ModelImporter::LevelFiles).
+        const auto levelFiles = ModelImporter::LevelFiles(sourcePath);
+
+        for(size_t i = 0; i < levelFiles.size(); ++i)
+        {
+            const auto levelPath = ModelImporter::LevelFile(finalPath, static_cast<unsigned int>(i + 1));
+
+            if(!CopyFileW(levelFiles[i].c_str(), levelPath.c_str(), TRUE))
+            {
+                throw WindowsFailure("Cannot copy the mesh's level of detail file.");
+            }
+
+            copiedLevels.push_back(levelPath);
+        }
+
         // Keep the exact published file locked against replacement until registration commits.
         if(!AssetRegistrySerializer::SaveToFile(staged, paths.GetAssetRegistryPath(), &error))
         {
@@ -314,6 +330,12 @@ bool ProjectMeshImportService::Import(
             }
 
             CloseHandle(output);
+        }
+
+        for(const auto& level : copiedLevels)
+        {
+            std::error_code ignored;
+            fs::remove(level, ignored);
         }
 
         return false;

@@ -214,6 +214,12 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.forwardMultipleCopies = diagnostics.forwardMultipleCopies;
     configuration.forwardMirrorAllTileLights = diagnostics.forwardMirrorAllTileLights;
     configuration.maskedDistantCutoutOverride = diagnostics.maskedDistantCutoutOverride;
+    configuration.meshLevelBias = settings.levelsOfDetail.bias;
+    configuration.meshLevels = diagnostics.meshLevels;
+    configuration.meshLevelColors = diagnostics.meshLevelColors;
+    configuration.triangleDensity = diagnostics.triangleDensity;
+    configuration.heavyFoliageLevelBias = diagnostics.heavyFoliageLevelBias;
+    configuration.foliageTriangleSize = diagnostics.foliageTriangleSize;
     // M5.1: ReSTIR PT Enhanced runs without SHARC (and without PSR; the renderer ignores its PSR request).
     configuration.sharc.enabled = isPathTracing && mode != RendererLightingMode::PathTracedRasterPrimaryReSTIRPT &&
         pathTracing.sharc;

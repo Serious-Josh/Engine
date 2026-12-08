@@ -62,6 +62,10 @@ namespace TextureMemoryAllocator
     // Allocator P6b: unified heaps (resource heap tier 2) hold those buffers and the 24-48 MiB render-resolution targets
     // alike; above it, dedicated.
     inline constexpr std::uint64_t UnifiedHeapBytes = 128ull * 1024ull * 1024ull;
+    // Tight alignment: smaller buffers (a mesh has several per level of detail) share heaps of their own in 256-byte steps
+    // instead of taking whole 64 KiB pages.
+    inline constexpr std::uint64_t SmallBufferHeapBytes = 32ull * 1024ull * 1024ull;
+    inline constexpr std::uint64_t SmallBufferLimitBytes = 4ull * 1024ull * 1024ull;
     // 1 MiB: a 2048² BC texture is 2.7 MiB and a scene has many, so they are pooled too; below it, one committed resource
     // per texture costs little and the frees are small.
     inline constexpr std::uint64_t MinimumPooledBytes = 1024ull * 1024ull;
@@ -99,6 +103,8 @@ namespace TextureMemoryAllocator
         RenderableTextures,
         Buffers,
         Unified,
+        // Beside either, where the device supports tight alignment.
+        SmallBuffers,
         Count
     };
 
@@ -214,7 +220,7 @@ namespace TextureMemoryAllocator
 
     // A placed default-heap buffer inside an ActivatedPlacementScope or ActivatedBufferScope, or on the render thread (see
     // PlaceRenderThreadTargets); a failed HRESULT otherwise: the caller then creates a committed resource. Buffers use heaps
-    // of their own (ALLOW_ONLY_BUFFERS, BufferHeapBytes) and any size, in 64 KiB pages.
+    // of their own (ALLOW_ONLY_BUFFERS, BufferHeapBytes) and any size, in 64 KiB pages, or SmallBuffers heaps.
     HRESULT CreateBuffer(ID3D12Device* device, const D3D12_RESOURCE_DESC& description, D3D12_RESOURCE_STATES initialState,
         ID3D12Resource** resource);
 

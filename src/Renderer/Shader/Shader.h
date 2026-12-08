@@ -8,7 +8,9 @@ enum class ShaderStage
 {
     Vertex,
     Pixel,
-    Compute
+    Compute,
+    Amplification,
+    Mesh
 };
 
 struct ShaderDescription

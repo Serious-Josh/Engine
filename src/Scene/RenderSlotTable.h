@@ -269,6 +269,19 @@ public:
         return m_previousLocals[slot];
     }
 
+    // The authored local whose model matrix GetPresentationTransform gives as the current (previous) one, or null where that
+    // one comes from a hierarchy, a pose or a gameplay local.
+    const Transform* GetPresentedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_hierarchyWorlds[slot] || m_poses[slot] || m_runtimeLocals[slot] ? nullptr : &m_locals[slot];
+    }
+
+    const Transform* GetPreviousPresentedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_hierarchyWorlds[slot] || m_previousHierarchyWorlds[slot] || m_previousPresented[slot] ? nullptr :
+            &m_previousLocals[slot];
+    }
+
     // The physics pose presented for the slot (Play, a simulated body), else none.
     const std::optional<Physics::Pose>& GetPhysicsPresentationPose(RenderObjectID slot) const noexcept
     {

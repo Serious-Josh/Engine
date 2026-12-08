@@ -65,6 +65,10 @@ static const uint CandidateStride = 160;
 static const uint SlotOffset = 104;
 static const uint BoundsOffset = 120;
 static const uint FlagAlwaysVisible = 1u;
+// A mesh shader draw: the second pass repeats it for the clusters the first one left out.
+static const uint FlagMesh = 2u;
+// Where a mesh shader command says whether the first pass drew the object.
+static const uint MeshDrawnOffset = 44;
 
 uint CandidateSlot(uint candidate)
 {
@@ -189,7 +193,8 @@ void TestSecond(uint3 id : SV_DispatchThreadID)
     RWByteAddressBuffer history = ResourceDescriptorHeap[historyBufferIndex];
     const uint base = id.x * CandidateStride;
     const uint slot = candidates.Load(base + SlotOffset);
-    const bool always = (candidates.Load(base + SlotOffset + 4) & FlagAlwaysVisible) != 0;
+    const uint candidateFlags = candidates.Load(base + SlotOffset + 4);
+    const bool always = (candidateFlags & FlagAlwaysVisible) != 0;
     const float3 boundsMin = asfloat(candidates.Load3(base + BoundsOffset));
     const float3 boundsMax = asfloat(candidates.Load3(base + BoundsOffset + 16));
     const bool visible = always || BoxVisible(boundsMin, boundsMax);
@@ -201,6 +206,13 @@ void TestSecond(uint3 id : SV_DispatchThreadID)
     }
 
     const bool drawnFirst = flags.Load(id.x * 4) != 0;
+
+    if((candidateFlags & FlagMesh) != 0)
+    {
+        flags.Store((capacity + id.x) * 4, visible ? (drawnFirst ? 3u : 1u) : 0u);
+        return;
+    }
+
     flags.Store((capacity + id.x) * 4, (visible && !drawnFirst) ? 1u : 0u);
 }
 
@@ -234,7 +246,8 @@ void Compact(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
     {
         const uint local = chunk + thread;
         const uint candidate = first + local;
-        const bool keep = local < count && flags.Load((flagBase + candidate) * 4) != 0;
+        const uint flag = local < count ? flags.Load((flagBase + candidate) * 4) : 0u;
+        const bool keep = flag != 0;
         const uint inWave = WavePrefixCountBits(keep);
         const uint waveCount = WaveActiveCountBits(keep);
 
@@ -263,6 +276,11 @@ void Compact(uint3 groupId : SV_GroupID, uint thread : SV_GroupIndex)
             for(uint word = 0; word < CommandDwords; word += 2)
             {
                 commands.Store2(destination + word * 4, candidates.Load2(source + word * 4));
+            }
+
+            if((flag & 2u) != 0)
+            {
+                commands.Store(destination + MeshDrawnOffset, 1u);
             }
         }
 

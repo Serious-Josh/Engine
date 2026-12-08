@@ -18,7 +18,7 @@ void UploadBuffer::Swap(UploadBuffer& other) noexcept
     std::swap(m_offset, other.m_offset);
     std::swap(m_frameCount, other.m_frameCount);
     std::swap(m_device, other.m_device);
-    std::swap(m_overflowPages, other.m_overflowPages);
+    std::swap(m_overflowSlots, other.m_overflowSlots);
     std::swap(m_frameIndex, other.m_frameIndex);
     std::swap(m_overflowPage, other.m_overflowPage);
     std::swap(m_overflowOffset, other.m_overflowOffset);
@@ -86,7 +86,8 @@ bool UploadBuffer::Initialize(
     m_offset = 0;
 
     m_device = device;
-    m_overflowPages.assign(frameCount, {});
+    m_overflowSlots.clear();
+    m_overflowSlots.resize(frameCount);
     m_frameIndex = 0;
     m_overflowPage = 0;
     m_overflowOffset = 0;
@@ -98,16 +99,13 @@ bool UploadBuffer::Initialize(
 void UploadBuffer::Shutdown()
 {
     // Callers shut down only after the GPU finished with every frame slot (as for the ring resource itself).
-    for (auto& pages : m_overflowPages)
+    for (OverflowSlot& slot : m_overflowSlots)
     {
-        for (auto& page : pages)
-        {
-            page.resource->Unmap(0, nullptr);
-            page.resource->Release();
-        }
+        ReleasePages(slot.pages);
+        ReleasePages(slot.retired);
     }
 
-    m_overflowPages.clear();
+    m_overflowSlots.clear();
     m_device = nullptr;
     m_frameIndex = 0;
     m_overflowPage = 0;
@@ -141,6 +139,7 @@ void UploadBuffer::Reset(unsigned int frameIndex)
     m_offset = m_frameOffset;
 
     // The slot's overflow pages are reused from the start; their previous contents belong to a completed submission.
+    FitOverflowSlot(m_overflowSlots[frameIndex]);
     m_frameIndex = frameIndex;
     m_overflowPage = 0;
     m_overflowOffset = 0;
@@ -151,9 +150,11 @@ std::size_t UploadBuffer::GetOverflowBytesRetained() const noexcept
 {
     std::size_t bytes = 0;
 
-    for (const auto& pages : m_overflowPages)
+    for (const OverflowSlot& slot : m_overflowSlots)
     {
-        for (const auto& page : pages)
+        bytes += slot.GetCapacity();
+
+        for (const OverflowPage& page : slot.retired)
         {
             bytes += page.capacity;
         }
@@ -162,53 +163,31 @@ std::size_t UploadBuffer::GetOverflowBytesRetained() const noexcept
     return bytes;
 }
 
-D3D12_GPU_VIRTUAL_ADDRESS UploadBuffer::AllocateOverflow(
-    const void* data,
-    std::size_t size,
-    std::size_t alignment,
-    UploadLocation& location)
+std::size_t UploadBuffer::OverflowSlot::GetCapacity() const noexcept
 {
-    if (!m_device || m_frameIndex >= m_overflowPages.size())
+    std::size_t bytes = 0;
+
+    for (const OverflowPage& page : pages)
     {
-        return 0;
+        bytes += page.capacity;
     }
 
-    auto& pages = m_overflowPages[m_frameIndex];
+    return bytes;
+}
 
-    // Continue in the current page, then in the slot's later retained pages.
-    while (m_overflowPage < pages.size())
+void UploadBuffer::ReleasePages(std::vector<OverflowPage>& pages)
+{
+    for (OverflowPage& page : pages)
     {
-        OverflowPage& page = pages[m_overflowPage];
-        const std::size_t alignedOffset = AlignUp(m_overflowOffset, alignment);
-
-        if (alignedOffset + size <= page.capacity)
-        {
-            std::memcpy(page.mappedData + alignedOffset, data, size);
-            m_overflowBytesUsed += alignedOffset + size - m_overflowOffset;
-            m_overflowOffset = alignedOffset + size;
-            location = {page.resource, alignedOffset};
-            return page.resource->GetGPUVirtualAddress() + alignedOffset;
-        }
-
-        m_overflowBytesUsed += page.capacity - m_overflowOffset;
-        ++m_overflowPage;
-        m_overflowOffset = 0;
+        page.resource->Unmap(0, nullptr);
+        page.resource->Release();
     }
 
-    // A new page for this slot: at least the ring region's size, so a large scene settles after a page or two.
-    const std::size_t capacity = AlignUp((std::max)(m_capacityPerFrame, size + alignment), 64u * 1024u);
-    std::size_t retained = 0;
+    pages.clear();
+}
 
-    for (const auto& page : pages)
-    {
-        retained += page.capacity;
-    }
-
-    if (retained + capacity > MaxOverflowBytesPerFrame)
-    {
-        return 0;
-    }
-
+bool UploadBuffer::CreateOverflowPage(std::size_t capacity, OverflowPage& page) const
+{
     D3D12_HEAP_PROPERTIES heapProperties{};
     heapProperties.Type = D3D12_HEAP_TYPE_UPLOAD;
 
@@ -221,22 +200,122 @@ D3D12_GPU_VIRTUAL_ADDRESS UploadBuffer::AllocateOverflow(
     resourceDescription.SampleDesc.Count = 1;
     resourceDescription.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
-    OverflowPage page;
-    page.capacity = capacity;
-
     if (FAILED(m_device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDescription,
             D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page.resource))))
     {
-        return 0;
+        return false;
     }
 
     if (FAILED(page.resource->Map(0, nullptr, reinterpret_cast<void**>(&page.mappedData))))
     {
         page.resource->Release();
-        return 0;
+        page.resource = nullptr;
+        return false;
     }
 
     MemoryRegistry::TrackResource(page.resource, MemoryCategory::UploadReadback);
+    page.capacity = capacity;
+    return true;
+}
+
+void UploadBuffer::FitOverflowSlot(OverflowSlot& slot)
+{
+    constexpr std::size_t PageGranularity = 1024u * 1024u;
+    constexpr unsigned int OversizedFrameLimit = 120;
+
+    ReleasePages(slot.retired);
+
+    const std::size_t needed = std::exchange(slot.bytesNeeded, 0);
+
+    if (slot.pages.empty())
+    {
+        return;
+    }
+
+    // A quarter more than needed, so a scene that streams in replaces its page only a few times.
+    const std::size_t fitted = (std::min)(AlignUp(needed + needed / 4, PageGranularity), MaxOverflowBytesPerFrame);
+    const std::size_t capacity = slot.GetCapacity();
+    const bool oversized = capacity > 2 * fitted + PageGranularity;
+    slot.oversizedFrames = oversized ? slot.oversizedFrames + 1 : 0;
+
+    if (slot.pages.size() == 1 && slot.oversizedFrames < OversizedFrameLimit)
+    {
+        return;
+    }
+
+    std::vector<OverflowPage> pages;
+
+    if (fitted > 0)
+    {
+        OverflowPage page;
+
+        if (!CreateOverflowPage(fitted, page))
+        {
+            return;
+        }
+
+        pages.push_back(page);
+    }
+
+    Log::Info("Frame upload ring: overflow fitted from " + std::to_string(capacity >> 10) + " KiB in " +
+        std::to_string(slot.pages.size()) + " page(s) to " + std::to_string(fitted >> 10) + " KiB (" +
+        std::to_string(needed >> 10) + " KiB needed).");
+
+    slot.retired = std::exchange(slot.pages, std::move(pages));
+    slot.oversizedFrames = 0;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS UploadBuffer::AllocateOverflow(
+    const void* data,
+    std::size_t size,
+    std::size_t alignment,
+    UploadLocation& location)
+{
+    if (!m_device || m_frameIndex >= m_overflowSlots.size())
+    {
+        return 0;
+    }
+
+    OverflowSlot& slot = m_overflowSlots[m_frameIndex];
+    std::vector<OverflowPage>& pages = slot.pages;
+
+    // Continue in the current page, then in the slot's later retained pages.
+    while (m_overflowPage < pages.size())
+    {
+        OverflowPage& page = pages[m_overflowPage];
+        const std::size_t alignedOffset = AlignUp(m_overflowOffset, alignment);
+
+        if (alignedOffset + size <= page.capacity)
+        {
+            std::memcpy(page.mappedData + alignedOffset, data, size);
+            m_overflowBytesUsed += alignedOffset + size - m_overflowOffset;
+            m_overflowOffset = alignedOffset + size;
+            slot.bytesNeeded += size + alignment - 1;
+            location = {page.resource, alignedOffset};
+            return page.resource->GetGPUVirtualAddress() + alignedOffset;
+        }
+
+        m_overflowBytesUsed += page.capacity - m_overflowOffset;
+        ++m_overflowPage;
+        m_overflowOffset = 0;
+    }
+
+    // A new page for this slot: at least the ring region's size. The slot's next Reset merges its pages.
+    const std::size_t capacity = AlignUp((std::max)(m_capacityPerFrame, size + alignment), 64u * 1024u);
+    const std::size_t retained = slot.GetCapacity();
+
+    if (retained + capacity > MaxOverflowBytesPerFrame)
+    {
+        return 0;
+    }
+
+    OverflowPage page;
+
+    if (!CreateOverflowPage(capacity, page))
+    {
+        return 0;
+    }
+
     pages.push_back(page);
     Log::Info("Frame upload ring: frame slot " + std::to_string(m_frameIndex) + " grew an overflow page of " +
         std::to_string(capacity >> 10) + " KiB (" + std::to_string((retained + capacity) >> 10) + " KiB retained).");

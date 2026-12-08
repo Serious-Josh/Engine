@@ -59,7 +59,15 @@ struct ObjectConstants
     std::uint32_t threadWideningIndex = 0xFFFFFFFFu;
     // Vertex colours: this draw's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
     std::uint32_t vertexColorIndex = 0xFFFFFFFFu;
-    std::uint32_t objectPadding[2] = {};
+    // Levels of detail (MeshLevelBlend.hlsli): the drawn level's Mesh::GetLevelMorphDescriptorIndex, or UINT_MAX, and how far it
+    // has turned into the next coarser one (0 to 1).
+    std::uint32_t levelMorphIndex = 0xFFFFFFFFu;
+    float levelBlend = 0.0f;
+    // Mesh shaders (TriangleMesh.hlsl); unused by a draw without clusters.
+    std::uint32_t clusterBufferIndex = 0xFFFFFFFFu;
+    std::uint32_t vertexBufferIndex = 0xFFFFFFFFu;
+    std::uint32_t firstCluster = 0;
+    std::uint32_t clusterCount = 0;
 };
 
 struct ReconstructionConstants
@@ -611,7 +619,7 @@ struct RayTracingInstanceData
 static_assert(sizeof(MaterialConstants) == 32);
 static_assert(sizeof(Matrix4) == 64);
 static_assert(sizeof(CameraConstants) == 432);
-static_assert(sizeof(ObjectConstants) == 208);
+static_assert(sizeof(ObjectConstants) == 224);
 static_assert(sizeof(ReconstructionConstants) == 96);
 static_assert(offsetof(ReconstructionConstants, inverseViewProjection) == 0);
 static_assert(offsetof(ReconstructionConstants, cameraPosition) == 64);

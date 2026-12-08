@@ -25,5 +25,12 @@ struct RendererStatistics
     uint32_t occlusionFirstPass = 0;
     uint32_t occlusionSecondPass = 0;
 
+    // The geometry pass of a frame or two back, after all culling: triangles drawn, triangles left after clipping, and pixel
+    // shader runs. Only while RendererOptions::triangleDensity is on.
+    uint64_t geometryTrianglesDrawn = 0;
+    uint64_t geometryTrianglesInFrame = 0;
+    uint64_t geometryPixelShaderRuns = 0;
+    uint64_t renderPixels = 0;
+
     GpuTimestampProfiler::Results gpuTimings{};
 };

@@ -145,6 +145,47 @@ bool RrPsrThroughput(uint2 pixel, uint chain, out float3 throughput, out float4 
 
     return true;
 }
+#if defined(PATH_TRACE_TRANSMISSION)
+// The RR guides of the surface seen straight through thin path-traced glass at position (window noise, 2026-12-08): its diffuse
+// and specular albedo, normal and roughness. RR denoises a glass pixel as that surface; described as a smooth mirror, the
+// noisy room behind a window came out with a fixed lattice pattern. False when nothing lies behind the glass.
+bool RrSurfaceBehindGlass(float3 position, float3 view, out float3 diffuseAlbedo, out float3 specularAlbedo,
+    out float4 normalRoughness)
+{
+    diffuseAlbedo = float3(0.0f, 0.0f, 0.0f);
+    specularAlbedo = float3(0.0f, 0.0f, 0.0f);
+    normalRoughness = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    instanceDataIndex = psrDenoise.instanceDataIndex;
+    materialBufferIndex = psrDenoise.materialBufferIndex;
+    materialTableIndex = psrDenoise.materialTableIndex;
+    materialAverageTableIndex = psrDenoise.materialAverageTableIndex;
+    materialTableCosineMapping = psrDenoise.materialTableCosineMapping;
+
+    RayDesc ray;
+    ray.Origin = position;
+    ray.Direction = -view;
+    ray.TMin = 1.0e-3f;
+    ray.TMax = RR_PSR_CHAIN_MAXIMUM_DISTANCE;
+    PathTracePayload payload = (PathTracePayload)0;
+    payload.hitDistance = -1.0f;
+    g_pathTraceAdmitGlass = false;
+    RrPsrTraceRadiance(ray, payload);
+    g_pathTraceAdmitGlass = true;
+    PathTraceSurface surface;
+
+    if(payload.hitDistance < 0.0f || !PathTraceBuildSurface(payload, ray.Direction, surface))
+    {
+        return false;
+    }
+
+    const float roughness = surface.material.roughness;
+    float3 specularF0;
+    RrMaterialReflectance(surface.material, surface.baseColor, surface.material.metallic, diffuseAlbedo, specularF0);
+    specularAlbedo = RrEnvBRDFApprox2(specularF0, roughness * roughness, surface.normalDotView);
+    normalRoughness = float4(surface.normal, roughness);
+    return true;
+}
+#endif
 #else
 // The path tracer's material sampler (trilinear wrap); RrPsrChain.hlsli declares the PSR variant's.
 SamplerState materialSampler : register(s1);
@@ -383,6 +424,31 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
 #endif
 
             normalRoughness = float4(normal, guideRoughness);
+
+#if defined(PATH_TRACE_TRANSMISSION) && defined(RR_INPUT_PSR)
+            // Clear thin glass: the surface behind it, tinted by the glass. The motion stays the glass pixel's specular motion.
+            const bool clearGlass = (material.opacityFlags & (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD |
+                GPU_MATERIAL_OPACITY_THIN_WALLED)) == (GPU_MATERIAL_OPACITY_PATH_TRACED | GPU_MATERIAL_OPACITY_FORWARD |
+                GPU_MATERIAL_OPACITY_THIN_WALLED) && roughness < 0.1f && !replaced;
+
+            [branch]
+            if(clearGlass)
+            {
+                float3 behindDiffuse;
+                float3 behindSpecular;
+                float4 behindNormalRoughness;
+
+                if(RrSurfaceBehindGlass(worldPosition.xyz, view, behindDiffuse, behindSpecular, behindNormalRoughness))
+                {
+                    const float share = saturate(material.transmissionWeight) * saturate(material.geometryOpacity);
+                    const float3 tint = saturate(material.transmissionColor);
+                    const float3 glassSpecular = RrEnvBRDFApprox2(specularF0, roughness * roughness, dot(normal, view));
+                    diffuseAlbedo = behindDiffuse * tint * share;
+                    specularAlbedo = max(glassSpecular, behindSpecular * tint * share);
+                    normalRoughness = behindNormalRoughness;
+                }
+            }
+#endif
 
             if(replaced)
             {

@@ -42,7 +42,7 @@ float3 PathTraceLoadPosition(ByteAddressBuffer vertexBuffer, uint vertexIndex, u
 
 float3 PathTraceLoadNormal(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load3(vertexIndex * instance.vertexStride + instance.normalOffset));
+    return DecodeVertexNormal(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.normalOffset));
 }
 
 float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
@@ -52,7 +52,7 @@ float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTrac
 
 float4 PathTraceLoadTangent(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load4(vertexIndex * instance.vertexStride + instance.tangentOffset));
+    return DecodeVertexTangent(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.tangentOffset));
 }
 
 uint3 PathTraceTriangleIndices(RayTracingInstanceData instance, uint primitiveIndex)

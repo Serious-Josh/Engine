@@ -48,6 +48,9 @@ struct PipelineDescription
 {
     const Shader* vertexShader = nullptr;
     const Shader* pixelShader = nullptr;
+    // In place of the vertex shader and layout.
+    const Shader* amplificationShader = nullptr;
+    const Shader* meshShader = nullptr;
 
     const VertexLayout* vertexLayout = nullptr;
 

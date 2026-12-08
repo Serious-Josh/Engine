@@ -109,6 +109,7 @@ bool TopLevelAccelerationStructure::Initialize(
     m_instanceDescriptions.clear();
 
     m_instanceDescriptions.resize(description.instances.size());
+    m_instanceLevels.assign(description.instances.size(), 0);
 
     for (std::size_t i = 0; i < description.instances.size(); ++i)
     {
@@ -122,6 +123,7 @@ bool TopLevelAccelerationStructure::Initialize(
         }
 
         D3D12_RAYTRACING_INSTANCE_DESC& instance = m_instanceDescriptions[i];
+        m_instanceLevels[i] = description.instances[i].levelBottomLevel ? 1 : 0;
 
         for (std::size_t row = 0; row < 3; ++row)
         {
@@ -387,10 +389,15 @@ bool TopLevelAccelerationStructure::Update(
         instance.Flags = static_cast<D3D12_RAYTRACING_INSTANCE_FLAGS>(sourceInstance.flags);
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
+
+        // Another level of detail of the same mesh is not a geometry change: temporal history stays valid.
+        const std::uint8_t atLevel = sourceInstance.levelBottomLevel ? 1 : 0;
+        const bool levelSwap = atLevel != 0 || m_instanceLevels[instanceIndex] != 0;
+        m_instanceLevels[instanceIndex] = atLevel;
         const bool instanceGeometryChanged = instance.InstanceID != before.InstanceID ||
             instance.InstanceMask != before.InstanceMask ||
             instance.InstanceContributionToHitGroupIndex != before.InstanceContributionToHitGroupIndex ||
-            instance.Flags != before.Flags || instance.AccelerationStructure != before.AccelerationStructure;
+            (!levelSwap && (instance.Flags != before.Flags || instance.AccelerationStructure != before.AccelerationStructure));
 
         if (instance.AccelerationStructure != before.AccelerationStructure)
         {
@@ -556,6 +563,7 @@ void TopLevelAccelerationStructure::TakeFrom(TopLevelAccelerationStructure& othe
     m_instanceCount = std::exchange(other.m_instanceCount, 0);
     m_buildFlags = other.m_buildFlags;
     m_instanceDescriptions.swap(other.m_instanceDescriptions);
+    m_instanceLevels.swap(other.m_instanceLevels);
     other.m_instanceDescriptions.clear();
     m_recordingIdentity = std::exchange(other.m_recordingIdentity, 0);
     m_geometryIdentity = std::exchange(other.m_geometryIdentity, 0);

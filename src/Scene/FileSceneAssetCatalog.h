@@ -298,6 +298,8 @@ private:
     friend struct MaterialAdmissionState;
     friend class Renderer;
     std::map<std::string, std::string> m_admittedMaterialDigests;
+    // Uploads the geometry's coarser levels of detail into `mesh`.
+    bool CreateMeshLevels(const ImportedMesh& geometry, Mesh& mesh);
     Mesh* CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
         std::shared_ptr<const ImportedMesh> geometry,
         std::shared_ptr<const CookedMeshResidencyEvidence> cooked = {}, Renderer* deferredUploads = nullptr);

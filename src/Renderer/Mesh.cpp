@@ -6,17 +6,31 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <vector>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <cstdint>
 #include <climits>
 #include <type_traits>
+#include <utility>
 
 namespace
 {
+    // Whether vertices of this layout are `Vertex`es, which a mesh uploads as PackedVertexes.
+    bool IsVertexLayout(const VertexLayout& layout)
+    {
+        return layout.GetStride() == sizeof(Vertex);
+    }
+
+    std::vector<PackedVertex> PackVertices(const void* vertices, size_t vertexCount)
+    {
+        return ::PackVertices(std::span(static_cast<const Vertex*>(vertices), vertexCount));
+    }
+
     MeshBounds CalculateBounds(
         const void* vertices,
         size_t vertexCount,
@@ -329,7 +343,9 @@ bool Mesh::Initialize(
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
-    m_layout = layout;
+    const bool packs = IsVertexLayout(layout);
+    const std::vector<PackedVertex> packed = packs && vertices ? PackVertices(vertices, vertexCount) : std::vector<PackedVertex>{};
+    m_layout = packs ? CreatePackedVertexLayout() : layout;
     m_vertexCount = vertexCount;
     ResetMetadata();
 
@@ -339,7 +355,9 @@ bool Mesh::Initialize(
     const D3D12_RESOURCE_STATES vertexState =
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    if (!m_vertexBuffer.Initialize(device, uploader, vertices, vertexCount * layout.GetStride(), vertexState))
+    const size_t vertexBytes = vertexCount * m_layout.GetStride();
+
+    if (!m_vertexBuffer.Initialize(device, uploader, packs ? packed.data() : vertices, vertexBytes, vertexState, true))
     {
         return false;
     }
@@ -353,9 +371,9 @@ bool Mesh::Initialize(
 
     m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
 
-    m_vertexBufferView.StrideInBytes = static_cast<UINT>(layout.GetStride());
+    m_vertexBufferView.StrideInBytes = static_cast<UINT>(m_layout.GetStride());
 
-    m_vertexBufferView.SizeInBytes = static_cast<UINT>(vertexCount * layout.GetStride());
+    m_vertexBufferView.SizeInBytes = static_cast<UINT>(vertexBytes);
 
     return true;
 }
@@ -386,7 +404,7 @@ bool Mesh::Initialize(
     const D3D12_RESOURCE_STATES indexState =
         D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
-    if (!m_indexBuffer.Initialize(device, uploader, indices, indexCount * sizeof(unsigned int), indexState))
+    if (!m_indexBuffer.Initialize(device, uploader, indices, indexCount * sizeof(unsigned int), indexState, true))
     {
         Shutdown();
 
@@ -415,7 +433,7 @@ bool Mesh::Initialize(
     if (!silhouetteEdges.empty() &&
         (!m_silhouetteEdges.Initialize(device, uploader, silhouetteEdges.data(),
             silhouetteEdges.size() * sizeof(std::uint32_t), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true) ||
          !m_silhouetteEdges.CreateRawSRV(device, descriptorHeap)))
     {
         m_silhouetteEdges.Shutdown();
@@ -441,7 +459,8 @@ bool Mesh::InitializeGPUWritable(
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
-    const size_t stride = layout.GetStride();
+    const VertexLayout gpuLayout = IsVertexLayout(layout) ? CreatePackedVertexLayout() : layout;
+    const size_t stride = gpuLayout.GetStride();
 
     if (!device ||
         stride == 0 ||
@@ -502,7 +521,7 @@ bool Mesh::InitializeGPUWritable(
     m_vertexBuffer = std::move(vertices);
     m_indexBuffer = std::move(indices);
 
-    m_layout = layout;
+    m_layout = gpuLayout;
     m_bounds = bounds;
 
     m_vertexCapacity = vertexCapacity;
@@ -655,8 +674,10 @@ bool Mesh::InitializeGPUWritableSeeded(
     Buffer seededVertices;
     Buffer seededIndices;
 
-    if (!seededVertices.InitializeGPUWritableSeeded(device, uploader, vertices, vertexCount * sizeof(Vertex),
-                                                    vertexCapacity * sizeof(Vertex), vertexState) ||
+    const std::vector<PackedVertex> packed = PackVertices(vertices, vertexCount);
+
+    if (!seededVertices.InitializeGPUWritableSeeded(device, uploader, packed.data(), vertexCount * sizeof(PackedVertex),
+                                                    vertexCapacity * sizeof(PackedVertex), vertexState) ||
 
         !seededIndices.InitializeGPUWritableSeeded(device, uploader, indices, indexCount * sizeof(unsigned int),
                                                    indexCapacity * sizeof(unsigned int), indexState) ||
@@ -670,7 +691,7 @@ bool Mesh::InitializeGPUWritableSeeded(
 
     m_vertexBuffer = std::move(seededVertices);
     m_indexBuffer = std::move(seededIndices);
-    m_layout = layout;
+    m_layout = CreatePackedVertexLayout();
     m_bounds = bounds;
 
     m_vertexCapacity = vertexCapacity;
@@ -684,8 +705,8 @@ bool Mesh::InitializeGPUWritableSeeded(
     m_vertexBufferView = {};
     m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
 
-    m_vertexBufferView.StrideInBytes = static_cast<UINT>(sizeof(Vertex));
-    m_vertexBufferView.SizeInBytes = static_cast<UINT>(vertexCount * sizeof(Vertex));
+    m_vertexBufferView.StrideInBytes = static_cast<UINT>(sizeof(PackedVertex));
+    m_vertexBufferView.SizeInBytes = static_cast<UINT>(vertexCount * sizeof(PackedVertex));
     m_indexBufferView = {};
     m_indexBufferView.BufferLocation = m_indexBuffer.GetGPUAddress();
 
@@ -738,6 +759,9 @@ bool Mesh::ReplaceGeometry(
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
+    // The clusters describe the old geometry.
+    m_clusterRanges.clear();
+
     const size_t stride = m_layout.GetStride();
 
     if (m_gpuWritable ||
@@ -769,7 +793,10 @@ bool Mesh::ReplaceGeometry(
         return false;
     }
 
-    const MeshBounds newBounds = CalculateBounds(vertices, vertexCount, m_layout);
+    // The new vertices are in the layout the mesh was created from.
+    const bool packs = stride == sizeof(PackedVertex);
+    const VertexLayout layout = packs ? CreateVertexLayout() : m_layout;
+    const MeshBounds newBounds = CalculateBounds(vertices, vertexCount, layout);
 
     if (!newBounds.valid)
     {
@@ -788,7 +815,10 @@ bool Mesh::ReplaceGeometry(
     Buffer preparedVertices;
     Buffer preparedIndices;
 
-    if (!m_vertexBuffer.PrepareReplacement(device, uploader, vertices, vertexBytes, vertexState, preparedVertices))
+    const std::vector<PackedVertex> packed = packs ? PackVertices(vertices, vertexCount) : std::vector<PackedVertex>{};
+
+    if (!m_vertexBuffer.PrepareReplacement(device, uploader, packs ? packed.data() : vertices, vertexBytes, vertexState,
+            preparedVertices))
     {
         return false;
     }
@@ -818,9 +848,10 @@ bool Mesh::ReplaceGeometry(
 
     m_vertexCount = vertexCount;
     m_indexCount = indexCount;
+    m_rayClusters.reset();
     ResetMetadata();
     m_bounds = newBounds;
-    m_surfaceArea = CalculateSurfaceArea(vertices, vertexCount, m_layout, indices, indexCount);
+    m_surfaceArea = CalculateSurfaceArea(vertices, vertexCount, layout, indices, indexCount);
 
     m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
     m_vertexBufferView.StrideInBytes = static_cast<UINT>(stride);
@@ -851,7 +882,7 @@ bool Mesh::ReplaceGeometry(
     // The new geometry's silhouette edges in place of the old ones (the caller has drained GPU work, as above). Instance
     // records keep the descriptor they were built with, so an existing table is replaced in place and a new one waits
     // for the next record build. A table that cannot be prepared is cleared, which only drops the clipping.
-    std::vector<std::uint32_t> silhouetteEdges = ::CalculateSilhouetteEdges(vertices, vertexCount, m_layout, indices,
+    std::vector<std::uint32_t> silhouetteEdges = ::CalculateSilhouetteEdges(vertices, vertexCount, layout, indices,
         indexCount, m_bounds);
 
     if (m_silhouetteEdges.GetDescriptorIndex() != UINT_MAX)
@@ -892,6 +923,19 @@ void Mesh::Shutdown()
     m_silhouetteEdges.Shutdown();
     m_threadWidening.Shutdown();
     m_vertexColors.Shutdown();
+    m_triangleSlots.Shutdown();
+
+    m_levelMorph.Shutdown();
+    m_clusters.Shutdown();
+    m_clusterRanges.clear();
+    m_rayClusters.reset();
+
+    for (Level& level : m_levels)
+    {
+        level.mesh->Shutdown();
+    }
+
+    m_levels.clear();
     m_vertexCount = 0;
     m_indexCount = 0;
     ResetMetadata();
@@ -992,7 +1036,7 @@ bool Mesh::InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uplo
     }
 
     if(!m_threadWidening.Initialize(device, uploader, widening, floatCount * sizeof(float),
-           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true) ||
         !m_threadWidening.CreateRawSRV(device, descriptorHeap))
     {
         m_threadWidening.Shutdown();
@@ -1007,6 +1051,64 @@ unsigned int Mesh::GetThreadWideningDescriptorIndex() const
     return m_threadWidening.GetDescriptorIndex();
 }
 
+bool Mesh::InitializeLevelMorph(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const void* morph, size_t byteCount)
+{
+    m_levelMorph.Shutdown();
+
+    if(!m_levelMorph.Initialize(device, uploader, morph, byteCount,
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true) ||
+        !m_levelMorph.CreateRawSRV(device, descriptorHeap))
+    {
+        m_levelMorph.Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
+unsigned int Mesh::GetLevelMorphDescriptorIndex() const
+{
+    return m_levelMorph.GetDescriptorIndex();
+}
+
+MeshBounds Mesh::GetRenderBounds() const
+{
+    MeshBounds bounds = m_bounds;
+
+    for (const Level& level : m_levels)
+    {
+        const MeshBounds& other = level.mesh->m_bounds;
+        bounds.min = {(std::min)(bounds.min.x, other.min.x), (std::min)(bounds.min.y, other.min.y),
+            (std::min)(bounds.min.z, other.min.z)};
+        bounds.max = {(std::max)(bounds.max.x, other.max.x), (std::max)(bounds.max.y, other.max.y),
+            (std::max)(bounds.max.z, other.max.z)};
+    }
+
+    return bounds;
+}
+
+void Mesh::AddLevel(std::unique_ptr<Mesh> level, float error)
+{
+    static std::atomic<std::uint64_t> nextLevelID{1};
+    level->m_levelID = nextLevelID.fetch_add(1, std::memory_order_relaxed);
+    m_levels.push_back({std::move(level), error});
+}
+
+bool Mesh::InitializeTriangleSlots(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const std::vector<std::uint32_t>& slots)
+{
+    m_triangleSlots.Shutdown();
+    return !slots.empty() && m_triangleSlots.Initialize(device, uploader, slots.data(), slots.size() * sizeof(std::uint32_t),
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true) &&
+        m_triangleSlots.CreateStructuredSRV(device, descriptorHeap, sizeof(std::uint32_t));
+}
+
+unsigned int Mesh::GetTriangleSlotDescriptorIndex() const
+{
+    return m_triangleSlots.GetDescriptorIndex();
+}
+
 bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
     const std::uint32_t* colors, size_t colorCount)
 {
@@ -1019,7 +1121,7 @@ bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& upload
     }
 
     if(!m_vertexColors.Initialize(device, uploader, colors, colorCount * sizeof(std::uint32_t),
-           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) ||
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true) ||
         !m_vertexColors.CreateRawSRV(device, descriptorHeap))
     {
         m_vertexColors.Shutdown();
@@ -1032,6 +1134,36 @@ bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& upload
 unsigned int Mesh::GetVertexColorDescriptorIndex() const
 {
     return m_vertexColors.GetDescriptorIndex();
+}
+
+bool Mesh::InitializeClusters(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    MeshClusters clusters)
+{
+    m_clusters.Shutdown();
+    m_clusterRanges.clear();
+
+    if(clusters.words.empty() || !m_clusters.Initialize(device, uploader, clusters.words.data(),
+            clusters.words.size() * sizeof(std::uint32_t), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true) ||
+        !m_clusters.CreateRawSRV(device, descriptorHeap))
+    {
+        m_clusters.Shutdown();
+        return false;
+    }
+
+    m_clusterRanges = std::move(clusters.ranges);
+    return true;
+}
+
+unsigned int Mesh::GetClusterDescriptorIndex() const
+{
+    return m_clusters.GetDescriptorIndex();
+}
+
+const MeshClusters::Range* Mesh::FindClusters(std::uint32_t firstIndex) const
+{
+    const auto found = std::find_if(m_clusterRanges.begin(), m_clusterRanges.end(),
+        [&](const MeshClusters::Range& range) { return range.firstIndex == firstIndex; });
+    return found == m_clusterRanges.end() ? nullptr : &*found;
 }
 
 unsigned int Mesh::GetSilhouetteEdgeDescriptorIndex() const

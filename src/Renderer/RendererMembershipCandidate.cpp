@@ -1,4 +1,5 @@
 #include "Renderer.h"
+#include "Renderer/MeshArena.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Scene/FileSceneRuntime.h"
 #include "Scene/FileSceneAssetCatalog.h"
@@ -14,6 +15,8 @@ void Renderer::CollectBLASMemory()
     }
 
     m_blasMemoryPool.Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
+        m_commandContext.GetCompletedFenceValue());
+    MeshArena::Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
         m_commandContext.GetCompletedFenceValue());
 }
 

@@ -17,19 +17,17 @@ namespace MeshCookValidation
         return Same(a.x, b.x) && Same(a.y, b.y) && Same(a.z, b.z);
     }
 
-    inline bool ExactlyEqual(const ImportedMesh& a, const ImportedMesh& b)
+    inline bool SameVertices(const std::vector<Vertex>& a, const std::vector<Vertex>& b)
     {
-        if(a.vertices.size() != b.vertices.size() || a.indices != b.indices || a.metadata != b.metadata ||
-            a.vertexColors != b.vertexColors ||
-            !Same(a.boundsMin, b.boundsMin) || !Same(a.boundsMax, b.boundsMax))
+        if(a.size() != b.size())
         {
             return false;
         }
 
-        for(size_t i = 0; i < a.vertices.size(); ++i)
+        for(size_t i = 0; i < a.size(); ++i)
         {
-            const auto& x = a.vertices[i];
-            const auto& y = b.vertices[i];
+            const auto& x = a[i];
+            const auto& y = b[i];
 
             for(size_t j = 0; j < 3; ++j)
             {
@@ -53,6 +51,37 @@ namespace MeshCookValidation
                 {
                     return false;
                 }
+            }
+        }
+
+        return true;
+    }
+
+    inline bool ExactlyEqual(const ImportedMesh& a, const ImportedMesh& b)
+    {
+        if(a.vertices.size() != b.vertices.size() || a.indices != b.indices || a.metadata != b.metadata ||
+            a.vertexColors != b.vertexColors || a.levelMorph != b.levelMorph ||
+            !Same(a.boundsMin, b.boundsMin) || !Same(a.boundsMax, b.boundsMax))
+        {
+            return false;
+        }
+
+        if(!SameVertices(a.vertices, b.vertices) || a.coarserLevels.size() != b.coarserLevels.size())
+        {
+            return false;
+        }
+
+        for(size_t i = 0; i < a.coarserLevels.size(); ++i)
+        {
+            const auto& x = a.coarserLevels[i];
+            const auto& y = b.coarserLevels[i];
+
+            if(!SameVertices(x.vertices, y.vertices) || x.indices != y.indices || x.vertexColors != y.vertexColors ||
+                x.levelMorph != y.levelMorph ||
+                x.submeshes != y.submeshes || !Same(x.error, y.error) || !Same(x.boundsMin, y.boundsMin) ||
+                !Same(x.boundsMax, y.boundsMax))
+            {
+                return false;
             }
         }
 

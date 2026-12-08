@@ -10,6 +10,8 @@ namespace
     constexpr ShaderStage Vertex = ShaderStage::Vertex;
     constexpr ShaderStage Pixel = ShaderStage::Pixel;
     constexpr ShaderStage Compute = ShaderStage::Compute;
+    constexpr ShaderStage Amplification = ShaderStage::Amplification;
+    constexpr ShaderStage MeshStage = ShaderStage::Mesh;
 
     // Each pass's ShaderDescription, by feature. A pass that loads a new entry point adds its row here.
     constexpr PackagedShaderEntry kShaders[] = {
@@ -51,6 +53,10 @@ namespace
         {"Triangle.hlsl", "PSMainParallaxTwoSided", Pixel, Feature::Core},
         {"Triangle.hlsl", "PSMainMaskedTwoSided", Pixel, Feature::Core},
         {"Triangle.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
+        // The G-buffer's mesh shaders (Renderer::InitializeGeometryMeshPipelines).
+        {"TriangleMesh.hlsl", "ASMain", Amplification, Feature::Core},
+        {"TriangleMesh.hlsl", "ASMainTwoSided", Amplification, Feature::Core},
+        {"TriangleMesh.hlsl", "MSMain", MeshStage, Feature::Core},
         // Forward transparency F0: the emissive pass and its composite (Renderer::InitializeEmissionPipelines).
         {"Triangle.hlsl", "PSEmission", Pixel, Feature::Core},
         // Layer maps: the layer map UV pass (Renderer::RecordLayerMapPass).

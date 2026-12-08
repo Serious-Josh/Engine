@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/Buffer.h"
+#include "Renderer/MeshClusters.h"
 #include "Renderer/VertexLayout.h"
 
 #include "Math/Vector3.h"
@@ -11,6 +12,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 class DescriptorHeap;
@@ -22,6 +24,8 @@ struct MeshBounds
 
     bool valid = false;
 };
+
+struct RayClusters;
 
 class Mesh
 {
@@ -127,11 +131,50 @@ class Mesh
         const std::uint32_t* colors, size_t colorCount);
     unsigned int GetVertexColorDescriptorIndex() const;
 
+    // Foliage: a raw buffer of one MeshLevelMorph per vertex, how this level turns into the next coarser one
+    // (MeshLevelBlend.hlsli). Call after Initialize. UINT_MAX descriptor without it.
+    bool InitializeLevelMorph(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const void* morph, size_t byteCount);
+    unsigned int GetLevelMorphDescriptorIndex() const;
+
+    // Levels of detail: a coarser level is a Mesh of its own, owned by the full-detail one, with the same material slots.
+    // Levels go from finer to coarser and their errors (the largest distance to the full-detail surface, in mesh units)
+    // never decrease.
+    void AddLevel(std::unique_ptr<Mesh> level, float error);
+    std::size_t GetLevelCount() const noexcept { return m_levels.size(); }
+    const Mesh& GetLevel(std::size_t index) const { return *m_levels[index].mesh; }
+    float GetLevelError(std::size_t index) const { return m_levels[index].error; }
+    // Unique among all levels ever made (a Mesh address may be reused); 0 for a mesh that is no level.
+    std::uint64_t GetLevelID() const noexcept { return m_levelID; }
+
+    // A level's material slot per triangle, read by ray hits. Only a level that uses other slots than 0 has one (UINT_MAX).
+    bool InitializeTriangleSlots(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const std::vector<std::uint32_t>& slots);
+    unsigned int GetTriangleSlotDescriptorIndex() const;
+
+    // Mesh shaders. Call after Initialize. A draw without a range has no clusters.
+    bool InitializeClusters(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        MeshClusters clusters);
+    unsigned int GetClusterDescriptorIndex() const;
+    const MeshClusters::Range* FindClusters(std::uint32_t firstIndex) const;
+
+    // Mega Geometry: null or empty unless it is on and the mesh has clusters.
+    void SetRayClusters(std::shared_ptr<const RayClusters> clusters) { m_rayClusters = std::move(clusters); }
+    const RayClusters* GetRayClusters() const { return m_rayClusters.get(); }
+
     unsigned int GetVertexBufferUAVDescriptorIndex() const;
     unsigned int GetIndexBufferUAVDescriptorIndex() const;
 
     ID3D12Resource* GetVertexBufferResource() const;
     ID3D12Resource* GetIndexBufferResource() const;
+    // Shared mesh buffers (MeshArena.h): hold it to keep the vertices and indices in place after the mesh lets them go,
+    // where holding the resources would not.
+    struct GeometryLease
+    {
+        std::shared_ptr<const BLASMemoryAllocation> vertices;
+        std::shared_ptr<const BLASMemoryAllocation> indices;
+    };
+    GeometryLease GetGeometryLease() const { return {m_vertexBuffer.GetMeshRange(), m_indexBuffer.GetMeshRange()}; }
     D3D12_RESOURCE_STATES GetVertexBufferState() const;
     D3D12_RESOURCE_STATES GetIndexBufferState() const;
 
@@ -155,6 +198,8 @@ class Mesh
     size_t GetIndexCapacity() const;
 
     const MeshBounds& GetBounds() const;
+    // Encloses every level: a coarser one may reach further than the full-detail one.
+    MeshBounds GetRenderBounds() const;
     // Emissive mesh lights: the total triangle area in object space of a mesh initialized from CPU data (0 for GPU-written
     // geometry), for a mesh light's power estimate (MeshLights.cpp).
     double GetSurfaceArea() const noexcept
@@ -182,7 +227,20 @@ class Mesh
     Buffer m_indexBuffer;
     Buffer m_silhouetteEdges;
     Buffer m_threadWidening;
+    Buffer m_levelMorph;
     Buffer m_vertexColors;
+    Buffer m_triangleSlots;
+    Buffer m_clusters;
+    std::vector<MeshClusters::Range> m_clusterRanges;
+    std::shared_ptr<const RayClusters> m_rayClusters;
+
+    struct Level
+    {
+        std::unique_ptr<Mesh> mesh;
+        float error = 0.0f;
+    };
+    std::vector<Level> m_levels;
+    std::uint64_t m_levelID = 0;
 
     VertexLayout m_layout;
 

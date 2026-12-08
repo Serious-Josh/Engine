@@ -1,6 +1,7 @@
 #pragma once
 #include "Renderer/Passes/EditorColliderPass.h"
 #include "Renderer/Passes/EditorGridPass.h"
+#include "Renderer/Passes/EditorMeshLevelPass.h"
 #include "Renderer/Passes/EditorVoxelPass.h"
 #include "Renderer/Passes/EditorAirPass.h"
 #include "Renderer/Passes/EditorMistPass.h"
@@ -127,6 +128,8 @@
 struct IDXGIAdapter3;
 #include <climits>
 #include "Debug/MeshThumbnailDiagnostics.h"
+#include "Renderer/GeometryPipelineCounters.h"
+#include "Renderer/SlotTransformCache.h"
 
 struct EnvironmentAsset
 {
@@ -219,9 +222,9 @@ struct RendererOptions
     bool forwardRefraction = true;
     // Glass reflections read the SHARC cache's stable (slow running mean) values (ForwardTransparencyFlags::StableCache).
     bool forwardStableCache = true;
-    // Refraction reads the smoothed background (ForwardRecording::smoothedRefraction). Off by default since 2026-12-05 (Josh 21:58Z
-    // compromise): with only frosted glass refracting it gained 0.05 std on the NeonCity door for 0.42 ms.
-    bool forwardSmoothedRefraction = false;
+    // Refraction reads the smoothed background (ForwardRecording::smoothedRefraction). On by default again (Josh 2026-12-08):
+    // it cut the NeonCity frosted door's flicker in motion by 89% for about 0.19 ms (off since 2026-12-05).
+    bool forwardSmoothedRefraction = true;
     // The glass diffuse ray's irradiance is a per-pixel running mean (ForwardRecording::smoothedDiffuse).
     bool forwardSmoothedDiffuse = true;
     // The glass mirror ray's hits are lit from the SHARC cache (ForwardTransparencyFlags::MirrorCacheLighting).
@@ -239,6 +242,19 @@ struct RendererOptions
     // Debug panel "Masked distant cutout" (never saved): 0 each material's MaterialDistantCutout, else every masked material
     // uses value - 1 (CameraConstants::maskedDistantCutoutOverride).
     std::uint32_t maskedDistantCutoutOverride = 0;
+    // Debug panel "Levels of detail" (never saved): off draws and traces every mesh at full detail.
+    bool meshLevels = true;
+    // Levels of detail (MeshLevelSelection.cpp): each step up allows twice the error on screen.
+    float meshLevelBias = 0.0f;
+    // Debug panel "Conifer needles" (never saved): the same on top, for the heaviest foliage only.
+    float heavyFoliageLevelBias = 0.0f;
+    // Debug panel "Triangle size" (never saved): foliage also gets simpler once its triangles average under a pixel.
+    // 0 off, 1 the heaviest foliage only, 2 all foliage.
+    int foliageTriangleSize = 0;
+    // Debug panel "Colour levels of detail" (never saved).
+    bool meshLevelColors = false;
+    // Debug panel "Triangle density" (never saved).
+    bool triangleDensity = false;
     // P-03: materials with GpuMaterialOpacityFlags::PathTraced are traced by the path tracer (Path Tracing, Reference) and left
     // out of the forward layer; their shader variants are built only while this is on and such a material is in the table.
     bool pathTracedTransparency = false;
@@ -1114,6 +1130,8 @@ class Renderer
     static std::string CalibratedEnvironmentIdentity(const std::string& identity, float radianceScale);
 
     const RendererStatistics& GetStatistics() const;
+    // The level of detail the slot's mesh was last drawn at (0: full detail).
+    std::uint32_t GetDrawnMeshLevel(const Mesh& mesh, std::size_t renderObjectIndex) const;
 
     // M4.1 shared light sampling: the latest build, its CPU cost and the publication counters. Diagnostics only.
     struct LightSamplingReport
@@ -2275,6 +2293,30 @@ private:
     bool ResizeSceneResources(const SceneResolution& resolution);
 
     // ECS phase 9 (9a): every per-slot read goes through the render slot view.
+    // Levels of detail (MeshLevelSelection.cpp): each slot's level for this view, for raster and ray tracing alike.
+    bool SelectMeshLevels(const Scene& scene, const RenderView& view, const RendererOptions& options);
+    // Debug panel "Colour levels of detail".
+    void RecordMeshLevelColors(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots);
+    // The mesh of the slot's chosen level.
+    Mesh* GetDrawnMesh(const RenderSlotView& slots, std::size_t renderObjectIndex) const;
+    struct SlotMeshLevel
+    {
+        // The full-detail mesh the choice belongs to.
+        const Mesh* mesh = nullptr;
+        // 0: full detail, n: the mesh's level n - 1.
+        std::uint32_t level = 0;
+        // How far the level has turned into the next coarser one (0 to 1).
+        float blend = 0.0f;
+    };
+    std::vector<SlotMeshLevel> m_slotMeshLevels;
+    // A cache of what the slots present, so the const readers fill it too.
+    mutable SlotTransformCache m_slotTransforms;
+    std::vector<std::uint32_t> m_leveledSlots;
+    SceneIdentity m_slotMeshLevelScene = 0;
+    bool m_meshLevelColors = false;
+    bool m_triangleDensity = false;
+    GeometryPipelineCounters<CommandContext::FrameCount> m_geometryCounters;
+
     // Threads (T13): false for a Thread Set cell wholly outside the view (Renderer.cpp).
     bool ThreadCellInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection) const;
     // Occlusion culling C1 (2026-11-30): the same test for every slot, also giving the slot's world-space bounds.
@@ -2323,6 +2365,9 @@ private:
         DrawGeometryBinding geometry{};
         unsigned int firstIndex = 0;
         unsigned int rangeCount = 0;
+        // Mesh shaders: not null when the indirect draw uses them.
+        const Pipeline* meshPipeline = nullptr;
+        std::uint32_t clusterCount = 0;
     };
     struct PreparedSlot
     {
@@ -2538,6 +2583,9 @@ private:
         GeometryVariantCount = 8u
     };
     Pipeline m_geometryVariantPipelines[GeometryVariantCount];
+    // The same with mesh shaders (TriangleMesh.hlsl), variant 0 included. An uninitialized one: vertex shader draws.
+    Pipeline m_geometryMeshPipelines[GeometryVariantCount];
+    void InitializeGeometryMeshPipelines();
     static constexpr std::uint8_t GeometryDrawClassCount = 3;
     bool InitializeParallaxGeometryPipeline();
     bool InitializeGeometryVariantPipeline(unsigned int variant);
@@ -2704,6 +2752,7 @@ private:
     ToneMapPass m_toneMapPass;
     EditorColliderPass m_editorColliderPass;
     EditorGridPass m_editorGridPass;
+    EditorMeshLevelPass m_editorMeshLevelPass;
     EditorVoxelPass m_editorVoxelPass;
     EditorAirPass m_editorAirPass;
     EditorMistPass m_editorMistPass;
@@ -4034,6 +4083,15 @@ private:
     // history. Created on the first such frame and released with every scene resize; unjittered frames record nothing.
     DepthBuffer m_overlayDepth;
     RenderTarget m_overlaySelectionMask;
+    // An Editor frame whose overlay depth nothing but the overlays reads takes it from the G-buffer (resolved to the output
+    // extent) instead of rasterizing every object again; edges are up to a pixel off. ENGINE_EDITOR_OVERLAY_REDRAW=1
+    // rasterizes again.
+    bool m_editorOverlayRedraw = false;
+    bool m_overlayDepthResolvedThisFrame = false;
+    // What PresentationResolve.hlsl's PSDepth keeps between frames, and the view it is for.
+    RenderTarget m_overlayDepthHistory;
+    Matrix4 m_overlayDepthHistoryView;
+    bool m_overlayDepthHistoryValid = false;
     // S-17 fog before upscaling: on frames that DLSS reconstructs, the aerial perspective, clouds and lit haze / mist are
     // composited at the render extent against the jittered G-buffer depth, before Super Resolution (into the scene colour) or Ray
     // Reconstruction (into m_rrFogColor, a copy of RR's noisy colour that NGX then reads). ENGINE_FOG_PRE_UPSCALE=0 restores the
@@ -4110,11 +4168,17 @@ private:
     // The RR colour NGX reads this frame (null: RR's own noisy colour) and the frame counter of the mist's dither.
     RenderTarget* m_rrColorOverride = nullptr;
     std::uint32_t m_fogDitherFrame = 0;
+    bool EnsureEditorOverlayTargets();
+    // The overlay depth from the G-buffer's, before anything (PSR) replaces it.
+    void ResolveEditorOverlayDepth(ID3D12GraphicsCommandList* commandList, const Matrix4& unjitteredViewProjection,
+        bool objectsMoved);
     // depthOnly (packaged frames, haze depth step 1): depth without the mask target; the mask is only cleared (the tone
-    // map samples it) and no selection is drawn.
+    // map samples it) and no selection is drawn. reuseDepth: keep ResolveEditorOverlayDepth's depth; the selection is drawn
+    // with selectionCameraConstantsAddress.
     bool RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList, const Scene& scene,
         const RendererOptions& options, D3D12_GPU_VIRTUAL_ADDRESS unjitteredCameraConstantsAddress,
-        const Matrix4& unjitteredViewProjection, bool depthOnly = false);
+        const Matrix4& unjitteredViewProjection, bool depthOnly, bool reuseDepth,
+        D3D12_GPU_VIRTUAL_ADDRESS selectionCameraConstantsAddress);
 
     // Diagnostics only (UPSCALING.3C.2): when set, each frame copies the final scene image as it is before the Editor
     // overlays (grid, colliders) into this target of the same extent and format. Null in production: no commands.

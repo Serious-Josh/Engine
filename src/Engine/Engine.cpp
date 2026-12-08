@@ -1,3 +1,4 @@
+#include "Renderer/RayTracing/RayClusters.h"
 #include "Scene/SceneSwitchTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Debug/MeshLoadTiming.h"
@@ -2343,6 +2344,7 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     else if(m_activeProject)
     {
         applySkySizes(GetActiveProject().GetProjectSettings().settings.rendering.sky);
+        RayClusters::Request(GetActiveProject().GetProjectSettings().settings.rendering.levelsOfDetail.megaGeometry);
     }
 
     m_rendererAttempted=true;
@@ -2629,6 +2631,8 @@ bool Engine::InitializeProject()
     const SkyRenderingSettings& projectSky = GetActiveProject().GetProjectSettings().settings.rendering.sky;
     m_renderer.SetSkyResourceSizes(SkyEnvironmentWidth(projectSky.environmentResolution), SkyCubeSize(projectSky.reflectionCubeSize),
         HdriSkyBackgroundWidth(projectSky.hdriQuality));
+
+    RayClusters::Request(GetActiveProject().GetProjectSettings().settings.rendering.levelsOfDetail.megaGeometry);
 
     if(!m_renderer.EnsureSceneRenderer())
     {

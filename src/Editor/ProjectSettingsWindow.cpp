@@ -641,6 +641,15 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         "games.");
     ImGui::TextDisabled("Applies from the next launch.");
 
+    ImGui::SeparatorText("Levels of detail");
+    DraftSliderFloat("LOD bias", draft.levelsOfDetail.bias, -LevelOfDetailRenderingSettings::MaximumBias,
+        LevelOfDetailRenderingSettings::MaximumBias, "%.1f");
+    Tooltip("+1 switches every mesh to coarser levels at half the distance, -1 at twice the distance. A mesh's own levels and bias\n"
+        "are in its Asset Browser import settings.");
+    ImGui::Checkbox("RTX Mega Geometry (experimental)", &draft.levelsOfDetail.megaGeometry);
+    Tooltip("Builds the geometry that rays trace from clusters of triangles, on NVIDIA GPUs that support it. It builds faster\n"
+        "but traces slower. Editor only, from the next launch.");
+
     // FG.3: DLSS Frame Generation (2x), in every lighting mode, Editor viewport only for now.
     ImGui::SeparatorText("DLSS Frame Generation");
     ImGui::Checkbox("Frame Generation (2x)", &draft.frameGeneration.enabled);

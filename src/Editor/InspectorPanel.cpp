@@ -379,6 +379,18 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
         return GetSceneMeshThumbnail(paths, registry, object.meshReference);
     });
     ImGui::TextWrapped("%s", object.mesh.c_str());
+
+    if(!object.levelTriangles.empty())
+    {
+        ImGui::TextDisabled("Level of detail %zu of %zu", object.drawnLevel, object.levelTriangles.size() - 1);
+
+        for(std::size_t level = 0; level < object.levelTriangles.size(); ++level)
+        {
+            ImGui::TextDisabled("%s LOD %zu: %zu triangles", level == object.drawnLevel ? ">" : " ", level,
+                object.levelTriangles[level]);
+        }
+    }
+
     ImGui::Spacing();
     ImGui::Separator();
 

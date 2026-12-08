@@ -1,3 +1,5 @@
+#include "VertexPacking.hlsli"
+
 // Two 16-byte constant registers, bound at b0, space0 like GISpatialDenoise.
 cbuffer DisplacementVerticesConstants : register(b0)
 {
@@ -73,11 +75,11 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float2 uv = float2(float(x) / float(gridResolution),
         float(z) / float(gridResolution));
 
-    // Match Vertex.h: position 0, normal 12, UV 24, tangent 32; stride 48.
+    // Match PackedVertex (Vertex.h). The tangent is X, with a positive bitangent.
     const uint vertexIndex = x * (gridResolution + 1u) + z;
-    const uint byteOffset = vertexIndex * 48u;
+    const uint byteOffset = vertexIndex * 28u;
     vertexBuffer.Store3(byteOffset + 0u, asuint(position));
-    vertexBuffer.Store3(byteOffset + 12u, asuint(normal));
-    vertexBuffer.Store2(byteOffset + 24u, asuint(uv));
-    vertexBuffer.Store4(byteOffset + 32u, asuint(float4(1.0f, 0.0f, 0.0f, 1.0f)));
+    vertexBuffer.Store(byteOffset + 12u, EncodeVertexNormal(normal));
+    vertexBuffer.Store2(byteOffset + 16u, asuint(uv));
+    vertexBuffer.Store(byteOffset + 24u, 0x7FFFu);
 }

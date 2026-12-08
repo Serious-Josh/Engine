@@ -312,7 +312,7 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
 
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[shadowConstants.instanceDataIndex];
     RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
-    uint primitiveIndex = query.CommittedPrimitiveIndex();
+    uint primitiveIndex = COMMITTED_TRIANGLE_INDEX(query);
 
     if(ResolveHitMaterial(instance, primitiveIndex) != materialIndex)
     {
@@ -346,9 +346,9 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
 
     if(instance.tangentOffset != 0xFFFFFFFFu)
     {
-        float3 tangent0 = asfloat(vertexBuffer.Load3(vertexOffsets.x + instance.tangentOffset));
-        float3 tangent1 = asfloat(vertexBuffer.Load3(vertexOffsets.y + instance.tangentOffset));
-        float3 tangent2 = asfloat(vertexBuffer.Load3(vertexOffsets.z + instance.tangentOffset));
+        float3 tangent0 = DecodeVertexTangent(vertexBuffer.Load(vertexOffsets.x + instance.tangentOffset)).xyz;
+        float3 tangent1 = DecodeVertexTangent(vertexBuffer.Load(vertexOffsets.y + instance.tangentOffset)).xyz;
+        float3 tangent2 = DecodeVertexTangent(vertexBuffer.Load(vertexOffsets.z + instance.tangentOffset)).xyz;
         tangent.xyz = mul(objectToWorld, tangent0 + (tangent1 - tangent0) * barycentrics.x +
             (tangent2 - tangent0) * barycentrics.y);
     }

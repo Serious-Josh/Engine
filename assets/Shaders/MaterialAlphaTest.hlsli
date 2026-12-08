@@ -134,7 +134,7 @@ bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex
     { \
         if((query).CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
            MaterialAlphaTestCandidate((instanceDataIndex), (materialBufferIndex), (query).CandidateInstanceID(), \
-               (query).CandidatePrimitiveIndex(), (query).CandidateTriangleBarycentrics(), (shadowRay))) \
+               CANDIDATE_TRIANGLE_INDEX(query), (query).CandidateTriangleBarycentrics(), (shadowRay))) \
         { \
             (query).CommitNonOpaqueTriangleHit(); \
         } \
@@ -147,7 +147,7 @@ bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex
 // The body of a DXR any-hit shader: ignores the hit where the surface is cut out. The _SHADOW form is for the any-hit of a
 // shadow ray's hit group.
 #define MATERIAL_ALPHA_TEST_ANY_HIT_RAY(instanceDataIndex, materialBufferIndex, attributes, shadowRay) \
-    if(!MaterialAlphaTestCandidate((instanceDataIndex), (materialBufferIndex), InstanceID(), PrimitiveIndex(), \
+    if(!MaterialAlphaTestCandidate((instanceDataIndex), (materialBufferIndex), InstanceID(), HIT_TRIANGLE_INDEX(), \
         (attributes).barycentrics, (shadowRay))) \
     { \
         IgnoreHit(); \

@@ -15,7 +15,7 @@
 // CookedMesh v1 file per prepared FBX. The folder is disposable; anything missing is imported again and rewritten.
 //
 // Entries are content-addressed like Cache/Textures: the file name is the source's SHA-256 plus a key over everything
-// else the import depends on (importer revision, UV policy, import units, cook compatibility). A changed source or a new
+// else the import depends on (importer revision, UV policy, import units, level files, cook compatibility). A changed source or a new
 // importer revision therefore never finds an old entry. Safe from any thread; no registry, scene or GPU access.
 namespace ProjectMeshDiskCache
 {
@@ -26,7 +26,8 @@ namespace ProjectMeshDiskCache
     std::filesystem::path CacheDirectory(const std::filesystem::path& projectRoot);
 
     std::filesystem::path EntryPath(const std::filesystem::path& projectRoot, std::string_view sourceDigestHex,
-        std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units);
+        std::uint32_t importerRevision, MeshUVOrientation uvPolicy, const MeshImportUnits& units,
+        std::uint64_t levelFilesDigest);
 
     // The decoded geometry (without silhouette edges), or nothing when the entry is missing, unreadable or larger than
     // `geometryByteLimit`. An entry that fails to decode is deleted, so the next import replaces it.

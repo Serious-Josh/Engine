@@ -3,9 +3,11 @@
 #include <climits>
 #include <cstdint>
 #include <d3d12.h>
+#include <memory>
 
 #include "ResourceStateTransaction.h"
 
+class BLASMemoryAllocation;
 class DescriptorHeap;
 class ResourceUploader;
 
@@ -20,12 +22,14 @@ class Buffer
     Buffer(Buffer&& other) noexcept;
     Buffer& operator=(Buffer&& other) noexcept;
 
+    // meshData: a range of the shared mesh buffers (MeshArena.h), whose state is MeshArena::ReadState, where possible.
     bool Initialize(
         ID3D12Device* device,
         ResourceUploader& uploader,
         const void* data,
         size_t size,
-        D3D12_RESOURCE_STATES finalState);
+        D3D12_RESOURCE_STATES finalState,
+        bool meshData = false);
 
     bool InitializeGPUWritable(
         ID3D12Device* device,
@@ -80,6 +84,9 @@ class Buffer
         std::uint32_t stride);
     void Shutdown();
 
+    // The shared mesh buffer range this buffer lives in, if any; holding it keeps the data in place.
+    const std::shared_ptr<const BLASMemoryAllocation>& GetMeshRange() const { return m_meshRange; }
+
     D3D12_GPU_VIRTUAL_ADDRESS GetGPUAddress() const;
     ID3D12Resource* GetResource() const;
 
@@ -122,7 +129,12 @@ class Buffer
       size_t capacityBytes,
       D3D12_RESOURCE_STATES initialState,
       bool placementAllowed = true);
+    // The buffer's bytes within m_resource.
+    std::uint64_t GetOffset() const;
+    std::uint64_t GetSize() const;
+
     ID3D12Resource* m_resource = nullptr;
+    std::shared_ptr<const BLASMemoryAllocation> m_meshRange;
 
     DescriptorHeap* m_descriptorHeap = nullptr;
     unsigned int m_descriptorIndex = UINT_MAX;

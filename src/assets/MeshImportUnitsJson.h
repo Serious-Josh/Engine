@@ -30,6 +30,17 @@ inline nlohmann::json SerializeMeshImportUnits(const MeshImportUnits& units)
         result["vertexColorSpace"] = "Linear";
     }
 
+    if(units.levels != MeshLevelMode::Auto)
+    {
+        result["levels"] = units.levels == MeshLevelMode::Standard ? "Standard" :
+            units.levels == MeshLevelMode::Foliage ? "Foliage" : "Off";
+    }
+
+    if(units.levelBias != 0.0f)
+    {
+        result["levelBias"] = units.levelBias;
+    }
+
     return result;
 }
 
@@ -63,7 +74,7 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
 
     size_t expectedFields = units.mode == MeshImportUnitMode::Manual ? 2 : 1;
 
-    // Only non-default vertex colour options are stored.
+    // Only non-default vertex colour and level options are stored.
     const auto option = [&](const char* name, const char* expected)
     {
         if(!value.contains(name))
@@ -88,6 +99,31 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
     if(option("vertexColorSpace", "Linear"))
     {
         units.vertexColorSpace = MeshVertexColorSpace::Linear;
+    }
+
+    if(value.contains("levels"))
+    {
+        const auto& levels = value.at("levels");
+        units.levels = levels == "Standard" ? MeshLevelMode::Standard : levels == "Foliage" ? MeshLevelMode::Foliage :
+            levels == "Off" ? MeshLevelMode::Off : MeshLevelMode::Auto;
+
+        if(units.levels == MeshLevelMode::Auto)
+        {
+            throw std::runtime_error("Unsupported mesh level mode.");
+        }
+
+        ++expectedFields;
+    }
+
+    if(value.contains("levelBias"))
+    {
+        if(!value.at("levelBias").is_number())
+        {
+            throw std::runtime_error("Unsupported mesh level bias.");
+        }
+
+        units.levelBias = value.at("levelBias").get<float>();
+        ++expectedFields;
     }
 
     if(value.size() != expectedFields || !units.IsValid())

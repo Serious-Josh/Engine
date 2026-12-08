@@ -191,8 +191,12 @@ public:
 
     // Neither set: not ready, not eligible, or disabled (the exact test); queued when it can become ready.
     // sharedBottomLevel is the mesh's registry BLAS (identity check across mesh replacement).
+    // bakeOnly: no answer and no BLAS, only the cache file, once nothing else is left to do (a level of detail nothing uses
+    // yet: Build Game ships the files of every level).
     Answer Acquire(const Mesh& mesh, const BottomLevelAccelerationStructure* sharedBottomLevel,
-        std::span<const unsigned int> slotMaterials);
+        std::span<const unsigned int> slotMaterials, bool bakeOnly = false);
+    // Whether a bakeOnly entry can be made (the Editor, with the baker).
+    bool CanBakeToDisk() const;
     void EndAcquire();
 
     // A mesh's geometry changed (BLAS rebuild): its entries are retired.

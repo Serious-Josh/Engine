@@ -1,5 +1,7 @@
 #include <optional>
 #include "Debug/StreamingTelemetry.h"
+
+#include "Renderer/Vertex.h"
 #include "assets/CookedSurface.h"
 #include "Scene/MeshResidency.h"
 #include "Scene/FileSceneRuntime.h"
@@ -228,7 +230,7 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         !candidate.vertexAddress || !candidate.indexAddress ||
         candidate.vertexAddress != mesh.GetVertexBufferAddress() || candidate.indexAddress != mesh.GetIndexBufferAddress() ||
         mesh.GetVertexBufferDescriptorIndex() == UINT_MAX || mesh.GetIndexBufferDescriptorIndex() == UINT_MAX ||
-        mesh.GetVertexStride() != sizeof(Vertex) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT ||
+        mesh.GetVertexStride() != sizeof(PackedVertex) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT ||
         mesh.GetVertexCount() != geometry.vertices.size() || mesh.GetIndexCount() != geometry.indices.size() ||
         !mesh.GetBounds().valid || mesh.GetMetadata() != geometry.metadata ||
         !ValidateMeshMetadata(mesh.GetMetadata(), mesh.GetIndexCount(), metadataError))

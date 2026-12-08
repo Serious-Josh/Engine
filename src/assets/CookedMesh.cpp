@@ -90,6 +90,24 @@ namespace CookedMesh
             std::span<const std::byte> m_bytes;
         };
 
+        struct LevelHeader
+        {
+            std::uint32_t vertices = 0;
+            std::uint32_t indices = 0;
+            std::uint32_t submeshes = 0;
+            bool vertexColors = false;
+            bool levelMorph = false;
+            float error = 0.0f;
+
+            size_t submeshOffset = 0;
+            size_t vertexOffset = 0;
+            size_t indexOffset = 0;
+            size_t vertexColorOffset = 0;
+            size_t levelMorphOffset = 0;
+            Vector3 boundsMin{};
+            Vector3 boundsMax{};
+        };
+
         struct Header
         {
             std::uint32_t vertices = 0;
@@ -97,6 +115,7 @@ namespace CookedMesh
             std::uint32_t submeshes = 0;
             std::uint32_t slots = 0;
             bool vertexColors = false;
+            bool levelMorph = false;
 
             size_t submeshOffset = 0;
             size_t slotOffset = 0;
@@ -105,16 +124,82 @@ namespace CookedMesh
 
             size_t indexOffset = 0;
             size_t vertexColorOffset = 0;
+            size_t levelMorphOffset = 0;
             size_t stringBytes = 0;
             Vector3 boundsMin{};
             Vector3 boundsMax{};
+
+            size_t levelTableOffset = 0;
+            std::vector<LevelHeader> levels;
         };
+
+        // Lays out the sections of the levels after `header`'s own; `section(count, stride, alignment, offset)` places one.
+        template<typename Section>
+        bool PlaceLevelSections(LevelHeader& level, const Section& section)
+        {
+            return section(level.submeshes, V1::LevelSubmeshBytes, V1::SectionAlignment, level.submeshOffset) &&
+                section(level.vertices, V1::VertexBytes, V1::VertexAlignment, level.vertexOffset) &&
+                section(level.indices, V1::IndexBytes, V1::SectionAlignment, level.indexOffset) &&
+                (!level.vertexColors ||
+                    section(level.vertices, V1::VertexColorBytes, V1::SectionAlignment, level.vertexColorOffset)) &&
+                (!level.levelMorph ||
+                    section(level.vertices, V1::LevelMorphBytes, V1::SectionAlignment, level.levelMorphOffset));
+        }
+
+        bool ValidLevelError(float error, float finerError)
+        {
+            return std::isfinite(error) && error >= finerError;
+        }
 
         bool ValidBounds(const Vector3& low, const Vector3& high)
         {
             return std::isfinite(low.x) && std::isfinite(low.y) && std::isfinite(low.z) &&
                 std::isfinite(high.x) && std::isfinite(high.y) && std::isfinite(high.z) &&
                 low.x <= high.x && low.y <= high.y && low.z <= high.z;
+        }
+
+        // The level record at `record`, without its section offsets.
+        Outcome ParseLevel(std::span<const std::byte> bytes, size_t record, float finerError, const Policy& policy,
+            LevelHeader& level)
+        {
+            const Reader reader(bytes);
+            using namespace V1::Level;
+
+            if((reader.U32(record + Flags) & ~(V1::HasVertexColors | V1::HasLevelMorph)) != 0)
+            {
+                return {Status::Unsupported, "Unsupported cooked mesh level feature."};
+            }
+
+            for(size_t i = 0; i < ReservedBytes; ++i)
+            {
+                if(bytes[record + Reserved + i] != std::byte{0})
+                {
+                    return Corrupt("Nonzero level reserved field.");
+                }
+            }
+
+            level.vertices = reader.U32(record + VertexCount);
+            level.indices = reader.U32(record + IndexCount);
+            level.submeshes = reader.U32(record + SubmeshCount);
+            level.vertexColors = (reader.U32(record + Flags) & V1::HasVertexColors) != 0;
+            level.levelMorph = (reader.U32(record + Flags) & V1::HasLevelMorph) != 0;
+            level.error = reader.F32(record + Error);
+            level.boundsMin = reader.Vector(record + BoundsMin);
+            level.boundsMax = reader.Vector(record + BoundsMax);
+
+            if(!level.vertices || !level.indices || level.indices % 3 || !level.submeshes ||
+                !ValidLevelError(level.error, finerError) || !ValidBounds(level.boundsMin, level.boundsMax))
+            {
+                return Corrupt("Empty/nontriangle mesh level, or invalid level error or bounds.");
+            }
+
+            if(level.submeshes > policy.maxSubmeshes || level.vertices > UINT32_MAX / V1::VertexBytes ||
+                level.indices > UINT32_MAX / V1::IndexBytes)
+            {
+                return Limit();
+            }
+
+            return {};
         }
 
         Outcome ParseHeader(std::span<const std::byte> bytes, const Policy& policy, Header& header)
@@ -145,9 +230,9 @@ namespace CookedMesh
                 return {Status::Unsupported, "Unsupported cooked mesh format version."};
             }
 
-            if(reader.U16(HeaderBytes) != V1::HeaderBytes || reader.U32(Reserved) != 0)
+            if(reader.U16(HeaderBytes) != V1::HeaderBytes)
             {
-                return Corrupt("Invalid v1 header size or reserved field.");
+                return Corrupt("Invalid v1 header size.");
             }
 
             if(reader.U32(AssetType) != V1::MeshType || reader.U32(VertexLayout) != V1::VertexLayout ||
@@ -161,6 +246,14 @@ namespace CookedMesh
                 return {Status::IncompatibleCook, "Unsupported mesh cook compatibility identity; recook required."};
             }
 
+            const std::uint32_t levelCount = reader.U32(LevelCount);
+            const bool hasLevels = (reader.U32(Flags) & V1::HasLevels) != 0;
+
+            if(hasLevels != (levelCount != 0) || levelCount > V1::MaximumCoarserLevels)
+            {
+                return Corrupt("Invalid mesh level count.");
+            }
+
             if(reader.U64(PayloadBytes) != bytes.size())
             {
                 return Corrupt("Declared payload size differs from the bounded input.");
@@ -171,6 +264,7 @@ namespace CookedMesh
             header.submeshes = reader.U32(SubmeshCount);
             header.slots = reader.U32(MaterialSlotCount);
             header.vertexColors = (reader.U32(Flags) & V1::HasVertexColors) != 0;
+            header.levelMorph = (reader.U32(Flags) & V1::HasLevelMorph) != 0;
 
             header.stringBytes = reader.U32(StringBytes);
             header.boundsMin = reader.Vector(BoundsMin);
@@ -191,8 +285,8 @@ namespace CookedMesh
 
             std::uint64_t end = V1::HeaderBytes;
 
-            // `field` is the header field that stores the section's offset; the vertex colours have none (their offset
-            // follows from the indices).
+            // `field` is the header field that stores the section's offset; the vertex colours and the levels have none (their
+            // offsets follow from the sections before them).
             const auto section = [&](std::optional<size_t> field, std::uint64_t count, std::uint64_t stride,
                 std::uint64_t alignment, size_t& offset) -> bool
             {
@@ -234,9 +328,42 @@ namespace CookedMesh
                 !section(Indices, header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset) ||
                 (header.vertexColors && !section(std::nullopt, header.vertices, V1::VertexColorBytes, V1::SectionAlignment,
                     header.vertexColorOffset)) ||
-                end != bytes.size())
+                (header.levelMorph && !section(std::nullopt, header.vertices, V1::LevelMorphBytes, V1::SectionAlignment,
+                    header.levelMorphOffset)) ||
+                (hasLevels && !section(std::nullopt, levelCount, V1::LevelBytes, V1::SectionAlignment, header.levelTableOffset)))
             {
-                return Corrupt("Noncanonical sections, truncation, nonzero padding or trailing bytes.");
+                return Corrupt("Noncanonical sections, truncation or nonzero padding.");
+            }
+
+            const auto levelSection = [&](std::uint64_t count, std::uint64_t stride, std::uint64_t alignment, size_t& offset)
+            {
+                return section(std::nullopt, count, stride, alignment, offset);
+            };
+
+            header.levels.resize(levelCount);
+            float finerError = 0.0f;
+
+            for(size_t i = 0; i < header.levels.size(); ++i)
+            {
+                auto& level = header.levels[i];
+                const size_t record = header.levelTableOffset + i * V1::LevelBytes;
+
+                if(const auto result = ParseLevel(bytes, record, finerError, policy, level); !result)
+                {
+                    return result;
+                }
+
+                if(!PlaceLevelSections(level, levelSection))
+                {
+                    return Corrupt("Mesh level sections are truncated or have nonzero padding.");
+                }
+
+                finerError = level.error;
+            }
+
+            if(end != bytes.size())
+            {
+                return Corrupt("Trailing bytes after the cooked mesh.");
             }
 
             return {};
@@ -355,6 +482,29 @@ namespace CookedMesh
             if(full && header.vertexColors && !budget.Charge(header.vertices, sizeof(std::uint32_t)))
             {
                 return false;
+            }
+
+            if(full && header.levelMorph && !budget.Charge(header.vertices, sizeof(MeshLevelMorph)))
+            {
+                return false;
+            }
+
+            if(!full)
+            {
+                return true;
+            }
+
+            for(const auto& level : header.levels)
+            {
+                if(!budget.Charge(1, sizeof(ImportedMeshLevel)) || !budget.Charge(level.vertices, sizeof(Vertex)) ||
+                    !budget.Charge(level.indices, sizeof(std::uint32_t)) ||
+                    // The submeshes' names repeat the material slots'.
+                    !budget.Charge(level.submeshes, sizeof(MeshSubmesh) + 64) ||
+                    (level.vertexColors && !budget.Charge(level.vertices, sizeof(std::uint32_t))) ||
+                    (level.levelMorph && !budget.Charge(level.vertices, sizeof(MeshLevelMorph))))
+                {
+                    return false;
+                }
             }
 
             return true;
@@ -518,7 +668,9 @@ namespace CookedMesh
             return std::abs(lengthSquared - 1.0) <= V1::UnitLengthSquaredTolerance;
         }
 
-        Outcome ValidateGeometry(const ImportedMesh& mesh)
+        // `Geometry` is an ImportedMesh (its level 0) or an ImportedMeshLevel.
+        template<typename Geometry>
+        Outcome ValidateStreams(const Geometry& mesh)
         {
             for(const auto& vertex : mesh.vertices)
             {
@@ -539,6 +691,15 @@ namespace CookedMesh
                     vertex.position[2] < mesh.boundsMin.z || vertex.position[2] > mesh.boundsMax.z)
                 {
                     return Corrupt("Local bounds do not enclose geometry.");
+                }
+            }
+
+            for(const MeshLevelMorph& morph : mesh.levelMorph)
+            {
+                if(!std::isfinite(morph.centre[0]) || !std::isfinite(morph.centre[1]) || !std::isfinite(morph.centre[2]) ||
+                    !std::isfinite(morph.scale) || morph.scale < 0.0f)
+                {
+                    return Corrupt("Invalid mesh level morph.");
                 }
             }
 
@@ -576,11 +737,91 @@ namespace CookedMesh
             return {};
         }
 
+        Outcome ValidateLevelMetadata(const ImportedMeshLevel& level, const MeshMetadata& metadata)
+        {
+            std::string error;
+
+            if(!ValidateMeshMetadata({level.submeshes, metadata.materialSlots}, level.indices.size(), error))
+            {
+                return Corrupt("Invalid mesh level submesh ranges or material slots.");
+            }
+
+            return {};
+        }
+
+        Outcome ValidateGeometry(const ImportedMesh& mesh)
+        {
+            if(const auto result = ValidateStreams(mesh); !result)
+            {
+                return result;
+            }
+
+            for(const auto& level : mesh.coarserLevels)
+            {
+                if(const auto result = ValidateLevelMetadata(level, mesh.metadata); !result)
+                {
+                    return result;
+                }
+
+                if(const auto result = ValidateStreams(level); !result)
+                {
+                    return result;
+                }
+            }
+
+            return {};
+        }
+
+        Outcome PlanLevels(const ImportedMesh& mesh, const Policy& policy, Header& header)
+        {
+            if(mesh.coarserLevels.size() > V1::MaximumCoarserLevels)
+            {
+                return Limit();
+            }
+
+            float finerError = 0.0f;
+
+            for(const auto& source : mesh.coarserLevels)
+            {
+                if(source.vertices.empty() || source.indices.empty() || source.indices.size() % 3 || source.submeshes.empty() ||
+                    (!source.vertexColors.empty() && source.vertexColors.size() != source.vertices.size()) ||
+                    (!source.levelMorph.empty() && source.levelMorph.size() != source.vertices.size()) ||
+                    !ValidLevelError(source.error, finerError) || !ValidBounds(source.boundsMin, source.boundsMax))
+                {
+                    return Corrupt("Empty/nontriangle mesh level, or invalid level colours, morph, error or bounds.");
+                }
+
+                if(source.vertices.size() > UINT32_MAX / V1::VertexBytes || source.indices.size() > UINT32_MAX / V1::IndexBytes ||
+                    source.submeshes.size() > policy.maxSubmeshes)
+                {
+                    return Limit();
+                }
+
+                auto& level = header.levels.emplace_back();
+                level.vertices = static_cast<std::uint32_t>(source.vertices.size());
+                level.indices = static_cast<std::uint32_t>(source.indices.size());
+                level.submeshes = static_cast<std::uint32_t>(source.submeshes.size());
+                level.vertexColors = !source.vertexColors.empty();
+                level.levelMorph = !source.levelMorph.empty();
+                level.error = source.error;
+                level.boundsMin = source.boundsMin;
+                level.boundsMax = source.boundsMax;
+                finerError = source.error;
+            }
+
+            return {};
+        }
+
         Outcome PlanEncoding(const ImportedMesh& mesh, const Policy& policy, Header& header, size_t& total)
         {
             if(!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.vertices.size())
             {
                 return Corrupt("Vertex colours do not match the vertices.");
+            }
+
+            if(!mesh.levelMorph.empty() && mesh.levelMorph.size() != mesh.vertices.size())
+            {
+                return Corrupt("The level morph does not match the vertices.");
             }
 
             if(mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 ||
@@ -602,6 +843,12 @@ namespace CookedMesh
             header.submeshes = static_cast<std::uint32_t>(mesh.metadata.submeshes.size());
             header.slots = static_cast<std::uint32_t>(mesh.metadata.materialSlots.size());
             header.vertexColors = !mesh.vertexColors.empty();
+            header.levelMorph = !mesh.levelMorph.empty();
+
+            if(const auto result = PlanLevels(mesh, policy, header); !result)
+            {
+                return result;
+            }
 
             Budget budget(policy.maxDecodedBytes);
 
@@ -686,9 +933,21 @@ namespace CookedMesh
                 !section(header.vertices, V1::VertexBytes, V1::VertexAlignment, header.vertexOffset) ||
                 !section(header.indices, V1::IndexBytes, V1::SectionAlignment, header.indexOffset) ||
                 (header.vertexColors && !section(header.vertices, V1::VertexColorBytes, V1::SectionAlignment,
-                    header.vertexColorOffset)))
+                    header.vertexColorOffset)) ||
+                (header.levelMorph && !section(header.vertices, V1::LevelMorphBytes, V1::SectionAlignment,
+                    header.levelMorphOffset)) ||
+                (!header.levels.empty() && !section(header.levels.size(), V1::LevelBytes, V1::SectionAlignment,
+                    header.levelTableOffset)))
             {
                 return Limit();
+            }
+
+            for(auto& level : header.levels)
+            {
+                if(!PlaceLevelSections(level, section))
+                {
+                    return Limit();
+                }
             }
 
             total = static_cast<size_t>(end);
@@ -733,6 +992,173 @@ namespace CookedMesh
             std::span<std::byte> m_bytes;
         };
 
+        // `Geometry` is an ImportedMesh (its level 0) or an ImportedMeshLevel, `Layout` its Header or LevelHeader.
+        template<typename Geometry, typename Layout>
+        void WriteStreams(Writer& writer, const Geometry& mesh, const Layout& layout)
+        {
+            for(size_t i = 0; i < mesh.vertices.size(); ++i)
+            {
+                const auto& vertex = mesh.vertices[i];
+                const auto record = layout.vertexOffset + i * V1::VertexBytes;
+
+                for(size_t j = 0; j < 3; ++j)
+                {
+                    writer.F32(record + j * 4, vertex.position[j]);
+                    writer.F32(record + 12 + j * 4, vertex.normal[j]);
+                }
+
+                for(size_t j = 0; j < 2; ++j)
+                {
+                    writer.F32(record + 24 + j * 4, vertex.uv[j]);
+                }
+
+                for(size_t j = 0; j < 4; ++j)
+                {
+                    writer.F32(record + 32 + j * 4, vertex.tangent[j]);
+                }
+            }
+
+            for(size_t i = 0; i < mesh.indices.size(); ++i)
+            {
+                writer.U32(layout.indexOffset + i * V1::IndexBytes, mesh.indices[i]);
+            }
+
+            for(size_t i = 0; i < mesh.vertexColors.size(); ++i)
+            {
+                writer.U32(layout.vertexColorOffset + i * V1::VertexColorBytes, mesh.vertexColors[i]);
+            }
+
+            for(size_t i = 0; i < mesh.levelMorph.size(); ++i)
+            {
+                const auto record = layout.levelMorphOffset + i * V1::LevelMorphBytes;
+
+                for(size_t j = 0; j < 3; ++j)
+                {
+                    writer.F32(record + j * 4, mesh.levelMorph[i].centre[j]);
+                }
+
+                writer.F32(record + 12, mesh.levelMorph[i].scale);
+            }
+        }
+
+        // The vectors already have their decoded sizes.
+        template<typename Geometry, typename Layout>
+        void ReadStreams(const Reader& reader, const Layout& layout, Geometry& mesh)
+        {
+            for(size_t i = 0; i < mesh.vertices.size(); ++i)
+            {
+                auto& vertex = mesh.vertices[i];
+                const auto record = layout.vertexOffset + i * V1::VertexBytes;
+
+                for(size_t j = 0; j < 3; ++j)
+                {
+                    vertex.position[j] = reader.F32(record + j * 4);
+                    vertex.normal[j] = reader.F32(record + 12 + j * 4);
+                }
+
+                for(size_t j = 0; j < 2; ++j)
+                {
+                    vertex.uv[j] = reader.F32(record + 24 + j * 4);
+                }
+
+                for(size_t j = 0; j < 4; ++j)
+                {
+                    vertex.tangent[j] = reader.F32(record + 32 + j * 4);
+                }
+            }
+
+            for(size_t i = 0; i < mesh.indices.size(); ++i)
+            {
+                mesh.indices[i] = reader.U32(layout.indexOffset + i * V1::IndexBytes);
+            }
+
+            for(size_t i = 0; i < mesh.vertexColors.size(); ++i)
+            {
+                mesh.vertexColors[i] = reader.U32(layout.vertexColorOffset + i * V1::VertexColorBytes);
+            }
+
+            for(size_t i = 0; i < mesh.levelMorph.size(); ++i)
+            {
+                const auto record = layout.levelMorphOffset + i * V1::LevelMorphBytes;
+
+                for(size_t j = 0; j < 3; ++j)
+                {
+                    mesh.levelMorph[i].centre[j] = reader.F32(record + j * 4);
+                }
+
+                mesh.levelMorph[i].scale = reader.F32(record + 12);
+            }
+        }
+
+        void WriteLevels(Writer& writer, const ImportedMesh& mesh, const Header& header)
+        {
+            for(size_t i = 0; i < header.levels.size(); ++i)
+            {
+                const auto& source = mesh.coarserLevels[i];
+                const auto& level = header.levels[i];
+                const size_t record = header.levelTableOffset + i * V1::LevelBytes;
+                writer.U32(record + V1::Level::VertexCount, level.vertices);
+                writer.U32(record + V1::Level::IndexCount, level.indices);
+                writer.U32(record + V1::Level::SubmeshCount, level.submeshes);
+                writer.U32(record + V1::Level::Flags, (level.vertexColors ? V1::HasVertexColors : 0u) |
+                    (level.levelMorph ? V1::HasLevelMorph : 0u));
+                writer.F32(record + V1::Level::Error, level.error);
+                writer.Vector(record + V1::Level::BoundsMin, level.boundsMin);
+                writer.Vector(record + V1::Level::BoundsMax, level.boundsMax);
+
+                for(size_t j = 0; j < source.submeshes.size(); ++j)
+                {
+                    const auto& submesh = source.submeshes[j];
+                    const size_t range = level.submeshOffset + j * V1::LevelSubmeshBytes;
+                    writer.U32(range, submesh.firstIndex);
+                    writer.U32(range + 4, submesh.indexCount);
+                    writer.U32(range + 8, submesh.materialSlot);
+                }
+
+                WriteStreams(writer, source, level);
+            }
+        }
+
+        // Validated by ValidateGeometry afterwards, except the reserved fields and the slots the names come from.
+        Outcome ReadLevels(const Reader& reader, const Header& header, ImportedMesh& mesh)
+        {
+            mesh.coarserLevels.resize(header.levels.size());
+
+            for(size_t i = 0; i < header.levels.size(); ++i)
+            {
+                const auto& layout = header.levels[i];
+                auto& level = mesh.coarserLevels[i];
+                level.error = layout.error;
+                level.boundsMin = layout.boundsMin;
+                level.boundsMax = layout.boundsMax;
+                level.submeshes.resize(layout.submeshes);
+
+                for(size_t j = 0; j < level.submeshes.size(); ++j)
+                {
+                    auto& submesh = level.submeshes[j];
+                    const size_t range = layout.submeshOffset + j * V1::LevelSubmeshBytes;
+                    submesh.firstIndex = reader.U32(range);
+                    submesh.indexCount = reader.U32(range + 4);
+                    submesh.materialSlot = reader.U32(range + 8);
+
+                    if(reader.U32(range + 12) != 0 || submesh.materialSlot >= mesh.metadata.materialSlots.size())
+                    {
+                        return Corrupt("Invalid mesh level submesh.");
+                    }
+
+                    submesh.name = mesh.metadata.materialSlots[submesh.materialSlot].name;
+                }
+
+                level.vertices.resize(layout.vertices);
+                level.indices.resize(layout.indices);
+                level.vertexColors.resize(layout.vertexColors ? layout.vertices : 0);
+                level.levelMorph.resize(layout.levelMorph ? layout.vertices : 0);
+                ReadStreams(reader, layout, level);
+            }
+
+            return {};
+        }
+
         void WritePayload(std::span<std::byte> bytes, const ImportedMesh& mesh, const Header& header)
         {
             Writer writer(bytes);
@@ -748,7 +1174,8 @@ namespace CookedMesh
             writer.U32(AssetType, V1::MeshType);
             writer.Integer(PayloadBytes, bytes.size(), 8);
 
-            writer.U32(Flags, header.vertexColors ? V1::HasVertexColors : 0u);
+            writer.U32(Flags, (header.vertexColors ? V1::HasVertexColors : 0u) | (header.levels.empty() ? 0u : V1::HasLevels) |
+                (header.levelMorph ? V1::HasLevelMorph : 0u));
             writer.U32(VertexLayout, V1::VertexLayout);
             writer.U32(VertexCount, header.vertices);
             writer.U32(IndexCount, header.indices);
@@ -768,7 +1195,7 @@ namespace CookedMesh
             writer.Integer(Indices, header.indexOffset, 8);
             writer.U32(StringBytes, static_cast<std::uint32_t>(header.stringBytes));
 
-            writer.U32(Reserved, 0);
+            writer.U32(LevelCount, static_cast<std::uint32_t>(header.levels.size()));
             size_t cursor = 0;
 
             for(size_t i = 0; i < mesh.metadata.submeshes.size(); ++i)
@@ -794,37 +1221,8 @@ namespace CookedMesh
                 writer.U32(record + 20, 0);
             }
 
-            for(size_t i = 0; i < mesh.vertices.size(); ++i)
-            {
-                const auto& vertex = mesh.vertices[i];
-                const auto record = header.vertexOffset + i * V1::VertexBytes;
-
-                for(size_t j = 0; j < 3; ++j)
-                {
-                    writer.F32(record + j * 4, vertex.position[j]);
-                    writer.F32(record + 12 + j * 4, vertex.normal[j]);
-                }
-
-                for(size_t j = 0; j < 2; ++j)
-                {
-                    writer.F32(record + 24 + j * 4, vertex.uv[j]);
-                }
-
-                for(size_t j = 0; j < 4; ++j)
-                {
-                    writer.F32(record + 32 + j * 4, vertex.tangent[j]);
-                }
-            }
-
-            for(size_t i = 0; i < mesh.indices.size(); ++i)
-            {
-                writer.U32(header.indexOffset + i * V1::IndexBytes, mesh.indices[i]);
-            }
-
-            for(size_t i = 0; i < mesh.vertexColors.size(); ++i)
-            {
-                writer.U32(header.vertexColorOffset + i * V1::VertexColorBytes, mesh.vertexColors[i]);
-            }
+            WriteStreams(writer, mesh, header);
+            WriteLevels(writer, mesh, header);
         }
 
         Outcome Identify(std::span<const std::byte> bytes, Evidence& evidence)
@@ -945,37 +1343,11 @@ namespace CookedMesh
             geometry->boundsMin = header.boundsMin;
             geometry->boundsMax = header.boundsMax;
             const Reader reader(payload);
+            ReadStreams(reader, header, *geometry);
 
-            for(size_t i = 0; i < geometry->vertices.size(); ++i)
+            if(const auto result = ReadLevels(reader, header, *geometry); !result)
             {
-                auto& vertex = geometry->vertices[i];
-                const auto record = header.vertexOffset + i * V1::VertexBytes;
-
-                for(size_t j = 0; j < 3; ++j)
-                {
-                    vertex.position[j] = reader.F32(record + j * 4);
-                    vertex.normal[j] = reader.F32(record + 12 + j * 4);
-                }
-
-                for(size_t j = 0; j < 2; ++j)
-                {
-                    vertex.uv[j] = reader.F32(record + 24 + j * 4);
-                }
-
-                for(size_t j = 0; j < 4; ++j)
-                {
-                    vertex.tangent[j] = reader.F32(record + 32 + j * 4);
-                }
-            }
-
-            for(size_t i = 0; i < geometry->indices.size(); ++i)
-            {
-                geometry->indices[i] = reader.U32(header.indexOffset + i * V1::IndexBytes);
-            }
-
-            for(size_t i = 0; i < geometry->vertexColors.size(); ++i)
-            {
-                geometry->vertexColors[i] = reader.U32(header.vertexColorOffset + i * V1::VertexColorBytes);
+                return {result.status, result.message};
             }
 
             if(const auto result = ValidateGeometry(*geometry); !result)

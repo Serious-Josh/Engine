@@ -33,6 +33,12 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.forwardMultipleCopies = configuration.forwardMultipleCopies;
     options.forwardMirrorAllTileLights = configuration.forwardMirrorAllTileLights;
     options.maskedDistantCutoutOverride = configuration.maskedDistantCutoutOverride;
+    options.meshLevelBias = configuration.meshLevelBias;
+    options.meshLevels = configuration.meshLevels;
+    options.meshLevelColors = configuration.meshLevelColors;
+    options.triangleDensity = configuration.triangleDensity;
+    options.heavyFoliageLevelBias = configuration.heavyFoliageLevelBias;
+    options.foliageTriangleSize = configuration.foliageTriangleSize;
     options.pathTraceDenoiserMode = configuration.denoiser;
     options.pathTraceDenoiserStages = configuration.denoiserStages;
     options.pathTraceDenoiserVisualization = configuration.denoiserVisualization;

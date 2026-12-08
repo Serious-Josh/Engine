@@ -1,5 +1,6 @@
 #include "Core/Log.h"
 #include "ShaderCompiler.h"
+#include "Renderer/RayTracing/RayClusters.h"
 #include "DxilLibraryCache.h"
 #include "ShaderVariants.h"
 
@@ -620,6 +621,12 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RESTIR_PT_ENV_DIAGNOSTICS=1");
     }
 
+    if(RayClusters::Requested())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CLUSTERS=1");
+    }
+
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
     {
         arguments.push_back(L"-D");
@@ -943,6 +950,12 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RESTIR_PT_ENV_DIAGNOSTICS=1");
+    }
+
+    if(RayClusters::Requested())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CLUSTERS=1");
     }
 
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
@@ -1387,6 +1400,10 @@ const wchar_t* ShaderCompiler::GetShaderProfile(ShaderStage stage) const
         return L"ps_6_6";
     case ShaderStage::Compute:
         return L"cs_6_6";
+    case ShaderStage::Amplification:
+        return L"as_6_6";
+    case ShaderStage::Mesh:
+        return L"ms_6_6";
     }
 
     return nullptr;

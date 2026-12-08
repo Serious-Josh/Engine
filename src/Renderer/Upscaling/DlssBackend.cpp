@@ -1614,16 +1614,16 @@ bool DlssBackend::EnsureRayReconstructionFeature(ID3D12GraphicsCommandList* life
     create.InPerfQualityValue = perfQuality;
     create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
     create.InEnableOutputSubrects = false;
-    // M5.6 (user-approved default 2026-11-23): the RR model, hinted for every quality mode
-    // (NVSDK_NGX_RayReconstruction_Hint_Render_Preset). Default E, the latest transformer model: it halved still-camera and
-    // after-stop silhouette shimmer and reduced it about 8-10% in motion on ManyLight_1024 for about +0.5 ms
-    // (M5.6 report section 10). ENGINE_RR_PRESET=F restores the RR2 model NGX used by default before (D: the earlier
-    // transformer; "none": no hint, NGX's own default, which may change after OTA updates).
+    // The RR model, hinted for every quality mode (NVSDK_NGX_RayReconstruction_Hint_Render_Preset). Default F (Josh,
+    // 2026-12-07): on Foliage_DenseForest's sunlit sub-pixel foliage it cut temporal leaf noise 43% against E (boiling leaf
+    // pixels 17% -> 6%) at the same detail (build/diboil/README.md). E (M5.6 default from 2026-11-23, the latest
+    // transformer: less still-camera and after-stop silhouette shimmer on ManyLight_1024, M5.6 report section 10) stays
+    // available: ENGINE_RR_PRESET=E. D: the earlier transformer; "none": no hint, NGX's own default.
     static const unsigned int rrPreset = []
     {
         const char* value = std::getenv("ENGINE_RR_PRESET");
         const std::string text = value ? value : "";
-        return text == "none" ? 0u : text == "D" ? 4u : text == "F" ? 6u : 5u;
+        return text == "none" ? 0u : text == "D" ? 4u : text == "E" ? 5u : 6u;
     }();
 
     if(rrPreset != 0u)

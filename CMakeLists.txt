@@ -412,8 +412,11 @@ add_library(EngineCore OBJECT
     src/Renderer/Buffer.cpp
     src/Renderer/ResourceStateTransaction.cpp
     src/Renderer/Mesh.cpp
+    src/Renderer/MeshClusters.cpp
+    src/Renderer/RayTracing/RayClusters.cpp
     src/Renderer/GeometryCulling.cpp
     src/Renderer/Pipeline.cpp
+    src/Renderer/Vertex.cpp
     src/Renderer/VertexLayout.cpp
     src/Renderer/Shader/Shader.cpp
     src/Renderer/Texture.cpp
@@ -468,11 +471,14 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/GGXMultiscatterIrradiancePass.cpp
     src/Renderer/RayTracing/BottomLevelAccelerationStructure.cpp
     src/Renderer/RayTracing/BLASMemoryPool.cpp
+    src/Renderer/MeshArena.cpp
     src/Renderer/RayTracing/OpacityMicromapBaker.cpp
     src/Renderer/RayTracing/OpacityMicromapCache.cpp
     src/Renderer/RayTracing/TopLevelAccelerationStructure.cpp
     src/Renderer/RayTracing/RayTracingPipeline.cpp
     src/Renderer/RayTracing/ShaderTable.cpp
+    src/Renderer/MeshLevelSelection.cpp
+    src/Renderer/RayTracing/RayTracingLevels.cpp
     src/Renderer/RayTracing/RayTracingSceneResources.cpp
     src/Renderer/RayTracing/RayTracingMembershipCandidate.cpp
     src/Renderer/RendererMembershipCandidate.cpp
@@ -554,6 +560,8 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/NrdReflectionResolvePass.cpp
     src/DemoContent/DemoSceneManager.cpp
     src/Renderer/GpuTimestampProfiler.cpp
+    src/assets/MeshLevels.cpp
+    src/assets/MeshFoliageLevels.cpp
     src/assets/ModelImporter.cpp
     src/Renderer/Preview/MeshThumbnailPreparation.cpp
     src/Renderer/EditorColliderOverlay.cpp

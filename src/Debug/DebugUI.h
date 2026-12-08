@@ -182,6 +182,17 @@ class DebugUI
     void SetExposureDisplay(const ExposureDisplay& display) { m_exposureDisplay = display; }
     const ExposureDisplay& GetExposureDisplay() const { return m_exposureDisplay; }
 
+    // Window noise: Path Tracing's bounce stability settings (ReSTIRPTSettings).
+    struct PathStabilitySettings
+    {
+        bool chainMeshLights = true;
+        float roughnessFloor = 0.0f;
+        float indirectLimit = 0.0f;
+    };
+
+    void SetPathStability(const PathStabilitySettings& settings) { m_pathStability = settings; }
+    const PathStabilitySettings& GetPathStability() const { return m_pathStability; }
+
     // Residual boiling P1 (experimental): x1's light sampler for camera mirror chains.
     void SetRestirPtMirrorX1(bool mirrorX1)
     {
@@ -681,6 +692,7 @@ class DebugUI
     // Path Tracing's bounce-kernel toggles. The Renderer seeds every value at startup; these initial values match its
     // launch defaults.
     bool m_restirPtMirrorX1 = false;
+    PathStabilitySettings m_pathStability;
     bool m_restirPtRegir = true;
     bool m_restirPtGlassReflectionFloor = true;
     GiBoilingDistanceSettings m_giBoilingDistance;
@@ -712,7 +724,7 @@ class DebugUI
     bool m_forwardDiffuseRay = true;
     bool m_forwardRefraction = true;
     bool m_forwardStableCache = true;
-    bool m_forwardSmoothedRefraction = false;
+    bool m_forwardSmoothedRefraction = true;
     bool m_forwardSmoothedDiffuse = true;
     bool m_forwardMirrorCacheLighting = false;
     bool m_forwardMirrorCacheBounce = false;
@@ -723,6 +735,14 @@ class DebugUI
     bool m_forwardMirrorAllTileLights = false;
     // Masked distant cutout override (session only): 0 per material, 1 all dithered, 2 all dithered late, 3 all fixed.
     int m_maskedDistantCutoutOverride = 0;
+    bool m_meshLevels = true;
+    bool m_meshLevelColors = false;
+    bool m_triangleDensity = false;
+    // "Conifer needles": 0 to 2 (A to C) each switch levels twice as soon as the one before, 3 uses the triangle size instead.
+    // C is the conifers' own import bias.
+    static constexpr int DefaultConiferNeedles = 2;
+    int m_coniferNeedles = DefaultConiferNeedles;
+    bool m_foliageTriangleSize = false;
     std::uint32_t m_sharcResetRequest = 0;
     // NVIDIA SHARC: capacity index into 2^20..2^22 (default 2^20).
     int m_sharcNvidiaCapacity = 0;

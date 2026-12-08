@@ -78,6 +78,8 @@ void GeometryCulling::Shutdown()
     m_flags.Shutdown();
     m_history.Shutdown();
     m_hiz.Shutdown();
+    m_previousHiz.Shutdown();
+    m_previousHizValid = false;
 
     for(Buffer& retired : m_retired)
     {
@@ -241,8 +243,10 @@ bool GeometryCulling::EnsureCapacity(ID3D12Device* device, DescriptorHeap& resou
         }
 
         retire(m_hiz);
+        retire(m_previousHiz);
+        m_previousHizValid = false;
 
-        if(!create(m_hiz, std::size_t(floats) * sizeof(float)))
+        if(!create(m_hiz, std::size_t(floats) * sizeof(float)) || !create(m_previousHiz, std::size_t(floats) * sizeof(float)))
         {
             Log::Error("Occlusion culling: depth pyramid could not be allocated.");
             m_hizWidth = m_hizHeight = 0;
@@ -324,22 +328,29 @@ ID3D12CommandSignature* GeometryCulling::SignatureFor(ID3D12Device* device, ID3D
     }), m_signatures.end());
 
     D3D12_INDIRECT_ARGUMENT_DESC arguments[5]{};
-    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
-    arguments[0].VertexBuffer.Slot = 0;
-    arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
-    UINT argumentCount = 2;
+    UINT argumentCount = 0;
+    const bool mesh = layout == CommandLayout::Mesh;
+    const bool geometry = mesh || layout == CommandLayout::Geometry;
 
-    if(layout == CommandLayout::Geometry)
+    if(!mesh)
+    {
+        arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+        arguments[0].VertexBuffer.Slot = 0;
+        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
+        argumentCount = 2;
+    }
+
+    if(geometry)
     {
         arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
         arguments[argumentCount].Constant.RootParameterIndex = 0;
         arguments[argumentCount].Constant.DestOffsetIn32BitValues = 0;
-        arguments[argumentCount].Constant.Num32BitValuesToSet = MaterialRootConstants;
+        arguments[argumentCount].Constant.Num32BitValuesToSet = MaterialRootConstants + (mesh ? 1 : 0);
         ++argumentCount;
     }
 
     arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
-    arguments[argumentCount].ConstantBufferView.RootParameterIndex = layout == CommandLayout::Geometry ? 2 : 1;
+    arguments[argumentCount].ConstantBufferView.RootParameterIndex = geometry ? 2 : 1;
     ++argumentCount;
 
     if(layout == CommandLayout::DepthMasked)
@@ -351,7 +362,7 @@ ID3D12CommandSignature* GeometryCulling::SignatureFor(ID3D12Device* device, ID3D
         ++argumentCount;
     }
 
-    arguments[argumentCount].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    arguments[argumentCount].Type = mesh ? D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH : D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
     ++argumentCount;
 
     D3D12_COMMAND_SIGNATURE_DESC description{};
@@ -463,6 +474,31 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
         return false;
     }
 
+    MeshCullConstants meshConstants{};
+    meshConstants.viewProjection = input.viewProjection;
+    meshConstants.previousViewProjection = m_previousHizViewProjection;
+    meshConstants.hizIndex = m_hiz.GetUAVDescriptorIndex();
+    meshConstants.previousHizIndex = m_previousHiz.GetUAVDescriptorIndex();
+    meshConstants.hizLevelCount = m_hizLevelCount;
+    meshConstants.hizSize[0] = depth.GetWidth();
+    meshConstants.hizSize[1] = depth.GetHeight();
+    meshConstants.previousHizValid = m_previousHizValid && input.frameSerial == m_previousHizSerial + 1 ? 1u : 0u;
+    std::memcpy(meshConstants.hizLevels, m_hizLevels, sizeof(m_hizLevels));
+    D3D12_GPU_VIRTUAL_ADDRESS meshConstantsAddresses[2] = {};
+
+    for(std::uint32_t pass = 0; pass < 2; ++pass)
+    {
+        meshConstants.secondPass = pass;
+        meshConstantsAddresses[pass] = upload.Allocate(&meshConstants, sizeof(meshConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(meshConstantsAddresses[pass] == 0)
+        {
+            Log::Error("Occlusion culling: constant upload failed.");
+            return false;
+        }
+    }
+
     const auto bindCompute = [&](const ComputePipeline& pipeline, D3D12_GPU_VIRTUAL_ADDRESS constantAddress)
     {
         pipeline.Bind(commandList);
@@ -477,6 +513,7 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
         m_flags.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         m_history.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         m_hiz.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_previousHiz.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     };
 
     const auto drawPass = [&](std::uint32_t pass)
@@ -488,6 +525,12 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
         {
             buckets[bucket].pipeline->Bind(commandList, buckets[bucket].mirrored);
             commandList->SetGraphicsRootConstantBufferView(input.cameraRootParameter, input.cameraConstants);
+
+            if(buckets[bucket].layout == CommandLayout::Mesh)
+            {
+                commandList->SetGraphicsRootConstantBufferView(MeshCullRootParameter, meshConstantsAddresses[pass]);
+            }
+
             commandList->ExecuteIndirect(signatures[bucket], buckets[bucket].count, m_commands.GetResource(),
                 (std::uint64_t(pass) * m_candidateCapacity + buckets[bucket].first) * CommandStride,
                 m_counts.GetResource(), (std::uint64_t(pass) * MaximumBuckets + bucket) * sizeof(std::uint32_t));
@@ -548,6 +591,10 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
         pending.valid = true;
     }
 
+    std::swap(m_hiz, m_previousHiz);
+    m_previousHizViewProjection = input.viewProjection;
+    m_previousHizSerial = input.frameSerial;
+    m_previousHizValid = true;
     ++m_frameStamp;
     return true;
 }

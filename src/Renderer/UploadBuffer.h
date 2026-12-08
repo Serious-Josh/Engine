@@ -38,7 +38,7 @@ class UploadBuffer
         return m_offset - m_frameOffset + m_overflowBytesUsed;
     }
 
-    // Overflow pages currently retained across all frame slots (high-water mark, reused, released at Shutdown).
+    // Overflow pages currently held across all frame slots, including outgrown ones about to be released.
     std::size_t GetOverflowBytesRetained() const noexcept;
 
     std::size_t GetCapacityPerFrame() const noexcept
@@ -80,11 +80,32 @@ class UploadBuffer
         std::size_t capacity = 0;
     };
 
+    // One frame slot's overflow. Reset keeps it at what the slot's last frame needed: several pages become one, and a page
+    // that stays far too large is replaced.
+    struct OverflowSlot
+    {
+        std::vector<OverflowPage> pages;
+        // Outgrown, released at the slot's next Reset.
+        std::vector<OverflowPage> retired;
+        // What the slot's last frame allocated, with worst-case alignment.
+        std::size_t bytesNeeded = 0;
+        // Consecutive Resets that found the page far too large.
+        unsigned int oversizedFrames = 0;
+
+        std::size_t GetCapacity() const noexcept;
+    };
+
     // Bounds overflow per frame slot, so a runaway caller fails its allocation instead of growing without limit.
-    static constexpr std::size_t MaxOverflowBytesPerFrame = 64u * 1024u * 1024u;
+    // The densest scene so far (48,000 objects) needs 42 MiB.
+    static constexpr std::size_t MaxOverflowBytesPerFrame = 128u * 1024u * 1024u;
 
     D3D12_GPU_VIRTUAL_ADDRESS AllocateOverflow(const void* data, std::size_t size, std::size_t alignment,
         UploadLocation& location);
+
+    bool CreateOverflowPage(std::size_t capacity, OverflowPage& page) const;
+    void FitOverflowSlot(OverflowSlot& slot);
+
+    static void ReleasePages(std::vector<OverflowPage>& pages);
 
     ID3D12Device* m_device = nullptr;
     ID3D12Resource* m_resource = nullptr;
@@ -97,7 +118,7 @@ class UploadBuffer
 
     unsigned int m_frameCount = 0;
 
-    std::vector<std::vector<OverflowPage>> m_overflowPages; // Per frame slot.
+    std::vector<OverflowSlot> m_overflowSlots; // Per frame slot.
     unsigned int m_frameIndex = 0;
     std::size_t m_overflowPage = 0;
     std::size_t m_overflowOffset = 0;

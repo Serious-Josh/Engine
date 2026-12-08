@@ -163,6 +163,7 @@ struct RayTracingSceneResources::CandidateState
         const BottomLevelAccelerationStructure* blas = nullptr;
         ComPtr<ID3D12Resource> vertices;
         ComPtr<ID3D12Resource> indices;
+        Mesh::GeometryLease lease;
         // Pins the BLAS result: its pool range or committed buffer stays allocated while the candidate holds it.
         std::shared_ptr<const BLASMemoryAllocation> blasMemory;
         D3D12_GPU_VIRTUAL_ADDRESS blasAddress = 0;
@@ -634,6 +635,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         dependency.mesh = &mesh;
         dependency.vertices = mesh.GetVertexBufferResource();
         dependency.indices = mesh.GetIndexBufferResource();
+        dependency.lease = mesh.GetGeometryLease();
         dependency.vertexDescriptor = mesh.GetVertexBufferDescriptorIndex();
         dependency.indexDescriptor = mesh.GetIndexBufferDescriptorIndex();
         dependency.vertexCount = mesh.GetVertexCount();
@@ -1138,6 +1140,8 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                         if (instance.bottomLevelIndex != change.bottomLevel)
                         {
                             instance.opacityMicromapBottomLevel = nullptr;
+                            instance.levelMesh = nullptr;
+                            instance.levelBottomLevel = nullptr;
                         }
 
                         instance.bottomLevelIndex = change.bottomLevel;
@@ -1597,8 +1601,8 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
         description.geometries.push_back({state.newMeshes[index], true});
         description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
         description.memoryPool = m_blasMemoryPool;
-        // Threads phase 8: thread cells are static (never refit), so their BLAS is compacted after the build.
-        description.allowCompaction = state.newMeshes[index]->IsThreadCell();
+        // A BLAS is never refit, so it is compacted after the build.
+        description.allowCompaction = true;
 
         // RT perf round 9: the object-space bounding radius (small-prop culling).
         if (const MeshBounds& bounds = state.newMeshes[index]->GetBounds(); bounds.valid)

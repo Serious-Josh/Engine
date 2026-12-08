@@ -707,14 +707,14 @@ bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout
 
         float3 glassTint;
 
-        if(PathTraceGlassShadowTint(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(), glassTint))
+        if(PathTraceGlassShadowTint(query.CandidateInstanceID(), CANDIDATE_TRIANGLE_INDEX(query), glassTint))
         {
             g_pathTraceShadowTint *= glassTint;
             continue;
         }
 
         if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
-            query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), true))
+            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), true))
         {
             query.CommitNonOpaqueTriangleHit();
         }
@@ -796,6 +796,10 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 // Resolves the material exactly as the G-buffer pixel shader does (base color, ARM/roughness/metallic
 // textures), at texture LOD 0. Parallax UV offsets are not applied (see the report); material AO only through the
 // opt-in path-traced AO controls (OpenPBRApplyOcclusion).
+// Path regularization (window noise, 2026-12-08): the least specular and coat roughness of the surface being built. 0 except
+// where ReSTIR PT's kernel raises it behind a non-delta bounce; Reference and SHARC training never set it.
+static float g_pathTraceRoughnessFloor = 0.0f;
+
 bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out PathTraceSurface surface)
 {
     surface = (PathTraceSurface)0;
@@ -888,6 +892,8 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
         OpenPBRApplyOcclusion(material, occlusion);
     }
 
+    material.roughness = max(material.roughness, g_pathTraceRoughnessFloor);
+    material.coatRoughness = max(material.coatRoughness, g_pathTraceRoughnessFloor);
     surface.material = material;
 
     if(!all(isfinite(surface.baseColor)) || !isfinite(material.roughness) || !isfinite(material.metallic))
@@ -3911,8 +3917,10 @@ void PathTraceRunHybridGiTemporal(uint2 pixel, uint2 localIndex)
                 RTXDI_GITemporalResamplingParameters temporal = (RTXDI_GITemporalResamplingParameters)0;
                 temporal.depthThreshold = 0.1f;
                 temporal.normalThreshold = 0.6f;
-                // Distant-tower noise fix (Josh, 2026-12-05): 4 (was 8); with boiling 0.5, fewer stale bright samples persist.
-                temporal.maxHistoryLength = 4u;
+                // GI fireflies (Josh, 2026-12-08): 1 (was 4; 8 before the 2026-12-05 distant-tower fix). A longer history keeps a
+                // rare bright sample (a sunlit patch behind foliage) for several frames and RR shows it as detail: 1 removed about
+                // 85% of DenseForest's fireflies; NeonCity's towers measured the same (build/gifirefly/RESULTS.md).
+                temporal.maxHistoryLength = 1u;
                 temporal.enableFallbackSampling = 1u;
                 temporal.biasCorrectionMode = RTXDI_HYBRID_GI_BIAS_CORRECTION;
                 temporal.maxReservoirAge = 30u;
@@ -4156,7 +4164,7 @@ float3 PathTraceLoadPosition(ByteAddressBuffer vertexBuffer, uint vertexIndex, u
 
 float3 PathTraceLoadNormal(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load3(vertexIndex * instance.vertexStride + instance.normalOffset));
+    return DecodeVertexNormal(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.normalOffset));
 }
 
 float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
@@ -4166,7 +4174,7 @@ float2 PathTraceLoadUV(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTrac
 
 float4 PathTraceLoadTangent(ByteAddressBuffer vertexBuffer, uint vertexIndex, RayTracingInstanceData instance)
 {
-    return asfloat(vertexBuffer.Load4(vertexIndex * instance.vertexStride + instance.tangentOffset));
+    return DecodeVertexTangent(vertexBuffer.Load(vertexIndex * instance.vertexStride + instance.tangentOffset));
 }
 
 uint3 PathTraceTriangleIndices(RayTracingInstanceData instance, uint primitiveIndex)
@@ -4355,7 +4363,7 @@ void PathTraceClosestHit(inout PathTracePayload payload, BuiltInTriangleIntersec
 {
     // The evaluation is shared with the compute direct pass's inline radiance ray (PathTraceClosestHitBody.hlsli).
 #define PATH_TRACE_HIT_INSTANCE_ID InstanceID()
-#define PATH_TRACE_HIT_PRIMITIVE_INDEX PrimitiveIndex()
+#define PATH_TRACE_HIT_PRIMITIVE_INDEX HIT_TRIANGLE_INDEX()
 #define PATH_TRACE_HIT_BARYCENTRICS attributes.barycentrics
 #define PATH_TRACE_HIT_WORLD_TO_OBJECT WorldToObject3x4()
 #define PATH_TRACE_HIT_OBJECT_TO_WORLD ObjectToWorld3x4()
@@ -4387,7 +4395,7 @@ void PathTraceVisibilityAnyHit(inout PathTraceVisibilityPayload payload, BuiltIn
     {
         float3 glassTint;
 
-        if(PathTraceGlassShadowTint(InstanceID(), PrimitiveIndex(), glassTint))
+        if(PathTraceGlassShadowTint(InstanceID(), HIT_TRIANGLE_INDEX(), glassTint))
         {
             payload.tint *= glassTint;
             IgnoreHit();
@@ -4419,7 +4427,7 @@ void PathTraceTraceRadianceInline(RayDesc ray, uint instanceMask, inout PathTrac
     if(query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
     {
 #define PATH_TRACE_HIT_INSTANCE_ID query.CommittedInstanceID()
-#define PATH_TRACE_HIT_PRIMITIVE_INDEX query.CommittedPrimitiveIndex()
+#define PATH_TRACE_HIT_PRIMITIVE_INDEX COMMITTED_TRIANGLE_INDEX(query)
 #define PATH_TRACE_HIT_BARYCENTRICS query.CommittedTriangleBarycentrics()
 #define PATH_TRACE_HIT_WORLD_TO_OBJECT query.CommittedWorldToObject3x4()
 #define PATH_TRACE_HIT_OBJECT_TO_WORLD query.CommittedObjectToWorld3x4()
