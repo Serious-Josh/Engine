@@ -27,10 +27,13 @@ struct RayClusters
     // Three floats per vertex, and three corners per triangle in index buffer order.
     std::vector<float> positions;
     std::vector<std::uint8_t> corners;
+    // Foliage wind: each cluster vertex's vertex in the mesh, so a wind pose gathers its moved positions (WindPass).
+    std::vector<std::uint32_t> vertices;
 
     std::size_t Bytes() const
     {
-        return clusters.size() * sizeof(Cluster) + positions.size() * sizeof(float) + corners.size();
+        return clusters.size() * sizeof(Cluster) + positions.size() * sizeof(float) + corners.size() +
+            vertices.size() * sizeof(std::uint32_t);
     }
 
     // The project's setting, before the renderer starts. ENGINE_MEGA_GEOMETRY=1 or 0 overrides it.

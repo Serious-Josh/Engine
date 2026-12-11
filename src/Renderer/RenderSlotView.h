@@ -79,6 +79,27 @@ public:
         return m_slots->GetPreviousPresentedLocal(slot);
     }
 
+    // Foliage wind (RenderSlotTable::GetSwayedLocal): a swaying slot's authored local and its current sway.
+    const Transform* GetSwayedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetSwayedLocal(slot);
+    }
+
+    const Matrix4* GetCurrentWindSway(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetCurrentWindSway(slot);
+    }
+
+    const Transform* GetPreviousSwayedLocal(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetPreviousSwayedLocal(slot);
+    }
+
+    const Matrix4* GetPreviousWindSway(RenderObjectID slot) const noexcept
+    {
+        return m_slots->GetPreviousWindSway(slot);
+    }
+
     // The physics pose presented for the slot (Play, a simulated body), else none.
     std::optional<Physics::Pose> GetPhysicsPresentationPose(RenderObjectID slot) const noexcept
     {

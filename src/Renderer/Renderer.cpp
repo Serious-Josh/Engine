@@ -1645,6 +1645,13 @@ bool Renderer::InitializeParallaxGeometryPipeline()
         pipeline.Shutdown();
     }
 
+    // Foliage wind: made again on first use.
+    for(unsigned int variant = 0; variant < GeometryVariantCount; ++variant)
+    {
+        m_geometryWindPipelines[variant].Shutdown();
+        m_geometryWindPipelinesTried[variant] = false;
+    }
+
     InitializeGeometryMeshPipelines();
 
     for(unsigned int variant = 2u; variant < GeometryVariantCount; ++variant)
@@ -1777,6 +1784,49 @@ bool Renderer::InitializeGeometryVariantPipeline(unsigned int variant)
     }
 
     return true;
+}
+
+Pipeline* Renderer::SelectGeometryWindPipeline(unsigned int variant)
+{
+    if(variant >= GeometryVariantCount)
+    {
+        return nullptr;
+    }
+
+    Pipeline& pipeline = m_geometryWindPipelines[variant];
+
+    if(pipeline.IsInitialized() || m_geometryWindPipelinesTried[variant])
+    {
+        return pipeline.IsInitialized() ? &pipeline : nullptr;
+    }
+
+    m_geometryWindPipelinesTried[variant] = true;
+    const Shader* vertexShader = m_shaderLibrary.Load({"TriangleWind.hlsl", "VSMain", ShaderStage::Vertex});
+    const Shader* pixelShader = m_shaderLibrary.Load({"TriangleWind.hlsl", GeometryPixelShaders[variant], ShaderStage::Pixel});
+
+    if(!vertexShader || !pixelShader)
+    {
+        Log::Warning("Foliage wind: TriangleWind.hlsl did not compile; wind poses draw without their own motion.");
+        return nullptr;
+    }
+
+    // As InitializeGeometryVariantPipeline.
+    const VertexLayout vertexLayout = CreatePackedVertexLayout();
+    PipelineDescription description = GeometryPipelineDescription((variant & GeometryVariantTwoSided) != 0u);
+    description.vertexShader = vertexShader;
+    description.pixelShader = pixelShader;
+    description.vertexLayout = &vertexLayout;
+    description.rootParameters.push_back({RootParameterType::Constants, 0, 11, D3D12_SHADER_VISIBILITY_ALL});
+    description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
+    description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
+
+    if(!pipeline.Initialize(m_graphicsDevice.GetDevice(), description))
+    {
+        pipeline.Shutdown();
+        return nullptr;
+    }
+
+    return &pipeline;
 }
 
 Pipeline* Renderer::SelectGeometryPipeline(const GPUMaterial& material, Pipeline* materialPipeline)
@@ -2956,7 +3006,8 @@ bool Renderer::ThreadCellInView(const RenderSlotView& slots, std::size_t renderO
         return true;
     }
 
-    const MeshBounds& bounds = mesh->GetBounds();
+    // Foliage wind: with as far as its spans may swing.
+    const MeshBounds bounds = mesh->GetRenderBounds();
     const Matrix4 clip = viewProjection * slots.GetPresentationTransform(renderObjectIndex).currentModel;
     constexpr float margin = 1.02f;
     std::uint32_t outside[5] = {};
@@ -3070,6 +3121,7 @@ bool Renderer::PrepareMaterialRange(
     objectConstants.threadWideningIndex = mesh->GetThreadWideningDescriptorIndex();
     objectConstants.vertexColorIndex = mesh->GetVertexColorDescriptorIndex();
     objectConstants.levelMorphIndex = mesh->GetLevelMorphDescriptorIndex();
+    objectConstants.windPreviousIndex = mesh->GetWindPreviousDescriptorIndex();
 
     if(renderObjectIndex < m_slotMeshLevels.size())
     {
@@ -3111,6 +3163,22 @@ bool Renderer::PrepareMaterialRange(
     // A parallax, masked or two-sided material draws with its variant pixel shader and culling, decided from the record
     // the shader reads. The variants have every material pipeline's layout, and all root arguments are set below.
     prepared.pipeline = SelectGeometryPipeline(material, selectedMaterial.pipeline);
+
+    // Foliage wind: a wind pose draws with the variant that reads its previous positions (its own motion).
+    if(mesh->IsWindPose())
+    {
+        unsigned int variant = 0;
+
+        for(unsigned int index = 1; index < GeometryVariantCount; ++index)
+        {
+            variant = prepared.pipeline == &m_geometryVariantPipelines[index] ? index : variant;
+        }
+
+        if(Pipeline* const wind = SelectGeometryWindPipeline(variant))
+        {
+            prepared.pipeline = wind;
+        }
+    }
 
     if(clusters)
     {
@@ -13892,6 +13960,13 @@ bool Renderer::RecordRenderFrame(
         return false;
     }
 
+    // Foliage wind: a refit pose BLAS may reach past its old bounds; the TLAS update takes every instance's new ones.
+    if(m_windRefit)
+    {
+        m_pendingGeometryTLASRefresh[frameIndex] = true;
+        m_windRefit = false;
+    }
+
     std::optional<FrameHitchProbe> ordinaryProbe;
 
     if constexpr (kEnableFrameHitchDiagnostics)
@@ -16987,6 +17062,15 @@ void Renderer::Shutdown()
         pipeline.Shutdown();
     }
 
+    for(unsigned int variant = 0; variant < GeometryVariantCount; ++variant)
+    {
+        m_geometryWindPipelines[variant].Shutdown();
+        m_geometryWindPipelinesTried[variant] = false;
+    }
+
+    m_windPass.Shutdown();
+    m_windAirSampler.Shutdown();
+
     m_geometryCulling.Shutdown();
     m_geometryCullingAttempted = false;
     m_overlayCulling.Shutdown();
@@ -17702,6 +17786,18 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     m_airField.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, request, m_voxelResidency.GetBinding(), frameIndex,
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
     m_airField.SetComputeQueueRecording(false);
+
+    // Foliage wind: AIR's wind at the plants' crowns, on AIR's own list after the solver; the springs get it two frames later.
+    if(options.wind && !m_windSway.GetCrowns().empty() &&
+        m_windAirSampler.Initialize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_shaderLibrary))
+    {
+        std::uint64_t revision = 0;
+        std::vector<WindSway::AirSample> samples;
+        m_windAirSampler.Collect(frameIndex, revision, samples);
+        m_windSway.SetAirSamples(revision, samples);
+        m_windAirSampler.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, frameIndex, m_airField.GetBinding(),
+            m_windSway.GetCrowns(), m_windSway.GetGroupRevision());
+    }
 
     if(async && activations != TextureMemoryAllocator::GetFrameRecordingActivationCount())
     {

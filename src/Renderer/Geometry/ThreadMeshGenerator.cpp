@@ -1,7 +1,9 @@
 #include "Renderer/Geometry/ThreadMeshGenerator.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 
@@ -247,6 +249,269 @@ CellKey CellOfSegment(const Vector3& a, const Vector3& b, float cellSize) noexce
         static_cast<std::int32_t>(std::floor(midpoint.z / cellSize))};
 }
 
+// Foliage wind: a thread's spans (WindSpan) and where each starts and ends, in metres along its final path.
+struct ThreadWindSpans
+{
+    std::vector<WindSpan> spans;
+    std::vector<float> from;
+    std::vector<float> to;
+    // The final path's length (ring U runs along the simplified path; it is scaled to this).
+    float length = 0.0f;
+};
+
+// Bundle winding: spans whose starts and ends both lie within BundleReach of another's are one bundle (union of such pairs,
+// found through a grid of their starts). Each member of a bundle of two or more gets its middle's offset from the bundle's
+// mean middle, across the bundle's mean axis.
+void AssignBundles(std::vector<ThreadWindSpans>& threads)
+{
+    constexpr float BundleReach = 0.25f;
+    std::vector<WindSpan*> spans;
+
+    for(ThreadWindSpans& thread : threads)
+    {
+        for(WindSpan& span : thread.spans)
+        {
+            if(span.amount > 0.0f && !span.freeStart && !span.freeEnd)
+            {
+                spans.push_back(&span);
+            }
+        }
+    }
+
+    std::vector<std::size_t> parent(spans.size());
+
+    for(std::size_t i = 0; i < parent.size(); ++i)
+    {
+        parent[i] = i;
+    }
+
+    const auto root = [&](std::size_t i)
+    {
+        while(parent[i] != i)
+        {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+
+        return i;
+    };
+
+    const auto key = [](const Vector3& point)
+    {
+        return std::array<std::int32_t, 3>{static_cast<std::int32_t>(std::floor(point.x / BundleReach)),
+            static_cast<std::int32_t>(std::floor(point.y / BundleReach)), static_cast<std::int32_t>(std::floor(point.z / BundleReach))};
+    };
+
+    std::map<std::array<std::int32_t, 3>, std::vector<std::size_t>> grid;
+
+    for(std::size_t i = 0; i < spans.size(); ++i)
+    {
+        grid[key(spans[i]->start)].push_back(i);
+    }
+
+    const auto together = [&](const WindSpan& a, const WindSpan& b)
+    {
+        return (a.start - b.start).Length() < BundleReach && (a.end - b.end).Length() < BundleReach;
+    };
+
+    for(std::size_t i = 0; i < spans.size(); ++i)
+    {
+        const std::array<std::int32_t, 3> cell = key(spans[i]->start);
+
+        for(std::int32_t dx = -1; dx <= 1; ++dx)
+        {
+            for(std::int32_t dy = -1; dy <= 1; ++dy)
+            {
+                for(std::int32_t dz = -1; dz <= 1; ++dz)
+                {
+                    const auto found = grid.find({cell[0] + dx, cell[1] + dy, cell[2] + dz});
+
+                    if(found == grid.end())
+                    {
+                        continue;
+                    }
+
+                    for(const std::size_t j : found->second)
+                    {
+                        if(j > i && together(*spans[i], *spans[j]))
+                        {
+                            parent[root(j)] = root(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Each bundle's mean middle (the sagged middle) and axis.
+    struct Bundle
+    {
+        Vector3 middle{0.0f, 0.0f, 0.0f};
+        Vector3 chord{0.0f, 0.0f, 0.0f};
+        std::size_t count = 0;
+    };
+
+    std::map<std::size_t, Bundle> bundles;
+    const auto middleOf = [](const WindSpan& span) { return (span.start + span.end) * 0.5f + span.hang * span.sag; };
+
+    for(std::size_t i = 0; i < spans.size(); ++i)
+    {
+        Bundle& bundle = bundles[root(i)];
+        bundle.middle = bundle.middle + middleOf(*spans[i]);
+        bundle.chord = bundle.chord + (spans[i]->end - spans[i]->start);
+        ++bundle.count;
+    }
+
+    for(std::size_t i = 0; i < spans.size(); ++i)
+    {
+        const Bundle& bundle = bundles[root(i)];
+
+        if(bundle.count < 2)
+        {
+            continue;
+        }
+
+        const float inverse = 1.0f / static_cast<float>(bundle.count);
+        const Vector3 axis = (bundle.chord * inverse).Normalized();
+        const Vector3 offset = middleOf(*spans[i]) - bundle.middle * inverse;
+        spans[i]->bundleOffset = offset - axis * Vector3::Dot(offset, axis);
+    }
+}
+
+std::uint32_t SpanHash(std::uint32_t value) noexcept
+{
+    std::uint32_t state = value * 747796405u + 2891336453u;
+    const std::uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// The spans of one thread, from its holds: between each pair of holds, and from a free tip to its nearest hold.
+ThreadWindSpans MakeWindSpans(const ThreadGeometryInput& input, std::size_t thread)
+{
+    ThreadWindSpans result;
+
+    if(input.holds.empty() || !(input.windAmount > 0.0f) || input.path.size() < 2)
+    {
+        return result;
+    }
+
+    std::vector<float> along(input.path.size(), 0.0f);
+
+    for(std::size_t i = 1; i < input.path.size(); ++i)
+    {
+        along[i] = along[i - 1] + (input.path[i] - input.path[i - 1]).Length();
+    }
+
+    result.length = along.back();
+
+    const auto pointAt = [&](float metres)
+    {
+        const auto upper = std::upper_bound(along.begin(), along.end(), metres);
+
+        if(upper == along.begin())
+        {
+            return input.path.front();
+        }
+
+        if(upper == along.end())
+        {
+            return input.path.back();
+        }
+
+        const std::size_t i = static_cast<std::size_t>(upper - along.begin());
+        const float span = along[i] - along[i - 1];
+        const float t = span > 0.0f ? (metres - along[i - 1]) / span : 0.0f;
+        return input.path[i - 1] + (input.path[i] - input.path[i - 1]) * t;
+    };
+
+    // Boundaries: a free tip before the first hold, every hold, a free tip after the last.
+    constexpr float Epsilon = 1.0e-3f;
+    std::vector<float> bounds;
+
+    if(input.holds.front() > Epsilon)
+    {
+        bounds.push_back(0.0f);
+    }
+
+    for(const float hold : input.holds)
+    {
+        if(bounds.empty() || hold > bounds.back() + Epsilon)
+        {
+            bounds.push_back(std::clamp(hold, 0.0f, result.length));
+        }
+    }
+
+    if(bounds.back() < result.length - Epsilon)
+    {
+        bounds.push_back(result.length);
+    }
+
+    for(std::size_t k = 0; k + 1 < bounds.size(); ++k)
+    {
+        const float a = bounds[k];
+        const float b = bounds[k + 1];
+        WindSpan span;
+        span.start = pointAt(a);
+        span.end = pointAt(b);
+        span.freeStart = k == 0 && input.holds.front() > Epsilon;
+        span.freeEnd = k + 2 == bounds.size() && input.holds.back() < result.length - Epsilon;
+
+        // The sag: the path point furthest from the chord, and the direction to it.
+        const Vector3 chord = span.end - span.start;
+        const float chordLength = chord.Length();
+        const Vector3 axis = chordLength > 1.0e-6f ? chord * (1.0f / chordLength) : Vector3{1.0f, 0.0f, 0.0f};
+        Vector3 deepest{0.0f, 0.0f, 0.0f};
+
+        for(std::size_t i = 0; i < input.path.size(); ++i)
+        {
+            if(along[i] <= a || along[i] >= b)
+            {
+                continue;
+            }
+
+            const Vector3 offset = input.path[i] - span.start;
+            const Vector3 across = offset - axis * Vector3::Dot(offset, axis);
+
+            if(across.Length() > deepest.Length())
+            {
+                deepest = across;
+            }
+        }
+
+        span.sag = deepest.Length();
+        Vector3 hang = deepest;
+
+        if(span.sag < 1.0e-4f)
+        {
+            // Taut: as down as the chord allows, or any direction across a vertical chord.
+            const Vector3 down{0.0f, -1.0f, 0.0f};
+            hang = down - axis * Vector3::Dot(down, axis);
+
+            if(hang.Length() < 1.0e-3f)
+            {
+                hang = Vector3::Cross(axis, Vector3{1.0f, 0.0f, 0.0f});
+            }
+        }
+
+        span.hang = hang.Normalized();
+        // A loose span (5% sag or more) moves fully, a taut one hardly; a free tip always hangs loose.
+        const float looseness = span.freeStart || span.freeEnd ? 1.0f :
+            std::clamp(span.sag / ((std::max)(chordLength, 0.05f) * 0.05f), 0.0f, 1.0f);
+        span.amount = input.windAmount * looseness;
+        // Spans side by side (a bundle, a fill's neighbours) swing together, so they do not cut through each other (a bundle
+        // winds instead): the phase follows where the span's middle is (half-metre cells).
+        const Vector3 middle = (span.start + span.end) * 0.5f;
+        const auto cell = [](float value) { return static_cast<std::uint32_t>(static_cast<std::int32_t>(std::floor(value * 2.0f))); };
+        const std::uint32_t place = SpanHash(cell(middle.x) * 73856093u ^ cell(middle.y) * 19349663u ^ cell(middle.z) * 83492791u);
+        span.phase = static_cast<float>(place & 0xFFFFu) / 65535.0f * TwoPi;
+        result.spans.push_back(span);
+        result.from.push_back(a);
+        result.to.push_back(b);
+    }
+
+    return result;
+}
+
 // One piece of a thread's tube: rings `first` to `last` of the thread's rings, all in one cell.
 struct TubePiece
 {
@@ -256,6 +521,81 @@ struct TubePiece
     bool capStart = false;
     bool capEnd = false;
 };
+
+// Foliage wind: the span record of each vertex one piece added (`added` of them): the side's rings first, then a start cap
+// and an end cap (each a centre and its rim), as AppendRings writes them. Vertices of a still thread get span 0xFFFF. The
+// stream is kept in step with the vertices of the cell from its first moving thread on.
+void AppendWindStream(const TubeRings& rings, const ThreadWindSpans& spans, const TubePiece& piece, const TubeStatistics& tube,
+    std::size_t added, std::map<std::pair<std::size_t, std::size_t>, std::uint32_t>& cellSpans, CellMesh& cell)
+{
+    constexpr std::uint32_t Still = 0xFFFF0000u;
+
+    if(spans.spans.empty() && cell.windSpans.empty())
+    {
+        return;
+    }
+
+    // The first moving thread: every earlier vertex of the cell is still.
+    if(cell.windStream.size() + added < cell.vertices.size())
+    {
+        cell.windStream.resize(cell.vertices.size() - added, Still);
+    }
+
+    const float lastU = rings.u.empty() ? 0.0f : rings.u.back();
+    const float scale = lastU > 0.0f ? spans.length / lastU : 1.0f;
+
+    const auto record = [&](std::size_t ring) -> std::uint32_t
+    {
+        if(spans.spans.empty())
+        {
+            return Still;
+        }
+
+        const float metres = rings.u[ring] * scale;
+        const auto upper = std::upper_bound(spans.from.begin(), spans.from.end(), metres);
+        const std::size_t k = upper == spans.from.begin() ? 0 : static_cast<std::size_t>(upper - spans.from.begin()) - 1;
+        const float length = spans.to[k] - spans.from[k];
+        const float s = length > 0.0f ? std::clamp((metres - spans.from[k]) / length, 0.0f, 1.0f) : 0.0f;
+        const auto [entry, inserted] = cellSpans.try_emplace({piece.thread, k}, static_cast<std::uint32_t>(cell.windSpans.size()));
+
+        if(inserted)
+        {
+            cell.windSpans.push_back(spans.spans[k]);
+        }
+
+        // At most 0xFFFE spans per cell; the rest stand still.
+        if(entry->second >= 0xFFFFu)
+        {
+            return Still;
+        }
+
+        return (entry->second << 16) | static_cast<std::uint32_t>(std::lround(s * 65535.0f));
+    };
+
+    const std::size_t columns = tube.sides + 1;
+    const std::size_t sideRings = tube.sides == 0 ? 0 : static_cast<std::size_t>(tube.segments) + 1;
+
+    for(std::size_t ring = 0; ring < sideRings; ++ring)
+    {
+        cell.windStream.insert(cell.windStream.end(), columns, record(piece.first + ring));
+    }
+
+    // Caps: a centre and `sides` rim vertices each, at the piece's first and last rings.
+    const std::size_t capVertices = tube.sides + 1;
+
+    if(piece.capStart)
+    {
+        cell.windStream.insert(cell.windStream.end(), capVertices, record(piece.first));
+    }
+
+    if(piece.capEnd)
+    {
+        cell.windStream.insert(cell.windStream.end(), capVertices, record(piece.last));
+    }
+
+    // Whatever else was written (never expected) stands still, so the stream keeps one record per vertex.
+    cell.windStream.resize(cell.vertices.size(), Still);
+}
 } // namespace
 
 TubeStatistics AppendTube(const ThreadGeometryInput& input, std::vector<Vertex>& vertices, std::vector<std::uint32_t>& indices)
@@ -298,10 +638,33 @@ CellKey CellOf(std::span<const Vector3> path, float cellSize) noexcept
         static_cast<std::int32_t>(std::floor(midpoint.z / cellSize))};
 }
 
+void PackWindSpan(const WindSpan& span, float* record) noexcept
+{
+    const std::uint32_t flags = (span.freeStart ? 1u : 0u) | (span.freeEnd ? 2u : 0u);
+    record[0] = span.start.x;
+    record[1] = span.start.y;
+    record[2] = span.start.z;
+    record[3] = span.amount;
+    record[4] = span.end.x;
+    record[5] = span.end.y;
+    record[6] = span.end.z;
+    record[7] = span.phase;
+    record[8] = span.hang.x;
+    record[9] = span.hang.y;
+    record[10] = span.hang.z;
+    record[11] = span.sag;
+    std::memcpy(&record[12], &flags, sizeof(flags));
+    record[13] = span.bundleOffset.x;
+    record[14] = span.bundleOffset.y;
+    record[15] = span.bundleOffset.z;
+}
+
 std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, std::span<const std::string> materialNames, float cellSize)
 {
     // Each thread's rings, cut at the cell boundaries, then split into runs of segments that share a cell.
     std::vector<TubeRings> rings(threads.size());
+    // Foliage wind: each thread's whole spans.
+    std::vector<ThreadWindSpans> windSpans(threads.size());
     // Cell -> material -> pieces (in thread order), both ordered, so output is deterministic.
     std::map<CellKey, std::map<std::uint32_t, std::vector<TubePiece>>> grouped;
 
@@ -322,6 +685,7 @@ std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, s
         }
 
         rings[t] = MakeRings(std::move(points), thread);
+        windSpans[t] = MakeWindSpans(thread, t);
         const std::vector<Vector3>& centre = rings[t].points;
         const auto cellOf = [&](std::size_t segment)
         { return cellSize > 0.0f ? CellOfSegment(centre[segment], centre[segment + 1], cellSize) : CellKey{}; };
@@ -343,6 +707,7 @@ std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, s
         }
     }
 
+    AssignBundles(windSpans);
     std::vector<CellMesh> cells;
     cells.reserve(grouped.size());
 
@@ -350,6 +715,8 @@ std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, s
     {
         CellMesh cell;
         cell.key = key;
+        // Foliage wind: (thread, span) -> the cell's span index.
+        std::map<std::pair<std::size_t, std::size_t>, std::uint32_t> cellSpans;
         constexpr float Infinity = std::numeric_limits<float>::infinity();
         cell.boundsMin = {Infinity, Infinity, Infinity};
         cell.boundsMax = {-Infinity, -Infinity, -Infinity};
@@ -369,6 +736,8 @@ std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, s
                 // material, so its pieces in a cell are neighbours in this list.
                 cell.threadCount += p == 0 || pieces[p - 1].thread != piece.thread ? 1 : 0;
                 AppendWidening(cell.vertices, firstVertex, tube, thread, cell.widening);
+                AppendWindStream(rings[piece.thread], windSpans[piece.thread], piece, tube, cell.vertices.size() - firstVertex,
+                    cellSpans, cell);
             }
 
             const auto indexCount = static_cast<std::uint32_t>(cell.indices.size()) - firstIndex;
@@ -393,6 +762,12 @@ std::vector<CellMesh> BuildCells(std::span<const ThreadGeometryInput> threads, s
         if(cell.indices.empty())
         {
             continue;
+        }
+
+        // Foliage wind: no thread of the cell moves; or some do, and every vertex has a record (still ones: span 0xFFFF).
+        if(cell.windSpans.empty())
+        {
+            cell.windStream.clear();
         }
 
         for(const Vertex& vertex : cell.vertices)

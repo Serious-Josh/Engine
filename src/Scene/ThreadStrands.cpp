@@ -320,4 +320,21 @@ std::vector<CellMesh> BuildSetCells(const ThreadSetData& data, const std::filesy
 
     return BuildCells(inputs, names);
 }
+
+void AttachCellWind(const CellMesh& cell, ImportedMesh& geometry)
+{
+    if(cell.windSpans.empty() || cell.windStream.size() != geometry.vertices.size())
+    {
+        return;
+    }
+
+    geometry.wind.profile = MeshWindProfile::Thread;
+    geometry.windStream = cell.windStream;
+    geometry.threadWindSpans.resize(cell.windSpans.size() * WindSpanFloats);
+
+    for(std::size_t span = 0; span < cell.windSpans.size(); ++span)
+    {
+        PackWindSpan(cell.windSpans[span], &geometry.threadWindSpans[span * WindSpanFloats]);
+    }
+}
 } // namespace Threads

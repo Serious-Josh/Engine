@@ -5,6 +5,7 @@
 #include "Renderer/Displacement/DisplacementMeshData.h"
 #include "Renderer/MeshDisplacementAdjacency.h"
 #include "Renderer/Vertex.h"
+#include "Renderer/RayTracing/RayClusters.h"
 
 #include <algorithm>
 #include <array>
@@ -933,6 +934,18 @@ void Mesh::Shutdown()
 
     m_levelMorph.Shutdown();
     m_clusters.Shutdown();
+    m_windStream.Shutdown();
+    m_windPrevious.Shutdown();
+    m_windClusterPositions.Shutdown();
+    m_windClusters.reset();
+    m_windClusterKeep.reset();
+    m_windClusterCorners = 0;
+    m_windClustersReady = false;
+    m_wind = {};
+    m_windReach = 0.0f;
+    m_windTrunk = {};
+    m_threadWindSpans.clear();
+    m_windSource = nullptr;
     m_clusterRanges.clear();
     m_rayClusters.reset();
     ReleaseDisplacementRecords();
@@ -978,7 +991,7 @@ void Mesh::TransitionVertexBuffer(
 
 ID3D12Resource* Mesh::GetIndexBufferResource() const
 {
-    return m_indexBuffer.GetResource();
+    return m_windSource ? m_windSource->GetIndexBufferResource() : m_indexBuffer.GetResource();
 }
 
 void Mesh::TransitionIndexBuffer(
@@ -986,7 +999,11 @@ void Mesh::TransitionIndexBuffer(
     ID3D12GraphicsCommandList* commandList,
     D3D12_RESOURCE_STATES newState)
 {
-    m_indexBuffer.Transition(commandList, newState);
+    // A wind pose's indices are its source's, which owns their state.
+    if (!m_windSource)
+    {
+        m_indexBuffer.Transition(commandList, newState);
+    }
 }
 
 size_t Mesh::GetVertexCount() const
@@ -1011,7 +1028,7 @@ D3D12_GPU_VIRTUAL_ADDRESS Mesh::GetVertexBufferAddress() const
 
 D3D12_GPU_VIRTUAL_ADDRESS Mesh::GetIndexBufferAddress() const
 {
-    return m_indexBuffer.GetGPUAddress();
+    return m_windSource ? m_windSource->GetIndexBufferAddress() : m_indexBuffer.GetGPUAddress();
 }
 
 UINT Mesh::GetVertexStride() const
@@ -1031,7 +1048,7 @@ unsigned int Mesh::GetVertexBufferDescriptorIndex() const
 
 unsigned int Mesh::GetIndexBufferDescriptorIndex() const
 {
-    return m_indexBuffer.GetDescriptorIndex();
+    return m_windSource ? m_windSource->GetIndexBufferDescriptorIndex() : m_indexBuffer.GetDescriptorIndex();
 }
 
 bool Mesh::InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
@@ -1057,7 +1074,8 @@ bool Mesh::InitializeThreadWidening(ID3D12Device* device, ResourceUploader& uplo
 
 unsigned int Mesh::GetThreadWideningDescriptorIndex() const
 {
-    return m_threadWidening.GetDescriptorIndex();
+    // A Thread Set cell's wind pose widens as its cell does (after the wind moved it).
+    return m_windSource ? m_windSource->GetThreadWideningDescriptorIndex() : m_threadWidening.GetDescriptorIndex();
 }
 
 bool Mesh::InitializeLevelMorph(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
@@ -1084,14 +1102,22 @@ unsigned int Mesh::GetLevelMorphDescriptorIndex() const
 MeshBounds Mesh::GetRenderBounds() const
 {
     MeshBounds bounds = m_bounds;
+    // Foliage wind: what a pose of this mesh (or of a level, whose reach is the same) may reach.
+    const Vector3 reach{m_windReach, m_windReach, m_windReach};
+
+    if (m_windSource == nullptr && m_windReach > 0.0f && bounds.valid)
+    {
+        bounds.min = bounds.min - reach;
+        bounds.max = bounds.max + reach;
+    }
 
     for (const Level& level : m_levels)
     {
         const MeshBounds& other = level.mesh->m_bounds;
-        bounds.min = {(std::min)(bounds.min.x, other.min.x), (std::min)(bounds.min.y, other.min.y),
-            (std::min)(bounds.min.z, other.min.z)};
-        bounds.max = {(std::max)(bounds.max.x, other.max.x), (std::max)(bounds.max.y, other.max.y),
-            (std::max)(bounds.max.z, other.max.z)};
+        bounds.min = {(std::min)(bounds.min.x, other.min.x - reach.x), (std::min)(bounds.min.y, other.min.y - reach.y),
+            (std::min)(bounds.min.z, other.min.z - reach.z)};
+        bounds.max = {(std::max)(bounds.max.x, other.max.x + reach.x), (std::max)(bounds.max.y, other.max.y + reach.y),
+            (std::max)(bounds.max.z, other.max.z + reach.z)};
     }
 
     return bounds;
@@ -1228,7 +1254,7 @@ bool Mesh::InitializeTriangleSlots(ID3D12Device* device, ResourceUploader& uploa
 
 unsigned int Mesh::GetTriangleSlotDescriptorIndex() const
 {
-    return m_triangleSlots.GetDescriptorIndex();
+    return m_windSource ? m_windSource->GetTriangleSlotDescriptorIndex() : m_triangleSlots.GetDescriptorIndex();
 }
 
 bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
@@ -1255,7 +1281,192 @@ bool Mesh::InitializeVertexColors(ID3D12Device* device, ResourceUploader& upload
 
 unsigned int Mesh::GetVertexColorDescriptorIndex() const
 {
-    return m_vertexColors.GetDescriptorIndex();
+    return m_windSource ? m_windSource->GetVertexColorDescriptorIndex() : m_vertexColors.GetDescriptorIndex();
+}
+
+void Mesh::SetWind(const MeshWindParameters& parameters, float reach)
+{
+    m_wind = parameters;
+    m_windReach = parameters.profile == MeshWindProfile::None ? 0.0f : (std::max)(reach, 0.0f);
+}
+
+bool Mesh::InitializeWindStream(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const std::uint32_t* stream, size_t count)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+    m_windStream.Shutdown();
+
+    if(!stream || count != m_vertexCount || count == 0)
+    {
+        return false;
+    }
+
+    if(!m_windStream.Initialize(device, uploader, stream, count * sizeof(std::uint32_t),
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true) ||
+        !m_windStream.CreateRawSRV(device, descriptorHeap))
+    {
+        m_windStream.Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
+unsigned int Mesh::GetWindStreamDescriptorIndex() const
+{
+    return m_windStream.GetDescriptorIndex();
+}
+
+bool Mesh::InitializeWindPose(ID3D12Device* device, DescriptorHeap& descriptorHeap, const Mesh& source,
+    const MeshWindParameters* adopted, float adoptedReach)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+
+    if (!device || m_vertexBuffer.GetResource() || source.m_windSource || !source.IsIndexed() ||
+        source.GetVertexStride() != sizeof(PackedVertex) || (source.GetWindStreamDescriptorIndex() == UINT_MAX && !adopted) ||
+        source.m_vertexCount == 0 || source.m_vertexCount > UINT_MAX / sizeof(PackedVertex))
+    {
+        return false;
+    }
+
+    const bool morph = source.GetLevelMorphDescriptorIndex() != UINT_MAX;
+    Buffer vertices;
+    Buffer previous;
+    Buffer levelMorph;
+
+    if (!vertices.InitializeGPUWritable(device, source.m_vertexCount * sizeof(PackedVertex)) ||
+        !previous.InitializeGPUWritable(device, source.m_vertexCount * 3 * sizeof(float)) ||
+        (morph && !levelMorph.InitializeGPUWritable(device, source.m_vertexCount * 4 * sizeof(float))) ||
+        !vertices.CreateRawSRV(device, descriptorHeap) || !vertices.CreateRawUAV(device, descriptorHeap) ||
+        !previous.CreateRawSRV(device, descriptorHeap) || !previous.CreateRawUAV(device, descriptorHeap) ||
+        (morph && (!levelMorph.CreateRawSRV(device, descriptorHeap) || !levelMorph.CreateRawUAV(device, descriptorHeap))))
+    {
+        vertices.Shutdown();
+        previous.Shutdown();
+        levelMorph.Shutdown();
+        return false;
+    }
+
+    m_vertexBuffer = std::move(vertices);
+    m_windPrevious = std::move(previous);
+    m_levelMorph = std::move(levelMorph);
+    m_windSource = &source;
+    m_layout = source.m_layout;
+    m_vertexCount = source.m_vertexCount;
+    m_indexCount = source.m_indexCount;
+    m_vertexCapacity = 0;
+    m_indexCapacity = 0;
+    m_gpuWritable = true;
+    m_wind = adopted ? *adopted : source.m_wind;
+    m_windReach = adopted ? (std::max)(adoptedReach, 0.0f) : source.m_windReach;
+    m_windTrunk = source.m_windTrunk;
+    m_surfaceArea = source.m_surfaceArea;
+    m_bounds = source.m_bounds;
+    m_bounds.min = m_bounds.min - Vector3{m_windReach, m_windReach, m_windReach};
+    m_bounds.max = m_bounds.max + Vector3{m_windReach, m_windReach, m_windReach};
+    m_metadata = source.GetMetadata();
+    m_vertexBufferView = {};
+    m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
+    m_vertexBufferView.StrideInBytes = static_cast<UINT>(sizeof(PackedVertex));
+    m_vertexBufferView.SizeInBytes = static_cast<UINT>(m_vertexCount * sizeof(PackedVertex));
+    m_indexBufferView = source.m_indexBufferView;
+    m_levelID = NextLevelID();
+    return true;
+}
+
+unsigned int Mesh::GetWindPreviousDescriptorIndex() const
+{
+    return m_windSource ? m_windPrevious.GetDescriptorIndex() : UINT_MAX;
+}
+
+Mesh::WindPoseTargets Mesh::GetWindPoseTargets() const
+{
+    WindPoseTargets targets;
+
+    if (m_windSource)
+    {
+        targets.vertices = m_vertexBuffer.GetUAVDescriptorIndex();
+        targets.previous = m_windPrevious.GetUAVDescriptorIndex();
+        targets.morph = m_levelMorph.GetResource() ? m_levelMorph.GetUAVDescriptorIndex() : UINT_MAX;
+    }
+
+    return targets;
+}
+
+void Mesh::BeginWindPoseWrites(ID3D12GraphicsCommandList* commandList)
+{
+    for (Buffer* buffer : {&m_vertexBuffer, &m_windPrevious, &m_levelMorph})
+    {
+        if (buffer->GetResource())
+        {
+            buffer->AssumeDecayedToCommon();
+            buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    }
+}
+
+bool Mesh::InitializeWindClusters(ID3D12Device* device, DescriptorHeap& descriptorHeap,
+    std::shared_ptr<const RayClusters> clusters, D3D12_GPU_VIRTUAL_ADDRESS corners, std::shared_ptr<const void> keep)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+
+    if (!device || !m_windSource || !clusters || clusters->clusters.empty() || corners == 0 ||
+        clusters->vertices.size() * 3 != clusters->positions.size() || clusters->corners.size() != m_indexCount)
+    {
+        return false;
+    }
+
+    Buffer positions;
+
+    if (!positions.InitializeGPUWritable(device, clusters->positions.size() * sizeof(float)) ||
+        !positions.CreateRawUAV(device, descriptorHeap))
+    {
+        positions.Shutdown();
+        return false;
+    }
+
+    m_windClusterPositions = std::move(positions);
+    m_windClusters = std::move(clusters);
+    m_windClusterCorners = corners;
+    m_windClusterKeep = std::move(keep);
+    m_windClustersReady = false;
+    return true;
+}
+
+Mesh::WindClusterInputs Mesh::GetWindClusterInputs() const
+{
+    if (!m_windClustersReady)
+    {
+        return {};
+    }
+
+    return {m_windClusters.get(), m_windClusterPositions.GetGPUAddress(), m_windClusterCorners};
+}
+
+void Mesh::BeginWindClusterWrites(ID3D12GraphicsCommandList* commandList)
+{
+    m_windClusterPositions.AssumeDecayedToCommon();
+    m_windClusterPositions.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+void Mesh::EndWindClusterWrites(ID3D12GraphicsCommandList* commandList)
+{
+    // Cluster builds read their vertices as non-pixel shader resources.
+    m_windClusterPositions.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+void Mesh::EndWindPoseWrites(ID3D12GraphicsCommandList* commandList)
+{
+    constexpr D3D12_RESOURCE_STATES readable = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    for (Buffer* buffer : {&m_vertexBuffer, &m_windPrevious, &m_levelMorph})
+    {
+        if (buffer->GetResource())
+        {
+            buffer->Transition(commandList, readable);
+        }
+    }
 }
 
 bool Mesh::InitializeClusters(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
@@ -1381,7 +1592,7 @@ const MeshClusters::Range* Mesh::FindClusters(std::uint32_t firstIndex) const
 
 unsigned int Mesh::GetSilhouetteEdgeDescriptorIndex() const
 {
-    return m_silhouetteEdges.GetDescriptorIndex();
+    return m_windSource ? m_windSource->GetSilhouetteEdgeDescriptorIndex() : m_silhouetteEdges.GetDescriptorIndex();
 }
 
 const VertexLayout& Mesh::GetVertexLayout() const
@@ -1426,7 +1637,7 @@ D3D12_RESOURCE_STATES Mesh::GetVertexBufferState() const
 
 D3D12_RESOURCE_STATES Mesh::GetIndexBufferState() const
 {
-    return m_indexBuffer.GetResourceState();
+    return m_windSource ? m_windSource->GetIndexBufferState() : m_indexBuffer.GetResourceState();
 }
 
 void Mesh::ResetMetadata() noexcept

@@ -52,6 +52,7 @@ void RayTracingSceneResources::BeginLevels(ID3D12Device5* device, ID3D12Graphics
 
         BLASCompaction::Retired retired;
         retired.micromapArray = std::move(level.micromapArray);
+        retired.micromapIndices = std::move(level.micromapIndices);
         retired.builder = std::shared_ptr<BottomLevelAccelerationStructure>(level.blas.release(),
             [](BottomLevelAccelerationStructure* blas)
             {
@@ -59,6 +60,22 @@ void RayTracingSceneResources::BeginLevels(ID3D12Device5* device, ID3D12Graphics
                 delete blas;
             });
         m_compaction.retired.push_back(std::move(retired));
+
+        // A wind pose's build with micromaps, not swapped in yet.
+        if (level.upgrade)
+        {
+            BLASCompaction::Retired upgrade;
+            upgrade.micromapArray = std::move(level.upgradeArray);
+            upgrade.micromapIndices = std::move(level.upgradeIndices);
+            upgrade.builder = std::shared_ptr<BottomLevelAccelerationStructure>(level.upgrade.release(),
+                [](BottomLevelAccelerationStructure* blas)
+                {
+                    blas->Shutdown();
+                    delete blas;
+                });
+            m_compaction.retired.push_back(std::move(upgrade));
+        }
+
         entry = m_levelBLAS.erase(entry);
     }
 }
@@ -102,6 +119,30 @@ bool RayTracingSceneResources::SetInstanceLevel(std::size_t slot, const Mesh* le
         return false;
     }
 
+    // Foliage wind: a wind pose's build with micromaps replaces its BLAS once its recording was submitted; the instances
+    // that trace it take the new one below (their TLAS update follows).
+    if (level && level->IsWindPose())
+    {
+        const auto found = m_levelBLAS.find(level->GetLevelID());
+
+        if (found != m_levelBLAS.end() && found->second.upgrade && found->second.upgradeGeneration == 0 &&
+            found->second.buildGeneration == 0)
+        {
+            LevelBLAS& entry = found->second;
+            BLASCompaction::Retired retired;
+            retired.micromapArray = std::exchange(entry.micromapArray, std::move(entry.upgradeArray));
+            retired.micromapIndices = std::exchange(entry.micromapIndices, std::move(entry.upgradeIndices));
+            retired.builder = std::shared_ptr<BottomLevelAccelerationStructure>(entry.blas.release(),
+                [](BottomLevelAccelerationStructure* blas)
+                {
+                    blas->Shutdown();
+                    delete blas;
+                });
+            m_compaction.retired.push_back(std::move(retired));
+            entry.blas = std::move(entry.upgrade);
+        }
+    }
+
     const BottomLevelAccelerationStructure* const blas = level ? FindLevelBLAS(*level) : nullptr;
 
     if (level && !blas)
@@ -120,7 +161,9 @@ bool RayTracingSceneResources::SetInstanceLevel(std::size_t slot, const Mesh* le
         description.geometries.push_back({level, true});
         description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
         description.memoryPool = m_blasMemoryPool;
-        description.allowCompaction = true;
+        // Foliage wind: a pose moves every frame, so its BLAS is refit in place (RefitLevel) and never compacted.
+        description.allowCompaction = !level->IsWindPose();
+        description.allowUpdate = level->IsWindPose();
         // Whether an instance counts as a small prop must not depend on its level.
         description.boundingRadius = m_blasRegistry.bottomLevelPointers[current.bottomLevelIndex]->GetBoundingRadius();
 
@@ -153,6 +196,38 @@ bool RayTracingSceneResources::SetInstanceLevel(std::size_t slot, const Mesh* le
     m_membership->pendingInstances.push_back(instanceIndex);
     m_levelSwaps.push_back(static_cast<std::uint32_t>(slot));
     return true;
+}
+
+bool RayTracingSceneResources::RefitLevel(const Mesh& pose)
+{
+    const auto found = m_levelBLAS.find(pose.GetLevelID());
+
+    if (!pose.IsWindPose() || !m_levelCommands || found == m_levelBLAS.end() || found->second.buildGeneration != 0)
+    {
+        return false;
+    }
+
+    return found->second.blas->Refit(m_levelCommands, false);
+}
+
+bool RayTracingSceneResources::FlushClusterPoses()
+{
+    return BottomLevelAccelerationStructure::RecordClusterPoses(m_levelDevice, m_levelCommands);
+}
+
+void RayTracingSceneResources::FinishRefits()
+{
+    if (!m_levelCommands)
+    {
+        return;
+    }
+
+    // One barrier on every UAV access: the refits' results (pool blocks shared with other BLASes) before traversals and
+    // later builds.
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barrier.UAV.pResource = nullptr;
+    m_levelCommands->ResourceBarrier(1, &barrier);
 }
 
 RayTracingInstanceData RayTracingSceneResources::LevelRecord(std::size_t slot) const
@@ -303,7 +378,89 @@ void RayTracingSceneResources::ConfirmLevels(std::uint64_t generation)
             level.buildGeneration = 0;
             m_compaction.scan = true;
         }
+
+        if (level.upgrade && level.upgradeGeneration == generation)
+        {
+            level.upgradeGeneration = 0;
+        }
     }
+}
+
+void RayTracingSceneResources::UpgradePoseMicromaps(ID3D12GraphicsCommandList4* commandList)
+{
+    // At most this many triangles of wind poses are built again with micromaps a frame.
+    constexpr std::size_t UpgradeTrianglesPerFrame = 500'000;
+    std::size_t trianglesLeft = UpgradeTrianglesPerFrame;
+    std::vector<PoseMicromapRequest> requests = std::move(m_poseMicromapRequests);
+    m_poseMicromapRequests.clear();
+
+    if (!m_levelDevice || !commandList || !m_membership || m_membership->recordingGeneration == 0)
+    {
+        return;
+    }
+
+    for (PoseMicromapRequest& request : requests)
+    {
+        const auto found = m_levelBLAS.find(request.pose->GetLevelID());
+
+        if (found == m_levelBLAS.end() || found->second.buildGeneration != 0)
+        {
+            continue;
+        }
+
+        LevelBLAS& level = found->second;
+        const std::size_t triangles = request.pose->GetIndexCount() / 3;
+
+        // Already linked, or being built with these micromaps (an instance per user asks once each).
+        if (level.micromapArray == request.array || (level.upgrade && level.upgradeArray == request.array) ||
+            triangles > trianglesLeft)
+        {
+            continue;
+        }
+
+        RayTracingGeometryDescription geometry{};
+        geometry.mesh = request.pose;
+        // Non-opaque geometry: micro-triangles the micromaps call unknown reach the alpha test.
+        geometry.opaque = false;
+        geometry.opacityMicromaps = &request.attachment;
+        RayTracingBottomLevelDescription description{};
+        description.geometries.push_back(geometry);
+        description.buildPreference = RayTracingAccelerationStructureBuildPreference::FastTrace;
+        description.memoryPool = m_blasMemoryPool;
+        description.allowUpdate = true;
+        description.boundingRadius = level.blas->GetBoundingRadius();
+        auto built = std::make_unique<BottomLevelAccelerationStructure>();
+
+        if (!built->Initialize(m_levelDevice, commandList, description))
+        {
+            continue;
+        }
+
+        trianglesLeft -= triangles;
+
+        // A build with other micromaps, not swapped in yet, goes.
+        if (level.upgrade)
+        {
+            BLASCompaction::Retired retired;
+            retired.micromapArray = std::move(level.upgradeArray);
+            retired.micromapIndices = std::move(level.upgradeIndices);
+            retired.builder = std::shared_ptr<BottomLevelAccelerationStructure>(level.upgrade.release(),
+                [](BottomLevelAccelerationStructure* blas)
+                {
+                    blas->Shutdown();
+                    delete blas;
+                });
+            m_compaction.retired.push_back(std::move(retired));
+        }
+
+        level.upgrade = std::move(built);
+        level.upgradeGeneration = m_membership->recordingGeneration;
+        level.upgradeArray = std::move(request.array);
+        level.upgradeIndices = std::move(request.indices);
+    }
+
+    // Mega Geometry: the cluster builds of the poses built here (their recording is this one).
+    BottomLevelAccelerationStructure::RecordClusterPoses(m_levelDevice, commandList);
 }
 
 void RayTracingSceneResources::DiscardLevels(std::uint64_t generation)
@@ -312,6 +469,15 @@ void RayTracingSceneResources::DiscardLevels(std::uint64_t generation)
 
     std::erase_if(m_levelBLAS, [&](auto& entry)
     {
+        // Foliage wind: a pose's build with micromaps recorded in the discarded recording.
+        if (generation != 0 && entry.second.upgrade && entry.second.upgradeGeneration == generation)
+        {
+            entry.second.upgrade->Shutdown();
+            entry.second.upgrade.reset();
+            entry.second.upgradeArray.reset();
+            entry.second.upgradeIndices.Reset();
+        }
+
         if (generation == 0 || entry.second.buildGeneration != generation)
         {
             return false;
@@ -327,9 +493,15 @@ void RayTracingSceneResources::ShutdownLevels()
     for (auto& [id, level] : m_levelBLAS)
     {
         level.blas->Shutdown();
+
+        if (level.upgrade)
+        {
+            level.upgrade->Shutdown();
+        }
     }
 
     m_levelBLAS.clear();
+    m_poseMicromapRequests.clear();
     m_levelSwaps.clear();
 
     for (RetiredLevelRecords& retired : m_retiredLevelRecords)

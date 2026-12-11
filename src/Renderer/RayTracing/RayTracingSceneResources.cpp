@@ -382,8 +382,10 @@ bool RayTracingSceneResources::Update(
             // M5: a ready OMM BLAS replaces the shared one (its geometry is non-opaque, so the instance needs no flag), and
             // an instance whose masked submeshes are uniformly solid keeps the shared (opaque) BLAS without the flag.
             way.masked = way.flags != D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
-            const Mesh* const mesh = !way.masked || !micromaps ? nullptr :
-                instance.levelMesh ? instance.levelMesh : slots.GetMesh(object);
+            // Foliage wind: a wind pose's geometry moves every frame, which a static OMM BLAS would not follow; its instance
+            // keeps the flag (any-hit alpha tests).
+            const Mesh* const mesh = !way.masked || !micromaps || (instance.levelMesh && instance.levelMesh->IsWindPose()) ?
+                nullptr : instance.levelMesh ? instance.levelMesh : slots.GetMesh(object);
 
             if (mesh && instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size())
             {
@@ -395,6 +397,43 @@ bool RayTracingSceneResources::Update(
                 if (answer.bottomLevel || answer.opaque)
                 {
                     way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+                }
+            }
+
+            // Foliage wind: a wind pose links its source's micromaps in its own BLAS (they live in UV space, which the wind
+            // does not move), asked for here and built by UpgradePoseMicromaps; until then its instance keeps the flag.
+            const Mesh* const pose = way.masked && micromaps && instance.levelMesh && instance.levelMesh->IsWindPose() ?
+                instance.levelMesh : nullptr;
+
+            if (pose && instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size())
+            {
+                const Mesh* const source = pose->GetWindSource();
+                const BottomLevelAccelerationStructure* shared = FindLevelBLAS(*source, false);
+
+                if (!shared && source == slots.GetMesh(object))
+                {
+                    shared = m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex];
+                }
+
+                const OpacityMicromapCache::Answer answer = shared ?
+                    m_opacityMicromaps->Acquire(*source, shared, m_membership->slotMaterialIndices[object]) :
+                    OpacityMicromapCache::Answer{};
+                const auto level = m_levelBLAS.find(pose->GetLevelID());
+
+                if (answer.opaque)
+                {
+                    way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+                }
+                else if (answer.bottomLevel && answer.micromapIndices && level != m_levelBLAS.end())
+                {
+                    if (level->second.micromapArray == answer.array)
+                    {
+                        way.flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+                    }
+                    else
+                    {
+                        m_poseMicromapRequests.push_back({pose, answer.attachment, answer.array, answer.micromapIndices});
+                    }
                 }
             }
         }
@@ -643,6 +682,7 @@ bool RayTracingSceneResources::Update(
     }
 
     m_levelSwaps.clear();
+    UpgradePoseMicromaps(commandList);
 
     std::sort(changedInstanceIndices.begin(), changedInstanceIndices.end());
     changedInstanceIndices.erase(std::unique(changedInstanceIndices.begin(), changedInstanceIndices.end()),

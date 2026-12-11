@@ -7,6 +7,7 @@
 
 #include "Math/Vector3.h"
 #include "Renderer/Geometry/ThreadMeshGenerator.h"
+#include "assets/ImportedMesh.h"
 #include "Scene/ThreadSetGenerator.h"
 
 #include <cstdint>
@@ -48,4 +49,8 @@ std::vector<std::vector<Vector3>> LoadMatchingStrands(const std::filesystem::pat
 // packaged game shows exactly the Editor's cells. `unsettled` receives why a set with a sidecar reference draws unsettled.
 std::vector<CellMesh> BuildSetCells(const ThreadSetData& data, const std::filesystem::path& projectRoot, std::vector<std::string>& materials,
     std::size_t* threadCount = nullptr, std::string* unsettled = nullptr);
+
+// Foliage wind (Threads sway): a cell's wind on the geometry made from it, when any thread of the cell moves: the Thread profile,
+// its per-vertex span stream and its spans' GPU records. The presenter and Build Game's bake both use it.
+void AttachCellWind(const CellMesh& cell, ImportedMesh& geometry);
 } // namespace Threads

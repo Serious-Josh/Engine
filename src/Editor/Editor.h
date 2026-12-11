@@ -644,6 +644,12 @@ public:
         return m_airSettings;
     }
 
+    // Foliage wind: the scene viewport toolbar's Wind button (session only, never saved). Paused, the wind clock stands still.
+    bool IsWindPaused() const noexcept
+    {
+        return m_windPaused;
+    }
+
     // R1.1: the Play or Physics Simulation session override of the scene runtime `runtimeIdentity`'s AIR simulation configuration,
     // if the Air window made one; nullopt in a stopped scene and for any other runtime. Never saved: it is dropped when Play or the
     // simulation ends and when a scene is activated.
@@ -666,6 +672,34 @@ public:
     // Physical sky S1: the windows that reopen at startup (the Level > Sky window), kept in the Editor preferences.
     EditorWindowPreferences GetWindowPreferences() const;
     void ApplyWindowPreferences(const EditorWindowPreferences& preferences);
+
+    // Hot reload: what a saved script change does during Game Play (Editor preference, chosen beside Reload Scripts).
+    ScriptPreferences GetScriptPreferences() const
+    {
+        return {m_scriptChangesWhilePlaying};
+    }
+
+    void ApplyScriptPreferences(const ScriptPreferences& preferences)
+    {
+        m_scriptChangesWhilePlaying = preferences.changesWhilePlaying;
+    }
+
+    ScriptChangesWhilePlaying GetScriptChangesWhilePlaying() const noexcept
+    {
+        return m_scriptChangesWhilePlaying;
+    }
+
+    // Ctrl+R or the toolbar's Reload Scripts button, once.
+    bool TakeScriptReloadRequest() noexcept
+    {
+        return std::exchange(m_scriptReloadRequested, false);
+    }
+
+    // Saved .as files changed (or Reload Scripts): the inspected script's class list revalidates on its next draw.
+    void NotifyScriptSourcesChanged() noexcept
+    {
+        m_scriptClassesStale = true;
+    }
 
     // AIR.4D D2: the latest emission status of each Air Motor the air field ran, keyed by AirMotorTag of its object's ID (Engine::
     // Frame passes it on from the Renderer); shown by the Air Motor Inspector.
@@ -862,6 +896,9 @@ private:
     std::string m_viewportPreparationStatus;
     float m_viewportPreparationProgress = -1.0f;
     std::optional<GameRequest> m_gameRequest;
+    bool m_scriptReloadRequested = false;
+    bool m_scriptClassesStale = false;
+    ScriptChangesWhilePlaying m_scriptChangesWhilePlaying = ScriptChangesWhilePlaying::ReloadAndContinue;
     void DrawGamePlayControls(const EditorIcons& icons, float centerX);
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class MaterialLocateVerification;
@@ -1057,6 +1094,7 @@ private:
     std::string m_textureCacheStatus;
     // Mesh loading P3: the persistent mesh cache (Cache/Meshes) and its "Clear mesh cache" action.
     void DrawMeshSettingsCategory(const DebugUI& debugUI, bool editable);
+    void DrawFeatureSettingsCategory(const DebugUI& debugUI, bool editable);
     std::string m_meshCacheStatus;
     void DrawRenderingRuntimeStatus(const DebugUI& debugUI);
     void DrawProjectSettingsCloseConfirmation();
@@ -1229,6 +1267,8 @@ private:
     EditorViewMode m_viewMode = EditorViewMode::Lit;
     // UPSCALING.3B Resolution Info overlay: session-only, hidden by default, never persisted.
     bool m_showResolutionInfo = false;
+    // Foliage wind: the toolbar's Wind button (IsWindPaused); session only.
+    bool m_windPaused = false;
     ViewportResolutionInfo m_viewportResolutionInfo;
     // Gizmo snapping (G.1 translation, G.2 rotation). One master toggle drives both modes; each
     // has its own interval. Persisted only in global Editor preferences (PR.5), never in scenes,

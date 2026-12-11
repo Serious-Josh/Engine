@@ -285,6 +285,8 @@ struct OpacityMicromapCache::Entry
     std::shared_ptr<const BLASMemoryAllocation> array;
     std::uint64_t arrayBytes = 0;
     RayTracingOpacityMicromapAttachment attachment;
+    // Foliage wind: the attachment's index buffer, kept past the build for wind poses' builds and refits (Answer).
+    ComPtr<ID3D12Resource> micromapIndices;
     std::unique_ptr<BottomLevelAccelerationStructure> blas;
     std::uint64_t blasBytes = 0;
     // Compaction: the build's compacted size (read back), then the compacted copy until its list completed.
@@ -312,7 +314,8 @@ OpacityMicromapCache::Answer OpacityMicromapCache::AnswerOf(const Entry& entry)
         return {};
     }
 
-    return entry.opaque ? Answer{nullptr, true, nullptr} : Answer{entry.blas.get(), false, entry.array};
+    return entry.opaque ? Answer{nullptr, true, nullptr, {}, nullptr} :
+        Answer{entry.blas.get(), false, entry.array, entry.attachment, entry.micromapIndices};
 }
 
 OpacityMicromapCache::OpacityMicromapCache() = default;
@@ -1720,6 +1723,7 @@ bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4*
     }
 
     entry.buildResources = {dataBuffer, descBuffer, indexBuffer, scratch};
+    entry.micromapIndices = indexBuffer;
 
     if(compactedSize)
     {

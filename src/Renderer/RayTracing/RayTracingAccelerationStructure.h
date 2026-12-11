@@ -66,6 +66,11 @@ struct RayTracingBottomLevelDescription
     // Threads phase 8: built with ALLOW_COMPACTION, for a static BLAS that is later replaced by its compacted copy.
     bool allowCompaction = false;
 
+    // Foliage wind: built with ALLOW_UPDATE for geometry the GPU moves every frame (wind poses), refit in place by
+    // BottomLevelAccelerationStructure::Refit and never compacted. Not with Mega Geometry clusters; with opacity micromaps
+    // (NVAPI), the refits keep the same micromap linkage.
+    bool allowUpdate = false;
+
     // RT perf round 9 (small-prop culling, ENGINE_RTPERF_SMALL_PROP_RADIUS): the geometry's object-space bounding radius
     // (half the bounds' diagonal); 0 when unknown, which never counts as small.
     float boundingRadius = 0.0f;

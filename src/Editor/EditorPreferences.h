@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -31,6 +32,24 @@ struct EditorWindowPreferences
     bool skyWindowVisible = false;
 
     bool operator==(const EditorWindowPreferences&) const = default;
+};
+
+// Hot reload: what a saved script change does while Game Play runs (Unity's "Script Changes While Playing").
+enum class ScriptChangesWhilePlaying : std::uint8_t
+{
+    ReloadAndContinue,
+    ApplyAfterStop,
+    StopPlaying,
+    Count
+};
+
+const char* ScriptChangesWhilePlayingName(ScriptChangesWhilePlaying mode);
+
+struct ScriptPreferences
+{
+    ScriptChangesWhilePlaying changesWhilePlaying = ScriptChangesWhilePlaying::ReloadAndContinue;
+
+    bool operator==(const ScriptPreferences&) const = default;
 };
 
 // A project the user opened, for the PR.6 Project Browser. The manifest path is absolute (this
@@ -73,6 +92,9 @@ public:
     const EditorWindowPreferences& GetWindows() const noexcept;
     void SetWindows(const EditorWindowPreferences& windows);
 
+    const ScriptPreferences& GetScripts() const noexcept;
+    void SetScripts(const ScriptPreferences& scripts);
+
     const std::vector<RecentProject>& GetRecentProjects() const noexcept;
 
     // Moves the project to the front, replacing any entry for the same manifest (Windows path
@@ -88,5 +110,6 @@ private:
     nlohmann::json m_document = nlohmann::json::object();
     ViewportPreferences m_viewport;
     EditorWindowPreferences m_windows;
+    ScriptPreferences m_scripts;
     std::vector<RecentProject> m_recentProjects;
 };

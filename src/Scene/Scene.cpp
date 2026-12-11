@@ -989,9 +989,10 @@ bool Scene::EvaluatePresentedWorlds(std::vector<Matrix4>& worlds) const
 
     if (!HasHierarchy())
     {
+        // Foliage wind: the authored worlds, without the wind's sway (which only rendering presents).
         for (std::size_t slot = 0; slot < m_slots.Count(); ++slot)
         {
-            worlds[slot] = m_slots.GetPresentationModel(slot);
+            worlds[slot] = m_slots.GetUnswayedPresentationModel(slot);
         }
 
         return true;
@@ -1171,13 +1172,13 @@ bool Scene::InsertHierarchyEdges(std::span<const RenderObjectID> slots, std::spa
 
             if(!parent)
             {
-                worlds[index] = m_slots.GetPresentationModel(slot);
+                worlds[index] = m_slots.GetUnswayedPresentationModel(slot);
             }
             else
             {
                 // An existing parent presents its world; a new one was evaluated above.
                 const Matrix4 parentWorld = freshParent != fresh.end() ? worlds[freshParent->second] :
-                    m_slots.GetPresentationModel(*parent);
+                    m_slots.GetUnswayedPresentationModel(*parent);
 
                 if(const char* failure = SceneHierarchy::ValidateParentWorld(parentWorld))
                 {

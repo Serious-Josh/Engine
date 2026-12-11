@@ -43,6 +43,11 @@ namespace
         {ProjectDisplacementQuality::Low, "low"},
         {ProjectDisplacementQuality::Medium, "medium"},
         {ProjectDisplacementQuality::High, "high"}};
+    constexpr std::pair<ProjectWindMovement, std::string_view> kWindMovements[] = {
+        {ProjectWindMovement::None, "none"},
+        {ProjectWindMovement::Inorganic, "inorganic"},
+        {ProjectWindMovement::Organic, "organic"},
+        {ProjectWindMovement::All, "all"}};
     constexpr std::pair<ProjectReflexMode, std::string_view> kReflexModes[] = {
         {ProjectReflexMode::Off, "off"},
         {ProjectReflexMode::On, "on"},
@@ -288,6 +293,11 @@ namespace
         displacement.UInt("rayTracingBudgetMegabytes", settings.displacement.rayTracingBudgetMegabytes,
             DisplacementRenderingSettings::MinimumRayTracingBudgetMegabytes,
             DisplacementRenderingSettings::MaximumRayTracingBudgetMegabytes);
+        // Foliage wind: an older file has no group, so it keeps All, 256 plants and 2,000 thousand triangles.
+        const auto wind = rendering.Child("wind");
+        wind.Name("movement", settings.wind.movement, kWindMovements);
+        wind.UInt("promotedPlants", settings.wind.promotedPlants, 0, WindRenderingSettings::MaximumPromotedPlants);
+        wind.UInt("promotionThousands", settings.wind.promotionThousands, 0, WindRenderingSettings::MaximumPromotionThousands);
 
         auto& legacy = settings.legacy;
         const auto legacyReader = rendering.Child("legacy");
@@ -442,6 +452,11 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
         DisplacementRenderingSettings::MinimumRayTracingBudgetMegabytes,
         DisplacementRenderingSettings::MaximumRayTracingBudgetMegabytes),
         "rendering.displacement.rayTracingBudgetMegabytes was out of range; it was clamped.", warnings, valid);
+    Repair(rendering.wind.promotedPlants, (std::min)(rendering.wind.promotedPlants, WindRenderingSettings::MaximumPromotedPlants),
+        "rendering.wind.promotedPlants was out of range; it was clamped.", warnings, valid);
+    Repair(rendering.wind.promotionThousands, (std::min)(rendering.wind.promotionThousands,
+        WindRenderingSettings::MaximumPromotionThousands),
+        "rendering.wind.promotionThousands was out of range; it was clamped.", warnings, valid);
 
     if(!IsKnown(kReflexModes, rendering.latency.reflex))
     {
@@ -523,6 +538,11 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
 std::string_view ToSerializedName(ProjectDisplacementQuality value)
 {
     return NameOf(kDisplacementQualities, value);
+}
+
+std::string_view ToSerializedName(ProjectWindMovement value)
+{
+    return NameOf(kWindMovements, value);
 }
 
 std::string_view ToSerializedName(ProjectLightingMode value)
@@ -707,6 +727,11 @@ namespace ProjectSettingsFile
         auto& displacement = ObjectMember(rendering, "displacement");
         displacement["quality"] = ToSerializedName(source.displacement.quality);
         displacement["rayTracingBudgetMegabytes"] = source.displacement.rayTracingBudgetMegabytes;
+
+        auto& wind = ObjectMember(rendering, "wind");
+        wind["movement"] = ToSerializedName(source.wind.movement);
+        wind["promotedPlants"] = source.wind.promotedPlants;
+        wind["promotionThousands"] = source.wind.promotionThousands;
 
         auto& legacy = ObjectMember(rendering, "legacy");
         legacy["reflectionDenoiser"] = ToSerializedName(source.legacy.reflectionDenoiser);

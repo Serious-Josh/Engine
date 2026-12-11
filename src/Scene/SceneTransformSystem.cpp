@@ -734,7 +734,8 @@ bool SceneTransformSystem::SetLocalTransforms(Scene& scene, std::span<const Rend
             scene.WriteLocal(update.id, update.transform);
             scene.MarkTransformDirty(update.id);
             registry.Replace(entity, SceneEcs::LocalTransform{update.transform});
-            const Evaluated evaluated{entity, update.id, scene.m_slots.GetPresentationModel(update.id)};
+            // Foliage wind: the world without the wind's sway (rendering alone presents that).
+            const Evaluated evaluated{entity, update.id, scene.m_slots.GetUnswayedPresentationModel(update.id)};
             CommitWorlds(scene, {&evaluated, 1});
         }
 
@@ -1075,7 +1076,7 @@ void SceneTransformSystem::CompareWithWholeEvaluation(Scene& scene) noexcept
             }
 
             const bool parented = scene.HasHierarchy() && scene.m_hierarchy.parentSlots[slot].has_value();
-            const Matrix4 presented = scene.m_slots.GetPresentationModel(slot);
+            const Matrix4 presented = scene.m_slots.GetUnswayedPresentationModel(slot);
             const SceneEcs::WorldTransform* world = registry.TryGet<SceneEcs::WorldTransform>(m_entityBySlot[slot]);
             const bool same = SameMatrix(presented, worlds[slot]) && (!parented || scene.m_slots.m_hierarchyWorlds[slot]) &&
                 world != nullptr && SameMatrix(world->current, worlds[slot]);

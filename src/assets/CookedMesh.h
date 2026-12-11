@@ -50,7 +50,22 @@ namespace CookedMesh
         inline constexpr std::uint32_t WeldedVertexBytes = 4;
         inline constexpr std::uint32_t DirectionBytes = 16;
         inline constexpr std::uint32_t OppositeHalfEdgeBytes = 4;
-        inline constexpr std::uint32_t SupportedFlags = HasVertexColors | HasLevels | HasLevelMorph | HasDisplacementAdjacency;
+        // Foliage wind. HasWindParameters: the mesh's MeshWindParameters as a WindParameterBytes record (profile, anchor, flags
+        // and kind bytes, the stiffness float, the span count, the bend, branch and flutter strengths in steps of
+        // 1/StrengthSteps as bytes, a zero byte) follows the level morph. HasWindStream: one RGBA8 wind
+        // value per vertex (MeshWind.h) follows that; in a level record's flags, the level's own stream after its morph. A
+        // stream needs the parameters. Feature flags like HasLevels: meshes without wind keep their bytes.
+        inline constexpr std::uint32_t HasWindParameters = 16;
+        inline constexpr std::uint32_t WindParameterBytes = 16;
+        inline constexpr std::uint32_t HasWindStream = 32;
+        inline constexpr std::uint32_t WindStreamBytes = 4;
+        // Bit 0 of the parameter record's flags byte: MeshWindParameters::fromVertexColors.
+        inline constexpr std::uint32_t WindFromVertexColors = 1;
+        // A Thread profile mesh (a baked Thread Set cell): the parameter record's bytes 8 to 11 count its spans, whose
+        // records (Threads::WindSpan, WindSpanBytes each) follow the wind stream. Zero for every other profile.
+        inline constexpr std::uint32_t WindSpanBytes = 64;
+        inline constexpr std::uint32_t SupportedFlags = HasVertexColors | HasLevels | HasLevelMorph | HasDisplacementAdjacency |
+            HasWindParameters | HasWindStream;
 
         // Flattened static triangles, baked transforms/winding, normalized normals,
         // UV0 with scene FlipV policy already applied, generated tangent xyz/sign.
@@ -69,7 +84,7 @@ namespace CookedMesh
             inline constexpr size_t Indices = 112, StringBytes = 120, LevelCount = 124;
         }
 
-        // Offsets in a level record. Flags: HasVertexColors, HasLevelMorph. Reserved is zero.
+        // Offsets in a level record. Flags: HasVertexColors, HasLevelMorph, HasWindStream. Reserved is zero.
         namespace Level
         {
             inline constexpr size_t VertexCount = 0, IndexCount = 4, SubmeshCount = 8, Flags = 12, Error = 16;

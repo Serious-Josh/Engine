@@ -129,6 +129,14 @@ class Scene
         return m_slots.GetChangedPresentationTransforms();
     }
 
+    // Foliage wind (build/wind/RC_Brief.md step 3): the slot's sway this frame (a rotation about its root placed in front of its
+    // presented world; null for none), set by the renderer's wind system before each render. Presentation only: never saved,
+    // never part of a slot's value; a changed sway is a changed presentation transform (TLAS update, motion).
+    void SetWindSway(RenderObjectID slot, const Matrix4* sway)
+    {
+        m_slots.SetWindSway(slot, sway);
+    }
+
     uint64_t GetStructureRevision() const;
     // ECS phase 6 (6f): advances with every transform change (MarkTransformDirty); a deferred replay compares it to refuse a
     // scene that changed after the replay was prepared.

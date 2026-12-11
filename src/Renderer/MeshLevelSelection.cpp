@@ -1,4 +1,5 @@
 #include "Renderer/Renderer.h"
+#include "Core/Log.h"
 #include "Renderer/Displacement/DisplacementPass.h"
 #include "Renderer/Displacement/DisplacementMeshData.h"
 
@@ -169,6 +170,13 @@ Mesh* Renderer::GetDrawnMesh(const RenderSlotView& slots, std::size_t renderObje
     }
 
     const SlotMeshLevel& choice = m_slotMeshLevels[renderObjectIndex];
+
+    // Foliage wind: the slot's wind pose in place of its level.
+    if(choice.pose && choice.mesh == mesh)
+    {
+        return choice.pose;
+    }
+
     const bool coarser = choice.mesh == mesh && choice.level > 0 && choice.level <= mesh->GetLevelCount();
     return coarser ? const_cast<Mesh*>(&mesh->GetLevel(choice.level - 1)) : mesh;
 }
@@ -217,6 +225,17 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     m_meshLevelColors = options.meshLevelColors || settings.colors;
     m_triangleDensity = options.triangleDensity || settings.triangleDensity;
 
+    // Foliage wind: the next frame's sway holds steps too small to see from this view (perspective views only).
+    if(view.projection.m[3][3] == 0.0f && m_outputHeight > 0)
+    {
+        m_windSway.SetView(WindSway::View{view.position, 0.5f * static_cast<float>(m_outputHeight) *
+            std::abs(view.projection.m[1][1]), (std::max)(view.nearPlane, 0.01f)});
+    }
+    else
+    {
+        m_windSway.SetView(std::nullopt);
+    }
+
     const auto& materials = m_materialPublication.desired;
     // Close-range displacement in ray tracing (§5.10): displaced submeshes trace a static displaced mesh, through the level
     // swap, also where mesh levels are off. ENGINE_DISPLACEMENT_RT=0 traces their base meshes (parallax mapping at hits).
@@ -241,7 +260,18 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     // Nothing to select, unless last frame's instances still trace a level (a displaced mesh whose material left
     // displacement, or levels just switched off): the pass below returns those to their base meshes. A level left in
     // place would outlive its BLAS and mesh, which retire once unused, and the TLAS would read freed memory.
-    if(!settings.enabled && !displacementTracing && m_leveledSlots.empty())
+    // Wind movement None is no wind at all (as without a request); otherwise the request carries which objects move.
+    m_windRequest = options.windOrganic || options.windInorganic ? options.wind : std::nullopt;
+
+    if(m_windRequest)
+    {
+        m_windRequest->organic = options.windOrganic;
+        m_windRequest->inorganic = options.windInorganic;
+    }
+
+    m_windPass.SetPromotionLimits(options.windPromotedPlants, std::uint64_t(options.windPromotionThousands) * 1000);
+
+    if(!settings.enabled && !displacementTracing && m_leveledSlots.empty() && !m_windRequest)
     {
         return true;
     }
@@ -252,6 +282,8 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     {
         m_slotMeshLevelScene = scene.GetIdentity();
         m_slotMeshLevels.clear();
+        // Foliage wind: another scene's meshes may go.
+        m_windPass.Clear();
     }
 
     m_slotMeshLevels.resize(slots.Count());
@@ -259,6 +291,8 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     m_rayTracingScene.BeginLevels(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList());
     const auto& slotMaterials = m_rayTracingScene.m_membership->slotMaterialIndices;
     const bool displacementBuilds = displacementTracing && EnsureDisplacementPass();
+    // Foliage wind: the poses asked for last frame move for this frame, before the BLAS builds below read them.
+    RecordWindPoses();
 
     // Before the loop's BLAS builds, which read what it emits.
     if(displacementBuilds)
@@ -324,6 +358,7 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
         }
 
         choice.blend = 0.0f;
+        choice.pose = nullptr;
 
         // A displaced slot: rasterized at level 0 (the patch trees supply the detail), traced as its displaced mesh once
         // that and its BLAS are built (its base mesh until then).
@@ -353,6 +388,15 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
         if(!settings.enabled || !mesh || mesh->GetLevelCount() == 0 || !mesh->GetBounds().valid)
         {
             m_rayTracingScene.SetInstanceLevel(slot, nullptr);
+            choice.level = 0;
+
+            // Foliage wind: a mesh without levels may still bend (with its own wind, or as an adopted part of a plant).
+            if(m_windRequest && mesh && (mesh->HasWind() || m_windSway.Find(slot)) && mesh->GetBounds().valid)
+            {
+                ChooseWindPose(slot, *mesh, PixelsPerUnit(*mesh, m_slotTransforms.Get(slots, slot).model, view,
+                    static_cast<float>(m_outputHeight)));
+            }
+
             continue;
         }
 
@@ -412,6 +456,17 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
 
         choice.level = level;
 
+        // Foliage wind: the drawn level may bend.
+        if(m_windRequest && (mesh->HasWind() || m_windSway.Find(slot)))
+        {
+            if(!(pixels > 0.0f))
+            {
+                pixels = PixelsPerUnit(*mesh, m_slotTransforms.Get(slots, slot).model, view, static_cast<float>(m_outputHeight));
+            }
+
+            ChooseWindPose(slot, level == 0 ? *mesh : mesh->GetLevel(level - 1), pixels);
+        }
+
         // Complete at the threshold, so it does not matter at which point of the hysteresis range the level changes.
         if(level < mesh->GetLevelCount() && !emissive && forcedLevel < 0)
         {
@@ -420,5 +475,122 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
         }
     }
 
+    RefitWindPoses();
     return m_rayTracingScene.RecordLevelRecords(m_resourceDescriptorHeap, m_uploadBuffer, m_leveledSlots);
+}
+
+void Renderer::UpdateWind(Scene& scene, const RendererOptions& options)
+{
+    m_windSway.Update(scene, options.wind);
+}
+
+void Renderer::RecordWindPoses()
+{
+    m_windRefit = false;
+    m_windMoved = nullptr;
+
+    if(!m_windRequest)
+    {
+        m_windPass.Clear();
+        return;
+    }
+
+    if(!m_windPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary))
+    {
+        return;
+    }
+
+    m_windMoved = &m_windPass.Record(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap, m_uploadBuffer,
+        *m_windRequest, m_windSway);
+
+    // Once a session: the wind moves something (packaged games show it in their log).
+    static bool reported = false;
+
+    if(!reported && !m_windMoved->empty())
+    {
+        reported = true;
+        Log::Info("Foliage wind: " + std::to_string(m_windMoved->size()) + " poses moving (" +
+            std::to_string(m_windPass.GetThreadPoseCount()) + " Thread Set cells), " + std::to_string(m_windSway.GetGroupCount()) +
+            " swaying groups.");
+    }
+}
+
+// The slot draws and traces `drawn` (its chosen level, or the full-detail mesh): a wind pose of it instead, where one is
+// ready and the wind would move it by half a pixel or more.
+void Renderer::ChooseWindPose(std::size_t slot, const Mesh& drawn, float pixelsPerUnit)
+{
+    const WindSway::SlotWind* const wind = m_windSway.Find(slot);
+
+    // A part without wind of its own bends with its plant's (WindSway adopted it).
+    const bool adopted = !drawn.HasWind() && wind && wind->foliage.profile == MeshWindProfile::Foliage;
+
+    if(!m_windPass.IsInitialized() || !wind || (drawn.GetWindStreamDescriptorIndex() == UINT_MAX && !adopted))
+    {
+        return;
+    }
+
+    const float movement = adopted ? WindPass::Movement(drawn, wind->foliage, WindPass::AdoptedReach(wind->foliage, wind->height),
+        wind->strength, wind->height) : WindPass::Movement(drawn, wind->strength, wind->height);
+
+    if(movement * pixelsPerUnit < 0.5f)
+    {
+        return;
+    }
+
+    WindPass::Request request;
+    request.source = &drawn;
+    request.slot = slot;
+    request.strength = wind->strength;
+    request.base = wind->base;
+    request.height = wind->height;
+    request.seed = wind->seed;
+    request.adopted = adopted ? &wind->foliage : nullptr;
+    request.direction = wind->direction;
+    request.motion = wind->motion;
+
+    // Promotion: the plants moving the most pixels get their own poses (WindPass::Offer, picked next frame).
+    if(adopted || drawn.GetWindParameters().profile == MeshWindProfile::Foliage)
+    {
+        m_windPass.Offer(wind->group, wind->seed, movement * pixelsPerUnit, drawn.GetIndexCount() / 3);
+    }
+    Mesh* const pose = m_windPass.Acquire(request, m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
+
+    if(!pose || !m_rayTracingScene.SetInstanceLevel(slot, pose))
+    {
+        return;
+    }
+
+    SlotMeshLevel& choice = m_slotMeshLevels[slot];
+    choice.pose = pose;
+
+    // Level 0 slots were not listed yet; slots come in ascending order.
+    if(choice.level == 0)
+    {
+        m_leveledSlots.push_back(static_cast<std::uint32_t>(slot));
+    }
+}
+
+void Renderer::RefitWindPoses()
+{
+    bool refit = false;
+
+    // Every refit back to back (they overlap on the GPU), then one barrier.
+    if(m_windMoved)
+    {
+        for(Mesh* pose : *m_windMoved)
+        {
+            refit = m_rayTracingScene.RefitLevel(*pose) || refit;
+        }
+    }
+
+    // Mega Geometry: the poses with clusters (built this frame or moved) are built again from them, all at once.
+    const bool clusters = m_rayTracingScene.FlushClusterPoses();
+
+    if(refit)
+    {
+        m_rayTracingScene.FinishRefits();
+    }
+
+    m_windRefit = m_windRefit || refit || clusters;
+    m_windMoved = nullptr;
 }

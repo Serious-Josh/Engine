@@ -12,9 +12,12 @@
 #include <cstddef>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <stdexcept>
 #include <thread>
 #include <map>
+#include <optional>
+#include <unordered_map>
 
 namespace Scripting
 {
@@ -36,6 +39,7 @@ constexpr const char* EAScriptSource =
     "    void OnStart() {}\n"
     "    void OnStop() {}\n"
     "    void OnUpdate(float deltaTime) {}\n"
+    "    void OnReload() {}\n"
     "}\n";
 constexpr const char* OwnerProperty = "eaOwner_";
 
@@ -179,6 +183,221 @@ struct ObjectDeleter
     void operator()(asIScriptObject* object) const noexcept
     {
         object->Release();
+    }
+};
+
+// Hot reload member migration (ScriptHost::ReloadModule). Values move from objects of the running module into objects of
+// the rebuilt one. Members match by name and by type declaration; script types compare by qualified name because their
+// type ids differ between modules. A member that cannot keep its value keeps the new constructor's value and is noted.
+struct Migration
+{
+    asIScriptEngine& engine;
+    asIScriptModule& target;
+    // Runs a default factory under the reload's budget; null when it failed (the reload then fails).
+    std::function<asIScriptObject*(asIScriptFunction&)> construct;
+    std::vector<std::string> notes;
+    // Old script object -> its replacement, so shared references and cycles keep their shape. Not owning.
+    std::unordered_map<const asIScriptObject*, asIScriptObject*> moved;
+    // Objects created for handles, one reference each, released once the handles hold theirs.
+    std::vector<std::unique_ptr<asIScriptObject, ObjectDeleter>> created;
+    bool failed = false;
+
+    std::string Declaration(int typeId) const
+    {
+        const char* text = engine.GetTypeDeclaration(typeId, true);
+        return text ? text : "?";
+    }
+
+    void Note(std::string text)
+    {
+        constexpr std::size_t NoteLimit = 32;
+
+        if(notes.size() < NoteLimit)
+        {
+            notes.push_back(Bounded(text));
+        }
+        else if(notes.size() == NoteLimit)
+        {
+            notes.push_back("(more members reset; list truncated)");
+        }
+    }
+
+    asITypeInfo* ReplacementType(const asITypeInfo& old) const
+    {
+        const std::string name = QualifiedName(old);
+
+        for(asUINT index = 0; index < target.GetObjectTypeCount(); ++index)
+        {
+            auto* candidate = target.GetObjectTypeByIndex(index);
+
+            if(candidate && QualifiedName(*candidate) == name)
+            {
+                return candidate;
+            }
+        }
+
+        return nullptr;
+    }
+
+    // `destination` is already constructed; members without a match keep their constructed value.
+    void MoveMembers(asIScriptObject& destination, asIScriptObject& source, const std::string& path)
+    {
+        moved.emplace(&source, &destination);
+        std::vector<bool> taken(destination.GetPropertyCount(), false);
+
+        for(asUINT from = 0; from < source.GetPropertyCount() && !failed; ++from)
+        {
+            const char* name = source.GetPropertyName(from);
+            const std::string member = path + "." + (name ? name : "?");
+            asUINT to = 0;
+
+            while(to < destination.GetPropertyCount() &&
+                (taken[to] || std::strcmp(destination.GetPropertyName(to), name ? name : "") != 0))
+            {
+                ++to;
+            }
+
+            if(to == destination.GetPropertyCount())
+            {
+                Note(member + ": removed");
+                continue;
+            }
+
+            taken[to] = true;
+            const int sourceType = source.GetPropertyTypeId(from);
+            const int destinationType = destination.GetPropertyTypeId(to);
+
+            if(Declaration(sourceType) != Declaration(destinationType))
+            {
+                Note(member + ": type changed " + Declaration(sourceType) + " -> " + Declaration(destinationType) + ", reset");
+                continue;
+            }
+
+            MoveValue(destination.GetAddressOfProperty(to), destinationType, source.GetAddressOfProperty(from), sourceType,
+                member);
+        }
+    }
+
+    void MoveValue(void* destination, int destinationType, void* source, int sourceType, const std::string& member)
+    {
+        if(!destination || !source)
+        {
+            Note(member + ": no storage, reset");
+            return;
+        }
+
+        if((sourceType & asTYPEID_MASK_OBJECT) == 0)
+        {
+            // Primitives and enums (enum values are kept as numbers).
+            const int size = engine.GetSizeOfPrimitiveType(sourceType);
+
+            if(size > 0)
+            {
+                std::memcpy(destination, source, static_cast<std::size_t>(size));
+            }
+
+            return;
+        }
+
+        asITypeInfo* type = engine.GetTypeInfoById(sourceType);
+
+        if(sourceType & asTYPEID_OBJHANDLE)
+        {
+            if(!(sourceType & asTYPEID_SCRIPTOBJECT))
+            {
+                // Function handles and handles to registered types would keep the old module's functions alive.
+                SetHandle(destination, nullptr);
+                Note(member + ": " + Declaration(sourceType) + " handle set to null");
+                return;
+            }
+
+            MoveHandle(destination, destinationType, *static_cast<asIScriptObject**>(source), member);
+            return;
+        }
+
+        if(sourceType & asTYPEID_SCRIPTOBJECT)
+        {
+            MoveMembers(*static_cast<asIScriptObject*>(destination), *static_cast<asIScriptObject*>(source), member);
+            return;
+        }
+
+        if(type && (type->GetFlags() & asOBJ_POD))
+        {
+            // Engine value types (Vector3, SceneObject, AudioEvent, ...) are plain data.
+            std::memcpy(destination, source, type->GetSize());
+            return;
+        }
+
+        if(!type || engine.AssignScriptObject(destination, source, type) < 0)
+        {
+            Note(member + ": " + Declaration(sourceType) + " cannot be copied, reset");
+        }
+    }
+
+    void SetHandle(void* destination, asIScriptObject* object)
+    {
+        auto** slot = static_cast<asIScriptObject**>(destination);
+
+        if(object)
+        {
+            object->AddRef();
+        }
+
+        if(*slot)
+        {
+            (*slot)->Release();
+        }
+
+        *slot = object;
+    }
+
+    void MoveHandle(void* destination, int destinationType, asIScriptObject* old, const std::string& member)
+    {
+        asIScriptObject* replacement = nullptr;
+
+        if(old)
+        {
+            if(const auto found = moved.find(old); found != moved.end())
+            {
+                replacement = found->second;
+            }
+            else if(auto* type = ReplacementType(*old->GetObjectType()))
+            {
+                if(auto* factory = FindDefaultFactory(*type))
+                {
+                    replacement = construct(*factory);
+
+                    if(!replacement)
+                    {
+                        failed = true;
+                        return;
+                    }
+
+                    created.emplace_back(replacement);
+                    MoveMembers(*replacement, *old, member);
+                }
+                else
+                {
+                    Note(member + ": class " + QualifiedName(*type) + " has no default constructor, set to null");
+                }
+            }
+            else
+            {
+                Note(member + ": class " + QualifiedName(*old->GetObjectType()) + " was removed, set to null");
+            }
+
+            // The handle's declared type must still accept the replacement (a changed class hierarchy).
+            const auto* handleType = engine.GetTypeInfoById(destinationType);
+
+            if(replacement && handleType && !replacement->GetObjectType()->DerivesFrom(handleType) &&
+                !replacement->GetObjectType()->Implements(handleType))
+            {
+                Note(member + ": object no longer fits " + Declaration(destinationType) + ", set to null");
+                replacement = nullptr;
+            }
+        }
+
+        SetHandle(destination, replacement);
     }
 };
 
@@ -536,6 +755,8 @@ struct ScriptHost::Impl
     InputSource* input = nullptr;
     AudioService* audio = nullptr;
     std::size_t logCount = 0;
+    // Next behaviour module name suffix (BuildClosure).
+    std::uint64_t moduleSerial = 0;
     // Reverse member destruction releases instances, then modules, then the engine.
     std::unique_ptr<asIScriptEngine, EngineDeleter> engine;
     std::unique_ptr<asIScriptModule, ModuleDeleter> module;
@@ -1895,7 +2116,8 @@ Result ScriptHost::BuildClosure(std::string_view rootSection, const SourceReader
         CanonicalScriptSection(rootSection);
         CScriptBuilder builder;
         builder.SetIncludeCallback(SourceCollection::Include, &collection);
-        const std::string moduleName = keep ? "behaviour-" + std::to_string(state.behaviours.size()) : "validation-only";
+        // Module names are never reused: a hot reload candidate lives beside the module it replaces.
+        const std::string moduleName = keep ? "behaviour-" + std::to_string(state.moduleSerial++) : "validation-only";
 
         if(builder.StartNewModule(state.engine.get(), moduleName.c_str()) < 0)
         {
@@ -2175,7 +2397,8 @@ Result ScriptHost::Invoke(InstanceID instance, Lifecycle callback, ExecutionLimi
 
     auto& target = state.instances[instance];
     const auto& snapshot = *state.behaviours[target.module].snapshot;
-    const char* declaration = callback == Lifecycle::Start ? "void OnStart()" : "void OnStop()";
+    const char* declaration = callback == Lifecycle::Start ? "void OnStart()" :
+        callback == Lifecycle::Stop ? "void OnStop()" : "void OnReload()";
     // Virtual lookup: the most derived override, or EAScript's empty default.
     auto* method = target.object->GetObjectType()->GetMethodByDecl(declaration);
 
@@ -2210,6 +2433,196 @@ Result ScriptHost::ReleaseInstance(InstanceID instance)
 
     state.instances[instance].object.reset();
     return {Status::Finished};
+}
+
+Result ScriptHost::ReloadModule(ModuleID module, const ModuleBuilder& build, ReloadReport& report, ExecutionLimits limits)
+{
+    auto& state = *m_impl;
+    report = {};
+
+    if(!state.IsAvailable())
+    {
+        return {Status::InvalidRequest};
+    }
+
+    if(!state.engine)
+    {
+        return {Status::NotInitialized};
+    }
+
+    if(module >= state.behaviours.size() || !state.behaviours[module].module || !build || !ValidLimits(limits))
+    {
+        Result invalid{Status::InvalidRequest};
+        AddDiagnostic(invalid, "Reload requires a built module, a builder and bounded limits.");
+        return invalid;
+    }
+
+    const auto began = std::chrono::steady_clock::now();
+    const std::size_t behavioursBefore = state.behaviours.size();
+    ModuleID built = 0;
+    Result compiled = build(*this, built);
+    // The candidate leaves the module table at once: running module ids never change, and a failed reload leaves no trace.
+    std::optional<Impl::Behaviour> candidate;
+
+    if(state.behaviours.size() > behavioursBefore)
+    {
+        candidate = std::move(state.behaviours.back());
+        state.behaviours.pop_back();
+    }
+
+    if(compiled.status != Status::Compiled || !candidate || built != behavioursBefore ||
+        state.behaviours.size() != behavioursBefore)
+    {
+        if(compiled.status == Status::Compiled)
+        {
+            compiled.status = Status::Failed;
+            AddDiagnostic(compiled, "The reload build produced no single new module.");
+        }
+
+        return compiled;
+    }
+
+    const auto& running = state.behaviours[module];
+
+    if(running.snapshot && candidate->snapshot && running.snapshot->revision == candidate->snapshot->revision)
+    {
+        report.unchanged = true;
+        report.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        return compiled;
+    }
+
+    const auto& snapshot = *candidate->snapshot;
+    std::vector<InstanceID> live;
+
+    for(InstanceID index = 0; index < state.instances.size(); ++index)
+    {
+        if(state.instances[index].object && state.instances[index].module == module)
+        {
+            live.push_back(index);
+        }
+    }
+
+    // Every class a running object uses must still be instantiable; otherwise the old code keeps running.
+    const auto classes = FindBehaviourClasses(*candidate->module);
+
+    for(const InstanceID index : live)
+    {
+        const std::string name = QualifiedName(*state.instances[index].object->GetObjectType());
+
+        if(std::find(classes.begin(), classes.end(), name) == classes.end())
+        {
+            compiled.status = Status::MissingFunction;
+            AddDiagnostic(compiled, "Class '" + name + "' is used by a running object but is no longer an instantiable "
+                "EAScript class; Stop and Play to apply this change.", snapshot.rootSection);
+            AttributeDiagnostics(compiled, snapshot);
+            return compiled;
+        }
+    }
+
+    // Constructors run under the reload's budget, outside any gameplay dispatch; a failure aborts the reload.
+    Result constructorFailure{Status::Finished};
+    Migration migration{*state.engine, *candidate->module, [&](asIScriptFunction& factory) -> asIScriptObject*
+    {
+        asIScriptObject* created = nullptr;
+        state.result = {Status::Failed};
+        state.Run(factory, nullptr, limits, snapshot.rootSection, &created);
+
+        if(state.result.status != Status::Finished || !created)
+        {
+            if(created)
+            {
+                created->Release();
+            }
+
+            constructorFailure = state.result;
+
+            if(constructorFailure.status == Status::Finished)
+            {
+                constructorFailure.status = Status::Failed;
+                AddDiagnostic(constructorFailure, "Constructor returned no object.", snapshot.rootSection);
+            }
+
+            return nullptr;
+        }
+
+        return created;
+    }};
+    std::vector<std::unique_ptr<asIScriptObject, ObjectDeleter>> replacements;
+
+    try
+    {
+        for(const InstanceID index : live)
+        {
+            auto& old = *state.instances[index].object;
+            auto* type = migration.ReplacementType(*old.GetObjectType());
+            auto* factory = type ? FindDefaultFactory(*type) : nullptr;
+            auto* replacement = factory ? migration.construct(*factory) : nullptr;
+
+            if(!replacement)
+            {
+                migration.failed = true;
+                break;
+            }
+
+            replacements.emplace_back(replacement);
+            migration.MoveMembers(*replacement, old, QualifiedName(*type));
+
+            if(migration.failed)
+            {
+                break;
+            }
+        }
+    }
+    catch(const std::exception& error)
+    {
+        migration.failed = true;
+        constructorFailure.status = Status::Failed;
+        AddDiagnostic(constructorFailure, error.what(), snapshot.rootSection);
+    }
+
+    if(migration.failed)
+    {
+        // Nothing was swapped: drop every new object, then the candidate module (reverse declaration order).
+        replacements.clear();
+        migration.created.clear();
+        migration.moved.clear();
+        state.engine->GarbageCollect(asGC_FULL_CYCLE);
+        compiled.status = constructorFailure.status == Status::Finished ? Status::Failed : constructorFailure.status;
+        compiled.diagnostics.insert(compiled.diagnostics.end(), constructorFailure.diagnostics.begin(),
+            constructorFailure.diagnostics.end());
+        AddDiagnostic(compiled, "Reload aborted; the running script is unchanged.", snapshot.rootSection);
+        AttributeDiagnostics(compiled, snapshot);
+        return compiled;
+    }
+
+    // Swap: ids stay, objects and module change. The old objects go first, then a collection, then the old module.
+    Impl::Behaviour retired = std::move(state.behaviours[module]);
+    state.behaviours[module] = std::move(*candidate);
+    candidate.reset();
+    std::vector<std::unique_ptr<asIScriptObject, ObjectDeleter>> retiredObjects;
+
+    for(std::size_t position = 0; position < live.size(); ++position)
+    {
+        retiredObjects.push_back(std::move(state.instances[live[position]].object));
+        state.instances[live[position]].object = std::move(replacements[position]);
+    }
+
+    migration.created.clear();
+    migration.moved.clear();
+    retiredObjects.clear();
+    state.engine->GarbageCollect(asGC_FULL_CYCLE);
+    retired.module.reset();
+
+    report.instances = std::move(live);
+    report.notes = std::move(migration.notes);
+    report.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    return compiled;
+}
+
+std::shared_ptr<const SourceSnapshot> ScriptHost::GetModuleSnapshot(ModuleID module) const
+{
+    const auto& state = *m_impl;
+    return module < state.behaviours.size() ? state.behaviours[module].snapshot : nullptr;
 }
 
 Result ScriptHost::Update(InstanceID instance, float deltaTime, ExecutionLimits limits)

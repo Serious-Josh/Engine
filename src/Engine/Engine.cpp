@@ -1719,6 +1719,47 @@ namespace
     }
 }
 
+std::optional<WindFrameRequest> Engine::BuildWindFrameRequest(const AirSimulationSettings& simulation, const AirResetKey& clockKey,
+    bool paused)
+{
+    // ENGINE_WIND=0: no wind anywhere (the renderer then does no wind work and draws every mesh at rest). Read once.
+    static const bool windDisabled = []
+    {
+        const char* setting = std::getenv("ENGINE_WIND");
+        return setting != nullptr && std::string_view(setting) == "0";
+    }();
+
+    if(windDisabled || m_windOffForTesting)
+    {
+        return std::nullopt;
+    }
+
+    // Another scene or physics session starts the wind from clock 0 (as AIR starts from a fresh field), so a benchmark sees the
+    // same wind every run.
+    if(!m_windClockKey || *m_windClockKey != clockKey)
+    {
+        m_windClockKey = clockKey;
+        m_windSeconds = 0.0;
+        ++m_windClockIdentity;
+    }
+
+    // Long frames (a hitch, a breakpoint) advance the wind by at most a tenth of a second, so the springs never jump.
+    const double delta = paused ? 0.0 : std::clamp(m_windStepForTesting.value_or(m_time.GetDeltaTime()), 0.0, 0.1);
+    m_windSeconds += delta;
+
+    WindFrameRequest request;
+    request.ambientVelocity = simulation.ambientVelocity;
+    request.gustStrength = simulation.gustStrength;
+    request.gustSize = simulation.gustSize;
+    request.canopyShelter = simulation.canopyShelter;
+    request.seconds = m_windSeconds;
+    request.deltaSeconds = static_cast<float>(delta);
+    // Fixed: the gusts are part of the scene's look, the same in the Editor, in benchmarks and in a packaged game.
+    request.seed = 0x57494E44u;
+    request.clockIdentity = m_windClockIdentity;
+    return request;
+}
+
 void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationSettings& simulation, FileBackedDemoScene* scene,
     const Vector3& camera, double deltaSeconds, const AirRequestControls& controls)
 {
@@ -3794,6 +3835,10 @@ void Engine::Frame()
             options.air = m_airRequest;
         }
 
+        // Foliage wind: the cooked scene's ambient wind and gusts (ResolvePackagedAirConfiguration), with AIR on or off.
+        options.wind = BuildWindFrameRequest(m_airConfiguration, {owner->GetRuntimeIdentity(),
+            m_physicsSimulation.GetSessionGeneration()}, false);
+
         // R1.2b/R1.3: the cooked environmental haze, built as the Editor builds its request: the cooked mist appearance (payload 35;
         // earlier archives use the defaults) and the cooked project's Volumetrics settings. Only the haze is ever drawn here.
         options.airMist = BuildPackagedFogRequest(*owner);
@@ -3815,6 +3860,8 @@ void Engine::Frame()
         const auto renderStarted = std::chrono::steady_clock::now();
         m_renderer.MarkLatencyRenderSubmitStart();
         FrameOrder::Enter(FrameOrder::Phase::Render);
+        // Foliage wind: the plants' sway for this frame, on the scene Render draws.
+        m_renderer.UpdateWind(demo.GetScene(), options);
         const auto result = m_renderer.Render(demo.GetScene(), demo.GetViewSettings(), options);
         const double renderMilliseconds = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - renderStarted).count();
@@ -4731,6 +4778,11 @@ void Engine::Frame()
         BuildAirFrameRequest(m_airRequest, requested, physicsScene, m_voxelResidencyCameraOverride.value_or(camera),
             m_airDeltaOverrideForVerification.value_or(m_time.GetDeltaTime()), controls);
 
+        // Foliage wind: the same resolved ambient wind and gusts, with AIR on or off, on the AIR field's clock key; the viewport's
+        // Wind button pauses it.
+        rendererOptions.wind = BuildWindFrameRequest(simulation, {physicsScene && physicsScene->m_runtime ?
+            physicsScene->GetRuntimeIdentity() : 0, m_physicsSimulation.GetSessionGeneration()}, m_editor.IsWindPaused());
+
         if (m_editor.TakeAirResetRequest())
         {
             m_renderer.ResetAirField();
@@ -4908,6 +4960,8 @@ void Engine::Frame()
     // NVIDIA Reflex: simulation and Editor work end here; Render records and submits the frame next.
     m_renderer.MarkLatencyRenderSubmitStart();
     FrameOrder::Enter(FrameOrder::Phase::Render);
+    // Foliage wind: the plants' sway for this frame, on the scene Render draws.
+    m_renderer.UpdateWind(activeScene, rendererOptions);
     const Renderer::FrameRenderResult renderResult = m_renderer.Render(activeScene, activeDemo.GetViewSettings(), rendererOptions);
     renderProbe.reset();
     NoteStartupFrame(renderResult);

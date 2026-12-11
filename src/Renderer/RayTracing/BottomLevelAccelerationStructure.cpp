@@ -16,6 +16,9 @@
 #endif
 
 #include <algorithm>
+#include <map>
+#include <tuple>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -123,7 +126,113 @@ namespace
         auto scratch = MeshArena::AllocateScratch(device, bytes);
         return scratch ? scratch : BLASMemoryPool::AllocateCommitted(device, settings, bytes, error);
     }
+
+#if defined(ENGINE_HAS_NVAPI)
+    // Foliage wind: what an updatable BLAS with opacity micromaps keeps for its refits (the build's NVAPI descriptions).
+    struct UpdateMicromaps
+    {
+        std::vector<NVAPI_D3D12_RAYTRACING_GEOMETRY_DESC_EX> geometries;
+        std::vector<std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT>> usage;
+        NVAPI_D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_EX inputs{};
+    };
+#endif
 } // namespace
+
+// Foliage wind with Mega Geometry: a source's cluster templates (its clusters' topology, linked micromaps and geometry
+// indices, built once and shared by all its poses), which each pose instantiates with its moved positions.
+struct ClusterTemplateSet
+{
+    std::shared_ptr<const BLASMemoryAllocation> storage;
+    std::vector<std::uint64_t> templates;
+    std::uint64_t bytes = 0;
+
+    ~ClusterTemplateSet();
+};
+
+// Foliage wind with Mega Geometry: a cluster pose (BottomLevelAccelerationStructure::RecordClusterPoses). Its storage holds
+// the BLAS first, then the room its clusters (CLAS) are instantiated into, so the BLAS never moves.
+struct ClusterPoseState
+{
+#if defined(ENGINE_HAS_NVAPI)
+    std::vector<NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_INSTANTIATE_TEMPLATE_ARGS> arguments;
+#endif
+    std::shared_ptr<ClusterTemplateSet> templates;
+    std::shared_ptr<const BLASMemoryAllocation> storage;
+    D3D12_GPU_VIRTUAL_ADDRESS bottomLevel = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS clusters = 0;
+    std::uint64_t scratchBytes = 0;
+    std::uint32_t maxTriangles = 0;
+    std::uint32_t maxVertices = 0;
+    std::uint32_t maxGeometryIndex = 0;
+    std::uint32_t triangles = 0;
+    std::uint32_t vertices = 0;
+    bool micromaps = false;
+    bool queued = false;
+    std::uint64_t bytes = 0;
+
+    ~ClusterPoseState();
+};
+
+namespace
+{
+    // The memory of all cluster poses and template sets (statistics and the budget).
+    std::uint64_t& ClusterPoseBytes()
+    {
+        static std::uint64_t total = 0;
+        return total;
+    }
+
+    std::uint64_t ClusterPoseBudget()
+    {
+        static const std::uint64_t budget = []
+        {
+            const char* value = std::getenv("ENGINE_WIND_CLUSTER_MIB");
+            const long long mebibytes = value && *value ? std::atoll(value) : 96;
+            return static_cast<std::uint64_t>((std::max)(mebibytes, 0ll)) << 20u;
+        }();
+        return budget;
+    }
+
+    // The cluster poses to build at the next RecordClusterPoses (render thread only).
+    std::vector<std::shared_ptr<ClusterPoseState>>& QueuedClusterPoses()
+    {
+        static std::vector<std::shared_ptr<ClusterPoseState>> queued;
+        return queued;
+    }
+
+    void QueueClusterPose(const std::shared_ptr<ClusterPoseState>& pose)
+    {
+        if(!pose->queued)
+        {
+            pose->queued = true;
+            QueuedClusterPoses().push_back(pose);
+        }
+    }
+
+    // Template sets by source clusters, index buffer, opacity and micromap linkage.
+    using TemplateKey = std::tuple<const RayClusters*, std::uint64_t, bool, std::uint64_t, std::uint64_t>;
+
+    std::map<TemplateKey, std::weak_ptr<ClusterTemplateSet>>& TemplateSets()
+    {
+        static std::map<TemplateKey, std::weak_ptr<ClusterTemplateSet>> sets;
+        return sets;
+    }
+} // namespace
+
+ClusterTemplateSet::~ClusterTemplateSet()
+{
+    ClusterPoseBytes() -= bytes;
+}
+
+ClusterPoseState::~ClusterPoseState()
+{
+    ClusterPoseBytes() -= bytes;
+}
+
+std::uint64_t BottomLevelAccelerationStructure::GetClusterPoseBytes()
+{
+    return ClusterPoseBytes();
+}
 
 bool BottomLevelAccelerationStructure::Initialize(
     ID3D12Device5* device,
@@ -160,7 +269,17 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     // S0.0 diagnostics: CPU time to allocate and record one BLAS build (not GPU build time).
     const StreamingTelemetry::Scope buildTiming(StreamingTelemetry::Metric::BlasRecordNs, StreamingTelemetry::Metric::BlasBuilds);
 
-    if (InitializeClusterBuild(device, commandList, description))
+    m_allowUpdate = false;
+    m_updateGeometries.clear();
+    m_updateMicromaps.reset();
+    m_clusterPose.reset();
+
+    if (!description.allowUpdate && InitializeClusterBuild(device, commandList, description))
+    {
+        return true;
+    }
+
+    if (description.allowUpdate && InitializeClusterPose(device, commandList, description))
     {
         return true;
     }
@@ -215,9 +334,14 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     buildInputs.pGeometryDescs = geometryDescriptions.data();
     buildInputs.Flags = BLASBuildFlags(description.buildPreference);
 
-    if (description.allowCompaction)
+    if (description.allowCompaction && !description.allowUpdate)
     {
         buildInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    }
+
+    if (description.allowUpdate)
+    {
+        buildInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
     }
 
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO prebuildInfo{};
@@ -317,7 +441,9 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     // committed otherwise.
     const TextureMemoryAllocator::ActivatedBufferScope placement;
     std::string allocationError;
-    m_scratch = AllocateScratch(device, prebuildInfo.ScratchDataSizeInBytes, allocationError);
+    // An updatable BLAS keeps its scratch for its refits, which may need more than the build.
+    m_scratch = AllocateScratch(device, description.allowUpdate ? (std::max)(prebuildInfo.ScratchDataSizeInBytes,
+        prebuildInfo.UpdateScratchDataSizeInBytes) : prebuildInfo.ScratchDataSizeInBytes, allocationError);
 
     if (!m_scratch)
     {
@@ -381,7 +507,98 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
 
     commandList->ResourceBarrier(1, &barrier);
 
-    m_awaitingCompaction = description.allowCompaction;
+    m_awaitingCompaction = description.allowCompaction && !description.allowUpdate;
+
+    if (description.allowUpdate)
+    {
+        m_allowUpdate = true;
+        m_updateGeometries = std::move(geometryDescriptions);
+        m_updateFlags = buildInputs.Flags;
+
+#if defined(ENGINE_HAS_NVAPI)
+        // The NVAPI descriptions point into the usage lists, whose storage moves along with the outer vector.
+        if (micromaps)
+        {
+            auto kept = std::make_shared<UpdateMicromaps>();
+            kept->geometries = std::move(micromapGeometries);
+            kept->usage = std::move(micromapUsage);
+            kept->inputs = micromapInputs;
+            kept->inputs.pGeometryDescs = kept->geometries.data();
+            m_updateMicromaps = std::move(kept);
+        }
+#endif
+    }
+
+    return true;
+}
+
+bool BottomLevelAccelerationStructure::Refit(ID3D12GraphicsCommandList4* commandList, bool barrier)
+{
+    // Mega Geometry: built again from its moved clusters with the other queued poses (RecordClusterPoses).
+    if (m_clusterPose)
+    {
+        QueueClusterPose(m_clusterPose);
+        return true;
+    }
+
+    if (!commandList || !m_allowUpdate || !m_result || !m_scratch || m_updateGeometries.empty())
+    {
+        return false;
+    }
+
+#if defined(ENGINE_HAS_NVAPI)
+    // With opacity micromaps: the same NVAPI geometry (the micromap linkage unchanged), updated in place.
+    if (m_updateMicromaps)
+    {
+        const auto& kept = *static_cast<const UpdateMicromaps*>(m_updateMicromaps.get());
+        NVAPI_D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC_EX build{};
+        build.destAccelerationStructureData = m_result->GetGPUAddress();
+        build.sourceAccelerationStructureData = m_result->GetGPUAddress();
+        build.scratchAccelerationStructureData = m_scratch->GetGPUAddress();
+        build.inputs = kept.inputs;
+        build.inputs.flags = static_cast<NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS_EX>(
+            m_updateFlags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+        NVAPI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_EX_PARAMS parameters{};
+        parameters.version = NVAPI_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_EX_PARAMS_VER;
+        parameters.pDesc = &build;
+
+        if (NvAPI_D3D12_BuildRaytracingAccelerationStructureEx(commandList, &parameters) != NVAPI_OK)
+        {
+            return false;
+        }
+
+        if (barrier)
+        {
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = m_result->GetResource();
+            commandList->ResourceBarrier(1, &uav);
+        }
+
+        return true;
+    }
+#endif
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC update{};
+    update.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    update.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    update.Inputs.NumDescs = static_cast<UINT>(m_updateGeometries.size());
+    update.Inputs.pGeometryDescs = m_updateGeometries.data();
+    update.Inputs.Flags = m_updateFlags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    update.SourceAccelerationStructureData = m_result->GetGPUAddress();
+    update.DestAccelerationStructureData = m_result->GetGPUAddress();
+    update.ScratchAccelerationStructureData = m_scratch->GetGPUAddress();
+    commandList->BuildRaytracingAccelerationStructure(&update, 0, nullptr);
+
+    // As after a build: orders it before traversals and other builds in the same pool block.
+    if (barrier)
+    {
+        D3D12_RESOURCE_BARRIER uav{};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = m_result->GetResource();
+        commandList->ResourceBarrier(1, &uav);
+    }
+
     return true;
 }
 
@@ -585,6 +802,508 @@ bool BottomLevelAccelerationStructure::InitializeClusterBuild(
 #endif
 }
 
+namespace
+{
+    // Wind cluster poses can drop low mantissa bits of their (object-space) positions: ENGINE_WIND_CLUSTER_TRUNCATE (0-16,
+    // default 0). NVAPI's worst-case sizes ignore it, so it saves no memory here.
+    std::uint32_t ClusterPoseTruncation()
+    {
+        static const std::uint32_t bits = []
+        {
+            const char* value = std::getenv("ENGINE_WIND_CLUSTER_TRUNCATE");
+            return value && *value ? static_cast<std::uint32_t>(std::clamp(std::atoi(value), 0, 16)) : 0u;
+        }();
+        return bits;
+    }
+} // namespace
+
+bool BottomLevelAccelerationStructure::InitializeClusterPose(ID3D12Device5* device,
+    ID3D12GraphicsCommandList4* commandList, const RayTracingBottomLevelDescription& description)
+{
+    if (!RayClusters::Enabled() || description.geometries.size() != 1)
+    {
+        return false;
+    }
+
+    const RayTracingGeometryDescription& geometry = description.geometries.front();
+
+    if (!geometry.mesh || geometry.countOverride || !geometry.mesh->IsWindPose())
+    {
+        return false;
+    }
+
+    const Mesh::WindClusterInputs inputs = geometry.mesh->GetWindClusterInputs();
+
+    if (!inputs.clusters || inputs.clusters->clusters.empty())
+    {
+        return false;
+    }
+
+#if defined(ENGINE_HAS_NVAPI)
+    using TemplateArguments = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_TRIANGLE_TEMPLATE_ARGS;
+    using Operation = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_DESC;
+    using Requirements = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO;
+
+    const RayClusters& source = *inputs.clusters;
+    const RayTracingOpacityMicromapAttachment* const micromaps = geometry.opacityMicromaps;
+    auto state = std::make_shared<ClusterPoseState>();
+    state->micromaps = micromaps != nullptr;
+
+    for (const RayClusters::Cluster& cluster : source.clusters)
+    {
+        state->maxTriangles = (std::max)(state->maxTriangles, cluster.triangleCount);
+        state->maxVertices = (std::max)(state->maxVertices, cluster.vertexCount);
+        state->maxGeometryIndex = (std::max)(state->maxGeometryIndex, cluster.firstTriangle);
+        state->triangles += cluster.triangleCount;
+        state->vertices += cluster.vertexCount;
+    }
+
+    const auto clusterCount = static_cast<NvU32>(source.clusters.size());
+    const auto flags = static_cast<NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAGS>(
+        NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_FAST_TRACE |
+        (micromaps ? NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_ALLOW_OMM : 0));
+
+    const auto describe = [&](Operation& operation, NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE type,
+        NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE mode, NvU32 count, bool one)
+    {
+        operation.inputs.maxArgCount = count;
+        operation.inputs.flags = flags;
+        operation.inputs.type = type;
+        operation.inputs.mode = mode;
+        auto& triangles = operation.inputs.trianglesDesc;
+        triangles.vertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        triangles.maxUniqueGeometryCountPerArg = 1;
+        triangles.maxGeometryIndexValue = state->maxGeometryIndex;
+        triangles.maxTriangleCountPerArg = state->maxTriangles;
+        triangles.maxVertexCountPerArg = state->maxVertices;
+        triangles.maxTotalTriangleCount = one ? state->maxTriangles : state->triangles;
+        triangles.maxTotalVertexCount = one ? state->maxVertices : state->vertices;
+        triangles.minPositionTruncateBitCount = ClusterPoseTruncation();
+    };
+
+    const auto query = [&](const Operation& operation, Requirements& requirements)
+    {
+        NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS parameters{};
+        parameters.version = NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS_VER;
+        parameters.pInput = &operation.inputs;
+        parameters.pInfo = &requirements;
+        return NvAPI_D3D12_GetRaytracingMultiIndirectClusterOperationRequirementsInfo(device, &parameters) == NVAPI_OK &&
+            requirements.resultDataMaxSizeInBytes != 0;
+    };
+
+    const auto record = [&](const Operation& operation)
+    {
+        NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS parameters{};
+        parameters.version = NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS_VER;
+        parameters.pDesc = &operation;
+        return NvAPI_D3D12_RaytracingExecuteMultiIndirectClusterOperation(commandList, &parameters) == NVAPI_OK;
+    };
+
+    const auto align = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    std::string error;
+
+    // The pose: its BLAS, then the room its clusters are instantiated into (the most this pose's instantiation takes; NVAPI's
+    // worst case, several times what a cluster really takes).
+    Operation instantiation{};
+    describe(instantiation, NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_INSTANTIATE_CLUSTER_TEMPLATES,
+        NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_IMPLICIT_DESTINATIONS, clusterCount, false);
+    Operation bottomLevel{};
+    bottomLevel.inputs.maxArgCount = 1;
+    bottomLevel.inputs.flags = flags;
+    bottomLevel.inputs.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+    bottomLevel.inputs.mode = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+    bottomLevel.inputs.clasDesc = {clusterCount, clusterCount};
+    Requirements instantiationNeeds{};
+    Requirements bottomLevelNeeds{};
+
+    if (!query(instantiation, instantiationNeeds) || !query(bottomLevel, bottomLevelNeeds))
+    {
+        return false;
+    }
+
+    const std::uint64_t bottomLevelBytes = align(bottomLevelNeeds.resultDataMaxSizeInBytes);
+    const std::uint64_t clusterBytes = align(instantiationNeeds.resultDataMaxSizeInBytes);
+
+    // The cluster poses' memory budget (ENGINE_WIND_CLUSTER_MIB, default 96 MiB): a pose past it refits instead.
+    const auto withinBudget = [&](std::uint64_t bytes)
+    {
+        return ClusterPoseBytes() + bytes <= ClusterPoseBudget();
+    };
+
+    // The source's templates: found, or built now (before any instantiation in this recording).
+    const TemplateKey key{&source, inputs.corners, geometry.opaque, micromaps ? micromaps->arrayAddress : 0,
+        micromaps ? micromaps->indexBufferAddress : 0};
+
+    if (const auto found = TemplateSets().find(key); found != TemplateSets().end())
+    {
+        state->templates = found->second.lock();
+    }
+
+    if (state->templates && !withinBudget(bottomLevelBytes + clusterBytes))
+    {
+        return false;
+    }
+
+    if (!state->templates)
+    {
+        Operation one{};
+        Operation all{};
+        describe(one, NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES,
+            NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_EXPLICIT_DESTINATIONS, 1, true);
+        describe(all, NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_CLUSTER_TEMPLATES_FROM_TRIANGLES,
+            NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_EXPLICIT_DESTINATIONS, clusterCount, false);
+        Requirements oneNeeds{};
+        Requirements allNeeds{};
+
+        if (!query(one, oneNeeds) || !query(all, allNeeds))
+        {
+            return false;
+        }
+
+        const std::uint64_t slot = (oneNeeds.resultDataMaxSizeInBytes + 31) / 32 * 32;
+
+        if (!withinBudget(slot * clusterCount + bottomLevelBytes + clusterBytes))
+        {
+            return false;
+        }
+
+        auto set = std::make_shared<ClusterTemplateSet>();
+        {
+            const TextureMemoryAllocator::ActivatedBufferScope placement;
+            set->storage = BLASMemoryPool::Allocate(description.memoryPool, device, slot * clusterCount, error);
+        }
+
+        const std::uint64_t destinationsInInputs = align(clusterCount * sizeof(TemplateArguments));
+        const std::uint64_t inputBytes = destinationsInInputs + align(clusterCount * sizeof(std::uint64_t));
+        const auto scratch = AllocateScratch(device, align(allNeeds.scratchDataSizeInBytes) + align(clusterCount * 4), error);
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC inputDescription{};
+        inputDescription.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        inputDescription.Width = inputBytes;
+        inputDescription.Height = 1;
+        inputDescription.DepthOrArraySize = 1;
+        inputDescription.MipLevels = 1;
+        inputDescription.SampleDesc.Count = 1;
+        inputDescription.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const auto upload = std::make_shared<Microsoft::WRL::ComPtr<ID3D12Resource>>();
+        std::byte* mapped = nullptr;
+
+        if (!set->storage || !scratch || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+                &inputDescription, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload->GetAddressOf()))) ||
+            FAILED((*upload)->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+        {
+            Log::Warning("Foliage wind: a pose falls back to refits (no memory for its cluster templates). " + error);
+            return false;
+        }
+
+        set->bytes = slot * clusterCount;
+        ClusterPoseBytes() += set->bytes;
+        set->templates.resize(clusterCount);
+        std::vector<TemplateArguments> arguments(clusterCount);
+
+        for (std::size_t index = 0; index < source.clusters.size(); ++index)
+        {
+            const RayClusters::Cluster& part = source.clusters[index];
+            TemplateArguments& argument = arguments[index];
+            argument.clusterId = static_cast<NvU32>(index);
+            argument.triangleCount = part.triangleCount;
+            argument.vertexCount = part.vertexCount;
+            argument.indexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_8BIT;
+            argument.positionTruncateBitCount = ClusterPoseTruncation();
+            argument.baseGeometryIndexAndFlags = part.firstTriangle | (geometry.opaque ?
+                static_cast<NvU32>(NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE) : 0u);
+            argument.vertexBufferStride = 3 * sizeof(float);
+            argument.indexBuffer = inputs.corners + part.firstTriangle * 3ull;
+            // The pose's positions now: they only help the template's layout (none are stored in it).
+            argument.vertexBuffer = inputs.positions + part.firstVertex * 3ull * sizeof(float);
+
+            if (micromaps)
+            {
+                argument.opacityMicromapIndexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_32BIT;
+                argument.opacityMicromapArray = micromaps->arrayAddress;
+                argument.opacityMicromapIndexBuffer = micromaps->indexBufferAddress + part.firstTriangle * 4ull;
+            }
+
+            set->templates[index] = set->storage->GetGPUAddress() + slot * index;
+        }
+
+        std::memcpy(mapped, arguments.data(), arguments.size() * sizeof(TemplateArguments));
+        std::memcpy(mapped + destinationsInInputs, set->templates.data(), set->templates.size() * sizeof(std::uint64_t));
+        (*upload)->Unmap(0, nullptr);
+        MemoryRegistry::TrackResource(upload->Get(), MemoryCategory::UploadReadback);
+        TextureMemoryAllocator::RecordActivation(commandList, set->storage->GetResource(),
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+        TextureMemoryAllocator::RecordActivation(commandList, scratch->GetResource(), D3D12_RESOURCE_STATE_COMMON);
+
+        const D3D12_GPU_VIRTUAL_ADDRESS inputAddress = (*upload)->GetGPUVirtualAddress();
+        all.batchScratchData = scratch->GetGPUAddress();
+        all.destinationAddressArray = {inputAddress + destinationsInInputs, sizeof(std::uint64_t)};
+        all.resultSizeArray = {scratch->GetGPUAddress() + align(allNeeds.scratchDataSizeInBytes), sizeof(std::uint32_t)};
+        all.indirectArgArray = {inputAddress, sizeof(TemplateArguments)};
+        const bool recorded = record(all);
+        MeshArena::ReleaseAfterRecording(scratch);
+        MeshArena::ReleaseAfterRecording(upload);
+
+        if (!recorded)
+        {
+            Log::Warning("Foliage wind: NVAPI refused a pose's cluster templates; it falls back to refits.");
+            return false;
+        }
+
+        // The templates before the instantiations that read them.
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        commandList->ResourceBarrier(1, &barrier);
+
+        std::erase_if(TemplateSets(), [](const auto& entry) { return entry.second.expired(); });
+        TemplateSets()[key] = set;
+        state->templates = std::move(set);
+    }
+
+    {
+        const TextureMemoryAllocator::ActivatedBufferScope placement;
+        state->storage = BLASMemoryPool::Allocate(description.memoryPool, device, bottomLevelBytes + clusterBytes, error);
+    }
+
+    if (!state->storage)
+    {
+        Log::Warning("Foliage wind: a pose falls back to refits (no memory for its clusters). " + error);
+        return false;
+    }
+
+    TextureMemoryAllocator::RecordActivation(commandList, state->storage->GetResource(),
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+    state->bottomLevel = state->storage->GetGPUAddress();
+    state->clusters = state->bottomLevel + bottomLevelBytes;
+    state->scratchBytes = align(instantiationNeeds.scratchDataSizeInBytes);
+    state->bytes = bottomLevelBytes + clusterBytes;
+    ClusterPoseBytes() += state->bytes;
+    state->arguments.resize(clusterCount);
+
+    for (std::size_t index = 0; index < source.clusters.size(); ++index)
+    {
+        auto& argument = state->arguments[index];
+        argument.clusterIdOffset = 0;
+        argument.geometryIndexOffset = 0;
+        argument.clusterTemplate = state->templates->templates[index];
+        argument.vertexBuffer = {inputs.positions + source.clusters[index].firstVertex * 3ull * sizeof(float),
+            3 * sizeof(float)};
+    }
+
+    m_result = state->storage;
+    m_scratch.reset();
+    m_awaitingCompaction = false;
+    m_allowUpdate = true;
+    m_clusterPose = state;
+    QueueClusterPose(state);
+    return true;
+#else
+    (void)device;
+    (void)commandList;
+    return false;
+#endif
+}
+
+bool BottomLevelAccelerationStructure::RecordClusterPoses(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList)
+{
+    std::vector<std::shared_ptr<ClusterPoseState>> poses = std::move(QueuedClusterPoses());
+    QueuedClusterPoses().clear();
+
+    for (const auto& pose : poses)
+    {
+        pose->queued = false;
+    }
+
+    if (poses.empty() || !device || !commandList)
+    {
+        return false;
+    }
+
+#if defined(ENGINE_HAS_NVAPI)
+    using InstantiateArguments = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_INSTANTIATE_TEMPLATE_ARGS;
+    using BottomLevelArguments = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_CLUSTER_ARGS;
+    using Operation = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_DESC;
+    using Requirements = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO;
+
+    const auto align = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    std::uint64_t clusterCount = 0;
+    std::uint32_t maxClustersPerPose = 0;
+    bool micromaps = false;
+
+    for (const auto& pose : poses)
+    {
+        clusterCount += pose->arguments.size();
+        maxClustersPerPose = (std::max)(maxClustersPerPose, static_cast<std::uint32_t>(pose->arguments.size()));
+        micromaps = micromaps || pose->micromaps;
+    }
+
+    const auto flagsOf = [](bool omm)
+    {
+        return static_cast<NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAGS>(
+            NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_FAST_TRACE |
+            (omm ? NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_ALLOW_OMM : 0));
+    };
+
+    Operation bottomLevels{};
+    bottomLevels.inputs.maxArgCount = static_cast<NvU32>(poses.size());
+    bottomLevels.inputs.flags = flagsOf(micromaps);
+    bottomLevels.inputs.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+    bottomLevels.inputs.mode = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+    bottomLevels.inputs.clasDesc = {static_cast<NvU32>(clusterCount), maxClustersPerPose};
+    Requirements bottomLevelNeeds{};
+    {
+        NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS parameters{};
+        parameters.version = NVAPI_GET_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO_PARAMS_VER;
+        parameters.pInput = &bottomLevels.inputs;
+        parameters.pInfo = &bottomLevelNeeds;
+
+        if (NvAPI_D3D12_GetRaytracingMultiIndirectClusterOperationRequirementsInfo(device, &parameters) != NVAPI_OK)
+        {
+            Log::Warning("Foliage wind: NVAPI refused the cluster pose builds' sizes.");
+            return false;
+        }
+    }
+
+    // Upload: each pose's instantiation arguments, then the BLASes' arguments and destinations. Scratch: each pose's
+    // instantiation scratch, its clusters' addresses (written by the instantiation, read by its BLAS) and sizes, then the
+    // BLAS build's scratch and sizes.
+    std::vector<std::uint64_t> argumentOffsets(poses.size());
+    std::vector<std::uint64_t> scratchOffsets(poses.size());
+    std::uint64_t inputBytes = 0;
+    std::uint64_t scratchBytes = 0;
+
+    for (std::size_t index = 0; index < poses.size(); ++index)
+    {
+        const ClusterPoseState& pose = *poses[index];
+        argumentOffsets[index] = inputBytes;
+        inputBytes += align(pose.arguments.size() * sizeof(InstantiateArguments));
+        scratchOffsets[index] = scratchBytes;
+        scratchBytes += pose.scratchBytes + align(pose.arguments.size() * sizeof(std::uint64_t)) +
+            align(pose.arguments.size() * sizeof(std::uint32_t));
+    }
+
+    const std::uint64_t bottomLevelsInInputs = inputBytes;
+    const std::uint64_t destinationsInInputs = bottomLevelsInInputs + align(poses.size() * sizeof(BottomLevelArguments));
+    inputBytes = destinationsInInputs + align(poses.size() * sizeof(std::uint64_t));
+    const std::uint64_t bottomLevelScratch = scratchBytes;
+    scratchBytes += align(bottomLevelNeeds.scratchDataSizeInBytes) + align(poses.size() * sizeof(std::uint32_t));
+
+    std::string error;
+    const auto scratch = AllocateScratch(device, scratchBytes, error);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC inputDescription{};
+    inputDescription.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    inputDescription.Width = inputBytes;
+    inputDescription.Height = 1;
+    inputDescription.DepthOrArraySize = 1;
+    inputDescription.MipLevels = 1;
+    inputDescription.SampleDesc.Count = 1;
+    inputDescription.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const auto inputs = std::make_shared<Microsoft::WRL::ComPtr<ID3D12Resource>>();
+    std::byte* mapped = nullptr;
+
+    if (!scratch || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &inputDescription,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(inputs->GetAddressOf()))) ||
+        FAILED((*inputs)->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+    {
+        Log::Warning("Foliage wind: no memory for this frame's cluster pose builds. " + error);
+        return false;
+    }
+
+    MemoryRegistry::TrackResource(inputs->Get(), MemoryCategory::UploadReadback);
+    const D3D12_GPU_VIRTUAL_ADDRESS inputAddress = (*inputs)->GetGPUVirtualAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS scratchAddress = scratch->GetGPUAddress();
+    TextureMemoryAllocator::RecordActivation(commandList, scratch->GetResource(), D3D12_RESOURCE_STATE_COMMON);
+
+    const auto record = [&](const Operation& operation)
+    {
+        NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS parameters{};
+        parameters.version = NVAPI_RAYTRACING_EXECUTE_MULTI_INDIRECT_CLUSTER_OPERATION_PARAMS_VER;
+        parameters.pDesc = &operation;
+        return NvAPI_D3D12_RaytracingExecuteMultiIndirectClusterOperation(commandList, &parameters) == NVAPI_OK;
+    };
+
+    // Every pose's instantiation (each writes only its own room and scratch, so they overlap on the GPU).
+    bool recorded = true;
+
+    for (std::size_t index = 0; index < poses.size() && recorded; ++index)
+    {
+        const ClusterPoseState& pose = *poses[index];
+        const auto count = static_cast<NvU32>(pose.arguments.size());
+        std::memcpy(mapped + argumentOffsets[index], pose.arguments.data(), count * sizeof(InstantiateArguments));
+
+        const D3D12_GPU_VIRTUAL_ADDRESS poseScratch = scratchAddress + scratchOffsets[index];
+        const D3D12_GPU_VIRTUAL_ADDRESS addresses = poseScratch + pose.scratchBytes;
+        const D3D12_GPU_VIRTUAL_ADDRESS sizes = addresses + align(count * sizeof(std::uint64_t));
+
+        Operation instantiation{};
+        instantiation.inputs.maxArgCount = count;
+        instantiation.inputs.flags = flagsOf(pose.micromaps);
+        instantiation.inputs.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_INSTANTIATE_CLUSTER_TEMPLATES;
+        instantiation.inputs.mode = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+        auto& triangles = instantiation.inputs.trianglesDesc;
+        triangles.vertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+        triangles.maxUniqueGeometryCountPerArg = 1;
+        triangles.maxGeometryIndexValue = pose.maxGeometryIndex;
+        triangles.maxTriangleCountPerArg = pose.maxTriangles;
+        triangles.maxVertexCountPerArg = pose.maxVertices;
+        triangles.maxTotalTriangleCount = pose.triangles;
+        triangles.maxTotalVertexCount = pose.vertices;
+        triangles.minPositionTruncateBitCount = ClusterPoseTruncation();
+        instantiation.batchResultData = pose.clusters;
+        instantiation.batchScratchData = poseScratch;
+        instantiation.destinationAddressArray = {addresses, sizeof(std::uint64_t)};
+        instantiation.resultSizeArray = {sizes, sizeof(std::uint32_t)};
+        instantiation.indirectArgArray = {inputAddress + argumentOffsets[index], sizeof(InstantiateArguments)};
+        recorded = record(instantiation);
+
+        const BottomLevelArguments arguments{count, 0, addresses};
+        std::memcpy(mapped + bottomLevelsInInputs + index * sizeof(BottomLevelArguments), &arguments, sizeof(arguments));
+        std::memcpy(mapped + destinationsInInputs + index * sizeof(std::uint64_t), &pose.bottomLevel, sizeof(std::uint64_t));
+    }
+
+    (*inputs)->Unmap(0, nullptr);
+
+    // Every UAV access: the clusters (pool blocks shared with other BLASes) and their addresses before the BLAS builds, the
+    // BLASes before traversals and later builds.
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+
+    if (recorded)
+    {
+        commandList->ResourceBarrier(1, &barrier);
+        bottomLevels.batchScratchData = scratchAddress + bottomLevelScratch;
+        bottomLevels.destinationAddressArray = {inputAddress + destinationsInInputs, sizeof(std::uint64_t)};
+        bottomLevels.resultSizeArray = {scratchAddress + bottomLevelScratch + align(bottomLevelNeeds.scratchDataSizeInBytes),
+            sizeof(std::uint32_t)};
+        bottomLevels.indirectArgArray = {inputAddress + bottomLevelsInInputs, sizeof(BottomLevelArguments)};
+        recorded = record(bottomLevels);
+    }
+
+    commandList->ResourceBarrier(1, &barrier);
+    MeshArena::ReleaseAfterRecording(scratch);
+    MeshArena::ReleaseAfterRecording(inputs);
+
+    // The memory of poses dropped since they were queued stays until this recording completed.
+    for (const auto& pose : poses)
+    {
+        MeshArena::ReleaseAfterRecording(pose->storage);
+        MeshArena::ReleaseAfterRecording(pose->templates);
+    }
+
+    if (!recorded)
+    {
+        Log::Warning("Foliage wind: NVAPI refused the cluster pose builds.");
+    }
+
+    return recorded;
+#else
+    return false;
+#endif
+}
+
 std::shared_ptr<const BLASMemoryAllocation> BottomLevelAccelerationStructure::RecordCompactedCopy(ID3D12Device5* device,
     ID3D12GraphicsCommandList4* commandList, BLASMemoryPool* pool, D3D12_GPU_VIRTUAL_ADDRESS source,
     std::uint64_t compactedBytes)
@@ -660,6 +1379,11 @@ bool BottomLevelAccelerationStructure::Rebuild(
     std::swap(m_result, replacement.m_result);
     std::swap(m_scratch, replacement.m_scratch);
     m_awaitingCompaction = replacement.m_awaitingCompaction;
+    m_allowUpdate = replacement.m_allowUpdate;
+    m_updateGeometries = std::move(replacement.m_updateGeometries);
+    m_updateMicromaps = std::move(replacement.m_updateMicromaps);
+    m_clusterPose = std::move(replacement.m_clusterPose);
+    m_updateFlags = replacement.m_updateFlags;
 
     // Retain the previous BLAS resources until the renderer
     // establishes that the GPU has finished using them.
@@ -714,6 +1438,10 @@ void BottomLevelAccelerationStructure::Shutdown()
     ReleaseRetiredResources();
     m_retirementLifetime = 0;
     m_awaitingCompaction = false;
+    m_allowUpdate = false;
+    m_updateGeometries.clear();
+    m_updateMicromaps.reset();
+    m_clusterPose.reset();
 
     m_scratch.reset();
     m_result.reset();

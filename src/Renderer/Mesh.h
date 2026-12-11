@@ -6,6 +6,7 @@
 
 #include "Math/Vector3.h"
 #include "assets/MeshMetadata.h"
+#include "assets/MeshWind.h"
 #include <span>
 #include <optional>
 
@@ -140,6 +141,79 @@ class Mesh
         const void* morph, size_t byteCount);
     unsigned int GetLevelMorphDescriptorIndex() const;
 
+    // Foliage wind (build/wind/RC_Brief.md): the mesh's wind profile and options (MeshWindParameters, the same on every level
+    // of a mesh) and how far, in mesh units, its wind poses may move a vertex from where it rests (GetRenderBounds encloses
+    // that). Set by the asset catalog on the full-detail mesh and each level.
+    void SetWind(const MeshWindParameters& parameters, float reach);
+    const MeshWindParameters& GetWindParameters() const noexcept { return m_wind; }
+    // Foliage wind: the trunk the full-detail geometry shows (mesh units): its radius at the base, where the mesh's bottom is
+    // and its height. Radius 0 where the bottom is no trunk (a bush's leaves, a card, a mesh of leaves only).
+    struct WindTrunk
+    {
+        float radius = 0.0f;
+        float bottom = 0.0f;
+        float height = 0.0f;
+    };
+    void SetWindTrunk(const WindTrunk& trunk) noexcept { m_windTrunk = trunk; }
+    const WindTrunk& GetWindTrunk() const noexcept { return m_windTrunk; }
+    bool HasWind() const noexcept { return m_wind.profile != MeshWindProfile::None; }
+    float GetWindReach() const noexcept { return m_windReach; }
+    // A raw buffer of one RGBA8 wind value per vertex (MeshWind.h), on meshes whose profile deforms. Call after Initialize.
+    bool InitializeWindStream(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const std::uint32_t* stream, size_t count);
+    unsigned int GetWindStreamDescriptorIndex() const;
+    // Threads sway (W9): a Thread Set cell's spans, WindSpanFloats floats each (ThreadMeshGenerator's PackWindSpan), which the
+    // CPU turns into each frame's mode amplitudes (WindSway). Empty for every other mesh.
+    void SetThreadWindSpans(std::vector<float> spans) { m_threadWindSpans = std::move(spans); }
+    const std::vector<float>& GetThreadWindSpans() const noexcept
+    {
+        return m_windSource ? m_windSource->m_threadWindSpans : m_threadWindSpans;
+    }
+
+    // Wind poses: a mesh whose vertices the GPU writes every frame (WindPass) from a source mesh's (a level or full-detail
+    // mesh with a wind stream), drawn and traced in its place. It has its own vertices (PackedVertex), their positions a
+    // frame ago (three floats each, for exact motion vectors) and, where the source has a level morph, its own morph whose
+    // leaf centres move with the leaves. Indices, colours, slots, silhouette edges and metadata are the source's: the source
+    // must outlive the pose. Bounds are the source's grown by its wind reach. No clusters: poses draw with the vertex shader.
+    // `adopted`: a source without wind of its own (a split plant's part, WindSway) bends with this wind and reach instead.
+    bool InitializeWindPose(ID3D12Device* device, DescriptorHeap& descriptorHeap, const Mesh& source,
+        const MeshWindParameters* adopted = nullptr, float adoptedReach = 0.0f);
+    bool IsWindPose() const noexcept { return m_windSource != nullptr; }
+    const Mesh* GetWindSource() const noexcept { return m_windSource; }
+    // The positions a frame ago (raw SRV), or UINT_MAX for every other mesh.
+    unsigned int GetWindPreviousDescriptorIndex() const;
+    struct WindPoseTargets
+    {
+        unsigned int vertices = UINT_MAX;
+        unsigned int previous = UINT_MAX;
+        unsigned int morph = UINT_MAX;
+    };
+    WindPoseTargets GetWindPoseTargets() const;
+    // Around the GPU writes of one frame (buffers decay to COMMON between submissions): to UAV, then readable as vertices,
+    // by shaders and by acceleration structure builds.
+    void BeginWindPoseWrites(ID3D12GraphicsCommandList* commandList);
+    void EndWindPoseWrites(ID3D12GraphicsCommandList* commandList);
+
+    // Foliage wind with Mega Geometry: a pose of a source with ray clusters keeps its moved positions in cluster order too
+    // (three floats per cluster vertex, gathered after each deform, WindPass), so its BLAS is built again from clusters
+    // (CLAS) instead of refit. `corners` is the clusters' local indices on the GPU; `keep` holds what that address lives in.
+    bool InitializeWindClusters(ID3D12Device* device, DescriptorHeap& descriptorHeap, std::shared_ptr<const RayClusters> clusters,
+        D3D12_GPU_VIRTUAL_ADDRESS corners, std::shared_ptr<const void> keep);
+    struct WindClusterInputs
+    {
+        const RayClusters* clusters = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS positions = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS corners = 0;
+    };
+    // Set once the positions were gathered (SetWindClustersReady); a pose with clusters waits for it before its BLAS is built.
+    bool HasWindClusters() const noexcept { return m_windClusters != nullptr; }
+    bool AreWindClustersReady() const noexcept { return m_windClustersReady; }
+    void SetWindClustersReady() noexcept { m_windClustersReady = m_windClusters != nullptr; }
+    WindClusterInputs GetWindClusterInputs() const;
+    unsigned int GetWindClusterPositionsUAV() const { return m_windClusterPositions.GetUAVDescriptorIndex(); }
+    void BeginWindClusterWrites(ID3D12GraphicsCommandList* commandList);
+    void EndWindClusterWrites(ID3D12GraphicsCommandList* commandList);
+
     // Levels of detail: a coarser level is a Mesh of its own, owned by the full-detail one, with the same material slots.
     // Levels go from finer to coarser and their errors (the largest distance to the full-detail surface, in mesh units)
     // never decrease.
@@ -228,6 +302,7 @@ class Mesh
     // Mega Geometry: null or empty unless it is on and the mesh has clusters.
     void SetRayClusters(std::shared_ptr<const RayClusters> clusters) { m_rayClusters = std::move(clusters); }
     const RayClusters* GetRayClusters() const { return m_rayClusters.get(); }
+    const std::shared_ptr<const RayClusters>& GetRayClustersShared() const { return m_rayClusters; }
 
     unsigned int GetVertexBufferUAVDescriptorIndex() const;
     unsigned int GetIndexBufferUAVDescriptorIndex() const;
@@ -298,6 +373,20 @@ class Mesh
     Buffer m_vertexColors;
     Buffer m_triangleSlots;
     Buffer m_clusters;
+    // Foliage wind: the stream (meshes whose profile deforms), and a pose's positions a frame ago.
+    Buffer m_windStream;
+    Buffer m_windPrevious;
+    MeshWindParameters m_wind;
+    std::vector<float> m_threadWindSpans;
+    float m_windReach = 0.0f;
+    WindTrunk m_windTrunk;
+    const Mesh* m_windSource = nullptr;
+    // Foliage wind with Mega Geometry (InitializeWindClusters).
+    Buffer m_windClusterPositions;
+    std::shared_ptr<const RayClusters> m_windClusters;
+    std::shared_ptr<const void> m_windClusterKeep;
+    D3D12_GPU_VIRTUAL_ADDRESS m_windClusterCorners = 0;
+    bool m_windClustersReady = false;
     std::vector<MeshClusters::Range> m_clusterRanges;
     std::shared_ptr<const RayClusters> m_rayClusters;
     DisplacementSource m_displacementSource;

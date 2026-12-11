@@ -379,6 +379,7 @@ add_library(EngineCore OBJECT
     src/assets/ArchiveCookedMeshProvider.cpp
     src/assets/EngineAssetPak.cpp
     src/assets/CookedMesh.cpp
+    src/assets/MeshWind.cpp
     src/assets/DevelopmentCookedMeshProvider.cpp
     $<$<CONFIG:Debug>:src/assets/OfflineMeshCooker.cpp>
     src/Scene/FileSceneTextureStreaming.cpp
@@ -419,6 +420,10 @@ add_library(EngineCore OBJECT
     src/Renderer/MeshDisplacementAdjacency.cpp
     src/Renderer/Displacement/DisplacementMeshData.cpp
     src/Renderer/Displacement/DisplacementPass.cpp
+    src/Renderer/Wind/WindField.cpp
+    src/Renderer/Wind/WindAirSampler.cpp
+    src/Renderer/Wind/WindPass.cpp
+    src/Renderer/Wind/WindSway.cpp
     src/Renderer/RayTracing/RayClusters.cpp
     src/Renderer/GeometryCulling.cpp
     src/Renderer/Pipeline.cpp
@@ -684,6 +689,7 @@ add_library(EngineCore OBJECT
     src/Editor/PhysicsSimulationControls.cpp
     src/Editor/GamePlayControls.cpp
     src/Editor/ScriptControls.cpp
+    src/Editor/ScriptSourceWatcher.cpp
     src/Editor/AudioControls.cpp
     src/Editor/AcousticControls.cpp
     src/Editor/VoxelControls.cpp

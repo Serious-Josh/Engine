@@ -323,6 +323,11 @@ class RayTracingSceneResources
     // Makes the slot's instance trace `level` (null: level 0). False when it cannot yet (its BLAS is not built: recorded now
     // within a per-frame budget, usable from the next frame; or the slot has no instance), and nothing changed.
     bool SetInstanceLevel(std::size_t slot, const Mesh* level);
+    // Foliage wind: records the refit of a wind pose's BLAS (Mesh::IsWindPose: built with ALLOW_UPDATE, never compacted)
+    // from the pose's current vertices, after BeginLevels and the pose's writes. False when it has no built BLAS yet.
+    // Refits recorded without their own barrier (they overlap on the GPU); FinishRefits orders them all before their readers.
+    bool RefitLevel(const Mesh& pose);
+    void FinishRefits();
     // `leveledSlots`: every slot at a coarser level, ascending.
     bool RecordLevelRecords(DescriptorHeap& descriptorHeap, UploadBuffer& uploadBuffer,
         const std::vector<std::uint32_t>& leveledSlots);
@@ -635,6 +640,8 @@ class RayTracingSceneResources
             // M6: a donated result's opacity micromap array, and the builder (its scratch) of a result built this frame.
             std::shared_ptr<const BLASMemoryAllocation> micromapArray;
             std::shared_ptr<BottomLevelAccelerationStructure> builder;
+            // Foliage wind: a wind pose's micromap index buffer (its builds and refits read it).
+            Microsoft::WRL::ComPtr<ID3D12Resource> micromapIndices;
             bool stamped = false;
             std::uint64_t submissionLifetime = 0;
             std::uint64_t fence = 0;
@@ -670,7 +677,31 @@ class RayTracingSceneResources
         std::uint64_t lastUsedFrame = 0;
         // The micromap array of a donated result (MicromapDonation), kept alive with it.
         std::shared_ptr<const BLASMemoryAllocation> micromapArray;
+        // Foliage wind: a wind pose's BLAS links its source's micromaps (micromapArray, and this index buffer). Built without
+        // them first; `upgrade` is the build with them (UpgradePoseMicromaps), swapped in once its recording was submitted.
+        Microsoft::WRL::ComPtr<ID3D12Resource> micromapIndices;
+        std::unique_ptr<BottomLevelAccelerationStructure> upgrade;
+        std::uint64_t upgradeGeneration = 0;
+        std::shared_ptr<const BLASMemoryAllocation> upgradeArray;
+        Microsoft::WRL::ComPtr<ID3D12Resource> upgradeIndices;
     };
+    // Foliage wind: the wind poses whose BLAS should link their source's micromaps (found by the opacity pass).
+    struct PoseMicromapRequest
+    {
+        const Mesh* pose = nullptr;
+        RayTracingOpacityMicromapAttachment attachment;
+        std::shared_ptr<const BLASMemoryAllocation> array;
+        Microsoft::WRL::ComPtr<ID3D12Resource> indices;
+    };
+    std::vector<PoseMicromapRequest> m_poseMicromapRequests;
+    void UpgradePoseMicromaps(ID3D12GraphicsCommandList4* commandList);
+
+    public:
+    // Foliage wind with Mega Geometry: records the cluster pose builds queued by this frame's level builds and refits
+    // (BottomLevelAccelerationStructure::RecordClusterPoses). True when something was recorded.
+    bool FlushClusterPoses();
+
+    private:
     static constexpr std::size_t LevelTrianglesPerFrame = 1'000'000;
     static constexpr std::uint64_t UnusedLevelFrames = 600;
     std::unordered_map<std::uint64_t, LevelBLAS> m_levelBLAS;

@@ -6,6 +6,7 @@
 #include "Renderer/Vertex.h"
 #include "Math/Vector3.h"
 #include "assets/MeshMetadata.h"
+#include "assets/MeshWind.h"
 
 #include <cstdint>
 #include <memory>
@@ -33,6 +34,8 @@ struct ImportedMeshLevel
     std::vector<std::uint32_t> vertexColors;
     // Like ImportedMesh::levelMorph.
     std::vector<MeshLevelMorph> levelMorph;
+    // Like ImportedMesh::windStream.
+    std::vector<std::uint32_t> windStream;
     std::vector<MeshSubmesh> submeshes;
 
     Vector3 boundsMin{};
@@ -62,6 +65,13 @@ struct ImportedMesh
 
     // Foliage: one per vertex, or empty for a level that turns into the next one at once.
     std::vector<MeshLevelMorph> levelMorph;
+
+    // Foliage wind: the mesh's wind (its import options), and one RGBA8 value per vertex describing how it bends (MeshWind.h),
+    // or empty for a mesh that does not deform in the wind.
+    MeshWindParameters wind;
+    std::vector<std::uint32_t> windStream;
+    // A Thread profile mesh: its spans' GPU records (Threads::PackWindSpan, 16 floats each), which the stream indexes.
+    std::vector<float> threadWindSpans;
 
     MeshMetadata metadata;
 

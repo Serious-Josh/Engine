@@ -36,6 +36,10 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.displacement = configuration.displacement;
     options.displacementEdgePixels = configuration.displacementEdgePixels;
     options.displacementRayBudgetMegabytes = configuration.displacementRayBudgetMegabytes;
+    options.windOrganic = configuration.windOrganic;
+    options.windInorganic = configuration.windInorganic;
+    options.windPromotedPlants = configuration.windPromotedPlants;
+    options.windPromotionThousands = configuration.windPromotionThousands;
     options.meshLevels = configuration.meshLevels;
     options.meshLevelColors = configuration.meshLevelColors;
     options.triangleDensity = configuration.triangleDensity;

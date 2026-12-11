@@ -369,9 +369,9 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
         const char* name;
         void (Editor::*draw)(const DebugUI&, bool);
     };
-    static constexpr std::array<Category, 4> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
-        {"Audio", &Editor::DrawAudioSettingsCategory}, {"Textures", &Editor::DrawTextureSettingsCategory},
-        {"Meshes", &Editor::DrawMeshSettingsCategory}}};
+    static constexpr std::array<Category, 5> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
+        {"Features", &Editor::DrawFeatureSettingsCategory}, {"Audio", &Editor::DrawAudioSettingsCategory},
+        {"Textures", &Editor::DrawTextureSettingsCategory}, {"Meshes", &Editor::DrawMeshSettingsCategory}}};
     const std::size_t categoryIndex = (std::min)(m_projectSettingsCategory, categories.size() - 1);
     const bool audioCategory = categories[categoryIndex].draw == &Editor::DrawAudioSettingsCategory;
     // M-13 / mesh loading P3: Textures and Meshes have no saved settings yet, so they have nothing to revert.
@@ -664,6 +664,15 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     Tooltip("GPU memory for the displaced meshes that rays trace (shadows, reflections, path tracing). Over it, meshes\n"
         "built from then on get coarser.");
 
+    // Foliage wind promotion.
+    ImGui::SeparatorText("Foliage Wind");
+    DraftSliderUInt("Promoted plants", draft.wind.promotedPlants, 0, WindRenderingSettings::MaximumPromotedPlants);
+    Tooltip("The plants nearest the camera (those whose wind moves the most pixels) bend with their own wind, each in its\n"
+        "own way; the others share a few poses per mesh. 0 shares poses everywhere.");
+    DraftSliderUInt("Promotion triangles (thousands)", draft.wind.promotionThousands, 0,
+        WindRenderingSettings::MaximumPromotionThousands);
+    Tooltip("The most triangles the promoted plants' own poses may have a frame (they are bent and refit every frame).");
+
     // FG.3: DLSS Frame Generation (2x), in every lighting mode, Editor viewport only for now.
     ImGui::SeparatorText("DLSS Frame Generation");
     ImGui::Checkbox("Frame Generation (2x)", &draft.frameGeneration.enabled);
@@ -821,6 +830,30 @@ void Editor::DrawTextureSettingsCategory(const DebugUI&, bool editable)
     {
         ImGui::TextWrapped("%s", m_textureCacheStatus.c_str());
     }
+}
+
+// Features: engine features a project turns on or off as a whole. Saved with the rendering settings (ProjectSettings.json,
+// packaged by Build Game) and applied when saved.
+void Editor::DrawFeatureSettingsCategory(const DebugUI&, bool editable)
+{
+    RenderingSettings& draft = m_projectSettingsDraft->rendering;
+
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game.");
+    ImGui::PopTextWrapPos();
+    ImGui::BeginDisabled(!editable);
+
+    ImGui::SeparatorText("Wind");
+    const char* windMovements[] = {"None", "Inorganic", "Organic", "All"};
+    DraftCombo("Wind movement", draft.wind.movement, windMovements);
+    Tooltip("Which objects the wind moves:\n"
+        "  Organic: foliage only (trees, bushes, grass, with their trunks and branches).\n"
+        "  Inorganic: everything else (cloth such as awnings, hanging objects, Threads).\n"
+        "  All: both.\n"
+        "  None: nothing; the wind costs nothing and every mesh is drawn at rest.\n"
+        "Which kind a mesh is comes from its wind profile in the Mesh Import dialog.");
+
+    ImGui::EndDisabled();
 }
 
 void Editor::DrawMeshSettingsCategory(const DebugUI&, bool editable)

@@ -114,6 +114,22 @@ public:
     bool WantsCursorLock() const noexcept { return m_running && m_cursorLockRequested; }
     // First runtime script error (constructor excluded) of the current session; empty if none.
     const std::string& GetScriptFault() const noexcept { return m_scriptFault; }
+
+    // Hot reload (Editor Play, between frames). Rebuilds every module of the session whose source closure contains one of
+    // `changedSections` (Content/Scripts/... names; every module when empty) from the current sources, moves its running
+    // instances to the new code with their members (Scripting::ScriptHost::ReloadModule), resumes instances that faulted in
+    // OnUpdate and runs OnReload on each moved, started instance. A script that fails to compile, or whose running class
+    // is gone, keeps its old code. Never called during script dispatch.
+    struct ScriptReloadOutcome
+    {
+        std::size_t reloaded = 0;
+        std::size_t instances = 0;
+        // One line per reloaded script and per member reset; one per script that kept its old code or OnReload fault.
+        // All already logged.
+        std::vector<std::string> messages;
+        std::vector<std::string> failures;
+    };
+    ScriptReloadOutcome ReloadScripts(FileSceneRuntime& runtime, const std::vector<std::string>& changedSections);
     std::size_t GetScriptInstanceCount() const noexcept { return m_scriptInstances.size(); }
     // Diagnostics (Play determinism dumps): the script instances in their start order, as "slot label started".
     std::vector<std::string> DescribeScriptInstances() const

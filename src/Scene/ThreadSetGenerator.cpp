@@ -1150,6 +1150,26 @@ std::vector<ThreadGeometryInput> BuildTubeInputs(std::span<const GeneratedThread
         input.capStart = thread.freeStart;
         input.capEnd = thread.freeEnd;
 
+        // Foliage wind: the thread swings between the points that hold it (Settle's pins); rigid threads and support fittings
+        // never move.
+        const bool still = thread.rigid || thread.kind == GeneratedKind::Support;
+        input.windAmount = still ? 0.0f : 1.0f;
+
+        if(!still && thread.pinned.size() == input.path.size())
+        {
+            float along = 0.0f;
+
+            for(std::size_t point = 0; point < input.path.size(); ++point)
+            {
+                along += point > 0 ? (input.path[point] - input.path[point - 1]).Length() : 0.0f;
+
+                if(thread.pinned[point] != 0)
+                {
+                    input.holds.push_back(along);
+                }
+            }
+        }
+
         const auto [slot, added] = slots.emplace(thread.material, static_cast<std::uint32_t>(materials.size()));
 
         if(added)

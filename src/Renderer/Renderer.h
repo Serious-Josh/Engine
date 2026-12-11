@@ -9,6 +9,10 @@
 #include "Renderer/Passes/ForwardTransparencyPass.h"
 #include "Renderer/VoxelResidencyResources.h"
 #include "Renderer/AirField.h"
+#include "Renderer/Wind/WindField.h"
+#include "Renderer/Wind/WindAirSampler.h"
+#include "Renderer/Wind/WindPass.h"
+#include "Renderer/Wind/WindSway.h"
 #include "Renderer/Passes/PsrInPlaceReplacePass.h"
 #include "Renderer/PsrPipelinePreparation.h"
 #include "Debug/CpuFrameTiming.h"
@@ -143,6 +147,8 @@ struct RendererOptions
     const EditorVoxelOverlay::Request* editorVoxelOverlay = nullptr;
     // AIR.1: the camera-centred air field; absent or disabled means no air work (the air binding is then invalid).
     std::optional<AirFrameRequest> air;
+    // Foliage wind (build/wind/RC_Brief.md): the frame's wind; absent (ENGINE_WIND=0) means no wind work and nothing sways.
+    std::optional<WindFrameRequest> wind;
     // AIR.4A: the Editor's velocity vectors, drawn in Editor and Play frames (never in a packaged runtime).
     std::optional<AirVisualizationRequest> airVisualization;
     // AIR.4F F4.5.1b.1: the Editor's temperature points, drawn like the vectors (before them).
@@ -245,6 +251,14 @@ struct RendererOptions
     bool displacement = true;
     float displacementEdgePixels = 4.0f;
     std::uint32_t displacementRayBudgetMegabytes = 256;
+    // Which objects the wind moves (Project Settings, Features): foliage (organic), everything else (inorganic). Neither: no
+    // wind work at all, as without a wind request.
+    bool windOrganic = true;
+    bool windInorganic = true;
+    // Foliage wind promotion (WindPass::SetPromotionLimits): at most this many plants, and this many thousand triangles of
+    // their poses a frame, get poses of their own.
+    std::uint32_t windPromotedPlants = 256;
+    std::uint32_t windPromotionThousands = 2000;
     // Debug panel "Conifer needles" (never saved): the same on top, for the heaviest foliage only.
     float heavyFoliageLevelBias = 0.0f;
     // Debug panel "Triangle size" (never saved): foliage also gets simpler once its triangles average under a pixel.
@@ -427,6 +441,9 @@ class Renderer
     // ECS phase 9 (9h-3): `view` is the scene's camera, viewport exposure, demo sun and lighting settings (were read from
     // Scene); borrowed for this call.
     [[nodiscard]] FrameRenderResult Render(const Scene& scene, const SceneViewSettings& view, const RendererOptions& options);
+    // Foliage wind: sways the scene's wind objects for the frame Render draws next with the same options (options.wind; none
+    // takes every sway away). Call right before Render.
+    void UpdateWind(Scene& scene, const RendererOptions& options);
     // Project Browser only: no scene, previews, asset uploads or compute recording.
     [[nodiscard]] bool RenderUIOnly();
     void Shutdown();
@@ -1957,8 +1974,22 @@ private:
         std::uint32_t level = 0;
         // How far the level has turned into the next coarser one (0 to 1).
         float blend = 0.0f;
+        // Foliage wind: the wind pose drawn and traced in place of the level, or null.
+        Mesh* pose = nullptr;
     };
     std::vector<SlotMeshLevel> m_slotMeshLevels;
+    // Foliage wind (build/wind/RC_Brief.md): the sway of whole plants (CPU), the shared poses (GPU), this frame's wind and
+    // whether a pose BLAS was refit (the TLAS then updates, so its instance bounds follow).
+    WindSway m_windSway;
+    WindPass m_windPass;
+    WindAirSampler m_windAirSampler;
+    std::optional<WindFrameRequest> m_windRequest;
+    bool m_windRefit = false;
+    const std::vector<Mesh*>* m_windMoved = nullptr;
+    // Selects and moves the wind poses within SelectMeshLevels (MeshLevelSelection.cpp).
+    void RecordWindPoses();
+    void ChooseWindPose(std::size_t slot, const Mesh& drawn, float pixelsPerUnit);
+    void RefitWindPoses();
     // A cache of what the slots present, so the const readers fill it too.
     mutable SlotTransformCache m_slotTransforms;
     std::vector<std::uint32_t> m_leveledSlots;
@@ -2237,6 +2268,11 @@ private:
     // The same with mesh shaders (TriangleMesh.hlsl), variant 0 included. An uninitialized one: vertex shader draws.
     Pipeline m_geometryMeshPipelines[GeometryVariantCount];
     void InitializeGeometryMeshPipelines();
+    // Foliage wind: the same for wind poses (TriangleWind.hlsl: motion vectors from the pose's previous positions), variant 0
+    // included, created on first use. An uninitialized one: the draw uses the ordinary pipeline.
+    Pipeline m_geometryWindPipelines[GeometryVariantCount];
+    bool m_geometryWindPipelinesTried[GeometryVariantCount] = {};
+    Pipeline* SelectGeometryWindPipeline(unsigned int variant);
     // Editor view modes (ViewModes.cpp): the G-buffer draws kept for the redraw (RecordGeometryDraws fills it on frames that
     // use a view mode other than Lit), the redraw's pipelines ([mode][geometry variant]; modes as DisplacementPass numbers
     // them: depth prepass, Unlit, Wireframe, Shaded Wireframe) and its output-extent depth (created on first use, released

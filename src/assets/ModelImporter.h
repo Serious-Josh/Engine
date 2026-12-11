@@ -17,7 +17,9 @@ class ModelImporter
     // 6: triangles and vertices reordered for the vertex cache (meshoptimizer).
     // 7: authored levels of detail become ImportedMesh::coarserLevels instead of stacking on level 0.
     // 11: triangles ordered by cluster (OrderForMeshClusters).
-    static constexpr std::uint32_t kImportRevision = 11;
+    // 12: foliage wind stream (MeshWind).
+    // 13: foliage wind kinds and strengths; Auto wind picks detected foliage (MeshWind::Resolve).
+    static constexpr std::uint32_t kImportRevision = 13;
 
     // Which parser reads .fbx sources. Default is ufbx unless ENGINE_FBX_IMPORTER=assimp; every other format always uses
     // Assimp. Assimp stays selectable for .fbx as the reference of the ufbx parity check.

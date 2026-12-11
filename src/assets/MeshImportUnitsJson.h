@@ -3,6 +3,7 @@
 #include "assets/MeshImportUnits.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <utility>
 
 inline nlohmann::json SerializeMeshImportUnits(const MeshImportUnits& units)
 {
@@ -39,6 +40,47 @@ inline nlohmann::json SerializeMeshImportUnits(const MeshImportUnits& units)
     if(units.levelBias != 0.0f)
     {
         result["levelBias"] = units.levelBias;
+    }
+
+    // Foliage wind: only a mesh whose profile is not Auto (the default) stores its wind, and only its non-default options. Off
+    // is profile None.
+    if(units.wind.profile != MeshWindProfile::Auto)
+    {
+        static constexpr const char* Profiles[] = {"Off", "Foliage", "ClothRipple", "Hanging"};
+        static constexpr const char* Kinds[] = {"Custom", "Tree", "Conifer", "Bush", "Grass"};
+        static constexpr const char* Anchors[] = {"Top", "Back", "Front", "Left", "Right"};
+        nlohmann::json wind{{"profile", Profiles[static_cast<int>(units.wind.profile)]}};
+
+        if(units.wind.anchor != MeshWindAnchor::Top)
+        {
+            wind["anchor"] = Anchors[static_cast<int>(units.wind.anchor)];
+        }
+
+        if(units.wind.stiffness != 1.0f)
+        {
+            wind["stiffness"] = units.wind.stiffness;
+        }
+
+        if(units.wind.fromVertexColors)
+        {
+            wind["fromVertexColors"] = true;
+        }
+
+        if(units.wind.kind != MeshWindKind::Tree)
+        {
+            wind["kind"] = Kinds[static_cast<int>(units.wind.kind)];
+        }
+
+        for(const auto& [name, strength] : {std::pair{"bend", units.wind.bend}, std::pair{"branches", units.wind.branches},
+            std::pair{"flutter", units.wind.flutter}})
+        {
+            if(strength != 1.0f)
+            {
+                wind[name] = strength;
+            }
+        }
+
+        result["wind"] = wind;
     }
 
     return result;
@@ -123,6 +165,100 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
         }
 
         units.levelBias = value.at("levelBias").get<float>();
+        ++expectedFields;
+    }
+
+    if(value.contains("wind"))
+    {
+        const auto& wind = value.at("wind");
+
+        if(!wind.is_object() || !wind.contains("profile") || !wind.at("profile").is_string())
+        {
+            throw std::runtime_error("Mesh wind requires a profile.");
+        }
+
+        const auto profile = wind.at("profile").get<std::string>();
+        units.wind.profile = profile == "Foliage" ? MeshWindProfile::Foliage : profile == "ClothRipple" ?
+            MeshWindProfile::ClothRipple : profile == "Hanging" ? MeshWindProfile::Hanging : profile == "Off" ?
+            MeshWindProfile::None : profile == "Auto" ? MeshWindProfile::Auto : MeshWindProfile::Thread;
+
+        if(units.wind.profile == MeshWindProfile::Thread)
+        {
+            throw std::runtime_error("Unsupported mesh wind profile.");
+        }
+
+        std::size_t windFields = 1;
+
+        if(wind.contains("anchor"))
+        {
+            const auto& anchor = wind.at("anchor");
+            units.wind.anchor = anchor == "Back" ? MeshWindAnchor::Back : anchor == "Front" ? MeshWindAnchor::Front :
+                anchor == "Left" ? MeshWindAnchor::Left : anchor == "Right" ? MeshWindAnchor::Right : MeshWindAnchor::Top;
+
+            if(units.wind.anchor == MeshWindAnchor::Top)
+            {
+                throw std::runtime_error("Unsupported mesh wind anchor.");
+            }
+
+            ++windFields;
+        }
+
+        if(wind.contains("stiffness"))
+        {
+            if(!wind.at("stiffness").is_number())
+            {
+                throw std::runtime_error("Unsupported mesh wind stiffness.");
+            }
+
+            units.wind.stiffness = wind.at("stiffness").get<float>();
+            ++windFields;
+        }
+
+        if(wind.contains("fromVertexColors"))
+        {
+            if(wind.at("fromVertexColors") != true)
+            {
+                throw std::runtime_error("Unsupported mesh wind colour option.");
+            }
+
+            units.wind.fromVertexColors = true;
+            ++windFields;
+        }
+
+        if(wind.contains("kind"))
+        {
+            const auto& kind = wind.at("kind");
+            units.wind.kind = kind == "Custom" ? MeshWindKind::Custom : kind == "Conifer" ? MeshWindKind::Conifer :
+                kind == "Bush" ? MeshWindKind::Bush : kind == "Grass" ? MeshWindKind::Grass : MeshWindKind::Tree;
+
+            if(units.wind.kind == MeshWindKind::Tree)
+            {
+                throw std::runtime_error("Unsupported mesh wind kind.");
+            }
+
+            ++windFields;
+        }
+
+        for(const auto& [name, strength] : {std::pair{"bend", &units.wind.bend}, std::pair{"branches", &units.wind.branches},
+            std::pair{"flutter", &units.wind.flutter}})
+        {
+            if(wind.contains(name))
+            {
+                if(!wind.at(name).is_number())
+                {
+                    throw std::runtime_error("Unsupported mesh wind strength.");
+                }
+
+                *strength = MeshWind::SnapStrength(wind.at(name).get<float>());
+                ++windFields;
+            }
+        }
+
+        if(wind.size() != windFields)
+        {
+            throw std::runtime_error("Mesh wind contains unknown fields.");
+        }
+
         ++expectedFields;
     }
 

@@ -26,6 +26,7 @@
 #include "Debug/MeshLoadTiming.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cctype>
 #include <cstring>
@@ -45,6 +46,82 @@ bool FileSceneAssetCatalog::IsGeneratedMeshReference(std::string_view reference)
 
     return std::all_of(reference.begin() + prefix.size(), reference.end(),
         [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+namespace
+{
+    // Foliage wind: the trunk at the bottom of a mesh's full-detail geometry. Its lowest vertices (the bottom 3 percent of its
+    // height) around their median centre: the radius most of them lie within. A bottom wider than a trunk could be (6 percent of
+    // the height: leaves or blades to the ground, a card) is none.
+    Mesh::WindTrunk EstimateWindTrunk(const ImportedMesh& geometry)
+    {
+        Mesh::WindTrunk trunk;
+        const float bottom = geometry.boundsMin.y;
+        const float height = geometry.boundsMax.y - geometry.boundsMin.y;
+        trunk.bottom = bottom;
+        trunk.height = height;
+
+        if(!(height > 0.0f) || geometry.vertices.empty())
+        {
+            return trunk;
+        }
+
+        const float band = bottom + 0.03f * height;
+        std::vector<float> xs;
+        std::vector<float> zs;
+
+        for(const Vertex& vertex : geometry.vertices)
+        {
+            if(vertex.position[1] <= band)
+            {
+                xs.push_back(vertex.position[0]);
+                zs.push_back(vertex.position[2]);
+            }
+        }
+
+        if(xs.size() < 6)
+        {
+            return trunk;
+        }
+
+        const auto median = [](std::vector<float> values)
+        {
+            const auto middle = values.begin() + static_cast<std::ptrdiff_t>(values.size() / 2);
+            std::nth_element(values.begin(), middle, values.end());
+            return *middle;
+        };
+
+        const float centreX = median(xs);
+        const float centreZ = median(zs);
+        std::vector<float> distances(xs.size());
+
+        for(std::size_t index = 0; index < xs.size(); ++index)
+        {
+            distances[index] = std::sqrt((xs[index] - centreX) * (xs[index] - centreX) +
+                (zs[index] - centreZ) * (zs[index] - centreZ));
+        }
+
+        const auto within = distances.begin() + static_cast<std::ptrdiff_t>(distances.size() * 8 / 10);
+        std::nth_element(distances.begin(), within, distances.end());
+        const float radius = *within;
+        trunk.radius = radius > 0.0f && radius <= 0.06f * height ? radius : 0.0f;
+        return trunk;
+    }
+
+    // Foliage wind: a mesh's (or level's) wind and stream, and a Thread Set cell's spans. Every level of a mesh reaches as far as
+    // the full-detail one, and has its trunk.
+    bool InitializeMeshWind(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const ImportedMesh& geometry, const std::vector<std::uint32_t>& stream, Mesh& mesh)
+    {
+        const float size = (std::max)({geometry.boundsMax.x - geometry.boundsMin.x, geometry.boundsMax.y - geometry.boundsMin.y,
+            geometry.boundsMax.z - geometry.boundsMin.z});
+        const float reach = geometry.wind.profile == MeshWindProfile::Thread ? MeshWind::ThreadReach(geometry.threadWindSpans) :
+            MeshWind::Reach(geometry.wind, size);
+        mesh.SetWind(geometry.wind, reach);
+        mesh.SetWindTrunk(EstimateWindTrunk(geometry));
+        mesh.SetThreadWindSpans(geometry.wind.profile == MeshWindProfile::Thread ? geometry.threadWindSpans : std::vector<float>{});
+        return stream.empty() || mesh.InitializeWindStream(device, uploader, descriptorHeap, stream.data(), stream.size());
+    }
 }
 
 std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(ImportedMesh geometry, std::string* error,
@@ -164,6 +241,14 @@ std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(Imported
     {
         Log::Warning("A generated mesh has no minimum-width buffer (" + std::to_string(widening.size()) + " values for " +
             std::to_string(geometry.vertices.size()) + " vertices).");
+    }
+
+    // Foliage wind: a Thread Set cell whose threads move in the wind. Without it the cell still draws, still.
+    if(geometry.wind.profile == MeshWindProfile::Thread && !InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry,
+           geometry.windStream, generated->mesh))
+    {
+        generated->mesh.SetWind({}, 0.0f);
+        Log::Warning("A Thread Set cell's wind could not be uploaded; it stands still.");
     }
 
     generated->geometry = std::move(geometry);
@@ -1962,7 +2047,8 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
             (source.vertexColors.empty() || level->InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
                 source.vertexColors.data(), source.vertexColors.size())) &&
             (source.levelMorph.empty() || level->InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
-                source.levelMorph.data(), source.levelMorph.size() * sizeof(MeshLevelMorph)));
+                source.levelMorph.data(), source.levelMorph.size() * sizeof(MeshLevelMorph))) &&
+            InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, source.windStream, *level);
 
         if(!created)
         {
@@ -2024,13 +2110,13 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
         // states are created exactly as by the synchronous upload.
         size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
             geometry.vertexColors.size() * sizeof(std::uint32_t) + geometry.levelMorph.size() * sizeof(MeshLevelMorph) +
-            (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
+            geometry.windStream.size() * sizeof(std::uint32_t) + (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
 
         for(const ImportedMeshLevel& level : geometry.coarserLevels)
         {
             bytes += level.vertices.size() * m_vertexLayout.GetStride() + level.indices.size() * sizeof(unsigned int) +
                 level.vertexColors.size() * sizeof(std::uint32_t) + level.levelMorph.size() * sizeof(MeshLevelMorph) +
-                (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
+                level.windStream.size() * sizeof(std::uint32_t) + (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
         }
 
         const auto initialize = [&]()
@@ -2040,6 +2126,7 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
                     geometry.indices.data(), geometry.indices.size(), silhouetteEdges) &&
                 (geometry.vertexColors.empty() || asset->mesh.InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
                     geometry.vertexColors.data(), geometry.vertexColors.size())) &&
+                InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, geometry.windStream, asset->mesh) &&
                 CreateMeshLevels(geometry, asset->mesh);
         };
 

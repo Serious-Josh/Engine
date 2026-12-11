@@ -203,6 +203,14 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.displacement = settings.displacement.quality != ProjectDisplacementQuality::Off;
     configuration.displacementEdgePixels = DisplacementRenderingSettings::EdgePixels(settings.displacement.quality);
     configuration.displacementRayBudgetMegabytes = settings.displacement.rayTracingBudgetMegabytes;
+    // Foliage wind: which objects it moves (Features), and how many of the nearest plants get poses of their own, within a
+    // triangle budget.
+    configuration.windOrganic = settings.wind.movement == ProjectWindMovement::Organic ||
+        settings.wind.movement == ProjectWindMovement::All;
+    configuration.windInorganic = settings.wind.movement == ProjectWindMovement::Inorganic ||
+        settings.wind.movement == ProjectWindMovement::All;
+    configuration.windPromotedPlants = settings.wind.promotedPlants;
+    configuration.windPromotionThousands = settings.wind.promotionThousands;
     configuration.meshLevels = diagnostics.meshLevels;
     configuration.meshLevelColors = diagnostics.meshLevelColors;
     configuration.triangleDensity = diagnostics.triangleDensity;

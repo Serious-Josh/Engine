@@ -105,7 +105,8 @@ unsigned int Renderer::ViewModeGeometryVariant(const Pipeline* pipeline) const
 {
     for(unsigned int variant = 0; variant < GeometryVariantCount; ++variant)
     {
-        if(pipeline == &m_geometryVariantPipelines[variant] || pipeline == &m_geometryMeshPipelines[variant])
+        if(pipeline == &m_geometryVariantPipelines[variant] || pipeline == &m_geometryMeshPipelines[variant] ||
+            pipeline == &m_geometryWindPipelines[variant])
         {
             return variant;
         }

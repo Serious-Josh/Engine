@@ -137,6 +137,7 @@ bool Editor::CommitObjectScript(IDemoScene& scene, const SceneObjectMetadata& se
 void Editor::RefreshScriptClasses(const std::string& reference, const ProjectPaths& paths,
     const ProjectAssetRegistry& registry)
 {
+    m_scriptClassesStale = false;
     ScriptClassList list;
     list.reference = reference;
     const auto id = AssetID::ParseReference(reference);
@@ -301,6 +302,12 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
         {
             RefreshScriptClasses(object.script->scriptReference, paths, registry);
         }
+    }
+
+    // Hot reload: a saved change to the scripts revalidates the inspected script's class list.
+    if(object.script && m_scriptClassesStale)
+    {
+        RefreshScriptClasses(object.script->scriptReference, paths, registry);
     }
 
     if(!object.script)

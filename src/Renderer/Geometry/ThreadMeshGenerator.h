@@ -32,7 +32,39 @@ struct ThreadGeometryInput
     // Flat caps at the ends (free ends; anchored ends usually sit inside what they attach to).
     bool capStart = false;
     bool capEnd = false;
+    // Foliage wind (Threads sway, W9): metres along `path` where something holds the thread (anchors, supports, ties), in
+    // order. Each pair bounds a span; a free end makes one more span from the last hold to the tip (or from the tip to the
+    // first hold). Empty: the thread never moves in the wind.
+    std::vector<float> holds;
+    // How much the thread moves: 0 still (rigid), 1 a loose cable. A taut span moves less by its own small sag.
+    float windAmount = 0.0f;
 };
+
+// Foliage wind (Threads sway, W9): one span of one thread, whole (not cut at cells), so every cell piece of it moves alike
+// and the cut rings stay joined. The renderer drives its modes from the wind along it (WindDeform.hlsl).
+struct WindSpan
+{
+    Vector3 start;
+    Vector3 end;
+    // Unit, across the chord in the span's sag plane (down the sag; for a taut span, as down as the chord allows), and the
+    // sag in metres.
+    Vector3 hang;
+    float sag = 0.0f;
+    // 0 still .. 1 a loose span (WindAmount and the sag).
+    float amount = 0.0f;
+    // A per-span phase in radians (so neighbouring spans do not swing together).
+    float phase = 0.0f;
+    // A free end: the start (tip at s = 0) or the end (tip at s = 1) is not held.
+    bool freeStart = false;
+    bool freeEnd = false;
+    // Bundle winding: in a bundle (spans that leave and reach the same places together), how far this strand's middle lies
+    // from the bundle's centre line (across it); zero outside a bundle. The strands wind about that centre line.
+    Vector3 bundleOffset{0.0f, 0.0f, 0.0f};
+};
+
+// The GPU record of a WindSpan (WindDeform.hlsl's ThreadSpan), 16 floats.
+inline constexpr std::size_t WindSpanFloats = 16;
+void PackWindSpan(const WindSpan& span, float* record) noexcept;
 
 struct TubeStatistics
 {
@@ -78,6 +110,10 @@ struct CellMesh
     // line to the vertex (zero at a cap's centre) and the tube's radius. The vertex shader pushes a vertex out along it so a
     // distant thread never draws thinner than about a pixel; ray tracing keeps the true radius.
     std::vector<float> widening;
+    // Foliage wind: per vertex, the span it belongs to (index into `windSpans`, high 16 bits) and how far along that span
+    // it is (s from 0 to 1 in the low 16 bits). Empty when no thread of the cell moves in the wind.
+    std::vector<std::uint32_t> windStream;
+    std::vector<WindSpan> windSpans;
 };
 
 // Cuts each thread's tube at the cell boundaries and builds one merged mesh per cell from the pieces that lie in it, so a

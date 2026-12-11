@@ -1,5 +1,7 @@
 #pragma once
 
+#include "assets/MeshWind.h"
+
 #include <cmath>
 #include <compare>
 #include <cstdint>
@@ -48,13 +50,16 @@ struct MeshImportUnits
     MeshLevelMode levels = MeshLevelMode::Auto;
     // Each step up draws every level of this mesh at half the distance; each step down at twice.
     float levelBias = 0.0f;
+    // Foliage wind: how the mesh moves in the wind (the import analyses its bend data for this profile). Auto by default: the
+    // import gives detected foliage the wind its kind suggests (MeshWind::Resolve).
+    MeshWindParameters wind{MeshWindProfile::Auto};
 
     static constexpr float MaximumLevelBias = 4.0f;
 
     bool IsValid() const noexcept
     {
         if(vertexColors > MeshVertexColorImport::Ignore || vertexColorSpace > MeshVertexColorSpace::Linear ||
-            levels > MeshLevelMode::Off || !(std::abs(levelBias) <= MaximumLevelBias))
+            levels > MeshLevelMode::Off || !(std::abs(levelBias) <= MaximumLevelBias) || !wind.IsValid() || wind.profile == MeshWindProfile::Thread)
         {
             return false;
         }

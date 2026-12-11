@@ -68,6 +68,9 @@ struct ObjectConstants
     std::uint32_t vertexBufferIndex = 0xFFFFFFFFu;
     std::uint32_t firstCluster = 0;
     std::uint32_t clusterCount = 0;
+    // Foliage wind (TriangleWind.hlsl): a wind pose's positions a frame ago (Mesh::GetWindPreviousDescriptorIndex), or
+    // UINT_MAX.
+    std::uint32_t windPreviousIndex = 0xFFFFFFFFu;
 };
 
 struct ReconstructionConstants
@@ -626,7 +629,7 @@ constexpr unsigned int RayTracingDisplacedHeights = 1u;
 static_assert(sizeof(MaterialConstants) == 32);
 static_assert(sizeof(Matrix4) == 64);
 static_assert(sizeof(CameraConstants) == 432);
-static_assert(sizeof(ObjectConstants) == 224);
+static_assert(sizeof(ObjectConstants) == 228);
 static_assert(sizeof(ReconstructionConstants) == 96);
 static_assert(offsetof(ReconstructionConstants, inverseViewProjection) == 0);
 static_assert(offsetof(ReconstructionConstants, cameraPosition) == 64);

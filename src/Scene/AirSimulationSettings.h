@@ -36,6 +36,21 @@ struct AirSimulationSettings
     int maximumStepsPerFrame = 2;
     // m/s; each component within +/- MaximumAmbientSpeed.
     Vector3 ambientVelocity{0.0f, 0.0f, 0.0f};
+    // Foliage wind (W2): gusts on top of the ambient wind, for plants, cloth and Threads only (the AIR solver never reads them). A
+    // tiling noise pattern of cells about gustSize metres across drifts along the wind at its speed; where it passes, the wind is up
+    // to gustStrength times faster. Part of the wind group (a Local Level's wind override carries them with ambientVelocity).
+    static constexpr float DefaultGustStrength = 0.5f;
+    static constexpr float DefaultGustSize = 40.0f;
+    static constexpr float MaximumGustStrength = 2.0f;
+    static constexpr float MinimumGustSize = 1.0f;
+    static constexpr float MaximumGustSize = 1000.0f;
+    float gustStrength = DefaultGustStrength;
+    float gustSize = DefaultGustSize;
+    // Foliage wind: below a forest's canopy the wind is weaker (Cionco's exponential canopy profile, WindSway). 0 no shelter, 1 the
+    // standard dense-forest attenuation, up to 2 stronger. Part of the wind group with the gusts.
+    static constexpr float DefaultCanopyShelter = 1.0f;
+    static constexpr float MaximumCanopyShelter = 2.0f;
+    float canopyShelter = DefaultCanopyShelter;
     // 1/s: air relaxes to the ambient wind by exp(-rate * t).
     float dampingRate = DefaultDampingRate;
     float maximumMotorSpeed = 40.0f;
@@ -52,7 +67,8 @@ struct AirSimulationSettings
             movingSolids == other.movingSolids &&
             buoyancyGravity == other.buoyancyGravity && maximumStepsPerFrame == other.maximumStepsPerFrame &&
             ambientVelocity.x == other.ambientVelocity.x && ambientVelocity.y == other.ambientVelocity.y &&
-            ambientVelocity.z == other.ambientVelocity.z && dampingRate == other.dampingRate &&
+            ambientVelocity.z == other.ambientVelocity.z && gustStrength == other.gustStrength && gustSize == other.gustSize &&
+            canopyShelter == other.canopyShelter && dampingRate == other.dampingRate &&
             maximumMotorSpeed == other.maximumMotorSpeed && mistDissipationRate == other.mistDissipationRate;
     }
 };
@@ -85,6 +101,21 @@ inline bool ValidateAirSimulationSettings(const AirSimulationSettings& settings,
         !inRange(settings.ambientVelocity.z, -ambientLimit, ambientLimit))
     {
         return fail("Each ambient wind component must be finite, from -50 to 50 m/s.");
+    }
+
+    if(!inRange(settings.gustStrength, 0.0f, AirSimulationSettings::MaximumGustStrength))
+    {
+        return fail("Gust strength must be finite, from 0 to 2.");
+    }
+
+    if(!inRange(settings.gustSize, AirSimulationSettings::MinimumGustSize, AirSimulationSettings::MaximumGustSize))
+    {
+        return fail("Gust size must be finite, from 1 to 1000 m.");
+    }
+
+    if(!inRange(settings.canopyShelter, 0.0f, AirSimulationSettings::MaximumCanopyShelter))
+    {
+        return fail("Canopy shelter must be finite, from 0 to 2.");
     }
 
     if(!inRange(settings.dampingRate, 0.0f, AirSimulationSettings::MaximumDampingRate))

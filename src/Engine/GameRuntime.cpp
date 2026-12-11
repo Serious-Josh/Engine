@@ -15,6 +15,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <map>
 #include <tuple>
 #include "Ecs/Registry.h"
@@ -1252,6 +1253,128 @@ void GameRuntime::RunScriptCallbacks(FileSceneRuntime& runtime, Scripting::Lifec
     m_dispatching = false;
     m_scripts->SetInputSource(nullptr);
     m_objects.runtime = nullptr;
+}
+
+GameRuntime::ScriptReloadOutcome GameRuntime::ReloadScripts(FileSceneRuntime& runtime,
+    const std::vector<std::string>& changedSections)
+{
+    ScriptReloadOutcome outcome;
+
+    if(!m_running || !m_scripts || m_dispatching || !m_scriptSource || m_scriptModules.empty())
+    {
+        return outcome;
+    }
+
+    std::set<Scripting::InstanceID> moved;
+    // Constructors of the new code run during the rebuild: owner handles resolve against this runtime, and spawning and
+    // destruction wait as during any dispatch.
+    m_objects.runtime = &runtime;
+    m_dispatching = true;
+
+    for(auto& [reference, entry] : m_scriptModules)
+    {
+        const auto snapshot = m_scripts->GetModuleSnapshot(entry.first);
+        const auto assetID = AssetID::ParseReference(reference);
+
+        if(!snapshot || !assetID)
+        {
+            continue;
+        }
+
+        bool affected = changedSections.empty();
+
+        for(const auto& section : snapshot->sections)
+        {
+            for(const auto& changed : changedSections)
+            {
+                affected = affected || Scripting::ScriptNamesEqual(section.name, changed);
+            }
+        }
+
+        if(!affected)
+        {
+            continue;
+        }
+
+        Scripting::ReloadReport report;
+        const auto result = m_scripts->ReloadModule(entry.first,
+            [&](Scripting::ScriptHost& host, Scripting::ModuleID& built) { return m_scriptSource(host, *assetID, built); }, report);
+        const std::string& name = snapshot->rootSection;
+
+        if(result.status != Scripting::Status::Compiled)
+        {
+            outcome.failures.push_back(ReportScriptResult(result, "Script " + name + " not reloaded (old code keeps running)"));
+            continue;
+        }
+
+        if(report.unchanged)
+        {
+            continue;
+        }
+
+        entry.second = result.classes;
+        ++outcome.reloaded;
+        outcome.instances += report.instances.size();
+        moved.insert(report.instances.begin(), report.instances.end());
+        char milliseconds[32] = {};
+        std::snprintf(milliseconds, sizeof(milliseconds), "%.1f", report.milliseconds);
+        outcome.messages.push_back("Reloaded " + name + " (" + std::to_string(report.instances.size()) +
+            (report.instances.size() == 1 ? " object, " : " objects, ") + milliseconds + " ms).");
+        Log::Info(outcome.messages.back());
+
+        for(const auto& note : report.notes)
+        {
+            outcome.messages.push_back(name + ": " + note);
+            Log::Warning("Script reload: " + outcome.messages.back());
+        }
+    }
+
+    m_dispatching = false;
+
+    if(moved.empty())
+    {
+        m_objects.runtime = nullptr;
+        return outcome;
+    }
+
+    // H5: an instance that faulted in OnUpdate runs the new code; then OnReload for every moved, started instance.
+    m_input.input = nullptr;
+    m_input.cursorCaptured = false;
+    m_input.cursorLockRequest = &m_cursorLockRequested;
+    m_scripts->SetInputSource(&m_input);
+    m_dispatching = true;
+
+    for(auto& script : m_scriptInstances)
+    {
+        if(!script.started || !moved.contains(script.instance))
+        {
+            continue;
+        }
+
+        script.updating = true;
+        const auto result = m_scripts->Invoke(script.instance, Scripting::Lifecycle::Reload);
+
+        if(!Succeeded(result))
+        {
+            script.updating = false;
+            m_objects.requests[script.slot] = {};
+            outcome.failures.push_back(ReportScriptResult(result, "Script " + script.label + " OnReload failed"));
+            ReportScriptFault(outcome.failures.back());
+        }
+    }
+
+    m_dispatching = false;
+    m_scripts->SetInputSource(nullptr);
+    m_objects.runtime = nullptr;
+
+    // The session's first fault no longer describes it once every started instance runs again.
+    if(std::all_of(m_scriptInstances.begin(), m_scriptInstances.end(),
+        [](const ScriptInstance& script) { return !script.started || script.updating; }))
+    {
+        m_scriptFault.clear();
+    }
+
+    return outcome;
 }
 
 void GameRuntime::ReportScriptFault(const std::string& message)

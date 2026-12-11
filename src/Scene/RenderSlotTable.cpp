@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstring>
 
 bool RenderSlotTable::Presents(const Mesh* mesh) const noexcept
 {
@@ -90,6 +91,7 @@ void RenderSlotTable::Replace(std::vector<RenderSlotValue>& objects, std::size_t
     ClearRuntimeSlots();
     // ECS phase 9 (9h-7): every new slot renders; the owner reapplies its mask (FileSceneRuntime::ApplyLevelRenderMask).
     m_hidden.clear();
+    ClearWindSway();
 }
 
 void RenderSlotTable::Add(RenderSlotValue& object)
@@ -136,6 +138,7 @@ void RenderSlotTable::Clear() noexcept
     ClearRuntimeSlots();
     // ECS phase 9 (9h-7): no slot keeps a mask from the cleared slots.
     m_hidden.clear();
+    ClearWindSway();
 }
 
 void RenderSlotTable::AppendFree(std::size_t count)
@@ -179,6 +182,7 @@ void RenderSlotTable::Place(RenderObjectID slot, RenderSlotValue& object)
     m_previousPresented[slot].reset();
     m_hierarchyWorlds[slot].reset();
     m_previousHierarchyWorlds[slot].reset();
+    DropWindSway(slot);
 }
 
 void RenderSlotTable::ResetStates(std::size_t count)
@@ -239,6 +243,7 @@ bool RenderSlotTable::Tombstone(RenderObjectID slot, std::uint64_t fence) noexce
     m_previousPresented[slot].reset();
     m_hierarchyWorlds[slot].reset();
     m_previousHierarchyWorlds[slot].reset();
+    DropWindSway(slot);
     m_states[slot] = SlotState::Tombstoned;
     m_fences[slot] = fence;
     // Room for every slot was reserved as slots were added (ReserveTombstones), so this never allocates.
@@ -397,6 +402,119 @@ void RenderSlotTable::AdvanceHistory() noexcept
     }
 
     m_changedTransforms.clear();
+    AdvanceWindSway();
+}
+
+void RenderSlotTable::SetWindSway(RenderObjectID slot, const Matrix4* sway)
+{
+    if(slot >= m_bindings.size())
+    {
+        return;
+    }
+
+    if(sway && m_windState.size() < m_bindings.size())
+    {
+        m_windSway.resize(m_bindings.size());
+        m_previousWindSway.resize(m_bindings.size());
+        m_windState.resize(m_bindings.size(), 0);
+    }
+
+    if(slot >= m_windState.size())
+    {
+        return;
+    }
+
+    std::uint8_t& state = m_windState[slot];
+    const bool swaying = (state & WindCurrent) != 0;
+
+    if(!sway)
+    {
+        if(swaying)
+        {
+            state &= static_cast<std::uint8_t>(~WindCurrent);
+            MarkPresentationDirty(slot);
+        }
+
+        return;
+    }
+
+    if(swaying && std::memcmp(m_windSway[slot].m, sway->m, sizeof(sway->m)) == 0)
+    {
+        return;
+    }
+
+    if((state & WindListed) == 0)
+    {
+        m_windSlots.push_back(slot);
+        state |= WindListed;
+
+        // Room for AdvanceWindSway's marks (noexcept): every swaying slot may change its history once more.
+        if(m_changedPresentation.capacity() < m_windSlots.size() * 2)
+        {
+            m_changedPresentation.reserve(m_windSlots.size() * 2);
+        }
+    }
+
+    m_windSway[slot] = *sway;
+    state |= WindCurrent;
+    MarkPresentationDirty(slot);
+}
+
+void RenderSlotTable::ClearWindSway() noexcept
+{
+    m_windSway.clear();
+    m_previousWindSway.clear();
+    m_windState.clear();
+    m_windSlots.clear();
+}
+
+void RenderSlotTable::DropWindSway(RenderObjectID slot) noexcept
+{
+    // The slot stays listed until AdvanceWindSway passes it.
+    if(slot < m_windState.size())
+    {
+        m_windState[slot] &= WindListed;
+    }
+}
+
+void RenderSlotTable::AdvanceWindSway() noexcept
+{
+    std::size_t kept = 0;
+
+    for(const RenderObjectID slot : m_windSlots)
+    {
+        if(slot >= m_windState.size())
+        {
+            continue;
+        }
+
+        std::uint8_t& state = m_windState[slot];
+
+        if((state & WindCurrent) == 0)
+        {
+            // The sway stopped this frame: its previous one goes too, which changes the presented history once more.
+            if((state & WindPrevious) != 0)
+            {
+                MarkPresentationDirtyWithinCapacity(slot);
+            }
+
+            state = 0;
+            continue;
+        }
+
+        // A sway set this frame becomes the previous one: the presented history changes once more (a slot the wind holds still
+        // next frame must not keep this frame's motion in the readers that follow changes).
+        if((state & WindPrevious) == 0 || std::memcmp(m_previousWindSway[slot].m, m_windSway[slot].m, sizeof(m_windSway[slot].m)) != 0)
+        {
+            MarkPresentationDirtyWithinCapacity(slot);
+        }
+
+        m_previousWindSway[slot] = m_windSway[slot];
+        state = WindCurrent | WindPrevious | WindListed;
+        m_windSlots[kept++] = slot;
+    }
+
+    m_windSlots.resize(kept);
 }
 
 bool RenderSlotTable::CheckInvariants(std::string* error) const

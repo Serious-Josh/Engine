@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -263,8 +264,27 @@ using InstanceID = std::size_t;
 enum class Lifecycle
 {
     Start,
-    Stop
+    Stop,
+    // Hot reload: runs on each migrated instance after its module was rebuilt (EAScript's default is empty).
+    Reload
 };
+
+// Hot reload (Editor Play): what one ReloadModule call did.
+struct ReloadReport
+{
+    // The rebuilt closure has the same revision as the running one: nothing was replaced.
+    bool unchanged = false;
+    // The live instances that now run the new code, in instance order.
+    std::vector<InstanceID> instances;
+    // One line per member that could not keep its value ("Player.pitch: type changed float -> int, reset").
+    std::vector<std::string> notes;
+    double milliseconds = 0.0;
+};
+
+class ScriptHost;
+
+// Builds one module of the host from current sources (ScriptHost::BuildSources/BuildSnapshot) and returns its result.
+using ModuleBuilder = std::function<Result(ScriptHost& host, ModuleID& built)>;
 
 // Construct, use and destroy on one owning thread. No VM/context pointers escape this API.
 // Every built module includes the engine section defining the EAScript base class.
@@ -302,6 +322,15 @@ public:
     // ECS phase 7 (7c): destroys one instance (a destroyed spawned entity's script); its id is never reused and every later
     // call with it is an InvalidRequest. Runs no script code.
     Result ReleaseInstance(InstanceID instance);
+    // Hot reload: rebuilds `module` through `build` in this host's engine. Only when the new closure compiles and every live
+    // instance's class is still an instantiable EAScript class, each live instance is replaced by a new one: the new default
+    // constructor runs (new members get their initializers), then every member whose name and type are unchanged takes the
+    // old value (script objects and handles between them included; the owner binding is a member too). Module and instance
+    // ids stay the same. Any failure leaves the running module and instances exactly as they were. Runs no lifecycle callback;
+    // call Invoke(Lifecycle::Reload) afterwards. Must not be called while script code runs.
+    Result ReloadModule(ModuleID module, const ModuleBuilder& build, ReloadReport& report, ExecutionLimits limits = {});
+    // The source closure a built module was compiled from (null for an unknown id).
+    std::shared_ptr<const SourceSnapshot> GetModuleSnapshot(ModuleID module) const;
     // Developer tooling: the registered script API plus EAScript, written as as.predefined declarations for the
     // AngelScript Language Server. Compiles EAScript in a private module to reflect it; runs no script code and
     // leaves built modules and instances untouched.

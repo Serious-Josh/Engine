@@ -330,7 +330,12 @@ namespace
         overrides.airEnvironment = overrides.airEnvironment && !SameOptional(local.airEnvironment, world.airEnvironment);
         const Vector3 localWind = Wind(local.airSimulation);
         const Vector3 worldWind = Wind(world.airSimulation);
-        const bool sameWind = localWind.x == worldWind.x && localWind.y == worldWind.y && localWind.z == worldWind.z;
+        // Foliage wind: the gusts are part of the wind group.
+        const AirSimulationSettings localGusts = local.airSimulation.value_or(AirSimulationSettings{});
+        const AirSimulationSettings worldGusts = world.airSimulation.value_or(AirSimulationSettings{});
+        const bool sameWind = localWind.x == worldWind.x && localWind.y == worldWind.y && localWind.z == worldWind.z &&
+            localGusts.gustStrength == worldGusts.gustStrength && localGusts.gustSize == worldGusts.gustSize &&
+            localGusts.canopyShelter == worldGusts.canopyShelter;
         overrides.wind = overrides.wind && !sameWind;
     }
 

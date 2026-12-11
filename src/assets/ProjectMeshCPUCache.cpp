@@ -38,6 +38,7 @@ size_t ProjectMeshCPUCache::GeometryBytes(const ImportedMesh& geometry)
     bytes += geometry.indices.capacity() * sizeof(std::uint32_t);
     bytes += geometry.vertexColors.capacity() * sizeof(std::uint32_t);
     bytes += geometry.levelMorph.capacity() * sizeof(MeshLevelMorph);
+    bytes += geometry.windStream.capacity() * sizeof(std::uint32_t);
     bytes += geometry.displacementAdjacency.Bytes();
 
     bytes += geometry.coarserLevels.capacity() * sizeof(ImportedMeshLevel);
@@ -48,6 +49,7 @@ size_t ProjectMeshCPUCache::GeometryBytes(const ImportedMesh& geometry)
         bytes += level.indices.capacity() * sizeof(std::uint32_t);
         bytes += level.vertexColors.capacity() * sizeof(std::uint32_t);
         bytes += level.levelMorph.capacity() * sizeof(MeshLevelMorph);
+        bytes += level.windStream.capacity() * sizeof(std::uint32_t);
         bytes += level.submeshes.capacity() * sizeof(MeshSubmesh);
     }
 

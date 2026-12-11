@@ -576,10 +576,28 @@ void Editor::DrawSceneViewportToolbar(const EditorWorkspaceRect& toolbarRectangl
 
         const float drawModeWidth = drawModeTextWidth + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f;
         const float drawModePositionX = (std::max)(0.0f, overlaysPositionX - ImGui::GetStyle().ItemSpacing.x - drawModeWidth);
+        // Foliage wind: pauses the wind clock (plants, cloth and Threads hold their pose), left of Draw Mode.
+        const char* windLabel = m_windPaused ? "Wind paused" : "Wind";
+        const float windWidth = ImGui::CalcTextSize("Wind paused").x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float windPositionX = (std::max)(0.0f, drawModePositionX - ImGui::GetStyle().ItemSpacing.x - windWidth);
 
         DrawGamePlayControls(icons, toolbarRectangle.size.x * 0.5f);
         ImGui::SameLine();
-        DrawGridSnapControls(drawModePositionX - ImGui::GetStyle().ItemSpacing.x);
+        DrawGridSnapControls(windPositionX - ImGui::GetStyle().ItemSpacing.x);
+
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(windPositionX);
+
+        if(ImGui::Button(windLabel, ImVec2(windWidth, 0.0f)))
+        {
+            m_windPaused = !m_windPaused;
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(m_windPaused ? "Foliage wind is paused: plants, cloth and Threads hold still. Click to resume." :
+                "Pause foliage wind (plants, cloth and Threads hold still; AIR is paused in the Air window)");
+        }
 
         ImGui::SameLine();
         ImGui::SetCursorPosX(drawModePositionX);
@@ -2103,6 +2121,12 @@ void Editor::Draw(
         m_viewportFocused = false;
     }
 
+    // Hot reload: Ctrl+R rebuilds changed scripts, in Edit mode and during Play (not while a text field has the keyboard).
+    if(!io.WantTextInput && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_R))
+    {
+        m_scriptReloadRequested = true;
+    }
+
     if(m_viewportFocused && !IsGamePlaying() && !io.WantTextInput && !ImGuizmo::IsUsing() &&
         !ImGui::IsMouseDown(ImGuiMouseButton_Right))
     {
@@ -2114,7 +2138,7 @@ void Editor::Draw(
         {
             m_gizmoMode = GizmoMode::Rotate;
         }
-        else if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+        else if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_R, false))
         {
             m_gizmoMode = GizmoMode::Scale;
         }

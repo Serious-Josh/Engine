@@ -273,13 +273,47 @@ public:
     // one comes from a hierarchy, a pose or a gameplay local.
     const Transform* GetPresentedLocal(RenderObjectID slot) const noexcept
     {
-        return m_hierarchyWorlds[slot] || m_poses[slot] || m_runtimeLocals[slot] ? nullptr : &m_locals[slot];
+        return m_hierarchyWorlds[slot] || m_poses[slot] || m_runtimeLocals[slot] || HasWindSway(slot) ? nullptr :
+            &m_locals[slot];
     }
 
     const Transform* GetPreviousPresentedLocal(RenderObjectID slot) const noexcept
     {
-        return m_hierarchyWorlds[slot] || m_previousHierarchyWorlds[slot] || m_previousPresented[slot] ? nullptr :
-            &m_previousLocals[slot];
+        return m_hierarchyWorlds[slot] || m_previousHierarchyWorlds[slot] || m_previousPresented[slot] ||
+            HasWindSway(slot) ? nullptr : &m_previousLocals[slot];
+    }
+
+    // Foliage wind: for a swaying slot whose unswayed world is its authored local (no hierarchy, pose or gameplay local), that
+    // local, and its sway now (null for none): its presented model is the sway times the local's model. Null otherwise.
+    const Transform* GetSwayedLocal(RenderObjectID slot) const noexcept
+    {
+        return HasWindSway(slot) && !m_hierarchyWorlds[slot] && !m_poses[slot] && !m_runtimeLocals[slot] ? &m_locals[slot] :
+            nullptr;
+    }
+
+    const Matrix4* GetCurrentWindSway(RenderObjectID slot) const noexcept
+    {
+        return slot < m_windState.size() && (m_windState[slot] & WindCurrent) != 0 ? &m_windSway[slot] : nullptr;
+    }
+
+    // The same at the last frame boundary: the previous local (where nothing else gave the previous world) and sway.
+    const Transform* GetPreviousSwayedLocal(RenderObjectID slot) const noexcept
+    {
+        return HasWindSway(slot) && !m_hierarchyWorlds[slot] && !m_previousHierarchyWorlds[slot] && !m_previousPresented[slot] ?
+            &m_previousLocals[slot] : nullptr;
+    }
+
+    const Matrix4* GetPreviousWindSway(RenderObjectID slot) const noexcept
+    {
+        return slot < m_windState.size() && (m_windState[slot] & WindPrevious) != 0 ? &m_previousWindSway[slot] : nullptr;
+    }
+
+    // Foliage wind (build/wind/RC_Brief.md step 3): whether the slot sways now or swayed at the last frame boundary. A swaying
+    // slot presents its world with the sway in front (a rotation about its root), for every reader alike: raster, culling,
+    // ray tracing and motion.
+    bool HasWindSway(RenderObjectID slot) const noexcept
+    {
+        return slot < m_windState.size() && (m_windState[slot] & (WindCurrent | WindPrevious)) != 0;
     }
 
     // The physics pose presented for the slot (Play, a simulated body), else none.
@@ -299,6 +333,9 @@ public:
     PresentationTransform GetPresentationTransform(RenderObjectID slot) const;
     // The current model alone (no previous-model composition), for per-frame readers such as Editor overlays.
     Matrix4 GetPresentationModel(RenderObjectID slot) const;
+    // Both without the wind's sway (where the sway pivots, for the wind system itself).
+    PresentationTransform GetUnswayedPresentationTransform(RenderObjectID slot) const;
+    Matrix4 GetUnswayedPresentationModel(RenderObjectID slot) const;
 
     // The slot's value as a new slot would take it: binding and authored local (a donor copy or a prepared candidate's value).
     RenderSlotValue GetValue(RenderObjectID slot) const;
@@ -394,6 +431,13 @@ private:
     // False when nothing changed.
     bool SetRendered(RenderObjectID slot, bool rendered);
 
+    // Foliage wind (Scene::SetWindSway): the slot's sway this frame, null for none. A change marks the presentation dirty; the
+    // sway becomes the previous one at AdvanceHistory. Structural changes drop the sway of the slots they touch.
+    void SetWindSway(RenderObjectID slot, const Matrix4* sway);
+    void ClearWindSway() noexcept;
+    void DropWindSway(RenderObjectID slot) noexcept;
+    void AdvanceWindSway() noexcept;
+
     // Change lists.
     bool MarkTransformDirty(RenderObjectID slot) noexcept;
     void MarkPresentationDirty(RenderObjectID slot) noexcept;
@@ -422,6 +466,17 @@ private:
     // only in AdvanceHistory and may outlive the current one for one render after detachment.
     std::vector<std::optional<Matrix4>> m_hierarchyWorlds;
     std::vector<std::optional<Matrix4>> m_previousHierarchyWorlds;
+    // Foliage wind: per slot the current and previous sway (valid where m_windState's bits say: WindCurrent, WindPrevious),
+    // sized on the first sway, and the listed slots (each that had a sway since the last frame boundary). Not part of a slot's
+    // value: presentation only.
+    static constexpr std::uint8_t WindCurrent = 1;
+    static constexpr std::uint8_t WindPrevious = 2;
+    // In m_windSlots (at most once).
+    static constexpr std::uint8_t WindListed = 4;
+    std::vector<Matrix4> m_windSway;
+    std::vector<Matrix4> m_previousWindSway;
+    std::vector<std::uint8_t> m_windState;
+    std::vector<RenderObjectID> m_windSlots;
 
     // Slot states and the free list.
     std::vector<SlotState> m_states;
@@ -443,18 +498,18 @@ private:
 };
 
 // Inline, as RenderSlotValue's were: per-slot readers in the renderer call these for every slot each frame.
-inline PresentationTransform RenderSlotTable::GetPresentationTransform(RenderObjectID slot) const
+inline PresentationTransform RenderSlotTable::GetUnswayedPresentationTransform(RenderObjectID slot) const
 {
     if(m_hierarchyWorlds[slot])
     {
         return {*m_hierarchyWorlds[slot], m_previousHierarchyWorlds[slot].value_or(*m_hierarchyWorlds[slot])};
     }
 
-    return {GetPresentationModel(slot), m_previousHierarchyWorlds[slot].value_or(
+    return {GetUnswayedPresentationModel(slot), m_previousHierarchyWorlds[slot].value_or(
         m_previousPresented[slot].value_or(m_previousLocals[slot].GetModelMatrix()))};
 }
 
-inline Matrix4 RenderSlotTable::GetPresentationModel(RenderObjectID slot) const
+inline Matrix4 RenderSlotTable::GetUnswayedPresentationModel(RenderObjectID slot) const
 {
     if(m_hierarchyWorlds[slot])
     {
@@ -464,6 +519,34 @@ inline Matrix4 RenderSlotTable::GetPresentationModel(RenderObjectID slot) const
     return m_poses[slot]
         ? Physics::ComposeRuntimeModelMatrix(*m_poses[slot], m_locals[slot].scale)
         : (m_runtimeLocals[slot] ? m_runtimeLocals[slot]->GetModelMatrix() : m_locals[slot].GetModelMatrix());
+}
+
+inline PresentationTransform RenderSlotTable::GetPresentationTransform(RenderObjectID slot) const
+{
+    PresentationTransform presentation = GetUnswayedPresentationTransform(slot);
+
+    if(HasWindSway(slot))
+    {
+        const std::uint8_t state = m_windState[slot];
+
+        if((state & WindCurrent) != 0)
+        {
+            presentation.currentModel = m_windSway[slot] * presentation.currentModel;
+        }
+
+        if((state & WindPrevious) != 0)
+        {
+            presentation.previousModel = m_previousWindSway[slot] * presentation.previousModel;
+        }
+    }
+
+    return presentation;
+}
+
+inline Matrix4 RenderSlotTable::GetPresentationModel(RenderObjectID slot) const
+{
+    const Matrix4 model = GetUnswayedPresentationModel(slot);
+    return HasWindSway(slot) && (m_windState[slot] & WindCurrent) != 0 ? m_windSway[slot] * model : model;
 }
 
 inline const RenderSlotBinding& RenderSlotRow::GetBinding() const noexcept

@@ -58,6 +58,9 @@ struct VSOutput
     float3 previousObjectPosition : TEXCOORD4;
     float3 baseObjectPosition : TEXCOORD5;
     float referenceHeight : TEXCOORD6;
+#elif defined(TRIANGLE_WIND)
+    // Foliage wind (TriangleWind.hlsl): a wind pose's point a frame ago, for its motion vector (the pose moves on its own).
+    float3 previousObjectPosition : TEXCOORD4;
 #endif
 };
 
@@ -162,6 +165,8 @@ cbuffer ObjectConstants : register(b2)
     uint vertexBufferIndex;
     uint firstCluster;
     uint clusterCount;
+    // Foliage wind (TriangleWind.hlsl): a wind pose's positions a frame ago (three floats per vertex), or 0xFFFFFFFF.
+    uint windPreviousIndex;
 }
 
 SamplerState sampler0 : register(s0);
@@ -232,6 +237,11 @@ VSOutput TransformVertex(VSInput input, uint vertexId)
 {
     VSOutput output;
 
+#ifdef TRIANGLE_WIND
+    // Before the widening: a thread cell's pose widens after the wind moved it, and the motion is the wind's alone.
+    const float3 posePosition = input.position;
+#endif
+
     if(threadWideningIndex != 0xFFFFFFFFu)
     {
         input.position = WidenThreadVertex(input.position, vertexId);
@@ -263,6 +273,18 @@ VSOutput TransformVertex(VSInput input, uint vertexId)
 
     output.vertexColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
 
+#ifdef TRIANGLE_WIND
+    // The pose's morph moves its leaf centres with the leaves, so the morph is a translation of the pose's own motion: the
+    // morphed point a frame ago is this one less what the pose moved since.
+    output.previousObjectPosition = input.position;
+
+    if(windPreviousIndex != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer previousPositions = ResourceDescriptorHeap[windPreviousIndex];
+        output.previousObjectPosition += asfloat(previousPositions.Load3(vertexId * 12u)) - posePosition;
+    }
+#endif
+
     if(vertexColorIndex != VERTEX_COLOR_NONE && (materials[materialIndex].lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
     {
         ByteAddressBuffer colors = ResourceDescriptorHeap[vertexColorIndex];
@@ -287,8 +309,8 @@ float3 GetWorldPosition(VSOutput input)
 MotionInputs GetMotionInputs(VSOutput input)
 {
     float4 worldPosition = mul(model, float4(input.objectPosition, 1.0f));
-#ifdef TRIANGLE_DISPLACEMENT
-    // A displaced point moves with its own geomorph as well as with the object.
+#if defined(TRIANGLE_DISPLACEMENT) || defined(TRIANGLE_WIND)
+    // A displaced point moves with its own geomorph as well as with the object; a wind pose's with the wind.
     float4 previousWorldPosition = mul(previousModel, float4(input.previousObjectPosition, 1.0f));
 #else
     float4 previousWorldPosition = mul(previousModel, float4(input.objectPosition, 1.0f));

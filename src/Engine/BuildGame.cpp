@@ -1042,6 +1042,16 @@ void BakeThreadSets(Request& request, BuildAssets& build, const BuildProgress& p
                     content += slot.id + '\n';
                 }
 
+                // Foliage wind: the cell's span stream and spans are part of what it is.
+                content.append(reinterpret_cast<const char*>(mesh.windStream.data()), mesh.windStream.size() * sizeof(std::uint32_t));
+
+                for(const Threads::WindSpan& span : mesh.windSpans)
+                {
+                    float record[Threads::WindSpanFloats] = {};
+                    Threads::PackWindSpan(span, record);
+                    content.append(reinterpret_cast<const char*>(record), sizeof(record));
+                }
+
                 const AssetID meshID = *AssetID::Parse(HashedUUID("thread-cell-mesh:" + content));
                 SceneObjectDocument cell;
                 cell.id = HashedUUID("thread-cell-object:" + object.id + ":" + std::to_string(index));
@@ -1068,6 +1078,7 @@ void BakeThreadSets(Request& request, BuildAssets& build, const BuildProgress& p
                     geometry.metadata = mesh.metadata;
                     geometry.boundsMin = mesh.boundsMin;
                     geometry.boundsMax = mesh.boundsMax;
+                    Threads::AttachCellWind(mesh, geometry);
                     auto encoded = CookedMesh::Encode(geometry, CookedMesh::Policy{});
                     Require(encoded.status == CookedMesh::Status::Success,
                         "A Thread Set cell of " + object.name + " cannot be packaged: " + std::string(encoded.message));

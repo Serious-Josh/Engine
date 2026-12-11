@@ -34,6 +34,7 @@
 #include "Project/ProjectWorkspace.h"
 #include "Editor/EditorPreferences.h"
 #include "Editor/ProjectBrowser.h"
+#include "Editor/ScriptSourceWatcher.h"
 #include <array>
 #include <chrono>
 
@@ -347,6 +348,11 @@ class Engine
     // ECS phase 8 (8j): a Play request waits a frame (or until the scene settles again) after the scene grew its free render
     // slots for slot-holding spawns; the growth is an edit-mode structural change, never one inside a Play session.
     bool m_playAfterSlotGrowth = false;
+    // Hot reload: saved .as files of the active project (Content/Scripts), and Reload Scripts (Ctrl+R). In Edit mode the
+    // Inspector's class list revalidates; during Play the Editor preference decides (reload and continue by default).
+    ScriptSourceWatcher m_scriptWatcher;
+    bool m_scriptWatcherFailed = false;
+    void ProcessScriptHotReload(FileSceneRuntime* runtime);
     bool IsEditorGameOwningSimulation() const noexcept;
     bool IsEditorSceneStreamingSettled() const;
     // ECS phase 9: the Editor's Play gate (meshes settled only; Josh's decision).
@@ -1134,6 +1140,11 @@ private:
     // physics publication, before Render.
     void BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationSettings& simulation, FileBackedDemoScene* scene,
         const Vector3& camera, double deltaSeconds, const AirRequestControls& controls);
+    // Foliage wind (build/wind/RC_Brief.md step 1): the frame's wind from `simulation` (the ambient wind and gusts as resolved for
+    // the active scene) and the wind clock, which restarts at 0 whenever `clockKey` (the scene runtime and physics session) changes
+    // and stands still while `paused`. Absent with ENGINE_WIND=0. Advances the clock: once per frame.
+    std::optional<WindFrameRequest> BuildWindFrameRequest(const AirSimulationSettings& simulation, const AirResetKey& clockKey,
+        bool paused);
     // R1.5: the frame's moving-solid overlay request (enable, participants and their poses) from `simulation` (this frame's resolved
     // AIR configuration) and the physics snapshot presented this frame. Applies the participation policy once per physics session.
     // Main thread, Editor frames, before Render.
@@ -1163,6 +1174,13 @@ private:
     // AIR.4F.2b: how many motors lacked a slot when that count was last logged.
     std::size_t m_loggedMotorsWithoutCapacity = 0;
     AirResetKey m_airResetKey;
+    // Foliage wind: the wind clock (BuildWindFrameRequest) and what it last restarted for.
+    double m_windSeconds = 0.0;
+    std::optional<AirResetKey> m_windClockKey;
+    std::uint64_t m_windClockIdentity = 0;
+    // Verification: no wind at all (as ENGINE_WIND=0), and a fixed wind step per frame (0 = paused) instead of the frame time.
+    bool m_windOffForTesting = false;
+    std::optional<double> m_windStepForTesting;
 
     std::optional<Editor::FileRequest> m_pendingEditorSceneOperation;
     // W4: the World composed and validated when its open was queued; staged once the scene change is confirmed.

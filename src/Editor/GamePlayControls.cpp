@@ -114,4 +114,42 @@ void Editor::DrawGamePlayControls(const EditorIcons& icons, float centerX)
     {
         m_gameRequest = GameRequest::Stop;
     }
+
+    // Hot reload: rebuild changed scripts now (Ctrl+R). Saved changes are also picked up automatically.
+    ImGui::SameLine();
+
+    if(ImGui::Button("Reload Scripts"))
+    {
+        m_scriptReloadRequested = true;
+    }
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Rebuild changed scripts (Ctrl+R). During Play, running scripts keep their member values.\n"
+            "Saved script changes during Play: %s.", ScriptChangesWhilePlayingName(m_scriptChangesWhilePlaying));
+    }
+
+    ImGui::SameLine(0.0f, 0.0f);
+
+    if(ImGui::ArrowButton("##ScriptReloadOptions", ImGuiDir_Down))
+    {
+        ImGui::OpenPopup("ScriptReloadOptions");
+    }
+
+    if(ImGui::BeginPopup("ScriptReloadOptions"))
+    {
+        ImGui::TextDisabled("Script changes while playing");
+
+        for(std::uint8_t index = 0; index < static_cast<std::uint8_t>(ScriptChangesWhilePlaying::Count); ++index)
+        {
+            const auto mode = static_cast<ScriptChangesWhilePlaying>(index);
+
+            if(ImGui::RadioButton(ScriptChangesWhilePlayingName(mode), m_scriptChangesWhilePlaying == mode))
+            {
+                m_scriptChangesWhilePlaying = mode;
+            }
+        }
+
+        ImGui::EndPopup();
+    }
 }

@@ -3,6 +3,7 @@
 #include "assets/ProjectScriptAssets.h"
 #include "Core/Log.h"
 
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 
@@ -36,6 +37,86 @@ bool Engine::IsEditorSceneStreamingSettled() const
         (!scene || scene->IsTextureStreamingSettled()) && !m_renderer.IsEnvironmentPreparationPending();
 }
 
+void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
+{
+    const bool manual = m_editor.TakeScriptReloadRequest();
+    bool everything = manual;
+    std::vector<std::string> changes;
+
+    if(HasActiveProject())
+    {
+        const auto& root = GetActiveProject().GetPaths().GetRoot();
+
+        if(!m_scriptWatcherFailed && !m_scriptWatcher.IsWatching(root))
+        {
+            std::string error;
+
+            if(!m_scriptWatcher.Start(root, error))
+            {
+                m_scriptWatcherFailed = true;
+                Log::Warning("Script hot reload cannot watch Content/Scripts (" + error +
+                    "); use Reload Scripts (Ctrl+R) after saving.");
+            }
+        }
+
+        bool overflow = false;
+        // Editors save in several writes; a file reloads once it has been quiet for 200 ms.
+        changes = m_scriptWatcher.TakeSettledChanges(std::chrono::milliseconds(200), overflow);
+        everything = everything || overflow;
+    }
+
+    if(!everything && changes.empty())
+    {
+        return;
+    }
+
+    m_editor.NotifyScriptSourcesChanged();
+
+    if(!runtime || !m_gameRuntime.IsActive())
+    {
+        return;
+    }
+
+    if(everything)
+    {
+        changes.clear();
+    }
+
+    // Reload Scripts always reloads; a saved change follows the Editor preference.
+    switch(manual ? ScriptChangesWhilePlaying::ReloadAndContinue : m_editor.GetScriptChangesWhilePlaying())
+    {
+    case ScriptChangesWhilePlaying::ApplyAfterStop:
+        m_gameMessage = "Script changes saved; they apply at the next Play (or press Reload Scripts).";
+        Log::Info(m_gameMessage);
+        return;
+    case ScriptChangesWhilePlaying::StopPlaying:
+        m_gameMessage = "Script changes saved; Game Play stopped.";
+        Log::Info(m_gameMessage);
+        m_gameStopping = !m_gameRuntime.Stop(*runtime, m_renderer);
+        return;
+    default:
+        break;
+    }
+
+    const auto outcome = m_gameRuntime.ReloadScripts(*runtime, changes);
+
+    // The Play message shows the first failure, else the first reload line; the log has every line.
+    const auto& lines = outcome.failures.empty() ? outcome.messages : outcome.failures;
+
+    if(lines.empty())
+    {
+        if(manual)
+        {
+            m_gameMessage = "Scripts unchanged; nothing to reload.";
+        }
+
+        return;
+    }
+
+    const std::size_t more = outcome.messages.size() + outcome.failures.size() - 1;
+    m_gameMessage = lines.front() + (more ? " (+" + std::to_string(more) + " more in the log)" : "");
+}
+
 void Engine::RefreshEditorGameStatus(bool compatibleScene)
 {
     if(m_physicsSimulation.GetState() == PhysicsSimulationController::State::Inactive)
@@ -52,6 +133,8 @@ void Engine::RefreshEditorGameStatus(bool compatibleScene)
 void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeconds, bool compatibleScene,
     std::uint32_t viewWidth, std::uint32_t viewHeight)
 {
+    // Between frames: no script code runs here, so modules can be rebuilt.
+    ProcessScriptHotReload(runtime);
     auto request = m_editor.TakeGameRequest();
     const bool deferredPlay = !request && m_playAfterSlotGrowth && !m_gameRuntime.IsActive();
 

@@ -1168,6 +1168,22 @@ namespace
                 {"mistDissipationRate", simulation.mistDissipationRate},
                 {"movingSolids", simulation.movingSolids}
             };
+
+            // Foliage wind (schema 36): only when not the default.
+            if(simulation.gustStrength != AirSimulationSettings::DefaultGustStrength)
+            {
+                scene["airSimulation"]["gustStrength"] = simulation.gustStrength;
+            }
+
+            if(simulation.gustSize != AirSimulationSettings::DefaultGustSize)
+            {
+                scene["airSimulation"]["gustSize"] = simulation.gustSize;
+            }
+
+            if(simulation.canopyShelter != AirSimulationSettings::DefaultCanopyShelter)
+            {
+                scene["airSimulation"]["canopyShelter"] = simulation.canopyShelter;
+            }
         }
 
         // AIR.4F.2d.3: every field.
@@ -1249,7 +1265,8 @@ namespace
              schemaVersion != SceneDocument::kLightAtmosphereSchemaVersion &&
              schemaVersion != SceneDocument::kHdriRotationSchemaVersion &&
              schemaVersion != SceneDocument::kCloudSchemaVersion &&
-             schemaVersion != SceneDocument::kThreadSetSchemaVersion))
+             schemaVersion != SceneDocument::kThreadSetSchemaVersion &&
+             schemaVersion != SceneDocument::kWindGustSchemaVersion))
         {
             throw std::runtime_error("Unsupported scene schema version.");
         }
@@ -1746,7 +1763,14 @@ namespace
             }
 
             // R1.5: movingSolids exists from schema 27; a schema 26 block carrying it is refused, as any unknown field.
-            if(schemaVersion.get<std::uint32_t>() >= SceneDocument::kMovingSolidParticipationSchemaVersion)
+            // Foliage wind: gustStrength, gustSize and canopyShelter exist from schema 36.
+            if(schemaVersion.get<std::uint32_t>() >= SceneDocument::kWindGustSchemaVersion)
+            {
+                ValidateFields(block, {"enabled", "pressureProjection", "buoyancy", "buoyancyGravity", "maximumStepsPerFrame",
+                    "ambientVelocity", "dampingRate", "maximumMotorSpeed", "mistDissipationRate", "movingSolids", "gustStrength",
+                    "gustSize", "canopyShelter"});
+            }
+            else if(schemaVersion.get<std::uint32_t>() >= SceneDocument::kMovingSolidParticipationSchemaVersion)
             {
                 ValidateFields(block, {"enabled", "pressureProjection", "buoyancy", "buoyancyGravity", "maximumStepsPerFrame",
                     "ambientVelocity", "dampingRate", "maximumMotorSpeed", "mistDissipationRate", "movingSolids"});
@@ -1789,6 +1813,9 @@ namespace
             readFloat("dampingRate", simulation.dampingRate);
             readFloat("maximumMotorSpeed", simulation.maximumMotorSpeed);
             readFloat("mistDissipationRate", simulation.mistDissipationRate);
+            readFloat("gustStrength", simulation.gustStrength);
+            readFloat("gustSize", simulation.gustSize);
+            readFloat("canopyShelter", simulation.canopyShelter);
 
             if(block.contains("maximumStepsPerFrame"))
             {

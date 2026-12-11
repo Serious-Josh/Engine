@@ -136,6 +136,8 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     ImGui::TextDisabled("Steps last frame: %u of at most %d; step %.3f ms", simulation.enabled ? m_airStepCount : 0u,
         simulation.maximumStepsPerFrame == 1 ? 1 : 2, 1000.0 / 60.0);
 
+    // Foliage wind: the wind and its gusts move plants, cloth and Threads with AIR off too, so they stay editable then.
+    ImGui::EndDisabled();
     ImGui::BeginDisabled(!simulationEditable);
     const float ambientLimit = AirSimulationSettings::MaximumAmbientSpeed;
     float ambient[3] = {simulation.ambientVelocity.x, simulation.ambientVelocity.y, simulation.ambientVelocity.z};
@@ -151,6 +153,51 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     }
 
     simulationDrag();
+
+    // Foliage wind: gusts for plants, cloth and Threads (the air solver never reads them).
+    if(ImGui::DragFloat("Gust strength", &simulation.gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f"))
+    {
+        Clamp(simulation.gustStrength, 0.0f, AirSimulationSettings::MaximumGustStrength);
+    }
+
+    simulationDrag();
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Foliage wind: where a gust passes, plants, cloth and Threads feel the wind up to this much faster\n"
+            "(0: steady wind). Gusts drift along the wind at its speed. AIR itself is not affected.");
+    }
+
+    if(ImGui::DragFloat("Gust size (m)", &simulation.gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
+           AirSimulationSettings::MaximumGustSize, "%.1f"))
+    {
+        Clamp(simulation.gustSize, AirSimulationSettings::MinimumGustSize, AirSimulationSettings::MaximumGustSize);
+    }
+
+    simulationDrag();
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Foliage wind: how far across a gust is, in metres.");
+    }
+
+    if(ImGui::DragFloat("Canopy shelter", &simulation.canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter,
+           "%.2f"))
+    {
+        Clamp(simulation.canopyShelter, 0.0f, AirSimulationSettings::MaximumCanopyShelter);
+    }
+
+    simulationDrag();
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Foliage wind: how much a forest's canopy calms the wind below it (understory plants and lower trees;\n"
+            "the canopy's top and clearings keep the full wind). 0: none, 1: a dense forest's.");
+    }
+
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!simulation.enabled);
+    ImGui::BeginDisabled(!simulationEditable);
 
     if(ImGui::DragFloat("Damping (1/s)", &simulation.dampingRate, 0.01f, 0.0f, AirSimulationSettings::MaximumDampingRate, "%.2f"))
     {

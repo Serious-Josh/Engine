@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/RayTracing/OpacityMicromapBaker.h"
+#include "Renderer/RayTracing/RayTracingAccelerationStructure.h"
 #include "Renderer/Texture.h"
 
 #include <d3d12.h>
@@ -187,6 +188,10 @@ public:
         bool opaque = false;
         // With bottomLevel: its micromap array (M6: a registry BLAS that adopts bottomLevel's result keeps it alive).
         std::shared_ptr<const BLASMemoryAllocation> array;
+        // Foliage wind: with bottomLevel, the micromaps' linkage (array and per-triangle index buffer) and that index buffer,
+        // for a BLAS of the same triangles in other positions (a wind pose) to link the same micromaps (they live in UV space).
+        RayTracingOpacityMicromapAttachment attachment;
+        Microsoft::WRL::ComPtr<ID3D12Resource> micromapIndices;
     };
 
     // Neither set: not ready, not eligible, or disabled (the exact test); queued when it can become ready.

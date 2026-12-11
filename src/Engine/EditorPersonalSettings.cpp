@@ -85,6 +85,7 @@ void Engine::LoadEditorPreferences()
 
     m_editor.ApplyViewportPreferences(m_editorPreferences.GetViewport());
     m_editor.ApplyWindowPreferences(m_editorPreferences.GetWindows());
+    m_editor.ApplyScriptPreferences(m_editorPreferences.GetScripts());
 }
 
 // The development Editor used to keep its layout in the working directory's imgui.ini. Personal
@@ -224,6 +225,7 @@ void Engine::SaveEditorPreferences()
 
     m_editorPreferences.SetViewport(m_editor.GetViewportPreferences());
     m_editorPreferences.SetWindows(m_editor.GetWindowPreferences());
+    m_editorPreferences.SetScripts(m_editor.GetScriptPreferences());
     const auto serialized = m_editorPreferences.Serialize();
 
     if(serialized == m_editorPreferencesSaved)

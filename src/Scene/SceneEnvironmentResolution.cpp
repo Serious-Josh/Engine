@@ -89,23 +89,31 @@ EffectiveSceneEnvironment ResolveSceneEnvironment(const SceneDocument& scene, co
     result.airEnvironment = overrides.airEnvironment ? scene.airEnvironment : inherited.airEnvironment;
 
     // AIR simulation: the World's configuration when assigned, the Local Level's own otherwise; wind as its own group.
+    // Foliage wind: the gusts belong to the wind group.
     std::optional<AirSimulationSettings> simulation = owner ? owner->airSimulation : scene.airSimulation;
-    const Vector3 defaultWind = AirSimulationSettings{}.ambientVelocity;
-    Vector3 wind = defaultWind;
+    const AirSimulationSettings simulationDefaults;
+    AirSimulationSettings wind = simulationDefaults;
 
     if(overrides.wind)
     {
-        wind = scene.airSimulation.value_or(AirSimulationSettings{}).ambientVelocity;
+        wind = scene.airSimulation.value_or(simulationDefaults);
     }
     else if(owner)
     {
-        wind = owner->airSimulation.value_or(AirSimulationSettings{}).ambientVelocity;
+        wind = owner->airSimulation.value_or(simulationDefaults);
     }
 
-    if(simulation || !SameVector(wind, defaultWind))
+    const bool defaultWind = SameVector(wind.ambientVelocity, simulationDefaults.ambientVelocity) &&
+        wind.gustStrength == simulationDefaults.gustStrength && wind.gustSize == simulationDefaults.gustSize &&
+        wind.canopyShelter == simulationDefaults.canopyShelter;
+
+    if(simulation || !defaultWind)
     {
-        AirSimulationSettings settings = simulation.value_or(AirSimulationSettings{});
-        settings.ambientVelocity = wind;
+        AirSimulationSettings settings = simulation.value_or(simulationDefaults);
+        settings.ambientVelocity = wind.ambientVelocity;
+        settings.gustStrength = wind.gustStrength;
+        settings.gustSize = wind.gustSize;
+        settings.canopyShelter = wind.canopyShelter;
         simulation = settings;
     }
 
@@ -152,10 +160,15 @@ std::string DescribeEnvironmentDifferences(const EffectiveSceneEnvironment& befo
     add(!Same(before.airEnvironment, after.airEnvironment), "AIR environment");
     const AirSimulationSettings beforeSimulation = before.airSimulation.value_or(AirSimulationSettings{});
     const AirSimulationSettings afterSimulation = after.airSimulation.value_or(AirSimulationSettings{});
-    add(!SameVector(beforeSimulation.ambientVelocity, afterSimulation.ambientVelocity), "wind");
+    add(!SameVector(beforeSimulation.ambientVelocity, afterSimulation.ambientVelocity) ||
+        beforeSimulation.gustStrength != afterSimulation.gustStrength || beforeSimulation.gustSize != afterSimulation.gustSize ||
+        beforeSimulation.canopyShelter != afterSimulation.canopyShelter, "wind");
     AirSimulationSettings beforeRest = beforeSimulation;
     AirSimulationSettings afterRest = afterSimulation;
     beforeRest.ambientVelocity = afterRest.ambientVelocity;
+    beforeRest.gustStrength = afterRest.gustStrength;
+    beforeRest.gustSize = afterRest.gustSize;
+    beforeRest.canopyShelter = afterRest.canopyShelter;
     add(!(beforeRest == afterRest), "AIR simulation");
     return groups;
 }

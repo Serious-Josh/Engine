@@ -8,6 +8,7 @@
 #include <memory>
 
 class BLASMemoryAllocation;
+struct ClusterPoseState;
 
 struct BLASRetirementBatchIdentity
 {
@@ -31,6 +32,20 @@ class BottomLevelAccelerationStructure
         ID3D12Device5* device,
         ID3D12GraphicsCommandList4* commandList,
         const RayTracingBottomLevelDescription& description);
+
+    // Foliage wind: records an in-place update of a BLAS built with allowUpdate from its geometry's current vertices (same
+    // buffers, counts and topology as the build). The vertices must be readable by the build; false without allowUpdate.
+    // `barrier` false: the caller orders it before its readers (one UAV barrier after a batch of refits, which may overlap).
+    bool Refit(ID3D12GraphicsCommandList4* commandList, bool barrier = true);
+    bool AllowsUpdate() const { return m_allowUpdate; }
+
+    // Foliage wind with Mega Geometry: a wind pose with clusters (Mesh::GetWindClusterInputs) is built from them, and built
+    // again from its moved clusters in place of each refit: its build and every Refit only queue it, and RecordClusterPoses
+    // records all queued ones at once (their clusters, a barrier, their BLASes, a barrier). Its result never moves.
+    static bool RecordClusterPoses(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList);
+    bool IsClusterPose() const { return m_clusterPose != nullptr; }
+    // The memory of all cluster poses' BLASes and clusters (statistics).
+    static std::uint64_t GetClusterPoseBytes();
 
     void ReleaseRetiredResources();
     // UNUSED selective path. Rejects overlapping batches, stale identities,
@@ -77,6 +92,10 @@ class BottomLevelAccelerationStructure
         ID3D12GraphicsCommandList4* commandList,
         const RayTracingBottomLevelDescription& description);
 
+    // Foliage wind with Mega Geometry: false where it does not apply (then refit from triangles).
+    bool InitializeClusterPose(ID3D12Device5* device, ID3D12GraphicsCommandList4* commandList,
+        const RayTracingBottomLevelDescription& description);
+
     // Mega Geometry (RayClusters.h). False, with nothing recorded, where it does not apply: build from triangles.
     bool InitializeClusterBuild(
         ID3D12Device5* device,
@@ -87,6 +106,15 @@ class BottomLevelAccelerationStructure
     std::shared_ptr<const BLASMemoryAllocation> m_scratch;
     float m_boundingRadius = 0.0f;
     bool m_awaitingCompaction = false;
+    // Foliage wind: what Refit records again (the build's triangle descriptions and flags).
+    bool m_allowUpdate = false;
+    std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> m_updateGeometries;
+    // Foliage wind: an updatable BLAS with opacity micromaps keeps its NVAPI geometry descriptions for its refits (a
+    // structure of the .cpp, which alone sees NVAPI).
+    std::shared_ptr<void> m_updateMicromaps;
+    // Foliage wind with Mega Geometry: what a cluster pose's builds read (a structure of the .cpp).
+    std::shared_ptr<ClusterPoseState> m_clusterPose;
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS m_updateFlags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
 
     struct RetiredBatch
     {

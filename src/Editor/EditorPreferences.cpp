@@ -197,6 +197,34 @@ EditorPreferences EditorPreferences::Parse(std::string_view text, LoadResult& re
         ReadBool(*windows, "sky", preferences.m_windows.skyWindowVisible, result.message, "windows");
     }
 
+    const auto scripts = document.find("scripts");
+
+    if(scripts != document.end() && scripts->is_object())
+    {
+        const auto mode = scripts->find("changesWhilePlaying");
+
+        if(mode != scripts->end())
+        {
+            bool known = false;
+
+            for(std::uint8_t index = 0; index < static_cast<std::uint8_t>(ScriptChangesWhilePlaying::Count); ++index)
+            {
+                const auto candidate = static_cast<ScriptChangesWhilePlaying>(index);
+
+                if(mode->is_string() && mode->get<std::string>() == ScriptChangesWhilePlayingName(candidate))
+                {
+                    preferences.m_scripts.changesWhilePlaying = candidate;
+                    known = true;
+                }
+            }
+
+            if(!known)
+            {
+                AppendMessage(result.message, "scripts.changesWhilePlaying is not a known mode; using the default.");
+            }
+        }
+    }
+
     const auto recent = document.find("recentProjects");
 
     if(recent != document.end() && recent->is_array())
@@ -255,6 +283,15 @@ std::string EditorPreferences::Serialize() const
 
     windows["sky"] = m_windows.skyWindowVisible;
 
+    auto& scripts = document["scripts"];
+
+    if(!scripts.is_object())
+    {
+        scripts = nlohmann::json::object();
+    }
+
+    scripts["changesWhilePlaying"] = ScriptChangesWhilePlayingName(m_scripts.changesWhilePlaying);
+
     nlohmann::json recent = nlohmann::json::array();
 
     for(const auto& project : m_recentProjects)
@@ -289,6 +326,29 @@ const EditorWindowPreferences& EditorPreferences::GetWindows() const noexcept
 void EditorPreferences::SetWindows(const EditorWindowPreferences& windows)
 {
     m_windows = windows;
+}
+
+const char* ScriptChangesWhilePlayingName(ScriptChangesWhilePlaying mode)
+{
+    switch(mode)
+    {
+    case ScriptChangesWhilePlaying::ApplyAfterStop:
+        return "Apply after Stop";
+    case ScriptChangesWhilePlaying::StopPlaying:
+        return "Stop Game Play";
+    default:
+        return "Reload and continue";
+    }
+}
+
+const ScriptPreferences& EditorPreferences::GetScripts() const noexcept
+{
+    return m_scripts;
+}
+
+void EditorPreferences::SetScripts(const ScriptPreferences& scripts)
+{
+    m_scripts = scripts;
 }
 
 const std::vector<RecentProject>& EditorPreferences::GetRecentProjects() const noexcept

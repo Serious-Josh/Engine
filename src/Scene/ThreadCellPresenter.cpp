@@ -109,7 +109,7 @@ std::optional<Matrix4> ObjectWorld(FileSceneRuntime& runtime, const Ecs::Registr
         return std::nullopt;
     }
 
-    return scene.GetSlots().GetPresentationModel(held->slot);
+    return scene.GetSlots().GetUnswayedPresentationModel(held->slot);
 }
 
 std::string CellName(const std::string& owner, const Threads::CellKey& key)
@@ -249,6 +249,7 @@ bool ThreadCellPresenter::Regenerate(FileSceneRuntime& runtime, FileSceneAssetCa
         geometry.metadata = cells[i].metadata;
         geometry.boundsMin = cells[i].boundsMin;
         geometry.boundsMax = cells[i].boundsMax;
+        Threads::AttachCellWind(cells[i], geometry);
         std::string error;
         const std::optional<std::string> reference = catalog.RegisterGeneratedMesh(std::move(geometry), &error, cells[i].widening);
 

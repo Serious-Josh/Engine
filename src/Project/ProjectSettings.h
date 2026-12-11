@@ -302,6 +302,33 @@ struct DisplacementRenderingSettings
     bool operator==(const DisplacementRenderingSettings&) const = default;
 };
 
+// Which objects the wind moves (Project Settings, Features): Organic is foliage only (trees, bushes, grass and the trunk and
+// branch parts that sway with them), Inorganic everything else (cloth ripple, hanging objects, Threads), All both, None
+// nothing (no wind work at all, as ENGINE_WIND=0).
+enum class ProjectWindMovement
+{
+    None,
+    Inorganic,
+    Organic,
+    All
+};
+
+// Foliage wind (build/wind step 9): the plants whose wind moves the most pixels get poses of their own (their own wind
+// strength and direction) instead of shared ones, within both caps. Serialized as rendering.wind; an older file keeps 256
+// plants, 2,000 thousand triangles and All.
+struct WindRenderingSettings
+{
+    static constexpr std::uint32_t MaximumPromotedPlants = 1024;
+    static constexpr std::uint32_t MaximumPromotionThousands = 16000;
+
+    ProjectWindMovement movement = ProjectWindMovement::All;
+    std::uint32_t promotedPlants = 256;
+    // Triangles of the promoted plants' poses moved a frame, in thousands.
+    std::uint32_t promotionThousands = 2000;
+
+    bool operator==(const WindRenderingSettings&) const = default;
+};
+
 struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
@@ -318,6 +345,7 @@ struct RenderingSettings
     SkyRenderingSettings sky;
     LevelOfDetailRenderingSettings levelsOfDetail;
     DisplacementRenderingSettings displacement;
+    WindRenderingSettings wind;
 
     bool operator==(const RenderingSettings&) const = default;
 };
@@ -371,6 +399,7 @@ std::string_view ToSerializedName(ProjectHdriSkyQuality value);
 std::string_view ToSerializedName(ProjectSkyEnvironmentResolution value);
 std::string_view ToSerializedName(ProjectSkyCubeSize value);
 std::string_view ToSerializedName(ProjectDisplacementQuality value);
+std::string_view ToSerializedName(ProjectWindMovement value);
 
 // ProjectSettings.json as loaded: the effective settings, why they look the way they do, and the
 // retained document whose unknown members a later save writes back.

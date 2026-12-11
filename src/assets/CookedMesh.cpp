@@ -97,6 +97,7 @@ namespace CookedMesh
             std::uint32_t submeshes = 0;
             bool vertexColors = false;
             bool levelMorph = false;
+            bool windStream = false;
             float error = 0.0f;
 
             size_t submeshOffset = 0;
@@ -104,6 +105,7 @@ namespace CookedMesh
             size_t indexOffset = 0;
             size_t vertexColorOffset = 0;
             size_t levelMorphOffset = 0;
+            size_t windStreamOffset = 0;
             Vector3 boundsMin{};
             Vector3 boundsMax{};
         };
@@ -116,6 +118,9 @@ namespace CookedMesh
             std::uint32_t slots = 0;
             bool vertexColors = false;
             bool levelMorph = false;
+            bool windParameters = false;
+            bool windStream = false;
+            std::uint32_t windSpans = 0;
 
             size_t submeshOffset = 0;
             size_t slotOffset = 0;
@@ -125,6 +130,9 @@ namespace CookedMesh
             size_t indexOffset = 0;
             size_t vertexColorOffset = 0;
             size_t levelMorphOffset = 0;
+            size_t windParameterOffset = 0;
+            size_t windStreamOffset = 0;
+            size_t windSpanOffset = 0;
             size_t stringBytes = 0;
             Vector3 boundsMin{};
             Vector3 boundsMax{};
@@ -159,7 +167,9 @@ namespace CookedMesh
                 (!level.vertexColors ||
                     section(level.vertices, V1::VertexColorBytes, V1::SectionAlignment, level.vertexColorOffset)) &&
                 (!level.levelMorph ||
-                    section(level.vertices, V1::LevelMorphBytes, V1::SectionAlignment, level.levelMorphOffset));
+                    section(level.vertices, V1::LevelMorphBytes, V1::SectionAlignment, level.levelMorphOffset)) &&
+                (!level.windStream ||
+                    section(level.vertices, V1::WindStreamBytes, V1::SectionAlignment, level.windStreamOffset));
         }
 
         bool ValidLevelError(float error, float finerError)
@@ -181,7 +191,7 @@ namespace CookedMesh
             const Reader reader(bytes);
             using namespace V1::Level;
 
-            if((reader.U32(record + Flags) & ~(V1::HasVertexColors | V1::HasLevelMorph)) != 0)
+            if((reader.U32(record + Flags) & ~(V1::HasVertexColors | V1::HasLevelMorph | V1::HasWindStream)) != 0)
             {
                 return {Status::Unsupported, "Unsupported cooked mesh level feature."};
             }
@@ -199,6 +209,7 @@ namespace CookedMesh
             level.submeshes = reader.U32(record + SubmeshCount);
             level.vertexColors = (reader.U32(record + Flags) & V1::HasVertexColors) != 0;
             level.levelMorph = (reader.U32(record + Flags) & V1::HasLevelMorph) != 0;
+            level.windStream = (reader.U32(record + Flags) & V1::HasWindStream) != 0;
             level.error = reader.F32(record + Error);
             level.boundsMin = reader.Vector(record + BoundsMin);
             level.boundsMax = reader.Vector(record + BoundsMax);
@@ -282,6 +293,13 @@ namespace CookedMesh
             header.vertexColors = (reader.U32(Flags) & V1::HasVertexColors) != 0;
             header.levelMorph = (reader.U32(Flags) & V1::HasLevelMorph) != 0;
             header.adjacency = (reader.U32(Flags) & V1::HasDisplacementAdjacency) != 0;
+            header.windParameters = (reader.U32(Flags) & V1::HasWindParameters) != 0;
+            header.windStream = (reader.U32(Flags) & V1::HasWindStream) != 0;
+
+            if(header.windStream && !header.windParameters)
+            {
+                return Corrupt("A wind stream without wind parameters.");
+            }
 
             header.stringBytes = reader.U32(StringBytes);
             header.boundsMin = reader.Vector(BoundsMin);
@@ -338,6 +356,14 @@ namespace CookedMesh
                 return true;
             };
 
+            // A Thread profile's span count (bytes 8 to 11 of the wind parameter record, placed just before); bounded by the
+            // vertices (every span has vertices).
+            const auto readWindSpanCount = [&]()
+            {
+                header.windSpans = header.windParameters ? reader.U32(header.windParameterOffset + 8) : 0u;
+                return header.windSpans <= header.vertices;
+            };
+
             if(!section(Submeshes, header.submeshes, V1::SubmeshBytes, V1::SectionAlignment, header.submeshOffset) ||
                 !section(MaterialSlots, header.slots, V1::MaterialSlotBytes, V1::SectionAlignment, header.slotOffset) ||
                 !section(Strings, header.stringBytes, 1, V1::SectionAlignment, header.stringOffset) ||
@@ -347,6 +373,13 @@ namespace CookedMesh
                     header.vertexColorOffset)) ||
                 (header.levelMorph && !section(std::nullopt, header.vertices, V1::LevelMorphBytes, V1::SectionAlignment,
                     header.levelMorphOffset)) ||
+                (header.windParameters && !section(std::nullopt, 1, V1::WindParameterBytes, V1::SectionAlignment,
+                    header.windParameterOffset)) ||
+                (header.windStream && !section(std::nullopt, header.vertices, V1::WindStreamBytes, V1::SectionAlignment,
+                    header.windStreamOffset)) ||
+                !readWindSpanCount() ||
+                (header.windSpans != 0 && !section(std::nullopt, header.windSpans, V1::WindSpanBytes, V1::SectionAlignment,
+                    header.windSpanOffset)) ||
                 (hasLevels && !section(std::nullopt, levelCount, V1::LevelBytes, V1::SectionAlignment, header.levelTableOffset)))
             {
                 return Corrupt("Noncanonical sections, truncation or nonzero padding.");
@@ -511,6 +544,16 @@ namespace CookedMesh
                 return false;
             }
 
+            if(full && header.windStream && !budget.Charge(header.vertices, sizeof(std::uint32_t)))
+            {
+                return false;
+            }
+
+            if(full && header.windSpans != 0 && !budget.Charge(header.windSpans, V1::WindSpanBytes))
+            {
+                return false;
+            }
+
             if(full && header.adjacency && (!budget.Charge(header.vertices, sizeof(std::uint32_t) + 4 * sizeof(float)) ||
                 !budget.Charge(header.indices, sizeof(std::uint32_t))))
             {
@@ -529,7 +572,8 @@ namespace CookedMesh
                     // The submeshes' names repeat the material slots'.
                     !budget.Charge(level.submeshes, sizeof(MeshSubmesh) + 64) ||
                     (level.vertexColors && !budget.Charge(level.vertices, sizeof(std::uint32_t))) ||
-                    (level.levelMorph && !budget.Charge(level.vertices, sizeof(MeshLevelMorph))))
+                    (level.levelMorph && !budget.Charge(level.vertices, sizeof(MeshLevelMorph))) ||
+                    (level.windStream && !budget.Charge(level.vertices, sizeof(std::uint32_t))))
                 {
                     return false;
                 }
@@ -814,6 +858,8 @@ namespace CookedMesh
                 if(source.vertices.empty() || source.indices.empty() || source.indices.size() % 3 || source.submeshes.empty() ||
                     (!source.vertexColors.empty() && source.vertexColors.size() != source.vertices.size()) ||
                     (!source.levelMorph.empty() && source.levelMorph.size() != source.vertices.size()) ||
+                    (!source.windStream.empty() && source.windStream.size() != source.vertices.size()) ||
+                    (!source.windStream.empty() && !MeshWind::Deforms(mesh.wind.profile)) ||
                     !ValidLevelError(source.error, finerError) || !ValidBounds(source.boundsMin, source.boundsMax))
                 {
                     return Corrupt("Empty/nontriangle mesh level, or invalid level colours, morph, error or bounds.");
@@ -831,6 +877,7 @@ namespace CookedMesh
                 level.submeshes = static_cast<std::uint32_t>(source.submeshes.size());
                 level.vertexColors = !source.vertexColors.empty();
                 level.levelMorph = !source.levelMorph.empty();
+                level.windStream = !source.windStream.empty();
                 level.error = source.error;
                 level.boundsMin = source.boundsMin;
                 level.boundsMax = source.boundsMax;
@@ -850,6 +897,21 @@ namespace CookedMesh
             if(!mesh.levelMorph.empty() && mesh.levelMorph.size() != mesh.vertices.size())
             {
                 return Corrupt("The level morph does not match the vertices.");
+            }
+
+            // Auto is an import option only: the import resolves it (MeshWind::Resolve).
+            if(!mesh.wind.IsValid() || mesh.wind.profile == MeshWindProfile::Auto || (!mesh.windStream.empty() && (mesh.windStream.size() != mesh.vertices.size() ||
+                !MeshWind::Deforms(mesh.wind.profile))))
+            {
+                return Corrupt("Invalid wind parameters, or a wind stream that does not match the vertices or profile.");
+            }
+
+            // Thread spans: whole records, only on a Thread profile mesh with a stream, no more than its vertices.
+            if(mesh.threadWindSpans.size() % (V1::WindSpanBytes / sizeof(float)) != 0 ||
+                (!mesh.threadWindSpans.empty() && (mesh.wind.profile != MeshWindProfile::Thread || mesh.windStream.empty())) ||
+                mesh.threadWindSpans.size() / (V1::WindSpanBytes / sizeof(float)) > mesh.vertices.size())
+            {
+                return Corrupt("Thread wind spans without a Thread profile stream, or not whole records.");
             }
 
             if(mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 ||
@@ -872,6 +934,9 @@ namespace CookedMesh
             header.slots = static_cast<std::uint32_t>(mesh.metadata.materialSlots.size());
             header.vertexColors = !mesh.vertexColors.empty();
             header.levelMorph = !mesh.levelMorph.empty();
+            header.windParameters = mesh.wind.profile != MeshWindProfile::None;
+            header.windStream = !mesh.windStream.empty();
+            header.windSpans = static_cast<std::uint32_t>(mesh.threadWindSpans.size() / (V1::WindSpanBytes / sizeof(float)));
             header.adjacency = !mesh.displacementAdjacency.Empty();
 
             if(header.adjacency && !mesh.displacementAdjacency.Matches(mesh.vertices.size(), mesh.indices.size()))
@@ -970,6 +1035,12 @@ namespace CookedMesh
                     header.vertexColorOffset)) ||
                 (header.levelMorph && !section(header.vertices, V1::LevelMorphBytes, V1::SectionAlignment,
                     header.levelMorphOffset)) ||
+                (header.windParameters && !section(1, V1::WindParameterBytes, V1::SectionAlignment,
+                    header.windParameterOffset)) ||
+                (header.windStream && !section(header.vertices, V1::WindStreamBytes, V1::SectionAlignment,
+                    header.windStreamOffset)) ||
+                (header.windSpans != 0 && !section(header.windSpans, V1::WindSpanBytes, V1::SectionAlignment,
+                    header.windSpanOffset)) ||
                 (!header.levels.empty() && !section(header.levels.size(), V1::LevelBytes, V1::SectionAlignment,
                     header.levelTableOffset)))
             {
@@ -1078,6 +1149,11 @@ namespace CookedMesh
 
                 writer.F32(record + 12, mesh.levelMorph[i].scale);
             }
+
+            for(size_t i = 0; i < mesh.windStream.size(); ++i)
+            {
+                writer.U32(layout.windStreamOffset + i * V1::WindStreamBytes, mesh.windStream[i]);
+            }
         }
 
         // The vectors already have their decoded sizes.
@@ -1127,6 +1203,11 @@ namespace CookedMesh
 
                 mesh.levelMorph[i].scale = reader.F32(record + 12);
             }
+
+            for(size_t i = 0; i < mesh.windStream.size(); ++i)
+            {
+                mesh.windStream[i] = reader.U32(layout.windStreamOffset + i * V1::WindStreamBytes);
+            }
         }
 
         void WriteLevels(Writer& writer, const ImportedMesh& mesh, const Header& header)
@@ -1140,7 +1221,7 @@ namespace CookedMesh
                 writer.U32(record + V1::Level::IndexCount, level.indices);
                 writer.U32(record + V1::Level::SubmeshCount, level.submeshes);
                 writer.U32(record + V1::Level::Flags, (level.vertexColors ? V1::HasVertexColors : 0u) |
-                    (level.levelMorph ? V1::HasLevelMorph : 0u));
+                    (level.levelMorph ? V1::HasLevelMorph : 0u) | (level.windStream ? V1::HasWindStream : 0u));
                 writer.F32(record + V1::Level::Error, level.error);
                 writer.Vector(record + V1::Level::BoundsMin, level.boundsMin);
                 writer.Vector(record + V1::Level::BoundsMax, level.boundsMax);
@@ -1192,7 +1273,61 @@ namespace CookedMesh
                 level.indices.resize(layout.indices);
                 level.vertexColors.resize(layout.vertexColors ? layout.vertices : 0);
                 level.levelMorph.resize(layout.levelMorph ? layout.vertices : 0);
+                level.windStream.resize(layout.windStream ? layout.vertices : 0);
+
+                if(!level.windStream.empty() && !MeshWind::Deforms(mesh.wind.profile))
+                {
+                    return Corrupt("A mesh level wind stream on a mesh whose profile does not deform.");
+                }
+
                 ReadStreams(reader, layout, level);
+            }
+
+            return {};
+        }
+
+        Outcome ReadWindParameters(std::span<const std::byte> bytes, const Header& header, MeshWindParameters& wind)
+        {
+            wind = {};
+
+            if(!header.windParameters)
+            {
+                return {};
+            }
+
+            const Reader reader(bytes);
+            const size_t record = header.windParameterOffset;
+            const auto profile = std::to_integer<std::uint8_t>(bytes[record]);
+            const auto anchor = std::to_integer<std::uint8_t>(bytes[record + 1]);
+            const auto flags = std::to_integer<std::uint8_t>(bytes[record + 2]);
+            wind.profile = static_cast<MeshWindProfile>(profile);
+            wind.anchor = static_cast<MeshWindAnchor>(anchor);
+            wind.fromVertexColors = (flags & V1::WindFromVertexColors) != 0;
+            wind.kind = static_cast<MeshWindKind>(std::to_integer<std::uint8_t>(bytes[record + 3]));
+            wind.stiffness = reader.F32(record + 4);
+            const auto strength = [&](size_t offset)
+            { return static_cast<float>(std::to_integer<std::uint8_t>(bytes[record + offset])) / MeshWindParameters::StrengthSteps; };
+            wind.bend = strength(12);
+            wind.branches = strength(13);
+            wind.flutter = strength(14);
+
+            if(bytes[record + 15] != std::byte{0})
+            {
+                return Corrupt("Nonzero wind parameter reserved field.");
+            }
+
+            // Spans only on a Thread profile mesh with a stream.
+            if(header.windSpans != 0 && (wind.profile != MeshWindProfile::Thread || !header.windStream))
+            {
+                return Corrupt("Thread wind spans on a mesh that is not a Thread profile stream.");
+            }
+
+            if(profile > static_cast<std::uint8_t>(MeshWindProfile::Thread) || wind.profile == MeshWindProfile::None ||
+                anchor > static_cast<std::uint8_t>(MeshWindAnchor::Right) || (flags & ~V1::WindFromVertexColors) != 0 ||
+                !wind.IsValid() ||
+                (header.windStream && !MeshWind::Deforms(wind.profile)))
+            {
+                return Corrupt("Invalid wind parameters.");
             }
 
             return {};
@@ -1315,7 +1450,8 @@ namespace CookedMesh
             writer.Integer(PayloadBytes, bytes.size(), 8);
 
             writer.U32(Flags, (header.vertexColors ? V1::HasVertexColors : 0u) | (header.levels.empty() ? 0u : V1::HasLevels) |
-                (header.levelMorph ? V1::HasLevelMorph : 0u) | (header.adjacency ? V1::HasDisplacementAdjacency : 0u));
+                (header.levelMorph ? V1::HasLevelMorph : 0u) | (header.adjacency ? V1::HasDisplacementAdjacency : 0u) |
+                (header.windParameters ? V1::HasWindParameters : 0u) | (header.windStream ? V1::HasWindStream : 0u));
             writer.U32(VertexLayout, V1::VertexLayout);
             writer.U32(VertexCount, header.vertices);
             writer.U32(IndexCount, header.indices);
@@ -1359,6 +1495,25 @@ namespace CookedMesh
 
                 writer.U32(record + 16, slot.sourceMaterialIndex);
                 writer.U32(record + 20, 0);
+            }
+
+            if(header.windParameters)
+            {
+                const size_t record = header.windParameterOffset;
+                bytes[record] = std::byte(static_cast<std::uint8_t>(mesh.wind.profile));
+                bytes[record + 1] = std::byte(static_cast<std::uint8_t>(mesh.wind.anchor));
+                bytes[record + 2] = std::byte(mesh.wind.fromVertexColors ? V1::WindFromVertexColors : 0u);
+                bytes[record + 3] = std::byte(static_cast<std::uint8_t>(mesh.wind.kind));
+                writer.F32(record + 4, mesh.wind.stiffness);
+                writer.U32(record + 8, header.windSpans);
+                bytes[record + 12] = std::byte(static_cast<std::uint8_t>(std::lround(mesh.wind.bend * MeshWindParameters::StrengthSteps)));
+                bytes[record + 13] = std::byte(static_cast<std::uint8_t>(std::lround(mesh.wind.branches * MeshWindParameters::StrengthSteps)));
+                bytes[record + 14] = std::byte(static_cast<std::uint8_t>(std::lround(mesh.wind.flutter * MeshWindParameters::StrengthSteps)));
+            }
+
+            for(size_t i = 0; i < mesh.threadWindSpans.size(); ++i)
+            {
+                writer.F32(header.windSpanOffset + i * sizeof(float), mesh.threadWindSpans[i]);
             }
 
             WriteStreams(writer, mesh, header);
@@ -1484,7 +1639,20 @@ namespace CookedMesh
             geometry->boundsMin = header.boundsMin;
             geometry->boundsMax = header.boundsMax;
             const Reader reader(payload);
+
+            if(const auto result = ReadWindParameters(payload, header, geometry->wind); !result)
+            {
+                return {result.status, result.message};
+            }
+
+            geometry->windStream.resize(header.windStream ? header.vertices : 0);
             ReadStreams(reader, header, *geometry);
+            geometry->threadWindSpans.resize(static_cast<size_t>(header.windSpans) * (V1::WindSpanBytes / sizeof(float)));
+
+            for(size_t i = 0; i < geometry->threadWindSpans.size(); ++i)
+            {
+                geometry->threadWindSpans[i] = reader.F32(header.windSpanOffset + i * sizeof(float));
+            }
 
             if(const auto result = ReadLevels(reader, header, *geometry); !result)
             {

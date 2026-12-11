@@ -244,7 +244,10 @@ struct SceneDocument
     static constexpr std::uint32_t kCloudSchemaVersion = 34;
     // Threads: per-object Thread Sets ("threadSet").
     static constexpr std::uint32_t kThreadSetSchemaVersion = 35;
-    static constexpr std::uint32_t kSchemaVersion = kThreadSetSchemaVersion;
+    // Foliage wind: airSimulation's "gustStrength", "gustSize" and "canopyShelter" (each written only when not the default).
+    // Earlier documents read the defaults.
+    static constexpr std::uint32_t kWindGustSchemaVersion = 36;
+    static constexpr std::uint32_t kSchemaVersion = kWindGustSchemaVersion;
 
     std::uint32_t schemaVersion = kSchemaVersion;
 

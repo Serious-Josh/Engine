@@ -54,6 +54,19 @@ namespace
         mix(&units.vertexColorSpace, sizeof(units.vertexColorSpace));
         mix(&units.levels, sizeof(units.levels));
         mix(&units.levelBias, sizeof(units.levelBias));
+        // Foliage wind: the import analysis reads the profile and its options.
+        const std::uint32_t windProfile = static_cast<std::uint32_t>(units.wind.profile);
+        const std::uint32_t windAnchor = static_cast<std::uint32_t>(units.wind.anchor);
+        const std::uint32_t windFromColors = units.wind.fromVertexColors ? 1u : 0u;
+        mix(&windProfile, sizeof(windProfile));
+        mix(&windAnchor, sizeof(windAnchor));
+        mix(&units.wind.stiffness, sizeof(units.wind.stiffness));
+        mix(&windFromColors, sizeof(windFromColors));
+        const std::uint32_t windKind = static_cast<std::uint32_t>(units.wind.kind);
+        mix(&windKind, sizeof(windKind));
+        mix(&units.wind.bend, sizeof(units.wind.bend));
+        mix(&units.wind.branches, sizeof(units.wind.branches));
+        mix(&units.wind.flutter, sizeof(units.wind.flutter));
         mix(&levelFilesDigest, sizeof(levelFilesDigest));
 
         // Entries from before the cook carried displacement adjacency import again (rather than build it on every load).

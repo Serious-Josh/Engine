@@ -2216,6 +2216,103 @@ void AssetBrowser::DrawMeshImportUnits()
         }
     }
 
+    // Foliage wind: the profile, the plant's kind and their options are import inputs (the import analyses the bend data for
+    // the profile). One list: Auto, Off, the foliage kinds, cloth, hanging and custom foliage.
+    MeshWindParameters& wind = m_unitsDraft.wind;
+    int windChoice = wind.profile == MeshWindProfile::Auto ? 0 : wind.profile == MeshWindProfile::None ? 1 :
+        wind.profile == MeshWindProfile::ClothRipple ? 6 : wind.profile == MeshWindProfile::Hanging ? 7 :
+        wind.kind == MeshWindKind::Custom ? 8 : 1 + static_cast<int>(wind.kind);
+
+    if(ImGui::Combo("Wind", &windChoice, "Auto\0Off\0Tree\0Conifer\0Bush\0Grass\0Cloth ripple\0Hanging\0Custom foliage\0"))
+    {
+        switch(windChoice)
+        {
+        case 0:
+            wind.profile = MeshWindProfile::Auto;
+            break;
+        case 1:
+            wind.profile = MeshWindProfile::None;
+            break;
+        case 6:
+            wind.profile = MeshWindProfile::ClothRipple;
+            break;
+        case 7:
+            wind.profile = MeshWindProfile::Hanging;
+            break;
+        case 8:
+            wind.profile = MeshWindProfile::Foliage;
+            wind.kind = MeshWindKind::Custom;
+            break;
+        default:
+            wind.profile = MeshWindProfile::Foliage;
+            wind = MeshWind::Preset(wind, static_cast<MeshWindKind>(windChoice - 1));
+            break;
+        }
+    }
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Auto: a mesh detected as foliage (leaves) gets the kind its size and shape suggest; others stay still.\n"
+            "Tree, Conifer, Bush, Grass: sways about its root, branches bob, leaves flutter, as that kind does.\n"
+            "Cloth ripple: an awning, flag or banner fixed along one side ripples towards its free side.\n"
+            "Hanging: a sign or lamp swings about its top without deforming.\n"
+            "Custom foliage: your own stiffness and strengths.");
+    }
+
+    if(wind.profile != MeshWindProfile::None && wind.profile != MeshWindProfile::Auto)
+    {
+        if(m_unitsDraft.wind.profile == MeshWindProfile::ClothRipple)
+        {
+            int anchor = static_cast<int>(m_unitsDraft.wind.anchor);
+
+            if(ImGui::Combo("Fixed side", &anchor, "Top\0Back (-Z)\0Front (+Z)\0Left (-X)\0Right (+X)\0"))
+            {
+                m_unitsDraft.wind.anchor = static_cast<MeshWindAnchor>(anchor);
+            }
+        }
+
+        if(ImGui::SliderFloat("Wind stiffness", &m_unitsDraft.wind.stiffness, MeshWindParameters::MinimumStiffness,
+            MeshWindParameters::MaximumStiffness, "%.2f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic) &&
+            wind.profile == MeshWindProfile::Foliage)
+        {
+            wind.kind = MeshWindKind::Custom;
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("2 bends half as far and sways a little faster; 0.5 bends twice as far.");
+        }
+
+        if(wind.profile == MeshWindProfile::Foliage)
+        {
+            // A changed strength makes the kind Custom (its values are no longer the preset's).
+            const auto strength = [&](const char* label, float& value, const char* tip)
+            {
+                if(ImGui::SliderFloat(label, &value, 0.0f, MeshWindParameters::MaximumStrength, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+                {
+                    value = MeshWind::SnapStrength(value);
+                    wind.kind = MeshWindKind::Custom;
+                }
+
+                if(ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("%s", tip);
+                }
+            };
+
+            strength("Bend", wind.bend, "How far the whole plant leans and sways (1 = a tree's).");
+            strength("Branches", wind.branches, "How much the branches bob (0 = none, as grass).");
+            strength("Flutter", wind.flutter, "How much the leaves flutter.");
+            ImGui::Checkbox("Bend data from vertex colours", &m_unitsDraft.wind.fromVertexColors);
+
+            if(ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Use painted vertex colours instead of the shape analysis: R branch bend, G leaf flutter, "
+                    "B phase.");
+            }
+        }
+    }
+
     ImGui::TextWrapped("Changing this asset changes imported geometry, bounds and previews. "
         "Scene-object transforms stay unchanged. Open a scene that does not reference this mesh first; "
         "reload the scene before using the updated asset.");

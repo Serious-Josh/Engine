@@ -7,6 +7,8 @@
 
 #include <imgui.h>
 
+#include <algorithm>
+
 namespace
 {
     using Group = FileBackedDemoScene::EnvironmentGroup;
@@ -206,6 +208,28 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         {
             AirSimulationSettings edited = stored;
             edited.ambientVelocity = {wind[0], wind[1], wind[2]};
+            std::string error;
+            m_environmentOverrideStatus = CommitAirSimulation(scene, document->airSimulation, edited, &error) ? std::string{} : error;
+        }
+
+        // Foliage wind: the gusts are part of the wind group.
+        float gustStrength = stored.gustStrength;
+        float gustSize = stored.gustSize;
+        ImGui::DragFloat("Gust strength", &gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f");
+        const bool strengthEdited = ImGui::IsItemDeactivatedAfterEdit();
+        ImGui::DragFloat("Gust size (m)", &gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
+            AirSimulationSettings::MaximumGustSize, "%.1f");
+        const bool sizeEdited = ImGui::IsItemDeactivatedAfterEdit();
+        float canopyShelter = stored.canopyShelter;
+        ImGui::DragFloat("Canopy shelter", &canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter, "%.2f");
+        const bool shelterEdited = ImGui::IsItemDeactivatedAfterEdit();
+
+        if(strengthEdited || sizeEdited || shelterEdited)
+        {
+            AirSimulationSettings edited = stored;
+            edited.gustStrength = std::clamp(gustStrength, 0.0f, AirSimulationSettings::MaximumGustStrength);
+            edited.gustSize = std::clamp(gustSize, AirSimulationSettings::MinimumGustSize, AirSimulationSettings::MaximumGustSize);
+            edited.canopyShelter = std::clamp(canopyShelter, 0.0f, AirSimulationSettings::MaximumCanopyShelter);
             std::string error;
             m_environmentOverrideStatus = CommitAirSimulation(scene, document->airSimulation, edited, &error) ? std::string{} : error;
         }

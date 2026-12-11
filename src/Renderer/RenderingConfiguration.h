@@ -78,6 +78,11 @@ struct RenderingConfiguration
     bool displacement = true;
     float displacementEdgePixels = 4.0f;
     std::uint32_t displacementRayBudgetMegabytes = 256;
+    // Foliage wind: RendererOptions::windOrganic, windInorganic, windPromotedPlants and windPromotionThousands.
+    bool windOrganic = true;
+    bool windInorganic = true;
+    std::uint32_t windPromotedPlants = 256;
+    std::uint32_t windPromotionThousands = 2000;
     float heavyFoliageLevelBias = 0.0f;
     int foliageTriangleSize = 0;
     bool meshLevelColors = false;

@@ -96,6 +96,7 @@ RayClusters RayClusters::Build(std::span<const Vertex> vertices, std::span<std::
             {
                 const float* const position = vertices[used[meshlet.vertex_offset + vertex]].position;
                 result.positions.insert(result.positions.end(), position, position + 3);
+                result.vertices.push_back(used[meshlet.vertex_offset + vertex]);
             }
 
             for(std::size_t corner = 0; corner < std::size_t(meshlet.triangle_count) * 3; ++corner)
