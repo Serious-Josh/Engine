@@ -45,8 +45,6 @@ struct ReSTIRPTSettings
     // (russianRouletteDepth, the same path space as configuration A); NeverRoulette disables it.
     static constexpr std::uint32_t NeverRoulette = 0xFFFFFFFFu;
     std::uint32_t rouletteFromVertex = 0;
-    // 1: the selected candidate's length k as a colour in the output texture (the accumulation is unchanged).
-    std::uint32_t debugView = 0;
     // Records the GPU counters (rays, candidates, selected lengths, would-clamp contributions).
     bool counters = false;
     // M5.1 T-1.8 test only (unpackaged diagnostics): NaN injected at the pixels with x % 61 == 7 and y % 53 == 5, into their
@@ -146,7 +144,7 @@ struct ReSTIRPTConstants
 
     std::uint32_t frameIndex = 0;
     std::uint32_t counterIndex = 0xFFFFFFFFu;
-    std::uint32_t debugView = 0;
+    std::uint32_t unusedPadding = 0;
     std::uint32_t tableLightCount = 0;
 
     // M5.1-4: the original reconnection criteria's minimum distance (2% of the smallest scene dimension), the roughness

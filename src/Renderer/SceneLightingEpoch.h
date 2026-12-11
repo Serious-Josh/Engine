@@ -21,9 +21,9 @@ enum class SceneLightingInvalidation : std::uint32_t
     SceneLifetime = 1u << 0,
     // The scene's resources were released or a failed initialization was cleaned up: unusable until a later latch.
     SceneRelease = 1u << 1,
-    // Mesh geometry or BLAS content replaced (ReplaceMeshGeometry, GenerateDisplacementMeshGPU).
+    // Mesh geometry or BLAS content replaced (ReplaceMeshGeometry).
     Geometry = 1u << 2,
-    // A displacement update is being prepared or was finalized.
+    // A displaced material's height data or RT mesh changed.
     Displacement = 1u << 3,
     // The environment map changed (SetEnvironment, SetEnvironmentImage).
     Environment = 1u << 4,

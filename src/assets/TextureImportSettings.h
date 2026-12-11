@@ -19,6 +19,9 @@ enum class TextureCompression : std::uint8_t
     BC4,
     BC5,
     BC7,
+    // Close-range displacement (design D6): a "16-bit height" import, stored as R16 with mips, for height maps whose relief
+    // needs more than 256 levels. Only single-channel data slots use it; any other slot treats it as its automatic choice.
+    R16,
 };
 
 enum class TextureSRGBMode : std::uint8_t

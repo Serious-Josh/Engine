@@ -47,14 +47,6 @@ enum class ProjectPsrMode
     TwoBounce
 };
 
-enum class ProjectPsrDebugView
-{
-    Off,
-    ReplacementMask,
-    ReflectedNormals,
-    ReflectedAlbedo
-};
-
 enum class ProjectDlssQuality
 {
     Quality,
@@ -139,7 +131,6 @@ struct PathTracingRenderingSettings
     std::uint32_t sampleTarget = 1u << 16;
 
     ProjectPsrMode psrMode = ProjectPsrMode::TwoBounce;
-    ProjectPsrDebugView psrDebugView = ProjectPsrDebugView::Off;
 
     bool dlss = false;
     ProjectDlssQuality dlssQuality = ProjectDlssQuality::Quality;
@@ -283,6 +274,34 @@ struct LevelOfDetailRenderingSettings
     bool operator==(const LevelOfDetailRenderingSettings&) const = default;
 };
 
+// Close-range displacement (GeometryWithParallaxFallback materials). Off renders them with parallax occlusion mapping only.
+enum class ProjectDisplacementQuality
+{
+    Off,
+    Low,
+    Medium,
+    High
+};
+
+// Serialized as rendering.displacement; an older file keeps Medium and 256 MB.
+struct DisplacementRenderingSettings
+{
+    static constexpr std::uint32_t MinimumRayTracingBudgetMegabytes = 32;
+    static constexpr std::uint32_t MaximumRayTracingBudgetMegabytes = 4096;
+
+    ProjectDisplacementQuality quality = ProjectDisplacementQuality::Medium;
+    // GPU memory for all displaced ray tracing meshes; over it, meshes get coarser.
+    std::uint32_t rayTracingBudgetMegabytes = 256;
+
+    // The smallest edge drawn, in pixels at the internal resolution (T_px).
+    static constexpr float EdgePixels(ProjectDisplacementQuality quality)
+    {
+        return quality == ProjectDisplacementQuality::High ? 3.0f : quality == ProjectDisplacementQuality::Low ? 6.0f : 4.0f;
+    }
+
+    bool operator==(const DisplacementRenderingSettings&) const = default;
+};
+
 struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
@@ -298,6 +317,7 @@ struct RenderingSettings
     // Physical sky S4: mode-independent, read at renderer start.
     SkyRenderingSettings sky;
     LevelOfDetailRenderingSettings levelsOfDetail;
+    DisplacementRenderingSettings displacement;
 
     bool operator==(const RenderingSettings&) const = default;
 };
@@ -339,7 +359,6 @@ std::string_view ToSerializedName(ProjectLightingMode value);
 std::string_view ToSerializedName(ProjectToneMapper value);
 std::string_view ToSerializedName(ProjectReflectionDenoiser value);
 std::string_view ToSerializedName(ProjectPsrMode value);
-std::string_view ToSerializedName(ProjectPsrDebugView value);
 std::string_view ToSerializedName(ProjectDlssQuality value);
 std::string_view ToSerializedName(ProjectPathTraceDenoiser value);
 std::string_view ToSerializedName(ProjectPathTraceEstimator value);
@@ -351,6 +370,7 @@ std::string_view ToSerializedName(ProjectReflexMode value);
 std::string_view ToSerializedName(ProjectHdriSkyQuality value);
 std::string_view ToSerializedName(ProjectSkyEnvironmentResolution value);
 std::string_view ToSerializedName(ProjectSkyCubeSize value);
+std::string_view ToSerializedName(ProjectDisplacementQuality value);
 
 // ProjectSettings.json as loaded: the effective settings, why they look the way they do, and the
 // retained document whose unknown members a later save writes back.

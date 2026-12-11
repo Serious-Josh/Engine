@@ -1,10 +1,13 @@
 #include "Renderer/Renderer.h"
+#include "Renderer/Displacement/DisplacementPass.h"
+#include "Renderer/Displacement/DisplacementMeshData.h"
 
 #include "Renderer/Mesh.h"
 #include "Renderer/RenderSlotView.h"
 #include "Scene/Scene.h"
 
 #include <algorithm>
+#include <string>
 #include <cmath>
 #include <cstdlib>
 #include <string_view>
@@ -214,7 +217,31 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     m_meshLevelColors = options.meshLevelColors || settings.colors;
     m_triangleDensity = options.triangleDensity || settings.triangleDensity;
 
-    if(!settings.enabled)
+    const auto& materials = m_materialPublication.desired;
+    // Close-range displacement in ray tracing (§5.10): displaced submeshes trace a static displaced mesh, through the level
+    // swap, also where mesh levels are off. ENGINE_DISPLACEMENT_RT=0 traces their base meshes (parallax mapping at hits).
+    static const bool displacementTracingAllowed = []
+    {
+        const char* all = std::getenv("ENGINE_DISPLACEMENT");
+        const char* tracing = std::getenv("ENGINE_DISPLACEMENT_RT");
+        return !(all && all[0] == '0') && !(tracing && tracing[0] == '0');
+    }();
+    m_displacementEnabled = options.displacement;
+
+    if(m_displacementPass.IsInitialized())
+    {
+        m_displacementPass.SetProjectQuality(options.displacementEdgePixels,
+            std::uint64_t(options.displacementRayBudgetMegabytes) << 20);
+    }
+
+    const bool displacementTracing = displacementTracingAllowed && options.displacement &&
+        std::any_of(materials.begin(), materials.end(),
+        [](const GPUMaterial& material) { return GpuMaterialDisplaced(material); });
+
+    // Nothing to select, unless last frame's instances still trace a level (a displaced mesh whose material left
+    // displacement, or levels just switched off): the pass below returns those to their base meshes. A level left in
+    // place would outlive its BLAS and mesh, which retire once unused, and the TLAS would read freed memory.
+    if(!settings.enabled && !displacementTracing && m_leveledSlots.empty())
     {
         return true;
     }
@@ -231,7 +258,60 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     m_leveledSlots.clear();
     m_rayTracingScene.BeginLevels(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList());
     const auto& slotMaterials = m_rayTracingScene.m_membership->slotMaterialIndices;
-    const auto& materials = m_materialPublication.desired;
+    const bool displacementBuilds = displacementTracing && EnsureDisplacementPass();
+
+    // Before the loop's BLAS builds, which read what it emits.
+    if(displacementBuilds)
+    {
+        m_displacementPass.RecordRayTracingBuilds(m_commandContext.GetRayTracingCommandList(), m_graphicsDevice.GetDevice(),
+            m_resourceUploader, m_uploadBuffer, m_resourceDescriptorHeap, m_gpuProfilerFrameSerial);
+    }
+
+    // The displaced submeshes of a slot's mesh, as its materials bind them (none: the slot is not displaced).
+    const auto displacedRequest = [&](std::size_t slot, Mesh& mesh)
+    {
+        DisplacementPass::RayMeshRequest request;
+
+        if(!mesh.HasDisplacementSource() || mesh.IsThreadCell())
+        {
+            return request;
+        }
+
+        const MeshMetadata& metadata = mesh.GetMetadata();
+
+        for(const MeshSubmesh& submesh : metadata.submeshes)
+        {
+            static const std::string none;
+            const std::string& id = submesh.materialSlot < metadata.materialSlots.size() ?
+                metadata.materialSlots[submesh.materialSlot].id : none;
+            const Material* const material = slots.GetSlotMaterial(slot, id);
+
+            if(!material || !material->heightTexture || material->gpuIndex >= materials.size() ||
+                !GpuMaterialDisplaced(materials[material->gpuIndex]) || submesh.indexCount < 3)
+            {
+                continue;
+            }
+
+            const GPUMaterial& gpu = materials[material->gpuIndex];
+            DisplacementPass::RaySubmesh displaced;
+            displaced.firstTriangle = submesh.firstIndex / 3;
+            displaced.triangleCount = submesh.indexCount / 3;
+            displaced.slot = submesh.materialSlot;
+            displaced.heightTexture = material->heightTexture;
+            displaced.heightScale = gpu.heightScale;
+            displaced.heightBias = gpu.heightBias;
+            std::copy(std::begin(gpu.uvTransform), std::end(gpu.uvTransform), displaced.uvTransform);
+            displaced.twoSided = (gpu.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
+            displaced.geometry = DisplacementPass::GeometrySettings::From(material->displacementGeometry);
+            request.submeshes.push_back(displaced);
+        }
+
+        request.mesh = request.submeshes.empty() ? nullptr : &mesh;
+        // A scaled instance traces its own mesh, selected and displaced in world units on its scale.
+        request.scaled = request.mesh && DisplacementMeshData::QuantisedInstanceScale(m_slotTransforms.Get(slots, slot).model,
+            request.scale);
+        return request;
+    };
 
     for(std::size_t slot = 0; slot < slots.Count(); ++slot)
     {
@@ -245,14 +325,45 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
 
         choice.blend = 0.0f;
 
-        if(!mesh || mesh->GetLevelCount() == 0 || !mesh->GetBounds().valid)
+        // A displaced slot: rasterized at level 0 (the patch trees supply the detail), traced as its displaced mesh once
+        // that and its BLAS are built (its base mesh until then).
+        if(displacementBuilds && mesh)
         {
+            const DisplacementPass::RayMeshRequest request = displacedRequest(slot, *const_cast<Mesh*>(mesh));
+
+            if(request.mesh)
+            {
+                const Mesh* const traced = m_displacementPass.RequestRayTracingMesh(request, m_gpuProfilerFrameSerial);
+
+                if(traced && m_rayTracingScene.SetInstanceLevel(slot, traced))
+                {
+                    m_leveledSlots.push_back(static_cast<std::uint32_t>(slot));
+                }
+                else
+                {
+                    m_rayTracingScene.SetInstanceLevel(slot, nullptr);
+                }
+
+                choice.level = 0;
+                continue;
+            }
+        }
+
+        // No level for this slot: it traces its base mesh (it may have traced a displaced mesh or a level last frame).
+        if(!settings.enabled || !mesh || mesh->GetLevelCount() == 0 || !mesh->GetBounds().valid)
+        {
+            m_rayTracingScene.SetInstanceLevel(slot, nullptr);
             continue;
         }
 
-        // Emissive mesh lights sample the full-detail triangles.
+        // Emissive mesh lights sample the full-detail triangles. Close-range displacement (R5) displaces level 0 only: its
+        // triangle records, welds and seams describe that level, and the patch tree supplies the detail.
         const bool emissive = slot < slotMaterials.size() && std::any_of(slotMaterials[slot].begin(), slotMaterials[slot].end(),
-            [&](unsigned int material) { return material < materials.size() && GpuMaterialEmits(materials[material]); });
+            [&](unsigned int material)
+            {
+                return material < materials.size() && (GpuMaterialEmits(materials[material]) ||
+                    GpuMaterialDisplaced(materials[material]));
+            });
         const float pixelError = heavyFoliageBias != 0.0f && IsHeavyFoliage(*mesh) ?
             scenePixelError * std::exp2(heavyFoliageBias) : scenePixelError;
         const bool sizeLimited = (foliageTriangleSize >= 2 && IsFoliage(*mesh)) || (foliageTriangleSize == 1 && IsHeavyFoliage(*mesh));

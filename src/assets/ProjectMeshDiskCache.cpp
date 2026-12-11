@@ -55,6 +55,10 @@ namespace
         mix(&units.levels, sizeof(units.levels));
         mix(&units.levelBias, sizeof(units.levelBias));
         mix(&levelFilesDigest, sizeof(levelFilesDigest));
+
+        // Entries from before the cook carried displacement adjacency import again (rather than build it on every load).
+        const std::uint32_t contentRevision = 1;
+        mix(&contentRevision, sizeof(contentRevision));
         return hash;
     }
 

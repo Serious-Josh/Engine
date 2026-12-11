@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/MeshClusters.h"
+#include "Renderer/MeshDisplacementAdjacency.h"
 #include "Renderer/RayTracing/RayClusters.h"
 #include "Renderer/Vertex.h"
 #include "Math/Vector3.h"
@@ -79,4 +80,8 @@ struct ImportedMesh
 
     // Mega Geometry, only while it is on.
     std::shared_ptr<const RayClusters> rayClusters;
+
+    // Close-range displacement: level 0's welding, miter directions and opposite half-edges. Built on import and cooked;
+    // empty (or not Matches) after anything that reorders the triangles, then the preparation job builds it again.
+    MeshDisplacementAdjacency displacementAdjacency;
 };

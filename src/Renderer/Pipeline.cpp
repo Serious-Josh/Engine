@@ -206,14 +206,14 @@ bool Pipeline::Initialize(
 
     D3D12_RASTERIZER_DESC rasterizerDescription{};
 
-    rasterizerDescription.FillMode = D3D12_FILL_MODE_SOLID;
+    rasterizerDescription.FillMode = description.fillMode;
 
     rasterizerDescription.CullMode = description.cullMode;
 
     rasterizerDescription.FrontCounterClockwise = FALSE;
-    rasterizerDescription.DepthBias = 0;
-    rasterizerDescription.DepthBiasClamp = 0.0f;
-    rasterizerDescription.SlopeScaledDepthBias = 0.0f;
+    rasterizerDescription.DepthBias = description.depthBias;
+    rasterizerDescription.DepthBiasClamp = description.depthBiasClamp;
+    rasterizerDescription.SlopeScaledDepthBias = description.slopeScaledDepthBias;
 
     rasterizerDescription.DepthClipEnable = TRUE;
     rasterizerDescription.MultisampleEnable = FALSE;

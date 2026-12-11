@@ -6,7 +6,28 @@
 #include "MeshLevelBlend.hlsli"
 #include "VertexPacking.hlsli"
 
-#define DEBUG_DISPLACEMENT_TEST_LOD 1
+#ifdef TRIANGLE_DISPLACEMENT
+// DisplacementMesh.hlsl: a displaced pixel's residual parallax march.
+SurfaceDetailResult TriangleResidualResolve(GPUMaterial material, float2 uv, float2 uvDx, float2 uvDy, float3 positionDx,
+    float3 positionDy, float3 normal, float4 tangent, float3 viewDirection, float referenceHeight);
+// DisplacementEvaluate.hlsli: the geometric normal a displaced pixel stores.
+float3 DisplacementPixelGeometricNormal(float3 basePositionDx, float3 basePositionDy, float3 interpolatedNormal);
+// DisplacementMesh.hlsl: whether a displaced pixel's view ray leaves the surface before it meets the relief (silhouettes).
+bool DisplacementResidualExits(GPUMaterial material, uint primitiveID, uint edgeFlags, SurfaceDetailResult residual,
+    float2 uv, float2 uvDx, float2 uvDy, float3 positionDx, float3 positionDy, float3 normal, float3 normalDx, float3 normalDy,
+    float4 tangent, float3 viewDirection, float referenceHeight);
+#endif
+
+// The pixel shaders' per-primitive inputs: SV_PrimitiveID and, for displaced draws (DisplacementMesh.hlsl's
+// DisplacementPrimitive), the base triangle's edge flags, which the silhouette test reads (DisplacementResidualExits).
+#ifdef TRIANGLE_DISPLACEMENT
+static uint triangleDisplacementEdges = 0u;
+#define TRIANGLE_PRIMITIVE_INPUTS uint primitiveID : SV_PrimitiveID, uint displacementEdges : DISPLACEMENT_EDGES
+#define TRIANGLE_SET_PRIMITIVE_INPUTS triangleDisplacementEdges = displacementEdges;
+#else
+#define TRIANGLE_PRIMITIVE_INPUTS uint primitiveID : SV_PrimitiveID
+#define TRIANGLE_SET_PRIMITIVE_INPUTS
+#endif
 
 struct VSInput
 {
@@ -30,6 +51,14 @@ struct VSOutput
     float3 objectPosition : TEXCOORD2;
     // The mesh's vertex colour as stored, white without one or where the material does not use it.
     float4 vertexColor : TEXCOORD3;
+#ifdef TRIANGLE_DISPLACEMENT
+    // Close-range displacement (DisplacementMesh.hlsl): objectPosition is the drawn (displaced, geomorphed) point. These
+    // are the same point a frame ago (its own geomorph weight then), the base mesh point it was displaced from (the
+    // parallax march's surface frame) and the relief height it represents (the residual march starts there).
+    float3 previousObjectPosition : TEXCOORD4;
+    float3 baseObjectPosition : TEXCOORD5;
+    float referenceHeight : TEXCOORD6;
+#endif
 };
 
 struct PSOutput
@@ -69,12 +98,17 @@ cbuffer MaterialConstants : register(b0)
 
     float3 baseColor;
     uint roughnessTextureIndex;
+    // Unused (retired displacement prototype); kept so the root constant layout is unchanged.
     uint displacementLODDescriptorIndex;
     uint rasterInstance;
     uint rasterPrimitiveBase;
 #ifdef TRIANGLE_MESH_SHADERS
     // Whether the first culling pass drew this object.
     uint clusterObjectDrawn;
+#endif
+#ifdef TRIANGLE_DISPLACEMENT
+    // The draw's record in the frame's displaced draws (DisplacementDraw).
+    uint displacementDraw;
 #endif
 }
 
@@ -253,7 +287,12 @@ float3 GetWorldPosition(VSOutput input)
 MotionInputs GetMotionInputs(VSOutput input)
 {
     float4 worldPosition = mul(model, float4(input.objectPosition, 1.0f));
+#ifdef TRIANGLE_DISPLACEMENT
+    // A displaced point moves with its own geomorph as well as with the object.
+    float4 previousWorldPosition = mul(previousModel, float4(input.previousObjectPosition, 1.0f));
+#else
     float4 previousWorldPosition = mul(previousModel, float4(input.objectPosition, 1.0f));
+#endif
 
     MotionInputs motionInputs;
     motionInputs.currentClipPosition = mul(unjitteredViewProjection, worldPosition);
@@ -375,6 +414,29 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
 {
     PSOutput output;
 
+#ifdef TRIANGLE_DISPLACEMENT
+    // A displaced pixel faces the way its base triangle does, not the way its drawn triangle does. The drawn triangles are
+    // the relief's upper-bound shell: where a vertex carries the top of the relief beside lower neighbours, its triangles
+    // rise and fall steeply, and at grazing views the falling ones turn their back to the camera over a surface that faces
+    // it. Their own winding culled them on single-sided materials (holes and saw teeth along silhouettes) and, on two-sided
+    // ones, mirrored their frame, so the residual march ran towards the camera and found relief that lies behind the pixel
+    // (opaque teeth beside the bars of a masked grate; 2026-12-10). The displaced pipelines cull nothing; here a
+    // single-sided material drops what lies over a base triangle seen from behind, as culling the base mesh would.
+    {
+        const float3 baseWorld = mul(model, float4(input.baseObjectPosition, 1.0f)).xyz;
+        const float3 basePlane = DisplacementPixelGeometricNormal(mul((float3x3)model, ddx(input.baseObjectPosition)),
+            mul((float3x3)model, ddy(input.baseObjectPosition)), input.worldNormal);
+        const bool baseFacesCamera = dot(basePlane, GetCameraWorldPosition() - baseWorld) >= 0.0f;
+
+        if(!twoSided && !baseFacesCamera)
+        {
+            discard;
+        }
+
+        isFrontFace = baseFacesCamera;
+    }
+#endif
+
     // A back face of a two-sided material: the surface frame mirrored through the surface (normal reversed, tangent kept,
     // bitangent kept by reversing the handedness), so normal maps and the geometric normal face the viewer.
     if(twoSided && !isFrontFace)
@@ -390,6 +452,21 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     float3 positionDy = mul((float3x3)model, ddy(input.objectPosition));
     float2 uvDx = ddx(input.uv);
     float2 uvDy = ddy(input.uv);
+#ifdef TRIANGLE_DISPLACEMENT
+    // The parallax march and the wall walk work in the base mesh's frame (the displaced triangles' own derivatives tilt
+    // with the relief), and so does the stored geometric normal (below).
+    const float3 basePositionDx = mul((float3x3)model, ddx(input.baseObjectPosition));
+    const float3 basePositionDy = mul((float3x3)model, ddy(input.baseObjectPosition));
+    const float referenceHeight = input.referenceHeight;
+    // The unit normal's screen derivatives: the base surface's curvature for the silhouette test.
+    const float3 unitNormal = normalize(input.worldNormal);
+    const float3 normalDx = ddx(unitNormal);
+    const float3 normalDy = ddy(unitNormal);
+#else
+    const float3 basePositionDx = positionDx;
+    const float3 basePositionDy = positionDy;
+    const float referenceHeight = 0.0f;
+#endif
 
     // Reuse the normal descriptor DWORD for access to the complete GPU material.
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
@@ -407,6 +484,8 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     detail.explicitGradients = false;
     detail.uvDx = uvDx;
     detail.uvDy = uvDy;
+    detail.heightSlope = float2(0.0f, 0.0f);
+    detail.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     // The offset from the rasterized point to the visible point of the relief (zero for every other pixel).
     float3 reliefOffset = float3(0.0f, 0.0f, 0.0f);
@@ -417,12 +496,47 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
 
         if(TryGetWorldViewDirection(worldPosition, worldViewDirection))
         {
-            detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
-                input.worldNormal, input.worldTangent, worldViewDirection, 0.0f);
+#if defined(TRIANGLE_DISPLACEMENT) && defined(DISPLACEMENT_NO_RESIDUAL)
+            // DisplacementMeshNoResidual.hlsl (ENGINE_DISPLACEMENT_RESIDUAL=0, a comparison switch): the drawn geometry
+            // alone, without the residual march.
+            detail.height = referenceHeight;
+#elif defined(TRIANGLE_DISPLACEMENT)
+            // The residual march walks the relief down from the shell, the way the base triangle's front faces. A
+            // two-sided material seen from behind its base triangle has no relief on that side to walk (the march in the
+            // mirrored frame ran across the drawn shell's own displacement and tore the surface apart): it shows the
+            // drawn shell as it is.
+            if(isFrontFace)
+            {
+                detail = TriangleResidualResolve(material, input.uv, uvDx, uvDy, basePositionDx, basePositionDy,
+                    input.worldNormal, input.worldTangent, worldViewDirection, referenceHeight);
+
+                // Silhouettes: a view ray that leaves the surface (over its curvature or past an open or sharp base
+                // edge) before it meets the relief shows what lies behind, as the relief itself would. Other pixels
+                // keep the march's result.
+                if(DisplacementResidualExits(material, primitiveID, triangleDisplacementEdges, detail, input.uv, uvDx,
+                    uvDy, basePositionDx, basePositionDy, input.worldNormal, normalDx, normalDy, input.worldTangent,
+                    worldViewDirection, referenceHeight))
+                {
+                    discard;
+                }
+            }
+            else
+            {
+                detail.height = referenceHeight;
+            }
+#else
+            detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, basePositionDx, basePositionDy,
+                input.worldNormal, input.worldTangent, worldViewDirection, referenceHeight);
+#endif
 
             if(reliefDepth)
             {
-                reliefOffset = SurfaceDetailWorldOffset(detail, worldViewDirection);
+                // The residual relief below the drawn surface (a displaced draw's surface is already at its height).
+                SurfaceDetailResult residual = detail;
+                residual.height -= referenceHeight;
+                reliefOffset = SurfaceDetailWorldOffset(residual, worldViewDirection);
+
+#ifndef TRIANGLE_DISPLACEMENT
 
                 // Silhouette parallax occlusion mapping: a view ray that leaves the mesh before it meets the relief
                 // shows what lies behind. Only parallax draws, whose identity names their triangle.
@@ -439,7 +553,13 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
                         discard;
                     }
                 }
+#endif
             }
+
+            // Steep relief walls sample their own texture instead of the edge smeared down them (after the silhouette
+            // test, which needs the hit's UV).
+            SurfaceDetailWallWalk(material, sampler0, detail, input.worldNormal, input.worldTangent, basePositionDx,
+                basePositionDy, uvDx, uvDy, input.position.xy);
         }
     }
 
@@ -464,6 +584,12 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     }
 
     const bool relief = any(reliefOffset != 0.0f);
+#ifdef TRIANGLE_DISPLACEMENT
+    // A displaced pixel lies off its ray tracing triangle (the base mesh) even without residual relief.
+    const bool displaced = true;
+#else
+    const bool displaced = false;
+#endif
     depth = input.position.z;
 
     if(relief)
@@ -559,7 +685,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         Texture2D<float4> normalTexture = ResourceDescriptorHeap[normalTextureIndex];
         float2 normalXY = SurfaceDetailSample(normalTexture, sampler0, detail, textureMipBias).rg * 2.0f - 1.0f;
         float normalZ = sqrt(saturate(1.0f - dot(normalXY, normalXY)));
-        float3 sampledNormal = float3(normalXY, normalZ);
+        float3 sampledNormal = SurfaceDetailOnWall(detail, float3(normalXY, normalZ));
         float3 tangent = input.worldTangent.xyz - N * dot(N, input.worldTangent.xyz);
         float tangentLengthSquared = dot(tangent, tangent);
         float sampledLengthSquared = dot(sampledNormal, sampledNormal);
@@ -602,7 +728,12 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     // like the interpolated normal, exactly as the ray tracers' hits build it (PathTraceClosestHitBody.hlsli). Readers use
     // it for back-face tests and ray offsets: a smoothed normal there tilts away from the camera on curved low-poly
     // surfaces (corrugated awnings) and turns visible faces black.
+    // A displaced pixel stores its base triangle's plane instead (DisplacementPixelGeometricNormal): the drawn triangles
+    // are the relief's upper-bound shell and tilt steeply where the surface is flat.
     float3 interpolatedNormal = normalize(input.worldNormal);
+#ifdef TRIANGLE_DISPLACEMENT
+    const float3 faceNormal = DisplacementPixelGeometricNormal(basePositionDx, basePositionDy, interpolatedNormal);
+#else
     float3 faceNormal = cross(positionDx, positionDy);
     float faceLengthSquared = dot(faceNormal, faceNormal);
 
@@ -615,6 +746,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     {
         faceNormal = interpolatedNormal;
     }
+#endif
 
     output.geometricNormal = float4(faceNormal, effectiveMetallic);
 
@@ -622,8 +754,8 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     output.identity = rasterInstance == 0xFFFFFFFFu ? uint2(0xFFFFFFFFu, 0xFFFFFFFFu) :
         uint2(rasterInstance + 1u, rasterPrimitiveBase + primitiveID);
 
-    // A relief pixel is never an eligible mirror: PSR recovers a mirror as its flat triangle.
-    if(psrEligibility != 0u && rasterInstance != 0xFFFFFFFFu && !relief)
+    // A relief or displaced pixel is never an eligible mirror: PSR recovers a mirror as its flat triangle.
+    if(psrEligibility != 0u && rasterInstance != 0xFFFFFFFFu && !relief && !displaced)
     {
         StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
 
@@ -635,7 +767,35 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     }
 
     // The pixel's lift scale, as the stored geometric normal's length (PrimarySurfaceLift.hlsli).
-    if(relief)
+    // Close-range displacement's shell exit (§5.10): a displaced material is traced as its displaced ray tracing mesh,
+    // which may lie anywhere up to the relief's top, so rays from any of its pixels (displaced or parallax) start at that
+    // top over the base point; the shell march covers the way up from the shaded point.
+    const bool shellExit = material.surfaceDetailMode == SurfaceDetailModeGeometryWithParallaxFallback &&
+        SurfaceDetailUsesParallax(material);
+    // Object heights to world: the model's largest axis scale (its columns).
+    const float3x3 linearModel = (float3x3)model;
+    const float exitScale = max(max(length(linearModel._m00_m10_m20), length(linearModel._m01_m11_m21)),
+        length(linearModel._m02_m12_m22));
+    const float3 exitDirection = normalize(input.worldNormal) * exitScale *
+        max(max(material.heightBias, material.heightBias + material.heightScale), 0.0f);
+#ifdef TRIANGLE_DISPLACEMENT
+    if(displaced)
+    {
+        // Measured against the shell exit over the base point under the pixel and the base triangle's plane.
+        const float3 basePosition = mul(model, float4(input.baseObjectPosition, 1.0f)).xyz;
+        output.geometricNormal.xyz *= PathTracePrimaryReliefLiftScale(uint2(input.position.xy), depth,
+            basePosition + (shellExit ? exitDirection : float3(0.0f, 0.0f, 0.0f)), output.geometricNormal.xyz,
+            cross(basePositionDx, basePositionDy), GetLiftCamera());
+    }
+    else
+#endif
+    if(shellExit && all(isfinite(exitDirection)))
+    {
+        // A displaced material's parallax pixel: the same exit over the mesh point.
+        output.geometricNormal.xyz *= PathTracePrimaryReliefLiftScale(uint2(input.position.xy), depth,
+            worldPosition + exitDirection, output.geometricNormal.xyz, cross(positionDx, positionDy), GetLiftCamera());
+    }
+    else if(relief)
     {
         // On every frame: the stored depth lies under the mesh, and every pass that traces from it reads this scale to
         // return to the mesh surface. The screen derivatives of the position span the triangle's own plane.
@@ -697,16 +857,18 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
 }
 
 // Every draw whose material has no parallax: the depth is the rasterizer's.
-PSOutput PSMain(VSOutput input, uint primitiveID : SV_PrimitiveID)
+PSOutput PSMain(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     float depth;
     return ResolveGBuffer(input, primitiveID, false, false, false, true, depth);
 }
 
 // Draws whose material uses parallax occlusion mapping (SurfaceDetailUsesParallax; the renderer selects the pipeline per
 // draw), so that only they pay for a pixel shader that writes depth.
-PSParallaxOutput PSMainParallax(VSOutput input, uint primitiveID : SV_PrimitiveID)
+PSParallaxOutput PSMainParallax(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     PSParallaxOutput output;
     output.targets = ResolveGBuffer(input, primitiveID, true, false, false, true, output.depth);
     return output;
@@ -714,42 +876,48 @@ PSParallaxOutput PSMainParallax(VSOutput input, uint primitiveID : SV_PrimitiveI
 
 // Masked and two-sided materials (Renderer::SelectGeometryPipeline): the same G-buffer with the alpha test and/or both
 // faces. Two-sided pipelines cull nothing; the masked ones discard, so only masked draws lose early depth writes.
-PSOutput PSMainMasked(VSOutput input, uint primitiveID : SV_PrimitiveID)
+PSOutput PSMainMasked(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     float depth;
     return ResolveGBuffer(input, primitiveID, false, true, false, true, depth);
 }
 
-PSOutput PSMainTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace)
+PSOutput PSMainTwoSided(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS, bool isFrontFace : SV_IsFrontFace)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     float depth;
     return ResolveGBuffer(input, primitiveID, false, false, true, isFrontFace, depth);
 }
 
-PSOutput PSMainMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace)
+PSOutput PSMainMaskedTwoSided(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS, bool isFrontFace : SV_IsFrontFace)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     float depth;
     return ResolveGBuffer(input, primitiveID, false, true, true, isFrontFace, depth);
 }
 
-PSParallaxOutput PSMainParallaxMasked(VSOutput input, uint primitiveID : SV_PrimitiveID)
+PSParallaxOutput PSMainParallaxMasked(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     PSParallaxOutput output;
     output.targets = ResolveGBuffer(input, primitiveID, true, true, false, true, output.depth);
     return output;
 }
 
-PSParallaxOutput PSMainParallaxTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+PSParallaxOutput PSMainParallaxTwoSided(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS,
     bool isFrontFace : SV_IsFrontFace)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     PSParallaxOutput output;
     output.targets = ResolveGBuffer(input, primitiveID, true, false, true, isFrontFace, output.depth);
     return output;
 }
 
-PSParallaxOutput PSMainParallaxMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+PSParallaxOutput PSMainParallaxMaskedTwoSided(VSOutput input, TRIANGLE_PRIMITIVE_INPUTS,
     bool isFrontFace : SV_IsFrontFace)
 {
+    TRIANGLE_SET_PRIMITIVE_INPUTS
     PSParallaxOutput output;
     output.targets = ResolveGBuffer(input, primitiveID, true, true, true, isFrontFace, output.depth);
     return output;
@@ -795,6 +963,8 @@ void DiscardHiddenSurface(VSOutput input, uint primitiveID, GPUMaterial material
         detail.explicitGradients = false;
         detail.uvDx = uvDx;
         detail.uvDy = uvDy;
+        detail.heightSlope = float2(0.0f, 0.0f);
+        detail.wallNormal = float3(0.0f, 0.0f, 1.0f);
         float opacity = material.geometryOpacity;
         float cutoff = material.opacityCutoff;
 
@@ -858,6 +1028,9 @@ float4 PSLayerMapUV(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFr
         float4 worldTangent = float4(input.worldTangent.xyz, input.worldTangent.w * facing);
         SurfaceDetailResult detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
             input.worldNormal * facing, worldTangent, worldViewDirection, 0.0f);
+        // The same wall walk as ResolveGBuffer, so the layer maps read where the G-buffer did.
+        SurfaceDetailWallWalk(material, sampler0, detail, input.worldNormal * facing, worldTangent, positionDx, positionDy,
+            uvDx, uvDy, input.position.xy);
         uv = detail.uv;
 
         if(detail.explicitGradients)
@@ -880,4 +1053,109 @@ float4 PSVertexColor(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Tar
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
     DiscardHiddenSurface(input, primitiveID, materials[materialIndex], uvDx, uvDy);
     return saturate(input.vertexColor);
+}
+
+// Editor view modes (Renderer::RecordViewMode): the scene view's Unlit, Wireframe and Shaded Wireframe modes draw the frame's
+// geometry again at the output extent, after tone mapping, with the unjittered camera, into the display-encoded final image.
+// DisplacementMesh.hlsl includes this file, so displaced patches get the same entry points.
+
+float3 ViewModeLinearToSRGB(float3 value)
+{
+    value = saturate(value);
+    return select(value <= 0.0031308f, value * 12.92f, 1.055f * pow(value, 1.0f / 2.4f) - 0.055f);
+}
+
+// Unlit: the G-buffer's base colour (textures, vertex colours, parallax and the alpha test as the G-buffer resolves them), with
+// the material's emission colour added at full brightness so emissive surfaces still read.
+float4 ViewModeUnlitColor(VSOutput input, PSOutput targets)
+{
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    GPUMaterial material = materials[materialIndex];
+    float3 emission = max(material.emission, 0.0f);
+
+    if(material.emissionTextureIndex != 0xFFFFFFFFu && any(emission > 0.0f))
+    {
+        Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
+        emission *= emissionTexture.Sample(sampler0, input.uv).rgb;
+    }
+
+    const float peak = max(max(emission.r, emission.g), emission.b);
+    emission = peak > 1.0f ? emission / peak : emission;
+    return float4(ViewModeLinearToSRGB(targets.material.rgb + emission), 1.0f);
+}
+
+struct ViewModeParallaxOutput
+{
+    float4 color : SV_Target0;
+    float depth : SV_DepthGreaterEqual;
+};
+
+float4 PSUnlit(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+{
+    float depth;
+    return ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, false, false, false, true, depth));
+}
+
+ViewModeParallaxOutput PSUnlitParallax(VSOutput input, uint primitiveID : SV_PrimitiveID)
+{
+    ViewModeParallaxOutput output;
+    output.color = ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, true, false, false, true, output.depth));
+    return output;
+}
+
+float4 PSUnlitMasked(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
+{
+    float depth;
+    return ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, false, true, false, true, depth));
+}
+
+ViewModeParallaxOutput PSUnlitParallaxMasked(VSOutput input, uint primitiveID : SV_PrimitiveID)
+{
+    ViewModeParallaxOutput output;
+    output.color = ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, true, true, false, true, output.depth));
+    return output;
+}
+
+float4 PSUnlitTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+{
+    float depth;
+    return ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, false, false, true, isFrontFace, depth));
+}
+
+ViewModeParallaxOutput PSUnlitParallaxTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+    bool isFrontFace : SV_IsFrontFace)
+{
+    ViewModeParallaxOutput output;
+    output.color = ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, true, false, true, isFrontFace, output.depth));
+    return output;
+}
+
+float4 PSUnlitMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFrontFace : SV_IsFrontFace) : SV_Target0
+{
+    float depth;
+    return ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, false, true, true, isFrontFace, depth));
+}
+
+ViewModeParallaxOutput PSUnlitParallaxMaskedTwoSided(VSOutput input, uint primitiveID : SV_PrimitiveID,
+    bool isFrontFace : SV_IsFrontFace)
+{
+    ViewModeParallaxOutput output;
+    output.color = ViewModeUnlitColor(input, ResolveGBuffer(input, primitiveID, true, true, true, isFrontFace, output.depth));
+    return output;
+}
+
+// Wireframe: light lines on the plain background, or dark lines blended over the lit image (Shaded Wireframe).
+float4 PSWireframe(VSOutput input) : SV_Target0
+{
+    return float4(0.82f, 0.84f, 0.86f, 1.0f);
+}
+
+float4 PSWireframeShaded(VSOutput input) : SV_Target0
+{
+    return float4(0.0f, 0.0f, 0.0f, 0.55f);
+}
+
+// The depth prepass of the wireframe modes (hidden lines): writes nothing but depth.
+void PSViewModeDepth(VSOutput input)
+{
 }

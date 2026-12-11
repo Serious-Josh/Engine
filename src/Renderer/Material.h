@@ -36,6 +36,15 @@ inline bool SurfaceDetailUsesParallax(const GPUMaterial& material)
     return parallaxMode && material.heightTextureIndex != UINT_MAX && std::abs(material.heightScale) > 1.0e-6f;
 }
 
+// Close-range displacement: whether a published material asks for displaced geometry (mode 2 with a height). Where the
+// geometry pass cannot displace a draw (forward or deforming draws, far objects, no mesh shaders) it renders with
+// parallax occlusion mapping, as SurfaceDetailUsesParallax says.
+inline bool GpuMaterialDisplaced(const GPUMaterial& material)
+{
+    return material.surfaceDetailMode == static_cast<std::uint32_t>(SurfaceDetailMode::GeometryWithParallaxFallback) &&
+        material.heightTextureIndex != UINT_MAX && std::abs(material.heightScale) > 1.0e-6f;
+}
+
 // A runtime material: OpenPBR Surface parameters (OpenPBR 1.1.2 names in comments) plus its texture bindings. The
 // asset form is MaterialAssetData; MaterialParameterPropagation copies one into the other.
 struct Material
@@ -105,6 +114,10 @@ struct Material
     // Silhouette parallax occlusion mapping: with parallax, the relief cuts the mesh's outline at its open and sharp
     // edges (the default; off keeps the mesh's straight outline).
     bool parallaxSilhouette = true;
+    // Parallax relief: where the texture on steep relief walls comes from (MaterialWallTexture).
+    MaterialWallTexture wallTexture = MaterialWallTexture::RaisedSide;
+    // Close-range displacement: see MaterialAssetData.
+    MaterialDisplacementGeometry displacementGeometry;
 
     // Fuzz: fuzz_weight, fuzz_color, fuzz_roughness.
     float fuzzWeight = 0.0f;
@@ -178,7 +191,10 @@ struct Material
         }
 
         data.preferARM = preferARM ? 1u : 0u;
-        data.surfaceDetailMode = static_cast<uint32_t>(surfaceDetailMode);
+        // "Force POM" publishes a displaced material as ParallaxOcclusion: no displaced geometry anywhere.
+        data.surfaceDetailMode = static_cast<uint32_t>(
+            surfaceDetailMode == SurfaceDetailMode::GeometryWithParallaxFallback && displacementGeometry.forceParallax ?
+            SurfaceDetailMode::ParallaxOcclusion : surfaceDetailMode);
         data.heightScale = heightScale;
         data.heightBias = heightBias;
 
@@ -487,6 +503,7 @@ struct Material
                 channel * GpuMaterialLayerFlags::VertexColorChannelBits);
         }
 
+        flags |= static_cast<unsigned int>(wallTexture) << GpuMaterialLayerFlags::WallTextureShift;
         return flags;
     }
 

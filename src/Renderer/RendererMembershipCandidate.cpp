@@ -70,7 +70,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
 
     if (m_sceneResourceIdentity != (membershipSource ? membershipSource->GetScene() : runtime.GetScene()).GetIdentity() || !m_sceneResourceLifetime ||
         m_sceneInitializationAttempt.candidate || m_commandRecordingGeneration || m_resizeFailed ||
-        m_geometryUpdateFailed || m_displacementExitScopeGeneration || HasUnresolvedDisplacementUpdate() ||
+        m_geometryUpdateFailed ||
         runtime.HasPreparedScene() || runtime.HasMaterialAssignment() || frameSlot >= CommandContext::FrameCount)
     {
         error = "Candidate preparation requires the active file scene and no conflicting transaction or recording.";

@@ -91,7 +91,7 @@ class TopLevelAccelerationStructure
 
     // PT.2A: identity of what the TLAS references, apart from instance transforms. A build allocates one; an update keeps
     // it when every changed instance kept its BLAS, instance ID, mask and flags (a transform-only update) and allocates a
-    // new one otherwise (a rebuilt BLAS, displacement, a re-resolved reference). 0 after a failed recording.
+    // new one otherwise (a rebuilt BLAS, a re-resolved reference). 0 after a failed recording.
     uint64_t GetGeometryIdentity() const
     {
         return m_geometryIdentity;
@@ -114,13 +114,6 @@ class TopLevelAccelerationStructure
     {
         return m_recordingSlot;
     }
-
-    // The recording `recordingIdentity` is still the current one, its upload slot has no pending writes, and the
-    // instance's native descriptor references `address` (displacement TLAS-use evidence).
-    bool RecordedInstanceUsesBLAS(
-        uint64_t recordingIdentity,
-        size_t instanceIndex,
-        D3D12_GPU_VIRTUAL_ADDRESS address) const;
 
     private:
     ID3D12Resource* m_resource = nullptr;

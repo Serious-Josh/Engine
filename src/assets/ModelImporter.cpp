@@ -1492,6 +1492,7 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
         {
             result.coarserLevels.clear();
             OrderForMeshClusters(result.vertices, result.indices, result.metadata.submeshes);
+            result.displacementAdjacency = BuildMeshDisplacementAdjacency(result.vertices, result.indices);
             return result;
         }
 
@@ -1505,6 +1506,7 @@ ImportedMesh ModelImporter::LoadFlattened(const std::filesystem::path& path, Mes
         }
 
         OrderForMeshClusters(result.vertices, result.indices, result.metadata.submeshes);
+        result.displacementAdjacency = BuildMeshDisplacementAdjacency(result.vertices, result.indices);
 
         return result;
     }

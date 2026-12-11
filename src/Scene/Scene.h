@@ -278,8 +278,8 @@ class Scene
         return m_slots.HasRenderableMeshes();
     }
 
-    // ECS phase 9 (9h-3): camera, viewport exposure, lighting settings, environment reference, the demo sun and the displacement
-    // patch LODs moved to SceneViewSettings, owned by the scene's owner.
+    // ECS phase 9 (9h-3): camera, viewport exposure, lighting settings, environment reference and the demo sun moved to
+    // SceneViewSettings, owned by the scene's owner.
 
     private:
     friend class FileSceneRuntime;

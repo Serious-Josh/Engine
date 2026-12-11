@@ -27,7 +27,6 @@
     X(rouletteFromDepth, pathTracing.rouletteFromDepth) \
     X(sampleTarget, pathTracing.sampleTarget) \
     X(psrMode, pathTracing.psrMode) \
-    X(psrDebugView, pathTracing.psrDebugView) \
     X(dlss, pathTracing.dlss) \
     X(dlssQuality, pathTracing.dlssQuality) \
     X(cameraJitter, pathTracing.cameraJitter) \

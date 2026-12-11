@@ -39,7 +39,7 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
     }
 
     if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
-        renderer.HasUnresolvedDisplacementUpdate() || renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
+        renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
         renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place deletion.");
@@ -726,7 +726,7 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     }
 
     if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
-        renderer.HasUnresolvedDisplacementUpdate() || renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
+        renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
         renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place insertion.");
@@ -1019,7 +1019,7 @@ bool FileSceneRuntime::CreateObjectInPlace(Renderer& renderer, const SceneObject
     }
 
     if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
-        renderer.HasUnresolvedDisplacementUpdate() || renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
+        renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
         renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place creation.");

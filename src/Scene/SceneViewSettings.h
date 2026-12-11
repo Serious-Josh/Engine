@@ -59,23 +59,9 @@ public:
         m_viewportExposure = exposure;
     }
 
-    static constexpr std::size_t kDisplacementPatchCount = 64;
-
-    void SetDisplacementPatchLODs(const std::array<std::uint32_t, kDisplacementPatchCount>& patchLODs)
-    {
-        m_displacementPatchLODs = patchLODs;
-    }
-
-    const std::array<std::uint32_t, kDisplacementPatchCount>& GetDisplacementPatchLODs() const
-    {
-        return m_displacementPatchLODs;
-    }
-
 private:
     std::string m_environmentReference;
     Camera m_camera;
     SceneLightingSettings m_lightingSettings;
     CameraExposure m_viewportExposure;
-    // Temporary camera-selected displacement LOD diagnostic.
-    std::array<std::uint32_t, kDisplacementPatchCount> m_displacementPatchLODs{};
 };

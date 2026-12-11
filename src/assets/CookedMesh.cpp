@@ -131,7 +131,23 @@ namespace CookedMesh
 
             size_t levelTableOffset = 0;
             std::vector<LevelHeader> levels;
+
+            bool adjacency = false;
+            size_t weldedVertexOffset = 0;
+            size_t directionOffset = 0;
+            size_t oppositeHalfEdgeOffset = 0;
         };
+
+        // Lays out the displacement adjacency sections after the levels'; `section(count, stride, alignment, offset)` places
+        // one.
+        template<typename Section>
+        bool PlaceAdjacencySections(Header& header, const Section& section)
+        {
+            return !header.adjacency ||
+                (section(header.vertices, V1::WeldedVertexBytes, V1::SectionAlignment, header.weldedVertexOffset) &&
+                section(header.vertices, V1::DirectionBytes, V1::SectionAlignment, header.directionOffset) &&
+                section(header.indices, V1::OppositeHalfEdgeBytes, V1::SectionAlignment, header.oppositeHalfEdgeOffset));
+        }
 
         // Lays out the sections of the levels after `header`'s own; `section(count, stride, alignment, offset)` places one.
         template<typename Section>
@@ -265,6 +281,7 @@ namespace CookedMesh
             header.slots = reader.U32(MaterialSlotCount);
             header.vertexColors = (reader.U32(Flags) & V1::HasVertexColors) != 0;
             header.levelMorph = (reader.U32(Flags) & V1::HasLevelMorph) != 0;
+            header.adjacency = (reader.U32(Flags) & V1::HasDisplacementAdjacency) != 0;
 
             header.stringBytes = reader.U32(StringBytes);
             header.boundsMin = reader.Vector(BoundsMin);
@@ -359,6 +376,11 @@ namespace CookedMesh
                 }
 
                 finerError = level.error;
+            }
+
+            if(!PlaceAdjacencySections(header, levelSection))
+            {
+                return Corrupt("Displacement adjacency sections are truncated or have nonzero padding.");
             }
 
             if(end != bytes.size())
@@ -485,6 +507,12 @@ namespace CookedMesh
             }
 
             if(full && header.levelMorph && !budget.Charge(header.vertices, sizeof(MeshLevelMorph)))
+            {
+                return false;
+            }
+
+            if(full && header.adjacency && (!budget.Charge(header.vertices, sizeof(std::uint32_t) + 4 * sizeof(float)) ||
+                !budget.Charge(header.indices, sizeof(std::uint32_t))))
             {
                 return false;
             }
@@ -844,6 +872,12 @@ namespace CookedMesh
             header.slots = static_cast<std::uint32_t>(mesh.metadata.materialSlots.size());
             header.vertexColors = !mesh.vertexColors.empty();
             header.levelMorph = !mesh.levelMorph.empty();
+            header.adjacency = !mesh.displacementAdjacency.Empty();
+
+            if(header.adjacency && !mesh.displacementAdjacency.Matches(mesh.vertices.size(), mesh.indices.size()))
+            {
+                return Corrupt("The displacement adjacency does not match the mesh.");
+            }
 
             if(const auto result = PlanLevels(mesh, policy, header); !result)
             {
@@ -948,6 +982,11 @@ namespace CookedMesh
                 {
                     return Limit();
                 }
+            }
+
+            if(!PlaceAdjacencySections(header, section))
+            {
+                return Limit();
             }
 
             total = static_cast<size_t>(end);
@@ -1159,6 +1198,107 @@ namespace CookedMesh
             return {};
         }
 
+        void WriteAdjacency(Writer& writer, const MeshDisplacementAdjacency& adjacency, const Header& header)
+        {
+            if(!header.adjacency)
+            {
+                return;
+            }
+
+            for(size_t i = 0; i < adjacency.weldedVertex.size(); ++i)
+            {
+                writer.U32(header.weldedVertexOffset + i * V1::WeldedVertexBytes, adjacency.weldedVertex[i]);
+            }
+
+            // The fourth float of each direction holds flag bits: copied as bits, never as a value.
+            for(size_t i = 0; i < adjacency.directions.size(); ++i)
+            {
+                writer.U32(header.directionOffset + i * 4, std::bit_cast<std::uint32_t>(adjacency.directions[i]));
+            }
+
+            for(size_t i = 0; i < adjacency.oppositeHalfEdge.size(); ++i)
+            {
+                writer.U32(header.oppositeHalfEdgeOffset + i * V1::OppositeHalfEdgeBytes, adjacency.oppositeHalfEdge[i]);
+            }
+        }
+
+        Outcome ReadAdjacency(const Reader& reader, const Header& header, MeshDisplacementAdjacency& adjacency)
+        {
+            if(!header.adjacency)
+            {
+                return {};
+            }
+
+            adjacency.weldedVertex.resize(header.vertices);
+            adjacency.directions.resize(size_t(header.vertices) * 4);
+            adjacency.oppositeHalfEdge.resize(header.indices);
+
+            for(size_t i = 0; i < adjacency.weldedVertex.size(); ++i)
+            {
+                const std::uint32_t welded = reader.U32(header.weldedVertexOffset + i * V1::WeldedVertexBytes);
+
+                // A representative stands for itself and comes first in its group.
+                if(welded > i)
+                {
+                    return Corrupt("Invalid welded vertex.");
+                }
+
+                adjacency.weldedVertex[i] = welded;
+            }
+
+            for(size_t i = 0; i < adjacency.weldedVertex.size(); ++i)
+            {
+                if(adjacency.weldedVertex[adjacency.weldedVertex[i]] != adjacency.weldedVertex[i])
+                {
+                    return Corrupt("Invalid welded vertex.");
+                }
+            }
+
+            for(size_t i = 0; i < adjacency.directions.size(); ++i)
+            {
+                const std::uint32_t bits = reader.U32(header.directionOffset + i * 4);
+                adjacency.directions[i] = std::bit_cast<float>(bits);
+
+                if(i % 4 == 3)
+                {
+                    if((bits & ~(MeshDisplacementAdjacency::VertexOnOpenEdge | MeshDisplacementAdjacency::VertexOnSeamEdge)) != 0)
+                    {
+                        return Corrupt("Invalid displacement vertex flags.");
+                    }
+                }
+                else if(!std::isfinite(adjacency.directions[i]) ||
+                    std::abs(adjacency.directions[i]) > MeshDisplacementAdjacency::MaximumDirectionLength + 0.001f)
+                {
+                    return Corrupt("Invalid displacement direction.");
+                }
+            }
+
+            for(size_t i = 0; i < adjacency.oppositeHalfEdge.size(); ++i)
+            {
+                const std::uint32_t opposite = reader.U32(header.oppositeHalfEdgeOffset + i * V1::OppositeHalfEdgeBytes);
+
+                if(opposite != MeshDisplacementAdjacency::NoOpposite && (opposite >= header.indices || opposite == i))
+                {
+                    return Corrupt("Invalid opposite half-edge.");
+                }
+
+                adjacency.oppositeHalfEdge[i] = opposite;
+            }
+
+            // Pairs point at each other.
+            for(size_t i = 0; i < adjacency.oppositeHalfEdge.size(); ++i)
+            {
+                const std::uint32_t opposite = adjacency.oppositeHalfEdge[i];
+
+                if(opposite != MeshDisplacementAdjacency::NoOpposite && adjacency.oppositeHalfEdge[opposite] != i)
+                {
+                    return Corrupt("Unpaired opposite half-edge.");
+                }
+            }
+
+            return {};
+        }
+
         void WritePayload(std::span<std::byte> bytes, const ImportedMesh& mesh, const Header& header)
         {
             Writer writer(bytes);
@@ -1175,7 +1315,7 @@ namespace CookedMesh
             writer.Integer(PayloadBytes, bytes.size(), 8);
 
             writer.U32(Flags, (header.vertexColors ? V1::HasVertexColors : 0u) | (header.levels.empty() ? 0u : V1::HasLevels) |
-                (header.levelMorph ? V1::HasLevelMorph : 0u));
+                (header.levelMorph ? V1::HasLevelMorph : 0u) | (header.adjacency ? V1::HasDisplacementAdjacency : 0u));
             writer.U32(VertexLayout, V1::VertexLayout);
             writer.U32(VertexCount, header.vertices);
             writer.U32(IndexCount, header.indices);
@@ -1223,6 +1363,7 @@ namespace CookedMesh
 
             WriteStreams(writer, mesh, header);
             WriteLevels(writer, mesh, header);
+            WriteAdjacency(writer, mesh.displacementAdjacency, header);
         }
 
         Outcome Identify(std::span<const std::byte> bytes, Evidence& evidence)
@@ -1346,6 +1487,11 @@ namespace CookedMesh
             ReadStreams(reader, header, *geometry);
 
             if(const auto result = ReadLevels(reader, header, *geometry); !result)
+            {
+                return {result.status, result.message};
+            }
+
+            if(const auto result = ReadAdjacency(reader, header, geometry->displacementAdjacency); !result)
             {
                 return {result.status, result.message};
             }

@@ -904,7 +904,6 @@ private:
     // The NVIDIA Reflex mode this frame runs: the packaged game's cooked mode, or the Editor's saved Project Settings.
     ReflexMode GetRequestedReflexMode();
     // Continuation gates preserve the existing fatal-return boundaries in Frame.
-    bool DeliverFrameDisplacementCompletion(bool& completionDelivered);
     bool ExecutePendingEditorMutations();
     // Immediate pre-recording acceptance; request outcomes do not decide frame continuation.
     void AcceptPreparedMeshResidencyForFrame(IDemoScene& activeDemo);

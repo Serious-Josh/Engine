@@ -766,6 +766,16 @@ void DebugUI::DrawPerformanceWindow(
                     static_cast<double>(statistics.geometryPixelShaderRuns) / static_cast<double>(statistics.renderPixels));
             }
 
+            if(statistics.displacementStatisticsSerial != 0 && statistics.displacementDraws != 0)
+            {
+                ImGui::Text("Displaced: %u draws, %u patches + %u flat, %llu triangles, %.3f ms",
+                    statistics.displacementDraws, statistics.displacementPatches, statistics.displacementFlats,
+                    static_cast<unsigned long long>(statistics.displacementTriangles), statistics.displacementMilliseconds);
+                ImGui::Text("  of it selection %.3f ms", statistics.displacementSelectionMilliseconds);
+                ImGui::Text("Displacement edge %.1f px, geometry range %.1f px%s", statistics.displacementEdgePixels,
+                    statistics.displacementRangePixels, statistics.displacementDropped != 0 ? " (buffers growing)" : "");
+            }
+
             ImGui::Text("Render objects: %llu", static_cast<unsigned long long>(statistics.renderObjectCount));
 
             ImGui::Text("TLAS instances: %llu", static_cast<unsigned long long>(statistics.tlasInstanceCount));
@@ -1828,14 +1838,6 @@ void DebugUI::DrawPathTraceReferenceSettings()
         else
         {
             ImGui::TextDisabled("Active: reflected surfaces are lit.");
-        }
-        const char* psrDebugViews[] = {"Off", "Replacement Mask", "Reflected Normals", "Reflected Albedo"};
-        const ProjectPsrDebugView psrDebugView = OverrideCombo("PSR Debug View", pathTracing.psrDebugView,
-            psrDebugViews, IM_ARRAYSIZE(psrDebugViews), overrides.psrDebugView, RenderingOverrideField::psrDebugView);
-
-        if(psrDebugView == ProjectPsrDebugView::ReplacementMask)
-        {
-            ImGui::TextDisabled("Green replaced, red fallback, yellow pass did not run, magenta invalid.");
         }
     }
 

@@ -867,6 +867,9 @@ bool FileSceneAssetCatalog::Initialize(
     m_sphereGeometry.boundsMin = m_sphereMesh.GetBounds().min;
     m_sphereGeometry.boundsMax = m_sphereMesh.GetBounds().max;
     m_sphereGeometry.metadata = m_sphereMesh.GetMetadata();
+    // Close-range displacement: the built-in shapes can be displaced too (the catalog owns their geometry).
+    m_sphereGeometry.displacementAdjacency = BuildMeshDisplacementAdjacency(m_sphereGeometry.vertices, m_sphereGeometry.indices);
+    SetDisplacementSource(m_sphereMesh, m_sphereGeometry, {});
 
     // 4x4 right triangle in the XZ plane facing +Y.
     m_triangleGeometry.vertices.resize(3);
@@ -927,6 +930,8 @@ bool FileSceneAssetCatalog::Initialize(
     m_planeGeometry.boundsMin = m_planeMesh.GetBounds().min;
     m_planeGeometry.boundsMax = m_planeMesh.GetBounds().max;
     m_planeGeometry.metadata = m_planeMesh.GetMetadata();
+    m_planeGeometry.displacementAdjacency = BuildMeshDisplacementAdjacency(m_planeGeometry.vertices, m_planeGeometry.indices);
+    SetDisplacementSource(m_planeMesh, m_planeGeometry, {});
 
     constexpr unsigned char whitePixel[4] = {
         255, 255, 255, 255
@@ -1901,6 +1906,24 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
     }
 }
 
+void FileSceneAssetCatalog::SetDisplacementSource(Mesh& mesh, const ImportedMesh& geometry,
+    std::shared_ptr<const void> owner)
+{
+    if(geometry.displacementAdjacency.Empty())
+    {
+        return;
+    }
+
+    Mesh::DisplacementSource source;
+    source.owner = std::move(owner);
+    source.vertices = geometry.vertices.data();
+    source.vertexCount = geometry.vertices.size();
+    source.indices = geometry.indices.data();
+    source.indexCount = geometry.indices.size();
+    source.adjacency = &geometry.displacementAdjacency;
+    mesh.SetDisplacementSource(std::move(source));
+}
+
 bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh& mesh)
 {
     mesh.SetRayClusters(geometry.rayClusters);
@@ -2060,6 +2083,9 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
         m_meshError = "Uploaded mesh has invalid bounds.";
         return nullptr;
     }
+
+    // Close-range displacement: a displaced draw builds its triangle records from the level 0 geometry the asset keeps.
+    SetDisplacementSource(asset->mesh, geometry, asset->geometry);
 
     const auto inserted = m_projectMeshes.emplace(key, std::move(asset));
     inserted.first->second->published = inserted.first->second->uploadTicket == 0;

@@ -140,6 +140,7 @@ namespace TextureCompressionEncoder
         case TextureCompression::BC4: return DXGI_FORMAT_BC4_UNORM;
         case TextureCompression::BC5: return DXGI_FORMAT_BC5_UNORM;
         case TextureCompression::BC7: return DXGI_FORMAT_BC7_UNORM;
+        case TextureCompression::R16: return DXGI_FORMAT_R16_UNORM;
         default: return DXGI_FORMAT_R8G8B8A8_UNORM;
         }
     }
@@ -152,6 +153,7 @@ namespace TextureCompressionEncoder
         case TextureCompression::BC7: return srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
         case TextureCompression::BC4: return DXGI_FORMAT_BC4_UNORM;
         case TextureCompression::BC5: return DXGI_FORMAT_BC5_UNORM;
+        case TextureCompression::R16: return DXGI_FORMAT_R16_UNORM;
         default: return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
         }
     }

@@ -592,6 +592,8 @@ bool GeometryCulling::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devic
     }
 
     std::swap(m_hiz, m_previousHiz);
+    m_previousDepthSize[0] = depth.GetWidth();
+    m_previousDepthSize[1] = depth.GetHeight();
     m_previousHizViewProjection = input.viewProjection;
     m_previousHizSerial = input.frameSerial;
     m_previousHizValid = true;

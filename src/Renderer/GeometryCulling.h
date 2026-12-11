@@ -10,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 class DepthBuffer;
@@ -158,6 +159,32 @@ class GeometryCulling
     // Creates the compute pipelines; buffers are created on first use. False keeps the CPU draw path.
     bool Initialize(ID3D12Device* device, ShaderLibrary& shaders, DescriptorHeap& resourceHeap);
     void Shutdown();
+    // Close-range displacement: the farthest-depth pyramid of this frame's first pass, for culling later in the same
+    // geometry pass (DisplacementPass). Valid only after Record ran for `frameSerial`; the buffer is in UNORDERED_ACCESS.
+    struct PyramidView
+    {
+        std::uint32_t bufferIndex = 0;
+        std::uint32_t levelCount = 0;
+        std::uint32_t size[2] = {};
+        std::uint32_t levels[MaximumHiZLevels][4] = {};
+        Matrix4 viewProjection;
+    };
+    bool GetCurrentPyramid(std::uint64_t frameSerial, PyramidView& view) const
+    {
+        if(!m_previousHizValid || m_previousHizSerial != frameSerial || !m_previousHiz.GetResource())
+        {
+            return false;
+        }
+
+        view.bufferIndex = m_previousHiz.GetUAVDescriptorIndex();
+        view.levelCount = m_hizLevelCount;
+        view.size[0] = m_previousDepthSize[0];
+        view.size[1] = m_previousDepthSize[1];
+        std::memcpy(view.levels, m_hizLevels, sizeof(m_hizLevels));
+        view.viewProjection = m_previousHizViewProjection;
+        return true;
+    }
+
     bool IsInitialized() const noexcept
     {
         return m_initialized;
@@ -246,6 +273,7 @@ class GeometryCulling
     Matrix4 m_previousHizViewProjection;
     std::uint64_t m_previousHizSerial = 0;
     bool m_previousHizValid = false;
+    std::uint32_t m_previousDepthSize[2] = {};
     std::uint32_t m_candidateCapacity = 0;
     std::uint32_t m_slotCapacity = 0;
     std::uint32_t m_hizWidth = 0;

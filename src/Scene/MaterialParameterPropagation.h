@@ -53,6 +53,8 @@ namespace MaterialParameterPropagation
         material.heightScale = data.heightScale;
         material.heightBias = data.heightBias;
         material.parallaxSilhouette = data.parallaxSilhouette;
+        material.wallTexture = data.wallTexture;
+        material.displacementGeometry = data.displacementGeometry;
         material.preferARM = data.preferARM;
         std::copy(data.uvTiling.begin(), data.uvTiling.end(), material.uvTiling);
         std::copy(data.uvOffset.begin(), data.uvOffset.end(), material.uvOffset);

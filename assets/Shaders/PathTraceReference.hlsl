@@ -42,7 +42,12 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 #include "MaterialVertexColor.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "SceneRayMask.hlsli"
-#if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+// Close-range displacement (§5.11): the reference path tracer marches the residual relief at hits on displaced ray tracing
+// meshes (PathTraceClosestHitBody.hlsli); its other libraries do not.
+#if !defined(PATH_TRACE_RESTIR_PT_LIBRARY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY) &&     !defined(PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY) && !defined(PATH_TRACE_DIRECT_COMPUTE)
+#define PATH_TRACE_HIT_RESIDUAL_RELIEF 1
+#endif
+#if (defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)) || defined(PATH_TRACE_HIT_RESIDUAL_RELIEF)
 // POM B2: the relief's own shadow on rays that leave a parallax occlusion mapping pixel's raster primary (the shell
 // march).
 #include "SurfaceDetail.hlsli"

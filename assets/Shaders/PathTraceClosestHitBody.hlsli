@@ -96,7 +96,7 @@
         uv = MaterialUV(materials[instance.materialIndex], uv);
     }
 
-#if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
+#if (defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)) || defined(PATH_TRACE_HIT_RESIDUAL_RELIEF)
     // POM D2a (the relief kernel tiers): parallax occlusion mapping at the hit, so reflections and bounce light see the
     // same relief as the raster primary. The march follows this ray into the material's height field from the hit's UV,
     // with the triangle's own edges for the UV mapping and the ray cone (the camera pixel's angle times the distance the
@@ -109,7 +109,15 @@
 
     // RT perf round 5: only at the end of a sharp continuation (RestirPtRtperfSecondaryMarch, RestirPtInitialBody.hlsli); rough
     // bounces and vertex rebuilds see the mesh with its normal map.
+    // Close-range displacement (§5.10): a displaced ray tracing mesh carries most of the relief; the march covers the rest
+    // under it, from the height its vertices represent (g, interpolated). The reference path tracer
+    // (PATH_TRACE_HIT_RESIDUAL_RELIEF) marches only there.
+    const bool displacedHit = instance.displacement == RAY_TRACING_DISPLACED_HEIGHTS;
+#if defined(PATH_TRACE_HIT_RESIDUAL_RELIEF)
+    if(materialValid && displacedHit && SurfaceDetailUsesParallax(materials[instance.materialIndex]))
+#else
     if(materialValid && RestirPtRtperfSecondaryMarch() && SurfaceDetailUsesParallax(materials[instance.materialIndex]))
+#endif
     {
         GPUMaterial reliefMaterial = materials[instance.materialIndex];
         float3x3 reliefObjectToWorld = (float3x3)PATH_TRACE_HIT_OBJECT_TO_WORLD;
@@ -140,8 +148,18 @@
             float uvArea = abs(reliefUVEdge1.x * reliefUVEdge2.y - reliefUVEdge1.y * reliefUVEdge2.x);
             float worldArea = length(cross(reliefEdge1, reliefEdge2));
             float uvFootprint = coneWidth * sqrt(uvArea / max(worldArea, 1.0e-20f));
+            float referenceHeight = 0.0f;
+
+            if(displacedHit)
+            {
+                referenceHeight = asfloat(vertexBuffer.Load(indices.x * instance.vertexStride + 28u)) * barycentrics.x +
+                    asfloat(vertexBuffer.Load(indices.y * instance.vertexStride + 28u)) * barycentrics.y +
+                    asfloat(vertexBuffer.Load(indices.z * instance.vertexStride + 28u)) * barycentrics.z;
+            }
+
             SurfaceDetailResult relief = SurfaceDetailMarchSecondary(reliefMaterial, materialSampler, uv,
-                float2(uvFootprint, 0.0f), float2(0.0f, uvFootprint), uvPerHeight, viewCosine, 0.0f);
+                float2(uvFootprint, 0.0f), float2(0.0f, uvFootprint), uvPerHeight, viewCosine, referenceHeight,
+                displacedHit);
 
             if(relief.displaced && all(isfinite(relief.uv)))
             {

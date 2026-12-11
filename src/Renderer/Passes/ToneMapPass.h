@@ -49,10 +49,6 @@ enum class ToneMapDebugView : unsigned int
     ShadingNormalViewHorizon = 32,
     // RTXPT D.3B.0: path-trace denoiser scalar views, display-encoded in scene colour (selected by the renderer).
     PathTraceDenoiserScalar = 33,
-    // PSR.2 development views of the G-buffer after in-place replacement (selected by the renderer; ToneMapPass's psrGBuffer).
-    PsrReplacementMask = 34,
-    PsrReflectedNormal = 35,
-    PsrReflectedAlbedo = 36,
     // Visible triangles per pixel, from the G-buffer's identities (selected by the renderer; ToneMapPass's psrGBuffer).
     TriangleDensity = 37
 };
@@ -80,7 +76,7 @@ class ToneMapPass
                  RenderTarget* debugRenderTarget = nullptr, RenderTarget* selectionMask = nullptr,
                  const Vector3& outlineColor = Vector3{1.0f, 0.604f, 0.0f}, unsigned int outlineThickness = 2,
                  unsigned int debugDepthIndex = 0, ToneMapOperator toneMapOperator = ToneMapOperator::Existing,
-                 unsigned int exposureStateIndex = 0, GBuffer* psrGBuffer = nullptr, bool psrReplacementRan = false);
+                 unsigned int exposureStateIndex = 0, GBuffer* psrGBuffer = nullptr);
     void Shutdown();
 
     private:

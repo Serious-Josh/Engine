@@ -72,6 +72,7 @@ namespace TextureImport
         case TextureCompression::BC4: return "BC4";
         case TextureCompression::BC5: return "BC5";
         case TextureCompression::BC7: return "BC7";
+        case TextureCompression::R16: return "R16";
         default: return "Uncompressed";
         }
     }
@@ -79,7 +80,7 @@ namespace TextureImport
     std::optional<TextureCompression> ParseCompression(std::string_view name)
     {
         for(auto value : {TextureCompression::Uncompressed, TextureCompression::BC1, TextureCompression::BC4,
-                 TextureCompression::BC5, TextureCompression::BC7})
+                 TextureCompression::BC5, TextureCompression::BC7, TextureCompression::R16})
         {
             if(name == Name(value))
             {
@@ -261,12 +262,20 @@ namespace TextureImport
     {
         Effective effective;
         effective.compression = settings.compressionAssigned ? settings.compression : AutoCompression(interpretation);
+
+        // 16-bit height only applies where one channel of data is read (height maps).
+        if(effective.compression == TextureCompression::R16 && interpretation != ProjectTextureInterpretation::ScalarData)
+        {
+            effective.compression = AutoCompression(interpretation);
+        }
+
         const bool colourSlot = interpretation == ProjectTextureInterpretation::SRGBColor ||
             interpretation == ProjectTextureInterpretation::LinearData || TextureInterpretationUsesAlpha(interpretation);
         effective.srgb = colourSlot && (settings.srgb == TextureSRGBMode::Auto ?
             TextureInterpretationIsSRGB(interpretation) : settings.srgb == TextureSRGBMode::On);
-        // BC4 and BC5 have no sRGB formats.
-        if(effective.compression == TextureCompression::BC4 || effective.compression == TextureCompression::BC5)
+        // BC4, BC5 and R16 have no sRGB formats.
+        if(effective.compression == TextureCompression::BC4 || effective.compression == TextureCompression::BC5 ||
+           effective.compression == TextureCompression::R16)
         {
             effective.srgb = false;
         }

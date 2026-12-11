@@ -3520,7 +3520,6 @@ std::unique_ptr<FileSceneRuntime> FileSceneRuntime::PrepareObjectRestoration(Sce
     }
 
     candidate->m_viewSettings.GetCamera() = m_viewSettings.GetCamera();
-    candidate->m_viewSettings.SetDisplacementPatchLODs(m_viewSettings.GetDisplacementPatchLODs());
     // ECS phase 2: the candidate's document is final; its shadow is built now, before it can replace this runtime.
     candidate->CopyEcsShadowSession(*this);
     candidate->MirrorEcsShadow("PrepareObjectRestoration");

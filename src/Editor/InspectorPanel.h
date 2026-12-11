@@ -163,6 +163,23 @@ private:
         const ProjectAssetRegistry& registry);
     void DrawTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction);
     bool SaveTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    // Close-range displacement: the material's height texture precision (the Geometry group's 8-bit warning), cached
+    // per reference until a switch; the one-click switch saves R16 for the texture (as Texture Import would).
+    struct HeightPrecision
+    {
+        std::string reference;
+        std::uint64_t generation = 0;
+        std::filesystem::path path;
+        bool known = false;
+        bool sixteenBit = false;
+        bool sixteenBitSource = false;
+    };
+    HeightPrecision m_heightPrecision;
+    std::uint64_t m_heightPrecisionGeneration = 1;
+    HeightPrecision QueryHeightPrecision(const std::string& reference, const ProjectPaths& paths,
+        const ProjectAssetRegistry& registry);
+    bool SwitchHeightTo16Bit(const std::filesystem::path& texture, const ProjectPaths& paths,
+        const ProjectAssetRegistry& registry);
     void RevertTextureImport();
     bool HasUnsavedTextureImport() const;
 
@@ -255,6 +272,7 @@ private:
     bool TextureSelectionValid(const ProjectPaths& paths, const ProjectAssetRegistry& registry) const;
     void DrawMetalPresets(MaterialAssetData& material);
     void DrawSubsurface(MaterialAssetData& material);
+    void DrawDisplacementGeometry(MaterialAssetData& material);
     void DrawVertexColor(MaterialAssetData& material);
     enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission, Subsurface,
         Layers, Specular, Anisotropy };

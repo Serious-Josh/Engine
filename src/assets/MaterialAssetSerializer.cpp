@@ -4,6 +4,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <filesystem>
@@ -113,6 +114,48 @@ namespace
         }
 
         throw std::runtime_error("Invalid distantCutout");
+    }
+
+    std::string_view WallTextureName(MaterialWallTexture mode)
+    {
+        switch(mode)
+        {
+        case MaterialWallTexture::Off:
+            return "off";
+        case MaterialWallTexture::RaisedSide:
+            return "raised";
+        case MaterialWallTexture::LowerSide:
+            return "lower";
+        case MaterialWallTexture::Split:
+            return "split";
+        }
+
+        throw std::runtime_error("Invalid wall texture");
+    }
+
+    MaterialWallTexture ParseWallTexture(const std::string& value)
+    {
+        if(value == "off")
+        {
+            return MaterialWallTexture::Off;
+        }
+
+        if(value == "raised")
+        {
+            return MaterialWallTexture::RaisedSide;
+        }
+
+        if(value == "lower")
+        {
+            return MaterialWallTexture::LowerSide;
+        }
+
+        if(value == "split")
+        {
+            return MaterialWallTexture::Split;
+        }
+
+        throw std::runtime_error("Invalid wallTexture");
     }
 
     // Vertex colour routes, in MaterialVertexColorRoute order, and the document keys of the four channels.
@@ -469,6 +512,12 @@ namespace
 
         ShadowModeName(material.shadowMode);
         DistantCutoutName(material.distantCutout);
+        WallTextureName(material.wallTexture);
+        const MaterialDisplacementGeometry& geometry = material.displacementGeometry;
+        ValidatePositiveFloat(geometry.detail, "displacementGeometry.detail");
+        ValidatePositiveFloat(geometry.geometryRange, "displacementGeometry.geometryRange");
+        ValidatePositiveFloat(geometry.rayDetail, "displacementGeometry.rayDetail");
+        ValidatePositiveFloat(geometry.morphSmoothness, "displacementGeometry.morphSmoothness");
         PassOrderName(material.passOrder);
         RefractionModelName(material.refractionModel);
 
@@ -1088,6 +1137,12 @@ namespace
             staged.parallaxSilhouette = document.at("parallaxSilhouette").get<bool>();
         }
 
+        // Engine extension, added after schema 2 shipped: absent means the default (raised side).
+        if(document.contains("wallTexture"))
+        {
+            staged.wallTexture = ParseWallTexture(document.at("wallTexture").get<std::string>());
+        }
+
         // Engine extension, added after schema 2 shipped: absent means the identity.
         if(document.contains("uvTiling"))
         {
@@ -1097,6 +1152,37 @@ namespace
         if(document.contains("uvOffset"))
         {
             staged.uvOffset = ReadFloat2(document, "uvOffset");
+        }
+
+        // Close-range displacement (2026-12-10): absent means the defaults. Out-of-range values clamp.
+        if(document.contains("displacementGeometry"))
+        {
+            using Geometry = MaterialDisplacementGeometry;
+            const json& section = document.at("displacementGeometry");
+            Geometry& geometry = staged.displacementGeometry;
+            const auto readScale = [&](const char* key, float& value, float minimum, float maximum)
+            {
+                if(section.contains(key))
+                {
+                    value = std::clamp(ReadFiniteFloat(section, key), minimum, maximum);
+                }
+            };
+            const auto readBool = [&](const char* key, bool& value)
+            {
+                if(section.contains(key))
+                {
+                    value = section.at(key).get<bool>();
+                }
+            };
+
+            readScale("detail", geometry.detail, Geometry::MinimumScale, Geometry::MaximumScale);
+            readScale("geometryRange", geometry.geometryRange, Geometry::MinimumScale, Geometry::MaximumScale);
+            readScale("rayDetail", geometry.rayDetail, Geometry::MinimumScale, Geometry::MaximumScale);
+            readScale("morphSmoothness", geometry.morphSmoothness, Geometry::MinimumMorphSmoothness,
+                Geometry::MaximumMorphSmoothness);
+            readBool("forceParallax", geometry.forceParallax);
+            readBool("seamFade", geometry.seamFade);
+            readBool("openEdgeFade", geometry.openEdgeFade);
         }
 
         ReadSharedFields(document, staged);
@@ -1168,6 +1254,12 @@ nlohmann::json MaterialAssetSerializer::Serialize(
     // The texture coordinate transform only when it is not the identity, so untiled materials save as before.
     const MaterialAssetData defaults{};
 
+    // The wall texture only when it is not the default, so existing materials save as before.
+    if(material.wallTexture != defaults.wallTexture)
+    {
+        document["wallTexture"] = WallTextureName(material.wallTexture);
+    }
+
     if(material.uvTiling != defaults.uvTiling)
     {
         document["uvTiling"] = material.uvTiling;
@@ -1176,6 +1268,19 @@ nlohmann::json MaterialAssetSerializer::Serialize(
     if(material.uvOffset != defaults.uvOffset)
     {
         document["uvOffset"] = material.uvOffset;
+    }
+
+    if(material.displacementGeometry != defaults.displacementGeometry)
+    {
+        const MaterialDisplacementGeometry& geometry = material.displacementGeometry;
+        document["displacementGeometry"] = {
+            { "detail", geometry.detail },
+            { "geometryRange", geometry.geometryRange },
+            { "rayDetail", geometry.rayDetail },
+            { "morphSmoothness", geometry.morphSmoothness },
+            { "forceParallax", geometry.forceParallax },
+            { "seamFade", geometry.seamFade },
+            { "openEdgeFade", geometry.openEdgeFade } };
     }
 
     WriteOpacityFields(material, document);

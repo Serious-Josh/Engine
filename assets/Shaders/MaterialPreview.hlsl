@@ -42,7 +42,8 @@ struct PreviewMaterialConstants
     uint normalTextureIndex;
 
     uint armTextureIndex;
-    // Subsurface (P-13): the subsurface colour texture (0xFFFFFFFF for none). preferARM is bit 31 of surfaceDetailMode.
+    // Subsurface (P-13): the subsurface colour texture (0xFFFFFFFF for none). preferARM is bit 31 of surfaceDetailMode, the
+    // wall texture bits 29-30.
     uint subsurfaceTextureIndex;
     uint aoTextureIndex;
     uint surfaceDetailMode;
@@ -87,7 +88,9 @@ GPUMaterial PreviewMaterial()
     material.armTextureIndex = previewMaterialConstants.armTextureIndex;
     material.preferARM = previewMaterialConstants.surfaceDetailMode >> 31;
     material.aoTextureIndex = previewMaterialConstants.aoTextureIndex;
-    material.surfaceDetailMode = previewMaterialConstants.surfaceDetailMode & 0x7FFFFFFFu;
+    // Bits 0-7 the surface detail mode; bits 29-30 the wall texture (GPUMaterial::layerFlags bits 19-20).
+    material.surfaceDetailMode = previewMaterialConstants.surfaceDetailMode & 0xFFu;
+    material.layerFlags = ((previewMaterialConstants.surfaceDetailMode >> 29u) & 3u) << SurfaceDetailWallTextureShift;
     material.subsurfaceTextureIndex = previewMaterialConstants.subsurfaceTextureIndex;
     material.heightTextureIndex = previewMaterialConstants.heightTextureIndex;
     material.heightScale = previewMaterialConstants.heightScale;
@@ -168,6 +171,8 @@ SurfaceDetailResult PreviewSurface(SphereOutput input, GPUMaterial previewMateri
     detail.explicitGradients = false;
     detail.uvDx = uvDx;
     detail.uvDy = uvDy;
+    detail.heightSlope = float2(0.0f, 0.0f);
+    detail.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     if(SurfaceDetailUsesParallax(material))
     {
@@ -178,6 +183,8 @@ SurfaceDetailResult PreviewSurface(SphereOutput input, GPUMaterial previewMateri
         {
             detail = SurfaceDetailResolve(material, sampler0, input.uv, uvDx, uvDy, positionDx, positionDy,
                 input.normal, input.tangent, toCamera * rsqrt(distanceSquared), 0.0f);
+            SurfaceDetailWallWalk(material, sampler0, detail, input.normal, input.tangent, positionDx, positionDy, uvDx, uvDy,
+                input.position.xy);
         }
     }
 
@@ -287,7 +294,7 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
     {
         Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.normalTextureIndex];
         float2 xy = SurfaceDetailSample(texture, sampler0, detail, 0.0f).rg * 2.0f - 1.0f;
-        float3 sampledNormal = float3(xy, sqrt(saturate(1.0f - dot(xy, xy))));
+        float3 sampledNormal = SurfaceDetailOnWall(detail, float3(xy, sqrt(saturate(1.0f - dot(xy, xy)))));
         float3 tangent = input.tangent.xyz - N * dot(N, input.tangent.xyz);
         float tangentLength = dot(tangent, tangent);
 

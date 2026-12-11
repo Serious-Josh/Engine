@@ -15,6 +15,14 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Release builds write a .pdb next to each executable and DLL so crash dumps resolve to source lines. /Zi only adds
+# debug information; /DEBUG would switch the linker's /OPT:REF and /OPT:ICF defaults off, so both are restated to keep
+# the generated code unchanged. Set before any subproject is added so the DLLs built here get the same treatment.
+if(MSVC)
+    add_compile_options("$<$<CONFIG:Release>:/Zi>")
+    add_link_options("$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF>")
+endif()
+
 option(ENGINE_BUILD_DIAGNOSTICS "Build local regression diagnostics (Debug only)" OFF)
 
 # NVIDIA RTXDI - required rendering dependency.
@@ -394,9 +402,6 @@ add_library(EngineCore OBJECT
     src/Renderer/Upscaling/DlssBackend.cpp
     src/Renderer/Latency/ReflexLatency.cpp
     src/Renderer/Presentation/FramePresenter.cpp
-    src/Renderer/Displacement/DisplacementUpdateState.cpp
-    src/Renderer/Displacement/DisplacementUpdateCoordinator.cpp
-    src/Renderer/Displacement/DisplacementCommandRecorder.cpp
     src/Renderer/Preview/MaterialPreviewRenderer.cpp
     src/Renderer/Preview/MaterialThumbnailDiskCache.cpp
     src/Renderer/Preview/MaterialThumbnailValidation.cpp
@@ -406,13 +411,14 @@ add_library(EngineCore OBJECT
     src/assets/TextureImportSettings.cpp
     src/Core/JobPool.cpp
     external/bc7e/basisu_bc7e_scalar.cpp
-    src/Renderer/Displacement/DisplacementRequestValidation.cpp
     src/Renderer/Diagnostics/FrameHitchDiagnostics.cpp
-    src/Renderer/Displacement/DisplacementGeometryBinding.cpp
     src/Renderer/Buffer.cpp
     src/Renderer/ResourceStateTransaction.cpp
     src/Renderer/Mesh.cpp
     src/Renderer/MeshClusters.cpp
+    src/Renderer/MeshDisplacementAdjacency.cpp
+    src/Renderer/Displacement/DisplacementMeshData.cpp
+    src/Renderer/Displacement/DisplacementPass.cpp
     src/Renderer/RayTracing/RayClusters.cpp
     src/Renderer/GeometryCulling.cpp
     src/Renderer/Pipeline.cpp
@@ -451,7 +457,6 @@ add_library(EngineCore OBJECT
     src/Scene/SceneHierarchyTransforms.cpp
     src/Scene/SceneHierarchyPublication.cpp
     src/Renderer/Geometry/SphereGenerator.cpp
-    src/Renderer/Geometry/DisplacementMeshGenerator.cpp
     src/Renderer/Geometry/ThreadMath.cpp
     src/Renderer/Geometry/ThreadMeshGenerator.cpp
     src/Renderer/StructuredBuffer.cpp
@@ -478,6 +483,7 @@ add_library(EngineCore OBJECT
     src/Renderer/RayTracing/RayTracingPipeline.cpp
     src/Renderer/RayTracing/ShaderTable.cpp
     src/Renderer/MeshLevelSelection.cpp
+    src/Renderer/ViewModes.cpp
     src/Renderer/RayTracing/RayTracingLevels.cpp
     src/Renderer/RayTracing/RayTracingSceneResources.cpp
     src/Renderer/RayTracing/RayTracingMembershipCandidate.cpp
@@ -589,10 +595,6 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/GISignedCorrectionPass.cpp
     src/Renderer/Passes/AOResolvePass.cpp
     src/Renderer/DDSLoader.cpp
-    src/Renderer/Passes/DisplacementVerticesPass.cpp
-    src/Renderer/Passes/DisplacementIndicesPass.cpp
-    src/Renderer//DisplacementGPUIndexLayout.cpp
-    src/Renderer/DisplacementGPUPatchBuffer.cpp
     src/Scene/SceneDocument.cpp
     src/Scene/VoxelComponents.cpp
     src/Scene/AirMotorComponent.cpp
@@ -1148,6 +1150,14 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer
     add_executable(CommandContextFrameFenceTests src/Renderer/tests/CommandContextFrameFenceTests.cpp)
     target_link_libraries(CommandContextFrameFenceTests PRIVATE EngineCore)
     engine_use_agility(CommandContextFrameFenceTests)
+endif()
+# Local-only close-range displacement CPU reference (watertightness, nesting, pops, edge rule), same guard.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/DisplacementReferenceTests.cpp")
+    add_executable(DisplacementReferenceTests src/Renderer/tests/DisplacementReferenceTests.cpp
+        src/Renderer/MeshDisplacementAdjacency.cpp)
+    target_include_directories(DisplacementReferenceTests PRIVATE src)
+    target_link_libraries(DisplacementReferenceTests PRIVATE meshoptimizer)
+    target_compile_definitions(DisplacementReferenceTests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 # Local-only Phase 1 shared residency validation regression (headless D3D12), same guard.
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/ResidencyValidationPassTests.cpp")

@@ -85,6 +85,7 @@ namespace
         const bool occlusion = sameFloat(a.aoDiffuse, b.aoDiffuse) && sameFloat(a.aoSpecularWeight, b.aoSpecularWeight);
         const bool detail = a.surfaceDetailMode == b.surfaceDetailMode && sameFloat(a.heightScale, b.heightScale) &&
             sameFloat(a.heightBias, b.heightBias) && a.parallaxSilhouette == b.parallaxSilhouette &&
+            a.wallTexture == b.wallTexture && a.displacementGeometry == b.displacementGeometry &&
             a.preferARM == b.preferARM && sameVector(a.uvTiling, b.uvTiling) && sameVector(a.uvOffset, b.uvOffset);
 
         const bool textures = a.baseColorTexture == b.baseColorTexture && a.normalTexture == b.normalTexture &&
@@ -1701,11 +1702,6 @@ void InspectorPanel::DrawMaterial(
         }
     }
 
-    if(material.surfaceDetailMode == SurfaceDetailMode::GeometryWithParallaxFallback)
-    {
-        ImGui::TextDisabled("Displaced geometry is not available yet: renders as ParallaxOcclusion.");
-    }
-
     constexpr InspectorDragSpec heightDrag{0.001f};
     InspectorDragFloats("Height scale", &material.heightScale, 1, heightDrag);
     InspectorDragFloats("Height bias", &material.heightBias, 1, heightDrag);
@@ -1726,6 +1722,52 @@ void InspectorPanel::DrawMaterial(
         ImGui::Checkbox("Clip silhouettes", &material.parallaxSilhouette);
         ImGui::SetItemTooltip("The relief cuts the mesh's outline where the surface ends or turns sharply (box edges, "
             "the border of a plane). Turn off for meshes laid side by side, whose shared borders would show gaps.");
+        int wallTexture = static_cast<int>(material.wallTexture);
+
+        if(ImGui::Combo("Wall texture", &wallTexture, "Off (stretched)\0Raised side\0Lower side\0Split\0"))
+        {
+            material.wallTexture = static_cast<MaterialWallTexture>(wallTexture);
+        }
+
+        ImGui::SetItemTooltip("Where the texture on steep relief walls comes from, instead of the edge smeared down the "
+            "wall. Raised side: the raised surface's texture continues over its edge (bricks, tiles, grates, carved "
+            "grooves). Lower side: the lower surface's texture rises up the wall (thin raised details such as rivets, "
+            "welds, wires or embossed text). Split: the top half from the raised side, the bottom half from the lower side.");
+    }
+
+    if(material.surfaceDetailMode == SurfaceDetailMode::GeometryWithParallaxFallback)
+    {
+        DrawDisplacementGeometry(material);
+    }
+
+    // Height maps stored at 8 bits step visibly once the relief is deep (256 levels over the height scale).
+    constexpr float EightBitHeightLimit = 0.05f;
+
+    if(material.surfaceDetailMode != SurfaceDetailMode::NormalOnly && material.heightTexture &&
+       std::abs(material.heightScale) > EightBitHeightLimit)
+    {
+        const HeightPrecision precision = QueryHeightPrecision(*material.heightTexture, paths, registry);
+
+        if(precision.known && !precision.sixteenBit)
+        {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "8-bit height over 5 cm: the relief shows %.1f mm steps.",
+                std::abs(material.heightScale) * 1000.0f / 255.0f);
+
+            if(precision.sixteenBitSource)
+            {
+                if(ImGui::Button("Use 16-bit height"))
+                {
+                    SwitchHeightTo16Bit(precision.path, paths, registry);
+                }
+
+                ImGui::SetItemTooltip("Saves the height texture's import as R16 (2 bytes per texel) and refreshes the "
+                    "materials using it.");
+            }
+            else
+            {
+                ImGui::TextDisabled("The height image is 8-bit: export it as a 16-bit PNG for finer steps.");
+            }
+        }
     }
 
     ImGui::Checkbox("Prefer ARM", &material.preferARM);
@@ -2867,4 +2909,60 @@ std::vector<MaterialWorkingRevision> InspectorPanel::TakeWorkingMaterialRevision
     m_lastWorkingSaveSequence = m_saveSequence;
     m_workingWasActive = true;
     return std::exchange(m_workingMaterialRevisions, {});
+}
+
+void InspectorPanel::DrawDisplacementGeometry(MaterialAssetData& material)
+{
+    using Geometry = MaterialDisplacementGeometry;
+    Geometry& geometry = material.displacementGeometry;
+    ImGui::SeparatorText("Geometry");
+    ImGui::Checkbox("Force POM", &geometry.forceParallax);
+    ImGui::SetItemTooltip("Renders with parallax occlusion mapping only: no displaced geometry, also in ray tracing.");
+    ImGui::BeginDisabled(geometry.forceParallax);
+
+    constexpr InspectorDragSpec scaleDrag{0.01f, Geometry::MinimumScale, Geometry::MaximumScale, true, "%.2fx"};
+    constexpr InspectorDragSpec morphDrag{0.01f, Geometry::MinimumMorphSmoothness, Geometry::MaximumMorphSmoothness, true,
+        "%.2f"};
+    const auto clampScale = [](float& value, float minimum, float maximum)
+    {
+        value = std::isfinite(value) ? std::clamp(value, minimum, maximum) : 1.0f;
+    };
+
+    if(InspectorDragFloats("Detail", &geometry.detail, 1, scaleDrag) != InspectorDragResult::Idle)
+    {
+        clampScale(geometry.detail, Geometry::MinimumScale, Geometry::MaximumScale);
+    }
+
+    ImGui::SetItemTooltip("Smaller triangles near the camera: 2x halves their edges (never below 3 pixels; the project's "
+        "displacement quality sets the base size).");
+
+    if(InspectorDragFloats("Geometry range", &geometry.geometryRange, 1, scaleDrag) != InspectorDragResult::Idle)
+    {
+        clampScale(geometry.geometryRange, Geometry::MinimumScale, Geometry::MaximumScale);
+    }
+
+    ImGui::SetItemTooltip("How far displaced geometry reaches before parallax mapping takes over: 2x reaches twice as far.");
+
+    if(InspectorDragFloats("RT detail", &geometry.rayDetail, 1, scaleDrag) != InspectorDragResult::Idle)
+    {
+        clampScale(geometry.rayDetail, Geometry::MinimumScale, Geometry::MaximumScale);
+    }
+
+    ImGui::SetItemTooltip("The density of the mesh that rays trace (shadows, reflections, path tracing): 2x halves its "
+        "3 cm edges. Capped at 256k triangles per mesh and by the project's ray tracing budget.");
+
+    if(InspectorDragFloats("Morph smoothness", &geometry.morphSmoothness, 1, morphDrag) != InspectorDragResult::Idle)
+    {
+        clampScale(geometry.morphSmoothness, Geometry::MinimumMorphSmoothness, Geometry::MaximumMorphSmoothness);
+    }
+
+    ImGui::SetItemTooltip("How gradually new detail grows in as the camera approaches: 2 spreads it over four times the "
+        "distance (softer, slightly more triangles in motion).");
+    ImGui::Checkbox("Fade at UV seams", &geometry.seamFade);
+    ImGui::SetItemTooltip("Flattens the relief to the mesh surface along UV seams, for height maps that do not match "
+        "across them. Off: both sides take the higher height, so seams never crack.");
+    ImGui::Checkbox("Fade at open edges", &geometry.openEdgeFade);
+    ImGui::SetItemTooltip("Flattens the relief to the mesh surface along the mesh's open edges, so it meets what lies "
+        "beside the mesh. Off for meshes whose borders should keep their relief.");
+    ImGui::EndDisabled();
 }

@@ -19,10 +19,6 @@
 #include "Renderer.h"
 #include "MeshArena.h"
 #include "ResourceStateTransaction.h"
-#include "DisplacementGPUIndexLayout.h"
-#include "Displacement/DisplacementUpdateCoordinator.h"
-#include "Displacement/DisplacementCommandRecorder.h"
-#include "Displacement/DisplacementRequestValidation.h"
 #include "../../assets/Shaders/GIModeConfig.hlsli"
 #include "Renderer/Mesh.h"
 #include "Renderer/TextureMemoryAllocator.h"
@@ -270,53 +266,15 @@ namespace
 } // namespace
 
 // --------------
-// Pending displacement ownership and recording validation
+// Tracked command recording
 // --------------
 
-Renderer::~Renderer()
-{
-    if (m_heightmapRegistration.registered)
-    {
-        Log::Error("Renderer destroyed before checked displacement heightmap unregistration.");
-        std::abort();
-    }
-}
-
-bool Renderer::ValidateDisplacementHeightmapRegistration() const
-{
-    const auto& registration = m_heightmapRegistration;
-
-    if (!registration.registered ||
-        !registration.sceneLifetime ||
-        registration.sceneLifetime != m_sceneResourceLifetime ||
-        registration.scene != m_sceneResourceIdentity)
-    {
-        return false;
-    }
-
-    if (registration.descriptorHeap != &m_resourceDescriptorHeap ||
-        !registration.heapResource ||
-        registration.heapResource != m_resourceDescriptorHeap.GetHeap())
-    {
-        return false;
-    }
-
-    // ECS phase 9 (9h-6): the owner checks (Mirror Test's lease on its mesh and heightmap) went with the hook; a future file-scene
-    // hook registers its own owner here (Future_Work).
-    if (!registration.mesh || !registration.texture || !registration.resource || registration.descriptor == UINT_MAX ||
-        registration.texture->GetResource() != registration.resource || registration.texture->GetDescriptorIndex() != registration.descriptor)
-    {
-        return false;
-    }
-
-    return true;
-}
+Renderer::~Renderer() = default;
 
 void Renderer::InvalidateRecordingEligibility()
 {
     m_activeRecordingGeneration = 0;
     m_activeRecordingSlot = UINT_MAX;
-    m_frameDisplacementPreparation = {};
 }
 
 bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
@@ -331,22 +289,6 @@ bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
          m_sceneInitializationAttempt.commands != SceneInitializationCommands::BeginAttempted))
     {
         return false;
-    }
-
-    if (m_displacementCoverage.enabled)
-    {
-        const auto outcome = m_displacementCoverage.current.outcome;
-
-        if (m_displacementCoverage.admissionClosed || !ValidatePendingDisplacementCoverage() ||
-
-            m_displacementCoverage.current.ownsReservation || m_displacementCoverage.current.ownsSubmission ||
-            (outcome == DisplacementRecordingOutcome::Submitted &&
-
-             m_pendingDisplacementUpdate.status != DisplacementUpdateStatus::Submitted) ||
-            (outcome != DisplacementRecordingOutcome::Submitted && outcome != DisplacementRecordingOutcome::Discarded))
-        {
-            return false; // Never reset an unresolved covered recording.
-        }
     }
 
     m_rayTracingScene.CollectRetiredMemberships(m_commandContext);
@@ -377,105 +319,7 @@ bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
     }
 
     m_textureThumbnails.BeginRecording(generation);
-
-    m_frameDisplacementPreparation.generation = generation;
-    m_frameDisplacementPreparation.slot = frameSlot;
-
-    m_frameDisplacementPreparation.slotAcquired = true;
-
-    if (m_displacementCoverage.enabled)
-    {
-        m_displacementCoverage.current = {};
-        m_displacementCoverage.current.generation = generation;
-        m_displacementCoverage.current.frameSlot = frameSlot;
-        m_displacementCoverage.current.outcome = DisplacementRecordingOutcome::Active;
-    }
-
     return true;
-}
-
-void Renderer::ObserveFrameUploadReset(unsigned int frameSlot)
-{
-    auto& preparation = m_frameDisplacementPreparation;
-
-    const bool matchesRecording =
-        m_activeRecordingGeneration != 0 && preparation.generation == m_activeRecordingGeneration;
-    const bool matchesSlot =
-        frameSlot < kDisplacementLODFrameCount && m_activeRecordingSlot == frameSlot && preparation.slot == frameSlot;
-
-    if (!matchesRecording || !matchesSlot || !preparation.slotAcquired)
-    {
-        preparation = {};
-        return;
-    }
-
-    if (!m_uploadBuffer.GetResource() || preparation.uploadResetCount != 0)
-    {
-        preparation = {}; // Failed/duplicate observation cannot authorize displacement.
-        return;
-    }
-
-    preparation.uploadResetCount = 1;
-}
-
-void Renderer::ObserveDiagnosticLODBinding(
-    unsigned int frameSlot,
-    D3D12_GPU_VIRTUAL_ADDRESS address,
-    size_t bytes,
-    bool descriptorCreated)
-{
-    auto& preparation = m_frameDisplacementPreparation;
-
-    const bool matchesRecording =
-        m_activeRecordingGeneration != 0 && preparation.generation == m_activeRecordingGeneration;
-
-    const bool matchesSlot =
-        frameSlot < kDisplacementLODFrameCount && m_activeRecordingSlot == frameSlot && preparation.slot == frameSlot;
-
-    if (!matchesRecording || !matchesSlot || !preparation.slotAcquired)
-    {
-        preparation = {};
-        return;
-    }
-
-    if (preparation.uploadResetCount != 1 || preparation.diagnosticConsistent)
-    {
-        preparation = {};
-        return;
-    }
-
-    if (address == 0 || bytes == 0 || m_displacementLODDescriptorIndices[frameSlot] == UINT_MAX ||
-        !m_uploadBuffer.GetResource())
-    {
-        preparation = {};
-        return;
-    }
-
-    auto& identity = m_diagnosticLODBindings[frameSlot];
-
-    // Publish identity only after CreateRawSRV actually succeeded. Ordinary
-    // frames must match that resource, address, size and unchanged descriptor.
-
-    if (descriptorCreated)
-    {
-        identity = {m_uploadBuffer.GetResource(), address, bytes, m_displacementLODDescriptorIndices[frameSlot]};
-    }
-
-    preparation.diagnosticConsistent = identity.resource == m_uploadBuffer.GetResource() &&
-                                       identity.address == address && identity.bytes == bytes &&
-
-                                       identity.descriptor == m_displacementLODDescriptorIndices[frameSlot];
-
-    if (!preparation.diagnosticConsistent)
-    {
-        preparation = {};
-    }
-}
-
-bool Renderer::ValidateFrameDisplacementPreparation(unsigned int frameSlot) const
-{
-    return RendererDisplacement::ValidateFramePreparation(m_frameDisplacementPreparation, m_activeRecordingGeneration,
-                                                          m_activeRecordingSlot, frameSlot, kDisplacementLODFrameCount);
 }
 
 bool Renderer::EndTrackedRecording()
@@ -486,34 +330,7 @@ bool Renderer::EndTrackedRecording()
         return false;
     }
 
-    if (m_displacementCoverage.enabled && !ValidateCoveredDisplacementRecording())
-    {
-        m_displacementCoverage.failed = true;
-        InvalidateRecordingEligibility();
-        return false;
-    }
-
     const bool ended = m_commandContext.End();
-
-    auto& recovery = m_pendingDisplacementUpdate.frameRecovery;
-
-    if (recovery.state == DisplacementFrameExitState::Recording && ended)
-    {
-        recovery.state = DisplacementFrameExitState::Ended;
-    }
-
-    if (m_displacementCoverage.enabled)
-    {
-        if (ended)
-        {
-            m_displacementCoverage.current.outcome = DisplacementRecordingOutcome::Recorded;
-        }
-        else
-        {
-            m_displacementCoverage.failed = true;
-        }
-    }
-
     InvalidateRecordingEligibility();
     return ended;
 }
@@ -530,16 +347,6 @@ bool Renderer::AbortTrackedRecording()
         m_textureThumbnails.Uncertain(m_commandRecordingGeneration);
         m_materialPreviewRenderer.MarkSubmissionUncertain(m_commandRecordingGeneration);
         return false;
-    }
-
-    if (m_displacementCoverage.enabled)
-    {
-        const auto outcome = m_displacementCoverage.current.outcome;
-
-        if (outcome != DisplacementRecordingOutcome::Active && outcome != DisplacementRecordingOutcome::Recorded)
-        {
-            return false; // No abort resolution after any possible submission.
-        }
     }
 
     const auto materialSlot = m_activeRecordingSlot;
@@ -575,18 +382,6 @@ bool Renderer::AbortTrackedRecording()
         }
     }
 
-    if (m_displacementCoverage.enabled)
-    {
-        if (discarded)
-        {
-            m_displacementCoverage.current.outcome = DisplacementRecordingOutcome::Discarded;
-        }
-        else
-        {
-            m_displacementCoverage.failed = true;
-        }
-    }
-
     InvalidateRecordingEligibility();
     return discarded;
 }
@@ -603,14 +398,6 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
          m_sceneInitializationAttempt.commands != SceneInitializationCommands::SubmissionAttempted))
     {
         return false;
-    }
-
-    if (m_displacementCoverage.enabled)
-    {
-        m_displacementCoverage.failed = true;
-
-        InvalidateRecordingEligibility();
-        return false; // Covered submissions require reserved exact provenance.
     }
 
     InvalidateRecordingEligibility();
@@ -723,1948 +510,6 @@ bool Renderer::ConfirmRecordedMaterialSubmission(
     return true;
 }
 
-bool Renderer::BeginPendingDisplacementCoverage()
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-    return RendererDisplacement::BeginCoverage(m_pendingDisplacementUpdate, m_displacementCoverage, context,
-                                               m_activeRecordingSlot);
-}
-
-bool Renderer::ValidatePendingDisplacementCoverage() const
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-    return RendererDisplacement::ValidateCoverage(m_pendingDisplacementUpdate, m_displacementCoverage, context);
-}
-
-bool Renderer::ValidatePendingDisplacementRetirementCoverage() const
-{
-    if (!ValidatePendingDisplacementCoverage())
-    {
-        return false;
-    }
-
-    const auto& coverage = m_displacementCoverage;
-    const auto& pending = m_pendingDisplacementUpdate;
-    const auto& original = coverage.original;
-
-    if (coverage.submittedCount == 0 ||
-        original.outcome != DisplacementRecordingOutcome::Submitted ||
-        original.generation != pending.recordingGeneration ||
-        original.frameSlot != pending.frameSlot)
-    {
-        return false;
-    }
-
-    if (original.submission.lifetime != pending.submission.lifetime ||
-        original.submission.retentionID != pending.submission.retentionID ||
-        original.submission.fenceValue != pending.submission.fenceValue ||
-        m_commandContext.QuerySubmissionFenceStatus(pending.submission) == SubmissionFenceStatus::Error)
-    {
-        return false;
-    }
-
-    if (!m_rayTracingScene.ValidateRetirementBatch(pending.mesh, pending.retirementBatch))
-    {
-        return false;
-    }
-
-    if (!RendererDisplacement::ValidateHistoricalRetirementCoverage(coverage, kDisplacementLODFrameCount))
-    {
-        return false;
-    }
-
-    switch (coverage.current.outcome)
-    {
-    case DisplacementRecordingOutcome::Active:
-        return ValidateCoveredDisplacementRecording();
-    case DisplacementRecordingOutcome::Recorded:
-        return m_activeRecordingGeneration == 0 && ValidateCoveredDisplacementGeometry();
-    case DisplacementRecordingOutcome::Submitted:
-
-    case DisplacementRecordingOutcome::Discarded:
-
-        return m_activeRecordingGeneration == 0;
-    default:
-        return false;
-    }
-}
-
-bool Renderer::ValidatePendingDisplacementCoverageResolution() const
-{
-    const auto& coverage = m_displacementCoverage;
-    const auto& pending = m_pendingDisplacementUpdate;
-
-    if (ObservePendingDisplacementCompletion() != DisplacementCompletionObservation::Complete ||
-        !ValidatePendingDisplacementRetirementCoverage() ||
-        m_activeRecordingGeneration != 0 ||
-        m_displacementExitScopeGeneration != 0)
-    {
-        return false;
-    }
-
-    if (!ValidateDisplacementHeightmapRegistration() ||
-        coverage.current.outcome != DisplacementRecordingOutcome::Submitted ||
-        !ValidateCoveredDisplacementGeometry())
-    {
-        return false;
-    }
-
-    if (coverage.current.ownsReservation || coverage.current.ownsSubmission)
-    {
-        return false;
-    }
-
-    for (const auto& receipt : coverage.submitted)
-    {
-        if (receipt.ownsReservation)
-        {
-            return false; // A reservation cannot be discharged as a successful submission.
-        }
-    }
-
-    if (!RendererDisplacement::ValidateCoverageResolutionRecords(pending, coverage))
-    {
-        return false;
-    }
-
-    SubmittedDisplacementBinding binding{};
-
-    if (!TryBuildPendingDisplacementBinding(pending.mesh, binding) ||
-
-        pending.mesh->GetVertexBufferUAVDescriptorIndex() == UINT_MAX ||
-
-        pending.mesh->GetIndexBufferUAVDescriptorIndex() == UINT_MAX)
-    {
-        return false;
-    }
-
-    return true;
-}
-
-bool Renderer::BeginPendingDisplacementCoverageResolution()
-{
-    if (!ValidatePendingDisplacementCoverageResolution())
-    {
-
-        return false;
-    }
-
-    auto& coverage = m_displacementCoverage;
-
-    for (const auto& receipt : coverage.submitted)
-    {
-        if (receipt.ownsSubmission)
-        {
-            return false; // Provenance ownership must be explicitly discharged first.
-        }
-    }
-
-    // Single-threaded Renderer ownership: freeze Begin/End/submission eligibility
-    // before any completion/publication mutation. Preserve the original receipt
-    // throughout partial failure; no retry or teardown is authorized by failure.
-    coverage.resolving = true;
-    return true;
-}
-
-bool Renderer::ValidateCoveredDisplacementGeometry() const
-{
-    if (!ValidatePendingDisplacementCoverage())
-    {
-        return false;
-    }
-
-    const auto& pending = m_pendingDisplacementUpdate;
-    const auto& receipt = m_displacementCoverage.current;
-
-    if (m_displacementCoverage.submittedCount != 0)
-    {
-        const auto& original = m_displacementCoverage.original.geometry;
-
-        if (receipt.geometry.blasAddress != original.blasAddress ||
-            receipt.geometry.retirement.sceneLifetime != original.retirement.sceneLifetime ||
-            receipt.geometry.retirement.blas.ownerLifetime != original.retirement.blas.ownerLifetime ||
-
-            receipt.geometry.retirement.blas.batchID != original.retirement.blas.batchID)
-        {
-
-            return false; // Never absorb a second replacement into this coverage window.
-        }
-    }
-
-    if (receipt.geometry.geometryVersion != pending.requestRevision ||
-
-        receipt.geometry.blasAddress != pending.replacementBLASAddress || !pending.replacementBLASAddress)
-    {
-        return false;
-    }
-
-    // Validate only the current, unsubmitted recording against mutable TLAS
-    // state. Frozen submission receipts retain this checked fact historically.
-    return m_rayTracingScene.ValidateRetirementBatch(pending.mesh, pending.retirementBatch) &&
-           m_rayTracingScene.ValidateTLASGeometryEvidence(pending.mesh, receipt.geometry) &&
-
-           receipt.geometry.retirement.sceneLifetime == pending.retirementBatch.sceneLifetime &&
-
-           receipt.geometry.retirement.blas.ownerLifetime == pending.retirementBatch.blas.ownerLifetime &&
-           receipt.geometry.retirement.blas.batchID == pending.retirementBatch.blas.batchID;
-}
-
-bool Renderer::ValidateCoveredDisplacementRecording() const
-{
-    const auto& receipt = m_displacementCoverage.current;
-
-    if (receipt.outcome != DisplacementRecordingOutcome::Active ||
-        receipt.generation == 0 ||
-        receipt.generation != m_activeRecordingGeneration ||
-        receipt.frameSlot != m_activeRecordingSlot)
-    {
-        return false;
-    }
-
-    if (!ValidateFrameDisplacementPreparation(receipt.frameSlot) ||
-        !ValidateCoveredDisplacementGeometry())
-    {
-        return false;
-    }
-
-    const auto& pending = m_pendingDisplacementUpdate;
-
-    if (m_displacementCoverage.submittedCount == 0)
-    {
-        return pending.recordingGeneration == receipt.generation &&
-               pending.recordingStage == DisplacementRecordingStage::MergedTLAS &&
-
-               pending.historyPreparation == DisplacementHistoryPreparation::Performed &&
-               pending.tlasPreparation[receipt.frameSlot] == DisplacementTLASPreparation::Recorded;
-    }
-
-    return pending.status == DisplacementUpdateStatus::Submitted;
-}
-
-ReservedSubmissionResult Renderer::ExecuteCoveredDisplacementRecording(
-    unsigned int frameSlot,
-    SubmissionFenceReservation reservation,
-    SubmissionFenceToken& token)
-{
-    auto& coverage = m_displacementCoverage;
-    auto& receipt = coverage.current;
-
-    const auto& frameRecovery = m_pendingDisplacementUpdate.frameRecovery;
-
-    if(m_commandSubmissionAttempted || receipt.outcome == DisplacementRecordingOutcome::Submitted ||
-        receipt.outcome == DisplacementRecordingOutcome::SubmissionUncertain)
-    {
-        return ReservedSubmissionResult::SubmissionUncertain;
-    }
-
-    if(m_commandRecordingGeneration == 0 || m_commandRecordingGeneration != receipt.generation)
-    {
-        return ReservedSubmissionResult::NotSubmitted;
-    }
-
-    if (coverage.submittedCount == 0 && frameRecovery.state != DisplacementFrameExitState::Empty &&
-        (frameRecovery.state != DisplacementFrameExitState::Ended || frameRecovery.generation != receipt.generation ||
-         frameRecovery.frameSlot != frameSlot || frameRecovery.sceneLifetime != coverage.sceneLifetime))
-    {
-        return frameRecovery.state == DisplacementFrameExitState::Uncertain
-                   ? ReservedSubmissionResult::SubmissionUncertain
-                   : ReservedSubmissionResult::NotSubmitted;
-    }
-
-    if (coverage.enabled && receipt.outcome == DisplacementRecordingOutcome::SubmissionUncertain)
-    {
-        return ReservedSubmissionResult::SubmissionUncertain;
-    }
-
-    if (!ValidateCoveredDisplacementGeometry() || receipt.outcome != DisplacementRecordingOutcome::Recorded ||
-        m_activeRecordingGeneration != 0 || receipt.frameSlot != frameSlot ||
-        coverage.submittedCount == coverage.submitted.size() || !reservation.lifetime || !reservation.reservationID)
-    {
-        return ReservedSubmissionResult::NotSubmitted;
-    }
-
-    if (coverage.submittedCount == 0)
-    {
-        const auto& pending = m_pendingDisplacementUpdate;
-
-        if (pending.status != DisplacementUpdateStatus::Submitting ||
-
-            pending.reservation.lifetime != reservation.lifetime ||
-
-            pending.reservation.reservationID != reservation.reservationID)
-        {
-            return ReservedSubmissionResult::NotSubmitted;
-        }
-    }
-    else if (!receipt.ownsReservation || receipt.reservation.lifetime != reservation.lifetime ||
-             receipt.reservation.reservationID != reservation.reservationID)
-    {
-        return ReservedSubmissionResult::NotSubmitted;
-    }
-
-    receipt.reservation = reservation;
-
-    receipt.outcome = DisplacementRecordingOutcome::SubmissionUncertain;
-
-    auto& recovery = m_pendingDisplacementUpdate.frameRecovery;
-
-    if (coverage.submittedCount == 0 && recovery.state != DisplacementFrameExitState::Empty)
-    {
-        // Arm before the API call. No exit may attempt abort recovery once
-        // Execute could have handed this recording to the GPU.
-
-        recovery.state = DisplacementFrameExitState::Uncertain;
-    }
-
-    SubmissionFenceToken submitted{};
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.contextStart = CpuTiming::Clock::now();
-    }
-
-    if (!m_rayTracingScene.AttemptMembershipSubmission(m_commandRecordingGeneration))
-    {
-        return ReservedSubmissionResult::SubmissionUncertain;
-    }
-
-    m_commandSubmissionAttempted = true;
-    // RR.1A: read before submission, while the recording is still open.
-    const std::uint64_t ngxRecording = ResourceStateTransaction::RecordingFor(m_commandContext.GetCommandList());
-    const auto result = m_commandContext.ExecuteReserved(frameSlot, reservation, submitted);
-
-    if(result == ReservedSubmissionResult::Submitted)
-    {
-        ConfirmNgxRecordingSubmitted(ngxRecording, submitted.fenceValue);
-
-        if (!m_rayTracingScene.ConfirmMembershipSubmission(m_commandRecordingGeneration, m_commandContext))
-        {
-            Log::Error("DXR membership reserved submission association failed; retaining snapshot ownership.");
-            return ReservedSubmissionResult::SubmissionUncertain;
-        }
-
-        m_textureThumbnails.Submitted(m_commandRecordingGeneration, submitted.fenceValue);
-
-        if(!m_materialPreviewRenderer.ConfirmSubmission(m_commandRecordingGeneration, submitted.fenceValue))
-        {
-            m_textureThumbnails.Uncertain(m_commandRecordingGeneration);
-            m_materialPreviewRenderer.MarkSubmissionUncertain(m_commandRecordingGeneration);
-            Log::Error("Preview submission association failed; retaining quarantine and submission provenance.");
-        }
-        else
-        {
-            m_commandRecordingGeneration = 0;
-            m_commandSubmissionAttempted = false;
-        }
-    }
-    else if(result == ReservedSubmissionResult::NotSubmitted)
-    {
-        m_rayTracingScene.MembershipNotSubmitted(m_commandRecordingGeneration);
-        m_commandSubmissionAttempted = false;
-    }
-    else
-    {
-        m_textureThumbnails.Uncertain(m_commandRecordingGeneration);
-        m_materialPreviewRenderer.MarkSubmissionUncertain(m_commandRecordingGeneration);
-    }
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.contextEnd = CpuTiming::Clock::now();
-    }
-
-    if (coverage.submittedCount == 0 && result == ReservedSubmissionResult::Submitted)
-    {
-        m_displacementWallClock.submissionReturned = CpuTiming::Clock::now();
-    }
-
-    if (result == ReservedSubmissionResult::NotSubmitted)
-    {
-        if (coverage.submittedCount == 0 && recovery.state != DisplacementFrameExitState::Empty)
-        {
-            recovery.state = DisplacementFrameExitState::Ended;
-        }
-
-        if (!receipt.ownsReservation)
-        {
-            receipt.reservation = {};
-        }
-
-        receipt.outcome = DisplacementRecordingOutcome::Recorded;
-        return result;
-    }
-
-    // Preserve provenance even if a post-submit check fails. Never cancel or
-    // reset ownership after a possible submission. The caller still owns it.
-    receipt.submission = submitted;
-
-    if (coverage.submittedCount != 0 && submitted.fenceValue != 0)
-    {
-        // Preserve returned ownership even if validation below fails. An
-        // uncertain receipt is never eligible for cancellation or cleanup.
-        receipt.ownsSubmission = true;
-    }
-
-    token = submitted;
-
-    const bool exactSubmission = result == ReservedSubmissionResult::Submitted &&
-
-                                 submitted.lifetime == reservation.lifetime &&
-                                 submitted.retentionID == reservation.reservationID &&
-
-                                 m_commandContext.GetFrameFenceValue(frameSlot) == submitted.fenceValue &&
-
-                                 m_commandContext.QuerySubmissionFenceStatus(submitted) != SubmissionFenceStatus::Error;
-
-    bool ordered = true;
-
-    if (coverage.submittedCount != 0)
-    {
-        const auto previous = coverage.submitted[coverage.submittedCount - 1].submission;
-        ordered = submitted.lifetime == previous.lifetime && submitted.fenceValue > previous.fenceValue;
-    }
-
-    if (!exactSubmission || !ordered)
-    {
-        coverage.failed = true;
-        return ReservedSubmissionResult::SubmissionUncertain;
-    }
-
-    receipt.outcome = DisplacementRecordingOutcome::Submitted;
-    receipt.ownsReservation = false; // ExecuteReserved consumed the reservation.
-    coverage.submitted[coverage.submittedCount] = receipt;
-
-    if (coverage.submittedCount == 0)
-    {
-        coverage.original = receipt;
-    }
-
-    ++coverage.submittedCount;
-
-    receipt.ownsSubmission = false; // Sole later-token owner is the history entry.
-    return ReservedSubmissionResult::Submitted;
-}
-
-bool Renderer::ReserveLaterDisplacementSubmission()
-{
-    auto& coverage = m_displacementCoverage;
-    auto& receipt = coverage.current;
-
-    if (coverage.admissionClosed ||
-        !ValidatePendingDisplacementCoverage() ||
-        coverage.submittedCount == 0 ||
-        m_pendingDisplacementUpdate.status != DisplacementUpdateStatus::Submitted)
-    {
-        return false;
-    }
-
-    if (receipt.outcome != DisplacementRecordingOutcome::Active ||
-        receipt.generation != m_activeRecordingGeneration ||
-        receipt.frameSlot != m_activeRecordingSlot ||
-        receipt.ownsReservation)
-    {
-        return false;
-    }
-
-    if (receipt.ownsSubmission ||
-        m_displacementExitScopeGeneration == 0 ||
-        m_displacementExitScopeGeneration != receipt.generation ||
-        receipt.reservation.lifetime != 0)
-    {
-        return false;
-    }
-
-    if (receipt.reservation.reservationID != 0)
-    {
-        return false;
-    }
-
-    if (coverage.submittedCount == coverage.submitted.size())
-    {
-        coverage.failed = true; // Never evict historical evidence to make room.
-
-        return false;
-    }
-
-    const auto reservation = m_commandContext.ReserveSubmissionFence();
-
-    if (!reservation.lifetime || !reservation.reservationID)
-    {
-        coverage.failed = true;
-        return false;
-    }
-
-    receipt.reservation = reservation;
-    receipt.ownsReservation = true;
-    return true;
-}
-
-bool Renderer::CleanupLaterDisplacementSubmissions()
-{
-    auto& coverage = m_displacementCoverage;
-
-    // Preflight the entire closed frontier before releasing any provenance.
-    // This includes original completion, exact old-batch ownership, current
-    // replacement TLAS references, and target geometry/count validation.
-
-    if (!ValidatePendingDisplacementCoverageResolution())
-    {
-        coverage.failed = true;
-        return false;
-    }
-
-    for (size_t index = 1; index < coverage.submittedCount; ++index)
-    {
-        const auto& receipt = coverage.submitted[index];
-
-        if (receipt.ownsSubmission &&
-            m_commandContext.QuerySubmissionFenceStatus(receipt.submission) == SubmissionFenceStatus::Error)
-        {
-            coverage.failed = true;
-            return false;
-        }
-    }
-
-    // Pending is permitted: these exact successful submissions were validated
-    // against replacement-only geometry before submission. The completed
-    // original fence covers earlier old-BLAS users. Retention owns provenance,
-    // not resources; slot fences still protect allocator and upload reuse.
-
-    for (size_t index = 1; index < coverage.submittedCount; ++index)
-    {
-        auto& receipt = coverage.submitted[index];
-
-        if (!receipt.ownsSubmission)
-        {
-
-            continue; // Immutable receipt survives release; never query it again.
-        }
-
-        if (!m_commandContext.ReleaseSubmissionFence(receipt.submission))
-        {
-            coverage.failed = true;
-            return false;
-        }
-
-        receipt.ownsSubmission = false;
-    }
-
-    return true;
-}
-
-bool Renderer::ResolveLaterDisplacementFrameExit()
-{
-    auto& coverage = m_displacementCoverage;
-
-    auto& receipt = coverage.current;
-    const auto fail = [&]()
-    {
-        coverage.failed = true;
-        m_geometryUpdateFailed = true;
-        InvalidateRecordingEligibility();
-        return false;
-    };
-
-    if (!coverage.enabled || coverage.submittedCount == 0 ||
-
-        m_pendingDisplacementUpdate.status != DisplacementUpdateStatus::Submitted ||
-
-        !ValidatePendingDisplacementIdentity() || !ValidateDisplacementHeightmapRegistration() ||
-        coverage.sceneLifetime != m_pendingDisplacementUpdate.sceneResourceLifetime ||
-
-        coverage.mesh != m_pendingDisplacementUpdate.mesh ||
-
-        coverage.requestRevision != m_pendingDisplacementUpdate.requestRevision ||
-        m_displacementExitScopeGeneration == 0 || receipt.generation != m_displacementExitScopeGeneration ||
-
-        receipt.frameSlot >= kDisplacementLODFrameCount ||
-        (m_activeRecordingGeneration != 0 &&
-         (m_activeRecordingGeneration != receipt.generation || m_activeRecordingSlot != receipt.frameSlot)))
-    {
-        return fail(); // Never abort a stale or different command recording.
-    }
-
-    // No mutable current-TLAS query is needed for an immutable submitted
-    // receipt. Token ownership already transferred to its history entry.
-
-    if (receipt.outcome == DisplacementRecordingOutcome::Submitted)
-    {
-        if (coverage.submittedCount < 2)
-        {
-            return fail();
-        }
-
-        const auto& submitted = coverage.submitted[coverage.submittedCount - 1];
-
-        if (receipt.generation != submitted.generation || receipt.frameSlot != submitted.frameSlot ||
-            receipt.submission.lifetime != submitted.submission.lifetime ||
-            receipt.submission.retentionID != submitted.submission.retentionID ||
-            receipt.submission.fenceValue != submitted.submission.fenceValue || receipt.ownsReservation ||
-            receipt.ownsSubmission)
-        {
-            return fail();
-        }
-
-        return true;
-    }
-
-    if (receipt.outcome != DisplacementRecordingOutcome::Active &&
-
-        receipt.outcome != DisplacementRecordingOutcome::Recorded &&
-
-        receipt.outcome != DisplacementRecordingOutcome::Discarded)
-    {
-        return fail(); // Possible submission: retain every identity and owner.
-    }
-
-    if (receipt.ownsSubmission ||
-        (receipt.outcome != DisplacementRecordingOutcome::Discarded && !AbortTrackedRecording()))
-    {
-        return fail(); // End/eligibility invalidation alone never proves discard.
-    }
-
-    if (receipt.ownsReservation)
-    {
-        if (!m_commandContext.CancelSubmissionFenceReservation(receipt.reservation))
-        {
-            return fail();
-        }
-
-        receipt.ownsReservation = false;
-    }
-
-    // Preserve the discarded receipt and all original ownership. Ordinary
-    // frame CPU history/TLAS mutations have no rollback contract here.
-    coverage.failed = true;
-
-    m_geometryUpdateFailed = true;
-
-    return true;
-}
-
-bool Renderer::ValidatePendingDisplacementRecording(unsigned int frameSlot) const
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-    return RendererDisplacement::ValidateRecording(m_pendingDisplacementUpdate, context, m_activeRecordingSlot,
-                                                   frameSlot);
-}
-
-bool Renderer::AdvancePendingDisplacementRecording(
-    unsigned int frameSlot,
-    DisplacementRecordingStage stage,
-    bool recordingSucceeded)
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-
-    if (!RendererDisplacement::AdvanceRecording(m_pendingDisplacementUpdate, m_frameDisplacementPreparation, context,
-                                                m_activeRecordingSlot, frameSlot, stage, recordingSucceeded,
-                                                m_rayTracingScene))
-    {
-        InvalidateRecordingEligibility();
-        return false;
-    }
-
-    return true;
-}
-
-bool Renderer::HasUnresolvedDisplacementUpdate() const
-{
-    return m_heightmapRegistration.useUnresolved ||
-           RendererDisplacement::HasUnresolvedState(m_pendingDisplacementUpdate, m_displacementCoverage);
-}
-
-bool Renderer::ValidatePendingDisplacementReservation() const
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-
-    return RendererDisplacement::ValidateReservation(m_pendingDisplacementUpdate, context);
-}
-
-bool Renderer::ReservePendingDisplacementSubmission()
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    const bool prepared = pending.status == DisplacementUpdateStatus::Prepared && m_activeRecordingGeneration == 0 &&
-                          pending.recordingGeneration == 0 && pending.frameSlot == UINT_MAX &&
-
-                          pending.requestRevision != 0 && !m_geometryUpdateFailed &&
-                          ValidatePendingDisplacementIdentity();
-
-    if ((!prepared && !ValidatePendingDisplacementRecording(pending.frameSlot)) ||
-        pending.reservationOwnership != DisplacementReservationOwnership::None || pending.reservation.lifetime != 0 ||
-        pending.reservation.reservationID != 0)
-    {
-        return false;
-    }
-
-    const auto reservation = m_commandContext.ReserveSubmissionFence();
-
-    if (reservation.lifetime == 0 || reservation.reservationID == 0)
-    {
-        return false;
-    }
-
-    pending.reservation = reservation;
-    pending.reservationOwnership = DisplacementReservationOwnership::Reserved;
-    return true;
-}
-
-bool Renderer::CancelPendingDisplacementReservation()
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (!ValidatePendingDisplacementReservation())
-    {
-        return false;
-    }
-
-    // CommandContext proves this exact reservation has not attempted submission.
-
-    if (!m_commandContext.CancelSubmissionFenceReservation(pending.reservation))
-    {
-        pending.reservationOwnership = DisplacementReservationOwnership::Uncertain;
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-        InvalidateRecordingEligibility();
-        return false;
-    }
-
-    pending.reservation = {};
-    pending.reservationOwnership = DisplacementReservationOwnership::None;
-    // Cancellation resolves only token capacity, never geometry/AS/patch state.
-
-    return true;
-}
-
-bool Renderer::ArmPendingDisplacementSubmission()
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (!ValidatePendingDisplacementReservation() ||
-        m_activeRecordingGeneration != 0 ||
-        pending.recordingGeneration == 0 ||
-        pending.recordingStage != DisplacementRecordingStage::MergedTLAS)
-    {
-        return false;
-    }
-
-    if (pending.historyPreparation != DisplacementHistoryPreparation::Performed ||
-        pending.tlasPreparation[pending.frameSlot] != DisplacementTLASPreparation::Recorded)
-    {
-        return false;
-    }
-
-    pending.reservationOwnership = DisplacementReservationOwnership::Attempting;
-    pending.status = DisplacementUpdateStatus::Submitting;
-    return true;
-}
-
-bool Renderer::ResolvePendingDisplacementSubmission(
-    ReservedSubmissionResult result,
-    SubmissionFenceToken token)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (pending.status != DisplacementUpdateStatus::Submitting ||
-        pending.reservationOwnership != DisplacementReservationOwnership::Attempting)
-    {
-        return false;
-    }
-
-    InvalidateRecordingEligibility();
-
-    const bool emptyToken = token.fenceValue == 0 && token.lifetime == 0 && token.retentionID == 0;
-
-    if (result == ReservedSubmissionResult::NotSubmitted && emptyToken)
-    {
-        pending.status = DisplacementUpdateStatus::Recording;
-        pending.reservationOwnership = DisplacementReservationOwnership::Reserved;
-        return true; // Still unresolved; cancellation must succeed explicitly.
-    }
-
-    pending.submission = token; // Preserve even erroneous returned ownership.
-    const auto& recovery = pending.frameRecovery;
-
-    const auto& original = m_displacementCoverage.original;
-    const bool coveredFrameSubmission =
-        recovery.state == DisplacementFrameExitState::Empty ||
-        (recovery.state == DisplacementFrameExitState::Uncertain && recovery.generation == original.generation &&
-
-         recovery.frameSlot == original.frameSlot && recovery.sceneLifetime == pending.sceneResourceLifetime &&
-         original.outcome == DisplacementRecordingOutcome::Submitted &&
-         original.submission.lifetime == token.lifetime && original.submission.retentionID == token.retentionID &&
-
-         original.submission.fenceValue == token.fenceValue);
-
-    if (result == ReservedSubmissionResult::Submitted && token.lifetime == pending.reservation.lifetime &&
-        token.retentionID == pending.reservation.reservationID && m_geometryUpdateFailed && coveredFrameSubmission &&
-        ValidatePendingDisplacementIdentity() &&
-        m_commandContext.QuerySubmissionFenceStatus(token) != SubmissionFenceStatus::Error &&
-
-        AssociatePendingDisplacementTLASSubmission(pending.frameSlot, pending.recordingGeneration, result, token))
-    {
-        pending.reservation = {};
-        pending.reservationOwnership = DisplacementReservationOwnership::None;
-        pending.status = DisplacementUpdateStatus::Submitted;
-
-        if constexpr (kEnableFrameHitchDiagnostics)
-        {
-            m_frameHitchDiagnostics.current.submitted = true;
-        }
-
-        {
-            FrameHitchProbe loggingProbe(
-                *this,
-                FrameHitchRegion::SubmittedPhaseLogging,
-                !kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-            if constexpr (!kSuppressDisplacementLifecycleLoggingForDiagnostics)
-            {
-                Log::Info("Async displacement submitted revision " + std::to_string(pending.requestRevision) +
-                          ", fence " + std::to_string(token.fenceValue) + ".");
-            }
-        }
-
-        if (pending.frameRecovery.state == DisplacementFrameExitState::Uncertain)
-        {
-            // Ownership transfers only after exact token and TLAS association.
-            pending.frameRecovery.state = DisplacementFrameExitState::Submitted;
-        }
-
-        return true;
-    }
-
-    pending.reservationOwnership = DisplacementReservationOwnership::Uncertain;
-    pending.status = DisplacementUpdateStatus::FailedUncertain;
-    m_geometryUpdateFailed = true;
-    return false;
-}
-
-bool Renderer::CapturePendingDisplacementTLASUse(
-    unsigned int frameSlot,
-    bool rebuilt,
-    bool recordingSucceeded,
-    std::uint64_t previousTLASRecording)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (m_displacementCoverage.enabled)
-    {
-        const auto& receipt = m_displacementCoverage.current;
-
-        if (!ValidatePendingDisplacementCoverage() ||
-            receipt.outcome != DisplacementRecordingOutcome::Active ||
-            receipt.generation != m_activeRecordingGeneration ||
-            receipt.frameSlot != frameSlot)
-        {
-            return false;
-        }
-
-        if (receipt.geometry.tlasRecording != 0)
-        {
-            return false;
-        }
-    }
-
-    const bool isDisplacementFrame = pending.status == DisplacementUpdateStatus::Recording;
-
-    if (!m_geometryUpdateFailed || !ValidatePendingDisplacementIdentity() ||
-        !ValidateFrameDisplacementPreparation(frameSlot))
-    {
-        return false;
-    }
-
-    if (isDisplacementFrame)
-    {
-        if (!ValidatePendingDisplacementRecording(frameSlot))
-        {
-            return false;
-        }
-    }
-    else
-    {
-        const auto completion = ObservePendingDisplacementCompletion();
-
-        if (completion != DisplacementCompletionObservation::Pending &&
-            completion != DisplacementCompletionObservation::Complete)
-        {
-            return false;
-        }
-    }
-
-    auto& use = pending.tlasUses[frameSlot];
-
-    if (use.consumerGeneration == m_activeRecordingGeneration)
-    {
-        return false; // No second upload/build evidence for this consumer recording.
-    }
-
-    TLASGeometryRecordingEvidence evidence{};
-
-    if (rebuilt)
-    {
-        if (!recordingSucceeded || previousTLASRecording == m_rayTracingScene.GetTLASRecordingIdentity() ||
-            (isDisplacementFrame && pending.recordingStage != DisplacementRecordingStage::BLAS))
-        {
-            return false;
-        }
-
-        const auto batch =
-
-            isDisplacementFrame ? m_rayTracingScene.GetExclusiveRetirementBatch(pending.mesh) : pending.retirementBatch;
-
-        if (!m_rayTracingScene.TryGetTLASGeometryEvidence(pending.mesh, batch, pending.requestRevision,
-                                                          m_activeRecordingGeneration, frameSlot, evidence))
-        {
-            return false;
-        }
-    }
-    else
-    {
-        if (isDisplacementFrame)
-        {
-            return false; // The displacement-containing frame must build merged TLAS.
-        }
-
-        if (m_displacementCoverage.enabled && m_displacementCoverage.submittedCount != 0)
-        {
-            // Revalidate the current shared TLAS for this new consumer. The
-            // prior receipt itself remains immutable historical evidence.
-
-            const auto& source = m_displacementCoverage.submitted[m_displacementCoverage.submittedCount - 1];
-
-            if (m_rayTracingScene.ValidateTLASGeometryEvidence(pending.mesh, source.geometry))
-            {
-                evidence = source.geometry;
-            }
-        }
-        else
-        {
-            for (const auto& source : pending.tlasUses)
-            {
-
-                if (source.evidence.geometryVersion == pending.requestRevision &&
-
-                    m_commandContext.QuerySubmissionFenceStatus(source.submission) != SubmissionFenceStatus::Error &&
-                    m_rayTracingScene.ValidateTLASGeometryEvidence(pending.mesh, source.evidence))
-                {
-                    evidence = source.evidence;
-                    break;
-                }
-            }
-        }
-
-        if (evidence.tlasRecording == 0)
-        {
-            return false;
-        }
-    }
-
-    if (!isDisplacementFrame && evidence.blasAddress != pending.replacementBLASAddress)
-    {
-        return false;
-    }
-
-    if (isDisplacementFrame)
-    {
-        pending.retirementBatch = evidence.retirement;
-        pending.replacementBLASAddress = evidence.blasAddress;
-    }
-
-    use = {evidence, m_activeRecordingGeneration, {}};
-
-    if (m_displacementCoverage.enabled)
-    {
-        m_displacementCoverage.current.geometry = evidence;
-    }
-
-    if (!isDisplacementFrame && rebuilt)
-    {
-        pending.tlasPreparation[frameSlot] = DisplacementTLASPreparation::Recorded;
-    }
-
-    // No-build use leaves this slot's upload preparation pending: consuming the
-    // shared TLAS does not mean this slot's instance upload was rewritten.
-    return true;
-}
-
-bool Renderer::AssociatePendingDisplacementTLASSubmission(
-    unsigned int frameSlot,
-    std::uint64_t generation,
-    ReservedSubmissionResult result,
-    SubmissionFenceToken token)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    const auto fail = [&]()
-    {
-        m_geometryUpdateFailed = true;
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-
-        return false;
-    };
-
-    if (frameSlot >= kDisplacementLODFrameCount || !generation || m_activeRecordingGeneration != 0 ||
-
-        !ValidatePendingDisplacementIdentity() || !m_geometryUpdateFailed ||
-
-        (pending.status != DisplacementUpdateStatus::Submitting &&
-
-         pending.status != DisplacementUpdateStatus::Submitted))
-    {
-        return fail();
-    }
-
-    auto& use = pending.tlasUses[frameSlot];
-
-    const bool alreadyAssociated =
-
-        use.submission.fenceValue != 0 || use.submission.lifetime != 0 || use.submission.retentionID != 0;
-
-    const bool matchesGeometry = use.evidence.geometryVersion == pending.requestRevision &&
-
-                                 use.evidence.blasAddress == pending.replacementBLASAddress;
-
-    if (result != ReservedSubmissionResult::Submitted || use.consumerGeneration != generation || alreadyAssociated ||
-        !matchesGeometry || !m_rayTracingScene.ValidateTLASGeometryEvidence(pending.mesh, use.evidence) ||
-        m_commandContext.GetFrameFenceValue(frameSlot) != token.fenceValue ||
-        m_commandContext.QuerySubmissionFenceStatus(token) == SubmissionFenceStatus::Error)
-    {
-        return fail();
-    }
-
-    // Later frames must belong to this queue lifetime and follow the original
-    // displacement submission. The first submission has no predecessor token.
-
-    if (pending.status == DisplacementUpdateStatus::Submitted &&
-        (token.lifetime != pending.submission.lifetime || token.fenceValue <= pending.submission.fenceValue))
-    {
-        return fail();
-    }
-
-    use.submission = token;
-    return true;
-}
-
-bool Renderer::ValidatePendingDisplacementIdentity() const
-{
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime};
-
-    return RendererDisplacement::ValidateIdentity(m_pendingDisplacementUpdate, context);
-}
-
-bool Renderer::PreparePendingDisplacementForFrame(unsigned int frameSlot)
-{
-    PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    // One record owns the exclusive update: replacement/release/Render entry
-    // points remain guarded until it is resolved. Never prepare a submitted or
-    // uncertain record, or invalidate history for a different slot/lifetime.
-
-    if (pending.status != DisplacementUpdateStatus::Recording ||
-        frameSlot >= kDisplacementLODFrameCount ||
-        pending.frameSlot != frameSlot ||
-        pending.submission.fenceValue != 0)
-    {
-        return false;
-    }
-
-    if (pending.submission.lifetime != 0 ||
-        pending.submission.retentionID != 0 ||
-        pending.requestRevision == 0 ||
-        !m_geometryUpdateFailed)
-    {
-        return false;
-    }
-
-    if (!HasUnresolvedDisplacementUpdate() ||
-        !ValidatePendingDisplacementIdentity() ||
-        !ValidatePendingDisplacementRecording(frameSlot) ||
-        !ValidateFrameDisplacementPreparation(frameSlot))
-    {
-        return false;
-    }
-
-    if (pending.historyPreparation == DisplacementHistoryPreparation::NotRequested)
-    {
-        pending.historyPreparation = DisplacementHistoryPreparation::Requested;
-    }
-
-    if (pending.historyPreparation == DisplacementHistoryPreparation::Requested)
-    {
-        InvalidateSceneLighting(SceneLightingInvalidation::Displacement);
-        ResetSceneHistory();
-        pending.historyPreparation = DisplacementHistoryPreparation::Performed;
-    }
-
-    for (unsigned int slot = 0; slot < kDisplacementLODFrameCount; ++slot)
-    {
-        if (pending.tlasPreparation[slot] == DisplacementTLASPreparation::NotRequested)
-        {
-            pending.tlasPreparation[slot] = DisplacementTLASPreparation::Requested;
-            m_pendingGeometryTLASRefresh[slot] = true;
-        }
-
-        // Repeated preparation must not re-arm consumed requests or downgrade
-        // a Recorded milestone. No TLAS upload/build occurs in this helper.
-    }
-
-    return true;
-}
-
-bool Renderer::PrepareFrameDisplacementRequest(
-    const Scene& scene,
-    Mesh& mesh,
-    std::uint64_t requestRevision,
-    const DisplacementMeshSettings& settings)
-{
-    if (!kEnableFrameDisplacementRequestPreparation ||
-        HasUnresolvedDisplacementUpdate() ||
-        m_geometryUpdateFailed ||
-        m_completedDisplacementUpdate.requestRevision != 0)
-    {
-        return false;
-    }
-
-    if (m_activeRecordingGeneration != 0 ||
-        !requestRevision ||
-        !m_sceneResourceLifetime ||
-        m_sceneResourceIdentity != scene.GetIdentity())
-    {
-        return false;
-    }
-
-    if (settings.patchLODs.empty())
-    {
-        return false;
-    }
-
-    if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.scene != scene.GetIdentity() ||
-
-        m_heightmapRegistration.mesh != &mesh)
-    {
-        return false;
-    }
-
-    if (!RenderSlotView(scene).Presents(&mesh))
-    {
-        return false;
-    }
-
-    // Allocate/build the owned CPU snapshot before reserving scarce token capacity.
-    std::vector<std::uint32_t> patchLODs(
-        settings.patchLODs.begin(),
-        settings.patchLODs.end());
-    DisplacementMeshSettings ownedSettings = settings;
-
-    ownedSettings.patchLODs = patchLODs;
-    DisplacementGPUIndexLayout layout{};
-
-    RayTracingGeometryCounts counts{};
-
-    if (!BuildDisplacementRequestLayout(mesh, ownedSettings, layout, counts) ||
-
-        !m_displacementGPUPatchBuffer.HasReadyPersistentCapacity(layout.patches.size()))
-    {
-        return false; // Growth belongs to a separate confirmed-idle preparation stage.
-    }
-
-    auto& pending = m_pendingDisplacementUpdate;
-    pending.scene = &scene;
-    pending.sceneIdentity = scene.GetIdentity();
-    pending.sceneResourceLifetime = m_sceneResourceLifetime;
-    pending.sceneRevision = scene.GetStructureRevision();
-
-    pending.requestRevision = requestRevision;
-    pending.mesh = &mesh;
-    pending.targetCounts = counts;
-
-    pending.patchLODs = std::move(patchLODs);
-
-    pending.settings = settings;
-    pending.settings.patchLODs = {}; // Never store a view into caller/local memory.
-    pending.layout = std::move(layout);
-
-    pending.preparedPatchResource = m_displacementGPUPatchBuffer.GetResource();
-    pending.preparedPatchDescriptor = m_displacementGPUPatchBuffer.GetDescriptorIndex();
-    pending.status = DisplacementUpdateStatus::Prepared;
-
-    // Reservation is the final fallible acquisition. Failure cannot have submitted
-    // anything or changed patch tracking, so there is no reservation to cancel.
-
-    if (!ReservePendingDisplacementSubmission())
-    {
-        pending.status = DisplacementUpdateStatus::Discarded;
-
-        if (!pending.ResetResolved())
-        {
-            m_geometryUpdateFailed = true;
-        }
-
-        return false;
-    }
-
-    return true;
-}
-
-bool Renderer::CancelPreparedDisplacementRequest()
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (pending.status != DisplacementUpdateStatus::Prepared || m_displacementCoverage.enabled ||
-        !ValidatePendingDisplacementReservation())
-    {
-        return false;
-    }
-
-    if (!CancelPendingDisplacementReservation())
-    {
-        m_geometryUpdateFailed = true;
-        return false;
-    }
-
-    pending.status = DisplacementUpdateStatus::Discarded;
-
-    if (!pending.ResetResolved())
-    {
-        m_geometryUpdateFailed = true;
-        return false;
-    }
-
-    return true;
-}
-
-bool Renderer::ActivatePreparedDisplacementRequest(unsigned int frameSlot)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (!kEnableFrameDisplacementRequestPreparation ||
-        pending.status != DisplacementUpdateStatus::Prepared ||
-        !ValidatePendingDisplacementIdentity() ||
-        !ValidateDisplacementHeightmapRegistration())
-    {
-        return false;
-    }
-
-    if (m_geometryUpdateFailed ||
-        m_displacementCoverage.enabled ||
-        m_activeRecordingGeneration == 0 ||
-        m_activeRecordingSlot != frameSlot)
-    {
-        return false;
-    }
-
-    if (frameSlot >= kDisplacementLODFrameCount ||
-        !m_frameDisplacementPreparation.slotAcquired ||
-        m_frameDisplacementPreparation.uploadResetCount != 0 ||
-        pending.reservationOwnership != DisplacementReservationOwnership::Reserved)
-    {
-        return false;
-    }
-
-    if (!pending.reservation.lifetime ||
-        !pending.reservation.reservationID ||
-        pending.preparedPatchResource != m_displacementGPUPatchBuffer.GetResource() ||
-        pending.preparedPatchDescriptor != m_displacementGPUPatchBuffer.GetDescriptorIndex())
-    {
-        return false;
-    }
-
-    if (!m_displacementGPUPatchBuffer.HasReadyPersistentCapacity(pending.layout.patches.size()))
-    {
-        return false;
-    }
-
-    const RendererDisplacement::ValidationContext context{m_sceneResourceScene, m_sceneResourceIdentity, m_sceneResourceLifetime,
-                                                          m_activeRecordingGeneration, kDisplacementLODFrameCount,
-                                                          m_geometryUpdateFailed};
-    return RendererDisplacement::ActivateRecording(pending, m_displacementCoverage, context, m_activeRecordingSlot,
-                                                   frameSlot, m_geometryUpdateFailed);
-}
-
-Renderer::DisplacementFrameExitScope::DisplacementFrameExitScope(Renderer& owner) : renderer(owner)
-{
-    const auto& coverage = renderer.m_displacementCoverage;
-    const bool laterFrame = renderer.ValidatePendingDisplacementCoverage() && coverage.submittedCount != 0 &&
-                            renderer.m_pendingDisplacementUpdate.status == DisplacementUpdateStatus::Submitted &&
-                            coverage.current.outcome == DisplacementRecordingOutcome::Active &&
-                            coverage.current.generation == renderer.m_activeRecordingGeneration &&
-                            coverage.current.frameSlot == renderer.m_activeRecordingSlot &&
-                            renderer.m_activeRecordingGeneration != 0 &&
-                            renderer.ValidateDisplacementHeightmapRegistration();
-
-    if (kEnableDisplacementFrameExitResolution && renderer.m_displacementExitScopeGeneration == 0 &&
-        (renderer.ValidatePendingDisplacementRecording(renderer.m_activeRecordingSlot) || laterFrame))
-    {
-        renderer.m_displacementExitScopeGeneration = renderer.m_activeRecordingGeneration;
-        armed = true;
-    }
-}
-
-Renderer::DisplacementFrameExitScope::~DisplacementFrameExitScope()
-{
-    // Not instantiated by active Render. The future scope covers every return,
-    // rather than relying on each individual allocation/pass failure branch.
-
-    if (!armed)
-    {
-        return;
-    }
-
-    if (!renderer.ResolveDisplacementFrameExit())
-    {
-        Log::Error("Displacement frame exit remains unresolved; rendering and teardown remain blocked.");
-    }
-
-    renderer.m_displacementExitScopeGeneration = 0;
-}
-
-bool Renderer::CaptureDisplacementFrameRecovery(unsigned int frameSlot)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (!kEnableDisplacementFrameExitResolution ||
-        m_displacementExitScopeGeneration == 0 ||
-        m_displacementExitScopeGeneration != m_activeRecordingGeneration ||
-        pending.frameRecovery.state != DisplacementFrameExitState::Empty)
-    {
-        return false;
-    }
-
-    if (!ValidatePendingDisplacementRecording(frameSlot) ||
-        !ValidatePendingDisplacementReservation() ||
-        !ValidatePendingDisplacementCoverage() ||
-        !ValidateFrameDisplacementPreparation(frameSlot))
-    {
-        return false;
-    }
-
-    if (!ValidateDisplacementHeightmapRegistration() ||
-        m_heightmapRegistration.mesh != pending.mesh ||
-        m_heightmapRegistration.sceneLifetime != pending.sceneResourceLifetime)
-    {
-        return false;
-    }
-
-    DisplacementFrameRecovery recovery{};
-    recovery.generation = m_activeRecordingGeneration;
-    recovery.sceneLifetime = pending.sceneResourceLifetime;
-    recovery.frameSlot = frameSlot;
-
-    recovery.mesh = pending.mesh;
-
-    recovery.heightmap = m_heightmapRegistration.texture;
-    recovery.patchResource = m_displacementGPUPatchBuffer.GetResource();
-    recovery.vertexState = pending.mesh->GetVertexBufferState();
-
-    recovery.indexState = pending.mesh->GetIndexBufferState();
-
-    recovery.heightmapStates = recovery.heightmap->GetSubresourceStates();
-
-    recovery.patchState = m_displacementGPUPatchBuffer.GetStateSnapshot();
-    recovery.state = DisplacementFrameExitState::Recording;
-
-    pending.frameRecovery = std::move(recovery);
-    return true;
-}
-
-bool Renderer::ResolveDisplacementFrameExit()
-{
-    // Later frames own their coverage recording, not the original update's
-    // snapshots. In particular, never restore already-submitted patch states.
-
-    if (m_displacementCoverage.enabled && m_displacementCoverage.submittedCount != 0 &&
-        m_displacementCoverage.current.generation != m_pendingDisplacementUpdate.recordingGeneration)
-    {
-        return ResolveLaterDisplacementFrameExit();
-    }
-
-    auto& pending = m_pendingDisplacementUpdate;
-    auto& recovery = pending.frameRecovery;
-
-    if (recovery.state == DisplacementFrameExitState::Empty && m_displacementCoverage.enabled)
-    {
-        // Diagnostic allocation can fail before snapshots/compute exist.
-        // Resolve that original whole-frame recording too, without inventing
-        // snapshots or treating eligibility invalidation as discard.
-        const auto& receipt = m_displacementCoverage.current;
-        const bool matching =
-            ValidatePendingDisplacementIdentity() && pending.status == DisplacementUpdateStatus::Recording &&
-            receipt.generation == pending.recordingGeneration &&
-            receipt.generation == m_displacementExitScopeGeneration && receipt.frameSlot == pending.frameSlot;
-        const bool discarded = matching && AbortTrackedRecording();
-        const bool canceled = discarded && CancelPendingDisplacementReservation();
-        m_displacementCoverage.failed = true;
-        m_geometryUpdateFailed = true;
-
-        if (!canceled)
-        {
-            pending.status = DisplacementUpdateStatus::FailedUncertain;
-        }
-
-        return canceled;
-    }
-
-    if (recovery.state == DisplacementFrameExitState::Empty ||
-        recovery.state == DisplacementFrameExitState::Discarded ||
-
-        recovery.state == DisplacementFrameExitState::Submitted)
-    {
-        return true; // Submitted ownership belongs to completion, never abort.
-    }
-
-    m_geometryUpdateFailed = true;
-    const auto& receipt = m_displacementCoverage.current;
-    const bool unsubmitted =
-
-        recovery.state == DisplacementFrameExitState::Recording || recovery.state == DisplacementFrameExitState::Ended;
-    const bool matchingRecording =
-        recovery.generation != 0 && recovery.generation == pending.recordingGeneration &&
-        recovery.generation == receipt.generation && recovery.frameSlot == pending.frameSlot &&
-        recovery.frameSlot == receipt.frameSlot &&
-        (m_activeRecordingGeneration == 0 ||
-         (m_activeRecordingGeneration == recovery.generation && m_activeRecordingSlot == recovery.frameSlot));
-    const bool validIdentity = ValidatePendingDisplacementIdentity() && ValidateDisplacementHeightmapRegistration() &&
-                               recovery.sceneLifetime == pending.sceneResourceLifetime &&
-                               recovery.mesh == pending.mesh && recovery.heightmap == m_heightmapRegistration.texture &&
-                               recovery.patchResource == m_displacementGPUPatchBuffer.GetResource();
-
-    if (!unsubmitted || !matchingRecording || !validIdentity ||
-        pending.reservationOwnership != DisplacementReservationOwnership::Reserved ||
-
-        (receipt.outcome != DisplacementRecordingOutcome::Active &&
-
-         receipt.outcome != DisplacementRecordingOutcome::Recorded) ||
-        !AbortTrackedRecording())
-    {
-        // Failed Close (including Close after End) is not discard confirmation.
-        // Keep snapshots, staging, reservation/token and all AS resources owned.
-        recovery.state = DisplacementFrameExitState::Uncertain;
-
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-        m_displacementCoverage.failed = true;
-        InvalidateRecordingEligibility();
-        return false;
-    }
-
-    recovery.mesh->RestoreBufferStatesAfterAbort(recovery.vertexState, recovery.indexState);
-    recovery.heightmap->RestoreStatesAfterAbort(recovery.heightmapStates);
-    m_displacementGPUPatchBuffer.RestoreStateAfterAbort(recovery.patchState);
-    recovery.state = DisplacementFrameExitState::Discarded;
-
-    // This restores only tracking for discarded barriers. AS ownership and
-    // TLAS CPU instance descriptions have no rollback contract. Retain both
-    // old/new resources and the reservation; never resume this failed frame.
-
-    if (recovery.asMutationStarted)
-    {
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-    }
-
-    return true;
-}
-
-Renderer::FrameDisplacementRecordingResult Renderer::RecordPendingDisplacementForFrame(unsigned int frameSlot)
-{
-    FrameHitchProbe displacementProbe(
-        *this,
-        FrameHitchRegion::Displacement);
-
-    auto& pending = m_pendingDisplacementUpdate;
-
-    if (!kEnableFrameIntegratedDisplacementRecording || !ValidatePendingDisplacementRecording(frameSlot) ||
-        !ValidateFrameDisplacementPreparation(frameSlot) || !ValidatePendingDisplacementReservation() ||
-        !ValidatePendingDisplacementCoverage() || m_frameDisplacementPreparation.ordinaryTLASRecorded ||
-        m_frameDisplacementPreparation.mergedTLASRecorded || pending.recordingStage != DisplacementRecordingStage::None)
-    {
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.mesh != pending.mesh ||
-        m_heightmapRegistration.sceneLifetime != pending.sceneResourceLifetime)
-    {
-
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    Texture& heightmap = *m_heightmapRegistration.texture;
-
-    if (pending.patchLODs.empty() || pending.preparedPatchResource != m_displacementGPUPatchBuffer.GetResource() ||
-        pending.preparedPatchDescriptor != m_displacementGPUPatchBuffer.GetDescriptorIndex())
-    {
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    const auto& layout = pending.layout;
-    const auto& settings = pending.settings;
-
-    if (pending.targetCounts.indexCount != layout.totalIndexCount ||
-        !m_displacementGPUPatchBuffer.HasReadyPersistentCapacity(layout.patches.size()))
-    {
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    SubmittedDisplacementBinding binding{};
-
-    if (!TryBuildPendingDisplacementBinding(pending.mesh, binding))
-    {
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    m_displacementWallClock.recordingStart = CpuTiming::Clock::now();
-    Mesh& mesh = *pending.mesh;
-
-    if (!CaptureDisplacementFrameRecovery(frameSlot))
-    {
-        return FrameDisplacementRecordingResult::Rejected;
-    }
-
-    const auto abortFrame = [&]()
-    {
-        const bool discarded = ResolveDisplacementFrameExit();
-        return discarded ? FrameDisplacementRecordingResult::Discarded : FrameDisplacementRecordingResult::Unresolved;
-    };
-
-    if (!PreparePendingDisplacementForFrame(frameSlot))
-    {
-        return abortFrame();
-    }
-
-    ID3D12GraphicsCommandList* commandList = m_commandContext.GetCommandList();
-
-    ID3D12DescriptorHeap* heaps[] = {m_resourceDescriptorHeap.GetHeap()};
-    commandList->SetDescriptorHeaps(1, heaps);
-
-    CpuTiming::Clock::time_point diagnosticStageStart{};
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        diagnosticStageStart = CpuTiming::Clock::now();
-    }
-
-    if (!RendererDisplacement::RecordPatchAndCompute(commandList, m_displacementGPUPatchBuffer, m_uploadBuffer,
-                                                     m_displacementVerticesPass, m_displacementIndicesPass, mesh,
-                                                     heightmap, layout, settings))
-    {
-        return abortFrame();
-    }
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_displacementWallClock.diagnosticComputeMilliseconds = CpuTiming::MillisecondsSince(diagnosticStageStart);
-
-        m_frameHitchDiagnostics.current.compute = m_displacementWallClock.diagnosticComputeMilliseconds;
-    }
-
-    if (!AdvancePendingDisplacementRecording(frameSlot, DisplacementRecordingStage::Compute, true))
-    {
-        return abortFrame();
-    }
-
-    m_displacementWallClock.computeEnd = CpuTiming::Clock::now();
-
-    // Read transitions and UAV barriers come from the existing compute/AS APIs.
-    // No inter-submission decay occurs between compute and BLAS input reads.
-
-    pending.frameRecovery.asMutationStarted = true;
-    ID3D12GraphicsCommandList4* buildList = m_commandContext.GetRayTracingCommandList();
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        diagnosticStageStart = CpuTiming::Clock::now();
-    }
-
-    if (!m_rayTracingScene.RebuildMeshBLAS(m_graphicsDevice.GetRayTracingDevice(), buildList, &mesh,
-                                           pending.targetCounts))
-    {
-        return abortFrame();
-    }
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_displacementWallClock.diagnosticBLASMilliseconds = CpuTiming::MillisecondsSince(diagnosticStageStart);
-
-        m_frameHitchDiagnostics.current.blas = m_displacementWallClock.diagnosticBLASMilliseconds;
-    }
-
-    if (!AdvancePendingDisplacementRecording(frameSlot, DisplacementRecordingStage::BLAS, true))
-    {
-        return abortFrame();
-    }
-
-    const auto previousTLASRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        diagnosticStageStart = CpuTiming::Clock::now();
-    }
-
-    if (!m_rayTracingScene.UpdateTransformsAndRefreshTLASReferences(buildList, frameSlot, *pending.scene))
-    {
-        return abortFrame();
-    }
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_displacementWallClock.diagnosticTLASMilliseconds = CpuTiming::MillisecondsSince(diagnosticStageStart);
-        m_frameHitchDiagnostics.current.tlas = m_displacementWallClock.diagnosticTLASMilliseconds;
-    }
-
-    if (!CapturePendingDisplacementTLASUse(frameSlot, true, true, previousTLASRecording) ||
-
-        !AdvancePendingDisplacementRecording(frameSlot, DisplacementRecordingStage::MergedTLAS, true))
-    {
-        return abortFrame();
-    }
-
-    m_pendingGeometryTLASRefresh[frameSlot] = false;
-    m_displacementWallClock.recordingEnd = CpuTiming::Clock::now();
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.recorded = true;
-    }
-
-    {
-        FrameHitchProbe loggingProbe(
-            *this,
-            FrameHitchRegion::RecordedPhaseLogging,
-            !kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-        if constexpr (!kSuppressDisplacementLifecycleLoggingForDiagnostics)
-        {
-            Log::Info("Async displacement recorded revision " + std::to_string(pending.requestRevision) +
-                      ", frame slot " + std::to_string(frameSlot) + ".");
-        }
-    }
-
-    return FrameDisplacementRecordingResult::Recorded;
-}
-
-Renderer::DisplacementCompletionObservation Renderer::ObservePendingDisplacementCompletion() const
-{
-    const PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    if (pending.status == DisplacementUpdateStatus::Empty)
-    {
-        // An allegedly empty record must not conceal a retained submission.
-
-        return HasUnresolvedDisplacementUpdate() ? DisplacementCompletionObservation::Error
-                                                 : DisplacementCompletionObservation::NoUpdate;
-    }
-
-    if (pending.status != DisplacementUpdateStatus::Submitted ||
-        pending.reservationOwnership != DisplacementReservationOwnership::None || pending.reservation.lifetime != 0 ||
-        pending.reservation.reservationID != 0 || !ValidatePendingDisplacementIdentity() ||
-
-        pending.frameSlot >= kDisplacementLODFrameCount)
-    {
-        return DisplacementCompletionObservation::Error;
-    }
-
-    // Query validates token provenance and detects device loss. No state is
-    // changed, even on completion/error: unresolved lifecycle guards stay armed.
-
-    switch (m_commandContext.QuerySubmissionFenceStatus(pending.submission))
-    {
-    case SubmissionFenceStatus::Pending:
-        return DisplacementCompletionObservation::Pending;
-    case SubmissionFenceStatus::Complete:
-        return DisplacementCompletionObservation::Complete;
-    case SubmissionFenceStatus::Error:
-        return DisplacementCompletionObservation::Error;
-    }
-
-    return DisplacementCompletionObservation::Error;
-}
-
-bool Renderer::FinalizePendingDisplacementUpdate(DisplacementCompletionResult& result)
-{
-    if (m_displacementCoverage.enabled)
-    {
-        return false; // Covered updates require selective, async-aware retirement.
-    }
-
-    PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    const auto fail = [&]()
-    {
-        m_geometryUpdateFailed = true;
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-
-        Log::Error("Pending displacement finalization failed; rendering and resource reuse remain disabled.");
-        return false;
-    };
-    const DisplacementCompletionObservation observation = ObservePendingDisplacementCompletion();
-
-    if (observation != DisplacementCompletionObservation::Complete)
-    {
-        if (observation == DisplacementCompletionObservation::Error)
-        {
-            return fail();
-        }
-
-        return false; // NoUpdate/Pending: observation only, no mutation.
-    }
-
-    // The single record plus guarded Render/replacement/release paths excludes
-    // later old-BLAS readers and other retirement batches. This update's DIRECT
-    // fence covers earlier queue users. Do not relax those guards independently.
-
-    if (!m_geometryUpdateFailed || !HasUnresolvedDisplacementUpdate() || !ValidatePendingDisplacementIdentity() ||
-
-        pending.requestRevision == 0)
-    {
-        return fail();
-    }
-
-    Mesh& mesh = *pending.mesh; // Identity/lifetime validated before dereference.
-    const size_t vertexCount = pending.targetCounts.vertexCount;
-    const size_t indexCount = pending.targetCounts.indexCount;
-
-    ID3D12Resource* vertices = mesh.GetVertexBufferResource();
-    ID3D12Resource* indices = mesh.GetIndexBufferResource();
-
-    if (vertexCount == 0 || indexCount == 0 || indexCount % 3 != 0 || vertexCount > mesh.GetVertexCapacity() ||
-
-        indexCount > mesh.GetIndexCapacity() || mesh.GetVertexStride() != sizeof(PackedVertex) || vertexCount > UINT_MAX / sizeof(PackedVertex) ||
-        indexCount > UINT_MAX / sizeof(unsigned int) || mesh.GetIndexFormat() != DXGI_FORMAT_R32_UINT || !vertices ||
-        !indices || mesh.GetVertexBufferAddress() == 0 || mesh.GetIndexBufferAddress() == 0 ||
-
-        mesh.GetVertexBufferUAVDescriptorIndex() == UINT_MAX || mesh.GetIndexBufferUAVDescriptorIndex() == UINT_MAX)
-    {
-        return fail();
-    }
-
-    const D3D12_RESOURCE_DESC vertexDesc = vertices->GetDesc();
-    const D3D12_RESOURCE_DESC indexDesc = indices->GetDesc();
-
-    if (vertexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-
-        indexDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || vertexDesc.Width < vertexCount * sizeof(PackedVertex) ||
-
-        indexDesc.Width < indexCount * sizeof(unsigned int))
-    {
-        return fail();
-    }
-
-    const DisplacementCompletionResult completed{pending.sceneIdentity, pending.sceneResourceLifetime, pending.sceneRevision,
-                                                 pending.requestRevision};
-    // One-shot boundary: any subsequent failure becomes terminal, so neither
-    // non-idempotent patch completion nor publication can be repeated.
-
-    pending.status = DisplacementUpdateStatus::Finalizing;
-
-    if (!m_displacementGPUPatchBuffer.ConfirmUpdateCompletion(true))
-    {
-        return fail();
-    }
-
-    if (!mesh.SetGPUGeneratedGeometryCounts(vertexCount, indexCount))
-    {
-        return fail();
-    }
-
-    m_rayTracingScene.ReleaseRetiredBLASResources();
-    InvalidateSceneLighting(SceneLightingInvalidation::Displacement);
-    ResetSceneHistory();
-    m_pendingGeometryTLASRefresh[0] = true;
-    m_pendingGeometryTLASRefresh[1] = true;
-
-    if (!m_commandContext.ReleaseSubmissionFence(pending.submission))
-    {
-        return fail();
-    }
-
-    pending.submission = {};
-    pending.status = DisplacementUpdateStatus::Completed;
-
-    if (!pending.ResetResolved())
-    {
-        return fail();
-    }
-
-    result = completed;
-    m_geometryUpdateFailed = false;
-    return true;
-}
-
-bool Renderer::FinalizeCoveredDisplacementUpdate(DisplacementCompletionResult& result)
-{
-    auto& pending = m_pendingDisplacementUpdate;
-    auto& coverage = m_displacementCoverage;
-
-    const auto fail = [&]()
-    {
-        coverage.failed = true;
-        pending.status = DisplacementUpdateStatus::FailedUncertain;
-        m_geometryUpdateFailed = true;
-        Log::Error("Covered displacement finalization failed; ownership and rendering remain blocked.");
-
-        return false;
-    };
-
-    const auto observation = ObservePendingDisplacementCompletion();
-
-    if (observation != DisplacementCompletionObservation::Complete)
-    {
-        if (observation == DisplacementCompletionObservation::Error)
-        {
-            return fail();
-        }
-
-        return false; // NoUpdate/Pending cannot resolve coverage or publish geometry.
-    }
-
-    if (!ValidatePendingDisplacementRetirementCoverage() || m_activeRecordingGeneration != 0)
-    {
-        return fail();
-    }
-
-    // Discharge later provenance only after the full retirement proof. Their
-    // replacement resources remain owned even when their fences are pending.
-
-    if (!CleanupLaterDisplacementSubmissions())
-    {
-        return fail();
-    }
-
-    if (!BeginPendingDisplacementCoverageResolution())
-    {
-        return fail();
-    }
-
-    const DisplacementCompletionResult completed{pending.sceneIdentity, pending.sceneResourceLifetime, pending.sceneRevision,
-                                                 pending.requestRevision};
-    pending.status = DisplacementUpdateStatus::Finalizing;
-
-    if (!m_displacementGPUPatchBuffer.ConfirmUpdateCompletion(true))
-    {
-        return fail();
-    }
-
-    if (!pending.mesh->SetGPUGeneratedGeometryCounts(pending.targetCounts.vertexCount, pending.targetCounts.indexCount))
-    {
-        return fail();
-    }
-
-    // The completed original DIRECT submission covers all earlier old-BLAS
-    // users. Every later accepted submission uses this replacement version.
-    // Release only this exclusive batch; later readers may still use the new AS.
-
-    if (!m_rayTracingScene.ReleaseRetirementBatch(pending.mesh, pending.retirementBatch, true, true))
-    {
-        return fail();
-    }
-
-    // History was performed before the original frame's temporal consumers.
-    // Keep TLAS flags and pending per-slot uploads as recorded; shared-TLAS reuse
-    // never implies that another slot's instance upload has been consumed.
-
-    if (!m_commandContext.ReleaseSubmissionFence(pending.submission))
-    {
-        return fail();
-    }
-
-    pending.submission = {};
-
-    pending.status = DisplacementUpdateStatus::Completed;
-
-    if (!pending.ResetResolved())
-    {
-        return fail();
-    }
-
-    // This is the sole coverage-clear point. All fallible finalization steps
-    // succeeded; no active/unsubmitted recording or owned original token remains.
-    // Checked cleanup resolved all later-token owners; historical receipts
-    // remained intact throughout finalization, including every failure path.
-
-    coverage = {};
-    result = completed;
-    m_geometryUpdateFailed = false;
-    return true;
-}
-
-bool Renderer::TryGetSubmittedDisplacementBinding(
-    const Mesh* mesh,
-    SubmittedDisplacementBinding& binding) const
-{
-    const PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    // Compare identity without dereferencing the caller's pointer. Observation
-    // validates scene lifetime/membership and retained submission provenance.
-
-    if (!mesh || mesh != pending.mesh || pending.requestRevision == 0)
-    {
-        return false;
-    }
-
-    const DisplacementCompletionObservation observation = ObservePendingDisplacementCompletion();
-
-    if (observation != DisplacementCompletionObservation::Pending &&
-        observation != DisplacementCompletionObservation::Complete)
-    {
-
-        return false;
-    }
-
-    return TryBuildPendingDisplacementBinding(mesh, binding);
-}
-
-bool Renderer::TryGetRecordingDisplacementBinding(
-    const Mesh* mesh,
-    unsigned int frameSlot,
-    SubmittedDisplacementBinding& binding) const
-{
-    const PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    if (!mesh ||
-        mesh != pending.mesh ||
-        !ValidatePendingDisplacementRecording(frameSlot) ||
-        !ValidateFrameDisplacementPreparation(frameSlot))
-    {
-        return false;
-    }
-
-    if (!m_frameDisplacementPreparation.mergedTLASRecorded ||
-        pending.historyPreparation != DisplacementHistoryPreparation::Performed ||
-        pending.recordingStage != DisplacementRecordingStage::MergedTLAS ||
-        pending.tlasPreparation[frameSlot] != DisplacementTLASPreparation::Recorded)
-    {
-        return false;
-    }
-
-    return TryBuildPendingDisplacementBinding(mesh, binding);
-}
-
-bool Renderer::TryBuildPendingDisplacementBinding(
-
-    const Mesh* mesh,
-    SubmittedDisplacementBinding& binding) const
-{
-    const PendingDisplacementUpdate& pending = m_pendingDisplacementUpdate;
-
-    // Independently protect the dereference; lifecycle/queue eligibility is
-    // established by the recording-time or submitted-version caller.
-
-    if (!mesh || mesh != pending.mesh || !ValidatePendingDisplacementIdentity())
-    {
-        return false;
-    }
-
-    return RendererDisplacement::TryBuildGeometryBinding(*mesh, pending.targetCounts, binding);
-}
-
 // --------------
 // Initialization
 // --------------
@@ -2695,19 +540,7 @@ bool Renderer::Initialize(
     };
     beginStartupPhase("Settings and diagnostic configuration");
 
-    if (m_heightmapRegistration.registered)
-    {
-        Log::Error("Cannot reinitialize Renderer before checked heightmap unregistration.");
-        return false;
-    }
-
     RecordingEligibilityScope recordingEligibility{*this};
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Cannot initialize Renderer with an unresolved displacement update.");
-        return false;
-    }
 
     // Render targets, depth buffers and unordered-access textures created on this thread are placed in Engine-owned heaps
     // and activated on the frame recording, so resizes and mode changes free nothing to the OS (TextureMemoryAllocator.h).
@@ -3182,7 +1015,7 @@ bool Renderer::Initialize(
     // M5.1 ReSTIR PT Enhanced (configuration B) diagnostics (unpackaged runs; never selected by a project): the M5.1 gates'
     // estimator variants. ENGINE_RESTIR_PT_RIS=0 (one light-tile candidate), _RESERVOIR=0 (every candidate accumulated),
     // _NORMALIZATION=onem (the Q-2 counter-hypothesis), _ISOLATE=direct|indirect, _CANDIDATES=<primary RIS candidates>,
-    // _ROULETTE=production|never|<paper vertex>, _DEBUG_VIEW=<n>, _COUNTERS=1.
+    // _ROULETTE=production|never|<paper vertex>, _COUNTERS=1.
     // Cooked-game port: many production defaults are set here rather than in ReSTIRPTSettings (spatial reuse, for one), so
     // a packaged game runs the same block with every switch read as unset. It then renders the Editor's defaults and only
     // the production kernels Build Game cooks (ReSTIRPTPass's PipelineSource::production).
@@ -3197,7 +1030,6 @@ bool Renderer::Initialize(
         const std::string isolate = environment("ENGINE_RESTIR_PT_ISOLATE");
         const std::string candidates = environment("ENGINE_RESTIR_PT_CANDIDATES");
         const std::string roulette = environment("ENGINE_RESTIR_PT_ROULETTE");
-        const std::string debugView = environment("ENGINE_RESTIR_PT_DEBUG_VIEW");
         m_restirPtSettings.ris = ris != "0";
         m_restirPtSettings.directOnly = isolate == "direct";
         m_restirPtSettings.indirectOnly = isolate == "indirect";
@@ -3319,11 +1151,6 @@ bool Renderer::Initialize(
         else if(!roulette.empty() && roulette != "production")
         {
             m_restirPtSettings.rouletteFromVertex = std::clamp(static_cast<std::uint32_t>(std::stoul(roulette)), 1u, 64u);
-        }
-
-        if(!debugView.empty())
-        {
-            m_restirPtSettings.debugView = static_cast<std::uint32_t>(std::stoul(debugView));
         }
     }
 
@@ -3506,20 +1333,7 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
     m_sceneRendererState = SceneRendererState::Failed;
     ID3D12Device* device = m_graphicsDevice.GetDevice();
 
-    beginStartupPhase("Core passes (displacement, deferred lighting, tone map)");
-    if (!m_displacementVerticesPass.Initialize(m_graphicsDevice, m_shaderLibrary))
-    {
-
-        Log::Error("Failed to initialize displacement vertices pass.");
-        return false;
-    }
-
-    if (!m_displacementIndicesPass.Initialize(m_graphicsDevice, m_shaderLibrary))
-    {
-        Log::Error("Failed to initialize displacement indices pass.");
-        return false;
-    }
-
+    beginStartupPhase("Core passes (deferred lighting, tone map)");
     if (!m_deferredLightingPass.Initialize(device, m_shaderLibrary))
     {
         Log::Error("Failed to initialize deferred lighting pass.");
@@ -4355,7 +2169,7 @@ bool Renderer::PollDlssBackend()
 
 bool Renderer::ResizeScene(unsigned int width, unsigned int height)
 {
-    if(m_resizeFailed || m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0)
+    if(m_resizeFailed || m_activeRecordingGeneration != 0)
     {
         return false;
     }
@@ -4804,6 +2618,8 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     ReleaseDlssFeature(DlssFeatureKind::RayReconstruction, true, true);
     // UPSCALING.3C.4: output-extent overlay targets; the next jittered Editor frame creates them again.
     m_overlayDepth.Shutdown();
+    // Editor view modes: output-extent too; the next frame that uses one creates it again.
+    m_viewModeDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
     m_overlayDepthHistory.Shutdown();
     // S-17: the RR fog colour follows the render extent.
@@ -5105,67 +2921,15 @@ bool Renderer::EnsurePathTracingResident()
 }
 
 bool Renderer::TryResolveDrawGeometryBinding(
-
-    ID3D12GraphicsCommandList* commandList,
     const Mesh& mesh,
     DrawGeometryBinding& binding) const
 {
     DrawGeometryBinding resolved{};
-    const auto& pending = m_pendingDisplacementUpdate;
+    resolved.publishedMesh = &mesh;
 
-    if (kEnablePendingDisplacementDrawBindings && pending.mesh == &mesh)
-    {
-        if (!commandList || commandList != m_commandContext.GetCommandList() || m_activeRecordingGeneration == 0 ||
-
-            m_activeRecordingSlot >= kDisplacementLODFrameCount)
-        {
-            return false;
-        }
-
-        switch (pending.status)
-        {
-        case DisplacementUpdateStatus::Recording:
-
-            if (!TryGetRecordingDisplacementBinding(&mesh, m_activeRecordingSlot, resolved.displacement))
-            {
-                return false;
-            }
-
-            resolved.source = DrawGeometrySource::RecordingDisplacement;
-            break;
-
-        case DisplacementUpdateStatus::Submitted:
-
-            if (!TryGetSubmittedDisplacementBinding(&mesh, resolved.displacement) ||
-
-                (m_displacementCoverage.enabled && !ValidateCoveredDisplacementRecording()))
-            {
-                return false;
-            }
-
-            resolved.source = DrawGeometrySource::SubmittedDisplacement;
-            break;
-
-        default:
-
-            return false; // Unsubmitted, uncertain or finalizing versions cannot be drawn.
-        }
-
-        // Both provenance helpers construct matching views and counts from the
-        // same immutable target. Publication to Mesh remains completion-only.
-
-        resolved.vertexCount = resolved.displacement.vertexCount;
-        resolved.indexCount = resolved.displacement.indexCount;
-        resolved.indexed = true;
-    }
-    else
-    {
-        resolved.publishedMesh = &mesh;
-
-        resolved.vertexCount = mesh.GetVertexCount();
-        resolved.indexCount = mesh.GetIndexCount();
-        resolved.indexed = mesh.IsIndexed();
-    }
+    resolved.vertexCount = mesh.GetVertexCount();
+    resolved.indexCount = mesh.GetIndexCount();
+    resolved.indexed = mesh.IsIndexed();
 
     binding = resolved;
 
@@ -5176,20 +2940,7 @@ void Renderer::BindDrawGeometry(
     ID3D12GraphicsCommandList* commandList,
     const DrawGeometryBinding& binding) const
 {
-    if (binding.source == DrawGeometrySource::PublishedMesh)
-    {
-        binding.publishedMesh->Bind(commandList);
-        return;
-    }
-
-    // Pending versions use validated views, including the target index size.
-
-    commandList->IASetVertexBuffers(0, 1, &binding.displacement.vertexView);
-
-    if (binding.indexed)
-    {
-        commandList->IASetIndexBuffer(&binding.displacement.indexView);
-    }
+    binding.publishedMesh->Bind(commandList);
 }
 
 // Threads (T13): whether a slot may be drawn by the view culling, which only Thread Set cells take part in. A cell's mesh
@@ -5326,11 +3077,12 @@ bool Renderer::PrepareMaterialRange(
     }
 
     const MeshClusters::Range* const clusters = mesh->FindClusters(firstIndex);
+    // The mesh shaders read the vertices raw: the cluster path, and close-range displacement for any indexed mesh.
+    objectConstants.vertexBufferIndex = mesh->GetVertexBufferDescriptorIndex();
 
     if(clusters)
     {
         objectConstants.clusterBufferIndex = mesh->GetClusterDescriptorIndex();
-        objectConstants.vertexBufferIndex = mesh->GetVertexBufferDescriptorIndex();
         objectConstants.firstCluster = clusters->firstCluster;
         objectConstants.clusterCount = clusters->clusterCount;
     }
@@ -5390,15 +3142,12 @@ bool Renderer::PrepareMaterialRange(
 
     static_assert(sizeof(MaterialConstants) == 8 * sizeof(std::uint32_t), "root constants 0-7");
     std::memcpy(prepared.rootConstants, &materialConstants, sizeof(MaterialConstants));
-    prepared.rootConstants[8] = m_displacementLODDescriptorIndices[m_frameSlot];
+    // Root constant 8 is unused (Triangle.hlsl displacementLODDescriptorIndex, left from the retired displacement
+    // prototype); it stays in the layout so the indirect command strides are unchanged.
+    prepared.rootConstants[8] = UINT_MAX;
 
-    if (!TryResolveDrawGeometryBinding(commandList, *mesh, prepared.geometry))
+    if (!TryResolveDrawGeometryBinding(*mesh, prepared.geometry))
     {
-        if (kEnableFrameIntegratedDisplacement && m_displacementCoverage.enabled)
-        {
-            m_displacementCoverage.failed = true;
-        }
-
         return false;
     }
 
@@ -5688,6 +3437,8 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
     m_vertexColorDraws.clear();
     m_forwardDraws.clear();
     m_pathTracedGlassDraws.clear();
+    m_displacementRequests.clear();
+    m_displacementFallbacks.clear();
     m_pathTracedGlassFogDepthThisFrame = false;
     m_forwardCullViewProjection = cameraConstants.unjitteredViewProjection;
     const GeometryCullingMode mode = m_geometryCullingModeForTesting.value_or(m_geometryCullingMode);
@@ -5766,8 +3517,20 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
                 continue;
             }
 
-            // Only the published indexed geometry becomes an indirect command; everything else (pending displacement
-            // versions, non-indexed meshes) is drawn now, before both culled passes, and never culled.
+            // Close-range displacement draws it after the culled draws (RecordDisplacementDraws).
+            if(QueueDisplacedDraw(slots, index, *material, prepared, world, cameraConstants))
+            {
+                continue;
+            }
+
+            // Editor view modes: drawn again after tone mapping (RecordViewMode).
+            if(m_viewModeCapture)
+            {
+                m_viewModeDraws.push_back(prepared);
+            }
+
+            // Only the published indexed geometry becomes an indirect command; everything else (non-indexed meshes) is
+            // drawn now, before both culled passes, and never culled.
             if(occlusion && prepared.geometry.source == DrawGeometrySource::PublishedMesh && prepared.geometry.indexed)
             {
                 m_geometryPrepared.push_back(prepared);
@@ -5972,13 +3735,8 @@ void Renderer::DrawSelectionMask(
 
     DrawGeometryBinding geometry{};
 
-    if (!TryResolveDrawGeometryBinding(commandList, *mesh, geometry))
+    if (!TryResolveDrawGeometryBinding(*mesh, geometry))
     {
-        if (kEnableFrameIntegratedDisplacement && m_displacementCoverage.enabled)
-        {
-            m_displacementCoverage.failed = true;
-        }
-
         return;
     }
 
@@ -6101,7 +3859,7 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
         const Mesh* mesh = GetDrawnMesh(slots, slot);
         DrawGeometryBinding geometry{};
         const bool indirect = occlusion && mesh && !mesh->GetMetadata().submeshes.empty() &&
-            TryResolveDrawGeometryBinding(commandList, *mesh, geometry) &&
+            TryResolveDrawGeometryBinding(*mesh, geometry) &&
             geometry.source == DrawGeometrySource::PublishedMesh && geometry.indexed;
 
         if(indirect)
@@ -6318,6 +4076,157 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
     m_gBuffer.GetGeometricNormal().Transition(commandList, shaderReadState);
 
     m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
+}
+
+bool Renderer::EnsureDisplacementPass()
+{
+    if(!m_displacementAttempted)
+    {
+        m_displacementAttempted = true;
+        m_displacementPass.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(), m_shaderLibrary,
+            m_resourceDescriptorHeap, GeometryPipelineDescription(false), GeometryPipelineDescription(true));
+    }
+
+    return m_displacementPass.IsInitialized();
+}
+
+bool Renderer::QueueDisplacedDraw(const RenderSlotView& slots, std::size_t renderObjectIndex, const Material& material,
+    const PreparedDraw& prepared, const SlotWorldBounds& world, const CameraConstants& cameraConstants)
+{
+    // ENGINE_DISPLACEMENT=0: displaced materials render with parallax occlusion mapping only.
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_DISPLACEMENT");
+        return !(value && value[0] == '0');
+    }();
+
+    if(!enabled || !m_displacementEnabled || material.gpuIndex >= m_materialPublication.desired.size() ||
+       !material.heightTexture)
+    {
+        return false;
+    }
+
+    const GPUMaterial& gpuMaterial = m_materialPublication.desired[material.gpuIndex];
+    Mesh* const mesh = GetDrawnMesh(slots, renderObjectIndex);
+
+    // Level 0 of an indexed mesh with the CPU geometry its records come from (GPU-written and deforming meshes have none).
+    if(!GpuMaterialDisplaced(gpuMaterial) || !mesh || mesh != slots.GetMesh(renderObjectIndex) || !mesh->HasDisplacementSource() ||
+        mesh->IsThreadCell() || prepared.geometry.source != DrawGeometrySource::PublishedMesh || !prepared.geometry.indexed ||
+        prepared.firstIndex % 3 != 0 || prepared.rangeCount < 3)
+    {
+        return false;
+    }
+
+    if(!EnsureDisplacementPass())
+    {
+        return false;
+    }
+
+    // Per object (design §6): only where the relief's projected amplitude can reach A_geo pixels somewhere on the bounds.
+    const Matrix4& view = cameraConstants.view;
+    const Matrix4& viewProjection = cameraConstants.unjitteredViewProjection;
+    float camera[3];
+
+    for(int axis = 0; axis < 3; ++axis)
+    {
+        camera[axis] = -(view.m[0][axis] * view.m[0][3] + view.m[1][axis] * view.m[1][3] + view.m[2][axis] * view.m[2][3]);
+    }
+
+    float distanceSquared = 0.0f;
+
+    if(world.valid)
+    {
+        for(int axis = 0; axis < 3; ++axis)
+        {
+            const float nearest = std::clamp(camera[axis], world.min[axis], world.max[axis]);
+            distanceSquared += (nearest - camera[axis]) * (nearest - camera[axis]);
+        }
+    }
+
+    const float focal = std::sqrt(viewProjection.m[1][0] * viewProjection.m[1][0] + viewProjection.m[1][1] *
+        viewProjection.m[1][1] + viewProjection.m[1][2] * viewProjection.m[1][2]) * 0.5f * static_cast<float>(m_sceneHeight);
+    const float distance = (std::max)(std::sqrt(distanceSquared), 1.0e-6f);
+
+    if(!(std::abs(gpuMaterial.heightScale) * focal / distance > m_displacementPass.GetGeometryRangePixels() * 0.999f))
+    {
+        return false;
+    }
+
+    DisplacementPass::DrawRequest request;
+    request.mesh = mesh;
+    request.heightTexture = material.heightTexture;
+    request.material = &gpuMaterial;
+    request.model = m_slotTransforms.Get(slots, renderObjectIndex).model;
+    request.previousModel = m_slotTransforms.GetPrevious(slots, renderObjectIndex);
+    request.firstTriangle = prepared.firstIndex / 3;
+    request.triangleCount = prepared.rangeCount / 3;
+    std::copy(std::begin(prepared.rootConstants), std::end(prepared.rootConstants), request.rootConstants);
+    request.objectConstants = prepared.objectConstants;
+    request.mirrored = prepared.mirrored;
+    const bool masked = (gpuMaterial.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+        static_cast<unsigned int>(MaterialOpacityMode::Masked);
+    const bool twoSided = (gpuMaterial.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
+    request.variant = (masked ? DisplacementPass::VariantMasked : 0u) | (twoSided ? DisplacementPass::VariantTwoSided : 0u);
+    request.distanceSquared = distanceSquared;
+    request.userIndex = static_cast<std::uint32_t>(m_displacementFallbacks.size());
+    request.geometry = DisplacementPass::GeometrySettings::From(material.displacementGeometry);
+    m_displacementRequests.push_back(request);
+    m_displacementFallbacks.push_back(prepared);
+    return true;
+}
+
+void Renderer::RecordDisplacementDraws(ID3D12GraphicsCommandList* commandList, const CameraConstants& cameraConstants,
+    D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    if(m_displacementRequests.empty())
+    {
+        return;
+    }
+
+    GeometryCulling::PyramidView pyramid;
+    const bool hiz = m_geometryCulling.IsInitialized() && m_geometryCulling.GetCurrentPyramid(m_gpuProfilerFrameSerial, pyramid);
+    DisplacementPass::FrameInput input;
+    input.viewProjection = cameraConstants.viewProjection;
+    input.unjitteredViewProjection = cameraConstants.unjitteredViewProjection;
+    input.previousViewProjection = cameraConstants.previousViewProjection;
+    input.view = cameraConstants.view;
+    input.previousView = cameraConstants.previousView;
+    input.renderHeight = m_sceneHeight;
+    input.cameraConstants = cameraConstantsAddress;
+    input.pyramid = hiz ? &pyramid : nullptr;
+    input.frameSlot = m_frameSlot;
+    input.frameSerial = m_gpuProfilerFrameSerial;
+    const std::size_t requested = m_displacementRequests.size();
+
+    if(!m_displacementPass.Record(commandList, m_graphicsDevice.GetDevice(), m_resourceUploader, m_uploadBuffer,
+        m_resourceDescriptorHeap, m_displacementRequests, input))
+    {
+        // Nothing displaced: every request draws with parallax mapping.
+        for(const PreparedDraw& prepared : m_displacementFallbacks)
+        {
+            IssuePreparedDraw(commandList, prepared, cameraConstantsAddress);
+
+            if(m_viewModeCapture)
+            {
+                m_viewModeDraws.push_back(prepared);
+            }
+        }
+
+        return;
+    }
+
+    // What the pass could not take (limits, missing data) draws with parallax mapping.
+    for(const DisplacementPass::DrawRequest& request : m_displacementRequests)
+    {
+        IssuePreparedDraw(commandList, m_displacementFallbacks[request.userIndex], cameraConstantsAddress);
+
+        if(m_viewModeCapture)
+        {
+            m_viewModeDraws.push_back(m_displacementFallbacks[request.userIndex]);
+        }
+    }
+
+    m_currentFrameStatistics.geometryDrawCalls += requested - m_displacementRequests.size();
 }
 
 void Renderer::RecordPathTracedGlassDraws(ID3D12GraphicsCommandList* commandList,
@@ -7437,24 +5346,9 @@ bool Renderer::InitializeSceneResources(
         Log::Error("Clear physics presentation before initializing another renderer scene lifetime.");
         return false;
     }
-    if (m_sceneInitializationAttempt.candidate || m_sceneResourceScene || m_activeRecordingGeneration != 0 ||
-        m_displacementExitScopeGeneration != 0)
+    if (m_sceneInitializationAttempt.candidate || m_sceneResourceScene || m_activeRecordingGeneration != 0)
     {
         Log::Error("Scene initialization requires checked release and no unresolved initialization or recording.");
-        return false;
-    }
-
-    if (m_heightmapRegistration.registered)
-    {
-        Log::Error("Cannot replace registered scene resources before checked release.");
-
-        return false;
-    }
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Cannot initialize scene resources with an unresolved displacement update.");
-
         return false;
     }
 
@@ -7765,12 +5659,6 @@ bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
         return false;
     }
 
-    if (HasUnresolvedDisplacementUpdate() || m_heightmapRegistration.registered ||
-        m_completedDisplacementUpdate.requestRevision != 0 || m_displacementExitScopeGeneration != 0)
-    {
-        return false;
-    }
-
     if (m_activeRecordingGeneration != 0 &&
         (m_activeRecordingGeneration != attempt.recordingGeneration || m_activeRecordingSlot != 0))
     {
@@ -7818,24 +5706,6 @@ bool Renderer::ReleaseSceneResources()
         return false;
     }
 
-    if (m_completedDisplacementUpdate.requestRevision != 0)
-    {
-        Log::Error("Cannot release scene resources before delivering displacement completion.");
-        return false;
-    }
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Cannot release scene resources with an unresolved displacement update.");
-        return false;
-    }
-
-    if (m_heightmapRegistration.registered && !ValidateDisplacementHeightmapRegistration())
-    {
-        Log::Error("Cannot release scene resources with invalid heightmap ownership.");
-        return false;
-    }
-
     if(!m_commandContext.DiscardCommandsAfterGPUDrain())
     {
         Log::Error("Scene resource release could not prove material dependency retirement safety.");
@@ -7867,11 +5737,6 @@ bool Renderer::ReleaseSceneResources()
 
     InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
     ResetSceneHistory();
-
-    if (m_heightmapRegistration.registered)
-    {
-        m_heightmapRegistration = {};
-    }
 
     return true;
 }
@@ -14611,39 +12476,6 @@ void Renderer::RecordPathTraceSpatial(ID3D12GraphicsCommandList* commandList, co
 // Rendering
 // --------------
 
-const char* Renderer::GetDisplacementDiagnosticPhase() const
-{
-    switch (m_pendingDisplacementUpdate.status)
-    {
-    case DisplacementUpdateStatus::Empty:
-
-        return m_completedDisplacementUpdate.requestRevision != 0 ? "finalized-awaiting-delivery" : "idle";
-
-    case DisplacementUpdateStatus::Prepared:
-        return "prepared";
-
-    case DisplacementUpdateStatus::Recording:
-
-        return "recording";
-    case DisplacementUpdateStatus::Submitting:
-        return "submitting";
-    case DisplacementUpdateStatus::Submitted:
-        return "submitted";
-    case DisplacementUpdateStatus::Finalizing:
-        return "finalizing";
-    case DisplacementUpdateStatus::Completed:
-        return "completed";
-
-    case DisplacementUpdateStatus::Discarded:
-        return "discarded";
-
-    case DisplacementUpdateStatus::FailedUncertain:
-        return "uncertain";
-    }
-
-    return "invalid";
-}
-
 Renderer::FrameHitchProbe::FrameHitchProbe(Renderer& renderer, FrameHitchRegion region, bool measure)
 {
     if constexpr (kEnableFrameHitchDiagnostics)
@@ -14694,11 +12526,6 @@ void Renderer::BeginFrameHitchDiagnostics(std::uint64_t engineFrameSerial)
         auto& snapshot = m_frameHitchDiagnostics.current;
         snapshot = {};
         snapshot.engineSerial = engineFrameSerial;
-        snapshot.revision = m_pendingDisplacementUpdate.requestRevision != 0
-
-                                ? m_pendingDisplacementUpdate.requestRevision
-                                : m_completedDisplacementUpdate.requestRevision;
-        snapshot.phaseStart = GetDisplacementDiagnosticPhase();
     }
 }
 
@@ -14723,7 +12550,6 @@ void Renderer::RecordFrameHitchDiagnostics(
     auto& snapshot = diagnostics.current;
     snapshot.outcome = outcome;
     snapshot.execution = frameMilliseconds;
-    snapshot.phaseEnd = GetDisplacementDiagnosticPhase();
 
     if (outcome == FrameRenderResult::Rendered)
     {
@@ -14743,206 +12569,6 @@ void Renderer::RecordFrameHitchDiagnostics(
 void Renderer::ReportFrameHitchDiagnostics(CpuTiming::Clock::time_point now) const
 {
     m_frameHitchDiagnostics.Report(now, kCpuHitchThresholdMilliseconds);
-}
-
-void Renderer::LogDisplacementWallClockSummary(
-    std::uint64_t revision,
-    size_t laterSubmissions)
-{
-    FrameHitchProbe loggingProbe(
-        *this,
-        FrameHitchRegion::CompletionPhaseLogging,
-        !kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-    if constexpr (kSuppressDisplacementLifecycleLoggingForDiagnostics)
-    {
-        return;
-    }
-
-    const auto& timing = m_displacementWallClock;
-
-    const auto milliseconds = [](CpuTiming::Clock::time_point start, CpuTiming::Clock::time_point end)
-    { return std::chrono::duration<double, std::milli>(end - start).count(); };
-    const auto sinceAcceptance = [&](CpuTiming::Clock::time_point timestamp)
-    { return milliseconds(timing.accepted, timestamp); };
-
-    const double deferredMilliseconds = timing.firstDeferred == CpuTiming::Clock::time_point{}
-                                            ? 0.0
-
-                                            : milliseconds(
-                                                timing.firstDeferred,
-                                                timing.finalized);
-
-    // Offsets share the acceptance origin (0 ms). Submission is CPU call return;
-    // completion is first CPU observation. Neither is a GPU execution timestamp.
-    Log::Info("Async displacement CPU wall-clock ms, revision " + std::to_string(revision) +
-              ": accepted=0, recordStart=" + std::to_string(sinceAcceptance(timing.recordingStart)) +
-              ", recordEnd=" + std::to_string(sinceAcceptance(timing.recordingEnd)) +
-              ", submitReturn=" + std::to_string(sinceAcceptance(timing.submissionReturned)) + ", originalObserved=" +
-              std::to_string(sinceAcceptance(timing.originalCompletionObserved)) + ", firstDeferred=" +
-              (timing.firstDeferred == CpuTiming::Clock::time_point{}
-                   ? std::string("none")
-                   : std::to_string(sinceAcceptance(timing.firstDeferred))) +
-              ", finalized=" + std::to_string(sinceAcceptance(timing.finalized)) + "; recordPreparationAndCompute=" +
-              std::to_string(milliseconds(timing.recordingStart, timing.computeEnd)) +
-              ", recordBLAS_TLAS=" + std::to_string(milliseconds(timing.computeEnd, timing.recordingEnd)) +
-
-              "; deferredInterval=" + std::to_string(deferredMilliseconds) + ", deferredIterations=" +
-              std::to_string(m_displacementDeferredFrames) + ", laterSubmissions=" + std::to_string(laterSubmissions) +
-
-              "; slotAcquisitionTotal=" + std::to_string(timing.acquisitionMilliseconds) +
-
-              ", slotFenceWaitTotal=" + std::to_string(timing.fenceWaitMilliseconds) +
-
-              ", slotFenceWaitMax=" + std::to_string(timing.maxFenceWaitMilliseconds) +
-              ", acquisitionCalls=" + std::to_string(timing.acquiredFrames) +
-              ", blockingSlotWaits=" + std::to_string(timing.blockingSlotWaits) + ".");
-}
-
-void Renderer::LogAsyncDisplacementError()
-{
-    if (kEnableAsyncCameraDisplacementUpdates && !m_displacementTerminalErrorLogged)
-    {
-        m_displacementTerminalErrorLogged = true;
-        Log::Error("Async displacement terminal error; ownership remains fail-closed.");
-    }
-}
-
-Renderer::DisplacementCompletionStatus Renderer::ProcessDisplacementCompletion()
-{
-    std::optional<HitchTimingScope> diagnosticCompletion;
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.completionCalled = true;
-        diagnosticCompletion.emplace(m_frameHitchDiagnostics.current.completionMilliseconds);
-    }
-
-    auto& pending = m_pendingDisplacementUpdate;
-    auto& coverage = m_displacementCoverage;
-    const auto fail = [&]()
-    {
-        m_geometryUpdateFailed = true;
-        coverage.failed = true;
-        LogAsyncDisplacementError();
-        return DisplacementCompletionStatus::Error;
-    };
-
-    if (m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0)
-    {
-        return fail(); // Never finalize or close admission during a live frame.
-    }
-
-    if (pending.status == DisplacementUpdateStatus::Empty)
-    {
-        if (HasUnresolvedDisplacementUpdate() || m_geometryUpdateFailed)
-        {
-            return fail();
-        }
-
-        return m_completedDisplacementUpdate.requestRevision != 0 ? DisplacementCompletionStatus::Finalized
-                                                                  : DisplacementCompletionStatus::NoPendingUpdate;
-    }
-
-    if (m_completedDisplacementUpdate.requestRevision != 0)
-    {
-        return fail(); // Never overwrite an undelivered completion payload.
-    }
-
-    if (pending.status == DisplacementUpdateStatus::Prepared)
-    {
-        if (!ValidatePendingDisplacementReservation() || !ValidateDisplacementHeightmapRegistration())
-        {
-            return fail();
-        }
-
-        return DisplacementCompletionStatus::AwaitingSubmission;
-    }
-
-    if (!ValidatePendingDisplacementCoverage() || !ValidateDisplacementHeightmapRegistration() ||
-        coverage.current.outcome != DisplacementRecordingOutcome::Submitted ||
-        !ValidatePendingDisplacementRetirementCoverage())
-    {
-        return fail(); // Active, ended, discarded and uncertain frames need exit resolution first.
-    }
-
-    // Freeze at the bounded frontier even if the original fence is still
-    // pending. Existing submissions can complete without adding another frame.
-
-    if (coverage.submittedCount == coverage.submitted.size())
-    {
-        coverage.admissionClosed = true;
-    }
-
-    const auto observation = ObservePendingDisplacementCompletion();
-
-    if (observation == DisplacementCompletionObservation::Pending)
-    {
-        return DisplacementCompletionStatus::OriginalSubmissionPending;
-    }
-
-    if (observation != DisplacementCompletionObservation::Complete)
-    {
-        return fail();
-    }
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        m_frameHitchDiagnostics.current.revision = pending.requestRevision;
-        m_frameHitchDiagnostics.current.completed = true;
-    }
-
-    if (!m_displacementCompletionObserved)
-    {
-        m_displacementWallClock.originalCompletionObserved = CpuTiming::Clock::now();
-        m_displacementCompletionObserved = true;
-        {
-            FrameHitchProbe loggingProbe(
-                *this,
-                FrameHitchRegion::CompletionPhaseLogging,
-                !kSuppressDisplacementLifecycleLoggingForDiagnostics);
-
-            if constexpr (!kSuppressDisplacementLifecycleLoggingForDiagnostics)
-            {
-                Log::Info("Async displacement original fence completed for revision " +
-
-                          std::to_string(pending.requestRevision) + ".");
-            }
-        }
-    }
-
-    coverage.admissionClosed = true;
-    // Close admission while validating/finalizing, not until later fences drain.
-    // Invalid or uncertain coverage remains terminal rather than admitting work.
-    const size_t laterSubmissions = coverage.submittedCount - 1;
-    DisplacementCompletionResult completed{};
-
-    if (!FinalizeCoveredDisplacementUpdate(completed))
-    {
-        return fail(); // Cleanup succeeded; a remaining finalizer failure is terminal.
-    }
-
-    m_displacementWallClock.finalized = CpuTiming::Clock::now();
-
-    if constexpr (kEnableFrameHitchDiagnostics)
-    {
-        const auto& timing = m_displacementWallClock;
-        auto& diagnostics = m_frameHitchDiagnostics;
-
-        diagnostics.current.finalized = true;
-
-        diagnostics.AddCompletedDisplacementSample(
-            timing.diagnosticComputeMilliseconds, timing.diagnosticBLASMilliseconds, timing.diagnosticTLASMilliseconds,
-            std::chrono::duration<double, std::milli>(timing.originalCompletionObserved - timing.submissionReturned)
-                .count(),
-            std::chrono::duration<double, std::milli>(timing.finalized - timing.originalCompletionObserved).count());
-    }
-
-    completed.acceptedAt = m_displacementWallClock.accepted;
-    m_completedDisplacementUpdate = completed;
-
-    LogDisplacementWallClockSummary(completed.requestRevision, laterSubmissions);
-    return DisplacementCompletionStatus::Finalized;
 }
 
 bool Renderer::RenderUIOnly()
@@ -15109,39 +12735,6 @@ Renderer::FrameRenderResult Renderer::Render(
         admissionProbe.emplace(*this, FrameHitchRegion::Admission);
     }
 
-    if (kEnableFrameIntegratedDisplacement)
-    {
-        const auto completion = ProcessDisplacementCompletion();
-
-        if (completion == DisplacementCompletionStatus::Error)
-        {
-            return FrameRenderResult::Error;
-        }
-
-        if (completion == DisplacementCompletionStatus::LaterCoveragePending ||
-            (completion == DisplacementCompletionStatus::OriginalSubmissionPending &&
-             m_displacementCoverage.admissionClosed))
-        {
-            // No Begin/reset, upload writes, submission or Present on deferral.
-            m_hasPreviousRenderExecute = false;
-            m_cpuFrameTiming = {};
-
-            if (m_displacementDeferredFrames != UINT64_MAX)
-            {
-                ++m_displacementDeferredFrames;
-            }
-
-            if (m_displacementDeferredFrames == 1)
-            {
-                m_displacementWallClock.firstDeferred = CpuTiming::Clock::now();
-
-                Log::Info("Async displacement frame admission deferred until covered submissions complete.");
-            }
-
-            return FrameRenderResult::Deferred;
-        }
-    }
-
     admissionProbe.reset();
     // S0.5: a fully prepared environment replaces the published one before this frame reads it.
     PublishPreparedEnvironment();
@@ -15164,18 +12757,6 @@ Renderer::FrameRenderResult Renderer::Render(
         InvalidatePreviousGBufferHistory();
         m_rtxdiResources.InvalidateHistory();
 
-        if(m_injectedFrameFailureForTesting)
-        {
-            // R.1 harness: the injected displacement failure; Deferred only when the exit scope confirmed the discard.
-            m_injectedFrameFailureForTesting = false;
-
-            if(m_commandRecordingGeneration == 0)
-            {
-                ++m_abortedFramesForTesting;
-                return FrameRenderResult::Deferred;
-            }
-        }
-
         if(m_abortedFrameForTesting)
         {
             // The M4.3.5 harness's discarded frame: same resets as a failure, nothing executed or presented.
@@ -15184,7 +12765,6 @@ Renderer::FrameRenderResult Renderer::Render(
             return FrameRenderResult::Deferred;
         }
 
-        LogAsyncDisplacementError();
         return FrameRenderResult::Error;
     }
 
@@ -15942,31 +13522,8 @@ bool Renderer::RecordRenderFrame(
 
     // Eligibility is scoped to recording; invalidation does not discard commands or release owners.
     RecordingEligibilityScope recordingEligibility{*this};
-    const bool preparedDisplacement =
-        kEnableFrameIntegratedDisplacement && m_pendingDisplacementUpdate.status == DisplacementUpdateStatus::Prepared;
-    const bool submittedDisplacement =
-        kEnableFrameIntegratedDisplacement && m_pendingDisplacementUpdate.status == DisplacementUpdateStatus::Submitted;
-    const bool displacementFrame = preparedDisplacement || submittedDisplacement;
 
-    if (displacementFrame && (!ValidatePendingDisplacementIdentity() || m_pendingDisplacementUpdate.sceneIdentity != scene.GetIdentity() ||
-                              !ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.useUnresolved ||
-                              (preparedDisplacement && !ValidatePendingDisplacementReservation()) ||
-
-                              (submittedDisplacement &&
-                               (!ValidatePendingDisplacementCoverage() ||
-                                ObservePendingDisplacementCompletion() == DisplacementCompletionObservation::Error))))
-    {
-        Log::Error("Invalid frame-integrated displacement ownership.");
-        return false;
-    }
-
-    if (HasUnresolvedDisplacementUpdate() && !displacementFrame)
-    {
-        Log::Error("Rendering disabled while a displacement update remains unresolved.");
-        return false;
-    }
-
-    if (m_geometryUpdateFailed && !submittedDisplacement)
+    if (m_geometryUpdateFailed)
     {
         Log::Error("Rendering disabled: a geometry update failed and "
                    "ray tracing scene consistency cannot be guaranteed.");
@@ -16079,62 +13636,10 @@ bool Renderer::RecordRenderFrame(
         postBeginProbe.emplace(*this, FrameHitchRegion::PostBegin);
     }
 
-    auto& displacementTiming = m_displacementWallClock;
-
-    if (displacementTiming.accepted != CpuTiming::Clock::time_point{} &&
-        displacementTiming.finalized == CpuTiming::Clock::time_point{})
-    {
-        ++displacementTiming.acquiredFrames;
-
-        displacementTiming.acquisitionMilliseconds += m_cpuFrameTiming.begin;
-        displacementTiming.fenceWaitMilliseconds += m_cpuFrameTiming.fenceWait;
-        displacementTiming.maxFenceWaitMilliseconds =
-
-            (std::max)(displacementTiming.maxFenceWaitMilliseconds, m_cpuFrameTiming.fenceWait);
-
-        if (m_cpuFrameTiming.fenceWaited)
-        {
-            ++displacementTiming.blockingSlotWaits;
-        }
-    }
-
     if (!beganRecording)
     {
         Log::Error("failed to begin command recording.");
         return false;
-    }
-
-    if (preparedDisplacement && !ActivatePreparedDisplacementRequest(frameIndex))
-    {
-        // No displacement commands or AS mutations have been recorded yet.
-        // Preserve the prepared request/reservation even after checked abort.
-
-        if (!AbortTrackedRecording())
-        {
-            m_geometryUpdateFailed = true;
-        }
-
-        return false;
-    }
-
-    // Recovery must cover every later exit, including execution and Present failure.
-    std::optional<DisplacementFrameExitScope> displacementExit;
-
-    if (displacementFrame)
-    {
-        displacementExit.emplace(*this);
-
-        if (!displacementExit->armed)
-        {
-            m_geometryUpdateFailed = true;
-            m_displacementCoverage.failed = true;
-            return false;
-        }
-
-        if (submittedDisplacement && !ReserveLaterDisplacementSubmission())
-        {
-            return false;
-        }
     }
 
     postBeginProbe.reset();
@@ -16308,17 +13813,28 @@ bool Renderer::RecordRenderFrame(
     m_currentFrameStatistics.tlasInstanceCount = static_cast<uint64_t>(m_rayTracingScene.GetInstanceCount());
     // Occlusion culling: the counters this frame slot recorded two frames ago (its submission has completed).
     m_geometryCulling.ReadStatistics(frameIndex);
+    m_displacementPass.ReadStatistics(frameIndex);
     {
         const auto& culling = m_geometryCulling.GetLastStatistics();
         m_currentFrameStatistics.occlusionStatisticsSerial = culling.valid ? culling.frameSerial : 0;
         m_currentFrameStatistics.occlusionCandidates = culling.candidates;
         m_currentFrameStatistics.occlusionFirstPass = culling.firstPass;
         m_currentFrameStatistics.occlusionSecondPass = culling.secondPass;
+        const auto& displaced = m_displacementPass.GetLastStatistics();
+        m_currentFrameStatistics.displacementStatisticsSerial = displaced.valid ? displaced.frameSerial : 0;
+        m_currentFrameStatistics.displacementDraws = displaced.draws;
+        m_currentFrameStatistics.displacementPatches = displaced.patches;
+        m_currentFrameStatistics.displacementFlats = displaced.flats;
+        m_currentFrameStatistics.displacementDropped = displaced.droppedNodes + displaced.droppedPatches +
+            displaced.droppedFlats;
+        m_currentFrameStatistics.displacementTriangles = displaced.triangles;
+        m_currentFrameStatistics.displacementMilliseconds = displaced.gpuMilliseconds;
+        m_currentFrameStatistics.displacementSelectionMilliseconds = displaced.selectionMilliseconds;
+        m_currentFrameStatistics.displacementEdgePixels = m_displacementPass.GetSmallestEdgePixels();
+        m_currentFrameStatistics.displacementRangePixels = m_displacementPass.GetGeometryRangePixels();
     }
 
-    // Acquired-slot reset and diagnostic binding are also displacement eligibility evidence.
     m_uploadBuffer.Reset(frameIndex);
-    ObserveFrameUploadReset(frameIndex);
 
     // VX.5: residency copies first, before any pass; the slot's previous submission is complete (Begin waited for it).
     MarkDredStage(commandList, L"Frame: VX.5 residency uploads");
@@ -16366,50 +13882,12 @@ bool Renderer::RecordRenderFrame(
     MarkDredStage(commandList, L"Frame: AIR");
     RecordAirWork(commandList, options, frameIndex);
 
-    // Camera-selected displacement LODs.
-    // Diagnostic only; does not modify geometry.
-    const auto& diagnosticPatchLODs = m_frameViewSettings->GetDisplacementPatchLODs();
-
-    const D3D12_GPU_VIRTUAL_ADDRESS diagnosticLODAddress =
-
-        m_uploadBuffer.Allocate(diagnosticPatchLODs.data(), sizeof(diagnosticPatchLODs), 256);
-
-    if (diagnosticLODAddress == 0)
-    {
-        Log::Error("Failed to allocate displacement LOD diagnostic data.");
-        return false;
-    }
-
-    unsigned int& diagnosticLODDescriptorIndex = m_displacementLODDescriptorIndices[frameIndex];
-
-    const bool diagnosticDescriptorCreated = diagnosticLODDescriptorIndex == UINT_MAX;
-
-    if (diagnosticLODDescriptorIndex == UINT_MAX)
-    {
-        if (!m_uploadBuffer.CreateRawSRV(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, diagnosticLODAddress,
-                                         sizeof(diagnosticPatchLODs), diagnosticLODDescriptorIndex))
-        {
-            Log::Error("Failed to create displacement LOD diagnostic SRV.");
-            return false;
-        }
-    }
-
-    ObserveDiagnosticLODBinding(frameIndex, diagnosticLODAddress, sizeof(diagnosticPatchLODs),
-                                diagnosticDescriptorCreated);
-
     recordingSetupProbe.reset();
-    MarkDredStage(commandList, L"Frame: displacement and TLAS");
+    MarkDredStage(commandList, L"Frame: mesh levels and TLAS");
 
     // Before the TLAS update: ray tracing follows the levels drawn.
     if (hasRenderableMeshes && !SelectMeshLevels(scene, options.view ? *options.view :
         DefaultFlyRenderView(m_frameViewSettings->GetCamera()), options))
-    {
-        return false;
-    }
-
-    if (preparedDisplacement &&
-
-        RecordPendingDisplacementForFrame(frameIndex) != FrameDisplacementRecordingResult::Recorded)
     {
         return false;
     }
@@ -16422,7 +13900,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     // Threads phase 8: one BLAS compaction step; a swap queues its instances for the TLAS update below.
-    if (hasRenderableMeshes && !displacementFrame)
+    if (hasRenderableMeshes)
     {
         m_rayTracingScene.AdvanceBLASCompaction(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList(),
             m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
@@ -16431,21 +13909,16 @@ bool Renderer::RecordRenderFrame(
 
     UpdateMaskedMaterials();
 
-    // Accepted authored/physics presentation updates TLAS; displacement may already have recorded it.
+    // Accepted authored/physics presentation updates TLAS.
     // ECS phase 9 (9b-3): also while an adopted membership's changed instances wait for their refit.
     const bool tlasNeedsUpdate = hasRenderableMeshes && (!scene.GetChangedTransforms().empty() ||
         !scene.GetChangedPresentationTransforms().empty() || m_rayTracingScene.HasPendingInstanceChanges() ||
         m_rayTracingScene.HasPendingOpacityFlags());
 
-    const bool displacementTLASRecorded = m_frameDisplacementPreparation.mergedTLASRecorded;
+    m_debugUI.SetTLASUpdated(hasRenderableMeshes && (tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]));
 
-    m_debugUI.SetTLASUpdated(hasRenderableMeshes &&
-        (displacementTLASRecorded || tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]));
-
-    if (hasRenderableMeshes && !displacementTLASRecorded && (tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]))
+    if (hasRenderableMeshes && (tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]))
     {
-        const auto previousTLASRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::TlasUpdate);
         const bool updated = m_rayTracingScene.Update(m_commandContext.GetRayTracingCommandList(), frameIndex, scene);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::TlasUpdate);
@@ -16456,28 +13929,7 @@ bool Renderer::RecordRenderFrame(
             return false;
         }
 
-        m_frameDisplacementPreparation.ordinaryTLASRecorded = true;
         m_pendingGeometryTLASRefresh[frameIndex] = false;
-
-        if (submittedDisplacement &&
-            !CapturePendingDisplacementTLASUse(frameIndex, true, updated, previousTLASRecording))
-        {
-            return false;
-        }
-    }
-    else if (submittedDisplacement && !CapturePendingDisplacementTLASUse(frameIndex, false, false, 0))
-    {
-        return false;
-    }
-
-    if (displacementFrame)
-    {
-        DrawGeometryBinding binding{};
-
-        if (!TryResolveDrawGeometryBinding(commandList, *m_pendingDisplacementUpdate.mesh, binding))
-        {
-            return false; // Never record dependent work with stale published views.
-        }
     }
 
     // Assemble/upload constants in place; later camera/light/sample writes remain stateful.
@@ -17475,9 +14927,13 @@ bool Renderer::RecordRenderFrame(
     }
 
     const RenderSlotView slots(scene);
+    // Editor view modes: an Editor frame in Unlit or a wireframe mode keeps its G-buffer draws for RecordViewMode.
+    m_viewModeCapture = !m_packagedRuntime && EditorViewModeRedraws(options.viewMode);
+    m_viewModeDraws.clear();
     // Occlusion culling (C1-C3): frustum culling of every slot, then GPU two-pass Hi-Z occlusion culling of the draws that
     // remain (RecordGeometryDraws). Ray tracing still sees every slot.
     RecordGeometryDraws(commandList, slots, cameraConstants, cameraConstantsAddress);
+    RecordDisplacementDraws(commandList, cameraConstants, cameraConstantsAddress);
     RecordPathTracedGlassDraws(commandList, cameraConstantsAddress);
 
     if(m_triangleDensity)
@@ -18932,7 +16388,7 @@ bool Renderer::RecordRenderFrame(
                               presentedDebugRenderTarget, presentedSelectionMask, options.selectionOutlineColor,
                               presentedDebugView == ToneMapDebugView::None ? options.selectionOutlineThickness : 0,
                               presentedDepth->GetSRVIndex(), options.toneMapOperator, m_autoExposurePass.GetStateSRVIndex(),
-                              m_triangleDensity ? &m_gBuffer : nullptr, m_psrInPlaceReplacedLastFrame);
+                              m_triangleDensity ? &m_gBuffer : nullptr);
     };
 
     // Cooked-game port: a packaged frame tone maps into the final scene image too, then copies it to the presentation
@@ -18967,6 +16423,14 @@ bool Renderer::RecordRenderFrame(
     if(m_meshLevelColors && !m_triangleDensity && !m_packagedRuntime && !lightingSuppressed && hasRenderableMeshes)
     {
         RecordMeshLevelColors(commandList, slots);
+    }
+
+    // Editor view modes (Unlit, Wireframe, Shaded Wireframe): the Editor fly view's geometry drawn again over the tone mapped
+    // image, before the Editor overlays.
+    if(m_viewModeCapture && !lightingSuppressed && hasRenderableMeshes &&
+        frameView.identity.source == RenderViewSource::EditorFly)
+    {
+        RecordViewMode(commandList, options.viewMode, cameraConstants);
     }
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ToneMap);
@@ -19200,15 +16664,6 @@ bool Renderer::RecordRenderFrame(
 
     }
 
-    // R.1 harness: a displacement frame fails after its commands are recorded, as a late pass failure would; the armed
-    // displacement exit scope then discards the recording (ResolveDisplacementFrameExit, the production path).
-    if(m_failDisplacementFrameAfterRecordingForTesting && displacementExit && displacementExit->armed)
-    {
-        m_failDisplacementFrameAfterRecordingForTesting = false;
-        m_injectedFrameFailureForTesting = true;
-        return false;
-    }
-
     // S0.5: a budgeted share of a pending environment's copies and precompute, after everything this frame renders.
     RecordEnvironmentPreparation(commandList);
     // S0.8B: staged geometry copies, ahead of the next recording's BLAS builds on this queue.
@@ -19217,7 +16672,7 @@ bool Renderer::RecordRenderFrame(
     RecordAirFrameEnd(commandList, frameIndex);
 
     m_cpuFrameTiming.recording = CpuTiming::MillisecondsSince(recordingStart);
-    // Close before ordinary/covered execution; keep their failure and provenance policies separate.
+    // Close before execution.
     const auto endStart = CpuTiming::Clock::now();
     const bool endedRecording = EndTrackedRecording();
     m_cpuFrameTiming.end = CpuTiming::MillisecondsSince(endStart);
@@ -19231,39 +16686,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     const auto executeStart = CpuTiming::Clock::now();
-    bool executed = false;
-
-    if (displacementFrame)
-    {
-        const auto generation = m_displacementCoverage.current.generation;
-        const bool armed = !preparedDisplacement || ArmPendingDisplacementSubmission();
-
-        if (!armed)
-        {
-            return false;
-        }
-
-        const auto reservation =
-            preparedDisplacement ? m_pendingDisplacementUpdate.reservation : m_displacementCoverage.current.reservation;
-        SubmissionFenceToken token{};
-        const auto result = ExecuteCoveredDisplacementRecording(frameIndex, reservation, token);
-
-        if (preparedDisplacement)
-        {
-            const bool resolved = ResolvePendingDisplacementSubmission(result, token);
-            executed = result == ReservedSubmissionResult::Submitted && resolved;
-        }
-        else
-        {
-            executed = result == ReservedSubmissionResult::Submitted &&
-                       AssociatePendingDisplacementTLASSubmission(frameIndex, generation, result, token);
-        }
-    }
-    else
-    {
-        executed = ExecuteTrackedRecording(frameIndex);
-    }
-
+    const bool executed = ExecuteTrackedRecording(frameIndex);
     const auto executeEnd = CpuTiming::Clock::now();
     m_cpuFrameTiming.execute = std::chrono::duration<double, std::milli>(executeEnd - executeStart).count();
 
@@ -19484,19 +16907,7 @@ void Renderer::Shutdown()
         std::abort();
     }
 
-    if (m_heightmapRegistration.registered)
-    {
-        Log::Error("Renderer shutdown requires checked scene-resource release before heightmap teardown.");
-        std::abort();
-    }
-
     InvalidateRecordingEligibility();
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Renderer shutdown: unresolved displacement update; aborting without teardown.");
-        std::abort();
-    }
 
     m_sceneResourceLifetime = 0;
     m_sceneResourceScene = nullptr;
@@ -19749,19 +17160,6 @@ void Renderer::Shutdown()
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
     m_selectionMaskPass.Shutdown();
-    m_displacementIndicesPass.Shutdown();
-    m_displacementVerticesPass.Shutdown();
-
-    m_displacementGPUPatchBuffer.Shutdown();
-
-    for (unsigned int& descriptorIndex : m_displacementLODDescriptorIndices)
-    {
-        if (descriptorIndex != UINT_MAX)
-        {
-            m_resourceDescriptorHeap.Free(descriptorIndex);
-            descriptorIndex = UINT_MAX;
-        }
-    }
 
     m_uploadBuffer.Shutdown();
     m_environment.Shutdown();
@@ -19814,6 +17212,15 @@ void Renderer::Shutdown()
     m_presentationResolvePass.Shutdown();
     m_geometryCounters.Shutdown();
     m_overlayDepth.Shutdown();
+    m_viewModeDepth.Shutdown();
+
+    for(auto& pipelines : m_viewModePipelines)
+    {
+        for(Pipeline& pipeline : pipelines)
+        {
+            pipeline.Shutdown();
+        }
+    }
     m_overlaySelectionMask.Shutdown();
     m_overlayDepthHistory.Shutdown();
     m_rrFogColor.Shutdown();
@@ -19846,12 +17253,6 @@ bool Renderer::ReplaceMeshGeometry(
     size_t indexCount)
 {
     RecordingEligibilityScope recordingEligibility{*this};
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Cannot replace geometry with an unresolved displacement update.");
-        return false;
-    }
 
     if (m_geometryUpdateFailed)
     {
@@ -19942,358 +17343,17 @@ bool Renderer::ReplaceMeshGeometry(
     return true;
 }
 
-bool Renderer::BuildDisplacementRequestLayout(
-    const Mesh& mesh,
-    const DisplacementMeshSettings& settings,
-    DisplacementGPUIndexLayout& layout,
-    RayTracingGeometryCounts& counts) const
+bool Renderer::DrainSceneGPU(const Scene& scene)
 {
-    return RendererDisplacement::BuildDisplacementRequestLayout(mesh, settings, layout, counts);
-}
-
-bool Renderer::GenerateDisplacementMeshGPU(
-    Mesh& mesh,
-    Texture& heightmap,
-    const DisplacementMeshSettings& settings)
-{
-    if (!ValidateDisplacementHeightmapRegistration() || m_heightmapRegistration.mesh != &mesh ||
-        m_heightmapRegistration.texture != &heightmap)
+    if (m_activeRecordingGeneration != 0 || m_sceneResourceIdentity != scene.GetIdentity() || m_sceneResourceLifetime == 0)
     {
-        return false;
-    }
-
-    RecordingEligibilityScope recordingEligibility{*this};
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        Log::Error("Cannot generate displacement with an unresolved displacement update.");
-        return false;
-    }
-
-    using TimingClock = std::chrono::steady_clock;
-    const auto timingStart = TimingClock::now();
-
-    if (m_geometryUpdateFailed)
-    {
-        Log::Error("Cannot generate GPU displacement geometry: "
-                   "a previous geometry update failed.");
-        return false;
-    }
-
-    DisplacementGPUIndexLayout layout{};
-
-    RayTracingGeometryCounts generatedCounts{};
-
-    if (!BuildDisplacementRequestLayout(mesh, settings, layout, generatedCounts))
-    {
-        return false;
-    }
-
-    const auto layoutDone = TimingClock::now();
-
-    const bool reusePatchStorage = m_displacementGPUPatchBuffer.HasReadyPersistentCapacity(layout.patches.size());
-
-    // No-growth: Begin(0) fences allocator/upload-slot CPU reuse. In-place
-    // geometry writes follow prior rendering on this same DIRECT queue, with
-    // the existing transition barriers; no live descriptors/resources change.
-    // Begin(0) also protects slot-zero TLAS instance upload writes. Shared AS
-    // GPU accesses follow prior rendering on the same queue; replaced BLAS
-    // resources remain retained until the combined completion wait succeeds.
-    // Preparation/replacement still requires actual full-queue idle.
-
-    if (!reusePatchStorage && !m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for GPU before displacement generation.");
-
-        m_geometryUpdateFailed = true;
-        return false;
-    }
-
-    const auto initialWaitDone = TimingClock::now();
-
-    if (!reusePatchStorage && !m_displacementGPUPatchBuffer.PreparePersistentStorage(
-
-                                  m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, layout.patches.size(),
-                                  true)) // Only reached after the full WaitForGPU confirmed idle.
-    {
-        Log::Error("Failed to prepare persistent GPU displacement patch buffer.");
-
-        return false;
-    }
-
-    const auto patchPreparationDone = TimingClock::now();
-
-    constexpr unsigned int generationFrameIndex = 0;
-
-    if (!BeginTrackedRecording(generationFrameIndex))
-    {
-        Log::Error("Failed to begin GPU displacement generation.");
-        return false;
-    }
-
-    const auto beginDone = TimingClock::now();
-    m_uploadBuffer.Reset(generationFrameIndex);
-    ObserveFrameUploadReset(generationFrameIndex);
-
-    // Save the states before recording compute transitions.
-    // These are needed if the command list is aborted.
-    const D3D12_RESOURCE_STATES originalVertexState = mesh.GetVertexBufferState();
-
-    const D3D12_RESOURCE_STATES originalIndexState = mesh.GetIndexBufferState();
-    const auto originalHeightmapStates = heightmap.GetSubresourceStates();
-    const auto originalPatchState = m_displacementGPUPatchBuffer.GetStateSnapshot();
-
-    const auto restoreAbortedStates = [&]()
-    {
-        mesh.RestoreBufferStatesAfterAbort(originalVertexState, originalIndexState);
-        heightmap.RestoreStatesAfterAbort(originalHeightmapStates);
-
-        m_displacementGPUPatchBuffer.RestoreStateAfterAbort(originalPatchState);
-    };
-
-    const auto abortGeneration = [&]()
-    {
-        if (!AbortTrackedRecording())
-        {
-            m_geometryUpdateFailed = true;
-
-            Log::Error("Displacement recording discard unconfirmed; resource tracking remains unresolved.");
-
-            return;
-        }
-
-        // No Execute() occurred, so none of these barriers reached the GPU.
-        // This restores buffer tracking only; an AS mutation failure keeps
-        // m_geometryUpdateFailed set and retains all AS ownership changes.
-        restoreAbortedStates();
-    };
-
-    ID3D12GraphicsCommandList* commandList = m_commandContext.GetCommandList();
-
-    ID3D12DescriptorHeap* descriptorHeaps[] = {m_resourceDescriptorHeap.GetHeap()};
-
-    commandList->SetDescriptorHeaps(1, descriptorHeaps);
-
-    const auto patchRecordingStart = TimingClock::now();
-
-    if (!m_displacementGPUPatchBuffer.RecordUpdate(commandList, m_uploadBuffer, layout))
-    {
-        Log::Error("Failed to record GPU displacement patch metadata update.");
-        abortGeneration();
-        return false;
-    }
-
-    const auto patchRecordingDone = TimingClock::now();
-
-    if (!m_displacementVerticesPass.Execute(commandList, mesh, heightmap, m_uploadBuffer, settings.patchesPerAxis,
-                                            settings.subdivisionsPerPatch, settings.displacementScale,
-                                            settings.displacementMidpoint))
-    {
-        Log::Error("Failed to record GPU displacement vertex generation.");
-        abortGeneration();
-        return false;
-    }
-
-    if (!m_displacementIndicesPass.Execute(commandList, m_uploadBuffer, mesh, settings.patchesPerAxis,
-                                           settings.subdivisionsPerPatch,
-                                           m_displacementGPUPatchBuffer.GetDescriptorIndex()))
-    {
-        Log::Error("Failed to record GPU displacement index generation.");
-
-        abortGeneration();
-        return false;
-    }
-
-    const auto computeRecordingDone = TimingClock::now();
-
-    // AS recording mutates CPU ownership and TLAS instance metadata. From
-    // this point an aborted list cannot make the scene renderable again.
-
-    m_geometryUpdateFailed = true;
-
-    // Compute pass read transitions order UAV writes before BLAS input reads
-    // in this same list; there is no inter-submission COMMON decay here.
-    ID3D12GraphicsCommandList4* buildCommandList = m_commandContext.GetRayTracingCommandList();
-
-    if (!m_rayTracingScene.RebuildMeshBLAS(m_graphicsDevice.GetRayTracingDevice(), buildCommandList, &mesh,
-                                           generatedCounts))
-    {
-        Log::Error("Failed to record GPU displacement BLAS rebuild.");
-        abortGeneration();
-        return false;
-    }
-
-    if (!m_rayTracingScene.RefreshTLASReferences(buildCommandList, generationFrameIndex))
-    {
-        Log::Error("Failed to refresh TLAS references after GPU displacement generation.");
-        abortGeneration();
-        return false;
-    }
-
-    const auto buildRecordingDone = TimingClock::now();
-
-    if (!EndTrackedRecording())
-    {
-        Log::Error("Failed to close GPU displacement acceleration structure update.");
-        abortGeneration();
-        return false;
-    }
-
-    const auto recordingDone = TimingClock::now();
-
-    const bool submitted = ExecuteTrackedRecording(generationFrameIndex);
-
-    const auto executeDone = TimingClock::now();
-
-    // Execute() may submit work even if fence signaling fails.
-    // Always attempt to confirm GPU completion.
-
-    if (!m_commandContext.WaitForGPU())
-    {
-        Log::Error("GPU completion unconfirmed after combined displacement/BLAS/TLAS update.");
-        return false;
-    }
-
-    const auto waitDone = TimingClock::now();
-
-    if (!submitted)
-    {
-        Log::Error("Failed to submit combined displacement/BLAS/TLAS update.");
-
-        return false;
-    }
-
-    // Both submission and completion succeeded. Only now resolve staging and
-    // publish the counts used provisionally during BLAS recording.
-
-    if (!m_displacementGPUPatchBuffer.ConfirmUpdateCompletion(true))
-    {
-        Log::Error("Failed to resolve completed GPU displacement patch update.");
-        return false;
-    }
-
-    if (!mesh.SetGPUGeneratedGeometryCounts(generatedCounts.vertexCount, generatedCounts.indexCount))
-    {
-        Log::Error("Failed to register GPU-generated displacement geometry counts.");
-        return false;
-    }
-
-    const auto countsDone = TimingClock::now();
-
-    // The GPU has finished using the previous BLAS resources.
-    m_rayTracingScene.ReleaseRetiredBLASResources();
-
-    // Geometry changed, so temporal rendering history is no longer valid.
-    InvalidateSceneLighting(SceneLightingInvalidation::Geometry);
-    ResetSceneHistory();
-
-    // Ensure both frame slots refresh their TLAS state.
-    m_pendingGeometryTLASRefresh[0] = true;
-    m_pendingGeometryTLASRefresh[1] = true;
-
-    // The generated geometry and acceleration structures are ready.
-    m_geometryUpdateFailed = false;
-
-    const auto cleanupDone = TimingClock::now();
-
-    const auto milliseconds = [](TimingClock::time_point begin, TimingClock::time_point end)
-    { return std::to_string(std::chrono::duration<double, std::milli>(end - begin).count()); };
-    // CPU wall-clock only: waits include queued work and CPU blocking. Patch
-    // staging records the copy; all GPU work is covered by the combined wait.
-    // Total excludes formatting/logging and local teardown.
-    Log::Info(std::string("Displacement CPU wall-clock ms (not GPU execution times), path=") +
-              (reusePatchStorage ? "no-growth" : "idle-prepare") +
-              ": layout/validation=" + milliseconds(timingStart, layoutDone) +
-              ", capacity check/conditional full wait=" + milliseconds(layoutDone, initialWaitDone) +
-
-              ", patch preparation=" + milliseconds(initialWaitDone, patchPreparationDone) +
-              ", begin (includes slot fence wait)=" + milliseconds(patchPreparationDone, beginDone) +
-              ", slot fence blocking wait=" + std::to_string(m_commandContext.GetBeginFenceWaitMilliseconds()) +
-
-              ", recording setup=" + milliseconds(beginDone, patchRecordingStart) +
-              ", patch staging/recording=" + milliseconds(patchRecordingStart, patchRecordingDone) +
-              ", compute dispatch recording=" + milliseconds(patchRecordingDone, computeRecordingDone) +
-              ", BLAS/TLAS recording=" + milliseconds(computeRecordingDone, buildRecordingDone) +
-              ", combined close=" + milliseconds(buildRecordingDone, recordingDone) +
-
-              ", combined submission call=" + milliseconds(recordingDone, executeDone) +
-
-              ", combined blocking wait=" + milliseconds(executeDone, waitDone) + ", completion/count registration=" +
-              milliseconds(waitDone, countsDone) + ", cleanup/history=" + milliseconds(countsDone, cleanupDone) +
-              ", total=" + milliseconds(timingStart, cleanupDone));
-
-    return true;
-}
-
-bool Renderer::DrainAndResolveSceneDisplacement(
-
-    const Scene& scene,
-    DisplacementCompletionResult& result)
-{
-    if (m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0 || m_sceneResourceIdentity != scene.GetIdentity() ||
-        m_sceneResourceLifetime == 0)
-    {
-        Log::Error("Cannot resolve scene displacement during recording or for a different scene lifetime.");
+        Log::Error("Cannot drain scene work during recording or for a different scene lifetime.");
         return false;
     }
 
     // Replace, rather than supplement, Engine's existing teardown wait.
-    // A failed drain authorizes no cancellation, publication or resource release.
-
-    if (!m_commandContext.WaitForGPU())
-    {
-        return false;
-    }
-
-    const auto status = m_pendingDisplacementUpdate.status;
-
-    if (status == DisplacementUpdateStatus::Prepared)
-    {
-        if (m_pendingDisplacementUpdate.frameRecovery.state != DisplacementFrameExitState::Empty ||
-
-            !ValidateDisplacementHeightmapRegistration() || !CancelPreparedDisplacementRequest())
-        {
-            Log::Error("Cannot cancel prepared displacement ownership during scene teardown.");
-            return false;
-        }
-    }
-
-    else if (status == DisplacementUpdateStatus::Submitted)
-    {
-        // Queue idle alone does not resolve patch tracking or attest success.
-        // Existing polling validates the original token, every later owner,
-        // coverage, replacement identity and selective retirement before commit.
-
-        if (ProcessDisplacementCompletion() != DisplacementCompletionStatus::Finalized)
-        {
-            Log::Error("Drained displacement submission could not be safely finalized.");
-
-            return false;
-        }
-    }
-    else if (status != DisplacementUpdateStatus::Empty)
-    {
-        Log::Error("Cannot resolve discarded, recording or uncertain displacement ownership by queue drain.");
-
-        return false;
-    }
-
-    if (HasUnresolvedDisplacementUpdate())
-    {
-        return false; // Includes uncertain synchronous heightmap use and coverage.
-    }
-
-    DisplacementCompletionResult completed{};
-
-    if (m_completedDisplacementUpdate.requestRevision != 0)
-    {
-        // ECS phase 9 (9h-6): owner-aware delivery went with the Mirror Test hook; no registration exists to deliver to.
-        (void)scene;
-        return false; // Preserve an undeliverable payload and reject release.
-    }
-
-    result = completed;
-    return true;
+    // A failed drain authorizes no publication or resource release.
+    return m_commandContext.WaitForGPU();
 }
 
 std::uint64_t Renderer::GetEditorCompletedFence() const
@@ -21261,8 +18321,7 @@ bool Renderer::SubmitMaterialTableSnapshot(std::uint64_t identity, const std::ve
     }
 
     if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 ||
-       m_displacementExitScopeGeneration != 0 || m_resizeFailed)
+       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         if(errorMessage)
         {
@@ -21348,8 +18407,7 @@ bool Renderer::CopyMaterialTableSnapshot(std::uint64_t identity, std::vector<GPU
     }
 
     if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 ||
-       m_displacementExitScopeGeneration != 0 || m_resizeFailed)
+       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         if(errorMessage)
         {
@@ -21393,8 +18451,7 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
     const PreparedProjectTexture& prepared = *shared;
 
     if(!m_graphicsDevice.GetDevice() || m_sceneResourceLifetime == 0 || m_sceneInitializationAttempt.candidate ||
-       m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0 ||
-       m_resizeFailed || !ValidatePreparedProjectTexture(prepared))
+       m_activeRecordingGeneration != 0 || m_resizeFailed || !ValidatePreparedProjectTexture(prepared))
     {
         error = "Rejected: prepared texture data or Renderer lifecycle is invalid.";
         return false;
@@ -21555,8 +18612,7 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
     }
 
     if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 ||
-       m_displacementExitScopeGeneration != 0 || m_resizeFailed)
+       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         return fail("Material revision requires the current scene and no active recording.");
     }
@@ -21706,8 +18762,7 @@ bool Renderer::CanEditPendingMaterialBindings(const Scene& scene) const noexcept
 {
     return m_sceneResourceIdentity == scene.GetIdentity() && m_sceneResourceLifetime && !m_commandRecordingGeneration &&
         !m_activeRecordingGeneration && !m_commandSubmissionAttempted && !m_sceneInitializationAttempt.candidate &&
-        !m_sceneInitializationAttempt.failed && !m_resizeFailed && !m_geometryUpdateFailed &&
-        !m_displacementExitScopeGeneration && !HasUnresolvedDisplacementUpdate();
+        !m_sceneInitializationAttempt.failed && !m_resizeFailed && !m_geometryUpdateFailed;
 }
 
 

@@ -565,10 +565,45 @@ void Editor::DrawSceneViewportToolbar(const EditorWorkspaceRect& toolbarRectangl
         const float buttonWidth = ImGui::CalcTextSize(overlaysLabel).x + ImGui::GetFrameHeight() +
             ImGui::GetStyle().FramePadding.x * 2.0f;
         const float overlaysPositionX = (std::max)(0.0f, toolbarRectangle.size.x - buttonWidth);
+        // Draw Mode (Unity's scene view draw modes): sized for its longest entry, left of Overlays.
+        float drawModeTextWidth = 0.0f;
+
+        for(std::uint8_t mode = 0; mode < static_cast<std::uint8_t>(EditorViewMode::Count); ++mode)
+        {
+            drawModeTextWidth = (std::max)(drawModeTextWidth,
+                ImGui::CalcTextSize(EditorViewModeName(static_cast<EditorViewMode>(mode))).x);
+        }
+
+        const float drawModeWidth = drawModeTextWidth + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f;
+        const float drawModePositionX = (std::max)(0.0f, overlaysPositionX - ImGui::GetStyle().ItemSpacing.x - drawModeWidth);
 
         DrawGamePlayControls(icons, toolbarRectangle.size.x * 0.5f);
         ImGui::SameLine();
-        DrawGridSnapControls(overlaysPositionX - ImGui::GetStyle().ItemSpacing.x);
+        DrawGridSnapControls(drawModePositionX - ImGui::GetStyle().ItemSpacing.x);
+
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(drawModePositionX);
+        ImGui::SetNextItemWidth(drawModeWidth);
+
+        if(ImGui::BeginCombo("##SceneDrawMode", EditorViewModeName(m_viewMode)))
+        {
+            for(std::uint8_t mode = 0; mode < static_cast<std::uint8_t>(EditorViewMode::Count); ++mode)
+            {
+                const EditorViewMode viewMode = static_cast<EditorViewMode>(mode);
+
+                if(ImGui::Selectable(EditorViewModeName(viewMode), viewMode == m_viewMode))
+                {
+                    m_viewMode = viewMode;
+                }
+            }
+
+            ImGui::EndCombo();
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Draw Mode: how the scene view draws (Game Play always draws Lit)");
+        }
 
         ImGui::SameLine();
         ImGui::SetCursorPosX(overlaysPositionX);
@@ -712,6 +747,7 @@ ViewportPreferences Editor::GetViewportPreferences() const
     preferences.translationSnapInterval = m_translationSnapInterval;
     preferences.rotationSnapIntervalDegrees = m_rotationSnapIntervalDegrees;
     preferences.gridVisible = m_showViewportGrid;
+    preferences.drawMode = m_viewMode;
     return preferences;
 }
 
@@ -731,6 +767,7 @@ void Editor::ApplyViewportPreferences(const ViewportPreferences& preferences)
 {
     m_snapEnabled = preferences.snapEnabled;
     m_showViewportGrid = preferences.gridVisible;
+    m_viewMode = preferences.drawMode < EditorViewMode::Count ? preferences.drawMode : EditorViewMode::Lit;
 
     if(ViewportGridSnap::IsValidInterval(preferences.translationSnapInterval))
     {
@@ -744,6 +781,11 @@ void Editor::ApplyViewportPreferences(const ViewportPreferences& preferences)
 
     m_translationSnapIntervalDraft = m_translationSnapInterval;
     m_rotationSnapIntervalDraft = m_rotationSnapIntervalDegrees;
+}
+
+EditorViewMode Editor::GetViewportViewMode() const
+{
+    return IsSceneEditingLocked() ? EditorViewMode::Lit : m_viewMode;
 }
 
 std::optional<float> Editor::GetViewportGridSpacing() const

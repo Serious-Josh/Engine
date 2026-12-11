@@ -1138,6 +1138,8 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
     detail.explicitGradients = false;
     detail.uvDx = uvDx;
     detail.uvDy = uvDy;
+    detail.heightSlope = float2(0.0f, 0.0f);
+    detail.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     // Coverage: geometry_opacity times the opacity texture.
     float coverage = saturate(material.geometryOpacity);

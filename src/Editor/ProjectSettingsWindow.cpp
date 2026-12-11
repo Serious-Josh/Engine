@@ -650,6 +650,20 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     Tooltip("Builds the geometry that rays trace from clusters of triangles, on NVIDIA GPUs that support it. It builds faster\n"
         "but traces slower. Editor only, from the next launch.");
 
+    // Close-range displacement (materials in GeometryWithParallaxFallback).
+    ImGui::SeparatorText("Displacement");
+    const char* displacementQualities[] = {"Off (parallax only)", "Low (6 px triangles)", "Medium (4 px, default)",
+        "High (3 px)"};
+    DraftCombo("Displacement quality", draft.displacement.quality, displacementQualities);
+    Tooltip("Displaced materials near the camera become real geometry, morphing smoothly into parallax mapping with\n"
+        "distance. Off renders them with parallax occlusion mapping only (also in ray tracing). Smaller triangles cost more\n"
+        "GPU time; a material's Geometry detail scales them.");
+    DraftSliderUInt("Ray tracing budget (MB)", draft.displacement.rayTracingBudgetMegabytes,
+        DisplacementRenderingSettings::MinimumRayTracingBudgetMegabytes,
+        DisplacementRenderingSettings::MaximumRayTracingBudgetMegabytes);
+    Tooltip("GPU memory for the displaced meshes that rays trace (shadows, reflections, path tracing). Over it, meshes\n"
+        "built from then on get coarser.");
+
     // FG.3: DLSS Frame Generation (2x), in every lighting mode, Editor viewport only for now.
     ImGui::SeparatorText("DLSS Frame Generation");
     ImGui::Checkbox("Frame Generation (2x)", &draft.frameGeneration.enabled);
@@ -724,13 +738,6 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         {
             ImGui::TextDisabled("Two-bounce needs max path depth 3 or more; single-bounce is used meanwhile.");
         }
-
-        ImGui::BeginDisabled(pathTracing.psrMode == ProjectPsrMode::Off);
-        const char* psrDebugViews[] = {"Off", "Replacement Mask", "Reflected Normals", "Reflected Albedo"};
-        DraftCombo("PSR Debug View", pathTracing.psrDebugView, psrDebugViews);
-        Tooltip("Development view: replaces the image with the replaced G-buffer.");
-        SessionOverrideNote(debugUI, Field::psrDebugView);
-        ImGui::EndDisabled();
 
         ImGui::SeparatorText("DLSS Super Resolution");
         ImGui::Checkbox("Enable DLSS", &pathTracing.dlss);

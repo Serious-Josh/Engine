@@ -50,7 +50,7 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
     if(m_prepared) return {Status::Retry,"Cancel or publish the outstanding membership transaction first."};
     if(catalog.IsArchiveActivation()) return {Status::Unsupported,"Dynamic membership is editor file-scene infrastructure."};
     if(!r.m_sceneResourceLifetime || r.m_sceneResourceIdentity!=source.GetScene().GetIdentity()) return {Status::Stale,"Active renderer scene changed."};
-    if(source.HasPreparedScene() || source.HasMaterialAssignment() || r.HasUnresolvedDisplacementUpdate() ||
+    if(source.HasPreparedScene() || source.HasMaterialAssignment() ||
         r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || r.m_sceneInitializationAttempt.candidate)
         return {Status::Retry,"Finish conflicting scene preparation or recording before preparing membership."};
     if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
@@ -208,7 +208,6 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
         if(!CommitPreparedEditorScene(prepared,p->target->m_fileScene.GetDocument(),p->target->m_scene,p->target->m_viewSettings,p->target->m_objectMapping,&error,
             std::move(topology)))
             return {Status::Unsupported,error};
-        p->target->GetViewSettings().SetDisplacementPatchLODs(source.GetViewSettings().GetDisplacementPatchLODs());
         // Published geometry can be shared only through the stable BLAS registry.
         // Retained but not registered geometry stays pending for normal residency.
         const auto& targetObjects=p->target->GetScene().GetSlots();
@@ -268,7 +267,7 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
         return {Status::Stale,"Membership scene, renderer, revision or binding epoch changed."};
     if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
         return {Status::Failed,"Renderer requires checked recovery."};
-    if(active->HasPreparedScene() || active->HasMaterialAssignment() || r.HasUnresolvedDisplacementUpdate() ||
+    if(active->HasPreparedScene() || active->HasMaterialAssignment() ||
         r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || !r.m_rayTracingScene.CanRetireActiveMembership())
         return {Status::Retry,"Recording, conflicting preparation or retirement capacity is not ready."};
     if(r.m_rayTracingScene.m_membership->lastUseFence &&

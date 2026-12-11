@@ -42,7 +42,15 @@ namespace CookedMesh
         // HasLevelMorph: one MeshLevelMorph (four floats) per vertex follows the vertex colours.
         inline constexpr std::uint32_t HasLevelMorph = 4;
         inline constexpr std::uint32_t LevelMorphBytes = 16;
-        inline constexpr std::uint32_t SupportedFlags = HasVertexColors | HasLevels | HasLevelMorph;
+        // HasDisplacementAdjacency: level 0's MeshDisplacementAdjacency follows everything above (the levels included), as
+        // three sections: the welded vertex (four bytes per vertex), the direction and flags (three floats and a uint per
+        // vertex), the opposite half-edge (four bytes per index). Like HasLevels it is a feature flag rather than a format
+        // version: decoders that predate it reject it as an unsupported feature.
+        inline constexpr std::uint32_t HasDisplacementAdjacency = 8;
+        inline constexpr std::uint32_t WeldedVertexBytes = 4;
+        inline constexpr std::uint32_t DirectionBytes = 16;
+        inline constexpr std::uint32_t OppositeHalfEdgeBytes = 4;
+        inline constexpr std::uint32_t SupportedFlags = HasVertexColors | HasLevels | HasLevelMorph | HasDisplacementAdjacency;
 
         // Flattened static triangles, baked transforms/winding, normalized normals,
         // UV0 with scene FlipV policy already applied, generated tangent xyz/sign.

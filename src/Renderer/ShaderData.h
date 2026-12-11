@@ -454,6 +454,9 @@ namespace GpuMaterialLayerFlags
     inline constexpr unsigned int VertexColorRouteMask = 7u;
     inline constexpr unsigned int VertexColorInvert = 8u;
     inline constexpr unsigned int VertexColorChannelsMask = 0xFFFFu << VertexColorRouteShift;
+    // Parallax relief: MaterialWallTexture in bits 19-20 (SurfaceDetailWallWalk in SurfaceDetail.hlsli).
+    inline constexpr unsigned int WallTextureShift = 19u;
+    inline constexpr unsigned int WallTextureMask = 3u << WallTextureShift;
 }
 
 // GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold
@@ -613,8 +616,12 @@ struct RayTracingInstanceData
     unsigned int silhouetteEdgeBufferIndex = 0xFFFFFFFFu;
     // Vertex colours: this instance's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
     unsigned int vertexColorBufferIndex = 0xFFFFFFFFu;
-    unsigned int padding[2] = {};
+    // Close-range displacement (§5.10): RayTracingDisplacedHeights when the vertices are a displaced ray tracing mesh's
+    // (32 bytes: a PackedVertex and the height g its point represents, at byte 28), else 0.
+    unsigned int displacement = 0;
+    unsigned int padding = 0;
 };
+constexpr unsigned int RayTracingDisplacedHeights = 1u;
 
 static_assert(sizeof(MaterialConstants) == 32);
 static_assert(sizeof(Matrix4) == 64);

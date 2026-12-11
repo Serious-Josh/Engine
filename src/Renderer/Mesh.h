@@ -6,6 +6,7 @@
 
 #include "Math/Vector3.h"
 #include "assets/MeshMetadata.h"
+#include <span>
 #include <optional>
 
 #include <d3d12.h>
@@ -16,6 +17,8 @@
 #include <vector>
 
 class DescriptorHeap;
+struct MeshDisplacementAdjacency;
+struct Vertex;
 
 struct MeshBounds
 {
@@ -72,7 +75,7 @@ class Mesh
         size_t indexCount);
 
     // Empty mesh only. Bounds must enclose the seed and all future GPU output.
-    // Seed vertices must match the displacement Vertex ABI (48-byte stride).
+    // Seed vertices must match the GPU-written Vertex ABI (48-byte stride).
     bool InitializeGPUWritableSeeded(
         ID3D12Device* device,
         ResourceUploader& uploader,
@@ -158,6 +161,70 @@ class Mesh
     unsigned int GetClusterDescriptorIndex() const;
     const MeshClusters::Range* FindClusters(std::uint32_t firstIndex) const;
 
+    // Close-range displacement: the level 0 CPU geometry a displaced draw builds this mesh's triangle records from
+    // (DisplacementMeshData.h), kept alive by `owner` (the asset catalog's prepared geometry). Unset on GPU-written meshes.
+    struct DisplacementSource
+    {
+        std::shared_ptr<const void> owner;
+        const Vertex* vertices = nullptr;
+        std::size_t vertexCount = 0;
+        const std::uint32_t* indices = nullptr;
+        std::size_t indexCount = 0;
+        const MeshDisplacementAdjacency* adjacency = nullptr;
+    };
+    void SetDisplacementSource(DisplacementSource source);
+
+    // Close-range displacement (§5.10): a static ray tracing mesh. Its vertices are 32 bytes, a PackedVertex and the
+    // height g its point represents (the residual march's reference at a ray hit). The acceleration structure is built
+    // from this mesh's own index buffer; instance records read GetRayRecordIndexDescriptorIndex's, which holds the same
+    // triangles except that the base triangles the displaced leaves replace are real there (raster identities name them)
+    // and degenerate in the acceleration structure's. The base part is uploaded here; the leaves are written on the GPU.
+    struct DisplacedRayTracingSeed
+    {
+        // baseVertexCount 32-byte vertices.
+        std::span<const std::uint32_t> vertexWords;
+        std::size_t baseVertexCount = 0;
+        std::size_t vertexCount = 0;
+        // Three per base triangle each.
+        std::span<const std::uint32_t> recordIndices;
+        std::span<const std::uint32_t> structureIndices;
+        std::size_t indexCount = 0;
+        // One per base triangle.
+        std::span<const std::uint32_t> slots;
+        MeshBounds bounds;
+    };
+    bool InitializeDisplacedRayTracing(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const DisplacedRayTracingSeed& seed);
+    bool IsDisplacedRayTracing() const noexcept { return m_rayRecordIndices.GetResource() != nullptr; }
+    // UINT_MAX for every other mesh.
+    unsigned int GetRayRecordIndexDescriptorIndex() const;
+    // The raw UAVs the leaves are written through.
+    struct DisplacedRayTracingTargets
+    {
+        unsigned int vertices = UINT_MAX;
+        unsigned int recordIndices = UINT_MAX;
+        unsigned int structureIndices = UINT_MAX;
+        unsigned int slots = UINT_MAX;
+    };
+    DisplacedRayTracingTargets GetDisplacedRayTracingTargets() const;
+    // Around the GPU writes (the seed upload's submission left the buffers in COMMON): to UAV, then readable.
+    void BeginDisplacedRayTracingWrites(ID3D12GraphicsCommandList* commandList);
+    void EndDisplacedRayTracingWrites(ID3D12GraphicsCommandList* commandList);
+    bool HasDisplacementSource() const noexcept { return m_displacementSource.adjacency != nullptr; }
+    const Vertex* GetDisplacementSourceVertices() const noexcept { return m_displacementSource.vertices; }
+    std::size_t GetDisplacementSourceVertexCount() const noexcept { return m_displacementSource.vertexCount; }
+    const std::uint32_t* GetDisplacementSourceIndices() const noexcept { return m_displacementSource.indices; }
+    std::size_t GetDisplacementSourceIndexCount() const noexcept { return m_displacementSource.indexCount; }
+    // The triangle records' raw SRV, built (and uploaded) on first use; UINT_MAX without a source or when the build failed.
+    // scale: null for the mesh as authored, else an instance's quantised scale (DisplacementMeshData::QuantisedInstanceScale),
+    // whose records keep the relief in world metres; at most MaximumScaledDisplacementRecords scales per mesh (UINT_MAX past
+    // that: the draw falls back to parallax mapping).
+    unsigned int EnsureDisplacementRecords(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        const float* scale = nullptr);
+    static constexpr std::size_t MaximumScaledDisplacementRecords = 64;
+    // The largest UV extent (R) of any triangle in the records, which bounds the patch tree's depth; 0 before they exist.
+    float GetDisplacementMaxUVExtent() const noexcept { return m_displacementMaxUVExtent; }
+
     // Mega Geometry: null or empty unless it is on and the mesh has clusters.
     void SetRayClusters(std::shared_ptr<const RayClusters> clusters) { m_rayClusters = std::move(clusters); }
     const RayClusters* GetRayClusters() const { return m_rayClusters.get(); }
@@ -233,6 +300,23 @@ class Mesh
     Buffer m_clusters;
     std::vector<MeshClusters::Range> m_clusterRanges;
     std::shared_ptr<const RayClusters> m_rayClusters;
+    DisplacementSource m_displacementSource;
+    Buffer m_rayRecordIndices;
+    Buffer m_displacementRecords;
+    bool m_displacementRecordsFailed = false;
+    float m_displacementMaxUVExtent = 0.0f;
+    // Non-uniformly or non-unit scaled instances' records, one per quantised scale.
+    struct ScaledDisplacementRecords
+    {
+        float scale[3] = {};
+        Buffer buffer;
+        bool failed = false;
+    };
+    std::vector<std::unique_ptr<ScaledDisplacementRecords>> m_scaledDisplacementRecords;
+    void ReleaseDisplacementRecords();
+    // Builds and uploads one record set; returns its SRV or UINT_MAX.
+    unsigned int BuildDisplacementRecords(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+        Buffer& buffer, const float* scale);
 
     struct Level
     {

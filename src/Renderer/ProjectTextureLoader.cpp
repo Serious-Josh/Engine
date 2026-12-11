@@ -81,6 +81,16 @@ namespace
             }
 
             break;
+        case DXGI_FORMAT_R16_UNORM:
+            // 16-bit heights (TextureCompression::R16): single-channel data only.
+            bytesPerUnit = 2;
+
+            if(image.interpretation != ProjectTextureInterpretation::ScalarData || image.srvFormat != image.resourceFormat)
+            {
+                return false;
+            }
+
+            break;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
             bytesPerUnit = 16;
 
@@ -445,6 +455,73 @@ namespace
         }
     }
 
+    // 16-bit heights (TextureCompression::R16): the source's grey channel at 16 bits, box-filtered mips (each level's
+    // texel averages the up to 2 x 2 texels it covers, D3D sizes), maximum size and mipmaps applied like the other formats.
+    void PrepareGray16Texture(const std::filesystem::path& path, const TextureImport::Effective& settings,
+        ProjectTextureInterpretation interpretation, PreparedProjectTexture& image)
+    {
+        Gray16ImageData decoded;
+
+        if(!ImageLoader::LoadGray16(path, decoded) || decoded.width == 0 || decoded.height == 0 ||
+           decoded.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || decoded.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            throw std::runtime_error("Cannot decode the texture at 16 bits.");
+        }
+
+        std::vector<Gray16ImageData> levels;
+        levels.push_back(std::move(decoded));
+
+        while(settings.mipmaps && (levels.back().width > 1 || levels.back().height > 1))
+        {
+            const Gray16ImageData& source = levels.back();
+            Gray16ImageData next;
+            next.width = (std::max)(1u, source.width / 2);
+            next.height = (std::max)(1u, source.height / 2);
+            next.pixels.resize(static_cast<size_t>(next.width) * next.height);
+
+            for(unsigned int y = 0; y < next.height; ++y)
+            {
+                for(unsigned int x = 0; x < next.width; ++x)
+                {
+                    std::uint32_t sum = 0;
+                    std::uint32_t count = 0;
+
+                    for(unsigned int dy = 0; dy < 2; ++dy)
+                    {
+                        for(unsigned int dx = 0; dx < 2; ++dx)
+                        {
+                            const unsigned int sourceX = (std::min)(x * 2 + dx, source.width - 1);
+                            const unsigned int sourceY = (std::min)(y * 2 + dy, source.height - 1);
+                            sum += source.pixels[static_cast<size_t>(sourceY) * source.width + sourceX];
+                            ++count;
+                        }
+                    }
+
+                    next.pixels[static_cast<size_t>(y) * next.width + x] = static_cast<std::uint16_t>((sum + count / 2) / count);
+                }
+            }
+
+            levels.push_back(std::move(next));
+        }
+
+        while(settings.maxSize && levels.size() > 1 && (std::max)(levels.front().width, levels.front().height) > settings.maxSize)
+        {
+            levels.erase(levels.begin());
+        }
+
+        image.interpretation = interpretation;
+        image.width = levels.front().width;
+        image.height = levels.front().height;
+        image.resourceFormat = DXGI_FORMAT_R16_UNORM;
+        image.srvFormat = DXGI_FORMAT_R16_UNORM;
+
+        for(const Gray16ImageData& level : levels)
+        {
+            Append(image, reinterpret_cast<const unsigned char*>(level.pixels.data()), static_cast<size_t>(level.width) * 2,
+                level.pixels.size() * 2);
+        }
+    }
+
     // PNG/JPG/... with M-13 settings. Without an import context (or for a source that has no settings) this is the
     // pre-M-13 path: RGBA8 with a full mip chain.
     void PrepareDecodedTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
@@ -503,6 +580,18 @@ namespace
                     }
                 }
             }
+        }
+
+        if(settings.compression == TextureCompression::R16)
+        {
+            PrepareGray16Texture(path, settings, interpretation, image);
+
+            if(!cacheFile.empty())
+            {
+                WriteCachedTexture(cacheFile, image);
+            }
+
+            return;
         }
 
         ImageData decoded;

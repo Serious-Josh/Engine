@@ -171,6 +171,14 @@ RayTracingInstanceData RayTracingSceneResources::LevelRecord(std::size_t slot) c
         record.vertexColorBufferIndex = level->GetVertexColorDescriptorIndex();
         record.triangleSlotBufferIndex = level->GetTriangleSlotDescriptorIndex();
         record.triangleSlotOffset = 0;
+
+        // A displaced ray tracing mesh (§5.10): the records' index buffer keeps the base triangles the displaced leaves
+        // replace (raster identities name them), and the vertices carry heights.
+        if (level->IsDisplacedRayTracing())
+        {
+            record.indexBufferIndex = level->GetRayRecordIndexDescriptorIndex();
+            record.displacement = RayTracingDisplacedHeights;
+        }
     }
 
     return record;

@@ -25,16 +25,18 @@ namespace
         "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface",
         "Layers", "Specular", "Anisotropy"};
 
-    constexpr std::array<TextureCompression, 5> CompressionChoices = {
+    constexpr std::array<TextureCompression, 6> CompressionChoices = {
         TextureCompression::Uncompressed, TextureCompression::BC1, TextureCompression::BC4, TextureCompression::BC5,
-        TextureCompression::BC7};
+        TextureCompression::BC7, TextureCompression::R16};
 
-    constexpr std::array<const char*, 5> CompressionHints = {
+    constexpr std::array<const char*, 6> CompressionHints = {
         "RGBA8, 4 bytes per texel",
         "RGB, 0.5 bytes per texel (base colour, ARM)",
         "One channel, 0.5 bytes per texel (roughness, metallic, AO, height)",
         "Two channels, 1 byte per texel (normal maps)",
-        "RGB (RGBA for layer maps), 1 byte per texel, best quality (slower to encode)"};
+        "RGB (RGBA for layer maps), 1 byte per texel, best quality (slower to encode)",
+        "16-bit height, 2 bytes per texel: 65536 levels for displaced geometry and parallax (needs a 16-bit source\n"
+        "image; height slots only, other slots use their automatic choice)"};
 
     constexpr std::array<unsigned, 7> MaxSizeChoices = {0, 8192, 4096, 2048, 1024, 512, 256};
 
@@ -87,7 +89,8 @@ namespace
             height = (std::max)(1u, height / 2);
         }
 
-        if(compression != TextureCompression::Uncompressed && !TextureCompressionEncoder::CanCompress(width, height))
+        if(compression != TextureCompression::Uncompressed && compression != TextureCompression::R16 &&
+           !TextureCompressionEncoder::CanCompress(width, height))
         {
             compression = TextureCompression::Uncompressed;
         }
@@ -97,9 +100,9 @@ namespace
 
         while(true)
         {
-            if(compression == TextureCompression::Uncompressed)
+            if(compression == TextureCompression::Uncompressed || compression == TextureCompression::R16)
             {
-                total += std::uint64_t(width) * height * 4;
+                total += std::uint64_t(width) * height * (compression == TextureCompression::R16 ? 2 : 4);
             }
             else
             {
@@ -461,7 +464,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
         savedBytes += EstimateGPUBytes(width, height, ShownCompression(saved), saved.maxSize, saved.mipmaps);
         pendingBytes += EstimateGPUBytes(width, height, pendingCompression, pendingMaxSize, pendingMipmaps);
         pendingFallsBack = pendingFallsBack || (pendingCompression != TextureCompression::Uncompressed &&
-            !TextureCompressionEncoder::CanCompress(width, height));
+            pendingCompression != TextureCompression::R16 && !TextureCompressionEncoder::CanCompress(width, height));
     }
 
     if(HasUnsavedTextureImport())
@@ -617,4 +620,48 @@ bool InspectorPanel::SaveTextureImport(const ProjectPaths& paths, const ProjectA
         (refreshed ? "; refreshing " + std::to_string(refreshed) + " material" + (refreshed == 1 ? "" : "s") + "." : ".") +
         failures;
     return failures.empty();
+}
+
+InspectorPanel::HeightPrecision InspectorPanel::QueryHeightPrecision(const std::string& reference, const ProjectPaths& paths,
+    const ProjectAssetRegistry& registry)
+{
+    if(m_heightPrecision.reference == reference && m_heightPrecision.generation == m_heightPrecisionGeneration)
+    {
+        return m_heightPrecision;
+    }
+
+    HeightPrecision precision;
+    precision.reference = reference;
+    precision.generation = m_heightPrecisionGeneration;
+    const auto id = AssetID::ParseReference(reference);
+    const auto resolved = id ? ProjectAssetResolver::Resolve(paths, registry, *id) : AssetResolution{};
+
+    if(resolved.status == AssetAvailability::Available && TextureImport::IsCompressibleSource(resolved.resolvedPath))
+    {
+        TextureImportSettings settings;
+        precision.known = TextureImport::Load(resolved.resolvedPath, settings);
+        precision.path = resolved.resolvedPath;
+        precision.sixteenBit = settings.compressionAssigned && settings.compression == TextureCompression::R16;
+        precision.sixteenBitSource = stbi_is_16_bit(resolved.resolvedPath.string().c_str()) != 0;
+    }
+
+    m_heightPrecision = precision;
+    return precision;
+}
+
+bool InspectorPanel::SwitchHeightTo16Bit(const std::filesystem::path& texture, const ProjectPaths& paths,
+    const ProjectAssetRegistry& registry)
+{
+    // Through the Texture Import save, which re-publishes every material using the texture; the selection comes back after.
+    const auto previous = m_textureImportSelection;
+    LoadTextureImportSelection({texture}, paths, registry);
+    m_textureImportEdit.compression = TextureCompression::R16;
+    m_textureImportTouched = {};
+    m_textureImportTouched[CompressionField] = true;
+    const bool saved = !m_textureImportTargets.empty() && SaveTextureImport(paths, registry);
+    const std::string status = m_textureImportStatus;
+    LoadTextureImportSelection(previous, paths, registry);
+    m_textureImportStatus = status;
+    ++m_heightPrecisionGeneration;
+    return saved;
 }

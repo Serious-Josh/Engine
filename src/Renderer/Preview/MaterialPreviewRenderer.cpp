@@ -53,7 +53,7 @@ namespace
         // surfaceDetailMode's top bit (the constants are at the 64-DWORD root signature limit).
         unsigned int subsurfaceTextureIndex;
         unsigned int aoTextureIndex;
-        // The surface detail mode; bit 31: preferARM.
+        // The surface detail mode (bits 0-7); bits 29-30: the wall texture (MaterialWallTexture); bit 31: preferARM.
         unsigned int surfaceDetailMode;
 
         unsigned int heightTextureIndex;
@@ -101,7 +101,9 @@ namespace
         constants.armTextureIndex = material.armTextureIndex;
         constants.subsurfaceTextureIndex = material.subsurfaceTextureIndex;
         constants.aoTextureIndex = material.aoTextureIndex;
-        constants.surfaceDetailMode = (material.surfaceDetailMode & 0x7FFFFFFFu) | (material.preferARM != 0u ? 0x80000000u : 0u);
+        constants.surfaceDetailMode = (material.surfaceDetailMode & 0xFFu) |
+            (((material.layerFlags & GpuMaterialLayerFlags::WallTextureMask) >> GpuMaterialLayerFlags::WallTextureShift) << 29u) |
+            (material.preferARM != 0u ? 0x80000000u : 0u);
         constants.heightTextureIndex = material.heightTextureIndex;
         constants.heightScale = material.heightScale;
         constants.heightBias = material.heightBias;
@@ -173,6 +175,13 @@ namespace
         if(GpuMaterialRendersForward(request.material))
         {
             key["forwardPreview"] = "f1-checker-coverage-transmission";
+        }
+
+        // Wall texture walk (2026-12-10): parallax materials' walls changed; other thumbnails keep their fingerprints.
+        if(request.material.surfaceDetailMode != 0u && request.material.heightScale != 0.0f)
+        {
+            key["wallTexture"] = "w1-" + std::to_string(
+                (request.material.layerFlags & GpuMaterialLayerFlags::WallTextureMask) >> GpuMaterialLayerFlags::WallTextureShift);
         }
 
         for(size_t slot = 0; slot < request.textures.size(); ++slot)

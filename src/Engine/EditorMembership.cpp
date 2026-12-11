@@ -97,7 +97,7 @@ bool Engine::BeginEditorMembership(Editor::HistoryReplayRequest request, bool re
             if(sameMembership)
             {
                 // Reuse the renderer's existing authored-edit eligibility gate. It covers
-                // recording/submission uncertainty and pending displacement or recovery.
+                // recording/submission uncertainty and recovery.
                 if(!m_renderer.CanEditPendingMaterialBindings(owner->GetScene()))
                 {
                     error = "Renderer is not ready for a hierarchy-only commit; scene unchanged.";

@@ -43,7 +43,7 @@ cbuffer RestirPtConstants : register(b2)
     uint restirPtFrameIndex;
     // Raw UAV of RESTIR_PT_COUNTER_* 32-bit counters, 0xFFFFFFFF when none.
     uint restirPtCounterIndex;
-    uint restirPtDebugView;
+    uint restirPtUnusedPadding;
     uint restirPtTableLightCount;
 
     // M5.1-4: the original reconnection criteria [P 14]: minimum distance (2% of the smallest scene dimension) and
@@ -434,9 +434,12 @@ PathTracePrimaryRelief RestirPtLoadPrimaryRelief(uint2 pixel, int state, float3 
     }
 
     const float distanceToPlane = dot(planeNormal, position0 - reliefPoint) / planeClimb;
+    // Close-range displacement's shell exit (§5.10): a displaced material's rays start at the relief's top, so a point
+    // above the base mesh (a displaced pixel) is marched as well; heights stay relative to the base mesh.
+    const bool shellExit = material.surfaceDetailMode == SurfaceDetailModeGeometryWithParallaxFallback;
 
     // Also rejects a non-finite point. The top of the relief has nothing above it.
-    if(!(distanceToPlane > 1.0e-5f) || !isfinite(distanceToPlane))
+    if(!(shellExit || distanceToPlane > 1.0e-5f) || !isfinite(distanceToPlane))
     {
         return relief;
     }

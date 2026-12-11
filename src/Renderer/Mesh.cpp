@@ -2,6 +2,8 @@
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DescriptorHeap.h"
+#include "Renderer/Displacement/DisplacementMeshData.h"
+#include "Renderer/MeshDisplacementAdjacency.h"
 #include "Renderer/Vertex.h"
 
 #include <algorithm>
@@ -759,8 +761,11 @@ bool Mesh::ReplaceGeometry(
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
-    // The clusters describe the old geometry.
+    // The clusters and the displacement records describe the old geometry.
     m_clusterRanges.clear();
+    ReleaseDisplacementRecords();
+    m_displacementSource = {};
+    m_displacementRecordsFailed = false;
 
     const size_t stride = m_layout.GetStride();
 
@@ -924,11 +929,15 @@ void Mesh::Shutdown()
     m_threadWidening.Shutdown();
     m_vertexColors.Shutdown();
     m_triangleSlots.Shutdown();
+    m_rayRecordIndices.Shutdown();
 
     m_levelMorph.Shutdown();
     m_clusters.Shutdown();
     m_clusterRanges.clear();
     m_rayClusters.reset();
+    ReleaseDisplacementRecords();
+    m_displacementSource = {};
+    m_displacementRecordsFailed = false;
 
     for (Level& level : m_levels)
     {
@@ -1088,11 +1097,124 @@ MeshBounds Mesh::GetRenderBounds() const
     return bounds;
 }
 
+namespace
+{
+    // Mesh levels and displaced ray tracing meshes share one space of IDs (the level BLAS cache's keys).
+    std::uint64_t NextLevelID()
+    {
+        static std::atomic<std::uint64_t> nextLevelID{1};
+        return nextLevelID.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void Mesh::AddLevel(std::unique_ptr<Mesh> level, float error)
 {
-    static std::atomic<std::uint64_t> nextLevelID{1};
-    level->m_levelID = nextLevelID.fetch_add(1, std::memory_order_relaxed);
+    level->m_levelID = NextLevelID();
     m_levels.push_back({std::move(level), error});
+}
+
+bool Mesh::InitializeDisplacedRayTracing(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const DisplacedRayTracingSeed& seed)
+{
+    constexpr std::size_t VertexBytes = 32;
+    const std::size_t baseTriangles = seed.slots.size();
+
+    if (!device || m_vertexBuffer.GetResource() || m_indexBuffer.GetResource() || seed.baseVertexCount == 0 ||
+        seed.vertexWords.size() != seed.baseVertexCount * (VertexBytes / 4) || seed.vertexCount < seed.baseVertexCount ||
+        seed.recordIndices.size() != baseTriangles * 3 || seed.structureIndices.size() != baseTriangles * 3 ||
+        seed.indexCount < baseTriangles * 3 || seed.indexCount % 3 != 0 || !seed.bounds.valid ||
+        seed.vertexCount > UINT_MAX / VertexBytes || seed.indexCount > UINT_MAX / sizeof(std::uint32_t))
+    {
+        return false;
+    }
+
+    constexpr D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    Buffer vertices;
+    Buffer structureIndices;
+    Buffer recordIndices;
+    Buffer slots;
+    const std::size_t triangles = seed.indexCount / 3;
+
+    if (!vertices.InitializeGPUWritableSeeded(device, uploader, seed.vertexWords.data(), seed.vertexWords.size_bytes(),
+            seed.vertexCount * VertexBytes, readState) ||
+        !structureIndices.InitializeGPUWritableSeeded(device, uploader, seed.structureIndices.data(),
+            seed.structureIndices.size_bytes(), seed.indexCount * sizeof(std::uint32_t), readState) ||
+        !recordIndices.InitializeGPUWritableSeeded(device, uploader, seed.recordIndices.data(),
+            seed.recordIndices.size_bytes(), seed.indexCount * sizeof(std::uint32_t), readState) ||
+        !slots.InitializeGPUWritableSeeded(device, uploader, seed.slots.data(), seed.slots.size_bytes(),
+            triangles * sizeof(std::uint32_t), readState) ||
+        !vertices.CreateRawSRV(device, descriptorHeap) || !vertices.CreateRawUAV(device, descriptorHeap) ||
+        !structureIndices.CreateRawSRV(device, descriptorHeap) || !structureIndices.CreateRawUAV(device, descriptorHeap) ||
+        !recordIndices.CreateRawSRV(device, descriptorHeap) || !recordIndices.CreateRawUAV(device, descriptorHeap) ||
+        !slots.CreateStructuredSRV(device, descriptorHeap, sizeof(std::uint32_t)) || !slots.CreateRawUAV(device, descriptorHeap))
+    {
+        vertices.Shutdown();
+        structureIndices.Shutdown();
+        recordIndices.Shutdown();
+        slots.Shutdown();
+        return false;
+    }
+
+    m_vertexBuffer = std::move(vertices);
+    m_indexBuffer = std::move(structureIndices);
+    m_rayRecordIndices = std::move(recordIndices);
+    m_triangleSlots = std::move(slots);
+    // A PackedVertex and the height g.
+    m_layout = CreatePackedVertexLayout();
+    m_layout.Add("DISPLACEMENTHEIGHT", 0, VertexAttributeType::Float, 28);
+    m_bounds = seed.bounds;
+    m_vertexCapacity = seed.vertexCount;
+    m_indexCapacity = seed.indexCount;
+    m_vertexCount = seed.vertexCount;
+    m_indexCount = seed.indexCount;
+    m_gpuWritable = true;
+    ResetMetadata();
+    m_vertexBufferView = {};
+    m_vertexBufferView.BufferLocation = m_vertexBuffer.GetGPUAddress();
+    m_vertexBufferView.StrideInBytes = static_cast<UINT>(VertexBytes);
+    m_vertexBufferView.SizeInBytes = static_cast<UINT>(seed.vertexCount * VertexBytes);
+    m_indexBufferView = {};
+    m_indexBufferView.BufferLocation = m_indexBuffer.GetGPUAddress();
+    m_indexBufferView.SizeInBytes = static_cast<UINT>(seed.indexCount * sizeof(std::uint32_t));
+    m_indexBufferView.Format = DXGI_FORMAT_R32_UINT;
+    m_levelID = NextLevelID();
+    return true;
+}
+
+unsigned int Mesh::GetRayRecordIndexDescriptorIndex() const
+{
+    return m_rayRecordIndices.GetResource() ? m_rayRecordIndices.GetDescriptorIndex() : UINT_MAX;
+}
+
+Mesh::DisplacedRayTracingTargets Mesh::GetDisplacedRayTracingTargets() const
+{
+    DisplacedRayTracingTargets targets;
+
+    if (IsDisplacedRayTracing())
+    {
+        targets.vertices = m_vertexBuffer.GetUAVDescriptorIndex();
+        targets.recordIndices = m_rayRecordIndices.GetUAVDescriptorIndex();
+        targets.structureIndices = m_indexBuffer.GetUAVDescriptorIndex();
+        targets.slots = m_triangleSlots.GetUAVDescriptorIndex();
+    }
+
+    return targets;
+}
+
+void Mesh::BeginDisplacedRayTracingWrites(ID3D12GraphicsCommandList* commandList)
+{
+    for (Buffer* buffer : {&m_vertexBuffer, &m_indexBuffer, &m_rayRecordIndices, &m_triangleSlots})
+    {
+        buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+}
+
+void Mesh::EndDisplacedRayTracingWrites(ID3D12GraphicsCommandList* commandList)
+{
+    for (Buffer* buffer : {&m_vertexBuffer, &m_indexBuffer, &m_rayRecordIndices, &m_triangleSlots})
+    {
+        buffer->Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 }
 
 bool Mesh::InitializeTriangleSlots(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
@@ -1152,6 +1274,97 @@ bool Mesh::InitializeClusters(ID3D12Device* device, ResourceUploader& uploader, 
 
     m_clusterRanges = std::move(clusters.ranges);
     return true;
+}
+
+void Mesh::SetDisplacementSource(DisplacementSource source)
+{
+    ReleaseDisplacementRecords();
+    const bool matches = source.adjacency && source.vertices && source.indices && source.vertexCount == m_vertexCount &&
+        source.indexCount == m_indexCount && source.adjacency->Matches(source.vertexCount, source.indexCount);
+    m_displacementSource = matches ? std::move(source) : DisplacementSource{};
+}
+
+void Mesh::ReleaseDisplacementRecords()
+{
+    m_displacementRecords.Shutdown();
+    m_displacementRecordsFailed = false;
+
+    for(const auto& scaled : m_scaledDisplacementRecords)
+    {
+        scaled->buffer.Shutdown();
+    }
+
+    m_scaledDisplacementRecords.clear();
+}
+
+unsigned int Mesh::EnsureDisplacementRecords(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    const float* scale)
+{
+    if(!scale)
+    {
+        if(m_displacementRecords.GetDescriptorIndex() != UINT_MAX)
+        {
+            return m_displacementRecords.GetDescriptorIndex();
+        }
+
+        if(m_displacementRecordsFailed || !HasDisplacementSource())
+        {
+            return UINT_MAX;
+        }
+
+        const unsigned int index = BuildDisplacementRecords(device, uploader, descriptorHeap, m_displacementRecords, nullptr);
+        m_displacementRecordsFailed = index == UINT_MAX;
+        return index;
+    }
+
+    for(const auto& scaled : m_scaledDisplacementRecords)
+    {
+        if(scaled->scale[0] == scale[0] && scaled->scale[1] == scale[1] && scaled->scale[2] == scale[2])
+        {
+            return scaled->failed ? UINT_MAX : scaled->buffer.GetDescriptorIndex();
+        }
+    }
+
+    if(!HasDisplacementSource() || m_scaledDisplacementRecords.size() >= MaximumScaledDisplacementRecords)
+    {
+        return UINT_MAX;
+    }
+
+    auto& scaled = *m_scaledDisplacementRecords.emplace_back(std::make_unique<ScaledDisplacementRecords>());
+    std::copy(scale, scale + 3, scaled.scale);
+    const unsigned int index = BuildDisplacementRecords(device, uploader, descriptorHeap, scaled.buffer, scale);
+    scaled.failed = index == UINT_MAX;
+    return index;
+}
+
+unsigned int Mesh::BuildDisplacementRecords(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
+    Buffer& buffer, const float* scale)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+    const std::vector<std::uint32_t> words = DisplacementMeshData::BuildTriangleRecords(
+        {m_displacementSource.vertices, m_displacementSource.vertexCount},
+        {m_displacementSource.indices, m_displacementSource.indexCount}, *m_displacementSource.adjacency,
+        GetMetadata().submeshes, scale);
+
+    if(words.empty() || !buffer.Initialize(device, uploader, words.data(), words.size() * sizeof(std::uint32_t),
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
+        !buffer.CreateRawSRV(device, descriptorHeap))
+    {
+        buffer.Shutdown();
+        return UINT_MAX;
+    }
+
+    float extent = 0.0f;
+
+    for(std::size_t triangle = 0; triangle < words.size() / DisplacementMeshData::TriangleWords; ++triangle)
+    {
+        float value = 0.0f;
+        std::memcpy(&value, &words[triangle * DisplacementMeshData::TriangleWords + 3], sizeof(float));
+        extent = (std::max)(extent, value);
+    }
+
+    m_displacementMaxUVExtent = extent;
+    return buffer.GetDescriptorIndex();
 }
 
 unsigned int Mesh::GetClusterDescriptorIndex() const

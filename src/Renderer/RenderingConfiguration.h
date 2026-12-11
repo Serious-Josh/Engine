@@ -39,7 +39,6 @@ struct RenderingConfiguration
     PathTraceReferenceSettings pathTrace;
 
     // Path Tracing only (None / Off / defaults in the other modes).
-    ToneMapDebugView psrDebugView = ToneMapDebugView::None;
     PathTraceDenoiserMode denoiser = PathTraceDenoiserMode::Off;
     PathTraceDenoiserVisualization denoiserVisualization{};
     PathTraceDenoiserStages denoiserStages{};
@@ -75,6 +74,10 @@ struct RenderingConfiguration
     // RendererOptions::meshLevels, meshLevelBias, heavyFoliageLevelBias, foliageTriangleSize, meshLevelColors and triangleDensity.
     bool meshLevels = true;
     float meshLevelBias = 0.0f;
+    // RendererOptions::displacement, displacementEdgePixels and displacementRayBudgetMegabytes.
+    bool displacement = true;
+    float displacementEdgePixels = 4.0f;
+    std::uint32_t displacementRayBudgetMegabytes = 256;
     float heavyFoliageLevelBias = 0.0f;
     int foliageTriangleSize = 0;
     bool meshLevelColors = false;

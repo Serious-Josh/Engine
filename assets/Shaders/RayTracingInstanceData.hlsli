@@ -37,8 +37,13 @@ struct RayTracingInstanceData
     uint silhouetteEdgeBufferIndex;
     // Vertex colours: the instance's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
     uint vertexColorBufferIndex;
-    uint2 padding;
+    // Close-range displacement: RAY_TRACING_DISPLACED_HEIGHTS when the vertices are a displaced ray tracing mesh's (32
+    // bytes: a PackedVertex and the height g its point represents, at byte 28), else 0.
+    uint displacement;
+    uint padding;
 };
+
+#define RAY_TRACING_DISPLACED_HEIGHTS 1u
 
 uint ResolveHitMaterial(RayTracingInstanceData instance, uint primitiveIndex)
 {

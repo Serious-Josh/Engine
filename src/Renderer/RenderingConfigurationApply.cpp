@@ -18,7 +18,6 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.rtgiContactAORadius = configuration.rtgiContactAORadius;
 
     options.pathTraceReference = configuration.pathTrace;
-    options.psrDebugView = configuration.psrDebugView;
     options.sharc = configuration.sharc;
     options.forwardMirror = configuration.forwardMirror;
     options.forwardDiffuseRay = configuration.forwardDiffuseRay;
@@ -34,6 +33,9 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.forwardMirrorAllTileLights = configuration.forwardMirrorAllTileLights;
     options.maskedDistantCutoutOverride = configuration.maskedDistantCutoutOverride;
     options.meshLevelBias = configuration.meshLevelBias;
+    options.displacement = configuration.displacement;
+    options.displacementEdgePixels = configuration.displacementEdgePixels;
+    options.displacementRayBudgetMegabytes = configuration.displacementRayBudgetMegabytes;
     options.meshLevels = configuration.meshLevels;
     options.meshLevelColors = configuration.meshLevelColors;
     options.triangleDensity = configuration.triangleDensity;

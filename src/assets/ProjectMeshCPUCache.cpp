@@ -38,6 +38,7 @@ size_t ProjectMeshCPUCache::GeometryBytes(const ImportedMesh& geometry)
     bytes += geometry.indices.capacity() * sizeof(std::uint32_t);
     bytes += geometry.vertexColors.capacity() * sizeof(std::uint32_t);
     bytes += geometry.levelMorph.capacity() * sizeof(MeshLevelMorph);
+    bytes += geometry.displacementAdjacency.Bytes();
 
     bytes += geometry.coarserLevels.capacity() * sizeof(ImportedMeshLevel);
 

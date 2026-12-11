@@ -60,8 +60,8 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         return result(Status::Failed, "Renderer submission or resource state requires checked recovery.");
     }
 
-    if (runtime.HasPreparedScene() || runtime.HasMaterialAssignment() || renderer.HasUnresolvedDisplacementUpdate() ||
-        renderer.m_sceneInitializationAttempt.candidate || renderer.m_displacementExitScopeGeneration ||
+    if (runtime.HasPreparedScene() || runtime.HasMaterialAssignment() ||
+        renderer.m_sceneInitializationAttempt.candidate ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration)
     {
         return result(Status::Retry, "Finish the outstanding scene transaction or command recording before publication.");
@@ -228,7 +228,6 @@ bool MeshResidencyPublication::CanPrepareGeometry(const Renderer& renderer, cons
         !renderer.m_sceneInitializationAttempt.candidate && !renderer.m_sceneInitializationAttempt.failed &&
         !renderer.m_commandRecordingGeneration && !renderer.m_activeRecordingGeneration &&
         !renderer.m_commandSubmissionAttempted && !renderer.m_resizeFailed && !renderer.m_geometryUpdateFailed &&
-        !renderer.m_displacementExitScopeGeneration && !renderer.HasUnresolvedDisplacementUpdate() &&
         !runtime.HasPreparedScene() && !runtime.HasMaterialAssignment();
 }
 

@@ -241,13 +241,11 @@ namespace
     }
 
 
-    bool DrainAndResolveSceneDisplacement(
+    bool DrainSceneAndClearPresentation(
         Renderer& renderer,
         IDemoScene& activeDemo)
     {
-        Renderer::DisplacementCompletionResult completed{};
-
-        if (!renderer.DrainAndResolveSceneDisplacement(activeDemo.GetScene(), completed))
+        if (!renderer.DrainSceneGPU(activeDemo.GetScene()))
         {
             return false;
         }
@@ -265,9 +263,7 @@ namespace
             }
         }
 
-        // ECS phase 9 (9h-6): no displacement owner exists since the Mirror Test hook was removed (Future_Work); the renderer
-        // refuses to deliver a completion, so none reaches here.
-        return completed.requestRevision == 0;
+        return true;
     }
 }
 
@@ -280,7 +276,7 @@ bool Engine::DrainAndResolveEditorScene(IDemoScene& scene)
         // checked teardown below explicitly invalidates copied presentation.
         StopEditorPhysicsSimulation(*fileScene->m_runtime);
     }
-    if (!DrainAndResolveSceneDisplacement(m_renderer, scene))
+    if (!DrainSceneAndClearPresentation(m_renderer, scene))
     {
         return false;
     }
@@ -800,7 +796,7 @@ bool Engine::ActivateRequestedFileScene()
 
     if (!DrainAndResolveEditorScene(*previous))
     {
-        Log::Error("Displacement drain failed before file scene activation; retaining both scene owners.");
+        Log::Error("GPU drain failed before file scene activation; retaining both scene owners.");
         return false;
     }
 
@@ -2082,16 +2078,6 @@ void Engine::ReportPackagedLightingMode(double renderMilliseconds)
                 "two-bounce needs max path depth 3 or more" : "";
             report += std::string(" (requested ") + chainName(requestedPathTrace.primarySurfaceReplacementChain) +
                 (reason.empty() ? std::string(")") : "; " + reason + ")");
-        }
-
-        // PS.5F: a saved PSR debug view is presented only on frames that replace primary surfaces.
-        const ToneMapDebugView psrView = m_packagedRenderingConfiguration.psrDebugView;
-
-        if(psrView != ToneMapDebugView::None)
-        {
-            report += std::string(" | PSR view: ") + (psrView == ToneMapDebugView::PsrReplacementMask ? "replacement mask" :
-                psrView == ToneMapDebugView::PsrReflectedNormal ? "reflected normals" : "reflected albedo") +
-                (psr.activeChain == 0 ? " (not shown while PSR is off)" : "");
         }
 
         // PS.5D: SHARC is on only while its cache exists and the last frame rendered with cached radiance.
@@ -3439,41 +3425,6 @@ void Engine::Run()
     Log::Info("Engine loop ended.");
 }
 
-bool Engine::DeliverFrameDisplacementCompletion(bool& completionDelivered)
-{
-    completionDelivered = false;
-
-    if (Renderer::IsAsyncDisplacementEnabled())
-    {
-        Renderer::FrameHitchProbe completionProbe(
-            m_renderer,
-            Renderer::FrameHitchRegion::EngineCompletion);
-
-        // Poll before scene switches/editor mutation and outside recording.
-        // Render polls again at admission; a result produced there is preserved
-        // until this owner-aware delivery on the next update.
-        const auto completion = m_renderer.ProcessDisplacementCompletion();
-
-        if (completion == Renderer::DisplacementCompletionStatus::Error)
-        {
-            Log::Error("Asynchronous displacement completion failed; requesting shutdown.");
-            m_window.Close();
-            return false;
-        }
-
-        // ECS phase 9 (9h-6): no displacement owner exists since the Mirror Test hook was removed (Future_Work), so nothing is
-        // requested and a finalized completion cannot occur; one would have no owner to deliver to.
-        if (completion == Renderer::DisplacementCompletionStatus::Finalized)
-        {
-            Log::Error("A displacement completion has no owner (the Mirror Test hook was removed); requesting shutdown.");
-            m_window.Close();
-            return false;
-        }
-    }
-
-    return true;
-}
-
 bool Engine::ExecutePendingEditorMutations()
 {
     bool pendingMutationsSafe = false;
@@ -3909,14 +3860,6 @@ void Engine::Frame()
     DebugUI& debugUI = m_renderer.GetDebugUI();
     // PS.2C: the project's saved rendering settings are the configuration; the panel adds session overrides.
     debugUI.SetSavedRenderingSettings(GetActiveProject().GetProjectSettings().settings.rendering);
-
-    // Deliver completed work while its original scene owner is still active.
-    bool displacementCompletionDelivered;
-
-    if (!DeliverFrameDisplacementCompletion(displacementCompletionDelivered))
-    {
-        return;
-    }
 
     // Physical sky S4: the Sky window's HDRI Sky picker, applied as the Debug combo's choice is (a failure is reported, the scene
     // keeps its sky).
@@ -4528,7 +4471,7 @@ void Engine::Frame()
     m_pendingSavedMaterialRevisions = m_editor.TakeSavedMaterialRevisions();
     m_pendingWorkingMaterialRevisions = m_editor.TakeWorkingMaterialRevisions();
 
-    // Demo changes precede the structural fallback rebuild and displacement request.
+    // Demo changes precede the structural fallback rebuild.
     activeDemo.Update(m_time.GetDeltaTime());
 
     if constexpr (Renderer::IsFrameHitchDiagnosticsEnabled())
@@ -4547,7 +4490,7 @@ void Engine::Frame()
 
         if (!DrainAndResolveEditorScene(activeDemo))
         {
-            Log::Error("GPU drain or displacement resolution failed before scene rebuild; requesting shutdown.");
+            Log::Error("GPU drain failed before scene rebuild; requesting shutdown.");
 
             m_window.Close();
             return;
@@ -4571,8 +4514,6 @@ void Engine::Frame()
 
         m_renderedSceneStructureRevision = activeScene.GetStructureRevision();
     }
-
-    // Apply camera-selected displacement geometry before rendering.
 
     RendererOptions rendererOptions{};
     rendererOptions.materialPreview = m_editor.GetMaterialPreviewRequest();
@@ -4942,6 +4883,15 @@ void Engine::Frame()
     {
         rendererOptions.editorGrid = EditorGridRequest{*gridSpacing};
     }
+
+    // The scene view's Draw Mode (Lit during Game Play, as the grid is hidden).
+    rendererOptions.viewMode = m_editor.GetViewportViewMode();
+    // Triangle Density and LOD Colours drive the existing Debug UI views, OR'ed over the rendering configuration applied above
+    // so either the checkbox or the Draw Mode shows them.
+    rendererOptions.triangleDensity =
+        rendererOptions.triangleDensity || rendererOptions.viewMode == EditorViewMode::TriangleDensity;
+    rendererOptions.meshLevelColors =
+        rendererOptions.meshLevelColors || rendererOptions.viewMode == EditorViewMode::LodColors;
     // Re-evaluate preview after accepted physics publication, at the normal selection submission seam.
     viewportPublication = m_renderer.GetSelectionPublicationIdentity(activeScene);
     m_editor.SetViewportPublicationIdentity(viewportPublication.rendererLifetime, viewportPublication.bindingEpoch);
@@ -5099,8 +5049,7 @@ void Engine::Shutdown()
         if (!DrainAndResolveEditorScene(*activeDemo))
         {
             Log::Error(
-                "Engine shutdown: GPU drain or displacement "
-                "resolution failed; aborting without teardown.");
+                "Engine shutdown: GPU drain failed; aborting without teardown.");
             std::abort();
         }
 

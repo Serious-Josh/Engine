@@ -66,6 +66,24 @@ namespace MeshCookValidation
             return false;
         }
 
+        // Bitwise: the directions carry flag bits in every fourth float.
+        const auto& adjacencyA = a.displacementAdjacency;
+        const auto& adjacencyB = b.displacementAdjacency;
+
+        if(adjacencyA.weldedVertex != adjacencyB.weldedVertex || adjacencyA.oppositeHalfEdge != adjacencyB.oppositeHalfEdge ||
+            adjacencyA.directions.size() != adjacencyB.directions.size())
+        {
+            return false;
+        }
+
+        for(size_t i = 0; i < adjacencyA.directions.size(); ++i)
+        {
+            if(std::bit_cast<std::uint32_t>(adjacencyA.directions[i]) != std::bit_cast<std::uint32_t>(adjacencyB.directions[i]))
+            {
+                return false;
+            }
+        }
+
         if(!SameVertices(a.vertices, b.vertices) || a.coarserLevels.size() != b.coarserLevels.size())
         {
             return false;

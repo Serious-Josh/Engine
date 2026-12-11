@@ -487,39 +487,6 @@ bool TopLevelAccelerationStructure::Update(
     return true;
 }
 
-bool TopLevelAccelerationStructure::RecordedInstanceUsesBLAS(
-    uint64_t recordingIdentity,
-    size_t instanceIndex,
-    D3D12_GPU_VIRTUAL_ADDRESS address) const
-{
-    // Successful Update flushed this slot before recording Build. Its pending
-    // list must still be empty and the queried descriptor must remain current.
-
-    if (recordingIdentity == 0 || recordingIdentity != m_recordingIdentity || m_recordingSlot >= FrameCount)
-    {
-        return false;
-    }
-
-    if (!m_resource || !m_instanceBuffers[m_recordingSlot] || address == 0)
-    {
-        return false;
-    }
-
-    if (instanceIndex >= m_instanceDescriptions.size() ||
-
-        instanceIndex >= m_pendingInstanceUpdates[m_recordingSlot].size())
-    {
-        return false;
-    }
-
-    if (!m_pendingInstanceIndices[m_recordingSlot].empty() || m_pendingInstanceUpdates[m_recordingSlot][instanceIndex])
-    {
-        return false;
-    }
-
-    return m_instanceDescriptions[instanceIndex].AccelerationStructure == address;
-}
-
 bool TopLevelAccelerationStructure::RefreshBLASReferences(
     ID3D12GraphicsCommandList4* commandList,
     unsigned int frameIndex,

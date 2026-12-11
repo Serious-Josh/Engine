@@ -238,6 +238,8 @@ public:
     // G.3 viewport grid spacing for this frame: the applied translation snap interval, or empty
     // when the Grid overlay is off or Play mode has locked authored editing.
     std::optional<float> GetViewportGridSpacing() const;
+    // The scene view's draw mode for this frame: Lit while scene editing is locked (Game Play).
+    EditorViewMode GetViewportViewMode() const;
 
     // Snap and grid values persisted in global Editor preferences (PR.5). Apply accepts only
     // valid intervals (invalid ones keep the current value) and also resets the text drafts.
@@ -1223,6 +1225,8 @@ private:
     void DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool viewportWasFocused);
     // Display preference, independent of Snap; default visible. Persisted in Editor preferences.
     bool m_showViewportGrid = true;
+    // The Draw Mode dropdown (EditorViewMode.h), left of Overlays. Persisted in Editor preferences; Game Play draws Lit.
+    EditorViewMode m_viewMode = EditorViewMode::Lit;
     // UPSCALING.3B Resolution Info overlay: session-only, hidden by default, never persisted.
     bool m_showResolutionInfo = false;
     ViewportResolutionInfo m_viewportResolutionInfo;

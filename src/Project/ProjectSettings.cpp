@@ -38,6 +38,11 @@ namespace
     constexpr std::pair<ProjectToneMapper, std::string_view> kToneMappers[] = {
         {ProjectToneMapper::AgX, "agx"},
         {ProjectToneMapper::GT7, "gt7"}};
+    constexpr std::pair<ProjectDisplacementQuality, std::string_view> kDisplacementQualities[] = {
+        {ProjectDisplacementQuality::Off, "off"},
+        {ProjectDisplacementQuality::Low, "low"},
+        {ProjectDisplacementQuality::Medium, "medium"},
+        {ProjectDisplacementQuality::High, "high"}};
     constexpr std::pair<ProjectReflexMode, std::string_view> kReflexModes[] = {
         {ProjectReflexMode::Off, "off"},
         {ProjectReflexMode::On, "on"},
@@ -49,11 +54,6 @@ namespace
         {ProjectPsrMode::Off, "off"},
         {ProjectPsrMode::SingleBounce, "singleBounce"},
         {ProjectPsrMode::TwoBounce, "twoBounce"}};
-    constexpr std::pair<ProjectPsrDebugView, std::string_view> kPsrDebugViews[] = {
-        {ProjectPsrDebugView::Off, "off"},
-        {ProjectPsrDebugView::ReplacementMask, "replacementMask"},
-        {ProjectPsrDebugView::ReflectedNormals, "reflectedNormals"},
-        {ProjectPsrDebugView::ReflectedAlbedo, "reflectedAlbedo"}};
     constexpr std::pair<ProjectDlssQuality, std::string_view> kDlssQualities[] = {
         {ProjectDlssQuality::Quality, "quality"},
         {ProjectDlssQuality::Balanced, "balanced"},
@@ -282,6 +282,12 @@ namespace
         levelsOfDetail.Float("bias", settings.levelsOfDetail.bias,
             -LevelOfDetailRenderingSettings::MaximumBias, LevelOfDetailRenderingSettings::MaximumBias);
         levelsOfDetail.Bool("megaGeometry", settings.levelsOfDetail.megaGeometry);
+        // Close-range displacement: an older file has no group, so it keeps Medium and 256 MB.
+        const auto displacement = rendering.Child("displacement");
+        displacement.Name("quality", settings.displacement.quality, kDisplacementQualities);
+        displacement.UInt("rayTracingBudgetMegabytes", settings.displacement.rayTracingBudgetMegabytes,
+            DisplacementRenderingSettings::MinimumRayTracingBudgetMegabytes,
+            DisplacementRenderingSettings::MaximumRayTracingBudgetMegabytes);
 
         auto& legacy = settings.legacy;
         const auto legacyReader = rendering.Child("legacy");
@@ -304,7 +310,6 @@ namespace
 
         const auto psr = pathTracingReader.Child("psr");
         psr.Name("mode", pathTracing.psrMode, kPsrModes);
-        psr.Name("debugView", pathTracing.psrDebugView, kPsrDebugViews);
 
         const auto dlss = pathTracingReader.Child("dlss");
         dlss.Bool("enabled", pathTracing.dlss);
@@ -427,6 +432,17 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
         LevelOfDetailRenderingSettings::MaximumBias, defaults.levelsOfDetail.bias),
         "rendering.levelsOfDetail.bias was out of range; it was clamped.", warnings, valid);
 
+    if(!IsKnown(kDisplacementQualities, rendering.displacement.quality))
+    {
+        Repair(rendering.displacement.quality, defaults.displacement.quality,
+            "rendering.displacement.quality was invalid; using medium.", warnings, valid);
+    }
+
+    Repair(rendering.displacement.rayTracingBudgetMegabytes, std::clamp(rendering.displacement.rayTracingBudgetMegabytes,
+        DisplacementRenderingSettings::MinimumRayTracingBudgetMegabytes,
+        DisplacementRenderingSettings::MaximumRayTracingBudgetMegabytes),
+        "rendering.displacement.rayTracingBudgetMegabytes was out of range; it was clamped.", warnings, valid);
+
     if(!IsKnown(kReflexModes, rendering.latency.reflex))
     {
         Repair(rendering.latency.reflex, defaults.latency.reflex, "rendering.latency.reflex was invalid; using off.", warnings,
@@ -467,12 +483,6 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
             warnings, valid);
     }
 
-    if(!IsKnown(kPsrDebugViews, pathTracing.psrDebugView))
-    {
-        Repair(pathTracing.psrDebugView, pathTracingDefaults.psrDebugView,
-            "rendering.pathTracing.psr.debugView was invalid; using off.", warnings, valid);
-    }
-
     if(!IsKnown(kDlssQualities, pathTracing.dlssQuality))
     {
         Repair(pathTracing.dlssQuality, pathTracingDefaults.dlssQuality,
@@ -510,6 +520,11 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
     return valid;
 }
 
+std::string_view ToSerializedName(ProjectDisplacementQuality value)
+{
+    return NameOf(kDisplacementQualities, value);
+}
+
 std::string_view ToSerializedName(ProjectLightingMode value)
 {
     return NameOf(kLightingModes, value);
@@ -528,11 +543,6 @@ std::string_view ToSerializedName(ProjectReflectionDenoiser value)
 std::string_view ToSerializedName(ProjectPsrMode value)
 {
     return NameOf(kPsrModes, value);
-}
-
-std::string_view ToSerializedName(ProjectPsrDebugView value)
-{
-    return NameOf(kPsrDebugViews, value);
 }
 
 std::string_view ToSerializedName(ProjectDlssQuality value)
@@ -694,6 +704,10 @@ namespace ProjectSettingsFile
         levelsOfDetail["bias"] = source.levelsOfDetail.bias;
         levelsOfDetail["megaGeometry"] = source.levelsOfDetail.megaGeometry;
 
+        auto& displacement = ObjectMember(rendering, "displacement");
+        displacement["quality"] = ToSerializedName(source.displacement.quality);
+        displacement["rayTracingBudgetMegabytes"] = source.displacement.rayTracingBudgetMegabytes;
+
         auto& legacy = ObjectMember(rendering, "legacy");
         legacy["reflectionDenoiser"] = ToSerializedName(source.legacy.reflectionDenoiser);
         legacy["contributionLimiter"] = source.legacy.contributionLimiter;
@@ -711,7 +725,6 @@ namespace ProjectSettingsFile
 
         auto& psr = ObjectMember(pathTracing, "psr");
         psr["mode"] = ToSerializedName(pt.psrMode);
-        psr["debugView"] = ToSerializedName(pt.psrDebugView);
 
         auto& dlss = ObjectMember(pathTracing, "dlss");
         dlss["enabled"] = pt.dlss;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Editor/ViewportGridSnap.h"
+#include "Renderer/EditorViewMode.h"
 #include "Project/PersonalSettingsFile.h"
 
 #include <nlohmann/json.hpp>
@@ -17,6 +18,8 @@ struct ViewportPreferences
     float translationSnapInterval = ViewportGridSnap::kDefaultInterval;
     float rotationSnapIntervalDegrees = ViewportGridSnap::kDefaultRotationIntervalDegrees;
     bool gridVisible = true;
+    // The scene view's Draw Mode dropdown (stored by name).
+    EditorViewMode drawMode = EditorViewMode::Lit;
 
     bool operator==(const ViewportPreferences&) const = default;
 };

@@ -97,6 +97,13 @@ struct PipelineDescription
     // Masked materials: D3D12_CULL_MODE_NONE draws both faces (two-sided materials).
     D3D12_CULL_MODE cullMode = D3D12_CULL_MODE_BACK;
 
+    // Editor view modes: Wireframe draws triangle edges only; the hidden-line depth prepass pushes its depth back by the
+    // bias so the lines drawn on the same triangles pass LESS_EQUAL.
+    D3D12_FILL_MODE fillMode = D3D12_FILL_MODE_SOLID;
+    int depthBias = 0;
+    float depthBiasClamp = 0.0f;
+    float slopeScaledDepthBias = 0.0f;
+
     // Also creates the counterclockwise-front variant that Bind selects for mirrored (negative-determinant)
     // object transforms. Only pipelines that draw scene objects need it.
     bool mirroredWindingVariant = false;

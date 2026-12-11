@@ -176,6 +176,18 @@ EditorPreferences EditorPreferences::Parse(std::string_view text, LoadResult& re
         ReadInterval(*viewport, "rotationSnapIntervalDegrees", preferences.m_viewport.rotationSnapIntervalDegrees,
             result.message);
         ReadBool(*viewport, "gridVisible", preferences.m_viewport.gridVisible, result.message);
+        const auto drawMode = viewport->find("drawMode");
+
+        if(drawMode != viewport->end() && drawMode->is_string())
+        {
+            for(std::uint8_t mode = 0; mode < static_cast<std::uint8_t>(EditorViewMode::Count); ++mode)
+            {
+                if(drawMode->get<std::string>() == EditorViewModeName(static_cast<EditorViewMode>(mode)))
+                {
+                    preferences.m_viewport.drawMode = static_cast<EditorViewMode>(mode);
+                }
+            }
+        }
     }
 
     const auto windows = document.find("windows");
@@ -232,6 +244,7 @@ std::string EditorPreferences::Serialize() const
     viewport["translationSnapInterval"] = m_viewport.translationSnapInterval;
     viewport["rotationSnapIntervalDegrees"] = m_viewport.rotationSnapIntervalDegrees;
     viewport["gridVisible"] = m_viewport.gridVisible;
+    viewport["drawMode"] = EditorViewModeName(m_viewport.drawMode);
 
     auto& windows = document["windows"];
 

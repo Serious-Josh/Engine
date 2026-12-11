@@ -49,22 +49,6 @@ namespace
         }
     }
 
-    ToneMapDebugView ToPsrDebugView(ProjectPsrDebugView view)
-    {
-        switch(view)
-        {
-        case ProjectPsrDebugView::ReplacementMask:
-            return ToneMapDebugView::PsrReplacementMask;
-        case ProjectPsrDebugView::ReflectedNormals:
-            return ToneMapDebugView::PsrReflectedNormal;
-        case ProjectPsrDebugView::ReflectedAlbedo:
-            return ToneMapDebugView::PsrReflectedAlbedo;
-        case ProjectPsrDebugView::Off:
-        default:
-            return ToneMapDebugView::None;
-        }
-    }
-
     PathTraceDenoiserView ToDenoiserView(ProjectPathTraceDenoiserView view)
     {
         switch(view)
@@ -215,6 +199,10 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.forwardMirrorAllTileLights = diagnostics.forwardMirrorAllTileLights;
     configuration.maskedDistantCutoutOverride = diagnostics.maskedDistantCutoutOverride;
     configuration.meshLevelBias = settings.levelsOfDetail.bias;
+    // Close-range displacement quality: Off = parallax only; Low / Medium / High = 6 / 4 / 3 pixel edges.
+    configuration.displacement = settings.displacement.quality != ProjectDisplacementQuality::Off;
+    configuration.displacementEdgePixels = DisplacementRenderingSettings::EdgePixels(settings.displacement.quality);
+    configuration.displacementRayBudgetMegabytes = settings.displacement.rayTracingBudgetMegabytes;
     configuration.meshLevels = diagnostics.meshLevels;
     configuration.meshLevelColors = diagnostics.meshLevelColors;
     configuration.triangleDensity = diagnostics.triangleDensity;
@@ -234,8 +222,6 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
         configuration.denoiser = ToPathTraceDenoiser(pathTracing.denoiser);
         configuration.rayReconstructionRequested = pathTracing.denoiser == ProjectPathTraceDenoiser::DlssRayReconstruction;
         configuration.denoiserVisualization = ToDenoiserVisualization(pathTracing);
-        configuration.psrDebugView = pathTracing.psrMode != ProjectPsrMode::Off ?
-            ToPsrDebugView(pathTracing.psrDebugView) : ToneMapDebugView::None;
         configuration.cameraJitter = pathTracing.cameraJitter;
         configuration.renderScaleIndex = ToRenderScaleIndex(pathTracing, diagnostics);
     }

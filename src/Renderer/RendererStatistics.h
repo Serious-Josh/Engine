@@ -25,6 +25,21 @@ struct RendererStatistics
     uint32_t occlusionFirstPass = 0;
     uint32_t occlusionSecondPass = 0;
 
+    // Close-range displacement (DisplacementPass), read back two frames later like the occlusion counters: displaced draws,
+    // patch leaves (up to 64 triangles each), flat leaves (one triangle), triangles drawn (upper bound), the pass's GPU
+    // time, and the quality guard's current smallest edge and geometry range in pixels. Dropped: leaves past the buffers
+    // (they grow on the next frame).
+    uint64_t displacementStatisticsSerial = 0;
+    uint32_t displacementDraws = 0;
+    uint32_t displacementPatches = 0;
+    uint32_t displacementFlats = 0;
+    uint32_t displacementDropped = 0;
+    uint64_t displacementTriangles = 0;
+    double displacementMilliseconds = 0.0;
+    double displacementSelectionMilliseconds = 0.0;
+    float displacementEdgePixels = 0.0f;
+    float displacementRangePixels = 0.0f;
+
     // The geometry pass of a frame or two back, after all culling: triangles drawn, triangles left after clipping, and pixel
     // shader runs. Only while RendererOptions::triangleDensity is on.
     uint64_t geometryTrianglesDrawn = 0;

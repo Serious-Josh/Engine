@@ -57,6 +57,11 @@ struct MaterialAssetData
     // Engine extension: with parallax, the relief cuts the mesh's outline at its open and sharp edges (silhouette
     // parallax occlusion mapping). On by default.
     bool parallaxSilhouette = true;
+    // Engine extension: with parallax, where the texture on steep relief walls comes from (MaterialWallTexture). Raised
+    // side by default, also for materials saved before the option existed (Josh 2026-12-10, decision S1).
+    MaterialWallTexture wallTexture = MaterialWallTexture::RaisedSide;
+    // Engine extension: close-range displacement's Geometry settings (GeometryWithParallaxFallback only).
+    MaterialDisplacementGeometry displacementGeometry;
 
     bool preferARM = true;
 

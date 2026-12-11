@@ -32,8 +32,7 @@ class IDemoScene
 
     virtual Scene& GetScene() = 0;
     virtual const Scene& GetScene() const = 0;
-    // ECS phase 9 (9h-3): the scene's camera, viewport exposure, lighting settings, environment reference, demo sun and
-    // displacement patch LODs.
+    // ECS phase 9 (9h-3): the scene's camera, viewport exposure, lighting settings, environment reference and demo sun.
     virtual SceneViewSettings& GetViewSettings() = 0;
     virtual const SceneViewSettings& GetViewSettings() const = 0;
 

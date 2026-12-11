@@ -665,6 +665,13 @@ struct ProjectMeshPreparationService::State
                 }
             }
 
+            // The cook carries it, but Mega Geometry reorders the triangles (and older cache entries lack it).
+            if (RayClusters::Enabled() ||
+                !imported.displacementAdjacency.Matches(imported.vertices.size(), imported.indices.size()))
+            {
+                imported.displacementAdjacency = BuildMeshDisplacementAdjacency(imported.vertices, imported.indices);
+            }
+
             imported.silhouetteEdges = Mesh::CalculateSilhouetteEdges(imported.vertices.data(), imported.vertices.size(),
                 CreateVertexLayout(), imported.indices.data(), imported.indices.size());
 

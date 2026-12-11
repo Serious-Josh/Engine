@@ -293,13 +293,17 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
         return 1.0f;
     }
 
-    // The mesh triangle under the lifted origin.
+    // The mesh triangle under the lifted origin. A displaced material's origin is the shell exit (Triangle.hlsl), above
+    // its traced surface (the displaced ray tracing mesh, or the base mesh until that is built) by up to the relief's
+    // depth: the probe looks down to the shaded point and as far again as the relief reaches.
+    const bool shellExit = material.surfaceDetailMode == SurfaceDetailModeGeometryWithParallaxFallback;
     const float probeStart = surfaceLift + 0.001f;
     RayDesc probe;
     probe.Origin = reliefPosition + geometricNormal * probeStart;
     probe.Direction = -geometricNormal;
     probe.TMin = 0.0f;
-    probe.TMax = 0.002f + 0.5f * surfaceLift;
+    probe.TMax = shellExit ? probeStart + 0.002f + 2.0f * (abs(material.heightScale) + abs(material.heightBias)) :
+        0.002f + 0.5f * surfaceLift;
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, probe);
@@ -377,8 +381,18 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
         max(abs(uvEdge1.x * uvEdge2.y - uvEdge1.y * uvEdge2.x), 1.0e-20f);
     float uvFootprint = pixelSize * rsqrt(max(worldAreaPerUVArea, 1.0e-20f));
 
-    float visibility = SurfaceDetailShellVisibility(SurfaceDetailHeightFieldOf(material), reliefSampler, hitUV,
-        hitHeight, uvFootprint, lightUVPerHeight, lightCosine, ReliefShadowSoftness);
+    // A displaced ray tracing mesh's surface stands at the height g its vertices carry: the relief is measured from it.
+    SurfaceDetailHeightField field = SurfaceDetailHeightFieldOf(material);
+
+    if(instance.displacement == RAY_TRACING_DISPLACED_HEIGHTS)
+    {
+        const float3 heights = float3(asfloat(vertexBuffer.Load(vertexOffsets.x + 28u)),
+            asfloat(vertexBuffer.Load(vertexOffsets.y + 28u)), asfloat(vertexBuffer.Load(vertexOffsets.z + 28u)));
+        field.bias -= heights.x + (heights.y - heights.x) * barycentrics.x + (heights.z - heights.x) * barycentrics.y;
+    }
+
+    float visibility = SurfaceDetailShellVisibility(field, reliefSampler, hitUV, hitHeight, uvFootprint, lightUVPerHeight,
+        lightCosine, ReliefShadowSoftness);
 
     return isfinite(visibility) ? visibility : 1.0f;
 }

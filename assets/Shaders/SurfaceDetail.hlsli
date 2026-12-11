@@ -31,6 +31,8 @@ static const float SurfaceDetailPixelFadeEnd = 0.25f;
 // never fewer than SurfaceDetailObliqueSteps asks for (more steps the lower the view angle and the longer the ray's
 // path in UV, whatever the mip).
 static const uint SurfaceDetailMinimumSteps = 8u;
+// A displaced draw's residual march (SurfaceDetailMarchBetween).
+static const uint SurfaceDetailResidualMinimumSteps = 2u;
 static const uint SurfaceDetailMaximumSteps = 48u;
 // A slope facing away from the viewer stretches the displaced UV's derivatives without bound as it turns edge-on; they
 // grow to at most this multiple of the undisplaced ones.
@@ -56,6 +58,12 @@ struct SurfaceDetailResult
     // The screen derivatives of `uv` on the relief (the undisplaced UV's where there is no relief).
     float2 uvDx;
     float2 uvDy;
+    // The visible relief's height gradient at the hit, in world units of height per UV (0 without relief). The wall walk
+    // (SurfaceDetailWallWalk) reads it.
+    float2 heightSlope;
+    // The wall's normal in the shading tangent frame where the wall walk moved the UV, else (0, 0, 1): normal-map samples
+    // turn onto it (SurfaceDetailOnWall).
+    float3 wallNormal;
 };
 
 // The fewest linear steps for a view: 8 head on, 32 at grazing angles or where the ray crosses a whole UV unit.
@@ -180,8 +188,12 @@ bool SurfaceDetailUVPerHeight(float3 normal, float4 tangent, float3 viewDirectio
 
 // Marches the view ray through the material's height field. uvDx/uvDy are the undisplaced UV's screen derivatives (they
 // choose the height mip and measure the pixel's footprint).
-SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
-    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight)
+// The march between two heights (metres, the relief's own extent or less): SurfaceDetailMarch with the material's full
+// extent, or a displaced draw's residual march (`residual`) between the local bounds of the relief around the pixel, which
+// the drawn surface already follows to within a few pixels. A residual march takes as few as two steps: the step count
+// follows the texels the ray crosses, without the full march's floors for grazing views (its range is short).
+SurfaceDetailResult SurfaceDetailMarchBetween(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
+    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight, float2 heightRange, bool residual)
 {
     SurfaceDetailResult result;
     result.uv = uv;
@@ -193,11 +205,12 @@ SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState height
     result.explicitGradients = true;
     result.uvDx = uvDx;
     result.uvDy = uvDy;
+    result.heightSlope = float2(0.0f, 0.0f);
+    result.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     // The relief's extent relative to the rendered geometry.
-    float heightEnd = material.heightBias + material.heightScale;
-    float low = min(material.heightBias, heightEnd) - referenceHeight;
-    float high = max(material.heightBias, heightEnd) - referenceHeight;
+    float low = heightRange.x - referenceHeight;
+    float high = heightRange.y - referenceHeight;
     float travel = length(uvPerHeight) * (high - low);
     float footprintMajor = max(length(uvDx), length(uvDy));
     float footprintMinor = min(length(uvDx), length(uvDy));
@@ -225,9 +238,13 @@ SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState height
     float texelsPerUV = float(max(width, height));
     // Texels the ray crosses at the mip SampleGrad selects (mip 0 while the texture is magnified).
     float texelTravel = travel * fade / max(footprintMajor, 1.0f / max(texelsPerUV, 1.0f));
-    uint stepCount = clamp(uint(ceil(min(texelTravel, float(SurfaceDetailMaximumSteps)))), SurfaceDetailMinimumSteps,
-        SurfaceDetailMaximumSteps);
-    stepCount = max(stepCount, SurfaceDetailObliqueSteps(travel, viewCosine));
+    uint stepCount = clamp(uint(ceil(min(texelTravel, float(SurfaceDetailMaximumSteps)))),
+        residual ? SurfaceDetailResidualMinimumSteps : SurfaceDetailMinimumSteps, SurfaceDetailMaximumSteps);
+
+    if(!residual)
+    {
+        stepCount = max(stepCount, SurfaceDetailObliqueSteps(travel, viewCosine));
+    }
 
     float scale = material.heightScale * fade;
     float offset = (material.heightBias - referenceHeight) * fade;
@@ -320,9 +337,24 @@ SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState height
     {
         result.uvDx = uvDx + uvPerHeight * (dot(slope, uvDx) * foreshortening);
         result.uvDy = uvDy + uvPerHeight * (dot(slope, uvDy) * foreshortening);
+        result.heightSlope = slope;
     }
 
     return result;
+}
+
+// The relief's full extent (metres): (lowest, highest) of heightBias + heightScale * h.
+float2 SurfaceDetailHeightRange(GPUMaterial material)
+{
+    float heightEnd = material.heightBias + material.heightScale;
+    return float2(min(material.heightBias, heightEnd), max(material.heightBias, heightEnd));
+}
+
+SurfaceDetailResult SurfaceDetailMarch(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
+    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight)
+{
+    return SurfaceDetailMarchBetween(material, heightSampler, uv, uvDx, uvDy, uvPerHeight, viewCosine, referenceHeight,
+        SurfaceDetailHeightRange(material), false);
 }
 
 // The parallax march at path-tracer hits (bounce and reflection rays) runs at a ray-cone level of detail. At a hit the
@@ -344,8 +376,12 @@ static const uint SurfaceDetailSecondaryRefinements = 2u;
 // SurfaceDetailMarch at a path-tracer hit (PathTraceClosestHitBody.hlsli): uvDx/uvDy are the ray cone's footprint at the hit.
 // Only its level of detail differs (SurfaceDetailSecondary*); the raster G-buffer pass and the first vertex keep
 // SurfaceDetailMarch.
+// residual: a hit on a displaced ray tracing mesh (close-range displacement, §5.10), whose vertices sit at the relief's own
+// heights (the interpolated g is referenceHeight): the mesh lies within the residual error of the relief, above or below
+// it, so the march covers the relief's whole extent both ways from it (a ray that meets the relief before the mesh is
+// caught on its way in). The flag is kept for the call sites; it no longer changes the march.
 SurfaceDetailResult SurfaceDetailMarchSecondary(GPUMaterial material, SamplerState heightSampler, float2 uv, float2 uvDx,
-    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight)
+    float2 uvDy, float2 uvPerHeight, float viewCosine, float referenceHeight, bool residual)
 {
     SurfaceDetailResult result;
     result.uv = uv;
@@ -357,11 +393,14 @@ SurfaceDetailResult SurfaceDetailMarchSecondary(GPUMaterial material, SamplerSta
     result.explicitGradients = true;
     result.uvDx = uvDx;
     result.uvDy = uvDy;
+    result.heightSlope = float2(0.0f, 0.0f);
+    result.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     // The relief's extent relative to the rendered geometry.
     float heightEnd = material.heightBias + material.heightScale;
     float low = min(material.heightBias, heightEnd) - referenceHeight;
     float high = max(material.heightBias, heightEnd) - referenceHeight;
+
     float travel = length(uvPerHeight) * (high - low);
     float footprintMajor = max(length(uvDx), length(uvDy));
     float footprintMinor = min(length(uvDx), length(uvDy));
@@ -483,6 +522,7 @@ SurfaceDetailResult SurfaceDetailMarchSecondary(GPUMaterial material, SamplerSta
     {
         result.uvDx = uvDx + uvPerHeight * (dot(slope, uvDx) * foreshortening);
         result.uvDy = uvDy + uvPerHeight * (dot(slope, uvDy) * foreshortening);
+        result.heightSlope = slope;
     }
 
     return result;
@@ -502,6 +542,8 @@ SurfaceDetailResult SurfaceDetailResolve(GPUMaterial material, SamplerState heig
     result.explicitGradients = false;
     result.uvDx = uvDx;
     result.uvDy = uvDy;
+    result.heightSlope = float2(0.0f, 0.0f);
+    result.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
     if(!SurfaceDetailUsesParallax(material))
     {
@@ -704,6 +746,288 @@ bool SurfaceDetailUVAxes(float3 N, float4 tangent, float3 positionDx, float3 pos
     axisU = float3(alongX.x, alongY.x, alongZ.x);
     axisV = float3(alongX.y, alongY.y, alongZ.y);
     return valid;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Wall texture walk (2026-12-10; design displacement-stretch/Displaced_Wall_Texture_Stretch_Design.md, decisions S1-S7).
+// On a steep relief wall the hit UV barely changes from the wall's top edge to its foot, so every material texture smears
+// the edge's texels down the wall. The walk moves the sampling UV along the height gradient (perpendicular to the edge),
+// as far as the point lies down the wall: into the raised surface (Raised side, the default), into the lower surface
+// (Lower side), or the top half one way and the bottom half the other (Split). The wall then shows the texture that
+// continues over its edge, at the top's texel density. Where a feature is narrower than its wall is tall, the walk folds
+// back at the feature's far edge instead of crossing into the other surface.
+//
+// Only the sampling UV and its derivatives change: positions, depth, silhouettes and shadows keep the hit. The normal map
+// read at the walked UV gives the top surface's detail, so the caller turns it onto the wall with SurfaceDetailOnWall.
+// The walk reads the height texture 12 times on wall pixels (the hit, a smoothed gradient, 3 probes each way, the
+// walk's end), 3 more where a thin feature folds; every other texture is still read once.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static const uint SurfaceDetailWallTextureOff = 0u;
+static const uint SurfaceDetailWallTextureRaised = 1u;
+static const uint SurfaceDetailWallTextureLower = 2u;
+static const uint SurfaceDetailWallTextureSplit = 3u;
+// GPUMaterial::layerFlags bits 19-20 (GpuMaterialLayerFlags::WallTextureShift).
+static const uint SurfaceDetailWallTextureShift = 19u;
+// The walk fades in with the wall's world slope (rise over run): none up to 45 degrees, full from about 72 degrees.
+static const float SurfaceDetailWallSlopeStart = 1.0f;
+static const float SurfaceDetailWallSlopeEnd = 3.0f;
+// The top and the foot are the extremes of probes this many texels (of the sampled mip) up and down the gradient.
+static const float SurfaceDetailWallProbeTexels[3] = {4.0f, 12.0f, 32.0f};
+// The walk direction's gradient is taken across this many texels, at a mip this much coarser (SurfaceDetailWallWalk).
+static const float SurfaceDetailWallSmoothing = 4.0f;
+
+uint SurfaceDetailWallTextureMode(GPUMaterial material)
+{
+    return (material.layerFlags >> SurfaceDetailWallTextureShift) & 3u;
+}
+
+// World travel per unit of U and of V in the tangent plane of the unit normal N (the Jacobian half of
+// SurfaceDetailUVPerTravel). Returns false where no stable mapping exists.
+bool SurfaceDetailWorldPerUV(float3 N, float3 positionDx, float3 positionDy, float2 uvDx, float2 uvDy, out float3 Pu,
+    out float3 Pv)
+{
+    Pu = float3(0.0f, 0.0f, 0.0f);
+    Pv = float3(0.0f, 0.0f, 0.0f);
+    float uvScale = max(max(abs(uvDx.x), abs(uvDx.y)), max(abs(uvDy.x), abs(uvDy.y)));
+
+    if(!(uvScale > 1.0e-15f))
+    {
+        return false;
+    }
+
+    float2 Ux = uvDx / uvScale;
+    float2 Uy = uvDy / uvScale;
+    float jacobian = Ux.x * Uy.y - Ux.y * Uy.x;
+
+    if(!(abs(jacobian) > 1.0e-6f * (dot(Ux, Ux) + dot(Uy, Uy))))
+    {
+        return false;
+    }
+
+    Pu = (positionDx * Uy.y - positionDy * Ux.y) / (jacobian * uvScale);
+    Pv = (positionDy * Ux.x - positionDx * Uy.x) / (jacobian * uvScale);
+    Pu -= N * dot(N, Pu);
+    Pv -= N * dot(N, Pv);
+    return all(isfinite(Pu)) && all(isfinite(Pv));
+}
+
+// A cheap per-pixel threshold in [0, 1) for Split's dither (interleaved gradient noise); DLSS averages it.
+float SurfaceDetailWallDither(float2 pixelPosition)
+{
+    return frac(52.9829189f * frac(dot(floor(pixelPosition), float2(0.06711056f, 0.00583715f))));
+}
+
+// Moves `detail` (a SurfaceDetailMarch result) onto the wall's own texture. normal/tangent/positionDx/Dy/uvDx/uvDy are
+// the ones the march was given (uvDx/Dy the undisplaced UV's); pixelPosition is the pixel's screen position (Split only).
+// Call after any test that needs the hit's own UV (silhouette clipping).
+void SurfaceDetailWallWalk(GPUMaterial material, SamplerState heightSampler, inout SurfaceDetailResult detail,
+    float3 normal, float4 tangent, float3 positionDx, float3 positionDy, float2 uvDx, float2 uvDy, float2 pixelPosition)
+{
+    uint mode = SurfaceDetailWallTextureMode(material);
+
+    if(mode == SurfaceDetailWallTextureOff || !detail.displaced || !(detail.fade > 0.0f) ||
+        !(dot(detail.heightSlope, detail.heightSlope) > 0.0f))
+    {
+        return;
+    }
+
+    float normalLengthSquared = dot(normal, normal);
+
+    if(!(normalLengthSquared > 1.0e-12f))
+    {
+        return;
+    }
+
+    float3 N = normal * rsqrt(normalLengthSquared);
+    float3 Pu;
+    float3 Pv;
+
+    if(!SurfaceDetailWorldPerUV(N, positionDx, positionDy, uvDx, uvDy, Pu, Pv))
+    {
+        return;
+    }
+
+    // The height gradient in the world: the UV direction of steepest ascent `ascent` (its world image is the gradient
+    // vector) and the world slope `rise`. heightSlope is the visible relief's (after the fade) height per UV.
+    float g00 = dot(Pu, Pu);
+    float g01 = dot(Pu, Pv);
+    float g11 = dot(Pv, Pv);
+    float determinant = g00 * g11 - g01 * g01;
+
+    if(!(determinant > 1.0e-6f * g00 * g11))
+    {
+        return;
+    }
+
+    // The local slope (the march's, at the hit) decides whether this is a wall and how fast the walk length changes.
+    float2 slope = detail.heightSlope;
+    float2 localAscent = float2(g11 * slope.x - g01 * slope.y, g00 * slope.y - g01 * slope.x) / determinant;
+    float weight = smoothstep(SurfaceDetailWallSlopeStart, SurfaceDetailWallSlopeEnd,
+        length(Pu * localAscent.x + Pv * localAscent.y));
+
+    if(!(weight > 0.0f) || !all(isfinite(localAscent)))
+    {
+        return;
+    }
+
+    Texture2D<float4> heightTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.heightTextureIndex)];
+    uint width;
+    uint heightTexels;
+    heightTexture.GetDimensions(width, heightTexels);
+    float footprintMajor = max(length(uvDx), length(uvDy));
+    float texel = max(footprintMajor, 1.0f / max(float(max(width, heightTexels)), 1.0f));
+    // Heights in world units of the visible relief; only differences are used.
+    float scale = material.heightScale * detail.fade;
+
+    // The walk's direction and the wall's normal come from a smoothed gradient (two mips coarser, across 4 texels): the
+    // one-texel slope swings from texel to texel where two walls meet (inside corners) and on the height map's fine
+    // grain, which scattered neighbouring pixels' walks (speckles in corners).
+    float2 smoothDx = uvDx * SurfaceDetailWallSmoothing;
+    float2 smoothDy = uvDy * SurfaceDetailWallSmoothing;
+    float2 smoothU = float2(texel * 0.5f * SurfaceDetailWallSmoothing, 0.0f);
+    float2 smoothV = float2(0.0f, texel * 0.5f * SurfaceDetailWallSmoothing);
+    float2 smoothSlope = float2(
+        heightTexture.SampleGrad(heightSampler, detail.uv + smoothU, smoothDx, smoothDy).r -
+        heightTexture.SampleGrad(heightSampler, detail.uv - smoothU, smoothDx, smoothDy).r,
+        heightTexture.SampleGrad(heightSampler, detail.uv + smoothV, smoothDx, smoothDy).r -
+        heightTexture.SampleGrad(heightSampler, detail.uv - smoothV, smoothDx, smoothDy).r) *
+        (scale / (texel * SurfaceDetailWallSmoothing));
+
+    if(!(dot(smoothSlope, smoothSlope) > 0.0f) || !all(isfinite(smoothSlope)))
+    {
+        smoothSlope = slope;
+    }
+
+    // The height gradient in the world: the UV direction of steepest ascent `ascent` (its world image is the gradient
+    // vector) and its world slope `rise`.
+    float2 ascent = float2(g11 * smoothSlope.x - g01 * smoothSlope.y, g00 * smoothSlope.y - g01 * smoothSlope.x) /
+        determinant;
+    float3 gradient = Pu * ascent.x + Pv * ascent.y;
+    float rise = length(gradient);
+
+    if(!(rise > 1.0e-6f) || !all(isfinite(ascent)))
+    {
+        return;
+    }
+
+    // UV per metre of world travel up the slope, and its unit UV direction for the probes.
+    float2 uvPerMetre = ascent / rise;
+    float2 direction = normalize(uvPerMetre);
+    float2 hitUV = detail.uv;
+    float hit = scale * heightTexture.SampleGrad(heightSampler, hitUV, uvDx, uvDy).r;
+    float top = hit;
+    float foot = hit;
+
+    // The top and the foot: the highest and lowest of probes up and down the gradient at 4, 12 and 32 texels. Height maps
+    // often bevel their steps over several texels, and a single near probe still on the bevel made the walk too short
+    // near the top (streaks) and noisy at inside corners.
+    [unroll]
+    for(uint probeIndex = 0u; probeIndex < 3u; ++probeIndex)
+    {
+        float2 probe = direction * (texel * SurfaceDetailWallProbeTexels[probeIndex]);
+        top = max(top, scale * heightTexture.SampleGrad(heightSampler, hitUV + probe, uvDx, uvDy).r);
+        foot = min(foot, scale * heightTexture.SampleGrad(heightSampler, hitUV - probe, uvDx, uvDy).r);
+    }
+    float span = top - foot;
+
+    if(!(span > 1.0e-6f))
+    {
+        return;
+    }
+
+    // Raised side walks up the gradient by the depth below the top; Lower side down it by the height above the foot.
+    bool lower = mode == SurfaceDetailWallTextureLower;
+
+    if(mode == SurfaceDetailWallTextureSplit)
+    {
+        lower = (top - hit) > span * (0.375f + 0.25f * SurfaceDetailWallDither(pixelPosition));
+    }
+
+    float side = lower ? -1.0f : 1.0f;
+    float walkLength = lower ? hit - foot : top - hit;
+    float2 offset = uvPerMetre * (side * walkLength);
+    // Thin features: if the walk's end has left the feature (past the halfway height), find the far edge and reflect the
+    // walk back off it.
+    float middle = foot + 0.5f * span;
+    float end = scale * heightTexture.SampleGrad(heightSampler, hitUV + offset, uvDx, uvDy).r;
+    float travel = 1.0f;
+
+    if(lower ? end > middle : end < middle)
+    {
+        float inside = 0.0f;
+        float outside = 1.0f;
+
+        [unroll]
+        for(uint refinement = 0u; refinement < 3u; ++refinement)
+        {
+            float t = 0.5f * (inside + outside);
+            float h = scale * heightTexture.SampleGrad(heightSampler, hitUV + offset * t, uvDx, uvDy).r;
+
+            if(lower ? h > middle : h < middle)
+            {
+                outside = t;
+            }
+            else
+            {
+                inside = t;
+            }
+        }
+
+        travel = max(2.0f * inside - 1.0f, 0.0f);
+    }
+
+    float2 walkedUV = hitUV + offset * (travel * weight);
+
+    if(!all(isfinite(walkedUV)))
+    {
+        return;
+    }
+
+    // Derivatives: the walk length changes with the hit's height, d(walkLength) = -/+ slope . d(uv'), so
+    // d(walked) = d(uv') - uvPerMetre (slope . d(uv')), reversed where the walk folded back.
+    float foldSign = travel < 1.0f ? -1.0f : 1.0f;
+    float2 walkDx = uvPerMetre * (dot(slope, detail.uvDx) * foldSign * weight);
+    float2 walkDy = uvPerMetre * (dot(slope, detail.uvDy) * foldSign * weight);
+    detail.uv = walkedUV;
+
+    if(all(isfinite(walkDx)) && all(isfinite(walkDy)))
+    {
+        detail.uvDx -= walkDx;
+        detail.uvDy -= walkDy;
+    }
+
+    // The wall's normal in the shading tangent frame (T along the tangent, B = cross(N, T) x handedness, as the callers
+    // build it), tilted away from the ascent; partly tilted where the walk is partly applied.
+    float3 T = tangent.xyz - N * dot(N, tangent.xyz);
+    float tangentLengthSquared = dot(T, T);
+
+    if(tangentLengthSquared > 1.0e-12f && abs(tangent.w) > 1.0e-8f)
+    {
+        T *= rsqrt(tangentLengthSquared);
+        float3 B = cross(N, T) * tangent.w;
+        float3 wall = normalize(float3(-dot(gradient, T), -dot(gradient, B), 1.0f));
+        float3 blended = lerp(float3(0.0f, 0.0f, 1.0f), wall, weight);
+
+        if(all(isfinite(blended)) && dot(blended, blended) > 1.0e-8f)
+        {
+            detail.wallNormal = normalize(blended);
+        }
+    }
+}
+
+// A tangent-space normal-map sample (z up) turned onto the wall the walk moved its UV off: the rotation taking (0, 0, 1)
+// to detail.wallNormal (reoriented normal mapping). Unchanged where there was no walk.
+float3 SurfaceDetailOnWall(SurfaceDetailResult detail, float3 sampledNormal)
+{
+    if(!(detail.wallNormal.z < 0.99999f))
+    {
+        return sampledNormal;
+    }
+
+    float3 t = detail.wallNormal + float3(0.0f, 0.0f, 1.0f);
+    float3 u = sampledNormal * float3(-1.0f, -1.0f, 1.0f);
+    return t * (dot(t, u) / t.z) - u;
 }
 
 #endif

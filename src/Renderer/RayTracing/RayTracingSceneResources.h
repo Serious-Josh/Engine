@@ -51,20 +51,6 @@ struct SceneBLASRetirementBatchIdentity
     BLASRetirementBatchIdentity blas{};
 };
 
-// Displacement's proof that a recorded TLAS references one mesh's current BLAS: the retirement batch it replaced, the
-// caller's geometry version and recording generation, and the TLAS recording, BLAS address and upload slot observed.
-struct TLASGeometryRecordingEvidence
-{
-    SceneBLASRetirementBatchIdentity retirement{};
-
-    std::uint64_t geometryVersion = 0;
-    std::uint64_t recordingGeneration = 0;
-    std::uint64_t tlasRecording = 0;
-
-    D3D12_GPU_VIRTUAL_ADDRESS blasAddress = 0;
-    unsigned int frameSlot = UINT_MAX;
-};
-
 // SetMaskedMaterials entries: 0 opaque, else traced non-opaque. F4 Cutout shadows (decision N4) tell the forward kinds apart.
 inline constexpr std::uint8_t MaskedMaterialMasked = 1;
 inline constexpr std::uint8_t MaskedMaterialForward = 2;
@@ -248,8 +234,8 @@ class RayTracingSceneResources
         bool gpuCompletionConfirmed,
         bool referencesSafe);
 
-    // Displacement TLAS-use evidence. Capture only after a checked successful TLAS recording, in the caller's same active
-    // generation. Version and generation are caller labels, validated by Renderer, not queue proof.
+    // Identity of the active TLAS's last successful build or update recording
+    // (TopLevelAccelerationStructure::GetRecordingIdentity).
     std::uint64_t GetTLASRecordingIdentity() const
     {
         return m_membership->topLevel.GetRecordingIdentity();
@@ -266,19 +252,6 @@ class RayTracingSceneResources
     // does not reach the active identity (an unlogged change: a whole scene build, a BLAS refresh, more than the log holds):
     // the caller must treat the change as global. True with nothing appended when the identity is unchanged.
     bool CollectGeometryChanges(std::uint64_t since, std::vector<std::uint32_t>& slots) const;
-
-    bool TryGetTLASGeometryEvidence(
-        const Mesh* mesh,
-        SceneBLASRetirementBatchIdentity batch,
-        std::uint64_t geometryVersion,
-        std::uint64_t recordingGeneration,
-        unsigned int frameSlot,
-        TLASGeometryRecordingEvidence& evidence) const;
-    // Also usable when a later frame consumes the existing shared TLAS
-    // without rebuilding. Any intervening TLAS recording requires recapture.
-    bool ValidateTLASGeometryEvidence(
-        const Mesh* mesh,
-        const TLASGeometryRecordingEvidence& evidence) const;
 
     // Threads phase 8: replaces BLASes built with ALLOW_COMPACTION (thread cells) by compacted copies, one step per frame,
     // recorded into the frame's command list before its TLAS update: read the compacted sizes of up to

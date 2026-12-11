@@ -1,5 +1,6 @@
 #pragma once
 #include "Renderer/Passes/EditorColliderPass.h"
+#include "Renderer/EditorViewMode.h"
 #include "Renderer/Passes/EditorGridPass.h"
 #include "Renderer/Passes/EditorMeshLevelPass.h"
 #include "Renderer/Passes/EditorVoxelPass.h"
@@ -34,6 +35,7 @@
 #include "GraphicsDevice.h"
 #include "GpuTimestampProfiler.h"
 #include "GeometryCulling.h"
+#include "Displacement/DisplacementPass.h"
 #include "Scene/RenderSlotTable.h"
 #include "RendererStatistics.h"
 #include "SceneLightingEpoch.h"
@@ -46,9 +48,6 @@
 #include "SkyHdriPreparation.h"
 #include "SunAtmosphere.h"
 #include "RenderTarget.h"
-#include "DisplacementGPUPatchBuffer.h"
-#include "Displacement/DisplacementUpdateState.h"
-#include "Displacement/DisplacementGeometryBinding.h"
 
 #include "Debug/DebugUI.h"
 #include "RenderingConfiguration.h"
@@ -107,10 +106,6 @@
 #include "LightingModeTransition.h"
 #include "Passes/GISpatialDenoisePass.h"
 #include "Passes/GISignedCorrectionPass.h"
-#include "Passes/DisplacementVerticesPass.h"
-#include "Passes/DisplacementIndicesPass.h"
-
-#include "Geometry/DisplacementMeshGenerator.h"
 
 #include <d3d12.h>
 #include <filesystem>
@@ -173,6 +168,8 @@ struct RendererOptions
     unsigned int selectionOutlineThickness = 2;
     // Final display tone mapper only; HDR lighting and accumulation are unaffected, so switching never resets them.
     ToneMapOperator toneMapOperator = ToneMapOperator::Existing;
+    // The Editor scene view's draw mode (EditorViewMode.h); used on Editor fly-camera frames only.
+    EditorViewMode viewMode = EditorViewMode::Lit;
 
     bool enableRTGI = true;
 
@@ -182,9 +179,6 @@ struct RendererOptions
     // Legacy reflection denoising (PS.2B: formerly read from the Debug panel by the renderer).
     ReflectionDenoiserMode reflectionDenoiser = ReflectionDenoiserMode::Nrd;
     bool contributionLimiter = true;
-
-    // PSR.2 development view; None when Off. Applied only to Path Tracing frames with in-place replacement.
-    ToneMapDebugView psrDebugView = ToneMapDebugView::None;
 
     // RTXPT D.3B.0 path-trace denoiser diagnostic view (Normal: the production presentation).
     PathTraceDenoiserVisualization pathTraceDenoiserVisualization{};
@@ -246,6 +240,11 @@ struct RendererOptions
     bool meshLevels = true;
     // Levels of detail (MeshLevelSelection.cpp): each step up allows twice the error on screen.
     float meshLevelBias = 0.0f;
+    // Close-range displacement (project rendering.displacement): off renders displaced materials with parallax occlusion
+    // mapping only (raster and ray tracing); T_px and the ray tracing mesh budget otherwise.
+    bool displacement = true;
+    float displacementEdgePixels = 4.0f;
+    std::uint32_t displacementRayBudgetMegabytes = 256;
     // Debug panel "Conifer needles" (never saved): the same on top, for the heaviest foliage only.
     float heavyFoliageLevelBias = 0.0f;
     // Debug panel "Triangle size" (never saved): foliage also gets simpler once its triangles average under a pixel.
@@ -425,49 +424,11 @@ class Renderer
     bool InitializeEditorResources();
     using FrameRenderResult = RendererDiagnostics::FrameRenderResult;
 
-    enum class DisplacementCompletionStatus
-    {
-        NoPendingUpdate,
-        AwaitingSubmission,
-        OriginalSubmissionPending,
-        LaterCoveragePending,
-        Finalized,
-        Error
-    };
-
-    enum class DisplacementRequestResult
-    {
-        Accepted,
-        Deferred,
-        Error
-    };
-
-    static constexpr bool IsAsyncDisplacementEnabled()
-    {
-        return kEnableFrameIntegratedDisplacement;
-    }
-
-    struct DisplacementCompletionResult
-    {
-        // ECS phase 9 (9h-2): the Scene identity (was its address).
-        SceneIdentity scene = 0;
-        std::uint64_t sceneResourceLifetime = 0;
-        std::uint64_t sceneRevision = 0;
-        std::uint64_t requestRevision = 0;
-        // Diagnostic origin only; acknowledgment remains revision-based.
-        CpuTiming::Clock::time_point acceptedAt{};
-    };
-
-    // ECS phase 9 (9h-3): `view` is the scene's camera, viewport exposure, demo sun, lighting settings and displacement patch LODs
-    // (were read from Scene); borrowed for this call.
+    // ECS phase 9 (9h-3): `view` is the scene's camera, viewport exposure, demo sun and lighting settings (were read from
+    // Scene); borrowed for this call.
     [[nodiscard]] FrameRenderResult Render(const Scene& scene, const SceneViewSettings& view, const RendererOptions& options);
     // Project Browser only: no scene, previews, asset uploads or compute recording.
     [[nodiscard]] bool RenderUIOnly();
-    // Nonblocking and outside any frame recording/exit scope. Finalized stays
-    // observable until its exact payload is explicitly taken; no acknowledgment.
-    [[nodiscard]] DisplacementCompletionStatus ProcessDisplacementCompletion();
-    // ECS phase 9 (9h-6): the Mirror Test hook (owner-aware completion delivery and update requests) is removed; the
-    // displacement system stays, unattached, until file scenes get a hook (Future_Work).
     void Shutdown();
 
     bool Resize(
@@ -869,14 +830,12 @@ class Renderer
         const std::vector<Material*>& materials);
 
     // Failed-attempt recovery only; may drain the queue. Candidate assets must
-    // remain alive until this succeeds. Does not resolve async displacement.
+    // remain alive until this succeeds.
     [[nodiscard]] bool CleanupFailedSceneInitialization(const Scene& candidate);
 
     [[nodiscard]] bool ReleaseSceneResources();
-    // Checked teardown only: performs the caller's existing queue drain, then
-    // resolves exact successful submissions or cancels an unrecorded request.
-    // Output is empty when nothing finalized; no scene acknowledgment here.
-    [[nodiscard]] bool DrainAndResolveSceneDisplacement(const Scene& scene, DisplacementCompletionResult& result);
+    // Checked teardown only: the caller's queue drain for `scene`'s current resource lifetime, outside recording.
+    [[nodiscard]] bool DrainSceneGPU(const Scene& scene);
     void ResetSceneHistory();
     // SHARC.4B: records a radiance-affecting change for the next scene-lighting latch. History-only resets
     // (camera cuts, leaving path tracing) must not call this.
@@ -1035,8 +994,6 @@ class Renderer
         const unsigned int* indices,
         size_t indexCount);
 
-    // ECS phase 9 (9h-6): heightmap registration and GPU mesh generation were Mirror Test's hook; removed (Future_Work).
-
     const std::vector<EnvironmentAsset>& GetAvailableEnvironments() const
     {
         return m_availableEnvironments;
@@ -1130,6 +1087,12 @@ class Renderer
     static std::string CalibratedEnvironmentIdentity(const std::string& identity, float radianceScale);
 
     const RendererStatistics& GetStatistics() const;
+    // Close-range displacement: the last read-back counters and timing, and the settings the quality guard works from.
+    const DisplacementPass::Statistics& GetDisplacementStatistics() const noexcept
+    {
+        return m_displacementPass.GetLastStatistics();
+    }
+    DisplacementPass::Settings& GetDisplacementSettings() noexcept { return m_displacementPass.GetSettings(); }
     // The level of detail the slot's mesh was last drawn at (0: full detail).
     std::uint32_t GetDrawnMeshLevel(const Mesh& mesh, std::size_t renderObjectIndex) const;
 
@@ -1303,9 +1266,6 @@ class Renderer
         return kEnableFrameHitchDiagnostics;
     }
 
-    // Reversible logging-isolation experiment; independent of frame timing diagnostics.
-    static constexpr bool kSuppressDisplacementLifecycleLoggingForDiagnostics = true;
-
     using FrameHitchRegion = RendererDiagnostics::FrameHitchRegion;
 
     // Main-thread, between frames only. Identity must be reacquired after scene initialization.
@@ -1363,7 +1323,7 @@ class Renderer
     SelectionPublicationIdentity GetSelectionPublicationIdentity(const Scene& scene) const noexcept;
     bool IsCommandRecordingActive() const noexcept
     {
-        return m_activeRecordingGeneration != 0 || m_displacementExitScopeGeneration != 0;
+        return m_activeRecordingGeneration != 0;
     }
     bool CopyMaterialTableSnapshot(std::uint64_t identity, std::vector<GPUMaterial>& records,
         std::string* errorMessage = nullptr) const;
@@ -1514,121 +1474,11 @@ class Renderer
         CpuTiming::Clock::time_point start;
     };
 
-    const char* GetDisplacementDiagnosticPhase() const;
-
     using FrameHitchDiagnostics = RendererDiagnostics::FrameHitchDiagnostics;
 
     FrameHitchDiagnostics m_frameHitchDiagnostics{};
     void ReportFrameHitchDiagnostics(CpuTiming::Clock::time_point now) const;
 
-    struct DisplacementHeightmapRegistration
-    {
-        // ECS phase 9 (9h-6): set by a registration (none since the Mirror Test hook was removed; Future_Work).
-        bool registered = false;
-        // ECS phase 9 (9h-2): the Scene identity (was its address).
-        SceneIdentity scene = 0;
-        Mesh* mesh = nullptr;
-
-        Texture* texture = nullptr;
-
-        ID3D12Resource* resource = nullptr;
-
-        DescriptorHeap* descriptorHeap = nullptr;
-
-        ID3D12DescriptorHeap* heapResource = nullptr;
-        unsigned int descriptor = UINT_MAX;
-        std::uint64_t sceneLifetime = 0;
-
-        bool useUnresolved = false;
-    };
-
-    DisplacementHeightmapRegistration m_heightmapRegistration;
-    bool ValidateDisplacementHeightmapRegistration() const;
-    bool GenerateDisplacementMeshGPU(
-        Mesh& mesh,
-        Texture& heightmap,
-        const DisplacementMeshSettings& settings);
-
-    using DisplacementUpdateStatus = RendererDisplacement::DisplacementUpdateStatus;
-    using DisplacementHistoryPreparation = RendererDisplacement::DisplacementHistoryPreparation;
-    using DisplacementTLASPreparation = RendererDisplacement::DisplacementTLASPreparation;
-    using DisplacementRecordingStage = RendererDisplacement::DisplacementRecordingStage;
-
-    using DisplacementReservationOwnership = RendererDisplacement::DisplacementReservationOwnership;
-    using DisplacementTLASUse = RendererDisplacement::DisplacementTLASUse;
-    using DisplacementFrameExitState = RendererDisplacement::DisplacementFrameExitState;
-    using DisplacementFrameRecovery = RendererDisplacement::DisplacementFrameRecovery;
-
-    using PendingDisplacementUpdate = RendererDisplacement::PendingDisplacementUpdate;
-    using DisplacementRecordingOutcome = RendererDisplacement::DisplacementRecordingOutcome;
-    using DisplacementCoverageReceipt = RendererDisplacement::DisplacementCoverageReceipt;
-    using DisplacementSubmissionCoverage = RendererDisplacement::DisplacementSubmissionCoverage;
-
-    // UNUSED. Future scheduling must fence the recorded slot's allocator,
-    // UploadBuffer region and TLAS instance upload before CPU reuse. Keep
-    // the scene-owned mesh/heightmap and their descriptors alive/unchanged;
-    // keep Renderer-owned patch storage, heaps, AS and retired BLAS resources
-    // alive until resolution. Scene release/reinitialization/shutdown must
-    // drain and resolve this record before destroying any dependency.
-    // This record neither owns these resources nor proves safe draw publication.
-    PendingDisplacementUpdate m_pendingDisplacementUpdate;
-
-    DisplacementSubmissionCoverage m_displacementCoverage;
-    // UNUSED activation. Must precede the original displacement submission.
-    // Once enabled every Renderer Begin/End/abort/Execute is covered or rejected.
-    // Teardown stays blocked until async finalization resolves and clears coverage.
-    bool BeginPendingDisplacementCoverage();
-    bool ValidatePendingDisplacementCoverage() const;
-    // UNUSED retirement prerequisite, not GPU completion or permission to release.
-    bool ValidatePendingDisplacementRetirementCoverage() const;
-    // UNUSED. Freeze only outside recording, after exact completion and complete
-    // reference coverage. Failure never drops receipts or submission ownership.
-    bool ValidatePendingDisplacementCoverageResolution() const;
-    bool BeginPendingDisplacementCoverageResolution();
-    bool ValidateCoveredDisplacementRecording() const;
-    bool ValidateCoveredDisplacementGeometry() const;
-    ReservedSubmissionResult ExecuteCoveredDisplacementRecording(
-        unsigned int frameSlot,
-        SubmissionFenceReservation reservation,
-        SubmissionFenceToken& token);
-    // UNUSED later-frame ownership. Acquire before any submission attempt.
-    // Cleanup requires original completion and full replacement-only coverage.
-    // Later tokens may still be pending; releasing provenance neither completes
-    // GPU work nor releases resources. Historical receipts remain until success.
-    bool ReserveLaterDisplacementSubmission();
-    bool CleanupLaterDisplacementSubmissions();
-    bool ResolveLaterDisplacementFrameExit();
-
-    bool HasUnresolvedDisplacementUpdate() const;
-    bool ValidatePendingDisplacementIdentity() const;
-    // UNUSED. Acquire directly from CommandContext and adopt exclusively;
-    // arbitrary externally supplied reservation identities are not accepted.
-    bool ReservePendingDisplacementSubmission();
-    bool ValidatePendingDisplacementReservation() const;
-    bool CancelPendingDisplacementReservation();
-    // Future caller must check End success, arm immediately before its
-    // ExecuteReserved call, then immediately forward that exact enum/token.
-    // These helpers do not execute, wait, publish, or resolve patch tracking.
-    bool ArmPendingDisplacementSubmission();
-    bool ResolvePendingDisplacementSubmission(
-        ReservedSubmissionResult result,
-        SubmissionFenceToken token);
-    // UNUSED. Call immediately after a checked TLAS build result, using the
-    // identity captured before that call. For no-build later frames, reuse
-    // only an already submitted receipt for the still-current shared TLAS.
-    bool CapturePendingDisplacementTLASUse(
-        unsigned int frameSlot,
-        bool rebuilt,
-        bool recordingSucceeded,
-        std::uint64_t previousTLASRecording);
-    // Future caller forwards the exact successful ExecuteReserved result
-    // immediately after End/Execute, before any other submission in this slot.
-    // Never retains/releases tokens; the future submission owner does that.
-    bool AssociatePendingDisplacementTLASSubmission(
-        unsigned int frameSlot,
-        std::uint64_t generation,
-        ReservedSubmissionResult result,
-        SubmissionFenceToken token);
     void InvalidateRecordingEligibility();
     bool BeginTrackedRecording(unsigned int frameSlot);
     bool EndTrackedRecording();
@@ -1669,160 +1519,6 @@ class Renderer
     bool m_commandSubmissionAttempted = false;
     unsigned int m_activeRecordingSlot = UINT_MAX;
 
-    using FrameDisplacementPreparation = RendererDisplacement::FrameDisplacementPreparation;
-
-    struct DiagnosticLODBindingIdentity
-    {
-        ID3D12Resource* resource = nullptr; // Borrowed, never dereferenced.
-
-        D3D12_GPU_VIRTUAL_ADDRESS address = 0;
-
-        size_t bytes = 0;
-        unsigned int descriptor = UINT_MAX;
-    };
-
-    FrameDisplacementPreparation m_frameDisplacementPreparation;
-    DiagnosticLODBindingIdentity m_diagnosticLODBindings[2]{};
-    // Observation only in current paths; no async record is populated.
-    // Reset is void, but Renderer initializes exactly two upload regions;
-    // for a live resource and slot < 2 its implementation always resets.
-    void ObserveFrameUploadReset(unsigned int frameSlot);
-    void ObserveDiagnosticLODBinding(
-        unsigned int frameSlot,
-        D3D12_GPU_VIRTUAL_ADDRESS address,
-        size_t bytes,
-        bool descriptorCreated);
-    // UNUSED eligibility for future displacement integration. Does not
-    // attest submission/GPU completion or unrelated pass success.
-    bool ValidateFrameDisplacementPreparation(unsigned int frameSlot) const;
-    // UNUSED for async activation. Identity/order only: no guarantee about
-    // unrelated void passes, successful submission, or GPU completion.
-    bool ValidatePendingDisplacementRecording(unsigned int frameSlot) const;
-    // Future caller must immediately supply the checked result of the
-    // corresponding compute/BLAS/merged-TLAS recording API, in order.
-    // Compute success means both vertex and index passes succeeded.
-    // A false result or invalid transition invalidates recording eligibility.
-    bool AdvancePendingDisplacementRecording(
-        unsigned int frameSlot,
-        DisplacementRecordingStage stage,
-        bool recordingSucceeded);
-    // UNUSED. Caller must have successfully begun this frame slot and reset
-    // its upload region exactly once. Call before camera/previous-frame
-    // constants or temporal consumers are recorded. Recording only, before
-    // Execute; caller arms the failure gate before accepting AS mutation.
-    // Requests TLAS work only; the future merged transform/reference build
-    // must explicitly advance each slot to Recorded after recording succeeds.
-    bool PreparePendingDisplacementForFrame(unsigned int frameSlot);
-    enum class FrameDisplacementRecordingResult
-    {
-        Rejected, // No commands added; does not resolve any preexisting uncertain submission.
-        Recorded,
-        Discarded, // Entire unsubmitted frame closed; AS ownership may still be mutated.
-        Unresolved // Discard not confirmed. Never resolve patch tracking or reuse staging.
-    };
-
-    // Default-off repeated camera LOD updates, with at most one prepared/in-flight
-    // request. All async handoff, recovery, binding and submission gates derive
-    // from this switch. Startup/switch/resource-rebuild generation stays synchronous.
-    static constexpr bool kEnableAsyncCameraDisplacementUpdates = true;
-    static constexpr bool kEnableFrameIntegratedDisplacement = kEnableAsyncCameraDisplacementUpdates;
-    static constexpr bool kEnableFrameIntegratedDisplacementRecording = kEnableFrameIntegratedDisplacement;
-    static constexpr bool kEnableFrameDisplacementRequestPreparation = kEnableFrameIntegratedDisplacement;
-    // DISABLED, before Begin/Render. Insufficient persistent storage or an
-    // overlapping request returns false without consuming/acknowledging revision.
-    // The caller retains newer requests; no scene snapshot or GPU work is created.
-    bool PrepareFrameDisplacementRequest(
-        const Scene& scene,
-        Mesh& mesh,
-        std::uint64_t requestRevision,
-        const DisplacementMeshSettings& settings);
-    // UNUSED handoff after successful frame Begin, before diagnostic allocations.
-    // Reservation is already owned; coverage starts in this exact recording.
-    bool ActivatePreparedDisplacementRequest(unsigned int frameSlot);
-    bool CancelPreparedDisplacementRequest(); // UNUSED; only before any recording handoff.
-    bool BuildDisplacementRequestLayout(
-        const Mesh& mesh,
-        const DisplacementMeshSettings& settings,
-        DisplacementGPUIndexLayout& layout,
-        RayTracingGeometryCounts& counts) const;
-    // DISABLED. Call after diagnostic LOD allocation, before ordinary TLAS work
-    // and temporal constants. Caller must separately prepare persistent metadata
-    // capacity, an owned LOD/count request, reservation and coverage; growth is
-    // forbidden here. Heightmap/settings must remain valid during recording,
-    // and all referenced GPU resources must survive submission resolution.
-    // Failure aborts the whole frame when possible; never continue rendering.
-    FrameDisplacementRecordingResult RecordPendingDisplacementForFrame(unsigned int frameSlot);
-    // UNUSED whole-frame scope: future Render integration must construct it
-    // before displacement recording (or later-frame reservation), keeping it
-    // alive through End, reserved submission and every later return, including
-    // Present failure.
-    // Eligibility invalidation alone never resolves this ownership.
-    struct DisplacementFrameExitScope
-    {
-        Renderer& renderer;
-
-        bool armed = false;
-
-        explicit DisplacementFrameExitScope(Renderer& owner);
-        DisplacementFrameExitScope(const DisplacementFrameExitScope&) = delete;
-        DisplacementFrameExitScope& operator=(const DisplacementFrameExitScope&) = delete;
-        ~DisplacementFrameExitScope();
-    };
-
-    static constexpr bool kEnableDisplacementFrameExitResolution = kEnableFrameIntegratedDisplacement;
-    std::uint64_t m_displacementExitScopeGeneration = 0;
-    bool CaptureDisplacementFrameRecovery(unsigned int frameSlot);
-    bool ResolveDisplacementFrameExit();
-    enum class DisplacementCompletionObservation
-    {
-        NoUpdate,
-        Pending,
-        Complete,
-        Error
-    };
-    // UNUSED, observation only. Complete does not mean finalized. Error
-    // preserves the unresolved record and existing lifecycle guards; a
-    // future caller must stop rather than publish/release/reset on Error.
-    DisplacementCompletionObservation ObservePendingDisplacementCompletion() const;
-
-    DisplacementCompletionResult m_completedDisplacementUpdate{};
-
-    // Per-request diagnostics reset only after a new request is accepted.
-    std::uint64_t m_displacementDeferredFrames = 0;
-
-    bool m_displacementCompletionObserved = false;
-    bool m_displacementTerminalErrorLogged = false;
-    // Fixed-size CPU diagnostics. No GPU timestamps or per-frame log allocation.
-    // The measurement window runs from acceptance through successful finalization.
-    struct DisplacementWallClockTiming
-    {
-        double diagnosticComputeMilliseconds = 0.0;
-        double diagnosticBLASMilliseconds = 0.0;
-        double diagnosticTLASMilliseconds = 0.0;
-
-        CpuTiming::Clock::time_point accepted{};
-        CpuTiming::Clock::time_point recordingStart{};
-        CpuTiming::Clock::time_point computeEnd{};
-        CpuTiming::Clock::time_point recordingEnd{};
-
-        CpuTiming::Clock::time_point submissionReturned{};
-        CpuTiming::Clock::time_point originalCompletionObserved{};
-        CpuTiming::Clock::time_point firstDeferred{};
-        CpuTiming::Clock::time_point finalized{};
-
-        std::uint64_t acquiredFrames = 0;
-        std::uint64_t blockingSlotWaits = 0;
-
-        double acquisitionMilliseconds = 0.0;
-        double fenceWaitMilliseconds = 0.0;
-        double maxFenceWaitMilliseconds = 0.0;
-    };
-
-    DisplacementWallClockTiming m_displacementWallClock{};
-    void LogDisplacementWallClockSummary(
-        std::uint64_t revision,
-        size_t laterSubmissions);
-    void LogAsyncDisplacementError();
     // Pure value assembly only; upload and history mutation remain in RecordRenderFrame.
     // Pre-CAM.4 fly-camera matrices for frames without an explicit view.
     static RenderView DefaultFlyRenderView(const Camera& camera);
@@ -2062,49 +1758,10 @@ class Renderer
         const Scene& scene,
         const RendererOptions& options);
 
-    // UNUSED. Single-threaded, outside command recording. Submitted must
-    // describe this update's successful combined DIRECT submission, with
-    // the failure gate armed before AS mutation. Output changes only on
-    // success; caller owns future acknowledgment, never Renderer.
-    // Future async integration must skip history reset/TLAS flag scheduling
-    // already performed by submission-visible preparation. Unchanged for now.
-    bool FinalizePendingDisplacementUpdate(DisplacementCompletionResult& result);
-    // UNUSED. Selective retirement for covered frame-integrated updates only.
-    // Later covered frames may remain queued: they consume the replacement.
-    // No active/unsubmitted recording is permitted during this one-shot operation.
-    bool FinalizeCoveredDisplacementUpdate(DisplacementCompletionResult& result);
-
-    using SubmittedDisplacementBinding = RendererDisplacement::GeometryBinding;
-
-    // UNUSED. Transient, borrowed binding for the exact pending Mesh only.
-    // Valid only for command lists guaranteed to execute after the successful
-    // update submission on this same DIRECT queue. Do not cache across record
-    // resolution or scene lifetime changes. Completion-confirmed Mesh counts
-    // and views remain untouched; this does not authorize pending rendering.
-    // Output is unchanged on failure.
-    bool TryGetSubmittedDisplacementBinding(
-        const Mesh* mesh,
-        SubmittedDisplacementBinding& binding) const;
-    // UNUSED. Only for dependent commands after successful compute, BLAS,
-    // and merged TLAS recording in this same active generation/slot. End,
-    // abort, Execute and reset invalidate eligibility. This proves recording
-    // order only, not successful submission or GPU completion. Mesh state
-    // remains unchanged; output is unchanged on failure.
-    bool TryGetRecordingDisplacementBinding(
-        const Mesh* mesh,
-        unsigned int frameSlot,
-        SubmittedDisplacementBinding& binding) const;
-    // Shared geometry validation/view construction only; callers separately
-    // establish Recording or successfully Submitted provenance.
-    bool TryBuildPendingDisplacementBinding(
-        const Mesh* mesh,
-        SubmittedDisplacementBinding& binding) const;
-
+    // Where a draw's geometry comes from: today always the published Mesh.
     enum class DrawGeometrySource
     {
-        PublishedMesh,
-        RecordingDisplacement,
-        SubmittedDisplacement
+        PublishedMesh
     };
 
     struct DrawGeometryBinding
@@ -2113,7 +1770,6 @@ class Renderer
         // Published geometry delegates view binding to Mesh::Bind, preserving
         // its exact views and non-indexed behavior without reconstructing them.
         const Mesh* publishedMesh = nullptr;
-        SubmittedDisplacementBinding displacement{};
 
         size_t vertexCount = 0;
         size_t indexCount = 0;
@@ -2121,14 +1777,8 @@ class Renderer
         bool indexed = false;
     };
 
-    // Integration gate stays disabled until frame-integrated scheduling and
-    // pending rendering are explicitly enabled. This never bypasses Render gates.
-    static constexpr bool kEnablePendingDisplacementDrawBindings = kEnableFrameIntegratedDisplacement;
-    // Pending views apply only to the owned active DIRECT recording. A matching
-    // unresolved Mesh must validate its version or reject the draw, never fall
-    // back to completion-confirmed counts. Output is unchanged on failure.
+    // Output is unchanged on failure.
     bool TryResolveDrawGeometryBinding(
-        ID3D12GraphicsCommandList* commandList,
         const Mesh& mesh,
         DrawGeometryBinding& binding) const;
     void BindDrawGeometry(
@@ -2360,7 +2010,8 @@ private:
         // depth-tested against the opaque depth already written. All opaque scenes keep their order exactly.
         std::uint8_t drawClass = 0;
         D3D12_GPU_VIRTUAL_ADDRESS objectConstants = 0;
-        // MaterialConstants (8), the displacement LOD descriptor, the raster identity (2): root parameter 0.
+        // MaterialConstants (8), one unused constant (the retired displacement LOD descriptor; kept so the indirect
+        // command layout is unchanged), the raster identity (2): root parameter 0.
         std::uint32_t rootConstants[GeometryCulling::MaterialRootConstants] = {};
         DrawGeometryBinding geometry{};
         unsigned int firstIndex = 0;
@@ -2586,6 +2237,18 @@ private:
     // The same with mesh shaders (TriangleMesh.hlsl), variant 0 included. An uninitialized one: vertex shader draws.
     Pipeline m_geometryMeshPipelines[GeometryVariantCount];
     void InitializeGeometryMeshPipelines();
+    // Editor view modes (ViewModes.cpp): the G-buffer draws kept for the redraw (RecordGeometryDraws fills it on frames that
+    // use a view mode other than Lit), the redraw's pipelines ([mode][geometry variant]; modes as DisplacementPass numbers
+    // them: depth prepass, Unlit, Wireframe, Shaded Wireframe) and its output-extent depth (created on first use, released
+    // with the other output-extent targets).
+    bool m_viewModeCapture = false;
+    std::vector<PreparedDraw> m_viewModeDraws;
+    Pipeline m_viewModePipelines[4][GeometryVariantCount];
+    bool m_viewModePipelinesTried[4] = {};
+    DepthBuffer m_viewModeDepth;
+    bool EnsureViewModePipelines(unsigned int mode);
+    unsigned int ViewModeGeometryVariant(const Pipeline* pipeline) const;
+    void RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorViewMode viewMode, const CameraConstants& cameraConstants);
     static constexpr std::uint8_t GeometryDrawClassCount = 3;
     bool InitializeParallaxGeometryPipeline();
     bool InitializeGeometryVariantPipeline(unsigned int variant);
@@ -2689,6 +2352,19 @@ private:
     bool m_pathTracedGlassHybridThisFrame = false;
     // P-03 phase 3: the hybrid's glass draws, held back by PrepareMaterialRange and drawn last (RecordPathTracedGlassDraws).
     std::vector<PreparedDraw> m_pathTracedGlassDraws;
+    // Close-range displacement: this frame's displaced draws (DisplacementPass), and each one's prepared parallax draw for
+    // when it cannot be displaced (DrawRequest::userIndex).
+    std::vector<DisplacementPass::DrawRequest> m_displacementRequests;
+    std::vector<PreparedDraw> m_displacementFallbacks;
+    // Queues a G-buffer draw for displacement when its material asks for it and the object is near enough for geometry
+    // to show; false leaves it to the ordinary (parallax) path.
+    // Close-range displacement's pass, initialized on first use; false where it is unavailable.
+    bool EnsureDisplacementPass();
+    bool QueueDisplacedDraw(const RenderSlotView& slots, std::size_t renderObjectIndex, const Material& material,
+        const PreparedDraw& prepared, const SlotWorldBounds& world, const CameraConstants& cameraConstants);
+    // After RecordGeometryDraws, inside the geometry pass.
+    void RecordDisplacementDraws(ID3D12GraphicsCommandList* commandList, const CameraConstants& cameraConstants,
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // The G-buffer depth before those draws, at the render extent: what the fog composites read on frames with glass drawn
     // (m_pathTracedGlassFogDepthThisFrame), so glass pixels are fogged up to the surface behind them, as on Reference frames.
     // Created on the first such frame, released with every scene resize.
@@ -3328,10 +3004,6 @@ private:
     bool m_abortFrameRequiresReGIRForTesting = true;
     bool m_abortedFrameForTesting = false;
     std::uint32_t m_abortedFramesForTesting = 0;
-    // R.1 harness: the next frame with an armed displacement exit scope fails after its commands are recorded (before the
-    // end-of-frame staging); the scope discards it. Render reports it Deferred when the discard is confirmed.
-    bool m_failDisplacementFrameAfterRecordingForTesting = false;
-    bool m_injectedFrameFailureForTesting = false;
     // M4.3.5 timing: the last frame's PrepareReGIRFrame CPU time (eligibility, constants, presampling dispatch record).
     double m_regirPrepareMillisecondsForTesting = 0.0;
     // M4.3: ReGIR settings (window, slots, candidates; ENGINE_REGIR_* overrides at startup) and the frame's presampling.
@@ -3935,12 +3607,6 @@ private:
 
     SelectionMaskPass m_selectionMaskPass;
 
-    DisplacementVerticesPass m_displacementVerticesPass;
-
-    DisplacementIndicesPass m_displacementIndicesPass;
-
-    DisplacementGPUPatchBuffer m_displacementGPUPatchBuffer;
-
     bool m_previousContributionLimiterEnabled = false;
     bool m_nrdExecutedLastFrame = false;
     bool m_nativeReflectionExecutedLastFrame = false;
@@ -4354,10 +4020,6 @@ private:
     void ShutdownMaterialTables();
     bool RecordMaterialTable(unsigned int slot, ID3D12GraphicsCommandList* commandList);
 
-    static constexpr unsigned int kDisplacementLODFrameCount = 2;
-
-    unsigned int m_displacementLODDescriptorIndices[kDisplacementLODFrameCount] = {UINT_MAX, UINT_MAX};
-
     EnvironmentMap m_environment;
     std::string m_environmentIdentity;
 
@@ -4485,6 +4147,10 @@ private:
     bool m_geometryCullingSettingsRead = false;
     bool m_geometryCullingAttempted = false;
     GeometryCulling m_geometryCulling;
+    DisplacementPass m_displacementPass;
+    bool m_displacementAttempted = false;
+    // RendererOptions::displacement, latched once a frame (SelectMeshLevels).
+    bool m_displacementEnabled = true;
     std::vector<PreparedDraw> m_geometryPrepared;
     std::vector<PreparedSlot> m_geometryPreparedSlots;
     std::vector<GeometryCulling::Candidate> m_geometryCandidates;

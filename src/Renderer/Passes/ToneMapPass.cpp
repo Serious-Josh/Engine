@@ -46,7 +46,7 @@ bool ToneMapPass::Initialize(
 
     pipelineDescription.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-    pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 0, 16, D3D12_SHADER_VISIBILITY_PIXEL});
+    pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 0, 15, D3D12_SHADER_VISIBILITY_PIXEL});
 
     if (!m_pipeline.Initialize(device, pipelineDescription))
     {
@@ -72,8 +72,7 @@ void ToneMapPass::Execute(
     unsigned int debugDepthIndex,
     ToneMapOperator toneMapOperator,
     unsigned int exposureStateIndex,
-    GBuffer* psrGBuffer,
-    bool psrReplacementRan)
+    GBuffer* psrGBuffer)
 {
     sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -120,8 +119,8 @@ void ToneMapPass::Execute(
         unsigned int psrSurfaceIndex;
         unsigned int psrMaterialIndex;
         unsigned int psrIdentityIndex;
-        unsigned int psrReplacementRan;
     };
+    static_assert(sizeof(ToneMapConstants) == 15 * sizeof(unsigned int), "ToneMap.hlsl's ToneMapConstants: 15 root constants");
 
 #ifdef NDEBUG
     if (debugView == ToneMapDebugView::ShadingNormalViewHorizon)
@@ -149,8 +148,7 @@ void ToneMapPass::Execute(
         debugView == ToneMapDebugView::HDRIDirectIntegralMip4 || debugView == ToneMapDebugView::HDRIDirectIntegralMip6 ||
         debugView == ToneMapDebugView::ShadingNormalViewHorizon ||
         debugView == ToneMapDebugView::PathTraceDenoiserScalar;
-    const bool gBufferDebug = debugView == ToneMapDebugView::TriangleDensity || debugView == ToneMapDebugView::PsrReplacementMask ||
-        debugView == ToneMapDebugView::PsrReflectedNormal || debugView == ToneMapDebugView::PsrReflectedAlbedo;
+    const bool gBufferDebug = debugView == ToneMapDebugView::TriangleDensity;
     constants.debugView = (gBufferDebug ? psrGBuffer != nullptr : (debugTexture || debugRenderTarget || lightingDebug)) ?
         static_cast<unsigned int>(debugView) : 0;
 
@@ -159,7 +157,6 @@ void ToneMapPass::Execute(
         constants.psrSurfaceIndex = psrGBuffer->GetSurface().GetSRVIndex();
         constants.psrMaterialIndex = psrGBuffer->GetMaterial().GetSRVIndex();
         constants.psrIdentityIndex = psrGBuffer->GetIdentity().GetSRVIndex();
-        constants.psrReplacementRan = psrReplacementRan ? 1u : 0u;
     }
     constants.nrdDenoisingRange = nrdDenoisingRange;
     constants.selectionMaskIndex = selectionMask ? selectionMask->GetSRVIndex() : 0;
@@ -171,7 +168,7 @@ void ToneMapPass::Execute(
 
     constants.toneMapOperator = static_cast<unsigned int>(toneMapOperator);
 
-    commandList->SetGraphicsRoot32BitConstants(0, 16, &constants, 0);
+    commandList->SetGraphicsRoot32BitConstants(0, 15, &constants, 0);
 
     // The topology is the pass's own state: a command list split ahead of this pass (AIR's async compute) leaves it undefined.
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

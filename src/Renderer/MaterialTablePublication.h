@@ -75,7 +75,7 @@ struct MaterialTablePublication
 
         constexpr unsigned int knownLayerFlags = GpuMaterialLayerFlags::CoatTintByBaseTexture |
             GpuMaterialLayerFlags::FuzzTintByBaseTexture | GpuMaterialLayerFlags::VertexColorTint |
-            GpuMaterialLayerFlags::VertexColorChannelsMask;
+            GpuMaterialLayerFlags::VertexColorChannelsMask | GpuMaterialLayerFlags::WallTextureMask;
 
         constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
             GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid |
