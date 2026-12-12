@@ -123,7 +123,9 @@ void GISpatialDenoisePass::Execute(
     Texture& inputGI,
     UploadBuffer& uploadBuffer,
     unsigned int width,
-    unsigned int height)
+    unsigned int height,
+    float nearPlane,
+    float farPlane)
 {
     if (!commandList || width == 0 || height == 0)
     {
@@ -161,6 +163,8 @@ void GISpatialDenoisePass::Execute(
 
         constants.depthSigma = 1.0f;
         constants.normalPower = 32.0f;
+        constants.nearPlane = nearPlane;
+        constants.farPlane = farPlane;
 
         const D3D12_GPU_VIRTUAL_ADDRESS constantsAddress =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);

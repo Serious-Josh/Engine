@@ -378,11 +378,19 @@ bool Renderer::IsPresentedDlssEligible() const
     // scene is sized once for it and the switch needs no second resize. No DLSS work runs in those frames.
     if(status.startupPreparing)
     {
-        return status.pending && IsRasterPrimaryReSTIRMode(status.pending->lightingMode) &&
-            status.pending->denoiser != PathTraceDenoiserMode::Off;
+        return status.pending && (status.pending->lightingMode == RendererLightingMode::Legacy ||
+            (IsRasterPrimaryReSTIRMode(status.pending->lightingMode) &&
+            status.pending->denoiser != PathTraceDenoiserMode::Off));
     }
 
     const RenderingConfiguration& presented = m_configurationPreparation.GetPresented();
+
+    // Ray Tracing mode L6: Super Resolution over its own denoisers, from its first frame.
+    if(presented.lightingMode == RendererLightingMode::Legacy)
+    {
+        return m_configurationPreparation.IsSwitchPendingFirstFrame() ||
+            m_lightingModeTransition.GetStatus().active == RendererLightingMode::Legacy;
+    }
 
     if(!IsRasterPrimaryReSTIRMode(presented.lightingMode) ||
         presented.denoiser == PathTraceDenoiserMode::Off || !m_denoiserPreparation.empty())

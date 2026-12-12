@@ -9,6 +9,8 @@ bool LegacyLightingResources::Resize(GraphicsDevice& graphicsDevice, DescriptorH
 {
     // Unsized until every pass succeeds, so a partial failure is never mistaken for a sized set.
     MarkSized(0, 0);
+    // L2b: the light grid follows the render extent; the next composite creates it at the new size.
+    lightTilesPass.ReleaseLists();
     ID3D12Device* const device = graphicsDevice.GetDevice();
     const unsigned int halfWidth = (width + 1u) / 2u;
     const unsigned int halfHeight = (height + 1u) / 2u;
@@ -55,11 +57,6 @@ bool LegacyLightingResources::Resize(GraphicsDevice& graphicsDevice, DescriptorH
         return false;
     }
 
-    if(!rayTracedReflectionTemporalPass.Resize(device, descriptorHeap, width, height))
-    {
-        Log::Error("Failed to resize ray traced reflection temporal pass.");
-        return false;
-    }
 
     if(!reflectionContributionLimitPass.Resize(graphicsDevice, descriptorHeap, width, height))
     {
@@ -97,11 +94,6 @@ bool LegacyLightingResources::Resize(GraphicsDevice& graphicsDevice, DescriptorH
         return false;
     }
 
-    if(!rayTracedReflectionDenoisePass.Resize(graphicsDevice, descriptorHeap, width, height))
-    {
-        Log::Error("Failed to resize ray traced reflection denoise pass.");
-        return false;
-    }
 
     if(!shadowDenoisePass.Resize(graphicsDevice, descriptorHeap, width, height))
     {
@@ -122,14 +114,16 @@ void LegacyLightingResources::ReleaseTextures()
     aoTemporalPass.ReleaseTextures();
     aoDenoisePass.ReleaseTextures();
     aoResolvePass.ReleaseTextures();
-    rayTracedReflectionTemporalPass.ReleaseTextures();
     reflectionContributionLimitPass.ReleaseTextures();
     nrdReflectionPreparePass.ReleaseTextures();
     nrdGIPreparePass.ReleaseTextures();
     nrdReflectionResolvePass.ReleaseTextures();
     nrdDiffuseResolvePass.ReleaseTextures();
     giSpatialDenoisePass.ReleaseTextures();
-    rayTracedReflectionDenoisePass.ReleaseTextures();
     shadowDenoisePass.ReleaseTextures();
+    sunShadowMaps.ReleaseMaps();
+    lightTilesPass.ReleaseLists();
+    localShadowAtlas.Release();
+    probeVolume.ReleaseResources();
     MarkSized(0, 0);
 }

@@ -66,11 +66,136 @@ cbuffer SceneLightConstants : register(b3)
 {
     uint sceneLightCount;
     uint sceneLightBufferIndex;
-    uint2 sceneLightPadding;
+    // Ray Tracing mode L2b: the light grid's lists (LightTiles.hlsl) and its tile count across (0: no grid; the constants'
+    // zeroed padding on every other frame).
+    uint sceneLightTileListIndex;
+    uint sceneLightTilesX;
+    // L2c: the frame's shadow data (ShadowData.hlsli) and the local atlas, or 0xFFFFFFFF (none this frame).
+    uint localShadowDataIndex;
+    uint localShadowAtlasIndex;
+    // L4: the GI probe volume (ProbeVolume.hlsli), 0xFFFFFFFF for none.
+    uint probeVolumeDataIndex;
+    uint compositeLightPadding;
 }
 
 SamplerState sampler0 : register(s0);
-SamplerState diagnosticEnvironmentSampler : register(s1);
+
+#include "ShadowData.hlsli"
+#include "ProbeVolume.hlsli"
+
+static const uint SceneLightTileSize = 16u;
+static const uint SceneLightTileBytes = 1024u;
+static const uint SceneLightTileOverflow = 0xFFFFFFFFu;
+
+
+// Ray Tracing mode L5 (R-14, D7): direct light on screen through the path tracer's OpenPBR BSDF, from the same G-buffer
+// decode as Path Tracing's raster primary (PathTracePrimarySurface.hlsli), with the layer maps and the vertex colour
+// routes the G-buffer does not hold. The base tier (OPENPBR_LAYERED_LOBES=0, the DeferredLightingBase.hlsl variant) runs
+// while no published material uses coat, fuzz, thin film or anisotropy.
+cbuffer CompositeMaterialConstants : register(b4)
+{
+    row_major float4x4 compositeInverseCameraRelativeViewProjection;
+    uint compositeLayerMapUVIndex;
+    uint compositeVertexColorIndex;
+    uint compositeMaterialTableIndex;
+    uint compositeMaterialAverageTableIndex;
+    uint compositeMaterialTableCosineMapping;
+    // 0: the legacy metallic-roughness BRDF (no material tables this frame).
+    uint compositeOpenPBRDirect;
+    uint2 compositeResolution;
+}
+
+// The layer maps' sampler: the path tracer's material sampler (trilinear wrap); sampler0 clamps.
+SamplerState compositeMaterialSampler : register(s1);
+
+#define PATH_TRACE_PRIMARY_HAS_LAYER_MAPS 1
+void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex, float3 baseColor,
+    inout GPUMaterial material);
+#define PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR 1
+void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
+    inout GPUMaterial material);
+#include "PathTracePrimarySurface.hlsli"
+#include "MaterialVertexColor.hlsli"
+
+void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex, float3 baseColor,
+    inout GPUMaterial material)
+{
+    float2 uv;
+    float logFootprint;
+
+    if(MaterialLoadLayerMapUV(compositeLayerMapUVIndex, pixel, uv, logFootprint))
+    {
+        MaterialResolveLayerMaps(material, materials, materialIndex, baseColor, compositeMaterialSampler, uv,
+            logFootprint);
+    }
+}
+
+void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
+    inout GPUMaterial material)
+{
+    MaterialPrimaryVertexColorLobes(compositeVertexColorIndex, pixel, materials, materialIndex, material);
+}
+
+// The pixel's OpenPBR surface (not lifted: only its lighting is evaluated here). false where the decode rejects it.
+bool CompositeOpenPBRSurface(uint2 pixel, out PathTraceSurface surface)
+{
+    surface = (PathTraceSurface)0;
+
+    if(compositeOpenPBRDirect == 0u)
+    {
+        return false;
+    }
+
+    PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, ResourceDescriptorHeap[depthIndex],
+        ResourceDescriptorHeap[materialIndex], ResourceDescriptorHeap[surfaceIndex],
+        ResourceDescriptorHeap[geometricNormalIndex]);
+    PathTracePrimaryCamera camera;
+    camera.inverseCameraRelativeViewProjection = compositeInverseCameraRelativeViewProjection;
+    camera.cameraPosition = cameraPosition;
+    camera.resolution = compositeResolution;
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    PathTracePrimaryVertex vertex;
+
+    if(!PathTraceDecodePrimaryVertex(pixel, gBuffer, camera, materials, compositeMaterialTableIndex,
+        compositeMaterialAverageTableIndex, compositeMaterialTableCosineMapping, vertex))
+    {
+        return false;
+    }
+
+    [branch]
+    if(MaterialHasLayerMaps(vertex.surface.material.lobeFlags))
+    {
+        PathTracePrimaryLayerMaps(pixel, materials, vertex.materialIndex, gBuffer.material.rgb, vertex.surface.material);
+    }
+
+    [branch]
+    if((vertex.surface.material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
+    {
+        PathTracePrimaryVertexColor(pixel, materials, vertex.materialIndex, vertex.surface.material);
+    }
+
+    surface = vertex.surface;
+    return PathTraceFinalizeSurface(surface);
+}
+
+// One light's reflected (and, through a translucent sheet, transmitted) radiance: f(l) |n.l| times its incidence. The
+// view-only terms are prepared once per pixel (PathTracePrepareBSDF), as ReSTIR PT's per-light evaluations do; a mirror
+// base (no prepared table row) takes the full evaluation.
+float3 CompositeOpenPBRLight(PathTraceSurface surface, PathTraceBSDFPrepared prepared, bool preparedValid,
+    float3 directionToLight, float3 incidence)
+{
+    if(!any(incidence > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    float3 diffuseValue;
+    const float3 bsdf = preparedValid ?
+        PathTraceEvaluateBSDFLobesPrepared(surface, prepared, directionToLight, diffuseValue) :
+        PathTraceEvaluateBSDF(surface, directionToLight);
+    const float3 value = bsdf * abs(dot(surface.normal, directionToLight)) * incidence;
+    return all(isfinite(value)) ? max(value, 0.0f) : 0.0f;
+}
 
 float SceneLightMoonCloudShadow(float3 surfacePosition)
 {
@@ -107,49 +232,6 @@ float3 EvaluateMaterialDirectBRDF(
     // Legacy maps every OpenPBR material onto its metallic-roughness BRDF (MaterialLighting.hlsli).
     return EvaluateMetallicRoughnessDirectBRDF(gpuMaterial, baseColor, normal, directionToLight, viewDirection,
         directionalAlbedoLight, directionalAlbedoView, averageAlbedo);
-}
-
-float3 IntegrateDiagnosticHDRIFrame(float3 normal, float3 tangent, float3 bitangent, uint sampleCount, float sourceMip = 0.0f)
-{
-    Texture2D<float4> sourceTexture = ResourceDescriptorHeap[environmentIndex];
-    float3 sum = 0.0f;
-    [loop]
-    for(uint i = 0u; i < sampleCount; ++i)
-    {
-        float2 xi = float2(float(i) / float(sampleCount),
-            float(reversebits(i)) * 2.3283064365386963e-10f);
-        float radius = sqrt(xi.x);
-        float phi = 2.0f * PI * xi.y;
-        float3 localDirection = float3(radius * cos(phi), radius * sin(phi),
-            sqrt(max(0.0f, 1.0f - xi.x)));
-        float3 direction = normalize(tangent * localDirection.x +
-            bitangent * localDirection.y + normal * localDirection.z);
-        float3 radiance = sourceTexture.SampleLevel(diagnosticEnvironmentSampler,
-            DirectionToEquirectangularUV(direction), sourceMip).rgb;
-
-        if(!all(isfinite(radiance)))
-        {
-            return radiance;
-        }
-
-        sum += radiance;
-    }
-    return sum * (PI / float(sampleCount));
-}
-
-float3 IntegrateDiagnosticHDRIIrradiance(float3 normal, uint sampleCount, bool rotateFrame, float sourceMip = 0.0f)
-{
-    float3 up = abs(normal.y) < 0.999f
-        ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
-    float3 tangent = normalize(cross(up, normal));
-    float3 bitangent = cross(normal, tangent);
-    if(rotateFrame)
-    {
-        float3 originalTangent = tangent;
-        tangent = bitangent;
-        bitangent = -originalTangent;
-    }
-    return IntegrateDiagnosticHDRIFrame(normal, tangent, bitangent, sampleCount, sourceMip);
 }
 
 VSOutput VSMain(uint vertexID : SV_VertexID)
@@ -283,14 +365,6 @@ float4 PSMain(VSOutput input) : SV_Target0
             )
         );
 
-    const bool sourceMipDebug = lightingDebugView >= 28u && lightingDebugView <= 30u;
-    const bool lightingDebug = lightingDebugView >= 19u && lightingDebugView <= 30u;
-
-    if(lightingDebug && (!isfinite(depth) || depth < 0.0f || depth >= 1.0f))
-    {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
-    }
-
     if(lightingDebugView == 32u && (!isfinite(depth) || depth < 0.0f || depth >= 1.0f))
     {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -382,11 +456,6 @@ float4 PSMain(VSOutput input) : SV_Target0
     worldPosition /=
         worldPosition.w;
 
-    if(lightingDebug && !all(isfinite(worldPosition)))
-    {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
-    }
-
     // Physical sky S5: the clouds' shadow on the sun.
     shadowVisibility *= SkyFrameCloudShadow(skyFrameInfoIndex, worldPosition.xyz);
 
@@ -417,11 +486,6 @@ float4 PSMain(VSOutput input) : SV_Target0
         normalize(
             surfaceData.rgb
         );
-
-    if(lightingDebug && (!all(isfinite(surfaceData.rgb)) || dot(surfaceData.rgb, surfaceData.rgb) < 1.0e-8f))
-    {
-        return float4(0.0f, 0.0f, 0.0f, 1.0f);
-    }
 
     uint gpuMaterialIndex =
         (uint)round(
@@ -560,158 +624,20 @@ float4 PSMain(VSOutput input) : SV_Target0
             )
         ).rgb;
 
-    float3 diagnosticDirectIrradiance = 0.0f;
-    [branch]
-    if(sourceMipDebug)
-    {
-        uint requestedMip = lightingDebugView == 28u ? 0u : (lightingDebugView == 29u ? 4u : 6u);
-        uint sourceWidth, sourceHeight, sourceMipCount;
-        environmentTexture.GetDimensions(0u, sourceWidth, sourceHeight, sourceMipCount);
-
-        if(requestedMip >= sourceMipCount)
-        {
-            return float4(1.0f, 0.0f, 1.0f, 1.0f); // Never silently clamp an unavailable mip.
-        }
-
-        diagnosticDirectIrradiance = IntegrateDiagnosticHDRIIrradiance(normal, 4096u, false, float(requestedMip));
-
-        if(!all(isfinite(diagnosticDirectIrradiance)))
-        {
-            return float4(diagnosticDirectIrradiance, 1.0f);
-        }
-    }
-    [branch]
-    if(lightingDebugView == 26u || lightingDebugView == 27u)
-    {
-        // Build once and derive every orientation, including the single reference.
-        float3 up = abs(normal.y) < 0.999f
-            ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
-        float3 tangent = normalize(cross(up, normal));
-        float3 bitangent = cross(normal, tangent);
-        const float diagonal = 0.7071067811865475f;
-        const float2 rotations[4] = {
-            float2(1.0f, 0.0f), float2(diagonal, diagonal),
-            float2(0.0f, 1.0f), float2(-diagonal, diagonal)
-        };
-        float3 multi = 0.0f;
-        [unroll]
-        for(uint orientation = 0u; orientation < 4u; ++orientation)
-        {
-            float c = rotations[orientation].x;
-            float s = rotations[orientation].y;
-            float3 rotatedTangent = c * tangent + s * bitangent;
-            float3 rotatedBitangent = -s * tangent + c * bitangent;
-            float3 estimate = IntegrateDiagnosticHDRIFrame(normal, rotatedTangent, rotatedBitangent, 1024u);
-
-            if(!all(isfinite(estimate)))
-            {
-                return float4(estimate, 1.0f);
-            }
-
-            multi += estimate;
-        }
-        // Each estimate already includes PI/1024; averaging yields PI/4096 overall.
-        multi *= 0.25f;
-
-        if(!all(isfinite(multi)))
-        {
-            return float4(multi, 1.0f);
-        }
-
-        if(lightingDebugView == 27u)
-        {
-            float3 single = IntegrateDiagnosticHDRIFrame(normal, tangent, bitangent, 4096u);
-            float3 residual = multi - single;
-
-            if(!all(isfinite(residual)))
-            {
-                return float4(1.0f, 0.0f, 1.0f, 1.0f);
-            }
-
-            const float residualScale = 10.0f;
-            float positive = saturate(max(residual.r, max(residual.g, residual.b)) / residualScale);
-            float negative = saturate(-min(residual.r, min(residual.g, residual.b)) / residualScale);
-            return float4(0.5f * (1.0f - max(positive, negative)) +
-                float3(positive, 0.0f, negative) / (1.0f + min(positive, negative)), 1.0f);
-        }
-        diagnosticDirectIrradiance = multi;
-    }
-    [branch]
-    if(lightingDebugView == 23u || lightingDebugView == 24u || lightingDebugView == 25u)
-    {
-        // View 23 convergence experiment; retain View 24's 4096-sample comparison.
-        uint referenceSampleCount = lightingDebugView == 23u ? 16384u : 4096u;
-        diagnosticDirectIrradiance = IntegrateDiagnosticHDRIIrradiance(normal, referenceSampleCount, false);
-
-        if(!all(isfinite(diagnosticDirectIrradiance)))
-        {
-            return float4(diagnosticDirectIrradiance, 1.0f);
-        }
-
-        if(lightingDebugView == 24u || lightingDebugView == 25u)
-        {
-            float3 residual;
-            [branch]
-            if(lightingDebugView == 25u)
-            {
-                float3 rotatedIrradiance = IntegrateDiagnosticHDRIIrradiance(normal, 4096u, true);
-                residual = diagnosticDirectIrradiance - rotatedIrradiance;
-            }
-            else
-            {
-                float3 cubeIrradiance = diffuseIrradiance.SampleLevel(sampler0, normal, 0.0f).rgb;
-                residual = cubeIrradiance - diagnosticDirectIrradiance;
-            }
-            if(!all(isfinite(residual)))
-            {
-                return float4(1.0f, 0.0f, 1.0f, 1.0f);
-            }
-
-            const float residualScale = 10.0f;
-            float positive = saturate(max(residual.r, max(residual.g, residual.b)) / residualScale);
-            float negative = saturate(-min(residual.r, min(residual.g, residual.b)) / residualScale);
-            float3 displayResidual = 0.5f * (1.0f - max(positive, negative)) +
-                float3(positive, 0.0f, negative) / (1.0f + min(positive, negative));
-            return float4(displayResidual, 1.0f);
-        }
-    }
-
     float3 irradiance = float3(0.0f, 0.0f, 0.0f);
     {
-        if(enableRTGI != 0 && lightingDebugView != 21u && lightingDebugView != 22u && lightingDebugView != 23u && lightingDebugView != 26u && !sourceMipDebug)
+        if(enableRTGI != 0)
         {
             Texture2D<float4> giIrradiance = ResourceDescriptorHeap[giIrradianceIndex];
             irradiance = giIrradiance.Load(int3(pixel, 0)).rgb;
-            // Opt-in contact correction after GI denoising; indirect diffuse only.
-            if(rtgiContactAOStrength > 0.0f)
-            {
-                Texture2D<float> aoVisibility = ResourceDescriptorHeap[aoVisibilityIndex];
-                float filteredAO = aoVisibility.Load(int3(pixel, 0));
-
-                float aoContrast = pow(saturate(filteredAO), 2.0f);
-
-                irradiance *= lerp(
-                    1.0f,
-                    aoContrast,
-                    saturate(rtgiContactAOStrength)
-                );
-            }
+            // Ray Tracing mode L3c (R-25): the GI's own rays already carry the occlusion; the AO (now from those rays' hit
+            // distances) no longer darkens it a second time (it was applied squared). It still shades the specular below.
         }
         else
         {
             irradiance = diffuseIrradiance.SampleLevel(sampler0, normal, 0.0f).rgb;
-            float visibility = 1.0f;
-            if(lightingDebugView != 22u && lightingDebugView != 23u && lightingDebugView != 26u && !sourceMipDebug)
-            {
-                Texture2D<float> aoVisibility = ResourceDescriptorHeap[aoVisibilityIndex];
-                visibility = saturate(aoVisibility.Load(int3(pixel, 0)));
-            }
-            irradiance *= visibility;
-
-            if(lightingDebugView == 23u || lightingDebugView == 26u || sourceMipDebug)
-            {
-                irradiance = diagnosticDirectIrradiance;
-            }
+            Texture2D<float> aoVisibility = ResourceDescriptorHeap[aoVisibilityIndex];
+            irradiance *= saturate(aoVisibility.Load(int3(pixel, 0)));
         }
     }
 
@@ -890,6 +816,23 @@ float4 PSMain(VSOutput input) : SV_Target0
         rayTracedSpecular =
             reflectionRadiance;
 
+        // Ray Tracing mode L4 (R-24): where the probe volume covers the pixel, the environment specular (the rough surfaces'
+        // share, and the glossy ones' outside the traced range) is occluded by the probes' irradiance over the sky's, so
+        // interiors no longer reflect the unoccluded sky.
+        if(probeVolumeDataIndex != 0xFFFFFFFFu && rtWeight < 1.0f)
+        {
+            const float4 probes = ProbeVolumeIrradiance(probeVolumeDataIndex, sampler0, worldPosition.xyz, normal,
+                -viewDirection);
+
+            if(all(isfinite(probes)) && probes.a > 0.0f)
+            {
+                const float skyLuminance = dot(diffuseIrradiance.SampleLevel(sampler0, normal, 0.0f).rgb,
+                    float3(0.2126f, 0.7152f, 0.0722f));
+                const float probeLuminance = dot(probes.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                environmentSpecular *= lerp(1.0f, saturate(probeLuminance / max(skyLuminance, 1.0e-6f)), probes.a);
+            }
+        }
+
         finalSpecular =
             lerp(environmentSpecular * specularAO, rayTracedSpecular, rtWeight);
 
@@ -912,14 +855,22 @@ float4 PSMain(VSOutput input) : SV_Target0
     }
 
     // Apply receiver material AO once after indirect composition for every model.
-    // Keep raw/reference lighting diagnostics independent of material AO.
-    if(!lightingDebug)
+    environmentDiffuse *= materialAO;
+    finalSpecular *= materialAO;
+
+    PathTraceSurface openPBRSurface;
+    const bool openPBRDirect = CompositeOpenPBRSurface(pixel, openPBRSurface);
+    PathTraceBSDFPrepared openPBRPrepared = (PathTraceBSDFPrepared)0;
+    const bool openPBRPreparedValid = openPBRDirect && !PathTraceBaseIsMirror(openPBRSurface);
+
+    if(openPBRPreparedValid)
     {
-        environmentDiffuse *= materialAO;
-        finalSpecular *= materialAO;
+        openPBRPrepared = PathTracePrepareBSDF(openPBRSurface);
     }
 
-    float3 directional =
+    float3 directional = openPBRDirect ?
+        CompositeOpenPBRLight(openPBRSurface, openPBRPrepared, openPBRPreparedValid, directionToLight,
+            lightColor * lightIntensity * shadowVisibility) :
         directBRDF *
         lightColor *
         lightIntensity *
@@ -933,7 +884,8 @@ float4 PSMain(VSOutput input) : SV_Target0
     const bool translucent = MaterialIsTranslucent(gpuMaterial);
     float3 translucencyAlbedo = float3(0.0f, 0.0f, 0.0f);
 
-    if(translucent)
+    // L5: the OpenPBR BSDF already transmits through a translucent sheet (its far-side diffuse lobe).
+    if(translucent && !openPBRDirect)
     {
         translucencyAlbedo = (1.0f - saturate(gpuMaterial.metallic)) * saturate(gpuMaterial.baseWeight) *
             MaterialSubsurfaceTransmissionFromFront(gpuMaterial, baseColor) * INV_PI;
@@ -945,13 +897,52 @@ float4 PSMain(VSOutput input) : SV_Target0
     // here is also counted as indirect light, and material AO stays indirect-only as for the sun.
     float3 sceneLightDirect = float3(0.0f, 0.0f, 0.0f);
     uint boundedLightCount = sceneLightCount;
+    // L2b: the pixel's tile list, when the grid was built and the tile did not overflow.
+    bool tileList = false;
+    uint tileBase = 0u;
+
+    if(sceneLightTilesX != 0u && sceneLightCount != 0u)
+    {
+        ByteAddressBuffer tileLists = ResourceDescriptorHeap[sceneLightTileListIndex];
+        const uint2 tile = uint2(input.position.xy) / SceneLightTileSize;
+        tileBase = (tile.x + sceneLightTilesX * tile.y) * SceneLightTileBytes;
+        const uint tileCount = tileLists.Load(tileBase);
+
+        if(tileCount != SceneLightTileOverflow)
+        {
+            tileList = true;
+            boundedLightCount = min(tileCount, sceneLightCount);
+        }
+    }
 
     [loop]
-    for(uint lightIndex = 0u; lightIndex < boundedLightCount; ++lightIndex)
+    for(uint listIndex = 0u; listIndex < boundedLightCount; ++listIndex)
     {
+        uint lightIndex = listIndex;
+
+        if(tileList)
+        {
+            ByteAddressBuffer tileLists = ResourceDescriptorHeap[sceneLightTileListIndex];
+            lightIndex = tileLists.Load(tileBase + 4u + listIndex * 4u);
+        }
+
         GPULight sceneLight = SceneLightLoad(sceneLightBufferIndex, lightIndex);
         float3 directionToSceneLight;
         float3 incidentRadiance = EvaluateSceneLightIncidence(sceneLight, worldPosition.xyz, directionToSceneLight);
+
+        // L2c: point and spot Lights with an atlas face this frame are shadowed (the rest stay unshadowed).
+        if((sceneLight.type == SCENE_LIGHT_POINT || sceneLight.type == SCENE_LIGHT_SPOT) && any(incidentRadiance > 0.0f))
+        {
+            incidentRadiance *= ShadowDataLocalVisibility(localShadowDataIndex, sampler0, lightIndex, sceneLight.position,
+                worldPosition.xyz, normal, 4u);
+        }
+        if(openPBRDirect)
+        {
+            sceneLightDirect += CompositeOpenPBRLight(openPBRSurface, openPBRPrepared, openPBRPreparedValid,
+                directionToSceneLight, incidentRadiance);
+            continue;
+        }
+
         float sceneLightNdotL = saturate(dot(normal, directionToSceneLight));
 
         if(translucent && all(isfinite(incidentRadiance)))
@@ -976,21 +967,6 @@ float4 PSMain(VSOutput input) : SV_Target0
         directional +
         environmentDiffuse +
         finalSpecular;
-
-    // Observe the exact production terms without changing their calculations.
-
-    if(lightingDebugView == 19u)
-    {
-        lighting = environmentSpecular;
-    }
-    else if(lightingDebugView == 20u)
-    {
-        lighting = directional;
-    }
-    else if(lightingDebugView == 21u || lightingDebugView == 22u || lightingDebugView == 23u || lightingDebugView == 26u || sourceMipDebug)
-    {
-        lighting = environmentDiffuse;
-    }
 
     return float4(
         lighting,

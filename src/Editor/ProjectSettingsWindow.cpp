@@ -594,7 +594,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     ImGui::BeginDisabled(!editable);
 
     ImGui::SeparatorText("General");
-    const char* lightingModes[] = {"Legacy", "Reference Path Tracer", "Path Tracing"};
+    const char* lightingModes[] = {"Ray Tracing", "Reference Path Tracer", "Path Tracing"};
     LightingModeChoice lightingModeChoice = GetLightingModeChoice(draft);
 
     if(DraftCombo("Lighting Mode", lightingModeChoice, lightingModes))
@@ -693,12 +693,12 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
     if(draft.lightingMode == ProjectLightingMode::Legacy)
     {
-        ImGui::SeparatorText("Legacy");
-        const char* reflectionDenoisers[] = {"NRD", "Native"};
-        DraftCombo("Reflection denoiser", draft.legacy.reflectionDenoiser, reflectionDenoisers);
-        SessionOverrideNote(debugUI, Field::reflectionDenoiser);
+        ImGui::SeparatorText("Ray Tracing");
+        // D8: NRD is the only reflection denoiser (the setting stays readable, without a choice).
         ImGui::Checkbox("NRD contribution limiter", &draft.legacy.contributionLimiter);
         SessionOverrideNote(debugUI, Field::contributionLimiter);
+        ImGui::Checkbox("Ray-traced sun shadows (High)", &draft.legacy.rayTracedSunShadows);
+        SessionOverrideNote(debugUI, Field::rayTracedSunShadows);
         ImGui::Checkbox("Enable RTGI", &draft.legacy.rtgi);
         SessionOverrideNote(debugUI, Field::rtgi);
         DraftSliderFloat("RTGI Contact AO Strength", draft.legacy.rtgiContactAOStrength, Legacy::MinimumContactAOStrength,

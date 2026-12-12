@@ -85,8 +85,6 @@
 #include "LegacyLightingResources.h"
 #include "Passes/RayTracedReflectionPass.h"
 #include "Passes/ShadowDenoisePass.h"
-#include "Passes/RayTracedReflectionTemporalPass.h"
-#include "Passes/RayTracedReflectionDenoisePass.h"
 #include "Passes/ReflectionContributionLimitPass.h"
 #include "Passes/NrdDenoiser.h"
 #include "Passes/NrdPreparePass.h"
@@ -109,7 +107,6 @@
 #include "RendererLightingMode.h"
 #include "LightingModeTransition.h"
 #include "Passes/GISpatialDenoisePass.h"
-#include "Passes/GISignedCorrectionPass.h"
 
 #include <d3d12.h>
 #include <filesystem>
@@ -185,6 +182,8 @@ struct RendererOptions
     // Legacy reflection denoising (PS.2B: formerly read from the Debug panel by the renderer).
     ReflectionDenoiserMode reflectionDenoiser = ReflectionDenoiserMode::Nrd;
     bool contributionLimiter = true;
+    // Ray Tracing mode L2 (R-30): ray-traced sun shadows (the High option) instead of cascaded shadow maps.
+    bool rayTracedSunShadows = false;
 
     // RTXPT D.3B.0 path-trace denoiser diagnostic view (Normal: the production presentation).
     PathTraceDenoiserVisualization pathTraceDenoiserVisualization{};
@@ -1566,7 +1565,8 @@ class Renderer
         const AOConstants& constants,
         const ShadowConstants& shadowConstants,
         unsigned int width,
-        unsigned int height);
+        unsigned int height,
+        bool traceRays = true);
     // M3.5: the frame's lighting, reused while the snapshot revision (non-zero), sun and settings are unchanged; `revision` is
     // set to the content's revision (0 when it must not be reused). Never modified once returned.
     // M3.5: whether a path-traced mode's estimated exhaustive light work for this frame is safely below the GPU timeout
@@ -2023,6 +2023,22 @@ private:
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
         bool depthPrepass = false,
         bool depthOnly = false);
+    // Ray Tracing mode L2 (R-30): fits the sun's cascaded shadow maps for this frame and writes them into the shadow pass's
+    // constants. False (constants untouched: the sun ray is traced) when ray-traced sun shadows are selected or the maps or
+    // their pipelines are unavailable.
+    bool PrepareSunShadowMaps(const Scene& scene, const RendererOptions& options, const RenderView& frameView,
+        const Matrix4& view, const Matrix4& projection, const Vector3& directionToLight, ShadowConstants& constants);
+    // The depth-only caster pipelines shared by the sun's cascades and the local atlas (built on first use).
+    bool EnsureShadowCasterPipelines(const RenderSlotView& slots);
+    // Ray Tracing mode L2c: plans and draws this frame's local Light shadow faces and publishes the atlas data. Returns the
+    // data's descriptor index, or UINT32_MAX when no Light is shadowed this frame.
+    std::uint32_t RecordLocalShadows(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+        const SceneLightTable& table, const Matrix4& cameraViewProjection, const Vector3& cameraPosition);
+    // Draws every rendered slot in each cascade's view into its map (depth only), leaving the maps shader-readable.
+    void RecordSunShadowMaps(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots);
+    // One slot's shadow casters: opaque and masked submeshes, and forward materials whose shadow mode is Cutout.
+    void DrawShadowCaster(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots, std::size_t renderObjectIndex,
+        D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // A submesh's SelectionMaskPass variant (0: the base pipeline) and its material-table index.
     unsigned int SelectionMaskVariant(const RenderSlotView& slots, std::size_t renderObjectIndex, std::size_t submesh,
         unsigned int& materialIndex) const;
@@ -2527,6 +2543,15 @@ private:
 
     // M0c.1: the passes only Legacy lighting records (LegacyLightingResources.h).
     LegacyLightingResources m_legacyLighting;
+    // Ray Tracing mode L2: whether this frame's (and the last frame's) sun shadows come from the cascaded shadow maps, and
+    // this frame's cascades.
+    bool m_sunShadowMapsThisFrame = false;
+    bool m_sunShadowMapsLastFrame = false;
+    DirectionalShadowMaps::Frame m_sunShadowFrame{};
+    // L2c: this frame's local shadow data (UINT32_MAX: none), the planned faces and the slot count the cache was built for.
+    std::uint32_t m_localShadowDataIndex = UINT32_MAX;
+    std::vector<LocalShadowAtlas::FaceDraw> m_localShadowDraws;
+    std::size_t m_localShadowSlotCount = 0;
     // Brings the Legacy passes to the render extent when a resize skipped them or they retired; before a Legacy recording
     // reads them.
     bool EnsureLegacyLightingExtent();
@@ -2626,20 +2651,24 @@ private:
     // Testing only: the next recreation fails as an allocation failure would.
     bool m_pathTracingRecreationFailureForTesting = false;
 
-    // The hybrid lighting mode's REBLUR instances (reflections, half-resolution GI). NRD.2: created on the first frame
-    // that denoises with them, released on the first path-traced frame (the only modes that never use them).
+    // Ray Tracing's (Legacy's) REBLUR instance on the reflections. NRD.2: created on the first frame that denoises with it,
+    // released on the first path-traced frame (the only modes that never use it). (R-25 removed the GI instance.)
     NrdDenoiser m_nrdReflectionDenoiser;
-    NrdDenoiser m_nrdGIDenoiser;
     // A creation failure is not retried until the next resize or renderer restart.
     bool m_hybridNrdCreationFailed = false;
 
     // Creates both hybrid instances at the scene extent when missing. Creation only; the SDK waits for the GPU while
     // building its pipelines.
     bool EnsureHybridNrdDenoisers();
+    // Ray Tracing GI (L4 noise): REBLUR_DIFFUSE on the half-resolution raw GI rays; created on first use, released with
+    // the reflection instance. false when it cannot be created (the GI keeps its temporal + spatial filter).
+    bool EnsureRayTracingGIDenoiser();
+    void ReleaseRayTracingGIDenoiser();
+    NrdDenoiser m_nrdGIDenoiser;
+    bool m_nrdGICreationFailed = false;
+    bool m_nrdGIExecutedLastFrame = false;
     // Waits for the GPU, then releases both hybrid instances when they exist. Their next use starts new history.
     void ReleaseHybridNrdDenoisers();
-
-    GISignedCorrectionPass m_giSignedCorrectionPass;
 
     // RTXPT.1 reference path tracer. Created lazily on the first frame that requests it, so Legacy
     // frames and packaged runtimes never allocate it; resized with the scene; released at shutdown.
@@ -3628,8 +3657,6 @@ private:
     void RecordPathTraceSpatial(ID3D12GraphicsCommandList* commandList, const Matrix4& view, const Matrix4& projection,
         const PathTraceDenoiserVisualization& visualization);
 
-    bool m_giSignedCorrectionInitialized = false;
-    bool m_signedCorrectionExecutedLastFrame = false;
 
     // Never recorded or bound until the future coordinator accepts it.
     struct SelectionMaskPipelineCandidate final : SelectionMaskPass
@@ -3645,7 +3672,6 @@ private:
 
     bool m_previousContributionLimiterEnabled = false;
     bool m_nrdExecutedLastFrame = false;
-    bool m_nativeReflectionExecutedLastFrame = false;
     bool m_aoExecutedLastFrame = false;
 
     float m_previousAORadius = 1.5f;
@@ -4118,6 +4144,8 @@ private:
 
     Matrix4 m_previousNrdView{};
     Matrix4 m_previousNrdProjection{};
+    // L6: the previous Ray Tracing frame's DLSS jitter (pixels), for its NRD instances.
+    float m_previousNrdJitter[2]{};
 
     bool m_hasPreviousNrdCamera = false;
 

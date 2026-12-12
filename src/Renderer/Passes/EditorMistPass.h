@@ -341,6 +341,8 @@ struct AirMistLighting
     D3D12_GPU_VIRTUAL_ADDRESS topLevel = 0;
     // AIR.4F F4.3.1: the environment's diffuse irradiance cube SRV, as deferred lighting reads it (UINT32_MAX: no ambient light).
     std::uint32_t environmentIrradiance = UINT32_MAX;
+    // Ray Tracing mode L7: the frame's shadow data (point and spot Lights' shadow maps), UINT32_MAX: unshadowed table Lights.
+    std::uint32_t localShadowData = UINT32_MAX;
 };
 
 // AIR.4F F4.1: the detail's two flow phases at a transport time, as EditorMist.hlsl reads them (AirMistDetail).

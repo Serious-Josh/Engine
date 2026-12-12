@@ -103,6 +103,13 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     // Preserve the tracer's true mirror branch (RayTracedReflection.hlsl: effective G-buffer roughness <= 0.001); do not
     // square perceptual roughness.
     float effectiveRoughness = saturate(materialData.a);
+
+    // L4 performance: RayTracedReflection.hlsl traces nothing at roughness 0.4 and above (the composite does not use it
+    // there); those pixels stay out of range (the defaults above), so REBLUR neither denoises nor gathers them.
+    if(!(effectiveRoughness < 0.40f))
+    {
+        return;
+    }
     float roughness = effectiveRoughness <= 0.001f ? 0.0f : max(effectiveRoughness, 0.045f);
 
     // A rigid world-to-view rotation has transpose as its inverse. This gives

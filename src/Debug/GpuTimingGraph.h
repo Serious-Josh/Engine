@@ -11,7 +11,7 @@ class GpuTimingGraph
     GpuTimingGraph()
     {
         m_selected[static_cast<unsigned int>(GpuTimestampProfiler::Region::NrdReblurSpecular)] = true;
-        m_selected[static_cast<unsigned int>(GpuTimestampProfiler::Region::NrdReblurDiffuse)] = true;
+        m_selected[static_cast<unsigned int>(GpuTimestampProfiler::Region::SunShadowMaps)] = true;
         m_selected[static_cast<unsigned int>(GpuTimestampProfiler::Region::RayTracedReflections)] = true;
     }
 

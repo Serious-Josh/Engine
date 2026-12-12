@@ -10,7 +10,8 @@ class UploadBuffer;
 
 struct NrdDiffuseResolveConstants
 {
-    unsigned int nrdOutputIndex;
+    // 1: the irradiance input is NRD REBLUR diffuse's packed output (L4), unpacked before upsampling; 0: plain irradiance.
+    unsigned int inputPacked = 0;
     unsigned int outputIndex;
     unsigned int width;
     unsigned int height;
@@ -20,9 +21,11 @@ struct NrdDiffuseResolveConstants
     unsigned int depthIndex;
     unsigned int normalIndex;
 
-    // Optional irradiance input; historical cooked shaders read only the 32-byte prefix.
     unsigned int irradianceIndex;
-    unsigned int padding[3]{};
+    // The frame camera's clip planes (Matrix4::Perspective), for the depth target's view Z (R-27).
+    float nearPlane;
+    float farPlane;
+    unsigned int padding{};
 };
 
 static_assert(sizeof(NrdDiffuseResolveConstants) == 48);
@@ -52,13 +55,15 @@ class NrdDiffuseResolvePass
     void Execute(
         ID3D12GraphicsCommandList* commandList,
         GBuffer& gBuffer,
-        Texture& nrdOutput,
         Texture& viewZ,
         Texture& irradiance,
         UploadBuffer& uploadBuffer,
         unsigned int width,
         unsigned int height,
-        float denoisingRange);
+        float denoisingRange,
+        float nearPlane,
+        float farPlane,
+        bool irradiancePacked = false);
 
     void Shutdown();
 

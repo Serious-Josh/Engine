@@ -33,6 +33,16 @@ struct ShadowConstants
     // For a parallax pixel's self-shadowing (GetReliefVisibility): the ray tracing instance records and the materials.
     uint instanceDataIndex;
     uint materialBufferIndex;
+
+    // Ray Tracing mode L2 (R-30): the sun's cascaded shadow maps (DirectionalShadowMaps). With cascadeCount > 0 the maps
+    // replace the traced sun ray; relief self-shadowing, translucency, accumulation and denoising stay as they are.
+    row_major float4x4 cascadeViewProjection[4];
+    uint4 cascadeMapIndex;
+    float4 cascadeTexelWorldSize;
+    float4 cascadeDepthRange;
+    uint cascadeCount;
+    uint shadowMapResolution;
+    uint2 shadowMapPadding;
 };
 
 RaytracingAccelerationStructure scene : register(t0);
@@ -46,6 +56,102 @@ ConstantBuffer<ShadowConstants> shadowConstants :
 // The G-buffer pass's material sampler (trilinear clamp), which the relief was marched with.
 SamplerState reliefSampler :
     register(s2);
+
+// Ray Tracing mode L2: the sun's visibility from its cascaded shadow maps. The first cascade that holds the point (with
+// room for the filter) is used. Soft edges: a small blocker search gives the penumbra the sun's disc casts from the
+// blockers' distance (PCSS), then rotated Poisson taps (a new rotation per pixel and frame, which the pass's temporal
+// accumulation and denoiser average) each compare four texels bilinearly (GatherRed).
+static const float2 ShadowMapPoisson[8] =
+{
+    float2(-0.613392f, 0.617481f), float2(0.170019f, -0.040254f), float2(-0.299417f, 0.791925f),
+    float2(0.645680f, 0.493210f), float2(-0.651784f, 0.717887f), float2(0.421003f, 0.027070f),
+    float2(-0.817194f, -0.271096f), float2(-0.705374f, -0.668203f)
+};
+
+// Bilinear depth comparison of the four texels around uv: 1 lit, 0 shadowed.
+float ShadowMapCompare(Texture2D<float> map, float2 uv, float receiverDepth, float resolution)
+{
+    const float4 depths = map.GatherRed(reliefSampler, uv);
+    const float4 lit = float4(receiverDepth <= depths.x, receiverDepth <= depths.y, receiverDepth <= depths.z,
+        receiverDepth <= depths.w);
+    const float2 f = frac(uv * resolution - 0.5f);
+    // GatherRed order: x (0, 1), y (1, 1), z (1, 0), w (0, 0).
+    return lerp(lerp(lit.w, lit.z, f.x), lerp(lit.x, lit.y, f.x), f.y);
+}
+
+float SampleSunShadowMaps(float3 position, float3 offsetNormal, float3 directionToLight, float angularRadius,
+    float rotation)
+{
+    const float resolution = float(shadowConstants.shadowMapResolution);
+    // Largest filter radius (texels) the cascade must have room for.
+    const float maximumRadiusTexels = 12.0f;
+
+    [loop]
+    for(uint cascade = 0u; cascade < shadowConstants.cascadeCount; ++cascade)
+    {
+        const float texel = shadowConstants.cascadeTexelWorldSize[cascade];
+        // Normal offset: a texel and a half along the geometric normal, more at grazing light.
+        const float NdotL = saturate(dot(offsetNormal, directionToLight));
+        const float3 offsetPosition = position + offsetNormal * texel * (1.0f + 1.5f * (1.0f - NdotL));
+        const float4 clip = mul(shadowConstants.cascadeViewProjection[cascade], float4(offsetPosition, 1.0f));
+        const float2 uv = float2(clip.x * 0.5f + 0.5f, 0.5f - clip.y * 0.5f);
+        const float margin = (maximumRadiusTexels + 2.0f) / resolution;
+
+        if(any(uv < margin) || any(uv > 1.0f - margin) || !(clip.z >= 0.0f) || clip.z > 1.0f)
+        {
+            continue;
+        }
+
+        Texture2D<float> map = ResourceDescriptorHeap[shadowConstants.cascadeMapIndex[cascade]];
+        const float depthRange = shadowConstants.cascadeDepthRange[cascade];
+        const float receiverDepth = clip.z;
+        float sinRotation;
+        float cosRotation;
+        sincos(rotation, sinRotation, cosRotation);
+        const float2x2 rotate = float2x2(cosRotation, -sinRotation, sinRotation, cosRotation);
+
+        // Blocker search over the largest penumbra the filter covers.
+        const float searchRadius = maximumRadiusTexels / resolution;
+        float blockerSum = 0.0f;
+        float blockerCount = 0.0f;
+
+        [unroll]
+        for(uint tap = 0u; tap < 8u; ++tap)
+        {
+            const float2 tapUV = uv + mul(rotate, ShadowMapPoisson[tap]) * searchRadius;
+            const float mapDepth = map.SampleLevel(reliefSampler, tapUV, 0.0f);
+
+            if(mapDepth < receiverDepth)
+            {
+                blockerSum += mapDepth;
+                blockerCount += 1.0f;
+            }
+        }
+
+        if(blockerCount == 0.0f)
+        {
+            return 1.0f;
+        }
+
+        // The sun's disc seen from the receiver, over the distance to the average blocker (m), in texels.
+        const float blockerDistance = (receiverDepth - blockerSum / blockerCount) * depthRange;
+        const float penumbraTexels = clamp(tan(angularRadius) * blockerDistance / texel, 1.0f, maximumRadiusTexels);
+        const float filterRadius = penumbraTexels / resolution;
+        float visibility = 0.0f;
+
+        [unroll]
+        for(uint tap = 0u; tap < 8u; ++tap)
+        {
+            visibility += ShadowMapCompare(map, uv + mul(rotate, ShadowMapPoisson[tap]) * filterRadius, receiverDepth,
+                resolution);
+        }
+
+        return visibility / 8.0f;
+    }
+
+    // Beyond the shadowed distance.
+    return 1.0f;
+}
 
 // The sampled direction to the sun already lies inside its disc, so the relief's own shadow needs no penumbra of its
 // own: this small angle (about one degree) only hides the steps of the march.
@@ -549,39 +655,53 @@ void RayGeneration()
             MaterialIsTranslucent(materials[uint(materialWord)]) && dot(geometricNormal, sampledDirectionToLight) < 0.0f;
     }
 
-    RayDesc ray;
+    float currentVisibility = 1.0f;
 
-    ray.Origin = backSide ? worldPosition.xyz - geometricNormal * 0.001f :
-        worldPosition.xyz +
-        geometricNormal * (0.001f + surfaceLift);
+    if(shadowConstants.cascadeCount > 0u)
+    {
+        // Ray Tracing mode L2: the shadow maps, from the mesh surface (the relief lift), or the far side of a translucent
+        // sheet with the sun behind it.
+        const float3 offsetNormal = backSide ? -geometricNormal : geometricNormal;
+        currentVisibility = SampleSunShadowMaps(worldPosition.xyz + geometricNormal * (backSide ? 0.0f : surfaceLift),
+            offsetNormal, directionToLight, shadowConstants.lightAngularRadius,
+            6.28318530718f * Random(pixelIndex, shadowConstants.frameIndex * 2u + 7u));
+    }
+    else
+    {
+        RayDesc ray;
 
-    ray.Direction =
-        sampledDirectionToLight;
+        ray.Origin = backSide ? worldPosition.xyz - geometricNormal * 0.001f :
+            worldPosition.xyz +
+            geometricNormal * (0.001f + surfaceLift);
 
-    ray.TMin =
-        0.001f;
+        ray.Direction =
+            sampledDirectionToLight;
 
-    ray.TMax =
-        10000.0f;
+        ray.TMin =
+            0.001f;
 
-    ShadowPayload payload;
-    payload.visible = 0;
+        ray.TMax =
+            10000.0f;
 
-    TraceRay(
-        scene,
-        RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
-        SHADOW_RAY_MASK,
-        0,
-        1,
-        0,
-        ray,
-        payload
-    );
+        ShadowPayload payload;
+        payload.visible = 0;
 
-    float currentVisibility =
-        payload.visible != 0
-            ? 1.0f
-            : 0.0f;
+        TraceRay(
+            scene,
+            RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+            SHADOW_RAY_MASK,
+            0,
+            1,
+            0,
+            ray,
+            payload
+        );
+
+        currentVisibility =
+            payload.visible != 0
+                ? 1.0f
+                : 0.0f;
+    }
 
     // A parallax pixel is also shadowed by its own relief, which the traced ray cannot see.
     if(surfaceLift > 0.0f && !backSide)

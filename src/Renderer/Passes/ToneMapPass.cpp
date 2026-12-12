@@ -135,18 +135,7 @@ void ToneMapPass::Execute(
     constants.debugDepthIndex = debugDepthIndex;
     constants.debugTextureIndex =
         debugRenderTarget ? debugRenderTarget->GetSRVIndex() : (debugTexture ? debugTexture->GetDescriptorIndex() : 0);
-    const bool lightingDebug =
-        debugView == ToneMapDebugView::EnvironmentSpecularOnly || debugView == ToneMapDebugView::DirectLightingOnly ||
-        debugView == ToneMapDebugView::HDRIDiffuseAmbientOnly ||
-        debugView == ToneMapDebugView::HDRIDiffuseAmbientWithoutAO ||
-        debugView == ToneMapDebugView::HDRIDiffuseAmbientDirectIntegral ||
-        debugView == ToneMapDebugView::IrradianceCubemapMinusDirectIntegral ||
-        debugView == ToneMapDebugView::HDRIIrradianceTangentFrameDifference ||
-        debugView == ToneMapDebugView::HDRIDiffuseAmbientMultiOrientation ||
-        debugView == ToneMapDebugView::MultiOrientationMinusSingleOrientation ||
-        debugView == ToneMapDebugView::HDRIDirectIntegralMip0 ||
-        debugView == ToneMapDebugView::HDRIDirectIntegralMip4 || debugView == ToneMapDebugView::HDRIDirectIntegralMip6 ||
-        debugView == ToneMapDebugView::ShadingNormalViewHorizon ||
+    const bool lightingDebug = debugView == ToneMapDebugView::ShadingNormalViewHorizon ||
         debugView == ToneMapDebugView::PathTraceDenoiserScalar;
     const bool gBufferDebug = debugView == ToneMapDebugView::TriangleDensity;
     constants.debugView = (gBufferDebug ? psrGBuffer != nullptr : (debugTexture || debugRenderTarget || lightingDebug)) ?

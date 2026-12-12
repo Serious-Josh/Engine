@@ -27,12 +27,16 @@ class GpuTimestampProfiler
         AOTemporal,
         AODenoise,
         RayTracedGI,
-        ReflectionTemporal,
-        ReflectionDenoise,
+        // Ray Tracing mode L3b: the GI probe volume's update (the slot of the removed Native reflection temporal pass, D8).
+        GIProbeVolume,
+        // Ray Tracing mode L4: NRD REBLUR diffuse on the GI rays (the slot of the removed Native reflection spatial denoiser,
+        // D8).
+        RayTracingGIReblur,
         NrdDiffuseResolve,
         DebugUI,
         GISpatialDenoise,
-        NrdReblurDiffuse,
+        // Ray Tracing mode L2: the sun's cascaded shadow maps (the slot of the removed Legacy GI REBLUR, R-25).
+        SunShadowMaps,
         PathTraceReference,
         // RTXPT.3 ReSTIR DI: each split dispatch, nested inside PathTraceReference, which
         // also spans the barrier between them.

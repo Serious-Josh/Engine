@@ -16,6 +16,7 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.enableRTGI = configuration.rtgi;
     options.rtgiContactAOStrength = configuration.rtgiContactAOStrength;
     options.rtgiContactAORadius = configuration.rtgiContactAORadius;
+    options.rayTracedSunShadows = configuration.rayTracedSunShadows;
 
     options.pathTraceReference = configuration.pathTrace;
     options.sharc = configuration.sharc;

@@ -590,7 +590,7 @@ public:
     struct AirEditorSettings
     {
         bool paused = false;
-        bool showVectors = true;
+        bool showVectors = false;
         // Vectors are 2^exponent cells apart per axis (-2 to 3: a quarter of a cell to 8 cells).
         int vectorSpacingExponent = 0;
         // The most vectors drawn; past it, only a box around the camera.

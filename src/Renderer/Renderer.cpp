@@ -19,7 +19,6 @@
 #include "Renderer.h"
 #include "MeshArena.h"
 #include "ResourceStateTransaction.h"
-#include "../../assets/Shaders/GIModeConfig.hlsli"
 #include "Renderer/Mesh.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/Passes/EquirectangularToCubemapPass.h"
@@ -112,11 +111,12 @@ namespace
         return jittered;
     }
 
-    // The hybrid lighting mode's NRD instances: REBLUR_SPECULAR on the full-resolution RT reflections and REBLUR_DIFFUSE
-    // on the half-resolution RTGI, each its own instance. NRD.2 moved this configuration out of NrdDenoiser unchanged,
-    // including the shared integration name. It is independent of any path-tracing denoiser configuration.
+    // Ray Tracing's (Legacy's) NRD instance: REBLUR_SPECULAR on the full-resolution RT reflections. NRD.2 moved this
+    // configuration out of NrdDenoiser unchanged, including the shared integration name. It is independent of any
+    // path-tracing denoiser configuration. (Its REBLUR_DIFFUSE instance on the RTGI was removed by R-25: the GI resolve
+    // never read its output.) L4: REBLUR_DIFFUSE is back on the RTGI, on the raw rays, and the resolve now reads it.
     constexpr nrd::Identifier HybridNrdReflectionIdentifier = 0;
-    constexpr nrd::Identifier HybridNrdGIIdentifier = 1;
+    constexpr nrd::Identifier RayTracingGIIdentifier = 1;
     constexpr std::uint32_t HybridNrdQueuedFrames = 2;
 
     // NRD.4B path-traced REBLUR: one REBLUR_DIFFUSE_SPECULAR instance, SDK defaults except the hit-distance parameters
@@ -209,12 +209,6 @@ namespace
             HybridNrdQueuedFrames, false, true};
     }
 
-    NrdDenoiser::Description HybridNrdGIDescription()
-    {
-        return {"ReflectionREBLUR", {{HybridNrdGIIdentifier, nrd::Denoiser::REBLUR_DIFFUSE}}, HybridNrdQueuedFrames, false,
-            true};
-    }
-
     nrd::ReblurSettings HybridNrdReflectionSettings()
     {
         nrd::ReblurSettings settings{};
@@ -239,19 +233,23 @@ namespace
         return settings;
     }
 
-    // The same hit-distance normalization as NrdReflectionPrepare.hlsl.
-    nrd::ReblurSettings HybridNrdGISettings()
+    NrdDenoiser::Description RayTracingGIDescription()
+    {
+        return {"RayTracingGIREBLUR", {{RayTracingGIIdentifier, nrd::Denoiser::REBLUR_DIFFUSE}}, HybridNrdQueuedFrames,
+            false, true};
+    }
+
+    // The same hit-distance normalization as NrdGIPrepare.hlsl (ExecuteGI's constants).
+    nrd::ReblurSettings RayTracingGISettings()
     {
         nrd::ReblurSettings settings{};
-
         settings.hitDistanceParameters.A = 3.0f;
         settings.hitDistanceParameters.B = 0.1f;
         settings.hitDistanceParameters.C = 20.0f;
-
         settings.maxAccumulatedFrameNum = 30;
         settings.diffusePrepassBlurRadius = 30.0f;
         settings.checkerboardMode = nrd::CheckerboardMode::OFF;
-        settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::OFF;
+        settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
         return settings;
     }
 
@@ -918,7 +916,7 @@ bool Renderer::Initialize(
         return false;
     }
 
-    if (!m_dsvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 16, false))
+    if (!m_dsvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 64, false))
     {
         Log::Error("Failed to init dsv descriptor heap.");
 
@@ -1921,21 +1919,6 @@ bool Renderer::InitializeLegacyLighting()
         return false;
     }
 
-    if (!m_legacyLighting.rayTracedReflectionTemporalPass.Initialize(m_graphicsDevice, m_shaderLibrary, m_resourceDescriptorHeap,
-                                                      m_sceneWidth, m_sceneHeight))
-    {
-        Log::Error("Failed to init ray traced reflection temporal pass.");
-
-        return false;
-    }
-
-    if (!m_legacyLighting.rayTracedReflectionDenoisePass.Initialize(m_graphicsDevice, m_shaderLibrary, m_resourceDescriptorHeap,
-                                                     m_sceneWidth, m_sceneHeight))
-    {
-        Log::Error("Failed to init ray traced reflection denoise pass.");
-        return false;
-    }
-
     if (!m_legacyLighting.reflectionContributionLimitPass.Initialize(m_graphicsDevice, m_shaderLibrary, m_resourceDescriptorHeap,
                                                       m_sceneWidth, m_sceneHeight))
     {
@@ -1987,6 +1970,18 @@ bool Renderer::InitializeLegacyLighting()
         Log::Error("Failed to init shadow denoise pass.");
 
         return false;
+    }
+
+    // Ray Tracing mode L2b: not fatal; without it the composite walks the whole Light table.
+    if(!m_legacyLighting.lightTilesPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary))
+    {
+        Log::Warning("Failed to init the Ray Tracing light grid; the composite walks the whole Light table.");
+    }
+
+    // L3b: not fatal; without it GI hits keep their environment rays (no further bounces).
+    if(!m_legacyLighting.probeVolume.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary))
+    {
+        Log::Warning("Failed to init the Ray Tracing probe volume; GI hits keep their environment rays.");
     }
 
     m_legacyLighting.MarkSized(m_sceneWidth, m_sceneHeight);
@@ -2476,26 +2471,21 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
         return false;
     }
 
-    const uint32_t giWidth = (width + 1u) / 2u;
-    const uint32_t giHeight = (height + 1u) / 2u;
-
-    if(m_giSignedCorrectionInitialized &&
-
-        !m_giSignedCorrectionPass.Resize(m_graphicsDevice, m_resourceDescriptorHeap, width, height))
-    {
-        return false;
-    }
 
     // NRD.2: instances that do not exist yet are created at the new extent when first needed. Ray Tracing's two instances
     // are released instead while the presented configuration does not render it (ResizeScene drained the GPU, so nothing
     // references them); its next frame creates them at its own extent (EnsureHybridNrdDenoisers), as after retirement.
-    if(presentedLeavesLegacy && (m_nrdReflectionDenoiser.IsInitialized() || m_nrdGIDenoiser.IsInitialized()))
+    if(presentedLeavesLegacy && m_nrdReflectionDenoiser.IsInitialized())
     {
         m_nrdReflectionDenoiser.Shutdown();
-        m_nrdGIDenoiser.Shutdown();
         m_nrdExecutedLastFrame = false;
         Log::Info("NRD REBLUR released by a resize for a configuration that does not render Ray Tracing.");
     }
+
+    // The GI instance is recreated at the new half extent by its next frame (resize drained the GPU).
+    m_nrdGIDenoiser.Shutdown();
+    m_nrdGIExecutedLastFrame = false;
+    m_nrdGICreationFailed = false;
 
     if(m_nrdReflectionDenoiser.IsInitialized() &&
         !m_nrdReflectionDenoiser.Resize(m_resourceDescriptorHeap, width, height))
@@ -2504,11 +2494,6 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
         return false;
     }
 
-    if(m_nrdGIDenoiser.IsInitialized() && !m_nrdGIDenoiser.Resize(m_resourceDescriptorHeap, giWidth, giHeight))
-    {
-        Log::Error("Failed to resize NRD diffuse GI denoiser.");
-        return false;
-    }
 
     m_hybridNrdCreationFailed = false;
     m_hasPreviousNrdCamera = false;
@@ -2735,7 +2720,6 @@ bool Renderer::EnsureLegacyLightingExtent()
     if(retired)
     {
         m_legacyLighting.rayTracedShadowPass.ResetHistory();
-        m_legacyLighting.rayTracedReflectionTemporalPass.ResetHistory();
         m_legacyLighting.aoTemporalPass.ResetHistory();
         retention.resident = true;
         ++retention.recreations;
@@ -2861,14 +2845,6 @@ void Renderer::UpdateLegacyLightingRetention()
     m_legacyLighting.ReleaseTextures();
     m_legacyLighting.retention.resident = false;
 
-    // VRAM quick win M-03 (c) (2026-12-02): Legacy RTGI's signed correction lives outside m_legacyLighting, so it is released
-    // here with Legacy's textures (the same completed fence covers it; only Legacy frames use it). The next Legacy RTGI frame
-    // creates it again, as on first use (RecordRenderFrame, runSignedCorrection); until then no mode resizes it.
-    if(m_giSignedCorrectionInitialized)
-    {
-        m_giSignedCorrectionPass.Shutdown();
-        m_giSignedCorrectionInitialized = false;
-    }
 
     Log::Info(std::string("Retired the inactive Legacy lighting resources (") +
         (decision == ModeResourceDecision::RetireUnderPressure ? "video memory pressure" : "grace period ended") + ").");
@@ -3868,6 +3844,393 @@ void Renderer::DrawSelectionMask(
 
         // A single range covers the whole published index count (procedural geometry may change it per frame).
         const auto& range = metadata.submeshes[submesh];
+        const UINT count = metadata.submeshes.size() == 1 ? static_cast<UINT>(geometry.indexCount) : range.indexCount;
+        const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
+        commandList->DrawIndexedInstanced(count, 1, first, 0, 0);
+    }
+}
+
+bool Renderer::PrepareSunShadowMaps(const Scene& scene, const RendererOptions& options, const RenderView& frameView,
+    const Matrix4& view, const Matrix4& projection, const Vector3& directionToLight, ShadowConstants& constants)
+{
+    // ENGINE_RT_SUN_SHADOWS=traced or =maps overrides the setting (A/B captures and timings).
+    static const int forced = []
+    {
+        const char* value = std::getenv("ENGINE_RT_SUN_SHADOWS");
+        return !value ? 0 : std::string_view(value) == "traced" ? -1 : std::string_view(value) == "maps" ? 1 : 0;
+    }();
+    static const std::uint32_t resolution = []
+    {
+        const char* value = std::getenv("ENGINE_RT_SHADOW_MAP_SIZE");
+        const int size = value && *value ? std::atoi(value) : int(DirectionalShadowMaps::DefaultResolution);
+        return std::uint32_t(std::clamp(size, 256, 8192));
+    }();
+    static const float distance = []
+    {
+        const char* value = std::getenv("ENGINE_RT_SHADOW_DISTANCE");
+        const float metres = value && *value ? float(std::atof(value)) : DirectionalShadowMaps::DefaultDistance;
+        return std::isfinite(metres) && metres > 1.0f ? metres : DirectionalShadowMaps::DefaultDistance;
+    }();
+
+    if(forced < 0 || (options.rayTracedSunShadows && forced == 0))
+    {
+        return false;
+    }
+
+    if(!(directionToLight.x * directionToLight.x + directionToLight.y * directionToLight.y +
+        directionToLight.z * directionToLight.z > 0.5f))
+    {
+        return false;
+    }
+
+    DirectionalShadowMaps& maps = m_legacyLighting.sunShadowMaps;
+
+    if(!EnsureShadowCasterPipelines(RenderSlotView(scene)))
+    {
+        return false;
+    }
+
+    if(!maps.EnsureMaps(m_graphicsDevice.GetDevice(), m_dsvDescriptorHeap, m_resourceDescriptorHeap,
+        DirectionalShadowMaps::MaximumCascades, resolution))
+    {
+        return false;
+    }
+
+    const bool planesValid = std::isfinite(frameView.nearPlane) && frameView.nearPlane > 0.0f;
+    const float nearPlane = planesValid ? frameView.nearPlane : 0.1f;
+    const float shadowDistance = std::isfinite(frameView.farPlane) && frameView.farPlane > nearPlane ?
+        (std::min)(distance, frameView.farPlane) : distance;
+    m_sunShadowFrame = maps.Fit(view, projection, frameView.position, nearPlane, directionToLight, shadowDistance);
+
+    if(m_sunShadowFrame.cascadeCount == 0)
+    {
+        return false;
+    }
+
+    for(std::uint32_t cascade = 0; cascade < m_sunShadowFrame.cascadeCount; ++cascade)
+    {
+        const DirectionalShadowMaps::Cascade& fitted = m_sunShadowFrame.cascades[cascade];
+        constants.cascadeViewProjection[cascade] = fitted.viewProjection;
+        constants.cascadeMapIndex[cascade] = maps.GetMap(cascade).GetSRVIndex();
+        constants.cascadeTexelWorldSize[cascade] = fitted.texelWorldSize;
+        constants.cascadeDepthRange[cascade] = fitted.depthRange;
+    }
+
+    constants.cascadeCount = m_sunShadowFrame.cascadeCount;
+    constants.shadowMapResolution = maps.GetResolution();
+    return true;
+}
+
+bool Renderer::EnsureShadowCasterPipelines(const RenderSlotView& slots)
+{
+    DirectionalShadowMaps& maps = m_legacyLighting.sunShadowMaps;
+
+    if(maps.HasPipelines())
+    {
+        return true;
+    }
+
+    if(maps.PipelinesFailed())
+    {
+        return false;
+    }
+
+    const Mesh* firstMesh = nullptr;
+
+    for(std::size_t slot = 0; slot < slots.Count() && !firstMesh; ++slot)
+    {
+        firstMesh = slots.GetMesh(slot);
+    }
+
+    return firstMesh && maps.InitializePipelines(m_graphicsDevice.GetDevice(), m_shaderLibrary, firstMesh->GetVertexLayout());
+}
+
+std::uint32_t Renderer::RecordLocalShadows(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+    const SceneLightTable& table, const Matrix4& cameraViewProjection, const Vector3& cameraPosition)
+{
+    // ENGINE_RT_LOCAL_SHADOWS=0 leaves point and spot Lights unshadowed (A/B captures and timings).
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_RT_LOCAL_SHADOWS");
+        return !(value && std::string_view(value) == "0");
+    }();
+
+    LocalShadowAtlas& atlas = m_legacyLighting.localShadowAtlas;
+
+    // L3: the data (sun cascades and the atlas's Lights) is published every Ray Tracing frame for the ray-hit shaders.
+    if(!atlas.EnsureData(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
+    {
+        return UINT32_MAX;
+    }
+
+    LocalShadowAtlas::SunCascades sun{};
+
+    if(m_sunShadowMapsThisFrame)
+    {
+        const DirectionalShadowMaps& maps = m_legacyLighting.sunShadowMaps;
+        sun.cascadeCount = m_sunShadowFrame.cascadeCount;
+        sun.resolution = maps.GetResolution();
+
+        for(std::uint32_t cascade = 0; cascade < sun.cascadeCount; ++cascade)
+        {
+            sun.viewProjection[cascade] = m_sunShadowFrame.cascades[cascade].viewProjection;
+            sun.mapIndex[cascade] = m_legacyLighting.sunShadowMaps.GetMap(cascade).GetSRVIndex();
+            sun.texelWorldSize[cascade] = m_sunShadowFrame.cascades[cascade].texelWorldSize;
+            sun.depthRange[cascade] = m_sunShadowFrame.cascades[cascade].depthRange;
+        }
+    }
+
+    const bool anyLocal = std::any_of(table.lights.begin(), table.lights.begin() + table.lightCount,
+        [](const GPULight& light) { return light.type == 0u || light.type == 1u; });
+
+    if(!enabled || !anyLocal || !EnsureShadowCasterPipelines(slots))
+    {
+        return atlas.Publish(commandList, m_uploadBuffer, table, cameraPosition, sun) ? atlas.GetDataIndex() : UINT32_MAX;
+    }
+
+    const bool created = !atlas.HasAtlas();
+
+    if(!atlas.EnsureAtlas(m_graphicsDevice.GetDevice(), m_dsvDescriptorHeap, m_resourceDescriptorHeap))
+    {
+        return atlas.Publish(commandList, m_uploadBuffer, table, cameraPosition, sun) ? atlas.GetDataIndex() : UINT32_MAX;
+    }
+
+    // Casters that moved: their bounds before and after.
+    std::vector<LocalShadowAtlas::Bounds> changed;
+
+    for(const RenderObjectID id : slots.GetChangedTransforms())
+    {
+        const std::size_t index = static_cast<std::size_t>(id);
+        const Mesh* mesh = index < slots.Count() ? slots.GetMesh(index) : nullptr;
+
+        if(!mesh || !mesh->GetBounds().valid)
+        {
+            continue;
+        }
+
+        const MeshBounds bounds = mesh->GetRenderBounds();
+        const Matrix4 models[2] = {m_slotTransforms.Get(slots, index).model, m_slotTransforms.GetPrevious(slots, index)};
+
+        for(const Matrix4& model : models)
+        {
+            LocalShadowAtlas::Bounds world{};
+
+            for(std::uint32_t corner = 0; corner < 8; ++corner)
+            {
+                const float p[3] = {(corner & 1) ? bounds.max.x : bounds.min.x, (corner & 2) ? bounds.max.y : bounds.min.y,
+                    (corner & 4) ? bounds.max.z : bounds.min.z};
+
+                for(int row = 0; row < 3; ++row)
+                {
+                    const float w = model.m[row][0] * p[0] + model.m[row][1] * p[1] + model.m[row][2] * p[2] + model.m[row][3];
+                    world.min[row] = corner == 0 ? w : (std::min)(world.min[row], w);
+                    world.max[row] = corner == 0 ? w : (std::max)(world.max[row], w);
+                }
+            }
+
+            changed.push_back(world);
+        }
+    }
+
+    // A slot added or removed (or the scene replaced) redraws every face.
+    const bool invalidateAll = created || slots.Count() != m_localShadowSlotCount;
+    m_localShadowSlotCount = slots.Count();
+    m_localShadowDraws.clear();
+    atlas.Plan(table, cameraViewProjection, cameraPosition, changed, invalidateAll, m_localShadowDraws);
+
+    if(!m_localShadowDraws.empty())
+    {
+        struct CasterCamera
+        {
+            Matrix4 viewProjection;
+            Matrix4 previousViewProjection;
+            Matrix4 view;
+            Matrix4 previousView;
+        };
+
+        DepthBuffer& map = atlas.GetAtlas();
+        map.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = map.GetDSV();
+        commandList->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        for(const LocalShadowAtlas::FaceDraw& draw : m_localShadowDraws)
+        {
+            const LocalShadowAtlas::TileRect tile = LocalShadowAtlas::GetTileRect(draw.tile);
+            const LONG x = LONG(tile.x);
+            const LONG y = LONG(tile.y);
+            const LONG size = LONG(tile.size);
+            const D3D12_RECT rect{x, y, x + size, y + size};
+            const D3D12_VIEWPORT viewport{float(x), float(y), float(size), float(size), 0.0f, 1.0f};
+            commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 1, &rect);
+            commandList->RSSetViewports(1, &viewport);
+            commandList->RSSetScissorRects(1, &rect);
+
+            CasterCamera camera{};
+            camera.viewProjection = draw.viewProjection;
+            camera.previousViewProjection = draw.viewProjection;
+            const D3D12_GPU_VIRTUAL_ADDRESS cameraAddress = m_uploadBuffer.Allocate(&camera, sizeof(camera),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+            if(cameraAddress == 0)
+            {
+                continue;
+            }
+
+            for(std::size_t index = 0; index < slots.Count(); ++index)
+            {
+                SlotWorldBounds world{};
+
+                if(slots.IsRendered(index) && SlotInView(slots, index, draw.viewProjection, world))
+                {
+                    DrawShadowCaster(commandList, slots, index, cameraAddress);
+                }
+            }
+        }
+
+        map.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+    else
+    {
+        atlas.GetAtlas().Transition(commandList,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+
+    return atlas.Publish(commandList, m_uploadBuffer, table, cameraPosition, sun) ? atlas.GetDataIndex() : UINT32_MAX;
+}
+
+void Renderer::RecordSunShadowMaps(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots)
+{
+    DirectionalShadowMaps& maps = m_legacyLighting.sunShadowMaps;
+    // SelectionMask.hlsl's camera constants (only the view-projection is read).
+    struct CasterCamera
+    {
+        Matrix4 viewProjection;
+        Matrix4 previousViewProjection;
+        Matrix4 view;
+        Matrix4 previousView;
+    };
+
+    const float size = float(maps.GetResolution());
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, size, size, 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, LONG(maps.GetResolution()), LONG(maps.GetResolution())};
+    commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    for(std::uint32_t cascade = 0; cascade < m_sunShadowFrame.cascadeCount; ++cascade)
+    {
+        DepthBuffer& map = maps.GetMap(cascade);
+        map.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = map.GetDSV();
+        commandList->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+        commandList->RSSetViewports(1, &viewport);
+        commandList->RSSetScissorRects(1, &scissor);
+
+        CasterCamera camera{};
+        const Matrix4& viewProjection = m_sunShadowFrame.cascades[cascade].viewProjection;
+        camera.viewProjection = viewProjection;
+        camera.previousViewProjection = viewProjection;
+        const D3D12_GPU_VIRTUAL_ADDRESS cameraAddress = m_uploadBuffer.Allocate(&camera, sizeof(camera),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(cameraAddress != 0)
+        {
+            for(std::size_t index = 0; index < slots.Count(); ++index)
+            {
+                SlotWorldBounds world{};
+
+                if(slots.IsRendered(index) && SlotInView(slots, index, viewProjection, world))
+                {
+                    DrawShadowCaster(commandList, slots, index, cameraAddress);
+                }
+            }
+        }
+
+        map.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+}
+
+void Renderer::DrawShadowCaster(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
+    std::size_t renderObjectIndex, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    Mesh* const mesh = GetDrawnMesh(slots, renderObjectIndex);
+
+    if(!mesh)
+    {
+        return;
+    }
+
+    const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, renderObjectIndex);
+    ObjectConstants objectConstants{};
+    objectConstants.model = matrices.model;
+    objectConstants.previousModel = matrices.model;
+    objectConstants.normalMatrix = matrices.normalMatrix;
+    const D3D12_GPU_VIRTUAL_ADDRESS objectAddress = m_uploadBuffer.Allocate(&objectConstants, sizeof(ObjectConstants),
+        D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    DrawGeometryBinding geometry{};
+
+    if(objectAddress == 0 || !TryResolveDrawGeometryBinding(*mesh, geometry))
+    {
+        return;
+    }
+
+    BindDrawGeometry(commandList, geometry);
+    const bool mirrored = HasMirroredWinding(objectConstants.model);
+    const DirectionalShadowMaps& maps = m_legacyLighting.sunShadowMaps;
+
+    if(!geometry.indexed)
+    {
+        maps.Bind(commandList, 0u, mirrored);
+        commandList->SetGraphicsRootConstantBufferView(0, cameraConstantsAddress);
+        commandList->SetGraphicsRootConstantBufferView(1, objectAddress);
+        commandList->DrawInstanced(static_cast<UINT>(geometry.vertexCount), 1, 0, 0);
+        return;
+    }
+
+    const auto& metadata = mesh->GetMetadata();
+
+    for(std::size_t submesh = 0; submesh < metadata.submeshes.size(); ++submesh)
+    {
+        const auto& range = metadata.submeshes[submesh];
+        const Material* material = slots.GetSlotMaterial(renderObjectIndex, metadata.materialSlots[range.materialSlot].id);
+
+        if(!material || material->gpuIndex >= m_materialPublication.desired.size())
+        {
+            continue;
+        }
+
+        const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
+        const bool cutout = (record.opacityFlags & GpuMaterialOpacityFlags::ShadowCutout) != 0u;
+        const bool forward = GpuMaterialRendersForward(record);
+
+        // Glass and other forward materials cast only with the Cutout shadow mode (as their alpha-tested holes).
+        if(forward && !cutout)
+        {
+            continue;
+        }
+
+        const bool masked = forward || (record.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
+            static_cast<unsigned int>(MaterialOpacityMode::Masked);
+        unsigned int variant = masked ? DirectionalShadowMaps::VariantMasked : 0u;
+        variant |= (record.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? DirectionalShadowMaps::VariantTwoSided :
+            0u;
+
+        if(!maps.HasVariant(variant))
+        {
+            variant = 0u;
+        }
+
+        maps.Bind(commandList, variant, mirrored);
+        commandList->SetGraphicsRootConstantBufferView(0, cameraConstantsAddress);
+        commandList->SetGraphicsRootConstantBufferView(1, objectAddress);
+
+        if((variant & DirectionalShadowMaps::VariantMasked) != 0u)
+        {
+            const std::uint32_t constants[2] = {CurrentMaterialBuffer().GetDescriptorIndex(), material->gpuIndex};
+            commandList->SetGraphicsRoot32BitConstants(2, 2, constants, 0);
+        }
+
+        // A single range covers the whole published index count (procedural geometry may change it per frame).
         const UINT count = metadata.submeshes.size() == 1 ? static_cast<UINT>(geometry.indexCount) : range.indexCount;
         const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
         commandList->DrawIndexedInstanced(count, 1, first, 0, 0);
@@ -5459,6 +5822,7 @@ bool Renderer::InitializeSceneResources(
         m_selectionMaskCandidate.reset();
         m_selectionMaskCandidateLifetime = 0;
         m_selectionMaskPass.Shutdown();
+        m_legacyLighting.sunShadowMaps.ShutdownPipelines();
 
         const Mesh* firstRenderableMesh = nullptr;
         const RenderSlotView slots(scene);
@@ -5754,6 +6118,7 @@ bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
     m_selectionMaskPass.Shutdown();
+    m_legacyLighting.sunShadowMaps.ShutdownPipelines();
     InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
     ResetSceneHistory();
 
@@ -5802,6 +6167,7 @@ bool Renderer::ReleaseSceneResources()
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
     m_selectionMaskPass.Shutdown();
+    m_legacyLighting.sunShadowMaps.ShutdownPipelines();
 
     InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
     ResetSceneHistory();
@@ -5816,12 +6182,7 @@ void Renderer::ResetSceneHistory()
     ++m_pathTraceStatus.visibilityTimingEpoch;
     m_gpuTimestampProfiler.BreakFrameSequence();
     ResetCpuSubmissionCadence();
-    m_giSignedCorrectionPass.ResetHistory();
-
-    m_signedCorrectionExecutedLastFrame = false;
     m_legacyLighting.rayTracedShadowPass.ResetHistory();
-
-    m_legacyLighting.rayTracedReflectionTemporalPass.ResetHistory();
 
     m_legacyLighting.aoTemporalPass.ResetHistory();
 
@@ -5832,7 +6193,6 @@ void Renderer::ResetSceneHistory()
     m_hasPreviousNrdCamera = false;
 
     m_nrdExecutedLastFrame = false;
-    m_nativeReflectionExecutedLastFrame = false;
     m_aoExecutedLastFrame = false;
 
     m_shadowSampleIndex = 0;
@@ -5952,9 +6312,21 @@ void Renderer::EnsurePreviousGBufferHistory()
         std::to_string(m_previousGBufferHistory.GetResourceBytes()) + " bytes).");
 }
 
+// Ray Tracing mode L7 (fallback ladder): ENGINE_RT_NRD=0 makes both Ray Tracing NRD instances unavailable, as a failed
+// creation does, so the fallbacks (raw glossy reflections, the GI's own filter) can be checked.
+static bool RayTracingNrdForcedOff()
+{
+    static const bool forcedOff = []
+    {
+        const char* value = std::getenv("ENGINE_RT_NRD");
+        return value && std::string_view(value) == "0";
+    }();
+    return forcedOff;
+}
+
 bool Renderer::EnsureHybridNrdDenoisers()
 {
-    if(m_nrdReflectionDenoiser.IsInitialized() && m_nrdGIDenoiser.IsInitialized())
+    if(m_nrdReflectionDenoiser.IsInitialized())
     {
         return true;
     }
@@ -5964,25 +6336,21 @@ bool Renderer::EnsureHybridNrdDenoisers()
         return false;
     }
 
+    if(RayTracingNrdForcedOff())
+    {
+        Log::Warning("NRD is off (ENGINE_RT_NRD=0); Ray Tracing presents its glossy reflections undenoised.");
+        m_hybridNrdCreationFailed = true;
+        return false;
+    }
+
     const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
 
     ID3D12Device* device = m_graphicsDevice.GetDevice();
-    const uint32_t giWidth = (m_sceneWidth + 1u) / 2u;
-    const uint32_t giHeight = (m_sceneHeight + 1u) / 2u;
 
     if(!m_nrdReflectionDenoiser.Initialize(device, m_commandContext.GetCommandQueue(), m_resourceDescriptorHeap,
         m_sceneWidth, m_sceneHeight, HybridNrdReflectionDescription()))
     {
         Log::Error("Failed to init NRD reflection denoiser.");
-        m_hybridNrdCreationFailed = true;
-        return false;
-    }
-
-    if(!m_nrdGIDenoiser.Initialize(device, m_commandContext.GetCommandQueue(), m_resourceDescriptorHeap, giWidth,
-        giHeight, HybridNrdGIDescription()))
-    {
-        Log::Error("Failed to init NRD diffuse GI denoiser.");
-        m_nrdReflectionDenoiser.Shutdown();
         m_hybridNrdCreationFailed = true;
         return false;
     }
@@ -5995,14 +6363,13 @@ bool Renderer::EnsureHybridNrdDenoisers()
     Log::Info("NRD transient memory: " + std::to_string(m_nrdReflectionDenoiser.GetAliasableMemoryUsageInMb()) +
         " MiB");
     Log::Info("NRD total memory: " + std::to_string(m_nrdReflectionDenoiser.GetTotalMemoryUsageInMb()) + " MiB");
-    Log::Info("NRD GI total memory: " + std::to_string(m_nrdGIDenoiser.GetTotalMemoryUsageInMb()) + " MiB");
     return true;
 }
 
 void Renderer::ReleaseHybridNrdDenoisers()
 {
     TransitionTiming::Scope er1Scope("ReleaseHybridNrdDenoisers");
-    if(!m_nrdReflectionDenoiser.IsInitialized() && !m_nrdGIDenoiser.IsInitialized())
+    if(!m_nrdReflectionDenoiser.IsInitialized())
     {
         return;
     }
@@ -6015,9 +6382,52 @@ void Renderer::ReleaseHybridNrdDenoisers()
     }
 
     m_nrdReflectionDenoiser.Shutdown();
-    m_nrdGIDenoiser.Shutdown();
     m_nrdExecutedLastFrame = false;
+    ReleaseRayTracingGIDenoiser();
     Log::Info("NRD REBLUR released (not used by path tracing).");
+}
+
+bool Renderer::EnsureRayTracingGIDenoiser()
+{
+    if(m_nrdGIDenoiser.IsInitialized())
+    {
+        return true;
+    }
+
+    if(m_nrdGICreationFailed)
+    {
+        return false;
+    }
+
+    if(RayTracingNrdForcedOff())
+    {
+        Log::Warning("NRD is off (ENGINE_RT_NRD=0); the Ray Tracing GI keeps its own filter.");
+        m_nrdGICreationFailed = true;
+        return false;
+    }
+
+    const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+    const uint32_t giWidth = (m_sceneWidth + 1u) / 2u;
+    const uint32_t giHeight = (m_sceneHeight + 1u) / 2u;
+
+    if(!m_nrdGIDenoiser.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(),
+        m_resourceDescriptorHeap, giWidth, giHeight, RayTracingGIDescription()))
+    {
+        Log::Error("Failed to init the Ray Tracing GI REBLUR denoiser; the GI keeps its own filter.");
+        m_nrdGICreationFailed = true;
+        return false;
+    }
+
+    m_nrdGIExecutedLastFrame = false;
+    Log::Info("NRD GI REBLUR initialized (" + std::to_string(m_nrdGIDenoiser.GetTotalMemoryUsageInMb()) + " MiB).");
+    return true;
+}
+
+// Callers make sure no submitted frame still uses it (as for the reflection instance).
+void Renderer::ReleaseRayTracingGIDenoiser()
+{
+    m_nrdGIDenoiser.Shutdown();
+    m_nrdGIExecutedLastFrame = false;
 }
 
 void Renderer::ReleaseNrdPathTraceDiagnostic()
@@ -6356,8 +6766,8 @@ bool Renderer::EvictNrdRetentionGroup(NrdRetentionGroup group, bool underPressur
         nrdReportedMegabytes = (m_nrdReflectionDenoiser.IsInitialized() ? m_nrdReflectionDenoiser.GetTotalMemoryUsageInMb() : 0.0) +
             (m_nrdGIDenoiser.IsInitialized() ? m_nrdGIDenoiser.GetTotalMemoryUsageInMb() : 0.0);
         m_nrdReflectionDenoiser.Shutdown();
-        m_nrdGIDenoiser.Shutdown();
         m_nrdExecutedLastFrame = false;
+        ReleaseRayTracingGIDenoiser();
         name = "legacy REBLUR";
         break;
     case NrdRetentionGroup::Count:
@@ -12926,7 +13336,8 @@ bool Renderer::RecordAmbientOcclusionPasses(
     const AOConstants& constants,
     const ShadowConstants& shadowConstants,
     unsigned int width,
-    unsigned int height)
+    unsigned int height,
+    bool traceRays)
 {
     // Preserve upload failure before any AO history reset or radius mutation.
     const D3D12_GPU_VIRTUAL_ADDRESS aoConstantsAddress =
@@ -12945,10 +13356,20 @@ bool Renderer::RecordAmbientOcclusionPasses(
 
     m_previousAORadius = constants.maxDistance;
 
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
-    m_legacyLighting.rayTracedAOPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
-                              m_rayTracingScene, aoConstantsAddress, width, height);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
+    // Ray Tracing mode L3c: with RTGI the raw AO comes from the GI ray's hit distance (written by the GI pass); the
+    // separate AO ray runs only when GI is off.
+    if(traceRays)
+    {
+        m_gpuTimestampProfiler.BeginRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
+        m_legacyLighting.rayTracedAOPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
+                                  m_rayTracingScene, aoConstantsAddress, width, height);
+        m_gpuTimestampProfiler.EndRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
+    }
+    else
+    {
+        m_legacyLighting.rayTracedAOPass.GetRawAOTexture().Transition(commandList,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
 
     m_gpuTimestampProfiler.BeginRegion(commandList, frameSlot, GpuTimestampProfiler::Region::AOTemporal);
     m_legacyLighting.aoTemporalPass.Execute(commandList, m_legacyLighting.rayTracedAOPass.GetRawAOTexture(), m_gBuffer, m_uploadBuffer,
@@ -13626,21 +14047,6 @@ bool Renderer::RecordRenderFrame(
 
     const ToneMapDebugView debugView = m_debugUI.GetToneMapDebugView();
 
-    // An aborted/skipped frame must not leave CPU history state pointing at unsubmitted writes.
-    struct SignedHistoryFrameGuard
-    {
-        GISignedCorrectionPass& pass;
-
-        bool completed = false;
-
-        ~SignedHistoryFrameGuard()
-        {
-            if (!completed)
-            {
-                pass.ResetHistory();
-            }
-        }
-    } signedHistoryFrame{m_giSignedCorrectionPass};
 
     const bool hasRenderableMeshes = scene.HasRenderableMeshes();
     // M0c.4 Stage 4.3: while the first requested configuration prepares at startup nothing is lit, and nothing only the
@@ -13651,40 +14057,13 @@ bool Renderer::RecordRenderFrame(
     const bool lightingSuppressed = std::exchange(m_lightingSuppressedForNextFrame, false) || m_volumetricHoldThisFrame;
     const bool legacyLightingAllowed = hasRenderableMeshes && !lightingSuppressed;
 
-    // Compile-time mode selection is shared with the shader; diagnostics never consume stale corrections.
-#if GI_DIAGNOSTIC_MODE == GI_MODE_BASELINE_CORRECTION
-
-    const bool runSignedCorrection = legacyLightingAllowed && options.enableRTGI;
-#else
-
-    const bool runSignedCorrection = false;
-#endif
-
-    if (runSignedCorrection && !m_giSignedCorrectionInitialized)
-    {
-        if (!m_giSignedCorrectionPass.Initialize(m_graphicsDevice, m_shaderLibrary, m_resourceDescriptorHeap, m_sceneWidth,
-                                                 m_sceneHeight))
-        {
-            return false;
-        }
-
-        m_giSignedCorrectionInitialized = true;
-    }
-
-    if (!runSignedCorrection)
-    {
-        m_giSignedCorrectionPass.ResetHistory();
-    }
 
     const bool runContactAO = options.enableRTGI && options.rtgiContactAOStrength > 0.0f;
 
-    const float aoRadius =
-        runContactAO && debugView != ToneMapDebugView::HDRIDiffuseAmbientOnly ? options.rtgiContactAORadius : 1.5f;
+    const float aoRadius = runContactAO ? options.rtgiContactAORadius : 1.5f;
 
     const bool runAO = legacyLightingAllowed && (!options.enableRTGI || runContactAO || debugView == ToneMapDebugView::AORaw ||
-                       debugView == ToneMapDebugView::AOTemporal || debugView == ToneMapDebugView::AOFiltered ||
-
-                       debugView == ToneMapDebugView::HDRIDiffuseAmbientOnly);
+                       debugView == ToneMapDebugView::AOTemporal || debugView == ToneMapDebugView::AOFiltered);
 
     preBeginProbe.reset();
     const auto beginStart = CpuTiming::Clock::now();
@@ -14335,8 +14714,10 @@ bool Renderer::RecordRenderFrame(
 
     // UPSCALING.2B: the unjittered matrices above identify the camera (accumulation key, motion vectors, overlays,
     // previous-frame state); the render matrices rasterize the G-buffer and reconstruct positions from it.
-    const bool jitterApplies = runPathTrace &&
-        pathTracePrimary == PathTracePrimary::RasterReSTIRDI;
+    // Ray Tracing mode L6 (D6): its lit frames jitter for DLSS Super Resolution too (its NRD denoisers take the jitter).
+    const bool legacyUpscaledFrame = !runPathTrace && recordedMode == RendererLightingMode::Legacy && legacyLightingAllowed;
+    const bool jitterApplies = (runPathTrace &&
+        pathTracePrimary == PathTracePrimary::RasterReSTIRDI) || legacyUpscaledFrame;
     // UPSCALING.3C: DLSS mode jitters and uses the DLSS phase policy. UPSCALING.3C.4: only while DLSS can evaluate
     // (available, and its feature not failed for these extents); otherwise the frame is the plain diagnostic resolve,
     // unjittered unless the experimental jitter option asks for it.
@@ -14346,7 +14727,7 @@ bool Renderer::RecordRenderFrame(
         dlssFeature.outputWidth == m_outputWidth && dlssFeature.outputHeight == m_outputHeight;
     const bool dlssAvailable = m_dlssBackend.GetStatus().availability == DlssAvailability::Available &&
         !m_dlssBackend.availabilityOverrideForTesting;
-    const bool dlssDenoisedColor = m_pathTraceTemporal || m_dlssColorOverrideForTesting;
+    const bool dlssDenoisedColor = m_pathTraceTemporal || m_dlssColorOverrideForTesting || legacyUpscaledFrame;
     m_dlssFallbackReason = "";
 
     if(!dlssAvailable)
@@ -14371,11 +14752,15 @@ bool Renderer::RecordRenderFrame(
         m_dlssFallbackReason[0] == '\0' && !m_rayReconstructionEffective;
     // Stage 4.3/4.5: an unlit startup frame or an empty path-traced frame keeps the DLSS render extent it was sized for; it
     // presents through the ordinary resolve, and DLSS evaluates again with the first lit frame.
-    const bool dlssHeldForUnlitFrame = lightingSuppressed || pathTracedSceneEmpty;
+    // Ray Tracing mode: an empty scene (the Editor's startup frames, before the first scene's meshes are resident) holds
+    // the extent the same way instead of latching the native fallback.
+    const bool rayTracingSceneEmpty = !runPathTrace && recordedMode == RendererLightingMode::Legacy && !hasRenderableMeshes;
+    const bool dlssHeldForUnlitFrame = lightingSuppressed || pathTracedSceneEmpty || rayTracingSceneEmpty;
 
     if(IsDlssRenderScale(m_renderScale) && !m_dlssModeThisFrame && m_dlssFailure.empty() && !dlssHeldForUnlitFrame &&
         !m_rayReconstructionEffective)
-        FailDlss("Frame eligibility", jitterApplies ? m_dlssFallbackReason : "not an active raster-primary frame");
+        FailDlss("Frame eligibility", jitterApplies ? m_dlssFallbackReason :
+            "not an active raster-primary or Ray Tracing frame");
 
     // RR.1C: an RR frame is a raster-primary path-traced frame of the NRD Hybrid configuration (whose extraction RR reads;
     // NRD itself is not dispatched). Other lighting modes and unlit frames present through the resolve without a failure;
@@ -14486,7 +14871,9 @@ bool Renderer::RecordRenderFrame(
 
     // M5.5: guide-only PSR marks eligibility too (the identity flag; B's shaders strip it), replacing after lighting.
     cameraConstants.psrEligibility = m_psrGuideOnlyThisFrame ? 1u : 0u;
-    cameraConstants.primarySurfaceLiftScale = rasterPrimaryFrame ? 1u : 0u;
+    // Ray Tracing (Legacy) frames store it too (R-27): their passes trace from the same decoded points
+    // (PrimarySurfaceStoredLift), which far from the camera lie under the ray-traced surface.
+    cameraConstants.primarySurfaceLiftScale = rasterPrimaryFrame || (!runPathTrace && legacyLightingAllowed) ? 1u : 0u;
     // Silhouette parallax occlusion mapping: parallax draws find their triangle's silhouette edges through the records.
     cameraConstants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
 
@@ -14514,6 +14901,11 @@ bool Renderer::RecordRenderFrame(
     const Matrix4 previousNrdView = m_hasPreviousNrdCamera ? m_previousNrdView : currentView;
 
     const Matrix4 previousNrdProjection = m_hasPreviousNrdCamera ? m_previousNrdProjection : currentProjection;
+    // L6: Ray Tracing's NRD instances take the DLSS jitter separately (their matrices stay unjittered).
+    const float legacyNrdJitter[2] = {m_cameraJitterStatus.active ? m_cameraJitterStatus.x : 0.0f,
+        m_cameraJitterStatus.active ? m_cameraJitterStatus.y : 0.0f};
+    const float legacyNrdPreviousJitter[2] = {m_hasPreviousNrdCamera ? m_previousNrdJitter[0] : legacyNrdJitter[0],
+        m_hasPreviousNrdCamera ? m_previousNrdJitter[1] : legacyNrdJitter[1]};
 
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress = m_uploadBuffer.Allocate(
         &cameraConstants, sizeof(CameraConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -14763,11 +15155,6 @@ bool Renderer::RecordRenderFrame(
     bool giLightingChanged = m_hasPreviousGILocalLights && !sameGILightingRevision &&
         !SameLocalLightInputs(m_previousGILocalLights, frameLighting.table);
 
-    if(giLightingChanged)
-    {
-        m_giSignedCorrectionPass.ResetHistory();
-    }
-
     if(!sameGILightingRevision)
     {
         m_previousGILocalLights = frameLighting.table;
@@ -14783,7 +15170,6 @@ bool Renderer::RecordRenderFrame(
         if (directionDifference > 0.0001f || light.angularRadius != m_previousShadowLightAngularRadius)
         {
             m_legacyLighting.rayTracedShadowPass.ResetHistory();
-            m_giSignedCorrectionPass.ResetHistory();
             giLightingChanged = true;
         }
     }
@@ -14803,7 +15189,6 @@ bool Renderer::RecordRenderFrame(
 
         if (intensityChanged || colorChanged)
         {
-            m_giSignedCorrectionPass.ResetHistory();
             giLightingChanged = true;
         }
     }
@@ -14887,6 +15272,19 @@ bool Renderer::RecordRenderFrame(
     m_previousView = cameraConstants.view;
     m_hasPreviousViewProjection = true;
 
+    // Ray Tracing mode L2 (R-30): the sun's cascaded shadow maps replace its traced ray unless ray-traced sun shadows (High)
+    // are selected; drawn in the Ray Tracing branch below (RecordSunShadowMaps), before the shadow pass reads them.
+    m_sunShadowMapsThisFrame = !runPathTrace && legacyLightingAllowed && PrepareSunShadowMaps(scene, options, frameView,
+        currentView, currentProjection, lightDirection * -1.0f, shadowConstants);
+
+    if(m_sunShadowMapsThisFrame != m_sunShadowMapsLastFrame)
+    {
+        // The accumulated visibility came from the other method.
+        m_legacyLighting.rayTracedShadowPass.ResetHistory();
+    }
+
+    m_sunShadowMapsLastFrame = m_sunShadowMapsThisFrame;
+
     D3D12_GPU_VIRTUAL_ADDRESS shadowConstantsAddress = m_uploadBuffer.Allocate(
         &shadowConstants, sizeof(ShadowConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -14926,11 +15324,14 @@ bool Renderer::RecordRenderFrame(
     giConstants.importanceWidth = ActiveEnvironment().GetImportanceWidth();
     giConstants.importanceHeight = ActiveEnvironment().GetImportanceHeight();
     giConstants.importanceTotalWeight = ActiveEnvironment().GetImportanceTotalWeight();
-
-    if (runSignedCorrection)
+    // L3: emission at GI hits, at the G-buffer's scale (MaterialEmission x m_emissionRenderScale).
+    // ENGINE_RT_HIT_EMISSION=0 leaves emission out of the GI and reflection hits (A/B).
+    static const bool hitEmission = []
     {
-        giConstants.signedCorrectionIndex = m_giSignedCorrectionPass.GetSignedCorrectionTexture().GetUAVIndex();
-    }
+        const char* value = std::getenv("ENGINE_RT_HIT_EMISSION");
+        return !(value && std::string_view(value) == "0");
+    }();
+    giConstants.emissionScale = m_materialPublication.emissive && hitEmission ? m_emissionRenderScale : 0.0f;
 
     const D3D12_GPU_VIRTUAL_ADDRESS giConstantsAddress =
         m_uploadBuffer.Allocate(&giConstants, sizeof(GIConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -15030,14 +15431,24 @@ bool Renderer::RecordRenderFrame(
         m_frameViewSettings->GetLightingSettings()).referenceEV100));
     m_emissionThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
         RecordEmissionPass(commandList, cameraConstantsAddress);
-    m_layerMapsThisFrame = runPathTrace && rasterPrimaryFrame && RecordLayerMapPass(commandList, cameraConstantsAddress);
-    m_vertexColorPrimaryThisFrame = runPathTrace && rasterPrimaryFrame ?
+    // L5: Ray Tracing frames read them too (their composite's OpenPBR direct light, D7).
+    const bool primaryMaterialPasses = (runPathTrace && rasterPrimaryFrame) || (!runPathTrace && legacyLightingAllowed);
+    m_layerMapsThisFrame = primaryMaterialPasses && RecordLayerMapPass(commandList, cameraConstantsAddress);
+    m_vertexColorPrimaryThisFrame = primaryMaterialPasses ?
         RecordVertexColorPass(commandList, cameraConstantsAddress) : UINT_MAX;
     m_psrInPlaceReplacedLastFrame = false;
 
-    constexpr float nrdDenoisingRange = 1000.0f;
+    // R-27: Ray Tracing's depth conversions and NRD range follow the frame camera's planes (an authored camera may move
+    // them; Camera.h's defaults are 0.1 m and 1000 m, which a view without valid planes keeps).
+    const bool framePlanesValid = std::isfinite(frameView.nearPlane) && std::isfinite(frameView.farPlane) &&
+        frameView.nearPlane > 0.0f && frameView.farPlane > frameView.nearPlane;
+    const float frameNearPlane = framePlanesValid ? frameView.nearPlane : 0.1f;
+    const float frameFarPlane = framePlanesValid ? frameView.farPlane : 1000.0f;
+    const float nrdDenoisingRange = frameFarPlane;
     bool runNrd = false;
-    bool runNative = false;
+    // The GI the composite reads: the spatial filter's output, or (L4, REBLUR on the GI) the resolve's, which REBLUR has
+    // already filtered spatially.
+    Texture* giCompositeInput = nullptr;
     const bool limiterEnabled = options.contributionLimiter;
 
     Texture* debugTexture = nullptr;
@@ -15171,10 +15582,18 @@ bool Renderer::RecordRenderFrame(
     {
         const uint32_t aoWidth = (m_sceneWidth + 1u) / 2u;
         const uint32_t aoHeight = (m_sceneHeight + 1u) / 2u;
+        // L3c (R-25): with RTGI the AO comes from the GI ray's hit distance; its filters run after the GI.
+        // ENGINE_RT_GI_AO=0 keeps the separate AO ray (A/B).
+        static const bool giAOEnabled = []
+        {
+            const char* value = std::getenv("ENGINE_RT_GI_AO");
+            return !(value && std::string_view(value) == "0");
+        }();
+        const bool aoFromGI = runAO && options.enableRTGI && giAOEnabled;
+        AOConstants aoConstants{};
 
         if (runAO)
         {
-            AOConstants aoConstants{};
 
             aoConstants.inverseViewProjection = reconstructionConstants.inverseViewProjection;
             aoConstants.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
@@ -15189,11 +15608,64 @@ bool Renderer::RecordRenderFrame(
             aoConstants.instanceDataIndex = shadowConstants.instanceDataIndex;
             aoConstants.materialBufferIndex = shadowConstants.materialBufferIndex;
 
-            if (!RecordAmbientOcclusionPasses(commandList, frameIndex, aoConstants, shadowConstants, aoWidth, aoHeight))
+            if (!aoFromGI && !RecordAmbientOcclusionPasses(commandList, frameIndex, aoConstants, shadowConstants, aoWidth,
+                aoHeight))
             {
                 return false;
             }
         }
+
+        // Ray Tracing mode L2a/L2c: the sun's cascades and the local Lights' atlas, in one GPU region.
+        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::SunShadowMaps);
+
+        if(m_sunShadowMapsThisFrame)
+        {
+            RecordSunShadowMaps(commandList, slots);
+        }
+
+        m_localShadowDataIndex = RecordLocalShadows(commandList, slots, activeLighting->table, currentViewProjection,
+            frameView.position);
+        // The shadow draws set their own viewports and scissors (map and tile sizes); the composite and the later raster
+        // passes draw with the frame's.
+        commandList->RSSetViewports(1, &viewport);
+        commandList->RSSetScissorRects(1, &scissor);
+        m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::SunShadowMaps);
+
+        // L3b: this frame's share of the probe volume, lit by the shadow data and the previous probes; before the reflections
+        // and the GI, which both read it.
+        // ENGINE_RT_PROBES=0 keeps the hits' environment rays (A/B captures and timings).
+        static const bool probeVolumeEnabled = []
+        {
+            const char* value = std::getenv("ENGINE_RT_PROBES");
+            return !(value && std::string_view(value) == "0");
+        }();
+        std::uint32_t probeDataIndex = UINT32_MAX;
+
+        if(m_localShadowDataIndex != UINT32_MAX && probeVolumeEnabled)
+        {
+            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GIProbeVolume);
+            GIProbeVolume::FrameInputs probeInputs;
+            probeInputs.cameraPosition = frameView.position;
+            probeInputs.sunDirectionToLight = Vector3(-lightConstants.direction[0], -lightConstants.direction[1],
+                -lightConstants.direction[2]);
+            const float sunScale = lightConstants.intensity > 0.0f && std::isfinite(lightConstants.intensity) ?
+                lightConstants.intensity : 0.0f;
+            probeInputs.sunRadiance = Vector3((std::max)(lightConstants.color[0], 0.0f) * sunScale,
+                (std::max)(lightConstants.color[1], 0.0f) * sunScale, (std::max)(lightConstants.color[2], 0.0f) * sunScale);
+            probeInputs.shadowDataIndex = m_localShadowDataIndex;
+            probeInputs.lightBufferIndex = sceneLightConstants.lightBufferIndex;
+            probeInputs.lightCount = sceneLightConstants.lightCount;
+            probeInputs.instanceDataIndex = giConstants.instanceDataIndex;
+            probeInputs.materialBufferIndex = giConstants.materialBufferIndex;
+            probeInputs.environmentIndex = giConstants.environmentIndex;
+            probeInputs.emissionScale = giConstants.emissionScale;
+            probeInputs.frameIndex = giConstants.frameIndex;
+            probeInputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+            probeDataIndex = m_legacyLighting.probeVolume.Record(commandList, m_graphicsDevice.GetDevice(),
+                m_resourceDescriptorHeap, m_uploadBuffer, probeInputs);
+            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GIProbeVolume);
+        }
+
 
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedShadows);
 
@@ -15217,8 +15689,29 @@ bool Renderer::RecordRenderFrame(
 
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedReflections);
 
+        // L4: the hits read the shadow data and the probe volume, and emit.
+        D3D12_GPU_VIRTUAL_ADDRESS reflectionHitConstantsAddress = reflectionConstantsAddress;
+
+        if(m_localShadowDataIndex != UINT32_MAX)
+        {
+            ReflectionConstants reflectionHitConstants = reflectionConstants;
+            reflectionHitConstants.shadowDataIndex = m_localShadowDataIndex;
+            reflectionHitConstants.probeDataIndex = probeDataIndex;
+            reflectionHitConstants.emissionScale = giConstants.emissionScale;
+            reflectionHitConstants.sceneLightBufferIndex = sceneLightConstants.lightBufferIndex;
+            reflectionHitConstants.sceneLightCount = sceneLightConstants.lightCount;
+            reflectionHitConstantsAddress = m_uploadBuffer.Allocate(&reflectionHitConstants, sizeof(ReflectionConstants),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+            if(reflectionHitConstantsAddress == 0)
+            {
+                Log::Error("Failed to allocate the Ray Tracing reflection hit constants.");
+                return false;
+            }
+        }
+
         m_legacyLighting.rayTracedReflectionPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
-                                          m_rayTracingScene, reflectionConstantsAddress, lightConstantsAddress, m_sceneWidth,
+                                          m_rayTracingScene, reflectionHitConstantsAddress, lightConstantsAddress, m_sceneWidth,
                                           m_sceneHeight);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedReflections);
@@ -15228,44 +15721,62 @@ bool Renderer::RecordRenderFrame(
 
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedGI);
 
-        if (runSignedCorrection)
+        // L3: the hits read this frame's shadow maps (published by RecordLocalShadows above) and the probe volume.
+        D3D12_GPU_VIRTUAL_ADDRESS giHitConstantsAddress = giConstantsAddress;
+
+        if(aoFromGI)
         {
-            m_giSignedCorrectionPass.GetSignedCorrectionTexture().Transition(commandList,
-                                                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            m_legacyLighting.rayTracedAOPass.GetRawAOTexture().Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+
+        if(m_localShadowDataIndex != UINT32_MAX || aoFromGI)
+        {
+            GIConstants giHitConstants = giConstants;
+            giHitConstants.shadowDataIndex = m_localShadowDataIndex;
+            giHitConstants.probeDataIndex = probeDataIndex;
+            giHitConstants.aoOutputIndex = aoFromGI ? m_legacyLighting.rayTracedAOPass.GetRawAOTexture().GetUAVIndex() :
+                UINT32_MAX;
+            giHitConstants.aoRadius = aoRadius;
+            const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&giHitConstants, sizeof(GIConstants),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+            if(address == 0)
+            {
+                Log::Error("Failed to allocate the Ray Tracing GI hit constants.");
+                return false;
+            }
+
+            giHitConstantsAddress = address;
         }
 
         m_legacyLighting.rayTracedGIPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap, m_rayTracingScene,
-                                  giConstantsAddress, lightConstantsAddress, sceneLightConstantsAddress, giWidth, giHeight);
+                                  giHitConstantsAddress, lightConstantsAddress, sceneLightConstantsAddress, giWidth, giHeight);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedGI);
 
+        // L3c: the GI's AO through the AO chain's temporal, spatial and resolve filters.
+        if(aoFromGI && !RecordAmbientOcclusionPasses(commandList, frameIndex, aoConstants, shadowConstants, aoWidth, aoHeight,
+            false))
+        {
+            return false;
+        }
+
         Texture* giNrdInput = &m_legacyLighting.rayTracedGIPass.GetRawGITexture();
 
-        bool signedGIReconstructed = false;
-
-        if (runSignedCorrection)
+        // L4 (GI noise): NRD REBLUR diffuse denoises the raw rays (it needs the 1-sample signal, so the GI's own temporal
+        // accumulation is skipped). ENGINE_RT_GI_REBLUR=0 keeps the old temporal + spatial filter (A/B); so does a failed
+        // instance creation.
+        static const bool giReblurAllowed = []
         {
-            m_giSignedCorrectionPass.GetSignedCorrectionTexture().Transition(
-                commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            const char* value = std::getenv("ENGINE_RT_GI_REBLUR");
+            return !(value && std::string_view(value) == "0");
+        }();
+        const bool useGIReblur = giReblurAllowed && options.enableRTGI && EnsureRayTracingGIDenoiser();
 
-            if (!m_giSignedCorrectionPass.Execute(commandList, m_uploadBuffer, m_gBuffer, currentView, currentProjection))
-            {
-                m_giSignedCorrectionPass.ResetHistory();
-                Log::Error("Failed to execute signed GI correction accumulation.");
-                return false;
-            }
-
-            if (!m_giSignedCorrectionPass.Reconstruct(commandList, m_uploadBuffer, m_gBuffer,
-                                                      ActiveEnvironment().GetDiffuseIrradiance(),
-                                                      m_legacyLighting.rayTracedGIPass.GetRawGITexture()))
-            {
-                Log::Error("Failed to reconstruct signed GI irradiance.");
-                return false;
-            }
-
-            giNrdInput = &m_giSignedCorrectionPass.GetReconstructedTexture();
-            signedGIReconstructed = true;
+        if (!useGIReblur)
+        {
+            m_nrdGIExecutedLastFrame = false;
         }
+
 
         const ReflectionDenoiserMode reflectionMode = options.reflectionDenoiser;
         runNrd = reflectionMode == ReflectionDenoiserMode::Nrd;
@@ -15279,37 +15790,39 @@ bool Renderer::RecordRenderFrame(
         case ToneMapDebugView::NrdSpecularRadiance:
         case ToneMapDebugView::NrdHitDistance:
         case ToneMapDebugView::NrdResolvedReflection:
-        case ToneMapDebugView::GIDenoised:
             runNrd = true;
             break;
         default:
             break;
         }
 
-        // Native mode can coexist with NRD forced by RTGI or debug output.
-        runNrd = runNrd || options.enableRTGI;
-        runNative = reflectionMode == ReflectionDenoiserMode::Native;
+        // Native mode can coexist with NRD forced by debug output. R-25: RTGI no longer forces NRD reflections; the GI's
+        // resolve and spatial filter run on their own (giResolve), and NRD REBLUR diffuse no longer runs on the GI (the
+        // resolve never read its output).
+        const bool giResolve = options.enableRTGI || debugView == ToneMapDebugView::GIDenoised;
 
         const bool resetNrdHistory =
             !m_hasPreviousNrdCamera || !m_nrdExecutedLastFrame || limiterEnabled != m_previousContributionLimiterEnabled;
-        // Restart diffuse NRD history when signed production GI resumes after being inactive.
-        const bool resetGIHistory = resetNrdHistory || giLightingChanged ||
-            runSignedCorrection != m_signedCorrectionExecutedLastFrame;
+
+        // L7 fallback ladder: without the NRD instance (creation failed) the frame still renders, presenting the glossy
+        // reflections undenoised (below).
+        if (runNrd && !EnsureHybridNrdDenoisers())
+        {
+            runNrd = false;
+        }
 
         if (runNrd)
         {
-            if (!EnsureHybridNrdDenoisers())
-            {
-                return false;
-            }
-
             m_nrdReflectionDenoiser.NewFrame();
-            m_nrdGIDenoiser.NewFrame();
 
-            // The hybrid mode never jitters; NRD reads its motion as stored by NrdPreparePass (scale 1, 2.5D).
+            // NRD reads its motion as stored by NrdPreparePass (scale 1, 2.5D); the DLSS jitter (L6) separately.
             NrdDenoiser::FrameSettings nrdSettings;
             nrdSettings.view = currentView;
             nrdSettings.projection = currentProjection;
+            nrdSettings.jitter[0] = legacyNrdJitter[0];
+            nrdSettings.jitter[1] = legacyNrdJitter[1];
+            nrdSettings.previousJitter[0] = legacyNrdPreviousJitter[0];
+            nrdSettings.previousJitter[1] = legacyNrdPreviousJitter[1];
             nrdSettings.previousView = previousNrdView;
             nrdSettings.previousProjection = previousNrdProjection;
             nrdSettings.frameIndex = m_nrdFrameIndex;
@@ -15325,20 +15838,6 @@ bool Renderer::RecordRenderFrame(
             if (!m_nrdReflectionDenoiser.SetDenoiserSettings(HybridNrdReflectionIdentifier, HybridNrdReflectionSettings()))
             {
                 Log::Error("Failed to configure NRD specular REBLUR settings.");
-                return false;
-            }
-
-            nrdSettings.accumulationMode =
-                resetGIHistory ? nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
-
-            if (!m_nrdGIDenoiser.SetCommonSettings(nrdSettings))
-            {
-                return false;
-            }
-
-            if (!m_nrdGIDenoiser.SetDenoiserSettings(HybridNrdGIIdentifier, HybridNrdGISettings()))
-            {
-                Log::Error("Failed to configure NRD diffuse REBLUR settings.");
                 return false;
             }
 
@@ -15370,11 +15869,6 @@ bool Renderer::RecordRenderFrame(
                 m_uploadBuffer, reconstructionConstants.inverseViewProjection, currentView,
                 CurrentMaterialBuffer().GetDescriptorIndex(), m_sceneWidth, m_sceneHeight, nrdDenoisingRange);
 
-            m_legacyLighting.nrdGIPreparePass.ExecuteGI(commandList, m_gBuffer, *giNrdInput, m_legacyLighting.rayTracedGIPass.GetHitDistanceTexture(),
-                                         m_uploadBuffer, reconstructionConstants.inverseViewProjection, currentView,
-                                         CurrentMaterialBuffer().GetDescriptorIndex(), m_sceneWidth, m_sceneHeight, giWidth, giHeight,
-                                         nrdDenoisingRange);
-
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPrepare);
 
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdReblurSpecular);
@@ -15388,17 +15882,6 @@ bool Renderer::RecordRenderFrame(
 
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdReblurSpecular);
 
-            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdReblurDiffuse);
-
-            NrdDenoiser::Inputs giInputs;
-            giInputs.motion = m_legacyLighting.nrdGIPreparePass.GetMotionTexture().GetResource();
-            giInputs.normalRoughness = &m_legacyLighting.nrdGIPreparePass.GetNormalRoughnessTexture();
-            giInputs.viewZ = &m_legacyLighting.nrdGIPreparePass.GetViewZTexture();
-            giInputs.diffuseRadianceHitDistance = &m_legacyLighting.nrdGIPreparePass.GetDiffRadianceHitDistTexture();
-            m_nrdGIDenoiser.Denoise(commandList, HybridNrdGIIdentifier, giInputs);
-
-            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdReblurDiffuse);
-
             commandList->SetDescriptorHeaps(1, descriptorHeaps);
 
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdResolve);
@@ -15409,46 +15892,86 @@ bool Renderer::RecordRenderFrame(
                                                CurrentMaterialBuffer().GetDescriptorIndex(), m_sceneWidth, m_sceneHeight);
 
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdResolve);
+        }
+
+        if (giResolve)
+        {
+            // The GI preparation pass supplies the half-resolution view Z the resolve weighs its taps with, and REBLUR's guides
+            // and packed input when it denoises the GI.
+            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPrepare);
+            m_legacyLighting.nrdGIPreparePass.ExecuteGI(commandList, m_gBuffer, *giNrdInput, m_legacyLighting.rayTracedGIPass.GetHitDistanceTexture(),
+                                         m_uploadBuffer, reconstructionConstants.inverseViewProjection, currentView,
+                                         CurrentMaterialBuffer().GetDescriptorIndex(), m_sceneWidth, m_sceneHeight, giWidth, giHeight,
+                                         nrdDenoisingRange);
+            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPrepare);
+
+            Texture* giResolveInput = giNrdInput;
+            bool giResolveInputPacked = false;
+
+            if (useGIReblur)
+            {
+                m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracingGIReblur);
+                m_nrdGIDenoiser.NewFrame();
+
+                NrdDenoiser::FrameSettings giSettings;
+                giSettings.view = currentView;
+                giSettings.projection = currentProjection;
+                giSettings.jitter[0] = legacyNrdJitter[0];
+                giSettings.jitter[1] = legacyNrdJitter[1];
+                giSettings.previousJitter[0] = legacyNrdPreviousJitter[0];
+                giSettings.previousJitter[1] = legacyNrdPreviousJitter[1];
+                giSettings.previousView = previousNrdView;
+                giSettings.previousProjection = previousNrdProjection;
+                giSettings.frameIndex = m_nrdFrameIndex;
+                giSettings.denoisingRange = nrdDenoisingRange;
+                giSettings.accumulationMode = !m_hasPreviousNrdCamera || !m_nrdGIExecutedLastFrame || giLightingChanged ?
+                    nrd::AccumulationMode::CLEAR_AND_RESTART : nrd::AccumulationMode::CONTINUE;
+
+                if (!m_nrdGIDenoiser.SetCommonSettings(giSettings) ||
+                    !m_nrdGIDenoiser.SetDenoiserSettings(RayTracingGIIdentifier, RayTracingGISettings()))
+                {
+                    Log::Error("Failed to configure the Ray Tracing GI REBLUR denoiser.");
+                    return false;
+                }
+
+                NrdDenoiser::Inputs giInputs;
+                giInputs.motion = m_legacyLighting.nrdGIPreparePass.GetMotionTexture().GetResource();
+                giInputs.normalRoughness = &m_legacyLighting.nrdGIPreparePass.GetNormalRoughnessTexture();
+                giInputs.viewZ = &m_legacyLighting.nrdGIPreparePass.GetViewZTexture();
+                giInputs.diffuseRadianceHitDistance = &m_legacyLighting.nrdGIPreparePass.GetDiffRadianceHitDistTexture();
+                m_nrdGIDenoiser.Denoise(commandList, RayTracingGIIdentifier, giInputs);
+                commandList->SetDescriptorHeaps(1, descriptorHeaps);
+                m_nrdGIExecutedLastFrame = true;
+                m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracingGIReblur);
+
+                giResolveInput = &m_nrdGIDenoiser.GetDiffuseOutput(RayTracingGIIdentifier);
+                giResolveInputPacked = true;
+            }
 
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdDiffuseResolve);
-            m_legacyLighting.nrdDiffuseResolvePass.Execute(commandList, m_gBuffer, m_nrdGIDenoiser.GetDiffuseOutput(HybridNrdGIIdentifier),
-                                            m_legacyLighting.nrdGIPreparePass.GetViewZTexture(), *giNrdInput, m_uploadBuffer, m_sceneWidth, m_sceneHeight,
-                                            nrdDenoisingRange);
+            m_legacyLighting.nrdDiffuseResolvePass.Execute(commandList, m_gBuffer,
+                                            m_legacyLighting.nrdGIPreparePass.GetViewZTexture(), *giResolveInput, m_uploadBuffer, m_sceneWidth, m_sceneHeight,
+                                            nrdDenoisingRange, frameNearPlane, frameFarPlane, giResolveInputPacked);
 
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdDiffuseResolve);
 
-            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GISpatialDenoise);
-            m_legacyLighting.giSpatialDenoisePass.Execute(commandList, m_gBuffer, m_legacyLighting.nrdDiffuseResolvePass.GetOutputTexture(),
-                                           m_uploadBuffer, m_sceneWidth, m_sceneHeight);
-            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GISpatialDenoise);
-        }
-
-        if (runNative)
-        {
-            if (!m_nativeReflectionExecutedLastFrame)
+            if (useGIReblur)
             {
-                m_legacyLighting.rayTracedReflectionTemporalPass.ResetHistory();
+                giCompositeInput = &m_legacyLighting.nrdDiffuseResolvePass.GetOutputTexture();
             }
-
-            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ReflectionTemporal);
-            m_legacyLighting.rayTracedReflectionTemporalPass.Execute(commandList, m_legacyLighting.rayTracedReflectionPass.GetRawReflectionTexture(),
-                                                      m_gBuffer, m_uploadBuffer, reflectionConstants.inverseViewProjection,
-                                                      shadowConstants.previousViewProjection,
-                                                      shadowConstants.previousInverseViewProjection, m_sceneWidth, m_sceneHeight);
-
-            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ReflectionTemporal);
-
-            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ReflectionDenoise);
-            m_legacyLighting.rayTracedReflectionDenoisePass.Execute(commandList, m_legacyLighting.rayTracedReflectionTemporalPass.GetReflectionTexture(),
-                                                     m_legacyLighting.rayTracedReflectionPass.GetHitDistanceTexture(), m_gBuffer,
-                                                     m_uploadBuffer, reflectionConstants.inverseViewProjection, m_sceneWidth,
-                                                     m_sceneHeight);
-            m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ReflectionDenoise);
+            else
+            {
+                m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GISpatialDenoise);
+                m_legacyLighting.giSpatialDenoisePass.Execute(commandList, m_gBuffer, m_legacyLighting.nrdDiffuseResolvePass.GetOutputTexture(),
+                                               m_uploadBuffer, m_sceneWidth, m_sceneHeight, frameNearPlane, frameFarPlane);
+                m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GISpatialDenoise);
+            }
         }
 
-        Texture& finalReflection = reflectionMode == ReflectionDenoiserMode::Nrd
-                                       ? m_legacyLighting.nrdReflectionResolvePass.GetOutputTexture()
-                                       : m_legacyLighting.rayTracedReflectionDenoisePass.GetFilteredReflectionTexture();
+        // D8: NRD is the glossy reflections' only denoiser (the Native temporal + spatial pair is gone). L7: a frame without it
+        // presents the raw reflections (radiance, as NRD's resolve; the composite reads them below roughness 0.4 only).
+        Texture& finalReflection = runNrd ? m_legacyLighting.nrdReflectionResolvePass.GetOutputTexture() :
+            m_legacyLighting.rayTracedReflectionPass.GetRawReflectionTexture();
 
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ShadowDenoise);
 
@@ -15457,17 +15980,106 @@ bool Renderer::RecordRenderFrame(
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ShadowDenoise);
 
+        // Ray Tracing mode L2b: the composite's light grid, in the composite's region. The tile lists ride in the scene light
+        // constants' padding (DeferredLighting.hlsl SceneLightConstants); with no lists it walks the whole table as before.
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DeferredLighting);
+        D3D12_GPU_VIRTUAL_ADDRESS compositeLightConstantsAddress = 0;
+        std::uint32_t lightTilesX = 0;
+        const std::uint32_t lightTileListIndex = m_legacyLighting.lightTilesPass.Execute(commandList,
+            m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_uploadBuffer, reconstructionConstants.inverseViewProjection,
+            reconstructionConstants.cameraPosition, m_gBuffer.GetDepth().GetSRVIndex(), sceneLightConstants.lightBufferIndex,
+            sceneLightConstants.lightCount, m_sceneWidth, m_sceneHeight, lightTilesX);
+
+        // L2c: the local Lights' shadow atlas and its data (RecordLocalShadows). Always its own constants: the composite's
+        // cbuffer is larger than SceneLightConstants.
+        {
+            CompositeLightConstants compositeLightConstants{};
+            compositeLightConstants.lightCount = sceneLightConstants.lightCount;
+            compositeLightConstants.lightBufferIndex = sceneLightConstants.lightBufferIndex;
+            compositeLightConstants.tileListIndex = lightTileListIndex;
+            compositeLightConstants.tilesX = lightTileListIndex != UINT32_MAX ? lightTilesX : 0u;
+
+            if(m_localShadowDataIndex != UINT32_MAX)
+            {
+                compositeLightConstants.shadowDataIndex = m_localShadowDataIndex;
+                compositeLightConstants.probeVolumeDataIndex = probeDataIndex;
+                compositeLightConstants.shadowAtlasIndex = m_legacyLighting.localShadowAtlas.HasAtlas() ?
+                    m_legacyLighting.localShadowAtlas.GetAtlas().GetSRVIndex() : UINT32_MAX;
+            }
+
+            const D3D12_GPU_VIRTUAL_ADDRESS address = m_uploadBuffer.Allocate(&compositeLightConstants,
+                sizeof(CompositeLightConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+            compositeLightConstantsAddress = address;
+
+            if(address == 0)
+            {
+                Log::Error("Failed to allocate the composite light constants.");
+                return false;
+            }
+        }
+
+        // L5 (R-14, D7): the composite's OpenPBR direct light; off (the legacy BRDF) without material tables.
+        D3D12_GPU_VIRTUAL_ADDRESS compositeMaterialConstantsAddress = 0;
+        {
+            static const bool openPBRDirectAllowed = []
+            {
+                const char* value = std::getenv("ENGINE_RT_OPENPBR_DIRECT");
+                return !(value && std::string_view(value) == "0");
+            }();
+            CompositeMaterialConstants materialConstants{};
+            // The jittered projection the G-buffer was rasterized with (L6), as the composite's own reconstruction.
+            const Matrix4 inverseCameraRelative = CameraRelativeInverseViewProjection(currentView, renderProjection);
+            std::memcpy(materialConstants.inverseCameraRelativeViewProjection, &inverseCameraRelative,
+                sizeof(materialConstants.inverseCameraRelativeViewProjection));
+            materialConstants.resolution[0] = m_sceneWidth;
+            materialConstants.resolution[1] = m_sceneHeight;
+
+            if(openPBRDirectAllowed && m_materialTables.IsAvailable())
+            {
+                constexpr D3D12_RESOURCE_STATES shaderReadState =
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                m_materialTables.GetMissingEnergyTexture().Transition(commandList, shaderReadState);
+                m_materialTables.GetAverageTexture().Transition(commandList, shaderReadState);
+
+                if(m_layerMapsThisFrame)
+                {
+                    m_layerMapTarget.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+
+                if(m_vertexColorPrimaryThisFrame != UINT_MAX)
+                {
+                    m_vertexColorTarget.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+
+                materialConstants.layerMapUVIndex = LayerMapUVIndex();
+                materialConstants.vertexColorIndex = m_vertexColorPrimaryThisFrame;
+                materialConstants.materialTableIndex = m_materialTables.GetMissingEnergyTexture().GetDescriptorIndex();
+                materialConstants.materialAverageTableIndex = m_materialTables.GetAverageTexture().GetDescriptorIndex();
+                materialConstants.materialTableCosineMapping = static_cast<std::uint32_t>(m_materialTables.GetCosineMapping());
+                materialConstants.openPBRDirect = 1u;
+            }
+
+            compositeMaterialConstantsAddress = m_uploadBuffer.Allocate(&materialConstants, sizeof(materialConstants),
+                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+            if(compositeMaterialConstantsAddress == 0)
+            {
+                Log::Error("Failed to allocate the composite material constants.");
+                return false;
+            }
+        }
 
         EnvironmentMap& environment = ActiveEnvironment();
         m_deferredLightingPass.Execute(
             commandList, m_gBuffer, CurrentMaterialBuffer(), environment.GetSourceTexture(), FrameReflectionCube(),
             environment.GetDiffuseIrradiance(), m_brdfIntegrationLUT, m_ggxAverageAlbedoLUT,
             environment.GetGGXMultiscatterIrradiance(), m_legacyLighting.shadowDenoisePass.GetFilteredVisibilityTexture(),
-            finalReflection, m_legacyLighting.giSpatialDenoisePass.GetOutputTexture(), m_legacyLighting.aoResolvePass.GetOutputTexture(),
+            finalReflection, giCompositeInput ? *giCompositeInput : m_legacyLighting.giSpatialDenoisePass.GetOutputTexture(),
+            m_legacyLighting.aoResolvePass.GetOutputTexture(),
             options.enableRTGI, options.rtgiContactAOStrength, m_sceneColor, reconstructionConstantsAddress,
-            lightConstantsAddress, sceneLightConstantsAddress, static_cast<unsigned int>(debugView),
-            m_debugUI.IsShadingNormalCorrectionEnabled());
+            lightConstantsAddress, compositeLightConstantsAddress, static_cast<unsigned int>(debugView),
+            m_debugUI.IsShadingNormalCorrectionEnabled(), compositeMaterialConstantsAddress,
+            m_materialPublication.layeredLobes);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DeferredLighting);
 
@@ -15514,16 +16126,7 @@ bool Renderer::RecordRenderFrame(
             debugTexture = &m_legacyLighting.rayTracedGIPass.GetHitDistanceTexture();
             break;
         case ToneMapDebugView::GIDenoised:
-            debugTexture = &m_legacyLighting.giSpatialDenoisePass.GetOutputTexture();
-            break;
-        case ToneMapDebugView::GISignedReconstructed:
-            // A null debug input safely falls back to normal rendering in ToneMapPass.
-
-            if (runSignedCorrection && signedGIReconstructed)
-            {
-                debugTexture = &m_giSignedCorrectionPass.GetReconstructedTexture();
-            }
-
+            debugTexture = giCompositeInput ? giCompositeInput : &m_legacyLighting.giSpatialDenoisePass.GetOutputTexture();
             break;
         case ToneMapDebugView::AORaw:
             debugTexture = &m_legacyLighting.rayTracedAOPass.GetRawAOTexture();
@@ -15672,9 +16275,9 @@ bool Renderer::RecordRenderFrame(
             inputs.color = &m_sceneColor;
             // NRD.4B: REBLUR's presentation is per-frame denoised colour, as the Engine denoiser's is; NRD.RELAX.4: RELAX's too;
             // HYBRID.5: the hybrid's too.
-            inputs.colorIsPerFrameDenoised = runPathTrace && m_pathTracePendingSamples > 0 && ((m_pathTraceTemporalRanLastFrame &&
+            inputs.colorIsPerFrameDenoised = (runPathTrace && m_pathTracePendingSamples > 0 && ((m_pathTraceTemporalRanLastFrame &&
                 (m_pathTraceSpatialRanLastFrame || m_pathTraceTemporalPresentation)) || m_nrdPathTracePresentedLastFrame ||
-                m_nrdRelaxPresentedLastFrame || m_nrdHybridPresentedLastFrame);
+                m_nrdRelaxPresentedLastFrame || m_nrdHybridPresentedLastFrame)) || legacyUpscaledFrame;
             inputs.depth = &m_gBuffer.GetDepth();
             inputs.engineMotion = &m_gBuffer.GetMotion();
             inputs.dlssMotionVectors = &m_dlssInputPreparationPass.GetMotionVectors();
@@ -15874,6 +16477,8 @@ bool Renderer::RecordRenderFrame(
         mistLighting.lightTable = sceneLightConstantsAddress;
         mistLighting.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
         mistLighting.environmentIrradiance = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
+        // L7: on Ray Tracing frames the mist's point and spot Lights go through this frame's shadow maps.
+        mistLighting.localShadowData = legacyUpscaledFrame ? m_localShadowDataIndex : UINT32_MAX;
         MarkDredStage(commandList, L"Frame: lit mist");
         m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
             pixelViewProjection ? *pixelViewProjection : currentViewProjection, frameView.position, m_airField.GetBinding(),
@@ -16950,19 +17555,18 @@ bool Renderer::RecordRenderFrame(
         FrameHitchRegion::PostPresent);
     m_previousNrdView = currentView;
     m_previousNrdProjection = currentProjection;
+    m_previousNrdJitter[0] = legacyNrdJitter[0];
+    m_previousNrdJitter[1] = legacyNrdJitter[1];
     m_hasPreviousNrdCamera = true;
     m_nrdExecutedLastFrame = runNrd;
 
-    m_nativeReflectionExecutedLastFrame = runNative;
 
     if (runNrd)
     {
         m_previousContributionLimiterEnabled = limiterEnabled;
-        m_signedCorrectionExecutedLastFrame = runSignedCorrection;
         ++m_nrdFrameIndex;
     }
 
-    signedHistoryFrame.completed = true;
     m_cpuFrameTiming.valid = true;
     m_previousRenderExecuteStart = executeStart;
     m_hasPreviousRenderExecute = true;
@@ -17096,8 +17700,6 @@ void Renderer::Shutdown()
     m_legacyLighting.aoDenoisePass.Shutdown();
     m_legacyLighting.aoTemporalPass.Shutdown();
 
-    m_legacyLighting.rayTracedReflectionTemporalPass.Shutdown();
-    m_legacyLighting.rayTracedReflectionDenoisePass.Shutdown();
     m_legacyLighting.reflectionContributionLimitPass.Shutdown();
     m_legacyLighting.nrdReflectionPreparePass.Shutdown();
     m_legacyLighting.nrdGIPreparePass.Shutdown();
@@ -17109,8 +17711,6 @@ void Renderer::Shutdown()
     // The shadow denoise pass, the last of the set, is released below; every pass tolerates never having been created.
     m_legacyLightingInitialized = false;
     m_legacyLightingFailed = false;
-    m_giSignedCorrectionPass.Shutdown();
-    m_giSignedCorrectionInitialized = false;
     // Joined first: no compilation result may outlive the pass and library it was prepared for.
     if(m_shaderCompileWorker)
     {
@@ -17241,9 +17841,12 @@ void Renderer::Shutdown()
     m_sharcNvidiaSemantics.reset();
     m_sharcNvidiaPreviousCamera.reset();
     m_legacyLighting.shadowDenoisePass.Shutdown();
+    m_legacyLighting.lightTilesPass.Shutdown();
+    m_legacyLighting.probeVolume.Shutdown();
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
     m_selectionMaskPass.Shutdown();
+    m_legacyLighting.sunShadowMaps.ShutdownPipelines();
 
     m_uploadBuffer.Shutdown();
     m_environment.Shutdown();

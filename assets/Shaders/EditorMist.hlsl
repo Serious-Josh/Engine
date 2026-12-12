@@ -78,7 +78,9 @@ cbuffer EditorMistConstants : register(b0)
     uint irradianceIndex;
     // AIR.4F.2d.3d: the sun visibility samples per fluid piece (1, 2, 4 or 8; CSSunVisibility).
     uint visibilitySamples;
-    float lightingPadding2;
+    // Ray Tracing mode L7: the frame's shadow data (ShadowData.hlsli) on Ray Tracing frames, 0xFFFFFFFF otherwise; point and spot
+    // Lights with an atlas face light the mist through their shadow maps (MistSceneLightIncidence).
+    uint localShadowDataIndex;
     // AIR.4F F4.4: curl-warped detail (AirMistRender.hlsli), on when curlEnabled (it needs the detail on), and its texture.
     AirMistCurl curlField;
     uint curlIndex;
@@ -251,6 +253,28 @@ cbuffer SceneLightTable : register(b1)
     uint sceneLightBufferIndex;
     uint2 sceneLightPadding;
 };
+
+#include "ShadowData.hlsli"
+
+// Never sampled (filterTaps 0 loads texels); a sampler argument only, so it needs no binding.
+static SamplerState g_mistShadowSampler;
+
+// A table Light's incidence at a mist sample (EvaluateSceneLightIncidence), through its shadow map where the frame has one (Ray
+// Tracing mode L7: one bilinear compare; the rest stay unshadowed, as in every other mode).
+float3 MistSceneLightIncidence(GPULight light, uint lightIndex, float3 world, out float3 directionToLight)
+{
+    float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
+
+    [branch]
+    if(localShadowDataIndex != ShadowDataNone && (light.type == SCENE_LIGHT_POINT || light.type == SCENE_LIGHT_SPOT) &&
+        any(incidence > 0.0))
+    {
+        incidence *= ShadowDataLocalVisibility(localShadowDataIndex, g_mistShadowSampler, lightIndex, light.position, world,
+            directionToLight, 0u);
+    }
+
+    return incidence;
+}
 
 // AIR.4F F4.3: the scene's acceleration structure, for the sun's visibility.
 RaytracingAccelerationStructure sceneTopLevel : register(t0);
@@ -943,7 +967,7 @@ float3 InScattered(float3 world, float3 rayDirection, float sunVisibility, float
     for(uint index = 0; index < count; ++index)
     {
         float3 directionToLight;
-        const float3 incidence = EvaluateSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), index, world, directionToLight);
 
         if(any(incidence > 0.0))
         {
@@ -964,7 +988,7 @@ float3 AddSceneLights(float3 world, float3 rayDirection, float3 light)
     for(uint index = 0; index < count; ++index)
     {
         float3 directionToLight;
-        const float3 incidence = EvaluateSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), index, world, directionToLight);
 
         if(any(incidence > 0.0))
         {
@@ -1990,7 +2014,7 @@ void CSFroxelHybridLights(uint3 froxel : SV_DispatchThreadID)
     {
         const GPULight light = SceneLightLoad(sceneLightBufferIndex, index);
         float3 directionToLight;
-        const float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(light, index, world, directionToLight);
         const bool directional = light.type == SCENE_LIGHT_DIRECTIONAL;
         const float distance = directional ? 1e30 : length(light.position - world);
 
@@ -2089,7 +2113,7 @@ float3 HybridNearLight(uint index, float3 world, float3 rayDirection)
     }
 
     float3 directionToLight;
-    const float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
+    const float3 incidence = MistSceneLightIncidence(light, index, world, directionToLight);
     return any(incidence > 0.0) ? nearShare * incidence * HenyeyGreenstein(dot(directionToLight, rayDirection), anisotropy) :
         float3(0.0, 0.0, 0.0);
 }
@@ -2181,7 +2205,7 @@ float3 HazeLampListedLights(uint first, bool nearShare, float3 world, float3 ray
         }
 
         float3 directionToLight;
-        const float3 incidence = EvaluateSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), index, world, directionToLight);
 
         if(any(incidence > 0.0))
         {
@@ -2595,7 +2619,7 @@ void AddHazeIntervalLamps(float from, float to, float3 rayDirection, float3 ambi
         const float along = t - closest;
         const float pdf = h / max((angleEnd - angleStart) * (h * h + along * along), 1e-12);
         const float3 world = cameraPosition + rayDirection * t;
-        const float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(light, index, world, directionToLight);
 
         if(!any(incidence > 0.0))
         {
@@ -3413,7 +3437,7 @@ float3 FarSceneLights(float3 world, float3 rayDirection)
     for(uint index = 0; index < count; ++index)
     {
         float3 directionToLight;
-        const float3 incidence = EvaluateSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), world, directionToLight);
+        const float3 incidence = MistSceneLightIncidence(SceneLightLoad(sceneLightBufferIndex, index), index, world, directionToLight);
 
         if(any(incidence > 0.0))
         {
@@ -3728,7 +3752,7 @@ float3 NearLights(float2 uv, float3 direction, float rayEnd, bool bounded)
             }
 
             float3 directionToLight;
-            const float3 incidence = EvaluateSceneLightIncidence(sceneLight, world, directionToLight);
+            const float3 incidence = MistSceneLightIncidence(sceneLight, index, world, directionToLight);
 
             if(!any(incidence > 0.0))
             {

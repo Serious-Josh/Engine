@@ -105,6 +105,8 @@ struct LegacyRenderingSettings
     bool rtgi = true;
     float rtgiContactAOStrength = 1.0f;
     float rtgiContactAORadius = 2.5f;
+    // Ray Tracing mode L2 (R-30): the sun's shadows ray traced (the High option) instead of cascaded shadow maps.
+    bool rayTracedSunShadows = false;
 
     bool operator==(const LegacyRenderingSettings&) const = default;
 };

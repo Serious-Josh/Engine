@@ -859,26 +859,13 @@ void DebugUI::DrawPerformanceWindow(
             drawGpuTiming("  RT reflections", GpuTimestampProfiler::Region::RayTracedReflections);
 
             drawGpuTiming("  Reflection limiter", GpuTimestampProfiler::Region::ReflectionContributionLimiter);
-            drawGpuTiming("  Native temporal", GpuTimestampProfiler::Region::ReflectionTemporal);
-            drawGpuTiming("  Native spatial denoise", GpuTimestampProfiler::Region::ReflectionDenoise);
 
             drawGpuTiming("  NRD prepare", GpuTimestampProfiler::Region::NrdPrepare);
 
             drawGpuTiming("  NRD REBLUR Specular", GpuTimestampProfiler::Region::NrdReblurSpecular);
-            drawGpuTiming("  NRD REBLUR Diffuse", GpuTimestampProfiler::Region::NrdReblurDiffuse);
-
-            const unsigned int specularIndex = static_cast<unsigned int>(GpuTimestampProfiler::Region::NrdReblurSpecular);
-            const unsigned int diffuseIndex = static_cast<unsigned int>(GpuTimestampProfiler::Region::NrdReblurDiffuse);
-            const uint64_t reblurMask = (1ull << specularIndex) | (1ull << diffuseIndex);
-
-            if ((gpu.validRegions & reblurMask) == reblurMask)
-            {
-                ImGui::Text("  NRD REBLUR: %.3f ms", gpu.milliseconds[specularIndex] + gpu.milliseconds[diffuseIndex]);
-            }
-            else
-            {
-                ImGui::TextUnformatted("  NRD REBLUR: -- (inactive / unavailable)");
-            }
+            drawGpuTiming("  Shadow maps", GpuTimestampProfiler::Region::SunShadowMaps);
+            drawGpuTiming("  GI probes", GpuTimestampProfiler::Region::GIProbeVolume);
+            drawGpuTiming("  NRD REBLUR GI", GpuTimestampProfiler::Region::RayTracingGIReblur);
 
             drawGpuTiming("  NRD reflection resolve", GpuTimestampProfiler::Region::NrdResolve);
 
@@ -1020,40 +1007,32 @@ void DebugUI::DrawPerformanceWindow(
                                    "AO Filtered",
                                    "GBuffer World Normal",
                                    "GBuffer Albedo",
-                                   "Environment Specular Only",
-                                   "Direct Lighting Only",
-                                   "HDRI Diffuse Ambient Only",
-                                   "HDRI Diffuse Ambient Without AO",
-                                   "HDRI Diffuse Ambient Direct Integral",
-                                   "Irradiance Cubemap Minus Direct Integral",
-                                   "HDRI Irradiance Tangent Frame Difference",
-                                   "HDRI Diffuse Ambient Multi-Orientation",
-                                   "Multi-Orientation Minus Single-Orientation",
-                                   "HDRI Direct Integral Mip 0",
-                                   "HDRI Direct Integral Mip 4",
-                                   "HDRI Direct Integral Mip 6",
-                                   "GI Temporal Irradiance",
 #ifndef NDEBUG
                                    "Shading Normal View Horizon",
 #endif
             };
-            const char* denoisers[] = {"NRD", "Native"};
-
             const RenderingSettings effective = GetEffectiveRenderingSettings();
             RenderingOverrides& overrides = m_renderingOverrides;
 
-            OverrideCombo("Reflection denoiser", effective.legacy.reflectionDenoiser, denoisers,
-                IM_ARRAYSIZE(denoisers), overrides.reflectionDenoiser, RenderingOverrideField::reflectionDenoiser);
             OverrideCheckbox("NRD contribution limiter", effective.legacy.contributionLimiter,
                 overrides.contributionLimiter, RenderingOverrideField::contributionLimiter);
             OverrideCheckbox("Enable RTGI", effective.legacy.rtgi, overrides.rtgi, RenderingOverrideField::rtgi);
+            OverrideCheckbox("Ray-traced sun shadows (High)", effective.legacy.rayTracedSunShadows,
+                overrides.rayTracedSunShadows, RenderingOverrideField::rayTracedSunShadows);
             OverrideSliderFloat("RTGI Contact AO Strength", effective.legacy.rtgiContactAOStrength,
                 LegacyRenderingSettings::MinimumContactAOStrength, LegacyRenderingSettings::MaximumContactAOStrength,
                 "%.2f", 0, overrides.rtgiContactAOStrength, RenderingOverrideField::rtgiContactAOStrength);
             OverrideSliderFloat("RTGI Contact AO Radius", effective.legacy.rtgiContactAORadius,
                 LegacyRenderingSettings::MinimumContactAORadius, LegacyRenderingSettings::MaximumContactAORadius,
                 "%.2f", 0, overrides.rtgiContactAORadius, RenderingOverrideField::rtgiContactAORadius);
-            ImGui::Combo("Diagnostic view", &m_toneMapDebugView, views, IM_ARRAYSIZE(views));
+            // Ray Tracing mode L7: the HDRI study views (19-31) were deleted; the entry after GBuffer Albedo is view 32.
+            constexpr int shadingNormalView = static_cast<int>(ToneMapDebugView::ShadingNormalViewHorizon);
+            int viewEntry = m_toneMapDebugView == shadingNormalView ? 19 : m_toneMapDebugView;
+
+            if(ImGui::Combo("Diagnostic view", &viewEntry, views, IM_ARRAYSIZE(views)))
+            {
+                m_toneMapDebugView = viewEntry == 19 ? shadingNormalView : viewEntry;
+            }
 
             // RTXPT D.3B.0: path-trace denoiser views. They need the diagnostic extraction and temporal passes
             // (Renderer flags); otherwise the presentation is unchanged.
@@ -1106,62 +1085,6 @@ void DebugUI::DrawPerformanceWindow(
             }
 #endif
 
-            if (GetToneMapDebugView() == ToneMapDebugView::GISignedReconstructed)
-            {
-                ImGui::TextWrapped("Temporal diffuse irradiance before spatial reconstruction. Historical cooked bundles show their original reconstructed signal.");
-            }
-
-            if (GetToneMapDebugView() == ToneMapDebugView::HDRIDirectIntegralMip0 ||
-                GetToneMapDebugView() == ToneMapDebugView::HDRIDirectIntegralMip4 ||
-                GetToneMapDebugView() == ToneMapDebugView::HDRIDirectIntegralMip6)
-            {
-                ImGui::TextUnformatted(
-                    "4096-sample direct HDRI diffuse integral at selected source mip; no AO, standard display mapping.");
-            }
-
-            if (GetToneMapDebugView() == ToneMapDebugView::HDRIDiffuseAmbientMultiOrientation)
-            {
-                ImGui::TextUnformatted(
-                    "Four 1024-sample HDRI integrals at 0/45/90/135 degrees, averaged; no AO, standard display mapping.");
-            }
-            else if (GetToneMapDebugView() == ToneMapDebugView::MultiOrientationMinusSingleOrientation)
-            {
-                ImGui::TextUnformatted("Multi 4x1024 minus single 4096 samples; residual scale 10, no tone mapping.");
-            }
-            if (GetToneMapDebugView() == ToneMapDebugView::HDRIIrradianceTangentFrameDifference)
-            {
-                ImGui::TextUnformatted(
-                    "4096 samples per tangent frame: original minus 90-degree rotated; residual scale 10, no tone mapping.");
-            }
-
-            if (GetToneMapDebugView() == ToneMapDebugView::HDRIDiffuseAmbientDirectIntegral)
-            {
-                ImGui::TextUnformatted("4096-sample mip-0 HDRI diffuse integral at the raster normal, without AO; expensive.");
-            }
-
-            else if (GetToneMapDebugView() == ToneMapDebugView::IrradianceCubemapMinusDirectIntegral)
-            {
-                ImGui::TextUnformatted(
-                    "Cube minus direct irradiance: gray zero, red positive, blue negative; scale 10, no tone mapping.");
-            }
-
-            if (GetToneMapDebugView() == ToneMapDebugView::EnvironmentSpecularOnly)
-            {
-                ImGui::TextUnformatted("Production environment specular before DXR blending; standard display mapping.");
-            }
-            else if (GetToneMapDebugView() == ToneMapDebugView::DirectLightingOnly)
-            {
-                ImGui::TextUnformatted(
-                    "Production directional diffuse and specular, including shadows; standard display mapping.");
-            }
-            else if (GetToneMapDebugView() == ToneMapDebugView::HDRIDiffuseAmbientOnly)
-            {
-                ImGui::TextUnformatted("Production RTGI-off HDRI diffuse ambient including AO; standard display mapping.");
-            }
-            else if (GetToneMapDebugView() == ToneMapDebugView::HDRIDiffuseAmbientWithoutAO)
-            {
-                ImGui::TextUnformatted("Same HDRI diffuse ambient with AO visibility fixed to one; standard display mapping.");
-            }
             if (GetToneMapDebugView() == ToneMapDebugView::GBufferWorldNormal)
             {
                 ImGui::TextUnformatted("Raw raster world normal: XYZ mapped to RGB; black background, magenta invalid.");
@@ -1642,7 +1565,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         }
     }
 
-    const char* modes[] = {"Legacy", "Reference Path Tracer", "Path Tracing"};
+    const char* modes[] = {"Ray Tracing", "Reference Path Tracer", "Path Tracing"};
     // While the Renderer prepares the requested mode, the selector shows it and accepts no other request.
     const bool preparing = IsLightingModePreparing(m_lightingTransition.stage);
     ImGui::BeginDisabled(preparing);
@@ -1854,7 +1777,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
     if(dlssEnabled && !IsDlssConfigurationEligible())
     {
-        ImGui::TextWrapped("Requires an active raster-primary path-tracing mode and a ready denoiser.");
+        ImGui::TextWrapped("Requires an active Ray Tracing or Path Tracing mode (Path Tracing: a ready denoiser).");
     }
 
     if(dlssEnabled && m_dlssCanRetry && ImGui::Button("Retry DLSS"))

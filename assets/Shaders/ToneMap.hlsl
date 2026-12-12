@@ -490,8 +490,7 @@ float4 PSMain(VSOutput input) : SV_TARGET
         return float4(mask, mask, mask, 1.0f);
     }
 
-    if(toneMapConstants.debugView == 11 || toneMapConstants.debugView == 13 ||
-       toneMapConstants.debugView == 31)
+    if(toneMapConstants.debugView == 11 || toneMapConstants.debugView == 13)
     {
         Texture2D<float4> rawGI =
             ResourceDescriptorHeap[toneMapConstants.debugTextureIndex];
@@ -503,7 +502,7 @@ float4 PSMain(VSOutput input) : SV_TARGET
             return float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
 
-        // Raw and signed reconstructed GI represent full-resolution pixels (2*x, 2*y).
+        // Raw GI represents full-resolution pixels (2*x, 2*y).
         // Denoised GI has already been reconstructed to full resolution.
         uint2 sourcePixel = toneMapConstants.debugView == 13 ? pixel : pixel / 2u;
         sourcePixel = min(sourcePixel, uint2(sourceWidth, sourceHeight) - 1u);

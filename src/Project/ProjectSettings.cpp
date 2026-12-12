@@ -308,6 +308,7 @@ namespace
             LegacyRenderingSettings::MinimumContactAOStrength, LegacyRenderingSettings::MaximumContactAOStrength);
         legacyReader.Float("rtgiContactAORadius", legacy.rtgiContactAORadius,
             LegacyRenderingSettings::MinimumContactAORadius, LegacyRenderingSettings::MaximumContactAORadius);
+        legacyReader.Bool("rayTracedSunShadows", legacy.rayTracedSunShadows);
 
         using PT = PathTracingRenderingSettings;
         auto& pathTracing = settings.pathTracing;
@@ -739,6 +740,7 @@ namespace ProjectSettingsFile
         legacy["rtgi"] = source.legacy.rtgi;
         legacy["rtgiContactAOStrength"] = source.legacy.rtgiContactAOStrength;
         legacy["rtgiContactAORadius"] = source.legacy.rtgiContactAORadius;
+        legacy["rayTracedSunShadows"] = source.legacy.rayTracedSunShadows;
 
         const auto& pt = source.pathTracing;
         auto& pathTracing = ObjectMember(rendering, "pathTracing");

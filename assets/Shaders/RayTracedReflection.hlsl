@@ -56,7 +56,15 @@ struct ReflectionConstants
     uint importanceHeight;
     float importanceTotalWeight;
     uint geometricNormalIndex;
-    uint3 padding;
+    // Ray Tracing mode L4: the frame's shadow data (ShadowData.hlsli) and probe volume (ProbeVolume.hlsli), UINT32_MAX for
+    // none, and the G-buffer's emission scale (0: hits emit nothing).
+    uint shadowDataIndex;
+    uint probeDataIndex;
+    float emissionScale;
+    // L4: the scene Light table (the shadowed Lights' records).
+    uint sceneLightBufferIndex;
+    uint sceneLightCount;
+    uint2 lightPadding;
 };
 
 struct DirectionalLightConstants
@@ -91,6 +99,13 @@ SamplerState materialSampler :
 
 SamplerState environmentSampler :
     register(s1);
+
+#include "SceneLights.hlsli"
+#include "ShadowData.hlsli"
+#include "ProbeVolume.hlsli"
+
+// Must match DeferredLighting.hlsl's RT_REFLECTION_ROUGHNESS_FADE_END and NrdReflectionPrepare.hlsl's cut.
+static const float RT_REFLECTION_TRACE_ROUGHNESS_LIMIT = 0.40f;
 
 float3 LoadVertexNormal(
     ByteAddressBuffer vertexBuffer,
@@ -779,6 +794,13 @@ float HardDirectionalVisibility(float3 worldPosition, float3 worldNormal)
         return 0.0f;
     }
 
+    // L4: the sun's cascades when this frame has them (ray-traced sun shadows, the High setting, keep the ray).
+    if(reflectionConstants.shadowDataIndex != ShadowDataNone && ShadowDataHeader(reflectionConstants.shadowDataIndex).x != 0u)
+    {
+        return ShadowDataSunVisibility(reflectionConstants.shadowDataIndex, materialSampler, worldPosition, normal,
+            directionToLight);
+    }
+
     RayDesc visibilityRay;
     visibilityRay.Origin = worldPosition + normal * 0.001f;
     visibilityRay.Direction = directionToLight;
@@ -854,7 +876,8 @@ float SecondarySurfaceMetallic(GPUMaterial material, ReflectionPayload surface)
 }
 
 float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, float directionalVisibility,
-    out SecondaryLighting lighting)
+    out SecondaryLighting lighting, float3 hitPosition = float3(0.0f, 0.0f, 0.0f), bool hitPositionValid = false,
+    float lightRandom = 0.5f)
 {
     lighting = (SecondaryLighting)0;
     StructuredBuffer<GPUMaterial> materialBuffer =
@@ -1022,6 +1045,119 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
         NdotL *
         directionalVisibility;
 
+    // L4 (R-24, Metro): the hit is lit like a pixel: the scene Lights (L9b: all of them in its world grid cell, through the
+    // atlas where they have a map; no rays) and its own emission. Folded into `directional`, which the mirror continuations
+    // keep.
+    if(hitPositionValid && reflectionConstants.shadowDataIndex != ShadowDataNone && all(isfinite(hitPosition)))
+    {
+        // L9: candidates are the point and spot Lights whose range reaches the hit's world grid cell.
+        const uint2 cellLights = ShadowDataCellLights(reflectionConstants.shadowDataIndex, hitPosition);
+        const uint shadowedCount = cellLights.y;
+        const float3 biasNormal = dot(surface.worldNormal, surface.worldNormal) > 1.0e-8f ?
+            normalize(surface.worldNormal) : worldNormal;
+
+        // L4 performance: one Light per hit, picked in proportion to its unshadowed incidence (weighted reservoir), then
+        // shadowed and shaded once and divided by its pick probability. The full loop cost ~4 ms on 1024 Lights; the
+        // denoiser averages the choice as it does the ray's direction.
+        uint pickedIndex = 0xFFFFFFFFu;
+        float pickedWeight = 0.0f;
+        float weightSum = 0.0f;
+        float reservoirRandom = saturate(lightRandom);
+
+        for(uint shadowed = 0u; shadowed < shadowedCount && NdotV > 0.0f; ++shadowed)
+        {
+            const uint candidateIndex = ShadowDataCellLight(reflectionConstants.shadowDataIndex, cellLights, shadowed);
+
+            if(candidateIndex >= reflectionConstants.sceneLightCount)
+            {
+                continue;
+            }
+
+            const GPULight candidate = SceneLightLoad(reflectionConstants.sceneLightBufferIndex, candidateIndex);
+
+            if(candidate.type != SCENE_LIGHT_POINT && candidate.type != SCENE_LIGHT_SPOT)
+            {
+                continue;
+            }
+
+            float3 candidateDirection;
+            const float3 candidateIncidence = EvaluateSceneLightIncidence(candidate, hitPosition, candidateDirection);
+            const float weight = dot(candidateIncidence, float3(0.2126f, 0.7152f, 0.0722f)) *
+                saturate(dot(worldNormal, candidateDirection));
+
+            if(!isfinite(weight) || weight <= 0.0f)
+            {
+                continue;
+            }
+
+            weightSum += weight;
+            const float keep = weight / weightSum;
+
+            if(reservoirRandom < keep)
+            {
+                pickedIndex = candidateIndex;
+                pickedWeight = weight;
+                reservoirRandom /= keep;
+            }
+            else
+            {
+                reservoirRandom = (reservoirRandom - keep) / (1.0f - keep);
+            }
+        }
+
+        if(pickedIndex != 0xFFFFFFFFu && pickedWeight > 0.0f)
+        {
+            const uint lightIndex = pickedIndex;
+            const float inversePickProbability = weightSum / pickedWeight;
+            const GPULight light = SceneLightLoad(reflectionConstants.sceneLightBufferIndex, lightIndex);
+            float3 toLight;
+            const float3 incidence = EvaluateSceneLightIncidence(light, hitPosition, toLight) * inversePickProbability;
+            const float lightCosine = saturate(dot(worldNormal, toLight));
+
+            const float visibility = ShadowDataLocalVisibility(reflectionConstants.shadowDataIndex, materialSampler,
+                lightIndex, light.position, hitPosition, biasNormal, 1u);
+
+            if(visibility > 0.0f && lightCosine > 0.0f)
+            {
+                const float2 lightAlbedoData = brdfIntegrationLUT.SampleLevel(materialSampler,
+                    clamp(float2(lightCosine, material.roughness), brdfLUTMinUV, brdfLUTMaxUV), 0.0f).rg;
+                const float2 viewAlbedoData = brdfIntegrationLUT.SampleLevel(materialSampler,
+                    clamp(float2(NdotV, material.roughness), brdfLUTMinUV, brdfLUTMaxUV), 0.0f).rg;
+                const float lightAverageAlbedo = ggxAverageAlbedoLUT.SampleLevel(materialSampler,
+                    float2(material.roughness, 0.5f), 0.0f).r;
+                const float3 brdf = EvaluateMetallicRoughnessDirectBRDF(material, baseColor, worldNormal, toLight, viewDirection,
+                    lightAlbedoData.x + lightAlbedoData.y, viewAlbedoData.x + viewAlbedoData.y, lightAverageAlbedo);
+                const float3 contribution = brdf * incidence * lightCosine * visibility;
+                directional += all(isfinite(contribution)) ? contribution : 0.0f;
+            }
+        }
+    }
+
+    if(reflectionConstants.emissionScale > 0.0f)
+    {
+        const float3 emission = MaterialEmission(material, materialSampler, hitUV, textureLOD) *
+            reflectionConstants.emissionScale;
+        directional += all(isfinite(emission)) ? max(emission, 0.0f) : 0.0f;
+    }
+
+    // L4: the probe volume's irradiance at the hit (occluded sky plus bounces) where it covers it, in place of the
+    // unoccluded sky irradiance; the ratio of the two also occludes the hit's environment specular (a dark interior no
+    // longer reflects the sky).
+    float probeCoverage = 0.0f;
+    float3 probeIrradiance = 0.0f;
+
+    if(hitPositionValid && reflectionConstants.probeDataIndex != 0xFFFFFFFFu && all(isfinite(hitPosition)))
+    {
+        const float4 probes = ProbeVolumeIrradiance(reflectionConstants.probeDataIndex, materialSampler, hitPosition,
+            worldNormal, normalize(rayDirection));
+
+        if(all(isfinite(probes)))
+        {
+            probeCoverage = probes.a;
+            probeIrradiance = probes.rgb;
+        }
+    }
+
     float3 environmentDiffuse =
         float3(
             0.0f,
@@ -1141,6 +1277,18 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
                 worldNormal,
                 0.0f
             ).rgb;
+
+        if(probeCoverage > 0.0f)
+        {
+            const float skyLuminance = dot(irradiance, float3(0.2126f, 0.7152f, 0.0722f));
+            const float probeLuminance = dot(probeIrradiance, float3(0.2126f, 0.7152f, 0.0722f));
+            const float specularOcclusion = lerp(1.0f, saturate(probeLuminance / max(skyLuminance, 1.0e-6f)),
+                probeCoverage);
+            environmentSpecular *= specularOcclusion;
+            lighting.singleScatterEnvironmentSpecular *= specularOcclusion;
+            lighting.multipleScatterEnvironmentSpecular *= specularOcclusion;
+            irradiance = lerp(irradiance, probeIrradiance, probeCoverage);
+        }
 
         float3 environmentFresnel =
             F0 +
@@ -1334,6 +1482,17 @@ void RayGeneration()
         ];
     // Local effective material: raster already sampled the primary roughness.
     primaryMaterial.roughness = materialData.a;
+
+    // L4 performance: the composite uses the traced reflection only below roughness 0.4 (DeferredLighting.hlsl's
+    // RT_REFLECTION_ROUGHNESS_FADE_END; rougher pixels take the probe-occluded environment), so rougher pixels trace
+    // nothing. NrdReflectionPrepare leaves them out of the denoiser with the same cut.
+    if(!(primaryMaterial.roughness < RT_REFLECTION_TRACE_ROUGHNESS_LIMIT))
+    {
+        reflectionTexture[pixelIndex] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        hitDistanceTexture[pixelIndex] = RAW_REFLECTION_RAY_INVALID;
+        specularTrackingDistanceTexture[pixelIndex] = RAW_REFLECTION_RAY_INVALID;
+        return;
+    }
 
     float3 viewDirection =
         normalize(
@@ -1592,7 +1751,12 @@ void RayGeneration()
         float3 secondaryPosition = ray.Origin + ray.Direction * payload.hitDistance;
         float secondaryVisibility = HardDirectionalVisibility(secondaryPosition, payload.worldNormal);
         SecondaryLighting secondaryLighting;
-        secondaryRadiance = ShadeSecondarySurface(payload, ray.Direction, secondaryVisibility, secondaryLighting);
+        // The hit's one sampled Light (ShadeSecondarySurface), decorrelated from the ray's Sobol dimensions.
+        const float lightRandom = float(ReflectionScrambleHash(ReflectionScrambleHash(pixelIndex.x ^ 0x5BD1E995u) ^
+            ReflectionScrambleHash(pixelIndex.y ^ 0x27D4EB2Fu) ^ (reflectionConstants.frameIndex * 0x9E3779B9u)) >> 8u) *
+            (1.0f / 16777216.0f);
+        secondaryRadiance = ShadeSecondarySurface(payload, ray.Direction, secondaryVisibility, secondaryLighting,
+            secondaryPosition, true, lightRandom);
 
         GPUMaterial secondaryMaterial = materialBuffer[payload.materialIndex];
         secondaryMaterial.metallic = SecondarySurfaceMetallic(secondaryMaterial, payload);
@@ -1625,7 +1789,9 @@ void RayGeneration()
                     float tertiaryVisibility = HardDirectionalVisibility(tertiaryPosition, bounce2Payload.worldNormal);
                     // Terminal shading: even a tertiary mirror cannot launch bounce 3.
                     SecondaryLighting tertiaryLighting;
-                    tertiaryRadiance = ShadeSecondarySurface(bounce2Payload, bounce2Ray.Direction, tertiaryVisibility, tertiaryLighting);
+                    // The second bounce keeps the sun, emission and probes; local Lights are left to the first hit.
+                    tertiaryRadiance = ShadeSecondarySurface(bounce2Payload, bounce2Ray.Direction, tertiaryVisibility, tertiaryLighting,
+                        tertiaryPosition, false);
                 }
                 else if(bounce2Payload.hitDistance == RAW_REFLECTION_RAY_MISS)
                 {
@@ -1691,7 +1857,7 @@ void RayGeneration()
                             float tertiaryVisibility = HardDirectionalVisibility(tertiaryPosition, bounce2Payload.worldNormal);
                             SecondaryLighting tertiaryLighting;
                             tertiaryRadiance = ShadeSecondarySurface(
-                                bounce2Payload, bounce2Ray.Direction, tertiaryVisibility, tertiaryLighting);
+                                bounce2Payload, bounce2Ray.Direction, tertiaryVisibility, tertiaryLighting, tertiaryPosition, false);
                         }
                         else if(bounce2Payload.hitDistance == RAW_REFLECTION_RAY_MISS)
                         {

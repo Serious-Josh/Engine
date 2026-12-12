@@ -156,7 +156,8 @@ namespace
             return "Path Tracing";
         case RendererLightingMode::Legacy:
         default:
-            return "Legacy";
+            // D9 (Josh, 2026-12-11): the Legacy mode is shown as Ray Tracing.
+            return "Ray Tracing";
         }
     }
 

@@ -7,6 +7,9 @@
 // Columns: path, base, defines ("NAME=VALUE", space separated), after (files, space separated).
 
 // ---- Shader root ----
+// Ray Tracing mode L5: the deferred composite's base OpenPBR tier (coat, fuzz, thin film and anisotropy compiled out,
+// MaterialLighting.hlsli), used while no published material has one (DeferredLightingPass).
+{"DeferredLightingBase.hlsl", "DeferredLighting.hlsl", "OPENPBR_LAYERED_LOBES=0", ""},
 // NRD RELAX R.9B diagnostics: the confidence filter and mapping (CSFilter). See NrdHistoryConfidence.hlsli.
 {"NrdHistoryConfidenceFilter.hlsl", "NrdHistoryConfidence.hlsli", "NRD_CONFIDENCE_FILTER=1", ""},
 // NRD RELAX R.9B diagnostics: the paired-visibility probe pass (CSProbe). See NrdHistoryConfidence.hlsli.

@@ -22,9 +22,10 @@ struct GISpatialDenoiseConstants
     float depthSigma;
 
     float normalPower;
+    // The frame camera's clip planes (Matrix4::Perspective), for the depth target's view Z (R-27).
+    float nearPlane;
+    float farPlane;
     unsigned int padding0;
-    unsigned int padding1;
-    unsigned int padding2;
 };
 
 static_assert(sizeof(GISpatialDenoiseConstants) == 48);
@@ -55,7 +56,9 @@ class GISpatialDenoisePass
         Texture& inputGI,
         UploadBuffer& uploadBuffer,
         unsigned int width,
-        unsigned int height);
+        unsigned int height,
+        float nearPlane,
+        float farPlane);
 
     void Shutdown();
 

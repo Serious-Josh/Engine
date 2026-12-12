@@ -11,17 +11,14 @@ cbuffer GISpatialDenoiseConstants : register(b0)
     float depthSigma;
 
     float normalPower;
+    float nearPlane;
+    float farPlane;
     uint padding0;
-    uint padding1;
-    uint padding2;
 };
 
-// Match Camera.h and NrdDiffuseResolve.hlsl: D3D depth [0, 1],
-// positive view Z, near plane 0.1 and far plane 1000.
+// Matrix4::Perspective: D3D depth [0, 1], positive view Z, the frame camera's planes (R-27).
 float HardwareDepthToViewZ(float depth)
 {
-    const float nearPlane = 0.1f;
-    const float farPlane = 1000.0f;
     return nearPlane * farPlane / (farPlane - depth * (farPlane - nearPlane));
 }
 

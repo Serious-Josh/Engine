@@ -65,7 +65,8 @@ struct EditorMistConstants
     float ambient = 0.0f;
     std::uint32_t irradianceIndex = UINT32_MAX;
     std::uint32_t visibilitySamples = 4;
-    float lightingPadding2 = 0.0f;
+    // Ray Tracing mode L7: AirMistLighting::localShadowData.
+    std::uint32_t localShadowDataIndex = UINT32_MAX;
     // AIR.4F F4.4: AirMistCurl, then the texture and whether curl is on.
     float curlDisplacement = 0.0f;
     float curlInverseScale = 0.0f;
@@ -2216,6 +2217,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.indirectScattering = shadowed ? std::clamp(finiteOr(request.indirectScattering, 0.0f), 0.0f, 1.0f) : 0.0f;
         constants.indirectReach = std::clamp(finiteOr(request.indirectReach, 8.0f), field.cellSize, 32.0f * field.cellSize);
         constants.irradianceIndex = lighting->environmentIrradiance;
+        constants.localShadowDataIndex = lighting->localShadowData;
         // AIR.4F.2d.3d: 1, 2, 4 or 8 samples per piece (anything else falls back to 4).
         // V1c-3: a profiler's override of the rays per piece (0: the request's).
         const std::uint32_t samples = m_diagnosticSunSamples != 0 ? m_diagnosticSunSamples : request.sunVisibilitySamples;

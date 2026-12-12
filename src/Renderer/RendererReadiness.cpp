@@ -250,11 +250,8 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
 
         if(requirements.nrdReflections)
         {
-            const unsigned int giWidth = (m_sceneWidth + 1u) / 2u;
-            const unsigned int giHeight = (m_sceneHeight + 1u) / 2u;
             Combine(resources, ObserveNrdInstance(m_nrdReflectionDenoiser, m_hybridNrdCreationFailed, m_sceneWidth, m_sceneHeight,
                 "Legacy reflection REBLUR"));
-            Combine(resources, ObserveNrdInstance(m_nrdGIDenoiser, m_hybridNrdCreationFailed, giWidth, giHeight, "Legacy GI REBLUR"));
         }
 
         at(ReadinessDependency::RayTracingResources) = resources;
@@ -384,7 +381,8 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
         {
             const DlssFeatureStatus& feature = m_dlssBackend.GetFeatureStatus();
 
-            if(requirements.denoiser == PathTraceDenoiserMode::Off || !rasterPrimary)
+            // Ray Tracing mode (L6) upscales its own NRD output; the path-traced modes need their denoiser.
+            if(pathTraced && (requirements.denoiser == PathTraceDenoiserMode::Off || !rasterPrimary))
             {
                 at(ReadinessDependency::Dlss) = Make(ReadinessState::Unsupported, "DLSS needs a raster-primary path-tracing denoiser");
             }

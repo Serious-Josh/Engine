@@ -561,8 +561,6 @@ add_library(EngineCore OBJECT
     src/Editor/CompositeWorldInspection.cpp
     src/Editor/ThumbnailAdmission.cpp
     src/Renderer/Passes/RayTracedReflectionPass.cpp
-    src/Renderer/Passes/RayTracedReflectionDenoisePass.cpp
-    src/Renderer/Passes/RayTracedReflectionTemporalPass.cpp
     src/Renderer/Passes/NrdDenoiser.cpp
     src/Renderer/Passes/NrdPreparePass.cpp
     src/Renderer/Passes/NrdPathTracePreparePass.cpp
@@ -591,13 +589,16 @@ add_library(EngineCore OBJECT
     src/Renderer/AirField.cpp
     src/Renderer/AirPressure.cpp
     src/Renderer/Passes/SelectionMaskPass.cpp
+    src/Renderer/Passes/DirectionalShadowMaps.cpp
+    src/Renderer/Passes/LightTilesPass.cpp
+    src/Renderer/Passes/LocalShadowAtlas.cpp
+    src/Renderer/Passes/GIProbeVolume.cpp
     src/Renderer/Passes/RayTracedGIPass.cpp
     src/Renderer/Passes/NrdDiffuseResolvePass.cpp
     src/Renderer/Passes/RayTracedAOPass.cpp
     src/Renderer/Passes/AOTemporalPass.cpp
     src/Renderer/Passes/AODenoisePass.cpp
     src/Renderer/Passes/GISpatialDenoisePass.cpp
-    src/Renderer/Passes/GISignedCorrectionPass.cpp
     src/Renderer/Passes/AOResolvePass.cpp
     src/Renderer/DDSLoader.cpp
     src/Scene/SceneDocument.cpp

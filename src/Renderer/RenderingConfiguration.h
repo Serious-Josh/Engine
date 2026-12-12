@@ -34,6 +34,8 @@ struct RenderingConfiguration
     bool rtgi = true;
     float rtgiContactAOStrength = 1.0f;
     float rtgiContactAORadius = 2.5f;
+    // Ray Tracing mode L2: ray-traced sun shadows (High) instead of cascaded shadow maps.
+    bool rayTracedSunShadows = false;
 
     // Path-traced modes: Path Tracing's quality and PSR, or Reference's fixed quality.
     PathTraceReferenceSettings pathTrace;
@@ -137,7 +139,8 @@ struct RenderingDiagnostics
 // Reference Path Tracer's fixed internal quality (1 spp, depth 3, roulette 3, target 65536; no PSR).
 PathTraceReferenceSettings GetReferencePathTracerQuality();
 
-// DLSS may be configured only in an active Path Tracing frame whose denoiser runs and is prepared.
+// DLSS may be configured only in an active Path Tracing frame whose denoiser runs and is prepared, or (L6) in active Ray
+// Tracing (Legacy) frames.
 bool IsDlssConfigurationEligible(const RenderingConfiguration& configuration, RendererLightingMode activeMode,
     bool denoiserPreparing);
 

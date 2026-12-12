@@ -1,6 +1,10 @@
 #pragma once
 
 #include "Passes/AODenoisePass.h"
+#include "Passes/DirectionalShadowMaps.h"
+#include "Passes/LightTilesPass.h"
+#include "Passes/LocalShadowAtlas.h"
+#include "Passes/GIProbeVolume.h"
 #include "Passes/AOResolvePass.h"
 #include "Passes/AOTemporalPass.h"
 #include "Passes/GISpatialDenoisePass.h"
@@ -9,9 +13,7 @@
 #include "Passes/NrdReflectionResolvePass.h"
 #include "Passes/RayTracedAOPass.h"
 #include "Passes/RayTracedGIPass.h"
-#include "Passes/RayTracedReflectionDenoisePass.h"
 #include "Passes/RayTracedReflectionPass.h"
-#include "Passes/RayTracedReflectionTemporalPass.h"
 #include "Passes/RayTracedShadowPass.h"
 #include "Passes/ReflectionContributionLimitPass.h"
 #include "Passes/ShadowDenoisePass.h"
@@ -26,9 +28,7 @@ class GraphicsDevice;
 // Includes Legacy's NRD preparation and resolve textures (attributed to Denoisers / Upscaling by their own passes).
 //
 // Not included, deliberately:
-// - GISignedCorrectionPass: active with RTGI (GI_MODE_PRODUCTION is the baseline-correction mode), but lazily created
-//   before the lighting mode is resolved, possibly on a path-traced frame.
-// - The Legacy REBLUR instances (m_nrdReflectionDenoiser, m_nrdGIDenoiser): owned by NRD retention, and their
+// - The Legacy REBLUR instance (m_nrdReflectionDenoiser): owned by NRD retention, and its
 //   recreation can wait for the GPU, which must not move into a recording.
 //
 // The passes follow the render extent only while Legacy renders. They are created at startup in Renderer's existing
@@ -43,8 +43,6 @@ struct LegacyLightingResources
 
     RayTracedShadowPass rayTracedShadowPass;
     RayTracedReflectionPass rayTracedReflectionPass;
-    RayTracedReflectionTemporalPass rayTracedReflectionTemporalPass;
-    RayTracedReflectionDenoisePass rayTracedReflectionDenoisePass;
     RayTracedGIPass rayTracedGIPass;
     RayTracedAOPass rayTracedAOPass;
     AOTemporalPass aoTemporalPass;
@@ -57,6 +55,15 @@ struct LegacyLightingResources
     NrdPreparePass nrdGIPreparePass;
     NrdReflectionResolvePass nrdReflectionResolvePass;
     NrdDiffuseResolvePass nrdDiffuseResolvePass;
+    // Ray Tracing mode L2 (R-30): the sun's cascaded shadow maps. Not render-extent sized: created on the first frame that
+    // uses them (EnsureMaps) and released with the textures below; the caster pipelines follow the scene's vertex layout.
+    DirectionalShadowMaps sunShadowMaps;
+    // L2b: the composite's screen-tile light grid (lists sized to the render extent on first use).
+    LightTilesPass lightTilesPass;
+    // L2c: point and spot Light shadows (created on first use, released with the textures below).
+    LocalShadowAtlas localShadowAtlas;
+    // L3b: the GI's probe volume (created on first use, released with the textures below; its pipelines stay).
+    GIProbeVolume probeVolume;
 
     // Records the render extent every pass was initialized or last resized for.
     void MarkSized(unsigned int width, unsigned int height) noexcept

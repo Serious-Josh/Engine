@@ -24,9 +24,10 @@ namespace
         return toneMapper == ProjectToneMapper::GT7 ? ToneMapOperator::GT7 : ToneMapOperator::Existing;
     }
 
-    ReflectionDenoiserMode ToReflectionDenoiser(ProjectReflectionDenoiser denoiser)
+    // Ray Tracing mode D8: NRD is the only reflection denoiser; a saved "native" still loads and resolves to NRD.
+    ReflectionDenoiserMode ToReflectionDenoiser(ProjectReflectionDenoiser)
     {
-        return denoiser == ProjectReflectionDenoiser::Native ? ReflectionDenoiserMode::Native : ReflectionDenoiserMode::Nrd;
+        return ReflectionDenoiserMode::Nrd;
     }
 
     PathTraceDenoiserMode ToPathTraceDenoiser(ProjectPathTraceDenoiser denoiser)
@@ -175,6 +176,7 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.rtgi = settings.legacy.rtgi;
     configuration.rtgiContactAOStrength = settings.legacy.rtgiContactAOStrength;
     configuration.rtgiContactAORadius = settings.legacy.rtgiContactAORadius;
+    configuration.rayTracedSunShadows = settings.legacy.rayTracedSunShadows;
 
     // Legacy frames carry Path Tracing's quality unused, so returning to Path Tracing changes nothing.
     configuration.pathTrace = isReference ? ToReferenceQuality(diagnostics) : ToPathTracingQuality(pathTracing);
@@ -232,6 +234,12 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
         configuration.denoiserVisualization = ToDenoiserVisualization(pathTracing);
         configuration.cameraJitter = pathTracing.cameraJitter;
         configuration.renderScaleIndex = ToRenderScaleIndex(pathTracing, diagnostics);
+    }
+    else if(mode == RendererLightingMode::Legacy)
+    {
+        // Ray Tracing mode L6 (D6): the project's DLSS Super Resolution and quality, never Ray Reconstruction (its NRD
+        // denoisers stay); DLSS jitters the camera itself.
+        configuration.renderScaleIndex = pathTracing.dlss ? ToRenderScaleIndex(pathTracing, diagnostics) : 0;
     }
 
     return configuration;

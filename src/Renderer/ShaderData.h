@@ -113,6 +113,16 @@ struct ShadowConstants
     // records and the material buffer.
     unsigned int instanceDataIndex;
     unsigned int materialBufferIndex;
+
+    // Ray Tracing mode L2 (R-30): the sun's cascaded shadow maps (DirectionalShadowMaps); cascadeCount 0 traces the sun
+    // ray instead (the High option, or no maps this frame).
+    Matrix4 cascadeViewProjection[4];
+    unsigned int cascadeMapIndex[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    float cascadeTexelWorldSize[4] = {};
+    float cascadeDepthRange[4] = {};
+    unsigned int cascadeCount = 0;
+    unsigned int shadowMapResolution = 0;
+    unsigned int shadowMapPadding[2] = {};
 };
 
 struct ReflectionConstants
@@ -143,7 +153,14 @@ struct ReflectionConstants
     float importanceTotalWeight;
 
     unsigned int geometricNormalIndex;
-    unsigned int padding[3];
+    // Ray Tracing mode L4: the frame's shadow data and probe volume (UINT32_MAX for none) and the emission scale at hits.
+    unsigned int shadowDataIndex = 0xFFFFFFFFu;
+    unsigned int probeDataIndex = 0xFFFFFFFFu;
+    float emissionScale = 0.0f;
+    // L4: the scene Light table, for the shadowed Lights at hits.
+    unsigned int sceneLightBufferIndex = 0xFFFFFFFFu;
+    unsigned int sceneLightCount = 0;
+    unsigned int lightPadding[2]{};
 };
 
 struct GIConstants
@@ -162,15 +179,26 @@ struct GIConstants
 
     unsigned int geometricNormalIndex = 0;
     unsigned int fullResolution[2];
-    unsigned int signedCorrectionIndex = 0xFFFFFFFFu;
+    // L7: the retired signed correction's output (RayTracedGI.hlsl reserved0).
+    unsigned int reserved0 = 0xFFFFFFFFu;
 
-    // Appended fields preserve the historical cooked GI constant-buffer prefix.
     unsigned int importanceConditionalCDFIndex = 0xFFFFFFFFu;
     unsigned int importanceMarginalCDFIndex = 0xFFFFFFFFu;
     unsigned int importanceWidth = 0;
     unsigned int importanceHeight = 0;
     float importanceTotalWeight = 0.0f;
-    unsigned int importancePadding[3]{};
+    // Ray Tracing mode L3: the frame's shadow data (ShadowData.hlsli); hits read the shadow maps instead of tracing shadow
+    // rays. UINT32_MAX: trace them as before.
+    unsigned int shadowDataIndex = 0xFFFFFFFFu;
+    // L3: emission at GI hits (the G-buffer's emission render scale; 0 adds none).
+    float emissionScale = 0.0f;
+    // L3b: the probe volume's data descriptor (ProbeVolume.hlsli), UINT32_MAX for none.
+    unsigned int probeDataIndex = 0xFFFFFFFFu;
+    // L3c: the ambient occlusion from the GI ray's hit distance (the AO chain's raw texture UAV, UINT32_MAX for none) and its
+    // radius (m).
+    unsigned int aoOutputIndex = 0xFFFFFFFFu;
+    float aoRadius = 0.0f;
+    unsigned int aoPadding[2]{};
 };
 
 // RTXPT.1 reference path tracer, root CBV b0 of PathTraceReference.hlsl. Layout matches the
@@ -371,6 +399,23 @@ struct SceneLightConstants
     std::uint32_t lightBufferIndex;
     std::uint32_t padding[2];
 };
+
+// Ray Tracing mode L2b/L2c: the deferred composite's scene light constants (DeferredLighting.hlsl SceneLightConstants), the
+// table plus its light grid (tilesX 0: none) and the local Lights' shadow atlas (shadowDataIndex UINT32_MAX: none).
+struct CompositeLightConstants
+{
+    std::uint32_t lightCount = 0;
+    std::uint32_t lightBufferIndex = 0;
+    std::uint32_t tileListIndex = 0xFFFFFFFFu;
+    std::uint32_t tilesX = 0;
+    std::uint32_t shadowDataIndex = 0xFFFFFFFFu;
+    std::uint32_t shadowAtlasIndex = 0xFFFFFFFFu;
+    // Ray Tracing mode L4: the GI probe volume, for the environment specular's occlusion.
+    std::uint32_t probeVolumeDataIndex = 0xFFFFFFFFu;
+    std::uint32_t padding = 0;
+};
+
+static_assert(sizeof(CompositeLightConstants) == 32);
 
 // M4.1: the shared light-sampling structures of one published light table (LightSamplingData.h), identical in layout to
 // LightSamplingConstants in assets/Shaders/LightSampling.hlsli. Offsets are byte offsets into the raw buffer at
@@ -696,7 +741,7 @@ static_assert(offsetof(GPUMaterial, layersTextureIndex) == 288);
 static_assert(offsetof(GPUMaterial, specularTextureIndex) == 292);
 static_assert(offsetof(GPUMaterial, anisotropyTextureIndex) == 296);
 static_assert(offsetof(GPUMaterial, layerFlags) == 300);
-static_assert(sizeof(ShadowConstants) == 256);
+static_assert(sizeof(ShadowConstants) == 576);
 static_assert(sizeof(GPULight) == 64);
 static_assert(offsetof(GPULight, direction) == 16);
 static_assert(offsetof(GPULight, radiance) == 32);
@@ -705,12 +750,12 @@ static_assert(offsetof(GPULight, type) == 12);
 static_assert(offsetof(GPULight, range) == 28);
 static_assert(offsetof(GPULight, cosOuterCone) == 44);
 static_assert(sizeof(SceneLightConstants) == 16);
-static_assert(sizeof(ReflectionConstants) == 160);
+static_assert(sizeof(ReflectionConstants) == 176);
 static_assert(sizeof(RayTracingInstanceData) == 64);
 static_assert(offsetof(RayTracingInstanceData, silhouetteEdgeBufferIndex) == 48);
 static_assert(offsetof(RayTracingInstanceData, vertexColorBufferIndex) == 52);
 static_assert(offsetof(RayTracingInstanceData, triangleSlotBufferIndex) == 32);
 static_assert(offsetof(RayTracingInstanceData, slotMaterialBufferIndex) == 40);
 static_assert(offsetof(GIConstants, importanceConditionalCDFIndex) == 112);
-static_assert(sizeof(GIConstants) == 144);
+static_assert(sizeof(GIConstants) == 160);
 static_assert(sizeof(AOConstants) == 112);

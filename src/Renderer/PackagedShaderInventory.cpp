@@ -20,6 +20,7 @@ namespace
         {"BRDFIntegration.hlsl", "PSMain", Pixel, Feature::Core},
         {"DeferredLighting.hlsl", "VSMain", Vertex, Feature::Core},
         {"DeferredLighting.hlsl", "PSMain", Pixel, Feature::Core},
+        {"DeferredLightingBase.hlsl", "PSMain", Pixel, Feature::Core},
         // ECS phase 9 (9b-4): the lookup tables' record fix-up (residency candidates' and material publications' table copies).
         {"RayTracingRecordFixup.hlsl", "main", Compute, Feature::Core},
         {"DiffuseIrradiance.hlsl", "VSMain", Vertex, Feature::Core},
@@ -161,15 +162,15 @@ namespace
         {"AODenoise.hlsl", "CSMain", Compute, Feature::Legacy},
         {"AOResolve.hlsl", "CSMain", Compute, Feature::Legacy},
         {"AOTemporal.hlsl", "CSMain", Compute, Feature::Legacy},
-        {"GISignedCorrection.hlsl", "CSMain", Compute, Feature::Legacy},
-        {"GISignedReconstruct.hlsl", "CSMain", Compute, Feature::Legacy},
         {"GISpatialDenoise.hlsl", "CSMain", Compute, Feature::Legacy},
+        // Ray Tracing mode L2b: the composite's light grid.
+        {"LightTiles.hlsl", "CSLightTiles", Compute, Feature::Legacy},
+        {"ProbeVolume.hlsl", "CSProbeTrace", Compute, Feature::Legacy},
+        {"ProbeVolume.hlsl", "CSProbeBlend", Compute, Feature::Legacy},
         {"NrdDiffuseResolve.hlsl", "CSMain", Compute, Feature::Legacy},
         {"NrdGIPrepare.hlsl", "CSMain", Compute, Feature::Legacy},
         {"NrdReflectionPrepare.hlsl", "CSMain", Compute, Feature::Legacy},
         {"NrdReflectionResolve.hlsl", "CSMain", Compute, Feature::Legacy},
-        {"RayTracedReflectionsDenoise.hlsl", "CSMain", Compute, Feature::Legacy},
-        {"RayTracedReflectionTemporal.hlsl", "CSMain", Compute, Feature::Legacy},
         {"ReflectionContributionLimit.hlsl", "CSMain", Compute, Feature::Legacy},
         {"ShadowDenoise.hlsl", "CSMain", Compute, Feature::Legacy},
 

@@ -1,10 +1,13 @@
 #include "Common.hlsli"
-// The existing resolve stage now upsamples temporal irradiance directly. Its historical
-// NRD input remains bound so old cooked shader bundles retain their original behavior.
+#define NRD_NORMAL_ENCODING 2
+#define NRD_ROUGHNESS_ENCODING 1
+#include "NRD/NRD.hlsli"
+// Upsamples the half-resolution GI irradiance to full resolution (bilateral): NRD REBLUR diffuse's packed output (L4,
+// inputPacked) or the GI's own temporal accumulation.
 
 cbuffer ResolveConstants : register(b0)
 {
-    uint nrdOutputIndex;
+    uint inputPacked;
     uint outputIndex;
     uint width;
     uint height;
@@ -14,15 +17,14 @@ cbuffer ResolveConstants : register(b0)
     uint depthIndex;
     uint normalIndex;
     uint irradianceIndex;
-    uint3 padding;
+    float nearPlane;
+    float farPlane;
+    uint padding;
 };
 
-// Camera.h uses near=0.1 and far=1000; Matrix4::Perspective stores
-// hardwareDepth = A + B / viewZ. Keep these synchronized with Camera.h.
+// Matrix4::Perspective stores hardwareDepth = A + B / viewZ with the frame camera's planes (R-27).
 float HardwareDepthToViewZ(float depth)
 {
-    const float nearPlane = 0.1f;
-    const float farPlane = 1000.0f;
     return nearPlane * farPlane / (farPlane - depth * (farPlane - nearPlane));
 }
 
@@ -92,6 +94,11 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
 
             float4 decoded = irradianceInput.Load(int3(halfPixel, 0));
+
+            if(inputPacked != 0u)
+            {
+                decoded = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(decoded);
+            }
 
             if(!all(isfinite(decoded.rgb)))
             {

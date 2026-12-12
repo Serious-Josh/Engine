@@ -76,13 +76,15 @@ bool NrdDiffuseResolvePass::Resize(
 void NrdDiffuseResolvePass::Execute(
     ID3D12GraphicsCommandList* commandList,
     GBuffer& gBuffer,
-    Texture& nrdOutput,
     Texture& viewZ,
     Texture& irradiance,
     UploadBuffer& uploadBuffer,
     unsigned int width,
     unsigned int height,
-    float denoisingRange)
+    float denoisingRange,
+    float nearPlane,
+    float farPlane,
+    bool irradiancePacked)
 {
     if (!commandList || width == 0 || height == 0)
     {
@@ -92,14 +94,12 @@ void NrdDiffuseResolvePass::Execute(
     gBuffer.GetDepth().Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     gBuffer.GetSurface().Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    nrdOutput.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     viewZ.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     irradiance.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     m_outputTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     NrdDiffuseResolveConstants constants{};
-    constants.nrdOutputIndex = nrdOutput.GetDescriptorIndex();
     constants.outputIndex = m_outputTexture.GetUAVIndex();
     constants.width = width;
 
@@ -110,6 +110,9 @@ void NrdDiffuseResolvePass::Execute(
 
     constants.normalIndex = gBuffer.GetSurface().GetSRVIndex();
     constants.irradianceIndex = irradiance.GetDescriptorIndex();
+    constants.nearPlane = nearPlane;
+    constants.farPlane = farPlane;
+    constants.inputPacked = irradiancePacked ? 1u : 0u;
 
     const D3D12_GPU_VIRTUAL_ADDRESS constantsAddress =
         uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);

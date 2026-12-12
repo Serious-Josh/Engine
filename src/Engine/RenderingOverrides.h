@@ -22,6 +22,7 @@
     X(rtgi, legacy.rtgi) \
     X(rtgiContactAOStrength, legacy.rtgiContactAOStrength) \
     X(rtgiContactAORadius, legacy.rtgiContactAORadius) \
+    X(rayTracedSunShadows, legacy.rayTracedSunShadows) \
     X(samplesPerFrame, pathTracing.samplesPerFrame) \
     X(maxPathDepth, pathTracing.maxPathDepth) \
     X(rouletteFromDepth, pathTracing.rouletteFromDepth) \

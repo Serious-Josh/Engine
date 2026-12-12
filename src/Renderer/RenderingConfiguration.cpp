@@ -17,6 +17,12 @@ PathTraceReferenceSettings GetReferencePathTracerQuality()
 bool IsDlssConfigurationEligible(const RenderingConfiguration& configuration, RendererLightingMode activeMode,
     bool denoiserPreparing)
 {
+    // Ray Tracing mode L6 (D6): DLSS Super Resolution over its own denoisers (NRD), once Ray Tracing is the active mode.
+    if(configuration.lightingMode == RendererLightingMode::Legacy)
+    {
+        return activeMode == RendererLightingMode::Legacy;
+    }
+
     return IsRasterPrimaryReSTIRMode(configuration.lightingMode) &&
         activeMode == configuration.lightingMode && configuration.denoiser != PathTraceDenoiserMode::Off &&
         !denoiserPreparing;
@@ -25,6 +31,11 @@ bool IsDlssConfigurationEligible(const RenderingConfiguration& configuration, Re
 bool IsDlssPreparing(const RenderingConfiguration& configuration, RendererLightingMode activeMode,
     bool denoiserPreparing)
 {
+    if(configuration.lightingMode == RendererLightingMode::Legacy)
+    {
+        return activeMode != RendererLightingMode::Legacy;
+    }
+
     return IsRasterPrimaryReSTIRMode(configuration.lightingMode) &&
         configuration.denoiser != PathTraceDenoiserMode::Off &&
         (activeMode != configuration.lightingMode || denoiserPreparing);
