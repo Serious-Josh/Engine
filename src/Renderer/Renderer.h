@@ -28,6 +28,7 @@
 #include "MaterialAdmission.h"
 #include "ProjectTextureLoader.h"
 #include "CommandContext.h"
+#include "CopyUploadRing.h"
 #include "ReferenceRayCounts.h"
 #include "SceneLightBuffer.h"
 #include "MeshLights.h"
@@ -1091,6 +1092,31 @@ class Renderer
     };
     bool CanQueueGeometryUploads(size_t bytes) const noexcept;
     std::uint64_t QueueGeometryUploads(DeferredBufferUploadBatch&& batch);
+
+    // Memory expansion phase C: streamed uploads (texture streaming, the geometry copies above) run on the copy queue
+    // (CommandContext::BeginCopyUploads) when one exists. Each frame records new copies up to the byte budget (at least one
+    // upload, so a large texture is never starved); geometry and textures share it. Debug: ENGINE_COPY_UPLOAD_MIB sets the
+    // starting budget, ENGINE_COPY_QUEUE_UPLOADS=0 keeps the frame-queue path.
+    void SetUploadByteBudget(std::uint64_t bytesPerFrame) noexcept
+    {
+        m_uploadBytesPerFrame = bytesPerFrame;
+    }
+    struct UploadQueueStatistics
+    {
+        bool copyQueue = false;
+        std::uint64_t budgetBytesPerFrame = 0;
+        // Bytes the last submitted frame recorded (textures and geometry).
+        std::uint64_t lastFrameBytes = 0;
+        // Submitted to the copy queue and not yet complete, and copied but not yet finished on a frame list.
+        std::uint64_t backlogBytes = 0;
+        std::size_t backlogUploads = 0;
+        std::size_t awaitingFinish = 0;
+        std::uint64_t ringUsedBytes = 0;
+        std::uint64_t ringCapacityBytes = 0;
+        std::uint64_t copySubmissions = 0;
+        std::uint64_t totalBytes = 0;
+    };
+    UploadQueueStatistics GetUploadQueueStatistics() const;
     GeometryUploadState TakeGeometryUploadState(std::uint64_t ticket);
     void CancelGeometryUpload(std::uint64_t ticket) noexcept;
 
@@ -1304,6 +1330,33 @@ class Renderer
     }
 
     bool HasPublishedMaterial(const Material& material) const noexcept;
+    // Memory expansion phase C: material table slots are reused. A material the scene catalog evicts (warm cache) gives
+    // its slot back: the slot gets a neutral record at once and joins the free list only after every frame recorded
+    // before the retirement has completed on the GPU (the frame queue's fence, as texture ranges and descriptors), so no
+    // frame still in flight reads the next occupant's record through an index it had for the old material. Each reuse
+    // raises the slot's generation (Material::gpuGeneration). `dependencies`: the texture leases of every material that
+    // stays (the retired one's textures are released once each frame slot that uploaded them has completed). At most
+    // MaterialAdmissionLimit live slots; the table never grows past it. Engine thread, outside recording.
+    bool RetireMaterialSlot(const Material& material, std::vector<Texture::Dependency> dependencies,
+        std::string* errorMessage = nullptr);
+    struct MaterialSlotStatistics
+    {
+        std::size_t tableSize = 0;
+        std::size_t live = 0;
+        std::size_t free = 0;
+        std::size_t pending = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t reused = 0;
+    };
+    MaterialSlotStatistics GetMaterialSlotStatistics() const noexcept;
+    // Memory expansion phase C (warm cache eviction): whether renderer state that outlives a frame still names the mesh
+    // (any of its levels) or the material (or its textures): ray tracing membership and registry, wind poses, displaced
+    // ray tracing meshes and height pyramids. While true the scene catalog keeps the asset (and, for a registry entry,
+    // asks for a compaction at the next residency candidate).
+    bool IsMeshInUse(const Mesh& mesh);
+    bool IsMaterialInUse(const Material& material) const;
+    // The scene catalog freed this mesh: its opacity micromap entries retire.
+    void NoteMeshEvicted(const Mesh& mesh);
     // Engine thread, pre-Render. Repeated calls advance one bounded admission.
     MaterialAdmissionResult AdvanceMaterialAdmission(ProjectMaterialPreparationService& preparation,
         std::shared_ptr<const ProjectMaterialPreparationService::Candidate> candidate,
@@ -2137,7 +2190,31 @@ private:
         std::uint64_t lifetime = 0;
         bool recordedUncommitted = false;
         bool uncertain = false;
+        // Memory expansion phase C: recorded on the copy list (the frame list holds only the activations).
+        bool copyQueue = false;
     };
+    // Memory expansion phase C: a geometry batch whose copies were submitted to the copy queue. Once the copy fence completes,
+    // a frame list transitions the destinations from COMMON (the copy queue's decay) to their final states; that frame's
+    // submission makes the ticket Submitted.
+    struct CopiedGeometryUpload
+    {
+        std::uint64_t ticket = 0;
+        std::uint64_t copyFence = 0;
+        std::size_t bytes = 0;
+        std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> destinations;
+        bool finishRecorded = false;
+    };
+    std::deque<CopiedGeometryUpload> m_copiedGeometryUploads;
+    CopyUploadRing m_copyUploadRing;
+    std::uint64_t m_uploadBytesPerFrame = 32ull << 20;
+    std::uint64_t m_uploadBytesThisFrame = 0;
+    std::uint64_t m_lastFrameUploadBytes = 0;
+    std::uint64_t m_totalUploadBytes = 0;
+    void InitializeCopyUploads();
+    bool CopyUploadsEnabled() const noexcept
+    {
+        return m_commandContext.HasCopyQueue() && m_copyUploadRing.IsInitialized();
+    }
     struct GeometryStagingRetirement
     {
         std::uint64_t fence = 0;
@@ -2146,6 +2223,8 @@ private:
     };
     std::deque<QueuedGeometryUpload> m_geometryUploads;
     std::vector<GeometryStagingRetirement> m_geometryStagingRetirements;
+    // Phase C: staging of copy-queue batches, retired behind the copy fence.
+    std::vector<GeometryStagingRetirement> m_geometryCopyStagingRetirements;
     std::unordered_map<std::uint64_t, GeometryUploadState> m_geometryUploadStates;
     std::uint64_t m_geometryUploadTicket = 0;
     void RecordGeometryUploads(ID3D12GraphicsCommandList* commandList);
@@ -4049,6 +4128,21 @@ private:
     friend struct MaterialAdmissionState;
 
     std::vector<const Material*> m_publishedMaterialIdentities;
+    // Memory expansion phase C: per-slot generations, slots free for reuse, and retired slots waiting for the frame queue.
+    struct PendingMaterialSlot
+    {
+        unsigned int index = 0;
+        bool stamped = false;
+        std::uint64_t submissionLifetime = 0;
+        std::uint64_t reusableAfterFence = 0;
+    };
+    std::vector<std::uint32_t> m_materialSlotGenerations;
+    std::vector<unsigned int> m_freeMaterialSlots;
+    std::vector<PendingMaterialSlot> m_pendingMaterialSlots;
+    std::uint64_t m_materialSlotsRetired = 0;
+    std::uint64_t m_materialSlotsReused = 0;
+    void CollectMaterialSlots();
+    void ResetMaterialSlots(std::size_t count);
     MaterialTablePublication<CommandContext::FrameCount> m_materialPublication;
     // Masked materials (UpdateMaskedMaterials): the masked entries of the desired material table, the publication revision
     // they were read at, and a revision that changes only when the masked set does (0 while nothing is masked).

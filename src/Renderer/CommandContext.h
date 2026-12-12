@@ -124,6 +124,38 @@ class CommandContext
     }
     std::uint64_t GetSplitSubmissionCount() const noexcept { return m_splitSubmissions; }
 
+    // Memory expansion phase C: a COPY queue for streamed uploads (texture streaming and geometry copies). A frame recording
+    // records its copies on the copy list (BeginCopyUploads, opened on first use); Execute submits it after the frame's direct
+    // list, with the copy queue waiting for that frame's fence (the direct list holds the placed resources' activation
+    // barriers). The frame queue never waits for the copy queue in a frame: callers poll GetCopyCompletedFenceValue and finish
+    // (state transitions, publication) on a later frame list. WaitForGPU covers the copy queue too. A recording that is aborted,
+    // discarded or fails to execute submits none of its copies. Debug: ENGINE_COPY_QUEUE_UPLOADS=0 keeps every upload on the
+    // frame queue. Render thread only.
+    bool HasCopyQueue() const noexcept
+    {
+        return m_copyQueue != nullptr;
+    }
+    // The copy list for this frame recording; nullptr without a copy queue, outside a recording, or while every copy allocator
+    // still holds unfinished copies (the caller records on the frame list or defers).
+    ID3D12GraphicsCommandList* BeginCopyUploads();
+    bool IsCopyUploadOpen() const noexcept
+    {
+        return m_copyOpen;
+    }
+    std::uint64_t GetCopyCompletedFenceValue() const;
+    // The copy fence value of the last Execute's copy submission: 0 when that frame submitted no copies or its signal failed
+    // (completion unknown: the copies may run).
+    std::uint64_t GetLastCopySubmissionFenceValue() const noexcept
+    {
+        return m_lastCopySubmission;
+    }
+    // The highest copy fence value submitted (diagnostics: backlog).
+    std::uint64_t GetCopySubmittedFenceValue() const noexcept
+    {
+        return m_copyFenceValue;
+    }
+    std::uint64_t GetCopySubmissionCount() const noexcept { return m_copySubmissions; }
+
     ID3D12GraphicsCommandList* GetCommandList() const;
     ID3D12CommandQueue* GetCommandQueue() const;
     ID3D12GraphicsCommandList4* GetRayTracingCommandList() const;
@@ -259,6 +291,25 @@ class CommandContext
     void ShutdownAsyncCompute();
     // Closes the open compute list without submitting it (abort, discard).
     void AbandonAsyncCompute();
+
+    // Memory expansion phase C: the copy queue (BeginCopyUploads).
+    static constexpr unsigned int CopyAllocatorCount = 3;
+    void InitializeCopyQueue(ID3D12Device* device);
+    void ShutdownCopyQueue();
+    // Closes the open copy list without submitting it (its allocator holds nothing that ran: it is free again).
+    void AbandonCopyUploads();
+    // After the frame list's fence signal `frameFence`: closes and submits the open copy list behind it.
+    void SubmitCopyUploads(std::uint64_t frameFence);
+    ID3D12CommandQueue* m_copyQueue = nullptr;
+    ID3D12CommandAllocator* m_copyAllocators[CopyAllocatorCount]{};
+    std::uint64_t m_copyAllocatorFences[CopyAllocatorCount]{};
+    unsigned int m_copyAllocator = 0;
+    ID3D12GraphicsCommandList* m_copyList = nullptr;
+    ID3D12Fence* m_copyFence = nullptr;
+    std::uint64_t m_copyFenceValue = 0;
+    std::uint64_t m_lastCopySubmission = 0;
+    std::uint64_t m_copySubmissions = 0;
+    bool m_copyOpen = false;
     ID3D12CommandQueue* m_computeQueue = nullptr;
     ID3D12CommandAllocator* m_computeAllocators[FrameCount]{};
     ID3D12GraphicsCommandList* m_computeList = nullptr;

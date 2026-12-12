@@ -32,6 +32,7 @@ namespace
 
     thread_local std::uint32_t t_activatedPlacementScopes = 0;
     thread_local std::uint32_t t_activatedBufferScopes = 0;
+    thread_local std::uint32_t t_streamedTextureScopes = 0;
     // PlaceRenderThreadTargets: set once on the renderer's thread.
     thread_local bool t_renderThreadTargets = false;
     thread_local std::uint32_t t_committedTargetScopes = 0;
@@ -50,6 +51,12 @@ namespace
         const char* value = std::getenv(name);
         return !(value && value[0] == '0');
 #endif
+    }
+
+    bool SmallStreamedTexturesEnabled()
+    {
+        static const bool enabled = DebugSwitchEnabled("ENGINE_TEXTURE_HEAP_SMALL");
+        return enabled;
     }
 
     bool RenderThreadTargetsEnabled()
@@ -348,7 +355,8 @@ namespace
     // Allocator P6: each heap kind's reservation and free memory, and the heaps created while released memory was pending.
     std::string DescribeKinds(const TextureMemoryAllocator::Statistics& statistics)
     {
-        constexpr std::array<const char*, HeapKindCount> names{"textures", "renderable", "buffers", "unified", "small buffers"};
+        constexpr std::array<const char*, HeapKindCount> names{"textures", "renderable", "buffers", "unified", "small buffers",
+            "small textures"};
         std::string text = "; heap kinds:";
 
         for(std::size_t index = 0; index < HeapKindCount; ++index)
@@ -559,6 +567,8 @@ namespace
                 return D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
             case HeapKind::Unified:
                 return D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+            case HeapKind::SmallTextures:
+                return D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
             default:
                 return D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
         }
@@ -574,6 +584,8 @@ namespace
                 return TextureMemoryAllocator::UnifiedHeapBytes;
             case HeapKind::SmallBuffers:
                 return TextureMemoryAllocator::SmallBufferHeapBytes;
+            case HeapKind::SmallTextures:
+                return TextureMemoryAllocator::SmallTextureHeapBytes;
             default:
                 return TextureMemoryAllocator::HeapBytes;
         }
@@ -623,10 +635,12 @@ namespace
     // (a dedicated one above the kind's heap size), with a sentinel that returns the range when the resource is destroyed.
     HRESULT PlaceResource(ID3D12Device* device, const D3D12_RESOURCE_DESC& description, D3D12_RESOURCE_STATES initialState,
         const D3D12_CLEAR_VALUE* optimizedClearValue, std::uint64_t allocationBytes, TextureMemoryAllocator::Category category,
-        TextureMemoryAllocator::BudgetClass budgetClass, ID3D12Resource** resource, bool smallBuffer = false)
+        TextureMemoryAllocator::BudgetClass budgetClass, ID3D12Resource** resource, bool smallBuffer = false,
+        bool smallTexture = false)
     {
         using TextureMemoryAllocator::Category;
-        const std::uint64_t size = AlignUp(allocationBytes, smallBuffer ? D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT : PageBytes);
+        const std::uint64_t size = AlignUp(allocationBytes, smallBuffer ? D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT :
+            smallTexture ? D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT : PageBytes);
         const bool discarded = description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             (description.Flags & DiscardedFlags) != 0;
         const std::shared_ptr<AllocatorState> stateOwner = GetState();
@@ -657,7 +671,8 @@ namespace
 
             state.idle = false;
             DecideHeapKinds(state, device);
-            const HeapKind kind = smallBuffer ? HeapKind::SmallBuffers : KindFor(category, state.unifiedHeaps);
+            const HeapKind kind = smallBuffer ? HeapKind::SmallBuffers : smallTexture ? HeapKind::SmallTextures :
+                KindFor(category, state.unifiedHeaps);
             std::uint64_t chosenRangeSize = 0;
             // Memory cleanup (2026-12-03): dedicated heaps serve only resources larger than the kind's heap size, and
             // regular heaps only the others. Oversized resources are extent-dependent (RTXDI GI reservoirs 278 MiB and
@@ -1085,6 +1100,16 @@ void TextureMemoryAllocator::EndFrameRecording()
     state.frameList = nullptr;
 }
 
+TextureMemoryAllocator::StreamedTexturePlacementScope::StreamedTexturePlacementScope()
+{
+    ++t_streamedTextureScopes;
+}
+
+TextureMemoryAllocator::StreamedTexturePlacementScope::~StreamedTexturePlacementScope()
+{
+    --t_streamedTextureScopes;
+}
+
 TextureMemoryAllocator::ActivatedPlacementScope::ActivatedPlacementScope()
 {
     ++t_activatedPlacementScopes;
@@ -1130,11 +1155,33 @@ HRESULT TextureMemoryAllocator::CreateTexture(ID3D12Device* device, const D3D12_
         return E_NOTIMPL;
     }
 
-    const D3D12_RESOURCE_ALLOCATION_INFO information = device->GetResourceAllocationInfo(0, 1, &description);
+    D3D12_RESOURCE_DESC placedDescription = description;
+    D3D12_RESOURCE_ALLOCATION_INFO information = device->GetResourceAllocationInfo(0, 1, &placedDescription);
+    // Phase C: the scene catalog's sampled textures are placed whatever their size.
+    const bool streamedSampled = !target && !renderable && t_streamedTextureScopes > 0 && SmallStreamedTexturesEnabled();
+    bool smallTexture = false;
+
+    // A small resource (64 KiB or less at 4 KiB alignment) is placed in 4 KiB steps.
+    if(streamedSampled && information.SizeInBytes != UINT64_MAX && information.SizeInBytes <= PageBytes &&
+        description.Alignment == 0)
+    {
+        D3D12_RESOURCE_DESC smallDescription = description;
+        smallDescription.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+        const D3D12_RESOURCE_ALLOCATION_INFO smallInformation = device->GetResourceAllocationInfo(0, 1, &smallDescription);
+
+        if(smallInformation.SizeInBytes != UINT64_MAX &&
+            smallInformation.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+        {
+            placedDescription = smallDescription;
+            information = smallInformation;
+            smallTexture = true;
+        }
+    }
+
     // Owners that activate their textures, and the render thread's targets, place small textures too, so none of their
     // memory is freed to the OS.
     const bool sizeAccepted = information.SizeInBytes != UINT64_MAX &&
-        (information.SizeInBytes >= MinimumPooledBytes || activated || renderThreadTarget) &&
+        (information.SizeInBytes >= MinimumPooledBytes || activated || renderThreadTarget || streamedSampled) &&
         information.Alignment <= PageBytes;
 
     if(!sizeAccepted)
@@ -1146,8 +1193,8 @@ HRESULT TextureMemoryAllocator::CreateTexture(ID3D12Device* device, const D3D12_
         target ? Category::UnorderedTextures : Category::SampledTextures;
     const BudgetClass budgetClass = t_budgetClassOverride >= 0 ? static_cast<BudgetClass>(t_budgetClassOverride) :
         target ? BudgetClass::RenderTargets : BudgetClass::Textures;
-    const HRESULT result = PlaceResource(device, description, initialState, optimizedClearValue, information.SizeInBytes,
-        category, budgetClass, resource);
+    const HRESULT result = PlaceResource(device, placedDescription, initialState, optimizedClearValue, information.SizeInBytes,
+        category, budgetClass, resource, false, smallTexture);
 
     if(FAILED(result) || !renderThreadTarget)
     {

@@ -41,7 +41,9 @@ namespace MemoryBudget
         Geometry,
         // BLAS and TLAS results and their scratch memory.
         AccelerationStructures,
-        // Kept-but-unused data that can be dropped first under pressure. Empty until a later phase adds one.
+        // Kept-but-unused data that can be dropped first under pressure: the scene catalogs' warm caches (meshes and
+        // materials no loaded level references, memory expansion phase C). Its bytes are also counted in Textures and
+        // Geometry; its budget is the cap the warm caches keep to (none under pressure).
         WarmCache,
         // CPU-visible memory: the non-local segment's usage (upload rings, readbacks, staging).
         UploadStaging,
@@ -67,9 +69,10 @@ namespace MemoryBudget
 
     inline constexpr std::chrono::milliseconds SampleInterval{250};
 
-    // Each category's share of the local budget (UploadStaging uses the non-local budget instead; WarmCache gets what a later
-    // phase assigns it). The shares leave room for the untracked remainder: NGX, the swap chain and driver allocations.
-    inline constexpr std::array<double, CategoryCount> CategoryShares{0.35, 0.20, 0.15, 0.15, 0.0, 0.0, 0.15};
+    // Each category's share of the local budget (UploadStaging uses the non-local budget instead; WarmCache's share is a cap
+    // within Textures and Geometry, not an addition). The shares leave room for the untracked remainder: NGX, the swap chain
+    // and driver allocations.
+    inline constexpr std::array<double, CategoryCount> CategoryShares{0.35, 0.20, 0.15, 0.15, 0.10, 0.0, 0.15};
 
     struct CategoryUsage
     {
@@ -116,6 +119,43 @@ namespace MemoryBudget
     Snapshot GetSnapshot();
     // The category's budget minus its use at the last sample (0 when over budget); UINT64_MAX without a budget.
     std::uint64_t GetCategoryHeadroomBytes(Category category);
+
+    // Any thread: the bytes the warm caches hold now (reported as the WarmCache category's use at the next sample).
+    void SetWarmCacheBytes(std::uint64_t bytes);
+
+    // Memory expansion phase C: activity the Memory Profiler's Budget section shows beside the categories, published by
+    // their owners once per frame (any thread; read with a copy).
+    struct WarmCacheActivity
+    {
+        bool active = false;
+        std::size_t levels = 0;
+        std::size_t meshes = 0;
+        std::size_t materials = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t limitBytes = 0;
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t evictedBytes = 0;
+        std::size_t blocked = 0;
+    };
+    struct UploadActivity
+    {
+        bool copyQueue = false;
+        std::uint64_t budgetBytesPerFrame = 0;
+        std::uint64_t lastFrameBytes = 0;
+        std::uint64_t backlogBytes = 0;
+        std::size_t backlogUploads = 0;
+        std::size_t awaitingFinish = 0;
+        std::uint64_t ringUsedBytes = 0;
+        std::uint64_t ringCapacityBytes = 0;
+        std::uint64_t copySubmissions = 0;
+        std::uint64_t totalBytes = 0;
+    };
+    void SetWarmCacheActivity(const WarmCacheActivity& activity);
+    WarmCacheActivity GetWarmCacheActivity();
+    void SetUploadActivity(const UploadActivity& activity);
+    UploadActivity GetUploadActivity();
 
     // Testing only: a headroom fraction used instead of the measured one (negative: measure). A change is applied at the next
     // Update, which samples at once.

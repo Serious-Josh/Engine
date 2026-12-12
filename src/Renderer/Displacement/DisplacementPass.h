@@ -230,6 +230,11 @@ class DisplacementPass
 
     static constexpr std::uint32_t MaximumRaySubmeshes = 16u;
 
+    // Memory expansion phase C (warm cache eviction): whether a ray tracing mesh or a height pyramid still names `mesh` or
+    // `texture` (their entries age out once unused); the scene catalog frees neither while one does.
+    bool ReferencesMesh(const Mesh* mesh) const;
+    bool ReferencesTexture(const Texture* texture) const;
+
     // The finished mesh for a request, or nullptr while it is built (the request starts or continues the build).
     const Mesh* RequestRayTracingMesh(const RayMeshRequest& request, std::uint64_t frameSerial);
     // Once a frame, before the frame's BLAS builds: a step of the builds (at most one selection and one emission).

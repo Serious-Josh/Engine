@@ -49,6 +49,11 @@ namespace
         MemoryBudget::Snapshot snapshot;
         std::atomic<MemoryBudget::Pressure> pressure{MemoryBudget::Pressure::None};
         std::atomic<bool> budgetAvailable{false};
+        std::atomic<std::uint64_t> warmCacheBytes{0};
+        // Phase C activity (own lock: published from the frame loop, read by the Editor UI).
+        std::mutex activityMutex;
+        MemoryBudget::WarmCacheActivity warmCacheActivity;
+        MemoryBudget::UploadActivity uploadActivity;
     };
 
     BudgetState& State()
@@ -142,7 +147,7 @@ namespace
         categories[static_cast<std::size_t>(Category::Geometry)].usedBytes = live(BudgetClass::Geometry);
         categories[static_cast<std::size_t>(Category::AccelerationStructures)].usedBytes =
             live(BudgetClass::AccelerationStructures);
-        categories[static_cast<std::size_t>(Category::WarmCache)].usedBytes = 0;
+        categories[static_cast<std::size_t>(Category::WarmCache)].usedBytes = state.warmCacheBytes.load();
         categories[static_cast<std::size_t>(Category::UploadStaging)].usedBytes = snapshot.nonLocalUsageBytes;
         categories[static_cast<std::size_t>(Category::Untracked)].usedBytes =
             snapshot.localUsageBytes > pool.reservedBytes ? snapshot.localUsageBytes - pool.reservedBytes : 0;
@@ -337,6 +342,39 @@ void MemoryBudget::SetHeadroomOverrideForTesting(double headroom)
     BudgetState& state = State();
     const std::lock_guard lock(state.mutex);
     state.headroomOverride = headroom < 0.0 ? -1.0 : headroom;
+}
+
+void MemoryBudget::SetWarmCacheBytes(std::uint64_t bytes)
+{
+    State().warmCacheBytes.store(bytes);
+}
+
+void MemoryBudget::SetWarmCacheActivity(const WarmCacheActivity& activity)
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    state.warmCacheActivity = activity;
+}
+
+MemoryBudget::WarmCacheActivity MemoryBudget::GetWarmCacheActivity()
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    return state.warmCacheActivity;
+}
+
+void MemoryBudget::SetUploadActivity(const UploadActivity& activity)
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    state.uploadActivity = activity;
+}
+
+MemoryBudget::UploadActivity MemoryBudget::GetUploadActivity()
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    return state.uploadActivity;
 }
 
 void MemoryBudget::SetBudgetOverrideForTesting(std::uint64_t bytes)

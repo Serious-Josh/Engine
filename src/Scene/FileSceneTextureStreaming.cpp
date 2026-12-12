@@ -2,6 +2,7 @@
 #include "Scene/Scene.h"
 #include "Scene/SceneSwitchTiming.h"
 #include "Renderer/Renderer.h"
+#include "Renderer/MemoryBudget.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/CookedSurface.h"
 
@@ -39,8 +40,31 @@ void FileSceneAssetCatalog::BeginTextureStreaming()
     m_streamingReported = false;
 }
 
+size_t FileSceneAssetCatalog::StreamingTextureCapacity() const
+{
+    if(!MemoryBudget::IsBudgetAvailable())
+    {
+        return kStreamingTextureCapacity;
+    }
+
+    const MemoryBudget::Snapshot snapshot = MemoryBudget::GetSnapshot();
+    const std::uint64_t budget =
+        snapshot.categories[static_cast<std::size_t>(MemoryBudget::Category::Textures)].budgetBytes;
+    const size_t byBudget = static_cast<size_t>(budget / kStreamingTextureBytesEstimate);
+    size_t capacity = std::clamp(byBudget, kStreamingTextureCapacity, kStreamingTextureCapacityMaximum);
+
+    if(snapshot.pressure != MemoryBudget::Pressure::None)
+    {
+        capacity = (std::max)(kStreamingTextureCapacity, (std::min)(capacity, m_streamingTextures.size()));
+    }
+
+    return capacity;
+}
+
 void FileSceneAssetCatalog::QueueMaterialTextures(const MaterialCacheKey& key, const MaterialAssetData& data)
 {
+    const size_t capacity = StreamingTextureCapacity();
+
     const auto references = TextureReferences(data);
 
     // Layered prep (F5): whether the definition names a height texture, before it is resident.
@@ -67,7 +91,7 @@ void FileSceneAssetCatalog::QueueMaterialTextures(const MaterialCacheKey& key, c
 
         if(found == m_streamingTextures.end())
         {
-            if(m_streamingTextures.size() >= kStreamingTextureCapacity)
+            if(m_streamingTextures.size() >= capacity)
             {
                 ++m_streamingStatistics.failed;
 

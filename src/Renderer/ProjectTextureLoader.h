@@ -9,6 +9,7 @@
 
 class ResourceUploader;
 class DescriptorHeap;
+class CopyUploadRing;
 
 enum class ProjectTextureInterpretation
 {
@@ -113,9 +114,31 @@ public:
     ~PreparedTextureUpload();
     PreparedTextureUpload(const PreparedTextureUpload&) = delete;
     PreparedTextureUpload& operator=(const PreparedTextureUpload&) = delete;
+    // Memory expansion phase C: with `copyCommands` and `ring`, the copies go on the copy queue's list from ring staging (the
+    // texture's activation stays on `commands`, the frame list). The upload then reports Submitted until the copies complete
+    // (PollCopy) and a later frame list has transitioned the texture to its shader-resource state (RecordCopyFinish): Ready
+    // follows that frame's fence as for a frame-queue upload.
     RecordResult Record(ID3D12Device* device, DescriptorHeap& heap, ID3D12GraphicsCommandList* commands,
-        std::uint64_t generation, unsigned int slot, size_t availableStaging, std::string& error);
-    void ConfirmSubmission(std::uint64_t generation, std::uint64_t fence);
+        std::uint64_t generation, unsigned int slot, size_t availableStaging, std::string& error,
+        ID3D12GraphicsCommandList* copyCommands = nullptr, CopyUploadRing* ring = nullptr);
+    // copyFence: the frame's copy submission (CommandContext::GetLastCopySubmissionFenceValue), for copy-queue recordings.
+    void ConfirmSubmission(std::uint64_t generation, std::uint64_t fence, std::uint64_t copyFence = 0);
+    void PollCopy(std::uint64_t completedCopyFence);
+    // The copies completed: the texture waits for its transition on a frame list.
+    bool NeedsCopyFinish() const noexcept
+    {
+        return m_copyPhase == CopyPhase::Copied && m_state == State::Submitted;
+    }
+    void RecordCopyFinish(ID3D12GraphicsCommandList* commands, std::uint64_t generation);
+    // Bytes copied by the copy queue and not yet known complete (diagnostics: copy backlog).
+    size_t CopyBacklogBytes() const noexcept
+    {
+        return m_copyPhase == CopyPhase::Copying ? m_uploadBytes : 0;
+    }
+    size_t UploadBytes() const noexcept
+    {
+        return m_uploadBytes;
+    }
     void Discard(std::uint64_t generation);
     void MarkUncertain(std::uint64_t generation) noexcept;
     void Poll(std::uint64_t completedFence);
@@ -157,6 +180,13 @@ private:
 
     unsigned int m_slot = UINT_MAX;
     std::uint64_t m_fence = 0;
+
+    // Memory expansion phase C: a copy-queue upload's progress. Copying: recorded (Recorded) or submitted (Submitted) on the
+    // copy queue; Copied: complete, waiting for (or recording, Recorded) its frame-list transition.
+    enum class CopyPhase { None, Copying, Copied };
+    CopyPhase m_copyPhase = CopyPhase::None;
+    std::uint64_t m_copyFence = 0;
+    size_t m_uploadBytes = 0;
 };
 
 bool ValidatePreparedProjectTexture(const PreparedProjectTexture& prepared);

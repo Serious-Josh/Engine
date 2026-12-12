@@ -72,8 +72,13 @@ namespace TextureMemoryAllocator
     inline constexpr std::uint64_t SmallBufferHeapBytes = 32ull * 1024ull * 1024ull;
     inline constexpr std::uint64_t SmallBufferLimitBytes = 4ull * 1024ull * 1024ull;
     // 1 MiB: a 2048² BC texture is 2.7 MiB and a scene has many, so they are pooled too; below it, one committed resource
-    // per texture costs little and the frees are small.
+    // per texture costs little and the frees are small. Inside a StreamedTexturePlacementScope (memory expansion phase C:
+    // the scene catalog's textures, which streaming frees continuously and in bulk) every sampled texture is placed.
     inline constexpr std::uint64_t MinimumPooledBytes = 1024ull * 1024ull;
+    // Small textures (D3D12 "small resources": at most 64 KiB with 4 KiB placement alignment) take heaps of their own in
+    // 4 KiB steps instead of whole 64 KiB pages. Tight alignment tier 1 covers buffers only, so for textures the small
+    // resource alignment is the tightest the device offers.
+    inline constexpr std::uint64_t SmallTextureHeapBytes = 8ull * 1024ull * 1024ull;
 
     enum class Category : std::uint8_t
     {
@@ -147,6 +152,8 @@ namespace TextureMemoryAllocator
         Unified,
         // Beside either, where the device supports tight alignment.
         SmallBuffers,
+        // Beside either: 4 KiB-aligned small sampled textures (StreamedTexturePlacementScope).
+        SmallTextures,
         Count
     };
 
@@ -251,6 +258,20 @@ namespace TextureMemoryAllocator
         ~ActivatedPlacementScope();
         ActivatedPlacementScope(const ActivatedPlacementScope&) = delete;
         ActivatedPlacementScope& operator=(const ActivatedPlacementScope&) = delete;
+    };
+
+    // Memory expansion phase C: while one is alive on the creating thread, sampled textures (no render-target, depth or
+    // unordered-access flags) are placed whatever their size: the scene catalog's material and project textures, which
+    // level streaming and the warm cache free during the session. Their Texture wrapper (or the uploader) records the
+    // activation before the first use, as for large sampled textures. Resources created once per session stay committed
+    // outside a scope. Debug: ENGINE_TEXTURE_HEAP_SMALL=0 keeps small textures committed (A/B).
+    class StreamedTexturePlacementScope
+    {
+    public:
+        StreamedTexturePlacementScope();
+        ~StreamedTexturePlacementScope();
+        StreamedTexturePlacementScope(const StreamedTexturePlacementScope&) = delete;
+        StreamedTexturePlacementScope& operator=(const StreamedTexturePlacementScope&) = delete;
     };
 
     // A placed texture for the description, or a failed HRESULT when the allocator does not take it: MSAA, not a 2D

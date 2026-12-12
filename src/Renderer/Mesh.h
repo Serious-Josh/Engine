@@ -223,6 +223,8 @@ class Mesh
     float GetLevelError(std::size_t index) const { return m_levels[index].error; }
     // Unique among all levels ever made (a Mesh address may be reused); 0 for a mesh that is no level.
     std::uint64_t GetLevelID() const noexcept { return m_levelID; }
+    // Memory expansion phase C (warm cache accounting): the bytes of this mesh's buffers and its coarser levels'.
+    std::uint64_t GetGPUBytes() const;
 
     // A level's material slot per triangle, read by ray hits. Only a level that uses other slots than 0 has one (UINT_MAX).
     bool InitializeTriangleSlots(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,

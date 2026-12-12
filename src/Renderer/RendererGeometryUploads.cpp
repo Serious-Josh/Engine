@@ -1,6 +1,7 @@
 #include "Renderer.h"
 #include "MeshArena.h"
 #include "TextureMemoryAllocator.h"
+#include "MemoryBudget.h"
 #include "Debug/StreamingTelemetry.h"
 
 #include <algorithm>
@@ -14,6 +15,8 @@ namespace
 {
 constexpr size_t MaximumQueuedGeometryBytes = 128ull << 20;
 constexpr size_t GeometryBytesPerFrame = 32ull << 20;
+// Phase C: a geometry batch under this many bytes is recorded on the frame list even with copy-queue uploads on.
+constexpr size_t CopyQueueMinimumBatchBytes = 256ull << 10;
 }
 
 bool Renderer::CanQueueGeometryUploads(size_t bytes) const noexcept
@@ -26,6 +29,11 @@ bool Renderer::CanQueueGeometryUploads(size_t bytes) const noexcept
     }
 
     for(const auto& retirement : m_geometryStagingRetirements)
+    {
+        queued += retirement.bytes;
+    }
+
+    for(const auto& retirement : m_geometryCopyStagingRetirements)
     {
         queued += retirement.bytes;
     }
@@ -75,7 +83,49 @@ void Renderer::CancelGeometryUpload(std::uint64_t ticket) noexcept
 
 void Renderer::RecordGeometryUploads(ID3D12GraphicsCommandList* commandList)
 {
-    if(m_geometryUploads.empty() || !commandList)
+    if(!commandList)
+    {
+        return;
+    }
+
+    // Memory expansion phase C: batches whose copies completed on the copy queue: their destinations decayed to COMMON there;
+    // this frame list takes them to their final states, and its submission publishes them.
+    if(!m_copiedGeometryUploads.empty())
+    {
+        const std::uint64_t copyCompleted = m_commandContext.GetCopyCompletedFenceValue();
+        std::vector<D3D12_RESOURCE_BARRIER> finish;
+
+        for(auto& batch : m_copiedGeometryUploads)
+        {
+            if(batch.finishRecorded || batch.copyFence > copyCompleted)
+            {
+                continue;
+            }
+
+            for(const auto& [destination, state] : batch.destinations)
+            {
+                if(state != D3D12_RESOURCE_STATE_COMMON)
+                {
+                    D3D12_RESOURCE_BARRIER barrier{};
+                    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    barrier.Transition.pResource = destination;
+                    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                    barrier.Transition.StateAfter = state;
+                    finish.push_back(barrier);
+                }
+            }
+
+            batch.finishRecorded = true;
+        }
+
+        if(!finish.empty())
+        {
+            commandList->ResourceBarrier(static_cast<UINT>(finish.size()), finish.data());
+        }
+    }
+
+    if(m_geometryUploads.empty())
     {
         return;
     }
@@ -83,6 +133,11 @@ void Renderer::RecordGeometryUploads(ID3D12GraphicsCommandList* commandList)
     const StreamingTelemetry::Scope recordTiming(StreamingTelemetry::Metric::GeometryUploadRecordNs);
     size_t recorded = 0;
     std::vector<const DeferredBufferUpload*> uploads;
+    std::vector<const DeferredBufferUpload*> copies;
+    // Copy queue: the frame's shared byte budget (textures recorded first), at least one batch when nothing else was.
+    const bool copyQueue = CopyUploadsEnabled();
+    ID3D12GraphicsCommandList* copyCommands = nullptr;
+    const std::uint64_t budget = copyQueue ? m_uploadBytesPerFrame : GeometryBytesPerFrame;
 
     for(auto& batch : m_geometryUploads)
     {
@@ -91,18 +146,58 @@ void Renderer::RecordGeometryUploads(ID3D12GraphicsCommandList* commandList)
             continue;
         }
 
-        if(recorded > 0 && recorded + batch.batch.bytes > GeometryBytesPerFrame)
+        const std::uint64_t frameBytes = copyQueue ? m_uploadBytesThisFrame + recorded : recorded;
+
+        if(frameBytes > 0 && frameBytes + batch.batch.bytes > budget)
         {
             break;
         }
 
+        // A shared mesh block (MeshArena) may have been read by this frame already: its copies stay on the frame list. A small
+        // batch does too: the copy queue would publish it a frame later (it finishes on the next frame list) for no GPU time
+        // saved (a scene's first meshes are small batches; NeonCity's first lit frame moved past a stall frame).
+        const bool arena = std::any_of(batch.batch.uploads.begin(), batch.batch.uploads.end(),
+            [](const DeferredBufferUpload& upload) { return upload.finalState == MeshArena::ReadState; });
+        const bool bulk = batch.batch.bytes >= CopyQueueMinimumBatchBytes;
+
+        if(copyQueue && !arena && bulk && !copyCommands)
+        {
+            copyCommands = m_commandContext.BeginCopyUploads();
+        }
+
+        batch.copyQueue = copyQueue && !arena && bulk && copyCommands != nullptr;
+
         for(const auto& upload : batch.batch.uploads)
         {
-            uploads.push_back(&upload);
+            (batch.copyQueue ? copies : uploads).push_back(&upload);
         }
 
         batch.recordedUncommitted = true;
         recorded += batch.batch.bytes;
+    }
+
+    m_uploadBytesThisFrame += recorded;
+
+    if(!copies.empty())
+    {
+        // Activations on the frame list (the copy queue waits for this frame); the copies on the copy list, where the fresh
+        // COMMON buffers are promoted to COPY_DEST.
+        std::unordered_set<ID3D12Resource*> activated;
+
+        for(const DeferredBufferUpload* upload : copies)
+        {
+            if(activated.insert(upload->destination).second)
+            {
+                TextureMemoryAllocator::RecordActivation(commandList, upload->destination, D3D12_RESOURCE_STATE_COMMON);
+            }
+        }
+
+        for(const DeferredBufferUpload* upload : copies)
+        {
+            copyCommands->CopyBufferRegion(upload->destination, upload->destinationOffset, upload->staging.Get(),
+                upload->stagingOffset, upload->size);
+            StreamingTelemetry::Add(StreamingTelemetry::Metric::CopyQueueUploadBytes, upload->size);
+        }
     }
 
     std::vector<D3D12_RESOURCE_BARRIER> toCopy;
@@ -165,6 +260,39 @@ void Renderer::RecordGeometryUploads(ID3D12GraphicsCommandList* commandList)
 void Renderer::CommitGeometryUploadSubmission(bool executed)
 {
     const std::uint64_t fence = m_commandContext.GetLastSubmissionFenceValue();
+    const std::uint64_t copyFence = executed ? m_commandContext.GetLastCopySubmissionFenceValue() : 0;
+
+    if(executed)
+    {
+        m_lastFrameUploadBytes = m_uploadBytesThisFrame;
+        m_totalUploadBytes += m_uploadBytesThisFrame;
+    }
+
+    // Phase C: the Memory Profiler's upload lines (the statistics as this frame leaves them).
+    {
+        const UploadQueueStatistics statistics = GetUploadQueueStatistics();
+        MemoryBudget::SetUploadActivity({statistics.copyQueue, statistics.budgetBytesPerFrame, statistics.lastFrameBytes,
+            statistics.backlogBytes, statistics.backlogUploads, statistics.awaitingFinish, statistics.ringUsedBytes,
+            statistics.ringCapacityBytes, statistics.copySubmissions, statistics.totalBytes});
+    }
+
+    // Phase C: copy-queue batches whose final transitions this frame recorded are published by its submission.
+    for(auto batch = m_copiedGeometryUploads.begin(); batch != m_copiedGeometryUploads.end();)
+    {
+        if(!batch->finishRecorded)
+        {
+            ++batch;
+            continue;
+        }
+
+        // A cancelled ticket stays forgotten.
+        if(const auto state = m_geometryUploadStates.find(batch->ticket); state != m_geometryUploadStates.end())
+        {
+            state->second = executed ? GeometryUploadState::Submitted : GeometryUploadState::Uncertain;
+        }
+
+        batch = m_copiedGeometryUploads.erase(batch);
+    }
 
     for(auto batch = m_geometryUploads.begin(); batch != m_geometryUploads.end();)
     {
@@ -174,13 +302,35 @@ void Renderer::CommitGeometryUploadSubmission(bool executed)
             continue;
         }
 
-        if(!executed)
+        if(!executed || (batch->copyQueue && copyFence == 0))
         {
             // The copies may or may not execute: never publish, and keep the staging until the next GPU drain.
             batch->uncertain = true;
             batch->recordedUncommitted = false;
             m_geometryUploadStates[batch->ticket] = GeometryUploadState::Uncertain;
             ++batch;
+            continue;
+        }
+
+        if(batch->copyQueue)
+        {
+            // The copies run on the copy queue: staging retires behind its fence, and the ticket stays Queued until a frame
+            // list has finished the destinations.
+            CopiedGeometryUpload copied{batch->ticket, copyFence, batch->batch.bytes};
+
+            for(auto& upload : batch->batch.uploads)
+            {
+                if(std::find_if(copied.destinations.begin(), copied.destinations.end(),
+                    [&](const auto& entry) { return entry.first == upload.destination; }) == copied.destinations.end())
+                {
+                    copied.destinations.emplace_back(upload.destination, upload.finalState);
+                }
+
+                m_geometryCopyStagingRetirements.push_back({copyFence, upload.size, std::move(upload.staging)});
+            }
+
+            m_copiedGeometryUploads.push_back(std::move(copied));
+            batch = m_geometryUploads.erase(batch);
             continue;
         }
 
@@ -198,6 +348,18 @@ void Renderer::CollectGeometryUploadRetirements()
 {
     const std::uint64_t completed = m_commandContext.GetCompletedFenceValue();
     std::erase_if(m_geometryStagingRetirements, [&](const auto& retirement) { return retirement.fence <= completed; });
+    const std::uint64_t copyCompleted = m_commandContext.GetCopyCompletedFenceValue();
+    std::erase_if(m_geometryCopyStagingRetirements,
+        [&](const auto& retirement) { return retirement.fence <= copyCompleted; });
+
+    // A finish recorded in a frame that never reached submission is recorded again by the next frame.
+    for(auto& batch : m_copiedGeometryUploads)
+    {
+        if(batch.finishRecorded && !m_activeRecordingGeneration)
+        {
+            batch.finishRecorded = false;
+        }
+    }
 
     // A frame that recorded copies but never reached submission (an early failure return) leaves them unsubmitted: the
     // command list is reset before reuse, so they are simply recorded again.
@@ -220,4 +382,13 @@ void Renderer::ReleaseGeometryUploads() noexcept
 
     m_geometryUploads.clear();
     m_geometryStagingRetirements.clear();
+
+    // The drain covered the copy queue (CommandContext::WaitForGPU).
+    for(const auto& batch : m_copiedGeometryUploads)
+    {
+        m_geometryUploadStates.erase(batch.ticket);
+    }
+
+    m_copiedGeometryUploads.clear();
+    m_geometryCopyStagingRetirements.clear();
 }

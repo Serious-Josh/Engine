@@ -1074,6 +1074,8 @@ bool FileSceneAssetCatalog::Initialize(
 
 void FileSceneAssetCatalog::Shutdown()
 {
+    ShutdownWarmCache();
+
     // S0.8B: copies not yet recorded must not outlive their destinations. Recorded ones were drained with the scene's
     // resources (Renderer::ReleaseSceneResources) before any catalog shutdown that follows activation.
     if(m_geometryRenderer)

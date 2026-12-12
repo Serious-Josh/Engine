@@ -1756,6 +1756,85 @@ void RayTracingSceneResources::RecordTableCopies(ID3D12GraphicsCommandList4* com
     }
 }
 
+bool RayTracingSceneResources::ReferencesMesh(const Mesh* mesh) const
+{
+    if(!mesh)
+    {
+        return false;
+    }
+
+    if(m_candidate || std::any_of(m_retiredMemberships.begin(), m_retiredMemberships.end(),
+        [](const auto& retired) { return retired != nullptr; }))
+    {
+        return true;
+    }
+
+    if(m_blasRegistry.meshToBottomLevel.contains(mesh))
+    {
+        return true;
+    }
+
+    if(std::any_of(m_compaction.batch.begin(), m_compaction.batch.end(),
+        [mesh](const BLASCompaction::Entry& entry) { return entry.mesh == mesh; }) ||
+        std::any_of(m_poseMicromapRequests.begin(), m_poseMicromapRequests.end(),
+        [mesh](const PoseMicromapRequest& request) { return request.pose == mesh; }))
+    {
+        return true;
+    }
+
+    if(!m_membership)
+    {
+        return false;
+    }
+
+    if(m_membership->slotGeometry.contains(mesh) || m_membership->triangleOffsets.contains(mesh))
+    {
+        return true;
+    }
+
+    for(std::size_t index = 0; index < m_membership->materialBindings.size(); ++index)
+    {
+        if(m_membership->materialBindings[index].mesh == mesh)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool RayTracingSceneResources::ReferencesMaterial(const Material* material) const
+{
+    if(!material)
+    {
+        return false;
+    }
+
+    if(m_candidate || std::any_of(m_retiredMemberships.begin(), m_retiredMemberships.end(),
+        [](const auto& retired) { return retired != nullptr; }))
+    {
+        return true;
+    }
+
+    if(!m_membership)
+    {
+        return false;
+    }
+
+    for(std::size_t index = 0; index < m_membership->materialBindings.size(); ++index)
+    {
+        const RenderSlotBinding& binding = m_membership->materialBindings[index];
+
+        if(binding.material == material || std::any_of(binding.slotMaterials.begin(), binding.slotMaterials.end(),
+            [material](const auto& entry) { return entry.second == material; }))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool RayTracingSceneResources::EvaluateRegistryCompaction(const Scene& scene)
 {
     if(m_compactRegistry || m_blasRegistry.bottomLevels.empty())

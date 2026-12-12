@@ -17,6 +17,8 @@ class Buffer
     // Memory expansion phase A census: buffer sizes (GetSize).
     friend class MemoryRegistryVerification;
 #endif
+    // Memory expansion phase C: Mesh::GetGPUBytes (the warm cache's mesh sizes).
+    friend class Mesh;
     public:
     Buffer() = default;
 

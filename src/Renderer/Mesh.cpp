@@ -922,6 +922,31 @@ bool Mesh::ReplaceGeometry(
     return true;
 }
 
+std::uint64_t Mesh::GetGPUBytes() const
+{
+    const Buffer* buffers[] = {&m_vertexBuffer, &m_indexBuffer, &m_silhouetteEdges, &m_threadWidening, &m_levelMorph,
+        &m_vertexColors, &m_triangleSlots, &m_clusters, &m_windStream, &m_windPrevious, &m_windClusterPositions,
+        &m_rayRecordIndices, &m_displacementRecords};
+    std::uint64_t bytes = 0;
+
+    for(const Buffer* buffer : buffers)
+    {
+        bytes += buffer->GetResource() ? buffer->GetSize() : 0;
+    }
+
+    for(const auto& scaled : m_scaledDisplacementRecords)
+    {
+        bytes += scaled && scaled->buffer.GetResource() ? scaled->buffer.GetSize() : 0;
+    }
+
+    for(const Level& level : m_levels)
+    {
+        bytes += level.mesh ? level.mesh->GetGPUBytes() : 0;
+    }
+
+    return bytes;
+}
+
 void Mesh::Shutdown()
 {
     m_vertexBuffer.Shutdown();

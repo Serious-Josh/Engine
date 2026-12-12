@@ -3,6 +3,8 @@
 #include <d3d12.h>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 class DescriptorHeap
@@ -14,6 +16,8 @@ class DescriptorHeap
         unsigned int capacity = 0;
         size_t allocated = 0;
         size_t available = 0;
+        // Released, waiting for the frames that could still read them (EnableDeferredFrees).
+        size_t pending = 0;
         size_t peakAllocated = 0;
         std::uint64_t failedAllocations = 0;
     };
@@ -35,8 +39,21 @@ class DescriptorHeap
     void Shutdown();
 
     unsigned int Allocate();
+    // With deferred frees enabled (EnableDeferredFrees), the index becomes allocatable again only after every frame that was
+    // recorded before the free has completed on the GPU (Collect); otherwise at once.
     void Free(unsigned int index);
     size_t GetAvailableCount() const noexcept { return m_freeIndices.size(); }
+
+    // Memory expansion phase C: frees of a shader-visible heap read bindlessly (descriptor indices in tables, constants and
+    // records of frames still in flight) wait for the frame queue, as TextureMemoryAllocator's ranges do. A streamed texture
+    // or mesh released while an earlier frame still reads its SRV can then never hand that index to a new resource whose
+    // descriptor the GPU would read instead. Debug: ENGINE_DESCRIPTOR_DEFERRED_FREE=0 frees at once (A/B).
+    void EnableDeferredFrees();
+    // Once per frame and after GPU drains, by the owner of the frame queue (as TextureMemoryAllocator::Collect): a pending
+    // index is stamped with the last submitted fence the first time Collect sees it and returns to the free list once that
+    // fence has completed or the submission lifetime changed.
+    void Collect(std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
+    size_t GetPendingCount() const;
     unsigned int GetCapacity() const noexcept { return m_capacity; }
 
     // True when `count` descriptors can be allocated now. Lets transactions check capacity
@@ -68,4 +85,17 @@ class DescriptorHeap
 
     // Exhaustion is logged once per episode; a Free ends the episode.
     bool m_exhaustionReported = false;
+
+    struct PendingFree
+    {
+        unsigned int index = 0;
+        bool stamped = false;
+        std::uint64_t submissionLifetime = 0;
+        std::uint64_t reusableAfterFence = 0;
+    };
+
+    bool m_deferredFrees = false;
+    // Frees may come from the thread that releases a texture lease; Collect runs on the renderer's thread.
+    std::unique_ptr<std::mutex> m_pendingMutex = std::make_unique<std::mutex>();
+    std::vector<PendingFree> m_pendingFrees;
 };

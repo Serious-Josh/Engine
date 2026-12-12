@@ -498,6 +498,9 @@ private:
     void AdvanceLevelReveals(FileBackedDemoScene& owner);
     // Debug: the aggregate equals the loaded levels' registry recount.
     void AuditLevelReferences(const FileBackedDemoScene& owner) const;
+    // Memory expansion phase C: keeps the active World catalog's per-level asset references in step with the loaded levels and
+    // advances its warm cache (FileSceneAssetCatalog::AdvanceWarmCache).
+    void AdvanceAssetWarmCache();
     int m_levelCommitWaitFrames = 0;
     // The commit's frame budget (ENGINE_LEVEL_COMMIT_BUDGET_MS, default 2 ms).
     std::uint64_t LevelCommitBudgetNs() const;

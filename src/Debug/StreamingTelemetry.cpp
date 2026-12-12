@@ -478,7 +478,8 @@ namespace StreamingTelemetry
             "SpawnResidencyBatches", "SpawnsDrawn", "SpawnToDrawnNs", "SpawnToDrawnFrames",
             "CandidatesChangedOnly", "CandidateJournalMisses", "CandidatesCopied", "MeshSourceFirstUseNs", "MeshSourceDigestReuses",
             "StagingRingRanges", "StagingFallbacks", "LevelCommitBatches", "LevelUnloadBatches", "RegistryCompactionRequests",
-            "RegistryCompactions", "PooledTableReuses", "PooledTableCreations", "AirResets",
+            "RegistryCompactions", "PooledTableReuses", "PooledTableCreations", "AirResets", "TextureUploadBytes",
+            "CopyQueueUploadBytes", "TextureUploadRecordNs",
         };
 
         return names[static_cast<std::size_t>(metric)];

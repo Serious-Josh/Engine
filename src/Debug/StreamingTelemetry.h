@@ -192,6 +192,12 @@ namespace StreamingTelemetry
         PooledTableCreations,
         // ECS phase 9 (9f): AIR field resets (a Play-time level load or unload must not add one).
         AirResets,
+        // Memory expansion phase C: streamed texture bytes recorded (either queue), and bytes recorded on the copy queue
+        // (textures and geometry).
+        TextureUploadBytes,
+        CopyQueueUploadBytes,
+        // CPU time recording streamed texture uploads (staging writes, copies, barriers), either queue.
+        TextureUploadRecordNs,
 
         Count
     };

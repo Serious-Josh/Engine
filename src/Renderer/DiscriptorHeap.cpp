@@ -2,6 +2,7 @@
 #include "Core/Log.h"
 
 #include <climits>
+#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -9,8 +10,11 @@ DescriptorHeap::DescriptorHeap(DescriptorHeap&& other) noexcept
     : m_heap(other.m_heap), m_type(other.m_type), m_descriptorSize(other.m_descriptorSize),
       m_capacity(other.m_capacity), m_shaderVisible(other.m_shaderVisible),
       m_freeIndices(std::move(other.m_freeIndices)), m_peakAllocated(other.m_peakAllocated),
-      m_failedAllocations(other.m_failedAllocations), m_exhaustionReported(other.m_exhaustionReported)
+      m_failedAllocations(other.m_failedAllocations), m_exhaustionReported(other.m_exhaustionReported),
+      m_deferredFrees(other.m_deferredFrees), m_pendingMutex(std::move(other.m_pendingMutex)),
+      m_pendingFrees(std::move(other.m_pendingFrees))
 {
+    other.m_pendingMutex = std::make_unique<std::mutex>();
     other.m_heap = nullptr;
     other.m_descriptorSize = 0;
     other.m_capacity = 0;
@@ -32,6 +36,9 @@ DescriptorHeap& DescriptorHeap::operator=(DescriptorHeap&& other) noexcept
         m_peakAllocated = other.m_peakAllocated;
         m_failedAllocations = other.m_failedAllocations;
         m_exhaustionReported = other.m_exhaustionReported;
+        m_deferredFrees = other.m_deferredFrees;
+        m_pendingFrees = std::move(other.m_pendingFrees);
+        other.m_pendingFrees.clear();
 
         other.m_heap = nullptr;
         other.m_descriptorSize = 0;
@@ -92,6 +99,9 @@ void DescriptorHeap::Shutdown()
     m_freeIndices.clear();
     m_descriptorSize = 0;
     m_capacity = 0;
+
+    const std::lock_guard lock(*m_pendingMutex);
+    m_pendingFrees.clear();
 }
 
 unsigned int DescriptorHeap::Allocate()
@@ -133,8 +143,70 @@ void DescriptorHeap::Free(unsigned int index)
         return;
     }
 
+    if (m_deferredFrees)
+    {
+        const std::lock_guard lock(*m_pendingMutex);
+        m_pendingFrees.push_back({index});
+        return;
+    }
+
     m_freeIndices.push_back(index);
     m_exhaustionReported = false;
+}
+
+void DescriptorHeap::EnableDeferredFrees()
+{
+#ifdef NDEBUG
+    m_deferredFrees = true;
+#else
+    const char* value = std::getenv("ENGINE_DESCRIPTOR_DEFERRED_FREE");
+    m_deferredFrees = !(value && value[0] == '0');
+#endif
+}
+
+void DescriptorHeap::Collect(std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence)
+{
+    const std::lock_guard lock(*m_pendingMutex);
+
+    if (m_pendingFrees.empty())
+    {
+        return;
+    }
+
+    const bool completedFenceKnown = completedFence != UINT64_MAX;
+    const size_t freeBefore = m_freeIndices.size();
+
+    std::erase_if(m_pendingFrees, [&](PendingFree& pending)
+    {
+        if (!pending.stamped)
+        {
+            pending.stamped = true;
+            pending.submissionLifetime = submissionLifetime;
+            pending.reusableAfterFence = lastSubmittedFence;
+        }
+
+        const bool earlierLifetime = pending.submissionLifetime != submissionLifetime;
+        const bool fenceCompleted = completedFenceKnown && completedFence >= pending.reusableAfterFence;
+
+        if (!earlierLifetime && !fenceCompleted)
+        {
+            return false;
+        }
+
+        m_freeIndices.push_back(pending.index);
+        return true;
+    });
+
+    if (m_freeIndices.size() != freeBefore)
+    {
+        m_exhaustionReported = false;
+    }
+}
+
+size_t DescriptorHeap::GetPendingCount() const
+{
+    const std::lock_guard lock(*m_pendingMutex);
+    return m_pendingFrees.size();
 }
 
 DescriptorHeap::Statistics DescriptorHeap::GetStatistics() const noexcept
@@ -142,7 +214,9 @@ DescriptorHeap::Statistics DescriptorHeap::GetStatistics() const noexcept
     Statistics statistics;
     statistics.capacity = m_capacity;
     statistics.available = m_freeIndices.size();
-    statistics.allocated = m_capacity - m_freeIndices.size();
+    statistics.pending = GetPendingCount();
+    // Indices waiting for the frame queue are released, not in use.
+    statistics.allocated = m_capacity - m_freeIndices.size() - statistics.pending;
     statistics.peakAllocated = m_peakAllocated;
     statistics.failedAllocations = m_failedAllocations;
     return statistics;

@@ -1,6 +1,7 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Debug/MemoryRegistry.h"
 #include "Renderer/ProjectTextureLoader.h"
+#include "Renderer/CopyUploadRing.h"
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/ResourceUploader.h"
 #include "Renderer/TextureMemoryAllocator.h"
@@ -857,6 +858,9 @@ bool UploadPreparedProjectTexture(ID3D12Device* device, ResourceUploader& upload
             subresources.push_back({prepared.pixels.data() + mip.offset, mip.rowPitch, mip.slicePitch});
         }
 
+        // Phase C: project textures are placed whatever their size (streaming frees them during the session).
+        const TextureMemoryAllocator::StreamedTexturePlacementScope placement;
+
         if(!texture.InitializeMipmapped(device, prepared.width, prepared.height,
             static_cast<unsigned int>(subresources.size()), prepared.resourceFormat) ||
            !uploader.UploadTexture(texture.GetResource(), subresources.data(), static_cast<unsigned int>(subresources.size())) ||
@@ -929,8 +933,10 @@ PreparedTextureUpload::~PreparedTextureUpload()
 
 PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* device, DescriptorHeap& heap,
     ID3D12GraphicsCommandList* commands, std::uint64_t generation, unsigned int slot,
-    size_t availableStaging, std::string& error)
+    size_t availableStaging, std::string& error, ID3D12GraphicsCommandList* copyCommands, CopyUploadRing* ring)
 {
+    const bool copyQueue = copyCommands && ring;
+
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
     error.clear();
@@ -999,32 +1005,55 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
             }
         }
 
-        D3D12_HEAP_PROPERTIES properties{};
-        properties.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC buffer{};
-        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        buffer.Width = size;
-        buffer.Height = 1;
-        buffer.DepthOrArraySize = 1;
-
-        buffer.MipLevels = 1;
-        buffer.SampleDesc.Count = 1;
-        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-        if(FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &buffer,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(m_staging.ReleaseAndGetAddressOf()))))
-        {
-            throw std::runtime_error("Cannot allocate texture upload staging.");
-        }
-
-        MemoryRegistry::TrackResource(m_staging);
-
+        // Copy queue: staging from the ring (footprints offset by the allocation); otherwise a committed buffer per upload.
+        ID3D12Resource* stagingResource = nullptr;
+        std::uint64_t stagingBase = 0;
         void* mapped = nullptr;
-        D3D12_RANGE readRange{0, 0};
 
-        if(FAILED(m_staging->Map(0, &readRange, &mapped)))
+        if(copyQueue)
         {
-            throw std::runtime_error("Cannot map texture upload staging.");
+            const auto allocation = ring->Allocate(size);
+
+            if(!allocation)
+            {
+                error = "Deferred: copy upload ring capacity unavailable.";
+                return RecordResult::Deferred;
+            }
+
+            stagingResource = allocation->resource;
+            stagingBase = allocation->offset;
+            mapped = allocation->cpu;
+        }
+        else
+        {
+            D3D12_HEAP_PROPERTIES properties{};
+            properties.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC buffer{};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = size;
+            buffer.Height = 1;
+            buffer.DepthOrArraySize = 1;
+
+            buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+            if(FAILED(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &buffer,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(m_staging.ReleaseAndGetAddressOf()))))
+            {
+                throw std::runtime_error("Cannot allocate texture upload staging.");
+            }
+
+            MemoryRegistry::TrackResource(m_staging);
+
+            D3D12_RANGE readRange{0, 0};
+
+            if(FAILED(m_staging->Map(0, &readRange, &mapped)))
+            {
+                throw std::runtime_error("Cannot map texture upload staging.");
+            }
+
+            stagingResource = m_staging.Get();
         }
 
         for(unsigned int index = 0; index < count; ++index)
@@ -1040,7 +1069,13 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
             }
         }
 
-        m_staging->Unmap(0, nullptr);
+        if(!copyQueue)
+        {
+            m_staging->Unmap(0, nullptr);
+        }
+
+        // Phase C: project textures are placed whatever their size (streaming frees them during the session).
+        const TextureMemoryAllocator::StreamedTexturePlacementScope placement;
 
         if(!m_texture.InitializeMipmapped(device, m_prepared->width, m_prepared->height, count, m_prepared->resourceFormat) ||
            !m_texture.CreateSRV(device, heap, m_prepared->srvFormat))
@@ -1055,25 +1090,41 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
             throw std::runtime_error("Cannot retain unpublished texture allocation.");
         }
 
-        m_stagingBytes = static_cast<size_t>(size);
+        m_stagingBytes = copyQueue ? 0 : static_cast<size_t>(size);
+        m_uploadBytes = static_cast<size_t>(size);
         m_generation = generation;
         m_slot = slot;
+        m_copyPhase = copyQueue ? CopyPhase::Copying : CopyPhase::None;
         m_state = State::Recorded; // All fallible preparation finished before the first command.
 
         // A placed texture is activated before the copies that initialize every subresource (TextureMemoryAllocator.h).
         TextureMemoryAllocator::RecordActivation(commands, m_texture.GetResource(), D3D12_RESOURCE_STATE_COPY_DEST);
 
+        if(copyQueue)
+        {
+            // A copy queue writes only textures in COMMON: the frame list (submitted before the copy list, which waits for it)
+            // leaves the activated texture there.
+            m_texture.Transition(commands, D3D12_RESOURCE_STATE_COMMON);
+        }
+
         for(unsigned int index = 0; index < count; ++index)
         {
             D3D12_TEXTURE_COPY_LOCATION source{};
-            source.pResource = m_staging.Get();
+            source.pResource = stagingResource;
             source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             source.PlacedFootprint = footprints[index];
+            source.PlacedFootprint.Offset += stagingBase;
             D3D12_TEXTURE_COPY_LOCATION destination{};
             destination.pResource = m_texture.GetResource();
             destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             destination.SubresourceIndex = index;
-            commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+            (copyQueue ? copyCommands : commands)->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        }
+
+        if(copyQueue)
+        {
+            // The copy queue leaves the texture in COMMON; a frame list transitions it once the copies complete.
+            return RecordResult::Recorded;
         }
 
         m_texture.Transition(commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1097,15 +1148,26 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
     }
 }
 
-void PreparedTextureUpload::ConfirmSubmission(std::uint64_t generation, std::uint64_t fence)
+void PreparedTextureUpload::ConfirmSubmission(std::uint64_t generation, std::uint64_t fence, std::uint64_t copyFence)
 {
     if(m_state == State::Recorded && m_generation == generation)
     {
-        if(fence == 0 || fence == UINT64_MAX)
+        if(fence == 0 || fence == UINT64_MAX || (m_copyPhase == CopyPhase::Copying && copyFence == 0))
         {
             m_state = State::Uncertain;
             return;
         }
+
+        if(m_copyPhase == CopyPhase::Copying)
+        {
+            m_copyFence = copyFence;
+            m_state = State::Submitted;
+            m_prepared.reset();
+            return;
+        }
+
+        // A finished copy-queue upload (or a frame-queue one): Ready after this frame.
+        m_copyPhase = CopyPhase::None;
 
         m_fence = fence;
         m_state = State::Submitted;
@@ -1113,10 +1175,48 @@ void PreparedTextureUpload::ConfirmSubmission(std::uint64_t generation, std::uin
     }
 }
 
+void PreparedTextureUpload::PollCopy(std::uint64_t completedCopyFence)
+{
+    if(m_state == State::Submitted && m_copyPhase == CopyPhase::Copying && completedCopyFence != UINT64_MAX &&
+        completedCopyFence >= m_copyFence)
+    {
+        m_copyPhase = CopyPhase::Copied;
+
+        if(m_cancelled)
+        {
+            // Copied and never exposed; the frame that activated it completed before the copies began.
+            ClearAfterGPUDrain();
+        }
+    }
+}
+
+void PreparedTextureUpload::RecordCopyFinish(ID3D12GraphicsCommandList* commands, std::uint64_t generation)
+{
+    if(!NeedsCopyFinish() || !commands || generation == 0)
+    {
+        return;
+    }
+
+    // Resources used on a copy queue decay to COMMON when its work completes.
+    m_texture.RestoreStatesAfterAbort(std::vector<D3D12_RESOURCE_STATES>(m_texture.GetSubresourceStates().size(),
+        D3D12_RESOURCE_STATE_COMMON));
+    m_texture.Transition(commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_generation = generation;
+    m_state = State::Recorded;
+}
+
 void PreparedTextureUpload::Discard(std::uint64_t generation)
 {
+    if(m_state == State::Recorded && m_generation == generation && m_copyPhase == CopyPhase::Copied)
+    {
+        // The transition never ran: the texture waits for the next frame list (its tracked state returns with the recording).
+        m_state = State::Submitted;
+        return;
+    }
+
     if(m_state == State::Recorded && m_generation == generation)
     {
+        m_copyPhase = CopyPhase::None;
         m_texture.Shutdown();
         m_dependency.reset();
         m_staging.Reset();
@@ -1135,7 +1235,7 @@ void PreparedTextureUpload::MarkUncertain(std::uint64_t generation) noexcept
 
 void PreparedTextureUpload::Poll(std::uint64_t completedFence)
 {
-    if(m_state == State::Submitted && completedFence != UINT64_MAX && completedFence >= m_fence)
+    if(m_state == State::Submitted && m_copyPhase == CopyPhase::None && completedFence != UINT64_MAX && completedFence >= m_fence)
     {
         m_staging.Reset();
         m_stagingBytes = 0;

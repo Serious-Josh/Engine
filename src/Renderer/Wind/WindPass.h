@@ -97,6 +97,20 @@ class WindPass
     void Clear();
 
     std::size_t GetPoseCount() const noexcept { return m_poses.size(); }
+    // Memory expansion phase C (warm cache eviction): whether a pose was made from the mesh (or level) with this
+    // Mesh::GetLevelID; such a pose may still read its source, so the scene catalog does not free it yet.
+    bool ReferencesSource(std::uint64_t levelID) const
+    {
+        for(const auto& [key, pose] : m_poses)
+        {
+            if(key.sourceID == levelID)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
     std::uint64_t GetPoseBytes() const noexcept { return m_bytes; }
     std::uint32_t GetVariants() const noexcept { return m_variants; }
     // Poses moved this frame (Record), and their triangles (each pose's BLAS is refit).

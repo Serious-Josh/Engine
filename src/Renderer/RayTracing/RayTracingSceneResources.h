@@ -355,6 +355,17 @@ class RayTracingSceneResources
     // objects (new indices, the same GPU addresses), the dead ones retire with the replaced membership (released once its fence
     // completed). Returns whether a compaction is now requested.
     bool EvaluateRegistryCompaction(const Scene& scene);
+    // Memory expansion phase C (warm cache eviction): whether ray tracing may still use `mesh` or `material`: a BLAS registry
+    // entry, a binding record or slot geometry of the active membership, a compaction or pose step naming the mesh, or any
+    // candidate or retired membership (conservatively: they go within a few frames). The scene catalog frees an asset only
+    // when this is false, so no pointer-keyed entry can alias a later asset at the same address.
+    bool ReferencesMesh(const Mesh* mesh) const;
+    bool ReferencesMaterial(const Material* material) const;
+    // A registry entry of an evicting mesh holds its BLAS: the next residency candidate compacts the registry.
+    void RequestRegistryCompaction() noexcept
+    {
+        m_compactRegistry = m_compactRegistry || !m_blasRegistry.bottomLevels.empty();
+    }
     bool IsRegistryCompactionRequested() const noexcept
     {
         return m_compactRegistry;

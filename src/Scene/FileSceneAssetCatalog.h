@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <optional>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -281,6 +282,65 @@ public:
     // null parameters restores this catalog's last successfully published saved values.
     bool PublishWorkingMaterialParameters(const RuntimeMaterialVersions& expected,
         const std::optional<MaterialAssetData>& parameters, Renderer& renderer, std::string& error);
+
+    // Memory expansion phase C: per-level asset references and the warm cache (World streaming design §7.1-7.2).
+    //
+    // Each loaded level of a World holds one reference per mesh and material reference its objects name (the counts of
+    // FileSceneRuntime::CountLevelReferences; a material's textures live as long as the material). Row 0 is the World's
+    // own content. A runtime spawn uses its level's assets, and anything a render slot binds is never released whatever
+    // the counts say, so World content, spawns and Editor assignments keep their assets. An asset whose last level
+    // reference goes is not freed: it joins the warm cache, an LRU list bounded by the budget service's warm cache
+    // category (it shrinks to nothing first under memory pressure). A level that comes back before eviction binds the same
+    // GPU mesh, material and BLAS again: no IO, no upload (a warm cache hit). Eviction frees the mesh's buffers and the
+    // material's table slot and textures only once no render slot, ray tracing membership, BLAS registry entry, wind pose
+    // or displacement entry names them; the memory returns to Engine's heaps as ranges after the frames that last used it
+    // (TextureMemoryAllocator, DescriptorHeap and material slot retirement), never to the OS.
+    //
+    // SetLevelReferences replaces a level's references (commit, World open); ReleaseLevelReferences drops them (unload).
+    // AdvanceWarmCache runs once per frame on the Engine thread before recording; `quiescent`: no level commit, unload or
+    // staged load is in progress, so nothing is about to bind an asset the sweep sees unbound.
+    void SetLevelReferences(std::size_t levelRow, const std::map<std::string, std::uint32_t>& meshes,
+        const std::map<std::string, std::uint32_t>& materials);
+    void ReleaseLevelReferences(std::size_t levelRow);
+    bool HasLevelReferences() const noexcept
+    {
+        return !m_levelReferences.empty();
+    }
+    bool HasLevelReferences(std::size_t levelRow) const noexcept
+    {
+        return m_levelReferences.contains(levelRow);
+    }
+    std::vector<std::size_t> GetReferencedLevelRows() const
+    {
+        std::vector<std::size_t> rows;
+
+        for(const auto& [row, references] : m_levelReferences)
+        {
+            rows.push_back(row);
+        }
+
+        return rows;
+    }
+    void AdvanceWarmCache(Renderer& renderer, const Scene& scene, bool quiescent);
+    struct WarmCacheStatistics
+    {
+        std::size_t levels = 0;
+        std::size_t meshes = 0;
+        std::size_t materials = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t limitBytes = 0;
+        std::uint64_t entered = 0;
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t evictions = 0;
+        std::uint64_t evictedBytes = 0;
+        // Entries over the limit that renderer state still names (they go once it lets them).
+        std::size_t blocked = 0;
+    };
+    const WarmCacheStatistics& GetWarmCacheStatistics() const noexcept
+    {
+        return m_warmStatistics;
+    }
 
     bool IsInitialized() const noexcept
     {
@@ -543,7 +603,14 @@ private:
         size_t publications = 0;
         size_t diagnostics = 0;
     };
+    // Memory expansion phase C: the number of textures streaming may track is driven by the budget service: the Textures
+    // category's budget over an estimate per texture, never below the old fixed capacity (kStreamingTextureCapacity) or
+    // above kStreamingTextureCapacityMaximum; while memory is under pressure no new texture is admitted beyond what is
+    // already tracked (the fixed capacity still is). Without a DXGI budget: the fixed capacity.
     static constexpr size_t kStreamingTextureCapacity = 256;
+    static constexpr size_t kStreamingTextureCapacityMaximum = 4096;
+    static constexpr std::uint64_t kStreamingTextureBytesEstimate = 4ull << 20;
+    size_t StreamingTextureCapacity() const;
     std::map<TextureCacheKey, StreamingTexture> m_streamingTextures;
     StreamingStatistics m_streamingStatistics;
 
@@ -610,6 +677,50 @@ private:
     Texture m_whiteTexture;
 
     Material m_defaultMaterial;
+
+    // Memory expansion phase C: level references and the warm cache (FileSceneWarmCache.cpp).
+    struct LevelReferences
+    {
+        std::map<std::string, std::uint32_t> meshes;
+        std::map<std::string, std::uint32_t> materials;
+    };
+    std::map<std::size_t, LevelReferences> m_levelReferences;
+    // The levels' counts summed, by reference.
+    std::map<std::string, std::uint32_t, std::less<>> m_meshReferences;
+    std::map<std::string, std::uint32_t, std::less<>> m_materialReferences;
+    struct WarmEntry
+    {
+        bool mesh = true;
+        // The asset ID (AssetID::ToString).
+        std::string id;
+        std::uint64_t bytes = 0;
+        // The renderer's last submitted frame when the entry was found unbound: no later frame uses it, so eviction waits
+        // for this fence.
+        std::uint64_t fence = 0;
+    };
+    // Oldest first (by the order they entered).
+    std::map<std::uint64_t, WarmEntry> m_warmCache;
+    std::uint64_t m_warmSequence = 0;
+    // Asset IDs whose last level reference went; the next sweep moves the unbound ones into the warm cache.
+    std::set<std::string, std::less<>> m_releasedMeshes;
+    std::set<std::string, std::less<>> m_releasedMaterials;
+    // Evicted asset IDs (a level referencing one again is a miss: IO and upload).
+    std::set<std::string, std::less<>> m_evictedMeshes;
+    std::set<std::string, std::less<>> m_evictedMaterials;
+    WarmCacheStatistics m_warmStatistics;
+    std::uint64_t m_warmSweeps = 0;
+    // Frames AdvanceWarmCache ran; while entries over the limit stay blocked, a sweep is retried only every few frames.
+    std::uint64_t m_warmFrame = 0;
+    std::uint64_t m_warmRetryFrame = 0;
+    void ChangeReferences(const LevelReferences& references, bool add);
+    void SweepReleasedAssets(const Scene& scene, std::uint64_t submissionFence);
+    std::uint64_t MaterialTextureBytes(const Material& material) const;
+    bool EvictWarmMesh(Renderer& renderer, const std::string& id);
+    bool EvictWarmMaterial(Renderer& renderer, const std::string& id);
+    void RequeueEvictedMaterial(const std::string& id);
+    std::uint64_t WarmCacheLimitBytes() const;
+    void ShutdownWarmCache();
+    void PublishWarmCacheActivity() const;
 
     bool m_initialized = false;
 

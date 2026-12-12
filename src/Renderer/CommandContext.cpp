@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <string>
+#include <string_view>
 #include <atomic>
 #include <cstdlib>
 
@@ -143,7 +144,166 @@ bool CommandContext::Initialize(ID3D12Device* device)
     m_nextRetentionID = 1;
     m_retainedSubmissionFences = {};
     InitializeAsyncCompute(device);
+    InitializeCopyQueue(device);
     return true;
+}
+
+void CommandContext::InitializeCopyQueue(ID3D12Device* device)
+{
+    ShutdownCopyQueue();
+
+    // Debug, and the diagnostics Release streaming driver (load measurements): back to the frame queue.
+#if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    if (const char* value = std::getenv("ENGINE_COPY_QUEUE_UPLOADS"); value && std::string_view(value) == "0")
+    {
+        Log::Info("Copy-queue uploads off (ENGINE_COPY_QUEUE_UPLOADS=0): streamed uploads stay on the frame queue.");
+        return;
+    }
+#endif
+
+    D3D12_COMMAND_QUEUE_DESC description{};
+    description.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    description.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    bool created = SUCCEEDED(device->CreateCommandQueue(&description, IID_PPV_ARGS(&m_copyQueue)));
+
+    for (unsigned int i = 0; created && i < CopyAllocatorCount; ++i)
+    {
+        created = SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&m_copyAllocators[i])));
+    }
+
+    created = created && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, m_copyAllocators[0], nullptr,
+        IID_PPV_ARGS(&m_copyList))) && SUCCEEDED(m_copyList->Close());
+    created = created && SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_copyFence)));
+
+    if (!created)
+    {
+        Log::Warning("Copy-queue uploads: no copy queue (creation failed); streamed uploads stay on the frame queue.");
+        ShutdownCopyQueue();
+        return;
+    }
+
+    m_copyQueue->SetName(L"Copy queue (streamed uploads)");
+    m_copyList->SetName(L"Copy command list (streamed uploads)");
+}
+
+void CommandContext::ShutdownCopyQueue()
+{
+    const auto release = [](auto*& object)
+    {
+        if (object)
+        {
+            object->Release();
+            object = nullptr;
+        }
+    };
+
+    AbandonCopyUploads();
+    release(m_copyList);
+
+    for (auto*& allocator : m_copyAllocators)
+    {
+        release(allocator);
+    }
+
+    release(m_copyFence);
+    release(m_copyQueue);
+    m_copyFenceValue = 0;
+    m_lastCopySubmission = 0;
+
+    for (auto& fence : m_copyAllocatorFences)
+    {
+        fence = 0;
+    }
+}
+
+ID3D12GraphicsCommandList* CommandContext::BeginCopyUploads()
+{
+    if (!m_copyQueue || ResourceStateTransaction::RecordingFor(m_commandList) == 0)
+    {
+        return nullptr;
+    }
+
+    if (m_copyOpen)
+    {
+        return m_copyList;
+    }
+
+    // An allocator whose copies have completed; none free: the caller defers (the frame queue never waits for copies).
+    const std::uint64_t completed = GetCopyCompletedFenceValue();
+
+    for (unsigned int offset = 0; offset < CopyAllocatorCount; ++offset)
+    {
+        const unsigned int index = (m_copyAllocator + offset) % CopyAllocatorCount;
+
+        if (m_copyAllocatorFences[index] > completed)
+        {
+            continue;
+        }
+
+        if (FAILED(m_copyAllocators[index]->Reset()) || FAILED(m_copyList->Reset(m_copyAllocators[index], nullptr)))
+        {
+            Log::Error("Copy-queue uploads: the copy list could not be reset; this frame's uploads stay on the frame list.");
+            return nullptr;
+        }
+
+        m_copyAllocator = index;
+        m_copyOpen = true;
+        return m_copyList;
+    }
+
+    return nullptr;
+}
+
+void CommandContext::AbandonCopyUploads()
+{
+    if (m_copyOpen)
+    {
+        m_copyList->Close();
+        m_copyOpen = false;
+    }
+}
+
+void CommandContext::SubmitCopyUploads(std::uint64_t frameFence)
+{
+    m_lastCopySubmission = 0;
+
+    if (!m_copyOpen)
+    {
+        return;
+    }
+
+    m_copyOpen = false;
+
+    if (FAILED(m_copyList->Close()))
+    {
+        Log::Error("Copy-queue uploads: the copy list could not be closed; this frame's copies are dropped.");
+        return;
+    }
+
+    // The direct list activated the destinations (aliasing barriers): the copies run after it.
+    m_copyQueue->Wait(m_fence, frameFence);
+    ID3D12CommandList* lists[] = {m_copyList};
+    m_copyQueue->ExecuteCommandLists(1, lists);
+    const std::uint64_t value = m_copyFenceValue + 1;
+    // The allocator is busy until this value (also when the signal fails: then it stays busy for good).
+    m_copyAllocatorFences[m_copyAllocator] = value;
+    m_copyAllocator = (m_copyAllocator + 1) % CopyAllocatorCount;
+
+    if (FAILED(m_copyQueue->Signal(m_copyFence, value)))
+    {
+        Log::Error("Copy-queue uploads: the copy fence could not be signalled; this frame's copies are uncertain.");
+        m_copyAllocatorFences[(m_copyAllocator + CopyAllocatorCount - 1) % CopyAllocatorCount] = UINT64_MAX;
+        return;
+    }
+
+    m_copyFenceValue = value;
+    m_lastCopySubmission = value;
+    ++m_copySubmissions;
+}
+
+std::uint64_t CommandContext::GetCopyCompletedFenceValue() const
+{
+    return m_copyFence ? m_copyFence->GetCompletedValue() : 0;
 }
 
 void CommandContext::InitializeAsyncCompute(ID3D12Device* device)
@@ -370,6 +530,7 @@ void CommandContext::Shutdown()
     m_lifecycleUncertain = false;
 
     ShutdownAsyncCompute();
+    ShutdownCopyQueue();
 
     if (m_commandQueue)
     {
@@ -562,6 +723,7 @@ bool CommandContext::AbortRecording()
     // The next Begin() will reset it. R.1: its barriers never run, so the tracked states return to the submitted ones, and
     // the texture activations it held are recorded again by the next Begin.
     AbandonAsyncCompute();
+    AbandonCopyUploads();
     ResourceStateTransaction::DiscardRecording();
     TextureMemoryAllocator::EndFrameRecording();
 
@@ -592,9 +754,11 @@ bool CommandContext::Execute(unsigned int frameIndex)
 
     // A failed Execute must never expose an older successful submission as new.
     m_lastSubmissionFence = 0;
+    m_lastCopySubmission = 0;
 
     if (frameIndex >= FrameCount || m_fenceValue == 0 || m_fenceValue == UINT64_MAX)
     {
+        AbandonCopyUploads();
         return false;
     }
 
@@ -751,12 +915,15 @@ bool CommandContext::Execute(unsigned int frameIndex)
             device->Release();
         }
 #endif
+        AbandonCopyUploads();
         return false;
     }
 
     m_frameFenceValues[frameIndex] = fenceValue;
     m_lastSubmissionFence = fenceValue;
     ++m_fenceValue;
+    // Memory expansion phase C: the frame's copies, behind its direct list.
+    SubmitCopyUploads(fenceValue);
 
     if (m_executeCpuTimingEnabled)
     {
@@ -929,6 +1096,12 @@ bool CommandContext::WaitForGPU()
     {
         deviceRemoved();
         return false;
+    }
+
+    // Memory expansion phase C: the idle fence covers the copy queue's submitted work too.
+    if (m_copyQueue && m_copyFenceValue != 0)
+    {
+        m_commandQueue->Wait(m_copyFence, m_copyFenceValue);
     }
 
     const unsigned long long fenceValue = m_fenceValue;
@@ -1298,6 +1471,7 @@ bool CommandContext::DiscardCommandsAfterGPUDrain()
 
     // R.1: an open recording on the old list is never submitted (nor either part of a split one).
     AbandonAsyncCompute();
+    AbandonCopyUploads();
     EndSplit(true);
     ResourceStateTransaction::DiscardRecording();
     TextureMemoryAllocator::EndFrameRecording();

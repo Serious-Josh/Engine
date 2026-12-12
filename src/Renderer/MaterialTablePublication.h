@@ -183,7 +183,22 @@ struct MaterialTablePublication
         }
     }
 
-    // Admission is append-only; parameter/texture revisions keep their fixed-count API.
+    // Memory expansion phase C: a retired slot gets a neutral record (no texture descriptors) and a reused one its new
+    // material's record; the table keeps its size.
+    bool Replace(size_t index, const GPUMaterial& record)
+    {
+        if(index >= desired.size() || !Valid(record) || revision == UINT64_MAX) return false;
+        auto copy = desired;
+        copy[index] = record;
+        desired.swap(copy);
+        layeredLobes = UsesLayeredLobes(desired);
+        parallax = UsesParallax(desired);
+        emissive = UsesEmission(desired);
+        ++revision;
+        return true;
+    }
+
+    // Admission appends when no retired slot is free; parameter/texture revisions keep their fixed-count API.
     bool Append(const GPUMaterial& record, size_t limit)
     {
         if(desired.empty() || desired.size() >= limit || !Valid(record) || revision == UINT64_MAX) return false;

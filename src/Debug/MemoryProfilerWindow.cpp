@@ -308,6 +308,33 @@ namespace
         }
 
         ImGui::TextDisabled("Category budgets are shares of DXGI's local budget; upload / staging is the non-local segment.");
+
+        // Memory expansion phase C: the warm cache and the streamed uploads.
+        const MemoryBudget::WarmCacheActivity warm = MemoryBudget::GetWarmCacheActivity();
+
+        if(warm.active)
+        {
+            ImGui::Text("Warm cache: %.1f / %.1f MiB, %zu meshes, %zu materials (%zu levels referenced)", warm.bytes / MiB,
+                warm.limitBytes / MiB, warm.meshes, warm.materials, warm.levels);
+            ImGui::TextDisabled("  %llu hits, %llu misses, %llu evictions (%.1f MiB)%s", static_cast<unsigned long long>(warm.hits),
+                static_cast<unsigned long long>(warm.misses), static_cast<unsigned long long>(warm.evictions),
+                warm.evictedBytes / MiB, warm.blocked != 0 ? ", some still in use by the renderer" : "");
+        }
+        else
+        {
+            ImGui::TextDisabled("Warm cache: no World open.");
+        }
+
+        const MemoryBudget::UploadActivity uploads = MemoryBudget::GetUploadActivity();
+        ImGui::Text("Uploads: %.2f MiB last frame (budget %.0f MiB per frame, %s)", uploads.lastFrameBytes / MiB,
+            uploads.budgetBytesPerFrame / MiB, uploads.copyQueue ? "copy queue" : "frame queue");
+
+        if(uploads.copyQueue)
+        {
+            ImGui::TextDisabled("  Copy backlog: %.2f MiB in %zu uploads, %zu awaiting finish; ring %.1f / %.0f MiB",
+                uploads.backlogBytes / MiB, uploads.backlogUploads, uploads.awaitingFinish, uploads.ringUsedBytes / MiB,
+                uploads.ringCapacityBytes / MiB);
+        }
     }
 
     void DrawBreakdown(const MemoryProfilerModel& model)

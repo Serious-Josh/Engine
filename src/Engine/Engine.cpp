@@ -6534,6 +6534,8 @@ void Engine::ProcessMeshResidencyDiagnostics()
         AdvanceAutomaticMeshResidency();
     }
 
+    AdvanceAssetWarmCache();
+
     {
         const MeshLoadTiming::AddScope timing(split.preparation);
         AdvanceDiagnosticMeshPreparation();

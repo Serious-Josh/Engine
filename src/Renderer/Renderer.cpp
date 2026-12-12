@@ -379,6 +379,9 @@ bool Renderer::AbortTrackedRecording()
         {
             entry.upload->Discard(uploadGeneration);
         }
+
+        // Phase C: the discarded recording submitted no copies.
+        m_copyUploadRing.DiscardPending();
     }
 
     InvalidateRecordingEligibility();
@@ -493,9 +496,13 @@ bool Renderer::ConfirmRecordedMaterialSubmission(
 {
     // Uploads acquire the exact generation/fence before the slot's dependencies do.
     // A dependency failure can therefore leave uploads associated; do not roll them back.
+    // Phase C: copy-queue uploads take the frame's copy submission too (0: none, or its signal failed).
+    const std::uint64_t copyFence = m_commandContext.GetLastCopySubmissionFenceValue();
+    m_copyUploadRing.CommitPending(copyFence);
+
     for (auto& entry : m_preparedTextureUploads)
     {
-        entry.upload->ConfirmSubmission(recordingGeneration, submissionFence);
+        entry.upload->ConfirmSubmission(recordingGeneration, submissionFence, copyFence);
     }
 
     if (!m_materialDependencies.Confirm(frameSlot, submissionFence))
@@ -909,6 +916,9 @@ bool Renderer::Initialize(
 
         return false;
     }
+
+    // Memory expansion phase C: released SRV/UAV indices wait for the frames that could still read them (DescriptorHeap.h).
+    m_resourceDescriptorHeap.EnableDeferredFrees();
 
     if (!m_rtvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, false))
     {
@@ -2094,6 +2104,7 @@ bool Renderer::InitializeDevice()
         return false;
     }
     m_commandContextInitialized=true;
+    InitializeCopyUploads();
 
     // Memory expansion phase B: the video-memory budget service (MemoryBudget.h), sampled from the frame loop.
     MemoryBudget::Start(m_graphicsDevice.GetFactory(), m_graphicsDevice.GetDevice());
@@ -5896,8 +5907,11 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
         }
 
         materials[i]->gpuIndex = static_cast<unsigned int>(i);
+        materials[i]->gpuGeneration = 1;
         gpuMaterials.push_back(materials[i]->GetGPUData());
     }
+
+    ResetMaterialSlots(materials.size());
 
     // ECS phase 9 (9e-0): memberships whose bindings were taken before compare every slot's material indices again.
     m_rayTracingScene.NoteMaterialIndicesReassigned();
@@ -17364,6 +17378,8 @@ bool Renderer::RecordRenderFrame(
             entry.upload->MarkUncertain(textureUploadGeneration);
         }
 
+        m_copyUploadRing.CommitPending(0);
+
         m_gpuTimestampProfiler.BreakFrameSequence();
         CommitEnvironmentPreparationSubmission(false);
         m_skyAtmosphere.CommitSubmission(false);
@@ -17613,6 +17629,7 @@ void Renderer::Shutdown()
     m_gpuTimestampProfiler.Shutdown();
     m_commandContext.Shutdown();
     m_commandContextInitialized=false;
+    m_copyUploadRing.Shutdown();
     m_resourceUploader.Shutdown();
 
     m_gBuffer.Shutdown();
@@ -18947,6 +18964,7 @@ void Renderer::ShutdownMaterialTables()
     InvalidateMaterialAdmission();
     for(auto& replacement : m_materialReplacements) replacement.reset();
     m_publishedMaterialIdentities.clear();
+    ResetMaterialSlots(0);
     // Same checked completion/discard precondition as the former single scene table.
     for(auto& buffer : m_materialBuffers)
     {
@@ -18965,6 +18983,8 @@ void Renderer::ShutdownMaterialTables()
     }
 
     m_preparedTextureUploads.clear();
+    // The drain covered the copy queue (CommandContext::WaitForGPU).
+    m_copyUploadRing.ReleaseAll();
 }
 
 bool Renderer::SubmitMaterialTableSnapshot(std::uint64_t identity, const std::vector<GPUMaterial>& records,
@@ -19213,9 +19233,12 @@ void Renderer::PollPreparedTextureUploads()
 {
     ValidateMaterialAdmissionLifecycle();
     const auto completed = m_commandContext.GetCompletedFenceValue();
+    const auto copyCompleted = m_commandContext.GetCopyCompletedFenceValue();
+    m_copyUploadRing.Retire(copyCompleted);
 
     for(auto& entry : m_preparedTextureUploads)
     {
+        entry.upload->PollCopy(copyCompleted);
         entry.upload->Poll(completed);
     }
 
@@ -19224,6 +19247,61 @@ void Renderer::PollPreparedTextureUploads()
 
 void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
 {
+    // Phase C: the frame's upload bytes start here (geometry adds its own at the end of the frame list).
+    m_uploadBytesThisFrame = 0;
+    const StreamingTelemetry::Scope recordTiming(StreamingTelemetry::Metric::TextureUploadRecordNs);
+
+    if(CopyUploadsEnabled())
+    {
+        // Copies that completed: their transitions to shader-resource state, ahead of every material consumer.
+        for(auto& entry : m_preparedTextureUploads)
+        {
+            entry.upload->RecordCopyFinish(commands, m_activeRecordingGeneration);
+        }
+
+        // New uploads up to the frame's byte budget (at least one), each from ring staging onto the copy list.
+        for(auto& entry : m_preparedTextureUploads)
+        {
+            if(entry.upload->GetState() != PreparedTextureUpload::State::Queued)
+            {
+                continue;
+            }
+
+            ID3D12GraphicsCommandList* copyCommands = m_commandContext.BeginCopyUploads();
+
+            if(!copyCommands)
+            {
+                break;
+            }
+
+            const std::uint64_t remaining = m_uploadBytesThisFrame >= m_uploadBytesPerFrame ? 0 :
+                m_uploadBytesPerFrame - m_uploadBytesThisFrame;
+            const size_t available = m_uploadBytesThisFrame == 0 ? kTextureUploadByteCapacity :
+                static_cast<size_t>((std::min<std::uint64_t>)(remaining, kTextureUploadByteCapacity));
+
+            if(available == 0)
+            {
+                break;
+            }
+
+            const auto result = entry.upload->Record(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commands,
+                m_activeRecordingGeneration, m_activeRecordingSlot, available, entry.error, copyCommands, &m_copyUploadRing);
+
+            if(result == PreparedTextureUpload::RecordResult::Recorded)
+            {
+                m_uploadBytesThisFrame += entry.upload->UploadBytes();
+                StreamingTelemetry::Add(StreamingTelemetry::Metric::TextureUploadBytes, entry.upload->UploadBytes());
+                StreamingTelemetry::Add(StreamingTelemetry::Metric::CopyQueueUploadBytes, entry.upload->UploadBytes());
+            }
+            else if(result == PreparedTextureUpload::RecordResult::Deferred && m_uploadBytesThisFrame != 0)
+            {
+                break; // Over the budget or the ring: the next frame continues in queue order.
+            }
+        }
+
+        return;
+    }
+
     size_t staging = 0;
 
     for(const auto& entry : m_preparedTextureUploads)
@@ -19243,9 +19321,72 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
 
         if(result == PreparedTextureUpload::RecordResult::Recorded)
         {
+            m_uploadBytesThisFrame += entry.upload->UploadBytes();
+            StreamingTelemetry::Add(StreamingTelemetry::Metric::TextureUploadBytes, entry.upload->UploadBytes());
             break; // At most one new GPU upload recording per frame.
         }
     }
+}
+
+void Renderer::InitializeCopyUploads()
+{
+    if(!m_commandContext.HasCopyQueue())
+    {
+        return;
+    }
+
+    // One prepared texture is at most 64 MiB (PreparedTextureUpload::Record), so the ring always fits one.
+    if(!m_copyUploadRing.Initialize(m_graphicsDevice.GetDevice(), 64ull << 20))
+    {
+        Log::Warning("Copy-queue uploads: the upload ring could not be created; streamed uploads stay on the frame queue.");
+        return;
+    }
+
+#if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    if(const char* value = std::getenv("ENGINE_COPY_UPLOAD_MIB"); value && *value)
+    {
+        m_uploadBytesPerFrame = std::strtoull(value, nullptr, 10) << 20;
+    }
+#endif
+
+    Log::Info("Copy-queue uploads on: " + std::to_string(m_uploadBytesPerFrame >> 20) + " MiB per frame, 64 MiB upload ring.");
+}
+
+Renderer::UploadQueueStatistics Renderer::GetUploadQueueStatistics() const
+{
+    UploadQueueStatistics statistics;
+    statistics.copyQueue = CopyUploadsEnabled();
+    statistics.budgetBytesPerFrame = m_uploadBytesPerFrame;
+    statistics.lastFrameBytes = m_lastFrameUploadBytes;
+    statistics.totalBytes = m_totalUploadBytes;
+    statistics.ringUsedBytes = m_copyUploadRing.GetUsedBytes();
+    statistics.ringCapacityBytes = m_copyUploadRing.GetCapacity();
+    statistics.copySubmissions = m_commandContext.GetCopySubmissionCount();
+
+    for(const auto& entry : m_preparedTextureUploads)
+    {
+        const size_t backlog = entry.upload->CopyBacklogBytes();
+        statistics.backlogBytes += backlog;
+        statistics.backlogUploads += backlog != 0 ? 1 : 0;
+        statistics.awaitingFinish += entry.upload->NeedsCopyFinish() ? 1 : 0;
+    }
+
+    const std::uint64_t copyCompleted = m_commandContext.GetCopyCompletedFenceValue();
+
+    for(const auto& batch : m_copiedGeometryUploads)
+    {
+        if(batch.copyFence > copyCompleted)
+        {
+            statistics.backlogBytes += batch.bytes;
+            ++statistics.backlogUploads;
+        }
+        else
+        {
+            ++statistics.awaitingFinish;
+        }
+    }
+
+    return statistics;
 }
 
 bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::vector<GPUMaterial>& records,
@@ -19410,7 +19551,160 @@ bool Renderer::HasPublishedMaterial(const Material& material) const noexcept
 {
     return m_sceneResourceLifetime && material.gpuIndex < m_publishedMaterialIdentities.size() &&
         material.gpuIndex < m_materialPublication.desired.size() &&
+        material.gpuIndex < m_materialSlotGenerations.size() &&
+        m_materialSlotGenerations[material.gpuIndex] == material.gpuGeneration &&
         m_publishedMaterialIdentities[material.gpuIndex] == &material;
+}
+
+void Renderer::ResetMaterialSlots(std::size_t count)
+{
+    m_materialSlotGenerations.assign(count, 1u);
+    m_freeMaterialSlots.clear();
+    m_pendingMaterialSlots.clear();
+}
+
+bool Renderer::RetireMaterialSlot(const Material& material, std::vector<Texture::Dependency> dependencies,
+    std::string* errorMessage)
+{
+    const auto fail = [&](const char* message)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = message;
+        }
+
+        return false;
+    };
+
+    if(!HasPublishedMaterial(material) || m_activeRecordingGeneration != 0 || m_sceneInitializationAttempt.candidate)
+    {
+        return fail("Material slot retirement requires a published material and no active recording.");
+    }
+
+    for(const auto& dependency : dependencies)
+    {
+        if(!dependency || !dependency->UsesDescriptorHeap(m_resourceDescriptorHeap))
+        {
+            return fail("Material slot retirement received an invalid dependency lease.");
+        }
+    }
+
+    const unsigned int index = material.gpuIndex;
+    auto candidate = m_materialPublication;
+
+    // A neutral record: no texture descriptors (they may serve other textures once the leases go).
+    if(!candidate.Replace(index, Material{}.GetGPUData()))
+    {
+        return fail("Material slot retirement could not write the neutral record.");
+    }
+
+    // Removing a material never raises the retained set, so this fails only on invalid input.
+    if(!m_materialDependencies.SetDesired(std::move(dependencies)))
+    {
+        return fail("Deferred: material dependency retention capacity unavailable.");
+    }
+
+    // A pending admission staged against the old revision restarts: its Matches check sees the new revision.
+    m_materialPublication = std::move(candidate);
+    m_publishedMaterialIdentities[index] = nullptr;
+    ++m_materialSlotGenerations[index];
+    m_pendingMaterialSlots.push_back({index});
+    ++m_materialSlotsRetired;
+    return true;
+}
+
+void Renderer::CollectMaterialSlots()
+{
+    if(m_pendingMaterialSlots.empty() || !m_commandContextInitialized)
+    {
+        return;
+    }
+
+    const std::uint64_t lifetime = m_commandContext.GetSubmissionLifetime();
+    const std::uint64_t lastSubmitted = m_commandContext.GetLastSubmissionFenceValue();
+    const std::uint64_t completed = m_commandContext.GetCompletedFenceValue();
+
+    std::erase_if(m_pendingMaterialSlots, [&](PendingMaterialSlot& slot)
+    {
+        if(!slot.stamped)
+        {
+            slot.stamped = true;
+            slot.submissionLifetime = lifetime;
+            slot.reusableAfterFence = lastSubmitted;
+        }
+
+        const bool reusable = slot.submissionLifetime != lifetime || (completed != UINT64_MAX && completed >= slot.reusableAfterFence);
+
+        if(reusable)
+        {
+            m_freeMaterialSlots.push_back(slot.index);
+        }
+
+        return reusable;
+    });
+}
+
+bool Renderer::IsMeshInUse(const Mesh& mesh)
+{
+    if(m_rayTracingScene.ReferencesMesh(&mesh))
+    {
+        // A registry entry keeps its BLAS until a compaction drops it.
+        m_rayTracingScene.RequestRegistryCompaction();
+        return true;
+    }
+
+    if(m_displacementPass.ReferencesMesh(&mesh) || m_windPass.ReferencesSource(mesh.GetLevelID()))
+    {
+        return true;
+    }
+
+    for(std::size_t level = 0; level < mesh.GetLevelCount(); ++level)
+    {
+        if(m_windPass.ReferencesSource(mesh.GetLevel(level).GetLevelID()) || m_displacementPass.ReferencesMesh(&mesh.GetLevel(level)))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool Renderer::IsMaterialInUse(const Material& material) const
+{
+    if(m_rayTracingScene.ReferencesMaterial(&material))
+    {
+        return true;
+    }
+
+    const Texture* textures[] = {material.texture, material.normalTexture, material.roughnessTexture,
+        material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture,
+        material.opacityTexture, material.emissionTexture, material.subsurfaceTexture, material.layersTexture,
+        material.specularTexture, material.anisotropyTexture};
+
+    return std::any_of(std::begin(textures), std::end(textures),
+        [this](const Texture* texture) { return texture && m_displacementPass.ReferencesTexture(texture); });
+}
+
+void Renderer::NoteMeshEvicted(const Mesh& mesh)
+{
+    m_opacityMicromaps.InvalidateMesh(&mesh);
+
+    for(std::size_t level = 0; level < mesh.GetLevelCount(); ++level)
+    {
+        m_opacityMicromaps.InvalidateMesh(&mesh.GetLevel(level));
+    }
+}
+
+Renderer::MaterialSlotStatistics Renderer::GetMaterialSlotStatistics() const noexcept
+{
+    MaterialSlotStatistics statistics;
+    statistics.tableSize = m_materialPublication.desired.size();
+    statistics.free = m_freeMaterialSlots.size();
+    statistics.pending = m_pendingMaterialSlots.size();
+    statistics.live = statistics.tableSize - (std::min)(statistics.tableSize, statistics.free + statistics.pending);
+    statistics.retired = m_materialSlotsRetired;
+    statistics.reused = m_materialSlotsReused;
+    return statistics;
 }
 
 bool Renderer::CanEditPendingMaterialBindings(const Scene& scene) const noexcept

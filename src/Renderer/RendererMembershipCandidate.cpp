@@ -29,6 +29,10 @@ void Renderer::CollectTextureMemory()
 
     TextureMemoryAllocator::Collect(m_commandContext.GetSubmissionLifetime(),
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
+    // Memory expansion phase C: retired material table slots and released shader-visible descriptors, behind the same fence.
+    CollectMaterialSlots();
+    m_resourceDescriptorHeap.Collect(m_commandContext.GetSubmissionLifetime(),
+        m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
 }
 
 size_t Renderer::ReclaimIdleEditorDescriptors()

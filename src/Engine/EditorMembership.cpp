@@ -987,6 +987,64 @@ void Engine::AuditLevelReferences(const FileBackedDemoScene& owner) const
 #endif
 }
 
+void Engine::AdvanceAssetWarmCache()
+{
+    auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!owner || !owner->m_runtime || !owner->GetCompositeWorld() || m_demoSceneManager.HasPendingSceneChange())
+    {
+        return;
+    }
+
+    FileSceneAssetCatalog& catalog = owner->m_assets;
+    const CompositeWorld& world = *owner->GetCompositeWorld();
+
+    // Nothing is about to bind an asset the sweep sees unbound: no level staging, commit or unload, no residency publication in
+    // flight and no Editor operation pending.
+    const bool quiescent = !owner->m_runtime->IsLevelStreaming() && m_stagedLevels.empty() && m_pendingLevelUnloads.empty() &&
+        !m_committingLevelRecord && !m_unloadingLevelRecord && !m_meshResidencyPublication.HasCandidate() &&
+        !m_meshResidencyAcceptance && !m_diagnosticMeshToken && !m_pendingEditorMembership && !m_pendingSceneObjectCreation &&
+        !m_pendingSceneObjectDeletion && !m_pendingSceneObjectRestoration && !m_pendingMaterialAssignment &&
+        !m_pendingEditorSceneOperation;
+
+    if(quiescent)
+    {
+        // Row 0 is the World's own content; row i + 1 is levels[i]. References follow the loaded set (whole and batched loads,
+        // unloads, the pre-Play restore), recounted from the registry when a level arrives.
+        if(!catalog.HasLevelReferences(0))
+        {
+            const LevelManifest counted = owner->m_runtime->CountLevelReferences(0);
+            catalog.SetLevelReferences(0, counted.meshes, counted.materials);
+        }
+
+        for(std::size_t index = 0; index < world.levels.size(); ++index)
+        {
+            const bool loaded = index < world.loaded.size() && world.loaded[index];
+            const std::size_t row = index + 1;
+
+            if(loaded && !catalog.HasLevelReferences(row))
+            {
+                const LevelManifest counted = owner->m_runtime->CountLevelReferences(row);
+                catalog.SetLevelReferences(row, counted.meshes, counted.materials);
+            }
+            else if(!loaded && catalog.HasLevelReferences(row))
+            {
+                catalog.ReleaseLevelReferences(row);
+            }
+        }
+
+        for(const std::size_t row : catalog.GetReferencedLevelRows())
+        {
+            if(row > world.levels.size())
+            {
+                catalog.ReleaseLevelReferences(row);
+            }
+        }
+    }
+
+    catalog.AdvanceWarmCache(m_renderer, owner->GetScene(), quiescent);
+}
+
 bool Engine::PlayStreamingActive() const noexcept
 {
     return m_playLevelStreaming && m_gameRuntime.IsActive();

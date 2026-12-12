@@ -383,6 +383,7 @@ add_library(EngineCore OBJECT
     src/assets/DevelopmentCookedMeshProvider.cpp
     $<$<CONFIG:Debug>:src/assets/OfflineMeshCooker.cpp>
     src/Scene/FileSceneTextureStreaming.cpp
+    src/Scene/FileSceneWarmCache.cpp
     src/Platform/Windows/WindowsWindow.cpp
     src/Platform/Windows/EditorDistributionPaths.cpp
     src/Platform/Windows/CommandLineArguments.cpp
@@ -435,6 +436,7 @@ add_library(EngineCore OBJECT
     src/Renderer/ResourceUploader.cpp
     src/Renderer/SwapChain.cpp
     src/Renderer/CommandContext.cpp
+    src/Renderer/CopyUploadRing.cpp
     src/Renderer/GraphicsDevice.cpp
     src/Renderer/RenderTarget.cpp
     src/Renderer/GBuffer.cpp

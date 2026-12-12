@@ -173,6 +173,9 @@ struct Material
     bool subsurfaceTintByBaseTexture = false;
 
     unsigned int gpuIndex = 0;
+    // Memory expansion phase C: the table slot's generation when this material took it (Renderer::HasPublishedMaterial
+    // compares it, so a copy kept from a retired material never matches a later occupant of the same slot).
+    std::uint32_t gpuGeneration = 0;
 
     // Writes every parameter field of data (everything but the texture descriptor indices), including the derived
     // terms, so a material table update and a full rebuild produce the same record.

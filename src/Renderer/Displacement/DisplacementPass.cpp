@@ -951,6 +951,43 @@ namespace
 }
 
 
+bool DisplacementPass::ReferencesMesh(const Mesh* mesh) const
+{
+    for(const auto& [key, entry] : m_rayMeshes)
+    {
+        if(entry && entry->request.mesh == mesh)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool DisplacementPass::ReferencesTexture(const Texture* texture) const
+{
+    for(const Pyramid& pyramid : m_pyramids)
+    {
+        if(pyramid.source == texture)
+        {
+            return true;
+        }
+    }
+
+    for(const auto& [key, entry] : m_rayMeshes)
+    {
+        for(const RaySubmesh& submesh : entry ? entry->request.submeshes : std::vector<RaySubmesh>{})
+        {
+            if(submesh.heightTexture == texture)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 const Mesh* DisplacementPass::RequestRayTracingMesh(const RayMeshRequest& request, std::uint64_t frameSerial)
 {
     if(!m_initialized || !request.mesh || request.submeshes.empty() || request.submeshes.size() > MaximumRaySubmeshes)
