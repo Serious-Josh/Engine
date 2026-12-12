@@ -1,4 +1,5 @@
 #include "GpuTimestampProfiler.h"
+#include "Debug/FrameResourceObserver.h"
 #include "Debug/MemoryRegistry.h"
 
 bool GpuTimestampProfiler::Initialize(
@@ -133,6 +134,7 @@ void GpuTimestampProfiler::BeginRegion(
     }
 
     commandList->EndQuery(m_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, GetBeginQueryIndex(frameIndex, region));
+    ENGINE_OBSERVE_REGION(commandList, regionIndex, true);
 }
 
 void GpuTimestampProfiler::EndRegion(
@@ -154,6 +156,7 @@ void GpuTimestampProfiler::EndRegion(
     }
 
     commandList->EndQuery(m_queryHeap, D3D12_QUERY_TYPE_TIMESTAMP, GetEndQueryIndex(frameIndex, region));
+    ENGINE_OBSERVE_REGION(commandList, regionIndex, false);
 
     m_frameSlots[frameIndex].recordedRegions |= (1ull << regionIndex);
 }

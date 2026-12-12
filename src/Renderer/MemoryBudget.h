@@ -1,0 +1,166 @@
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+
+struct ID3D12Device;
+struct IDXGIFactory4;
+
+// Memory expansion phase B: Engine's video-memory budget service (Documentation/Rendering/GPU_Memory_Notes.md).
+//
+// What it does: the renderer calls Update once per frame. A sample is taken at most every SampleInterval, or at once when
+// DXGI signals a budget change (RegisterVideoMemoryBudgetChangeNotificationEvent): QueryVideoMemoryInfo for the local and
+// non-local segments, and Engine's own accounting by category from TextureMemoryAllocator. Between samples Update is one
+// clock comparison and a zero-timeout wait on the notification event, so nothing on the frame path queries DXGI.
+//
+// Pressure: a level with hysteresis on the local segment's headroom, (budget - usage) / budget. Soft below 10% headroom,
+// back to none above 20% (the thresholds NRD and lighting-mode retention always used); hard below 2%, back to soft above
+// 10%. Consumers act in this order as pressure rises: drop the warm cache (later phase), defer prefetch loads (later
+// phase), retire inactive lighting-mode and denoiser sets before their grace period ends (now), bias mips (phase E).
+// Nothing here evicts, waits for the GPU or releases heaps: memory goes back to Engine's pools, never to the OS, so the
+// session never frees GPU-used memory (Documentation/Rendering/FgTiming_ManyLight_Switch_Hangs.md).
+//
+// Budgets: always from DXGI at runtime. Each category's budget is a share of the local budget (CategoryShares); they are
+// reported, and the acceleration-structure share bounds what one residency candidate may build. Design target: full quality
+// within a 12 GB card's budget; on 8 GB the same shares are smaller and pressure retires inactive sets sooner, without
+// paging.
+//
+// Threads: Start, Stop and Update on the renderer's thread; the getters from any thread.
+namespace MemoryBudget
+{
+    enum class Category : std::uint8_t
+    {
+        // Render-target, depth and unordered-access textures and the renderer's working buffers (reservoirs, histories,
+        // NGX resources placed through Engine's heaps).
+        RenderTargets,
+        // Sampled textures: material, project and environment textures.
+        Textures,
+        // Uploaded buffers: mesh vertex and index data, mesh arenas, tables.
+        Geometry,
+        // BLAS and TLAS results and their scratch memory.
+        AccelerationStructures,
+        // Kept-but-unused data that can be dropped first under pressure. Empty until a later phase adds one.
+        WarmCache,
+        // CPU-visible memory: the non-local segment's usage (upload rings, readbacks, staging).
+        UploadStaging,
+        // Local usage outside Engine's heaps: committed resources (NGX, swap chain, small textures), driver memory.
+        Untracked,
+        Count
+    };
+
+    inline constexpr std::size_t CategoryCount = static_cast<std::size_t>(Category::Count);
+
+    enum class Pressure : std::uint8_t
+    {
+        None,
+        Soft,
+        Hard
+    };
+
+    // Hysteresis thresholds on the local segment's headroom fraction.
+    inline constexpr double SoftEnterHeadroom = 0.10;
+    inline constexpr double SoftLeaveHeadroom = 0.20;
+    inline constexpr double HardEnterHeadroom = 0.02;
+    inline constexpr double HardLeaveHeadroom = 0.10;
+
+    inline constexpr std::chrono::milliseconds SampleInterval{250};
+
+    // Each category's share of the local budget (UploadStaging uses the non-local budget instead; WarmCache gets what a later
+    // phase assigns it). The shares leave room for the untracked remainder: NGX, the swap chain and driver allocations.
+    inline constexpr std::array<double, CategoryCount> CategoryShares{0.35, 0.20, 0.15, 0.15, 0.0, 0.0, 0.15};
+
+    struct CategoryUsage
+    {
+        std::uint64_t usedBytes = 0;
+        std::uint64_t budgetBytes = 0;
+    };
+
+    struct Snapshot
+    {
+        // False until the first sample after Start (and after Stop).
+        bool sampled = false;
+        // DXGI reported a local budget (or the Debug budget override replaced it).
+        bool budgetAvailable = false;
+        // Debug: ENGINE_MEMORY_BUDGET_MIB replaced DXGI's local budget.
+        bool budgetOverridden = false;
+        // Testing: a headroom fraction replaced the measured one.
+        bool headroomOverridden = false;
+        std::uint64_t localBudgetBytes = 0;
+        std::uint64_t localUsageBytes = 0;
+        std::uint64_t nonLocalBudgetBytes = 0;
+        std::uint64_t nonLocalUsageBytes = 0;
+        // Engine's heaps (TextureMemoryAllocator): reserved, and the part no live resource uses (free or pending reuse).
+        std::uint64_t poolReservedBytes = 0;
+        std::uint64_t poolFreeBytes = 0;
+        double headroom = 1.0;
+        Pressure pressure = Pressure::None;
+        std::array<CategoryUsage, CategoryCount> categories{};
+        std::uint64_t samples = 0;
+        std::uint64_t budgetNotifications = 0;
+        std::uint64_t pressureChanges = 0;
+    };
+
+    // Renderer thread, after the device exists. Finds the adapter by the device's LUID and registers for budget changes.
+    void Start(IDXGIFactory4* factory, ID3D12Device* device);
+    // Renderer thread, before the device is destroyed.
+    void Stop();
+
+    // Renderer thread, once per frame, before the frame's resource decisions.
+    void Update();
+
+    Pressure GetPressure();
+    // False without a DXGI budget: then only grace periods retire anything.
+    bool IsBudgetAvailable();
+    Snapshot GetSnapshot();
+    // The category's budget minus its use at the last sample (0 when over budget); UINT64_MAX without a budget.
+    std::uint64_t GetCategoryHeadroomBytes(Category category);
+
+    // Testing only: a headroom fraction used instead of the measured one (negative: measure). A change is applied at the next
+    // Update, which samples at once.
+    void SetHeadroomOverrideForTesting(double headroom);
+    // Testing only: a local budget used instead of DXGI's (0: DXGI's, or ENGINE_MEMORY_BUDGET_MIB in Debug), so the measured
+    // usage meets a smaller budget. Applied like the headroom override.
+    void SetBudgetOverrideForTesting(std::uint64_t bytes);
+
+    constexpr const char* CategoryName(Category category)
+    {
+        switch(category)
+        {
+            case Category::RenderTargets:
+                return "Render targets";
+            case Category::Textures:
+                return "Textures";
+            case Category::Geometry:
+                return "Geometry";
+            case Category::AccelerationStructures:
+                return "Acceleration structures";
+            case Category::WarmCache:
+                return "Warm cache";
+            case Category::UploadStaging:
+                return "Upload / staging";
+            case Category::Untracked:
+                return "Untracked";
+            case Category::Count:
+                break;
+        }
+
+        return "Unknown";
+    }
+
+    constexpr const char* PressureName(Pressure pressure)
+    {
+        switch(pressure)
+        {
+            case Pressure::None:
+                return "none";
+            case Pressure::Soft:
+                return "soft";
+            case Pressure::Hard:
+                return "hard";
+        }
+
+        return "unknown";
+    }
+}

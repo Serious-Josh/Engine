@@ -182,7 +182,13 @@ class RayTracingSceneResources
     // World identifiers and long names: 8 KiB per object at the object bound keeps headroom for both.
     static constexpr std::size_t MaxCandidateMetadataBytes = 8 * 1024 * MaxCandidateObjects;
     static constexpr std::size_t MaxCandidateTableBytes = 16 * 1024 * 1024;
+    // Memory expansion phase B: what one candidate may build in new acceleration-structure memory comes from the budget
+    // service's acceleration-structure category (MemoryBudget.h): its remaining budget, clamped between
+    // MinimumCandidateASBytes (so any ordinary mesh can still become resident) and MaxCandidateASBytes, the per-candidate work
+    // bound that keeps one candidate's builds within a frame (W6.4 batches by it). Without a budget, the work bound.
     static constexpr std::size_t MaxCandidateASBytes = 256 * 1024 * 1024;
+    static constexpr std::size_t MinimumCandidateASBytes = 64 * 1024 * 1024;
+    static std::size_t CandidateASByteLimit();
 
     bool Initialize(
       ID3D12Device5* device,
@@ -382,6 +388,8 @@ class RayTracingSceneResources
     friend class SceneHierarchyVerification;
     friend class DescriptorRecoveryVerification;
     friend class ResidencyBatchVerification;
+    // Memory expansion phase A census: the BLAS registry and the coarser levels' BLASes.
+    friend class MemoryRegistryVerification;
 #endif
     friend class SceneMaterialBindingPublication;
 #if defined(ENGINE_HAS_VERIFICATION)

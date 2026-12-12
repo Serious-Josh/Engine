@@ -13,6 +13,10 @@ class ResourceUploader;
 
 class Buffer
 {
+#if defined(ENGINE_HAS_VERIFICATION)
+    // Memory expansion phase A census: buffer sizes (GetSize).
+    friend class MemoryRegistryVerification;
+#endif
     public:
     Buffer() = default;
 

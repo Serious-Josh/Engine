@@ -30,6 +30,8 @@ class TopLevelAccelerationStructure
 #if defined(ENGINE_HAS_VERIFICATION)
     // ECS phase 9 (9c-2): reads the recorded instance descriptors back.
     friend class ResidencyBatchVerification;
+    // Memory expansion phase A census: result and scratch sizes.
+    friend class MemoryRegistryVerification;
 #endif
     public:
     TopLevelAccelerationStructure() = default;

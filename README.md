@@ -10,7 +10,7 @@ A fundamental principle for Engine is 'what you see is what you get' (WYSIWYG). 
 - Bindless Texturing
 - PBR
     - Fully OpenPBR Compliant
-- RayTracing (Out of Date) and PathTracing (ReSTIR-PT + SHARC)
+- RayTracing and PathTracing (ReSTIR-PT + SHARC)
 - GPU-Driven Adaptive Displacement (WIP)
 - Box3D Physics Integration
 - AngelScript Integration

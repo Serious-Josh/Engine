@@ -360,6 +360,8 @@ class Mesh
     private:
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class MarqueeSelectionVerification;
+    // Memory expansion phase A census: per-level buffer sizes.
+    friend class MemoryRegistryVerification;
 #endif
     void ResetMetadata() noexcept;
     MeshMetadata m_defaultMetadata = DefaultMeshMetadata(0);

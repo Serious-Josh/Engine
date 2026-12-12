@@ -35,6 +35,8 @@ namespace
     // PlaceRenderThreadTargets: set once on the renderer's thread.
     thread_local bool t_renderThreadTargets = false;
     thread_local std::uint32_t t_committedTargetScopes = 0;
+    // BudgetClassScope: the innermost scope's class, or -1 (derived from the placement).
+    thread_local int t_budgetClassOverride = -1;
     // The zero fill's source: a committed (zeroed) buffer copied as often as the filled buffer needs.
     constexpr std::uint64_t ZeroBufferBytes = 16ull * 1024ull * 1024ull;
 
@@ -104,12 +106,6 @@ namespace
     using TextureMemoryAllocator::HeapKind;
     using TextureMemoryAllocator::HeapKindCount;
 
-    bool EagerReclaimEnabled()
-    {
-        static const bool enabled = DebugSwitchEnabled("ENGINE_TEXTURE_HEAP_EAGER_RECLAIM");
-        return enabled;
-    }
-
     bool UnifiedHeapsEnabled()
     {
         static const bool enabled = DebugSwitchEnabled("ENGINE_TEXTURE_HEAP_UNIFIED");
@@ -127,6 +123,10 @@ namespace
         std::multimap<std::uint64_t, std::uint64_t> freeBySize;
         std::uint32_t liveRanges = 0;
         std::uint32_t pendingRanges = 0;
+        // Memory expansion phase B: live bytes by budget class, and the residency priority ApplyResidencyPriorities last
+        // set (heaps start at NORMAL).
+        std::array<std::uint64_t, TextureMemoryAllocator::BudgetClassCount> classLiveBytes{};
+        D3D12_RESIDENCY_PRIORITY appliedPriority = D3D12_RESIDENCY_PRIORITY_NORMAL;
 
         bool IsUnused() const
         {
@@ -191,6 +191,7 @@ namespace
     struct LiveAllocation
     {
         TextureMemoryAllocator::Category category = TextureMemoryAllocator::Category::SampledTextures;
+        TextureMemoryAllocator::BudgetClass budgetClass = TextureMemoryAllocator::BudgetClass::Textures;
         Heap* heap = nullptr;
         std::uint64_t offset = 0;
         std::uint64_t size = 0;
@@ -256,15 +257,14 @@ namespace
         // Allocator P6b: decided at the first placement from the device's resource heap tier.
         bool heapTierKnown = false;
         bool unifiedHeaps = false;
-        // Allocator P6a: the live ReclaimScope's queues (the frame queue first) and the thread it was created on.
-        bool reclaimActive = false;
-        std::vector<TextureMemoryAllocator::TrackedQueue> reclaimQueues;
-        std::thread::id reclaimThread;
         std::uint32_t heapsCreatedWhilePending = 0;
         std::uint64_t pendingBytesAtHeapCreations = 0;
-        std::array<D3D12_RESIDENCY_PRIORITY, HeapKindCount> priorities{D3D12_RESIDENCY_PRIORITY_NORMAL,
+        // Memory expansion phase B: residency priority by budget class, and for heaps that hold nothing.
+        std::array<D3D12_RESIDENCY_PRIORITY, TextureMemoryAllocator::BudgetClassCount> priorities{
             D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL, D3D12_RESIDENCY_PRIORITY_NORMAL,
             D3D12_RESIDENCY_PRIORITY_NORMAL};
+        D3D12_RESIDENCY_PRIORITY idlePriority = D3D12_RESIDENCY_PRIORITY_NORMAL;
+        std::array<std::uint64_t, TextureMemoryAllocator::BudgetClassCount> classLiveBytes{};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> budgets{};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> liveBytes{};
         std::array<std::uint64_t, TextureMemoryAllocator::CategoryCount> peakLiveBytes{};
@@ -398,41 +398,6 @@ namespace
         return state;
     }
 
-    // Under the allocator's lock, inside a ReclaimScope: whether every queue after the first (the frame queue) has completed
-    // all of its submissions. Those queues' ranges carry no fence stamps, so only an idle queue counts as done.
-    bool OtherReclaimQueuesIdle(const AllocatorState& state)
-    {
-        for(std::size_t index = 1; index < state.reclaimQueues.size(); ++index)
-        {
-            const TextureMemoryAllocator::TrackedQueue& queue = state.reclaimQueues[index];
-            const std::uint64_t completed = queue.fence->GetCompletedValue();
-
-            if(completed == UINT64_MAX || completed < queue.lastSubmittedFence())
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    // Under the allocator's lock, inside a ReclaimScope: whether a range stamped with the frame queue's values (as Collect
-    // stamps) is complete on every tracked queue, by fresh completed values.
-    bool ReclaimableNow(const AllocatorState& state, const PendingRange& range)
-    {
-        const TextureMemoryAllocator::TrackedQueue& frameQueue = state.reclaimQueues.front();
-        const std::uint64_t completed = frameQueue.fence->GetCompletedValue();
-
-        if(completed == UINT64_MAX)
-        {
-            return false;
-        }
-
-        const bool frameQueueDone = range.submissionLifetime != frameQueue.submissionLifetime ||
-            completed >= range.reusableAfterFence;
-        return frameQueueDone && OtherReclaimQueuesIdle(state);
-    }
-
     // Owned by the texture's private-data store. The D3D12 runtime releases it when the texture is destroyed, whoever
     // dropped the last reference, which returns the texture's range to the allocator.
     class PlacedTextureSentinel final : public IUnknown
@@ -522,6 +487,9 @@ namespace
             state.liveBytes[category] -= allocation.size;
             --state.liveTextures[category];
             state.totalLiveBytes -= allocation.size;
+            const auto budgetClass = static_cast<std::size_t>(allocation.budgetClass);
+            state.classLiveBytes[budgetClass] -= allocation.size;
+            allocation.heap->classLiveBytes[budgetClass] -= allocation.size;
             --allocation.heap->liveRanges;
             TraceEvent('R', m_identifier);
 
@@ -534,25 +502,6 @@ namespace
             }
 
             PendingRange range{allocation.heap, allocation.offset, allocation.size, m_identifier};
-
-            // Allocator P6a: inside a ReclaimScope, on its thread and with no frame recording open or awaiting submission
-            // (it may still use the texture), stamped now and free at once if every tracked queue has completed it.
-            if(state.reclaimActive && state.reclaimThread == std::this_thread::get_id() && !state.frameList &&
-                ResourceStateTransaction::RecordingFor(state.lastFrameList) == 0)
-            {
-                const TextureMemoryAllocator::TrackedQueue& frameQueue = state.reclaimQueues.front();
-                range.stamped = true;
-                range.submissionLifetime = frameQueue.submissionLifetime;
-                range.reusableAfterFence = frameQueue.lastSubmittedFence();
-
-                if(ReclaimableNow(state, range))
-                {
-                    allocation.heap->ReturnFree(allocation.offset, allocation.size);
-                    TraceEvent('F', m_identifier);
-                    return;
-                }
-            }
-
             ++allocation.heap->pendingRanges;
             state.pendingRanges.push_back(range);
         }
@@ -649,24 +598,32 @@ namespace
                 "resource heap tier 1") + ").");
     }
 
-    void ApplyResidencyPriority(ID3D12Device* device, ID3D12Heap* heap, D3D12_RESIDENCY_PRIORITY priority)
+    // Under the allocator's lock: the priority a heap should have for what it holds now.
+    D3D12_RESIDENCY_PRIORITY DesiredResidencyPriority(const AllocatorState& state, const Heap& heap)
     {
-        ComPtr<ID3D12Device1> device1;
+        bool holdsAnything = false;
+        D3D12_RESIDENCY_PRIORITY highest = D3D12_RESIDENCY_PRIORITY_MINIMUM;
 
-        if(priority == D3D12_RESIDENCY_PRIORITY_NORMAL || !device || FAILED(device->QueryInterface(IID_PPV_ARGS(&device1))))
+        for(std::size_t index = 0; index < TextureMemoryAllocator::BudgetClassCount; ++index)
         {
-            return;
+            // Compared as unsigned values: the enum's high priorities do not fit a signed int.
+            const bool higher = static_cast<std::uint32_t>(state.priorities[index]) > static_cast<std::uint32_t>(highest);
+
+            if(heap.classLiveBytes[index] != 0 && (!holdsAnything || higher))
+            {
+                holdsAnything = true;
+                highest = state.priorities[index];
+            }
         }
 
-        ID3D12Pageable* pageable = heap;
-        device1->SetResidencyPriority(1, &pageable, &priority);
+        return holdsAnything ? highest : state.idlePriority;
     }
 
     // Places a resource of allocationBytes in a heap of the category's kind: best fit over the free ranges, or a new heap
     // (a dedicated one above the kind's heap size), with a sentinel that returns the range when the resource is destroyed.
     HRESULT PlaceResource(ID3D12Device* device, const D3D12_RESOURCE_DESC& description, D3D12_RESOURCE_STATES initialState,
         const D3D12_CLEAR_VALUE* optimizedClearValue, std::uint64_t allocationBytes, TextureMemoryAllocator::Category category,
-        ID3D12Resource** resource, bool smallBuffer = false)
+        TextureMemoryAllocator::BudgetClass budgetClass, ID3D12Resource** resource, bool smallBuffer = false)
     {
         using TextureMemoryAllocator::Category;
         const std::uint64_t size = AlignUp(allocationBytes, smallBuffer ? D3D12_TIGHT_ALIGNMENT_MAX_PLACED_BUFFER_ALIGNMENT : PageBytes);
@@ -749,8 +706,8 @@ namespace
                     return E_OUTOFMEMORY;
                 }
 
+                // Its residency priority follows its contents (ApplyResidencyPriorities).
                 heap->heap->SetName(dedicated ? L"Texture memory dedicated heap" : L"Texture memory heap");
-                ApplyResidencyPriority(device, heap->heap.Get(), state.priorities[static_cast<std::size_t>(kind)]);
                 heap->kind = kind;
                 heap->capacity = heapDescription.SizeInBytes;
                 heap->dedicated = dedicated;
@@ -790,7 +747,7 @@ namespace
             // Registered before attaching, so a release through the sentinel always finds its allocation.
             {
                 const std::lock_guard lock(state.mutex);
-                state.liveAllocations[identifier] = {category, chosenHeap, chosenOffset, size, placed.Get()};
+                state.liveAllocations[identifier] = {category, budgetClass, chosenHeap, chosenOffset, size, placed.Get()};
             }
 
             attached = SUCCEEDED(placed->SetPrivateDataInterface(PlacedTextureGuid, sentinel));
@@ -826,6 +783,8 @@ namespace
             ++state.liveTextures[index];
             state.totalLiveBytes += size;
             state.peakTotalLiveBytes = (std::max)(state.peakTotalLiveBytes, state.totalLiveBytes);
+            state.classLiveBytes[static_cast<std::size_t>(budgetClass)] += size;
+            chosenHeap->classLiveBytes[static_cast<std::size_t>(budgetClass)] += size;
             ++state.texturesPlaced;
             state.texturesPlacedInReusedMemory += createdHeap ? 0 : 1;
 
@@ -1022,20 +981,6 @@ namespace
 
         std::erase_if(state.pendingRanges, reusable);
     }
-
-    // Under the allocator's lock, inside a ReclaimScope (allocator P6a): Collect against fresh completed values of the
-    // frame queue, when every other tracked queue has completed all of its submissions (otherwise nothing changes).
-    void ReclaimAtOnce(AllocatorState& state, std::vector<ComPtr<ID3D12Resource>>& released)
-    {
-        if(!OtherReclaimQueuesIdle(state))
-        {
-            return;
-        }
-
-        const TextureMemoryAllocator::TrackedQueue& frameQueue = state.reclaimQueues.front();
-        CollectLocked(state, frameQueue.submissionLifetime, frameQueue.lastSubmittedFence(),
-            frameQueue.fence->GetCompletedValue(), released);
-    }
 } // namespace
 
 TextureMemoryAllocator::CommittedTargetScope::CommittedTargetScope()
@@ -1046,6 +991,17 @@ TextureMemoryAllocator::CommittedTargetScope::CommittedTargetScope()
 TextureMemoryAllocator::CommittedTargetScope::~CommittedTargetScope()
 {
     --t_committedTargetScopes;
+}
+
+TextureMemoryAllocator::BudgetClassScope::BudgetClassScope(BudgetClass budgetClass)
+    : m_previous(t_budgetClassOverride)
+{
+    t_budgetClassOverride = static_cast<int>(budgetClass);
+}
+
+TextureMemoryAllocator::BudgetClassScope::~BudgetClassScope()
+{
+    t_budgetClassOverride = m_previous;
 }
 
 TextureMemoryAllocator::ActivatedBufferScope::ActivatedBufferScope()
@@ -1188,8 +1144,10 @@ HRESULT TextureMemoryAllocator::CreateTexture(ID3D12Device* device, const D3D12_
 
     const Category category = renderable ? Category::RenderableTextures :
         target ? Category::UnorderedTextures : Category::SampledTextures;
+    const BudgetClass budgetClass = t_budgetClassOverride >= 0 ? static_cast<BudgetClass>(t_budgetClassOverride) :
+        target ? BudgetClass::RenderTargets : BudgetClass::Textures;
     const HRESULT result = PlaceResource(device, description, initialState, optimizedClearValue, information.SizeInBytes,
-        category, resource);
+        category, budgetClass, resource);
 
     if(FAILED(result) || !renderThreadTarget)
     {
@@ -1266,8 +1224,13 @@ HRESULT TextureMemoryAllocator::CreateBuffer(ID3D12Device* device, const D3D12_R
         return E_NOTIMPL;
     }
 
+    // Acceleration-structure memory never leaves its state; the render thread's buffers are its working memory; the rest
+    // is uploaded data.
+    const BudgetClass budgetClass = t_budgetClassOverride >= 0 ? static_cast<BudgetClass>(t_budgetClassOverride) :
+        initialState == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE ? BudgetClass::AccelerationStructures :
+        renderThreadBuffer ? BudgetClass::RenderTargets : BudgetClass::Geometry;
     const HRESULT result = PlaceResource(device, placed, initialState, nullptr, information.SizeInBytes,
-        Category::Buffers, resource, tight);
+        Category::Buffers, budgetClass, resource, tight);
 
     if(FAILED(result) || !renderThreadBuffer)
     {
@@ -1345,51 +1308,6 @@ void TextureMemoryAllocator::Collect(std::uint64_t submissionLifetime, std::uint
     CollectLocked(state, submissionLifetime, lastSubmittedFence, completedFence, released);
 }
 
-TextureMemoryAllocator::ReclaimScope::ReclaimScope(std::vector<TrackedQueue> queues)
-{
-    const bool queuesValid = !queues.empty() && std::all_of(queues.begin(), queues.end(), [](const TrackedQueue& queue)
-    {
-        return queue.fence != nullptr && static_cast<bool>(queue.lastSubmittedFence);
-    });
-
-    if(!EagerReclaimEnabled() || !queuesValid)
-    {
-        return;
-    }
-
-    AllocatorState& state = *GetState();
-    // Released after the lock (declared before it), like Collect's; their ranges then take the scope's eager path.
-    std::vector<ComPtr<ID3D12Resource>> released;
-    const std::lock_guard lock(state.mutex);
-
-    if(state.reclaimActive)
-    {
-        return;
-    }
-
-    state.reclaimActive = true;
-    state.reclaimQueues = std::move(queues);
-    state.reclaimThread = std::this_thread::get_id();
-    m_active = true;
-    ReclaimAtOnce(state, released);
-}
-
-TextureMemoryAllocator::ReclaimScope::~ReclaimScope()
-{
-    if(!m_active)
-    {
-        return;
-    }
-
-    AllocatorState& state = *GetState();
-    std::vector<ComPtr<ID3D12Resource>> released;
-    const std::lock_guard lock(state.mutex);
-    // What other threads released meanwhile, or what was not complete at its release.
-    ReclaimAtOnce(state, released);
-    state.reclaimActive = false;
-    state.reclaimQueues.clear();
-}
-
 void TextureMemoryAllocator::Trim()
 {
     AllocatorState& state = *GetState();
@@ -1444,18 +1362,57 @@ void TextureMemoryAllocator::SetBudget(Category category, std::uint64_t bytes)
     state.budgets[static_cast<std::size_t>(category)] = bytes;
 }
 
-void TextureMemoryAllocator::SetResidencyPriority(Category category, D3D12_RESIDENCY_PRIORITY priority)
+TextureMemoryAllocator::BudgetUsage TextureMemoryAllocator::GetBudgetUsage()
 {
     AllocatorState& state = *GetState();
     const std::lock_guard lock(state.mutex);
-    const HeapKind kind = KindFor(category, state.unifiedHeaps);
-    state.priorities[static_cast<std::size_t>(kind)] = priority;
+    BudgetUsage usage;
+    usage.classLiveBytes = state.classLiveBytes;
+    usage.liveBytes = state.totalLiveBytes;
+    usage.reservedBytes = state.reservedBytes;
+    return usage;
+}
+
+void TextureMemoryAllocator::SetResidencyPriority(BudgetClass budgetClass, D3D12_RESIDENCY_PRIORITY priority)
+{
+    AllocatorState& state = *GetState();
+    const std::lock_guard lock(state.mutex);
+    state.priorities[static_cast<std::size_t>(budgetClass)] = priority;
+}
+
+void TextureMemoryAllocator::SetIdleHeapResidencyPriority(D3D12_RESIDENCY_PRIORITY priority)
+{
+    AllocatorState& state = *GetState();
+    const std::lock_guard lock(state.mutex);
+    state.idlePriority = priority;
+}
+
+void TextureMemoryAllocator::ApplyResidencyPriorities()
+{
+    AllocatorState& state = *GetState();
+    const std::lock_guard lock(state.mutex);
+    ComPtr<ID3D12Device1> device;
 
     for(const auto& heap : state.heaps)
     {
-        if(heap->kind == kind)
+        const D3D12_RESIDENCY_PRIORITY desired = DesiredResidencyPriority(state, *heap);
+
+        if(desired == heap->appliedPriority)
         {
-            ApplyResidencyPriority(state.device, heap->heap.Get(), priority);
+            continue;
+        }
+
+        if(!device && (!state.device || FAILED(state.device->QueryInterface(IID_PPV_ARGS(&device)))))
+        {
+            return;
+        }
+
+        ID3D12Pageable* pageable = heap->heap.Get();
+        D3D12_RESIDENCY_PRIORITY priority = desired;
+
+        if(SUCCEEDED(device->SetResidencyPriority(1, &pageable, &priority)))
+        {
+            heap->appliedPriority = desired;
         }
     }
 }

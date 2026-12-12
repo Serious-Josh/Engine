@@ -201,7 +201,16 @@ void WindPass::Shutdown()
     m_initialized = false;
 }
 
-void WindPass::Retire(std::unique_ptr<Mesh> mesh)
+void WindPass::PoseMeshDeleter::operator()(Mesh* mesh) const noexcept
+{
+    if(mesh)
+    {
+        mesh->Shutdown();
+        delete mesh;
+    }
+}
+
+void WindPass::Retire(PoseMesh mesh)
 {
     if(mesh)
     {
@@ -513,7 +522,7 @@ Mesh* WindPass::AcquireKeyed(const Request& request, bool own, bool create, ID3D
         return nullptr;
     }
 
-    auto mesh = std::make_unique<Mesh>();
+    PoseMesh mesh(new Mesh());
 
     if(!mesh->InitializeWindPose(device, descriptorHeap, *request.source, adopted ? request.adopted : nullptr,
         adopted ? AdoptedReach(*request.adopted, request.height) : 0.0f))

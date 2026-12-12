@@ -2586,10 +2586,12 @@ private:
     static void MarkModeResourceUsed(ModeResourceResidency& residency) noexcept;
     // After a confirmed submission: a mode used by the recording was last used at that submission's fence.
     void CommitModeResourceSubmission(ModeResourceResidency& residency);
-    // The DXGI local-segment pressure state for retirement, with the hysteresis NRD retention uses.
+    // Memory expansion phase B: whether the budget service (MemoryBudget.h) reports pressure, for early retirement.
     bool IsModeResourceMemoryUnderPressure();
+    // Once per frame: hands the testing override to the budget service and lets it sample when due.
+    void UpdateMemoryBudget();
     bool m_modeResourceUnderPressure = false;
-    // Testing only: a DXGI headroom fraction used instead of the adapter's (negative queries DXGI).
+    // Testing only: a headroom fraction the budget service uses instead of the measured one (negative measures).
     double m_modeResourceHeadroomOverrideForTesting = -1.0;
 
     // Retires the inactive Legacy textures (M0c.2). Called on recordings that do not render Legacy.
@@ -3542,13 +3544,9 @@ private:
         std::uint64_t usageBytes = 0;
     };
 
-    // Enter pressure below 10% local-budget headroom, leave it above 20% (hysteresis).
-    static constexpr double NrdRetentionEvictHeadroom = 0.10;
-    static constexpr double NrdRetentionResumeHeadroom = 0.20;
+    // Pressure (below 10% local-budget headroom, until above 20%) comes from MemoryBudget (memory expansion phase B).
     std::array<NrdRetentionState, static_cast<size_t>(NrdRetentionGroup::Count)> m_nrdRetention{};
     NrdRetentionStatus m_nrdRetentionStatus;
-    IDXGIAdapter3* m_videoMemoryAdapter = nullptr;
-    bool m_videoMemoryAdapterQueried = false;
     std::uint64_t m_nrdRetentionFrame = 0;
     // Diagnostics only: behave as if DXGI reported no budget (the one-inactive-group fallback). The headroom override is the
     // shared m_modeResourceHeadroomOverrideForTesting.
@@ -3563,7 +3561,6 @@ private:
     // After a confirmed submission: the active groups' last use is that submission's fence.
     void CommitNrdRetentionSubmission();
     bool EvictNrdRetentionGroup(NrdRetentionGroup group, bool underPressure);
-    bool QueryVideoMemoryHeadroom(double& headroom);
     // Records one progressive iteration (or holds a converged image) and presents it as scene colour.
     // projection is the frame's rendering projection (jittered when UPSCALING.2B jitter is active): every G-buffer
     // reconstruction uses it. cameraProjection is the unjittered one and identifies the camera in the accumulation key.

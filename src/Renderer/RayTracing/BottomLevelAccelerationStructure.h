@@ -18,6 +18,10 @@ struct BLASRetirementBatchIdentity
 
 class BottomLevelAccelerationStructure
 {
+#if defined(ENGINE_HAS_VERIFICATION)
+    // Memory expansion phase A census: result, scratch and compaction state.
+    friend class MemoryRegistryVerification;
+#endif
     public:
     BottomLevelAccelerationStructure() = default;
 

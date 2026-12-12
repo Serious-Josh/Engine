@@ -248,6 +248,7 @@ bool TopLevelAccelerationStructure::Initialize(
     // Scratch and result in Engine-owned memory (TextureMemoryAllocator.h), activated below before the build; committed
     // otherwise.
     const TextureMemoryAllocator::ActivatedBufferScope placement;
+    const TextureMemoryAllocator::BudgetClassScope budgetClass(TextureMemoryAllocator::BudgetClass::AccelerationStructures);
     HRESULT result = TextureMemoryAllocator::CreateBuffer(device, resourceDescription, D3D12_RESOURCE_STATE_COMMON,
         &m_scratchResource);
 

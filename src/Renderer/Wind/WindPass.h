@@ -140,9 +140,17 @@ class WindPass
 
     struct ClusterSource;
 
+    // A pose's mesh: Mesh and Buffer have no destructors, so a pose's buffers and descriptors go only through
+    // Mesh::Shutdown; the deleter calls it wherever a pose mesh goes (retired, cleared, WindPass shut down).
+    struct PoseMeshDeleter
+    {
+        void operator()(Mesh* mesh) const noexcept;
+    };
+    using PoseMesh = std::unique_ptr<Mesh, PoseMeshDeleter>;
+
     struct Pose
     {
-        std::unique_ptr<Mesh> mesh;
+        PoseMesh mesh;
         // What the source was when the pose was made: a replaced source (same address, other buffers) makes it stale.
         ID3D12Resource* sourceVertices = nullptr;
         Vector3 base{0.0f, 0.0f, 0.0f};
@@ -175,11 +183,11 @@ class WindPass
 
     struct Retired
     {
-        std::unique_ptr<Mesh> mesh;
+        PoseMesh mesh;
         std::uint64_t frame = 0;
     };
 
-    void Retire(std::unique_ptr<Mesh> mesh);
+    void Retire(PoseMesh mesh);
     // Acquire for one pose: a foliage part's own (`own`, promoted) or shared one; `create` makes a missing one.
     Mesh* AcquireKeyed(const Request& request, bool own, bool create, ID3D12Device* device, DescriptorHeap& descriptorHeap);
     // Picks this frame's promoted plants from last frame's offers and moves their blends by `seconds`.
@@ -206,6 +214,13 @@ class WindPass
         Buffer vertices;
         Buffer corners;
         bool uploaded = false;
+
+        // Buffer has no destructor: released with the last pose (or pose mesh) that keeps it.
+        ~ClusterSource()
+        {
+            vertices.Shutdown();
+            corners.Shutdown();
+        }
     };
     std::shared_ptr<ClusterSource> FindClusterSource(const Mesh& source, ID3D12Device* device, DescriptorHeap& descriptorHeap);
     void UploadClusterSource(ClusterSource& source, ID3D12GraphicsCommandList* commandList);

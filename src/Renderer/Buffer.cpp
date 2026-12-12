@@ -1,4 +1,5 @@
 #include "Buffer.h"
+#include "Debug/FrameResourceObserver.h"
 #include "Debug/MemoryRegistry.h"
 #include "DescriptorHeap.h"
 #include "MeshArena.h"
@@ -674,6 +675,8 @@ void Buffer::Transition(
     ID3D12GraphicsCommandList* commandList,
     D3D12_RESOURCE_STATES newState)
 {
+    ENGINE_OBSERVE_TRANSITION(commandList, m_resource, newState);
+
     if (!commandList || !m_resource || m_resourceState.Get() == newState)
     {
         return;
@@ -699,6 +702,8 @@ bool Buffer::PrepareTransition(
     D3D12_RESOURCE_STATES newState,
     D3D12_RESOURCE_BARRIER& barrier)
 {
+    ENGINE_OBSERVE_TRANSITION(commandList, m_resource, newState);
+
     if (!m_resource || m_resourceState.Get() == newState)
     {
         return false;

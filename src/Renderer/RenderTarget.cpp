@@ -1,4 +1,5 @@
 #include "RenderTarget.h"
+#include "Debug/FrameResourceObserver.h"
 #include "Debug/MemoryRegistry.h"
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
@@ -169,6 +170,8 @@ void RenderTarget::Transition(
     ID3D12GraphicsCommandList* commandList,
     D3D12_RESOURCE_STATES newState)
 {
+    ENGINE_OBSERVE_TRANSITION(commandList, m_resource, newState);
+
     if (!m_resource || !commandList || m_state.Get() == newState)
     {
         return;

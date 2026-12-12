@@ -53,6 +53,9 @@ namespace
         // Engine-owned memory (TextureMemoryAllocator.h), activated by the first BLAS built in it; committed otherwise. A block
         // the pool releases returns its range to that allocator.
         ID3D12Resource* placed = nullptr;
+        // Memory expansion phase B: BLAS results and scratch count as acceleration structures, mesh arenas as geometry.
+        const TextureMemoryAllocator::BudgetClassScope budgetClass(settings.category == MemoryCategory::AccelerationStructures ?
+            TextureMemoryAllocator::BudgetClass::AccelerationStructures : TextureMemoryAllocator::BudgetClass::Geometry);
 
         if(SUCCEEDED(TextureMemoryAllocator::CreateBuffer(device, description, settings.state, &placed)))
         {

@@ -449,6 +449,7 @@ void DisplacementPass::Shutdown()
     m_frame.draws.Shutdown();
     m_frame.counters.Shutdown();
     m_frame.arguments.Shutdown();
+    m_frame.oddArguments.Shutdown();
     m_frame.nodes[0].Shutdown();
     m_frame.nodes[1].Shutdown();
     m_frame.leaves.Shutdown();

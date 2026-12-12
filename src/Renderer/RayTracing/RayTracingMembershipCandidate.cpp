@@ -11,6 +11,7 @@
 #include "Renderer/CommandContext.h"
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/Material.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/ShaderData.h"
 #include "Scene/FileSceneRuntime.h"
@@ -73,26 +74,27 @@ namespace
         return true;
     }
 
-    bool ChargeGPUAllocation(std::size_t bytes, std::size_t& total)
+    // limit: RayTracingSceneResources::CandidateASByteLimit, taken once per candidate.
+    bool ChargeGPUAllocation(std::size_t bytes, std::size_t limit, std::size_t& total)
     {
-        if (!bytes || bytes > RayTracingSceneResources::MaxCandidateASBytes)
+        if (!bytes || bytes > limit)
         {
             return false;
         }
 
         constexpr auto alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         const auto aligned = (bytes + alignment - 1) & ~(alignment - 1);
-        return Charge(aligned, RayTracingSceneResources::MaxCandidateASBytes, total);
+        return Charge(aligned, limit, total);
     }
 
     bool ChargeAS(ID3D12Device5* device, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS& inputs,
-        std::size_t& total)
+        std::size_t limit, std::size_t& total)
     {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info{};
         device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
         const auto scratch = (std::max)(info.ScratchDataSizeInBytes, info.UpdateScratchDataSizeInBytes);
 
-        return ChargeGPUAllocation(info.ResultDataMaxSizeInBytes, total) && ChargeGPUAllocation(scratch, total);
+        return ChargeGPUAllocation(info.ResultDataMaxSizeInBytes, limit, total) && ChargeGPUAllocation(scratch, limit, total);
     }
 
     // ENGINE_W6_FULL_CANDIDATES=1 builds every residency candidate from the whole scene (the pre-W6.2 path), for comparison.
@@ -148,6 +150,13 @@ namespace
         return std::make_shared<const std::vector<std::string>>(unique.begin(), unique.end());
     }
 
+}
+
+std::size_t RayTracingSceneResources::CandidateASByteLimit()
+{
+    const std::uint64_t headroom = MemoryBudget::GetCategoryHeadroomBytes(MemoryBudget::Category::AccelerationStructures);
+    const std::uint64_t limit = (std::min)(headroom, static_cast<std::uint64_t>(MaxCandidateASBytes));
+    return static_cast<std::size_t>((std::max)(limit, static_cast<std::uint64_t>(MinimumCandidateASBytes)));
 }
 
 // These fields record separate facts, not one exclusive phase. Preparation owns
@@ -533,6 +542,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     // Preflight before constructing tables, AS or staging buffers.
     std::size_t tableBytes = objects.size() * sizeof(RayTracingInstanceData) + sizeof(unsigned int);
     std::size_t asBytes = 0;
+    const std::size_t asByteLimit = CandidateASByteLimit();
     state.blasPointers = m_blasRegistry.bottomLevelPointers;
 
     // ECS phase 9 (9e-8): a requested compaction keeps the BLASes of the meshes the candidate's slots bind (old order), and only
@@ -672,7 +682,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             inputs.pGeometryDescs = &geometry;
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
 
-            if (!ChargeAS(device, inputs, asBytes) || state.newMeshes.size() >= MaxCandidateProposals)
+            if (!ChargeAS(device, inputs, asByteLimit, asBytes) || state.newMeshes.size() >= MaxCandidateProposals)
             {
                 return Fail(error, "Candidate new-BLAS build exceeds its work budget.");
             }
@@ -702,9 +712,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         tlas.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE;
 
-        if ((!membershipSource && !residents) || (residents && (!ChargeAS(device, tlas, asBytes) ||
-            !ChargeGPUAllocation(residents * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), asBytes) ||
-            !ChargeGPUAllocation(residents * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), asBytes))))
+        if ((!membershipSource && !residents) || (residents && (!ChargeAS(device, tlas, asByteLimit, asBytes) ||
+            !ChargeGPUAllocation(residents * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), asByteLimit, asBytes) ||
+            !ChargeGPUAllocation(residents * sizeof(D3D12_RAYTRACING_INSTANCE_DESC), asByteLimit, asBytes))))
         {
             return Fail(error, "Candidate TLAS build exceeds its work budget.");
         }

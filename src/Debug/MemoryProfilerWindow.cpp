@@ -3,6 +3,7 @@
 #include "Debug/MemoryHistory.h"
 #include "Debug/MemoryMonitor.h"
 #include "Debug/MemoryRegistry.h"
+#include "Renderer/MemoryBudget.h"
 
 #include "imgui.h"
 
@@ -228,6 +229,85 @@ namespace
         }
 
         ImGui::TextDisabled("Tracked allocations exclude NRD, DLSS, swap chains and driver overhead, so they are not expected to equal DXGI usage.");
+    }
+
+    // Memory expansion phase B: the budget service's last sample (MemoryBudget.h): one line per category and the pressure
+    // level. Read from its cached snapshot; nothing here queries DXGI.
+    void DrawBudget()
+    {
+        const MemoryBudget::Snapshot budget = MemoryBudget::GetSnapshot();
+
+        if(!budget.sampled)
+        {
+            ImGui::TextColored(UnavailableColor, "The budget service has not sampled yet.");
+            return;
+        }
+
+        const ImVec4 pressureColor = budget.pressure == MemoryBudget::Pressure::None ? ImGui::GetStyleColorVec4(ImGuiCol_Text) :
+            WarningColor;
+        ImGui::TextColored(pressureColor, "Pressure: %s (headroom %.1f%%%s)", MemoryBudget::PressureName(budget.pressure),
+            budget.headroom * 100.0, budget.headroomOverridden ? ", testing override" :
+            budget.budgetOverridden ? ", Debug budget override" : "");
+
+        if(!budget.budgetAvailable)
+        {
+            ImGui::TextColored(UnavailableColor, "No DXGI budget: only grace periods retire inactive sets.");
+        }
+
+        const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
+
+        if(ImGui::BeginTable("Budget categories", 4, flags))
+        {
+            ImGui::TableSetupColumn("Category");
+            ImGui::TableSetupColumn("Used");
+            ImGui::TableSetupColumn("Budget");
+            ImGui::TableSetupColumn("Utilization");
+            ImGui::TableHeadersRow();
+
+            for(std::size_t index = 0; index < MemoryBudget::CategoryCount; ++index)
+            {
+                const auto category = static_cast<MemoryBudget::Category>(index);
+                const MemoryBudget::CategoryUsage& usage = budget.categories[index];
+                LabelCell(MemoryBudget::CategoryName(category));
+                ImGui::TableSetColumnIndex(1);
+                BytesCell(true, usage.usedBytes);
+                ImGui::TableSetColumnIndex(2);
+                BytesCell(usage.budgetBytes != 0, usage.budgetBytes);
+                ImGui::TableSetColumnIndex(3);
+
+                if(usage.budgetBytes != 0)
+                {
+                    const float fraction = static_cast<float>(static_cast<double>(usage.usedBytes) / usage.budgetBytes);
+                    char overlay[32];
+                    std::snprintf(overlay, sizeof(overlay), "%.1f%%", fraction * 100.0f);
+                    ImGui::ProgressBar((std::min)(fraction, 1.0f), ImVec2(-1.0f, 0.0f), overlay);
+                }
+                else
+                {
+                    ImGui::TextColored(UnavailableColor, "-");
+                }
+            }
+
+            LabelCell("Pool free (reusable)");
+            ImGui::TableSetColumnIndex(1);
+            BytesCell(true, budget.poolFreeBytes);
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextDisabled("of %.1f MiB reserved", budget.poolReservedBytes / MiB);
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextColored(UnavailableColor, "-");
+
+            LabelCell("DXGI local");
+            ImGui::TableSetColumnIndex(1);
+            BytesCell(true, budget.localUsageBytes);
+            ImGui::TableSetColumnIndex(2);
+            BytesCell(budget.localBudgetBytes != 0, budget.localBudgetBytes);
+            ImGui::TableSetColumnIndex(3);
+            ImGui::Text("%llu samples, %llu budget changes", static_cast<unsigned long long>(budget.samples),
+                static_cast<unsigned long long>(budget.budgetNotifications));
+            ImGui::EndTable();
+        }
+
+        ImGui::TextDisabled("Category budgets are shares of DXGI's local budget; upload / staging is the non-local segment.");
     }
 
     void DrawBreakdown(const MemoryProfilerModel& model)
@@ -545,6 +625,11 @@ namespace MemoryProfilerWindow
                 if(ImGui::CollapsingHeader("Overview", ImGuiTreeNodeFlags_DefaultOpen))
                 {
                     DrawOverview(state.model);
+                }
+
+                if(ImGui::CollapsingHeader("Budget", ImGuiTreeNodeFlags_DefaultOpen))
+                {
+                    DrawBudget();
                 }
 
                 if(ImGui::CollapsingHeader("Breakdown", ImGuiTreeNodeFlags_DefaultOpen))

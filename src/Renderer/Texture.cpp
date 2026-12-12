@@ -1,4 +1,5 @@
 #include "Texture.h"
+#include "Debug/FrameResourceObserver.h"
 #include "Debug/MemoryRegistry.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "DescriptorHeap.h"
@@ -325,6 +326,8 @@ void Texture::Transition(
     ID3D12GraphicsCommandList* commandList,
     D3D12_RESOURCE_STATES newState)
 {
+    ENGINE_OBSERVE_TRANSITION(commandList, m_resource, newState);
+
     if (!m_resource || !commandList)
     {
         return;
@@ -344,6 +347,8 @@ void Texture::Transition(
     D3D12_RESOURCE_STATES newState,
     unsigned int subresource)
 {
+    ENGINE_OBSERVE_TRANSITION(commandList, m_resource, newState);
+
     if (!m_resource || !commandList || subresource >= m_subresourceStates.Get().size())
     {
 

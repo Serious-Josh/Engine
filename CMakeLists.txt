@@ -494,6 +494,7 @@ add_library(EngineCore OBJECT
     src/Renderer/RayTracing/RayTracingMembershipCandidate.cpp
     src/Renderer/RendererMembershipCandidate.cpp
     src/Renderer/TextureMemoryAllocator.cpp
+    src/Renderer/MemoryBudget.cpp
     src/Renderer/RendererEnvironmentPreparation.cpp
     src/Renderer/RendererPhysicalSky.cpp
     src/Renderer/RendererGeometryUploads.cpp

@@ -48,9 +48,14 @@
 // aliasing barrier on activation; the render thread's buffers are also zero-filled then, because owners written for
 // committed buffers may rely on zeroed contents (AIR counters, ReSTIR PT stagnancy maps).
 //
+// Budget classes (memory expansion phase B): every placement also carries what it is for (BudgetClass), which
+// MemoryBudget reports by category and which sets the residency priority of the heap holding it: a heap takes the highest
+// priority among the classes it holds, or the idle priority when it holds nothing (ApplyResidencyPriorities, at the budget
+// service's sample rate). With unified heaps most heaps hold render targets, so the priorities mostly separate heaps of
+// sampled textures and geometry, and empty heaps, from the rest.
+//
 // For later (not implemented): per-category budgets are stored and reported, not enforced; each live allocation has a
-// stable identifier and can be enumerated, so a defragmenter can re-place a texture and hand its owner the new resource;
-// SetResidencyPriority applies to a category's heaps.
+// stable identifier and can be enumerated, so a defragmenter can re-place a texture and hand its owner the new resource.
 namespace TextureMemoryAllocator
 {
     // 64 MiB: a few 4096² BC textures per heap. Larger heaps leave more reserved but unused memory per heap kind (256 MiB
@@ -85,6 +90,43 @@ namespace TextureMemoryAllocator
     };
 
     inline constexpr std::size_t CategoryCount = static_cast<std::size_t>(Category::Count);
+
+    // Memory expansion phase B: MemoryBudget's categories for a placement. Derived from the placement (render-target, depth
+    // and unordered-access textures and the render thread's buffers: RenderTargets; other textures: Textures; buffers in
+    // RAYTRACING_ACCELERATION_STRUCTURE state: AccelerationStructures; other buffers: Geometry) unless a BudgetClassScope
+    // names it.
+    enum class BudgetClass : std::uint8_t
+    {
+        RenderTargets,
+        Textures,
+        Geometry,
+        AccelerationStructures,
+        Count
+    };
+
+    inline constexpr std::size_t BudgetClassCount = static_cast<std::size_t>(BudgetClass::Count);
+
+    // While one is alive on the creating thread, its placements count as budgetClass (scopes nest; the innermost wins):
+    // acceleration-structure scratch, and pool blocks whose owner knows what they hold.
+    class BudgetClassScope
+    {
+    public:
+        explicit BudgetClassScope(BudgetClass budgetClass);
+        ~BudgetClassScope();
+        BudgetClassScope(const BudgetClassScope&) = delete;
+        BudgetClassScope& operator=(const BudgetClassScope&) = delete;
+
+    private:
+        int m_previous = -1;
+    };
+
+    // Live bytes by budget class and the heaps' reservation, without walking the heaps (MemoryBudget's sample).
+    struct BudgetUsage
+    {
+        std::array<std::uint64_t, BudgetClassCount> classLiveBytes{};
+        std::uint64_t liveBytes = 0;
+        std::uint64_t reservedBytes = 0;
+    };
 
     struct CategoryStatistics
     {
@@ -237,34 +279,6 @@ namespace TextureMemoryAllocator
     // Once per frame and after GPU drains, by the owner of the frame queue (as BLASMemoryPool::Collect).
     void Collect(std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
 
-    // A queue whose submissions may use placed memory: its fence, its last submitted fence value (read whenever needed, so
-    // a submission during a ReclaimScope counts) and its submission lifetime, as Collect takes them.
-    struct TrackedQueue
-    {
-        ID3D12Fence* fence = nullptr;
-        std::function<std::uint64_t()> lastSubmittedFence;
-        std::uint64_t submissionLifetime = 0;
-    };
-
-    // Allocator P6a: eager reclaim where many targets are released and recreated at once (ResizeScene). On construction it
-    // reclaims every pending range against fresh completed values of the queues; while it is alive, a range released on
-    // this thread is checked at once: it is free when the first queue (the frame queue, whose fence Collect uses) has
-    // completed every submission made up to the release and every other queue has completed all of its submissions;
-    // otherwise it stays pending, as without the scope. It assumes nothing about GPU idleness. With a frame recording open,
-    // released ranges stay pending (that recording may still use them). One scope at a time: a nested one does nothing.
-    // Debug: ENGINE_TEXTURE_HEAP_EAGER_RECLAIM=0 makes every scope do nothing (A/B).
-    class ReclaimScope
-    {
-    public:
-        explicit ReclaimScope(std::vector<TrackedQueue> queues);
-        ~ReclaimScope();
-        ReclaimScope(const ReclaimScope&) = delete;
-        ReclaimScope& operator=(const ReclaimScope&) = delete;
-
-    private:
-        bool m_active = false;
-    };
-
     // At a full-idle point after the final GPU drain: returns pending ranges and releases every heap that holds no live
     // texture. Heaps that still hold textures stay until their last texture is released.
     void Trim();
@@ -272,8 +286,16 @@ namespace TextureMemoryAllocator
     Statistics GetStatistics();
     std::string DescribeStatistics();
 
+    BudgetUsage GetBudgetUsage();
+
     void SetBudget(Category category, std::uint64_t bytes);
-    void SetResidencyPriority(Category category, D3D12_RESIDENCY_PRIORITY priority);
+    // The priority a heap holding this class takes (the highest among the classes it holds), and the priority of heaps
+    // that hold nothing. Both take effect at the next ApplyResidencyPriorities.
+    void SetResidencyPriority(BudgetClass budgetClass, D3D12_RESIDENCY_PRIORITY priority);
+    void SetIdleHeapResidencyPriority(D3D12_RESIDENCY_PRIORITY priority);
+    // Sets each heap whose contents changed its priority since the last call (ID3D12Device1::SetResidencyPriority, which
+    // neither evicts nor waits). Called at a low rate (MemoryBudget::Update), not on placement or release.
+    void ApplyResidencyPriorities();
     // Visits every live allocation under the allocator's lock: the callback must not call back into the allocator.
     void ForEachLiveAllocation(const std::function<void(const AllocationInfo&)>& visit);
 }

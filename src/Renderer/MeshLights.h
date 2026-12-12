@@ -87,6 +87,12 @@ class MeshLightBuffer
 
     void Shutdown();
 
+    // Whether the buffer exists (memory expansion phase B: it retires with Path Tracing's resources).
+    bool IsAllocated() const noexcept
+    {
+        return m_buffer.GetResource() != nullptr;
+    }
+
     private:
     bool Grow(ID3D12Device* device, DescriptorHeap& descriptorHeap, std::uint64_t bytes, std::uint64_t lastSubmittedFence,
         std::string& error);

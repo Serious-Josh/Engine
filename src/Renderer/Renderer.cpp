@@ -21,6 +21,7 @@
 #include "ResourceStateTransaction.h"
 #include "Renderer/Mesh.h"
 #include "Renderer/TextureMemoryAllocator.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/Passes/EquirectangularToCubemapPass.h"
 #include "Renderer/Passes/EnvironmentMipPass.h"
 #include "Renderer/Passes/DiffuseIrradiancePass.h"
@@ -2094,6 +2095,9 @@ bool Renderer::InitializeDevice()
     }
     m_commandContextInitialized=true;
 
+    // Memory expansion phase B: the video-memory budget service (MemoryBudget.h), sampled from the frame loop.
+    MemoryBudget::Start(m_graphicsDevice.GetFactory(), m_graphicsDevice.GetDevice());
+
     return true;
 }
 
@@ -2267,11 +2271,6 @@ bool Renderer::ResizeScene(unsigned int width, unsigned int height)
         Log::Error("Failed to confirm GPU completion before scene resize.");
         return false;
     }
-
-    // Allocator P6a: the targets released below are recreated into their own memory once the frame queue has completed
-    // them, checked against its fence at each release, instead of only from the next frame (TextureMemoryAllocator.h).
-    const TextureMemoryAllocator::ReclaimScope reclaim({{m_commandContext.GetFence(),
-        [this]() { return m_commandContext.GetLastSubmissionFenceValue(); }, m_commandContext.GetSubmissionLifetime()}});
 
     if(m_dlssRetryPending)
     {
@@ -2800,31 +2799,21 @@ void Renderer::CommitModeResourceSubmission(ModeResourceResidency& residency)
     }
 }
 
+// Memory expansion phase B: the budget service's level (MemoryBudget.h), sampled at the start of the frame. Soft pressure
+// starts below 10% local headroom and ends above 20%, the thresholds retention always used; without a budget it stays none,
+// so only the grace period retires resources.
 bool Renderer::IsModeResourceMemoryUnderPressure()
 {
-    double headroom = 1.0;
-
-    if(m_modeResourceHeadroomOverrideForTesting >= 0.0)
-    {
-        headroom = m_modeResourceHeadroomOverrideForTesting;
-    }
-    else if(!QueryVideoMemoryHeadroom(headroom))
-    {
-        // Without a budget only the grace period retires resources.
-        return false;
-    }
-
-    // The thresholds NRD retention uses: below 10% headroom is pressure, above 20% ends it.
-    if(headroom < NrdRetentionEvictHeadroom)
-    {
-        m_modeResourceUnderPressure = true;
-    }
-    else if(headroom > NrdRetentionResumeHeadroom)
-    {
-        m_modeResourceUnderPressure = false;
-    }
-
+    m_modeResourceUnderPressure = MemoryBudget::GetPressure() != MemoryBudget::Pressure::None;
     return m_modeResourceUnderPressure;
+}
+
+// Memory expansion phase B: once per frame, after the pools collected and before the frame's resource decisions. Cheap
+// unless a sample is due (MemoryBudget::SampleInterval) or the headroom override for testing changed.
+void Renderer::UpdateMemoryBudget()
+{
+    MemoryBudget::SetHeadroomOverrideForTesting(m_modeResourceHeadroomOverrideForTesting);
+    MemoryBudget::Update();
 }
 
 // M0c.2: called on recordings that do not render Legacy, after the frame's mode is committed and before it records
@@ -2905,6 +2894,9 @@ void Renderer::ReleasePathTracingResources()
     m_previousGBufferHistory.Shutdown();
     InvalidatePreviousGBufferHistory();
     m_previousGBufferReadSlot = 0;
+    // Memory expansion phase B: the emissive mesh lights are read only by path-traced frames (Prepare runs on those alone),
+    // so they retire with the set; the next path-traced frame rebuilds them from the scene, as a scene's first frame does.
+    m_meshLightBuffer.Shutdown();
     m_pathTraceResetPending = true;
     m_pathTraceStatus.resourceBytes = 0;
 }
@@ -6560,40 +6552,6 @@ bool Renderer::IsNrdRetentionGroupTransitionPending(NrdRetentionGroup group, boo
     return !runPathTrace && status.requested != RendererLightingMode::Legacy;
 }
 
-// DXGI local-segment headroom, (budget - usage) / budget. False when the adapter or its budget is unavailable.
-bool Renderer::QueryVideoMemoryHeadroom(double& headroom)
-{
-    if(!m_videoMemoryAdapterQueried)
-    {
-        m_videoMemoryAdapterQueried = true;
-        IDXGIFactory4* factory = m_graphicsDevice.GetFactory();
-        ID3D12Device* device = m_graphicsDevice.GetDevice();
-
-        if(!factory || !device || FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(),
-            IID_PPV_ARGS(&m_videoMemoryAdapter))))
-        {
-            m_videoMemoryAdapter = nullptr;
-            Log::Warning("Video-memory budget unavailable; at most one inactive NRD group is retained.");
-        }
-    }
-
-    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-
-    if(!m_videoMemoryAdapter ||
-        FAILED(m_videoMemoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) || info.Budget == 0)
-    {
-        m_nrdRetentionStatus.budgetAvailable = false;
-        return false;
-    }
-
-    m_nrdRetentionStatus.budgetAvailable = true;
-    m_nrdRetentionStatus.budgetBytes = info.Budget;
-    m_nrdRetentionStatus.usageBytes = info.CurrentUsage;
-    headroom = (static_cast<double>(info.Budget) - static_cast<double>(info.CurrentUsage)) /
-        static_cast<double>(info.Budget);
-    return true;
-}
-
 // Called before this recording records anything that could reference an NRD group (where the groups used to be released
 // with a GPU wait). M0c.3 Phase B: each group carries the shared ModeResourceResidency, and the least recently active
 // inactive group retires through EvaluateModeResourceRetirement: after the 5 s grace period, earlier under DXGI memory
@@ -6651,10 +6609,13 @@ void Renderer::UpdateNrdRetention(bool runPathTrace)
         return;
     }
 
-    // ER.1 fallback: without a budget, at most one inactive group is retained, so a second one is due at once.
-    double headroom = 1.0;
-    const bool budgetAvailable = !m_nrdRetentionBudgetUnavailableForTesting &&
-        (m_modeResourceHeadroomOverrideForTesting >= 0.0 || QueryVideoMemoryHeadroom(headroom));
+    // ER.1 fallback: without a budget, at most one inactive group is retained, so a second one is due at once. Memory
+    // expansion phase B: the budget and the pressure come from the budget service's last sample (MemoryBudget.h).
+    const bool budgetAvailable = !m_nrdRetentionBudgetUnavailableForTesting && MemoryBudget::IsBudgetAvailable();
+    const MemoryBudget::Snapshot budget = MemoryBudget::GetSnapshot();
+    m_nrdRetentionStatus.budgetAvailable = budget.budgetAvailable;
+    m_nrdRetentionStatus.budgetBytes = budget.localBudgetBytes;
+    m_nrdRetentionStatus.usageBytes = budget.localUsageBytes;
     const bool dueWithoutBudget = !budgetAvailable && inactiveGroups > 1;
     NrdRetentionState& state = m_nrdRetention[static_cast<size_t>(*leastRecent)];
     const ModeResourceDecision decision = EvaluateModeResourceRetirement(state.residency,
@@ -13225,6 +13186,7 @@ Renderer::FrameRenderResult Renderer::Render(
     CollectGeometryUploadRetirements();
     CollectBLASMemory();
     CollectTextureMemory();
+    UpdateMemoryBudget();
 
     if (!RecordRenderFrame(scene, options))
     {
@@ -17792,13 +17754,7 @@ void Renderer::Shutdown()
     m_nrdRetention = {};
     m_nrdRetentionStatus = {};
 
-    if(m_videoMemoryAdapter)
-    {
-        m_videoMemoryAdapter->Release();
-        m_videoMemoryAdapter = nullptr;
-    }
-
-    m_videoMemoryAdapterQueried = false;
+    MemoryBudget::Stop();
     m_pathTraceStatus = {};
     InvalidatePreviousGBufferHistory();
     m_previousGBufferHistory.Shutdown();
