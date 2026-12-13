@@ -49,6 +49,15 @@ namespace
         return value != nullptr && std::string(value) == "0";
     }
 
+    // Memory expansion phase E: material reads report their footprint for texture mip streaming (MipFeedback.hlsli).
+    // ENGINE_MIP_STREAMING=0 compiles every shader with MIP_STREAMING_OFF (no feedback writes) and keeps full mip chains
+    // (MipStreaming::Enabled). Cooked games always stream.
+    bool UsesMipStreamingOff()
+    {
+        const char* value = DevelopmentSwitch("ENGINE_MIP_STREAMING");
+        return value != nullptr && std::string(value) == "0";
+    }
+
     // Phase D diagnostics: ENGINE_RAY_CONE_HISTOGRAM=1 compiles RAY_CONE_HISTOGRAM, which counts the base colour mip every path
     // tracing hit reads (PathTraceCountRayConeLevel); PathTraceReferencePass logs the counts. Off by default (one wave
     // reduction per bin and hit).
@@ -657,6 +666,12 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RAY_CONE_HISTOGRAM=1");
     }
 
+    if(UsesMipStreamingOff())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"MIP_STREAMING_OFF=1");
+    }
+
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
     {
         arguments.push_back(L"-D");
@@ -998,6 +1013,12 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RAY_CONE_HISTOGRAM=1");
+    }
+
+    if(UsesMipStreamingOff())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"MIP_STREAMING_OFF=1");
     }
 
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))

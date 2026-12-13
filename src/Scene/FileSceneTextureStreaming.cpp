@@ -199,6 +199,8 @@ void FileSceneAssetCatalog::ResetStreamingTexture(StreamingTexture& texture)
 
 void FileSceneAssetCatalog::CancelTextureStreaming()
 {
+    CancelMipStreaming(); // Phase E: while the preparation service and renderer are still known.
+
     for(auto& [key, texture] : m_streamingTextures)
     {
         if(texture.phase != StreamingTexture::Phase::Resident && texture.phase != StreamingTexture::Phase::Failed)
@@ -346,6 +348,12 @@ void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationSer
     }
 
     ReportTextureStreaming();
+
+    // Phase E: mip streaming once per frame (the cheap pass runs every frame), after the streaming that publishes textures.
+    if(pass != TextureStreamingPass::Expensive)
+    {
+        AdvanceMipStreaming();
+    }
 }
 
 void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture,
@@ -645,6 +653,7 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
     }
 
     m_liveTextures.push_back(std::move(texture.uploaded));
+    RegisterMipStreamingTexture(key, *m_liveTextures.back()); // Phase E: its mip range follows its materials' feedback.
     ResetStreamingTexture(texture);
     texture.phase = StreamingTexture::Phase::Resident;
     ++m_streamingStatistics.publications;

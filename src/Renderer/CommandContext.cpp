@@ -327,6 +327,10 @@ void CommandContext::InitializeAsyncCompute(ID3D12Device* device)
     created = created && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_commandAllocators[0], nullptr,
         IID_PPV_ARGS(&m_splitSecondList))) && SUCCEEDED(m_splitSecondList->Close()) &&
         SUCCEEDED(m_splitSecondList->QueryInterface(IID_PPV_ARGS(&m_splitSecondRayTracingList)));
+    // S-12: the third direct list (SplitForAsyncComputeStart), closed until a start split resets it.
+    created = created && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_commandAllocators[0], nullptr,
+        IID_PPV_ARGS(&m_startSecondList))) && SUCCEEDED(m_startSecondList->Close()) &&
+        SUCCEEDED(m_startSecondList->QueryInterface(IID_PPV_ARGS(&m_startSecondRayTracingList)));
 
     if (!created)
     {
@@ -338,6 +342,7 @@ void CommandContext::InitializeAsyncCompute(ID3D12Device* device)
     m_computeQueue->SetName(L"Async compute queue (AIR)");
     m_computeList->SetName(L"Async compute command list (AIR)");
     m_splitSecondList->SetName(L"Frame command list (after AIR's compute work)");
+    m_startSecondList->SetName(L"Frame command list (after the compute work's start point)");
 }
 
 void CommandContext::ShutdownAsyncCompute()
@@ -355,6 +360,8 @@ void CommandContext::ShutdownAsyncCompute()
     release(m_computeList);
     release(m_splitSecondRayTracingList);
     release(m_splitSecondList);
+    release(m_startSecondRayTracingList);
+    release(m_startSecondList);
 
     for (auto*& allocator : m_computeAllocators)
     {
@@ -398,7 +405,7 @@ ID3D12GraphicsCommandList* CommandContext::BeginAsyncCompute(unsigned int frameI
 ID3D12GraphicsCommandList* CommandContext::SplitForAsyncComputeReaders(unsigned int frameIndex)
 {
     if (!m_asyncComputeOpen || m_splitFirstList != nullptr || m_splitSecondList == nullptr || frameIndex >= FrameCount ||
-        ResourceStateTransaction::RecordingFor(m_commandList) == 0)
+        ResourceStateTransaction::RecordingFor(m_commandList) == 0 || (m_startFirstList != nullptr && !m_splitSecondOpen))
     {
         return nullptr;
     }
@@ -408,6 +415,9 @@ ID3D12GraphicsCommandList* CommandContext::SplitForAsyncComputeReaders(unsigned 
         Log::Error("AIR async compute: the frame list could not be closed at AIR's first reader.");
         return nullptr;
     }
+
+    // After a start split the list closed here is the start split's continuation: from here it is the reader split's first part.
+    m_splitSecondOpen = false;
 
     // From here the recording is split, whether or not the second list opens: abort and discard then close only what is open.
     m_splitFirstList = m_commandList;
@@ -429,9 +439,43 @@ ID3D12GraphicsCommandList* CommandContext::SplitForAsyncComputeReaders(unsigned 
     return m_commandList;
 }
 
+ID3D12GraphicsCommandList* CommandContext::SplitForAsyncComputeStart(unsigned int frameIndex)
+{
+    if (!m_asyncComputeOpen || IsSplitRecording() || m_startSecondList == nullptr || frameIndex >= FrameCount ||
+        ResourceStateTransaction::RecordingFor(m_commandList) == 0)
+    {
+        return nullptr;
+    }
+
+    if (FAILED(m_commandList->Close()))
+    {
+        Log::Error("Async compute: the frame list could not be closed at the compute work's start point.");
+        return nullptr;
+    }
+
+    // From here the recording is split, whether or not the third list opens: abort and discard then close only what is open.
+    m_startFirstList = m_commandList;
+    m_startFirstRayTracingList = m_rayTracingCommandList;
+    m_commandList = m_startSecondList;
+    m_rayTracingCommandList = m_startSecondRayTracingList;
+
+    // The start part is closed, so the slot's allocator is free for the continuation (Begin waited for the slot's previous frame).
+    if (FAILED(m_startSecondList->Reset(m_commandAllocators[frameIndex], nullptr)))
+    {
+        Log::Error("Async compute: the third frame list could not be reset; the frame is abandoned.");
+        m_splitSecondOpen = false;
+        return nullptr;
+    }
+
+    m_splitSecondOpen = true;
+    ResourceStateTransaction::SwitchRecordingList(m_commandList, m_rayTracingCommandList);
+    TextureMemoryAllocator::SwitchFrameRecordingList(m_commandList);
+    return m_commandList;
+}
+
 void CommandContext::EndSplit(bool closeSecond)
 {
-    if (m_splitFirstList == nullptr)
+    if (!IsSplitRecording())
     {
         return;
     }
@@ -443,10 +487,13 @@ void CommandContext::EndSplit(bool closeSecond)
 
     m_splitSecondOpen = false;
     m_splitSecondEnded = false;
-    m_commandList = m_splitFirstList;
-    m_rayTracingCommandList = m_splitFirstRayTracingList;
+    // The frame list is the first part of whichever split came first.
+    m_commandList = m_startFirstList != nullptr ? m_startFirstList : m_splitFirstList;
+    m_rayTracingCommandList = m_startFirstList != nullptr ? m_startFirstRayTracingList : m_splitFirstRayTracingList;
     m_splitFirstList = nullptr;
     m_splitFirstRayTracingList = nullptr;
+    m_startFirstList = nullptr;
+    m_startFirstRayTracingList = nullptr;
 }
 
 void CommandContext::AbandonAsyncCompute()
@@ -700,8 +747,8 @@ bool CommandContext::End()
 {
     TextureMemoryAllocator::EndFrameRecording();
 
-    // A split recording ends with its second list (the first part is closed already).
-    if (m_splitFirstList != nullptr)
+    // A split recording ends with its last list (the earlier parts are closed already).
+    if (IsSplitRecording())
     {
         const bool closed = m_splitSecondOpen && SUCCEEDED(m_commandList->Close());
         m_splitSecondOpen = false;
@@ -729,7 +776,7 @@ bool CommandContext::AbortRecording()
 
     // A split recording: nothing of either part was submitted (Execute submits both); the first part is closed already, the
     // second is closed if still open (or if End closed it, the abort succeeds as for any ended recording).
-    if (m_splitFirstList != nullptr)
+    if (IsSplitRecording())
     {
         // After End, closing again fails as for an unsplit recording; a second list that never opened has nothing to close.
         const bool closed = !m_splitSecondEnded && (!m_splitSecondOpen || SUCCEEDED(m_commandList->Close()));
@@ -803,15 +850,42 @@ bool CommandContext::Execute(unsigned int frameIndex)
         ++m_asyncComputeSubmissions;
     };
 
+    // S-12: a start split (SplitForAsyncComputeStart) submits its start part first; the overlapped compute work waits for it.
+    const bool started = m_startFirstList != nullptr;
+
+    if (started)
+    {
+        ID3D12CommandList* startLists[] = {m_startFirstList};
+        m_commandQueue->ExecuteCommandLists(1, startLists);
+    }
+
     if (asyncClosed && !afterFrame)
     {
-        // Every frame-fence value below m_fenceValue has been signalled (it advances only after a successful Signal).
-        if (m_fenceValue > 1)
+        if (started)
         {
-            m_computeQueue->Wait(m_fence, m_fenceValue - 1);
-        }
+            const std::uint64_t directValue = m_directListFenceValue + 1;
 
-        submitCompute();
+            if (SUCCEEDED(m_commandQueue->Signal(m_directListFence, directValue)))
+            {
+                m_directListFenceValue = directValue;
+                m_computeQueue->Wait(m_directListFence, directValue);
+                submitCompute();
+            }
+            else
+            {
+                Log::Error("Async compute: the start-point fence could not be signalled; this frame's compute work is dropped.");
+            }
+        }
+        else
+        {
+            // Every frame-fence value below m_fenceValue has been signalled (it advances only after a successful Signal).
+            if (m_fenceValue > 1)
+            {
+                m_computeQueue->Wait(m_fence, m_fenceValue - 1);
+            }
+
+            submitCompute();
+        }
     }
 
     // A split recording (SplitForAsyncComputeReaders): the first part now; the compute work is ordered after it (after-the-frame

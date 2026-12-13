@@ -1,6 +1,7 @@
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <string>
@@ -134,6 +135,20 @@ unsigned int DescriptorHeap::Allocate()
     }
 
     return index;
+}
+
+bool DescriptorHeap::Reserve(unsigned int index)
+{
+    const auto found = std::find(m_freeIndices.begin(), m_freeIndices.end(), index);
+
+    if(found == m_freeIndices.end())
+    {
+        return false;
+    }
+
+    m_freeIndices.erase(found);
+    m_peakAllocated = (std::max)(m_peakAllocated, static_cast<size_t>(m_capacity - m_freeIndices.size()));
+    return true;
 }
 
 void DescriptorHeap::Free(unsigned int index)

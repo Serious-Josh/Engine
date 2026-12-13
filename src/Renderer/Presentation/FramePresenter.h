@@ -38,7 +38,7 @@ class SwapChain;
 class FramePresenter
 {
 public:
-    // Three frames of two composites each (FG.3: the real frame's and the generated frame's).
+    // Three frames of two composites each (FG.3: the real frame's and the generated frame's): the ring's size and its default.
     static constexpr unsigned int CompositeCount = 6;
 
     // Present spacing over the last IntervalWindow presents (CPU time at each Present call), for verification and logs.
@@ -159,6 +159,8 @@ private:
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, CompositeCount> m_composites;
     std::thread m_thread;
     unsigned int m_nextComposite = 0;
+    // Optimization sweep t2-07: the composites in use (ENGINE_FG_COMPOSITES=4: two frames of two; default CompositeCount).
+    unsigned int m_compositeCount = CompositeCount;
     std::optional<unsigned int> m_lastSubmittedComposite;
 
     // Shared between the threads (m_mutex).

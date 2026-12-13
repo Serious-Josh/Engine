@@ -510,6 +510,22 @@ public:
         m_transparentHazeRequested = true;
     }
 
+    // S-12 (optimization sweep t4-01): the next Execute records its front end (occupancy, sun visibility, indirect fill, render volume,
+    // Light count and hybrid lights) on `computeList`, an async compute list that runs beside the frame's direct work and that the
+    // caller orders after this frame's TLAS update and Light buffer upload (CommandContext::SplitForAsyncComputeStart) and before the
+    // direct list Execute records the rest on (CommandContext::SplitForAsyncComputeReaders). Execute keeps the front end on its own list
+    // when a profiler's timestamps, a froxel diagnostic or local shadow maps are in use. One frame: Execute clears the request.
+    void RequestAsyncFrontEnd(ID3D12GraphicsCommandList* computeList) noexcept
+    {
+        m_asyncFrontList = computeList;
+    }
+
+    // Whether the last Execute recorded its front end on the async compute list (RequestAsyncFrontEnd).
+    bool WasFrontEndAsync() const noexcept
+    {
+        return m_frontEndAsync;
+    }
+
     // The haze volume the last Execute wrote: per froxel column (x, y over the screen) and distance slice k, the haze's (in-scatter,
     // transmittance) over [0, near exp(k logPerSlice)). srv is UINT32_MAX when the last Execute wrote none.
     struct TransparentHaze
@@ -918,6 +934,9 @@ private:
     std::array<std::uint32_t, 3> m_transparentHazeSize{0, 0, 0};
     bool m_transparentHazeRequested = false;
     TransparentHaze m_transparentHaze;
+    // S-12 (RequestAsyncFrontEnd): the next Execute's async compute list, and whether the last Execute used it.
+    ID3D12GraphicsCommandList* m_asyncFrontList = nullptr;
+    bool m_frontEndAsync = false;
     bool EnsureTransparentHaze(const std::array<std::uint32_t, 3>& size, std::uint64_t lastSubmissionFence);
     // F3: CSTransparentAtmosphereVolume's variants for frames whose AIR mist is marched ([0] plain, [1] Bounded, [2] Render, [3]
     // RenderBounded, [4] Lights, [5] LightsBounded: the march's height-bounded haze, render volume and hybrid lighting), on first use.

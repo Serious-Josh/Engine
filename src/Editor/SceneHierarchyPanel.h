@@ -126,6 +126,17 @@ private:
     std::optional<std::string> m_levelModeToggle;
     std::uint64_t m_treeGeneration = 0;
     std::string m_observedSelectionID;
+    // The last selection lookup (ObserveSelection scans every entry, twice a frame): its object id, valid while the retained
+    // snapshot generation (non-zero), the selected object, the epoch and the scene are unchanged.
+    struct SelectionLookup
+    {
+        std::uint64_t generation = 0;
+        std::optional<std::size_t> selectedObject;
+        std::uint64_t epoch = 0;
+        std::uint64_t sceneIdentity = 0;
+        std::string objectID;
+    };
+    SelectionLookup m_selectionLookup;
     std::string m_pendingRevealID;
     std::vector<char> m_dragBytes;
     std::string m_dropStatus;

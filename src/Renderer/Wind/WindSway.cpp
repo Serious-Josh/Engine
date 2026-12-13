@@ -4,6 +4,7 @@
 #include "Renderer/RenderSlotView.h"
 #include "assets/MeshWind.h"
 #include "Scene/Scene.h"
+#include "Core/JobPool.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace
 {
@@ -1115,6 +1117,20 @@ std::vector<WindSway::TraceSample> WindSway::SampleTallest(std::size_t count) co
     return samples;
 }
 
+namespace
+{
+    // Optimization sweep t3-01: ENGINE_WIND_PARALLEL=0 steps the groups on the calling thread only.
+    bool ParallelWindEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char* value = std::getenv("ENGINE_WIND_PARALLEL");
+            return !value || std::string_view(value) != "0";
+        }();
+        return enabled;
+    }
+}
+
 void WindSway::Update(Scene& scene, const std::optional<WindFrameRequest>& request)
 {
     const auto started = std::chrono::steady_clock::now();
@@ -1148,9 +1164,22 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
     const RenderSlotView view(scene);
     m_nextInputs.resize(view.Count());
 
-    for(std::size_t slot = 0; slot < view.Count(); ++slot)
+    // t3-01: read-only per slot, so it runs in parallel too.
+    const auto readInputs = [&](std::size_t begin, std::size_t end)
     {
-        m_nextInputs[slot] = InputOf(scene, view.GetMesh(slot), slot);
+        for(std::size_t slot = begin; slot < end; ++slot)
+        {
+            m_nextInputs[slot] = InputOf(scene, view.GetMesh(slot), slot);
+        }
+    };
+
+    if(ParallelWindEnabled() && view.Count() >= 8192)
+    {
+        JobPool::Pool::Shared().ParallelFor(view.Count(), 4096, readInputs);
+    }
+    else
+    {
+        readInputs(0, view.Count());
     }
 
     // Moved slots regroup alone too (a moving plant joins the group where it now stands), unless most of the scene moved.
@@ -1248,11 +1277,27 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
 
     m_shelter.assign(m_groups.size(), 1.0f);
 
-    for(std::size_t index = 0; index < m_groups.size(); ++index)
+    // Low plants (grass, ferns, small weeds: below MinimumSwayHeight) bend in their poses only: swaying each of thousands
+    // of clumps whole moves thousands of instances every frame, which cost the Foliage meadow 19 ms (Debug) against 2.3
+    // ms without; their poses' bending reads the same at their size. ENGINE_WIND_SWAY_MINIMUM=<metres> sets the height
+    // (0 sways every plant).
+    static const float swayMinimum = []
     {
-        Group& group = m_groups[index];
+        const char* setting = std::getenv("ENGINE_WIND_SWAY_MINIMUM");
+        return setting ? (std::max)(static_cast<float>(std::atof(setting)), 0.0f) : MinimumSwayHeight;
+    }();
 
-        // A group whose meshes have all left (Recompute).
+    // Optimization sweep t3-01: each group's spring step is independent of every other group's (its own spring, shelter and
+    // wind slots), so the groups step in parallel on the job pool and their sways are applied to the scene afterwards, in group
+    // order, as before. The springs are found first, serially (the map grows), and the gust field's per-frame drift is primed
+    // once (its only mutable state), so the parallel part only reads shared state. Same arithmetic per group: same result.
+    enum class GroupOutcome : std::uint8_t { None, Held, Swayed };
+    m_groupOutcomes.assign(m_groups.size(), std::uint8_t{0});
+    m_groupSways.resize(m_groups.size());
+    bool sharedSpring = false;
+
+    for(Group& group : m_groups)
+    {
         if(group.members.empty())
         {
             continue;
@@ -1264,8 +1309,23 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
             group.spring = &m_springs[group.key];
         }
 
+        // Two groups on one spring would step it in order: keep the serial loop then.
+        sharedSpring = sharedSpring || group.spring->lastFrame == m_frame;
+        group.spring->lastFrame = m_frame;
+    }
+
+    (void)m_gusts.Apply(*request, Vector3{0.0f, 0.0f, 0.0f}, request->ambientVelocity);
+
+    const auto stepGroup = [&](std::size_t index) -> GroupOutcome
+    {
+        Group& group = m_groups[index];
+
+        if(group.members.empty())
+        {
+            return GroupOutcome::None;
+        }
+
         Spring& spring = *group.spring;
-        spring.lastFrame = m_frame;
 
         // The wind at the crown: AIR's where it reaches, else the ambient wind, with the gusts.
         Vector3 base = request->ambientVelocity;
@@ -1317,19 +1377,9 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
         slotWind.strength = (std::min)(speed / 10.0f, 2.0f) / stiffness;
         slotWind.direction = ToObject(group.model, {speed > 1.0e-4f ? wind.x : 1.0f, 0.0f, speed > 1.0e-4f ? wind.z : 0.0f});
 
-        // Low plants (grass, ferns, small weeds: below MinimumSwayHeight) bend in their poses only: swaying each of thousands
-        // of clumps whole moves thousands of instances every frame, which cost the Foliage meadow 19 ms (Debug) against 2.3
-        // ms without; their poses' bending reads the same at their size. ENGINE_WIND_SWAY_MINIMUM=<metres> sets the height
-        // (0 sways every plant).
-        static const float swayMinimum = []
-        {
-            const char* setting = std::getenv("ENGINE_WIND_SWAY_MINIMUM");
-            return setting ? (std::max)(static_cast<float>(std::atof(setting)), 0.0f) : MinimumSwayHeight;
-        }();
-
         if(!Sways(group.profile) || (group.profile == MeshWindProfile::Foliage && group.worldHeight < swayMinimum))
         {
-            continue;
+            return GroupOutcome::None;
         }
 
         // The lean the wind holds it at, along the wind.
@@ -1376,9 +1426,7 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
 
             if(moved * m_view->pixelsAtUnitDistance < SwayStepPixels * distance)
             {
-                swayed.insert(swayed.end(), group.members.begin(), group.members.end());
-                ++m_heldGroups;
-                continue;
+                return GroupOutcome::Held;
             }
         }
 
@@ -1386,13 +1434,48 @@ void WindSway::UpdateTimed(Scene& scene, const std::optional<WindFrameRequest>& 
         spring.applied = true;
         spring.appliedTilt[0] = spring.tilt[0];
         spring.appliedTilt[1] = spring.tilt[1];
-        const Matrix4 sway = SwayOf(group, spring);
-        ++m_swayingGroups;
+        m_groupSways[index] = SwayOf(group, spring);
+        return GroupOutcome::Swayed;
+    };
 
-        for(const std::uint32_t slot : group.members)
+    const auto stepRange = [&](std::size_t begin, std::size_t end)
+    {
+        for(std::size_t index = begin; index < end; ++index)
         {
-            scene.SetWindSway(slot, &sway);
-            swayed.push_back(slot);
+            m_groupOutcomes[index] = static_cast<std::uint8_t>(stepGroup(index));
+        }
+    };
+
+    if(sharedSpring || !ParallelWindEnabled() || m_groups.size() < 256)
+    {
+        stepRange(0, m_groups.size());
+    }
+    else
+    {
+        JobPool::Pool::Shared().ParallelFor(m_groups.size(), 256, stepRange);
+    }
+
+    for(std::size_t index = 0; index < m_groups.size(); ++index)
+    {
+        const Group& group = m_groups[index];
+
+        switch(static_cast<GroupOutcome>(m_groupOutcomes[index]))
+        {
+        case GroupOutcome::Held:
+            swayed.insert(swayed.end(), group.members.begin(), group.members.end());
+            ++m_heldGroups;
+            break;
+        case GroupOutcome::Swayed:
+            ++m_swayingGroups;
+
+            for(const std::uint32_t slot : group.members)
+            {
+                scene.SetWindSway(slot, &m_groupSways[index]);
+                swayed.push_back(slot);
+            }
+            break;
+        case GroupOutcome::None:
+            break;
         }
     }
 

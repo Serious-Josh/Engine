@@ -42,6 +42,7 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 #include "MaterialVertexColor.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
+#include "MipFeedback.hlsli"
 #include "SceneRayMask.hlsli"
 // Close-range displacement (§5.11): the reference path tracer marches the residual relief at hits on displaced ray tracing
 // meshes (PathTraceClosestHitBody.hlsli); its other libraries do not.
@@ -888,6 +889,8 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     GPUMaterial material = materials[payload.materialIndex];
     // Memory phase D: every texture read below at the hit's ray cone level (level 0 without a cone).
     const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
+    // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli; level-0 reads write nothing).
+    MipFeedbackRecordHit(payload.materialIndex, RayConeLevelZero(hitLogFootprint) ? 1000.0f : hitLogFootprint);
     surface.packedSmoothNormal = payload.packedSmoothNormal;
     surface.packedTangent = payload.packedTangent;
 

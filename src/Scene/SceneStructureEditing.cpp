@@ -1158,7 +1158,10 @@ bool FileSceneRuntime::ReserveRuntimeSlots(Renderer& renderer, std::size_t count
     }
 
     // As an in-place insertion grows (6f): the renderer membership first, then the scene and the per-slot tables.
-    const std::size_t grow = count - free;
+    // Optimization sweep t3-03 (T2-D2 step 1): at least 256 slots, so a small reserve (a Thread Set's cells, Play's 64) leaves
+    // room for the next one and rebuilds the scene's slot tables once instead of per batch. Growing by half the scene was
+    // measured and rejected: the empty slots cost every per-slot loop (DenseForest +2.4 ms main thread, +50 MiB).
+    const std::size_t grow = (std::max)(count - free, std::size_t{256});
 
     if(!renderer.m_rayTracingScene.AppendEmptySlots(grow))
     {

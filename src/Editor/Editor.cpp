@@ -2461,6 +2461,21 @@ void Editor::SelectSceneObject(const IDemoScene& demoScene, size_t index, bool t
     m_objectInspectionRequested = true;
 }
 
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+void Editor::SelectObjectsForTesting(const IDemoScene& scene, const std::vector<std::string>& objectIDs)
+{
+    m_orderedSelection.clear();
+
+    for(const std::string& objectID : objectIDs)
+    {
+        m_orderedSelection.push_back({objectID});
+    }
+
+    m_selectedObject = InvalidObjectSelection;
+    RefreshSceneSelection(scene);
+}
+#endif
+
 void Editor::RefreshSceneSelection(const IDemoScene& demoScene)
 {
     const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
@@ -2476,23 +2491,44 @@ void Editor::RefreshSceneSelection(const IDemoScene& demoScene)
         }
         else m_orderedSelection.push_back({{}, m_selectedObject});
     }
-    m_selectedObjects.clear();
-    m_selectedObjects.reserve(m_orderedSelection.size());
-    std::erase_if(m_orderedSelection, [&](const SelectedObjectIdentity& identity)
+    // t1-05: a file-backed scene's resolution holds while the selection and the scene's authored state are unchanged.
+    SceneSelectionRefresh& refresh = m_sceneSelectionRefresh;
+    const bool cacheable = owner && owner->m_initialized && owner->m_runtime;
+    const FileSceneRuntime::AuthoredStamp stamp = cacheable ? owner->m_runtime->GetAuthoredStamp() : FileSceneRuntime::AuthoredStamp{};
+    const std::uint64_t validityEpoch = cacheable ? owner->m_runtime->GetValidityEpoch() : 0;
+
+    if(cacheable && refresh.valid && refresh.owner == owner && refresh.stamp == stamp && refresh.validityEpoch == validityEpoch &&
+        refresh.ordered == m_orderedSelection)
     {
-        if(owner)
+        m_selectedObjects = refresh.selected;
+    }
+    else
+    {
+        m_selectedObjects.clear();
+        m_selectedObjects.reserve(m_orderedSelection.size());
+        std::erase_if(m_orderedSelection, [&](const SelectedObjectIdentity& identity)
         {
-            const auto metadata = owner->GetObjectMetadata(identity.objectID);
-            if(!metadata || metadata->runtimeIndex >= objects.size()) return true;
-            m_selectedObjects.push_back(metadata->runtimeIndex);
-        }
-        else
-        {
-            if(identity.objectID.size() || identity.proceduralIndex >= objects.size()) return true;
-            m_selectedObjects.push_back(identity.proceduralIndex);
-        }
-        return false;
-    });
+            if(owner)
+            {
+                const auto metadata = owner->GetObjectMetadata(identity.objectID);
+                if(!metadata || metadata->runtimeIndex >= objects.size()) return true;
+                m_selectedObjects.push_back(metadata->runtimeIndex);
+            }
+            else
+            {
+                if(identity.objectID.size() || identity.proceduralIndex >= objects.size()) return true;
+                m_selectedObjects.push_back(identity.proceduralIndex);
+            }
+            return false;
+        });
+
+        refresh.valid = cacheable;
+        refresh.owner = owner;
+        refresh.stamp = stamp;
+        refresh.validityEpoch = validityEpoch;
+        refresh.ordered = cacheable ? m_orderedSelection : std::vector<SelectedObjectIdentity>{};
+        refresh.selected = cacheable ? m_selectedObjects : std::vector<size_t>{};
+    }
     m_selectedObject = m_selectedObjects.empty() ? InvalidObjectSelection : m_selectedObjects.back();
     if(m_selectedObject != previous) m_objectInspectionRequested = true;
 }

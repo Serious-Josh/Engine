@@ -2078,17 +2078,37 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
     written.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     written.UAV.pResource = nullptr;
 
+    // T4-D1: the sort's kernels take one constant buffer (RestirPtBounceSortConstants).
+    const bool sorted = bounceSplit.sort != 0u && bounceSplit.sortScan && bounceSplit.sortScatter &&
+        bounceSplit.sortConstants != 0;
+    const auto bindSort = [&](const ComputePipeline& kernel)
+    {
+        kernel.Bind(commandList);
+        commandList->SetComputeRootConstantBufferView(0, bounceSplit.sortConstants);
+    };
+
+    if(sorted && bounceSplit.clearSortCounts)
+    {
+        // A new list's key counts: the scan clears them (the offsets it writes are never read).
+        bounceSplit.list->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        bindSort(*bounceSplit.sortScan);
+        commandList->Dispatch(2, 1, 1);
+        commandList->ResourceBarrier(1, &written);
+    }
+
     for(std::size_t sample = 0; sample < bounceSplit.constants.size(); ++sample)
     {
-        // The list's counts, and each K2's group counts (K1 raises the second; 128 groups a row, RESTIR_PT_BOUNCE_GROUP_ROW).
+        // The list's counts, and each K2's group counts (K1 raises the second; 128 groups a row, RESTIR_PT_BOUNCE_GROUP_ROW), and
+        // with the sort the scatter's (the larger sorted class's).
         bounceSplit.list->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
         bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
         const D3D12_GPU_VIRTUAL_ADDRESS argumentsAddress = bounceSplit.arguments->GetGPUAddress();
         const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER resets[] = {{bounceSplit.list->GetGPUAddress(), 0u},
             {bounceSplit.list->GetGPUAddress() + 4u, 0u}, {argumentsAddress, 128u}, {argumentsAddress + 4u, 0u},
             {argumentsAddress + 8u, 1u}, {argumentsAddress + 16u, 128u}, {argumentsAddress + 20u, 0u},
-            {argumentsAddress + 24u, 1u}};
-        immediateList->WriteBufferImmediate(static_cast<UINT>(std::size(resets)), resets, nullptr);
+            {argumentsAddress + 24u, 1u}, {argumentsAddress + 32u, 128u}, {argumentsAddress + 36u, 0u},
+            {argumentsAddress + 40u, 1u}};
+        immediateList->WriteBufferImmediate(static_cast<UINT>(std::size(resets) - (sorted ? 0u : 3u)), resets, nullptr);
         bounceSplit.list->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -2098,6 +2118,19 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
         EndPathTraceEvent(commandList);
         commandList->ResourceBarrier(1, &written);
         bounceSplit.arguments->Transition(commandList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+
+        if(sorted)
+        {
+            // T4-D1: the sorted classes' key counts become offsets, then their entries move to the sorted list.
+            BeginPathTraceEvent(commandList, L"Engine/PT/ReSTIRPT/BounceSort");
+            bindSort(*bounceSplit.sortScan);
+            commandList->Dispatch(2, 1, 1);
+            commandList->ResourceBarrier(1, &written);
+            bindSort(*bounceSplit.sortScatter);
+            commandList->ExecuteIndirect(bounceSplit.signature, 1, bounceSplit.arguments->GetResource(), 32u, nullptr, 0);
+            commandList->ResourceBarrier(1, &written);
+            EndPathTraceEvent(commandList);
+        }
 
         // The classes touch different pixels, so no barrier between them.
         for(std::size_t materialClass = 0; materialClass < std::size(bounceSplit.second); ++materialClass)

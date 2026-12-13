@@ -107,10 +107,36 @@ class PreparedTextureUpload
 public:
     enum class State { Queued, Recorded, Submitted, Ready, Rejected, Cancelled, Uncertain };
     enum class RecordResult { Recorded, Deferred, Rejected };
+    // Memory expansion phase E: a texture made from another one's coarser mips (a mip-streaming shrink). Record creates the new
+    // texture (width x height, mips levels) and copies the source's levels firstMip.. into it on the frame list, GPU to GPU;
+    // the lease keeps the source alive until the copies complete. sourceState is the source's state (restored after).
+    struct GpuMipCopy
+    {
+        Texture::Dependency source;
+        D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
+        unsigned int firstMip = 0;
+        unsigned int width = 0;
+        unsigned int height = 0;
+        unsigned int mips = 0;
+        DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    explicit PreparedTextureUpload(GpuMipCopy copy);
+    bool IsGpuMipCopy() const noexcept
+    {
+        return m_gpuCopy.source != nullptr;
+    }
+    // Bytes the GPU copies (phase E diagnostics and per-frame budget).
+    size_t GpuCopyBytes() const noexcept
+    {
+        return m_gpuCopyBytes;
+    }
     explicit PreparedTextureUpload(const PreparedProjectTexture& prepared);
     // S0.8A: shares the immutable prepared data instead of copying it (the copy was ~3.5 ms of main-thread time per 4K
     // texture). The lease is released once Record has written the staging buffer, as the copy was.
-    explicit PreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared);
+    // Memory expansion phase E: firstMip > 0 uploads only the levels from firstMip on (a mip-streaming grow; that level is the
+    // texture's top).
+    explicit PreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared, unsigned int firstMip = 0);
     ~PreparedTextureUpload();
     PreparedTextureUpload(const PreparedTextureUpload&) = delete;
     PreparedTextureUpload& operator=(const PreparedTextureUpload&) = delete;
@@ -187,6 +213,13 @@ private:
     CopyPhase m_copyPhase = CopyPhase::None;
     std::uint64_t m_copyFence = 0;
     size_t m_uploadBytes = 0;
+
+    // Phase E GPU mip copy (IsGpuMipCopy); the source lease is dropped once the copies complete.
+    GpuMipCopy m_gpuCopy;
+    size_t m_gpuCopyBytes = 0;
+    unsigned int m_firstMip = 0;
+    RecordResult RecordGpuMipCopy(ID3D12Device* device, DescriptorHeap& heap, ID3D12GraphicsCommandList* commands,
+        std::uint64_t generation, unsigned int slot, std::string& error);
 };
 
 bool ValidatePreparedProjectTexture(const PreparedProjectTexture& prepared);

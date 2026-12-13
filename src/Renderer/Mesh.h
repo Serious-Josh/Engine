@@ -358,8 +358,15 @@ class Mesh
     // Geometry changes restore the single full-range procedural default.
     bool SetMetadata(MeshMetadata metadata, std::string& error);
     const MeshMetadata& GetMetadata() const noexcept;
+    // Optimization sweep t2-03: a process-unique stamp, new with every Mesh and every metadata change, so a cache of what a
+    // slot's submeshes resolve to knows its mesh's submeshes and material slots are still the ones it saw.
+    std::uint64_t GetMetadataStamp() const noexcept
+    {
+        return m_metadataStamp;
+    }
 
     private:
+    static std::uint64_t NextMetadataStamp() noexcept;
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class MarqueeSelectionVerification;
     // Memory expansion phase A census: per-level buffer sizes.
@@ -368,6 +375,7 @@ class Mesh
     void ResetMetadata() noexcept;
     MeshMetadata m_defaultMetadata = DefaultMeshMetadata(0);
     std::optional<MeshMetadata> m_metadata;
+    std::uint64_t m_metadataStamp = NextMetadataStamp();
 
     Buffer m_vertexBuffer;
     Buffer m_indexBuffer;

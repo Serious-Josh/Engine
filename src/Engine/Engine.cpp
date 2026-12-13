@@ -10,6 +10,7 @@
 #include <psapi.h>
 #include <wrl/client.h>
 #include "Renderer/FrameLighting.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/ImageLoader.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Scene/CloudPresets.h"
@@ -5246,6 +5247,14 @@ void Engine::ProcessSavedMaterialRevisions()
 {
     auto pending = std::move(m_pendingSavedMaterialRevisions);
     m_pendingSavedMaterialRevisions.clear();
+
+    // Nothing received, queued or observed: no revision can be in flight, and the reset below would clear empty state, so the
+    // per-frame canonicalization of the project root is skipped.
+    if(pending.empty() && m_savedMaterialRevisionQueue.empty() && m_savedMaterialObservations.empty())
+    {
+        return;
+    }
+
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
     std::error_code pathError;
     const auto project = GetActiveProject().ResolveCanonicalRoot(pathError);
@@ -5431,6 +5440,14 @@ void Engine::ProcessWorkingMaterialNotifications()
 {
     auto notifications = std::move(m_pendingWorkingMaterialRevisions);
     m_pendingWorkingMaterialRevisions.clear();
+
+    // No notification and no override or restore to reset: nothing below would change, so the per-frame canonicalization of
+    // the project root is skipped.
+    if(notifications.empty() && !m_workingMaterialOverride && m_workingMaterialRestores.empty())
+    {
+        return;
+    }
+
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
     std::error_code error;
     const auto root = GetActiveProject().ResolveCanonicalRoot(error);

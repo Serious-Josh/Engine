@@ -208,18 +208,14 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
 
-    if(!owner)
+    // An uninitialized scene inspects no object (FileBackedDemoScene::InspectSelectedObject), so it has no targets.
+    if(!owner || !owner->m_initialized || !owner->m_runtime)
     {
         return;
     }
 
     // The selected mesh objects, primary first: a bulk edit applies to all of them.
-    struct Target
-    {
-        SceneObjectMetadata metadata;
-        SceneObjectDocument object;
-    };
-    std::vector<Target> targets;
+    using Target = VoxelInspectorTarget;
     std::vector<size_t> order;
     order.push_back(m_selectedObject);
     for(const size_t index : m_selectedObjects)
@@ -230,14 +226,32 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
         }
     }
 
-    for(const size_t index : order)
+    // t1-05: extracted again only when the selection or the scene's authored state may have changed (m_voxelInspectorCache).
+    VoxelInspectorCache& cache = m_voxelInspectorCache;
+    const FileSceneRuntime::AuthoredStamp stamp = owner->m_runtime->GetAuthoredStamp();
+    const std::uint64_t validityEpoch = owner->m_runtime->GetValidityEpoch();
+
+    if(!cache.valid || cache.owner != owner || !(cache.stamp == stamp) || cache.validityEpoch != validityEpoch || cache.order != order)
     {
-        Target target;
-        if(index != InvalidObjectSelection && owner->InspectSelectedObject(index, target.metadata, target.object) && !target.object.meshReference.empty())
+        cache.targets.clear();
+
+        for(const size_t index : order)
         {
-            targets.push_back(std::move(target));
+            Target target;
+            if(index != InvalidObjectSelection && owner->InspectSelectedObject(index, target.metadata, target.object) && !target.object.meshReference.empty())
+            {
+                cache.targets.push_back(std::move(target));
+            }
         }
+
+        cache.owner = owner;
+        cache.stamp = stamp;
+        cache.validityEpoch = validityEpoch;
+        cache.order = std::move(order);
+        cache.valid = true;
     }
+
+    const std::vector<Target>& targets = cache.targets;
 
     if(targets.empty())
     {

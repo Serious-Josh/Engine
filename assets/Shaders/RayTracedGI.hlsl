@@ -25,6 +25,7 @@ struct GIVisibilityPayload
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
+#include "MipFeedback.hlsli"
 #include "SceneRayMask.hlsli"
 
 struct DirectionalLightConstants
@@ -1029,6 +1030,8 @@ void GIClosestHit(
         }
     }
     payload.coneWidth = hitLogFootprint;
+    // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli).
+    MipFeedbackRecordHit(instanceData.materialIndex, RayConeLevelZero(hitLogFootprint) ? 1000.0f : hitLogFootprint);
     if(material.normalTextureIndex != 0xFFFFFFFFu && instanceData.tangentOffset != 0xFFFFFFFFu)
     {
         float4 objectTangent =

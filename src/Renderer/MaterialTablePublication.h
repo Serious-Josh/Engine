@@ -23,6 +23,28 @@ struct MaterialTablePublication
 
     std::uint64_t lastSubmitted = 0;
 
+    // Memory expansion phase E: the revision whose records last changed in anything but the texture descriptors of a
+    // binding-only revision (a streamed texture recreated at another mip count: the same content, a new SRV), and the
+    // newest such revision a submitted frame carried. Lighting, history and cache keys follow these, so a mip swap resets
+    // nothing.
+    std::uint64_t contentRevision = 0;
+    std::uint64_t lastSubmittedContent = 0;
+
+    // Whether two records differ only in their texture descriptors.
+    static bool SameExceptTextureBindings(GPUMaterial left, GPUMaterial right)
+    {
+        for(GPUMaterial* record : {&left, &right})
+        {
+            record->textureIndex = record->normalTextureIndex = record->roughnessTextureIndex = 0;
+            record->metallicTextureIndex = record->armTextureIndex = record->aoTextureIndex = 0;
+            record->heightTextureIndex = record->opacityTextureIndex = record->emissionTextureIndex = 0;
+            record->subsurfaceTextureIndex = record->layersTextureIndex = record->specularTextureIndex = 0;
+            record->anisotropyTextureIndex = 0;
+        }
+
+        return std::memcmp(&left, &right, sizeof(GPUMaterial)) == 0;
+    }
+
     // OpenPBR tiers: whether a desired material has a coat, fuzz, thin film or anisotropy, so ReSTIR PT must run its
     // layered kernels (ReSTIRPTPass::SetLayeredMaterials).
     bool layeredLobes = false;
@@ -126,12 +148,25 @@ struct MaterialTablePublication
         return true;
     }
 
-    bool SetSnapshot(const std::vector<GPUMaterial>& records, bool allowTextureBindings = false)
+    // bindingOnly (memory expansion phase E): the records must equal the desired table's except for texture descriptors, and
+    // the revision leaves contentRevision as it is.
+    bool SetSnapshot(const std::vector<GPUMaterial>& records, bool allowTextureBindings = false, bool bindingOnly = false)
     {
         if(records.empty() || (!desired.empty() && records.size() != desired.size()) ||
-           revision == (std::numeric_limits<std::uint64_t>::max)())
+           revision == (std::numeric_limits<std::uint64_t>::max)() || (bindingOnly && desired.empty()))
         {
             return false;
+        }
+
+        if(bindingOnly)
+        {
+            for(size_t index = 0; index < records.size(); ++index)
+            {
+                if(!SameExceptTextureBindings(records[index], desired[index]))
+                {
+                    return false;
+                }
+            }
         }
 
         for(size_t index = 0; index < records.size(); ++index)
@@ -171,6 +206,12 @@ struct MaterialTablePublication
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
         ++revision;
+
+        if(!bindingOnly)
+        {
+            contentRevision = revision;
+        }
+
         return true;
     }
 
@@ -180,6 +221,9 @@ struct MaterialTablePublication
         {
             published[slot] = recordedRevision;
             lastSubmitted = recordedRevision;
+            // The content the recorded revision carried: contentRevision unless the content changed after the recording.
+            lastSubmittedContent = contentRevision <= recordedRevision ? contentRevision :
+                (std::max)(lastSubmittedContent, recordedRevision);
         }
     }
 
@@ -195,6 +239,7 @@ struct MaterialTablePublication
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
         ++revision;
+        contentRevision = revision;
         return true;
     }
 
@@ -209,6 +254,7 @@ struct MaterialTablePublication
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
         ++revision;
+        contentRevision = revision;
         return true;
     }
 };

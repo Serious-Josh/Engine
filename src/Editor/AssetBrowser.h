@@ -239,6 +239,10 @@ private:
     std::filesystem::path m_assetTableRoot;
     std::vector<AssetRecord> m_assetTableRecords;
     std::uint64_t m_assetTableGeneration = 0;
+    // The registry revision (ProjectAssetRegistry::GetRevision) the tables were last found to match: an unchanged revision
+    // means unchanged records, so the per-frame check skips the record-by-record comparison.
+    mutable std::uint64_t m_assetTableRevision = 0;
+    mutable bool m_assetTableRevisionKnown = false;
     bool AssetTablesMatch(const ProjectPaths& paths, const ProjectAssetRegistry& registry) const;
 
     // A completed delete or rename edits the tables directly; the next SetThumbnailProject rebuilds them from the
@@ -247,6 +251,7 @@ private:
     {
         m_assetTableRoot.clear();
         m_assetTableRecords.clear();
+        m_assetTableRevisionKnown = false;
     }
 
     // SetThumbnailProject runs every frame; the project root is canonicalized only when it changes.

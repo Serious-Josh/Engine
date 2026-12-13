@@ -471,9 +471,16 @@ class PathTraceReferencePass
         // K2 for each class of hits: plain, then full (ReSTIRPTPass::GetBounceSecondPipeline).
         const ComputePipeline* second[2]{};
         ID3D12CommandSignature* signature = nullptr;
-        // K2's pixel list (the classes' counts first) and dispatch arguments (4 words a class).
+        // K2's pixel list (the classes' counts first) and dispatch arguments (4 words a class, then the sort scatter's).
         Buffer* list = nullptr;
         Buffer* arguments = nullptr;
+        // T4-D1: the material sort between K1 and K2, when sort (ReSTIRPTBounceSortPlain | ReSTIRPTBounceSortFull) is not 0:
+        // its kernels (RestirPtBounceSort.hlsl), their constants, and whether the key counts are cleared first (a new list).
+        const ComputePipeline* sortScan = nullptr;
+        const ComputePipeline* sortScatter = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS sortConstants = 0;
+        std::uint32_t sort = 0;
+        bool clearSortCounts = false;
         // Each sample's RestirPtConstants.
         std::vector<D3D12_GPU_VIRTUAL_ADDRESS> constants;
     };

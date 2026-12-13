@@ -152,6 +152,26 @@ namespace MemoryBudget
         std::uint64_t copySubmissions = 0;
         std::uint64_t totalBytes = 0;
     };
+    // Memory expansion phase E: texture mip streaming (FileSceneMipStreaming.cpp).
+    struct TextureStreamingActivity
+    {
+        bool enabled = false;
+        std::size_t streamed = 0;
+        std::size_t reduced = 0;
+        std::uint64_t residentBytes = 0;
+        std::uint64_t fullBytes = 0;
+        std::size_t pendingGrows = 0;
+        std::size_t pendingShrinks = 0;
+        std::size_t awaitingPublication = 0;
+        std::size_t swapsLastFrame = 0;
+        std::uint64_t grows = 0;
+        std::uint64_t shrinks = 0;
+        std::size_t biased = 0;
+        unsigned int maximumBias = 0;
+        std::uint64_t feedbackSerial = 0;
+    };
+    void SetTextureStreamingActivity(const TextureStreamingActivity& activity);
+    TextureStreamingActivity GetTextureStreamingActivity();
     void SetWarmCacheActivity(const WarmCacheActivity& activity);
     WarmCacheActivity GetWarmCacheActivity();
     void SetUploadActivity(const UploadActivity& activity);

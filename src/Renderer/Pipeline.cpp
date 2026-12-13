@@ -441,6 +441,28 @@ void Pipeline::Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding
     commandList->SetGraphicsRootSignature(m_rootSignature);
 }
 
+void Pipeline::BindTracked(ID3D12GraphicsCommandList* commandList, bool mirroredWinding, BindCache& cache) const
+{
+    ID3D12PipelineState* const pipelineState = mirroredWinding && m_mirroredPipelineState ? m_mirroredPipelineState : m_pipelineState;
+
+    if(cache.commandList != commandList)
+    {
+        cache = BindCache{commandList, nullptr, nullptr};
+    }
+
+    if(cache.pipelineState != pipelineState)
+    {
+        commandList->SetPipelineState(pipelineState);
+        cache.pipelineState = pipelineState;
+    }
+
+    if(cache.rootSignature != m_rootSignature)
+    {
+        commandList->SetGraphicsRootSignature(m_rootSignature);
+        cache.rootSignature = m_rootSignature;
+    }
+}
+
 ID3D12RootSignature* Pipeline::GetRootSignature() const
 {
     return m_rootSignature;

@@ -19,6 +19,7 @@
 
 #include "MaterialAlphaTest.hlsli"
 #include "SceneRayMask.hlsli"
+#include "MipFeedback.hlsli"
 
 RaytracingAccelerationStructure scene : register(RR_PSR_CHAIN_SCENE_REGISTER);
 SamplerState materialSampler : register(RR_PSR_CHAIN_SAMPLER_REGISTER);
@@ -113,6 +114,8 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
     // Memory phase D: every texture read below at the hit's ray cone level.
     const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
+    // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli).
+    MipFeedbackRecordHit(payload.materialIndex, RayConeLevelZero(hitLogFootprint) ? 1000.0f : hitLogFootprint);
     float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.

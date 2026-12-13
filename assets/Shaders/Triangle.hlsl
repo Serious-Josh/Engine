@@ -5,6 +5,7 @@
 #include "MaterialVertexColor.hlsli"
 #include "MeshLevelBlend.hlsli"
 #include "VertexPacking.hlsli"
+#include "MipFeedback.hlsli"
 
 #ifdef TRIANGLE_DISPLACEMENT
 // DisplacementMesh.hlsl: a displaced pixel's residual parallax march.
@@ -73,6 +74,10 @@ struct PSOutput
     // P5D.2A raster identity (GBuffer::IdentityFormat): (TLAS InstanceID + 1, TLAS primitive), or all ones when this
     // draw has no exact TLAS mapping.
     uint2 identity : SV_Target4;
+#if !defined(MIP_STREAMING_OFF)
+    // Memory expansion phase E (GBuffer::MipFootprintFormat): the material footprint, log2 of its UV width.
+    float mipFootprint : SV_Target5;
+#endif
 };
 
 // PSMainParallax's outputs: the same targets, and the depth of the point the view ray meets on the relief. The semantic
@@ -435,6 +440,9 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     out float depth)
 {
     PSOutput output;
+#if !defined(MIP_STREAMING_OFF)
+    output.mipFootprint = 1000.0f; // GBuffer::MipFootprintNone until the material's footprint is known.
+#endif
 
 #ifdef TRIANGLE_DISPLACEMENT
     // A displaced pixel faces the way its base triangle does, not the way its drawn triangle does. The drawn triangles are
@@ -584,6 +592,14 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
                 basePositionDy, uvDx, uvDy, input.position.xy);
         }
     }
+
+    // Memory expansion phase E: the finest footprint this material is read at (MipFeedback.hlsli), before the alpha test can
+    // discard the pixel (its texels were still read). Into G-buffer target 5, which MipFeedbackReduce.hlsl reduces per
+    // material: a UAV write here would turn off early depth testing.
+#if !defined(MIP_STREAMING_OFF)
+    output.mipFootprint = MipFeedbackRasterLogFootprint(detail.explicitGradients ? detail.uvDx : uvDx,
+        detail.explicitGradients ? detail.uvDy : uvDy, textureMipBias);
+#endif
 
     // The alpha test, at the parallax-shifted UV (opacity texture or base colour alpha, times geometry_opacity).
     if(masked)

@@ -383,6 +383,7 @@ add_library(EngineCore OBJECT
     src/assets/DevelopmentCookedMeshProvider.cpp
     $<$<CONFIG:Debug>:src/assets/OfflineMeshCooker.cpp>
     src/Scene/FileSceneTextureStreaming.cpp
+    src/Scene/FileSceneMipStreaming.cpp
     src/Scene/FileSceneWarmCache.cpp
     src/Platform/Windows/WindowsWindow.cpp
     src/Platform/Windows/EditorDistributionPaths.cpp
@@ -497,6 +498,7 @@ add_library(EngineCore OBJECT
     src/Renderer/RendererMembershipCandidate.cpp
     src/Renderer/TextureMemoryAllocator.cpp
     src/Renderer/MemoryBudget.cpp
+    src/Renderer/MipFeedback.cpp
     src/Renderer/RendererEnvironmentPreparation.cpp
     src/Renderer/RendererPhysicalSky.cpp
     src/Renderer/RendererGeometryUploads.cpp

@@ -433,8 +433,15 @@ void SceneHierarchyPanel::ObserveSelection(const SceneHierarchySnapshot& snapsho
 {
     UpdateTree(snapshot, epoch, sceneIdentity);
     std::string selectedID;
+    const bool lookupCurrent = m_snapshotGeneration != 0 && m_selectionLookup.generation == m_snapshotGeneration &&
+        m_selectionLookup.selectedObject == selectedObject && m_selectionLookup.epoch == epoch &&
+        m_selectionLookup.sceneIdentity == sceneIdentity;
 
-    if(selectedObject)
+    if(lookupCurrent)
+    {
+        selectedID = m_selectionLookup.objectID;
+    }
+    else if(selectedObject)
     {
         for(const auto& entry : snapshot.entries)
         {
@@ -444,6 +451,11 @@ void SceneHierarchyPanel::ObserveSelection(const SceneHierarchySnapshot& snapsho
                 break;
             }
         }
+    }
+
+    if(!lookupCurrent)
+    {
+        m_selectionLookup = {m_snapshotGeneration, selectedObject, epoch, sceneIdentity, selectedID};
     }
 
     if(selectedID != m_observedSelectionID)

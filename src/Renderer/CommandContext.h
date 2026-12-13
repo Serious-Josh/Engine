@@ -122,6 +122,20 @@ class CommandContext
     {
         return m_splitFirstList != nullptr;
     }
+
+    // S-12 (optimization sweep t4-01): splits the frame's direct recording where the compute work may start, so the compute list can
+    // also hold work that reads what the direct list wrote up to here (the lit mist's front end reads this frame's TLAS and Light
+    // buffer). The direct list recorded so far is closed (the start part); recording continues on a third direct list. Execute then
+    // submits the start part, makes the compute queue wait for it, submits the compute list (instead of ordering it after the frame
+    // queue's earlier submissions only) and continues as before; a later SplitForAsyncComputeReaders splits the continuation. Nothing
+    // changes for after-the-frame ordering (RequireAsyncComputeAfterFrame), which waits for more. Returns the continuation list;
+    // nullptr (the recording cannot continue: abort it) when no compute list is open, the recording is already split, or the third
+    // list cannot be reset. The continuation starts without state, as SplitForAsyncComputeReaders' second list.
+    ID3D12GraphicsCommandList* SplitForAsyncComputeStart(unsigned int frameIndex);
+    bool IsSplitForAsyncComputeStart() const noexcept
+    {
+        return m_startFirstList != nullptr;
+    }
     std::uint64_t GetSplitSubmissionCount() const noexcept { return m_splitSubmissions; }
 
     // Memory expansion phase C: a COPY queue for streamed uploads (texture streaming and geometry copies). A frame recording
@@ -330,9 +344,19 @@ class CommandContext
     ID3D12GraphicsCommandList4* m_splitSecondRayTracingList = nullptr;
     ID3D12GraphicsCommandList* m_splitFirstList = nullptr;
     ID3D12GraphicsCommandList4* m_splitFirstRayTracingList = nullptr;
+    // S-12 (SplitForAsyncComputeStart): the third direct list (closed between uses) and, while a recording is split there, its
+    // closed start part (the frame list). m_splitSecondOpen / m_splitSecondEnded then describe whichever continuation is current.
+    ID3D12GraphicsCommandList* m_startSecondList = nullptr;
+    ID3D12GraphicsCommandList4* m_startSecondRayTracingList = nullptr;
+    ID3D12GraphicsCommandList* m_startFirstList = nullptr;
+    ID3D12GraphicsCommandList4* m_startFirstRayTracingList = nullptr;
     bool m_splitSecondOpen = false;
     bool m_splitSecondEnded = false;
     std::uint64_t m_splitSubmissions = 0;
-    // Ends a split recording: closes the second list if `closeSecond`, and makes the first list the frame list again.
+    bool IsSplitRecording() const noexcept
+    {
+        return m_splitFirstList != nullptr || m_startFirstList != nullptr;
+    }
+    // Ends a split recording: closes the current continuation list if `closeSecond`, and makes the first list the frame list again.
     void EndSplit(bool closeSecond);
 };

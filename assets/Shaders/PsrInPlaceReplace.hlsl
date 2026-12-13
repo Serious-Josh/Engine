@@ -41,6 +41,7 @@
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
+#include "MipFeedback.hlsli"
 
 cbuffer PsrInPlaceConstants : register(b0)
 {
@@ -429,6 +430,8 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     GPUMaterial material = materials[payload.materialIndex];
     // Memory phase D: every texture read below at the hit's ray cone level.
     const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
+    // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli).
+    MipFeedbackRecordHit(payload.materialIndex, RayConeLevelZero(hitLogFootprint) ? 1000.0f : hitLogFootprint);
     surface.packedSmoothNormal = payload.packedSmoothNormal;
     surface.packedTangent = payload.packedTangent;
 

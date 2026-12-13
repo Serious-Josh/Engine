@@ -39,6 +39,9 @@ class DescriptorHeap
     void Shutdown();
 
     unsigned int Allocate();
+    // Memory expansion phase E: takes a specific free index out of the free list for good (a descriptor shaders address by a
+    // constant, such as the mip feedback buffer's). False when the index is out of range or already allocated.
+    bool Reserve(unsigned int index);
     // With deferred frees enabled (EnableDeferredFrees), the index becomes allocatable again only after every frame that was
     // recorded before the free has completed on the GPU (Collect); otherwise at once.
     void Free(unsigned int index);

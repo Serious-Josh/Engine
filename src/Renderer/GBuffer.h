@@ -21,6 +21,15 @@ class GBuffer
     static constexpr DXGI_FORMAT IdentityFormat = DXGI_FORMAT_R32G32_UINT;
     static constexpr unsigned int InvalidIdentity = 0xFFFFFFFFu;
 
+    // Memory expansion phase E (render target 5, only while mip streaming is on): each pixel's material footprint, log2 of
+    // its UV width (Triangle.hlsl, MipFeedbackRasterLogFootprint), cleared to MipFootprintNone. A compute pass reduces it per
+    // material into the mip feedback (MipFeedback::RecordRaster). Writing it from the pixel shader as a UAV instead disabled
+    // early depth testing: up to +1.2 ms of G-buffer time on foliage.
+    static constexpr DXGI_FORMAT MipFootprintFormat = DXGI_FORMAT_R16_FLOAT;
+    static constexpr float MipFootprintNone = 1000.0f;
+    // The G-buffer pipelines' render target count: 6 with the mip footprint target, 5 without.
+    static unsigned int RenderTargetCount();
+
     GBuffer() = default;
 
     GBuffer(const GBuffer&) = delete;
@@ -58,6 +67,9 @@ class GBuffer
 
     RenderTarget& GetIdentity() { return m_identity; }
     const RenderTarget& GetIdentity() const { return m_identity; }
+    // Phase E: null resource while mip streaming is off.
+    RenderTarget& GetMipFootprint() { return m_mipFootprint; }
+    const RenderTarget& GetMipFootprint() const { return m_mipFootprint; }
 
     private:
     RenderTarget m_material;
@@ -68,4 +80,5 @@ class GBuffer
     DepthBuffer m_depth;
 
     RenderTarget m_identity;
+    RenderTarget m_mipFootprint;
 };

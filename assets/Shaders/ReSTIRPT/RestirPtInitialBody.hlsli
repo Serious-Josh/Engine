@@ -19,6 +19,7 @@
 
 #include "../LightSampling.hlsli"
 #include "../MaterialAlphaTest.hlsli"
+#include "RestirPtBounceSortLayout.hlsli"
 
 // The local lighting discontinuity regions one frame carries (ReSTIRPTMaxDiscontinuityRegions, ReSTIRPTPass.h).
 #define RESTIR_PT_MAX_DISCONTINUITY_REGIONS 16
@@ -118,10 +119,11 @@ cbuffer RestirPtConstants : register(b2)
     // M5.6 B4 cost attribution (diagnostic only, biased): bit 0 skips the sun's NEE stream, bit 1 the environment's.
     uint restirPtDiagnosticFlags;
     // Window noise (2026-12-08). The path regularization roughness floor (0: off), the largest luminance of one indirect
-    // contribution in render units (0: no limit), unused.
+    // contribution in render units (0: no limit). Then the bounce split's material sort (T4-D1): bit 0 sorts the plain K2's
+    // list by hit material, bit 1 the full K2's (RestirPtBounceSort.hlsl); 0 sorts neither.
     float restirPtRoughnessFloor;
     float restirPtIndirectLimit;
-    float restirPtStabilityPadding;
+    uint restirPtBounceSort;
 
     // History through lighting changes: local lighting discontinuities since the committed frame (centre xyz, radius w);
     // temporal reuse is refused at surfaces inside them (RestirPtInDiscontinuityRegion).
@@ -4914,9 +4916,7 @@ static const uint RESTIR_PT_GROUP_SIZE = 8u;
 // Entries: the bounce split (R-41), K1 (x1) and K2 (x2 onward), once per sample of the frame
 // -----------------------------------------------------------------------------
 
-// Groups per row of K2's indirect dispatch (its groups do not fit one dimension at 4K).
-static const uint RESTIR_PT_BOUNCE_GROUP_ROW = 128u;
-static const uint RESTIR_PT_BOUNCE_LANES = 64u;
+// K2's group shape, RESTIR_PT_BOUNCE_GROUP_ROW and RESTIR_PT_BOUNCE_LANES, is in RestirPtBounceSortLayout.hlsli.
 
 // One finished sample of a pixel: its GI sample, x1's direct light, the running mean and the extraction outputs, which hold the
 // mean of the frame's samples so far. primaryHitDistance: x1's continuation (PATH_TRACE_EXTRACTION_NO_SPECULAR: none).
@@ -5096,7 +5096,8 @@ void RestirPtBounceStatistics(RestirPtTreeResult tree, uint samples, uint reject
 // The bounce split's material classes: 1 (full) for a hit on a material with translucency, a specular map or vertex colours, which
 // the plain K2 (0) compiles out (GPU_MATERIAL_HIT_FEATURES). Layer maps need no class: they only feed the layered lobes, which
 // no K2 has.
-bool RestirPtFullClass(RestirPtHitIdentity identity)
+// sortKey: the hit's material index & 255, the bounce split's sort key (T4-D1).
+bool RestirPtFullClass(RestirPtHitIdentity identity, out uint sortKey)
 {
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
@@ -5104,18 +5105,19 @@ bool RestirPtFullClass(RestirPtHitIdentity identity)
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
+    sortKey = materialIndex & (RESTIR_PT_BOUNCE_SORT_KEYS - 1u);
     return materialIndex < materialCount && (materials[materialIndex].lobeFlags & GPU_MATERIAL_HIT_FEATURE_FLAGS) != 0u;
 }
 
-// Where entry n of a class's pixels is: after the two counts, class 0 from the list's start and class 1 from its end.
 uint RestirPtListAddress(uint materialClass, uint entry)
 {
-    return 8u + 4u * (materialClass == 0u ? entry : resolution.x * resolution.y - 1u - entry);
+    return RestirPtBounceListAddress(resolution.x * resolution.y, materialClass, entry);
 }
 
 // Adds the wave's listed pixels to a class's list, and raises its K2's dispatch arguments (4 words a class: the group counts, of
-// which x and z are fixed).
-void RestirPtListPixels(uint2 pixel, uint materialClass, bool listed)
+// which x and z are fixed). A class that is sorted this frame (restirPtBounceSort) also gets each entry's key and the key's
+// count, and raises the sort scatter's arguments (the third record, the larger class's groups).
+void RestirPtListPixels(uint2 pixel, uint materialClass, bool listed, uint sortKey)
 {
     const uint lanes = WaveActiveCountBits(listed);
 
@@ -5126,6 +5128,7 @@ void RestirPtListPixels(uint2 pixel, uint materialClass, bool listed)
 
     RWByteAddressBuffer arguments = ResourceDescriptorHeap[restirPtRegirPadding.y];
     RWByteAddressBuffer list = ResourceDescriptorHeap[restirPtBounceListIndex];
+    const bool sorted = (restirPtBounceSort & (1u << materialClass)) != 0u;
     uint first = 0u;
 
     if(WaveIsFirstLane())
@@ -5133,15 +5136,35 @@ void RestirPtListPixels(uint2 pixel, uint materialClass, bool listed)
         list.InterlockedAdd(4u * materialClass, lanes, first);
         const uint groups = (first + lanes + RESTIR_PT_BOUNCE_LANES - 1u) / RESTIR_PT_BOUNCE_LANES;
         uint previous;
-        arguments.InterlockedMax(16u * materialClass + 4u, (groups + RESTIR_PT_BOUNCE_GROUP_ROW - 1u) /
-            RESTIR_PT_BOUNCE_GROUP_ROW, previous);
+        const uint rows = (groups + RESTIR_PT_BOUNCE_GROUP_ROW - 1u) / RESTIR_PT_BOUNCE_GROUP_ROW;
+        arguments.InterlockedMax(16u * materialClass + 4u, rows, previous);
+
+        if(sorted)
+        {
+            arguments.InterlockedMax(36u, rows, previous);
+        }
     }
 
     const uint entry = WaveReadLaneFirst(first) + WavePrefixCountBits(listed);
 
     if(listed)
     {
-        list.Store(RestirPtListAddress(materialClass, entry), pixel.x | (pixel.y << 16u));
+        const uint address = RestirPtListAddress(materialClass, entry);
+        list.Store(address, pixel.x | (pixel.y << 16u));
+
+        if(sorted)
+        {
+            // One count per key per wave (few materials would otherwise serialize every lane on one counter).
+            const uint pixelCount = resolution.x * resolution.y;
+            list.Store(RestirPtBounceKeyAddress(pixelCount, address), sortKey);
+            const uint4 sameKey = WaveMatch(sortKey);
+
+            if(WaveMultiPrefixCountBits(true, sameKey) == 0u)
+            {
+                list.InterlockedAdd(RestirPtBounceCountAddress(pixelCount, materialClass, sortKey),
+                    countbits(sameKey.x) + countbits(sameKey.y) + countbits(sameKey.z) + countbits(sameKey.w));
+            }
+        }
     }
 }
 
@@ -5160,6 +5183,7 @@ void RestirPtBounceFirstCS(uint3 thread : SV_DispatchThreadID)
     uint rejectedSamples = 0u;
     bool listed = false;
     bool full = false;
+    uint sortKey = 0u;
     PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);
 
     if(active)
@@ -5179,7 +5203,7 @@ void RestirPtBounceFirstCS(uint3 thread : SV_DispatchThreadID)
         {
             handoff.normalizedHitDistance = normalizedHitDistance;
             RestirPtStoreHandoff(pixel, handoff);
-            full = RestirPtFullClass(handoff.identity);
+            full = RestirPtFullClass(handoff.identity, sortKey);
         }
         else
         {
@@ -5187,12 +5211,13 @@ void RestirPtBounceFirstCS(uint3 thread : SV_DispatchThreadID)
         }
     }
 
-    RestirPtListPixels(pixel, 0u, listed && !full);
-    RestirPtListPixels(pixel, 1u, listed && full);
+    RestirPtListPixels(pixel, 0u, listed && !full, sortKey);
+    RestirPtListPixels(pixel, 1u, listed && full, sortKey);
     RestirPtBounceStatistics(tree, active ? 1u : 0u, rejectedSamples);
 }
 
-// K2: a class's listed pixels' x2 onward.
+// K2: a class's listed pixels' x2 onward, in the sorted list's order when the class is sorted (T4-D1: neighbouring lanes then
+// shade the same material at x2, so their bindless material and texture reads hit the same descriptors).
 [numthreads(RESTIR_PT_BOUNCE_LANES, 1, 1)]
 void RestirPtBounceSecondCS(uint3 thread : SV_DispatchThreadID)
 {
@@ -5208,7 +5233,12 @@ void RestirPtBounceSecondCS(uint3 thread : SV_DispatchThreadID)
 
     if(entry < list.Load(4u * materialClass))
     {
-        const uint packed = list.Load(RestirPtListAddress(materialClass, entry));
+        const uint address = RestirPtListAddress(materialClass, entry);
+        // A sorted class reads the sorted list, unless the scan skipped its sort this sample (one material dominates it).
+        const uint pixelCount = resolution.x * resolution.y;
+        const bool sortedList = (restirPtBounceSort & (1u << materialClass)) != 0u &&
+            list.Load(RestirPtBounceSortSkipAddress(pixelCount, materialClass)) == 0u;
+        const uint packed = list.Load(sortedList ? RestirPtBounceSortedAddress(pixelCount, address) : address);
         const uint2 pixel = uint2(packed & 0xFFFFu, packed >> 16u);
         const uint sampleIndex = accumulatedSamples + sampleOffset;
         PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);

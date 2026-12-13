@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace
@@ -188,7 +190,15 @@ bool FramePresenter::Start(SwapChain& swapChain, ID3D12Fence* frameFence, unsign
     description.SampleDesc.Count = 1;
     description.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-    for(unsigned int index = 0; index < CompositeCount; ++index)
+    // t2-07: ENGINE_FG_COMPOSITES=4 keeps two frames of composites instead of three (55 MiB less at 3440x1440), for the A/B.
+    static const unsigned int compositeCount = []
+    {
+        const char* value = std::getenv("ENGINE_FG_COMPOSITES");
+        return value && std::string_view(value) == "4" ? 4u : CompositeCount;
+    }();
+    m_compositeCount = compositeCount;
+
+    for(unsigned int index = 0; index < m_compositeCount; ++index)
     {
         // Engine-owned memory when created on the renderer's thread, which the allocator activates on the frame recording
         // before the first clear (TextureMemoryAllocator.h); Stop drains the present queue before releasing them.
@@ -239,7 +249,7 @@ bool FramePresenter::Start(SwapChain& swapChain, ID3D12Fence* frameFence, unsign
     });
 
     Log::Info("Frame Generation present path started: " + std::to_string(width) + "x" + std::to_string(height) + ", " +
-        std::to_string(CompositeCount) + " composites.");
+        std::to_string(m_compositeCount) + " composites.");
     return true;
 }
 
@@ -303,7 +313,7 @@ bool FramePresenter::AcquireComposite(Composite& composite)
 
     // Every copy reading it is submitted; its GPU completion is what the frame queue must not overtake.
     WaitForPresentFence(lastRead, m_renderThreadEvent);
-    m_nextComposite = (index + 1) % CompositeCount;
+    m_nextComposite = (index + 1) % m_compositeCount;
 
     composite.index = index;
     composite.resource = m_composites[index].Get();

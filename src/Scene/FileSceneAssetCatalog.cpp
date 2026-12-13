@@ -937,7 +937,7 @@ bool FileSceneAssetCatalog::Initialize(
     description.vertexLayout = &gpuLayout;
     description.sampler = MaterialSamplerDescription();
 
-    description.renderTargets.count = 5;
+    description.renderTargets.count = GBuffer::RenderTargetCount();
     description.renderTargets.formats[0] =
         GBuffer::MaterialFormat;
     description.renderTargets.formats[1] =
@@ -948,6 +948,7 @@ bool FileSceneAssetCatalog::Initialize(
         DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.renderTargets.formats[4] =
         GBuffer::IdentityFormat;
+    description.renderTargets.formats[5] = GBuffer::MipFootprintFormat; // Phase E (count 6 while mip streaming is on).
 
     // MaterialConstants: the vertex shader reads the material's UV transform through them too (Triangle.hlsl VSMain).
     description.rootParameters.push_back({
@@ -1150,6 +1151,8 @@ void FileSceneAssetCatalog::Shutdown()
     }
 
     CancelTextureStreaming();
+    m_mipStreaming.clear(); // Phase E (its jobs were cancelled above).
+    m_mipCounters = {};
     m_streamingTextures.clear();
     m_materialBindingRevisions.clear();
     m_streamingStatistics = {};
@@ -1637,7 +1640,19 @@ void FileSceneAssetCatalog::PruneUnusedTextures(const std::vector<Texture*>& use
 
     std::erase_if(m_liveTextures, [&](const auto& texture)
     {
-        return unused(&texture->texture);
+        if(!unused(&texture->texture))
+        {
+            return false;
+        }
+
+        // Phase E: a pruned texture's mip streaming ends with it (its jobs are cancelled; the renderer retains GPU work).
+        if(const auto found = m_mipStreaming.find(texture.get()); found != m_mipStreaming.end())
+        {
+            CancelMipStreamingJob(found->second);
+            m_mipStreaming.erase(found);
+        }
+
+        return true;
     });
 }
 

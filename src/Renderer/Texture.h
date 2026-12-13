@@ -32,6 +32,12 @@ class Texture
             return m_heap == &heap;
         }
 
+        // Memory expansion phase E: the leased resource (a mip swap's GPU copy source).
+        ID3D12Resource* GetResource() const noexcept
+        {
+            return m_resource;
+        }
+
     private:
         friend class Texture;
         ID3D12Resource* m_resource = nullptr;
@@ -108,6 +114,12 @@ class Texture
     size_t GetInitialDataSize() const;
     unsigned int GetDescriptorIndex() const;
     unsigned int GetUAVIndex() const;
+    // Memory expansion phase E: the format CreateSRV viewed the resource with (UNKNOWN before it), so a mip-streamed copy
+    // gets the same view.
+    DXGI_FORMAT GetSRVFormat() const noexcept
+    {
+        return m_srvFormat;
+    }
 
     bool CreateSRV(
         ID3D12Device* device,
@@ -139,6 +151,7 @@ class Texture
     std::vector<unsigned char> m_initialData;
 
     DXGI_FORMAT m_format = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT m_srvFormat = DXGI_FORMAT_UNKNOWN;
 
     // A placed texture (TextureMemoryAllocator.h) whose first Transition still calls RecordActivation: the aliasing
     // barrier, and the discard for unordered-access textures, unless an owner or the allocator activated it already.

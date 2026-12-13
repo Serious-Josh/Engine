@@ -128,6 +128,19 @@ class Pipeline
     ID3D12RootSignature* GetRootSignature() const;
     bool IsInitialized() const noexcept { return m_rootSignature && m_pipelineState; }
 
+    // Optimization sweep t1-05: what a command list last had bound through BindTracked. A loop that binds per draw skips the
+    // SetPipelineState / SetGraphicsRootSignature calls that repeat the bound state (each costs driver time; at 8,192 selected
+    // objects they were most of the frame). Reset it whenever anything else may have bound on the list.
+    struct BindCache
+    {
+        ID3D12GraphicsCommandList* commandList = nullptr;
+        ID3D12PipelineState* pipelineState = nullptr;
+        ID3D12RootSignature* rootSignature = nullptr;
+    };
+    // Bind, minus the calls that repeat what `cache` says is bound (a new root signature resets the root arguments, so the
+    // caller sets them after every call either way).
+    void BindTracked(ID3D12GraphicsCommandList* commandList, bool mirroredWinding, BindCache& cache) const;
+
     private:
     ID3D12RootSignature* m_rootSignature = nullptr;
 

@@ -65,6 +65,7 @@ namespace
         {"TriangleWind.hlsl", "PSMainMaskedTwoSided", Pixel, Feature::Core},
         {"TriangleWind.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
         {"WindDeform.hlsl", "CSMain", Compute, Feature::Core},
+        {"MipFeedbackReduce.hlsl", "CSMain", Compute, Feature::Core}, // Memory expansion phase E
         {"WindClusterGather.hlsl", "CSMain", Compute, Feature::Core},
         {"WindAirSample.hlsl", "CSMain", Compute, Feature::Core},
         // The G-buffer's mesh shaders (Renderer::InitializeGeometryMeshPipelines).
@@ -232,6 +233,9 @@ namespace
         {"ReSTIRPT/RestirPtLightTiles.hlsl", "main", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", Compute, Feature::ReSTIRPT},
         {"ReSTIRPT/RestirPtMeshLightCdf.hlsl", "main", Compute, Feature::ReSTIRPT},
+        // T4-D1: the bounce split's material sort.
+        {"ReSTIRPT/RestirPtBounceSort.hlsl", "RestirPtBounceSortScanCS", Compute, Feature::ReSTIRPT},
+        {"ReSTIRPT/RestirPtBounceSort.hlsl", "RestirPtBounceSortScatterCS", Compute, Feature::ReSTIRPT},
         // The bounce split (R-41): each tier's K1 (no light is sampled there, so one for both light samplers), and both classes' K2s
         // in the tiers without layered lobes.
         {"ReSTIRPT/RestirPtInitial.hlsl", "RestirPtBounceFirstCS", Compute, Feature::ReSTIRPT},

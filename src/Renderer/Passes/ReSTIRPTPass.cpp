@@ -121,6 +121,11 @@ namespace
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", false, &ReSTIRPTPreparedPipelines::regirLights, true},
         // Emissive mesh lights (2026-12-05): each mesh light's triangle area CDF (MeshLights.h).
         {"ReSTIRPT/RestirPtMeshLightCdf.hlsl", "main", false, &ReSTIRPTPreparedPipelines::meshLightCdf, true},
+        // T4-D1: the bounce split's material sort.
+        {"ReSTIRPT/RestirPtBounceSort.hlsl", "RestirPtBounceSortScanCS", false, &ReSTIRPTPreparedPipelines::bounceSortScan,
+            true},
+        {"ReSTIRPT/RestirPtBounceSort.hlsl", "RestirPtBounceSortScatterCS", false,
+            &ReSTIRPTPreparedPipelines::bounceSortScatter, true},
     };
 
     // Material tiers: the production kernels of another tier (the OpenPBR layered lobes, the POM relief shadow, or
@@ -484,6 +489,8 @@ void ReSTIRPTPass::AdoptPipelines(const ReSTIRPTPreparedPipelines& prepared)
     m_lightTilePipeline.CopyFrom(prepared.lightTiles);
     m_regirLightsPipeline.CopyFrom(prepared.regirLights);
     m_meshLightCdfPipeline.CopyFrom(prepared.meshLightCdf);
+    m_bounceSortScanPipeline.CopyFrom(prepared.bounceSortScan);
+    m_bounceSortScatterPipeline.CopyFrom(prepared.bounceSortScatter);
     // Startup work (4.2): a packaged set holds no group.
     m_kernelGroups = prepared.groups & ReSTIRPTKernelGroupAll;
 }
@@ -524,7 +531,10 @@ bool ReSTIRPTPass::EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descr
     if(!m_bounceList.GetResource())
     {
         const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
-        const std::uint64_t bytes = (std::uint64_t{m_width} * m_height + 2u) * sizeof(std::uint32_t);
+        // The counts, then per pixel the list, the sort keys and the sorted list, 256 key counts and offsets per class, and
+        // the classes' skipped-sort flags (RestirPtBounceSortLayout.hlsli).
+        const std::uint64_t bytes = (3u * std::uint64_t{m_width} * m_height + 2u + 4u * 256u + 2u) *
+            sizeof(std::uint32_t);
 
         if(!m_bounceList.InitializeGPUWritable(device, static_cast<std::size_t>(bytes)) ||
             !m_bounceList.CreateRawUAV(device, descriptorHeap))
@@ -532,13 +542,15 @@ bool ReSTIRPTPass::EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descr
             m_bounceList.Shutdown();
             return false;
         }
+
+        m_bounceSortClearPending = true;
     }
 
     if(!m_bounceArguments.GetResource())
     {
         const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
 
-        if(!m_bounceArguments.InitializeGPUWritable(device, 8u * sizeof(std::uint32_t)) ||
+        if(!m_bounceArguments.InitializeGPUWritable(device, 12u * sizeof(std::uint32_t)) ||
             !m_bounceArguments.CreateRawUAV(device, descriptorHeap))
         {
             m_bounceArguments.Shutdown();
@@ -695,6 +707,8 @@ void ReSTIRPTPass::Shutdown()
     m_bounceSecondReGIRPipeline.Shutdown();
     m_bouncePlainPipeline.Shutdown();
     m_bouncePlainReGIRPipeline.Shutdown();
+    m_bounceSortScanPipeline.Shutdown();
+    m_bounceSortScatterPipeline.Shutdown();
     m_bounceArguments.Shutdown();
     m_bounceSignature.Reset();
     for(TierPipelines& tier : m_tierPipelines)

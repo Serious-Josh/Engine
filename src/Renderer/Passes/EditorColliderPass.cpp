@@ -4,6 +4,7 @@
 #include "Renderer/DepthBuffer.h"
 #include "Renderer/RenderTarget.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -31,6 +32,7 @@ struct ColliderDraw
 bool HasFiniteClipCoordinates(const Matrix4& viewProjection, const ColliderDraw& collider, ColliderOverlayShape shape)
 {
     const Matrix4 clipFromCollider = viewProjection * collider.colliderWorldTransform;
+    float largestElement = 0.0f;
 
     for(const auto& matrixRow : clipFromCollider.m)
     {
@@ -40,10 +42,23 @@ bool HasFiniteClipCoordinates(const Matrix4& viewProjection, const ColliderDraw&
             {
                 return false;
             }
+
+            largestElement = (std::max)(largestElement, std::fabs(matrixElement));
         }
     }
 
     const unsigned int vertexCount = ColliderVertexCount(shape);
+
+    // Every unit-shape endpoint lies within 1 of the origin per axis, plus the capsule half height along Y. When the four
+    // terms of a clip coordinate are bounded well below FLT_MAX, none can overflow, so every endpoint is finite and the
+    // per-endpoint test below (cos/sin for every vertex of every collider, every frame) would pass: skip it.
+    const float halfHeight = collider.capsuleHalfCylinderHeight;
+    constexpr float SafeTermBound = 1.0e37f;
+
+    if(std::isfinite(halfHeight) && largestElement * (1.0f + std::fabs(halfHeight)) * 4.0f < SafeTermBound)
+    {
+        return true;
+    }
 
     for(unsigned int vertexIndex = 0; vertexIndex < vertexCount; ++vertexIndex)
     {

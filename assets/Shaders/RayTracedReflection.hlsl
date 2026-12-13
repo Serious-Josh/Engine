@@ -28,6 +28,7 @@ struct TrackingPayload
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
+#include "MipFeedback.hlsli"
 #include "SceneRayMask.hlsli"
 
 struct ReflectionConstants
@@ -900,6 +901,9 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
     StructuredBuffer<GPUMaterial> materialBuffer =
         ResourceDescriptorHeap[reflectionConstants.materialBufferIndex];
     GPUMaterial material = materialBuffer[surface.materialIndex];
+    // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli).
+    const float feedbackFootprint = ReflectionLogFootprint(surface.coneWidth, surface.textureDensity);
+    MipFeedbackRecordHit(surface.materialIndex, RayConeLevelZero(feedbackFootprint) ? 1000.0f : feedbackFootprint);
     material.metallic = SecondarySurfaceMetallic(material, surface);
     material.roughness = SecondarySurfaceRoughness(material, surface);
     float3 worldNormal = surface.shadingNormal;

@@ -54,6 +54,7 @@ namespace
         std::mutex activityMutex;
         MemoryBudget::WarmCacheActivity warmCacheActivity;
         MemoryBudget::UploadActivity uploadActivity;
+        MemoryBudget::TextureStreamingActivity textureStreamingActivity;
     };
 
     BudgetState& State()
@@ -361,6 +362,20 @@ MemoryBudget::WarmCacheActivity MemoryBudget::GetWarmCacheActivity()
     BudgetState& state = State();
     const std::lock_guard lock(state.activityMutex);
     return state.warmCacheActivity;
+}
+
+void MemoryBudget::SetTextureStreamingActivity(const TextureStreamingActivity& activity)
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    state.textureStreamingActivity = activity;
+}
+
+MemoryBudget::TextureStreamingActivity MemoryBudget::GetTextureStreamingActivity()
+{
+    BudgetState& state = State();
+    const std::lock_guard lock(state.activityMutex);
+    return state.textureStreamingActivity;
 }
 
 void MemoryBudget::SetUploadActivity(const UploadActivity& activity)

@@ -335,6 +335,27 @@ namespace
                 uploads.backlogBytes / MiB, uploads.backlogUploads, uploads.awaitingFinish, uploads.ringUsedBytes / MiB,
                 uploads.ringCapacityBytes / MiB);
         }
+
+        // Memory expansion phase E: texture mip streaming.
+        const MemoryBudget::TextureStreamingActivity mips = MemoryBudget::GetTextureStreamingActivity();
+
+        if(mips.enabled)
+        {
+            ImGui::Text("Mip streaming: %zu textures streamed (%zu reduced), resident %.1f of %.1f MiB full chains",
+                mips.streamed, mips.reduced, mips.residentBytes / MiB, mips.fullBytes / MiB);
+            ImGui::TextDisabled("  Pending: %zu loads, %zu copies, %zu awaiting publication; swaps %zu last frame (%llu finer, "
+                "%llu coarser in all)", mips.pendingGrows, mips.pendingShrinks, mips.awaitingPublication, mips.swapsLastFrame,
+                static_cast<unsigned long long>(mips.grows), static_cast<unsigned long long>(mips.shrinks));
+
+            if(mips.biased != 0)
+            {
+                ImGui::TextDisabled("  Pressure mip bias: %zu textures, up to %u levels", mips.biased, mips.maximumBias);
+            }
+        }
+        else
+        {
+            ImGui::TextDisabled("Mip streaming: off (ENGINE_MIP_STREAMING=0) or no streamed scene textures.");
+        }
     }
 
     void DrawBreakdown(const MemoryProfilerModel& model)

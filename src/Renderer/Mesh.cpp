@@ -1665,9 +1665,16 @@ D3D12_RESOURCE_STATES Mesh::GetIndexBufferState() const
     return m_windSource ? m_windSource->GetIndexBufferState() : m_indexBuffer.GetResourceState();
 }
 
+std::uint64_t Mesh::NextMetadataStamp() noexcept
+{
+    static std::atomic<std::uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
 void Mesh::ResetMetadata() noexcept
 {
     m_metadata.reset();
+    m_metadataStamp = NextMetadataStamp();
     m_defaultMetadata.submeshes.front().indexCount = static_cast<uint32_t>(m_indexCount ? m_indexCount : m_vertexCount);
 }
 
@@ -1679,6 +1686,7 @@ bool Mesh::SetMetadata(MeshMetadata metadata, std::string& error)
     }
 
     m_metadata = std::move(metadata);
+    m_metadataStamp = NextMetadataStamp();
     return true;
 }
 

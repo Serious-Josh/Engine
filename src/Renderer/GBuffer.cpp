@@ -1,5 +1,11 @@
 #include "GBuffer.h"
 #include "DescriptorHeap.h"
+#include "MipFeedback.h"
+
+unsigned int GBuffer::RenderTargetCount()
+{
+    return MipFeedback::Enabled() ? 6u : 5u;
+}
 
 bool GBuffer::Initialize(
     ID3D12Device* device,
@@ -63,6 +69,18 @@ bool GBuffer::Initialize(
 
     m_identity.GetResource()->SetName(L"GBuffer Raster Identity");
 
+    if (MipFeedback::Enabled())
+    {
+        if (!m_mipFootprint.Initialize(device, width, height, MipFootprintFormat, rtvHeap, resourceHeap,
+                                       {MipFootprintNone, 0.0f, 0.0f, 0.0f}))
+        {
+            Shutdown();
+            return false;
+        }
+
+        m_mipFootprint.GetResource()->SetName(L"GBuffer Mip Footprint");
+    }
+
     return true;
 }
 
@@ -81,6 +99,7 @@ bool GBuffer::Resize(
 
 void GBuffer::Shutdown()
 {
+    m_mipFootprint.Shutdown();
     m_identity.Shutdown();
     m_depth.Shutdown();
     m_motion.Shutdown();

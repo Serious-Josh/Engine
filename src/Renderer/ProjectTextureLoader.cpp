@@ -916,8 +916,131 @@ PreparedTextureUpload::PreparedTextureUpload(const PreparedProjectTexture& prepa
 {
 }
 
-PreparedTextureUpload::PreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared)
-    : m_prepared(std::move(prepared))
+PreparedTextureUpload::PreparedTextureUpload(GpuMipCopy copy)
+    : m_gpuCopy(std::move(copy))
+{
+}
+
+PreparedTextureUpload::RecordResult PreparedTextureUpload::RecordGpuMipCopy(ID3D12Device* device, DescriptorHeap& heap,
+    ID3D12GraphicsCommandList* commands, std::uint64_t generation, unsigned int slot, std::string& error)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
+    error.clear();
+    ID3D12Resource* source = m_gpuCopy.source ? m_gpuCopy.source->GetResource() : nullptr;
+
+    if(m_state != State::Queued || m_cancelled || !device || !commands || generation == 0 || !source ||
+        m_gpuCopy.mips == 0 || m_gpuCopy.width == 0 || m_gpuCopy.height == 0 ||
+        m_gpuCopy.firstMip + m_gpuCopy.mips != source->GetDesc().MipLevels)
+    {
+        error = "Invalid GPU mip copy or recording context.";
+
+        if(m_state == State::Queued)
+        {
+            m_state = State::Rejected;
+        }
+
+        return RecordResult::Rejected;
+    }
+
+    if(heap.GetAvailableCount() == 0)
+    {
+        error = "Deferred: texture descriptor capacity unavailable.";
+        return RecordResult::Deferred;
+    }
+
+    try
+    {
+        // Streamed textures are placed whatever their size (phase C).
+        const TextureMemoryAllocator::StreamedTexturePlacementScope placement;
+
+        if(!m_texture.InitializeMipmapped(device, m_gpuCopy.width, m_gpuCopy.height, m_gpuCopy.mips,
+            m_gpuCopy.resourceFormat) || !m_texture.CreateSRV(device, heap, m_gpuCopy.srvFormat))
+        {
+            throw std::runtime_error("Cannot allocate the mip-streamed texture or its SRV.");
+        }
+
+        m_dependency = m_texture.Retain();
+
+        if(!m_dependency)
+        {
+            throw std::runtime_error("Cannot retain the mip-streamed texture allocation.");
+        }
+
+        const D3D12_RESOURCE_DESC description = m_texture.GetResource()->GetDesc();
+        UINT64 bytes = 0;
+        device->GetCopyableFootprints(&description, 0, m_gpuCopy.mips, 0, nullptr, nullptr, nullptr, &bytes);
+        m_gpuCopyBytes = static_cast<size_t>(bytes);
+        m_uploadBytes = 0;
+        m_stagingBytes = 0;
+        m_generation = generation;
+        m_slot = slot;
+        m_copyPhase = CopyPhase::None;
+        m_state = State::Recorded; // All fallible preparation finished before the first command.
+
+        TextureMemoryAllocator::RecordActivation(commands, m_texture.GetResource(), D3D12_RESOURCE_STATE_COPY_DEST);
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(m_gpuCopy.mips);
+
+        const auto sourceBarriers = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+        {
+            barriers.clear();
+
+            for(unsigned int level = 0; level < m_gpuCopy.mips && before != after; ++level)
+            {
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barrier.Transition.pResource = source;
+                barrier.Transition.Subresource = m_gpuCopy.firstMip + level;
+                barrier.Transition.StateBefore = before;
+                barrier.Transition.StateAfter = after;
+                barriers.push_back(barrier);
+            }
+
+            if(!barriers.empty())
+            {
+                commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            }
+        };
+
+        sourceBarriers(m_gpuCopy.sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+        for(unsigned int level = 0; level < m_gpuCopy.mips; ++level)
+        {
+            D3D12_TEXTURE_COPY_LOCATION from{};
+            from.pResource = source;
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.SubresourceIndex = m_gpuCopy.firstMip + level;
+            D3D12_TEXTURE_COPY_LOCATION to{};
+            to.pResource = m_texture.GetResource();
+            to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.SubresourceIndex = level;
+            commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+
+        sourceBarriers(D3D12_RESOURCE_STATE_COPY_SOURCE, m_gpuCopy.sourceState);
+        m_texture.Transition(commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        return RecordResult::Recorded;
+    }
+    catch(const std::exception& exception)
+    {
+        if(m_state == State::Recorded)
+        {
+            m_state = State::Uncertain;
+            error = "Recording failed after commands may have been emitted; retaining upload allocations.";
+            return RecordResult::Rejected;
+        }
+
+        m_texture.Shutdown();
+        m_dependency.reset();
+        m_state = State::Rejected;
+        error = exception.what();
+        return RecordResult::Rejected;
+    }
+}
+
+PreparedTextureUpload::PreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared, unsigned int firstMip)
+    : m_prepared(std::move(prepared)), m_firstMip(firstMip)
 {
 }
 
@@ -935,6 +1058,11 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
     ID3D12GraphicsCommandList* commands, std::uint64_t generation, unsigned int slot,
     size_t availableStaging, std::string& error, ID3D12GraphicsCommandList* copyCommands, CopyUploadRing* ring)
 {
+    if(IsGpuMipCopy())
+    {
+        return RecordGpuMipCopy(device, heap, commands, generation, slot, error);
+    }
+
     const bool copyQueue = copyCommands && ring;
 
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
@@ -955,7 +1083,17 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
 
     try
     {
-        const auto count = static_cast<unsigned int>(m_prepared->subresources.size());
+        // Phase E: a mip-streaming grow uploads the chain from m_firstMip (that level becomes the texture's top).
+        const auto allLevels = static_cast<unsigned int>(m_prepared->subresources.size());
+
+        if(m_firstMip >= allLevels)
+        {
+            throw std::runtime_error("Prepared texture has no level at the requested first mip.");
+        }
+
+        const auto count = allLevels - m_firstMip;
+        const unsigned int topWidth = (std::max)(1u, m_prepared->width >> m_firstMip);
+        const unsigned int topHeight = (std::max)(1u, m_prepared->height >> m_firstMip);
         if(heap.GetAvailableCount() == 0)
         {
             error = "Deferred: texture descriptor capacity unavailable.";
@@ -963,8 +1101,8 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
         }
         D3D12_RESOURCE_DESC description{};
         description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        description.Width = m_prepared->width;
-        description.Height = m_prepared->height;
+        description.Width = topWidth;
+        description.Height = topHeight;
         description.DepthOrArraySize = 1;
 
         description.MipLevels = static_cast<UINT16>(count);
@@ -994,7 +1132,7 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
 
         for(unsigned int index = 0; index < count; ++index)
         {
-            const auto& mip = m_prepared->subresources[index];
+            const auto& mip = m_prepared->subresources[m_firstMip + index];
 
             if(rows[index] == 0 || rowBytes[index] == 0 || rowBytes[index] > mip.rowPitch ||
                static_cast<UINT64>(rows[index] - 1) * mip.rowPitch + rowBytes[index] > mip.slicePitch ||
@@ -1058,7 +1196,7 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
 
         for(unsigned int index = 0; index < count; ++index)
         {
-            const auto& mip = m_prepared->subresources[index];
+            const auto& mip = m_prepared->subresources[m_firstMip + index];
 
             for(UINT row = 0; row < rows[index]; ++row)
             {
@@ -1077,7 +1215,7 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
         // Phase C: project textures are placed whatever their size (streaming frees them during the session).
         const TextureMemoryAllocator::StreamedTexturePlacementScope placement;
 
-        if(!m_texture.InitializeMipmapped(device, m_prepared->width, m_prepared->height, count, m_prepared->resourceFormat) ||
+        if(!m_texture.InitializeMipmapped(device, topWidth, topHeight, count, m_prepared->resourceFormat) ||
            !m_texture.CreateSRV(device, heap, m_prepared->srvFormat))
         {
             throw std::runtime_error("Cannot allocate unpublished texture or its SRV.");
@@ -1239,6 +1377,7 @@ void PreparedTextureUpload::Poll(std::uint64_t completedFence)
     {
         m_staging.Reset();
         m_stagingBytes = 0;
+        m_gpuCopy.source.reset(); // Phase E: the copies from the source are complete.
         m_state = State::Ready;
 
         if(m_cancelled)
@@ -1266,6 +1405,7 @@ bool PreparedTextureUpload::CanRetire() const noexcept
 void PreparedTextureUpload::ClearAfterGPUDrain()
 {
     m_cancelled = true;
+    m_gpuCopy.source.reset();
     m_texture.Shutdown();
     m_dependency.reset();
     m_staging.Reset();

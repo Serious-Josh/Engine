@@ -2053,6 +2053,12 @@ bool AssetBrowser::AssetTablesMatch(const ProjectPaths& paths, const ProjectAsse
         return false;
     }
 
+    // The registry stamps a new revision with every change of its records, so an unchanged revision needs no comparison.
+    if(m_assetTableRevisionKnown && registry.GetRevision() == m_assetTableRevision)
+    {
+        return true;
+    }
+
     // Every record, not only the three table types: script and acoustic tiles are classified from the registry too.
     const auto& records = registry.GetRecords();
 
@@ -2074,6 +2080,9 @@ bool AssetBrowser::AssetTablesMatch(const ProjectPaths& paths, const ProjectAsse
         }
     }
 
+    // Same records under a new revision (a change that was undone): remember it, so the next frames skip the comparison.
+    m_assetTableRevision = registry.GetRevision();
+    m_assetTableRevisionKnown = true;
     return true;
 }
 
@@ -2139,6 +2148,8 @@ void AssetBrowser::SetThumbnailProject(const ProjectPaths& paths, const ProjectA
 
     m_assetTableRoot = paths.GetRoot();
     m_assetTableRecords = registry.GetRecords();
+    m_assetTableRevision = registry.GetRevision();
+    m_assetTableRevisionKnown = true;
     ++m_assetTableGeneration;
 }
 

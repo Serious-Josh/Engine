@@ -93,8 +93,11 @@ namespace
         const MeshBounds& bounds = mesh.GetBounds();
         const Vector3 centre = (bounds.min + bounds.max) * 0.5f;
         const Vector3 extent = (bounds.max - bounds.min) * 0.5f;
-        const float scale = (std::max)({Length(model.m[0][0], model.m[1][0], model.m[2][0]),
-            Length(model.m[0][1], model.m[1][1], model.m[2][1]), Length(model.m[0][2], model.m[1][2], model.m[2][2])});
+        // Optimization sweep t2-04: each column's length once (the loop below reused them by recomputing), and the largest by
+        // two comparisons; the same values and the same first-largest choice as the initializer-list max.
+        const float columnLength[3] = {Length(model.m[0][0], model.m[1][0], model.m[2][0]),
+            Length(model.m[0][1], model.m[1][1], model.m[2][1]), Length(model.m[0][2], model.m[1][2], model.m[2][2])};
+        const float scale = (std::max)((std::max)(columnLength[0], columnLength[1]), columnLength[2]);
         float world[3];
 
         for(int row = 0; row < 3; ++row)
@@ -110,7 +113,7 @@ namespace
         for(int axis = 0; axis < 3; ++axis)
         {
             const float column[3] = {model.m[0][axis], model.m[1][axis], model.m[2][axis]};
-            const float length = Length(column[0], column[1], column[2]);
+            const float length = columnLength[axis];
             const float along = delta[0] * column[0] + delta[1] * column[1] + delta[2] * column[2];
             outside[axis] = length > 0.0f ? (std::max)(std::abs(along) / length - halfSize[axis] * length, 0.0f) : 0.0f;
         }
@@ -288,6 +291,58 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
 
     m_slotMeshLevels.resize(slots.Count());
     m_leveledSlots.clear();
+
+    // Optimization sweep t3-02: a slot's pixels per unit change only with the view, its presented model (wind sway included)
+    // and its mesh's bounds. Its cached value is kept while the view is bitwise the same, the frames are consecutive, the scene
+    // structure is the same and the slot is in neither change list (the lists ReSTIR PT's transform table trusts, t2-08), so a
+    // still camera skips every unmoved slot's transform read and arithmetic.
+    MeshLevelView levelView{};
+    levelView.position = view.position;
+    levelView.projection11 = view.projection.m[1][1];
+    levelView.projection33 = view.projection.m[3][3];
+    levelView.nearPlane = view.nearPlane;
+    levelView.outputHeight = static_cast<float>(m_outputHeight);
+    const bool keepPixels = levelView == m_meshLevelView && m_meshLevelPixelsScene == scene.GetIdentity() &&
+        m_meshLevelPixelsStructure == scene.GetStructureRevision() &&
+        (m_gpuProfilerFrameSerial == m_meshLevelPixelsSerial + 1 || m_gpuProfilerFrameSerial == m_meshLevelPixelsSerial);
+    m_meshLevelView = levelView;
+    m_meshLevelPixelsScene = scene.GetIdentity();
+    m_meshLevelPixelsStructure = scene.GetStructureRevision();
+    m_meshLevelPixelsSerial = m_gpuProfilerFrameSerial;
+
+    if(keepPixels)
+    {
+        for(const RenderObjectID slot : slots.GetChangedTransforms())
+        {
+            if(slot < m_slotMeshLevels.size())
+            {
+                m_slotMeshLevels[slot].pixelsValid = false;
+            }
+        }
+
+        for(const RenderObjectID slot : slots.GetChangedPresentationTransforms())
+        {
+            if(slot < m_slotMeshLevels.size())
+            {
+                m_slotMeshLevels[slot].pixelsValid = false;
+            }
+        }
+    }
+
+    const auto slotPixels = [&](std::size_t slot, const Mesh& mesh)
+    {
+        SlotMeshLevel& cached = m_slotMeshLevels[slot];
+
+        if(keepPixels && cached.pixelsValid && cached.pixelsStamp == mesh.GetMetadataStamp())
+        {
+            return cached.pixels;
+        }
+
+        cached.pixels = PixelsPerUnit(mesh, m_slotTransforms.Get(slots, slot).model, view, static_cast<float>(m_outputHeight));
+        cached.pixelsValid = true;
+        cached.pixelsStamp = mesh.GetMetadataStamp();
+        return cached.pixels;
+    };
     m_rayTracingScene.BeginLevels(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList());
     const auto& slotMaterials = m_rayTracingScene.m_membership->slotMaterialIndices;
     const bool displacementBuilds = displacementTracing && EnsureDisplacementPass();
@@ -393,8 +448,7 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
             // Foliage wind: a mesh without levels may still bend (with its own wind, or as an adopted part of a plant).
             if(m_windRequest && mesh && (mesh->HasWind() || m_windSway.Find(slot)) && mesh->GetBounds().valid)
             {
-                ChooseWindPose(slot, *mesh, PixelsPerUnit(*mesh, m_slotTransforms.Get(slots, slot).model, view,
-                    static_cast<float>(m_outputHeight)));
+                ChooseWindPose(slot, *mesh, slotPixels(slot, *mesh));
             }
 
             continue;
@@ -421,8 +475,7 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
         }
         else if(!emissive)
         {
-            pixels = PixelsPerUnit(*mesh, m_slotTransforms.Get(slots, slot).model, view,
-                static_cast<float>(m_outputHeight));
+            pixels = slotPixels(slot, *mesh);
 
             while(wanted < mesh->GetLevelCount())
             {
@@ -461,7 +514,7 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
         {
             if(!(pixels > 0.0f))
             {
-                pixels = PixelsPerUnit(*mesh, m_slotTransforms.Get(slots, slot).model, view, static_cast<float>(m_outputHeight));
+                pixels = slotPixels(slot, *mesh);
             }
 
             ChooseWindPose(slot, level == 0 ? *mesh : mesh->GetLevel(level - 1), pixels);

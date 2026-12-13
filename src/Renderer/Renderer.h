@@ -29,6 +29,7 @@
 #include "ProjectTextureLoader.h"
 #include "CommandContext.h"
 #include "CopyUploadRing.h"
+#include "MipFeedback.h"
 #include "ReferenceRayCounts.h"
 #include "SceneLightBuffer.h"
 #include "MeshLights.h"
@@ -110,6 +111,7 @@
 #include "Passes/GISpatialDenoisePass.h"
 
 #include <d3d12.h>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -1409,13 +1411,28 @@ class Renderer
         std::string* errorMessage = nullptr);
 
     // Complete table + owning leases. Every referenced texture descriptor must be covered.
+    // bindingOnly (memory expansion phase E): the records differ from the published ones only in texture descriptors that name
+    // the same content (a mip-streamed texture recreated at another mip count), so lighting, history and cache keys stay.
     bool SubmitMaterialTableRevision(std::uint64_t identity, const std::vector<GPUMaterial>& records,
-        std::vector<Texture::Dependency> dependencies, std::string* errorMessage = nullptr);
+        std::vector<Texture::Dependency> dependencies, std::string* errorMessage = nullptr, bool bindingOnly = false);
+    // Memory expansion phase E: a texture recreated from another's coarser mips, GPU to GPU on a frame list (the ticket follows
+    // QueuePreparedTextureUpload's lifecycle: GetPreparedTextureUploadState, TakeCompletedPreparedTextureUpload, Cancel).
+    bool QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::uint64_t& ticket, std::string& error);
+    // The newest mip feedback the GPU completed (MipFeedback::Capacity values, one per material table row) and its serial
+    // (0: none yet). Valid until the next frame.
+    const std::vector<std::uint32_t>& GetMipFeedback(std::uint64_t& serial) const noexcept
+    {
+        serial = m_mipFeedback.GetLatestSerial();
+        return m_mipFeedback.GetLatest();
+    }
+    static constexpr unsigned int MipFeedbackDescriptor = 65535;          // MIP_FEEDBACK_DESCRIPTOR
+    static constexpr std::uint64_t MipCopyBytesPerFrame = 128ull << 20;   // GPU-to-GPU mip copies per frame (at least one)
     // Main-thread requests; no material bindings change. Caller cancels rejected/unused tickets.
     bool QueuePreparedTextureUpload(const PreparedProjectTexture& prepared, std::uint64_t& ticket, std::string& error);
     // S0.8A: the same, sharing the caller's immutable prepared data instead of copying it.
+    // Phase E: firstMip > 0 uploads only the levels from firstMip on (a mip-streaming grow).
     bool QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared, std::uint64_t& ticket,
-        std::string& error);
+        std::string& error, unsigned int firstMip = 0);
     std::optional<PreparedTextureUpload::State> GetPreparedTextureUploadState(std::uint64_t ticket, std::string* error = nullptr) const;
     bool TakeCompletedPreparedTextureUpload(std::uint64_t ticket, Texture& destination);
     void CancelPreparedTextureUpload(std::uint64_t ticket);
@@ -1989,6 +2006,11 @@ class Renderer
     // Set by RecordAirWork when this frame's AIR work went to the compute queue and the frame reads it: RecordRenderFrame splits the
     // recording before the first reader (SplitForAirReaders).
     bool m_airSplitPending = false;
+    // S-12 (optimization sweep t4-01): set when this frame split its recording after the TLAS update and the Light buffer upload
+    // (CommandContext::SplitForAsyncComputeStart), so the lit mist's front end goes onto AIR's compute list. ENGINE_MIST_ASYNC_FRONT=0
+    // keeps it on the frame list (A/B).
+    bool m_mistFrontSplitThisFrame = false;
+    static bool MistAsyncFrontEndAllowedByEnvironment();
     // Splits the frame recording at AIR's first reader and prepares the field for it on the second list, which it returns with the
     // frame's descriptor heap bound again (nullptr: the frame cannot continue). Without a pending split, returns `commandList`.
     ID3D12GraphicsCommandList* SplitForAirReaders(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
@@ -2038,8 +2060,30 @@ private:
         float blend = 0.0f;
         // Foliage wind: the wind pose drawn and traced in place of the level, or null.
         Mesh* pose = nullptr;
+        // Optimization sweep t3-02: the slot's pixels per unit (PixelsPerUnit) and its mesh's metadata stamp when they were
+        // computed. Valid while the view, the scene structure and the slot's presented transform have not changed since.
+        bool pixelsValid = false;
+        float pixels = 0.0f;
+        std::uint64_t pixelsStamp = 0;
     };
     std::vector<SlotMeshLevel> m_slotMeshLevels;
+    // t3-02: the view the cached pixels were computed under (PixelsPerUnit reads only these).
+    struct MeshLevelView
+    {
+        Vector3 position{0.0f, 0.0f, 0.0f};
+        float projection11 = 0.0f;
+        float projection33 = 0.0f;
+        float nearPlane = 0.0f;
+        float outputHeight = 0.0f;
+        bool operator==(const MeshLevelView& other) const noexcept
+        {
+            return std::memcmp(this, &other, sizeof(MeshLevelView)) == 0;
+        }
+    };
+    MeshLevelView m_meshLevelView;
+    SceneIdentity m_meshLevelPixelsScene = 0;
+    std::uint64_t m_meshLevelPixelsStructure = 0;
+    std::uint64_t m_meshLevelPixelsSerial = 0;
     // Foliage wind (build/wind/RC_Brief.md): the sway of whole plants (CPU), the shared poses (GPU), this frame's wind and
     // whether a pose BLAS was refit (the TLAS then updates, so its instance bounds follow).
     WindSway m_windSway;
@@ -2085,6 +2129,24 @@ private:
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
         bool depthPrepass = false,
         bool depthOnly = false);
+    // Optimization sweep t1-05: the selected objects' mask draws, gathered and then recorded grouped by pipeline. Both
+    // selection passes write a constant mask value against a read-only depth, so their order does not change the result; drawn
+    // in selection order they switched pipelines at every masked submesh (DenseForest's trees: 8,192 selected objects cost
+    // ~18 ms of driver time). Begin before the DrawSelectionMask calls, Flush after them.
+    struct SelectionMaskDraw
+    {
+        unsigned int pipeline = 0;
+        const Mesh* mesh = nullptr;
+        D3D12_GPU_VIRTUAL_ADDRESS objectConstants = 0;
+        UINT count = 0;
+        UINT first = 0;
+        UINT materialIndex = 0;
+        bool indexed = false;
+    };
+    std::vector<SelectionMaskDraw> m_selectionMaskDraws;
+    bool m_selectionMaskDeferred = false;
+    void BeginSelectionMaskDraws();
+    void FlushSelectionMaskDraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // Ray Tracing mode L2 (R-30): fits the sun's cascaded shadow maps for this frame and writes them into the shadow pass's
     // constants. False (constants untouched: the sun ray is traced) when ray-traced sun shadows are selected or the maps or
     // their pipelines are unavailable.
@@ -2215,6 +2277,10 @@ private:
     };
     std::deque<CopiedGeometryUpload> m_copiedGeometryUploads;
     CopyUploadRing m_copyUploadRing;
+    // Memory expansion phase E: texture mip streaming feedback (MipFeedback.h) at the bindless heap's last descriptor, and the
+    // GPU bytes of mip copies recorded this frame (their own budget, MipCopyBytesPerFrame).
+    MipFeedback m_mipFeedback;
+    std::uint64_t m_mipCopyBytesThisFrame = 0;
     std::uint64_t m_uploadBytesPerFrame = 32ull << 20;
     std::uint64_t m_uploadBytesThisFrame = 0;
     std::uint64_t m_lastFrameUploadBytes = 0;
@@ -2584,6 +2650,35 @@ private:
     AirField m_airField;
     // PSR.2 Stage 2 development prototype (PathTraceReferenceSettings::primarySurfaceReplacementInPlace).
     PsrInPlaceReplacePass m_psrInPlaceReplacePass;
+    // Optimization sweep t2-02: RecordPsrInPlaceReplacement's per-slot transforms, kept between frames so the array (9 MiB on
+    // Foliage_DenseForest) is not allocated, zeroed and freed every frame.
+    std::vector<PsrInPlaceReplacePass::ObjectTransform> m_psrTransforms;
+    // Optimization sweep t3-04: what m_psrTransforms was last built for (scene, structure, frame), and its slots whose
+    // currentToPrevious was not the identity (they must be rebuilt next frame even when unchanged).
+    SceneIdentity m_psrTransformsScene = 0;
+    std::uint64_t m_psrTransformsStructure = 0;
+    std::uint64_t m_psrTransformsSerial = 0;
+    bool m_psrTransformsValid = false;
+    std::vector<RenderObjectID> m_psrTransformsMoved;
+    std::vector<RenderObjectID> m_psrTransformsDirty;
+    // Optimization sweep t4-02: m_psrTransforms on the GPU (a default-heap buffer the passes read instead of a 9 MiB upload-ring copy
+    // every frame). Each frame copies only the entries its build changed while the buffer is current (it holds the previous frame's
+    // array: the last upload was submitted); otherwise the whole array. A discarded or failed recording makes it not current.
+    // Outgrown buffers wait for the last submission that may read them.
+    Buffer m_psrTransformBuffer;
+    std::size_t m_psrTransformCapacity = 0;
+    bool m_psrTransformBufferCurrent = false;
+    // The last submission's fence value when the buffer was last used (its tracked state is stale after a later submission).
+    std::uint64_t m_psrTransformBufferSubmission = 0;
+    struct RetiredPsrTransformBuffer
+    {
+        Buffer buffer;
+        std::uint64_t fence = 0;
+    };
+    std::vector<RetiredPsrTransformBuffer> m_retiredPsrTransformBuffers;
+    // Copies this frame's PSR transforms into m_psrTransformBuffer (`incremental`: only m_psrTransformsDirty may differ from the
+    // previous frame's array). Returns the buffer's address, 0 on failure.
+    D3D12_GPU_VIRTUAL_ADDRESS UploadPsrTransforms(ID3D12GraphicsCommandList* commandList, bool incremental);
     std::shared_ptr<PsrPipelinePreparation> m_psrPreparedAuxiliary;
     // PS.5C: a packaged game's cooked shader bootstrap, shared with the PSR auxiliary job (null in the Editor).
     std::shared_ptr<const std::vector<std::byte>> m_packagedShaderPayload;
@@ -2942,6 +3037,9 @@ private:
         // ECS phase 7: the DXR membership the table was built under. A mesh residency publication changes a slot's mesh (its
         // bounds) without a structure or transform change; it adopts a new membership.
         const void* membership = nullptr;
+        // Optimization sweep t2-08 (T-17): the scene's binding sequence the table was built at. A new membership keeps the
+        // table when the binding journal lists every slot written since (a residency publication's mesh change is one).
+        std::uint64_t bindingSequence = 0;
         std::uint64_t frameSerial = 0;
         bool valid = false;
         std::vector<std::size_t> previousChanges;
@@ -2950,6 +3048,8 @@ private:
         // Diagnostics: frames that kept the table, and Debug compare mismatches.
         std::uint64_t keptFrames = 0;
         std::uint64_t mismatches = 0;
+        // t2-08: kept frames whose membership changed (the binding journal answered).
+        std::uint64_t journalFrames = 0;
     };
     ReSTIRPTTransformExtract m_restirPtTransformExtract;
     // ECS phase 9 (9b-2): regional invalidation for ray-traced geometry changes (hide, reveal, delete, residency arrival).
@@ -4339,6 +4439,27 @@ private:
     bool m_displacementEnabled = true;
     std::vector<PreparedDraw> m_geometryPrepared;
     std::vector<PreparedSlot> m_geometryPreparedSlots;
+    // Optimization sweep t2-03: what each slot's drawn mesh's submeshes resolve to (RenderSlotView::GetSlotMaterial, a string
+    // map lookup per submesh), kept between frames. An entry holds while its drawn mesh and that mesh's metadata stamp are the
+    // same and the scene's binding journal lists no write to the slot; anything the journal cannot answer drops every entry.
+    struct SlotMaterialEntry
+    {
+        const Mesh* mesh = nullptr;
+        std::uint64_t metadataStamp = 0;
+        std::vector<Material*> materials;
+    };
+    struct SlotMaterialCache
+    {
+        SceneIdentity scene{};
+        std::uint64_t bindingSequence = 0;
+        bool valid = false;
+        std::vector<SlotMaterialEntry> entries;
+        std::vector<RenderObjectID> written;
+    };
+    SlotMaterialCache m_slotMaterialCache;
+    // The materials of `mesh`'s submeshes (in order) for `slot`, from the cache or resolved now.
+    const std::vector<Material*>& ResolveSlotMaterials(const RenderSlotView& slots, std::size_t slot, const Mesh& mesh);
+    void RefreshSlotMaterialCache(const Scene& scene, std::size_t slotCount);
     std::vector<GeometryCulling::Candidate> m_geometryCandidates;
     // The overlay depth prepass (RecordOverlayDepthDraws): its depth is the output's, unjittered.
     GeometryCulling m_overlayCulling;

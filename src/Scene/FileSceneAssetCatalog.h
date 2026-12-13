@@ -669,6 +669,74 @@ private:
     bool m_textureStreamingEnabled = false;
     bool m_streamingReported = false;
 
+    // Memory expansion phase E: texture mip streaming (FileSceneMipStreaming.cpp). Each texture published by streaming keeps
+    // the mip range its materials' GPU feedback asks for: finer levels load from the preparation service (DDS cache, pak entry)
+    // through the copy queue, coarser ones copy GPU to GPU; the texture is recreated at the new size in Engine's pool and the
+    // material table republished binding-only (a new SRV in the same rows). The LiveTexture keeps its address.
+    struct MipStreamingTexture
+    {
+        TextureCacheKey key;
+        unsigned int fullWidth = 0;
+        unsigned int fullHeight = 0;
+        unsigned int fullMips = 0;
+        DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
+        // The coarsest level that may become the top (levels from the 256-texel floor down stay resident).
+        unsigned int maximumTop = 0;
+        // The full chain's level the live resource starts at.
+        unsigned int residentTop = 0;
+        std::uint64_t fullBytes = 0;
+        std::uint64_t residentBytes = 0;
+        // Hysteresis: since when the feedback has wanted a coarser top, and the finest top it wanted since.
+        std::chrono::steady_clock::time_point coarserSince{};
+        unsigned int coarserFinest = 0;
+        std::chrono::steady_clock::time_point lastSeen{};
+        // Pressure mip bias (levels added to the wanted top).
+        unsigned int bias = 0;
+        enum class Job { None, Copying, Preparing, Uploading, Ready };
+        Job job = Job::None;
+        unsigned int jobTop = 0;
+        std::uint64_t cpuTicket = 0;
+        std::uint64_t gpuTicket = 0;
+        // Preparing: the full chain once the preparation service delivered it, until the renderer accepts the upload.
+        std::shared_ptr<const PreparedProjectTexture> prepared;
+        std::chrono::steady_clock::time_point retryAfter{};
+        // Ready: the recreated texture, published by the next PublishMipSwaps.
+        Texture ready;
+
+        MipStreamingTexture() = default;
+        MipStreamingTexture(const MipStreamingTexture&) = delete;
+        MipStreamingTexture& operator=(const MipStreamingTexture&) = delete;
+        ~MipStreamingTexture()
+        {
+            ready.Shutdown();
+        }
+    };
+    std::map<LiveTexture*, MipStreamingTexture> m_mipStreaming;
+    struct MipStreamingCounters
+    {
+        std::uint64_t grows = 0;
+        std::uint64_t shrinks = 0;
+        std::size_t swapsLastFrame = 0;
+        std::uint64_t lastFeedbackSerial = 0;
+        std::uint64_t reportedSwaps = 0;
+        std::chrono::steady_clock::time_point lastReport{};
+        std::chrono::steady_clock::time_point pressureChanged{};
+        std::chrono::steady_clock::time_point biasStep{};
+        int pressure = 0;
+    };
+    MipStreamingCounters m_mipCounters;
+    // The last readbacks (the G-buffer records an eighth of the screen per frame) and their per-row minimum.
+    std::vector<std::vector<std::uint32_t>> m_mipFeedbackHistory;
+    std::size_t m_mipFeedbackNext = 0;
+    std::vector<std::uint32_t> m_mipFeedbackCombined;
+    void RegisterMipStreamingTexture(const TextureCacheKey& key, LiveTexture& live);
+    void AdvanceMipStreaming();
+    void CancelMipStreamingJob(MipStreamingTexture& state);
+    void CancelMipStreaming();
+    bool PublishMipSwaps();
+    void ReportMipStreaming(bool force);
+
     void QueueMaterialTextures(const MaterialCacheKey& key, const MaterialAssetData& data);
     bool IsCurrentStreamingBinding(const StreamingBinding& binding, const TextureCacheKey& texture,
         const Scene& scene) const;

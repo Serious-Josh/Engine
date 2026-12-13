@@ -272,6 +272,9 @@ class WindSway
     Canopy m_canopy;
     // Per group the canopy's share of the wind it felt this frame.
     std::vector<float> m_shelter;
+    // Optimization sweep t3-01: each group's outcome this frame (none, held, swayed) and its sway, from the parallel step.
+    std::vector<std::uint8_t> m_groupOutcomes;
+    std::vector<Matrix4> m_groupSways;
     bool m_canopyDirty = true;
     std::uint64_t m_canopyFrame = 0;
 

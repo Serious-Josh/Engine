@@ -819,6 +819,11 @@ public:
     void RefreshViewportMarqueePreview(const IDemoScene& scene);
     const std::vector<std::size_t>* GetViewportMarqueePreview(const IDemoScene& scene) const;
     const std::vector<size_t>& GetSelectedObjects() const noexcept { return m_selectedObjects; }
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    // Local diagnostics (S0 Release driver, optimization sweep t1-05): replaces the scene selection with these objects, in
+    // order, as a marquee or Ctrl-click selection leaves it, so large multi-selections can be timed in Release.
+    void SelectObjectsForTesting(const IDemoScene& scene, const std::vector<std::string>& objectIDs);
+#endif
 
     // Diagnostics only (ENGINE_FRAME_HITCH_LOGGING=1): Draw records its phase durations for the frame-hitch report.
     void SetPhaseTimingEnabled(bool enabled) noexcept { m_phaseTimingEnabled = enabled; }
@@ -1336,6 +1341,19 @@ private:
     std::vector<size_t> m_selectedObjects;
     void SelectSceneObject(const IDemoScene& scene, size_t index, bool toggle = false);
     void RefreshSceneSelection(const IDemoScene& scene);
+    // Optimization sweep t1-05: what RefreshSceneSelection resolved for a file-backed scene (the ordered selection it kept and
+    // the runtime indices), reused while that selection, the scene's authored stamp and its validity epoch are the same
+    // (one metadata lookup and copy per selected object per frame otherwise: 5.4 ms at 8,192 selected).
+    struct SceneSelectionRefresh
+    {
+        const void* owner = nullptr;
+        FileSceneRuntime::AuthoredStamp stamp;
+        std::uint64_t validityEpoch = 0;
+        std::vector<SelectedObjectIdentity> ordered;
+        std::vector<size_t> selected;
+        bool valid = false;
+    };
+    SceneSelectionRefresh m_sceneSelectionRefresh;
     void UpdateGroupGizmo(IDemoScene& scene, bool usingGizmo, const Transform& anchorAfter);
     std::unique_ptr<GroupTransformEdit> m_gizmoGroupEdit;
     size_t m_gizmoGroupPayloadBytes = 0;
@@ -1785,6 +1803,25 @@ private:
     bool m_voxelMessageIsError = false;
     std::optional<VoxelScene::BakeOutcome> m_voxelLastOutcome;
     std::string m_voxelEditStatus;
+    // Optimization sweep t1-05: the Voxels section's targets (each selected mesh object's metadata and document, primary first),
+    // kept while the selection order, the scene's authored stamp and its validity epoch are the same: under those every
+    // object's identity, references and components are unchanged (FileSceneRuntime::AuthoredStamp), so the section stops
+    // extracting every selected object every frame (35 ms at 8,192 selected).
+    struct VoxelInspectorTarget
+    {
+        SceneObjectMetadata metadata;
+        SceneObjectDocument object;
+    };
+    struct VoxelInspectorCache
+    {
+        const void* owner = nullptr;
+        FileSceneRuntime::AuthoredStamp stamp;
+        std::uint64_t validityEpoch = 0;
+        std::vector<size_t> order;
+        std::vector<VoxelInspectorTarget> targets;
+        bool valid = false;
+    };
+    VoxelInspectorCache m_voxelInspectorCache;
     // The current bake's status, evaluated on a worker for the manifest it names.
     std::unique_ptr<VoxelScene::BakeStatusCheck> m_voxelStatusCheck;
     std::optional<VoxelScene::BakeStatus> m_voxelStatus;

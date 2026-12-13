@@ -34,6 +34,9 @@ class SelectionMaskPass
     bool HasDepthOnly() const noexcept;
     void Shutdown();
     bool IsInitialized() const noexcept { return m_pipeline.IsInitialized(); }
+    // Optimization sweep t1-05: the Bind* calls skip what the previous one already bound on the same command list. Call before
+    // each run of selection mask draws (anything recorded in between may bind other pipelines).
+    void ResetBindCache() const noexcept { m_bound = Pipeline::BindCache{}; }
 
     private:
     friend class Renderer;
@@ -56,6 +59,7 @@ class SelectionMaskPass
     Pipeline m_variantDepthPrepassPipelines[VariantCount];
     Pipeline m_depthOnlyPipeline;
     Pipeline m_variantDepthOnlyPipelines[VariantCount];
+    mutable Pipeline::BindCache m_bound;
 
     void InitializeVariants(ID3D12Device* device, ShaderLibrary& shaderLibrary, const VertexLayout& vertexLayout);
 };

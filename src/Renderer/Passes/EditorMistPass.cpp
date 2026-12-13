@@ -5,6 +5,7 @@
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/RenderTarget.h"
 #include "Renderer/ResourceUploader.h"
+#include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/UploadBuffer.h"
 #include "Core/Log.h"
@@ -250,6 +251,9 @@ constexpr std::uint32_t BrickCells = 8;
 constexpr D3D12_RESOURCE_STATES DepthReadState = D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 constexpr D3D12_RESOURCE_STATES ShaderReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+// S-12: the render volume and the hybrid light volumes are read by the compute marches only. Their read state leaves out
+// PIXEL_SHADER_RESOURCE so the async compute list (RequestAsyncFrontEnd) can write them again: a compute list cannot name it.
+constexpr D3D12_RESOURCE_STATES ComputeReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 void UnorderedAccessBarrier(ID3D12GraphicsCommandList* commandList)
 {
@@ -2016,6 +2020,13 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     const bool transparentHazeRequested = m_transparentHazeRequested;
     m_transparentHazeRequested = false;
     m_transparentHaze = {};
+    // S-12: this Execute's async front-end request (one frame).
+    ID3D12GraphicsCommandList* const asyncFrontList = m_asyncFrontList;
+    m_asyncFrontList = nullptr;
+    m_frontEndAsync = false;
+    // A buffer this Execute creates is activated on the frame list it records the march on, after the compute work: such a frame
+    // keeps its front end there.
+    const std::uint64_t activationsAtStart = TextureMemoryAllocator::GetFrameRecordingActivationCount();
 
     // AIR.4E.5a: a profiler's timestamps, when the caller brings none.
     if(timestamps == nullptr && m_diagnosticTimestamps != nullptr)
@@ -2718,14 +2729,45 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         }
     };
 
+    // S-12: the front end (stamps 0 to 1) on the async compute list when the caller asked for it. Not with a profiler's timestamps
+    // (they are resolved on the frame list), a froxel diagnostic (its stamps and history), or local shadow maps (rendered on the
+    // direct list this frame).
+    const bool frontAsync = asyncFrontList != nullptr && timestamps == nullptr && m_renderVolumeTimestamps == nullptr && !froxels &&
+        !froxelTexture && !froxelIndirect && !froxelIntegrated && !froxelLocalLights &&
+        (lighting == nullptr || lighting->localShadowData == UINT32_MAX) &&
+        activationsAtStart == TextureMemoryAllocator::GetFrameRecordingActivationCount();
+    ID3D12GraphicsCommandList* const front = frontAsync ? asyncFrontList : commandList;
+    m_frontEndAsync = frontAsync;
+
     ID3D12DescriptorHeap* heaps[]{descriptorHeap.GetHeap()};
     commandList->SetDescriptorHeaps(1, heaps);
     const D3D12_RESOURCE_STATES previousDepthState = viewportDepth.GetState();
     viewportDepth.Transition(commandList, DepthReadState);
 
-    for(Buffer* buffer : StorageBuffers())
+    if(frontAsync)
     {
-        buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // Buffers are in COMMON on the GPU at the start of a recording (they decay at the end of every ExecuteCommandLists), and the
+        // compute list cannot name the graphics read states the tracking may hold. The front end's buffers on the compute list, the
+        // march's on the frame list.
+        front->SetDescriptorHeaps(1, heaps);
+        m_occupancy.AssumeDecayedToCommon();
+        m_visibility.AssumeDecayedToCommon();
+        m_occupancy.Transition(front, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_visibility.Transition(front, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_result.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_distance.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        if(m_fogLightCountBuffer.GetResource() != nullptr)
+        {
+            m_fogLightCountBuffer.AssumeDecayedToCommon();
+        }
+    }
+    else
+    {
+        for(Buffer* buffer : StorageBuffers())
+        {
+            buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
     }
 
     if(froxels)
@@ -2745,19 +2787,19 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     // 1. Occupancy, one group per brick. AIR.4F.2d.3: only when the mist is marched.
     if(mistActive)
     {
-        m_occupancyPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, writeAddress);
-        commandList->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
-        UnorderedAccessBarrier(commandList);
+        m_occupancyPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, writeAddress);
+        front->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
+        UnorderedAccessBarrier(front);
     }
 
     // AIR.4F F4.3: 1b. The sun's visibility, one group per brick (the bricks near mist trace), read by the raymarch.
     if(shadowed && mistActive)
     {
-        m_visibilityPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, writeAddress);
-        commandList->SetComputeRootShaderResourceView(1, lighting->topLevel);
-        commandList->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
+        m_visibilityPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, writeAddress);
+        front->SetComputeRootShaderResourceView(1, lighting->topLevel);
+        front->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
         m_visibilityRayBound = std::uint64_t{bricks} * BrickCells * BrickCells * BrickCells * 2 * constants.visibilitySamples;
     }
 
@@ -2806,17 +2848,18 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     // each cell's fill into its own word's upper half. Only while the strength is above 0 (it is 0 unless shadowed).
     if(constants.indirectScattering > 0.0f)
     {
-        UnorderedAccessBarrier(commandList);
-        m_indirectPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, writeAddress);
-        commandList->SetComputeRootShaderResourceView(1, lighting->topLevel);
-        commandList->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
+        UnorderedAccessBarrier(front);
+        m_indirectPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, writeAddress);
+        front->SetComputeRootShaderResourceView(1, lighting->topLevel);
+        front->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
         m_indirectRayBound = std::uint64_t{bricks} * BrickCells * BrickCells * BrickCells * 2 * 6;
     }
 
     if(shadowed && mistActive)
     {
-        m_visibility.Transition(commandList, ShaderReadState);
+        // S-12: on the async compute list, the compute read state (the frame list adds the pixel one after the front end).
+        m_visibility.Transition(front, frontAsync ? ComputeReadState : ShaderReadState);
     }
 
     // V1c-2 diagnostics: 1d. The froxel indirect fill, one thread per froxel, resampling the cell fill after CSIndirectFill finished (the
@@ -2881,27 +2924,27 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
 
         for(FroxelTexture& texture : m_renderVolume)
         {
-            TransitionFroxelTexture(commandList, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            TransitionFroxelTexture(front, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
         if(volumeCounting)
         {
-            m_renderVolumeCounters.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            m_renderVolumeCounters.Transition(front, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        m_renderVolumeBuildPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, renderVolumeAddress);
-        commandList->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
+        m_renderVolumeBuildPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, renderVolumeAddress);
+        front->Dispatch(brickCounts[0], brickCounts[1], brickCounts[2]);
 
         for(FroxelTexture& texture : m_renderVolume)
         {
-            TransitionFroxelTexture(commandList, texture, ShaderReadState);
+            TransitionFroxelTexture(front, texture, ComputeReadState);
         }
 
         // The counters' clear before the counting march's adds.
         if(volumeCounting)
         {
-            UnorderedAccessBarrier(commandList);
+            UnorderedAccessBarrier(front);
         }
     }
 
@@ -2909,14 +2952,14 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     // the fence after the last submission, CollectFogLightCounts).
     if(countLights)
     {
-        m_fogLightCountBuffer.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        m_fogLightCountPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, writeAddress);
-        commandList->SetComputeRootConstantBufferView(1, lighting->lightTable);
-        commandList->Dispatch(1, 1, 1);
-        m_fogLightCountBuffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_fogLightCountBuffer.Transition(front, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_fogLightCountPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, writeAddress);
+        front->SetComputeRootConstantBufferView(1, lighting->lightTable);
+        front->Dispatch(1, 1, 1);
+        m_fogLightCountBuffer.Transition(front, D3D12_RESOURCE_STATE_COPY_SOURCE);
         const std::size_t slotIndex = m_fogLightCountNext % FogLightCountSlots;
-        commandList->CopyBufferRegion(m_fogLightCountReadback.Get(), slotIndex * 256, m_fogLightCountBuffer.GetResource(), 0, 4);
+        front->CopyBufferRegion(m_fogLightCountReadback.Get(), slotIndex * 256, m_fogLightCountBuffer.GetResource(), 0, 4);
         m_fogLightCountSlots[slotIndex].fence = lastSubmissionFence + 1;
         m_fogLightCountSlots[slotIndex].pending = true;
         ++m_fogLightCountNext;
@@ -2933,17 +2976,32 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
 
         for(FroxelTexture& texture : m_hybridLights)
         {
-            TransitionFroxelTexture(commandList, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            TransitionFroxelTexture(front, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
 
-        m_froxelHybridLightsPipeline.Bind(commandList);
-        commandList->SetComputeRootConstantBufferView(0, hybridLightAddress);
-        commandList->SetComputeRootConstantBufferView(1, lighting->lightTable);
-        commandList->Dispatch((m_hybridLightSize[0] + 3) / 4, (m_hybridLightSize[1] + 3) / 4, (m_hybridLightSize[2] + 3) / 4);
+        m_froxelHybridLightsPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, hybridLightAddress);
+        front->SetComputeRootConstantBufferView(1, lighting->lightTable);
+        front->Dispatch((m_hybridLightSize[0] + 3) / 4, (m_hybridLightSize[1] + 3) / 4, (m_hybridLightSize[2] + 3) / 4);
 
         for(FroxelTexture& texture : m_hybridLights)
         {
-            TransitionFroxelTexture(commandList, texture, ShaderReadState);
+            TransitionFroxelTexture(front, texture, ComputeReadState);
+        }
+    }
+
+    // S-12: back on the frame list (which waits for the compute work): the front end's buffers decayed to COMMON when the compute list
+    // ended; the march reads the occupancy as UAV and the visibility as a shader resource.
+    if(frontAsync)
+    {
+        m_occupancy.AssumeDecayedToCommon();
+        m_visibility.AssumeDecayedToCommon();
+        m_occupancy.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_visibility.Transition(commandList, shadowed && mistActive ? ShaderReadState : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        if(m_fogLightCountBuffer.GetResource() != nullptr)
+        {
+            m_fogLightCountBuffer.AssumeDecayedToCommon();
         }
     }
 

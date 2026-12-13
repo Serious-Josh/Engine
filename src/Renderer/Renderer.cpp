@@ -341,6 +341,9 @@ bool Renderer::AbortTrackedRecording()
         return false;
     }
 
+    // t4-02: the PSR transform copies of this recording may never run.
+    m_psrTransformBufferCurrent = false;
+
     if(m_commandSubmissionAttempted)
     {
         m_textureThumbnails.Uncertain(m_commandRecordingGeneration);
@@ -418,6 +421,12 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
     // RR.1A: read before submission, while the recording is still open.
     const std::uint64_t ngxRecording = ResourceStateTransaction::RecordingFor(m_commandContext.GetCommandList());
     const bool executed = m_commandContext.Execute(frameSlot);
+
+    // t4-02: a failed submission may not have run the PSR transform copies.
+    if(!executed)
+    {
+        m_psrTransformBufferCurrent = false;
+    }
 
     if(executed)
     {
@@ -919,6 +928,20 @@ bool Renderer::Initialize(
 
     // Memory expansion phase C: released SRV/UAV indices wait for the frames that could still read them (DescriptorHeap.h).
     m_resourceDescriptorHeap.EnableDeferredFrees();
+
+    // Memory expansion phase E: the mip feedback buffer at the heap's last index, which shaders name by a constant
+    // (MipFeedback.hlsli). Without it the shaders would write through an empty descriptor, so failure fails initialization.
+    static_assert(MipFeedbackDescriptor == ResourceDescriptorCapacity - 1);
+    if (!m_mipFeedback.Initialize(device, m_resourceDescriptorHeap, MipFeedbackDescriptor))
+    {
+        return false;
+    }
+
+    // The G-buffer footprint reduction; a failure only turns streaming off (no readbacks, so no residency changes).
+    if (MipFeedback::Enabled())
+    {
+        m_mipFeedback.InitializeRaster(device, m_shaderLibrary);
+    }
 
     if (!m_rtvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, false))
     {
@@ -1703,12 +1726,13 @@ namespace
     {
         PipelineDescription description{};
         description.sampler = MaterialSamplerDescription();
-        description.renderTargets.count = 5;
+        description.renderTargets.count = GBuffer::RenderTargetCount();
         description.renderTargets.formats[0] = GBuffer::MaterialFormat;
         description.renderTargets.formats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         description.renderTargets.formats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         description.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         description.renderTargets.formats[4] = GBuffer::IdentityFormat;
+        description.renderTargets.formats[5] = GBuffer::MipFootprintFormat; // Phase E (count 6 while mip streaming is on).
         description.depthEnabled = true;
         // Two-sided pipelines keep the mirrored-winding variant: SV_IsFrontFace follows it.
         description.mirroredWindingVariant = true;
@@ -3336,7 +3360,8 @@ void Renderer::IssuePreparedDraw(ID3D12GraphicsCommandList* commandList, const P
 // Occlusion culling C1 (2026-11-30): whether a slot's mesh bounds may be in view, for every slot (ThreadCellInView's test).
 // The bounds go through the model and the unjittered view projection; the slot is culled when all eight corners lie beyond
 // one clip plane (left, right, bottom or top, with ThreadCellInView's small margin, or behind the near plane). The far
-// plane is ignored. Also returns the bounds in world space (the box around the transformed corners) when they are valid.
+// plane is ignored. For a slot in view, also returns its bounds in world space (the box around the transformed corners) when
+// they are valid (a culled slot's are left invalid).
 bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectIndex, const Matrix4& viewProjection,
     SlotWorldBounds& world) const
 {
@@ -3354,22 +3379,22 @@ bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectI
     constexpr float margin = 1.02f;
     std::uint32_t outside[5] = {};
 
+    const auto cornerPoint = [&bounds](std::uint32_t corner, float p[3])
+    {
+        p[0] = (corner & 1) ? bounds.max.x : bounds.min.x;
+        p[1] = (corner & 2) ? bounds.max.y : bounds.min.y;
+        p[2] = (corner & 4) ? bounds.max.z : bounds.min.z;
+    };
+
     for(std::uint32_t corner = 0; corner < 8; ++corner)
     {
-        const float p[3] = {(corner & 1) ? bounds.max.x : bounds.min.x, (corner & 2) ? bounds.max.y : bounds.min.y,
-            (corner & 4) ? bounds.max.z : bounds.min.z};
+        float p[3];
+        cornerPoint(corner, p);
         float c[4];
 
         for(int row = 0; row < 4; ++row)
         {
             c[row] = clip.m[row][0] * p[0] + clip.m[row][1] * p[1] + clip.m[row][2] * p[2] + clip.m[row][3];
-        }
-
-        for(int row = 0; row < 3; ++row)
-        {
-            const float w = model.m[row][0] * p[0] + model.m[row][1] * p[1] + model.m[row][2] * p[2] + model.m[row][3];
-            world.min[row] = corner == 0 ? w : (std::min)(world.min[row], w);
-            world.max[row] = corner == 0 ? w : (std::max)(world.max[row], w);
         }
 
         const float w = c[3] * margin;
@@ -3380,9 +3405,29 @@ bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectI
         outside[4] += c[2] < 0.0f ? 1u : 0u;
     }
 
+    // Optimization sweep t2-05: no caller reads the world bounds of a culled slot, so they are composed only for slots in view
+    // (the same expressions as before, in a second pass over the corners).
+    if(std::any_of(std::begin(outside), std::end(outside), [](std::uint32_t count) { return count == 8u; }))
+    {
+        return false;
+    }
+
+    for(std::uint32_t corner = 0; corner < 8; ++corner)
+    {
+        float p[3];
+        cornerPoint(corner, p);
+
+        for(int row = 0; row < 3; ++row)
+        {
+            const float w = model.m[row][0] * p[0] + model.m[row][1] * p[1] + model.m[row][2] * p[2] + model.m[row][3];
+            world.min[row] = corner == 0 ? w : (std::min)(world.min[row], w);
+            world.max[row] = corner == 0 ? w : (std::max)(world.max[row], w);
+        }
+    }
+
     world.valid = std::isfinite(world.min[0]) && std::isfinite(world.min[1]) && std::isfinite(world.min[2]) &&
         std::isfinite(world.max[0]) && std::isfinite(world.max[1]) && std::isfinite(world.max[2]);
-    return std::none_of(std::begin(outside), std::end(outside), [](std::uint32_t count) { return count == 8u; });
+    return true;
 }
 
 // Occlusion culling (2026-11-30) mode: ENGINE_GEOMETRY_CULLING = off (only Thread Set cells are frustum-culled, as before),
@@ -3475,6 +3520,55 @@ void Renderer::ReadGeometryCullingSettings()
     }
 }
 
+// Optimization sweep t2-03: drops the entries of slots whose binding changed since the last frame (the scene's binding journal),
+// or every entry when the journal cannot say (another scene, a structural change, too many writes).
+void Renderer::RefreshSlotMaterialCache(const Scene& scene, std::size_t slotCount)
+{
+    SlotMaterialCache& cache = m_slotMaterialCache;
+    const bool journal = cache.valid && cache.scene == scene.GetIdentity() && cache.entries.size() == slotCount &&
+        scene.CollectBindingWrites(cache.bindingSequence, cache.written);
+
+    if(journal)
+    {
+        for(const RenderObjectID slot : cache.written)
+        {
+            if(slot < cache.entries.size())
+            {
+                cache.entries[slot].mesh = nullptr;
+            }
+        }
+    }
+    else
+    {
+        cache.entries.assign(slotCount, SlotMaterialEntry{});
+    }
+
+    cache.scene = scene.GetIdentity();
+    cache.bindingSequence = scene.GetBindingSequence();
+    cache.valid = true;
+}
+
+const std::vector<Material*>& Renderer::ResolveSlotMaterials(const RenderSlotView& slots, std::size_t slot, const Mesh& mesh)
+{
+    SlotMaterialEntry& entry = m_slotMaterialCache.entries[slot];
+
+    if(entry.mesh != &mesh || entry.metadataStamp != mesh.GetMetadataStamp())
+    {
+        const auto& metadata = mesh.GetMetadata();
+        entry.materials.clear();
+
+        for(const auto& submesh : metadata.submeshes)
+        {
+            entry.materials.push_back(slots.GetSlotMaterial(slot, metadata.materialSlots[submesh.materialSlot].id));
+        }
+
+        entry.mesh = &mesh;
+        entry.metadataStamp = mesh.GetMetadataStamp();
+    }
+
+    return entry.materials;
+}
+
 void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots,
     const CameraConstants& cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
@@ -3525,6 +3619,14 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
     m_geometryPrepared.clear();
     m_geometryPreparedSlots.clear();
     std::uint64_t frustumCulled = 0;
+    // t2-03: the per-slot material cache follows the scene's own bindings only (the binding journal describes those).
+    const bool materialCache = slots.Count() > 0 &&
+        &slots.GetSlotMaterials(0) == &slots.GetScene().GetSlots().GetSlotMaterials(0);
+
+    if(materialCache)
+    {
+        RefreshSlotMaterialCache(slots.GetScene(), slots.Count());
+    }
 
     for (std::size_t index = 0; index < slots.Count(); ++index)
     {
@@ -3550,11 +3652,13 @@ void Renderer::RecordGeometryDraws(ID3D12GraphicsCommandList* commandList, const
         }
 
         const auto& metadata = mesh->GetMetadata();
+        const std::vector<Material*>* const cachedMaterials = materialCache ? &ResolveSlotMaterials(slots, index, *mesh) : nullptr;
 
-        for(const auto& submesh : metadata.submeshes)
+        for(std::size_t submeshIndex = 0; submeshIndex < metadata.submeshes.size(); ++submeshIndex)
         {
-            const auto& materialSlot = metadata.materialSlots[submesh.materialSlot];
-            Material* material = slots.GetSlotMaterial(index, materialSlot.id);
+            const auto& submesh = metadata.submeshes[submeshIndex];
+            Material* material = cachedMaterials ? (*cachedMaterials)[submeshIndex] :
+                slots.GetSlotMaterial(index, metadata.materialSlots[submesh.materialSlot].id);
             // Single-range procedural geometry may have provisional GPU counts this frame (Draw keeps the binding's count).
             const auto count = metadata.submeshes.size() == 1 ? UINT_MAX : submesh.indexCount;
             PreparedDraw prepared{};
@@ -3768,6 +3872,47 @@ void Renderer::DrawSelectionMask(
 
     const bool mirroredWinding = HasMirroredWinding(objectConstants.model);
 
+    // t1-05: gathered for FlushSelectionMaskDraws (the selection passes only: no depth prepass).
+    if(m_selectionMaskDeferred && !depthPrepass)
+    {
+        DrawGeometryBinding geometry{};
+
+        if (!TryResolveDrawGeometryBinding(*mesh, geometry))
+        {
+            return;
+        }
+
+        const auto& metadata = mesh->GetMetadata();
+        const unsigned int mirrored = mirroredWinding ? SelectionMaskPass::VariantCount : 0u;
+        bool anyVariant = false;
+
+        for(std::size_t submesh = 0; geometry.indexed && submesh < metadata.submeshes.size() && !anyVariant; ++submesh)
+        {
+            unsigned int materialIndex = 0u;
+            anyVariant = SelectionMaskVariant(slots, renderObjectIndex, submesh, materialIndex) != 0u;
+        }
+
+        if(!anyVariant)
+        {
+            m_selectionMaskDraws.push_back({mirrored, geometry.publishedMesh, objectConstantsAddress,
+                static_cast<UINT>(geometry.indexed ? geometry.indexCount : geometry.vertexCount), 0u, 0u, geometry.indexed});
+            return;
+        }
+
+        for(std::size_t submesh = 0; submesh < metadata.submeshes.size(); ++submesh)
+        {
+            unsigned int materialIndex = 0u;
+            const unsigned int variant = SelectionMaskVariant(slots, renderObjectIndex, submesh, materialIndex);
+            const auto& range = metadata.submeshes[submesh];
+            const UINT count = metadata.submeshes.size() == 1 ? static_cast<UINT>(geometry.indexCount) : range.indexCount;
+            const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
+            m_selectionMaskDraws.push_back({variant | mirrored, geometry.publishedMesh, objectConstantsAddress, count, first, materialIndex,
+                true});
+        }
+
+        return;
+    }
+
     if(depthPrepass)
     {
         m_selectionMaskPass.BindDepthPrepass(commandList, mirroredWinding, depthOnly);
@@ -3851,6 +3996,56 @@ void Renderer::DrawSelectionMask(
         const UINT first = metadata.submeshes.size() == 1 ? 0u : range.firstIndex;
         commandList->DrawIndexedInstanced(count, 1, first, 0, 0);
     }
+}
+
+void Renderer::BeginSelectionMaskDraws()
+{
+    m_selectionMaskDraws.clear();
+    m_selectionMaskDeferred = true;
+}
+
+void Renderer::FlushSelectionMaskDraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
+{
+    m_selectionMaskDeferred = false;
+    std::sort(m_selectionMaskDraws.begin(), m_selectionMaskDraws.end(), [](const SelectionMaskDraw& a, const SelectionMaskDraw& b)
+    {
+        return a.pipeline != b.pipeline ? a.pipeline < b.pipeline : std::less<const Mesh*>{}(a.mesh, b.mesh);
+    });
+    m_selectionMaskPass.ResetBindCache();
+    const Mesh* boundMesh = nullptr;
+    unsigned int boundPipeline = ~0u;
+
+    for(const SelectionMaskDraw& draw : m_selectionMaskDraws)
+    {
+        if(draw.pipeline != boundPipeline)
+        {
+            const unsigned int variant = draw.pipeline % SelectionMaskPass::VariantCount;
+            const bool mirrored = draw.pipeline >= SelectionMaskPass::VariantCount;
+            variant == 0u ? m_selectionMaskPass.Bind(commandList, mirrored) :
+                m_selectionMaskPass.BindVariant(commandList, variant, false, mirrored);
+            commandList->SetGraphicsRootConstantBufferView(0, cameraConstantsAddress);
+            boundPipeline = draw.pipeline;
+        }
+
+        commandList->SetGraphicsRootConstantBufferView(1, draw.objectConstants);
+
+        if((draw.pipeline & SelectionMaskPass::VariantMasked) != 0u)
+        {
+            const std::uint32_t constants[2] = {CurrentMaterialBuffer().GetDescriptorIndex(), draw.materialIndex};
+            commandList->SetGraphicsRoot32BitConstants(2, 2, constants, 0);
+        }
+
+        if(draw.mesh != boundMesh)
+        {
+            draw.mesh->Bind(commandList);
+            boundMesh = draw.mesh;
+        }
+
+        draw.indexed ? commandList->DrawIndexedInstanced(draw.count, 1, draw.first, 0, 0) :
+            commandList->DrawInstanced(draw.count, 1, 0, 0);
+    }
+
+    m_selectionMaskDraws.clear();
 }
 
 bool Renderer::PrepareSunShadowMaps(const Scene& scene, const RendererOptions& options, const RenderView& frameView,
@@ -4280,6 +4475,7 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
 
     // Stage 1: the slots in view. Only published indexed geometry becomes an indirect command; the rest is drawn now.
     std::vector<std::pair<std::size_t, SlotWorldBounds>> culledSlots;
+    m_selectionMaskPass.ResetBindCache();
 
     for(std::size_t slot = 0; slot < slots.Count(); ++slot)
     {
@@ -4308,6 +4504,8 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
 
     const auto drawDirectly = [&]()
     {
+        m_selectionMaskPass.ResetBindCache();
+
         for(const auto& [slot, world] : culledSlots)
         {
             DrawSelectionMask(commandList, slots, slot, cameraConstantsAddress, true, depthOnly);
@@ -4475,8 +4673,11 @@ void Renderer::BeginGeometryPass(ID3D12GraphicsCommandList* commandList)
 
     const float geometricNormalClearColor[] = {0.0f, 1.0f, 0.0f, 0.0f};
 
+    RenderTarget& mipFootprint = m_gBuffer.GetMipFootprint();
+    const unsigned int targetCount = mipFootprint.GetResource() ? 6u : 5u;
     D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[] = {albedo.GetRTV(), normal.GetRTV(), motion.GetRTV(),
-                                                   geometricNormal.GetRTV(), m_gBuffer.GetIdentity().GetRTV()};
+                                                   geometricNormal.GetRTV(), m_gBuffer.GetIdentity().GetRTV(),
+                                                   targetCount == 6u ? mipFootprint.GetRTV() : D3D12_CPU_DESCRIPTOR_HANDLE{}};
 
     commandList->ClearRenderTargetView(renderTargets[0], albedoClearColor, 0, nullptr);
     commandList->ClearRenderTargetView(renderTargets[1], normalClearColor, 0, nullptr);
@@ -4489,11 +4690,19 @@ void Renderer::BeginGeometryPass(ID3D12GraphicsCommandList* commandList)
     m_gBuffer.GetIdentity().Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     commandList->ClearRenderTargetView(renderTargets[4], backgroundIdentity, 0, nullptr);
 
+    // Phase E: no footprint where nothing is drawn.
+    if(targetCount == 6u)
+    {
+        const float noFootprint[] = {GBuffer::MipFootprintNone, 0.0f, 0.0f, 0.0f};
+        mipFootprint.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        commandList->ClearRenderTargetView(renderTargets[5], noFootprint, 0, nullptr);
+    }
+
     commandList->ClearDepthStencilView(depth.GetDSV(), D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
     D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth.GetDSV();
 
-    commandList->OMSetRenderTargets(5, renderTargets, FALSE, &dsv);
+    commandList->OMSetRenderTargets(targetCount, renderTargets, FALSE, &dsv);
 }
 
 void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
@@ -4510,6 +4719,14 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
     m_gBuffer.GetGeometricNormal().Transition(commandList, shaderReadState);
 
     m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
+
+    // Phase E: the pixels' material footprints into the mip feedback, per material (MipFeedbackReduce.hlsl).
+    if(RenderTarget& mipFootprint = m_gBuffer.GetMipFootprint(); mipFootprint.GetResource())
+    {
+        mipFootprint.Transition(commandList, shaderReadState);
+        m_mipFeedback.RecordRaster(commandList, m_gBuffer.GetSurface().GetSRVIndex(), mipFootprint.GetSRVIndex(),
+            mipFootprint.GetWidth(), mipFootprint.GetHeight());
+    }
 }
 
 bool Renderer::EnsureDisplacementPass()
@@ -4849,10 +5066,12 @@ void Renderer::RecordPathTracedGlassDraws(ID3D12GraphicsCommandList* commandList
     }
 
     // BeginGeometryPass's targets again (the copy changed the depth's state, not the bindings; restated for clarity).
+    const bool mipFootprint = m_gBuffer.GetMipFootprint().GetResource() != nullptr;
     const D3D12_CPU_DESCRIPTOR_HANDLE renderTargets[] = {m_gBuffer.GetMaterial().GetRTV(), m_gBuffer.GetSurface().GetRTV(),
-        m_gBuffer.GetMotion().GetRTV(), m_gBuffer.GetGeometricNormal().GetRTV(), m_gBuffer.GetIdentity().GetRTV()};
+        m_gBuffer.GetMotion().GetRTV(), m_gBuffer.GetGeometricNormal().GetRTV(), m_gBuffer.GetIdentity().GetRTV(),
+        mipFootprint ? m_gBuffer.GetMipFootprint().GetRTV() : D3D12_CPU_DESCRIPTOR_HANDLE{}};
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = depth.GetDSV();
-    commandList->OMSetRenderTargets(5, renderTargets, FALSE, &dsv);
+    commandList->OMSetRenderTargets(mipFootprint ? 6u : 5u, renderTargets, FALSE, &dsv);
 
     for(const PreparedDraw& prepared : m_pathTracedGlassDraws)
     {
@@ -7448,9 +7667,9 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
         return false;
     }
 
-    std::vector<PsrInPlaceReplacePass::ObjectTransform> transforms(slots.Count());
-
-    for(std::size_t index = 0; index < slots.Count(); ++index)
+    // t2-02: the array is kept between frames.
+    std::vector<PsrInPlaceReplacePass::ObjectTransform>& transforms = m_psrTransforms;
+    const auto build = [&](std::size_t index)
     {
         const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, index);
         transforms[index].model = matrices.model;
@@ -7458,7 +7677,54 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
         const Matrix4 previousModel = m_slotTransforms.GetPrevious(slots, index);
         // An unchanged object gets the exact identity, so static geometry has exactly zero object motion (PSR.1b).
         const bool unchanged = std::memcmp(matrices.model.m, previousModel.m, sizeof(previousModel.m)) == 0;
-        transforms[index].currentToPrevious = unchanged ? Matrix4::Identity() : previousModel * matrices.model.Inverse();
+        // t2-02: the cache's normal matrix is model.Inverse().Transpose(), so its transpose is exactly model.Inverse().
+        transforms[index].currentToPrevious = unchanged ? Matrix4::Identity() : previousModel * matrices.normalMatrix.Transpose();
+
+        if(!unchanged)
+        {
+            m_psrTransformsMoved.push_back(static_cast<RenderObjectID>(index));
+        }
+    };
+
+    // Optimization sweep t3-04: a slot's entry changes only when its presented model changes (it is then in this frame's
+    // transform or presentation change list) or when its previous model does (it moved last frame: in m_psrTransformsMoved).
+    // On consecutive frames of the same scene structure only those slots are rebuilt; every other entry is what a full build
+    // would write again. Otherwise (first frame, another scene, a structural change, a skipped frame) every slot is built.
+    const bool incremental = m_psrTransformsValid && transforms.size() == slots.Count() &&
+        m_psrTransformsScene == scene.GetIdentity() && m_psrTransformsStructure == scene.GetStructureRevision() &&
+        (m_gpuProfilerFrameSerial == m_psrTransformsSerial + 1 || m_gpuProfilerFrameSerial == m_psrTransformsSerial);
+    m_psrTransformsScene = scene.GetIdentity();
+    m_psrTransformsStructure = scene.GetStructureRevision();
+    m_psrTransformsSerial = m_gpuProfilerFrameSerial;
+    m_psrTransformsValid = true;
+
+    if(incremental)
+    {
+        std::vector<RenderObjectID>& dirty = m_psrTransformsDirty;
+        dirty.assign(m_psrTransformsMoved.begin(), m_psrTransformsMoved.end());
+        dirty.insert(dirty.end(), slots.GetChangedTransforms().begin(), slots.GetChangedTransforms().end());
+        dirty.insert(dirty.end(), slots.GetChangedPresentationTransforms().begin(), slots.GetChangedPresentationTransforms().end());
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+        m_psrTransformsMoved.clear();
+
+        for(const RenderObjectID slot : dirty)
+        {
+            if(slot < transforms.size())
+            {
+                build(slot);
+            }
+        }
+    }
+    else
+    {
+        transforms.resize(slots.Count());
+        m_psrTransformsMoved.clear();
+
+        for(std::size_t index = 0; index < slots.Count(); ++index)
+        {
+            build(index);
+        }
     }
 
     PsrInPlaceReplacePass::Constants constants{};
@@ -7512,8 +7778,8 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
 
     const D3D12_GPU_VIRTUAL_ADDRESS constantsAddress = m_uploadBuffer.Allocate(&constants, sizeof(constants),
         D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
-    const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(transforms.data(),
-        transforms.size() * sizeof(PsrInPlaceReplacePass::ObjectTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+    // t4-02: from the persistent GPU copy, updated where this frame's build changed it.
+    const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = UploadPsrTransforms(commandList, incremental);
 
     // Guide-only PSR: RR's inputs recover each mirror with this pass's camera and transforms.
     if(m_psrGuideOnlyThisFrame && constantsAddress != 0 && transformsAddress != 0)
@@ -7568,6 +7834,119 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     }
 
     return replaced;
+}
+
+D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadPsrTransforms(ID3D12GraphicsCommandList* commandList, bool incremental)
+{
+    using Transform = PsrInPlaceReplacePass::ObjectTransform;
+    const std::vector<Transform>& transforms = m_psrTransforms;
+    const std::size_t count = transforms.size();
+    const std::uint64_t completed = m_commandContext.GetCompletedFenceValue();
+    std::erase_if(m_retiredPsrTransformBuffers, [completed](const RetiredPsrTransformBuffer& retired)
+    {
+        return retired.fence <= completed;
+    });
+
+    if(count == 0)
+    {
+        return 0;
+    }
+
+    if(m_psrTransformBuffer.GetResource() == nullptr || m_psrTransformCapacity < count)
+    {
+        if(m_psrTransformBuffer.GetResource() != nullptr)
+        {
+            // Read by every recorded frame up to the last submission (and by this recording's earlier passes, none: PSR runs once).
+            m_retiredPsrTransformBuffers.push_back({std::move(m_psrTransformBuffer), m_commandContext.GetLastSubmissionFenceValue()});
+        }
+
+        const std::size_t capacity = (std::max)(count, m_psrTransformCapacity + m_psrTransformCapacity / 2);
+        m_psrTransformBuffer = Buffer{};
+        m_psrTransformCapacity = 0;
+        m_psrTransformBufferCurrent = false;
+        const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+
+        if(!m_psrTransformBuffer.InitializeGPUWritable(m_graphicsDevice.GetDevice(), capacity * sizeof(Transform)))
+        {
+            m_psrTransformBuffer.Shutdown();
+            return 0;
+        }
+
+        m_psrTransformBuffer.GetResource()->SetName(L"PSR object transforms");
+        m_psrTransformCapacity = capacity;
+    }
+
+    const std::vector<RenderObjectID>& dirty = m_psrTransformsDirty;
+    // A large change set costs more copies than one whole copy. ENGINE_PSR_TRANSFORM_DELTA=0 copies the whole array every frame.
+    static const bool deltaAllowed = []
+    {
+        const char* setting = std::getenv("ENGINE_PSR_TRANSFORM_DELTA");
+        return setting == nullptr || std::string_view(setting) != "0";
+    }();
+    const bool whole = !deltaAllowed || !incremental || !m_psrTransformBufferCurrent || dirty.size() > count / 8;
+    m_psrTransformBufferCurrent = false;
+
+    // Buffers decay to COMMON at the end of every ExecuteCommandLists: after a submission since the last use, start from there.
+    const std::uint64_t submission = m_commandContext.GetLastSubmissionFenceValue();
+
+    if(submission != m_psrTransformBufferSubmission)
+    {
+        m_psrTransformBuffer.AssumeDecayedToCommon();
+        m_psrTransformBufferSubmission = submission;
+    }
+
+    m_psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource* const destination = m_psrTransformBuffer.GetResource();
+    const auto copy = [&](std::size_t first, std::size_t entries)
+    {
+        UploadLocation location;
+
+        if(m_uploadBuffer.Allocate(transforms.data() + first, entries * sizeof(Transform), 16, location) == 0)
+        {
+            return false;
+        }
+
+        commandList->CopyBufferRegion(destination, first * sizeof(Transform), location.resource, location.offset,
+            entries * sizeof(Transform));
+        return true;
+    };
+    bool copied = true;
+
+    if(whole)
+    {
+        copied = copy(0, count);
+    }
+    else
+    {
+        // The sorted, unique change set as runs of consecutive slots.
+        for(std::size_t index = 0; index < dirty.size() && copied;)
+        {
+            std::size_t end = index + 1;
+
+            while(end < dirty.size() && dirty[end] == dirty[end - 1] + 1)
+            {
+                ++end;
+            }
+
+            if(dirty[index] < count)
+            {
+                copied = copy(dirty[index], (std::min<std::size_t>)(dirty[end - 1] + 1, count) - dirty[index]);
+            }
+
+            index = end;
+        }
+    }
+
+    m_psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    if(!copied)
+    {
+        return 0;
+    }
+
+    m_psrTransformBufferCurrent = true;
+    return m_psrTransformBuffer.GetGPUAddress();
 }
 
 void Renderer::InvalidatePreviousGBufferHistory()
@@ -8055,6 +8434,46 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     split.list = &m_restirPtPass.GetBounceList();
     split.arguments = &m_restirPtPass.GetBounceArguments();
 
+    // T4-D1: K2's pixel lists sorted by hit material between K1 and K2 (RestirPtBounceSort.hlsl). The plain list by default;
+    // ENGINE_PT_K2_SORT=0 sorts neither (K2 reads K1's screen order), 2 only the full list, 3 both. Lossless: each pixel's work
+    // is the same, only the lane that does it changes.
+    static const std::uint32_t bounceSort = []
+    {
+        const char* value = std::getenv("ENGINE_PT_K2_SORT");
+        return value && *value ? static_cast<std::uint32_t>(std::strtoul(value, nullptr, 0)) &
+            (ReSTIRPTBounceSortPlain | ReSTIRPTBounceSortFull) : ReSTIRPTBounceSortPlain;
+    }();
+
+    // A class whose largest material holds at least this share (in percent) of its pixels skips its sort that sample, and K2
+    // reads it in screen order: with one material dominating, sorting saves K2 almost no divergence and costs it the screen
+    // order's coherence. 35 by default: the largest material holds 13% (NeonCity) and 25% (NeonCity_Masked) of the plain list,
+    // and 44-67% on Foliage, Foliage_DenseForest and ManyLight_1024. ENGINE_PT_K2_SORT_DOMINANCE=0 never skips.
+    static const std::uint32_t bounceSortDominance = []
+    {
+        const char* value = std::getenv("ENGINE_PT_K2_SORT_DOMINANCE");
+        const unsigned long percent = value && *value ? std::strtoul(value, nullptr, 0) : 35ul;
+        return static_cast<std::uint32_t>(((std::min)(percent, 100ul) * 256ul + 50ul) / 100ul);
+    }();
+
+    if(bounceSort != 0u && m_restirPtPass.GetBounceSortScanPipeline().GetRootSignature() &&
+        m_restirPtPass.GetBounceSortScatterPipeline().GetRootSignature())
+    {
+        const std::uint32_t sortConstants[4] = {m_restirPtPass.GetBounceList().GetUAVDescriptorIndex(),
+            m_sceneWidth * m_sceneHeight, bounceSort, bounceSortDominance};
+        split.sortConstants = m_uploadBuffer.Allocate(sortConstants, sizeof(sortConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(split.sortConstants != 0)
+        {
+            split.sort = bounceSort;
+            split.sortScan = &m_restirPtPass.GetBounceSortScanPipeline();
+            split.sortScatter = &m_restirPtPass.GetBounceSortScatterPipeline();
+            split.clearSortCounts = m_restirPtPass.TakeBounceSortClear();
+        }
+    }
+
+    constants.bounceSort = split.sort;
+
     for(std::uint32_t sample = 0; sample < frameSamples; ++sample)
     {
         constants.bounceSample = sample;
@@ -8160,6 +8579,20 @@ namespace
     }
 }
 
+namespace
+{
+    // Optimization sweep t2-08: ENGINE_RESTIRPT_TRANSFORM_JOURNAL=0 recomputes the whole table on every membership change.
+    bool ReSTIRPTTransformJournalEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char* value = std::getenv("ENGINE_RESTIRPT_TRANSFORM_JOURNAL");
+            return !value || std::string_view(value) != "0";
+        }();
+        return enabled;
+    }
+}
+
 void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
 {
     const RenderSlotView slots(scene);
@@ -8167,11 +8600,18 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     ReSTIRPTTransformExtract& extract = m_restirPtTransformExtract;
     const std::size_t count = (std::max)(slotCount, std::size_t{1});
     // Consecutive path-traced frames of the same scene structure (a retried frame keeps its serial).
-    const bool continuous = LightExtractionEnabled() && extract.valid && extract.scene == scene.GetIdentity() &&
+    const bool sameStructure = LightExtractionEnabled() && extract.valid && extract.scene == scene.GetIdentity() &&
         extract.structureRevision == scene.GetStructureRevision() && m_restirPtTransforms.size() == count &&
-        extract.membership == m_rayTracingScene.m_membership.get() &&
         extract.bounds.size() == slotCount &&
         (m_gpuProfilerFrameSerial == extract.frameSerial + 1 || m_gpuProfilerFrameSerial == extract.frameSerial);
+    // Optimization sweep t2-08 (T-17): a new membership (a residency publication changed meshes) keeps the table when the
+    // binding journal lists every slot written since it was built; those slots are recomputed with the moved ones. Before, each
+    // publication recomputed all slots (DenseForest: 47.6k slots per publication while streaming in).
+    std::vector<RenderObjectID> bindingWrites;
+    const bool membershipKept = extract.membership == m_rayTracingScene.m_membership.get();
+    const bool journalCovered = sameStructure && !membershipKept && ReSTIRPTTransformJournalEnabled() &&
+        scene.CollectBindingWrites(extract.bindingSequence, bindingWrites);
+    const bool continuous = sameStructure && (membershipKept || journalCovered);
     std::vector<RenderObjectID> changes = slots.GetChangedTransforms();
     const auto& presentationChanges = slots.GetChangedPresentationTransforms();
     changes.insert(changes.end(), presentationChanges.begin(), presentationChanges.end());
@@ -8200,8 +8640,10 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     if(continuous)
     {
         ++extract.keptFrames;
+        extract.journalFrames += journalCovered ? 1u : 0u;
         std::vector<RenderObjectID> touched = changes;
         touched.insert(touched.end(), extract.previousChanges.begin(), extract.previousChanges.end());
+        touched.insert(touched.end(), bindingWrites.begin(), bindingWrites.end());
         std::sort(touched.begin(), touched.end());
         touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
 
@@ -8237,6 +8679,7 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     extract.scene = scene.GetIdentity();
     extract.structureRevision = scene.GetStructureRevision();
     extract.membership = m_rayTracingScene.m_membership.get();
+    extract.bindingSequence = scene.GetBindingSequence();
     extract.frameSerial = m_gpuProfilerFrameSerial;
     extract.valid = true;
 
@@ -9185,7 +9628,7 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     signature.topLevelAddress = m_rayTracingScene.GetTopLevel().GetGPUAddress();
     signature.topLevelGeometry = m_rayTracingScene.GetTLASGeometryIdentity();
     signature.topLevelRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-    signature.materialRevision = m_materialPublication.revision;
+    signature.materialRevision = m_materialPublication.contentRevision; // Phase E: mip swaps keep reservoirs.
 
     PreviousGBufferView previousGBuffer;
     const bool previousSurfacesAvailable = TryGetPreviousGBuffer(previousGBuffer);
@@ -10291,6 +10734,7 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     const D3D12_CPU_DESCRIPTOR_HANDLE readOnlyDSV = m_overlayDepth.GetReadOnlyDSV();
     commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &readOnlyDSV);
     const size_t selectionCount = options.selectedObjects.empty() ? 1 : options.selectedObjects.size();
+    BeginSelectionMaskDraws();
 
     for(size_t selection = 0; selection < selectionCount; ++selection)
     {
@@ -10301,6 +10745,8 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
             DrawSelectionMask(commandList, slots, index, selectionCameraConstantsAddress);
         }
     }
+
+    FlushSelectionMaskDraws(commandList, selectionCameraConstantsAddress);
 
     // The tone map reads both; the overlays test the depth (they transition it themselves).
     m_overlaySelectionMask.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -10757,7 +11203,7 @@ bool Renderer::RecordPathTraceReference(
     key.lights = frameLighting.table;
     key.topLevelAddress = m_rayTracingScene.GetTopLevel().GetGPUAddress();
     key.topLevelRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-    key.materialRevision = m_materialPublication.revision;
+    key.materialRevision = m_materialPublication.contentRevision; // Phase E: mip swaps keep the lighting key.
     key.sceneResourceLifetime = m_sceneResourceLifetime;
     key.environmentTextureIndex = ActiveEnvironment().GetSourceTexture().GetDescriptorIndex();
     key.environmentConditionalCDFIndex = ActiveEnvironment().GetImportanceConditionalCDF().GetDescriptorIndex();
@@ -12112,10 +12558,11 @@ void Renderer::UpdateMaskedMaterials()
     // P-03: opted-in glass is undecided in the micromaps while path-traced transparency holds (the latched value).
     const bool pathTracedGlass = ShaderCompiler::PathTracedTransparencyEffective();
 
-    if (m_materialPublication.revision != m_maskedMaterialsPublicationRevision ||
+    // Phase E: opacity textures are never mip-streamed, so binding-only revisions leave the masked set and micromaps as they are.
+    if (m_materialPublication.contentRevision != m_maskedMaterialsPublicationRevision ||
         pathTracedGlass != m_maskedMaterialsPathTracedGlass)
     {
-        m_maskedMaterialsPublicationRevision = m_materialPublication.revision;
+        m_maskedMaterialsPublicationRevision = m_materialPublication.contentRevision;
         m_maskedMaterialsPathTracedGlass = pathTracedGlass;
         const std::vector<GPUMaterial>& materials = m_materialPublication.desired;
         std::vector<std::uint8_t> masked(materials.size(), 0);
@@ -13436,6 +13883,10 @@ void Renderer::RecordSceneSelectionMask(
     commandList->ClearRenderTargetView(m_selectionMask.GetRTV(), maskClearColor, 0, nullptr);
 
     const RenderSlotView slots(scene);
+    // Optimization sweep t1-05: the targets are set once, before the first drawn object (they were set again per object), and
+    // the mask pipeline is bound only when it changes (SelectionMaskPass::ResetBindCache).
+    bool targetsSet = false;
+    BeginSelectionMaskDraws();
 
     const size_t selectionCount = options.selectedObjects.empty() ? 1 : options.selectedObjects.size();
     for (size_t selection = 0; selection < selectionCount; ++selection)
@@ -13448,19 +13899,24 @@ void Renderer::RecordSceneSelectionMask(
 
         if (slots.GetMesh(index))
         {
-            DepthBuffer& depth = m_gBuffer.GetDepth();
+            if (!targetsSet)
+            {
+                DepthBuffer& depth = m_gBuffer.GetDepth();
 
-            depth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ);
+                depth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ);
 
-            const D3D12_CPU_DESCRIPTOR_HANDLE maskRTV = m_selectionMask.GetRTV();
-            const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = depth.GetReadOnlyDSV();
+                const D3D12_CPU_DESCRIPTOR_HANDLE maskRTV = m_selectionMask.GetRTV();
+                const D3D12_CPU_DESCRIPTOR_HANDLE depthDSV = depth.GetReadOnlyDSV();
 
-            commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &depthDSV);
+                commandList->OMSetRenderTargets(1, &maskRTV, FALSE, &depthDSV);
+                targetsSet = true;
+            }
 
             DrawSelectionMask(commandList, slots, index, cameraConstantsAddress);
         }
     }
 
+    FlushSelectionMaskDraws(commandList, cameraConstantsAddress);
     m_selectionMask.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     m_gpuTimestampProfiler.EndRegion(commandList, frameSlot, GpuTimestampProfiler::Region::SelectionMask);
@@ -14254,6 +14710,7 @@ bool Renderer::RecordRenderFrame(
     m_debugUI.SetReferenceRayCounts(m_referenceRayCounts.Get());
 
     m_autoExposurePass.Poll(m_commandContext.GetCompletedFenceValue());
+    m_mipFeedback.Poll(m_commandContext.GetCompletedFenceValue());
     {
         const auto& readback = m_autoExposurePass.GetReadback();
         m_debugUI.SetExposureDisplay({readback.valid, readback.effectiveEV100, readback.multiplier, readback.targetEV100,
@@ -14387,6 +14844,7 @@ bool Renderer::RecordRenderFrame(
     const auto textureUploadGeneration = m_activeRecordingGeneration;
     MarkDredStage(commandList, L"Frame: texture uploads and material table");
     RecordPreparedTextureUploads(commandList); // Copies/transitions precede every material consumer.
+    m_mipFeedback.BeginFrame(commandList); // Phase E: cleared before every material read site.
     const auto materialRevision = m_materialPublication.revision;
 
     if (!RecordMaterialTable(frameIndex, commandList))
@@ -14395,7 +14853,8 @@ bool Renderer::RecordRenderFrame(
         return false;
     }
 
-    if (materialRevision != m_materialPublication.lastSubmitted)
+    // Phase E: binding-only revisions (mip swaps) change no content, so only a content revision resets lighting and history.
+    if (m_materialPublication.contentRevision != m_materialPublication.lastSubmittedContent)
     {
         InvalidateSceneLighting(SceneLightingInvalidation::Material);
         ResetSceneHistory();
@@ -15288,6 +15747,28 @@ bool Renderer::RecordRenderFrame(
     {
         Log::Error("Failed to allocate scene light constants.");
         return false;
+    }
+
+    // S-12 (optimization sweep t4-01): when AIR went to the compute queue and the lit mist reads it, the mist's front end (sun
+    // visibility, indirect fill, render volume, hybrid lights) follows AIR there. It traces this frame's TLAS and reads its Light buffer,
+    // both written above, so the recording splits here and the compute work waits for this first part (and still runs beside the
+    // rest of the frame).
+    if(m_airSplitPending && options.airMist && options.airMist->lighting && options.airMist->mistVisible &&
+        MistAsyncFrontEndAllowedByEnvironment())
+    {
+        commandList = m_commandContext.SplitForAsyncComputeStart(frameIndex);
+
+        if(commandList == nullptr)
+        {
+            Log::Error("Async compute: the frame recording could not be split after the TLAS update; the frame is discarded.");
+            return false;
+        }
+
+        // A new list starts without state: the frame's shader-visible heap again (each pass sets its own root signature and targets).
+        ID3D12DescriptorHeap* heaps[] = {m_resourceDescriptorHeap.GetHeap()};
+        commandList->SetDescriptorHeaps(1, heaps);
+        MarkDredStage(commandList, L"Frame: after the compute work's start point");
+        m_mistFrontSplitThisFrame = true;
     }
 
     // These history resets/writes intentionally precede later uploads and recording failures.
@@ -16622,6 +17103,16 @@ bool Renderer::RecordRenderFrame(
         // L7: on Ray Tracing frames the mist's point and spot Lights go through this frame's shadow maps.
         mistLighting.localShadowData = legacyUpscaledFrame ? m_localShadowDataIndex : UINT32_MAX;
         MarkDredStage(commandList, L"Frame: lit mist");
+
+        // S-12: the front end on AIR's compute list, which waits for the split after the TLAS update (m_mistFrontSplitThisFrame).
+        if(m_mistFrontSplitThisFrame && m_commandContext.IsSplitForAsyncComputeStart())
+        {
+            if(ID3D12GraphicsCommandList* compute = m_commandContext.BeginAsyncCompute(frameIndex))
+            {
+                m_editorMistPass.RequestAsyncFrontEnd(compute);
+            }
+        }
+
         m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
             pixelViewProjection ? *pixelViewProjection : currentViewProjection, frameView.position, m_airField.GetBinding(),
             m_airField.GetMistBinding(), *mistRequest, m_airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(),
@@ -17492,6 +17983,7 @@ bool Renderer::RecordRenderFrame(
     RecordGeometryUploads(commandList);
     m_gpuTimestampProfiler.EndFrameAndResolve(commandList, frameIndex);
     RecordAirFrameEnd(commandList, frameIndex);
+    m_mipFeedback.EndFrame(commandList, frameIndex); // Phase E: after the frame's last material read.
 
     m_cpuFrameTiming.recording = CpuTiming::MillisecondsSince(recordingStart);
     // Close before execution.
@@ -17672,6 +18164,7 @@ bool Renderer::RecordRenderFrame(
 
     m_gpuTimestampProfiler.MarkSubmitted(frameIndex, submissionFence, m_gpuProfilerFrameSerial);
     m_autoExposurePass.MarkSubmitted(frameIndex, submissionFence);
+    m_mipFeedback.MarkSubmitted(frameIndex, submissionFence);
     m_airField.MarkSubmitted(frameIndex, submissionFence);
     m_aoExecutedLastFrame = runAO;
 
@@ -17770,6 +18263,7 @@ void Renderer::Shutdown()
     m_dlssInputPreparationPass.Shutdown();
     m_rrInputPreparationPass.Shutdown();
     m_autoExposurePass.Shutdown();
+    m_mipFeedback.Shutdown();
 
     Log::Info("Renderer shutdown: GPU finished.");
     ShutdownMaterialTables();
@@ -18289,6 +18783,17 @@ namespace
     }
 }
 
+// S-12 (optimization sweep t4-01): ENGINE_MIST_ASYNC_FRONT=0 keeps the lit mist's front end on the frame queue (A/B measurement).
+bool Renderer::MistAsyncFrontEndAllowedByEnvironment()
+{
+    static const bool allowed = []
+    {
+        const char* setting = std::getenv("ENGINE_MIST_ASYNC_FRONT");
+        return setting == nullptr || std::string_view(setting) != "0";
+    }();
+    return allowed;
+}
+
 ID3D12GraphicsCommandList* Renderer::SplitForAirReaders(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex)
 {
     if(!m_airSplitPending)
@@ -18406,6 +18911,7 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
 {
     AirQueueStatistics& statistics = m_airQueueStatistics;
     AirQueueTiming& timing = m_airQueueTiming;
+    m_mistFrontSplitThisFrame = false;
 
     statistics.lastBeginFenceWaitMilliseconds = m_commandContext.GetBeginFenceWaitMilliseconds();
 
@@ -19287,7 +19793,7 @@ bool Renderer::QueuePreparedTextureUpload(const PreparedProjectTexture& prepared
 }
 
 bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> shared, std::uint64_t& ticket,
-    std::string& error)
+    std::string& error, unsigned int firstMip)
 {
     error.clear();
     ticket = 0;
@@ -19338,7 +19844,7 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
             return false;
         }
 
-        auto upload = std::make_unique<PreparedTextureUpload>(std::move(shared));
+        auto upload = std::make_unique<PreparedTextureUpload>(std::move(shared), firstMip);
         m_preparedTextureUploads.push_back({identity, std::move(upload), {}});
         ticket = identity;
         return true;
@@ -19346,6 +19852,49 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
     catch(const std::exception& exception)
     {
         error = std::string("Rejected: cannot retain prepared texture request: ") + exception.what();
+        return false;
+    }
+}
+
+bool Renderer::QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::uint64_t& ticket, std::string& error)
+{
+    error.clear();
+    ticket = 0;
+
+    if(!m_graphicsDevice.GetDevice() || m_sceneResourceLifetime == 0 || m_sceneInitializationAttempt.candidate ||
+       m_activeRecordingGeneration != 0 || m_resizeFailed || !copy.source || !copy.source->GetResource() ||
+       !copy.source->UsesDescriptorHeap(m_resourceDescriptorHeap) || copy.mips == 0)
+    {
+        error = "Rejected: mip copy source or Renderer lifecycle is invalid.";
+        return false;
+    }
+
+    PollPreparedTextureUploads();
+
+    if(m_preparedTextureUploads.size() >= kTextureUploadCapacity)
+    {
+        error = "Deferred: prepared texture request capacity unavailable.";
+        return false;
+    }
+
+    try
+    {
+        const auto identity = AllocateRendererIdentity();
+
+        if(identity == 0)
+        {
+            error = "Rejected: upload identities exhausted.";
+            return false;
+        }
+
+        auto upload = std::make_unique<PreparedTextureUpload>(std::move(copy));
+        m_preparedTextureUploads.push_back({identity, std::move(upload), {}});
+        ticket = identity;
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        error = std::string("Rejected: cannot retain mip copy request: ") + exception.what();
         return false;
     }
 }
@@ -19426,6 +19975,34 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
     m_uploadBytesThisFrame = 0;
     const StreamingTelemetry::Scope recordTiming(StreamingTelemetry::Metric::TextureUploadRecordNs);
 
+    // Phase E: mip-streaming shrinks copy GPU to GPU on this list, within their own byte budget (at least one per frame).
+    m_mipCopyBytesThisFrame = 0;
+
+    for(auto& entry : m_preparedTextureUploads)
+    {
+        if(!entry.upload->IsGpuMipCopy() || entry.upload->GetState() != PreparedTextureUpload::State::Queued)
+        {
+            continue;
+        }
+
+        if(m_mipCopyBytesThisFrame >= MipCopyBytesPerFrame)
+        {
+            break;
+        }
+
+        const auto result = entry.upload->Record(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commands,
+            m_activeRecordingGeneration, m_activeRecordingSlot, 0, entry.error);
+
+        if(result == PreparedTextureUpload::RecordResult::Recorded)
+        {
+            m_mipCopyBytesThisFrame += entry.upload->GpuCopyBytes();
+        }
+        else if(result == PreparedTextureUpload::RecordResult::Deferred)
+        {
+            break;
+        }
+    }
+
     if(CopyUploadsEnabled())
     {
         // Copies that completed: their transitions to shader-resource state, ahead of every material consumer.
@@ -19437,7 +20014,7 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
         // New uploads up to the frame's byte budget (at least one), each from ring staging onto the copy list.
         for(auto& entry : m_preparedTextureUploads)
         {
-            if(entry.upload->GetState() != PreparedTextureUpload::State::Queued)
+            if(entry.upload->GetState() != PreparedTextureUpload::State::Queued || entry.upload->IsGpuMipCopy())
             {
                 continue;
             }
@@ -19486,7 +20063,7 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
 
     for(auto& entry : m_preparedTextureUploads)
     {
-        if(entry.upload->GetState() != PreparedTextureUpload::State::Queued)
+        if(entry.upload->GetState() != PreparedTextureUpload::State::Queued || entry.upload->IsGpuMipCopy())
         {
             continue;
         }
@@ -19565,7 +20142,7 @@ Renderer::UploadQueueStatistics Renderer::GetUploadQueueStatistics() const
 }
 
 bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::vector<GPUMaterial>& records,
-    std::vector<Texture::Dependency> dependencies, std::string* errorMessage)
+    std::vector<Texture::Dependency> dependencies, std::string* errorMessage, bool bindingOnly)
 {
     const auto fail = [&](const char* message)
     {
@@ -19615,9 +20192,10 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
 
     auto candidate = m_materialPublication;
 
-    if(!candidate.SetSnapshot(records, true))
+    if(!candidate.SetSnapshot(records, true, bindingOnly))
     {
-        return fail("Invalid material revision count or parameters.");
+        return fail(bindingOnly ? "Binding-only material revision changes more than texture descriptors." :
+            "Invalid material revision count or parameters.");
     }
 
     if(!m_materialDependencies.SetDesired(std::move(dependencies)))

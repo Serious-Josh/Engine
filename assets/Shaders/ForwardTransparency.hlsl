@@ -1157,6 +1157,9 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
     detail.heightSlope = float2(0.0f, 0.0f);
     detail.wallNormal = float3(0.0f, 0.0f, 1.0f);
 
+    // Memory expansion phase E: the material's finest footprint (MipFeedback.hlsli).
+    MipFeedbackRecord(materialIndex, MipFeedbackRasterLogFootprint(uvDx, uvDy, textureMipBias));
+
     // Coverage: geometry_opacity times the opacity texture.
     float coverage = saturate(material.geometryOpacity);
 

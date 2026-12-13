@@ -217,7 +217,8 @@ struct ReSTIRPTConstants
     // Window noise: ReSTIRPTSettings::roughnessFloor, and indirectLimit in the frame's render units.
     float roughnessFloor = 0.0f;
     float indirectLimit = 0.0f;
-    float stabilityPadding = 0.0f;
+    // T4-D1: the bounce split's material sort, ReSTIRPTBounceSortPlain | ReSTIRPTBounceSortFull (0: K2 reads K1's order).
+    std::uint32_t bounceSort = 0;
 
     // History through lighting changes: local lighting discontinuities since the committed frame (world-space spheres,
     // centre xyz and radius w; FrameLighting.h DetectLightingDiscontinuities). Temporal reuse is refused at surfaces inside
@@ -330,6 +331,11 @@ enum ReSTIRPTKernelGroup : std::uint32_t
     ReSTIRPTKernelGroupAll = 0u,
 };
 
+// T4-D1: which of the bounce split's K2 lists are sorted by hit material (RestirPtConstants::bounceSort,
+// RESTIR_PT_BOUNCE_SORT_* in RestirPtBounceSortLayout.hlsli).
+constexpr std::uint32_t ReSTIRPTBounceSortPlain = 1u;
+constexpr std::uint32_t ReSTIRPTBounceSortFull = 2u;
+
 struct ReSTIRPTPreparedPipelines
 {
     // The bounce kernels (R-41): K1 (x1) and K2 (x2 onward, without and with ReGIR) for hits with translucency, a specular map or
@@ -349,6 +355,9 @@ struct ReSTIRPTPreparedPipelines
     ComputePipeline lightTiles;
     ComputePipeline regirLights;
     ComputePipeline meshLightCdf;
+    // T4-D1: the bounce split's material sort (RestirPtBounceSort.hlsl), base set only (no tier or SHARC twin).
+    ComputePipeline bounceSortScan;
+    ComputePipeline bounceSortScatter;
     // Whether the kernels are the SHARC twins (ShaderVariantTable.inl, the SHARC radiance cache at x3 compiled in), set by
     // the caller before preparing from NVIDIA SHARC's capability; a set prepared for the other choice is not adopted.
     bool sharc = false;
@@ -413,8 +422,30 @@ class ReSTIRPTPass
         const ReSTIRPTSettings& settings, ReSTIRPTPreparedPipelines& prepared);
     // The bounce split (R-41): K1 samples x1's lobe and traces its ray, K2 continues at x2 over the pixels whose ray hit,
     // dispatched indirectly.
-    // K2's pixel list (two counts, then 4 B per pixel), dispatch arguments and command signature, created on first use.
+    // K2's pixel list (two counts, 4 B per pixel, then T4-D1's sort keys, key counts and offsets and sorted list;
+    // RestirPtBounceSortLayout.hlsli), dispatch arguments (three records: the classes' K2s and the sort scatter) and command
+    // signature, created on first use.
     bool EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descriptorHeap);
+
+    // T4-D1: the sort's kernels (RestirPtBounceSort.hlsl).
+    const ComputePipeline& GetBounceSortScanPipeline() const
+    {
+        return m_bounceSortScanPipeline;
+    }
+
+    const ComputePipeline& GetBounceSortScatterPipeline() const
+    {
+        return m_bounceSortScatterPipeline;
+    }
+
+    // T4-D1: true once after the bounce list is created, whose key counts must be cleared before K1 first counts into them
+    // (the scan clears them after that). The caller records the clear when it takes this.
+    bool TakeBounceSortClear()
+    {
+        const bool pending = m_bounceSortClearPending;
+        m_bounceSortClearPending = false;
+        return pending;
+    }
 
     Buffer& GetBounceList()
     {
@@ -585,6 +616,9 @@ class ReSTIRPTPass
     ComputePipeline m_bounceSecondReGIRPipeline;
     ComputePipeline m_bouncePlainPipeline;
     ComputePipeline m_bouncePlainReGIRPipeline;
+    ComputePipeline m_bounceSortScanPipeline;
+    ComputePipeline m_bounceSortScatterPipeline;
+    bool m_bounceSortClearPending = false;
     // Material tiers: the production kernels of each tier but the base (indexed by tier; entry 0 is unused, the
     // members above are the base tier). A tier's set is adopted once and kept until Shutdown, so no recorded frame can
     // still use a replaced pipeline.

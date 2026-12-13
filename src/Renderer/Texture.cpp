@@ -5,6 +5,7 @@
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
 
+#include <algorithm>
 #include <cstring>
 #include <climits>
 #include <utility>
@@ -13,9 +14,10 @@
 Texture::Texture(Texture&& other) noexcept
     : m_retained(std::move(other.m_retained)), m_resource(other.m_resource), m_width(other.m_width), m_height(other.m_height), m_srvIndex(other.m_srvIndex),
       m_uavIndex(other.m_uavIndex), m_descriptorHeap(other.m_descriptorHeap),
-      m_initialData(std::move(other.m_initialData)), m_format(other.m_format),
+      m_initialData(std::move(other.m_initialData)), m_format(other.m_format), m_srvFormat(other.m_srvFormat),
       m_activationPending(other.m_activationPending)
 {
+    other.m_srvFormat = DXGI_FORMAT_UNKNOWN;
     m_subresourceStates.TakeFrom(other.m_subresourceStates, {});
     other.m_activationPending = false;
     other.m_resource = nullptr;
@@ -46,6 +48,8 @@ Texture& Texture::operator=(Texture&& other) noexcept
         m_uavIndex = other.m_uavIndex;
         m_descriptorHeap = other.m_descriptorHeap;
         m_format = other.m_format;
+        m_srvFormat = other.m_srvFormat;
+        other.m_srvFormat = DXGI_FORMAT_UNKNOWN;
         m_activationPending = other.m_activationPending;
 
         m_subresourceStates.TakeFrom(other.m_subresourceStates, {});
@@ -318,6 +322,7 @@ void Texture::Shutdown()
 
     m_height = 0;
     m_format = DXGI_FORMAT_UNKNOWN;
+    m_srvFormat = DXGI_FORMAT_UNKNOWN;
     m_initialData.clear();
 }
 
@@ -333,7 +338,17 @@ void Texture::Transition(
         return;
     }
 
-    const std::size_t subresources = m_subresourceStates.Get().size();
+    const std::vector<D3D12_RESOURCE_STATES>& states = m_subresourceStates.Get();
+    const std::size_t subresources = states.size();
+
+    // Optimization sweep t2-01: the geometry pass asks for every material texture's state per draw (tens of thousands of
+    // requests a frame on dense scenes), and nearly all are already in it. With no activation pending and every subresource
+    // in the requested state, the per-subresource requests below would record nothing and change nothing.
+    if (!m_activationPending && std::all_of(states.begin(), states.end(),
+        [newState](D3D12_RESOURCE_STATES state) { return state == newState; }))
+    {
+        return;
+    }
 
     for (unsigned int subresource = 0; subresource < subresources; ++subresource)
     {
@@ -421,6 +436,7 @@ bool Texture::CreateSRV(
     device->CreateShaderResourceView(m_resource, &description, descriptorHeap.GetCPUHandle(descriptorIndex));
 
     m_srvIndex = descriptorIndex;
+    m_srvFormat = description.Format;
 
     return true;
 }
