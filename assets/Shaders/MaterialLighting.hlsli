@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BRDF.hlsli"
+#include "RayCone.hlsli"
 
 static const uint SurfaceDetailModeNormalOnly = 0u;
 static const uint SurfaceDetailModeParallaxOcclusion = 1u;
@@ -233,7 +234,8 @@ float2 MaterialUVVector(GPUMaterial material, float2 uvDifference)
 // Emission (forward transparency F0, decision N2): the radiance a surface emits, emission_luminance x emission_color x
 // the emission texture. Zero, without reading the emission row, for materials without GPU_MATERIAL_EMISSION. Emission is
 // isotropic and not scaled by anything else: OpenPBR places it under coat and fuzz, which Engine does not attenuate yet.
-float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, float2 uv, float mipLevel)
+// logFootprint: the read's log2 UV footprint (RayCone.hlsli; RAY_CONE_LEVEL_ZERO reads level 0).
+float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, float2 uv, float logFootprint)
 {
     if((material.lobeFlags & GPU_MATERIAL_EMISSION) == 0u)
     {
@@ -245,7 +247,7 @@ float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, floa
     if(material.emissionTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
-        emission *= emissionTexture.SampleLevel(materialSampler, uv, mipLevel).rgb;
+        emission *= RayConeSample(emissionTexture, materialSampler, uv, logFootprint).rgb;
     }
 
     return emission;
@@ -273,8 +275,8 @@ float3 MaterialSubsurfaceTexel(GPUMaterial material, float3 baseTexel, float3 su
         subsurfaceTextureValue;
 }
 
-// The subsurface_color texture at a hit (SampleLevel), 1 without one.
-float3 MaterialSubsurfaceTextureValue(GPUMaterial material, SamplerState materialSampler, float2 uv, float mipLevel)
+// The subsurface_color texture at a hit (at logFootprint's level, RayCone.hlsli), 1 without one.
+float3 MaterialSubsurfaceTextureValue(GPUMaterial material, SamplerState materialSampler, float2 uv, float logFootprint)
 {
     if(material.subsurfaceTextureIndex == 0xFFFFFFFFu)
     {
@@ -282,7 +284,7 @@ float3 MaterialSubsurfaceTextureValue(GPUMaterial material, SamplerState materia
     }
 
     Texture2D<float4> subsurfaceTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
-    return subsurfaceTexture.SampleLevel(materialSampler, uv, mipLevel).rgb;
+    return RayConeSample(subsurfaceTexture, materialSampler, uv, logFootprint).rgb;
 }
 
 // D from base_color x base texel (the colour every site already computes) and the subsurface texel.
@@ -300,10 +302,10 @@ float3 MaterialSubsurfaceTransmission(GPUMaterial material, float3 subsurfaceTex
 // A traced hit's subsurface resolve: returns D and leaves the texel-scaled transmitted albedo in
 // material.subsurfaceTransmission (what the BSDF reads). Callers test MaterialHasSubsurface first.
 float3 MaterialResolveSubsurfaceAtHit(inout GPUMaterial material, float3 tintedBaseColor, float3 baseTexel,
-    SamplerState materialSampler, float2 uv, float mipLevel)
+    SamplerState materialSampler, float2 uv, float logFootprint)
 {
     float3 texel = MaterialSubsurfaceTexel(material, baseTexel,
-        MaterialSubsurfaceTextureValue(material, materialSampler, uv, mipLevel));
+        MaterialSubsurfaceTextureValue(material, materialSampler, uv, logFootprint));
     material.subsurfaceTransmission = MaterialSubsurfaceTransmission(material, texel);
     return MaterialSubsurfaceFrontColor(material, tintedBaseColor, texel);
 }
@@ -333,7 +335,7 @@ float3 MaterialSubsurfaceTransmissionFromFront(GPUMaterial material, float3 fron
 // The material AO the path-traced AO controls read (OpenPBR report §9.2): ARM red where the material prefers ARM (the
 // caller already fetched it), otherwise the AO texture, otherwise none.
 float OpenPBRMaterialOcclusion(GPUMaterial material, SamplerState materialSampler, float2 uv, bool useARM,
-    float sampledARMOcclusion)
+    float sampledARMOcclusion, float logFootprint)
 {
     if(useARM)
     {
@@ -343,7 +345,7 @@ float OpenPBRMaterialOcclusion(GPUMaterial material, SamplerState materialSample
     if(material.aoTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> aoTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.aoTextureIndex)];
-        return saturate(aoTexture.SampleLevel(materialSampler, uv, 0.0f).r);
+        return saturate(RayConeSample(aoTexture, materialSampler, uv, logFootprint).r);
     }
 
     return 1.0f;

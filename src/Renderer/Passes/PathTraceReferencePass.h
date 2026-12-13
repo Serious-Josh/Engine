@@ -12,6 +12,8 @@
 #include "Renderer/Shader/ShaderCompiler.h"
 #include "Renderer/Shader/ShaderLibraryCompileWorker.h"
 
+#include <wrl/client.h>
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -130,7 +132,11 @@ class PathTraceReferencePass
     friend class SceneHierarchyVerification;
     public:
     // Statistics texel layout written by PathTraceReference.hlsl (cumulative, never reset on GPU).
-    static constexpr unsigned int StatisticsWidth = 8;
+    // Memory phase D: texels 8-43 hold the ray cone mip histogram when RAY_CONE_HISTOGRAM is compiled (PathTraceReference.hlsl):
+    // levels 0-15, no cone, single-level texture.
+    static constexpr unsigned int StatisticsWidth = 48;
+    static constexpr unsigned int RayConeHistogramFirstTexel = 8;
+    static constexpr unsigned int RayConeHistogramBins = 18;
     static constexpr unsigned int RaysLowTexel = 0;
     static constexpr unsigned int SamplesLowTexel = 2;
     static constexpr unsigned int RejectedSamplesTexel = 4;
@@ -785,6 +791,10 @@ class PathTraceReferencePass
     Texture m_accumulationTexture;
     Texture m_outputTexture;
     Texture m_statisticsTexture;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_rayConeHistogramReadback;
+    std::uint64_t m_rayConeHistogramFrame = 0;
+    bool m_rayConeHistogramCopied = false;
+    std::vector<std::uint64_t> m_rayConeHistogramLast;
 
     static constexpr size_t PrimaryCount = 4;
 
@@ -889,6 +899,9 @@ class PathTraceReferencePass
 
     // The UAV barriers after a frame's last dispatch: accumulation and statistics, plus the extraction outputs.
     void RecordOutputBarriers(ID3D12GraphicsCommandList* commandList, bool extract);
+    // Phase D diagnostics (ENGINE_RAY_CONE_HISTOGRAM=1): copies the statistics row every RayConeHistogramPeriod frames and logs
+    // the mip histogram's growth since the last log half a period later (when the copy has long finished).
+    void RecordRayConeHistogram(ID3D12GraphicsCommandList* commandList);
 
     unsigned int m_width = 0;
     unsigned int m_height = 0;

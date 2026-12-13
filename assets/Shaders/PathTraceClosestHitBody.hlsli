@@ -96,6 +96,28 @@
         uv = MaterialUV(materials[instance.materialIndex], uv);
     }
 
+    // Memory phase D (RayCone.hlsli): the texture level of every material read at this hit, from the cone of the ray that found
+    // it (g_pathTraceHitCone; none, level 0, for the Reference path tracer and rays without one). It goes out in
+    // payload.rayConeHit with a curvature of 0 (see below).
+    float hitLogFootprint = RAY_CONE_LEVEL_ZERO;
+    float hitCurvature = 0.0f;
+
+    [branch]
+    if(materialValid && RayConeValid(g_pathTraceHitCone))
+    {
+        GPUMaterial coneMaterial = materials[instance.materialIndex];
+        float3x3 coneObjectToWorld = (float3x3)PATH_TRACE_HIT_OBJECT_TO_WORLD;
+        float3 coneEdge1 = mul(coneObjectToWorld, position1 - position0);
+        float3 coneEdge2 = mul(coneObjectToWorld, position2 - position0);
+        float2 coneUV0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
+        float2 coneUVEdge1 = MaterialUVVector(coneMaterial, PathTraceLoadUV(vertexBuffer, indices.y, instance) - coneUV0);
+        float2 coneUVEdge2 = MaterialUVVector(coneMaterial, PathTraceLoadUV(vertexBuffer, indices.z, instance) - coneUV0);
+        hitLogFootprint = RayConeTriangleLogFootprint(RayConeWidthAt(g_pathTraceHitCone, PATH_TRACE_HIT_T), coneEdge1,
+            coneEdge2, coneUVEdge1, coneUVEdge2, PATH_TRACE_HIT_WORLD_RAY_DIRECTION);
+        // The triangle curvature term (RayConeTriangleCurvature) is left out here: measured 0.08-0.24 ms in the bounce kernel
+        // (NeonCity / NeonCity_Masked, 3440x1440), and without it a convex surface only reads a finer level, never a blurrier one.
+    }
+
 #if (defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)) || defined(PATH_TRACE_HIT_RESIDUAL_RELIEF)
     // POM D2a (the relief kernel tiers): parallax occlusion mapping at the hit, so reflections and bounce light see the
     // same relief as the raster primary. The march follows this ray into the material's height field from the hit's UV,
@@ -144,7 +166,9 @@
         {
             // The ray cone's width at the hit, in UV: its world width over the triangle's world length per UV. The march runs
             // at the cone's level of detail (SurfaceDetailMarchSecondary).
-            float coneWidth = PATH_TRACE_HIT_T * PathTraceCameraPixelAngle(PATH_TRACE_HIT_WORLD_RAY_DIRECTION);
+            // Memory phase D: the ray's own cone where it has one (the Reference keeps the camera pixel's).
+            float coneWidth = RayConeValid(g_pathTraceHitCone) ? RayConeWidthAt(g_pathTraceHitCone, PATH_TRACE_HIT_T) :
+                PATH_TRACE_HIT_T * PathTraceCameraPixelAngle(PATH_TRACE_HIT_WORLD_RAY_DIRECTION);
             float uvArea = abs(reliefUVEdge1.x * reliefUVEdge2.y - reliefUVEdge1.y * reliefUVEdge2.x);
             float worldArea = length(cross(reliefEdge1, reliefEdge2));
             float uvFootprint = coneWidth * sqrt(uvArea / max(worldArea, 1.0e-20f));
@@ -193,7 +217,7 @@
             // An Anisotropy map turns the tangent here, where the bitangent's handedness is known.
             float tangentHandedness = objectTangent.w * determinant((float3x3)PATH_TRACE_HIT_OBJECT_TO_WORLD);
             packedTangent = OpenPBRPackUnitVector(MaterialAnisotropyMapTangent(materials, instance.materialIndex,
-                materialSampler, uv, MATERIAL_LAYER_MAP_LEVEL_ZERO, worldNormal, tangent * rsqrt(tangentLengthSquared),
+                materialSampler, uv, hitLogFootprint, worldNormal, tangent * rsqrt(tangentLengthSquared),
                 tangentHandedness));
         }
 
@@ -203,7 +227,7 @@
             float handedness = objectTangent.w * (instanceDeterminant < 0.0f ? -1.0f : 1.0f);
 
             Texture2D<float4> normalTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.normalTextureIndex)];
-            float2 normalXY = normalTexture.SampleLevel(materialSampler, uv, 0.0f).rg * 2.0f - 1.0f;
+            float2 normalXY = RayConeSample(normalTexture, materialSampler, uv, hitLogFootprint).rg * 2.0f - 1.0f;
             float3 sampledNormal = float3(normalXY, sqrt(saturate(1.0f - dot(normalXY, normalXY))));
             float sampledLengthSquared = dot(sampledNormal, sampledNormal);
 
@@ -236,3 +260,4 @@
     payload.packedSmoothNormal = packedSmoothNormal;
     payload.packedTangent = packedTangent;
     payload.vertexColor = vertexColor;
+    payload.rayConeHit = RayConePackHit(hitLogFootprint, hitCurvature);

@@ -45,6 +45,7 @@
 #include "SceneLights.hlsli"
 #include "SceneRayMask.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "RayCone.hlsli"
 // F3: PSForward's SHARC twin (ForwardTransparencySharc.hlsl) defines FORWARD_TRANSPARENCY_SHARC 1 and compiles with native 16-bit
 // types, which NVIDIA's headers need (ShaderCompiler::UsesNative16BitTypes). This file compiles without them, and without the headers,
 // which are optional: its SHARC lookup always misses.
@@ -921,8 +922,23 @@ float3 ForwardLitHitRadiance(ForwardHit hit)
 // ray); otherwise it reads the cache (ForwardCachedHitRadiance, the diffuse ray). A miss: the environment. hit is false for a miss.
 float3 ForwardRayRadiance(float3 origin, float3 direction, bool lightHit, out bool hit)
 {
+    // Phase D ray cones: the ray leaves the transparent fragment with the camera pixel's cone there (a mirror ray keeps its
+    // spread, a diffuse ray widens by a cosine lobe), so alpha tests at its hit pick their mip; a bounce from that hit widens again.
+    const RayCone fragmentCone = RayConeRasterPrimary(forwardInverseViewProjection, forwardRenderSize, origin - forwardCameraPosition,
+        0.0f);
+    g_visibilityCone = RayConeNone();
+
+    if(RayConeValid(fragmentCone))
+    {
+        g_visibilityCone = RayConeScatter(fragmentCone, 0.0f, 0.0f, lightHit ? 0.0f : 1.0f);
+    }
     const ForwardHit traced = ForwardTraceOpaque(origin, direction);
     hit = traced.valid;
+
+    if(traced.valid && RayConeValid(g_visibilityCone))
+    {
+        g_visibilityCone = RayConeScatter(g_visibilityCone, length(traced.position - origin), 0.0f, 1.0f);
+    }
 
     if(!traced.valid)
     {

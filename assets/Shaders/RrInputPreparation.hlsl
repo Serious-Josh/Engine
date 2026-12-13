@@ -168,6 +168,10 @@ bool RrSurfaceBehindGlass(float3 position, float3 view, out float3 diffuseAlbedo
     ray.TMax = RR_PSR_CHAIN_MAXIMUM_DISTANCE;
     PathTracePayload payload = (PathTracePayload)0;
     payload.hitDistance = -1.0f;
+    // Memory phase D: seen straight through the glass, the surface's cone is the camera pixel's at the glass.
+    g_pathTraceHitCone = RayConeRasterPrimary(psrDenoise.inverseCameraRelativeViewProjection, psrDenoise.resolution,
+        position - psrDenoise.cameraPosition, psrDenoise.textureMipBias);
+    g_visibilityCone = g_pathTraceHitCone;
     g_pathTraceAdmitGlass = false;
     RrPsrTraceRadiance(ray, payload);
     g_pathTraceAdmitGlass = true;

@@ -10853,6 +10853,8 @@ bool Renderer::RecordPathTraceReference(
         // Forward transparency F0: hits read their material's emission (nits, at the frame's render scale) only while the
         // published table has an emissive one.
         constants.sceneEmissionScale = m_materialPublication.emissive ? m_emissionRenderScale : 0.0f;
+        // Memory phase D: raster-primary ray cones narrow with the raster's DLSS/RR texture mip bias.
+        constants.rayConeMipBias = TextureMipBiasThisFrame();
         // The reference mode is unclamped ground truth; every other primary keeps the real-time indirect clamp (the default).
         if(primary == PathTracePrimary::Camera && !settings.referenceIndirectLuminanceClamp)
         {
@@ -14116,6 +14118,19 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
     m_sampledNeeReport.sampledTrainingFrames += sampledTraining ? 1u : 0u;
 }
 
+float Renderer::TextureMipBiasThisFrame() const
+{
+    // UPSCALING.3D: DLSS reconstructs output-resolution texture detail from biased render samples; RR.1C: RR frames the same way
+    // (log2(render / output), 0 at DLAA).
+    if(!m_dlssModeThisFrame && !m_rrModeThisFrame)
+    {
+        return 0.0f;
+    }
+
+    const float offset = m_dlssMipBiasOffsetForTesting ? *m_dlssMipBiasOffsetForTesting : DlssTextureMipBiasOffset;
+    return std::isnan(offset) ? 0.0f : std::log2(static_cast<float>(m_sceneWidth) / static_cast<float>(m_outputWidth)) + offset;
+}
+
 bool Renderer::RecordRenderFrame(
     const Scene& scene,
     const RendererOptions& options)
@@ -15021,16 +15036,9 @@ bool Renderer::RecordRenderFrame(
     cameraConstants.psrCameraPosition[1] = frameView.position.y;
     cameraConstants.psrCameraPosition[2] = frameView.position.z;
     // UPSCALING.3D: DLSS reconstructs output-resolution texture detail from biased render samples.
-    cameraConstants.textureMipBias = 0.0f;
-    cameraConstants.maskedDistantCutoutOverride = (std::min)(options.maskedDistantCutoutOverride, 3u);
-
     // RR.1C: RR frames reconstruct output-resolution detail the same way (log2(render / output), 0 at DLAA).
-    if(m_dlssModeThisFrame || m_rrModeThisFrame)
-    {
-        const float offset = m_dlssMipBiasOffsetForTesting ? *m_dlssMipBiasOffsetForTesting : DlssTextureMipBiasOffset;
-        cameraConstants.textureMipBias = std::isnan(offset) ? 0.0f :
-            std::log2(static_cast<float>(m_sceneWidth) / static_cast<float>(m_outputWidth)) + offset;
-    }
+    cameraConstants.textureMipBias = TextureMipBiasThisFrame();
+    cameraConstants.maskedDistantCutoutOverride = (std::min)(options.maskedDistantCutoutOverride, 3u);
 
     const Matrix4 previousNrdView = m_hasPreviousNrdCamera ? m_previousNrdView : currentView;
 

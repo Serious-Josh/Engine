@@ -2774,7 +2774,8 @@ void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out Restir
         }
 
         if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
-            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), false))
+            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), false, query.CandidateTriangleRayT(),
+            (float3x3)query.CandidateObjectToWorld3x4()))
         {
             query.CommitNonOpaqueTriangleHit();
             continue;
@@ -2938,6 +2939,8 @@ struct RestirPtHandoff
     bool reliefBlocked;
     // The secondary parallax march's condition (RestirPtTraceContinuation).
     bool sharp;
+    // Memory phase D: the GGX alpha x1's lobe adds to the continuation's ray cone (PathTraceConeAlpha, a multiple of 1/31).
+    float coneAlpha;
 };
 
 // A half rounded to nearest (f32tof16 rounds toward zero, which darkens).
@@ -2949,8 +2952,10 @@ uint RestirPtPackHalf(float value)
 void RestirPtStoreHandoff(uint2 pixel, RestirPtHandoff handoff)
 {
     RWByteAddressBuffer records = ResourceDescriptorHeap[hybridGiSampleIndex];
+    // The cone alpha's 5 bits: its low 3 in the flags' top bits, its high 2 above the diffuse share.
+    const uint coneAlpha = min(uint(round(saturate(handoff.coneAlpha) * 31.0f)), 31u);
     const uint flags = (handoff.lobe & 3u) | (handoff.nonDelta ? 4u : 0u) | (handoff.reliefBlocked ? 8u : 0u) |
-        (handoff.sharp ? 16u : 0u);
+        (handoff.sharp ? 16u : 0u) | ((coneAlpha & 7u) << 5u);
     const float2 direction = RestirPtOctEncode(handoff.direction);
     const uint3 share = uint3(round(saturate(handoff.diffuseShare) * 1023.0f));
     records.Store3(PathTraceSplitDirectRadianceAddress(pixel, 0u), uint3(handoff.identity.instance | (flags << 24u),
@@ -2960,7 +2965,8 @@ void RestirPtStoreHandoff(uint2 pixel, RestirPtHandoff handoff)
     records.Store3(PathTraceSplitDirectRadianceAddress(pixel, 2u), uint3(RestirPtPackHalf(handoff.throughput.r) |
         (RestirPtPackHalf(handoff.throughput.g) << 16u), RestirPtPackHalf(handoff.throughput.b) |
         (RestirPtPackHalf(handoff.normalizedHitDistance) << 16u), asuint(handoff.hitDistance)));
-    records.Store3(PathTraceSplitDirectRadianceAddress(pixel, 3u), uint3(share.r | (share.g << 10u) | (share.b << 20u),
+    records.Store3(PathTraceSplitDirectRadianceAddress(pixel, 3u), uint3(share.r | (share.g << 10u) | (share.b << 20u) |
+        ((coneAlpha >> 3u) << 30u),
         RestirPtPackHalf(handoff.pdfAll) | (RestirPtPackHalf(handoff.survival) << 16u), asuint(handoff.giPdf)));
 }
 
@@ -2989,6 +2995,7 @@ RestirPtHandoff RestirPtLoadHandoff(uint2 pixel)
     handoff.nonDelta = (flags & 4u) != 0u;
     handoff.reliefBlocked = (flags & 8u) != 0u;
     handoff.sharp = (flags & 16u) != 0u;
+    handoff.coneAlpha = float(((flags >> 5u) & 7u) | ((plane3.x >> 30u) << 3u)) * (1.0f / 31.0f);
     return handoff;
 }
 
@@ -3005,6 +3012,10 @@ bool RestirPtRebuildHit(RestirPtHandoff handoff, out float3 position, out PathTr
     }
 
     const RestirPtInstanceTransform transform = RestirPtLoadInstanceTransform(handoff.identity.instance);
+    // Memory phase D: x1's continuation cone, as K1 sent it: the camera pixel's cone at x1 (x2 back along x1's ray), widened
+    // by x1's lobe. It stays in g_pathTraceHitCone for the caller.
+    g_pathTraceHitCone = RayConeScatter(PathTraceRasterPrimaryCone(position - handoff.direction * handoff.hitDistance), 0.0f,
+        0.0f, handoff.coneAlpha);
 #if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
     g_restirPtSharpContinuation = handoff.sharp;
 #endif
@@ -3258,12 +3269,14 @@ bool RestirPtSharcHitInputs(PathTracePayload payload, float3 rayDirection, out f
     if(material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
-        roughness = saturate(roughness * armTexture.SampleLevel(materialSampler, payload.uv, 0.0f).g);
+        roughness = saturate(roughness * RayConeSample(armTexture, materialSampler, payload.uv,
+            RayConeHitLogFootprint(payload.rayConeHit)).g);
     }
     else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
-        roughness = saturate(roughness * roughnessTexture.SampleLevel(materialSampler, payload.uv, 0.0f).r);
+        roughness = saturate(roughness * RayConeSample(roughnessTexture, materialSampler, payload.uv,
+            RayConeHitLogFootprint(payload.rayConeHit)).r);
     }
 
     if(!isfinite(roughness) || !all(isfinite(view)) || !all(isfinite(normal)) || !all(isfinite(geometricNormal)) ||
@@ -3295,7 +3308,7 @@ bool RestirPtSharcHitInputs(PathTracePayload payload, float3 rayDirection, out f
         if(layersTexture != 0xFFFFFFFFu)
         {
             const float2 coatMap = MaterialLayerMapTexel(layersTexture, materialSampler, payload.uv,
-                MATERIAL_LAYER_MAP_LEVEL_ZERO).rg;
+                RayConeHitLogFootprint(payload.rayConeHit)).rg;
             material.coatWeight *= coatMap.r;
             material.coatRoughness *= coatMap.g;
         }
@@ -3555,7 +3568,8 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
 
         float3 normal = payload.shadingNormal;
         normal = dot(normal, faceNormal) < 0.0f ? -normal : normal;
-        const float roughness = PathTraceGlassRoughness(materials[payload.materialIndex], payload.uv);
+        const float roughness = PathTraceGlassRoughness(materials[payload.materialIndex], payload.uv,
+            RayConeHitLogFootprint(payload.rayConeHit));
         const bool rough = roughness >= PATH_TRACE_GLASS_SMOOTH_ROUGHNESS;
         const float alpha = roughness * roughness;
         const float3 macroNormal = normal;
@@ -3582,7 +3596,8 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
 
             direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
             originNormal = faceNormal;
-            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv);
+            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv,
+                RayConeHitLogFootprint(payload.rayConeHit));
         }
         else
         {
@@ -3676,6 +3691,17 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     // M5.4 C4: this path tree's Eq. 5 threshold (its own camera and primary hit).
     const float footprintThreshold = RESTIR_PT_TRACKS_RECONNECTION && firstVertex.state > 0 ? RestirPtFootprintThreshold(cameraPosition, firstVertex) : 0.0f;
     float3 position = firstVertex.position;
+    // Memory phase D (RayCone.hlsli): the ray cone at the current vertex (its width there, the spread of the ray that reached
+    // it) and its triangle's curvature. x1 is the raster primary: the camera pixel's cone, curvature unknown (0). K2 sets both
+    // from the hand-off below.
+    RayCone vertexCone = RayConeNone();
+
+    if(stage != RESTIR_PT_STAGE_SECOND && firstVertex.state > 0)
+    {
+        vertexCone = PathTraceRasterPrimaryCone(position);
+    }
+
+    float vertexCurvature = 0.0f;
 #if defined(PATH_TRACE_TRANSMISSION)
     // P-03: x1's transmission (RestirPtPrimaryTransmission, chosen by x1's own lobe random, as the vertex loop reads it),
     // traced through the glass here: interfaces by RestirPtGlassInterface until the ray leaves the glass, so the vertex
@@ -3709,6 +3735,9 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         const float liftBound = 1.0e-3f * length(position - cameraPosition) + 1.0e-4f;
         uint interfaces = 0u;
         g_pathTraceAdmitGlass = true;
+        // The glass interfaces' cone: x1's own (a refraction keeps the camera pixel's spread).
+        g_pathTraceHitCone = vertexCone;
+        g_visibilityCone = vertexCone;
 
         [loop]
         for(uint trace = 0u; trace <= PATH_TRACE_GLASS_EVENT_LIMIT + 1u && any(primaryTransmitThroughput > 0.0f); ++trace)
@@ -3719,6 +3748,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             probe.shadingNormal = float3(0.0f, 0.0f, 1.0f);
             probe.uv = float2(0.0f, 0.0f);
             probe.materialIndex = 0u;
+            probe.rayConeHit = RAY_CONE_HIT_LEVEL_ZERO;
             RestirPtHitIdentity probeIdentity;
             RestirPtTraceInline(primaryTransmitRay, probe, probeIdentity, true);
             ++result.continuationRays;
@@ -3778,6 +3808,11 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             return result;
         }
 
+        // Memory phase D: x2's cone (x1's continuation cone, RestirPtRebuildHit, at x2) and curvature.
+        vertexCone.width = RayConeWidthAt(g_pathTraceHitCone, handoff.hitDistance);
+        vertexCone.spread = g_pathTraceHitCone.spread;
+        vertexCurvature = RayConeHitCurvature(payload.rayConeHit);
+
         if(!handoff.reliefBlocked)
         {
             float3 emission = PathTraceHitEmission(payload);
@@ -3820,6 +3855,8 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         }
 #endif
         const bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
+        // Memory phase D: this vertex's shadow rays and light samples read textures with its cone.
+        g_visibilityCone = vertexCone;
 
         if(RESTIR_PT_COUNTERS_COMPILED && vertex <= 3u)
         {
@@ -4249,7 +4286,15 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
         payload.uv = float2(0.0f, 0.0f);
         payload.materialIndex = 0u;
+        payload.rayConeHit = RAY_CONE_HIT_LEVEL_ZERO;
         RestirPtHitIdentity identity;
+        // Memory phase D: the continuation's cone, widened here by this vertex's curvature and sampled lobe; its hit, its alpha
+        // tests and the reconnection rebuild below read it.
+        const float continuationConeAlpha = PathTraceConeAlpha(surface, lobeSample.lobe == RESTIR_PT_LOBE_COSINE,
+            lobeSample.lobe == RESTIR_PT_LOBE_DELTA);
+        const RayCone continuationCone = RayConeScatter(vertexCone, 0.0f, vertexCurvature, continuationConeAlpha);
+        g_pathTraceHitCone = continuationCone;
+        g_visibilityCone = continuationCone;
 #if defined(PATH_TRACE_TRANSMISSION)
         // P-03: x1's transmission continues from the glass's last interface (traced before the loop); its hit there is
         // admitted even when it is glass (the opaque base PathTraceGlassEvent's selection left to shade).
@@ -4363,6 +4408,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             handoff.nonDelta = hasNonDeltaLobe;
             handoff.reliefBlocked = reliefBlocked;
             handoff.sharp = !continuationRough;
+            handoff.coneAlpha = continuationConeAlpha;
             return result;
         }
 #endif
@@ -4435,6 +4481,10 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
         const float3 previousPosition = position;
         position = ray.Origin + ray.Direction * payload.hitDistance;
+        // Memory phase D: the next vertex's cone and curvature.
+        vertexCone.width = RayConeWidthAt(continuationCone, payload.hitDistance);
+        vertexCone.spread = continuationCone.spread;
+        vertexCurvature = RayConeHitCurvature(payload.rayConeHit);
 
         // M5.1-4: x_(vertex+1) is the reconnection vertex when it is the first that meets the original criteria [P 14]:
         // the sampled lobe at x_vertex is rough, |x_vertex x_(vertex+1)| >= d_min, and x_(vertex+1) itself is rough.

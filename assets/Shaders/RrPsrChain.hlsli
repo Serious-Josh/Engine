@@ -46,6 +46,8 @@ struct PathTracePayload
     uint packedTangent;
     // The mesh's vertex colour, white where the material does not use it.
     uint vertexColor;
+    // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit).
+    uint rayConeHit;
 };
 
 float3 PathTraceOffsetRayOrigin(float3 position, float3 normal)
@@ -59,7 +61,7 @@ float3 PathTraceOffsetRayOrigin(float3 position, float3 normal)
     return select(abs(position) < originThreshold, position + floatScale * normal, integerOffsetPosition);
 }
 
-float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic)
+float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic, float logFootprint)
 {
     float metallic = saturate(material.metallic);
 
@@ -71,7 +73,7 @@ float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, flo
     if(material.metallicTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> metallicTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.metallicTextureIndex)];
-        return saturate(metallic * metallicTexture.SampleLevel(materialSampler, uv, 0.0f).r);
+        return saturate(metallic * RayConeSample(metallicTexture, materialSampler, uv, logFootprint).r);
     }
 
     return metallic;
@@ -109,7 +111,9 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+    // Memory phase D: every texture read below at the hit's ray cone level.
+    const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
+    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
     [branch]
@@ -123,7 +127,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(MaterialHasSubsurface(material))
     {
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
-            payload.uv, 0.0f), 0.0f);
+            payload.uv, hitLogFootprint), 0.0f);
     }
 
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
@@ -132,7 +136,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(useARM)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
-        armRoughnessMetallic = armTexture.SampleLevel(materialSampler, payload.uv, 0.0f).gb;
+        armRoughnessMetallic = RayConeSample(armTexture, materialSampler, payload.uv, hitLogFootprint).gb;
     }
 
     float roughness = material.roughness;
@@ -144,13 +148,14 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
-        roughness = saturate(roughness * roughnessTexture.SampleLevel(materialSampler, payload.uv, 0.0f).r);
+        roughness = saturate(roughness * RayConeSample(roughnessTexture, materialSampler, payload.uv, hitLogFootprint).r);
     }
 
     material.roughness = roughness;
-    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y,
+        hitLogFootprint);
     MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
-        MATERIAL_LAYER_MAP_LEVEL_ZERO);
+        hitLogFootprint);
 
     surface.material = material;
 
@@ -215,6 +220,10 @@ bool RrPsrSecondMirror(PsrRecoveredMirror mirror, PathTraceBSDFSample mirrorSamp
     ray.Direction = mirrorSample.direction;
     ray.TMin = 0.0f;
     ray.TMax = RR_PSR_CHAIN_MAXIMUM_DISTANCE;
+    // Memory phase D: the cone PsrInPlaceReplace.hlsl gives the same reflected ray (the camera pixel's at A).
+    g_pathTraceHitCone = RayConeRasterPrimary(psrDenoise.inverseCameraRelativeViewProjection, psrDenoise.resolution,
+        mirror.mirrorPoint, psrDenoise.textureMipBias);
+    g_visibilityCone = g_pathTraceHitCone;
 
     PathTracePayload payload;
     payload.hitDistance = -1.0f;

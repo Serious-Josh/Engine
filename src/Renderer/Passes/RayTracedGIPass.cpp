@@ -51,7 +51,7 @@ bool RayTracedGIPass::Initialize(
                                           {RootParameterType::ConstantBuffer, 1},
                                           {RootParameterType::ConstantBuffer, 2}};
 
-    pipelineDescription.maxPayloadSize = 40; // Hit distance, world normal, UV, material index.
+    pipelineDescription.maxPayloadSize = 48; // Hit distance, world normal, UV, material index, shading normal, ray cone.
     pipelineDescription.maxAttributeSize = 8;
     pipelineDescription.maxRecursionDepth = 1;
 

@@ -8,41 +8,61 @@
 // a forward one) are traced with D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE
 // (RayTracingSceneResources::ApplyOpacityFlags). Every other instance is opaque, so opaque scenes never run this code.
 //
-// The opacity texture is read at mip 0 with a bilinear filter written out from four texel loads (wrap addressing). The
-// result is then the same in every pass whatever sampler it binds, and an opacity micromap baker can evaluate the same
-// function. UVs are the flat mesh UVs: ray tracing does not apply POM.
+// The opacity texture is read with a bilinear filter written out from four texel loads (wrap addressing). The result is then
+// the same in every pass whatever sampler it binds, and an opacity micromap baker can evaluate the same function (at level 0).
+// UVs are the flat mesh UVs: ray tracing does not apply POM.
+//
+// Memory phase D: where the caller set a ray cone (g_visibilityCone, RayCone.hlsli), the test reads the opacity mip nearest the
+// cone's footprint at the candidate (one level, never blended, so a candidate's verdict stays stable). Masked opacity textures
+// have coverage-preserving mips (OpacityTexturePreparation.h), so fences and leaves keep their density. Without a cone (the
+// Reference, DXR any-hit shaders, the opacity micromap baker) it reads level 0 as before.
 
 #include "MaterialLighting.hlsli"
 #include "RayTracingInstanceData.hlsli"
+#include "RayCone.hlsli"
 
-float MaterialAlphaTestTexel(Texture2D<float4> opacityTexture, int2 texel, int2 size)
+float MaterialAlphaTestTexel(Texture2D<float4> opacityTexture, int2 texel, int2 size, uint level)
 {
     // Wrap addressing, also for negative coordinates.
-    return opacityTexture.Load(int3(((texel % size) + size) % size, 0)).r;
+    return opacityTexture.Load(int3(((texel % size) + size) % size, level)).r;
 }
 
-float MaterialAlphaTestSample(Texture2D<float4> opacityTexture, float2 uv)
+// logFootprint: the candidate's log2 UV footprint (RAY_CONE_LEVEL_ZERO: level 0).
+float MaterialAlphaTestSample(Texture2D<float4> opacityTexture, float2 uv, float logFootprint)
 {
     uint width;
     uint height;
-    opacityTexture.GetDimensions(width, height);
+    uint levels;
+    opacityTexture.GetDimensions(0u, width, height, levels);
+    uint level = 0u;
+
+    [branch]
+    if(!RayConeLevelZero(logFootprint))
+    {
+        level = min(uint(RayConeTextureLevel(width, height, logFootprint) + 0.5f), max(levels, 1u) - 1u);
+        width = max(width >> level, 1u);
+        height = max(height >> level, 1u);
+    }
+
     const int2 size = int2(max(width, 1u), max(height, 1u));
     // Texel centres at half-integers, as a linear sampler places them.
     const float2 position = uv * float2(size) - 0.5f;
     const float2 base = floor(position);
     const float2 weight = position - base;
     const int2 texel = int2(base);
-    const float top = lerp(MaterialAlphaTestTexel(opacityTexture, texel, size),
-        MaterialAlphaTestTexel(opacityTexture, texel + int2(1, 0), size), weight.x);
-    const float bottom = lerp(MaterialAlphaTestTexel(opacityTexture, texel + int2(0, 1), size),
-        MaterialAlphaTestTexel(opacityTexture, texel + int2(1, 1), size), weight.x);
+    const float top = lerp(MaterialAlphaTestTexel(opacityTexture, texel, size, level),
+        MaterialAlphaTestTexel(opacityTexture, texel + int2(1, 0), size, level), weight.x);
+    const float bottom = lerp(MaterialAlphaTestTexel(opacityTexture, texel + int2(0, 1), size, level),
+        MaterialAlphaTestTexel(opacityTexture, texel + int2(1, 1), size, level), weight.x);
     return lerp(top, bottom, weight.y);
 }
 
 // True when the candidate hit is solid: its material is not masked, or the opacity at the hit is at or above the cutoff.
 // instanceDataIndex and materialBufferIndex are the descriptor heap indices of the RayTracingInstanceData and GPUMaterial
 // tables the caller already uses. shadowRay: the caller is a shadow ray (SHADOW_RAY_MASK), for which a forward material with
-// shadow mode Cutout is solid where its opacity reaches the cutoff (F4, decision N4).
+// shadow mode Cutout is solid where its opacity reaches the cutoff (F4, decision N4). t: the candidate's ray parameter and
+// objectToWorld its instance's transform, for the ray cone's footprint (only read when g_visibilityCone is set; t < 0 reads
+// level 0).
 #if defined(PATH_TRACE_TRANSMISSION)
 // P-03: whether path rays (not shadow rays) hit opted-in glass: the Reference's do (true, also in its any-hit shaders); the
 // bounce kernel admits it for x1's transmission only, the direct pass's retrace never (they set it false).
@@ -50,7 +70,7 @@ static bool g_pathTraceAdmitGlass = true;
 #endif
 
 bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex, uint instanceID, uint primitiveIndex,
-    float2 barycentrics, bool shadowRay)
+    float2 barycentrics, bool shadowRay, float t, float3x3 objectToWorld)
 {
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     const RayTracingInstanceData instance = instances[instanceID];
@@ -112,16 +132,38 @@ bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex
         const float2 uv1 = asfloat(vertexBuffer.Load2(indices.y * instance.vertexStride + instance.uvOffset));
         const float2 uv2 = asfloat(vertexBuffer.Load2(indices.z * instance.vertexStride + instance.uvOffset));
         float2 uv = uv0 * (1.0f - barycentrics.x - barycentrics.y) + uv1 * barycentrics.x + uv2 * barycentrics.y;
+        float2 uvScale = float2(1.0f, 1.0f);
 
         // The texture coordinate transform's row only for a material that has one (the identity needs no load).
         if((opacityFlags & GPU_MATERIAL_OPACITY_UV_TRANSFORM) != 0u)
         {
             const float4 uvTransform = materials[materialIndex].uvTransform;
             uv = uv * uvTransform.xy + uvTransform.zw;
+            uvScale = uvTransform.xy;
+        }
+
+        // Memory phase D: the cone's footprint at the candidate (its world triangle against its UV triangle).
+        float logFootprint = RAY_CONE_LEVEL_ZERO;
+
+        [branch]
+        if(t >= 0.0f && RayConeValid(g_visibilityCone))
+        {
+            const float3 p0 = asfloat(vertexBuffer.Load3(indices.x * instance.vertexStride));
+            const float3 p1 = asfloat(vertexBuffer.Load3(indices.y * instance.vertexStride));
+            const float3 p2 = asfloat(vertexBuffer.Load3(indices.z * instance.vertexStride));
+            const float3 worldEdge1 = mul(objectToWorld, p1 - p0);
+            const float3 worldEdge2 = mul(objectToWorld, p2 - p0);
+            const float3 normal = cross(worldEdge1, worldEdge2);
+            const float worldArea = length(normal);
+            const float2 uvEdge1 = (uv1 - uv0) * uvScale;
+            const float2 uvEdge2 = (uv2 - uv0) * uvScale;
+            // The obliquity is left out (the ray's direction is not passed): a sharper, never blurrier read.
+            logFootprint = RayConeLogFootprint(RayConeWidthAt(g_visibilityCone, t), abs(uvEdge1.x * uvEdge2.y -
+                uvEdge1.y * uvEdge2.x), worldArea, 1.0f);
         }
 
         Texture2D<float4> opacityTexture = ResourceDescriptorHeap[NonUniformResourceIndex(opacityTextureIndex)];
-        opacity *= MaterialAlphaTestSample(opacityTexture, uv);
+        opacity *= MaterialAlphaTestSample(opacityTexture, uv, logFootprint);
     }
 
     return opacity >= materials[materialIndex].opacityCutoff;
@@ -134,7 +176,8 @@ bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex
     { \
         if((query).CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE && \
            MaterialAlphaTestCandidate((instanceDataIndex), (materialBufferIndex), (query).CandidateInstanceID(), \
-               CANDIDATE_TRIANGLE_INDEX(query), (query).CandidateTriangleBarycentrics(), (shadowRay))) \
+               CANDIDATE_TRIANGLE_INDEX(query), (query).CandidateTriangleBarycentrics(), (shadowRay), \
+               (query).CandidateTriangleRayT(), (float3x3)(query).CandidateObjectToWorld3x4())) \
         { \
             (query).CommitNonOpaqueTriangleHit(); \
         } \
@@ -148,7 +191,7 @@ bool MaterialAlphaTestCandidate(uint instanceDataIndex, uint materialBufferIndex
 // shadow ray's hit group.
 #define MATERIAL_ALPHA_TEST_ANY_HIT_RAY(instanceDataIndex, materialBufferIndex, attributes, shadowRay) \
     if(!MaterialAlphaTestCandidate((instanceDataIndex), (materialBufferIndex), InstanceID(), HIT_TRIANGLE_INDEX(), \
-        (attributes).barycentrics, (shadowRay))) \
+        (attributes).barycentrics, (shadowRay), RayTCurrent(), (float3x3)ObjectToWorld3x4())) \
     { \
         IgnoreHit(); \
     }

@@ -12,7 +12,7 @@
 
 #include "MaterialLighting.hlsli"
 
-// The logFootprint of a read at texture level 0 (every traced hit), instead of a raster pixel's log2 UV footprint.
+// The logFootprint of a read at texture level 0 (RAY_CONE_LEVEL_ZERO: the Reference's hits and rays without a cone).
 static const float MATERIAL_LAYER_MAP_LEVEL_ZERO = -1000.0f;
 
 // The layer map UV target (Renderer::RecordLayerMapPass, RGBA16 UNORM): a pixel's final texture coordinates (after tiling and
@@ -62,30 +62,19 @@ bool MaterialHasLayerMaps(uint lobeFlags)
 float4 MaterialLayerMapTexel(uint textureIndex, SamplerState mapSampler, float2 uv, float logFootprint)
 {
     Texture2D<float4> map = ResourceDescriptorHeap[NonUniformResourceIndex(textureIndex)];
-
-    if(logFootprint <= MATERIAL_LAYER_MAP_LEVEL_ZERO)
-    {
-        return map.SampleLevel(mapSampler, uv, 0.0f);
-    }
-
-    uint width;
-    uint height;
-    map.GetDimensions(width, height);
-    const float level = max(logFootprint + log2(float(max(width, height))), 0.0f);
-    return map.SampleLevel(mapSampler, uv, level);
+    return RayConeSample(map, mapSampler, uv, logFootprint);
 }
 
 // The specular tint of a material alone, for the glass interfaces, which read nothing else of the maps.
 float3 MaterialSpecularTintAtHit(StructuredBuffer<GPUMaterial> materials, uint materialIndex, SamplerState mapSampler,
-    float2 uv)
+    float2 uv, float logFootprint)
 {
     float3 tint = saturate(materials[materialIndex].specularColor);
 
     [branch]
     if((materials[materialIndex].lobeFlags & GPU_MATERIAL_SPECULAR_MAP) != 0u)
     {
-        tint *= MaterialLayerMapTexel(materials[materialIndex].specularTextureIndex, mapSampler, uv,
-            MATERIAL_LAYER_MAP_LEVEL_ZERO).rgb;
+        tint *= MaterialLayerMapTexel(materials[materialIndex].specularTextureIndex, mapSampler, uv, logFootprint).rgb;
     }
 
     return tint;

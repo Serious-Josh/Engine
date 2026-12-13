@@ -3879,6 +3879,9 @@ private:
     // other frame samples with bias 0. 0, not the guide's -1: on Engine's textured scenes -1 doubled the error against
     // Native and added 35-50% still shimmer, while log2(render / output) halved the error of no bias (UPSCALING.3D).
     static constexpr float DlssTextureMipBiasOffset = 0.0f;
+    // This frame's material texture mip bias (CameraConstants::textureMipBias): log2(render / output width) plus the offset on
+    // DLSS and RR frames, 0 otherwise. Memory phase D's ray cones use it too (PathTraceReferenceConstants::rayConeMipBias).
+    float TextureMipBiasThisFrame() const;
 
     // Diagnostics only: per-axis multipliers in place of DlssJitterSignX/Y, and a colour input in place of the scene
     // colour (a noise-free G-buffer target for the jitter-sign test).

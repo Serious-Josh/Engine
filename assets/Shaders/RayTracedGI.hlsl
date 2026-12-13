@@ -11,6 +11,10 @@ struct GIPayload
     float2 uv;
     uint materialIndex;
     float3 shadingNormal;
+    // Phase D ray cones (RayCone.hlsli): in, the cone's width at the ray's origin and its spread; out (GIClosestHit), coneWidth
+    // holds the hit's log2 UV footprint (RAY_CONE_LEVEL_ZERO: level 0) for every material read of this hit.
+    float coneWidth;
+    float coneSpread;
 };
 
 struct GIVisibilityPayload
@@ -20,6 +24,7 @@ struct GIVisibilityPayload
 
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "RayCone.hlsli"
 #include "SceneRayMask.hlsli"
 
 struct DirectionalLightConstants
@@ -196,14 +201,14 @@ float3 ShadeGIWhiteDiffuseSecondary(float3 secondaryNormal)
     return environmentIrradiance / PI;
 }
 
-float GISecondarySurfaceMetallic(GPUMaterial material, float2 uv)
+float GISecondarySurfaceMetallic(GPUMaterial material, float2 uv, float logFootprint)
 {
     float metallic = saturate(material.metallic);
     if(material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[
             NonUniformResourceIndex(material.armTextureIndex)];
-        float sampledMetallic = armTexture.SampleLevel(materialSampler, uv, 0.0f).b;
+        float sampledMetallic = RayConeSample(armTexture, materialSampler, uv, logFootprint).b;
         // Preserve invalid samples for the caller's zero-radiance fallback.
         if(!isfinite(sampledMetallic))
             return sampledMetallic;
@@ -214,7 +219,7 @@ float GISecondarySurfaceMetallic(GPUMaterial material, float2 uv)
 
     Texture2D<float4> metallicTexture = ResourceDescriptorHeap[
         NonUniformResourceIndex(material.metallicTextureIndex)];
-    float sampledMetallic = metallicTexture.SampleLevel(materialSampler, uv, 0.0f).r;
+    float sampledMetallic = RayConeSample(metallicTexture, materialSampler, uv, logFootprint).r;
     // Preserve invalid samples for the caller's zero-radiance fallback.
     if(!isfinite(sampledMetallic))
         return sampledMetallic;
@@ -251,7 +256,7 @@ float3 ShadeGISecondaryEnvironmentOnly(GIPayload surface, float3 secondaryPositi
     }
 
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 sampledColor = materialTexture.SampleLevel(materialSampler, surface.uv, 0.0f).rgb;
+    float3 sampledColor = RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb;
 
     if(!all(isfinite(sampledColor)))
     {
@@ -265,12 +270,12 @@ float3 ShadeGISecondaryEnvironmentOnly(GIPayload surface, float3 secondaryPositi
     {
         float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
             MaterialSubsurfaceTexel(material, sampledColor, MaterialSubsurfaceTextureValue(material, materialSampler,
-            surface.uv, 0.0f)));
+            surface.uv, surface.coneWidth)));
         diffuseColor = max(saturate(material.baseWeight) * frontColor, 0.0f);
     }
 
     {
-        float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv);
+        float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv, surface.coneWidth);
         if(!isfinite(effectiveMetallic))
         {
             return 0.0f;
@@ -332,7 +337,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     }
 
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 sampledColor = materialTexture.SampleLevel(materialSampler, surface.uv, 0.0f).rgb;
+    float3 sampledColor = RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb;
 
     if(!all(isfinite(sampledColor)))
     {
@@ -346,12 +351,12 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     {
         float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
             MaterialSubsurfaceTexel(material, sampledColor, MaterialSubsurfaceTextureValue(material, materialSampler,
-            surface.uv, 0.0f)));
+            surface.uv, surface.coneWidth)));
         diffuseColor = max(saturate(material.baseWeight) * frontColor, 0.0f);
     }
 
     {
-        float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv);
+        float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv, surface.coneWidth);
         if(!isfinite(effectiveMetallic))
         {
             return 0.0f;
@@ -558,7 +563,7 @@ float3 GIHitEmission(GIPayload surface)
         return 0.0f;
     }
 
-    const float3 emission = MaterialEmission(materials[surface.materialIndex], materialSampler, surface.uv, 2.0f) *
+    const float3 emission = MaterialEmission(materials[surface.materialIndex], materialSampler, surface.uv, surface.coneWidth) *
         emissionScale;
     return all(isfinite(emission)) ? max(emission, 0.0f) : 0.0f;
 }
@@ -778,6 +783,21 @@ void GIRayGeneration()
 
     GIPayload payload = (GIPayload)0;
     payload.hitDistance = -2.0f;
+    // Phase D: the camera pixel's cone at the G-buffer point (its width there; this pass traces at half resolution, but the
+    // surface was seen through a full-resolution pixel), widened by the cosine lobe the GI ray samples.
+    {
+        const float4 nearPoint = mul(inverseViewProjection, float4(ndc, 0.0f, 1.0f));
+        const float4 farPoint = mul(inverseViewProjection, float4(ndc, 1.0f, 1.0f));
+        const float3 near = nearPoint.xyz / nearPoint.w;
+        const float3 far = farPoint.xyz / farPoint.w;
+        // The camera end of the view ray (reversed or not): the nearer end to the surface.
+        const float distance = min(length(worldPosition.xyz - near), length(worldPosition.xyz - far));
+        const float pixelAngle = RayConeCameraPixelAngle(inverseViewProjection, fullResolution, worldPosition.xyz - near);
+        RayCone cone = RayConeFromCamera(distance, pixelAngle);
+        cone = RayConeScatter(cone, 0.0f, 0.0f, 1.0f);
+        payload.coneWidth = cone.width;
+        payload.coneSpread = cone.spread;
+    }
 
     // Keep tracing in ray generation so later iterative bounces need no recursion.
     TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, ray, payload);
@@ -843,6 +863,9 @@ void GIAnyHit(
     inout GIPayload payload,
     BuiltInTriangleIntersectionAttributes attributes)
 {
+    // Phase D: the alpha test's mip from the GI ray's cone.
+    g_visibilityCone.width = payload.coneWidth;
+    g_visibilityCone.spread = payload.coneSpread;
     MATERIAL_ALPHA_TEST_ANY_HIT(instanceDataIndex, materialBufferIndex, attributes)
 }
 
@@ -987,6 +1010,25 @@ void GIClosestHit(
     GPUMaterial material = materialBuffer[instanceData.materialIndex];
     // The material's texture coordinate transform (MaterialUV): the normal map and every read of payload.uv.
     hitUV = MaterialUV(material, hitUV);
+    // Phase D: the hit's log2 UV footprint from the ray's cone and this triangle's UV density (MaterialUV's scale included).
+    float hitLogFootprint = RAY_CONE_LEVEL_ZERO;
+    {
+        RayCone cone;
+        cone.width = payload.coneWidth;
+        cone.spread = payload.coneSpread;
+
+        if(RayConeValid(cone))
+        {
+            const float3 position0 = asfloat(vertexBuffer.Load3(vertexIndex0 * instanceData.vertexStride));
+            const float3 position1 = asfloat(vertexBuffer.Load3(vertexIndex1 * instanceData.vertexStride));
+            const float3 position2 = asfloat(vertexBuffer.Load3(vertexIndex2 * instanceData.vertexStride));
+            const float3 edge1 = mul((float3x3)ObjectToWorld3x4(), position1 - position0);
+            const float3 edge2 = mul((float3x3)ObjectToWorld3x4(), position2 - position0);
+            hitLogFootprint = RayConeTriangleLogFootprint(RayConeWidthAt(cone, RayTCurrent()), edge1, edge2,
+                MaterialUVVector(material, uv1 - uv0), MaterialUVVector(material, uv2 - uv0), WorldRayDirection());
+        }
+    }
+    payload.coneWidth = hitLogFootprint;
     if(material.normalTextureIndex != 0xFFFFFFFFu && instanceData.tangentOffset != 0xFFFFFFFFu)
     {
         float4 objectTangent =
@@ -1002,7 +1044,7 @@ void GIClosestHit(
         float handedness = objectTangent.w * (instanceDeterminant < 0.0f ? -1.0f : 1.0f);
         Texture2D<float4> normalTexture =
             ResourceDescriptorHeap[NonUniformResourceIndex(material.normalTextureIndex)];
-        float2 normalXY = normalTexture.SampleLevel(materialSampler, hitUV, 0.0f).rg * 2.0f - 1.0f;
+        float2 normalXY = RayConeSample(normalTexture, materialSampler, hitUV, hitLogFootprint).rg * 2.0f - 1.0f;
         float normalZ = sqrt(saturate(1.0f - dot(normalXY, normalXY)));
         float3 sampledNormal = float3(normalXY, normalZ);
         float sampledLengthSquared = dot(sampledNormal, sampledNormal);

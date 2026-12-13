@@ -40,6 +40,7 @@
 #include "SceneRayMask.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "RayCone.hlsli"
 
 cbuffer PsrInPlaceConstants : register(b0)
 {
@@ -213,10 +214,13 @@ struct PathTracePayload
     uint packedTangent;
     // The mesh's vertex colour, white where the material does not use it.
     uint vertexColor;
+    // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit).
+    uint rayConeHit;
 };
 
-// PathTraceClosestHit with the committed RayQuery hit in place of the closest-hit intrinsics.
-PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
+// PathTraceClosestHit with the committed RayQuery hit in place of the closest-hit intrinsics. cone: the reflected ray's cone
+// (memory phase D, RayCone.hlsli), for the hit's texture level.
+PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query, RayCone cone)
 {
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
@@ -282,6 +286,28 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
         uv = MaterialUV(materials[instance.materialIndex], uv);
     }
 
+    // Memory phase D: the hit's texture level from the ray's cone, and its triangle's curvature (PathTraceClosestHitBody.hlsli).
+    float hitLogFootprint = RAY_CONE_LEVEL_ZERO;
+    float hitCurvature = 0.0f;
+
+    [branch]
+    if(instance.materialIndex < materialCount && RayConeValid(cone))
+    {
+        GPUMaterial coneMaterial = materials[instance.materialIndex];
+        float3x3 coneObjectToWorld = (float3x3)query.CommittedObjectToWorld3x4();
+        float3 coneEdge1 = mul(coneObjectToWorld, position1 - position0);
+        float3 coneEdge2 = mul(coneObjectToWorld, position2 - position0);
+        float2 coneUV0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
+        float2 coneUVEdge1 = MaterialUVVector(coneMaterial, PathTraceLoadUV(vertexBuffer, indices.y, instance) - coneUV0);
+        float2 coneUVEdge2 = MaterialUVVector(coneMaterial, PathTraceLoadUV(vertexBuffer, indices.z, instance) - coneUV0);
+        hitLogFootprint = RayConeTriangleLogFootprint(RayConeWidthAt(cone, query.CommittedRayT()), coneEdge1, coneEdge2,
+            coneUVEdge1, coneUVEdge2, query.WorldRayDirection());
+        hitCurvature = RayConeTriangleCurvature(float3(0.0f, 0.0f, 0.0f), coneEdge1, coneEdge2,
+            normalize(mul(PathTraceLoadNormal(vertexBuffer, indices.x, instance), normalTransform)),
+            normalize(mul(PathTraceLoadNormal(vertexBuffer, indices.y, instance), normalTransform)),
+            normalize(mul(PathTraceLoadNormal(vertexBuffer, indices.z, instance), normalTransform)));
+    }
+
     // Tangent-space normal mapping, identical to the RTGI/G-buffer convention.
     if(instance.materialIndex < materialCount && instance.tangentOffset != 0xFFFFFFFFu &&
         materials[instance.materialIndex].normalTextureIndex != 0xFFFFFFFFu)
@@ -298,7 +324,7 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
         float handedness = objectTangent.w * (instanceDeterminant < 0.0f ? -1.0f : 1.0f);
 
         Texture2D<float4> normalTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.normalTextureIndex)];
-        float2 normalXY = normalTexture.SampleLevel(materialSampler, uv, 0.0f).rg * 2.0f - 1.0f;
+        float2 normalXY = RayConeSample(normalTexture, materialSampler, uv, hitLogFootprint).rg * 2.0f - 1.0f;
         float3 sampledNormal = float3(normalXY, sqrt(saturate(1.0f - dot(normalXY, normalXY))));
 #if PSR_DIAGNOSTIC_HITS
         g_psrSampling.rawNormal = normalTexture.SampleLevel(materialSampler, uv, 0.0f).rg;
@@ -341,6 +367,7 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
     payload.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
     payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
     payload.vertexColor = VERTEX_COLOR_WHITE;
+    payload.rayConeHit = RayConePackHit(hitLogFootprint, hitCurvature);
 
     if(instance.materialIndex < materialCount && instance.vertexColorBufferIndex != VERTEX_COLOR_NONE &&
         (materials[instance.materialIndex].lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
@@ -351,7 +378,7 @@ PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query)
     return payload;
 }
 
-float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic)
+float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic, float logFootprint)
 {
     float metallic = saturate(material.metallic);
 
@@ -363,7 +390,7 @@ float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, flo
     if(material.metallicTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> metallicTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.metallicTextureIndex)];
-        return saturate(metallic * metallicTexture.SampleLevel(materialSampler, uv, 0.0f).r);
+        return saturate(metallic * RayConeSample(metallicTexture, materialSampler, uv, logFootprint).r);
     }
 
     return metallic;
@@ -400,11 +427,13 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     }
 
     GPUMaterial material = materials[payload.materialIndex];
+    // Memory phase D: every texture read below at the hit's ray cone level.
+    const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
     surface.packedSmoothNormal = payload.packedSmoothNormal;
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
     [branch]
@@ -421,7 +450,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(MaterialHasSubsurface(material))
     {
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
-            payload.uv, 0.0f), 0.0f);
+            payload.uv, hitLogFootprint), 0.0f);
     }
 
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
@@ -430,7 +459,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(useARM)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
-        armRoughnessMetallic = armTexture.SampleLevel(materialSampler, payload.uv, 0.0f).gb;
+        armRoughnessMetallic = RayConeSample(armTexture, materialSampler, payload.uv, hitLogFootprint).gb;
     }
 
     float roughness = material.roughness;
@@ -442,13 +471,14 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
-        roughness = saturate(roughness * roughnessTexture.SampleLevel(materialSampler, payload.uv, 0.0f).r);
+        roughness = saturate(roughness * RayConeSample(roughnessTexture, materialSampler, payload.uv, hitLogFootprint).r);
     }
 
     material.roughness = roughness;
-    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y,
+        hitLogFootprint);
     MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
-        MATERIAL_LAYER_MAP_LEVEL_ZERO);
+        hitLogFootprint);
 
 #if PSR_DIAGNOSTIC_HITS
     g_psrSampling.rawRoughness = useARM ? armRoughnessMetallic.x : 1.0f;
@@ -621,6 +651,12 @@ PixelOutput PSMain(VertexOutput input)
     ray.Direction = mirrorSample.direction;
     ray.TMin = 0.0f;
     ray.TMax = PSR_REFLECTED_RAY_MAXIMUM_DISTANCE;
+    // Memory phase D: the reflected ray's cone, the camera pixel's at the mirror (scaled by the geometry pass's mip bias, as
+    // the raster's reads are); a planar delta mirror adds no spread. The replacement is seen directly, so its reads get the
+    // raster's level of detail.
+    RayCone reflectedCone = RayConeRasterPrimary(inverseCameraRelativeViewProjection, resolution, mirrorPoint,
+        textureMipBias);
+    g_visibilityCone = reflectedCone;
     RayQuery<RAY_FLAG_NONE> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
@@ -633,7 +669,7 @@ PixelOutput PSMain(VertexOutput input)
         return (PixelOutput)0;
     }
 
-    PathTracePayload payload = PsrClosestHit(query);
+    PathTracePayload payload = PsrClosestHit(query, reflectedCone);
     PathTraceSurface replacement;
     uint replacementInstance = query.CommittedInstanceID();
     uint replacementPrimitive = COMMITTED_TRIANGLE_INDEX(query);
@@ -667,6 +703,9 @@ PixelOutput PSMain(VertexOutput input)
         chainInstance = replacementInstance;
         ray.Origin = PathTraceOffsetRayOrigin(chainHit, replacement.geometricNormal);
         ray.Direction = chainSample.direction;
+        // B's delta reflection keeps the cone, widened by B's curvature.
+        reflectedCone = RayConeScatter(reflectedCone, payload.hitDistance, RayConeHitCurvature(payload.rayConeHit), 0.0f);
+        g_visibilityCone = reflectedCone;
         RayQuery<RAY_FLAG_NONE> terminalQuery;
         terminalQuery.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
@@ -678,7 +717,7 @@ PixelOutput PSMain(VertexOutput input)
             return (PixelOutput)0;
         }
 
-        payload = PsrClosestHit(terminalQuery);
+        payload = PsrClosestHit(terminalQuery, reflectedCone);
         replacementInstance = terminalQuery.CommittedInstanceID();
         replacementPrimitive = COMMITTED_TRIANGLE_INDEX(terminalQuery);
         replacementBarycentrics = terminalQuery.CommittedTriangleBarycentrics();
@@ -800,7 +839,7 @@ PixelOutput PSMain(VertexOutput input)
     if(layerMapUVOutputIndex != 0xFFFFFFFFu && MaterialHasLayerMaps(replacement.material.lobeFlags))
     {
         RWTexture2D<unorm float4> layerMapUV = ResourceDescriptorHeap[layerMapUVOutputIndex];
-        layerMapUV[pixel] = MaterialEncodeLayerMapUV(payload.uv, MATERIAL_LAYER_MAP_LEVEL_ZERO);
+        layerMapUV[pixel] = MaterialEncodeLayerMapUV(payload.uv, RayConeHitLogFootprint(payload.rayConeHit));
     }
 
     if(vertexColorOutputIndex != 0xFFFFFFFFu && (replacement.material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)

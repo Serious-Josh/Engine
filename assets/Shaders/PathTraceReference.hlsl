@@ -41,6 +41,7 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialVertexColor.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "RayCone.hlsli"
 #include "SceneRayMask.hlsli"
 // Close-range displacement (§5.11): the reference path tracer marches the residual relief at hits on displaced ray tracing
 // meshes (PathTraceClosestHitBody.hlsli); its other libraries do not.
@@ -92,6 +93,8 @@ struct PATH_TRACE_RAY_PAYLOAD PathTracePayload
     uint packedTangent PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
     // The mesh's vertex colour (VertexColorPack), white where the material does not use it.
     uint vertexColor PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
+    // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit); level 0 without a cone.
+    uint rayConeHit PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
 };
 
 struct PATH_TRACE_RAY_PAYLOAD PathTraceVisibilityPayload
@@ -198,7 +201,10 @@ cbuffer PathTraceConstants : register(b0)
 
     // Vertex colours: the raster primary's vertex colour target, or 0xFFFFFFFF.
     uint vertexColorPrimaryIndex;
-    uint3 vertexColorPrimaryPadding;
+    // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (the raster's textureMipBias), which
+    // scales raster-primary ray cones (PathTraceRasterPrimaryCone).
+    float rayConeMipBias;
+    uint2 vertexColorPrimaryPadding;
 };
 
 // The raster primary's material AO from the G-buffer (PathTracePrimarySurface.hlsli); 1 without a motion target.
@@ -719,7 +725,8 @@ bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout
         }
 
         if(MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, query.CandidateInstanceID(),
-            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), true))
+            CANDIDATE_TRIANGLE_INDEX(query), query.CandidateTriangleBarycentrics(), true, query.CandidateTriangleRayT(),
+            (float3x3)query.CandidateObjectToWorld3x4()))
         {
             query.CommitNonOpaqueTriangleHit();
         }
@@ -759,7 +766,7 @@ bool PathTraceSurfaceVisible(float3 position, PathTraceSurface surface, float3 d
     return PathTraceVisibleFrom(PathTraceSurfaceRayOrigin(position, surface, direction), direction, distance, rayCount);
 }
 
-float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic)
+float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, float sampledARMMetallic, float logFootprint)
 {
     float metallic = saturate(material.metallic);
 
@@ -771,7 +778,7 @@ float PathTraceResolveMetallic(GPUMaterial material, float2 uv, bool useARM, flo
     if(material.metallicTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> metallicTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.metallicTextureIndex)];
-        return saturate(metallic * metallicTexture.SampleLevel(materialSampler, uv, 0.0f).r);
+        return saturate(metallic * RayConeSample(metallicTexture, materialSampler, uv, logFootprint).r);
     }
 
     return metallic;
@@ -805,6 +812,52 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 // where ReSTIR PT's kernel raises it behind a non-delta bounce; Reference and SHARC training never set it.
 static float g_pathTraceRoughnessFloor = 0.0f;
 
+#if RAY_CONE_HISTOGRAM
+// Memory phase D diagnostics (ENGINE_RAY_CONE_HISTOGRAM=1): which base colour mip each hit reads, for phase E's residency. Bins of
+// 64-bit counts (low, high word) in the statistics row from texel PATH_TRACE_RAY_CONE_HISTOGRAM_FIRST: levels 0-15 (the finer
+// of the two trilinear levels, clamped to the texture's chain), then hits without a cone, then textures with a single level
+// (placeholders: no chain to choose from). One atomic per wave and bin.
+static const uint PATH_TRACE_RAY_CONE_HISTOGRAM_FIRST = 8u;
+static const uint PATH_TRACE_RAY_CONE_HISTOGRAM_NO_CONE = 16u;
+static const uint PATH_TRACE_RAY_CONE_HISTOGRAM_SINGLE_LEVEL = 17u;
+
+void PathTraceCountRayConeLevel(Texture2D<float4> texture, float logFootprint)
+{
+    uint width;
+    uint height;
+    uint levels;
+    texture.GetDimensions(0u, width, height, levels);
+    uint bin = PATH_TRACE_RAY_CONE_HISTOGRAM_NO_CONE;
+
+    if(levels <= 1u)
+    {
+        bin = PATH_TRACE_RAY_CONE_HISTOGRAM_SINGLE_LEVEL;
+    }
+    else if(!RayConeLevelZero(logFootprint))
+    {
+        bin = min(uint(RayConeTextureLevel(width, height, logFootprint)), levels - 1u);
+        bin = min(bin, PATH_TRACE_RAY_CONE_HISTOGRAM_NO_CONE - 1u);
+    }
+
+    for(uint candidate = 0u; candidate <= PATH_TRACE_RAY_CONE_HISTOGRAM_SINGLE_LEVEL; ++candidate)
+    {
+        const uint count = WaveActiveCountBits(bin == candidate);
+
+        if(WaveIsFirstLane() && count != 0u)
+        {
+            const uint low = PATH_TRACE_RAY_CONE_HISTOGRAM_FIRST + candidate * 2u;
+            uint previous;
+            InterlockedAdd(statisticsTexture[uint2(low, 0u)], count, previous);
+
+            if(previous + count < previous)
+            {
+                InterlockedAdd(statisticsTexture[uint2(low + 1u, 0u)], 1u);
+            }
+        }
+    }
+}
+#endif
+
 bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out PathTraceSurface surface)
 {
     surface = (PathTraceSurface)0;
@@ -833,11 +886,16 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     }
 
     GPUMaterial material = materials[payload.materialIndex];
+    // Memory phase D: every texture read below at the hit's ray cone level (level 0 without a cone).
+    const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
     surface.packedSmoothNormal = payload.packedSmoothNormal;
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseTexel = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
+#if RAY_CONE_HISTOGRAM
+    PathTraceCountRayConeLevel(baseColorTexture, hitLogFootprint);
+#endif
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
     [branch]
@@ -851,7 +909,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(MaterialHasSubsurface(material))
     {
         surface.baseColor = max(MaterialResolveSubsurfaceAtHit(material, surface.baseColor, baseTexel, materialSampler,
-            payload.uv, 0.0f), 0.0f);
+            payload.uv, hitLogFootprint), 0.0f);
     }
 
     bool useARM = material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u;
@@ -861,7 +919,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     if(useARM)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
-        float3 arm = armTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+        float3 arm = RayConeSample(armTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
         armOcclusion = arm.r;
         armRoughnessMetallic = arm.gb;
     }
@@ -875,17 +933,19 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
-        roughness = saturate(roughness * roughnessTexture.SampleLevel(materialSampler, payload.uv, 0.0f).r);
+        roughness = saturate(roughness * RayConeSample(roughnessTexture, materialSampler, payload.uv, hitLogFootprint).r);
     }
 
     material.roughness = roughness;
-    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y);
+    material.metallic = PathTraceResolveMetallic(material, payload.uv, useARM, armRoughnessMetallic.y,
+        hitLogFootprint);
     MaterialResolveLayerMaps(material, materials, payload.materialIndex, surface.baseColor, materialSampler, payload.uv,
-        MATERIAL_LAYER_MAP_LEVEL_ZERO);
+        hitLogFootprint);
 
     if((material.lobeFlags & GPU_MATERIAL_PATH_TRACED_AO) != 0u)
     {
-        float occlusion = OpenPBRMaterialOcclusion(material, materialSampler, payload.uv, useARM, armOcclusion);
+        float occlusion = OpenPBRMaterialOcclusion(material, materialSampler, payload.uv, useARM, armOcclusion,
+            hitLogFootprint);
 
         [branch]
         if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
@@ -930,7 +990,8 @@ float3 PathTraceHitEmission(PathTracePayload payload)
         return float3(0.0f, 0.0f, 0.0f);
     }
 
-    return max(MaterialEmission(materials[payload.materialIndex], materialSampler, payload.uv, 0.0f), 0.0f) *
+    return max(MaterialEmission(materials[payload.materialIndex], materialSampler, payload.uv,
+        RayConeHitLogFootprint(payload.rayConeHit)), 0.0f) *
         sceneEmissionScale;
 }
 
@@ -1022,6 +1083,31 @@ float PathTraceCameraPixelAngle(float3 direction)
     const float3 next = normalize(nextFar.xyz / nextFar.w - origin);
     const float cosAxis = saturate(dot(normalize(direction), axis));
     return length(next - axis) * cosAxis * cosAxis;
+}
+
+// Memory phase D (RayCone.hlsli): the cone at a raster primary surface point (world metres): the camera pixel's angle toward
+// it (scaled by the frame's texture mip bias), and its width at the point.
+RayCone PathTraceRasterPrimaryCone(float3 position)
+{
+    const float3 offset = position - cameraPosition;
+    const float distance = length(offset);
+
+    if(!(distance > 0.0f) || !isfinite(distance))
+    {
+        return RayConeNone();
+    }
+
+    // The DLSS/RR mip bias narrows the cone as it sharpens the raster's reads (exp2 of a negative bias at upscaling).
+    return RayConeFromCamera(distance, PathTraceCameraPixelAngle(offset / distance) * exp2(rayConeMipBias));
+}
+
+// The GGX alpha a scattering vertex adds to its continuation's cone (RayConeScatter), from the lobe it sampled: 1 for the
+// diffuse (cosine) lobe, the surface's smallest glossy alpha for a GGX lobe, 0 for a delta lobe. Quantized to 1/31 so the
+// bounce split's hand-off can carry it (5 bits) and both kernels see the same value.
+float PathTraceConeAlpha(PathTraceSurface surface, bool cosineLobe, bool deltaLobe)
+{
+    const float alpha = deltaLobe ? 0.0f : cosineLobe ? 1.0f : PathTraceGlossyMinimumAlpha(surface);
+    return round(saturate(isfinite(alpha) ? alpha : 1.0f) * 31.0f) * (1.0f / 31.0f);
 }
 
 // S5: origin is the vertex the ray left (world metres): the clouds' shadow on a BSDF-sampled sun. cameraRay: the camera's own ray,
@@ -2691,19 +2777,19 @@ static const uint PATH_TRACE_GLASS_STOP = 2u;     // The interface limit was rea
 static const uint PATH_TRACE_GLASS_EVENT_LIMIT = 12u;
 
 // P-03 phase 4b: path-traced glass's specular_roughness times its ARM or roughness texture at uv (as the G-buffer resolves it).
-float PathTraceGlassRoughness(GPUMaterial material, float2 uv)
+float PathTraceGlassRoughness(GPUMaterial material, float2 uv, float logFootprint)
 {
     float roughness = material.roughness;
 
     if(material.armTextureIndex != 0xFFFFFFFFu && material.preferARM != 0u)
     {
         Texture2D<float4> armTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.armTextureIndex)];
-        roughness *= armTexture.SampleLevel(materialSampler, uv, 0.0f).g;
+        roughness *= RayConeSample(armTexture, materialSampler, uv, logFootprint).g;
     }
     else if(material.roughnessTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> roughnessTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.roughnessTextureIndex)];
-        roughness *= roughnessTexture.SampleLevel(materialSampler, uv, 0.0f).r;
+        roughness *= RayConeSample(roughnessTexture, materialSampler, uv, logFootprint).r;
     }
 
     return saturate(roughness);
@@ -2797,7 +2883,7 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
         normal = dot(normal, faceNormal) < 0.0f ? -normal : normal;
         // P-03 phase 4: rough glass's interface normal is a GGX visible normal (two more random numbers); smooth glass keeps
         // the shading normal.
-        const float roughness = PathTraceGlassRoughness(material, payload.uv);
+        const float roughness = PathTraceGlassRoughness(material, payload.uv, RayConeHitLogFootprint(payload.rayConeHit));
         const bool rough = roughness >= PATH_TRACE_GLASS_SMOOTH_ROUGHNESS;
         const float alpha = roughness * roughness;
         const float3 macroNormal = normal;
@@ -2830,7 +2916,8 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
 
             direction = dot(direction, faceNormal) > 0.0f ? direction : reflect(ray.Direction, faceNormal);
             originNormal = faceNormal;
-            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv);
+            throughput *= MaterialSpecularTintAtHit(materials, payload.materialIndex, materialSampler, payload.uv,
+                RayConeHitLogFootprint(payload.rayConeHit));
         }
         else
         {
@@ -2899,6 +2986,13 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
     uint glassEvents = 0u;
 #endif
 #define PATH_TRACE_EXTRACTION_VERTEX 0u
+    // Memory phase D (RayCone.hlsli): raster-primary paths (SHARC training, the compute kernels) carry a ray cone: the cone of
+    // the ray being traced, the cone at the current vertex and its triangle's curvature. The camera primaries (the Reference)
+    // keep none, so their hits read level 0 (and DXR closest-hit shaders never see these statics anyway).
+    const bool conePath = primary == PATH_TRACE_PRIMARY_RASTER || primary == PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT;
+    RayCone traceCone = RayConeNone();
+    RayCone vertexCone = RayConeNone();
+    float vertexCurvature = 0.0f;
 
     // vertex counts surface interactions. The ray traced after the last allowed vertex is still
     // traced so distant lights reached by BSDF sampling pair with that vertex's light samples.
@@ -2921,6 +3015,11 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
             payload.uv = float2(0.0f, 0.0f);
             payload.materialIndex = 0u;
+            payload.rayConeHit = RAY_CONE_HIT_LEVEL_ZERO;
+            g_pathTraceHitCone = traceCone;
+#if !defined(PATH_TRACE_SHARC_NV_TRAINING)
+            g_visibilityCone = traceCone;
+#endif
 #ifdef PATH_TRACE_SER
             // SER S5A: the same single call site, as a HitObject. The empty vertex-0 ray keeps mask 0 and is never
             // reordered (it misses without traversal, exactly as before); continuation rays reorder.
@@ -2950,6 +3049,8 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
 
                 position = rasterFirstVertex.position;
                 surface = rasterFirstVertex.surface;
+                vertexCone = PathTraceRasterPrimaryCone(position);
+                vertexCurvature = 0.0f;
             }
             else
             {
@@ -3065,6 +3166,8 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                     if(glassEvent == PATH_TRACE_GLASS_CONTINUE)
                     {
                         previousDelta = previousDelta || glassReflected;
+                        // The interface's continuation keeps the cone, from its width there.
+                        traceCone.width = RayConeWidthAt(traceCone, payload.hitDistance);
 
                         if(extract)
                         {
@@ -3083,6 +3186,9 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
 
                 {
                     position = ray.Origin + ray.Direction * payload.hitDistance;
+                    vertexCone.width = RayConeWidthAt(traceCone, payload.hitDistance);
+                    vertexCone.spread = traceCone.spread;
+                    vertexCurvature = RayConeHitCurvature(payload.rayConeHit);
 
                     if(!PathTraceBuildSurface(payload, ray.Direction, surface))
                     {
@@ -3194,6 +3300,12 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
         }
 
         bool hasNonDeltaLobe = !surface.deltaSpecular || surface.deltaProbability < 1.0f;
+        // Memory phase D: this vertex's shadow rays and light samples read textures with its cone. Not in SHARC training:
+        // its rays run every alpha test (no OMM 2-state there), and the candidates' footprint (three position loads each)
+        // measured +0.15-0.26 ms on the foliage scenes; training's alpha tests and light samples stay at level 0.
+#if !defined(PATH_TRACE_SHARC_NV_TRAINING)
+        g_visibilityCone = vertexCone;
+#endif
         // Read by the next vertex's emissive hit (the split pass's vertex 0 is RTXDI's, which samples mesh lights too).
         previousLightSampled = hasNonDeltaLobe && PATH_TRACE_SHARC_NV_SHADES(vertex);
 
@@ -3347,6 +3459,12 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
         ray.Direction = bsdfSample.direction;
         ray.TMin = 0.0f;
         ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+
+        if(conePath)
+        {
+            traceCone = RayConeScatter(vertexCone, 0.0f, vertexCurvature, PathTraceConeAlpha(surface,
+                !specularStrategy && !bsdfSample.delta, bsdfSample.delta));
+        }
     }
 
 #undef PATH_TRACE_EXTRACTION_VERTEX
@@ -4335,7 +4453,9 @@ PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, f
         }
 
         // A masked material's cut-out points emit nothing (BSDF rays pass through them).
-        if(!MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, instanceIndex, primitive, barycentrics.yz, false))
+        // (At level 0: the emitter's instance transform is not at hand here.)
+        if(!MaterialAlphaTestCandidate(instanceDataIndex, materialBufferIndex, instanceIndex, primitive, barycentrics.yz, false,
+            -1.0f, (float3x3)0))
         {
             return result;
         }
@@ -4347,7 +4467,20 @@ PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, f
             PathTraceLoadUV(vertexBuffer, indices.y, instance) * barycentrics.y +
             PathTraceLoadUV(vertexBuffer, indices.z, instance) * barycentrics.z;
         textureUV = MaterialUV(material, textureUV);
-        emission = max(MaterialEmission(material, materialSampler, textureUV, 0.0f), 0.0f) * sceneEmissionScale;
+        // Memory phase D: the emission at the light sample's cone footprint (the shading vertex's cone, g_visibilityCone,
+        // over the distance to the point; level 0 without one).
+        float emissionFootprint = RAY_CONE_LEVEL_ZERO;
+
+        [branch]
+        if(RayConeValid(g_visibilityCone))
+        {
+            const float2 uv0 = PathTraceLoadUV(vertexBuffer, indices.x, instance);
+            emissionFootprint = RayConeTriangleLogFootprint(RayConeWidthAt(g_visibilityCone, distance), edge1, edge2,
+                MaterialUVVector(material, PathTraceLoadUV(vertexBuffer, indices.y, instance) - uv0),
+                MaterialUVVector(material, PathTraceLoadUV(vertexBuffer, indices.z, instance) - uv0), direction);
+        }
+
+        emission = max(MaterialEmission(material, materialSampler, textureUV, emissionFootprint), 0.0f) * sceneEmissionScale;
     }
 
     // The point's area density: the triangle's share of the CDF over its own area (doubleArea / 2).

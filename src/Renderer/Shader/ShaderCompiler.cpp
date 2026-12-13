@@ -40,6 +40,24 @@ namespace
         return std::getenv(name);
     }
 
+    // Memory phase D (decision MS5): every material read at a ray hit takes its texture level from the ray's cone
+    // (RayCone.hlsli). ENGINE_RAY_CONE_LOD=0 compiles every shader with RAY_CONE_LOD_OFF, which reads level 0 everywhere, for
+    // A/B comparisons. Cooked games always use the cones.
+    bool UsesRayConeLodOff()
+    {
+        const char* value = DevelopmentSwitch("ENGINE_RAY_CONE_LOD");
+        return value != nullptr && std::string(value) == "0";
+    }
+
+    // Phase D diagnostics: ENGINE_RAY_CONE_HISTOGRAM=1 compiles RAY_CONE_HISTOGRAM, which counts the base colour mip every path
+    // tracing hit reads (PathTraceCountRayConeLevel); PathTraceReferencePass logs the counts. Off by default (one wave
+    // reduction per bin and hit).
+    bool UsesRayConeHistogram()
+    {
+        const char* value = DevelopmentSwitch("ENGINE_RAY_CONE_HISTOGRAM");
+        return value != nullptr && std::string(value) == "1";
+    }
+
     // M6 (masked materials, decision 7): the ReSTIRPT/ tree (the bounce, GI and SHARC rays; the primary is raster and x1's
     // direct light comes from the ReSTIR DI pass) compiles with PATH_TRACE_OMM_GI_TWO_STATE: every ray it traces forces
     // opacity micromaps to two states (NVAPI ray flag), so unknown micro-triangles skip the alpha test. On by default
@@ -627,6 +645,18 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RAY_CLUSTERS=1");
     }
 
+    if(UsesRayConeLodOff())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CONE_LOD_OFF=1");
+    }
+
+    if(UsesRayConeHistogram())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CONE_HISTOGRAM=1");
+    }
+
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))
     {
         arguments.push_back(L"-D");
@@ -956,6 +986,18 @@ bool ShaderCompiler::CompileLibrary(
     {
         arguments.push_back(L"-D");
         arguments.push_back(L"RAY_CLUSTERS=1");
+    }
+
+    if(UsesRayConeLodOff())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CONE_LOD_OFF=1");
+    }
+
+    if(UsesRayConeHistogram())
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"RAY_CONE_HISTOGRAM=1");
     }
 
     if(const wchar_t* smallProps = SmallPropDistanceDefine(description.path))

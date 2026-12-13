@@ -289,7 +289,10 @@ struct PathTraceReferenceConstants
 
     // Vertex colours: the raster primary's vertex colour target (Renderer::RecordVertexColorPass), or 0xFFFFFFFF.
     std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
-    std::uint32_t vertexColorPrimaryPadding[3]{};
+    // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (CameraConstants::textureMipBias), which
+    // scales the ray cones of raster-primary paths (PathTraceRasterPrimaryCone) as it scales the raster's texture reads.
+    float rayConeMipBias = 0.0f;
+    std::uint32_t vertexColorPrimaryPadding[2]{};
 };
 
 static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 6 * 16);

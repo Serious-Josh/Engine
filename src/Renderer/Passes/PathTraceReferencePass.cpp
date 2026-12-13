@@ -17,6 +17,7 @@
 #include "Renderer/RayTracing/RayTracingSceneResources.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
@@ -183,8 +184,8 @@ namespace
                                               {RootParameterType::ConstantBuffer, 1}};
 
         // Hit distance, geometric normal, shading normal, UV, material index, OpenPBR's packed coat smooth normal and anisotropy
-        // tangent, and the vertex colour (PathTraceReference.hlsl PathTracePayload).
-        pipelineDescription.maxPayloadSize = 52;
+        // tangent, the vertex colour and the ray cone result (memory phase D) (PathTraceReference.hlsl PathTracePayload).
+        pipelineDescription.maxPayloadSize = 56;
         pipelineDescription.maxAttributeSize = 8;
         // Raygen traces every segment iteratively; closest hit and miss never trace.
         pipelineDescription.maxRecursionDepth = 1;
@@ -2151,6 +2152,146 @@ void PathTraceReferencePass::RecordOutputBarriers(ID3D12GraphicsCommandList* com
     }
 
     commandList->ResourceBarrier(barrierCount, barriers);
+
+    static const bool histogram = [] {
+        const char* value = std::getenv("ENGINE_RAY_CONE_HISTOGRAM");
+        return value != nullptr && std::string(value) == "1";
+    }();
+
+    if(histogram)
+    {
+        RecordRayConeHistogram(commandList);
+    }
+}
+
+void PathTraceReferencePass::RecordRayConeHistogram(ID3D12GraphicsCommandList* commandList)
+{
+    constexpr std::uint64_t RayConeHistogramPeriod = 240;
+    constexpr UINT RowPitch = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+    const std::uint64_t phase = m_rayConeHistogramFrame++ % RayConeHistogramPeriod;
+
+    if(!m_rayConeHistogramReadback)
+    {
+        Microsoft::WRL::ComPtr<ID3D12Device> device;
+
+        if(FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))))
+        {
+            return;
+        }
+
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        buffer.Width = RowPitch;
+        buffer.Height = 1;
+        buffer.DepthOrArraySize = 1;
+        buffer.MipLevels = 1;
+        buffer.SampleDesc.Count = 1;
+        buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        if(FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&m_rayConeHistogramReadback))))
+        {
+            return;
+        }
+
+        m_rayConeHistogramReadback->SetName(L"Ray Cone Histogram Readback");
+    }
+
+    if(phase == 0)
+    {
+        m_statisticsTexture.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION destination{};
+        destination.pResource = m_rayConeHistogramReadback.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_UINT;
+        destination.PlacedFootprint.Footprint.Width = StatisticsWidth;
+        destination.PlacedFootprint.Footprint.Height = 1;
+        destination.PlacedFootprint.Footprint.Depth = 1;
+        destination.PlacedFootprint.Footprint.RowPitch = RowPitch;
+        D3D12_TEXTURE_COPY_LOCATION source{};
+        source.pResource = m_statisticsTexture.GetResource();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        m_statisticsTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_rayConeHistogramCopied = true;
+        return;
+    }
+
+    if(phase != RayConeHistogramPeriod / 2 || !m_rayConeHistogramCopied)
+    {
+        return;
+    }
+
+    const D3D12_RANGE read{0, StatisticsWidth * sizeof(std::uint32_t)};
+    void* mapped = nullptr;
+
+    if(FAILED(m_rayConeHistogramReadback->Map(0, &read, &mapped)))
+    {
+        return;
+    }
+
+    const auto* texels = static_cast<const std::uint32_t*>(mapped);
+    std::vector<std::uint64_t> counts(RayConeHistogramBins);
+
+    for(unsigned int bin = 0; bin < RayConeHistogramBins; ++bin)
+    {
+        const unsigned int low = RayConeHistogramFirstTexel + bin * 2;
+        counts[bin] = static_cast<std::uint64_t>(texels[low]) | (static_cast<std::uint64_t>(texels[low + 1]) << 32);
+    }
+
+    const D3D12_RANGE none{0, 0};
+    m_rayConeHistogramReadback->Unmap(0, &none);
+
+    if(m_rayConeHistogramLast.size() != counts.size())
+    {
+        m_rayConeHistogramLast.assign(counts.size(), 0);
+    }
+
+    std::uint64_t total = 0;
+    std::vector<std::uint64_t> growth(counts.size());
+
+    for(size_t bin = 0; bin < counts.size(); ++bin)
+    {
+        growth[bin] = counts[bin] - m_rayConeHistogramLast[bin];
+        total += growth[bin];
+    }
+
+    m_rayConeHistogramLast = counts;
+
+    if(total == 0)
+    {
+        return;
+    }
+
+    std::string line = "Ray cone histogram (base colour level at hits, % of " + std::to_string(total) + "):";
+
+    for(size_t bin = 0; bin < growth.size(); ++bin)
+    {
+        if(growth[bin] == 0)
+        {
+            continue;
+        }
+
+        // Bins: levels 0-15, then no cone, then textures with a single level.
+        char label[16];
+        if(bin < 16)
+        {
+            std::snprintf(label, sizeof(label), "L%zu", bin);
+        }
+        else
+        {
+            std::snprintf(label, sizeof(label), "%s", bin == 16 ? "none" : "single");
+        }
+
+        char entry[48];
+        std::snprintf(entry, sizeof(entry), " %s=%.2f", label,
+            100.0 * static_cast<double>(growth[bin]) / static_cast<double>(total));
+        line += entry;
+    }
+
+    Log::Info(line);
 }
 
 bool PathTraceReferencePass::EnsureReSTIRDISplitPipelines(
@@ -2886,6 +3027,8 @@ void PathTraceReferencePass::ReleaseResources()
     m_accumulationTexture.Shutdown();
     m_outputTexture.Shutdown();
     m_statisticsTexture.Shutdown();
+    m_rayConeHistogramReadback.Reset();
+    m_rayConeHistogramCopied = false;
     for(size_t index = 0; index < PrimaryCount; ++index)
     {
         m_pipelines[index].Shutdown();

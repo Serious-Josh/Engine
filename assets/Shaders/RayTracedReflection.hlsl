@@ -27,6 +27,7 @@ struct TrackingPayload
 
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
+#include "RayCone.hlsli"
 #include "SceneRayMask.hlsli"
 
 struct ReflectionConstants
@@ -818,6 +819,10 @@ float HardDirectionalVisibility(float3 worldPosition, float3 worldNormal)
 // texture-independent: each texture supplies its own resolution and mip range.
 float ReflectionTextureLOD(Texture2D<float4> texture, float footprint, float density)
 {
+#ifdef RAY_CONE_LOD_OFF
+    // Phase D: ENGINE_RAY_CONE_LOD=0 reads every hit texture at level 0.
+    return 0.0f;
+#endif
     if(!isfinite(footprint) || footprint <= 0.0f ||
        !isfinite(density) || density <= 0.0f)
         return 0.0f;
@@ -831,6 +836,18 @@ float ReflectionTextureLOD(Texture2D<float4> texture, float footprint, float den
     if(!isfinite(texelFootprint) || texelFootprint <= 0.0f)
         return 0.0f;
     return clamp(log2(texelFootprint), 0.0f, float(mipCount - 1u));
+}
+
+// Phase D: the same cone as a texture-independent footprint (RayCone.hlsli: log2 of the cone width in UV units), for the shared
+// material helpers that pick each texture's own level; RAY_CONE_LEVEL_ZERO where the cone or density is unknown.
+float ReflectionLogFootprint(float footprint, float density)
+{
+#ifdef RAY_CONE_LOD_OFF
+    return RAY_CONE_LEVEL_ZERO;
+#endif
+    if(!isfinite(footprint) || footprint <= 0.0f || !isfinite(density) || density <= 0.0f)
+        return RAY_CONE_LEVEL_ZERO;
+    return log2(footprint * density);
 }
 
 float SecondarySurfaceRoughness(GPUMaterial material, ReflectionPayload surface)
@@ -910,7 +927,8 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
     if(MaterialHasSubsurface(material))
     {
         baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,
-            MaterialSubsurfaceTextureValue(material, materialSampler, hitUV, textureLOD)));
+            MaterialSubsurfaceTextureValue(material, materialSampler, hitUV,
+                ReflectionLogFootprint(surface.coneWidth, surface.textureDensity))));
     }
 
     float3 directionToLight =
@@ -1135,7 +1153,8 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
 
     if(reflectionConstants.emissionScale > 0.0f)
     {
-        const float3 emission = MaterialEmission(material, materialSampler, hitUV, textureLOD) *
+        const float3 emission = MaterialEmission(material, materialSampler, hitUV,
+            ReflectionLogFootprint(surface.coneWidth, surface.textureDensity)) *
             reflectionConstants.emissionScale;
         directional += all(isfinite(emission)) ? max(emission, 0.0f) : 0.0f;
     }
@@ -1325,7 +1344,8 @@ float3 EvaluateSecondaryMirrorFresnel(GPUMaterial material, ReflectionPayload su
     if(MaterialHasSubsurface(material))
     {
         baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,
-            MaterialSubsurfaceTextureValue(material, materialSampler, surface.uv, textureLOD)));
+            MaterialSubsurfaceTextureValue(material, materialSampler, surface.uv,
+                ReflectionLogFootprint(surface.coneWidth, surface.textureDensity))));
     }
     float3 F0 = LegacyMaterialF0(material, baseColor, saturate(material.metallic));
     return FresnelSchlick(cosine, F0);
@@ -2027,6 +2047,12 @@ void AnyHit(
     inout ReflectionPayload payload,
     BuiltInTriangleIntersectionAttributes attributes)
 {
+    // Phase D: the alpha test's mip from the reflection ray's cone (its width at the origin and spread, as ClosestHit grows it).
+    if(isfinite(payload.coneWidth) && isfinite(payload.coneSpread) && payload.coneWidth > 0.0f)
+    {
+        g_visibilityCone.width = payload.coneWidth;
+        g_visibilityCone.spread = payload.coneSpread;
+    }
     MATERIAL_ALPHA_TEST_ANY_HIT(reflectionConstants.instanceDataIndex, reflectionConstants.materialBufferIndex, attributes)
 }
 
