@@ -149,9 +149,35 @@ class DisplacementPass
     DisplacementPass& operator=(const DisplacementPass&) = delete;
     ~DisplacementPass();
 
+    // H1 (load hitches): the pass's pipelines, created on a pipeline worker before the pass's first use (PreparePipelines) and
+    // adopted by Initialize, so the first displaced draw no longer compiles them on the render thread.
+    struct PreparedPipelines
+    {
+        static constexpr std::size_t ComputeCount = 12;
+        std::array<ComputePipeline, ComputeCount> compute;
+        std::array<Pipeline, VariantCount> patch;
+        std::array<Pipeline, VariantCount> flat;
+        const char* meshFile = nullptr;
+        const char* pixelFile = nullptr;
+        bool created = false;
+
+        PreparedPipelines() = default;
+        PreparedPipelines(const PreparedPipelines&) = delete;
+        PreparedPipelines& operator=(const PreparedPipelines&) = delete;
+        ~PreparedPipelines();
+        void Shutdown();
+    };
+
+    // Free-threaded device methods and the given (private) shader library only; touches no pass or renderer state. False, with
+    // nothing created, when mesh shaders are unavailable or a pipeline fails (Initialize then reports it as before).
+    static bool PreparePipelines(ID3D12Device* device, ShaderLibrary& shaders, const PipelineDescription& opaque,
+        const PipelineDescription& twoSided, PreparedPipelines& prepared);
+
     // opaque / twoSided: the G-buffer pipeline description (targets, depth, culling) without shaders or root parameters.
+    // prepared: pipelines from PreparePipelines with the same descriptions, adopted (moved out) when complete; otherwise the
+    // pipelines are created here.
     bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, ShaderLibrary& shaders, DescriptorHeap& heap,
-        const PipelineDescription& opaque, const PipelineDescription& twoSided);
+        const PipelineDescription& opaque, const PipelineDescription& twoSided, PreparedPipelines* prepared = nullptr);
     void Shutdown();
     bool IsInitialized() const noexcept { return m_initialized; }
 

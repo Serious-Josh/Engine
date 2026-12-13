@@ -133,6 +133,18 @@ namespace
 
     std::shared_ptr<const std::vector<std::string>> CollectMaterialReferences(const FileSceneRuntime& runtime)
     {
+        // H1: from the registry when it is current (a whole live-document extraction and validation per publication was a
+        // large share of each publication on big scenes); the same sorted unique set.
+        std::set<std::string> fromRegistry;
+
+        const bool registry = runtime.CollectAuthoredMaterialReferences(fromRegistry);
+#ifdef NDEBUG
+        if (registry)
+        {
+            return std::make_shared<const std::vector<std::string>>(fromRegistry.begin(), fromRegistry.end());
+        }
+#endif
+
         std::set<std::string_view> unique;
         // ECS phase 8 (8i-1): a candidate build, from the live document (registry).
         const auto liveDocument = runtime.GetLiveDocument();
@@ -146,6 +158,20 @@ namespace
                 unique.insert(reference);
             }
         }
+
+#ifndef NDEBUG
+        // Debug: the registry's set is the live document's.
+        if (registry && !std::ranges::equal(fromRegistry, unique))
+        {
+            Log::Error("H1: registry material references (" + std::to_string(fromRegistry.size()) +
+                ") differ from the live document's (" + std::to_string(unique.size()) + ").");
+        }
+
+        if (registry)
+        {
+            return std::make_shared<const std::vector<std::string>>(fromRegistry.begin(), fromRegistry.end());
+        }
+#endif
 
         return std::make_shared<const std::vector<std::string>>(unique.begin(), unique.end());
     }

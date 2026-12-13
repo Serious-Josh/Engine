@@ -1714,6 +1714,16 @@ bool EditorMistPass::EnsureHazeLampList(std::size_t bytes, std::uint64_t lastSub
     return true;
 }
 
+bool EditorMistPass::PrepareFirstUsePipelines()
+{
+    // EnsureRenderVolumePipelines(false) only: its counting variant also creates counters in the descriptor heap.
+    const bool renderVolume = EnsureRenderVolumePipelines(false);
+    const bool transparentAtmosphere = EnsureTransparentAtmospherePipelines();
+    const bool hybridLights = EnsureHybridLightPipelines();
+    const bool hazeLamps = EnsureHazeLampPipeline();
+    return renderVolume && transparentAtmosphere && hybridLights && hazeLamps;
+}
+
 bool EditorMistPass::EnsureMistPipelines()
 {
     if(m_occupancyPipeline.GetRootSignature() != nullptr)

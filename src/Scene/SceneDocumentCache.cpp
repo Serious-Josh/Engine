@@ -224,7 +224,16 @@ namespace SceneDocumentCache
             return false;
         }
 
-        std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        // H1: one bulk read of the measured size (a character-wise istreambuf read was most of a large scene's read time),
+        // then whatever follows if the file grew since it was measured: the bytes are still exactly the file's contents.
+        std::string contents(static_cast<std::size_t>(size), '\0');
+        file.read(contents.data(), static_cast<std::streamsize>(contents.size()));
+        contents.resize(static_cast<std::size_t>(file.gcount()));
+
+        if(file)
+        {
+            contents.append(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        }
 
         if(file.bad())
         {

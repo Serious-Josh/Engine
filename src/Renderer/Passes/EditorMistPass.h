@@ -392,6 +392,11 @@ public:
     // R1.2b: the AIR mist's own stages (occupancy, the mist march, sun visibility, indirect fill). The Editor creates them at
     // initialization; otherwise the first frame with marchable mist does. A failure is not retried: the mist is then never marched.
     bool EnsureMistPipelines();
+    // H1 (load hitches): the production pipelines the pass otherwise creates on first use (the render volume's marches and build,
+    // the transparent atmosphere volume, the froxel lights' marches, the haze Light tiles), for the volumetric preparation job's
+    // throwaway pass: their shaders reach the job's library (adopted by the Renderer's) and the driver's cache is warm, so the real
+    // pass's first use no longer compiles them on the render thread. Creates no resources. False when any could not be created.
+    bool PrepareFirstUsePipelines();
     // R1.5b: a packaged game's three noise volumes from their archive bytes (PackagedBootstrap::MistNoise), after Initialize and while
     // no noise is loaded. Each is validated exactly as the Editor's loose file is; one that fails is skipped with a warning (its detail
     // is then off). Returns how many loaded (3 when all did).

@@ -646,6 +646,12 @@ class Renderer
         m_opacityMicromaps.AddShippedBlobs(std::move(blobs));
     }
 
+    // H1 (load hitches): the active scene's materials need close-range displacement and/or the forward transparency pass (by
+    // their definitions, resident or not). Each pass's pipelines are then created on the pipeline worker, once per session,
+    // and adopted at the pass's first use instead of being compiled on the render thread there. Without a pipeline worker, or
+    // in a packaged runtime (cooked bytecode), the first use creates them as before.
+    void RequestFirstUsePipelines(bool displacement, bool forward);
+
     void SetSceneMaterialTierHint(ReSTIRPTMaterialTier tier, std::uint64_t revision)
     {
         m_sceneMaterialTierHint = tier;
@@ -1091,6 +1097,9 @@ class Renderer
         Uncertain,
     };
     bool CanQueueGeometryUploads(size_t bytes) const noexcept;
+    // H1: `bytes` would be queued once earlier batches drain (it fits the queue on its own but not now): a caller holds the
+    // geometry for a later frame instead of uploading it synchronously.
+    bool IsGeometryUploadQueueFull(size_t bytes) const noexcept;
     std::uint64_t QueueGeometryUploads(DeferredBufferUploadBatch&& batch);
 
     // Memory expansion phase C: streamed uploads (texture streaming, the geometry copies above) run on the copy queue
@@ -4304,6 +4313,25 @@ private:
     GeometryCulling m_geometryCulling;
     DisplacementPass m_displacementPass;
     bool m_displacementAttempted = false;
+
+    // H1 (load hitches): a pass's pipelines prepared on the pipeline worker (RequestFirstUsePipelines) with a private shader
+    // library, whose shaders the Renderer's adopts when the pass takes the pipelines at its first use.
+    struct FirstUsePipelineJob
+    {
+        const char* key = nullptr;
+        bool requested = false;
+        bool taken = false;
+        std::shared_ptr<ShaderLibrary> shaders;
+    };
+
+    // At the pass's first use: true when the job's pipelines are complete and may be adopted. A job still queued is cancelled
+    // (the caller creates the pipelines as before); one being created is waited for, as its result is nearer than a new one.
+    bool TakeFirstUsePipelines(FirstUsePipelineJob& job);
+    void ReleaseFirstUsePipelineJobs();
+    FirstUsePipelineJob m_displacementPipelineJob{"H1 displacement pipelines"};
+    std::shared_ptr<DisplacementPass::PreparedPipelines> m_displacementPreparedPipelines;
+    FirstUsePipelineJob m_forwardPipelineJob{"H1 forward transparency pipelines"};
+    std::shared_ptr<ForwardTransparencyPass> m_forwardPreparedPipelines;
     // RendererOptions::displacement, latched once a frame (SelectMeshLevels).
     bool m_displacementEnabled = true;
     std::vector<PreparedDraw> m_geometryPrepared;

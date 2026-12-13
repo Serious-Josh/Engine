@@ -195,6 +195,8 @@ struct OpacityMicromapCache::Entry
     {
         Queued,
         KeyPending,
+        // H1: the key's digest and cache file on a worker (keyHash).
+        KeyHashing,
         Keyed,
         BakePending,
         Loaded,
@@ -266,6 +268,8 @@ struct OpacityMicromapCache::Entry
     std::vector<std::uint64_t> keyTextureOffsets;
     Digest inputDigest{};
     Digest key{};
+    // H1: reads keyReadback (mapped until it completes); declared after it, so its destruction waits before the readback goes.
+    std::future<KeyHash> keyHash;
     std::uint32_t initialLevel = MaximumSubdivisionLevel;
     std::uint32_t level = MaximumSubdivisionLevel;
 
@@ -780,6 +784,16 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
         }
     }
 
+    // H1: keys whose digest and cache file finished on their worker.
+    for(auto& [key, entry] : m_entries)
+    {
+        if(entry->step == Entry::Step::KeyHashing && entry->keyHash.valid() &&
+            entry->keyHash.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            FinishKey(*entry);
+        }
+    }
+
     // The previous list completed: finish its steps.
     if(m_listInFlight && ownCompleted >= m_fenceValue)
     {
@@ -1031,25 +1045,81 @@ void OpacityMicromapCache::CompleteKey(Entry& entry)
     inputs.uvs = bytes + entry.uvOffset;
     inputs.uvStride = entry.vertexStride;
     inputs.indices = bytes + entry.keyVertexBytes;
-    inputs.submeshes = submeshes;
-    inputs.textures = textures;
-    const bool digested = DigestInputs(inputs, entry.inputDigest, &entry.inputs);
 
+    // H1 (load hitches): the digest (125-226 ms over large textures) and the cache file's read run on a worker; the readback
+    // stays mapped until FinishKey. The task owns the submesh and texture lists the inputs point into.
+    const std::uint32_t level = entry.initialLevel;
+    std::filesystem::path cacheDirectory = m_cacheDirectory;
+    entry.keyHash = std::async(std::launch::async, [inputs, submeshes = std::move(submeshes), textures = std::move(textures), level,
+        cacheDirectory = std::move(cacheDirectory)]() mutable
+    {
+        KeyHash result;
+        inputs.submeshes = submeshes;
+        inputs.textures = textures;
+        result.digested = DigestInputs(inputs, result.inputDigest, &result.summary);
+
+        if(!result.digested)
+        {
+            return result;
+        }
+
+        result.key = KeyAtLevel(result.inputDigest, level);
+
+        if(cacheDirectory.empty())
+        {
+            return result;
+        }
+
+        // As LoadFromDisk's read of the project's disk cache.
+        result.diskConsulted = true;
+        std::ifstream stream(cacheDirectory / (Hex(result.key) + ".omm"), std::ios::binary | std::ios::ate);
+
+        if(!stream)
+        {
+            return result;
+        }
+
+        const std::streamoff size = stream.tellg();
+
+        if(size <= 0 || size > (std::streamoff{1} << 31))
+        {
+            return result;
+        }
+
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+        stream.seekg(0);
+        Blob blob;
+
+        if(stream.read(reinterpret_cast<char*>(bytes.data()), size) && ParseBlob(bytes, blob))
+        {
+            result.diskBlob = std::move(blob);
+        }
+
+        return result;
+    });
+    entry.step = Entry::Step::KeyHashing;
+}
+
+void OpacityMicromapCache::FinishKey(Entry& entry)
+{
+    KeyHash result = entry.keyHash.get();
     const D3D12_RANGE written{0, 0};
     entry.keyReadback->Unmap(0, &written);
     entry.keyReadback.Reset();
+    entry.inputs = std::move(result.summary);
 
-    if(!digested)
+    if(!result.digested)
     {
         Fail(entry, "SHA-256 unavailable");
         return;
     }
 
+    entry.inputDigest = result.inputDigest;
     entry.level = entry.initialLevel;
     ComputeKey(entry);
     entry.step = Entry::Step::Keyed;
 
-    if(LoadFromDisk(entry))
+    if(LoadFromDisk(entry, result.diskConsulted && entry.key == result.key ? &result.diskBlob : nullptr))
     {
         ++m_totals.diskHits;
         entry.step = Entry::Step::Loaded;
@@ -1456,15 +1526,29 @@ void OpacityMicromapCache::AddShippedBlobs(std::vector<std::vector<std::byte>> b
     Log::Info(std::format("Opacity micromaps: {} shipped micromap blob(s) available.", accepted));
 }
 
-bool OpacityMicromapCache::LoadFromDisk(Entry& entry)
+bool OpacityMicromapCache::LoadFromDisk(Entry& entry, std::optional<Blob>* diskBlob)
 {
     // Shipped blobs (cooked games) first, then the project's disk cache.
     std::vector<std::uint8_t> bytes;
+    Blob blob;
+    bool parsed = false;
 
     if(const auto shipped = m_shippedBlobs.find(entry.key); shipped != m_shippedBlobs.end())
     {
         const auto* first = reinterpret_cast<const std::uint8_t*>(shipped->second.data());
         bytes.assign(first, first + shipped->second.size());
+    }
+    else if(diskBlob)
+    {
+        // H1: read and parsed by the key's worker.
+        if(!*diskBlob)
+        {
+            return false;
+        }
+
+        blob = std::move(**diskBlob);
+        diskBlob->reset();
+        parsed = true;
     }
     else if(!m_cacheDirectory.empty())
     {
@@ -1496,9 +1580,7 @@ bool OpacityMicromapCache::LoadFromDisk(Entry& entry)
         return false;
     }
 
-    Blob blob;
-
-    if(!ParseBlob(bytes, blob) || blob.key != entry.key || blob.indices.size() != entry.indexCount / 3)
+    if((!parsed && !ParseBlob(bytes, blob)) || blob.key != entry.key || blob.indices.size() != entry.indexCount / 3)
     {
         return false;
     }

@@ -2,7 +2,10 @@
 
 #include "assets/AssetRecord.h"
 
+#include <cstddef>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 class ProjectAssetRegistry
@@ -40,6 +43,10 @@ class ProjectAssetRegistry
 
     private:
         void Stamp() noexcept;
+        void RebuildIndex();
         std::vector<AssetRecord> m_records;
+        // H1: AssetID string -> position in m_records, kept in step by every change (Find runs per object during residency
+        // publication; a linear scan of every record there showed up in load hitches).
+        std::unordered_map<std::string, std::size_t> m_index;
         std::uint64_t m_revision = 0;
 };

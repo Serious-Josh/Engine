@@ -944,10 +944,21 @@ bool FileSceneAssetCatalog::ValidateRetainedResidencyMaterial(std::string_view r
     }
 
     const auto id = AssetID::ParseReference(effective);
-    std::error_code filesystemError;
-    const auto root = std::filesystem::canonical(m_projectRoot, filesystemError);
+    // H1: the validation pass's canonical root when one is open (publication validates every staged entry in one pass),
+    // else resolved now; a root that cannot be resolved fails as before.
+    std::filesystem::path root;
+    bool rootResolved = false;
 
-    if (!id || filesystemError)
+    try
+    {
+        root = CanonicalProjectRoot();
+        rootResolved = true;
+    }
+    catch(const std::exception&)
+    {
+    }
+
+    if (!id || !rootResolved)
     {
         return Fail(error, "Residency material project identity is unavailable.");
     }

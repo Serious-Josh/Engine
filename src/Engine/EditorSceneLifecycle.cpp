@@ -299,11 +299,31 @@ void Engine::ProcessEditorSceneRequests(IDemoScene& activeScene)
         return;
     }
 
+    // H2: an open request whose parse finished on its worker continues here, after the lifecycle is checked again (the frames in
+    // between may have started Play or another operation).
+    if(m_pendingEditorOpen && m_pendingEditorOpen->parse.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        PendingEditorOpen pending = std::move(*m_pendingEditorOpen);
+        m_pendingEditorOpen.reset();
+        PendingEditorOpen::Result result = pending.parse.get();
+        m_sceneOperationError = result.readable ? std::string{} : result.error;
+
+        if(result.readable && (m_pendingEditorSceneOperation || !CanPerformSceneLifecycle(m_sceneOperationError)))
+        {
+            m_editor.ReportLifecycleMessage(m_sceneOperationError.empty() ? "Another lifecycle operation is pending." : m_sceneOperationError);
+        }
+        else
+        {
+            FinishEditorFileRequest(std::move(pending.operation), activeScene, result.readable && result.document,
+                result.document.get(), pending.resolved);
+        }
+    }
+
     if(const auto request = m_editor.TakeFileRequest())
     {
         m_sceneOperationError.clear();
 
-        if(m_pendingEditorSceneOperation || !CanPerformSceneLifecycle(m_sceneOperationError))
+        if(m_pendingEditorSceneOperation || m_pendingEditorOpen || !CanPerformSceneLifecycle(m_sceneOperationError))
         {
             m_editor.ReportLifecycleMessage(m_sceneOperationError.empty() ? "Another lifecycle operation is pending." : m_sceneOperationError);
         }
@@ -368,77 +388,105 @@ void Engine::ProcessEditorSceneRequests(IDemoScene& activeScene)
             if(operation.type == Editor::FileRequestType::Load)
             {
                 // Only the kind is inspected here; the parse is shared with the open that follows (W6.0).
-                SceneDocumentCache::Parsed parsed;
                 std::filesystem::path resolved;
                 m_pendingCompositeWorld.reset();
 
-                const bool readable = ResolveSceneLocation(GetActiveProject(), operation.path, true, resolved, m_sceneOperationError) &&
-                    SceneDocumentCache::Load(resolved, parsed, &m_sceneOperationError, "Editor open request");
-                const SceneKind kind = readable ? parsed.document->kind : SceneKind::Local;
-
-                // W4: a World opens as a read-only composite of all its Local Levels. It is composed and validated completely
-                // here, before the current scene is touched, so an invalid World leaves the active scene in place.
-                if(readable && kind == SceneKind::World)
+                if(!ResolveSceneLocation(GetActiveProject(), operation.path, true, resolved, m_sceneOperationError))
                 {
-                    const auto composeStart = std::chrono::steady_clock::now();
-                    auto composite = std::make_shared<CompositeWorld>();
-
-                    if(ProjectCompositeWorld::Load(GetActiveProject().GetPaths(), m_projectAssetRegistry, resolved, *composite,
-                        m_sceneOperationError))
-                    {
-                        for(const auto& problem : composite->unverifiedScenes)
-                        {
-                            Log::Warning("World '" + composite->worldName + "': membership not verified against an unreadable scene: " +
-                                problem);
-                        }
-
-                        m_pendingCompositeWorld = std::move(composite);
-                        m_compositeWorldTiming = {};
-                        m_compositeWorldTiming.composeMilliseconds =
-                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - composeStart).count();
-                        m_compositeWorldTiming.requested = std::chrono::steady_clock::now();
-                        m_compositeWorldTiming.reported = false;
-                    }
-                }
-
-                // A World that could not be composed keeps the composition error (it is not a "World cannot be opened" case).
-                const bool isWorld = readable && kind == SceneKind::World;
-                const bool openable = readable &&
-                    (isWorld ? bool(m_pendingCompositeWorld) : ValidateSceneKindOpenable(*parsed.document, &m_sceneOperationError));
-
-                if(!openable)
-                {
-                    // The dialog is not the only record: a failed open is also logged, so unattended runs can see why.
-                    Log::Error("Could not open scene " + operation.path.string() + ": " + m_sceneOperationError);
-                    m_editor.ReportLifecycleMessage(m_sceneOperationError);
+                    FinishEditorFileRequest(std::move(operation), activeScene, false, nullptr, resolved);
                     return;
                 }
 
-                operation.path = resolved;
-            }
-
-            bool dirty = false;
-            const auto* scene = dynamic_cast<const FileBackedDemoScene*>(&activeScene);
-
-            if(scene && !scene->CheckUnsavedChanges(dirty, &m_sceneOperationError))
-            {
-                m_editor.ReportLifecycleMessage(m_sceneOperationError);
+                // H2: the read and parse run on a worker (the cache is thread-safe and keeps the parse for the open that
+                // follows); the request continues on the frame it finishes.
+                PendingEditorOpen pending;
+                pending.operation = std::move(operation);
+                pending.resolved = resolved;
+                pending.parse = std::async(std::launch::async, [resolved]()
+                {
+                    PendingEditorOpen::Result result;
+                    SceneDocumentCache::Parsed parsed;
+                    result.readable = SceneDocumentCache::Load(resolved, parsed, &result.error, "Editor open request");
+                    result.document = std::move(parsed.document);
+                    return result;
+                });
+                m_pendingEditorOpen = std::move(pending);
                 return;
             }
 
-            m_pendingEditorSceneOperation = std::move(operation);
-            m_sceneDecisionPending = dirty;
-
-            if(!dirty)
-            {
-                ContinueEditorSceneOperation();
-            }
+            FinishEditorFileRequest(std::move(operation), activeScene, false, nullptr, {});
         }
     }
 
     if(m_pendingEditorSceneOperation && m_sceneDecisionPending)
     {
         ResolveSceneChangeDecision(m_editor.DrawSceneChangeConfirmation(m_sceneOperationError));
+    }
+}
+
+void Engine::FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, bool readable,
+    const SceneDocument* document, const std::filesystem::path& resolved)
+{
+    if(operation.type == Editor::FileRequestType::Load)
+    {
+        const SceneKind kind = readable ? document->kind : SceneKind::Local;
+
+        // W4: a World opens as a read-only composite of all its Local Levels. It is composed and validated completely
+        // here, before the current scene is touched, so an invalid World leaves the active scene in place.
+        if(readable && kind == SceneKind::World)
+        {
+            const auto composeStart = std::chrono::steady_clock::now();
+            auto composite = std::make_shared<CompositeWorld>();
+
+            if(ProjectCompositeWorld::Load(GetActiveProject().GetPaths(), m_projectAssetRegistry, resolved, *composite,
+                m_sceneOperationError))
+            {
+                for(const auto& problem : composite->unverifiedScenes)
+                {
+                    Log::Warning("World '" + composite->worldName + "': membership not verified against an unreadable scene: " +
+                        problem);
+                }
+
+                m_pendingCompositeWorld = std::move(composite);
+                m_compositeWorldTiming = {};
+                m_compositeWorldTiming.composeMilliseconds =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - composeStart).count();
+                m_compositeWorldTiming.requested = std::chrono::steady_clock::now();
+                m_compositeWorldTiming.reported = false;
+            }
+        }
+
+        // A World that could not be composed keeps the composition error (it is not a "World cannot be opened" case).
+        const bool isWorld = readable && kind == SceneKind::World;
+        const bool openable = readable &&
+            (isWorld ? bool(m_pendingCompositeWorld) : ValidateSceneKindOpenable(*document, &m_sceneOperationError));
+
+        if(!openable)
+        {
+            // The dialog is not the only record: a failed open is also logged, so unattended runs can see why.
+            Log::Error("Could not open scene " + operation.path.string() + ": " + m_sceneOperationError);
+            m_editor.ReportLifecycleMessage(m_sceneOperationError);
+            return;
+        }
+
+        operation.path = resolved;
+    }
+
+    bool dirty = false;
+    const auto* scene = dynamic_cast<const FileBackedDemoScene*>(&activeScene);
+
+    if(scene && !scene->CheckUnsavedChanges(dirty, &m_sceneOperationError))
+    {
+        m_editor.ReportLifecycleMessage(m_sceneOperationError);
+        return;
+    }
+
+    m_pendingEditorSceneOperation = std::move(operation);
+    m_sceneDecisionPending = dirty;
+
+    if(!dirty)
+    {
+        ContinueEditorSceneOperation();
     }
 }
 

@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <map>
+#include <optional>
 #include <memory>
 #include <span>
 #include <string>
@@ -235,9 +237,23 @@ private:
 
     static bool ParseBlob(std::span<const std::uint8_t> bytes, Blob& blob);
 
+    // H1 (load hitches): the key step's CPU half, off the render thread: the inputs' digest (SHA-256 over the read-back UVs,
+    // indices and texture texels), the key at the entry's initial level and that key's cache file, read and parsed.
+    struct KeyHash
+    {
+        bool digested = false;
+        Digest inputDigest{};
+        std::string summary;
+        Digest key{};
+        // Set when the cache directory was read: the parsed file, or empty when there is none or it does not parse.
+        bool diskConsulted = false;
+        std::optional<Blob> diskBlob;
+    };
+
     static Answer AnswerOf(const Entry& entry);
     void RecordKey(Entry& entry, ID3D12GraphicsCommandList4* list);
     void CompleteKey(Entry& entry);
+    void FinishKey(Entry& entry);
     bool RecordBakes(Entry& entry, ID3D12GraphicsCommandList4* list);
     void CompleteBakes(Entry& entry);
     bool RecordBuild(Entry& entry, ID3D12GraphicsCommandList4* list);
@@ -248,7 +264,8 @@ private:
     void Fail(Entry& entry, const std::string& reason);
     void Retire(std::unique_ptr<Entry> entry);
     void ComputeKey(Entry& entry);
-    bool LoadFromDisk(Entry& entry);
+    // diskBlob: the cache file a worker already read for the entry's key (KeyHash), used in place of reading it here.
+    bool LoadFromDisk(Entry& entry, std::optional<Blob>* diskBlob = nullptr);
     void StoreToDisk(const Entry& entry);
     std::uint64_t UsedBytes() const;
     void ReleaseGarbage();

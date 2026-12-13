@@ -40,6 +40,8 @@ public:
     // ECS phase 8 (8k-3d): once the runtime's registry holds the scene, the document keeps only its scene-level settings (the
     // header): its objects are released. A new document (New, Open, LoadDocument, a save) holds objects again until released.
     void ReleaseObjects() noexcept;
+    // H1: the same release, handing the objects to the caller (the saved-bytes serialization on a worker).
+    std::vector<SceneObjectDocument> TakeObjects() noexcept;
     bool ObjectsReleased() const noexcept { return m_objectsReleased; }
     // An edit made in the registry: the document is marked edited (dirty, a new edit revision) without being touched.
     void MarkEdited() noexcept;

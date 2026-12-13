@@ -247,103 +247,219 @@ DisplacementPass::~DisplacementPass()
     Shutdown();
 }
 
+namespace
+{
+    // ENGINE_DISPLACEMENT_ANGLE_SPLIT=1: the viewing-angle-aware split rule (DisplacementEvaluate.hlsli,
+    // DISPLACEMENT_ANGLE_SPLIT), an experiment, off by default.
+    // ENGINE_DISPLACEMENT_RESIDUAL=0: displaced pixels skip the residual parallax march (a comparison switch).
+    struct DisplacementShaderFiles
+    {
+        bool angle = false;
+        bool residual = true;
+        const char* selectFile = nullptr;
+        const char* meshFile = nullptr;
+        const char* pixelFile = nullptr;
+    };
+
+    DisplacementShaderFiles ReadDisplacementShaderFiles()
+    {
+        DisplacementShaderFiles files;
+        const char* angleSplit = std::getenv("ENGINE_DISPLACEMENT_ANGLE_SPLIT");
+        files.angle = angleSplit && angleSplit[0] == '1';
+        files.selectFile = files.angle ? "DisplacementSelectAngle.hlsl" : "DisplacementSelect.hlsl";
+        files.meshFile = files.angle ? "DisplacementMeshAngle.hlsl" : "DisplacementMesh.hlsl";
+        const char* residualSwitch = std::getenv("ENGINE_DISPLACEMENT_RESIDUAL");
+        files.residual = !(residualSwitch && residualSwitch[0] == '0');
+        files.pixelFile = files.residual ? "DisplacementMesh.hlsl" : "DisplacementMeshNoResidual.hlsl";
+        return files;
+    }
+
+    // The mesh shaders compact triangles per wave of at least 32 lanes.
+    bool DisplacementMeshShadersAvailable(ID3D12Device* device)
+    {
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 options{};
+        return device && SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves))) &&
+            waves.WaveLaneCountMin >= 32 &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options, sizeof(options))) &&
+            options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+    }
+
+    // Every pipeline of the pass, in DisplacementPass::PreparedPipelines::compute's order: corner clear, corner heights, select
+    // init, select split, leaf prefix, leaf scatter, pyramid first, pyramid next, build select init, build select split, build
+    // emit patches, build emit flats.
+    bool CreateDisplacementPipelines(ID3D12Device* device, ShaderLibrary& shaders, const PipelineDescription& opaque,
+        const PipelineDescription& twoSided, const DisplacementShaderFiles& files,
+        const std::array<ComputePipeline*, DisplacementPass::PreparedPipelines::ComputeCount>& computePipelines,
+        std::array<Pipeline, DisplacementPass::VariantCount>& patchPipelines,
+        std::array<Pipeline, DisplacementPass::VariantCount>& flatPipelines)
+    {
+        const auto compute = [&](ComputePipeline& pipeline, const char* path, const char* entry)
+        {
+            ComputePipelineDescription description{};
+            description.computeShader = shaders.Load({path, entry, ShaderStage::Compute});
+            description.rootParameters.push_back({RootParameterType::ConstantBuffer, 0, 0, D3D12_SHADER_VISIBILITY_ALL});
+            description.rootParameters.push_back({RootParameterType::Constants, 1, 4, D3D12_SHADER_VISIBILITY_ALL});
+            // DisplacementCommon.hlsli's displacementHeightSampler (the vertices' true heights).
+            description.staticSamplers.push_back(PathTraceMaterialSampler(9));
+            description.persistentCache = true;
+            return description.computeShader && pipeline.Initialize(device, description);
+        };
+
+        const char* const selectFile = files.selectFile;
+        bool created = compute(*computePipelines[0], "DisplacementSelect.hlsl", "CornerClear") &&
+            compute(*computePipelines[1], "DisplacementSelect.hlsl", "CornerHeights") &&
+            compute(*computePipelines[2], selectFile, "SelectInit") &&
+            compute(*computePipelines[3], selectFile, "SelectSplit") &&
+            compute(*computePipelines[4], "DisplacementSelect.hlsl", "LeafPrefix") &&
+            compute(*computePipelines[5], "DisplacementSelect.hlsl", "LeafScatter") &&
+            compute(*computePipelines[6], "HeightPyramidBuild.hlsl", "BuildFirstLevel") &&
+            compute(*computePipelines[7], "HeightPyramidBuild.hlsl", "BuildNextLevel") &&
+            compute(*computePipelines[8], "DisplacementSelectStatic.hlsl", "SelectInit") &&
+            compute(*computePipelines[9], "DisplacementSelectStatic.hlsl", "SelectSplit") &&
+            compute(*computePipelines[10], "DisplacementBuild.hlsl", "BuildEmitPatches") &&
+            compute(*computePipelines[11], "DisplacementBuild.hlsl", "BuildEmitFlats");
+
+        static constexpr const char* PixelShaders[DisplacementPass::VariantCount] = {"PSMainParallax", "PSMainParallaxMasked",
+            "PSMainParallaxTwoSided", "PSMainParallaxMaskedTwoSided"};
+
+        for(unsigned int variant = 0; created && variant < DisplacementPass::VariantCount; ++variant)
+        {
+            for(unsigned int kind = 0; created && kind < 2; ++kind)
+            {
+                PipelineDescription description = (variant & DisplacementPass::VariantTwoSided) != 0u ? twoSided : opaque;
+                // The drawn triangles are the relief's upper-bound shell, whose own winding says nothing about the surface's
+                // facing: nothing is culled, and Triangle.hlsl (TRIANGLE_DISPLACEMENT) faces each pixel by its base triangle and
+                // drops the pixels of a single-sided material's base triangles seen from behind.
+                description.cullMode = D3D12_CULL_MODE_NONE;
+                description.vertexShader = nullptr;
+                description.vertexLayout = nullptr;
+                description.amplificationShader = nullptr;
+                description.meshShader = shaders.Load({files.meshFile, kind == 0 ? "MSPatch" : "MSFlat", ShaderStage::Mesh});
+                // DisplacementCommon.hlsli's displacementHeightSampler (the vertices' true heights).
+                description.additionalSamplers.push_back(PathTraceMaterialSampler(9));
+                description.pixelShader = shaders.Load({files.pixelFile, PixelShaders[variant], ShaderStage::Pixel});
+                description.rootParameters.clear();
+                description.rootParameters.push_back({RootParameterType::Constants, 0, DisplacementPass::MaterialRootConstants + 1,
+                    D3D12_SHADER_VISIBILITY_ALL});
+                description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
+                description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
+                description.rootParameters.push_back({RootParameterType::ConstantBuffer, 4, 0, D3D12_SHADER_VISIBILITY_ALL});
+                Pipeline& pipeline = kind == 0 ? patchPipelines[variant] : flatPipelines[variant];
+                created = description.meshShader && description.pixelShader && pipeline.Initialize(device, description);
+            }
+        }
+
+        return created;
+    }
+}
+
+DisplacementPass::PreparedPipelines::~PreparedPipelines()
+{
+    Shutdown();
+}
+
+void DisplacementPass::PreparedPipelines::Shutdown()
+{
+    for(ComputePipeline& pipeline : compute)
+    {
+        pipeline.Shutdown();
+    }
+
+    for(unsigned int variant = 0; variant < VariantCount; ++variant)
+    {
+        patch[variant].Shutdown();
+        flat[variant].Shutdown();
+    }
+
+    created = false;
+}
+
+bool DisplacementPass::PreparePipelines(ID3D12Device* device, ShaderLibrary& shaders, const PipelineDescription& opaque,
+    const PipelineDescription& twoSided, PreparedPipelines& prepared)
+{
+    prepared.Shutdown();
+
+    if(!DisplacementMeshShadersAvailable(device))
+    {
+        return false;
+    }
+
+    const DisplacementShaderFiles files = ReadDisplacementShaderFiles();
+    std::array<ComputePipeline*, PreparedPipelines::ComputeCount> compute{};
+
+    for(std::size_t index = 0; index < compute.size(); ++index)
+    {
+        compute[index] = &prepared.compute[index];
+    }
+
+    if(!CreateDisplacementPipelines(device, shaders, opaque, twoSided, files, compute, prepared.patch, prepared.flat))
+    {
+        prepared.Shutdown();
+        return false;
+    }
+
+    prepared.meshFile = files.meshFile;
+    prepared.pixelFile = files.pixelFile;
+    prepared.created = true;
+    return true;
+}
+
 bool DisplacementPass::Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, ShaderLibrary& shaders, DescriptorHeap& heap,
-    const PipelineDescription& opaque, const PipelineDescription& twoSided)
+    const PipelineDescription& opaque, const PipelineDescription& twoSided, PreparedPipelines* prepared)
 {
     Shutdown();
     m_heap = &heap;
-    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options{};
 
-    // The mesh shaders compact triangles per wave of at least 32 lanes.
-    if(!device || FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves))) ||
-        waves.WaveLaneCountMin < 32 ||
-        FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options, sizeof(options))) ||
-        options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED)
+    if(!DisplacementMeshShadersAvailable(device))
     {
         Log::Warning("Close-range displacement: mesh shaders are unavailable; displaced materials use parallax mapping.");
         return false;
     }
 
-    const auto compute = [&](ComputePipeline& pipeline, const char* path, const char* entry)
-    {
-        ComputePipelineDescription description{};
-        description.computeShader = shaders.Load({path, entry, ShaderStage::Compute});
-        description.rootParameters.push_back({RootParameterType::ConstantBuffer, 0, 0, D3D12_SHADER_VISIBILITY_ALL});
-        description.rootParameters.push_back({RootParameterType::Constants, 1, 4, D3D12_SHADER_VISIBILITY_ALL});
-        // DisplacementCommon.hlsli's displacementHeightSampler (the vertices' true heights).
-        description.staticSamplers.push_back(PathTraceMaterialSampler(9));
-        description.persistentCache = true;
-        return description.computeShader && pipeline.Initialize(device, description);
-    };
+    const DisplacementShaderFiles files = ReadDisplacementShaderFiles();
 
-    // ENGINE_DISPLACEMENT_ANGLE_SPLIT=1: the viewing-angle-aware split rule (DisplacementEvaluate.hlsli,
-    // DISPLACEMENT_ANGLE_SPLIT), an experiment, off by default.
-    const char* angleSplit = std::getenv("ENGINE_DISPLACEMENT_ANGLE_SPLIT");
-    const bool angle = angleSplit && angleSplit[0] == '1';
-    const char* selectFile = angle ? "DisplacementSelectAngle.hlsl" : "DisplacementSelect.hlsl";
-    const char* meshFile = angle ? "DisplacementMeshAngle.hlsl" : "DisplacementMesh.hlsl";
-
-    // ENGINE_DISPLACEMENT_RESIDUAL=0: displaced pixels skip the residual parallax march (a comparison switch).
-    const char* residualSwitch = std::getenv("ENGINE_DISPLACEMENT_RESIDUAL");
-    const bool residual = !(residualSwitch && residualSwitch[0] == '0');
-    const char* pixelFile = residual ? "DisplacementMesh.hlsl" : "DisplacementMeshNoResidual.hlsl";
-
-    if(!residual)
+    if(!files.residual)
     {
         Log::Info("Close-range displacement: residual parallax march off (ENGINE_DISPLACEMENT_RESIDUAL=0).");
     }
 
-    if(angle)
+    if(files.angle)
     {
         Log::Info("Close-range displacement: viewing-angle-aware split rule (ENGINE_DISPLACEMENT_ANGLE_SPLIT).");
     }
 
-    bool created = compute(m_cornerClear, "DisplacementSelect.hlsl", "CornerClear") &&
-        compute(m_cornerHeights, "DisplacementSelect.hlsl", "CornerHeights") &&
-        compute(m_selectInit, selectFile, "SelectInit") &&
-        compute(m_selectSplit, selectFile, "SelectSplit") &&
-        compute(m_leafPrefix, "DisplacementSelect.hlsl", "LeafPrefix") &&
-        compute(m_leafScatter, "DisplacementSelect.hlsl", "LeafScatter") &&
-        compute(m_pyramidFirst, "HeightPyramidBuild.hlsl", "BuildFirstLevel") &&
-        compute(m_pyramidNext, "HeightPyramidBuild.hlsl", "BuildNextLevel") &&
-        compute(m_buildSelectInit, "DisplacementSelectStatic.hlsl", "SelectInit") &&
-        compute(m_buildSelectSplit, "DisplacementSelectStatic.hlsl", "SelectSplit") &&
-        compute(m_buildEmitPatches, "DisplacementBuild.hlsl", "BuildEmitPatches") &&
-        compute(m_buildEmitFlats, "DisplacementBuild.hlsl", "BuildEmitFlats");
+    const std::array<ComputePipeline*, PreparedPipelines::ComputeCount> computePipelines = {&m_cornerClear, &m_cornerHeights,
+        &m_selectInit, &m_selectSplit, &m_leafPrefix, &m_leafScatter, &m_pyramidFirst, &m_pyramidNext, &m_buildSelectInit,
+        &m_buildSelectSplit, &m_buildEmitPatches, &m_buildEmitFlats};
+    bool created = false;
 
-    static constexpr const char* PixelShaders[VariantCount] = {"PSMainParallax", "PSMainParallaxMasked",
-        "PSMainParallaxTwoSided", "PSMainParallaxMaskedTwoSided"};
-    m_shaders = &shaders;
-    m_meshFile = meshFile;
-    m_pixelFile = pixelFile;
-
-    for(unsigned int variant = 0; created && variant < VariantCount; ++variant)
+    // H1: the worker's pipelines, created from the same descriptions and shader files (the switches are read once per process).
+    if(prepared && prepared->created && prepared->meshFile == files.meshFile && prepared->pixelFile == files.pixelFile)
     {
-        for(unsigned int kind = 0; created && kind < 2; ++kind)
+        for(std::size_t index = 0; index < computePipelines.size(); ++index)
         {
-            PipelineDescription description = (variant & VariantTwoSided) != 0u ? twoSided : opaque;
-            // The drawn triangles are the relief's upper-bound shell, whose own winding says nothing about the surface's
-            // facing: nothing is culled, and Triangle.hlsl (TRIANGLE_DISPLACEMENT) faces each pixel by its base triangle and
-            // drops the pixels of a single-sided material's base triangles seen from behind.
-            description.cullMode = D3D12_CULL_MODE_NONE;
-            description.vertexShader = nullptr;
-            description.vertexLayout = nullptr;
-            description.amplificationShader = nullptr;
-            description.meshShader = shaders.Load({meshFile, kind == 0 ? "MSPatch" : "MSFlat", ShaderStage::Mesh});
-            // DisplacementCommon.hlsli's displacementHeightSampler (the vertices' true heights).
-            description.additionalSamplers.push_back(PathTraceMaterialSampler(9));
-            description.pixelShader = shaders.Load({pixelFile, PixelShaders[variant], ShaderStage::Pixel});
-            description.rootParameters.clear();
-            description.rootParameters.push_back({RootParameterType::Constants, 0, MaterialRootConstants + 1,
-                D3D12_SHADER_VISIBILITY_ALL});
-            description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_ALL});
-            description.rootParameters.push_back({RootParameterType::ConstantBuffer, 2, 0, D3D12_SHADER_VISIBILITY_ALL});
-            description.rootParameters.push_back({RootParameterType::ConstantBuffer, 4, 0, D3D12_SHADER_VISIBILITY_ALL});
-            Pipeline& pipeline = kind == 0 ? m_patchPipelines[variant] : m_flatPipelines[variant];
-            created = description.meshShader && description.pixelShader && pipeline.Initialize(device, description);
+            computePipelines[index]->CopyFrom(prepared->compute[index]);
         }
+
+        for(unsigned int variant = 0; variant < VariantCount; ++variant)
+        {
+            m_patchPipelines[variant].Swap(prepared->patch[variant]);
+            m_flatPipelines[variant].Swap(prepared->flat[variant]);
+        }
+
+        prepared->Shutdown();
+        created = true;
     }
+    else
+    {
+        created = CreateDisplacementPipelines(device, shaders, opaque, twoSided, files, computePipelines, m_patchPipelines,
+            m_flatPipelines);
+    }
+
+    m_shaders = &shaders;
+    m_meshFile = files.meshFile;
+    m_pixelFile = files.pixelFile;
 
     if(created)
     {

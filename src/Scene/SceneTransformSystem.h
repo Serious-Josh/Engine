@@ -133,6 +133,8 @@ class SceneTransformSystem final : public SceneTransformHook
     };
 
     std::optional<SyncKey> m_synced;
+    // The last state a full pass failed for; cleared by the next successful pass.
+    std::optional<SyncKey> m_failed;
     std::vector<Ecs::Entity> m_entityBySlot;
     // Slots whose WorldTransform changed since the last history advance.
     std::vector<RenderObjectID> m_worldChanged;

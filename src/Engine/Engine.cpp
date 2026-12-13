@@ -2,6 +2,7 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Debug/MeshLoadTiming.h"
+#include "Debug/MemoryRegistry.h"
 #include "assets/ProjectCompositeWorld.h"
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 #include <dxgi1_4.h>
@@ -13,6 +14,8 @@
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Scene/CloudPresets.h"
 #include <sstream>
+// H0 load-hitch stack sampler (local only; inert unless ENGINE_HITCH_SAMPLER_MS is set).
+#include "Engine/tests/HitchSampler.h"
 #endif
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 // S-17 measurement driver (local only): the packaged Main Camera's sideways offset in metres (S17PackagedDriver.inl).
@@ -1171,15 +1174,22 @@ void Engine::UpdateSceneMaterialTierHint()
 
     m_sceneTierHintScene = demo;
     m_sceneTierHintRevision = revision;
-    m_renderer.SetSceneMaterialTierHint(SceneMaterialTier(scene), revision);
+    bool displacement = false;
+    bool forward = false;
+    m_renderer.SetSceneMaterialTierHint(SceneMaterialTier(scene, &displacement, &forward), revision);
+    // H1 (load hitches): the passes the materials will need, prepared on the pipeline worker from now on.
+    m_renderer.RequestFirstUsePipelines(displacement, forward);
 }
 
-ReSTIRPTMaterialTier Engine::SceneMaterialTier(const FileBackedDemoScene* scene)
+ReSTIRPTMaterialTier Engine::SceneMaterialTier(const FileBackedDemoScene* scene, bool* displacement, bool* forward)
 {
     if(!scene)
     {
         return ReSTIRPTMaterialTier::Base;
     }
+
+    bool displaced = false;
+    bool transparent = false;
 
     constexpr unsigned int layeredFlags = GpuMaterialLobeFlags::Coat | GpuMaterialLobeFlags::Fuzz |
         GpuMaterialLobeFlags::ThinFilm | GpuMaterialLobeFlags::Anisotropy;
@@ -1196,6 +1206,10 @@ ReSTIRPTMaterialTier Engine::SceneMaterialTier(const FileBackedDemoScene* scene)
         parallax = parallax || ((material->surfaceDetailMode == SurfaceDetailMode::ParallaxOcclusion ||
             material->surfaceDetailMode == SurfaceDetailMode::GeometryWithParallaxFallback) &&
             (material->heightTexture || material->heightTextureAssigned) && std::abs(material->heightScale) > 1.0e-6f);
+        // As GpuMaterialDisplaced and GpuMaterialRendersForward, from the definition.
+        displaced = displaced || (material->surfaceDetailMode == SurfaceDetailMode::GeometryWithParallaxFallback &&
+            (material->heightTexture || material->heightTextureAssigned) && std::abs(material->heightScale) > 1.0e-6f);
+        transparent = transparent || material->IsForward();
     };
 
     for(const RenderSlotRow object : scene->GetScene().GetSlots())
@@ -1207,10 +1221,20 @@ ReSTIRPTMaterialTier Engine::SceneMaterialTier(const FileBackedDemoScene* scene)
             note(material);
         }
 
-        if(layered && parallax)
+        if(layered && parallax && (!displacement || displaced) && (!forward || transparent))
         {
             break;
         }
+    }
+
+    if(displacement)
+    {
+        *displacement = displaced;
+    }
+
+    if(forward)
+    {
+        *forward = transparent;
     }
 
     return ReSTIRPTMaterialTierFor(layered, parallax);
@@ -3401,6 +3425,11 @@ void Engine::Run()
 
     std::uint64_t diagnosticEngineSerial = 0;
 
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    HitchSampler::StartFromEnvironment();
+    std::uint64_t hitchSamplerSerial = 0;
+#endif
+
     while(!m_window.ShouldClose())
     {
         if(m_state == EngineState::ProjectIndependent)
@@ -3423,7 +3452,13 @@ void Engine::Run()
             m_renderer.BeginFrameHitchDiagnostics(++diagnosticEngineSerial);
         }
 
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+        HitchSampler::BeginFrame(++hitchSamplerSerial);
+#endif
         Frame();
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+        HitchSampler::EndFrame(hitchSamplerSerial);
+#endif
 
         const double frameExecution = CpuTiming::MillisecondsSince(frameStart);
 
@@ -3464,6 +3499,9 @@ void Engine::Run()
         }
     }
 
+#if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+    HitchSampler::Stop();
+#endif
     Log::Info("Engine loop ended.");
 }
 
@@ -4087,7 +4125,7 @@ void Engine::Frame()
     m_editor.SetSceneOperationPending(m_pendingEditorMembership.has_value() || m_pendingSceneObjectCreation.has_value() ||
                                       m_pendingSceneObjectRestoration.has_value() || m_pendingSceneObjectDeletion.has_value() ||
                                       m_pendingMaterialAssignment.has_value() || m_pendingEditorSceneOperation.has_value() ||
-                                      m_demoSceneManager.HasPendingSceneChange());
+                                      m_pendingEditorOpen.has_value() || m_demoSceneManager.HasPendingSceneChange());
     const auto* physicsOwner = dynamic_cast<const FileBackedDemoScene*>(&activeDemo);
     RefreshEditorPhysicsStatus(physicsOwner && !physicsOwner->IsArchiveActivation());
     RefreshEditorGameStatus(physicsOwner && !physicsOwner->IsArchiveActivation());
@@ -6969,8 +7007,7 @@ void Engine::OnFileSceneActivated(std::chrono::steady_clock::time_point started)
     scene->m_assets.BeginTextureStreaming();
 
     // ECS phase 7 (7g): the MeshRenderer entities.
-    std::vector<FileSceneRuntime::MeshObject> meshes;
-    scene->m_runtime->CollectMeshObjects(meshes);
+    const std::vector<FileSceneRuntime::MeshObject>& meshes = CollectFrameMeshObjects(*scene);
     const size_t authored = meshes.size();
 
     const auto& objects = scene->GetScene().GetSlots();
@@ -7014,8 +7051,7 @@ void Engine::StartAutomaticMeshResidency()
     scheduler.retryAfter = scheduler.activated;
     const auto& runtime = scene->GetScene().GetSlots();
     // ECS phase 7 (7g): the MeshRenderer entities.
-    std::vector<FileSceneRuntime::MeshObject> meshes;
-    scene->m_runtime->CollectMeshObjects(meshes);
+    const std::vector<FileSceneRuntime::MeshObject>& meshes = CollectFrameMeshObjects(*scene);
 
     for (const auto& object : meshes)
     {
@@ -7446,6 +7482,60 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
             continue;
         }
 
+        // H1: geometry the upload queue cannot take yet waits for a later frame (the queue drains every frame) instead of
+        // being uploaded synchronously with a main-thread GPU wait. The mesh and what it draws are the same, only later.
+        const std::size_t uploadBytes = prefetch->completion->geometry ?
+            scene.m_assets.EstimateGeometryUploadBytes(*prefetch->completion->geometry) : 0;
+
+        if (uploadBytes != 0 && m_renderer.IsGeometryUploadQueueFull(uploadBytes))
+        {
+            break;
+        }
+
+        // H1: the batch's staging buffer is created on a worker (an upload-heap allocation of the whole geometry was a large
+        // share of each integration); the completion waits until it exists. Same buffer, same copies.
+        if (uploadBytes != 0 && m_renderer.CanQueueGeometryUploads(uploadBytes) &&
+            prefetch->completion->status == ProjectMeshPreparationService::Status::Available)
+        {
+            if (!prefetch->staging.valid())
+            {
+                ID3D12Device* device = m_renderer.GetDevice();
+                prefetch->stagingCapacity = uploadBytes + 4096;
+                prefetch->staging = std::async(std::launch::async, [device, capacity = prefetch->stagingCapacity]()
+                {
+                    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+                    D3D12_HEAP_PROPERTIES heap{};
+                    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                    D3D12_RESOURCE_DESC description{};
+                    description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    description.Width = capacity;
+                    description.Height = 1;
+                    description.DepthOrArraySize = 1;
+                    description.MipLevels = 1;
+                    description.SampleDesc.Count = 1;
+                    description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+                    if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))))
+                    {
+                        MemoryRegistry::TrackResource(buffer.Get(), MemoryCategory::UploadReadback);
+                    }
+                    else
+                    {
+                        buffer.Reset(); // The batch creates its own on the main thread, as before.
+                    }
+
+                    return buffer;
+                }).share();
+            }
+
+            if (prefetch->staging.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                ++prefetch;
+                continue;
+            }
+        }
+
         integrated = true;
 
         // The same checks and steps as the single-request path (AdvanceDiagnosticMeshPreparation).
@@ -7464,7 +7554,9 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
         if (cached)
         {
             // S0.8B: prefetched geometry uploads without a main-thread GPU wait; the batch scan waits for its publication.
-            mesh = scene.m_assets.ResolvePreparedMesh(prefetch->meshReference, completion, &error, &m_renderer);
+            mesh = scene.m_assets.ResolvePreparedMesh(prefetch->meshReference, completion, &error, &m_renderer,
+                prefetch->staging.valid() ? prefetch->staging.get() : Microsoft::WRL::ComPtr<ID3D12Resource>{},
+                prefetch->stagingCapacity);
         }
 
         stepTiming.reset();
@@ -7480,6 +7572,25 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
         m_meshPreparation.Cancel(prefetch->ticket);
         prefetch = m_meshImportPrefetch.erase(prefetch);
     }
+}
+
+const std::vector<FileSceneRuntime::MeshObject>& Engine::CollectFrameMeshObjects(const FileBackedDemoScene& scene)
+{
+    FrameMeshObjects& cached = m_frameMeshObjects;
+    const std::uint64_t runtime = scene.GetRuntimeIdentity();
+    const std::uint64_t structureRevision = scene.GetScene().GetStructureRevision();
+
+    if(!cached.valid || cached.runtime != runtime || cached.structureRevision != structureRevision || cached.frame != m_frameStarted)
+    {
+        cached.valid = false;
+        scene.m_runtime->CollectMeshObjects(cached.meshes);
+        cached.runtime = runtime;
+        cached.structureRevision = structureRevision;
+        cached.frame = m_frameStarted;
+        cached.valid = true;
+    }
+
+    return cached.meshes;
 }
 
 bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata* selection)
@@ -7550,8 +7661,7 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
 
     if (m_meshImportPrefetchOrderRevision != revision || (m_meshImportPrefetchOrder.empty() && m_meshImportPrefetchNext == 0))
     {
-        std::vector<FileSceneRuntime::MeshObject> meshes;
-        scene.m_runtime->CollectMeshObjects(meshes);
+        const std::vector<FileSceneRuntime::MeshObject>& meshes = CollectFrameMeshObjects(scene);
         std::set<std::string> seen;
         m_meshImportPrefetchOrder.clear();
 

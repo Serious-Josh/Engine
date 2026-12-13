@@ -176,6 +176,14 @@ void FileScene::ReleaseObjects() noexcept
     m_objectsReleased = true;
 }
 
+std::vector<SceneObjectDocument> FileScene::TakeObjects() noexcept
+{
+    std::vector<SceneObjectDocument> objects;
+    objects.swap(m_document.objects);
+    m_objectsReleased = true;
+    return objects;
+}
+
 void FileScene::MarkEdited() noexcept
 {
     m_dirty = true;

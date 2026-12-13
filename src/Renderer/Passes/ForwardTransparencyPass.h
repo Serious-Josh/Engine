@@ -193,6 +193,10 @@ public:
     // every colour and opacity target. sharc: also create PSForward's SHARC twin (NVIDIA's headers are deployed); without it the
     // Sharc flag is cleared and the rays' hits take the environment's irradiance.
     bool Initialize(ID3D12Device* device, ShaderLibrary& shaderLibrary, DXGI_FORMAT colorFormat, bool sharc);
+    // H1 (load hitches): takes the pipelines of a pass initialized on a pipeline worker (Initialize with the same arguments and a
+    // private shader library: pipelines only, no resources), leaving `prepared` empty. False, taking nothing, when `prepared` is
+    // not initialized.
+    bool AdoptPipelines(ForwardTransparencyPass& prepared);
     bool IsInitialized() const noexcept
     {
         for(const auto& pair : m_pipelines)

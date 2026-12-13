@@ -6,7 +6,10 @@
 #include "Scene/SceneEcsShadow.h"
 #include "Scene/SceneHierarchyTransforms.h"
 
+#include "Core/Log.h"
+
 #include <algorithm>
+#include <string>
 #include <cstring>
 #include <string_view>
 
@@ -71,6 +74,22 @@ auto SceneTransformSystem::WithoutHook(Scene& scene, Call&& call)
     return call();
 }
 
+namespace
+{
+    // Which check made a full sync fail, once per structure revision (a failed state is remembered, so this is rare).
+    void LogSyncFailure(const char* reason, std::uint64_t structureRevision)
+    {
+        static std::uint64_t logged = ~0ull;
+
+        if(logged != structureRevision)
+        {
+            logged = structureRevision;
+            Log::Warning(std::string("Transform system: sync with the scene failed (") + reason + ", structure revision " +
+                std::to_string(structureRevision) + "); the scene's own transform path is used until the scene changes.");
+        }
+    }
+}
+
 bool SceneTransformSystem::Sync(Scene& scene) noexcept
 {
     try
@@ -91,7 +110,20 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
             return true;
         }
 
+        // A pass that failed for this exact state fails again: answer at once, so per-slot callers (the Hierarchy's icon
+        // rebuild) stay linear while the scene is in a state the system does not cover.
+        if(m_failed && *m_failed == key)
+        {
+            return false;
+        }
+
         m_synced.reset();
+        const auto fail = [&](const char* reason)
+        {
+            m_failed = key;
+            LogSyncFailure(reason, key.structureRevision);
+            return false;
+        };
         const RenderSlotTable& objects = scene.m_slots;
         const auto& topology = scene.m_hierarchy;
         const bool hierarchy = scene.HasHierarchy();
@@ -100,7 +132,7 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
         // entities have no slot and are not counted. ECS phase 8 (8k-3a): the authored entities come from the registry.
         if(shadow.AuthoredCount() != scene.GetAuthoredSlotCount())
         {
-            return false;
+            return fail("authored count differs from the scene's authored slot count");
         }
 
         // 1. Slots and entities.
@@ -116,7 +148,8 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
             if(mapped == m_runtime.m_objectMapping.idToRuntimeIndex.end() || mapped->second >= objects.size() ||
                 m_entityBySlot[mapped->second] != Ecs::NullEntity)
             {
-                return false;
+                return fail(mapped == m_runtime.m_objectMapping.idToRuntimeIndex.end() ? "entity id has no runtime slot" :
+                    mapped->second >= objects.size() ? "entity slot out of range" : "two entities map to one slot");
             }
 
             m_entityBySlot[mapped->second] = entity;
@@ -138,9 +171,13 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
 
             if(entity == Ecs::NullEntity)
             {
-                if(scene.IsSlotLive(slot) || (hierarchy && topology.parentSlots[slot]))
+                // ECS phase 8 (8j): a runtime slot (a gameplay-spawned entity or a Thread Set cell) presents no authored
+                // entity; only an authored live slot without one is a mismatch.
+                const bool authoredLive = scene.IsSlotLive(slot) && !scene.IsRuntimeSlot(slot);
+
+                if(authoredLive || (hierarchy && topology.parentSlots[slot]))
                 {
-                    return false;
+                    return fail(authoredLive ? "live slot without an entity" : "parented slot without an entity");
                 }
 
                 continue;
@@ -151,7 +188,7 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
 
             if((parent != nullptr) != parentSlot.has_value() || (parent && m_entityBySlot[*parentSlot] != parent->entity))
             {
-                return false;
+                return fail("registry parent differs from the installed topology");
             }
 
             if(!parent)
@@ -232,6 +269,7 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
         m_lightingChangesKnown = false;
         m_wireframeChangesKnown = false;
         m_prepared = false;
+        m_failed.reset();
         m_synced = key;
         // The key must describe the registry after this pass (Add changes nothing it holds).
         m_synced->entities = m_runtime.m_ecsShadow->AuthoredCount();

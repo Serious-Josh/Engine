@@ -110,15 +110,17 @@ namespace
 
     // Foliage wind: a mesh's (or level's) wind and stream, and a Thread Set cell's spans. Every level of a mesh reaches as far as
     // the full-detail one, and has its trunk.
+    // H1: `trunk`, when given, is the full-detail geometry's trunk already estimated for this mesh (its levels share it).
     bool InitializeMeshWind(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
-        const ImportedMesh& geometry, const std::vector<std::uint32_t>& stream, Mesh& mesh)
+        const ImportedMesh& geometry, const std::vector<std::uint32_t>& stream, Mesh& mesh,
+        const Mesh::WindTrunk* trunk = nullptr)
     {
         const float size = (std::max)({geometry.boundsMax.x - geometry.boundsMin.x, geometry.boundsMax.y - geometry.boundsMin.y,
             geometry.boundsMax.z - geometry.boundsMin.z});
         const float reach = geometry.wind.profile == MeshWindProfile::Thread ? MeshWind::ThreadReach(geometry.threadWindSpans) :
             MeshWind::Reach(geometry.wind, size);
         mesh.SetWind(geometry.wind, reach);
-        mesh.SetWindTrunk(EstimateWindTrunk(geometry));
+        mesh.SetWindTrunk(trunk ? *trunk : EstimateWindTrunk(geometry));
         mesh.SetThreadWindSpans(geometry.wind.profile == MeshWindProfile::Thread ? geometry.threadWindSpans : std::vector<float>{});
         return stream.empty() || mesh.InitializeWindStream(device, uploader, descriptorHeap, stream.data(), stream.size());
     }
@@ -126,6 +128,110 @@ namespace
 
 std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(ImportedMesh geometry, std::string* error,
     const std::vector<float>& widening)
+{
+    if(m_archiveScene)
+    {
+        if(error)
+        {
+            *error = "Archive catalogs take no generated geometry (cooked builds bake it).";
+        }
+
+        return std::nullopt;
+    }
+
+    if(!m_initialized || !m_device || !m_uploader || !m_descriptorHeap)
+    {
+        if(error)
+        {
+            *error = "Generated geometry requires an initialized catalog.";
+        }
+
+        return std::nullopt;
+    }
+
+    return RegisterPreparedGeneratedMesh(PrepareGeneratedMesh(std::move(geometry), widening, m_vertexLayout), error);
+}
+
+FileSceneAssetCatalog::PreparedGeneratedMesh FileSceneAssetCatalog::PrepareGeneratedMesh(ImportedMesh geometry,
+    std::vector<float> widening, const VertexLayout& layout)
+{
+    PreparedGeneratedMesh prepared;
+    prepared.geometry = std::move(geometry);
+    prepared.widening = std::move(widening);
+    const ImportedMesh& mesh = prepared.geometry;
+    std::string metadataError;
+
+    if(mesh.vertices.empty() || mesh.indices.empty() || mesh.indices.size() % 3 != 0 ||
+        !ValidateMeshMetadata(mesh.metadata, mesh.indices.size(), metadataError))
+    {
+        prepared.error = "Generated geometry is empty or its metadata is invalid: " + metadataError;
+        return prepared;
+    }
+
+    for(const std::uint32_t index : mesh.indices)
+    {
+        if(index >= mesh.vertices.size())
+        {
+            prepared.error = "Generated geometry has an index out of range.";
+            return prepared;
+        }
+    }
+
+    // FNV-1a over the exact bytes: vertices, indices, and the metadata's ranges and slot names.
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&hash](const void* data, std::size_t size)
+    {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+
+        for(std::size_t i = 0; i < size; ++i)
+        {
+            hash = (hash ^ bytes[i]) * 1099511628211ull;
+        }
+    };
+    const auto mixCount = [&](std::uint64_t count) { mix(&count, sizeof(count)); };
+    mixCount(mesh.vertices.size());
+    mix(mesh.vertices.data(), mesh.vertices.size() * sizeof(Vertex));
+    mixCount(mesh.indices.size());
+    mix(mesh.indices.data(), mesh.indices.size() * sizeof(std::uint32_t));
+
+    for(const MeshSubmesh& submesh : mesh.metadata.submeshes)
+    {
+        const std::uint32_t range[3] = {submesh.firstIndex, submesh.indexCount, submesh.materialSlot};
+        mix(range, sizeof(range));
+        mixCount(submesh.name.size());
+        mix(submesh.name.data(), submesh.name.size());
+    }
+
+    for(const MeshMaterialSlot& slot : mesh.metadata.materialSlots)
+    {
+        mixCount(slot.id.size());
+        mix(slot.id.data(), slot.id.size());
+        mixCount(slot.name.size());
+        mix(slot.name.data(), slot.name.size());
+    }
+
+    char digits[17] = {};
+    static constexpr char hex[] = "0123456789abcdef";
+
+    for(int i = 0; i < 16; ++i)
+    {
+        digits[i] = hex[(hash >> (60 - 4 * i)) & 0xF];
+    }
+
+    prepared.reference = std::string("generated:") + digits;
+    // What Mesh::Initialize and InitializeMeshWind would compute from the same geometry.
+    prepared.silhouetteEdges = Mesh::CalculateSilhouetteEdges(mesh.vertices.data(), mesh.vertices.size(), layout,
+        mesh.indices.data(), mesh.indices.size());
+
+    if(mesh.wind.profile == MeshWindProfile::Thread)
+    {
+        prepared.windTrunk = EstimateWindTrunk(mesh);
+    }
+
+    return prepared;
+}
+
+std::optional<std::string> FileSceneAssetCatalog::RegisterPreparedGeneratedMesh(PreparedGeneratedMesh prepared, std::string* error)
 {
     const auto fail = [&](const std::string& message) -> std::optional<std::string>
     {
@@ -147,64 +253,15 @@ std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(Imported
         return fail("Generated geometry requires an initialized catalog.");
     }
 
+    if(prepared.reference.empty())
+    {
+        return fail(prepared.error);
+    }
+
+    ImportedMesh& geometry = prepared.geometry;
+    const std::vector<float>& widening = prepared.widening;
     std::string metadataError;
-
-    if(geometry.vertices.empty() || geometry.indices.empty() || geometry.indices.size() % 3 != 0 ||
-        !ValidateMeshMetadata(geometry.metadata, geometry.indices.size(), metadataError))
-    {
-        return fail("Generated geometry is empty or its metadata is invalid: " + metadataError);
-    }
-
-    for(const std::uint32_t index : geometry.indices)
-    {
-        if(index >= geometry.vertices.size())
-        {
-            return fail("Generated geometry has an index out of range.");
-        }
-    }
-
-    // FNV-1a over the exact bytes: vertices, indices, and the metadata's ranges and slot names.
-    std::uint64_t hash = 14695981039346656037ull;
-    const auto mix = [&hash](const void* data, std::size_t size)
-    {
-        const auto* bytes = static_cast<const unsigned char*>(data);
-
-        for(std::size_t i = 0; i < size; ++i)
-        {
-            hash = (hash ^ bytes[i]) * 1099511628211ull;
-        }
-    };
-    const auto mixCount = [&](std::uint64_t count) { mix(&count, sizeof(count)); };
-    mixCount(geometry.vertices.size());
-    mix(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
-    mixCount(geometry.indices.size());
-    mix(geometry.indices.data(), geometry.indices.size() * sizeof(std::uint32_t));
-
-    for(const MeshSubmesh& submesh : geometry.metadata.submeshes)
-    {
-        const std::uint32_t range[3] = {submesh.firstIndex, submesh.indexCount, submesh.materialSlot};
-        mix(range, sizeof(range));
-        mixCount(submesh.name.size());
-        mix(submesh.name.data(), submesh.name.size());
-    }
-
-    for(const MeshMaterialSlot& slot : geometry.metadata.materialSlots)
-    {
-        mixCount(slot.id.size());
-        mix(slot.id.data(), slot.id.size());
-        mixCount(slot.name.size());
-        mix(slot.name.data(), slot.name.size());
-    }
-
-    char digits[17] = {};
-    static constexpr char hex[] = "0123456789abcdef";
-
-    for(int i = 0; i < 16; ++i)
-    {
-        digits[i] = hex[(hash >> (60 - 4 * i)) & 0xF];
-    }
-
-    std::string reference = std::string("generated:") + digits;
+    std::string reference = std::move(prepared.reference);
 
     if(const auto found = m_generatedMeshes.find(reference); found != m_generatedMeshes.end())
     {
@@ -224,7 +281,7 @@ std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(Imported
     auto generated = std::make_unique<GeneratedMesh>();
 
     if(!generated->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap, geometry.vertices.data(), geometry.vertices.size(),
-           m_vertexLayout, geometry.indices.data(), geometry.indices.size()))
+           m_vertexLayout, geometry.indices.data(), geometry.indices.size(), &prepared.silhouetteEdges))
     {
         return fail("Generated geometry upload failed.");
     }
@@ -245,7 +302,7 @@ std::optional<std::string> FileSceneAssetCatalog::RegisterGeneratedMesh(Imported
 
     // Foliage wind: a Thread Set cell whose threads move in the wind. Without it the cell still draws, still.
     if(geometry.wind.profile == MeshWindProfile::Thread && !InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry,
-           geometry.windStream, generated->mesh))
+           geometry.windStream, generated->mesh, &prepared.windTrunk))
     {
         generated->mesh.SetWind({}, 0.0f);
         Log::Warning("A Thread Set cell's wind could not be uploaded; it stands still.");
@@ -612,7 +669,8 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
             }
         }
 
-        const MaterialCacheKey key{std::filesystem::canonical(paths.GetRoot()), id->ToString()};
+        // The pass's canonical root when a validation pass is open (one resolution per pass), else resolved now.
+        const MaterialCacheKey key{CanonicalProjectRoot(), id->ToString()};
         const auto cached = m_projectMaterials.find(key);
 
         if(!fresh && cached != m_projectMaterials.end())
@@ -2050,7 +2108,7 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
                 source.vertexColors.data(), source.vertexColors.size())) &&
             (source.levelMorph.empty() || level->InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
                 source.levelMorph.data(), source.levelMorph.size() * sizeof(MeshLevelMorph))) &&
-            InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, source.windStream, *level);
+            InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, source.windStream, *level, &mesh.GetWindTrunk());
 
         if(!created)
         {
@@ -2094,9 +2152,25 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
     return true;
 }
 
+std::size_t FileSceneAssetCatalog::EstimateGeometryUploadBytes(const ImportedMesh& geometry) const
+{
+    size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
+        geometry.vertexColors.size() * sizeof(std::uint32_t) + geometry.levelMorph.size() * sizeof(MeshLevelMorph) +
+        geometry.windStream.size() * sizeof(std::uint32_t) + (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
+
+    for(const ImportedMeshLevel& level : geometry.coarserLevels)
+    {
+        bytes += level.vertices.size() * m_vertexLayout.GetStride() + level.indices.size() * sizeof(unsigned int) +
+            level.vertexColors.size() * sizeof(std::uint32_t) + level.levelMorph.size() * sizeof(MeshLevelMorph) +
+            level.windStream.size() * sizeof(std::uint32_t) + (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
+    }
+
+    return bytes;
+}
+
 Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
     std::shared_ptr<const ImportedMesh> prepared, std::shared_ptr<const CookedMeshResidencyEvidence> cooked,
-    Renderer* deferredUploads)
+    Renderer* deferredUploads, Microsoft::WRL::ComPtr<ID3D12Resource> staging, std::size_t stagingCapacity)
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
 
@@ -2110,16 +2184,7 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
     {
         // S0.8B: an ordinary mesh's copies are deferred to the Renderer when it has room; the buffers, views and tracked
         // states are created exactly as by the synchronous upload.
-        size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
-            geometry.vertexColors.size() * sizeof(std::uint32_t) + geometry.levelMorph.size() * sizeof(MeshLevelMorph) +
-            geometry.windStream.size() * sizeof(std::uint32_t) + (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
-
-        for(const ImportedMeshLevel& level : geometry.coarserLevels)
-        {
-            bytes += level.vertices.size() * m_vertexLayout.GetStride() + level.indices.size() * sizeof(unsigned int) +
-                level.vertexColors.size() * sizeof(std::uint32_t) + level.levelMorph.size() * sizeof(MeshLevelMorph) +
-                level.windStream.size() * sizeof(std::uint32_t) + (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
-        }
+        const size_t bytes = EstimateGeometryUploadBytes(geometry);
 
         const auto initialize = [&]()
         {
@@ -2135,7 +2200,16 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
         if(deferredUploads && deferredUploads->CanQueueGeometryUploads(bytes))
         {
             DeferredBufferUploadBatch batch;
-            batch.stagingCapacity = MeshArena::Enabled() ? bytes + 4096 : 0;
+            // H1: the batch's uploads share one staging buffer (one upload-heap allocation per mesh instead of one per buffer);
+            // what does not fit the estimate gets its own, as before.
+            batch.stagingCapacity = bytes + 4096;
+
+            // A staging buffer made off the main thread for this geometry, when it holds the batch.
+            if(staging && stagingCapacity >= batch.stagingCapacity)
+            {
+                batch.staging = std::move(staging);
+                batch.stagingCapacity = stagingCapacity;
+            }
             m_uploader->SetDeferredBufferBatch(&batch);
             const bool initialized = initialize();
             m_uploader->SetDeferredBufferBatch(nullptr);
@@ -2183,19 +2257,38 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
 
 void FileSceneAssetCatalog::PollMeshUploads(Renderer& renderer)
 {
-    for(auto& [key, asset] : m_projectMeshes)
+    for(auto entry = m_projectMeshes.begin(); entry != m_projectMeshes.end();)
     {
-        if(asset->published || !asset->uploadTicket)
+        MeshAsset& asset = *entry->second;
+
+        if(asset.published || !asset.uploadTicket)
         {
+            ++entry;
             continue;
         }
 
+        const Renderer::GeometryUploadState state = renderer.TakeGeometryUploadState(asset.uploadTicket);
+
         // Submitted: every later recording on the frame queue (BLAS builds, draws) follows the copies.
-        if(renderer.TakeGeometryUploadState(asset->uploadTicket) == Renderer::GeometryUploadState::Submitted)
+        if(state == Renderer::GeometryUploadState::Submitted)
         {
-            asset->uploadTicket = 0;
-            asset->published = true;
+            asset.uploadTicket = 0;
+            asset.published = true;
         }
+        // H2 (load hitches): the Renderer no longer knows the ticket. Its copies were dropped with a GPU drain before they ran
+        // (Renderer::ReleaseGeometryUploads in a scene resource re-initialization for this same scene, such as the runtime slot
+        // growth Thread Set cells make), so the mesh never received its data; unpublished, it was never drawn either. Without
+        // this the residency scan waited on it forever. Drop it (nothing on the GPU can use it after the drain): residency
+        // makes it again.
+        else if(state == Renderer::GeometryUploadState::Unknown)
+        {
+            Log::Info("Mesh residency: asset:" + std::get<1>(entry->first) +
+                "'s geometry copies were dropped by a GPU drain before they ran; it is uploaded again.");
+            entry = m_projectMeshes.erase(entry); // Unpublished: ~MeshAsset releases the mesh.
+            continue;
+        }
+
+        ++entry;
     }
 }
 
@@ -2216,7 +2309,8 @@ bool FileSceneAssetCatalog::IsMeshUploadPending(std::string_view reference) cons
 }
 
 Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
-    const ProjectMeshPreparationService::Completion& completion, std::string* errorMessage, Renderer* deferredUploads)
+    const ProjectMeshPreparationService::Completion& completion, std::string* errorMessage, Renderer* deferredUploads,
+    Microsoft::WRL::ComPtr<ID3D12Resource> staging, std::size_t stagingCapacity)
 {
     m_meshError.clear();
     const auto fail = [&](const std::string& message) -> Mesh*
@@ -2308,7 +2402,7 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
         Mesh* mesh = nullptr;
         {
             const MeshLoadTiming::AddScope createTiming(createMilliseconds);
-            mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads);
+            mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads, std::move(staging), stagingCapacity);
         }
 
         if (MeshLoadTiming::Enabled())

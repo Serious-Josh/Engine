@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 
 namespace
 {
@@ -112,11 +113,56 @@ std::optional<Matrix4> ObjectWorld(FileSceneRuntime& runtime, const Ecs::Registr
     return scene.GetSlots().GetUnswayedPresentationModel(held->slot);
 }
 
+// H2: main-thread time per frame for creating and uploading adopted cell meshes (at least one mesh a frame).
+constexpr double RegistrationBudgetMs = 6.0;
+
 std::string CellName(const std::string& owner, const Threads::CellKey& key)
 {
     return owner + " (threads " + std::to_string(key.x) + ", " + std::to_string(key.y) + ", " + std::to_string(key.z) + ")";
 }
 } // namespace
+
+ThreadCellPresenter::~ThreadCellPresenter()
+{
+    for(Set& set : m_sets)
+    {
+        AbandonGeneration(set);
+    }
+
+    CollectAbandoned(true);
+}
+
+void ThreadCellPresenter::CollectAbandoned(bool wait) noexcept
+{
+    std::erase_if(m_abandoned, [wait](const auto& job)
+    {
+        try
+        {
+            if(wait)
+            {
+                job->wait();
+                return true;
+            }
+
+            return job->wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        }
+        catch(...)
+        {
+            return true;
+        }
+    });
+}
+
+void ThreadCellPresenter::AbandonGeneration(Set& set)
+{
+    if(set.job)
+    {
+        m_abandoned.push_back(std::move(set.job));
+    }
+
+    set.job.reset();
+    set.adopting.reset();
+}
 
 void ThreadCellPresenter::Reset(FileSceneRuntime* runtime, Renderer* renderer) noexcept
 {
@@ -130,6 +176,11 @@ void ThreadCellPresenter::Reset(FileSceneRuntime* runtime, Renderer* renderer) n
                 ReleaseCell(*runtime, *renderer, cell);
             }
         }
+    }
+
+    for(Set& set : m_sets)
+    {
+        AbandonGeneration(set);
     }
 
     m_sets.clear();
@@ -206,76 +257,155 @@ bool ThreadCellPresenter::PoseCells(FileSceneRuntime& runtime, Set& set, const M
     return true;
 }
 
-bool ThreadCellPresenter::Regenerate(FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, Renderer& renderer, Set& set,
-    const ThreadSetComponent& component)
+void ThreadCellPresenter::StartGeneration(FileSceneAssetCatalog& catalog, Set& set, const ThreadSetComponent& component)
+{
+    AbandonGeneration(set);
+    set.jobComponent = component;
+
+    // The worker owns copies of everything it reads (the catalog or scene may be gone before it finishes).
+    auto job = [component, projectRoot = catalog.GetProjectRoot(), layout = catalog.GetVertexLayout()]()
+    {
+        const auto start = std::chrono::steady_clock::now();
+        auto generation = std::make_shared<Generation>();
+        generation->component = component;
+
+        // 1. Geometry, on the CPU: threads, tubes, cells, and what each cell mesh's registration computes from it.
+        std::vector<Threads::CellMesh> cells;
+        std::vector<std::string> materials;
+        std::size_t threadCount = 0;
+
+        if(component.enabled)
+        {
+            std::string error;
+
+            if(!Threads::ValidateThreadSetData(component.data, error))
+            {
+                generation->notDrawn = error;
+            }
+            else
+            {
+                // The same cells Build Game bakes (Threads::BuildSetCells), with the settled shapes when the sidecar matches.
+                cells = Threads::BuildSetCells(component.data, projectRoot, materials, &threadCount, &generation->unsettled);
+            }
+        }
+
+        generation->cells.resize(cells.size());
+        generation->meshes.reserve(cells.size());
+
+        for(std::size_t i = 0; i < cells.size(); ++i)
+        {
+            PlannedCell& planned = generation->cells[i];
+            planned.key = cells[i].key;
+            planned.threads = cells[i].threadCount;
+            planned.triangles = static_cast<std::uint32_t>(cells[i].metadata.submeshes.empty() ? 0 :
+                (cells[i].metadata.submeshes.back().firstIndex + cells[i].metadata.submeshes.back().indexCount) / 3);
+
+            for(std::size_t slot = 0; slot < cells[i].materials.size(); ++slot)
+            {
+                const std::string& material = materials[cells[i].materials[slot]];
+
+                if(!material.empty())
+                {
+                    planned.materialSlotBindings.emplace_back(cells[i].metadata.materialSlots[slot].id, material);
+                }
+            }
+
+            std::ranges::sort(planned.materialSlotBindings);
+
+            ImportedMesh geometry;
+            geometry.vertices = std::move(cells[i].vertices);
+            geometry.indices = std::move(cells[i].indices);
+            geometry.metadata = cells[i].metadata;
+            geometry.boundsMin = cells[i].boundsMin;
+            geometry.boundsMax = cells[i].boundsMax;
+            Threads::AttachCellWind(cells[i], geometry);
+            generation->meshes.push_back(FileSceneAssetCatalog::PrepareGeneratedMesh(std::move(geometry),
+                std::move(cells[i].widening), layout));
+        }
+
+        generation->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return generation;
+    };
+
+    try
+    {
+        set.job = std::make_shared<std::future<std::shared_ptr<Generation>>>(std::async(std::launch::async, std::move(job)));
+    }
+    catch(const std::exception& exception)
+    {
+        // No worker could be started: generate here, as before.
+        Log::Warning(std::string("Thread Set generation runs on the main thread: ") + exception.what());
+        std::promise<std::shared_ptr<Generation>> done;
+
+        try
+        {
+            done.set_value(job());
+        }
+        catch(...)
+        {
+            done.set_exception(std::current_exception());
+        }
+
+        set.job = std::make_shared<std::future<std::shared_ptr<Generation>>>(done.get_future());
+    }
+}
+
+bool ThreadCellPresenter::RegisterGenerationMeshes(FileSceneAssetCatalog& catalog, Generation& generation, double& budgetMs)
+{
+    while(generation.registered < generation.meshes.size())
+    {
+        if(budgetMs <= 0.0)
+        {
+            return false;
+        }
+
+        const auto start = std::chrono::steady_clock::now();
+        const std::size_t i = generation.registered++;
+        std::string error;
+        const std::optional<std::string> reference = catalog.RegisterPreparedGeneratedMesh(std::move(generation.meshes[i]), &error);
+        generation.meshes[i] = {};
+
+        if(!reference)
+        {
+            Log::Warning("A Thread Set cell is not drawn: " + error);
+        }
+        else
+        {
+            generation.cells[i].reference = *reference;
+        }
+
+        const double spent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        budgetMs -= spent;
+        generation.milliseconds += spent;
+    }
+
+    generation.meshes.clear();
+    return true;
+}
+
+bool ThreadCellPresenter::ApplyGeneration(FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, Renderer& renderer, Set& set,
+    const Generation& generation)
 {
     const auto start = std::chrono::steady_clock::now();
     SceneEcsShadow* shadow = runtime.GetEcsShadow();
     Ecs::Registry& registry = shadow->MutableRegistry();
 
-    // 1. Geometry, on the CPU: threads, tubes, cells, and one catalog mesh per cell (an unchanged cell finds its mesh again).
-    std::vector<Threads::CellMesh> cells;
-    std::vector<std::string> materials;
-    std::size_t threadCount = 0;
-
-    if(component.enabled)
-    {
-        std::string error;
-
-        if(!Threads::ValidateThreadSetData(component.data, error))
-        {
-            Log::Warning("Thread Set is not drawn: " + error);
-        }
-        else
-        {
-            // The same cells Build Game bakes (Threads::BuildSetCells), with the settled shapes when the sidecar matches.
-            std::string unsettled;
-            cells = Threads::BuildSetCells(component.data, catalog.GetProjectRoot(), materials, &threadCount, &unsettled);
-
-            if(!unsettled.empty())
-            {
-                Log::Info("Thread Set drawn unsettled: " + unsettled);
-            }
-        }
-    }
-
-    std::vector<std::string> references(cells.size());
-
-    for(std::size_t i = 0; i < cells.size(); ++i)
-    {
-        ImportedMesh geometry;
-        geometry.vertices = std::move(cells[i].vertices);
-        geometry.indices = std::move(cells[i].indices);
-        geometry.metadata = cells[i].metadata;
-        geometry.boundsMin = cells[i].boundsMin;
-        geometry.boundsMax = cells[i].boundsMax;
-        Threads::AttachCellWind(cells[i], geometry);
-        std::string error;
-        const std::optional<std::string> reference = catalog.RegisterGeneratedMesh(std::move(geometry), &error, cells[i].widening);
-
-        if(!reference)
-        {
-            Log::Warning("A Thread Set cell is not drawn: " + error);
-            continue;
-        }
-
-        references[i] = *reference;
-    }
-
     // 2. Cells kept (same key and geometry), cells released, cells to create.
     std::vector<Cell> kept;
     std::vector<std::size_t> created;
 
+    const std::vector<PlannedCell>& cells = generation.cells;
+
     for(std::size_t i = 0; i < cells.size(); ++i)
     {
-        if(references[i].empty())
+        if(cells[i].reference.empty())
         {
             continue;
         }
 
         const auto existing = std::ranges::find_if(set.cells, [&](const Cell& cell)
         {
-            return cell.key == cells[i].key && cell.reference == references[i];
+            return cell.key == cells[i].key && cell.reference == cells[i].reference;
         });
 
         if(existing != set.cells.end())
@@ -320,28 +450,16 @@ bool ThreadCellPresenter::Regenerate(FileSceneRuntime& runtime, FileSceneAssetCa
     {
         Cell cell;
         cell.key = cells[i].key;
-        cell.reference = references[i];
-        cell.threads = cells[i].threadCount;
-        cell.triangles = static_cast<std::uint32_t>(cells[i].metadata.submeshes.empty() ? 0 :
-            (cells[i].metadata.submeshes.back().firstIndex + cells[i].metadata.submeshes.back().indexCount) / 3);
+        cell.reference = cells[i].reference;
+        cell.threads = cells[i].threads;
+        cell.triangles = cells[i].triangles;
 
         try
         {
             cell.entity = shadow->CreateRuntimeEntity(levelIndex, "threads-" + std::to_string(m_nextGuid++), CellName(ownerName, cell.key));
             SceneEcs::MeshRenderer meshRenderer;
             meshRenderer.meshReference = cell.reference;
-
-            for(std::size_t slot = 0; slot < cells[i].materials.size(); ++slot)
-            {
-                const std::string& material = materials[cells[i].materials[slot]];
-
-                if(!material.empty())
-                {
-                    meshRenderer.materialSlotBindings.emplace_back(cells[i].metadata.materialSlots[slot].id, material);
-                }
-            }
-
-            std::ranges::sort(meshRenderer.materialSlotBindings);
+            meshRenderer.materialSlotBindings = cells[i].materialSlotBindings; // Sorted by the generation.
             registry.Add(cell.entity, std::move(meshRenderer));
         }
         catch(const std::exception& exception)
@@ -400,10 +518,11 @@ bool ThreadCellPresenter::Regenerate(FileSceneRuntime& runtime, FileSceneAssetCa
         set.cells.push_back(std::move(cell));
     }
 
-    set.component = component;
+    set.component = generation.component;
+    set.generated = true;
     set.posed = false;
-    m_statistics.lastGenerationMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-    (void)threadCount;
+    m_statistics.lastGenerationMs = generation.milliseconds +
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     return true;
 }
 
@@ -413,6 +532,11 @@ void ThreadCellPresenter::Advance(FileSceneRuntime& runtime, FileSceneAssetCatal
 
     if(!shadow || catalog.IsArchiveActivation())
     {
+        for(Set& set : m_sets)
+        {
+            AbandonGeneration(set);
+        }
+
         m_sets.clear();
         m_statistics = {};
         return;
@@ -420,8 +544,15 @@ void ThreadCellPresenter::Advance(FileSceneRuntime& runtime, FileSceneAssetCatal
 
     // A new scene: its slots are not ours to release. A rebuilt registry dropped our entities: release their slots (the slot
     // numbers are still ours) and start again.
+    CollectAbandoned(false);
+
     if(runtime.GetRuntimeIdentity() != m_runtimeIdentity)
     {
+        for(Set& set : m_sets)
+        {
+            AbandonGeneration(set);
+        }
+
         m_sets.clear();
         m_runtimeIdentity = runtime.GetRuntimeIdentity();
         m_shadowGeneration = shadow->Generation();
@@ -434,6 +565,11 @@ void ThreadCellPresenter::Advance(FileSceneRuntime& runtime, FileSceneAssetCatal
             {
                 runtime.ReleaseRuntimeSlot(cell.slot, FileSceneRuntime::LastSubmissionFence(renderer), &renderer);
             }
+        }
+
+        for(Set& set : m_sets)
+        {
+            AbandonGeneration(set);
         }
 
         m_sets.clear();
@@ -475,21 +611,20 @@ void ThreadCellPresenter::Advance(FileSceneRuntime& runtime, FileSceneAssetCatal
             ReleaseCell(runtime, renderer, cell);
         }
 
+        AbandonGeneration(*set);
         set = m_sets.erase(set);
     }
 
-    // Copies first: regeneration adds components, which may move the pool's values.
+    // H2: a set whose component changed gets a generation on a worker (whether or not cells may be restructured now: it only
+    // reads a copy of the component). Copies first: adopting adds components, which may move the pool's values.
     std::vector<std::pair<Ecs::Entity, ThreadSetComponent>> work;
 
     for(const auto& [entity, component] : present)
     {
-        const auto set = std::ranges::find_if(m_sets, [&](const Set& candidate) { return candidate.owner == entity; });
-
-        if(mayRestructure && (set == m_sets.end() || set->retry || !(set->component == *component)))
-        {
-            work.emplace_back(entity, *component);
-        }
+        work.emplace_back(entity, *component);
     }
+
+    double budgetMs = RegistrationBudgetMs;
 
     for(auto& [entity, component] : work)
     {
@@ -502,7 +637,83 @@ void ThreadCellPresenter::Advance(FileSceneRuntime& runtime, FileSceneAssetCatal
             set->owner = entity;
         }
 
-        set->retry = !Regenerate(runtime, catalog, renderer, *set, component);
+        const bool current = set->generated && set->component == component;
+
+        if(current)
+        {
+            // Back to the drawn component: whatever was being made for another one is dropped.
+            if(set->job || set->adopting)
+            {
+                AbandonGeneration(*set);
+            }
+
+            // A refused application, retried with the generation it was made from (its meshes are registered).
+            if(mayRestructure && set->retry && set->applied)
+            {
+                set->retry = !ApplyGeneration(runtime, catalog, renderer, *set, *set->applied);
+            }
+            else if(mayRestructure && set->retry)
+            {
+                StartGeneration(catalog, *set, component);
+                set->retry = false;
+            }
+
+            continue;
+        }
+
+        const bool making = (set->job && set->jobComponent == component) || (set->adopting && set->adopting->component == component);
+
+        if(!making)
+        {
+            StartGeneration(catalog, *set, component);
+        }
+
+        if(set->job && set->job->wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            std::shared_ptr<Generation> generation;
+
+            try
+            {
+                generation = set->job->get();
+            }
+            catch(const std::exception& exception)
+            {
+                Log::Warning(std::string("Thread Set generation failed: ") + exception.what());
+            }
+
+            set->job.reset();
+            set->adopting = std::move(generation);
+
+            if(set->adopting && !set->adopting->notDrawn.empty())
+            {
+                Log::Warning("Thread Set is not drawn: " + set->adopting->notDrawn);
+            }
+
+            if(set->adopting && !set->adopting->unsettled.empty())
+            {
+                Log::Info("Thread Set drawn unsettled: " + set->adopting->unsettled);
+            }
+        }
+
+        // Meshes are created, and cells swapped in, only at a quiet boundary.
+        if(set->adopting && mayRestructure && RegisterGenerationMeshes(catalog, *set->adopting, budgetMs))
+        {
+            std::shared_ptr<const Generation> generation = std::move(set->adopting);
+            set->adopting.reset();
+            set->applied = generation;
+
+            if(!ApplyGeneration(runtime, catalog, renderer, *set, *generation))
+            {
+                // No free slot now: the same generation is applied again next frame.
+                set->component = generation->component;
+                set->generated = true;
+                set->retry = true;
+            }
+            else
+            {
+                set->retry = false;
+            }
+        }
     }
 
     // Cells follow their owner's presented world.

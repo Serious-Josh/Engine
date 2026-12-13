@@ -20,6 +20,8 @@
 #include "assets/ProjectTexturePreparationService.h"
 #include "assets/ProjectMeshPreparationService.h"
 #include "Scene/FileSceneRuntime.h"
+
+#include <future>
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/MeshResidencyPublication.h"
 #include "Scene/SceneMembershipPublication.h"
@@ -45,6 +47,8 @@
 
 // Uninitialized -> ProjectIndependent -> ProjectReady -> Running -> Stopped.
 // Packaged runtime goes from ProjectIndependent straight to Running with its archive scene.
+struct SceneDocument;
+
 enum class EngineState
 {
     Uninitialized,
@@ -816,6 +820,9 @@ private:
         std::string meshReference;
         std::uint64_t ticket = 0;
         std::optional<ProjectMeshPreparationService::Completion> completion;
+        // H1: the upload-heap staging buffer for its deferred copies, created on a worker once the completion arrived.
+        std::shared_future<Microsoft::WRL::ComPtr<ID3D12Resource>> staging;
+        std::size_t stagingCapacity = 0;
     };
 
     static constexpr size_t MaxMeshImportPrefetch = 64;
@@ -835,6 +842,17 @@ private:
     // True when `selection`'s mesh is (now) being prefetched, so the scheduler waits instead of requesting it alone. Without a
     // selection it only tops up the scene-order requests (every frame while residency is unsettled, mesh loading P2).
     bool PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMetadata* selection);
+    // H1: the scene's mesh objects (FileSceneRuntime::CollectMeshObjects), collected once per frame and runtime structure:
+    // activation, automatic residency start and prefetch ordering ask for them in the same frame. Nothing outlives the frame.
+    const std::vector<FileSceneRuntime::MeshObject>& CollectFrameMeshObjects(const FileBackedDemoScene& scene);
+    struct FrameMeshObjects
+    {
+        std::uint64_t runtime = 0;
+        std::uint64_t structureRevision = 0;
+        std::chrono::steady_clock::time_point frame{};
+        bool valid = false;
+        std::vector<FileSceneRuntime::MeshObject> meshes;
+    } m_frameMeshObjects;
     void CountAutomaticPublicationAttempt(const MeshResidencyPublication::AcceptanceResult& result);
     void CountAutomaticRetry(const std::string& reason);
     const char* GetAutomaticResidencyGate(const FileSceneRuntime& runtime) const;
@@ -1006,7 +1024,10 @@ private:
     // before each SelectPresentedConfiguration (recomputed only when the scene or its material table changed, or while its
     // textures stream).
     void UpdateSceneMaterialTierHint();
-    static ReSTIRPTMaterialTier SceneMaterialTier(const FileBackedDemoScene* scene);
+    // H1: displacement / forward, when given, also report whether any material needs close-range displacement or the forward
+    // transparency pass (Renderer::RequestFirstUsePipelines).
+    static ReSTIRPTMaterialTier SceneMaterialTier(const FileBackedDemoScene* scene, bool* displacement = nullptr,
+        bool* forward = nullptr);
     const IDemoScene* m_sceneTierHintScene = nullptr;
     std::uint64_t m_sceneTierHintRevision = ~std::uint64_t{0};
     int m_startupTierNoted = -1;
@@ -1186,6 +1207,23 @@ private:
     std::optional<double> m_windStepForTesting;
 
     std::optional<Editor::FileRequest> m_pendingEditorSceneOperation;
+    // H2 (load hitches): an Editor open request whose scene document is parsed on a worker (a large scene's parse took a
+    // ~0.5 s frame). The request continues on the frame the parse finishes (ProcessEditorSceneRequests); until then no other
+    // lifecycle request is taken.
+    struct PendingEditorOpen
+    {
+        struct Result
+        {
+            bool readable = false;
+            std::shared_ptr<const SceneDocument> document;
+            std::string error;
+        };
+
+        Editor::FileRequest operation;
+        std::filesystem::path resolved;
+        std::future<Result> parse;
+    };
+    std::optional<PendingEditorOpen> m_pendingEditorOpen;
     // W4: the World composed and validated when its open was queued; staged once the scene change is confirmed.
     std::shared_ptr<CompositeWorld> m_pendingCompositeWorld;
 
@@ -1225,6 +1263,10 @@ private:
         const std::filesystem::path& selectedPath = {}, bool overwriteConfirmed = false);
     void ResolveSceneChangeDecision(Editor::SceneChangeDecision decision);
     void ContinueEditorSceneOperation();
+    // H2: the rest of an Editor file request once its document (Load) is known: World composition, the openable check, the
+    // unsaved-changes check, then ContinueEditorSceneOperation. `readable`/`document`/`resolved` are for Load only.
+    void FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, bool readable,
+        const SceneDocument* document, const std::filesystem::path& resolved);
     void RelaunchEditorProject(const std::filesystem::path& manifest, bool created = false);
 
     // A replacement Editor that was created but has not yet shown that it opened its project. This

@@ -2628,6 +2628,17 @@ void FileSceneRuntime::MirrorEcsShadow(const char* operation) noexcept
     }
 }
 
+const std::string* FileSceneRuntime::SavedBytes() const
+{
+    if(!m_savedBytes)
+    {
+        return nullptr;
+    }
+
+    const std::optional<std::string>& bytes = m_savedBytes->get();
+    return bytes ? &*bytes : nullptr;
+}
+
 void FileSceneRuntime::SettleDocument(const char* operation) noexcept
 {
     if(!m_fileScene.HasDocument() || m_fileScene.ObjectsReleased() || m_archiveScene || !m_readOnlyReason.empty() ||
@@ -2667,20 +2678,46 @@ void FileSceneRuntime::SettleDocument(const char* operation) noexcept
 #endif
 
         // A clean standalone scene: the bytes its file holds, for the dirty check (a composite World's baselines are its own).
-        std::optional<std::string> savedBytes;
+        // H1: the released objects go to a worker with a copy of the header and are serialized there; the bytes are the same.
+        std::optional<std::shared_future<std::optional<std::string>>> savedBytes;
 
         if(!m_fileScene.IsDirty() && m_ecsShadowLevels.empty())
         {
-            savedBytes.emplace();
+            auto probe = std::make_shared<SceneDocument>();
+            std::vector<SceneObjectDocument> objects = m_fileScene.TakeObjects();
 
-            if(!SerializeSceneDocument(m_fileScene.GetDocument(), *savedBytes, &error))
+            try
             {
-                savedBytes.reset();
+                // The header only: the document's objects are now released (empty).
+                *probe = m_fileScene.GetDocument();
+                probe->objects = std::move(objects);
+                savedBytes = std::async(std::launch::async, [probe]() -> std::optional<std::string>
+                {
+                    try
+                    {
+                        std::string bytes;
+                        return SerializeSceneDocument(*probe, bytes, nullptr) ? std::optional<std::string>(std::move(bytes)) :
+                            std::nullopt;
+                    }
+                    catch(...)
+                    {
+                        return std::nullopt;
+                    }
+                }).share();
             }
+            catch(...)
+            {
+                // Not handed off: the document keeps its objects; a later operation tries again.
+                m_fileScene.RestoreObjects(objects.empty() ? std::move(probe->objects) : std::move(objects));
+                return;
+            }
+        }
+        else
+        {
+            m_fileScene.ReleaseObjects();
         }
 
         m_savedBytes = std::move(savedBytes);
-        m_fileScene.ReleaseObjects();
         m_ecsShadow->AdoptStamp(CurrentEcsShadowStamp());
         ++m_releaseCounts.releases;
         SceneEcsShadow::CountDocumentEvent(SceneEcsShadow::DocumentEvent::Released);
@@ -3111,8 +3148,8 @@ bool FileSceneRuntime::CheckUnsavedChanges(
         SceneDocument probe = m_fileScene.GetDocument();
         probe.objects = std::move(candidate.objects);
         std::string bytes;
-        objectsEqual = !m_fileScene.IsDirty() && m_savedBytes && SerializeSceneDocument(probe, bytes, nullptr) &&
-            bytes == *m_savedBytes;
+        const std::string* savedBytes = m_fileScene.IsDirty() ? nullptr : SavedBytes();
+        objectsEqual = savedBytes && SerializeSceneDocument(probe, bytes, nullptr) && bytes == *savedBytes;
         dirty = !objectsEqual || !headerEqual;
     }
     else

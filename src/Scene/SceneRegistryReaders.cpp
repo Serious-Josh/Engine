@@ -7,6 +7,8 @@
 #include "Scene/SceneLighting.h"
 
 #include <algorithm>
+#include <set>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -93,6 +95,37 @@ void FileSceneRuntime::CollectCameraObjects(std::vector<CameraObject>& cameras) 
         cameras.push_back({id, NameOf(registry, entity), &registry.Get<CameraComponent>(entity),
             found != mapping.end() ? std::optional<RenderObjectID>(found->second) : std::nullopt});
     }
+}
+
+bool FileSceneRuntime::CollectAuthoredMaterialReferences(std::set<std::string>& references) const
+{
+    if(!m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return false;
+    }
+
+    // The authored entities are those with an identity (ExtractObjects' objects); MeshRenderer holds the document's material
+    // fields (ExtractObject copies them verbatim).
+    // Each is a non-const member (as for OrderedEntities); nothing is written.
+    Ecs::Registry& registry = m_ecsShadow->MutableRegistry();
+    registry.Each<SceneEcs::EntityGuid>([&](Ecs::Entity entity, const SceneEcs::EntityGuid&)
+    {
+        const auto* renderer = registry.TryGet<SceneEcs::MeshRenderer>(entity);
+
+        if(!renderer)
+        {
+            references.emplace();
+            return;
+        }
+
+        references.insert(renderer->materialReference);
+
+        for(const auto& [slot, reference] : renderer->materialSlotBindings)
+        {
+            references.insert(reference);
+        }
+    });
+    return true;
 }
 
 void FileSceneRuntime::CollectMeshObjects(std::vector<MeshObject>& meshes) const

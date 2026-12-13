@@ -41,6 +41,11 @@ bool Renderer::CanQueueGeometryUploads(size_t bytes) const noexcept
     return m_sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && queued + bytes <= MaximumQueuedGeometryBytes;
 }
 
+bool Renderer::IsGeometryUploadQueueFull(size_t bytes) const noexcept
+{
+    return m_sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && !CanQueueGeometryUploads(bytes);
+}
+
 std::uint64_t Renderer::QueueGeometryUploads(DeferredBufferUploadBatch&& batch)
 {
     if(batch.uploads.empty() || !CanQueueGeometryUploads(batch.bytes))

@@ -150,6 +150,30 @@ bool ForwardTransparencyPass::Initialize(ID3D12Device* device, ShaderLibrary& sh
         m_refractionHistoryPipeline.Initialize(device, history);
 }
 
+bool ForwardTransparencyPass::AdoptPipelines(ForwardTransparencyPass& prepared)
+{
+    if(!prepared.IsInitialized())
+    {
+        return false;
+    }
+
+    Shutdown();
+
+    for(std::size_t kind = 0; kind < std::size(m_pipelines); ++kind)
+    {
+        m_pipelines[kind][0].Swap(prepared.m_pipelines[kind][0]);
+        m_pipelines[kind][1].Swap(prepared.m_pipelines[kind][1]);
+    }
+
+    m_sharcShadePipelines[0].Swap(prepared.m_sharcShadePipelines[0]);
+    m_sharcShadePipelines[1].Swap(prepared.m_sharcShadePipelines[1]);
+    m_tilePipeline.CopyFrom(prepared.m_tilePipeline);
+    m_downsamplePipeline.CopyFrom(prepared.m_downsamplePipeline);
+    m_refractionHistoryPipeline.CopyFrom(prepared.m_refractionHistoryPipeline);
+    prepared.Shutdown();
+    return true;
+}
+
 void ForwardTransparencyPass::Shutdown()
 {
     ReleaseResources();

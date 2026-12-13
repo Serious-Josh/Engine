@@ -240,7 +240,27 @@ Material* FileSceneAssetCatalog::ResolveMetadataMaterial(std::string_view refere
         return nullptr;
     }
 
-    return ResolveMaterial(reference);
+    auto* pass = ActiveValidationPass();
+
+    if(!pass)
+    {
+        return ResolveMaterial(reference);
+    }
+
+    // H1: the answer is a function of the exact reference, the registry and the disk, none of which change during one
+    // pass; every object sharing a material reuses it instead of resolving its path again.
+    const std::string key(reference);
+    const auto found = pass->resolvedMaterials.find(key);
+
+    if(found != pass->resolvedMaterials.end())
+    {
+        m_materialError = found->second.error;
+        return found->second.material;
+    }
+
+    Material* material = ResolveMaterial(reference);
+    pass->resolvedMaterials.emplace(key, ValidationPassState::ResolvedMaterial{material, material ? std::string{} : m_materialError});
+    return material;
 }
 
 bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& catalog,

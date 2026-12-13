@@ -19,6 +19,9 @@
 #include "Renderer/ProjectTextureLoader.h"
 #include "assets/ProjectTexturePreparationService.h"
 
+#include <d3d12.h>
+#include <wrl/client.h>
+
 #include <array>
 #include <filesystem>
 #include <functional>
@@ -155,6 +158,28 @@ public:
     // Thread Set cell; it follows from the vertices, so it isn't part of the hash.
     std::optional<std::string> RegisterGeneratedMesh(ImportedMesh geometry, std::string* error = nullptr,
         const std::vector<float>& widening = {});
+
+    // H2 (load hitches): RegisterGeneratedMesh in two halves. PrepareGeneratedMesh does everything that follows from the
+    // geometry alone (validation, the reference hash, silhouette edges, the wind trunk): CPU only and thread-safe, so Thread
+    // Set generation runs it on its worker. RegisterPreparedGeneratedMesh then only creates and uploads (main thread, as
+    // RegisterGeneratedMesh), and gives exactly the mesh and reference RegisterGeneratedMesh gives for the same geometry.
+    struct PreparedGeneratedMesh
+    {
+        ImportedMesh geometry;
+        std::vector<float> widening;
+        // Empty when the geometry is invalid (`error` says why).
+        std::string reference;
+        std::string error;
+        std::vector<std::uint32_t> silhouetteEdges;
+        Mesh::WindTrunk windTrunk;
+    };
+    static PreparedGeneratedMesh PrepareGeneratedMesh(ImportedMesh geometry, std::vector<float> widening, const VertexLayout& layout);
+    std::optional<std::string> RegisterPreparedGeneratedMesh(PreparedGeneratedMesh prepared, std::string* error = nullptr);
+    // The layout generated meshes are made with (fixed once the catalog is initialized).
+    const VertexLayout& GetVertexLayout() const noexcept
+    {
+        return m_vertexLayout;
+    }
     std::size_t GetGeneratedMeshCount() const noexcept
     {
         return m_generatedMeshes.size();
@@ -180,11 +205,15 @@ public:
     // S0.8B: with `deferredUploads`, the geometry's GPU copies are queued with the Renderer instead of uploaded
     // synchronously; the mesh stays unpublished (FindRetainedMesh and residency candidates ignore it) until
     // PollMeshUploads observes their submission. Without it, or when the Renderer's queue is full, as before.
+    // H1: `staging`, when given, is an upload-heap buffer of `stagingCapacity` bytes created off the main thread for this
+    // geometry's deferred copies (used when it holds them all; otherwise the batch creates its own as before).
     Mesh* ResolvePreparedMesh(std::string_view reference,
         const ProjectMeshPreparationService::Completion& completion, std::string* errorMessage,
-        Renderer* deferredUploads = nullptr);
+        Renderer* deferredUploads = nullptr, Microsoft::WRL::ComPtr<ID3D12Resource> staging = {}, std::size_t stagingCapacity = 0);
     void PollMeshUploads(Renderer& renderer);
     bool IsMeshUploadPending(std::string_view reference) const;
+    // H1: the GPU bytes CreateProjectMesh uploads for `geometry` (every buffer of every level), as the deferred queue counts them.
+    std::size_t EstimateGeometryUploadBytes(const ImportedMesh& geometry) const;
     struct CookedPreparationResult
     {
         ProjectMeshPreparationService::Status status = ProjectMeshPreparationService::Status::Invalid;
@@ -365,7 +394,8 @@ private:
     static void SetDisplacementSource(Mesh& mesh, const ImportedMesh& geometry, std::shared_ptr<const void> owner);
     Mesh* CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
         std::shared_ptr<const ImportedMesh> geometry,
-        std::shared_ptr<const CookedMeshResidencyEvidence> cooked = {}, Renderer* deferredUploads = nullptr);
+        std::shared_ptr<const CookedMeshResidencyEvidence> cooked = {}, Renderer* deferredUploads = nullptr,
+        Microsoft::WRL::ComPtr<ID3D12Resource> staging = {}, std::size_t stagingCapacity = 0);
     struct MeshAsset
     {
         std::shared_ptr<const ImportedMesh> geometry;
@@ -532,6 +562,14 @@ private:
 
         std::thread::id owner;
         std::unordered_map<std::string, MaterialResult> materials; // Exact authored reference.
+        // H1: ResolveMetadataMaterial's answer per exact authored reference (the material, or the error it set). Each
+        // pass resolves a reference once; the next pass (the commit's re-verification) resolves it from disk again.
+        struct ResolvedMaterial
+        {
+            Material* material = nullptr;
+            std::string error;
+        };
+        std::unordered_map<std::string, ResolvedMaterial> resolvedMaterials;
         std::map<std::filesystem::path, PinnedSource> sources; // Resolved FBX path.
         std::unordered_map<std::string, ResolvedSource> resolutions; // Exact authored reference.
         // S0.7B: the canonical project root, resolved once per pass (the project directory cannot be replaced during one

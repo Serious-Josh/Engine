@@ -4517,11 +4517,159 @@ bool Renderer::EnsureDisplacementPass()
     if(!m_displacementAttempted)
     {
         m_displacementAttempted = true;
+        // H1: the pipelines the worker prepared when the scene's materials first needed displacement, if complete.
+        DisplacementPass::PreparedPipelines* const prepared = TakeFirstUsePipelines(m_displacementPipelineJob) ?
+            m_displacementPreparedPipelines.get() : nullptr;
         m_displacementPass.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(), m_shaderLibrary,
-            m_resourceDescriptorHeap, GeometryPipelineDescription(false), GeometryPipelineDescription(true));
+            m_resourceDescriptorHeap, GeometryPipelineDescription(false), GeometryPipelineDescription(true), prepared);
+        m_displacementPreparedPipelines.reset();
     }
 
     return m_displacementPass.IsInitialized();
+}
+
+void Renderer::RequestFirstUsePipelines(bool displacement, bool forward)
+{
+    // Cooked bytecode creates without compiling; the private library compiles from loose shaders.
+    if(!m_pipelineWorkerRunning || !m_pipelineWorker || m_shaderLibrary.IsPackaged())
+    {
+        return;
+    }
+
+    const std::filesystem::path root = m_assetRoot / "Shaders";
+    ID3D12Device* const device = m_graphicsDevice.GetDevice();
+
+    const auto submit = [&](FirstUsePipelineJob& job, std::function<bool(ShaderLibrary&)> prepare)
+    {
+        auto shaders = std::make_shared<ShaderLibrary>();
+        RayTracingPipelineRequest request{};
+        request.key = job.key;
+        request.device = m_graphicsDevice.GetRayTracingDevice();
+        // Free-threaded device methods and the private library only; Shutdown joins the worker before the device is released.
+        request.prepareAuxiliary = [shaders, root, prepare = std::move(prepare)]()
+        {
+            const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
+            return shaders->Initialize(root) && prepare(*shaders);
+        };
+
+        job.requested = true;
+
+        if(!m_pipelineWorker->Submit(std::move(request)))
+        {
+            job.taken = true;
+            return false;
+        }
+
+        job.shaders = std::move(shaders);
+        return true;
+    };
+
+    if(displacement && m_displacementEnabled && !m_displacementAttempted && !m_displacementPipelineJob.requested)
+    {
+        auto prepared = std::make_shared<DisplacementPass::PreparedPipelines>();
+        const PipelineDescription opaque = GeometryPipelineDescription(false);
+        const PipelineDescription twoSided = GeometryPipelineDescription(true);
+
+        if(submit(m_displacementPipelineJob, [prepared, device, opaque, twoSided](ShaderLibrary& shaders)
+            {
+                return DisplacementPass::PreparePipelines(device, shaders, opaque, twoSided, *prepared);
+            }))
+        {
+            m_displacementPreparedPipelines = std::move(prepared);
+            Log::Info("Close-range displacement: the scene's materials need it; preparing its pipelines on the pipeline worker.");
+        }
+    }
+
+    if(forward && m_forwardTransparencyEnabled && !m_forwardTransparencyAttempted && !m_forwardPipelineJob.requested)
+    {
+        auto prepared = std::make_shared<ForwardTransparencyPass>();
+        // As RecordForwardTransparency (loose shaders: the SHARC twin wherever NVIDIA's headers are deployed).
+        const bool sharc = NvidiaSharcCapabilityFailure().empty();
+
+        if(submit(m_forwardPipelineJob, [prepared, device, sharc](ShaderLibrary& shaders)
+            {
+                if(prepared->Initialize(device, shaders, DXGI_FORMAT_R16G16B16A16_FLOAT, sharc))
+                {
+                    return true;
+                }
+
+                prepared->Shutdown();
+                return false;
+            }))
+        {
+            m_forwardPreparedPipelines = std::move(prepared);
+            Log::Info("Forward transparency: the scene's materials need it; preparing its pipelines on the pipeline worker.");
+        }
+    }
+}
+
+bool Renderer::TakeFirstUsePipelines(FirstUsePipelineJob& job)
+{
+    if(!job.requested || job.taken || !m_pipelineWorker)
+    {
+        return false;
+    }
+
+    job.taken = true;
+    const auto started = std::chrono::steady_clock::now();
+    RayTracingPipelineJobState state = m_pipelineWorker->GetState(job.key);
+
+    while(state == RayTracingPipelineJobState::Queued || state == RayTracingPipelineJobState::Creating)
+    {
+        // Not started yet: dropped, so the caller's own creation does not wait behind the worker's other jobs.
+        if(state == RayTracingPipelineJobState::Queued && m_pipelineWorker->CancelQueued(job.key))
+        {
+            Log::Info(std::string(job.key) + ": still queued at first use; created on the render thread.");
+            job.shaders.reset();
+            return false;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        state = m_pipelineWorker->GetState(job.key);
+    }
+
+    const std::optional<RayTracingPipelineOutcome> outcome = m_pipelineWorker->TakeCompleted(job.key);
+    const bool succeeded = outcome && outcome->succeeded && outcome->device == m_graphicsDevice.GetRayTracingDevice() && job.shaders;
+
+    if(succeeded)
+    {
+        const std::size_t adopted = m_shaderLibrary.AdoptShaders(*job.shaders);
+        const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        Log::Info(std::string(job.key) + ": adopted at first use (" + std::to_string(adopted) + " shaders; waited " +
+            std::to_string(waited) + " ms).");
+    }
+
+    if(job.shaders)
+    {
+        job.shaders->Shutdown();
+        job.shaders.reset();
+    }
+
+    return succeeded;
+}
+
+void Renderer::ReleaseFirstUsePipelineJobs()
+{
+    // After the pipeline worker's join: no job uses these any more.
+    for(FirstUsePipelineJob* job : {&m_displacementPipelineJob, &m_forwardPipelineJob})
+    {
+        if(job->shaders)
+        {
+            job->shaders->Shutdown();
+            job->shaders.reset();
+        }
+
+        job->requested = false;
+        job->taken = false;
+    }
+
+    m_displacementPreparedPipelines.reset();
+
+    if(m_forwardPreparedPipelines)
+    {
+        m_forwardPreparedPipelines->Shutdown();
+        m_forwardPreparedPipelines.reset();
+    }
 }
 
 bool Renderer::QueueDisplacedDraw(const RenderSlotView& slots, std::size_t renderObjectIndex, const Material& material,
@@ -5089,8 +5237,18 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
         const bool sharc = NvidiaSharcCapabilityFailure().empty() && (!m_shaderLibrary.IsPackaged() ||
             m_shaderLibrary.HasPackagedShader("ForwardTransparencySharc.hlsl", "PSForward", ShaderStage::Pixel));
 
-        if(!m_forwardTransparencyPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            sharc))
+        // H1: the pipelines the worker prepared when the scene's materials first needed the pass, if complete.
+        const bool adopted = TakeFirstUsePipelines(m_forwardPipelineJob) && m_forwardPreparedPipelines &&
+            m_forwardTransparencyPass.AdoptPipelines(*m_forwardPreparedPipelines);
+
+        if(m_forwardPreparedPipelines)
+        {
+            m_forwardPreparedPipelines->Shutdown();
+            m_forwardPreparedPipelines.reset();
+        }
+
+        if(!adopted && !m_forwardTransparencyPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, sharc))
         {
             Log::Error("The forward transparency pass's pipelines are unavailable; transparent materials are not drawn.");
         }
@@ -17723,6 +17881,8 @@ void Renderer::Shutdown()
         m_volumetricShaders.reset();
     }
 
+    ReleaseFirstUsePipelineJobs();
+
     // ReSTIR PT's pipeline worker is joined the same way; after the join no job uses the prepared set, which is released
     // here when it was never adopted (the pass releases its own references below).
     if(m_restirPtPipelineWorker)
@@ -18469,6 +18629,13 @@ bool Renderer::PrepareVolumetrics()
             const bool compiled = views->Initialize(device, *shaders) && field->Initialize(device, unusedHeap, *shaders) &&
                 field->GetPressure().PreparePipelines() &&
                 mist->Initialize(device, unusedHeap, *shaders, unusedUploader, {}, {}, {}) && mist->EnsureMistPipelines();
+
+            // H1: also the mist's first-use pipelines (warm-up only: a failure here leaves them to their first use, as before).
+            if(compiled)
+            {
+                mist->PrepareFirstUsePipelines();
+            }
+
             mist->Shutdown();
             field->Shutdown();
             views->Shutdown();

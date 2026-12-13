@@ -23,9 +23,11 @@
 #include <span>
 #include <algorithm>
 #include <functional>
+#include <future>
 #include <chrono>
 #include <string>
 #include <map>
+#include <set>
 #include <thread>
 #include <vector>
 #include "assets/AssetID.h"
@@ -1141,6 +1143,10 @@ private:
     void CollectCameraObjects(std::vector<CameraObject>& cameras) const;
     // Every object with a mesh reference.
     void CollectMeshObjects(std::vector<MeshObject>& meshes) const;
+    // H1: every authored object's material reference (empty for an object without one) and slot-binding references, read from
+    // the registry: the set a live-document capture lists, without extracting and validating the whole document. False (and
+    // nothing added) when the registry is not current; the caller then reads the live document.
+    bool CollectAuthoredMaterialReferences(std::set<std::string>& references) const;
     // The scene's shadow owner (sun): its first enabled Directional Light (FindDirectionalShadowOwner), or nullopt.
     std::optional<ShadowOwner> FindShadowOwner() const;
 
@@ -1446,7 +1452,9 @@ public:
     DocumentReleaseCounts GetDocumentReleaseCounts() const noexcept
     {
         DocumentReleaseCounts counts = m_releaseCounts;
-        counts.savedBytes = m_savedBytes ? m_savedBytes->size() : 0;
+        // A serialization still running counts as none yet (statistics never wait).
+        const bool ready = m_savedBytes && m_savedBytes->wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        counts.savedBytes = ready && m_savedBytes->get() ? m_savedBytes->get()->size() : 0;
         return counts;
     }
 
@@ -1473,8 +1481,11 @@ private:
     bool RestoreDocumentObjects(const char* operation, std::string* errorMessage);
     // A released document whose registry is not current: the operation is refused, logged and counted; nothing is written.
     bool RefuseStaleRegistry(std::string_view operation, std::string* errorMessage = nullptr) const;
-    // The saved file's bytes of a released standalone scene that was clean when released.
-    std::optional<std::string> m_savedBytes;
+    // The saved file's bytes of a released standalone scene that was clean when released. H1: serialized on a worker from the
+    // released objects (a large scene's serialization was a long main-thread step of every scene commit); the dirty check waits
+    // for it only when it needs the bytes. An empty result: serialization failed (no bytes, as before).
+    std::optional<std::shared_future<std::optional<std::string>>> m_savedBytes;
+    const std::string* SavedBytes() const;
     mutable DocumentReleaseCounts m_releaseCounts;
     mutable SceneDocument m_verificationDocument;
     std::uint64_t m_inPlaceReorders = 0;

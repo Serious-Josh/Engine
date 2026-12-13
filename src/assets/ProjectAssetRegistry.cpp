@@ -36,6 +36,7 @@ bool ProjectAssetRegistry::Register(const AssetRecord& record)
     }
 
     m_records.push_back(record);
+    m_index.emplace(record.id.ToString(), m_records.size() - 1);
     Stamp();
     return true;
 }
@@ -48,12 +49,18 @@ void ProjectAssetRegistry::Stamp() noexcept
 
 const AssetRecord* ProjectAssetRegistry::Find(const AssetID& id) const noexcept
 {
-    const auto it = std::find_if(m_records.begin(), m_records.end(), [&id](const AssetRecord& record)
-    {
-       return record.id == id; 
-    });
+    const auto it = m_index.find(id.ToString());
+    return it == m_index.end() ? nullptr : &m_records[it->second];
+}
 
-    return it == m_records.end() ? nullptr : &*it;
+void ProjectAssetRegistry::RebuildIndex()
+{
+    m_index.clear();
+
+    for(std::size_t position = 0; position < m_records.size(); ++position)
+    {
+        m_index.emplace(m_records[position].id.ToString(), position);
+    }
 }
 
 std::vector<AssetRecord> ProjectAssetRegistry::GetAssets() const
@@ -112,6 +119,7 @@ bool ProjectAssetRegistry::Unregister(const AssetID& id)
        return record.id == id; 
     });
 
+    RebuildIndex();
     Stamp();
     return m_records.size() != oldSize;
 }
@@ -139,5 +147,6 @@ bool ProjectAssetRegistry::UpdateMeshImportUnits(const AssetID& id, const MeshIm
 void ProjectAssetRegistry::Clear() noexcept
 {
     m_records.clear();
+    m_index.clear();
     Stamp();
 }
