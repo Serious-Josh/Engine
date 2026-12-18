@@ -1850,6 +1850,8 @@ bool DlssBackend::EvaluateFrameGeneration(ID3D12GraphicsCommandList* commandList
     options.cameraAspectRatio = evaluation.cameraAspectRatio;
     options.depthInverted = false;
     options.cameraMotionIncluded = true;
+    // F-08: the colour buffers hold HDR values while HDR display output runs.
+    options.colorBuffersHDR = evaluation.colorBuffersHdr;
     options.reset = reset;
     // No motion vector is ever "invalid" in Engine's buffers; the largest float never occurs in them.
     options.motionVectorsInvalidValue = (std::numeric_limits<float>::max)();

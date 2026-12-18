@@ -132,7 +132,9 @@ class RayTracingPipeline
         unsigned int depth = 1) const;
 
     private:
-    bool CreateGlobalRootSignature(ID3D12Device5* device, const RayTracingPipelineDescription& description);
+    // Open speed: `serialized` (optional) receives the serialized root signature (the persistent PSO cache's key).
+    bool CreateGlobalRootSignature(ID3D12Device5* device, const RayTracingPipelineDescription& description,
+        std::vector<char>* serialized = nullptr);
     bool InitializeCompute(ID3D12Device5* device, const std::vector<char>& shader,
         const RayTracingPipelineDescription& description);
 

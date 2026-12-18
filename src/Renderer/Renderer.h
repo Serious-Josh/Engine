@@ -72,6 +72,8 @@
 #include "RayTracing/RayTracingSceneResources.h"
 
 #include "Passes/ToneMapPass.h"
+#include "Passes/PresentEncodePass.h"
+#include "DisplayInfo.h"
 #include "Passes/PresentationResolvePass.h"
 #include "Passes/DlssInputPreparationPass.h"
 #include "Passes/RrInputPreparationPass.h"
@@ -299,6 +301,12 @@ struct RendererOptions
     std::optional<PhysicalSkySettings> physicalSky;
     // S4: rebuild the physical sky now (its On Demand update; the Sky window's Update Now).
     bool physicalSkyUpdateRequest = false;
+    // Atmosphere S-20: the weather's frame (WeatherSystem::GetRenderFrame): its layers are physicalSky's cloud layers (substituted by
+    // the Engine), with their wind drift and the Weather Field. Null: the sky's own layers, exactly as before the weather system.
+    std::shared_ptr<const Weather::RenderFrame> weather;
+    // Weather-aware exposure: simulated weather's total cloud cover seen from the ground (0-1; Engine, WeatherSystem::DrawnAt); below 0
+    // the renderer estimates the cover overhead from the cloud layers themselves.
+    float overheadCloudCover = -1.0f;
     // S4, HDRI option A: the frame's effective sky is the HDRI sky last requested with RequestSkyHdri. The sky's persistent sets
     // light the frame once they hold it (until then, whatever they published last; before any publication, the S0.5 environment).
     bool hdriSky = false;
@@ -930,6 +938,15 @@ class Renderer
         return m_airField.IsInitialized();
     }
 
+    // Atmosphere S-20: the sky clock (seconds) the clouds drifted to last frame; the next frame adds its clamped frame time.
+    double GetSkyTimeSeconds() const noexcept
+    {
+        return m_skyTimeSeconds;
+    }
+
+    // Atmosphere S-20: the direction the last lit frame's sun light travels (zero before the first): the Local weather tier's sun.
+    Vector3 GetLastSunTravelDirection() const noexcept;
+
     // AIR.4F: zeroes all mist on the next frame with mist.
     void ClearAirMist() noexcept
     {
@@ -1295,6 +1312,54 @@ class Renderer
     // between frames (the present path follows it while Frame Generation is available). ENGINE_FRAME_GENERATION=1
     // (diagnostics, Editor only) requests it whatever is saved.
     void SetFrameGenerationRequested(bool requested);
+
+    // F-08 HDR display output (RendererDisplay.cpp). The saved rendering.display settings, from Engine before each Editor or
+    // packaged frame; Render and RenderUIOnly apply them between frames. HDR output runs only when requested and the display the
+    // window is on is in HDR mode in Windows.
+    struct DisplayOutputRequest
+    {
+        bool hdr = false;
+        bool autoBrightness = true;
+        float paperWhiteNits = 203.0f;
+        float peakNits = 1000.0f;
+
+        bool operator==(const DisplayOutputRequest&) const = default;
+    };
+
+    enum class DisplayOutputState
+    {
+        Sdr,
+        HdrActive,
+        // Requested, but Windows has HDR off for this display (or no display information).
+        DisplayNotHdr,
+        // Requested on an HDR display, but the swap chain could not switch.
+        Unsupported
+    };
+
+    struct DisplayOutputStatus
+    {
+        DisplayOutputState state = DisplayOutputState::Sdr;
+        // In use while HDR is active (Auto: from the display; Manual: the settings).
+        float peakNits = 0.0f;
+        float paperWhiteNits = 80.0f;
+        // What the display reports.
+        float displayPeakNits = 0.0f;
+        float displaySdrWhiteNits = 80.0f;
+    };
+
+    void SetDisplayOutputRequest(const DisplayOutputRequest& request);
+    // Between frames, before the UI frame begins (ImGui's pipeline may be recreated) and before TryGetFinalSceneImage (the display
+    // image may be recreated): reads the display, works out whether HDR runs, and switches the swap chain and images when it changes.
+    void ApplyDisplayOutput();
+    // The window's display may have changed (WM_DISPLAYCHANGE, a move or resize): read it again before the next frame.
+    void NotifyDisplayChanged() noexcept { m_displayChangePending = true; }
+    const DisplayOutputStatus& GetDisplayOutputStatus() const noexcept { return m_displayOutputStatus; }
+    bool IsHdrOutputActive() const noexcept { return m_hdrOutputActive; }
+    // The display image's format: m_finalSceneColor, the Frame Generation images, the UI target. R8G8B8A8_UNORM in SDR.
+    DXGI_FORMAT GetDisplayImageFormat() const noexcept
+    {
+        return m_hdrOutputActive ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
 
     FramePresenter::Statistics GetFramePresentationStatistics() const
     {
@@ -2383,6 +2448,30 @@ private:
     }
 
     bool RecreateSwapChain(ID3D12CommandQueue* queue, unsigned int bufferCount);
+
+    // F-08 HDR display output (RendererDisplay.cpp). While HDR runs, the display image (m_finalSceneColor, the Frame Generation
+    // images) and the UI target are FP16 extended sRGB relative to UI white, and PresentEncode writes scRGB into the back buffer
+    // or the present composite. In SDR none of this exists and every frame is drawn as before.
+    DisplayInfo m_displayInfo;
+    DisplayOutputRequest m_displayOutputRequest;
+    DisplayOutputStatus m_displayOutputStatus;
+    bool m_displayChangePending = true;
+    bool m_hdrOutputActive = false;
+    // The attempt that failed (swap chain or images), not retried until the request or the display changes.
+    bool m_hdrOutputFailed = false;
+    RenderTarget m_uiComposition;
+    PresentEncodePass m_presentEncodePass;
+    unsigned int m_displayChangeSerial = 0;
+    bool SwitchDisplayOutput(bool hdr);
+    // The UI target at the application extent (created on demand while HDR runs).
+    bool EnsureUiComposition();
+    // HDR: source (readable by the pixel shader) into target (RENDER_TARGET) as scRGB.
+    void RecordPresentEncode(ID3D12GraphicsCommandList* commandList, RenderTarget& source, D3D12_CPU_DESCRIPTOR_HANDLE target,
+        unsigned int width, unsigned int height);
+    // HDR: the UI over a cleared UI target with draw(), then the UI target into target (RENDER_TARGET), as scRGB.
+    void RecordUiThroughComposition(ID3D12GraphicsCommandList* commandList, D3D12_CPU_DESCRIPTOR_HANDLE target,
+        const float clearColor[4], const std::function<void()>& draw);
+
     bool HasPresentationTarget() const;
     // withGeneratedFrame: a scene frame, which also takes a composite for its generated frame while Frame Generation runs.
     bool AcquirePresentationTarget(PresentationTarget& target, bool withGeneratedFrame = false);
@@ -2813,6 +2902,8 @@ private:
         unsigned int height, bool drawProgress) const;
     // Stage 4.3/4.5: set by unlit frames, so the first lit one snaps the auto exposure instead of adapting from black.
     bool m_exposureSnapAfterUnlitFrames = false;
+    // ns-look: the last frame's exposure snapped without (or with another view's) clouds: snap once more when they are there.
+    bool m_exposureSnapForClouds = false;
     // Whether the last recorded frame lit anything (GetRenderedConfiguration).
     bool m_litLastFrame = true;
     // Stage 4.3: armed by SelectPresentedConfiguration while the first request prepares, consumed by the next recording.
@@ -4298,6 +4389,7 @@ private:
     std::uint64_t m_frameSkyGeneration = 0;
     // S5 (§14.3): the sky clock (seconds of frame time, clamped per frame) the clouds' wind moves with.
     double m_skyTimeSeconds = 0.0;
+    Vector3 m_lastSunTravelDirection{0.0f, 0.0f, 0.0f};
     // S5B: lighting cuts. A jump the temporal histories cannot follow (FrameLighting.h historyCut for the lights; the published
     // sky's irradiance-cube mean changing by LightingCutRatio) gets the camera cut's history handling: ApplyLightingCut.
     // m_cutLighting: the last recorded frame's lighting. m_skyIrradianceMean: the published sky's mean (render units) once read

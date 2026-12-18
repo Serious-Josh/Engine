@@ -84,7 +84,8 @@ cbuffer AirMistConstants : register(b0)
     int3 emitBoxMinimum;
     uint emitStep;
     uint3 emitBoxSize;
-    uint emitPadding1;
+    // Atmosphere follow-up item 6: the ambient vapour mixing ratio (kg/kg) from the weather, for a later condensation pass (unused).
+    float ambientVapor;
 };
 
 // Matches GpuMistEmitter (AirField.cpp) and MistEmitterShape (MistEmitterComponent.h).

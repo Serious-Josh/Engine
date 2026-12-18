@@ -42,6 +42,8 @@ struct EffectiveSceneEnvironment
     std::optional<MistRenderSettings> mistRendering;
     std::optional<AirEnvironmentSettings> airEnvironment;
     std::optional<AirSimulationSettings> airSimulation;
+    // Atmosphere and weather (S-20): the World's Weather block (no Local override): a valid World's, else the scene's own.
+    std::optional<WeatherSettings> weather;
 
     bool operator==(const EffectiveSceneEnvironment&) const = default;
 };

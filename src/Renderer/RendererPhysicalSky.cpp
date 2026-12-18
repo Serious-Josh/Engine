@@ -6,9 +6,15 @@
 #include "Scene/PhotometricUnits.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 // Physical sky S1 (Documentation/Rendering/Physical_Sky_Design_Proposal.md §4.1-4.5): the renderer's side of SkyAtmosphere. Which
 // environment a frame reads, and when the sky re-bakes. Ownership and publication are described in SkyAtmosphere.h.
+
+Vector3 Renderer::GetLastSunTravelDirection() const noexcept
+{
+    return m_lastSunTravelDirection;
+}
 
 EnvironmentMap& Renderer::ActiveEnvironment() noexcept
 {
@@ -155,7 +161,10 @@ void Renderer::ResolveSkyHdriPublication()
 void Renderer::SelectFrameEnvironment(const RendererOptions& options)
 {
     // S5: the sky clock (frame time, at most a quarter second per frame) the clouds' wind moves with.
-    m_skyTimeSeconds += std::clamp(double(options.frameDeltaSeconds), 0.0, 0.25);
+    // Diagnostic (2026-12-18): ENGINE_DIAG_SKY_TIME_FROZEN=1 holds the sky clock at 0 (identity captures of shader changes: the
+    // wind no longer moves the clouds between runs that differ only in timing).
+    static const bool skyTimeFrozen = std::getenv("ENGINE_DIAG_SKY_TIME_FROZEN") != nullptr;
+    m_skyTimeSeconds += skyTimeFrozen ? 0.0 : std::clamp(double(options.frameDeltaSeconds), 0.0, 0.25);
 
     // The sky lights the frame once it has published at least once for a Physical sky, or (S4) for an HDRI sky whose preparation
     // has not failed. Until then (the first frames after a switch), m_environment does, which the Engine has asked to hold the
@@ -270,6 +279,8 @@ void Renderer::RecordPhysicalSkyBake(ID3D12GraphicsCommandList* commandList, con
         frame.moonAngularRadius = frameLighting.moonAngularRadius;
         frame.sunAngularRadius = frameLighting.sun.angularRadius;
         frame.renderScale = Photometry::RenderScale(double(frameLighting.atmosphereSun.referenceEV100));
+        // Atmosphere S-20: the weather's frame, for this frame's cloud passes (and its field's upload in RecordFrame).
+        m_skyAtmosphere.SetWeatherFrame(options.physicalSky ? options.weather : nullptr);
         m_skyAtmosphere.RecordFrame(commandList, m_resourceDescriptorHeap, m_uploadBuffer, frame);
     }
 
@@ -301,12 +312,14 @@ void Renderer::RecordPhysicalSkyBake(ID3D12GraphicsCommandList* commandList, con
     SkyAtmosphere::BakeInputs inputs;
     inputs.settings = *options.physicalSky;
     inputs.sunDirection = frameLighting.atmosphereSun.direction;
+    m_lastSunTravelDirection = frameLighting.atmosphereSun.direction;
     inputs.sunIrradiance = frameLighting.atmosphereSun.irradiance;
     inputs.referenceEV100 = frameLighting.atmosphereSun.referenceEV100;
     // S5: the moon (zero without one) and the sky clock.
     inputs.moonDirection = frameLighting.atmosphereMoon.direction;
     inputs.moonIrradiance = frameLighting.moonPresent ? frameLighting.atmosphereMoon.irradiance : Vector3{0.0f, 0.0f, 0.0f};
     inputs.cloudTimeSeconds = m_skyTimeSeconds;
+    inputs.weatherGeneration = options.weather && options.weather->fieldActive ? options.weather->newerGeneration : 0;
     inputs.cameraWorldX = cameraPosition.x;
     inputs.cameraWorldZ = cameraPosition.z;
     inputs.cameraAltitudeMeters = SkyAtmosphereModel::CameraAltitudeMeters(inputs.settings, double(cameraPosition.y));

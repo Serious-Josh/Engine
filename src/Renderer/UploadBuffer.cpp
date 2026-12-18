@@ -23,6 +23,7 @@ void UploadBuffer::Swap(UploadBuffer& other) noexcept
     std::swap(m_overflowPage, other.m_overflowPage);
     std::swap(m_overflowOffset, other.m_overflowOffset);
     std::swap(m_overflowBytesUsed, other.m_overflowBytesUsed);
+    std::swap(m_overflowFloor, other.m_overflowFloor);
 }
 
 static std::size_t AlignUp(
@@ -233,7 +234,8 @@ void UploadBuffer::FitOverflowSlot(OverflowSlot& slot)
     }
 
     // A quarter more than needed, so a scene that streams in replaces its page only a few times.
-    const std::size_t fitted = (std::min)(AlignUp(needed + needed / 4, PageGranularity), MaxOverflowBytesPerFrame);
+    const std::size_t fitted = (std::min)(AlignUp((std::max)(needed + needed / 4, m_overflowFloor), PageGranularity),
+        MaxOverflowBytesPerFrame);
     const std::size_t capacity = slot.GetCapacity();
     const bool oversized = capacity > 2 * fitted + PageGranularity;
     slot.oversizedFrames = oversized ? slot.oversizedFrames + 1 : 0;
@@ -300,8 +302,8 @@ D3D12_GPU_VIRTUAL_ADDRESS UploadBuffer::AllocateOverflow(
         m_overflowOffset = 0;
     }
 
-    // A new page for this slot: at least the ring region's size. The slot's next Reset merges its pages.
-    const std::size_t capacity = AlignUp((std::max)(m_capacityPerFrame, size + alignment), 64u * 1024u);
+    // A new page for this slot: at least the ring region's size (and the floor's). The slot's next Reset merges its pages.
+    const std::size_t capacity = AlignUp((std::max)((std::max)(m_capacityPerFrame, size + alignment), m_overflowFloor), 64u * 1024u);
     const std::size_t retained = slot.GetCapacity();
 
     if (retained + capacity > MaxOverflowBytesPerFrame)

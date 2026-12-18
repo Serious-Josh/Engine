@@ -1597,6 +1597,28 @@ bool FileBackedDemoScene::SetSceneAirSimulation(const std::optional<AirSimulatio
     return m_runtime->SetSceneAirSimulation(expected, replacement, errorMessage);
 }
 
+bool FileBackedDemoScene::SetSceneWeather(const std::optional<WeatherSettings>& expected,
+    const std::optional<WeatherSettings>& replacement, std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "The scene is not ready for weather edits.";
+        }
+
+        return false;
+    }
+
+    if(!m_runtime->SetSceneWeather(expected, replacement, errorMessage))
+    {
+        return false;
+    }
+
+    RefreshEnvironmentPreview(false);
+    return true;
+}
+
 bool FileBackedDemoScene::SetSceneMistRendering(const std::optional<MistRenderSettings>& expected,
     const std::optional<MistRenderSettings>& replacement, std::string* errorMessage)
 {
@@ -1780,6 +1802,7 @@ bool FileBackedDemoScene::RefreshEnvironmentPreview(bool rereadWorld)
     input.mistRendering = document.mistRendering;
     input.airEnvironment = document.airEnvironment;
     input.airSimulation = document.airSimulation;
+    input.weather = document.weather;
     m_effectiveEnvironment = ResolveSceneEnvironment(input, m_environmentWorld ? &*m_environmentWorld : nullptr, m_environmentWorldProblem);
 
     // Show the effective sky and exposure; overridden groups already show their own live values.
@@ -1821,6 +1844,22 @@ std::optional<PhysicalSkySettings> FileBackedDemoScene::GetEffectivePhysicalSky(
     }
 
     return m_effectiveEnvironment.physicalSky.value_or(PhysicalSkySettings{});
+}
+
+std::optional<WeatherSettings> FileBackedDemoScene::GetEffectiveWeather() const
+{
+    if(GetEffectiveSkyType() != SkyType::Physical)
+    {
+        return std::nullopt;
+    }
+
+    if(IsArchiveActivation())
+    {
+        const auto document = GetSceneSettings();
+        return document ? document->weather : std::nullopt;
+    }
+
+    return m_effectiveEnvironment.weather;
 }
 
 std::string FileBackedDemoScene::GetEnvironmentRequestReference() const

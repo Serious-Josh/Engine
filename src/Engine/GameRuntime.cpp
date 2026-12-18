@@ -1120,6 +1120,7 @@ bool GameRuntime::ResolveScriptModule(const ScriptComponent& script, const std::
     if(!m_scripts)
     {
         m_scripts = std::make_unique<Scripting::ScriptHost>();
+        m_scripts->SetWeatherService(m_weatherService);
         const auto initialized = m_scripts->Initialize();
 
         if(initialized.status != Scripting::Status::Ready)

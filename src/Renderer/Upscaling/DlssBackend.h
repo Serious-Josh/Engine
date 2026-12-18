@@ -263,6 +263,8 @@ struct DlssFrameGenerationEvaluation
     ID3D12Resource* hudless = nullptr;
     // The generated frame: same extent and format as backbuffer.
     ID3D12Resource* output = nullptr;
+    // F-08: HDR display output, whose final image (and HUD-less copy) is FP16 extended sRGB with highlights above 1.
+    bool colorBuffersHdr = false;
     unsigned int renderWidth = 0;
     unsigned int renderHeight = 0;
     // NGX's camera matrices: row-major storage for row vectors (v * M), without jitter. Engine's column-vector matrices

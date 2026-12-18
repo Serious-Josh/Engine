@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <dxgiformat.h>
 
 struct IDXGIFactory4;
 struct IDXGISwapChain3;
@@ -28,12 +29,20 @@ class SwapChain
         void* windowHandle,
         unsigned int width,
         unsigned int height,
-        unsigned int bufferCount = 2);
+        unsigned int bufferCount = 2,
+        bool hdr = false);
     bool Resize(
         unsigned int width,
         unsigned int height);
 
     void Shutdown();
+
+    // F-08: HDR output switches the back buffers to scRGB (R16G16B16A16_FLOAT, linear Rec.709, 1.0 = 80 nits); SDR is
+    // R8G8B8A8_UNORM in sRGB, as before. The caller waits for the GPU first (the buffers are recreated, like a resize).
+    // Fails, changing nothing, when the swap chain cannot present the colour space.
+    bool SetHdr(bool hdr);
+    bool IsHdr() const noexcept { return m_hdr; }
+    DXGI_FORMAT GetFormat() const noexcept { return m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; }
 
     ID3D12Resource* GetCurrentBackBuffer() const;
     D3D12_CPU_DESCRIPTOR_HANDLE GetCurrentRTV() const;
@@ -46,6 +55,8 @@ class SwapChain
 
     private:
     bool CreateBackBufferViews();
+    bool ApplyColorSpace(bool hdr);
+    void ReleaseBackBuffers();
 
     ID3D12Device* m_device = nullptr;
 
@@ -60,4 +71,6 @@ class SwapChain
 
     unsigned int m_width = 0;
     unsigned int m_height = 0;
+
+    bool m_hdr = false;
 };

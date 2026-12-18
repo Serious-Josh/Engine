@@ -4905,6 +4905,23 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
         return;
     }
 
+    if(const auto* weather = std::get_if<std::unique_ptr<WeatherEdit>>(&entry.command); weather && *weather)
+    {
+        std::string error;
+
+        if(!ReplayWeather(demoScene, **weather, redo, error))
+        {
+            ReportSceneHistoryFailure(error);
+            return;
+        }
+
+        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
+        m_weatherDraft.reset();
+        m_weatherStatus.clear();
+        m_sceneHistoryStatus.clear();
+        return;
+    }
+
     if(const auto* sky = std::get_if<std::unique_ptr<SkyEdit>>(&entry.command); sky && *sky)
     {
         std::string error;

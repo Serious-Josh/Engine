@@ -416,6 +416,27 @@ class DebugUI
         return m_frameGenerationAvailable;
     }
 
+    // F-08 HDR display output: the renderer's status line for Project Settings > Rendering > Display, refreshed between frames.
+    void SetDisplayOutputReadout(std::string state, bool hdrActive)
+    {
+        m_displayOutputState = std::move(state);
+        m_displayOutputHdrActive = hdrActive;
+    }
+
+    const std::string& GetDisplayOutputState() const noexcept
+    {
+        return m_displayOutputState;
+    }
+
+    bool IsHdrOutputActive() const noexcept
+    {
+        return m_displayOutputHdrActive;
+    }
+
+    // F-08: the format ImGui renders into: the back buffer's R8G8B8A8_UNORM in SDR, the FP16 UI target while HDR output runs.
+    // Recreates the ImGui DX12 backend's objects; call between frames (before BeginFrame), with the GPU idle.
+    bool SetRenderTargetFormat(DXGI_FORMAT format);
+
     // NVIDIA Reflex: what the last frame requested and what the driver reports, refreshed by the renderer every frame.
     void SetReflexStatus(const ReflexStatus& status)
     {
@@ -764,6 +785,13 @@ class DebugUI
     std::string m_frameGenerationState = "Not initialized";
     std::string m_frameGenerationDetail;
     bool m_frameGenerationAvailable = false;
+    std::string m_displayOutputState = "SDR";
+    bool m_displayOutputHdrActive = false;
+    // F-08: what ImGui_ImplDX12_Init received, to initialize it again for another render target format.
+    ID3D12Device* m_imguiDevice = nullptr;
+    ID3D12CommandQueue* m_imguiCommandQueue = nullptr;
+    DXGI_FORMAT m_imguiRenderTargetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    bool InitializeImGuiRenderer(DXGI_FORMAT format);
     // UPSCALING.2C/3C: 0 = 100% (Native), 1 = 75% (diagnostic resolve), 2 = 75% DLSS (experimental).
     int m_pathTraceRenderScale = 0;
     bool m_pathTraceCameraJitterActive = false;

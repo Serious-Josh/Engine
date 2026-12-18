@@ -86,4 +86,8 @@ namespace ProjectSceneAssets
     // ScanProject + Apply, then publishes the registry atomically when it changed. Problems are reported, not errors; `registry`
     // is replaced only after a successful publication.
     bool Reconcile(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& report, std::string& error);
+
+    // Apply + publish for a scan the caller already holds (project open: the scan scene migration read, when nothing has
+    // rewritten a scene file since). The scan must describe the project as it is on disk now; Apply never reads `bytes`.
+    bool Reconcile(const ProjectPaths& paths, const Scan& scan, ProjectAssetRegistry& registry, Report& report, std::string& error);
 }

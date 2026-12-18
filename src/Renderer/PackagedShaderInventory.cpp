@@ -141,11 +141,19 @@ namespace
         // Physical sky S5: clouds.
         {"SkyAtmosphere.hlsl", "CSCloudShapeNoise", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudDetailNoise", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudCurlNoise", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudWeather", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudTypeLut", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudLightVolume", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudAmbient", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudEnvironment", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudShadow", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudTrace", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudTraceLean", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudTraceReference", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudReproject", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudTraceRevealed", Compute, Feature::Core},
+        {"SkyAtmosphere.hlsl", "CSCloudMotion", Compute, Feature::Core},
         {"SkyCloudComposite.hlsl", "VSComposite", Vertex, Feature::Core},
         {"SkyCloudComposite.hlsl", "PSComposite", Pixel, Feature::Core},
         {"SkyDiffuseIrradiance.hlsl", "VSMain", Vertex, Feature::Core},
@@ -375,8 +383,9 @@ namespace
         {"EditorMist.hlsl", "CSRaymarchAtmosphereBoundedVolumeLights", Compute, Feature::Air},
         // Step 2b: the automatic choice's Light count.
         {"EditorMist.hlsl", "CSCountFogLights", Compute, Feature::Air},
-        // S-18: the per-tile Light lists for the march's per-pixel Light loops (EditorMistPass::EnsureHazeLampPipeline).
-        {"EditorMist.hlsl", "CSHazeLampTiles", Compute, Feature::Air}};
+        // S-18: the per-tile Light lists for the march's per-pixel Light loops (EditorMistPass::EnsureHazeLampPipeline). Volumetrics, not
+        // Air (atmosphere follow-up): the haze uses them without AIR, e.g. a weather scene's haze.
+        {"EditorMist.hlsl", "CSHazeLampTiles", Compute, Feature::Volumetrics}};
 }
 
 const char* PackagedShaderFeatureName(PackagedShaderFeature feature)

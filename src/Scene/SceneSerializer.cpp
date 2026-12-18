@@ -4,6 +4,7 @@
 #include "Scene/ColliderScaleMigration.h"
 #include "Core/Log.h"
 #include "Scene/DescriptorJson.h"
+#include "Scene/WeatherSettingsJson.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Debug/StreamingTelemetry.h"
 #include "assets/AssetID.h"
@@ -388,6 +389,22 @@ namespace
     }
 
     // One of `names` (matched exactly), as its index; anything else refuses the scene.
+    std::size_t ReadPhysicalSkyChoice(const Json& value, const char* field, std::span<const char* const> names)
+    {
+        if(value.is_string())
+        {
+            for(std::size_t index = 0; index < names.size(); ++index)
+            {
+                if(value.get<std::string>() == names[index])
+                {
+                    return index;
+                }
+            }
+        }
+
+        throw std::runtime_error(std::string("Physical sky ") + field + " has an unknown value " + value.dump() + ".");
+    }
+
     std::size_t ReadPhysicalSkyChoice(const Json& value, const char* field, std::initializer_list<const char*> names)
     {
         if(value.is_string())
@@ -464,6 +481,24 @@ namespace
                 {"planetRotationDegrees", sky.planetRotationDegrees}};
         }
 
+        // Cloud rebuild K3: the camera clouds' quality, only when not the default (Reference while the look is iterated).
+        if(sky.cloudQuality != defaults.cloudQuality)
+        {
+            constexpr const char* qualityNames[] = {"low", "medium", "high", "ultra", "reference"};
+            block["cloudQuality"] = qualityNames[static_cast<std::size_t>(sky.cloudQuality)];
+        }
+
+        // Powder effect (2026-12-17), only when not the default (0, off).
+        if(sky.cloudPowder != defaults.cloudPowder)
+        {
+            block["cloudPowder"] = sky.cloudPowder;
+        }
+
+        if(sky.cloudPowderAllDirections != defaults.cloudPowderAllDirections)
+        {
+            block["cloudPowderAllDirections"] = sky.cloudPowderAllDirections;
+        }
+
         if(sky.cloudLayers.empty())
         {
             return;
@@ -491,6 +526,23 @@ namespace
                 {"castShadows", layer.castShadows},
                 {"coverageMap", {{"reference", layer.coverageMap}, {"extentKm", layer.coverageMapExtentKm}}}
             });
+
+            // Cloud rebuild K1: the cloud type, only when chosen (Automatic is derived), so earlier documents are unchanged.
+            if(layer.type != CloudType::Automatic)
+            {
+                layers.back()["type"] = CloudTypeNames[static_cast<std::size_t>(layer.type)];
+            }
+
+            // Ten types T3: the species and variety, only when chosen.
+            if(layer.species != CloudSpecies::Automatic)
+            {
+                layers.back()["species"] = CloudSpeciesNames[static_cast<std::size_t>(layer.species)];
+            }
+
+            if(layer.variety != CloudVariety::None)
+            {
+                layers.back()["variety"] = CloudVarietyNames[static_cast<std::size_t>(layer.variety)];
+            }
         }
 
         block["clouds"] = std::move(layers);
@@ -500,7 +552,8 @@ namespace
     PhysicalSkySettings ReadPhysicalSky(const Json& block, std::uint32_t schemaVersion)
     {
         ValidateFields(block, {"model", "planet", "air", "aerosols", "ozone", "multipleScattering", "atmosphericScattering",
-            "showGroundBelowHorizon", "sampleBelowHorizon", "intensity", "artisticOverrides", "update", "night", "clouds"});
+            "showGroundBelowHorizon", "sampleBelowHorizon", "intensity", "artisticOverrides", "update", "night", "clouds",
+            "cloudQuality", "cloudPowder", "cloudPowderAllDirections"});
         PhysicalSkySettings sky;
 
         if((block.contains("night") || block.contains("clouds")) && schemaVersion < SceneDocument::kCloudSchemaVersion)
@@ -637,6 +690,17 @@ namespace
             readFloat(night, "planetRotationDegrees", sky.planetRotationDegrees);
         }
 
+        // Cloud rebuild K3: the camera clouds' quality (absent: the default).
+        if(block.contains("cloudQuality"))
+        {
+            sky.cloudQuality = static_cast<CloudQuality>(ReadPhysicalSkyChoice(block.at("cloudQuality"), "cloud quality",
+                {"low", "medium", "high", "ultra", "reference"}));
+        }
+
+        // Powder effect (absent: 0, off).
+        readFloat(block, "cloudPowder", sky.cloudPowder);
+        readFlag(block, "cloudPowderAllDirections", sky.cloudPowderAllDirections);
+
         // S5: the cloud layers, bottom to top.
         if(block.contains("clouds"))
         {
@@ -644,14 +708,33 @@ namespace
 
             if(!clouds.is_array() || clouds.size() > PhysicalSkySettings::MaximumCloudLayers)
             {
-                throw std::runtime_error("Physical sky clouds must be an array of at most 4 layers.");
+                throw std::runtime_error("Physical sky clouds must be an array of at most 10 layers.");
             }
 
             for(const Json& entry : clouds)
             {
                 ValidateFields(entry, {"kind", "controlMode", "preset", "altitudeKm", "thicknessKm", "coverage", "density", "shape",
-                    "lighting", "wind", "castShadows", "coverageMap"});
+                    "lighting", "wind", "castShadows", "coverageMap", "type", "species", "variety"});
                 CloudLayerSettings layer;
+
+                if(entry.contains("species"))
+                {
+                    layer.species = static_cast<CloudSpecies>(ReadPhysicalSkyChoice(entry.at("species"), "cloud species",
+                        std::span<const char* const>(CloudSpeciesNames)));
+                }
+
+                if(entry.contains("variety"))
+                {
+                    layer.variety = static_cast<CloudVariety>(ReadPhysicalSkyChoice(entry.at("variety"), "cloud variety",
+                        std::span<const char* const>(CloudVarietyNames)));
+                }
+
+                if(entry.contains("type"))
+                {
+                    // The shared name table (PhysicalSkySettings.h): the ten types since 2026-12-16 (names only added).
+                    layer.type = static_cast<CloudType>(ReadPhysicalSkyChoice(entry.at("type"), "cloud type",
+                        std::span<const char* const>(CloudTypeNames)));
+                }
 
                 if(entry.contains("kind"))
                 {
@@ -1222,13 +1305,19 @@ namespace
             scene["sky"] = std::move(sky);
         }
 
+        // Atmosphere and weather (S-20): only a scene with weather writes the block.
+        if(document.weather)
+        {
+            scene["weather"] = WeatherJson::Write(*document.weather);
+        }
+
         return scene;
     }
 
     SceneDocument FromJson(const Json& value, const LegacyLightingMigrationOptions& migration = {})
     {
         ValidateFields(value, {"schemaVersion", "kind", "owningWorld", "members", "environmentOverrides", "id", "name", "camera", "directionalLight", "objects", "environmentReference", "lightingSettings",
-            "voxelBake", "mistRendering", "airEnvironment", "airSimulation", "environmentalHaze", "sky"});
+            "voxelBake", "mistRendering", "airEnvironment", "airSimulation", "environmentalHaze", "sky", "weather"});
         const auto& schemaVersion = value.at("schemaVersion");
         if (!schemaVersion.is_number_integer() ||
             (schemaVersion != SceneDocument::kLegacySchemaVersion &&
@@ -1266,7 +1355,8 @@ namespace
              schemaVersion != SceneDocument::kHdriRotationSchemaVersion &&
              schemaVersion != SceneDocument::kCloudSchemaVersion &&
              schemaVersion != SceneDocument::kThreadSetSchemaVersion &&
-             schemaVersion != SceneDocument::kWindGustSchemaVersion))
+             schemaVersion != SceneDocument::kWindGustSchemaVersion &&
+             schemaVersion != SceneDocument::kWeatherSchemaVersion))
         {
             throw std::runtime_error("Unsupported scene schema version.");
         }
@@ -1438,6 +1528,17 @@ namespace
             {
                 result.physicalSky = ReadPhysicalSky(sky.at("physical"), schemaVersion.get<std::uint32_t>());
             }
+        }
+
+        if(value.contains("weather"))
+        {
+            if(schemaVersion.get<std::uint32_t>() < SceneDocument::kWeatherSchemaVersion)
+            {
+                throw std::runtime_error("The weather block requires scene schema version " +
+                    std::to_string(SceneDocument::kWeatherSchemaVersion) + ".");
+            }
+
+            result.weather = WeatherJson::Read(value.at("weather"));
         }
 
         if(value.contains("voxelBake"))

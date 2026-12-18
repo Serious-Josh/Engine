@@ -80,6 +80,8 @@ public:
     };
 
     void SetAcousticAssets(AcousticAssets assets) { m_acousticAssets = std::move(assets); }
+    // Atmosphere S-20: the weather scripts read and steer (the Engine's); null: none.
+    void SetWeatherService(Scripting::WeatherService* weather) noexcept { m_weatherService = weather; }
     const GameAudioSession& GetAudioSession() const noexcept { return m_audio; }
 
     // Admits the Main Camera (when required), compiles and validates every enabled Script
@@ -377,6 +379,7 @@ private:
     // Audio.1C: begins before script constructors and OnStart, ends after OnStop (or on any failed Start).
     GameAudioSession m_audio;
     AcousticAssets m_acousticAssets;
+    Scripting::WeatherService* m_weatherService = nullptr;
     // Audio.2A: the active Audio Listener's object (first enabled in scene order), or empty for the camera fallback.
     std::string m_listenerObjectID;
     std::vector<ScriptInstance> m_scriptInstances;

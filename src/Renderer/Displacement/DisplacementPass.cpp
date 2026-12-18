@@ -2207,7 +2207,9 @@ bool DisplacementPass::InitializeViewModePipelines(ID3D12Device* device, unsigne
             else
             {
                 description.renderTargets.count = 1;
-                description.renderTargets.formats[0] = colorFormat;
+                // F-08: created once for SDR's display image, with the FP16 variant for HDR output; colorFormat selects.
+                description.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+                description.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
             }
 
             if(mode >= 2)
@@ -2255,7 +2257,7 @@ bool DisplacementPass::RecordViewModeDraws(ID3D12GraphicsCommandList* commandLis
         {
             const Pipeline& pipeline = kind == 0 ? m_viewModePatchPipelines[mode][kept.variant] :
                 m_viewModeFlatPipelines[mode][kept.variant];
-            pipeline.Bind(commandList, kept.mirrored);
+            pipeline.Bind(commandList, kept.mirrored, colorFormat);
             commandList->SetGraphicsRoot32BitConstants(0, MaterialRootConstants + 1, kept.constants, 0);
             commandList->SetGraphicsRootConstantBufferView(1, cameraConstants);
             commandList->SetGraphicsRootConstantBufferView(2, kept.objectConstants);

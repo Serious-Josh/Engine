@@ -93,12 +93,13 @@ SkyAtmosphereModel::Rgb SkyAtmosphereModel::Extinction(const PhysicalSkySettings
     const double ozoneDensity = (std::max)(0.0, 1.0 - std::abs(altitude - ozoneCentre) / ozoneHalfWidth);
 
     Rgb extinction{};
+    const std::array<float, 3> mieAbsorption = EffectiveMieAbsorption(settings);
 
     // Coefficients are stored per metre; the model works per kilometre.
     for(std::size_t channel = 0; channel < 3; ++channel)
     {
         const double rayleigh = double(settings.rayleighScattering[channel]) + double(settings.rayleighAbsorption[channel]);
-        const double mie = double(settings.mieScattering[channel]) + double(settings.mieAbsorption[channel]);
+        const double mie = double(settings.mieScattering[channel]) + double(mieAbsorption[channel]);
         const double ozone = double(settings.ozoneAbsorption[channel]);
         extinction[channel] = 1000.0 * (rayleigh * rayleighDensity + mie * mieDensity + ozone * ozoneDensity);
     }

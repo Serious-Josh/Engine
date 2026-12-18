@@ -85,6 +85,11 @@ bool ValidateSceneDocument(
         return Fail(errorMessage, "Invalid physical sky: " + skyError);
     }
 
+    if(std::string weatherError; document.weather && !ValidateWeatherSettings(*document.weather, &weatherError))
+    {
+        return Fail(errorMessage, "Invalid weather: " + weatherError);
+    }
+
     if(std::string environmentError; document.airEnvironment && !ValidateAirEnvironmentSettings(*document.airEnvironment, &environmentError))
     {
         return Fail(errorMessage, "Invalid air environment: " + environmentError);

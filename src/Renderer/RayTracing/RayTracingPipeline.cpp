@@ -1,6 +1,7 @@
 #include "RayTracingPipeline.h"
 #include "Debug/TransitionTiming.h"
 
+#include "Renderer/PipelineStateCache.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Core/Log.h"
 
@@ -333,7 +334,8 @@ bool RayTracingPipeline::Initialize(
 }
 
 // The description's global root signature: its root parameters and the static samplers every path-tracing pipeline shares.
-bool RayTracingPipeline::CreateGlobalRootSignature(ID3D12Device5* device, const RayTracingPipelineDescription& description)
+bool RayTracingPipeline::CreateGlobalRootSignature(ID3D12Device5* device, const RayTracingPipelineDescription& description,
+    std::vector<char>* serialized)
 {
     std::vector<D3D12_ROOT_PARAMETER> rootParameters;
     rootParameters.reserve(description.rootParameters.size());
@@ -470,6 +472,12 @@ bool RayTracingPipeline::CreateGlobalRootSignature(ID3D12Device5* device, const 
         return false;
     }
 
+    if (serialized)
+    {
+        const char* bytes = static_cast<const char*>(serializedRootSignature->GetBufferPointer());
+        serialized->assign(bytes, bytes + serializedRootSignature->GetBufferSize());
+    }
+
     result =
         device->CreateRootSignature(0, serializedRootSignature->GetBufferPointer(),
                                     serializedRootSignature->GetBufferSize(), IID_PPV_ARGS(&m_globalRootSignature));
@@ -488,7 +496,9 @@ bool RayTracingPipeline::CreateGlobalRootSignature(ID3D12Device5* device, const 
 bool RayTracingPipeline::InitializeCompute(ID3D12Device5* device, const std::vector<char>& shader,
     const RayTracingPipelineDescription& description)
 {
-    if (!CreateGlobalRootSignature(device, description))
+    std::vector<char> rootSignature;
+
+    if (!CreateGlobalRootSignature(device, description, &rootSignature))
     {
         return false;
     }
@@ -497,8 +507,12 @@ bool RayTracingPipeline::InitializeCompute(ID3D12Device5* device, const std::vec
     pipelineDescription.pRootSignature = m_globalRootSignature;
     pipelineDescription.CS = {shader.data(), shader.size()};
 
+    // Open speed (2026-12-18): through the persistent PSO cache (PipelineStateCache: DXIL, root signature, adapter, driver), as
+    // the cloud kernels, so a rebuilt executable with unchanged shaders skips the driver's compile of the compute libraries
+    // (ReSTIR DI direct lighting ~12.6 s each cold). The cache is free-threaded; these are created on the pipeline workers.
     TransitionTiming::Scope er1Scope("CreateComputePipelineState", 0.1, TransitionTiming::TransitionsAndStartup);
-    const HRESULT result = device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&m_computePipeline));
+    const HRESULT result = PipelineStateCache::CreateComputePipelineState(device, pipelineDescription, rootSignature.data(),
+        rootSignature.size(), &m_computePipeline);
 
     if (FAILED(result))
     {

@@ -2,9 +2,11 @@
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
+#include "Math/Matrix4.h"
 #include "Renderer/Buffer.h"
 #include "Renderer/CommandContext.h"
 #include "Renderer/ComputePipeline.h"
+#include "Renderer/DepthBuffer.h"
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/RenderTarget.h"
 #include "Renderer/Shader/ShaderLibrary.h"
@@ -34,6 +36,8 @@ public:
         float multiplier = 1.0f;
         float targetEV100 = 0.0f;
         float meteredEV100 = 0.0f;
+        // The histogram's own EV100, before the sunlight anchor and the weather.
+        float histogramEV100 = 0.0f;
         std::uint32_t validPixels = 0;
         std::uint32_t invalidPixels = 0;
     };
@@ -45,6 +49,23 @@ public:
         float deltaSeconds = 0.0f;
         // Snap to the target this frame (first frame, camera cut, scene load).
         bool reset = false;
+        // Clouds colour pass: the incident-meter EV100 of the sunlit light and its weight (0 off; AutoExposure.hlsl).
+        float incidentEV100 = 0.0f;
+        float incidentWeight = 0.0f;
+        float incidentBand = 0.0f;
+        // Weather-aware exposure: EV added to the anchored exposure under thick cloud overhead (0: none; Renderer.cpp).
+        float incidentDarken = 0.0f;
+        // Under thick cloud: the share (0-1) of the distance below the anchor that stays dark.
+        float incidentHold = 0.0f;
+        // Under a cumulonimbus: EV added where the metered value is near the anchor.
+        float incidentStorm = 0.0f;
+        // The clouds that are composited after this pass, metered over the scene colour (AutoExposure.hlsl): the cloud image's and its
+        // distance's SRVs (compute-readable), the scene depth at the colour's extent and the camera-relative inverse view-projection
+        // it was rasterized with. No depth: no clouds.
+        std::uint32_t cloudIndex = UINT32_MAX;
+        std::uint32_t cloudDepthIndex = UINT32_MAX;
+        DepthBuffer* cloudSceneDepth = nullptr;
+        Matrix4 cloudInverseViewProjection = Matrix4::Identity();
     };
 
     static constexpr std::uint32_t StateBytes = 32;
@@ -152,8 +173,19 @@ public:
             float brighteningSpeed;
             float darkeningSpeed;
             float deltaSeconds;
-            float padding[3];
+            float incidentEV100;
+            float incidentWeight;
+            float incidentBand;
+            float incidentDarken;
+            float incidentHold;
+            std::uint32_t cloudIndex;
+            std::uint32_t cloudDepthIndex;
+            std::uint32_t depthIndex;
+            float incidentStorm;
+            float cloudPadding[2];
+            Matrix4 inverseViewProjection;
         };
+        static_assert(sizeof(Constants) == 176, "AutoExposure.hlsl's AutoExposureConstants.");
 
         const CameraExposure& exposure = settings.exposure;
         Constants constants{};
@@ -174,6 +206,17 @@ public:
         constants.brighteningSpeed = exposure.brighteningSpeed;
         constants.darkeningSpeed = exposure.darkeningSpeed;
         constants.deltaSeconds = settings.deltaSeconds;
+        constants.incidentEV100 = settings.incidentEV100;
+        constants.incidentWeight = settings.incidentWeight;
+        constants.incidentBand = settings.incidentBand;
+        constants.incidentDarken = settings.incidentDarken;
+        constants.incidentHold = settings.incidentHold;
+        constants.incidentStorm = settings.incidentStorm;
+        const bool clouds = settings.cloudSceneDepth && settings.cloudIndex != UINT32_MAX && settings.cloudDepthIndex != UINT32_MAX;
+        constants.cloudIndex = clouds ? settings.cloudIndex : UINT32_MAX;
+        constants.cloudDepthIndex = clouds ? settings.cloudDepthIndex : UINT32_MAX;
+        constants.depthIndex = clouds ? settings.cloudSceneDepth->GetSRVIndex() : UINT32_MAX;
+        constants.inverseViewProjection = settings.cloudInverseViewProjection;
         const D3D12_GPU_VIRTUAL_ADDRESS address =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -205,10 +248,23 @@ public:
             m_needsClear = false;
         }
 
+        const D3D12_RESOURCE_STATES depthState = clouds ? settings.cloudSceneDepth->GetState() : D3D12_RESOURCE_STATE_COMMON;
+
+        if(clouds)
+        {
+            settings.cloudSceneDepth->Transition(commandList,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+
         m_histogramPipeline.Bind(commandList);
         commandList->SetComputeRootConstantBufferView(0, address);
         commandList->Dispatch((constants.width + 15u) / 16u, (constants.height + 15u) / 16u, 1);
         uavBarrier(m_histogram);
+
+        if(clouds)
+        {
+            settings.cloudSceneDepth->Transition(commandList, depthState);
+        }
 
         m_adapt.Bind(commandList);
         commandList->SetComputeRootConstantBufferView(0, address);
@@ -291,6 +347,7 @@ public:
                     m_readback.validPixels = words[4];
                     m_readback.invalidPixels = words[5];
                     m_readback.valid = words[6] != 0;
+                    std::memcpy(&m_readback.histogramEV100, &words[7], 4);
                 }
             }
 

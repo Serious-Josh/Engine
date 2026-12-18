@@ -2,8 +2,10 @@
 
 #include "Scene/PhotometricUnits.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 // Photographic camera exposure (Physical Lighting & Exposure, Checkpoint 2). Exposure only scales the HDR image
 // immediately before tone mapping; it never changes lighting, accumulation, SHARC or denoiser inputs.
@@ -21,6 +23,24 @@ enum class ExposureMode : std::uint32_t
     Manual = 0,
     Auto = 1
 };
+
+// Clouds colour pass (Josh 22:00Z, the open-world fix; on by default since the Ultra A/B 22:30Z): auto exposure anchored to the
+// sunlight (Renderer.cpp, AutoExposure.hlsl). Session only, not saved: ENGINE_EXPOSURE_INCIDENT=0 at start turns it off, the Editor's
+// camera exposure "Anchor to sunlight" checkbox switches it live.
+inline std::atomic<bool>& ExposureSunAnchor()
+{
+    static std::atomic<bool> enabled{[] { const char* value = std::getenv("ENGINE_EXPOSURE_INCIDENT"); return !(value && *value == '0'); }()};
+    return enabled;
+}
+
+// Weather-aware exposure (Josh 03:31Z): under thick cloud overhead (a storm, heavy overcast) the sunlight anchor lets auto exposure
+// brighten only partly, as games set exposure by weather, so a storm reads darker than a sunlit day; clear-sky shade and interiors
+// brighten fully. On by default, session only: ENGINE_EXPOSURE_WEATHER=0 at start turns it off, the camera exposure checkbox live.
+inline std::atomic<bool>& ExposureWeatherAware()
+{
+    static std::atomic<bool> enabled{[] { const char* value = std::getenv("ENGINE_EXPOSURE_WEATHER"); return !(value && *value == '0'); }()};
+    return enabled;
+}
 
 struct CameraExposure
 {

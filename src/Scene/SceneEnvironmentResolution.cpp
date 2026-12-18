@@ -33,6 +33,7 @@ EffectiveSceneEnvironment ResolveSceneEnvironment(const SceneDocument& scene, co
         result.mistRendering = scene.mistRendering;
         result.airEnvironment = scene.airEnvironment;
         result.airSimulation = scene.airSimulation;
+        result.weather = scene.weather;
         return result;
     }
 
@@ -118,6 +119,7 @@ EffectiveSceneEnvironment ResolveSceneEnvironment(const SceneDocument& scene, co
     }
 
     result.airSimulation = simulation;
+    result.weather = owner ? owner->weather : scene.weather;
     return result;
 }
 
@@ -136,6 +138,7 @@ void StoreEnvironment(SceneDocument& local, const EffectiveSceneEnvironment& env
     local.mistRendering = environment.mistRendering;
     local.airEnvironment = environment.airEnvironment;
     local.airSimulation = environment.airSimulation;
+    local.weather = environment.weather;
 }
 
 std::string DescribeEnvironmentDifferences(const EffectiveSceneEnvironment& before, const EffectiveSceneEnvironment& after)
@@ -170,5 +173,6 @@ std::string DescribeEnvironmentDifferences(const EffectiveSceneEnvironment& befo
     beforeRest.gustSize = afterRest.gustSize;
     beforeRest.canopyShelter = afterRest.canopyShelter;
     add(!(beforeRest == afterRest), "AIR simulation");
+    add(!Same(before.weather, after.weather), "weather");
     return groups;
 }

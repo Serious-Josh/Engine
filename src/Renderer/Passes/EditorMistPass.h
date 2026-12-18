@@ -343,6 +343,8 @@ struct AirMistLighting
     std::uint32_t environmentIrradiance = UINT32_MAX;
     // Ray Tracing mode L7: the frame's shadow data (point and spot Lights' shadow maps), UINT32_MAX: unshadowed table Lights.
     std::uint32_t localShadowData = UINT32_MAX;
+    // Clouds pass 2 (light shafts): the sky frame information (the clouds' shadow on the sun), UINT32_MAX: the sun is not shadowed by clouds.
+    std::uint32_t skyFrameInfo = UINT32_MAX;
 };
 
 // AIR.4F F4.1: the detail's two flow phases at a transport time, as EditorMist.hlsl reads them (AirMistDetail).

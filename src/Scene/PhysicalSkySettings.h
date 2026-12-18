@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <vector>
@@ -68,6 +69,96 @@ enum class CloudControlMode : std::uint8_t
     Manual
 };
 
+// Cloud rebuild K1 (build/clouds/DESIGN.md §4.1): the cloud type, which picks the layer's height profile, erosion, wispy-to-billowy
+// detail and ambient occlusion (the renderer's type LUT), and its weather shaping (islands, anvil, skew, streaks). Automatic derives
+// the type from the layer's other values (ResolveCloudType), so scenes saved before K1 render as the closest type and are never
+// converted. Ten types (2026-12-16, Josh: all ten WMO genera; T1): appended after Cirrus, since cooked scenes store the number.
+// Cirrus, Cirrostratus and Cirrocumulus are 2D Layers by default (a layer may still be Volumetric); Altocumulus is Volumetric by
+// default and may be a Layer; the rest are Volumetric only (CloudTypeAllowsLayer, CloudTypeDefaultKind).
+enum class CloudType : std::uint8_t
+{
+    Automatic,
+    Stratus,
+    Stratocumulus,
+    Cumulus,
+    Cumulonimbus,
+    Altocumulus,
+    Cirrus,
+    Nimbostratus,
+    Altostratus,
+    Cirrostratus,
+    Cirrocumulus
+};
+
+inline constexpr CloudType LastCloudType = CloudType::Cirrocumulus;
+inline constexpr std::size_t CloudTypeCount = static_cast<std::size_t>(LastCloudType) + 1;
+// The one name table (scene JSON, presets, Weather Profiles: lowercase; the Editor: labels), indexed by the enum.
+inline constexpr std::array<const char*, CloudTypeCount> CloudTypeNames{"automatic", "stratus", "stratocumulus", "cumulus",
+    "cumulonimbus", "altocumulus", "cirrus", "nimbostratus", "altostratus", "cirrostratus", "cirrocumulus"};
+inline constexpr std::array<const char*, CloudTypeCount> CloudTypeLabels{"Automatic", "Stratus", "Stratocumulus", "Cumulus",
+    "Cumulonimbus", "Altocumulus", "Cirrus", "Nimbostratus", "Altostratus", "Cirrostratus", "Cirrocumulus"};
+
+// Ten types T3 (2026-12-16, Josh: a per-layer species setting): the WMO species, append-only (cooked scenes store the number).
+// Automatic keeps the type's own mix (cumulus: humilis to congestus by the local depth). A species that does not apply to the layer's
+// type is ignored (CloudSpeciesApplies; the Editor offers only those that apply).
+enum class CloudSpecies : std::uint8_t
+{
+    Automatic,
+    Humilis,
+    Mediocris,
+    Congestus,
+    Fractus,
+    Nebulosus,
+    Stratiformis,
+    Castellanus,
+    Floccus,
+    Lenticularis,
+    Fibratus,
+    Uncinus,
+    Spissatus,
+    Calvus,
+    Capillatus
+};
+
+inline constexpr CloudSpecies LastCloudSpecies = CloudSpecies::Capillatus;
+inline constexpr std::size_t CloudSpeciesCount = static_cast<std::size_t>(LastCloudSpecies) + 1;
+inline constexpr std::array<const char*, CloudSpeciesCount> CloudSpeciesNames{"automatic", "humilis", "mediocris", "congestus",
+    "fractus", "nebulosus", "stratiformis", "castellanus", "floccus", "lenticularis", "fibratus", "uncinus", "spissatus", "calvus",
+    "capillatus"};
+inline constexpr std::array<const char*, CloudSpeciesCount> CloudSpeciesLabels{"Automatic", "Humilis", "Mediocris", "Congestus",
+    "Fractus", "Nebulosus", "Stratiformis", "Castellanus", "Floccus", "Lenticularis", "Fibratus", "Uncinus", "Spissatus", "Calvus",
+    "Capillatus"};
+
+// The varieties (arrangement and transparency), append-only. None: the species' own look.
+enum class CloudVariety : std::uint8_t
+{
+    None,
+    Undulatus,
+    Radiatus,
+    Lacunosus,
+    Translucidus,
+    Opacus
+};
+
+inline constexpr CloudVariety LastCloudVariety = CloudVariety::Opacus;
+inline constexpr std::size_t CloudVarietyCount = static_cast<std::size_t>(LastCloudVariety) + 1;
+inline constexpr std::array<const char*, CloudVarietyCount> CloudVarietyNames{"none", "undulatus", "radiatus", "lacunosus",
+    "translucidus", "opacus"};
+inline constexpr std::array<const char*, CloudVarietyCount> CloudVarietyLabels{"None", "Undulatus (waves)", "Radiatus (bands)",
+    "Lacunosus (holes)", "Translucidus (thin)", "Opacus (thick)"};
+
+// Cloud rebuild K3 (DESIGN.md §4.3, CL3): the camera clouds' quality tier (resolution, reconstruction interleave and step budget).
+// Stored with the sky (per scene). K3 Reference (the ground truth the tiers are tuned against: every pixel at output resolution
+// every frame, no step budget, the light marched at every sample) is the default while the look is iterated.
+enum class CloudQuality : std::uint8_t
+{
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Reference
+};
+
 struct CloudLayerSettings
 {
     static constexpr float MaximumAltitudeKm = 50.0f;
@@ -87,6 +178,11 @@ struct CloudLayerSettings
 
     CloudLayerKind kind = CloudLayerKind::Volumetric;
     CloudControlMode controlMode = CloudControlMode::Simple;
+    // K1: the cloud type (Automatic: derived, ResolveCloudType).
+    CloudType type = CloudType::Automatic;
+    // Ten types T3: the species and variety (CloudSpeciesApplies, CloudVarietyApplies; the defaults keep the type's own look).
+    CloudSpecies species = CloudSpecies::Automatic;
+    CloudVariety variety = CloudVariety::None;
     // The preset last applied (a label; "Custom" once edited away from it in the Editor).
     std::string preset = "Cloudy";
     // The layer's bottom (a Layer's sheet) above sea level, and (Volumetric) its thickness; a Layer has thickness 0.
@@ -212,13 +308,169 @@ struct PhysicalSkySettings
     float airglowLuminance = 0.001f;
     float planetRotationDegrees = 0.0f;
 
-    // S5 (§14.2): the cloud layers, at most MaximumCloudLayers, bottom to top and not overlapping. Clouds render with the
+    // S5 (§14.2): the cloud layers, at most MaximumCloudLayers, ordered by base altitude; layers may overlap (marched together). Clouds render with the
     // physically based sky (they are lit through its atmosphere).
-    static constexpr std::size_t MaximumCloudLayers = 4;
+    // Ten (2026-12-16, Josh: local and regional weather stacks; unused layers cost nothing).
+    static constexpr std::size_t MaximumCloudLayers = 10;
     std::vector<CloudLayerSettings> cloudLayers;
+    // Cloud rebuild K3: the camera clouds' quality tier (Medium by default; Reference, the slow every-pixel look target, is chosen
+    // in Sky > Cloud Quality or with ENGINE_CLOUDS_QUALITY=reference).
+    CloudQuality cloudQuality = CloudQuality::Medium;
+    // Powder effect (2026-12-17, Josh: Unity HDRP's "Powder Effect Intensity"), 0 to 1: the clouds' sunlight darkened where the
+    // cloud is thin, seen with the sun behind the camera (a powdery look on eroded detail). 1 by default (Josh 20:27Z, with all directions); HDRP defaults to 0.25.
+    // Scenes without the key read the default.
+    float cloudPowder = 1.0f;
+    // Powder in all directions (2026-12-17, Josh): the powder effect without HDRP's limit to views away from the sun. On by default
+    // (Josh 20:27Z: "all directions and 1.0 looks the best").
+    bool cloudPowderAllDirections = true;
 
     bool operator==(const PhysicalSkySettings&) const = default;
 };
+
+// Clouds colour pass (Josh 21:36Z, orange-brown far clouds; on by default, ENGINE_SKY_AEROSOL_FIX=0 off): Earth's aerosol absorption is
+// 0.444e-6 per metre (Hillaire's and Unreal's code: Mie extinction 4.44e-6, scattering 3.996e-6); the default above took the
+// extinction for the absorption (4.40e-6, 10x), which made the haze absorb half the light it met (single-scattering albedo 0.48
+// instead of 0.9): a dim, grey-brown veil. With the switch, a scene still holding that old default value is read as the corrected
+// one; any other authored value is kept. Ultra A/B 22:30Z: no visible change at these altitudes (the haze is thin above 1 km), a
+// correctness fix, not the cause of the orange horizon (that is the long path through the air).
+inline std::array<float, 3> EffectiveMieAbsorption(const PhysicalSkySettings& settings)
+{
+    static const bool fix = [] { const char* value = std::getenv("ENGINE_SKY_AEROSOL_FIX"); return !(value && *value == '0'); }();
+
+    if(fix && settings.mieAbsorption == PhysicalSkySettings::EarthMieAbsorption)
+    {
+        return {0.444e-6f, 0.444e-6f, 0.444e-6f};
+    }
+
+    return settings.mieAbsorption;
+}
+
+// K1: the type a layer renders as. An explicit type is itself; Automatic derives one from the layer's values, by the WMO bands (low
+// 0-2 km, mid 2-7 km, high 7 km and up, Josh's chart 2026-12-16):
+//   high (base >= 7 km)   Cirrostratus at coverage 0.8 and above, Cirrocumulus for small shapes (under 3 km), else Cirrus
+//   mid  (base 2-7 km)    a Layer: Altocumulus; Volumetric: Altostratus at coverage 0.7 and above, else Altocumulus
+//   low  (base < 2 km)    Volumetric at least 4 km thick: Nimbostratus when overcast (0.8) and flat (shape factor below 0.3), else
+//                         Cumulonimbus; Stratocumulus at coverage 0.7 and above, Stratus when the shape factor is below 0.3, else
+//                         Cumulus (the S5 presets keep their types: Sparse and Cloudy Cumulus, Overcast Stratocumulus, Stormy
+//                         Cumulonimbus, Cirrus Cirrus, Altocumulus Altocumulus). A low Layer is Altocumulus, as before.
+inline CloudType ResolveCloudType(const CloudLayerSettings& layer)
+{
+    if(layer.type != CloudType::Automatic)
+    {
+        return layer.type;
+    }
+
+    if(layer.altitudeKm >= 7.0f)
+    {
+        if(layer.coverage >= 0.8f)
+        {
+            return CloudType::Cirrostratus;
+        }
+
+        return layer.shapeScaleKm < 3.0f ? CloudType::Cirrocumulus : CloudType::Cirrus;
+    }
+
+    if(layer.kind == CloudLayerKind::Layer)
+    {
+        return CloudType::Altocumulus;
+    }
+
+    if(layer.altitudeKm >= 2.0f)
+    {
+        return layer.coverage >= 0.7f ? CloudType::Altostratus : CloudType::Altocumulus;
+    }
+
+    if(layer.thicknessKm >= 4.0f)
+    {
+        return layer.coverage >= 0.8f && layer.shapeFactor < 0.3f ? CloudType::Nimbostratus : CloudType::Cumulonimbus;
+    }
+
+    if(layer.coverage >= 0.7f)
+    {
+        return CloudType::Stratocumulus;
+    }
+
+    return layer.shapeFactor < 0.3f ? CloudType::Stratus : CloudType::Cumulus;
+}
+
+// Ten types T3: whether a species belongs to a (resolved) type, by the WMO table (Automatic: every type).
+inline bool CloudSpeciesApplies(CloudType type, CloudSpecies species)
+{
+    using S = CloudSpecies;
+
+    if(species == S::Automatic)
+    {
+        return true;
+    }
+
+    switch(type)
+    {
+    case CloudType::Cumulus:
+        return species == S::Humilis || species == S::Mediocris || species == S::Congestus || species == S::Fractus;
+    case CloudType::Stratus:
+        return species == S::Nebulosus || species == S::Fractus;
+    case CloudType::Stratocumulus:
+        return species == S::Stratiformis || species == S::Castellanus || species == S::Floccus || species == S::Lenticularis;
+    case CloudType::Altocumulus:
+    case CloudType::Cirrocumulus:
+        return species == S::Stratiformis || species == S::Castellanus || species == S::Floccus || species == S::Lenticularis;
+    case CloudType::Cirrus:
+        return species == S::Fibratus || species == S::Uncinus || species == S::Spissatus || species == S::Castellanus ||
+            species == S::Floccus;
+    case CloudType::Cirrostratus:
+        return species == S::Fibratus || species == S::Nebulosus;
+    case CloudType::Cumulonimbus:
+        return species == S::Calvus || species == S::Capillatus;
+    default:
+        return false;
+    }
+}
+
+// Ten types T3: whether a variety belongs to a (resolved) type (None: every type).
+inline bool CloudVarietyApplies(CloudType type, CloudVariety variety)
+{
+    using V = CloudVariety;
+
+    if(variety == V::None)
+    {
+        return true;
+    }
+
+    switch(type)
+    {
+    case CloudType::Stratocumulus:
+    case CloudType::Altocumulus:
+        return true;
+    case CloudType::Cirrocumulus:
+        return variety == V::Undulatus || variety == V::Lacunosus;
+    case CloudType::Altostratus:
+        return variety == V::Undulatus || variety == V::Radiatus || variety == V::Translucidus || variety == V::Opacus;
+    case CloudType::Stratus:
+        return variety == V::Undulatus || variety == V::Translucidus || variety == V::Opacus;
+    case CloudType::Cumulus:
+    case CloudType::Cirrus:
+        return variety == V::Radiatus;
+    case CloudType::Cirrostratus:
+        return variety == V::Undulatus;
+    default:
+        return false;
+    }
+}
+
+// Whether a type may be drawn as a 2D Layer (Altocumulus, Cirrus, Cirrostratus, Cirrocumulus); every type may be Volumetric.
+inline bool CloudTypeAllowsLayer(CloudType type)
+{
+    return type == CloudType::Automatic || type == CloudType::Altocumulus || type == CloudType::Cirrus ||
+        type == CloudType::Cirrostratus || type == CloudType::Cirrocumulus;
+}
+
+// The kind a type takes when picked (Josh 2026-12-16: the high types are sheets, Altocumulus volumetric; the Low tier draws a
+// volumetric Altocumulus as a sheet).
+inline CloudLayerKind CloudTypeDefaultKind(CloudType type)
+{
+    return type == CloudType::Cirrus || type == CloudType::Cirrostratus || type == CloudType::Cirrocumulus ? CloudLayerKind::Layer :
+        CloudLayerKind::Volumetric;
+}
 
 // The two stored values of the Sky group that the Sky window edits (SceneDocument::skyType and physicalSky), as one edit's value.
 // The HDRI reference and the environment luminance stay where they were edited before (the runtime Scene).
@@ -416,12 +668,22 @@ inline bool ValidatePhysicalSkySettings(const PhysicalSkySettings& settings, std
             "degrees.");
     }
 
-    if(settings.cloudLayers.size() > PhysicalSkySettings::MaximumCloudLayers)
+    if(static_cast<std::uint8_t>(settings.cloudQuality) > static_cast<std::uint8_t>(CloudQuality::Reference))
     {
-        return fail("A sky has at most 4 cloud layers.");
+        return fail("The cloud quality must be Low, Medium, High, Ultra or Reference.");
     }
 
-    float previousTop = -1.0f;
+    if(!within(settings.cloudPowder, 0.0f, 1.0f))
+    {
+        return fail("The clouds' powder effect must be from 0 to 1.");
+    }
+
+    if(settings.cloudLayers.size() > PhysicalSkySettings::MaximumCloudLayers)
+    {
+        return fail("A sky has at most 10 cloud layers.");
+    }
+
+    float previousBase = -1.0f;
 
     for(const CloudLayerSettings& layer : settings.cloudLayers)
     {
@@ -435,6 +697,19 @@ inline bool ValidatePhysicalSkySettings(const PhysicalSkySettings& settings, std
             return fail("A cloud layer's kind and control mode must be known values and its preset name at most 64 characters.");
         }
 
+        if(static_cast<std::uint8_t>(layer.type) > static_cast<std::uint8_t>(LastCloudType) ||
+            (layer.kind == CloudLayerKind::Layer && !CloudTypeAllowsLayer(layer.type)))
+        {
+            return fail("A cloud layer's type must be a known value; only Altocumulus, Cirrus, Cirrostratus and Cirrocumulus can be "
+                "Layers.");
+        }
+
+        if(static_cast<std::uint8_t>(layer.species) > static_cast<std::uint8_t>(LastCloudSpecies) ||
+            static_cast<std::uint8_t>(layer.variety) > static_cast<std::uint8_t>(LastCloudVariety))
+        {
+            return fail("A cloud layer's species and variety must be known values.");
+        }
+
         const bool thicknessValid = layer.kind == CloudLayerKind::Layer ? layer.thicknessKm == 0.0f :
             within(layer.thicknessKm, C::MinimumThicknessKm, C::MaximumThicknessKm);
 
@@ -444,12 +719,14 @@ inline bool ValidatePhysicalSkySettings(const PhysicalSkySettings& settings, std
                 "Layer's 0.");
         }
 
-        if(layer.altitudeKm < previousTop || layer.altitudeKm + layer.thicknessKm > settings.atmosphereHeightKm)
+        // Overlapping layers (Josh 2026-12-16 22:43Z): layers may share heights (a storm rising out of the deck under it; the
+        // renderer marches overlapping layers together); they stay ordered by their bases.
+        if(layer.altitudeKm < previousBase || layer.altitudeKm + layer.thicknessKm > settings.atmosphereHeightKm)
         {
-            return fail("Cloud layers must be ordered bottom to top, must not overlap, and must stay inside the atmosphere.");
+            return fail("Cloud layers must be ordered by their base altitude (lowest first) and must stay inside the atmosphere.");
         }
 
-        previousTop = layer.altitudeKm + layer.thicknessKm;
+        previousBase = layer.altitudeKm;
 
         if(!within(layer.coverage, 0.0f, 1.0f) || !within(layer.density, 0.0f, C::MaximumDensity))
         {

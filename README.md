@@ -19,6 +19,10 @@ A fundamental principle for Engine is 'what you see is what you get' (WYSIWYG). 
 - Local AIR System
     - Pressure
     - Temperature Driven Buoyancy
+- Emergent Weather System
+    - Global atmospheric simulation
+    - Drives weather/seasons
+    - Global/regional/local weather generation
 
 Future goals listed here:
 

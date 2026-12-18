@@ -754,6 +754,7 @@ struct ScriptHost::Impl
     ObjectResolver* resolver = nullptr;
     InputSource* input = nullptr;
     AudioService* audio = nullptr;
+    WeatherService* weather = nullptr;
     std::size_t logCount = 0;
     // Next behaviour module name suffix (BuildClosure).
     std::uint64_t moduleSerial = 0;
@@ -1462,6 +1463,197 @@ struct ScriptHost::Impl
         generic->SetReturnByte(set ? 1 : 0);
     }
 
+    bool WeatherAvailable() const noexcept
+    {
+        return weather && executing && owner == std::this_thread::get_id();
+    }
+
+    static void ConstructWeatherReading(asIScriptGeneric* generic)
+    {
+        new(generic->GetObject()) WeatherReading();
+    }
+
+    static void WeatherAt(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        WeatherReading reading;
+
+        try
+        {
+            const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(0));
+            const float place[3] = {position.x, position.y, position.z};
+
+            if(state.WeatherAvailable() && !state.weather->Sample(place, reading))
+            {
+                reading = {};
+            }
+        }
+        catch(...)
+        {
+            reading = {};
+        }
+
+        generic->SetReturnObject(&reading);
+    }
+
+    // Runs one weather command; any failure (or an exception escaping the service) answers false.
+    template<typename Call>
+    static bool WeatherCall(asIScriptGeneric* generic, Call call)
+    {
+        Impl& state = State(generic);
+
+        try
+        {
+            return state.WeatherAvailable() && call(*state.weather);
+        }
+        catch(...)
+        {
+            return false;
+        }
+    }
+
+    static void WeatherTransitionTo(asIScriptGeneric* generic)
+    {
+        const auto& profile = *static_cast<const std::string*>(generic->GetArgObject(0));
+        const float seconds = generic->GetArgFloat(1);
+        const bool started = WeatherCall(generic, [&](WeatherService& weather) { return weather.TransitionTo(profile, seconds); });
+        generic->SetReturnByte(started ? 1 : 0);
+    }
+
+    static void WeatherSetTimeScale(asIScriptGeneric* generic)
+    {
+        const float scale = generic->GetArgFloat(0);
+        const bool set = WeatherCall(generic, [&](WeatherService& weather) { return weather.SetTimeScale(scale); });
+        generic->SetReturnByte(set ? 1 : 0);
+    }
+
+    static void WeatherGetTimeScale(asIScriptGeneric* generic)
+    {
+        float scale = 1.0f;
+        WeatherCall(generic, [&](WeatherService& weather)
+        {
+            scale = weather.GetTimeScale();
+            return true;
+        });
+        generic->SetReturnFloat(scale);
+    }
+
+    static void WeatherGetTimeHours(asIScriptGeneric* generic)
+    {
+        float hours = 0.0f;
+        WeatherCall(generic, [&](WeatherService& weather)
+        {
+            hours = float(weather.GetTimeSeconds() / 3600.0);
+            return true;
+        });
+        generic->SetReturnFloat(hours);
+    }
+
+    static const std::string& StringArgument(asIScriptGeneric* generic, asUINT index)
+    {
+        return *static_cast<const std::string*>(generic->GetArgObject(index));
+    }
+
+    static void VectorArgument(asIScriptGeneric* generic, asUINT index, float (&out)[3])
+    {
+        const ScriptVector3& value = *static_cast<const ScriptVector3*>(generic->GetArgObject(index));
+        out[0] = value.x;
+        out[1] = value.y;
+        out[2] = value.z;
+    }
+
+    static void WeatherSimulate(asIScriptGeneric* generic)
+    {
+        const float seconds = generic->GetArgFloat(0);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.SwitchMode(true, {}, seconds); }) ? 1 : 0);
+    }
+
+    static void WeatherPin(asIScriptGeneric* generic)
+    {
+        const std::string& profile = StringArgument(generic, 0);
+        const float seconds = generic->GetArgFloat(1);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.SwitchMode(false, profile, seconds); }) ?
+            1 : 0);
+    }
+
+    static void WeatherSetClimate(asIScriptGeneric* generic)
+    {
+        const float sea = generic->GetArgFloat(0);
+        const float temperature = generic->GetArgFloat(1);
+        const float humidity = generic->GetArgFloat(2);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.SetClimate(sea, temperature, humidity); }) ?
+            1 : 0);
+    }
+
+    static void WeatherSteer(asIScriptGeneric* generic)
+    {
+        WeatherSteerRequest request;
+        request.name = StringArgument(generic, 0);
+        request.profile = StringArgument(generic, 1);
+        VectorArgument(generic, 2, request.center);
+        request.radiusMeters = generic->GetArgFloat(3);
+        request.startHours = generic->GetArgFloat(4);
+        request.peakHours = generic->GetArgFloat(5);
+        request.endHours = generic->GetArgFloat(6);
+        request.strength = generic->GetArgFloat(7);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.Steer(request); }) ? 1 : 0);
+    }
+
+    static void WeatherStopSteering(asIScriptGeneric* generic)
+    {
+        const std::string& name = StringArgument(generic, 0);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.StopSteering(name); }) ? 1 : 0);
+    }
+
+    static void WeatherSetForceVolume(asIScriptGeneric* generic)
+    {
+        WeatherVolumeRequest request;
+        request.force = true;
+        request.name = StringArgument(generic, 0);
+        request.profile = StringArgument(generic, 1);
+        VectorArgument(generic, 2, request.center);
+        VectorArgument(generic, 3, request.halfExtents);
+        request.falloffMeters = generic->GetArgFloat(4);
+        request.strength = generic->GetArgFloat(5);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.SetVolume(request); }) ? 1 : 0);
+    }
+
+    static void WeatherSetNudgeVolume(asIScriptGeneric* generic)
+    {
+        WeatherVolumeRequest request;
+        request.force = false;
+        request.name = StringArgument(generic, 0);
+        VectorArgument(generic, 1, request.center);
+        VectorArgument(generic, 2, request.halfExtents);
+        request.falloffMeters = generic->GetArgFloat(3);
+        request.heatWattsPerSquareMeter = generic->GetArgFloat(4);
+        request.moistureMillimetersPerDay = generic->GetArgFloat(5);
+        request.liftMetersPerSecond = generic->GetArgFloat(6);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.SetVolume(request); }) ? 1 : 0);
+    }
+
+    static void WeatherRemoveVolume(asIScriptGeneric* generic)
+    {
+        const std::string& name = StringArgument(generic, 0);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.RemoveVolume(name); }) ? 1 : 0);
+    }
+
+    static void WeatherSkip(asIScriptGeneric* generic)
+    {
+        const float hours = generic->GetArgFloat(0);
+        generic->SetReturnByte(WeatherCall(generic, [&](WeatherService& weather) { return weather.Skip(hours); }) ? 1 : 0);
+    }
+
+    static void WeatherPause(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(WeatherCall(generic, [](WeatherService& weather) { return weather.Pause(); }) ? 1 : 0);
+    }
+
+    static void WeatherResume(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(WeatherCall(generic, [](WeatherService& weather) { return weather.Resume(); }) ? 1 : 0);
+    }
+
     static void InputIsKeyDown(asIScriptGeneric* generic)
     {
         InputQuery(generic, false);
@@ -1974,6 +2166,63 @@ Result ScriptHost::InitializeWithLogDeclaration(const char* declaration)
             asFUNCTION(Impl::AudioSetBusVolume), asCALL_GENERIC, &state));
         require(candidate->RegisterGlobalFunction("bool SetVCAVolume(const string &in, float)",
             asFUNCTION(Impl::AudioSetVCAVolume), asCALL_GENERIC, &state));
+        require(candidate->SetDefaultNamespace(""));
+
+        // Atmosphere S-20: the weather at a place (a plain value copied out) and the weather's controls.
+        const asDWORD readingFlags = asOBJ_VALUE | asOBJ_POD | asOBJ_APP_CLASS_C | asOBJ_APP_CLASS_ALLFLOATS;
+        require(candidate->RegisterObjectType("WeatherSample", sizeof(WeatherReading), readingFlags));
+        require(candidate->RegisterObjectBehaviour("WeatherSample", asBEHAVE_CONSTRUCT, "void f()",
+            asFUNCTION(Impl::ConstructWeatherReading), asCALL_GENERIC));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float temperatureC", offsetof(WeatherReading, temperatureC)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float relativeHumidity",
+            offsetof(WeatherReading, relativeHumidity)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float pressureHpa", offsetof(WeatherReading, pressureHpa)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float rain", offsetof(WeatherReading, rainMmPerHour)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float snow", offsetof(WeatherReading, snowMmPerHour)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "Vector3 wind", offsetof(WeatherReading, wind)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float gust", offsetof(WeatherReading, gustMetersPerSecond)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float cloudCover", offsetof(WeatherReading, cloudCover)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float fogVisibility",
+            offsetof(WeatherReading, fogVisibilityMeters)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float wetness", offsetof(WeatherReading, wetness)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float snowCover", offsetof(WeatherReading, snowCover)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float lightning", offsetof(WeatherReading, lightning)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float cape", offsetof(WeatherReading, capeJoulesPerKilogram)));
+        require(candidate->RegisterObjectProperty("WeatherSample", "float boundaryLayerHeight",
+            offsetof(WeatherReading, boundaryLayerHeightMeters)));
+        require(candidate->SetDefaultNamespace("Weather"));
+        require(candidate->RegisterGlobalFunction("WeatherSample At(const Vector3 &in)",
+            asFUNCTION(Impl::WeatherAt), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool TransitionTo(const string &in, float)",
+            asFUNCTION(Impl::WeatherTransitionTo), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool SetTimeScale(float)",
+            asFUNCTION(Impl::WeatherSetTimeScale), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("float GetTimeScale()",
+            asFUNCTION(Impl::WeatherGetTimeScale), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("float GetTimeHours()",
+            asFUNCTION(Impl::WeatherGetTimeHours), asCALL_GENERIC, &state));
+        // A5: modes, climate, steering, volumes and the clock.
+        require(candidate->RegisterGlobalFunction("bool Simulate(float)", asFUNCTION(Impl::WeatherSimulate), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Pin(const string &in, float)", asFUNCTION(Impl::WeatherPin), asCALL_GENERIC,
+            &state));
+        require(candidate->RegisterGlobalFunction("bool SetClimate(float, float, float)", asFUNCTION(Impl::WeatherSetClimate),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction(
+            "bool Steer(const string &in, const string &in, const Vector3 &in, float, float, float, float, float)",
+            asFUNCTION(Impl::WeatherSteer), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool StopSteering(const string &in)", asFUNCTION(Impl::WeatherStopSteering),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction(
+            "bool SetForceVolume(const string &in, const string &in, const Vector3 &in, const Vector3 &in, float, float)",
+            asFUNCTION(Impl::WeatherSetForceVolume), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction(
+            "bool SetNudgeVolume(const string &in, const Vector3 &in, const Vector3 &in, float, float, float, float)",
+            asFUNCTION(Impl::WeatherSetNudgeVolume), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool RemoveVolume(const string &in)", asFUNCTION(Impl::WeatherRemoveVolume),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Skip(float)", asFUNCTION(Impl::WeatherSkip), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Pause()", asFUNCTION(Impl::WeatherPause), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Resume()", asFUNCTION(Impl::WeatherResume), asCALL_GENERIC, &state));
         require(candidate->SetDefaultNamespace(""));
 
         // Build an empty module to validate the complete configuration, including the
@@ -2729,5 +2978,10 @@ void ScriptHost::SetInputSource(InputSource* input) noexcept
 void ScriptHost::SetAudioService(AudioService* audio) noexcept
 {
     m_impl->audio = audio;
+}
+
+void ScriptHost::SetWeatherService(WeatherService* weather) noexcept
+{
+    m_impl->weather = weather;
 }
 }

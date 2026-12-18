@@ -407,11 +407,52 @@ bool Pipeline::Initialize(
         m_mirroredPipelineState->SetName(std::wstring(mirroredName.begin(), mirroredName.end()).c_str());
     }
 
+    // F-08: the same pipeline for another render target 0 format.
+    if (description.renderTarget0Variant != DXGI_FORMAT_UNKNOWN && description.renderTargets.count > 0 &&
+        description.renderTarget0Variant != description.renderTargets.formats[0])
+    {
+        pipelineDescription.RTVFormats[0] = description.renderTarget0Variant;
+        pipelineDescription.RasterizerState.FrontCounterClockwise = FALSE;
+        result = create(&m_variantPipelineState);
+
+        if (FAILED(result))
+        {
+            return false;
+        }
+
+        const std::string variantName = pipelineName + " (display variant)";
+        m_variantPipelineState->SetName(std::wstring(variantName.begin(), variantName.end()).c_str());
+
+        if (description.mirroredWindingVariant)
+        {
+            pipelineDescription.RasterizerState.FrontCounterClockwise = TRUE;
+            result = create(&m_mirroredVariantPipelineState);
+
+            if (FAILED(result))
+            {
+                return false;
+            }
+        }
+
+        m_variantFormat = description.renderTarget0Variant;
+    }
+
     return true;
 }
 
 void Pipeline::Shutdown()
 {
+    for (ID3D12PipelineState** state : {&m_variantPipelineState, &m_mirroredVariantPipelineState})
+    {
+        if (*state)
+        {
+            (*state)->Release();
+            *state = nullptr;
+        }
+    }
+
+    m_variantFormat = DXGI_FORMAT_UNKNOWN;
+
     if (m_mirroredPipelineState)
     {
         m_mirroredPipelineState->Release();
@@ -434,9 +475,19 @@ void Pipeline::Shutdown()
     }
 }
 
-void Pipeline::Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding) const
+ID3D12PipelineState* Pipeline::Select(bool mirroredWinding, DXGI_FORMAT renderTarget0Format) const
 {
-    commandList->SetPipelineState(mirroredWinding && m_mirroredPipelineState ? m_mirroredPipelineState : m_pipelineState);
+    if (m_variantPipelineState && renderTarget0Format == m_variantFormat)
+    {
+        return mirroredWinding && m_mirroredVariantPipelineState ? m_mirroredVariantPipelineState : m_variantPipelineState;
+    }
+
+    return mirroredWinding && m_mirroredPipelineState ? m_mirroredPipelineState : m_pipelineState;
+}
+
+void Pipeline::Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding, DXGI_FORMAT renderTarget0Format) const
+{
+    commandList->SetPipelineState(Select(mirroredWinding, renderTarget0Format));
 
     commandList->SetGraphicsRootSignature(m_rootSignature);
 }
@@ -473,4 +524,7 @@ void Pipeline::Swap(Pipeline& other) noexcept
     std::swap(m_rootSignature, other.m_rootSignature);
     std::swap(m_pipelineState, other.m_pipelineState);
     std::swap(m_mirroredPipelineState, other.m_mirroredPipelineState);
+    std::swap(m_variantFormat, other.m_variantFormat);
+    std::swap(m_variantPipelineState, other.m_variantPipelineState);
+    std::swap(m_mirroredVariantPipelineState, other.m_mirroredVariantPipelineState);
 }

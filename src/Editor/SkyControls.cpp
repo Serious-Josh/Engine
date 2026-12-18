@@ -13,6 +13,8 @@
 #include "Scene/CompositeWorld.h"
 #include "Scene/SceneLighting.h"
 #include "Scene/SunDirection.h"
+#include "Weather/WeatherProfiles.h"
+#include "Weather/WeatherSystem.h"
 
 #include <imgui.h>
 
@@ -846,7 +848,202 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TextColored(warning, "%s", m_cloudPresetError.c_str());
         }
 
+        // Cloud rebuild K3 (CL3): the camera clouds' quality, saved with the sky; switches live.
+        {
+            int quality = static_cast<int>(edited.cloudQuality);
+
+            if(ImGui::Combo("Cloud Quality", &quality, "Low\0Medium\0High\0Ultra\0Reference\0"))
+            {
+                edited.cloudQuality = static_cast<CloudQuality>(quality);
+                immediate = true;
+            }
+
+            Tooltip("How finely the clouds are traced: Low and Medium trace one pixel of each 4x4 block of the half-resolution cloud "
+                "image a frame (Medium is the default), High and Ultra one of each 2x2 block, with more and finer steps up the tiers "
+                "(a still view settles to nearly the same image; the tiers differ in motion). Reference traces every output pixel "
+                "each frame with no step budget: the ground truth, at a GPU cost that stalls the machine.");
+        }
+
+        // Powder effect (Josh 19:33Z, Unity HDRP's "Powder Effect Intensity"), saved with the sky; switches live.
+        {
+            float powder = edited.cloudPowder;
+
+            if(ImGui::SliderFloat("Powder effect", &powder, 0.0f, 1.0f, "%.2f"))
+            {
+                edited.cloudPowder = std::clamp(powder, 0.0f, 1.0f);
+                immediate = true;
+            }
+
+            Tooltip("Saved with the sky: darkens the clouds' sunlight where the cloud is thin, seen with the sun behind you (little "
+                "light has scattered inside it yet), a more powdery look on eroded detail. 1 by default; 0 is off; Unity HDRP "
+                "defaults to 0.25. Separate from the cloud types' own dark edges.");
+
+            bool allDirections = edited.cloudPowderAllDirections;
+
+            if(ImGui::Checkbox("Powder in all directions", &allDirections))
+            {
+                edited.cloudPowderAllDirections = allDirections;
+                immediate = true;
+            }
+
+            Tooltip("Saved with the sky, on by default: the powder effect also darkens thin cloud seen toward the sun. Off: as Unity "
+                "HDRP, only looking away from the sun, fading out within 60 degrees of it.");
+        }
+
+        // Cloud cover (Josh 00:50Z, build/clouds/DESIGN_CLOUD_COVER.md): one pick for the whole sky. It copies a built-in Weather
+        // Profile's layer stack into this sky's own layers (one undoable edit; the layers stay editable). Nothing new is saved: the
+        // combo shows the cover whose stack equals the layers, else Custom, so any layer edit shows Custom. Where the sky's own
+        // layers are not what is drawn (the weather simulation, or a pinned profile), the cover and the layers are greyed out.
+        const std::optional<WeatherSettings>& weather = owner->GetEffectiveEnvironment().weather;
+        const bool simulated = weather && weather->mode == WeatherMode::Simulated;
+        const bool pinned = weather && weather->mode == WeatherMode::Pinned && !weather->pinnedProfile.empty();
+        {
+            struct Cover
+            {
+                const char* label;
+                const char* profile;
+            };
+            // Ten types T6: the warm front (Ns + As + Cs) and rain (St fractus under Ns) stacks too.
+            static constexpr std::array<Cover, 7> covers{{{"Clear", "Clear"}, {"Sparse", "Fair"}, {"Cloudy", "Partly Cloudy"},
+                {"Overcast", "Overcast Deck"}, {"Stormy", "Thunderstorm"}, {"Warm Front", "Warm Front"}, {"Rain", "Rain"}}};
+            const std::shared_ptr<const Weather::ProfileLibrary> library = m_weatherSystem ? m_weatherSystem->Library() : nullptr;
+            const char* current = "Custom";
+
+            for(const Cover& cover : covers)
+            {
+                const WeatherProfile* profile = library ? library->Find(cover.profile) : nullptr;
+
+                if(profile && profile->layers && *profile->layers == edited.cloudLayers)
+                {
+                    current = cover.label;
+                }
+            }
+
+            ImGui::BeginDisabled(simulated || pinned || !library);
+            if(ImGui::BeginCombo("Cloud cover", current))
+            {
+                for(const Cover& cover : covers)
+                {
+                    const WeatherProfile* profile = library ? library->Find(cover.profile) : nullptr;
+
+                    if(profile && profile->layers && ImGui::Selectable(cover.label, std::string_view(current) == cover.label))
+                    {
+                        edited.cloudLayers = *profile->layers;
+                        immediate = true;
+                    }
+                }
+
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+
+            if(simulated)
+            {
+                Tooltip("The weather simulation makes this scene's clouds (Weather > Mode: Simulated), so the cover and the layers "
+                    "below are not drawn. To choose a cover here, set Weather > Mode to Pinned and pick its Profile (the same stacks).");
+            }
+            else if(pinned)
+            {
+                Tooltip(("Weather pins the profile '" + weather->pinnedProfile + "': its layers are drawn, not these. Clear the Weather "
+                    "Profile to use and edit this sky's own layers.").c_str());
+            }
+            else
+            {
+                Tooltip("The whole sky's clouds in one pick, each like its real counterpart: Clear (a few cirrus streaks); Sparse "
+                    "(fair-weather cumulus humilis, a little cirrus); Cloudy (cumulus mediocris, stratocumulus patches, altocumulus, "
+                    "cirrus); Overcast (a stratocumulus deck under altostratus); Stormy (nimbostratus with ragged stratus fractus "
+                    "under it, cumulus congestus and cumulonimbus rising out of it, cirrostratus anvil debris); Warm Front "
+                    "(nimbostratus, altostratus, cirrostratus, cirrus); Rain (nimbostratus over stratus fractus). Layers may "
+                    "overlap. It replaces the layers below (undoable), which stay editable: any change to them shows Custom. The "
+                    "stacks are the built-in Weather Profiles (assets/Weather/Profiles.json), which Weather > Pinned can also use.");
+            }
+
+            if(simulated || pinned)
+            {
+                ImGui::TextDisabled(simulated ? "Clouds come from the weather simulation: the layers below are not drawn." :
+                    "Clouds come from the pinned Weather Profile: the layers below are not drawn.");
+            }
+        }
+
+        // Clouds pass 2: the Nubis Cubed erosion blend, on by default (Josh 16:11Z); session only, not saved with the sky.
+        {
+            bool nubis = GetCloudNubisErosion();
+
+            if(ImGui::Checkbox("Nubis erosion", &nubis))
+            {
+                SetCloudNubisErosion(nubis);
+            }
+
+            Tooltip("On by default, not saved: the volumetric clouds' detail erosion blends from wispy, curly noise at "
+                "the thin edge of each cloud to billowy noise where the cloud thickens inward (Nubis Cubed), instead of the usual "
+                "billows by height. Off: the blend by height and type. ENGINE_CLOUDS_NUBIS_EROSION=0 at start turns it off.");
+        }
+
+        // Clouds pass 2: the volume look (the painted-look fix), on by default; session only, not saved.
+        {
+            bool volume = GetCloudVolumeLook() != 0u;
+
+            if(ImGui::Checkbox("Volume look", &volume))
+            {
+                SetCloudVolumeLook(volume ? 63u : 0u);
+            }
+
+            Tooltip("On by default, not saved: cumulus build their density up over a translucent outer layer instead of just "
+                "inside the surface, the light is re-evaluated as the view goes into the cloud, a near sample above each point "
+                "shades crevices from the sky, closer sun samples shadow small billows, a finer cauliflower octave carves the billows and the body behind thin edges glows against the sun. ENGINE_CLOUDS_VOLUME_LOOK=0 at "
+                "start turns it off (or a mask of 1, 2, 4, 8, 16, 32 for single parts).");
+
+            float falloff = GetCloudVolumeFalloff();
+
+            ImGui::BeginDisabled(!volume);
+            if(ImGui::SliderFloat("Density falloff", &falloff, CloudVolumeFalloffMinimum, CloudVolumeFalloffMaximum, "%.2fx"))
+            {
+                SetCloudVolumeFalloff(falloff);
+            }
+            ImGui::EndDisabled();
+
+            Tooltip("Not saved (session only): how deep the volume look's soft outer layer goes on the big cumulus, as a multiple "
+                "of the original depth (1x; 3x by default). Deeper: a softer, foggier build-up of density from the edge inward; shallower: crisper "
+                "billows. Small cumulus keep the original depth, so they do not fade away. ENGINE_CLOUDS_VOLUME_FALLOFF=<multiple> "
+                "at start sets it.");
+
+            bool relief = GetCloudStratocumulusRelief();
+
+            if(ImGui::Checkbox("Stratocumulus relief", &relief))
+            {
+                SetCloudStratocumulusRelief(relief);
+            }
+
+            Tooltip("On by default, not saved (session only): stratocumulus decks become fields of cloud cells about 2 km across, "
+                "each domed to its own top height with creases between them and billows on the tops, instead of one flat lid "
+                "with soft swells. The underside keeps its usual texture. ENGINE_CLOUDS_SC_RELIEF=0 at start turns it off.");
+
+            bool towers = GetCloudCumulonimbusTowers();
+
+            if(ImGui::Checkbox("Cumulonimbus towers", &towers))
+            {
+                SetCloudCumulonimbusTowers(towers);
+            }
+
+            Tooltip("On by default, not saved (session only): cumulonimbus layers (preset, not weather-simulated) become separate "
+                "storm cells, each a tower of turrets with its own heights, rounded heads and a flat anvil spreading downwind, "
+                "instead of a noise field. ENGINE_CLOUDS_CB_TOWERS=0 at start turns it off.");
+
+            bool packedCells = GetCloudStratocumulusCells();
+
+            if(ImGui::Checkbox("Stratocumulus cells", &packedCells))
+            {
+                SetCloudStratocumulusCells(packedCells);
+            }
+
+            Tooltip("Experiment, off by default, not saved: with Stratocumulus relief on, the deck's tops become packed cloud cells "
+                "about 0.8 km across, lined up in rolls across the wind in places, with dark creases between them (instead of 2 km "
+                "domes). ENGINE_CLOUDS_SC_CELLS=1 at start turns it on.");
+        }
+
         std::optional<std::size_t> removed;
+        // The layers are not drawn in a simulated or profile-pinned scene: greyed out (that is why a preset pick there changed nothing).
+        ImGui::BeginDisabled(simulated || pinned);
 
         for(std::size_t index = 0; index < edited.cloudLayers.size(); ++index)
         {
@@ -864,6 +1061,13 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                 {
                     layer.kind = kind == 0 ? CloudLayerKind::Layer : CloudLayerKind::Volumetric;
                     layer.thicknessKm = kind == 0 ? 0.0f : (std::max)(layer.thicknessKm, 2.0f);
+
+                    // A type that cannot be a 2D Layer (only Altocumulus and the three high types can) no longer applies.
+                    if(kind == 0 && !CloudTypeAllowsLayer(layer.type))
+                    {
+                        layer.type = CloudType::Automatic;
+                    }
+
                     immediate = true;
                 }
 
@@ -902,6 +1106,115 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                     }
 
                     ImGui::EndCombo();
+                }
+
+                // Cloud rebuild K1: the cloud type (its height profile, detail and weather shaping), of this layer's kind.
+                {
+                    // Ten types (2026-12-16): all of them, grouped by height band (Josh's chart), each marked with the kind it
+                    // takes when picked; picking one switches the layer to that kind (the Type combo above can still make a high
+                    // type Volumetric or Altocumulus a 2D Layer).
+                    const auto& typeNames = CloudTypeLabels;
+                    const CloudType resolved = ResolveCloudType(layer);
+                    const std::string preview = layer.type == CloudType::Automatic ?
+                        std::string("Automatic (") + typeNames[static_cast<std::size_t>(resolved)] + ")" :
+                        typeNames[static_cast<std::size_t>(layer.type)];
+
+                    if(ImGui::BeginCombo("Cloud Type", preview.c_str()))
+                    {
+                        struct Group
+                        {
+                            const char* label;
+                            std::initializer_list<CloudType> types;
+                        };
+                        const Group groups[] = {
+                            {nullptr, {CloudType::Automatic}},
+                            {"Low (0-2 km)", {CloudType::Stratus, CloudType::Stratocumulus, CloudType::Cumulus, CloudType::Cumulonimbus,
+                                CloudType::Nimbostratus}},
+                            {"Mid (2-7 km)", {CloudType::Altocumulus, CloudType::Altostratus}},
+                            {"High (7 km and up)", {CloudType::Cirrus, CloudType::Cirrostratus, CloudType::Cirrocumulus}}};
+
+                        for(const Group& group : groups)
+                        {
+                            if(group.label)
+                            {
+                                ImGui::SeparatorText(group.label);
+                            }
+
+                            for(const CloudType type : group.types)
+                            {
+                                const std::size_t typeIndex = static_cast<std::size_t>(type);
+                                const bool sheetDefault = type != CloudType::Automatic &&
+                                    CloudTypeDefaultKind(type) == CloudLayerKind::Layer;
+                                const std::string label = std::string(typeNames[typeIndex]) +
+                                    (type == CloudType::Automatic ? "" : sheetDefault ? "  (2D sheet)" : "  (volumetric)");
+
+                                if(ImGui::Selectable(label.c_str(), type == layer.type))
+                                {
+                                    layer.type = type;
+
+                                    // Picking a type switches the layer to the kind it takes; a 2D Altocumulus stays 2D (both kinds
+                                    // suit it).
+                                    const bool keepKind = type == CloudType::Automatic || (sheet && type == CloudType::Altocumulus);
+
+                                    if(!keepKind && (CloudTypeDefaultKind(type) == CloudLayerKind::Layer) != sheet)
+                                    {
+                                        const bool toSheet = CloudTypeDefaultKind(type) == CloudLayerKind::Layer;
+                                        layer.kind = toSheet ? CloudLayerKind::Layer : CloudLayerKind::Volumetric;
+                                        layer.thicknessKm = toSheet ? 0.0f : (std::max)(layer.thicknessKm, 2.0f);
+                                    }
+
+                                    immediate = true;
+                                }
+                            }
+                        }
+
+                        ImGui::EndCombo();
+                    }
+
+                    Tooltip("The kind of cloud (the ten WMO genera, grouped by height band): its height profile (flat or towering), "
+                        "wispy or billowy detail, and how the weather breaks it up. Picking one switches the layer to the kind it takes "
+                        "(the high types are 2D sheets, the rest volumetric; the Type combo above can change it). Automatic picks one "
+                        "from the layer's altitude, thickness and coverage.");
+                }
+
+                // Ten types T3 (Josh 20:24Z: a per-layer species setting): the species and variety of the resolved type (only those
+                // that belong to it are offered; one that no longer applies after a type change is ignored by the renderer).
+                {
+                    const CloudType resolved = ResolveCloudType(layer);
+                    const auto speciesCombo = [&]<typename Value, std::size_t Count>(const char* label, Value& value,
+                        const std::array<const char*, Count>& labels, auto applies)
+                    {
+                        const bool valid = applies(resolved, value);
+                        const std::string preview = std::string(labels[static_cast<std::size_t>(value)]) + (valid ? "" : " (not this type)");
+
+                        if(ImGui::BeginCombo(label, preview.c_str()))
+                        {
+                            for(std::size_t index = 0; index < Count; ++index)
+                            {
+                                const Value candidate = static_cast<Value>(index);
+
+                                if(applies(resolved, candidate) && ImGui::Selectable(labels[index], candidate == value))
+                                {
+                                    value = candidate;
+                                    immediate = true;
+                                }
+                            }
+
+                            ImGui::EndCombo();
+                        }
+                    };
+
+                    speciesCombo("Species", layer.species, CloudSpeciesLabels,
+                        [](CloudType type, CloudSpecies species) { return CloudSpeciesApplies(type, species); });
+                    Tooltip("The cloud's species (WMO): its shape within the type. Cumulus: humilis (flat, fair weather), mediocris, "
+                        "congestus (towering), fractus (ragged). Stratus: nebulosus (even), fractus (shreds). Stratocumulus, "
+                        "Altocumulus, Cirrocumulus: stratiformis (a joined sheet), castellanus (turrets), floccus (tufts), lenticularis "
+                        "(lens-shaped). Cirrus: fibratus, uncinus (hooks), spissatus (dense). Cumulonimbus: calvus, capillatus "
+                        "(fibrous anvil). Automatic keeps the type's own mix.");
+                    speciesCombo("Variety", layer.variety, CloudVarietyLabels,
+                        [](CloudType type, CloudVariety variety) { return CloudVarietyApplies(type, variety); });
+                    Tooltip("The cloud's variety (WMO): undulatus (waves across the wind), radiatus (bands along the wind), "
+                        "lacunosus (a net of holes), translucidus (thin, the sun shows through), opacus (thick).");
                 }
 
                 const bool advanced = layer.kind == CloudLayerKind::Layer || layer.controlMode != CloudControlMode::Simple;
@@ -1024,7 +1337,8 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         }
 
         ImGui::EndDisabled();
-        ImGui::TextDisabled("At most 4 layers, bottom to top, not overlapping. Clouds render with the physically based sky.");
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("At most 10 layers, ordered by base altitude; layers may overlap. Clouds render with the physically based sky.");
         ImGui::PopID();
     }
 
@@ -1040,6 +1354,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         DrawSkySunSection(scene, *owner);
     }
 
+    DrawSkyWeatherSection(scene, *owner, *document);
     ImGui::End();
 
     if(!editable)

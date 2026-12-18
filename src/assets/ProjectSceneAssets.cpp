@@ -634,6 +634,12 @@ bool Reconcile(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report
         return false;
     }
 
+    return Reconcile(paths, scan, registry, report, error);
+}
+
+bool Reconcile(const ProjectPaths& paths, const Scan& scan, ProjectAssetRegistry& registry, Report& report, std::string& error)
+{
+    error.clear();
     ProjectAssetRegistry candidate = registry;
 
     if(!Apply(scan, candidate, report, error))

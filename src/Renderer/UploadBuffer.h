@@ -46,6 +46,13 @@ class UploadBuffer
         return m_capacityPerFrame;
     }
 
+    // The overflow each frame slot keeps at least once it has grown one (0: only what its last frame needed). For a caller that
+    // uploads a known large block now and then (the Weather Field's states): its uploads stop growing and dropping pages.
+    void SetOverflowFloor(std::size_t bytes) noexcept
+    {
+        m_overflowFloor = bytes;
+    }
+
     D3D12_GPU_VIRTUAL_ADDRESS Allocate(
         const void* data,
         std::size_t size,
@@ -123,4 +130,5 @@ class UploadBuffer
     std::size_t m_overflowPage = 0;
     std::size_t m_overflowOffset = 0;
     std::size_t m_overflowBytesUsed = 0;
+    std::size_t m_overflowFloor = 0;
 };

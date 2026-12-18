@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace
 {
@@ -50,7 +51,8 @@ namespace
 
     CloudLayerSettings ReadLayer(const Json& entry)
     {
-        Fields(entry, {"name", "kind", "altitudeKm", "thicknessKm", "coverage", "density", "shape", "lighting", "wind"});
+        Fields(entry, {"name", "kind", "type", "species", "variety", "altitudeKm", "thicknessKm", "coverage", "density", "shape",
+            "lighting", "wind"});
         CloudLayerSettings layer;
         const std::string kind = entry.value("kind", std::string("volumetric"));
 
@@ -60,6 +62,52 @@ namespace
         }
 
         layer.kind = kind == "layer" ? CloudLayerKind::Layer : CloudLayerKind::Volumetric;
+
+        // Cloud rebuild K1: the preset's cloud type (absent: Automatic).
+        if(entry.contains("type"))
+        {
+            const auto& names = CloudTypeNames;
+            const Json& type = entry.at("type");
+            bool known = false;
+
+            for(std::size_t index = 0; type.is_string() && index < std::size(names); ++index)
+            {
+                if(type.get<std::string>() == names[index])
+                {
+                    layer.type = static_cast<CloudType>(index);
+                    known = true;
+                }
+            }
+
+            if(!known)
+            {
+                throw std::runtime_error("type must be a cloud type name (automatic, stratus, stratocumulus, cumulus, cumulonimbus, "
+                    "altocumulus, cirrus, nimbostratus, altostratus, cirrostratus or cirrocumulus)");
+            }
+        }
+        // Real-world presets (Josh 22:45Z): a preset may name its species and variety (absent: Automatic / None).
+        const auto readName = [&entry](const char* field, const auto& names, auto& target)
+        {
+            if(!entry.contains(field))
+            {
+                return;
+            }
+
+            const Json& value = entry.at(field);
+
+            for(std::size_t index = 0; value.is_string() && index < std::size(names); ++index)
+            {
+                if(value.get<std::string>() == names[index])
+                {
+                    target = static_cast<std::remove_reference_t<decltype(target)>>(index);
+                    return;
+                }
+            }
+
+            throw std::runtime_error(std::string("'") + field + "' must be a known name");
+        };
+        readName("species", CloudSpeciesNames, layer.species);
+        readName("variety", CloudVarietyNames, layer.variety);
         Number(entry, "altitudeKm", layer.altitudeKm);
         Number(entry, "thicknessKm", layer.thicknessKm);
         Number(entry, "coverage", layer.coverage);

@@ -7,6 +7,7 @@
 
 #include "Scene/Transform.h"
 #include "Scene/AirSimulationSettings.h"
+#include "Scene/WeatherSettings.h"
 #include "Engine/BuildGame.h"
 #include "Platform/Windows/ProjectFileAssociation.h"
 #include "Engine/CharacterDriveScheduling.h"
@@ -36,6 +37,7 @@
 #include "Scripting/ScriptHost.h"
 #include "Audio/AudioSystem.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
@@ -58,6 +60,12 @@
 class IDemoScene;
 class FileBackedDemoScene;
 struct CompositeWorld;
+struct SceneDocument;
+
+namespace Weather
+{
+    class WeatherSystem;
+}
 class Scene;
 class DemoSceneManager;
 class DebugUI;
@@ -177,6 +185,12 @@ public:
     void SetAudioSystem(Audio::AudioSystem* audio) noexcept
     {
         m_audioSystem = audio;
+    }
+
+    // Atmosphere A5: the Engine's weather service, for the Sky window's Weather views (clock, map, sounding) and the volume gizmos.
+    void SetWeatherSystem(Weather::WeatherSystem* weather) noexcept
+    {
+        m_weatherSystem = weather;
     }
 
     // Engine owns the manager and destroys it after this Editor. Null shows an idle bar.
@@ -1203,6 +1217,14 @@ private:
     // Physical sky S2: the Sky window's Sun section (the scene's sun owner: its elevation and azimuth, one transform history
     // entry per drag, and its atmosphere flag).
     void DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner);
+    // Atmosphere A5 (WeatherControls.cpp): the Sky window's Weather section (the World's Weather block, edited as one history entry
+    // per completed edit), the running weather's clock, the map and sounding views, and the volume and steering gizmos.
+    void DrawSkyWeatherSection(IDemoScene& scene, FileBackedDemoScene& owner, const SceneDocument& document);
+    void DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool& editing);
+    void DrawWeatherRunning();
+    void DrawWeatherMap();
+    void DrawWeatherSounding();
+    void DrawWeatherOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size);
     bool m_showSkyWindow = false;
     AirEditorSettings m_airSettings;
     bool m_airResetRequested = false;
@@ -1572,6 +1594,34 @@ private:
     std::vector<CloudPreset> m_cloudPresets;
     std::string m_cloudPresetError;
     bool m_cloudPresetsLoaded = false;
+    // Atmosphere A5: one edit of the open document's Weather block (absent: no weather), as SkyEdit.
+    struct WeatherEdit
+    {
+        SceneHistorySession session;
+        std::optional<WeatherSettings> before;
+        std::optional<WeatherSettings> after;
+    };
+    bool CommitWeather(IDemoScene& scene, const std::optional<WeatherSettings>& before, const std::optional<WeatherSettings>& after,
+        std::string* error = nullptr);
+    bool ReplayWeather(IDemoScene& scene, const WeatherEdit& edit, bool redo, std::string& error);
+    static size_t WeatherEditPayloadBytes(const WeatherEdit& edit);
+    // A held drag's values (shown only; committed on release), for the runtime `runtimeIdentity`.
+    struct WeatherDraft
+    {
+        std::uint64_t runtimeIdentity = 0;
+        std::shared_ptr<WeatherSettings> settings;
+    };
+    std::optional<WeatherDraft> m_weatherDraft;
+    std::string m_weatherStatus;
+    Weather::WeatherSystem* m_weatherSystem = nullptr;
+    // The running weather's views: the time scale a pause stopped, the scrub length (weather hours), the map's tier and field, the
+    // sounding's place (world km, picked on the map) and whether the viewport draws the volumes and steering areas.
+    float m_weatherResumeScale = 1.0f;
+    float m_weatherScrubHours = 6.0f;
+    int m_weatherMapTier = 0;
+    int m_weatherMapField = 0;
+    std::optional<std::array<double, 2>> m_weatherSoundingPlace;
+    bool m_showWeatherGizmos = true;
     // S4: the HDRI Sky picker's list (the Renderer's, in its order) and request.
     struct SkyHdriChoice
     {
@@ -2174,7 +2224,7 @@ private:
         std::unique_ptr<ObjectDeletion>, std::unique_ptr<RenameObject>, std::unique_ptr<ReorderObjects>,
         std::unique_ptr<MaterialBindingsEdit>, std::unique_ptr<VoxelBakeEdit>, std::unique_ptr<MistRenderingEdit>,
         std::unique_ptr<AirEnvironmentEdit>, std::unique_ptr<EnvironmentalHazeEdit>, std::unique_ptr<AirSimulationEdit>,
-        std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>>;
+        std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>, std::unique_ptr<WeatherEdit>>;
     struct SceneHistoryEntry
     {
         SceneHistoryCommand command;

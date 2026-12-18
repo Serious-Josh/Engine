@@ -1630,7 +1630,7 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
         return false;
     }
 
-    if(!m_finalSceneColor.Initialize(device, m_outputWidth, m_outputHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+    if(!m_finalSceneColor.Initialize(device, m_outputWidth, m_outputHeight, GetDisplayImageFormat(),
                                     m_rtvDescriptorHeap, m_resourceDescriptorHeap))
     {
         Log::Error("Failed to initialize final scene color.");
@@ -2175,6 +2175,8 @@ bool Renderer::Resize(
 
     // In-place recreation is not transactional. Keep rendering disabled until both stages succeed.
     m_resizeFailed = true;
+    // F-08: a resize may come with a move to another display.
+    m_displayChangePending = true;
 
     if(!ResizeApplicationResources(width, height))
     {
@@ -2448,7 +2450,7 @@ bool Renderer::ResizeApplicationResources(
     {
         std::string failure;
 
-        if(!m_framePresenter.Start(m_swapChain, m_commandContext.GetFence(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+        if(!m_framePresenter.Start(m_swapChain, m_commandContext.GetFence(), width, height, m_swapChain.GetFormat(),
             failure))
         {
             Log::Error("Frame Generation present path: " + failure + " after the resize.");
@@ -2564,7 +2566,7 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_finalSceneColor.Shutdown();
 
     if(!m_finalSceneColor.Initialize(m_graphicsDevice.GetDevice(), resolution.outputWidth, resolution.outputHeight,
-                                    DXGI_FORMAT_R8G8B8A8_UNORM, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
+                                    GetDisplayImageFormat(), m_rtvDescriptorHeap, m_resourceDescriptorHeap))
     {
         Log::Error("Failed to resize final scene color.");
         return false;
@@ -13672,16 +13674,25 @@ bool Renderer::RenderUIOnly()
 
     const auto target = presentationTarget.rtv;
     constexpr float background[]{0.035f, 0.04f, 0.05f, 1.0f};
-    commands->ClearRenderTargetView(target, background, 0, nullptr);
-    commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
-    const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(m_applicationWidth),
-        static_cast<float>(m_applicationHeight), 0, 1};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(m_applicationWidth), static_cast<LONG>(m_applicationHeight)};
-    commands->RSSetViewports(1, &viewport);
-    commands->RSSetScissorRects(1, &scissor);
-    ID3D12DescriptorHeap* heaps[]{m_resourceDescriptorHeap.GetHeap()};
-    commands->SetDescriptorHeaps(1, heaps);
-    m_debugUI.EndFrame(commands);
+
+    if(m_hdrOutputActive)
+    {
+        // F-08: through the FP16 UI target and PresentEncode, as an Editor frame's UI.
+        RecordUiThroughComposition(commands, target, background, [&] { m_debugUI.EndFrame(commands); });
+    }
+    else
+    {
+        commands->ClearRenderTargetView(target, background, 0, nullptr);
+        commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(m_applicationWidth),
+            static_cast<float>(m_applicationHeight), 0, 1};
+        const D3D12_RECT scissor{0, 0, static_cast<LONG>(m_applicationWidth), static_cast<LONG>(m_applicationHeight)};
+        commands->RSSetViewports(1, &viewport);
+        commands->RSSetScissorRects(1, &scissor);
+        ID3D12DescriptorHeap* heaps[]{m_resourceDescriptorHeap.GetHeap()};
+        commands->SetDescriptorHeaps(1, heaps);
+        m_debugUI.EndFrame(commands);
+    }
 
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = presentationTarget.idleState;
@@ -16809,6 +16820,93 @@ bool Renderer::RecordRenderFrame(
         exposure.exposure = frameExposure;
         exposure.referenceEV100 = lightingSettings.referenceEV100;
         exposure.deltaSeconds = options.frameDeltaSeconds;
+
+        // Clouds colour pass (Josh 21:36Z grey clouds, 22:00Z: anchored to the real light; on by default, ExposureSunAnchor):
+        // an incident meter's reading of the ground-level sun (EV100 = log2(E * 100 / 250), the flat-receptor calibration: sunny 16 at
+        // ~100,000 lux) anchors a sunlit frame's exposure: auto exposure moves only within a band below it (ENGINE_EXPOSURE_INCIDENT_BAND,
+        // EV, default 4). Only with a high sun (faded in from 30,000 to 60,000 lux): at sunset the sky's light, which this leaves out,
+        // matters, and under no sun there is nothing to read. Interiors under a high sun are held within the band too.
+        static const float incidentBand = []
+        {
+            const char* value = std::getenv("ENGINE_EXPOSURE_INCIDENT_BAND");
+            return value ? std::clamp(static_cast<float>(std::atof(value)), 0.0f, 20.0f) : 4.0f;
+        }();
+
+        if(ExposureSunAnchor().load(std::memory_order_relaxed) && frameExposure.mode == ExposureMode::Auto)
+        {
+            const double sunLux = double(frameLighting.sun.intensity) / Photometry::RenderScale(lightingSettings.referenceEV100);
+            static const bool traceWeatherExposure = std::getenv("ENGINE_DIAG_WEATHER_EXPOSURE") != nullptr;
+            static int traceCounter = 0;
+
+            if(traceWeatherExposure && (traceCounter++ % 120) == 0)
+            {
+                Log::Info("WEXP|sunLux=" + std::to_string(sunLux) + "|layers=" +
+                    std::to_string(options.physicalSky ? options.physicalSky->cloudLayers.size() : 0u) + "|cover=" +
+                    std::to_string(options.overheadCloudCover));
+            }
+
+            if(sunLux > 30000.0 && std::isfinite(sunLux))
+            {
+                exposure.incidentEV100 = float(std::log2(sunLux * 100.0 / 250.0));
+                exposure.incidentWeight = float(std::clamp((sunLux - 30000.0) / 30000.0, 0.0, 1.0));
+                exposure.incidentBand = incidentBand;
+
+                // Weather-aware exposure (Josh 03:31Z): darker under thick cloud overhead. The cover: simulated
+                // weather's ground cover, else the layers' (each layer's cover x how much it blocks: volumetric by its depth up to
+                // 1.5 km, a sheet at most half), combined as independent layers. Weight: none below 55% cover, full from 95%, x
+                // 0.6-1 by the deepest layer (to 6 km: a storm counts more than a shallow overcast). The layers change only with the
+                // weather, so there are no pops; the exposure's adaptation smooths the rest.
+                if(ExposureWeatherAware().load(std::memory_order_relaxed) && options.physicalSky)
+                {
+                    double clear = 1.0;
+                    double deepestKm = 0.0;
+                    bool storm = false;
+
+                    // Only the cloud above the camera counts (from above a storm the view is sunlit; 14:50Z Storm from 8 km went dark).
+                    const double cameraKm = double(frameView.position.y) / 1000.0;
+
+                    for(const CloudLayerSettings& layer : options.physicalSky->cloudLayers)
+                    {
+                        const bool sheet = layer.kind == CloudLayerKind::Layer;
+                        const double aboveKm = sheet ? (cameraKm < double(layer.altitudeKm) ? 1.0 : 0.0) :
+                            std::clamp(double(layer.altitudeKm + layer.thicknessKm) - (std::max)(cameraKm, double(layer.altitudeKm)), 0.0,
+                                double(layer.thicknessKm));
+                        const double blocks = sheet ? 0.5 * std::clamp(double(layer.density) / 2.0, 0.0, 1.0) * aboveKm :
+                            std::clamp(aboveKm / 1.5, 0.0, 1.0);
+                        clear *= 1.0 - std::clamp(double(layer.coverage), 0.0, 1.0) * blocks;
+                        deepestKm = sheet ? deepestKm : (std::max)(deepestKm, aboveKm);
+                        storm = storm || (!sheet && aboveKm > 0.0 && layer.coverage > 0.0f && ResolveCloudType(layer) == CloudType::Cumulonimbus);
+                    }
+
+                    const double cover = options.overheadCloudCover >= 0.0f ? double(options.overheadCloudCover) : 1.0 - clear;
+                    const double ramp = std::clamp((cover - 0.55) / 0.4, 0.0, 1.0);
+                    const double weight = ramp * ramp * (3.0 - 2.0 * ramp) * (0.6 + 0.4 * std::clamp(deepestKm / 6.0, 0.0, 1.0));
+                    // ns-look (2026-12-18): this used to narrow the band to 1 EV and add 2 EV, because the metered value never fell
+                    // under a deck: the meter ran before the clouds and read the clear sky behind them, so every overcast got the
+                    // sunny exposure + 2 EV and a thick deck went black. The meter sees the deck now; the exposure follows it, but
+                    // keeps a share of the distance below the sunlight (the eye does not brighten an overcast to noon) and a little
+                    // more. ENGINE_DIAG_EXPOSURE_OVERCAST=<share>,<EV> overrides the two.
+                    static const std::pair<double, double> overcast = []
+                    {
+                        std::pair<double, double> value{0.35, 0.25};
+
+                        if(const char* text = std::getenv("ENGINE_DIAG_EXPOSURE_OVERCAST"))
+                        {
+                            char* end = nullptr;
+                            value.first = std::strtod(text, &end);
+                            value.second = *end == ',' ? std::strtod(end + 1, nullptr) : value.second;
+                        }
+
+                        return value;
+                    }();
+                    exposure.incidentHold = float(overcast.first * weight);
+                    exposure.incidentDarken = float(overcast.second * weight);
+                    // A storm stays as dark as it was set before (2 EV in all where its underside meters like sunlit cloud).
+                    exposure.incidentStorm = storm ? float((std::max)(2.0 - overcast.second, 0.0) * weight) : 0.0f;
+                }
+            }
+        }
+
         // Stage 4.3/4.5: the first lit frame after unlit ones (startup preparation, an empty scene) snaps rather than
         // adapting from black.
         const bool litThisFrame = runPathTrace || legacyLightingAllowed;
@@ -16819,6 +16917,32 @@ bool Renderer::RecordRenderFrame(
         exposure.reset = options.exposureReset || snapAfterUnlitFrames ||
             std::exchange(m_exposureSnapAfterEnvironmentPublication, false) || !m_exposureInitialized || !(frameView.identity == m_exposureViewIdentity) ||
             lightingSettings.referenceEV100 != m_exposureReferenceEV100;
+
+        // ns-look (2026-12-18): the clouds are composited below, after metering (their target depends on the reconstruction), so the
+        // meter takes last frame's cloud image over the scene colour. A snap would keep a clear sky's (or another view's) exposure
+        // until the adaptation caught up, so it is repeated on the next frame with this view's clouds.
+        if(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting)
+        {
+            unsigned int cloudColor = 0;
+            unsigned int cloudDepth = 0;
+            const bool metered = m_skyAtmosphere.GetCameraCloudImage(cloudColor, cloudDepth);
+
+            if(metered)
+            {
+                exposure.cloudIndex = cloudColor;
+                exposure.cloudDepthIndex = cloudDepth;
+                exposure.cloudSceneDepth = &m_gBuffer.GetDepth();
+                exposure.cloudInverseViewProjection = CameraRelativeInverseViewProjection(currentView, renderProjection);
+            }
+
+            const bool snapAgain = exposure.reset || (m_exposureSnapForClouds && !metered);
+            exposure.reset = exposure.reset || m_exposureSnapForClouds;
+            m_exposureSnapForClouds = snapAgain;
+        }
+        else
+        {
+            m_exposureSnapForClouds = false;
+        }
 
         if(!m_autoExposurePass.Ensure(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap) ||
             !m_autoExposurePass.Record(commandList, m_uploadBuffer, m_sceneColor, exposure, frameIndex))
@@ -17073,10 +17197,23 @@ bool Renderer::RecordRenderFrame(
         // are full.
         if(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting)
         {
+            // Clouds pass 2: a Cloud Quality change to or from Low resizes the clouds' image (Low traces a smaller one). Its
+            // targets are released at once, so the GPU's submitted frames are drained first; this frame's open list has not used
+            // them yet (the clouds are recorded here).
+            if(m_skyAtmosphere.CloudResolutionStale())
+            {
+                if(m_commandContext.WaitForGPU())
+                {
+                    m_skyAtmosphere.ResizeClouds(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_outputWidth, m_outputHeight);
+                }
+            }
+
             m_skyAtmosphere.RecordClouds(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
                 currentViewProjection, frameView.position,
                 SkyAtmosphereModel::CameraAltitudeMeters(*options.physicalSky, double(frameView.position.y)), m_skyTimeSeconds,
-                {}, pixelViewProjection);
+                {}, pixelViewProjection,
+                // Clouds pass 2: before reconstruction, the clouds' wind goes into the vectors DLSS reads.
+                pixelViewProjection && m_upscalerInputs.prepared ? m_upscalerInputs.dlssMotionVectors : nullptr);
         }
 
         if(!litMist)
@@ -17102,6 +17239,7 @@ bool Renderer::RecordRenderFrame(
         mistLighting.environmentIrradiance = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
         // L7: on Ray Tracing frames the mist's point and spot Lights go through this frame's shadow maps.
         mistLighting.localShadowData = legacyUpscaledFrame ? m_localShadowDataIndex : UINT32_MAX;
+        mistLighting.skyFrameInfo = m_skyAtmosphere.IsInitialized() ? m_skyAtmosphere.GetFrameInfoIndex() : UINT32_MAX;
         MarkDredStage(commandList, L"Frame: lit mist");
 
         // S-12: the front end on AIR's compute list, which waits for the split after the TLAS update (m_mistFrontSplitThisFrame).
@@ -17711,8 +17849,9 @@ bool Renderer::RecordRenderFrame(
     const bool packagedExtentMatches = m_finalSceneColor.GetWidth() == m_applicationWidth &&
         m_finalSceneColor.GetHeight() == m_applicationHeight;
     const bool packagedDrawsAfterToneMapping = (options.airMist && !litMist) || presentationTarget.generatedComposite;
-    const bool packagedOffscreen = m_packagedRuntime && !lightingSuppressed && packagedExtentMatches &&
-        packagedDrawsAfterToneMapping;
+    // F-08: HDR output always takes the offscreen path; PresentEncode then writes the back buffer (any extent).
+    const bool packagedOffscreen = m_packagedRuntime && !lightingSuppressed &&
+        (m_hdrOutputActive || (packagedExtentMatches && packagedDrawsAfterToneMapping));
 
     if (!m_packagedRuntime)
     {
@@ -17750,7 +17889,8 @@ bool Renderer::RecordRenderFrame(
 
     // Diagnostics only: the image before the overlays, for overlay-contribution measurements.
     if(m_preOverlayCopyForTesting && m_preOverlayCopyForTesting->GetWidth() == m_finalSceneColor.GetWidth() &&
-        m_preOverlayCopyForTesting->GetHeight() == m_finalSceneColor.GetHeight())
+        m_preOverlayCopyForTesting->GetHeight() == m_finalSceneColor.GetHeight() &&
+        m_preOverlayCopyForTesting->GetFormat() == m_finalSceneColor.GetFormat())
     {
         m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
         m_preOverlayCopyForTesting->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -17882,7 +18022,8 @@ bool Renderer::RecordRenderFrame(
         }
 
         if(m_packagedPresentCopyForTesting && m_packagedPresentCopyForTesting->GetWidth() == m_applicationWidth &&
-            m_packagedPresentCopyForTesting->GetHeight() == m_applicationHeight)
+            m_packagedPresentCopyForTesting->GetHeight() == m_applicationHeight &&
+            m_packagedPresentCopyForTesting->GetFormat() == m_swapChain.GetFormat())
         {
             barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -17929,11 +18070,8 @@ bool Renderer::RecordRenderFrame(
         const D3D12_RECT uiScissor{0, 0, static_cast<LONG>(m_applicationWidth), static_cast<LONG>(m_applicationHeight)};
         commandList->RSSetViewports(1, &uiViewport);
         commandList->RSSetScissorRects(1, &uiScissor);
-        commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
-        commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
 
-        ordinaryProbe.reset();
-        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DebugUI);
+        const auto drawUi = [&]
         {
             FrameHitchProbe uiProbe(
                 *this,
@@ -17948,6 +18086,23 @@ bool Renderer::RecordRenderFrame(
             {
                 m_debugUI.EndFrame(commandList);
             }
+        };
+
+        if(m_hdrOutputActive)
+        {
+            // F-08: the UI into the FP16 UI target, then PresentEncode into the back buffer (or present composite) as scRGB.
+            ordinaryProbe.reset();
+            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DebugUI);
+            RecordUiThroughComposition(commandList, rtvHandle, clearColor, drawUi);
+        }
+        else
+        {
+            commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
+            commandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+
+            ordinaryProbe.reset();
+            m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DebugUI);
+            drawUi();
         }
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DebugUI);
@@ -17957,7 +18112,8 @@ bool Renderer::RecordRenderFrame(
 
         // Verification only, like m_packagedPresentCopyForTesting: the Editor's finished image, UI included.
         if(m_editorPresentCopyForTesting && m_editorPresentCopyForTesting->GetWidth() == m_applicationWidth &&
-            m_editorPresentCopyForTesting->GetHeight() == m_applicationHeight)
+            m_editorPresentCopyForTesting->GetHeight() == m_applicationHeight &&
+            m_editorPresentCopyForTesting->GetFormat() == m_swapChain.GetFormat())
         {
             barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -18319,6 +18475,9 @@ void Renderer::Shutdown()
     m_overlayCulling.Shutdown();
     m_overlayCullingAttempted = false;
     m_toneMapPass.Shutdown();
+    m_presentEncodePass.Shutdown();
+    m_uiComposition.Shutdown();
+    m_displayInfo.Shutdown();
     m_editorColliderPass.Shutdown();
     m_editorGridPass.Shutdown();
     m_editorMeshLevelPass.Shutdown();

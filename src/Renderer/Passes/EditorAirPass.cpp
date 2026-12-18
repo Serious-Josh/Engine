@@ -152,6 +152,8 @@ bool EditorAirPass::Initialize(ID3D12Device* device, ShaderLibrary& shaderLibrar
     description.pixelShader = pixelShader;
     description.renderTargets.count = 1;
     description.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image is FP16 while HDR output runs.
+    description.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.topologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     // Occluded by the scene; contributes nothing to its depth.
     description.depthEnabled = true;
@@ -284,7 +286,7 @@ bool EditorAirPass::Begin(ID3D12GraphicsCommandList* commandList, DescriptorHeap
     // The shaders read the air field through the bindless heap.
     ID3D12DescriptorHeap* heaps[]{descriptorHeap.GetHeap()};
     commandList->SetDescriptorHeaps(1, heaps);
-    pipeline.Bind(commandList);
+    pipeline.Bind(commandList, false, viewportColor.GetFormat());
     return true;
 }
 

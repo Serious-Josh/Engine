@@ -69,6 +69,36 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
         {
             committed = true;
         }
+
+        bool sunAnchor = ExposureSunAnchor().load(std::memory_order_relaxed);
+
+        if(ImGui::Checkbox("Anchor to sunlight", &sunAnchor))
+        {
+            ExposureSunAnchor().store(sunAnchor, std::memory_order_relaxed);
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On by default, all scenes, not saved: under a high sun, auto exposure is held at or below what a light "
+                "meter reading the sunlight would set (sunny 16), so sunlit clouds and snow stay white, and may brighten at most 4 EV "
+                "past it. ENGINE_EXPOSURE_INCIDENT=0 at start turns it off.");
+        }
+
+        bool weatherAware = ExposureWeatherAware().load(std::memory_order_relaxed);
+
+        if(ImGui::Checkbox("Darker under thick cloud", &weatherAware))
+        {
+            ExposureWeatherAware().store(weatherAware, std::memory_order_relaxed);
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On by default, not saved, with Anchor to sunlight: under thick cloud overhead (a storm, heavy overcast) "
+                "auto exposure brightens only partly (up to about a third of the difference from the sunlight reading stays, plus a "
+                "quarter EV), so the sky and ground read dimmer, as under a real overcast. Clear-sky shade and interiors are unchanged. "
+                "ENGINE_EXPOSURE_WEATHER=0 at "
+                "start turns it off.");
+        }
     }
 
     const double manual = Photometry::ManualEV100(exposure) - exposure.compensation;

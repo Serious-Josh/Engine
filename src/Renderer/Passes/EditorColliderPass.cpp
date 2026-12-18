@@ -180,6 +180,8 @@ bool EditorColliderPass::Initialize(ID3D12Device* device, ShaderLibrary& shaderL
     pipelineDescription.pixelShader = pixelShader;
     pipelineDescription.renderTargets.count = 1;
     pipelineDescription.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image is FP16 while HDR output runs.
+    pipelineDescription.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
     pipelineDescription.topologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
 
     // Read the viewport depth for occlusion without contributing collider geometry to scene depth.
@@ -241,7 +243,7 @@ void EditorColliderPass::Execute(ID3D12GraphicsCommandList* commandList, RenderT
     const D3D12_CPU_DESCRIPTOR_HANDLE colorTarget = viewportColor.GetRTV();
     const D3D12_CPU_DESCRIPTOR_HANDLE readOnlyDepth = viewportDepth.GetReadOnlyDSV();
     commandList->OMSetRenderTargets(1, &colorTarget, FALSE, &readOnlyDepth);
-    m_pipeline.Bind(commandList);
+    m_pipeline.Bind(commandList, false, viewportColor.GetFormat());
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
 
     ForEachCollider(overlay,

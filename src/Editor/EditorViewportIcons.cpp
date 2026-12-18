@@ -488,6 +488,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawThreadsOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawWeatherOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
     }
 
     // Listener facing lines under the icons; the active listener is green, others grey.

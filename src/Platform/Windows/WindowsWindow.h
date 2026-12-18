@@ -20,6 +20,10 @@ class WindowsWindow
     bool Initialize(const WindowProperties& properties);
     void Shutdown();
 
+    // F-08 HDR display output: counts WM_DISPLAYCHANGE messages (a display's mode, arrangement or Windows' HDR switch changed), so
+    // the renderer reads the display again.
+    static unsigned int GetDisplayChangeSerial() noexcept;
+
     struct FileDrop
     {
         std::vector<std::filesystem::path> files;

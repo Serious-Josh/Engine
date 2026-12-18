@@ -15,6 +15,7 @@
 #include "Renderer/StructuredBuffer.h"
 #include "Renderer/Texture.h"
 #include "Scene/PhysicalSkySettings.h"
+#include "Weather/WeatherField.h"
 
 #include <array>
 #include <chrono>
@@ -59,6 +60,38 @@ struct SkyHdriTexels;
 // width) holds the same HDRI at the higher resolution for camera rays, delta misses and the reflection cube. It is built after the
 // set publishes, time-sliced (4 MiB of texels per frame, then its mips, then the cube in rows), and used only once complete; until
 // then readers use the set. All of it is allocated at initialization and released only at Shutdown.
+
+// Clouds pass 2 (experimental A/B, session only, not saved): the Nubis Cubed erosion blend, wispy (curly) detail where the cloud's
+// shape is thin (its edge) and billowy detail where it rises inward. Starts from ENGINE_CLOUDS_NUBIS_EROSION=1; the Editor's
+// Sky > Clouds checkbox switches it live.
+void SetCloudNubisErosion(bool enabled) noexcept;
+bool GetCloudNubisErosion() noexcept;
+// Clouds pass 2 (on by default, session only, not saved): the volume look's parts as a mask (1 RAMP, 2 LIGHT, 4 AO, 8 CAULI, 16 NEAR, 32 GLOW; 0 off).
+// Starts from ENGINE_CLOUDS_VOLUME_LOOK (unset or 1: all, 0: off); the Editor's Sky > Clouds checkbox switches all of it live.
+void SetCloudVolumeLook(unsigned int mask) noexcept;
+unsigned int GetCloudVolumeLook() noexcept;
+// Clouds pass 2 (session only, not saved): how deep the volume look's translucent outer layer of the big cumulus goes, as a multiple
+// of the original depth (1 to 6, default 3; small cumulus keep the default so they do not fade away). Starts from ENGINE_CLOUDS_VOLUME_FALLOFF;
+// the Editor's Sky > Clouds "Density falloff" slider changes it live.
+inline constexpr float CloudVolumeFalloffMinimum = 1.0f;
+inline constexpr float CloudVolumeFalloffMaximum = 6.0f;
+inline constexpr float CloudVolumeFalloffDefault = 3.0f;
+void SetCloudVolumeFalloff(float multiple) noexcept;
+float GetCloudVolumeFalloff() noexcept;
+// Clouds pass 2 (session only, not saved; off by default, for Josh to judge): stratocumulus relief, decks as fields of domed cells
+// ~2 km across with their own top heights and billowed tops. Starts from ENGINE_CLOUDS_SC_RELIEF (1: on); the Editor's Sky > Clouds
+// "Stratocumulus relief" checkbox switches it live.
+void SetCloudStratocumulusRelief(bool enabled) noexcept;
+bool GetCloudStratocumulusRelief() noexcept;
+// Clouds pass 2 (experiment, session only, off by default): cumulonimbus layers as discrete storm cells with turret towers and an
+// anvil (preset layers; field-driven ones keep their columns). ENGINE_CLOUDS_CB_TOWERS=1 at start, or the Editor's checkbox.
+void SetCloudCumulonimbusTowers(bool enabled) noexcept;
+bool GetCloudCumulonimbusTowers() noexcept;
+// Storm field A (experiment, session only, off by default): the stratocumulus relief as packed ~0.8 km cells in rows across the wind
+// with dark creases (needs the relief on). ENGINE_CLOUDS_SC_CELLS=1 at start, or the Editor's checkbox.
+void SetCloudStratocumulusCells(bool enabled) noexcept;
+bool GetCloudStratocumulusCells() noexcept;
+
 class SkyAtmosphere
 {
 public:
@@ -81,6 +114,9 @@ public:
         double cloudTimeSeconds = 0.0;
         double cameraWorldX = 0.0;
         double cameraWorldZ = 0.0;
+        // Atmosphere S-20: the Weather Field state the clouds were baked with (its newer state's generation; 0 without the field):
+        // a new state re-bakes the environment and the clouds' ambient.
+        std::uint64_t weatherGeneration = 0;
         // S4: the HDRI sky the set holds instead of the atmosphere (null: the physical sky). The settings and the sun are then
         // unused.
         std::shared_ptr<const SkyHdriTexels> hdri;
@@ -268,6 +304,13 @@ public:
 
     // S5: whether the published set holds a physical sky with clouds.
     bool PublishedHasClouds() const noexcept;
+    // The last camera-cloud image (premultiplied light, transmittance) and its distance (km), as the composite read them: the
+    // exposure meter, which runs before this frame's clouds, counts them. False until a frame with clouds was submitted.
+    bool GetCameraCloudImage(unsigned int& colorIndex, unsigned int& depthIndex) const;
+    // Clouds pass 2: the camera clouds' image as a fraction of the output for the published Cloud Quality (Low 0.375, the rest 0.5;
+    // ENGINE_DIAG_CLOUDS_RES overrides), and whether the image was sized for another (the renderer drains the GPU and resizes).
+    double DesiredCloudResolution() const noexcept;
+    bool CloudResolutionStale() const noexcept;
 
     // S5: the camera clouds (one pixel of each 4x4 block traced, the rest reprojected) and their composite into the scene colour,
     // after the aerial perspective. betweenParts, when given, is called after the trace and reprojection (true) and after the
@@ -276,18 +319,68 @@ public:
     bool RecordClouds(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
         double cameraAltitudeMeters, double timeSeconds, const std::function<void(bool)>& betweenParts = {},
-        const Matrix4* compositeViewProjection = nullptr);
+        const Matrix4* compositeViewProjection = nullptr, Texture* motionVectors = nullptr);
 
     // S5 resources' sizes.
     static constexpr unsigned int CloudShapeNoiseSize = 128;
-    static constexpr unsigned int CloudDetailNoiseSize = 32;
-    static constexpr unsigned int CloudEnvironmentWidth = 256;
-    static constexpr unsigned int CloudEnvironmentHeight = 128;
+    // Cloud rebuild K1: the detail volume (billowy and curly channels), the 2D curl field, the procedural weather map and the type
+    // LUT (64 heights x 16 type rows). Every noise has its full mip chain.
+    static constexpr unsigned int CloudDetailNoiseSize = 64;
+    static constexpr unsigned int CloudCurlNoiseSize = 128;
+    static constexpr unsigned int CloudWeatherSize = 512;
+    static constexpr unsigned int CloudTypeLutWidth = 64;
+    static constexpr unsigned int CloudTypeLutHeight = 16;
+    // Cloud rebuild K2 (CL7): the cloud environment map, written in CloudEnvironmentSlices row bands over as many rebuild frames.
+    static constexpr unsigned int CloudEnvironmentWidth = 512;
+    static constexpr unsigned int CloudEnvironmentHeight = 256;
+    static constexpr unsigned int CloudEnvironmentSlices = 4;
+    // Cloud rebuild K2 (CL2(a)): the camera-centred sun light volume, the optical depth toward the sun (r) and straight up (g) from
+    // each texel through every cloud layer: CloudLightVolumeSize^2 texels over CloudLightVolumeExtentKm, CloudLightVolumeSlices
+    // between the lowest volumetric layer's bottom and the highest one's top. CloudLightVolumeSlicesPerFrame slices are refreshed per
+    // frame; the whole volume when the sun, the layers or its centre (recentred CloudLightVolumeRecentreKm from the camera) change.
+    static constexpr unsigned int CloudLightVolumeSize = 192;
+    static constexpr unsigned int CloudLightVolumeSlices = 32;
+    // Performance pass: one slice a frame (a full refresh every 32 frames; the wind moves a cloud metres in that time against a
+    // 310 m texel), half the volume pass's cost.
+    static constexpr unsigned int CloudLightVolumeSlicesPerFrame = 1;
+    static constexpr double CloudLightVolumeExtentKm = 60.0;
+    static constexpr double CloudLightVolumeRecentreKm = 7.5;
     static constexpr unsigned int CloudShadowSize = 512;
     static constexpr float CloudShadowExtentMeters = 40000.0f;
+    // Clouds pass 2 (terrain-wide shadows): a far plane of the same kind beyond the near one, 320 km at 1.25 km texels (about the
+    // Weather Field's cells), shape only, refreshed every CloudShadowFarInterval frames.
+    static constexpr unsigned int CloudShadowFarSize = 256;
+    static constexpr float CloudShadowFarExtentMeters = 320000.0f;
+    static constexpr unsigned int CloudShadowFarInterval = 4;
     // A rebuild follows the clouds once the wind or the camera has moved them this far (metres).
     static constexpr double CloudRebuildDistanceMeters = 100.0;
     static constexpr float StarDiskRadius = 0.0008f;
+
+    // Atmosphere S-20 (build/atmosphere/DESIGN.md §5.1): the Weather Field atlases. Local: WeatherFieldLocalSize^2 texels per slice,
+    // Regional: WeatherFieldRegionalSize^2; WeatherFieldSlicesPerAtlas slices (2 states x 4 layers x 2 parts) stacked vertically.
+    static constexpr unsigned int WeatherFieldLocalSize = 96;
+    static constexpr unsigned int WeatherFieldRegionalSize = 128;
+    static constexpr unsigned int WeatherFieldSlicesPerAtlas = 2 * Weather::GpuState::Slices;
+
+    // Atmosphere S-20: the weather's frame (null: the sky's own layers, as before the weather system). Set before RecordFrame each
+    // frame; a state whose generation the atlases do not hold yet is uploaded in RecordFrame. The frame's layers are the sky's layers
+    // (the Engine substituted them), so a layer reads the field and the frame's wind only while the published layers equal them.
+    void SetWeatherFrame(std::shared_ptr<const Weather::RenderFrame> frame)
+    {
+        m_weatherFrame = std::move(frame);
+    }
+
+    // What a pass needs of the weather: the frame (null: none), whether the atlases hold both of its states, their descriptors and
+    // the state slots its older and newer state are in.
+    struct WeatherBinding
+    {
+        const Weather::RenderFrame* frame = nullptr;
+        bool ready = false;
+        std::uint32_t localIndex = 0;
+        std::uint32_t regionalIndex = 0;
+        std::uint32_t olderSlot = 0;
+        std::uint32_t newerSlot = 1;
+    };
 
     // S4: an On Demand sky's next rebuild (any mode: the next frame starts one).
     void RequestUpdate() noexcept
@@ -387,18 +480,34 @@ private:
         unsigned int uav = 0xFFFFFFFFu;
         unsigned int size = 0;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        // Cloud rebuild K1: 3D (size^3) or 2D (size^2), its format, and one UAV per mip (uav is mip 0's).
+        bool volume3D = true;
+        DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        std::vector<unsigned int> mipUavs;
     };
 
     // S5: the camera clouds' screen targets (quarter resolution) and their history.
     struct CloudCamera
     {
+        // The fraction of the output the image was sized at (DesiredCloudResolution).
+        double resolution = 0.5;
         unsigned int width = 0;
         unsigned int height = 0;
         unsigned int traceWidth = 0;
         unsigned int traceHeight = 0;
         Texture trace;
         Texture traceDepth;
+        // K3b: this frame's trace of the pixels without a usable history (depth -1: not traced), and its 1x1 counter.
+        Texture revealed;
+        Texture revealedDepth;
+        Texture revealCounter;
+        // K3 Reference: the full output-resolution trace and its depth (made on first use), and the output size.
+        Texture referenceTrace;
+        Texture referenceDepth;
+        unsigned int outputWidth = 0;
+        unsigned int outputHeight = 0;
         std::array<Texture, 2> history;
+        // K3: the cloud distance (km) and the traces the pixel's history holds.
         std::array<Texture, 2> historyDepth;
         // The history the next frame reprojects, and whether it holds a confirmed frame.
         unsigned int current = 0;
@@ -409,6 +518,11 @@ private:
         Vector3 previousCameraPosition{0.0f, 0.0f, 0.0f};
         float previousReferenceEV100 = 0.0f;
         std::uint32_t frame = 0;
+        // K3: the history's sky time (the wind's move since it) and the block size it was traced with.
+        double previousTimeSeconds = 0.0;
+        unsigned int previousBlockSize = 0;
+        // The cloud layers the history was traced with: another set (a scene's own sky publishing, an edit) starts it again.
+        std::vector<CloudLayerSettings> previousLayers;
     };
 
     // S4: the background slot's build, in order. Progress advances only with confirmed submissions.
@@ -547,12 +661,56 @@ private:
     // S5: clouds and the night sky (§14).
     CloudVolume m_shapeNoise;
     CloudVolume m_detailNoise;
+    // Cloud rebuild K1: the curl field, the weather map (2D) and the type LUT.
+    CloudVolume m_curlNoise;
+    CloudVolume m_weatherNoise;
+    Texture m_cloudTypeLut;
+    // Cloud rebuild K2: the light volume and what it was built for.
+    struct CloudLightVolume
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        unsigned int srv = 0xFFFFFFFFu;
+        unsigned int uav = 0xFFFFFFFFu;
+        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+        // Whether every slice holds the current layers and sun (the camera passes may read it).
+        bool valid = false;
+        // The next slice to refresh.
+        unsigned int cursor = 0;
+        // Clouds pass 2: frames since the whole volume was last rebuilt (a slice's age is the lesser of this and the frames since
+        // the cursor last passed it).
+        unsigned int framesSinceWhole = 0;
+        // World km of the volume's (min x, min z) corner, and the altitudes (km above the ground) of its bottom and top.
+        double originXKm = 0.0;
+        double originZKm = 0.0;
+        float bottomKm = 0.0f;
+        float topKm = 0.0f;
+        Vector3 sunDirection{0.0f, 0.0f, 0.0f};
+        std::vector<CloudLayerSettings> layers;
+    };
+    CloudLightVolume m_lightVolume;
+    // Cloud rebuild K2: the row band of the cloud environment map the next cloud stage writes.
+    unsigned int m_cloudEnvironmentSlice = 0;
     // 0 not generated, 1 recorded in the open frame, 2 generated.
     unsigned int m_noiseState = 0;
     Texture m_cloudAmbient;
     Texture m_cloudShadow;
     // S5B: the same plane along the moon (the moon's table light and its NEE read it), allocated once with the sun's.
     Texture m_cloudMoonShadow;
+    // Clouds pass 2: the far plane (the sun's) and the frames since it was refreshed.
+    Texture m_cloudShadowFar;
+    unsigned int m_cloudShadowFarAge = 0;
+    // Atmosphere S-20: the Weather Field atlases, the state generation each of their two state slots holds (0: none), the frame
+    // last set, and the slots its older and newer state are in (valid while m_weatherFieldReady).
+    Texture m_weatherFieldLocal;
+    Texture m_weatherFieldRegional;
+    std::array<std::uint64_t, 2> m_weatherFieldSlotGeneration{};
+    std::shared_ptr<const Weather::RenderFrame> m_weatherFrame;
+    bool m_weatherFieldReady = false;
+    unsigned int m_weatherOlderSlot = 0;
+    unsigned int m_weatherNewerSlot = 1;
+    // Uploads the frame's states the atlases do not hold (RecordFrame).
+    void UploadWeatherField(ID3D12GraphicsCommandList* commandList, UploadBuffer& uploadBuffer);
+    WeatherBinding CurrentWeatherBinding() const;
     // Diagnostics (Release sky checks): false leaves the per-pixel stars out of the frame information (a frame without them).
     bool m_starsForTesting = true;
     StructuredBuffer m_frameInfo;
@@ -562,11 +720,26 @@ private:
     CloudCamera m_cloudCamera;
     ComputePipeline m_cloudShapePipeline;
     ComputePipeline m_cloudDetailPipeline;
+    ComputePipeline m_cloudCurlPipeline;
+    ComputePipeline m_cloudWeatherPipeline;
+    ComputePipeline m_cloudTypeLutPipeline;
+    ComputePipeline m_cloudLightVolumePipeline;
     ComputePipeline m_cloudAmbientPipeline;
     ComputePipeline m_cloudEnvironmentPipeline;
     ComputePipeline m_cloudShadowPipeline;
     ComputePipeline m_cloudTracePipeline;
+    // Lossless candidate L1: CSCloudTraceLean (no overlapping-layer or storm-cell code), used where neither can occur.
+    ComputePipeline m_cloudTraceLeanPipeline;
+    // Compile time (2026-12-18): Reference's trace (CSCloudTraceReference, the only kernel with the light's Reference columns), created
+    // on the first Reference frame (a one-time compile there) so no other open pays for it.
+    ComputePipeline m_cloudTraceReferencePipeline;
+    ShaderLibrary* m_cloudShaderLibrary = nullptr;
+    bool m_cloudTraceReferenceTried = false;
+    bool m_cloudTraceReferenceReady = false;
     ComputePipeline m_cloudReprojectPipeline;
+    ComputePipeline m_cloudRevealPipeline;
+    // Clouds pass 2: the clouds' wind into the DLSS motion vectors.
+    ComputePipeline m_cloudMotionPipeline;
     Pipeline m_cloudCompositePipeline;
     ID3D12Device* m_device = nullptr;
 
@@ -591,6 +764,8 @@ private:
         Trace,
         Reproject,
         Composite,
+        // Cloud rebuild K2: the light volume's slices.
+        Volume,
         Count
     };
 

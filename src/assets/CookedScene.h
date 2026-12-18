@@ -92,7 +92,17 @@ namespace CookedScene
     // Physical sky S5: with a physical sky, its night sky and cloud layers, after the HDRI rotation. Earlier payloads read the
     // defaults (no clouds).
     inline constexpr std::uint32_t CloudVersion = 41;
-    inline constexpr std::uint32_t Version = CloudVersion;
+    // Cloud rebuild K1/K3: each cloud layer's type after its coverage map, and the sky's cloud quality after the layers. Earlier
+    // payloads read Automatic and Medium.
+    inline constexpr std::uint32_t CloudTypeVersion = 42;
+    // Atmosphere and weather (S-20): the scene's Weather block (u32 present, then u32 byte count and its WeatherSettingsJson text, at
+    // most MaximumWeatherBytes) after the clouds. Earlier payloads have none: no weather.
+    inline constexpr std::uint32_t WeatherVersion = 43;
+    // Ten cloud types (2026-12-16): the layer type may be any CloudType up to Cirrocumulus (earlier payloads: up to Cirrus), and each
+    // layer's species and variety (u32 each) follow its type. Earlier payloads read Automatic and None.
+    inline constexpr std::uint32_t CloudGeneraVersion = 44;
+    inline constexpr std::uint32_t Version = CloudGeneraVersion;
+    inline constexpr std::uint32_t MaximumWeatherBytes = 1024 * 1024;
     // ECS phase 9 (9g-3): the pak entry payload version of cooked v2 level payloads (CookedLevel, magic ENGCLV01). The v1 versions
     // above are frozen; OpenArchive picks the decoder by the payload's magic.
     inline constexpr std::uint32_t LevelPayloadVersion = 1000;
@@ -139,7 +149,10 @@ namespace CookedScene
             version == PhysicalSkyVersion ||
             version == LightAtmosphereVersion ||
             version == HdriRotationVersion ||
-            version == CloudVersion;
+            version == CloudVersion ||
+            version == CloudTypeVersion ||
+            version == WeatherVersion ||
+            version == CloudGeneraVersion;
     }
     struct Policy
     {

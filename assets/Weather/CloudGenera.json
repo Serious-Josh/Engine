@@ -1,0 +1,25 @@
+{
+    "format": "EngineCloudGenera",
+    "version": 1,
+    "comment": "Cloud genus thresholds of the simulated weather (atmosphere S-20, DESIGN.md 5.2). Heights and depths in metres, pressures in Pa, temperatures in K, precipitation in mm/h, covers and instabilities 0-1.",
+    "thresholds": {
+        "lowTopPressure": 68000.0,
+        "midTopPressure": 44000.0,
+        "cumulusMaxDepth": 2500.0,
+        "congestusMaxDepth": 6000.0,
+        "cumulonimbusTopTemperature": 253.15,
+        "cumulonimbusMinPrecipitation": 0.5,
+        "stratusMinCover": 0.9,
+        "stratusMaxDepth": 500.0,
+        "stratusMaxBase": 500.0,
+        "nimbostratusMinDepth": 2000.0,
+        "nimbostratusMinPrecipitation": 0.5,
+        "altostratusMinCover": 0.9,
+        "altostratusMinDepth": 800.0,
+        "altocumulusInstability": 0.5,
+        "cirrusMaxCover": 0.5,
+        "cirrostratusMinCover": 0.7,
+        "cirrocumulusMaxDepth": 500.0,
+        "cirrocumulusInstability": 0.5
+    }
+}

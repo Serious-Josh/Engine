@@ -234,6 +234,9 @@ public:
     bool SetSceneAirEnvironment(const std::optional<AirEnvironmentSettings>& expected, const std::optional<AirEnvironmentSettings>& replacement,
         std::string* errorMessage = nullptr);
     // R1.1.
+    // Atmosphere A5: the document's Weather block; the effective weather follows at once (as a sky edit).
+    bool SetSceneWeather(const std::optional<WeatherSettings>& expected, const std::optional<WeatherSettings>& replacement,
+        std::string* errorMessage = nullptr);
     bool SetSceneAirSimulation(const std::optional<AirSimulationSettings>& expected, const std::optional<AirSimulationSettings>& replacement,
         std::string* errorMessage = nullptr);
     bool SetSceneMistRendering(const std::optional<MistRenderSettings>& expected, const std::optional<MistRenderSettings>& replacement,
@@ -329,6 +332,9 @@ public:
     // The physical sky the renderer bakes: the effective one (its defaults when none is stored) when the effective type is
     // Physical, else none.
     std::optional<PhysicalSkySettings> GetEffectivePhysicalSky() const;
+    // Atmosphere and weather (S-20): the Weather block that drives the physical sky's clouds (the effective one, from the World), or
+    // none when the scene has none or its sky is not Physical.
+    std::optional<WeatherSettings> GetEffectiveWeather() const;
     // The environment the S0.5 path prepares for the effective sky: an Hdri sky's reference (empty: neutral, builtin:none:
     // black); the neutral environment (empty) for Neutral and Physical skies, whose HDRI reference stays stored but unused.
     std::string GetEnvironmentRequestReference() const;

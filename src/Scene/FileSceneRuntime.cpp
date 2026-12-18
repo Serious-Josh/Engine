@@ -720,6 +720,39 @@ bool FileSceneRuntime::SetSceneAirSimulation(const std::optional<AirSimulationSe
     return true;
 }
 
+bool FileSceneRuntime::SetSceneWeather(const std::optional<WeatherSettings>& expected, const std::optional<WeatherSettings>& replacement,
+    std::string* errorMessage)
+{
+    const EcsShadowScope ecsShadow(*this, "SetSceneWeather");
+
+    if(!m_readOnlyReason.empty())
+    {
+        return ReadOnlyError(errorMessage);
+    }
+
+    if(GetSceneSettings()->weather != expected)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "The scene's weather changed meanwhile; edit rejected.";
+        }
+
+        return false;
+    }
+
+    if(replacement && !ValidateWeatherSettings(*replacement, errorMessage))
+    {
+        return false;
+    }
+
+    if(expected != replacement)
+    {
+        EditSceneSettings("SetSceneWeather", [&](SceneDocument& header) { header.weather = replacement; }, false);
+    }
+
+    return true;
+}
+
 // AIR.4F F4.4.1: read by the Engine each frame to build the mist's render request, so nothing else changes here.
 bool FileSceneRuntime::SetSceneMistRendering(const std::optional<MistRenderSettings>& expected,
     const std::optional<MistRenderSettings>& replacement, std::string* errorMessage)

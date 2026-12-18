@@ -331,6 +331,33 @@ struct WindRenderingSettings
     bool operator==(const WindRenderingSettings&) const = default;
 };
 
+// F-08 HDR display output (Josh, 2026-12-15): how bright the HDR image is. Auto takes the peak from the display and paper white
+// (scene and UI white) from the Windows "SDR content brightness" setting; Manual uses the two values below.
+enum class ProjectDisplayBrightness
+{
+    Auto,
+    Manual
+};
+
+// F-08: serialized as rendering.display; an older file keeps HDR output off. HDR output runs only when this is on and the display
+// the window is on is in HDR mode in Windows; otherwise output is SDR, unchanged. While HDR runs the tone mapper is GT7 in its HDR
+// mode, whatever toneMapper says (AgX has no HDR form); toneMapper applies again in SDR.
+struct DisplayRenderingSettings
+{
+    static constexpr float MinimumPaperWhiteNits = 80.0f;
+    static constexpr float MaximumPaperWhiteNits = 500.0f;
+    static constexpr float MinimumPeakNits = 400.0f;
+    static constexpr float MaximumPeakNits = 10000.0f;
+
+    bool hdrOutput = false;
+    ProjectDisplayBrightness brightness = ProjectDisplayBrightness::Auto;
+    // Manual brightness only (BT.2408 reference white and a typical HDR1000 peak).
+    float paperWhiteNits = 203.0f;
+    float peakNits = 1000.0f;
+
+    bool operator==(const DisplayRenderingSettings&) const = default;
+};
+
 struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
@@ -348,6 +375,8 @@ struct RenderingSettings
     LevelOfDetailRenderingSettings levelsOfDetail;
     DisplacementRenderingSettings displacement;
     WindRenderingSettings wind;
+    // F-08: HDR display output, mode-independent.
+    DisplayRenderingSettings display;
 
     bool operator==(const RenderingSettings&) const = default;
 };
@@ -402,6 +431,7 @@ std::string_view ToSerializedName(ProjectSkyEnvironmentResolution value);
 std::string_view ToSerializedName(ProjectSkyCubeSize value);
 std::string_view ToSerializedName(ProjectDisplacementQuality value);
 std::string_view ToSerializedName(ProjectWindMovement value);
+std::string_view ToSerializedName(ProjectDisplayBrightness value);
 
 // ProjectSettings.json as loaded: the effective settings, why they look the way they do, and the
 // retained document whose unknown members a later save writes back.

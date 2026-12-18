@@ -107,6 +107,10 @@ struct PipelineDescription
     // Also creates the counterclockwise-front variant that Bind selects for mirrored (negative-determinant)
     // object transforms. Only pipelines that draw scene objects need it.
     bool mirroredWindingVariant = false;
+
+    // F-08 HDR display output: also creates the variant whose render target 0 has this format (R16G16B16A16_FLOAT for passes that
+    // draw on the display image, R8G8B8A8_UNORM in SDR and FP16 in HDR). Bind selects it by the target's format.
+    DXGI_FORMAT renderTarget0Variant = DXGI_FORMAT_UNKNOWN;
 };
 
 class Pipeline
@@ -122,8 +126,10 @@ class Pipeline
         const PipelineDescription& description);
     void Swap(Pipeline& other) noexcept;
     void Shutdown();
-    // mirroredWinding selects the counterclockwise-front variant when the pipeline has one.
-    void Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false) const;
+    // mirroredWinding selects the counterclockwise-front variant when the pipeline has one; renderTarget0Format (F-08) selects the
+    // render-target-format variant when it is that variant's format.
+    void Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false,
+        DXGI_FORMAT renderTarget0Format = DXGI_FORMAT_UNKNOWN) const;
 
     ID3D12RootSignature* GetRootSignature() const;
     bool IsInitialized() const noexcept { return m_rootSignature && m_pipelineState; }
@@ -147,4 +153,11 @@ class Pipeline
     ID3D12PipelineState* m_pipelineState = nullptr;
 
     ID3D12PipelineState* m_mirroredPipelineState = nullptr;
+
+    // F-08: the render-target-format variant (and its mirrored form).
+    DXGI_FORMAT m_variantFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D12PipelineState* m_variantPipelineState = nullptr;
+    ID3D12PipelineState* m_mirroredVariantPipelineState = nullptr;
+
+    ID3D12PipelineState* Select(bool mirroredWinding, DXGI_FORMAT renderTarget0Format) const;
 };

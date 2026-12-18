@@ -7,6 +7,7 @@
 #include "assets/CookedEnvironment.h"
 #include "assets/CookedSurface.h"
 #include "Scene/SceneSerializer.h"
+#include "Scene/WeatherSettingsJson.h"
 #include "assets/EngineAssetPak.h"
 #include <algorithm>
 #include <bit>
@@ -127,6 +128,52 @@ struct Reader
         return {x, y, z};
     }
 };
+// Atmosphere and weather (V43): the Weather block as its JSON text (longer than the cooked string limit allows, so counted bytes).
+void WriteWeather(Writer& writer, const std::optional<WeatherSettings>& weather)
+{
+    writer.WriteUnsigned(weather ? 1 : 0, 4);
+
+    if(!weather)
+    {
+        return;
+    }
+
+    const std::string text = WeatherJson::WriteText(*weather);
+    Require(text.size() <= MaximumWeatherBytes, "The cooked Weather block is too large.");
+    writer.WriteUnsigned(text.size(), 4);
+
+    for(const unsigned char character : text)
+    {
+        writer.WriteUnsigned(character, 1);
+    }
+}
+
+void ReadWeather(Reader& reader, std::optional<WeatherSettings>& weather)
+{
+    const std::uint64_t present = reader.ReadUnsigned(4);
+    Require(present <= 1, "Invalid cooked Weather flag.");
+
+    if(present == 0)
+    {
+        weather.reset();
+        return;
+    }
+
+    const std::uint64_t length = reader.ReadUnsigned(4);
+    Require(length <= MaximumWeatherBytes && length <= reader.bytes.size() - reader.cursor, "Invalid cooked Weather length.");
+    const std::string_view text(reinterpret_cast<const char*>(reader.bytes.data() + reader.cursor), static_cast<size_t>(length));
+    reader.cursor += static_cast<size_t>(length);
+    WeatherSettings settings;
+    std::string error;
+
+    if(!WeatherJson::ReadText(text, settings, &error))
+    {
+        throw std::runtime_error("Invalid cooked Weather block: " + error);
+    }
+
+    weather = std::move(settings);
+}
+
 void WritePhysicsComponent(Writer& writer, const std::optional<Physics::PhysicsComponent>& component)
 {
     writer.WriteUnsigned(component.has_value() ? 1 : 0, 4);
@@ -1259,10 +1306,18 @@ void WriteNightAndClouds(Writer& writer, const PhysicalSkySettings& sky)
         writer.WriteUnsigned(layer.castShadows ? 1 : 0, 4);
         writer.WriteString(layer.coverageMap);
         writer.WriteFloat(layer.coverageMapExtentKm);
+        // V42: the layer's type.
+        writer.WriteUnsigned(static_cast<std::uint32_t>(layer.type), 4);
+        // V44: the species and variety.
+        writer.WriteUnsigned(static_cast<std::uint32_t>(layer.species), 4);
+        writer.WriteUnsigned(static_cast<std::uint32_t>(layer.variety), 4);
     }
+
+    // V42: the cloud quality.
+    writer.WriteUnsigned(static_cast<std::uint32_t>(sky.cloudQuality), 4);
 }
 
-void ReadNightAndClouds(Reader& reader, PhysicalSkySettings& sky)
+void ReadNightAndClouds(Reader& reader, PhysicalSkySettings& sky, std::uint32_t payloadVersion)
 {
     sky.nightSkyIntensity = reader.ReadFloat();
     sky.airglowLuminance = reader.ReadFloat();
@@ -1295,7 +1350,33 @@ void ReadNightAndClouds(Reader& reader, PhysicalSkySettings& sky)
         layer.castShadows = shadows == 1;
         layer.coverageMap = reader.ReadString();
         layer.coverageMapExtentKm = reader.ReadFloat();
+
+        if(payloadVersion >= CloudTypeVersion)
+        {
+            const std::uint32_t type = static_cast<std::uint32_t>(reader.ReadUnsigned(4));
+            const CloudType last = payloadVersion >= CloudGeneraVersion ? LastCloudType : CloudType::Cirrus;
+            Require(type <= static_cast<std::uint32_t>(last), "Invalid cooked cloud type.");
+            layer.type = static_cast<CloudType>(type);
+        }
+
+        if(payloadVersion >= CloudGeneraVersion)
+        {
+            const std::uint32_t species = static_cast<std::uint32_t>(reader.ReadUnsigned(4));
+            const std::uint32_t variety = static_cast<std::uint32_t>(reader.ReadUnsigned(4));
+            Require(species <= static_cast<std::uint32_t>(LastCloudSpecies) && variety <= static_cast<std::uint32_t>(LastCloudVariety),
+                "Invalid cooked cloud species.");
+            layer.species = static_cast<CloudSpecies>(species);
+            layer.variety = static_cast<CloudVariety>(variety);
+        }
+
         sky.cloudLayers.push_back(std::move(layer));
+    }
+
+    if(payloadVersion >= CloudTypeVersion)
+    {
+        const std::uint32_t quality = static_cast<std::uint32_t>(reader.ReadUnsigned(4));
+        Require(quality <= static_cast<std::uint32_t>(CloudQuality::Reference), "Invalid cooked cloud quality.");
+        sky.cloudQuality = static_cast<CloudQuality>(quality);
     }
 
     std::string error;
@@ -1624,6 +1705,9 @@ std::vector<std::byte> Encode(const Metadata& sceneMetadata, const Policy& polic
         WriteNightAndClouds(writer, *document.physicalSky);
     }
 
+    // Atmosphere and weather (V43): the Weather block.
+    WriteWeather(writer, document.weather);
+
     for (size_t index = 0; index < document.objects.size(); ++index)
     {
         const auto& object = document.objects[index];
@@ -1862,7 +1946,13 @@ Metadata Decode(std::span<const std::byte> bytes, const Policy& policy)
         // Physical sky S5: before V41 a physical sky has the default night sky and no clouds.
         if(payloadVersion >= CloudVersion && document.physicalSky)
         {
-            ReadNightAndClouds(reader, *document.physicalSky);
+            ReadNightAndClouds(reader, *document.physicalSky, payloadVersion);
+        }
+
+        // Atmosphere and weather: before V43 a scene has no weather.
+        if(payloadVersion >= WeatherVersion)
+        {
+            ReadWeather(reader, document.weather);
         }
     }
     else if(payloadVersion == ObjectLightingVersion)

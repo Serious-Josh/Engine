@@ -676,6 +676,9 @@ public:
         std::string* errorMessage = nullptr);
     bool SetSceneMistRendering(const std::optional<MistRenderSettings>& expected, const std::optional<MistRenderSettings>& replacement,
         std::string* errorMessage = nullptr);
+    // Atmosphere A5: the scene's Weather block (the Editor's Sky window > Weather), as SetSceneAirSimulation; absent removes it.
+    bool SetSceneWeather(const std::optional<WeatherSettings>& expected, const std::optional<WeatherSettings>& replacement,
+        std::string* errorMessage = nullptr);
     // Audio.2B: Audio Source and Audio Listener as one edit (two components of one object).
     bool SetObjectAudio(const SceneObjectMetadata& selection, const AudioComponentState& expected,
         const AudioComponentState& replacement, std::string* errorMessage = nullptr);

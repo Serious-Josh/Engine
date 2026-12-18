@@ -3,6 +3,7 @@
 #include "LightingModeTransitionPresentation.h"
 
 #include "Engine/RenderingConfigurationResolver.h"
+#include "Core/Log.h"
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/Sharc/SharcCache.h"
 #include "Platform/Windows/WindowsWindow.h"
@@ -500,25 +501,10 @@ bool DebugUI::Initialize(
         return false;
     }
 
-    ImGui_ImplDX12_InitInfo initInfo{};
+    m_imguiDevice = device;
+    m_imguiCommandQueue = commandQueue;
 
-    initInfo.Device = device;
-    initInfo.CommandQueue = commandQueue;
-    // FG.3: four, because a DLSS Frame Generation frame renders the UI twice (RenderUiOverGeneratedImage) and the backend
-    // takes the next vertex and index buffers on every RenderDrawData; two frames are in flight.
-    initInfo.NumFramesInFlight = 4;
-    initInfo.RTVFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-
-    initInfo.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-
-    initInfo.SrvDescriptorHeap = descriptorHeap.GetHeap();
-
-    initInfo.UserData = &descriptorHeap;
-
-    initInfo.SrvDescriptorAllocFn = AllocateImGuiDescriptor;
-    initInfo.SrvDescriptorFreeFn = FreeImGuiDescriptor;
-
-    if (!ImGui_ImplDX12_Init(&initInfo))
+    if (!InitializeImGuiRenderer(DXGI_FORMAT_R8G8B8A8_UNORM))
     {
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext();
@@ -528,6 +514,57 @@ bool DebugUI::Initialize(
 
     m_editorIcons.Initialize(device, descriptorHeap, WindowsWindow::GetExecutableDirectory() / "assets/Editor/Icons");
     return true;
+}
+
+bool DebugUI::InitializeImGuiRenderer(DXGI_FORMAT format)
+{
+    ImGui_ImplDX12_InitInfo initInfo{};
+
+    initInfo.Device = m_imguiDevice;
+    initInfo.CommandQueue = m_imguiCommandQueue;
+    // FG.3: four, because a DLSS Frame Generation frame renders the UI twice (RenderUiOverGeneratedImage) and the backend
+    // takes the next vertex and index buffers on every RenderDrawData; two frames are in flight.
+    initInfo.NumFramesInFlight = 4;
+    // F-08: R8G8B8A8_UNORM (the back buffer) in SDR; R16G16B16A16_FLOAT (the UI target) while HDR output runs.
+    initInfo.RTVFormat = format;
+
+    initInfo.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+
+    initInfo.SrvDescriptorHeap = m_descriptorHeap->GetHeap();
+
+    initInfo.UserData = m_descriptorHeap;
+
+    initInfo.SrvDescriptorAllocFn = AllocateImGuiDescriptor;
+    initInfo.SrvDescriptorFreeFn = FreeImGuiDescriptor;
+
+    if (!ImGui_ImplDX12_Init(&initInfo))
+    {
+        return false;
+    }
+
+    m_imguiRenderTargetFormat = format;
+    return true;
+}
+
+bool DebugUI::SetRenderTargetFormat(DXGI_FORMAT format)
+{
+    if (!m_descriptorHeap || !m_imguiDevice || format == m_imguiRenderTargetFormat)
+    {
+        return true;
+    }
+
+    // The backend's pipeline is created for one render target format. Its textures (the font atlas) are destroyed with it and
+    // uploaded again by the next frame (ImGui's texture system); the renderer waited for the GPU.
+    const DXGI_FORMAT previous = m_imguiRenderTargetFormat;
+    ImGui_ImplDX12_Shutdown();
+
+    if (InitializeImGuiRenderer(format))
+    {
+        return true;
+    }
+
+    Log::Error("ImGui could not be initialized for the new render target format.");
+    return InitializeImGuiRenderer(previous) && false;
 }
 
 const char* DebugUI::PrimaryDiShadowBackendName() const

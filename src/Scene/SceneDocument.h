@@ -14,6 +14,7 @@
 #include "Scene/AirSimulationSettings.h"
 #include "Scene/EnvironmentalHazeSettings.h"
 #include "Scene/PhysicalSkySettings.h"
+#include "Scene/WeatherSettings.h"
 #include "Scene/MistRenderSettings.h"
 #include "Scene/VoxelComponents.h"
 #include "Physics/PhysicsComponent.h"
@@ -247,7 +248,10 @@ struct SceneDocument
     // Foliage wind: airSimulation's "gustStrength", "gustSize" and "canopyShelter" (each written only when not the default).
     // Earlier documents read the defaults.
     static constexpr std::uint32_t kWindGustSchemaVersion = 36;
-    static constexpr std::uint32_t kSchemaVersion = kWindGustSchemaVersion;
+    // Atmosphere and weather (S-20): the scene's "weather" block (WeatherSettingsJson). Earlier documents have none: their sky
+    // renders exactly as before.
+    static constexpr std::uint32_t kWeatherSchemaVersion = 37;
+    static constexpr std::uint32_t kSchemaVersion = kWeatherSchemaVersion;
 
     std::uint32_t schemaVersion = kSchemaVersion;
 
@@ -301,6 +305,11 @@ struct SceneDocument
     // AIR.4F.2d.3: the scene's environmental haze and near-fog clearance; absent: neither. Persisted in schema 25 files and cooked
     // (payload 31). Rendered by the Editor's fog pass.
     std::optional<EnvironmentalHazeSettings> environmentalHaze;
+
+    // Atmosphere and weather (S-20): the World's Weather block; absent: no weather, and the physical sky's own cloud layers render
+    // exactly as before. Owned by the World (a Local Level in a valid World uses its World's; Local Levels have no override). Persisted
+    // from schema 37 and cooked from payload 43.
+    std::optional<WeatherSettings> weather;
 };
 
 // `maximumObjects`: the per-level document cap for a scene file; a composite World's resident document passes the resident cap.

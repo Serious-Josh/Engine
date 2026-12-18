@@ -74,6 +74,8 @@ bool Renderer::EnsureViewModePipelines(unsigned int mode)
         {
             description.renderTargets.count = 1;
             description.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image is FP16 while HDR output runs.
+    description.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
         }
 
         if(mode >= ModeWireframe)
@@ -175,7 +177,7 @@ void Renderer::RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorView
 
     const auto draw = [&](const PreparedDraw& prepared, unsigned int mode)
     {
-        m_viewModePipelines[mode][ViewModeGeometryVariant(prepared.pipeline)].Bind(commandList, prepared.mirrored);
+        m_viewModePipelines[mode][ViewModeGeometryVariant(prepared.pipeline)].Bind(commandList, prepared.mirrored, m_finalSceneColor.GetFormat());
         commandList->SetGraphicsRoot32BitConstants(0, GeometryCulling::MaterialRootConstants, prepared.rootConstants, 0);
         commandList->SetGraphicsRootConstantBufferView(1, cameraAddress);
         commandList->SetGraphicsRootConstantBufferView(2, prepared.objectConstants);
@@ -196,7 +198,7 @@ void Renderer::RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorView
         if(m_displacementPass.IsInitialized())
         {
             m_displacementPass.RecordViewModeDraws(commandList, m_graphicsDevice.GetDevice(), m_gpuProfilerFrameSerial, mode,
-                cameraAddress, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_D32_FLOAT);
+                cameraAddress, m_finalSceneColor.GetFormat(), DXGI_FORMAT_D32_FLOAT);
         }
     };
 

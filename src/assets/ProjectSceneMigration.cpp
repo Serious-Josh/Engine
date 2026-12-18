@@ -370,10 +370,16 @@ namespace
 
 namespace ProjectSceneMigration
 {
-bool Run(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& report, std::string& error)
+bool Run(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& report, std::string& error,
+    std::optional<ProjectSceneAssets::Scan>* unchangedScan)
 {
     error.clear();
     report = {};
+
+    if(unchangedScan)
+    {
+        unchangedScan->reset();
+    }
 
     try
     {
@@ -397,6 +403,12 @@ bool Run(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& repo
 
         if(legacy.empty())
         {
+            // Nothing written: the scan still describes the project.
+            if(unchangedScan)
+            {
+                *unchangedScan = std::move(scan);
+            }
+
             return true;
         }
 

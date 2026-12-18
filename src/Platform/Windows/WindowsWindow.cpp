@@ -9,8 +9,24 @@
 #include <Windowsx.h>
 #include <shellapi.h>
 
+#include <atomic>
 #include <utility>
 #include "imgui_impl_win32.h"
+
+namespace
+{
+    std::atomic<unsigned int> g_displayChangeSerial{0};
+
+    void NoteDisplayChange() noexcept
+    {
+        g_displayChangeSerial.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+unsigned int WindowsWindow::GetDisplayChangeSerial() noexcept
+{
+    return g_displayChangeSerial.load(std::memory_order_relaxed);
+}
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
     HWND hwnd,
@@ -314,6 +330,12 @@ LRESULT CALLBACK WindowProc(
         }
 
         return 0;
+    }
+
+    case WM_DISPLAYCHANGE:
+    {
+        NoteDisplayChange();
+        return DefWindowProcW(hwnd, uMsg, wParam, lParam);
     }
 
     case WM_SIZE:

@@ -129,6 +129,8 @@ include(cmake/Zstd.cmake)
 
 include(cmake/Box3D.cmake)
 add_subdirectory(src/Physics)
+# Atmosphere follow-up: the weather simulation core (optimised in Debug too; src/Weather/CMakeLists.txt).
+add_subdirectory(src/Weather)
 include(cmake/AngelScript.cmake)
 
 add_library(EngineScripting STATIC src/Scripting/ScriptHost.cpp src/Scripting/ScriptSources.cpp
@@ -436,6 +438,7 @@ add_library(EngineCore OBJECT
     src/Renderer/DiscriptorHeap.cpp
     src/Renderer/ResourceUploader.cpp
     src/Renderer/SwapChain.cpp
+    src/Renderer/DisplayInfo.cpp
     src/Renderer/CommandContext.cpp
     src/Renderer/CopyUploadRing.cpp
     src/Renderer/GraphicsDevice.cpp
@@ -504,6 +507,7 @@ add_library(EngineCore OBJECT
     src/Renderer/RendererGeometryUploads.cpp
     src/Renderer/RendererLatency.cpp
     src/Renderer/RendererPresentation.cpp
+    src/Renderer/RendererDisplay.cpp
     src/Renderer/Passes/RayTracedShadowPass.cpp
     src/Renderer/Passes/PathTraceReferencePass.cpp
     src/Renderer/Passes/PathTraceSpatialPass.cpp
@@ -563,6 +567,8 @@ add_library(EngineCore OBJECT
     src/Editor/SceneMembershipPanel.cpp
     src/Editor/EnvironmentOverrideControls.cpp
     src/Editor/SkyControls.cpp
+    src/Editor/WeatherControls.cpp
+    src/Engine/PackagedWeather.cpp
     src/Editor/CompositeWorldInspection.cpp
     src/Editor/ThumbnailAdmission.cpp
     src/Renderer/Passes/RayTracedReflectionPass.cpp
@@ -633,6 +639,14 @@ add_library(EngineCore OBJECT
     src/Scene/SceneLighting.cpp
     src/Scene/SceneSerializer.cpp
     src/Scene/CloudPresets.cpp
+    src/Scene/WeatherSettings.cpp
+    src/Scene/WeatherSettingsJson.cpp
+    src/Weather/WeatherField.cpp
+    src/Weather/WeatherProfiles.cpp
+    src/Weather/WeatherSystem.cpp
+    src/Weather/WeatherGenera.cpp
+    src/Weather/WeatherSimulated.cpp
+    src/Engine/WeatherScripting.cpp
     src/Scene/SceneDocumentCache.cpp
     src/Scene/SceneAssetIdentity.cpp
     src/Scene/SceneEnvironmentResolution.cpp
@@ -986,6 +1000,14 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     target_compile_definitions(PhysicalSkyTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+# Atmosphere and weather S-20 local-only regression: weather settings and profiles, the field and its planner, the column physics
+# (LCL, CAPE, conservation) and the simulation tiers. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Weather/tests/WeatherTests.cpp")
+    add_executable(WeatherTests src/Weather/tests/WeatherTests.cpp)
+    target_link_libraries(WeatherTests PRIVATE EngineCore zstd)
+    target_compile_definitions(WeatherTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
 # W4 local-only regression: composite World construction (identity, placement roots, sun policy, refusals).
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/CompositeWorldTests.cpp")
     add_executable(CompositeWorldTests src/Scene/tests/CompositeWorldTests.cpp)
@@ -1306,6 +1328,7 @@ target_link_libraries(EngineCore
     PUBLIC
         EngineMemoryRegistryDisabled
         EnginePhysics
+        EngineWeatherCore
         EngineScripting
         EngineScriptAssets
         EngineAudio

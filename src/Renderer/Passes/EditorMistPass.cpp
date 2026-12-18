@@ -130,7 +130,8 @@ struct EditorMistConstants
     std::uint32_t froxelClip = 0;
     float froxelClipGamma = 1.0f;
     std::uint32_t froxelClipIncludesCurrent = 0;
-    std::uint32_t froxelClipPadding = 0;
+    // Clouds pass 2 (light shafts): the sky frame information (SkyFrame.hlsli: the clouds' shadow on the sun), UINT32_MAX: none.
+    std::uint32_t skyFrameInfoIndex = UINT32_MAX;
     // V1b-2: anti-flicker (EditorMist.hlsl): the blend's minimum (at or above froxelBlend: off) and the clip distance of full blend.
     float froxelBlendMinimum = 1.0f;
     float froxelFlickerDistance = 0.1f;
@@ -881,6 +882,8 @@ bool EditorMistPass::Initialize(ID3D12Device* device, DescriptorHeap& descriptor
     description.pixelShader = pixelShader;
     description.renderTargets.count = 1;
     description.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image is FP16 while HDR output runs.
+    description.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.alphaBlend = true;
     description.rootParameters.push_back({RootParameterType::ConstantBuffer, 0, 0, D3D12_SHADER_VISIBILITY_ALL});
 
@@ -891,6 +894,7 @@ bool EditorMistPass::Initialize(ID3D12Device* device, DescriptorHeap& descriptor
 
     // AIR.4F F4.3: the same composite into the HDR scene colour, for lit mist (scene radiance, before tone mapping).
     description.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    description.renderTarget0Variant = DXGI_FORMAT_UNKNOWN;
     return m_hdrCompositePipeline.Initialize(device, description);
 }
 
@@ -2037,7 +2041,9 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     const bool matchingTargets = viewportColor.GetWidth() == viewportDepth.GetWidth() && viewportColor.GetHeight() == viewportDepth.GetHeight();
     // AIR.4F F4.3: lit mist is scene radiance for the HDR scene colour; unlit mist is display colour for the final image.
     const bool lit = request.lighting;
-    const DXGI_FORMAT targetFormat = lit ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: unlit mist draws on the display image, R8G8B8A8_UNORM in SDR and FP16 while HDR output runs.
+    const bool targetFormatMatches = lit ? viewportColor.GetFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT :
+        (viewportColor.GetFormat() == DXGI_FORMAT_R8G8B8A8_UNORM || viewportColor.GetFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT);
     const bool lightingReady = !lit || (lighting != nullptr && lighting->lightTable != 0);
     // AIR.4F.2d.3: the AIR mist is marched only when shown and present; the haze is drawn whenever enabled, with or without AIR.
     // R1.2b: and only with its own pipelines (EnsureMistPipelines, created here on first use when the Editor has not already).
@@ -2045,7 +2051,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         EnsureMistPipelines();
     const bool hazeActive = request.haze && std::isfinite(request.hazeAttenuationDistance) && request.hazeAttenuationDistance > 0.0f;
     const bool drawable = m_compositePipeline.IsInitialized() && (mistActive || hazeActive) && matchingTargets &&
-        viewportColor.GetWidth() > 0 && viewportColor.GetHeight() > 0 && viewportColor.GetFormat() == targetFormat && lightingReady;
+        viewportColor.GetWidth() > 0 && viewportColor.GetHeight() > 0 && targetFormatMatches && lightingReady;
 
     if(!drawable)
     {
@@ -2239,6 +2245,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.indirectReach = std::clamp(finiteOr(request.indirectReach, 8.0f), field.cellSize, 32.0f * field.cellSize);
         constants.irradianceIndex = lighting->environmentIrradiance;
         constants.localShadowDataIndex = lighting->localShadowData;
+        constants.skyFrameInfoIndex = lighting->skyFrameInfo;
         // AIR.4F.2d.3d: 1, 2, 4 or 8 samples per piece (anything else falls back to 4).
         // V1c-3: a profiler's override of the rays per piece (0: the request's).
         const std::uint32_t samples = m_diagnosticSunSamples != 0 ? m_diagnosticSunSamples : request.sunVisibilitySamples;
@@ -3206,7 +3213,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     const D3D12_RECT scissor{0, 0, static_cast<LONG>(fullWidth), static_cast<LONG>(fullHeight)};
     commandList->RSSetViewports(1, &viewport);
     commandList->RSSetScissorRects(1, &scissor);
-    (lit ? m_hdrCompositePipeline : m_compositePipeline).Bind(commandList);
+    (lit ? m_hdrCompositePipeline : m_compositePipeline).Bind(commandList, false, viewportColor.GetFormat());
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->SetGraphicsRootConstantBufferView(0, readAddress);
     commandList->DrawInstanced(3, 1, 0, 0);

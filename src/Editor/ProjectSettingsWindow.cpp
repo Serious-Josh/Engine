@@ -609,6 +609,37 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     Tooltip("Final display mapping only; the lighting and accumulation are unchanged.");
     SessionOverrideNote(debugUI, Field::toneMapper);
 
+    // F-08 HDR display output (Josh, 2026-12-15): scRGB output, GT7's HDR mode, brightness from the display or set here.
+    ImGui::SeparatorText("Display");
+    ImGui::Checkbox("HDR output", &draft.display.hdrOutput);
+    Tooltip("Shows the image in HDR on a display that has HDR on in Windows (Settings > Display > Use HDR): brighter\n"
+        "highlights and GT7's wider colours. The Editor UI stays at the brightness of the Windows desktop. Elsewhere output\n"
+        "is SDR, unchanged. Applies at once, in the Editor and in built games.");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("Status: %s", debugUI.GetDisplayOutputState().c_str());
+
+    if(draft.display.hdrOutput && draft.toneMapper == ProjectToneMapper::AgX)
+    {
+        ImGui::TextDisabled("AgX has no HDR form: while HDR output runs the image is tone mapped with GT7 (HDR). AgX applies "
+            "again in SDR.");
+    }
+
+    ImGui::PopTextWrapPos();
+    ImGui::BeginDisabled(!draft.display.hdrOutput);
+    const char* brightnessModes[] = {"Auto (display and Windows)", "Manual"};
+    DraftCombo("HDR brightness", draft.display.brightness, brightnessModes);
+    Tooltip("Auto: the display's peak brightness, and paper white (scene and UI white) at Windows' \"SDR content brightness\".\n"
+        "Manual: the two values below, for displays that report wrong values.");
+    ImGui::BeginDisabled(draft.display.brightness != ProjectDisplayBrightness::Manual);
+    DraftSliderFloat("Paper white (nits)", draft.display.paperWhiteNits, DisplayRenderingSettings::MinimumPaperWhiteNits,
+        DisplayRenderingSettings::MaximumPaperWhiteNits, "%.0f");
+    Tooltip("How bright white paper (and the UI) is. 203 nits is the BT.2408 reference.");
+    DraftSliderFloat("Peak brightness (nits)", draft.display.peakNits, DisplayRenderingSettings::MinimumPeakNits,
+        DisplayRenderingSettings::MaximumPeakNits, "%.0f");
+    Tooltip("The brightest the display can show; GT7 rolls highlights off towards it.");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+
     // R1.3: the volumetric fog (environmental haze and AIR mist), in every lighting mode.
     ImGui::SeparatorText("Volumetrics");
     const char* volumetricQualities[] = {"Low (1/4 res, 32 steps)", "Medium (1/4 res, 64 steps)", "High (1/2 res, 96 steps)"};

@@ -21,6 +21,13 @@ struct ToneMapConstants
     uint psrSurfaceIndex;
     uint psrMaterialIndex;
     uint psrIdentityIndex;
+
+    // F-08 HDR display output (ToneMapPass::SetDisplayOutput). 0: SDR, the image as before. 1: HDR, GT7 in its HDR mode whatever
+    // toneMapOperator says, written as extended sRGB relative to UI white (above 1 for highlights, below 0 outside Rec.709).
+    uint hdrOutput;
+    float hdrPeak;          // the display's peak, frame-buffer units (1 = 100 cd/m^2)
+    float hdrInputScale;    // paper white / 100: mid-grey sits where it does in SDR relative to paper white
+    float hdrOutputScale;   // 100 / UI white (cd/m^2): frame-buffer units to UI-white-relative
 };
 
 ConstantBuffer<ToneMapConstants> toneMapConstants : register(b0);
@@ -161,6 +168,12 @@ static const float GT7ToeStrength = 1.280f;
 static const float GT7BlendRatio = 0.6f;
 static const float GT7FadeStart = 0.98f;
 static const float GT7FadeEnd = 1.16f;
+// Exposure calibration per tone mapper (2026-12-13): the camera exposure puts a metered mid-grey at 0.18 for every operator, and
+// each operator's input scale is brought to that convention here, so switching tone mappers does not shift the overall exposure.
+// GT7's SDR output is 0.4x its input through the mid-tones (frame-buffer 1.0 = 100 cd/m^2 against a 250 cd/m^2 paper white), so
+// without this a 0.18 mid-grey displayed at 0.072 linear, 1.32 stops darker than AgX at the same exposure (grey, dim frames).
+// AgX keeps a calibration of 1 (unchanged).
+static const float GT7ExposureCalibration = GT7SdrPaperWhite / GT7ReferenceLuminance;
 
 // Engine's linear colour is Rec.709/sRGB primaries; the GT7 operator works in linear Rec.2020 (ITU-R BT.2087).
 static const float3x3 Rec709ToRec2020 = float3x3(
@@ -305,6 +318,60 @@ float3 GT7(float3 color)
     return saturate(mul(Rec2020ToRec709, display2020));
 }
 
+// F-08: GT7ToneMapping::applyToneMapping in the sample's HDR mode: the curve initialised for the display's peak (frame-buffer
+// units), SDR correction 1 and the chroma fade towards that peak. Input: linear Rec.709 scene colour already scaled by
+// hdrInputScale. Output: linear Rec.2020 display colour in frame-buffer units (1 = 100 cd/m^2), not clipped to Rec.709. GT7 above
+// is the SDR mode, kept separate so SDR output stays exactly as it was.
+float GT7CurveHdr(float x, float peak)
+{
+    const float k = (GT7LinearSection - 1.0f) / (GT7Alpha - 1.0f);
+    const float kA = peak * GT7LinearSection + peak * k;
+    const float kB = -peak * k * exp(GT7LinearSection / k);
+    const float kC = -1.0f / (k * peak);
+
+    if(x < 0.0f)
+    {
+        return 0.0f;
+    }
+
+    float weightLinear = GT7SmoothStep(x, 0.0f, GT7MidPoint);
+    float weightToe = 1.0f - weightLinear;
+    float shoulder = kA + kB * exp(x * kC);
+
+    if(x < GT7LinearSection * peak)
+    {
+        float toeMapped = GT7MidPoint * pow(x / GT7MidPoint, GT7ToeStrength);
+        return weightToe * toeMapped + weightLinear * x;
+    }
+
+    return shoulder;
+}
+
+float3 GT7Hdr(float3 color, float peak)
+{
+    float3 rgb = min(max(mul(Rec709ToRec2020, max(color, 0.0f)), 0.0f), 65504.0f);
+
+    float3 ucs = GT7RgbToICtCp(rgb);
+    float3 skewedRgb = float3(GT7CurveHdr(rgb.r, peak), GT7CurveHdr(rgb.g, peak), GT7CurveHdr(rgb.b, peak));
+    float3 skewedUcs = GT7RgbToICtCp(skewedRgb);
+
+    const float targetUcs = GT7RgbToICtCp(peak.xxx).x;
+    float chromaScale = 1.0f - GT7SmoothStep(ucs.x / targetUcs, GT7FadeStart, GT7FadeEnd);
+    float3 scaledRgb = GT7ICtCpToRgb(float3(skewedUcs.x, ucs.y * chromaScale, ucs.z * chromaScale));
+
+    float3 blended = (1.0f - GT7BlendRatio) * skewedRgb + GT7BlendRatio * scaledRgb;
+    return min(blended, peak);
+}
+
+// F-08: sRGB encoding extended to any value: odd-symmetric, linear below 0.0031308, the power curve above (also above 1).
+float3 ExtendedSRGBEncode(float3 color)
+{
+    float3 magnitude = abs(color);
+    float3 low = magnitude * 12.92;
+    float3 high = 1.055 * pow(magnitude, 1.0 / 2.4) - 0.055;
+    return sign(color) * lerp(high, low, step(magnitude, 0.0031308));
+}
+
 float3 LinearToSRGB(float3 color)
 {
     color = max(color, 0.0);
@@ -353,7 +420,76 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
     return output;
 }
 
-float4 PSMain(VSOutput input) : SV_TARGET
+// The selection outline: the outline colour (display-encoded, UI-white-relative) on the selection's edge pixels.
+bool IsSelectionOutline(uint2 pixel)
+{
+    Texture2D<float> selectionMask =
+        ResourceDescriptorHeap[toneMapConstants.selectionMaskIndex];
+
+    uint width, height;
+    selectionMask.GetDimensions(width, height);
+
+    int2 position = int2(pixel);
+
+    if(selectionMask.Load(int3(position, 0)) <= 0.5f)
+    {
+        return false;
+    }
+
+    int radius = int(min(toneMapConstants.outlineThickness, 8u));
+
+    for(int y = -radius; y <= radius; ++y)
+    {
+        for(int x = -radius; x <= radius; ++x)
+        {
+            // Use a circular neighborhood.
+
+            if(x * x + y * y > radius * radius)
+            {
+                continue;
+            }
+
+            int2 neighbor = position + int2(x, y);
+
+            if(any(neighbor < int2(0, 0)) ||
+            any(neighbor >= int2(width, height)) ||
+            selectionMask.Load(int3(neighbor, 0)) <= 0.5f)
+            {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// F-08: the normal image in HDR output. Scene colour through GT7's HDR mode, then extended sRGB relative to UI white for the
+// display image (PresentEncode turns it into scRGB). Diagnostic views do not come here: they stay SDR (PSMain).
+float4 ToneMapHdr(uint2 pixel)
+{
+    Texture2D<float4> sceneColor = ResourceDescriptorHeap[toneMapConstants.sceneColorIndex];
+    float3 hdrColor = sceneColor.Load(int3(pixel, 0)).rgb;
+
+    if(toneMapConstants.exposureStateIndex != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer exposureState = ResourceDescriptorHeap[toneMapConstants.exposureStateIndex];
+        hdrColor *= asfloat(exposureState.Load(4u));
+    }
+
+    const float3 display2020 = GT7Hdr(hdrColor * toneMapConstants.hdrInputScale, toneMapConstants.hdrPeak);
+    // H5: GT7's Rec.2020 colours are kept; outside Rec.709 they become negative scRGB, which Windows shows on wide-gamut displays.
+    const float3 display709 = mul(Rec2020ToRec709, display2020) * toneMapConstants.hdrOutputScale;
+    float3 displaySRGB = ExtendedSRGBEncode(display709);
+
+    if(toneMapConstants.outlineThickness > 0 && IsSelectionOutline(pixel))
+    {
+        displaySRGB = toneMapConstants.outlineColor;
+    }
+
+    return float4(displaySRGB, 1.0f);
+}
+
+float4 ToneMapSdr(VSOutput input)
 {
     uint2 pixel = uint2(input.position.xy);
 
@@ -595,7 +731,7 @@ float4 PSMain(VSOutput input) : SV_TARGET
 
     if(toneMapConstants.toneMapOperator == 1u)
     {
-        displayLinear = GT7(hdrColor);
+        displayLinear = GT7(hdrColor * GT7ExposureCalibration);
     }
     else
     {
@@ -650,4 +786,20 @@ float4 PSMain(VSOutput input) : SV_TARGET
     }
 
     return float4(displaySRGB, 1.0f);
+}
+
+float4 PSMain(VSOutput input) : SV_TARGET
+{
+    if(toneMapConstants.hdrOutput == 0u)
+    {
+        return ToneMapSdr(input);
+    }
+
+    // F-08: diagnostic views and the triangle density view stay SDR in HDR output: [0, 1], shown at UI white.
+    if(toneMapConstants.debugView != 0u)
+    {
+        return saturate(ToneMapSdr(input));
+    }
+
+    return ToneMapHdr(uint2(input.position.xy));
 }

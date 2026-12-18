@@ -45,8 +45,10 @@ bool ToneMapPass::Initialize(
     pipelineDescription.renderTargets.count = 1;
 
     pipelineDescription.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the FP16 display image of HDR output.
+    pipelineDescription.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-    pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 0, 15, D3D12_SHADER_VISIBILITY_PIXEL});
+    pipelineDescription.rootParameters.push_back({RootParameterType::Constants, 0, 19, D3D12_SHADER_VISIBILITY_PIXEL});
 
     if (!m_pipeline.Initialize(device, pipelineDescription))
     {
@@ -100,7 +102,8 @@ void ToneMapPass::Execute(
 
     commandList->OMSetRenderTargets(1, &outputRTV, FALSE, nullptr);
 
-    m_pipeline.Bind(commandList);
+    m_pipeline.Bind(commandList, false,
+        m_displayOutput.hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
 
     struct ToneMapConstants
     {
@@ -119,8 +122,13 @@ void ToneMapPass::Execute(
         unsigned int psrSurfaceIndex;
         unsigned int psrMaterialIndex;
         unsigned int psrIdentityIndex;
+
+        unsigned int hdrOutput;
+        float hdrPeak;
+        float hdrInputScale;
+        float hdrOutputScale;
     };
-    static_assert(sizeof(ToneMapConstants) == 15 * sizeof(unsigned int), "ToneMap.hlsl's ToneMapConstants: 15 root constants");
+    static_assert(sizeof(ToneMapConstants) == 19 * sizeof(unsigned int), "ToneMap.hlsl's ToneMapConstants: 19 root constants");
 
 #ifdef NDEBUG
     if (debugView == ToneMapDebugView::ShadingNormalViewHorizon)
@@ -157,7 +165,16 @@ void ToneMapPass::Execute(
 
     constants.toneMapOperator = static_cast<unsigned int>(toneMapOperator);
 
-    commandList->SetGraphicsRoot32BitConstants(0, 15, &constants, 0);
+    // F-08 (H2/H3): GT7's HDR mode, the display's peak and paper white; frame-buffer 1.0 is 100 cd/m^2 as in GT7's sample.
+    if (m_displayOutput.hdr)
+    {
+        constants.hdrOutput = 1;
+        constants.hdrPeak = m_displayOutput.peakNits / 100.0f;
+        constants.hdrInputScale = m_displayOutput.paperWhiteNits / 100.0f;
+        constants.hdrOutputScale = 100.0f / m_displayOutput.uiWhiteNits;
+    }
+
+    commandList->SetGraphicsRoot32BitConstants(0, 19, &constants, 0);
 
     // The topology is the pass's own state: a command list split ahead of this pass (AIR's async compute) leaves it undefined.
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

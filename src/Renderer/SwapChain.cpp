@@ -16,7 +16,8 @@ bool SwapChain::Initialize(
     void* windowHandle,
     unsigned int width,
     unsigned int height,
-    unsigned int bufferCount)
+    unsigned int bufferCount,
+    bool hdr)
 {
     if (!factory || !device || !commandQueue || !windowHandle || bufferCount < 2 || bufferCount > MaximumBufferCount)
     {
@@ -28,12 +29,13 @@ bool SwapChain::Initialize(
 
     m_width = width;
     m_height = height;
+    m_hdr = hdr;
 
     DXGI_SWAP_CHAIN_DESC1 swapChainDescription{};
 
     swapChainDescription.Width = m_width;
     swapChainDescription.Height = m_height;
-    swapChainDescription.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapChainDescription.Format = GetFormat();
     swapChainDescription.Stereo = FALSE;
 
     swapChainDescription.SampleDesc.Count = 1;
@@ -82,6 +84,12 @@ bool SwapChain::Initialize(
 
     m_rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
+    // F-08: an HDR swap chain recreated for the Frame Generation present path keeps its colour space.
+    if(m_hdr && !ApplyColorSpace(true))
+    {
+        return false;
+    }
+
     return CreateBackBufferViews();
 }
 
@@ -95,19 +103,9 @@ bool SwapChain::Resize(
     }
 
     // The caller must wait for the GPU before releasing the back buffers.
+    ReleaseBackBuffers();
 
-    for (ID3D12Resource*& backBuffer : m_backBuffers)
-    {
-
-        if (backBuffer)
-        {
-            backBuffer->Release();
-
-            backBuffer = nullptr;
-        }
-    }
-
-    HRESULT result = m_swapChain->ResizeBuffers(m_bufferCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    HRESULT result = m_swapChain->ResizeBuffers(m_bufferCount, width, height, GetFormat(), 0);
 
     if (FAILED(result))
     {
@@ -157,6 +155,77 @@ void SwapChain::Shutdown()
     m_currentBackBuffer = 0;
     m_width = 0;
     m_height = 0;
+    m_hdr = false;
+}
+
+void SwapChain::ReleaseBackBuffers()
+{
+    for (ID3D12Resource*& backBuffer : m_backBuffers)
+    {
+        if (backBuffer)
+        {
+            backBuffer->Release();
+            backBuffer = nullptr;
+        }
+    }
+}
+
+bool SwapChain::ApplyColorSpace(bool hdr)
+{
+    // scRGB (linear Rec.709, FP16) for HDR; sRGB for SDR, which is also the default a new swap chain starts with.
+    const DXGI_COLOR_SPACE_TYPE colorSpace = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support = 0;
+
+    if (FAILED(m_swapChain->CheckColorSpaceSupport(colorSpace, &support)) ||
+        (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) == 0)
+    {
+        Log::Error(std::string("The swap chain cannot present ") + (hdr ? "scRGB (HDR)" : "sRGB") + ".");
+        return false;
+    }
+
+    const HRESULT result = m_swapChain->SetColorSpace1(colorSpace);
+
+    if (FAILED(result))
+    {
+        Log::Error("SetColorSpace1 failed. HRESULT: " + std::to_string(result));
+        return false;
+    }
+
+    return true;
+}
+
+bool SwapChain::SetHdr(bool hdr)
+{
+    if (!m_swapChain || hdr == m_hdr)
+    {
+        return m_swapChain != nullptr;
+    }
+
+    // The caller waited for the GPU. The buffers change format first; the colour space must match the new format.
+    ReleaseBackBuffers();
+    const bool previous = m_hdr;
+    m_hdr = hdr;
+    HRESULT result = m_swapChain->ResizeBuffers(m_bufferCount, m_width, m_height, GetFormat(), 0);
+
+    if (SUCCEEDED(result) && ApplyColorSpace(hdr))
+    {
+        return CreateBackBufferViews();
+    }
+
+    Log::Error(std::string("Could not switch the swap chain to ") + (hdr ? "HDR" : "SDR") + " output. HRESULT: " +
+        std::to_string(result));
+    // Back to the previous format and colour space.
+    m_hdr = previous;
+    result = m_swapChain->ResizeBuffers(m_bufferCount, m_width, m_height, GetFormat(), 0);
+
+    if (FAILED(result))
+    {
+        return false;
+    }
+
+    ApplyColorSpace(previous);
+    CreateBackBufferViews();
+    return false;
 }
 
 bool SwapChain::CreateBackBufferViews()

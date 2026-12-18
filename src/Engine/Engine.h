@@ -12,6 +12,8 @@
 #include "Platform/WindowProperties.h"
 
 #include "Renderer/Renderer.h"
+#include "Weather/WeatherSystem.h"
+#include "Engine/WeatherScripting.h"
 
 #include "Editor/Editor.h"
 #include "Engine/DxrPreparationTasks.h"
@@ -1167,6 +1169,17 @@ private:
     // Foliage wind (build/wind/RC_Brief.md step 1): the frame's wind from `simulation` (the ambient wind and gusts as resolved for
     // the active scene) and the wind clock, which restarts at 0 whenever `clockKey` (the scene runtime and physics session) changes
     // and stands still while `paused`. Absent with ENGINE_WIND=0. Advances the clock: once per frame.
+    // Atmosphere S-20: runs the weather for this frame (the active scene's effective Weather block) and hands the renderer its
+    // frame: the sky's cloud layers become the weather's, and the field reaches the clouds. No block: nothing changes.
+    void ApplyWeather(RendererOptions& options, const FileBackedDemoScene* scene);
+    void ApplyWeatherTestStart(const FileBackedDemoScene* scene, bool sunKnown);
+    void UpdateWeatherHazeGate(double frameDeltaSeconds);
+    // The weather service (the Editor's Weather views and the scripts read it).
+    Weather::WeatherSystem& GetWeather()
+    {
+        return m_weather;
+    }
+
     std::optional<WindFrameRequest> BuildWindFrameRequest(const AirSimulationSettings& simulation, const AirResetKey& clockKey,
         bool paused);
     // R1.5: the frame's moving-solid overlay request (enable, participants and their poses) from `simulation` (this frame's resolved
@@ -1193,6 +1206,26 @@ private:
     // R1.1: the AIR simulation configuration ResolveAirSimulation gave the latest frame, before the packaged restriction (a packaged
     // runtime resolves its cooked settings but m_airRequest stays disabled).
     AirSimulationSettings m_airConfiguration;
+    // Atmosphere S-20: the weather service, its built-in profiles (loaded once from the executable's assets; a packaged game has
+    // none: its cooked blocks carry the profiles they use) and the layer changes the sky was last asked to publish.
+    Weather::WeatherSystem m_weather;
+    WeatherScriptService m_weatherScripts{m_weather};
+    bool m_weatherLibraryLoaded = false;
+    // A5 packaged runtime: the archive's planet and climate bake were handed to the weather (once, at the packaged scene's first frame).
+    bool m_weatherArchiveFiles = false;
+    std::uint64_t m_weatherLayerChanges = 0;
+    // Clouds pass 2: the scene the weather test start was applied to (ApplyWeatherTestStart).
+    std::string m_weatherTestStartScene;
+    // A5: simulated weather's ground at the World's origin, this frame (AIR's ambient wind, gusts and temperature follow it).
+    std::optional<Weather::GroundSample> m_weatherAmbient;
+    // The weather's haze on a scene without its own: wanted below ~10 km visibility (off above ~12 km) and faded in/out over 2 s.
+    bool m_weatherHazeWanted = false;
+    // The Editor frame's ApplyWeather time on the main thread (ms; the S0 driver's per-frame weather cost).
+    double m_weatherApplyMilliseconds = 0.0;
+    float m_weatherHazeWeight = 0.0f;
+    // The sky aerosol scale and height in use (stepped; PhysicalSkySettings' Earth values without simulated weather).
+    double m_weatherAerosolScale = 1.0;
+    double m_weatherAerosolHeightKm = 1.2;
     // R1.1: the scene runtime whose cooked AIR request the packaged restriction last reported (logged once per scene).
     std::optional<std::uint64_t> m_packagedAirRestrictionLoggedScene;
     // AIR.4F.2b: how many motors lacked a slot when that count was last logged.

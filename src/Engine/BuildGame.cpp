@@ -7,6 +7,8 @@
 #include "Engine/PackagedBootstrap.h"
 #include "Engine/PackagedOpacityMicromaps.h"
 #include "Engine/PackagedRenderingSettings.h"
+#include "Engine/PackagedWeather.h"
+#include "Weather/WeatherProfiles.h"
 #include "Engine/VoxelArchiveStore.h"
 #include "Engine/VoxelProjectStore.h"
 #include "Engine/VoxelScene.h"
@@ -40,6 +42,7 @@
 #include "Platform/Windows/WindowsText.h"
 
 #include <algorithm>
+#include <deque>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1478,10 +1481,86 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
 // World build is the World's payload (with the level list) plus one per Local Level under its asset ID (F2). Every HDRI a level's
 // own sky uses is cooked once, so each payload's environment binding is valid; the packaged World renders the World's (A1).
 // Material and texture dependencies come from each payload's decoded metadata, merged by asset ID.
+// Atmosphere A5: whether any cooked document has a Weather block (Local Levels of a World included).
+bool RequestHasWeather(const Request& request)
+{
+    if (request.document.weather)
+    {
+        return true;
+    }
+
+    return std::any_of(request.locals.begin(), request.locals.end(), [](const LevelSource& local)
+    {
+        return local.document.weather.has_value();
+    });
+}
+
+// Atmosphere A5: a packaged game has no development assets, so the built-in profiles a cooked Weather block names travel inside
+// the block (EmbedBuiltinProfiles). Documents without weather are cooked as they are (no copy).
+const SceneDocument& WithEmbeddedWeatherProfiles(const SceneDocument& document, const Weather::ProfileLibrary& library,
+    std::deque<SceneDocument>& copies)
+{
+    if (!document.weather)
+    {
+        return document;
+    }
+
+    SceneDocument& cooked = copies.emplace_back(document);
+    std::string error;
+    const bool embedded = Weather::EmbedBuiltinProfiles(*cooked.weather, library, &error);
+    Require(embedded, "Scene '" + document.name + "' weather: " + error);
+    return cooked;
+}
+
+std::vector<std::byte> ReadPinned(const Pin& pin, const fs::path& path, std::size_t limit, const std::string& what);
+
+// Atmosphere A5: the planet and climate bakes the runtime's assets hold, for a game with weather (fixed-ID Resource entries).
+// The Editor's own assets (the shader root's parent): the packaged runtime's folder has no development assets.
+fs::path EditorAssetsDirectory(const Request& request)
+{
+    return request.shaderRoot.parent_path();
+}
+
+void CookWeatherData(const Request& request, BuildAssets& build)
+{
+    if (!RequestHasWeather(request))
+    {
+        return;
+    }
+
+    for (const PackagedWeather::File& file : PackagedWeather::Files)
+    {
+        const fs::path source = EditorAssetsDirectory(request) / fs::u8path(std::string(file.relativePath));
+
+        if (!fs::is_regular_file(source))
+        {
+            continue;
+        }
+
+        const AssetID id = PackagedWeather::ID(file);
+        Require(!build.Contains(id), "Asset " + id.ToString() + " collides with a reserved packaged weather identity.");
+        Pin pin(source);
+        auto bytes = ReadPinned(pin, source, PackagedWeather::MaximumBytes, "the weather file " + std::string(file.relativePath));
+        build.Append({id, EngineAssetPak::Type::Resource, PackagedWeather::PayloadVersion, std::move(bytes)},
+            "weather " + std::string(file.relativePath));
+    }
+}
+
 void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     BuildAssets& build, const BuildProgress& progress)
 {
     progress.Report(.35f, "Cooking scene metadata, materials and textures...");
+    // Atmosphere A5: the built-in weather profiles (the runtime's assets) for documents with weather.
+    Weather::ProfileLibrary weatherLibrary;
+
+    if (RequestHasWeather(request))
+    {
+        std::string error;
+        const bool loaded = Weather::LoadProfileLibrary(EditorAssetsDirectory(request), weatherLibrary, &error);
+        Require(loaded, "The built-in weather profiles could not be loaded: " + error);
+    }
+
+    std::deque<SceneDocument> weatherCopies;
     // M-14: the meshes' payloads are already in the archive; the scene cook reads only their metadata.
     std::vector<CookedScene::MeshInput> meshInputs;
     for (const auto& [id, mesh] : build.meshes)
@@ -1530,8 +1609,8 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     if (!request.composite)
     {
         const auto environment = environmentFor(request.document);
-        payloads.push_back({sceneAssetID, CookedLevel::Cook(request.document, meshInputs, request.registry, {},
-            environment ? &*environment : nullptr)});
+        payloads.push_back({sceneAssetID, CookedLevel::Cook(WithEmbeddedWeatherProfiles(request.document, weatherLibrary, weatherCopies),
+            meshInputs, request.registry, {}, environment ? &*environment : nullptr)});
     }
     else
     {
@@ -1544,15 +1623,15 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
         }
 
         const auto worldEnvironment = environmentFor(request.document);
-        payloads.push_back({sceneAssetID, CookedLevel::Cook(request.document, meshInputs, request.registry, {},
-            worldEnvironment ? &*worldEnvironment : nullptr, levels)});
+        payloads.push_back({sceneAssetID, CookedLevel::Cook(WithEmbeddedWeatherProfiles(request.document, weatherLibrary, weatherCopies),
+            meshInputs, request.registry, {}, worldEnvironment ? &*worldEnvironment : nullptr, levels)});
 
         for (const LevelSource& local : request.locals)
         {
             progress.Report(.36f, "Cooking Local Level " + local.document.name + "...");
             const auto environment = environmentFor(local.document);
-            payloads.push_back({local.id, CookedLevel::Cook(local.document, meshInputs, request.registry, {},
-                environment ? &*environment : nullptr)});
+            payloads.push_back({local.id, CookedLevel::Cook(WithEmbeddedWeatherProfiles(local.document, weatherLibrary, weatherCopies),
+                meshInputs, request.registry, {}, environment ? &*environment : nullptr)});
         }
     }
 
@@ -2459,6 +2538,7 @@ bool Service::Start(Request request, std::string& error)
                 CookBakedPathing(request, build);
                 CookVoxelBake(request, build, progress);
                 CookOpacityMicromaps(request, build, progress);
+                CookWeatherData(request, build);
                 const double otherMilliseconds = stage();
                 CompilePackagedShaders(request, build, progress);
                 const double shaderMilliseconds = stage();

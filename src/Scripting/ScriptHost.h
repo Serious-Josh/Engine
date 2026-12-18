@@ -257,6 +257,87 @@ public:
     virtual bool SetVCAVolume(std::string_view vca, float volume) = 0;
 };
 
+// Atmosphere and weather S-20: the weather scripts read and steer. Installed by the gameplay session; without one the reads return
+// a calm default (WeatherReading's values) and the commands answer false.
+struct WeatherReading
+{
+    // Near the ground at the position: air temperature (C), relative humidity (0-1), pressure (hPa), rain and snow (mm/h of water),
+    // the 10 m wind (world m/s, y 0) and its gusts (m/s), the cloud cover overhead (0-1), the visibility in fog (m; 0: no fog), how
+    // wet the ground is and how much snow covers it (0-1), how likely lightning is (0-1), the convective energy (J/kg) and the
+    // boundary layer's depth (m).
+    float temperatureC = 15.0f;
+    float relativeHumidity = 0.6f;
+    float pressureHpa = 1013.25f;
+    float rainMmPerHour = 0.0f;
+    float snowMmPerHour = 0.0f;
+    float wind[3] = {0.0f, 0.0f, 0.0f};
+    float gustMetersPerSecond = 0.0f;
+    float cloudCover = 0.0f;
+    float fogVisibilityMeters = 0.0f;
+    float wetness = 0.0f;
+    float snowCover = 0.0f;
+    float lightning = 0.0f;
+    float capeJoulesPerKilogram = 0.0f;
+    float boundaryLayerHeightMeters = 1000.0f;
+};
+
+// A5: a steering entry or a volume a script starts or places (DESIGN.md §7; validated as the scene's Weather block would be).
+struct WeatherSteerRequest
+{
+    std::string name;
+    std::string profile;
+    float center[3] = {0.0f, 0.0f, 0.0f};
+    float radiusMeters = 50000.0f;
+    float startHours = 0.0f;
+    float peakHours = 1.0f;
+    float endHours = 24.0f;
+    float strength = 0.5f;
+};
+
+struct WeatherVolumeRequest
+{
+    std::string name;
+    // Force: the profile's layers replace the sky here (empty: clear); Nudge: heat (W/m^2), moisture (mm/day) and lift (m/s).
+    bool force = true;
+    std::string profile;
+    float center[3] = {0.0f, 0.0f, 0.0f};
+    float halfExtents[3] = {5000.0f, 5000.0f, 5000.0f};
+    float falloffMeters = 2000.0f;
+    float strength = 1.0f;
+    float heatWattsPerSquareMeter = 0.0f;
+    float moistureMillimetersPerDay = 0.0f;
+    float liftMetersPerSecond = 0.0f;
+};
+
+class WeatherService
+{
+public:
+    virtual ~WeatherService() = default;
+
+    // The weather at a world position (metres). False without weather (the reading keeps its defaults).
+    virtual bool Sample(const float (&position)[3], WeatherReading& reading) const = 0;
+    // Pinned weather: moves to a Weather Profile's layers over `seconds` of weather time.
+    virtual bool TransitionTo(std::string_view profile, float seconds) = 0;
+    // The weather clock's speed (0 pauses, at most WeatherSettings::MaximumTimeScale) for the rest of the session.
+    virtual bool SetTimeScale(float scale) = 0;
+    virtual float GetTimeScale() const = 0;
+    // Weather time since the weather started (seconds).
+    virtual double GetTimeSeconds() const = 0;
+    // A5: simulated weather, or a pinned profile, crossfading over `seconds` of weather time.
+    virtual bool SwitchMode(bool simulated, std::string_view profile, float seconds) = 0;
+    // Climate inputs for the running simulation: sea-surface anomaly (K), air temperature offset (K), humidity scale.
+    virtual bool SetClimate(float seaSurfaceAnomalyK, float temperatureOffsetK, float humidityScale) = 0;
+    virtual bool Steer(const WeatherSteerRequest& request) = 0;
+    virtual bool StopSteering(std::string_view name) = 0;
+    virtual bool SetVolume(const WeatherVolumeRequest& request) = 0;
+    virtual bool RemoveVolume(std::string_view name) = 0;
+    // Moves the weather clock forward (hours, at most 30 days).
+    virtual bool Skip(float hours) = 0;
+    // Stops the weather clock and starts it again at the time scale it had.
+    virtual bool Pause() = 0;
+    virtual bool Resume() = 0;
+};
+
 // Indices into one host's built modules and created instances.
 using ModuleID = std::size_t;
 using InstanceID = std::size_t;
@@ -339,6 +420,8 @@ public:
     void SetInputSource(InputSource* input) noexcept;
     // Audio.1C: the gameplay audio session; scripts reach it only while their code executes.
     void SetAudioService(AudioService* audio) noexcept;
+    // Atmosphere S-20: the weather (namespace Weather in scripts); scripts reach it only while their code executes.
+    void SetWeatherService(WeatherService* weather) noexcept;
 
 private:
     friend class ScriptHostVerification;

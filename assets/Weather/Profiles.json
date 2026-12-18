@@ -1,0 +1,208 @@
+{
+    "format": "EngineWeatherProfiles",
+    "version": 1,
+    "comment": "Built-in Weather Profiles (atmosphere S-20, AT7). A profile has steering targets, a cloud layer stack, or both. A layer whose preset names a cloud preset (assets/Sky/CloudPresets.json) starts from it; every cloud preset is also a single-layer profile of its own name. Scenes add their own profiles in their Weather block; a scene profile with the same name wins.",
+    "profiles": [
+        {
+            "name": "Clear",
+            "targets": {
+                "surfaceRelativeHumidity": 0.45,
+                "midRelativeHumidity": 0.2,
+                "upperRelativeHumidity": 0.15,
+                "inversionHeightMeters": 900.0,
+                "inversionStrengthK": 4.0,
+                "pressureAnomalyHpa": 10.0,
+                "lapseRateKPerKm": 5.5
+            },
+            "layers": [
+                {
+                    "preset": "Cirrus",
+                    "altitudeKm": 9.5,
+                    "coverage": 0.05
+                }
+            ]
+        },
+        {
+            "name": "Fair",
+            "targets": {
+                "surfaceRelativeHumidity": 0.55,
+                "midRelativeHumidity": 0.35,
+                "upperRelativeHumidity": 0.4,
+                "inversionHeightMeters": 1800.0,
+                "inversionStrengthK": 2.0,
+                "pressureAnomalyHpa": 5.0,
+                "lapseRateKPerKm": 6.5
+            },
+            "layers": [
+                {
+                    "preset": "Sparse"
+                },
+                {
+                    "preset": "Cirrus",
+                    "altitudeKm": 9.5,
+                    "coverage": 0.15
+                }
+            ]
+        },
+        {
+            "name": "Partly Cloudy",
+            "targets": {
+                "surfaceRelativeHumidity": 0.65,
+                "midRelativeHumidity": 0.5,
+                "upperRelativeHumidity": 0.5,
+                "inversionHeightMeters": 2500.0,
+                "inversionStrengthK": 1.0,
+                "pressureAnomalyHpa": 0.0,
+                "lapseRateKPerKm": 7.0
+            },
+            "layers": [
+                {
+                    "preset": "Cloudy"
+                },
+                {
+                    "preset": "Overcast",
+                    "altitudeKm": 2.0,
+                    "thicknessKm": 0.6,
+                    "coverage": 0.5,
+                    "species": "automatic"
+                },
+                {
+                    "preset": "Altocumulus",
+                    "altitudeKm": 4.5,
+                    "thicknessKm": 0.5,
+                    "coverage": 0.3
+                },
+                {
+                    "preset": "Cirrus",
+                    "altitudeKm": 9.5,
+                    "coverage": 0.3
+                }
+            ]
+        },
+        {
+            "name": "Overcast Deck",
+            "targets": {
+                "surfaceRelativeHumidity": 0.85,
+                "midRelativeHumidity": 0.7,
+                "upperRelativeHumidity": 0.5,
+                "inversionHeightMeters": 1500.0,
+                "inversionStrengthK": 3.0,
+                "pressureAnomalyHpa": -2.0,
+                "lapseRateKPerKm": 5.0
+            },
+            "layers": [
+                {
+                    "preset": "Overcast"
+                },
+                {
+                    "preset": "Altostratus",
+                    "altitudeKm": 3.0,
+                    "thicknessKm": 2.0,
+                    "coverage": 0.85
+                }
+            ]
+        },
+        {
+            "name": "Thunderstorm",
+            "targets": {
+                "surfaceTemperatureC": 28.0,
+                "surfaceRelativeHumidity": 0.75,
+                "midRelativeHumidity": 0.7,
+                "upperRelativeHumidity": 0.6,
+                "inversionStrengthK": 0.0,
+                "pressureAnomalyHpa": -4.0,
+                "lapseRateKPerKm": 8.5
+            },
+            "layers": [
+                {
+                    "preset": "Stratus Fractus"
+                },
+                {
+                    "preset": "Nimbostratus",
+                    "altitudeKm": 0.7,
+                    "thicknessKm": 4.3,
+                    "coverage": 0.9
+                },
+                {
+                    "preset": "Cumulus Congestus",
+                    "altitudeKm": 0.9,
+                    "thicknessKm": 4.1
+                },
+                {
+                    "preset": "Stormy"
+                },
+                {
+                    "preset": "Cirrostratus",
+                    "altitudeKm": 11.0,
+                    "coverage": 0.6
+                }
+            ]
+        },
+        {
+            "name": "Warm Front",
+            "targets": {
+                "surfaceRelativeHumidity": 0.9,
+                "midRelativeHumidity": 0.85,
+                "upperRelativeHumidity": 0.8,
+                "inversionStrengthK": 0.0,
+                "windSpeedMetersPerSecond": 9.0,
+                "windFromDegrees": 160.0,
+                "pressureAnomalyHpa": -10.0,
+                "lapseRateKPerKm": 5.0,
+                "ascentCentimetersPerSecond": 20.0
+            },
+            "layers": [
+                {
+                    "preset": "Nimbostratus",
+                    "altitudeKm": 0.8,
+                    "thicknessKm": 2.7,
+                    "coverage": 0.95
+                },
+                {
+                    "preset": "Altostratus",
+                    "altitudeKm": 3.0,
+                    "thicknessKm": 3.0,
+                    "coverage": 0.9
+                },
+                {
+                    "preset": "Cirrostratus",
+                    "altitudeKm": 8.5,
+                    "coverage": 0.85
+                },
+                {
+                    "preset": "Cirrus",
+                    "altitudeKm": 10.0,
+                    "coverage": 0.3,
+                    "species": "uncinus"
+                }
+            ]
+        },
+        {
+            "name": "Rain",
+            "targets": {
+                "surfaceRelativeHumidity": 0.97,
+                "midRelativeHumidity": 0.9,
+                "upperRelativeHumidity": 0.8,
+                "inversionStrengthK": 0.0,
+                "windSpeedMetersPerSecond": 9.0,
+                "windFromDegrees": 160.0,
+                "pressureAnomalyHpa": -12.0,
+                "lapseRateKPerKm": 5.0
+            },
+            "layers": [
+                {
+                    "preset": "Stratus Fractus",
+                    "altitudeKm": 0.2,
+                    "thicknessKm": 0.3,
+                    "coverage": 0.6
+                },
+                {
+                    "preset": "Nimbostratus",
+                    "altitudeKm": 0.6,
+                    "thicknessKm": 4.9,
+                    "coverage": 0.98
+                }
+            ]
+        }
+    ]
+}

@@ -48,6 +48,16 @@ enum class ToneMapOperator : unsigned int
     GT7
 };
 
+// F-08 HDR display output: what the tone mapper writes. SDR (the default) is the image as before, into R8G8B8A8_UNORM. HDR runs
+// GT7 in its HDR mode and writes extended sRGB relative to UI white into the FP16 display image.
+struct ToneMapDisplayOutput
+{
+    bool hdr = false;
+    float peakNits = 1000.0f;
+    float paperWhiteNits = 203.0f;
+    float uiWhiteNits = 203.0f;
+};
+
 class ToneMapPass
 {
     public:
@@ -67,6 +77,11 @@ class ToneMapPass
                  unsigned int exposureStateIndex = 0, GBuffer* psrGBuffer = nullptr);
     void Shutdown();
 
+    // F-08: applies to every later Execute (the Editor's material previews never set it: they stay SDR).
+    void SetDisplayOutput(const ToneMapDisplayOutput& output) { m_displayOutput = output; }
+    const ToneMapDisplayOutput& GetDisplayOutput() const noexcept { return m_displayOutput; }
+
     private:
     Pipeline m_pipeline;
+    ToneMapDisplayOutput m_displayOutput;
 };

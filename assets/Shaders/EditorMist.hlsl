@@ -149,7 +149,8 @@ cbuffer EditorMistConstants : register(b0)
     uint froxelClip;
     float froxelClipGamma;
     uint froxelClipIncludesCurrent;
-    uint froxelClipPadding;
+    // Clouds pass 2 (light shafts): the sky frame information (SkyFrame.hlsli), 0xFFFFFFFF: the sun is not shadowed by clouds.
+    uint skyFrameInfoIndex;
     // V1b-2 anti-flicker (Lerviks 2026, eqs. 3.3-3.5; with clipping only): the blend becomes lerp(froxelBlendMinimum, froxelBlend,
     // saturate(d / froxelFlickerDistance)) with d = |history - clipped history| (d_min = 0). froxelBlendMinimum >= froxelBlend: off.
     float froxelBlendMinimum;
@@ -255,6 +256,7 @@ cbuffer SceneLightTable : register(b1)
 };
 
 #include "ShadowData.hlsli"
+#include "SkyFrame.hlsli"
 
 // Never sampled (filterTaps 0 loads texels); a sampler argument only, so it needs no binding.
 static SamplerState g_mistShadowSampler;
@@ -949,6 +951,8 @@ float ScatteringIsotropy(float opticalDepth, float meanAlbedo)
 float3 InScattered(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect)
 {
     float3 light = ambientRadiance;
+    // Clouds pass 2: the clouds' shadow on the sun's light (light shafts through gaps in the clouds).
+    sunVisibility *= SkyFrameCloudShadow(skyFrameInfoIndex, world);
 
     if(sunVisibility > 0.0)
     {
@@ -1003,6 +1007,7 @@ float3 AddSceneLights(float3 world, float3 rayDirection, float3 light)
 float3 InScatteredBase(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect)
 {
     float3 light = ambientRadiance;
+    sunVisibility *= SkyFrameCloudShadow(skyFrameInfoIndex, world);
 
     if(sunVisibility > 0.0)
     {

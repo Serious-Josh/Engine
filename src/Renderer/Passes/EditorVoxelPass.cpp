@@ -44,6 +44,8 @@ PipelineDescription OverlayPipeline(const Shader* vertexShader, const Shader* pi
     description.pixelShader = pixelShader;
     description.renderTargets.count = 1;
     description.renderTargets.formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image is FP16 while HDR output runs.
+    description.renderTarget0Variant = DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.rootParameters.push_back({RootParameterType::Constants, 0, EditorVoxelPass::ConstantCount, D3D12_SHADER_VISIBILITY_VERTEX});
     description.rootParameters.push_back({RootParameterType::ShaderResource, 0, 0, D3D12_SHADER_VISIBILITY_VERTEX});
     description.rootParameters.push_back({RootParameterType::ShaderResource, 1, 0, D3D12_SHADER_VISIBILITY_VERTEX});
@@ -215,7 +217,7 @@ void EditorVoxelPass::Execute(ID3D12GraphicsCommandList* commandList, RenderTarg
 
     const auto bind = [&](const Pipeline& pipeline)
     {
-        pipeline.Bind(commandList);
+        pipeline.Bind(commandList, false, viewportColor.GetFormat());
         commandList->SetGraphicsRoot32BitConstants(0, ConstantCount, &constants, 0);
         // Without cubes the cell slot is never read; the region buffer stands in so the root SRV is a valid address.
         commandList->SetGraphicsRootShaderResourceView(1, m_cells.GetResource() ? m_cells.GetGPUAddress() : m_regions.GetGPUAddress());

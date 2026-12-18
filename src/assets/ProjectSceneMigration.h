@@ -1,6 +1,9 @@
 #pragma once
 
+#include "assets/ProjectSceneAssets.h"
+
 #include <cstddef>
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -61,5 +64,10 @@ namespace ProjectSceneMigration
     // (`registry` then holds the published registry); false when it was blocked (report.blocking) or failed (`error`), with the
     // project unchanged or restored by the transaction's recovery. Call after AssetReconciliationTransaction::Recover and with
     // the registry the project loaded.
-    bool Run(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& report, std::string& error);
+    //
+    // `unchangedScan` (optional): when Run returns true without writing any scene (nothing to migrate), it receives the scene
+    // scan Run read, so project open can reuse it for scene discovery instead of reading every scene again. It is left empty
+    // when a migration committed (the scenes on disk changed) or Run failed.
+    bool Run(const ProjectPaths& paths, ProjectAssetRegistry& registry, Report& report, std::string& error,
+        std::optional<ProjectSceneAssets::Scan>* unchangedScan = nullptr);
 }

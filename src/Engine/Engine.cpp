@@ -42,6 +42,7 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include "Scene/MovingSolidParticipants.h"
 #include "Engine/VoxelProjectStore.h"
 #include "Engine/PackagedRenderingSettings.h"
+#include "Engine/PackagedWeather.h"
 #include "Engine/RenderingConfigurationResolver.h"
 #include "Renderer/MaterialTables/MaterialTableFile.h"
 #include "Platform/Windows/EditorDistributionPaths.h"
@@ -92,6 +93,20 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 namespace
 {
     // S0.0 diagnostics: ends the streaming telemetry frame when Engine::Frame returns.
+    // F-08 HDR display output: the saved rendering.display settings as the renderer's request.
+    Renderer::DisplayOutputRequest ToDisplayOutputRequest(const DisplayRenderingSettings& display)
+    {
+        Renderer::DisplayOutputRequest request;
+        request.hdr = display.hdrOutput;
+        request.autoBrightness = display.brightness == ProjectDisplayBrightness::Auto;
+        request.paperWhiteNits = display.paperWhiteNits;
+        request.peakNits = display.peakNits;
+        // Verification only: ENGINE_HDR_OUTPUT=1 at start requests HDR output without editing the project (GPU checks).
+        static const bool forceHdr = [] { const char* value = std::getenv("ENGINE_HDR_OUTPUT"); return value && *value == '1'; }();
+        request.hdr = request.hdr || forceHdr;
+        return request;
+    }
+
     struct StreamingFrameScope
     {
         StreamingTelemetry::Clock::time_point start = StreamingTelemetry::Clock::now();
@@ -1098,6 +1113,9 @@ void Engine::ProcessProjectIndependentFrame()
         return;
     }
 
+    // F-08: no project is open, so output is SDR (a project closed while HDR ran switches back here).
+    m_renderer.SetDisplayOutputRequest({});
+    m_renderer.ApplyDisplayOutput();
     m_renderer.GetDebugUI().BeginFrame();
     const auto request = m_projectBrowser.Draw(m_editorPreferences, m_window.GetNativeHandle());
 
@@ -1576,6 +1594,66 @@ bool Engine::AdmitPackagedMainCamera(const FileSceneRuntime& runtime, std::uint3
 
 // PS.4: what the saved settings ask for against what the last recorded frame rendered, logged only on change. PS.5B adds
 // the effective denoiser and RayQuery visibility of a Path Tracing frame, and when each report happened.
+namespace
+{
+    // The weather's 10 m wind as AIR's ambient wind (world m/s), inside the range AIR accepts (a stronger gale is drawn at its limit).
+    Vector3 WeatherAmbientVelocity(const Weather::GroundSample& ground)
+    {
+        const float limit = AirSimulationSettings::MaximumAmbientSpeed;
+        return {std::clamp(ground.windX, -limit, limit), 0.0f, std::clamp(ground.windZ, -limit, limit)};
+    }
+}
+
+// A5 (DESIGN.md §6): simulated weather drives the environmental haze. Aerosols swell with relative humidity, so the dry-air visibility
+// (40 km) falls steeply above ~80% (visibility ~ (1 - RH)^0.6, after Hänel's growth law); the weather's fog adds its own extinction.
+// The haze fills the boundary layer (its top the mixed layer's height, fading over 200 m), or the lowest 150 m when fog dominates. The
+// scene's haze keeps its colour, ambient and near clearance; without a haze block the defaults are used.
+// Josh's decision (2026-12-14): the weather turns a disabled haze on only while the air is visibly hazy (below HazeOnVisibilityMeters,
+// off again above HazeOffVisibilityMeters), fading over HazeFadeSeconds; dry clear air leaves the haze pass off. A scene whose own haze
+// is enabled keeps the weather's haze at full weight, as before.
+namespace
+{
+    constexpr double DryVisibilityMeters = 40000.0;
+    constexpr double HazeOnVisibilityMeters = 10000.0;
+    constexpr double HazeOffVisibilityMeters = 12000.0;
+    constexpr double HazeFadeSeconds = 2.0;
+
+    // The humid aerosol's extinction (per metre).
+    double WeatherHazeExtinction(const Weather::GroundSample& ground)
+    {
+        const double humidity = std::clamp(double(ground.relativeHumidity), 0.0, 0.995);
+        const double visibility = DryVisibilityMeters * std::pow((1.0 - humidity) / (1.0 - 0.5), 0.6);
+        return 3.912 / (std::max)(visibility, 50.0);
+    }
+
+    // The near-ground visibility (m): haze and fog together (Koschmieder, 2% contrast).
+    double WeatherVisibilityMeters(const Weather::GroundSample& ground)
+    {
+        return 3.912 / (WeatherHazeExtinction(ground) + double(ground.fogExtinctionPerMeter));
+    }
+}
+
+static EnvironmentalHazeSettings WeatherHaze(const Weather::GroundSample& ground, EnvironmentalHazeSettings haze, float weight)
+{
+    if(!haze.enabled && weight <= 0.0f)
+    {
+        return haze;
+    }
+
+    const double strength = haze.enabled ? 1.0 : double(weight);
+    const double hazeExtinction = WeatherHazeExtinction(ground);
+    const double extinction = (hazeExtinction + double(ground.fogExtinctionPerMeter)) * strength;
+    haze.enabled = true;
+    haze.attenuationDistance = float(std::clamp(1.0 / extinction, double(EnvironmentalHazeSettings::MinimumAttenuationDistance),
+        double(EnvironmentalHazeSettings::MaximumAttenuationDistance)));
+    const bool fog = double(ground.fogExtinctionPerMeter) > 2.0 * hazeExtinction;
+    haze.heightBounds = true;
+    haze.baseHeight = -1000.0f;
+    haze.maxHeight = std::clamp(fog ? 150.0f : ground.boundaryLayerHeightMeters, 50.0f, EnvironmentalHazeSettings::MaximumHeight);
+    haze.heightTransition = fog ? 50.0f : 200.0f;
+    return haze;
+}
+
 std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBackedDemoScene& scene) const
 {
     if(!scene.m_runtime)
@@ -1588,6 +1666,12 @@ std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBa
     FogRenderInputs fog;
     fog.appearance = document.mistRendering.value_or(MistRenderSettings{});
     fog.haze = document.environmentalHaze.value_or(EnvironmentalHazeSettings{});
+
+    if(m_weatherAmbient)
+    {
+        fog.haze = WeatherHaze(*m_weatherAmbient, fog.haze, m_weatherHazeWeight);
+    }
+
     // R1.3: the cooked project's Volumetrics settings (Medium on the render extent for archives built before R1.3).
     fog.quality = m_packagedRenderingConfiguration.volumetricQuality;
     fog.resolutionBasis = m_packagedRenderingConfiguration.volumetricResolutionBasis;
@@ -1745,6 +1829,236 @@ namespace
     }
 }
 
+// Whether the weather's haze is wanted (visibility with hysteresis) and its fade weight (0-1).
+void Engine::UpdateWeatherHazeGate(double frameDeltaSeconds)
+{
+    if(!m_weatherAmbient)
+    {
+        m_weatherHazeWanted = false;
+        m_weatherHazeWeight = 0.0f;
+        return;
+    }
+
+    const double visibility = WeatherVisibilityMeters(*m_weatherAmbient);
+
+    if(visibility < HazeOnVisibilityMeters)
+    {
+        m_weatherHazeWanted = true;
+    }
+    else if(visibility > HazeOffVisibilityMeters)
+    {
+        m_weatherHazeWanted = false;
+    }
+
+    const double step = (std::max)(frameDeltaSeconds, 0.0) / HazeFadeSeconds;
+    const double target = m_weatherHazeWanted ? 1.0 : 0.0;
+    const double weight = double(m_weatherHazeWeight);
+    m_weatherHazeWeight = float(target > weight ? (std::min)(weight + step, target) : (std::max)(weight - step, target));
+}
+
+// Clouds pass 2 test starts (diagnostics only; nothing reads this unless ENGINE_WEATHER_TEST_START_HOURS is set): simulated weather
+// starts from a fixed point well into its development instead of its first state, the same every run. The first run with a given
+// scene and hour count runs the weather that far forward on the Local tier (CPU, blocking) and saves the state beside the exe
+// (weather-test-starts/<scene>-<hours>h.ewsave); later runs load it. Delete the file to rebake (after a weather model change).
+void Engine::ApplyWeatherTestStart(const FileBackedDemoScene* scene, bool sunKnown)
+{
+    static const double hours = []
+    {
+        const char* value = std::getenv("ENGINE_WEATHER_TEST_START_HOURS");
+        return value != nullptr ? std::atof(value) : 0.0;
+    }();
+
+    // After the scene's sun has reached the Local tier (it lights the run forward).
+    if(hours <= 0.0 || scene == nullptr || !sunKnown || !m_weather.Simulated() || !m_weather.NewestState())
+    {
+        return;
+    }
+
+    const std::string key = scene->GetScenePath().generic_string();
+
+    if(key == m_weatherTestStartScene)
+    {
+        return;
+    }
+
+    m_weatherTestStartScene = key;
+    std::ostringstream name;
+    name << scene->GetScenePath().stem().string() << "-" << hours << "h.ewsave";
+    const std::filesystem::path directory = WindowsWindow::GetExecutableDirectory() / "weather-test-starts";
+    const std::filesystem::path file = directory / name.str();
+    const auto start = std::chrono::steady_clock::now();
+    std::string error;
+    bool loaded = false;
+
+    if(std::filesystem::exists(file))
+    {
+        std::ifstream stream(file, std::ios::binary);
+        std::vector<std::byte> bytes(std::size_t(std::filesystem::file_size(file)));
+        stream.read(reinterpret_cast<char*>(bytes.data()), std::streamsize(bytes.size()));
+        loaded = stream.good() && m_weather.LoadState(bytes, &error);
+
+        if(!loaded)
+        {
+            Log::Error("Weather test start: " + file.string() + " could not be loaded (" + error + "); baking it again.");
+        }
+        else
+        {
+            m_weather.Flush();
+        }
+    }
+
+    if(!loaded)
+    {
+        m_weather.RunForward(hours * 3600.0);
+        std::vector<std::byte> bytes;
+
+        if(m_weather.SaveState(bytes, &error))
+        {
+            std::filesystem::create_directories(directory);
+            std::ofstream stream(file, std::ios::binary);
+            stream.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        }
+        else
+        {
+            Log::Error("Weather test start: the state could not be saved: " + error);
+        }
+    }
+
+    // ENGINE_WEATHER_TEST_FREEZE=1 stops the weather clock at the start (the clouds still drift with the wind): captures of different
+    // runs then show the same clouds (a live clock advanced by each run's shader compile time).
+    if(std::getenv("ENGINE_WEATHER_TEST_FREEZE") != nullptr)
+    {
+        m_weather.SetTimeScale(0.0f);
+    }
+
+    const std::shared_ptr<const Weather::State> state = m_weather.NewestState();
+    std::ostringstream line;
+    line.setf(std::ios::fixed);
+    line.precision(2);
+    line << "WEATHERTESTSTART|" << scene->GetScenePath().stem().string() << "|" << (loaded ? "loaded" : "baked") << "|seconds=" <<
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << "|weatherHours=" <<
+        (state ? state->timeSeconds / 3600.0 : 0.0);
+
+    for(std::size_t slot = 0; state && slot < 4; ++slot)
+    {
+        const Weather::SlotSample& sample = state->meanSlots[slot];
+        line << "|S" << (slot + 1) << "=" << sample.cover << " " << Weather::CloudGenusName(sample.genus) << " " << sample.baseKm <<
+            "+" << sample.depthKm << "km";
+    }
+
+    Log::Info(line.str());
+}
+
+void Engine::ApplyWeather(RendererOptions& options, const FileBackedDemoScene* scene)
+{
+    // The built-in profiles, once (the Editor's assets; a packaged game's blocks carry their own).
+    if(!m_weatherLibraryLoaded)
+    {
+        m_weatherLibraryLoaded = true;
+        const std::filesystem::path assets = WindowsWindow::GetExecutableDirectory() / "assets";
+        m_weather.SetAssetsDirectory(assets);
+
+        if(std::filesystem::exists(assets / "Weather" / "Profiles.json"))
+        {
+            auto library = std::make_shared<Weather::ProfileLibrary>();
+            std::string error;
+
+            if(Weather::LoadProfileLibrary(assets, *library, &error))
+            {
+                m_weather.SetLibrary(std::move(library));
+            }
+            else
+            {
+                Log::Error("Weather: the built-in profiles could not be loaded: " + error);
+            }
+        }
+    }
+
+    if(!m_weatherArchiveFiles && scene != nullptr && scene->IsArchiveActivation() && scene->ArchiveSource() &&
+        scene->ArchiveSource()->provider)
+    {
+        m_weatherArchiveFiles = true;
+        m_weather.SetFileReader(PackagedWeather::ArchiveFiles(*scene->ArchiveSource()->provider));
+    }
+
+    const std::optional<WeatherSettings> settings = scene != nullptr && options.physicalSky ? scene->GetEffectiveWeather() :
+        std::nullopt;
+    static const std::vector<CloudLayerSettings> noLayers;
+    const std::vector<CloudLayerSettings>& skyLayers = options.physicalSky ? options.physicalSky->cloudLayers : noLayers;
+    // The sky clock the renderer will draw this frame at (SelectFrameEnvironment adds the same clamped frame time).
+    const double skyClock = m_renderer.GetSkyTimeSeconds() + std::clamp(double(options.frameDeltaSeconds), 0.0, 0.25);
+    // The Local weather tier is lit by the scene's sun (the last frame's; the direction toward it).
+    const Vector3 travel = m_renderer.GetLastSunTravelDirection();
+
+    if(travel.x != 0.0f || travel.y != 0.0f || travel.z != 0.0f)
+    {
+        m_weather.SetSceneSun(std::array<double, 3>{-double(travel.x), -double(travel.y), -double(travel.z)});
+    }
+
+    const std::string previousProblem = m_weather.Problem();
+    m_weather.Update(settings ? &*settings : nullptr, skyLayers, options.frameDeltaSeconds, skyClock);
+
+    if(m_weather.Problem() != previousProblem && !m_weather.Problem().empty())
+    {
+        Log::Error("Weather: " + m_weather.Problem());
+    }
+
+    ApplyWeatherTestStart(scene, travel.x != 0.0f || travel.y != 0.0f || travel.z != 0.0f);
+
+    const std::shared_ptr<const Weather::RenderFrame> frame = m_weather.Frame();
+    // A5 (DESIGN.md §6): simulated weather sets AIR's ambient wind, gusts and temperature from the ground at the World's origin (the
+    // scenes are far smaller than the Local tier's 2 km cells). Pinned weather has no ground physics: AIR keeps the scene's values.
+    m_weatherAmbient = m_weather.Simulated() ? std::optional<Weather::GroundSample>(m_weather.DrawnAt(0.0, 0.0).ground) : std::nullopt;
+    UpdateWeatherHazeGate(options.frameDeltaSeconds);
+
+    if(!frame || !options.physicalSky)
+    {
+        return;
+    }
+
+    options.physicalSky->cloudLayers = frame->layers;
+    options.weather = frame;
+    // Weather-aware exposure: simulated weather's cover overhead (pinned stacks: the renderer reads the layers).
+    options.overheadCloudCover = m_weatherAmbient ? m_weatherAmbient->totalCover : -1.0f;
+
+    // A5 (DESIGN.md §6): the sky's aerosols follow the weather's humidity (scattering x ((1 - RH) / 0.5)^-0.6, as the haze) and its
+    // mixed layer (the aerosol scale height), but only in steps: a change past 15% (or 250 m) rebuilds the sky's tables in the
+    // background, never per frame.
+    if(m_weatherAmbient)
+    {
+        const double humidity = std::clamp(double(m_weatherAmbient->relativeHumidity), 0.0, 0.98);
+        const double wantedScale = std::clamp(std::pow((1.0 - humidity) / 0.5, -0.6), 0.6, 6.0);
+        const double wantedHeight = std::clamp(std::round(double(m_weatherAmbient->boundaryLayerHeightMeters) / 250.0) * 0.25, 0.5, 3.0);
+
+        if(std::abs(std::log(wantedScale / m_weatherAerosolScale)) > std::log(1.15) || std::abs(wantedHeight - m_weatherAerosolHeightKm) > 0.2)
+        {
+            m_weatherAerosolScale = wantedScale;
+            m_weatherAerosolHeightKm = wantedHeight;
+            options.physicalSkyUpdateRequest = true;
+        }
+
+        for(float& channel : options.physicalSky->mieScattering)
+        {
+            channel = (std::min)(float(double(channel) * m_weatherAerosolScale), PhysicalSkySettings::MaximumCoefficientPerMeter);
+        }
+
+        options.physicalSky->mieScaleHeightKm = float(m_weatherAerosolHeightKm);
+    }
+    else if(m_weatherAerosolScale != 1.0)
+    {
+        m_weatherAerosolScale = 1.0;
+        m_weatherAerosolHeightKm = 1.2;
+        options.physicalSkyUpdateRequest = true;
+    }
+
+    // A new layer list must publish even when the sky rebuilds only on demand.
+    if(m_weather.Statistics().layerChanges != m_weatherLayerChanges)
+    {
+        m_weatherLayerChanges = m_weather.Statistics().layerChanges;
+        options.physicalSkyUpdateRequest = true;
+    }
+}
+
 std::optional<WindFrameRequest> Engine::BuildWindFrameRequest(const AirSimulationSettings& simulation, const AirResetKey& clockKey,
     bool paused)
 {
@@ -1776,6 +2090,16 @@ std::optional<WindFrameRequest> Engine::BuildWindFrameRequest(const AirSimulatio
     WindFrameRequest request;
     request.ambientVelocity = simulation.ambientVelocity;
     request.gustStrength = simulation.gustStrength;
+
+    if(m_weatherAmbient)
+    {
+        // The weather's 10 m wind; gusts from its boundary-layer turbulence (peaks about two standard deviations above the mean).
+        request.ambientVelocity = WeatherAmbientVelocity(*m_weatherAmbient);
+        const float speed = std::hypot(request.ambientVelocity.x, request.ambientVelocity.z);
+        request.gustStrength = (std::min)(2.0f * m_weatherAmbient->gustMetersPerSecond / (std::max)(speed, 0.5f),
+            AirSimulationSettings::MaximumGustStrength);
+    }
+
     request.gustSize = simulation.gustSize;
     request.canopyShelter = simulation.canopyShelter;
     request.seconds = m_windSeconds;
@@ -1795,7 +2119,7 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     request.enabled = simulation.enabled;
     request.paused = controls.paused;
     request.maximumStepsPerFrame = simulation.maximumStepsPerFrame == 1 ? 1u : 2u;
-    request.settings.ambientVelocity = simulation.ambientVelocity;
+    request.settings.ambientVelocity = m_weatherAmbient ? WeatherAmbientVelocity(*m_weatherAmbient) : simulation.ambientVelocity;
     request.solver.dampingRate = simulation.dampingRate;
     request.solver.maximumMotorSpeed = simulation.maximumMotorSpeed;
 
@@ -1804,6 +2128,16 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     const AirEnvironmentSettings environment = document != nullptr ? EnvironmentView(*scene).airEnvironment.value_or(AirEnvironmentSettings{}) :
         AirEnvironmentSettings{};
     request.solver.ambientTemperature = environment.ambientTemperature;
+
+    // A5: the weather's 2 m temperature (inside the range the air environment allows). Follow-up item 6: and its humidity and
+    // surface pressure (one-way, like the wind).
+    if(m_weatherAmbient)
+    {
+        request.solver.ambientTemperature = std::clamp(m_weatherAmbient->temperatureK, AirEnvironmentSettings::MinimumAmbientTemperature,
+            AirEnvironmentSettings::MaximumAmbientTemperature);
+        request.solver.ambientRelativeHumidity = std::clamp(m_weatherAmbient->relativeHumidity, 0.0f, 1.0f);
+        request.solver.ambientPressure = m_weatherAmbient->pressurePa;
+    }
     request.solver.temperatureRelaxationTime = environment.relaxationTime;
 
     // AIR.4E.4 (experimental): the pressure projection, scene configuration (R1.1); its diagnostics only when the Editor shows them.
@@ -2363,6 +2697,8 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
 
     m_windowInitialized=true;
     m_time.Initialize();
+    // Atmosphere S-20: gameplay scripts read and steer the weather.
+    m_gameRuntime.SetWeatherService(&m_weatherScripts);
 
     const std::filesystem::path executableDirectory = packaged ? std::filesystem::path{} : WindowsWindow::GetExecutableDirectory();
 
@@ -2472,6 +2808,7 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     m_gameRuntime.SetAudioSystem(&m_audio);
     // Audio.2B: the Audio Source inspector lists and checks events of the project's loaded banks.
     m_editor.SetAudioSystem(&m_audio);
+    m_editor.SetWeatherSystem(&m_weather);
     m_editor.SetBackgroundTasks(&m_backgroundTasks);
     m_editor.SetAcousticGeometryReadiness([this](const FileBackedDemoScene& scene)
     {
@@ -2792,6 +3129,11 @@ bool Engine::InitializeProject()
         Log::Info("Created empty project asset registry: " + ProjectPathText(registryPath));
     }
 
+    // Open speed: the scene scan migration reads (every .scene read and hashed) is reused by scene discovery below while no
+    // scene file has been rewritten since (no migration committed, reconciliation changed no scene); otherwise discovery
+    // rescans once.
+    std::optional<ProjectSceneAssets::Scan> sceneScan;
+
     // W1.4: every historical scene becomes a schema-28 Local Level before anything else reads scenes, as one project-wide
     // transaction (scenes and registry together). A blocked or failed migration leaves the project unchanged and stops here.
     {
@@ -2801,7 +3143,16 @@ bool Engine::InitializeProject()
 
         {
             const TransitionTiming::Scope migrationTiming("Scene migration", 0.0, TransitionTiming::Startup);
-            migrated = ProjectSceneMigration::Run(projectPaths, m_projectAssetRegistry, migration, migrationError);
+            migrated = ProjectSceneMigration::Run(projectPaths, m_projectAssetRegistry, migration, migrationError, &sceneScan);
+        }
+
+        if(sceneScan)
+        {
+            // Discovery (Apply) needs only paths, status and ids: release the scene bytes now.
+            for(auto& file : sceneScan->files)
+            {
+                std::string().swap(file.bytes);
+            }
         }
 
         for(const auto& resolution : migration.backupResolutions)
@@ -2908,6 +3259,16 @@ bool Engine::InitializeProject()
         }
     }
 
+    for(const auto& file : reconciliation.filesModified)
+    {
+        if(ProjectAssetRegistry::PathsEqual(std::filesystem::path(file).extension(), ".scene"))
+        {
+            // Reconciliation rewrote a scene (cleared missing references): discovery must read the scenes again.
+            sceneScan.reset();
+            break;
+        }
+    }
+
     // W1.2: scene asset records follow the scene files (registration, external moves, deletions). Problems are reported and
     // leave the affected records and files unchanged; like script discovery, a failure keeps the loaded registry.
     {
@@ -2917,7 +3278,10 @@ bool Engine::InitializeProject()
 
         {
             const TransitionTiming::Scope discoveryTiming("Scene asset discovery", 0.0, TransitionTiming::Startup);
-            discovered = ProjectSceneAssets::Reconcile(projectPaths, m_projectAssetRegistry, scenes, sceneError);
+            discovered = sceneScan ?
+                ProjectSceneAssets::Reconcile(projectPaths, *sceneScan, m_projectAssetRegistry, scenes, sceneError) :
+                ProjectSceneAssets::Reconcile(projectPaths, m_projectAssetRegistry, scenes, sceneError);
+            sceneScan.reset();
         }
 
         if(!discovered)
@@ -3103,6 +3467,9 @@ bool Engine::InitializeProject()
 
     // M5: baked opacity micromaps are cached with the project.
     if(!archiveDiagnostic) m_renderer.SetOpacityMicromapCacheDirectory(GetActiveProject().GetRoot() / "Cache" / "OpacityMicromaps");
+
+    // Open speed: simulated weather starts are cached with the project (Weather::kStartCacheVersion; ENGINE_WEATHER_START_CACHE=0).
+    if(!archiveDiagnostic) m_weather.SetStartCacheDirectory(GetActiveProject().GetRoot() / "Cache" / "Weather");
 
     // Personal workspace state only after the project context is validated and installed.
     {
@@ -3890,12 +4257,17 @@ void Engine::Frame()
         options.physicalSky = owner->GetEffectivePhysicalSky();
         options.hdriSky = ActiveSceneUsesSkyHdri();
         options.frameDeltaSeconds = m_time.GetDeltaTime();
+        // Atmosphere S-20: the cooked Weather block drives the clouds.
+        ApplyWeather(options, owner);
         // S0.5: as in the Editor frame, observe the scene environment request (failure handling).
         PollSceneEnvironment();
         options.exposureReset = std::exchange(m_exposureResetPending, false);
         // Cooked-game port: the cooked DLSS Frame Generation toggle, as the Editor passes its saved one each frame (Render
         // switches the present path between frames while Frame Generation is available).
         m_renderer.SetFrameGenerationRequested(IsFrameGenerationRequested(m_packagedRenderingSettings));
+        // F-08: the cooked HDR display output settings, applied between frames.
+        m_renderer.SetDisplayOutputRequest(ToDisplayOutputRequest(m_packagedRenderingSettings.display));
+        m_renderer.ApplyDisplayOutput();
 
         const auto renderStarted = std::chrono::steady_clock::now();
         m_renderer.MarkLatencyRenderSubmitStart();
@@ -4117,6 +4489,11 @@ void Engine::Frame()
     ProcessSceneTextureStreaming(false);
 
     m_editor.SetThumbnailCompletedFence(m_renderer.GetEditorCompletedFence());
+
+    // F-08: HDR display output follows the saved settings and the display, switched before the UI frame begins and before the
+    // final scene image is taken for the viewport (both may be recreated).
+    m_renderer.SetDisplayOutputRequest(ToDisplayOutputRequest(debugUI.GetEffectiveRenderingSettings().display));
+    m_renderer.ApplyDisplayOutput();
 
     // Workspace layout defines the image extent before resize and viewport input.
     debugUI.BeginFrame();
@@ -4746,6 +5123,13 @@ void Engine::Frame()
         rendererOptions.hdriSky = ActiveSceneUsesSkyHdri();
     }
 
+    // Atmosphere S-20: the effective Weather block drives the clouds (none: the sky's own layers, as before).
+    {
+        const auto weatherStart = std::chrono::steady_clock::now();
+        ApplyWeather(rendererOptions, physicsScene);
+        m_weatherApplyMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - weatherStart).count();
+    }
+
     // VX.5: static voxel residency follows the scene's published bake and the camera that renders this frame (the Game Play
     // camera while playing). Between frames; the Renderer records the uploads at the start of its next frame.
     {
@@ -4875,6 +5259,11 @@ void Engine::Frame()
         FogRenderInputs fog;
         fog.appearance = m_editor.GetEffectiveMistRendering(fogDocument, fogDocument != nullptr ? physicsScene->GetRuntimeIdentity() : 0);
         fog.haze = fogDocument != nullptr ? fogDocument->environmentalHaze.value_or(EnvironmentalHazeSettings{}) : EnvironmentalHazeSettings{};
+
+        if(m_weatherAmbient)
+        {
+            fog.haze = WeatherHaze(*m_weatherAmbient, fog.haze, m_weatherHazeWeight);
+        }
         // R1.3: the project's Volumetrics settings with any session override (the Air window's or the Debug panel's).
         fog.quality = frameRenderingConfiguration.volumetricQuality;
         fog.resolutionBasis = frameRenderingConfiguration.volumetricResolutionBasis;
@@ -8763,6 +9152,7 @@ void Engine::CookEffectiveEnvironment(SceneDocument& document) const
     stored.mistRendering = document.mistRendering;
     stored.airEnvironment = document.airEnvironment;
     stored.airSimulation = document.airSimulation;
+    stored.weather = document.weather;
 
     const EffectiveSceneEnvironment effective = ResolveSceneEnvironment(document, world ? &*world : nullptr,
         worldProblem);

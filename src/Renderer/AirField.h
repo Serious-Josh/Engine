@@ -96,6 +96,12 @@ struct AirSolverSettings
     // decays by exp(-t / temperatureRelaxationTime) seconds; 0 turns the relaxation off.
     float ambientTemperature = 293.15f;
     float temperatureRelaxationTime = 30.0f;
+    // Atmosphere follow-up item 6: the ambient air's humidity, one-way from the weather like the ambient wind and temperature (the
+    // Engine sets the weather's 2 m relative humidity, 0-1, and surface pressure when the scene's weather is simulated; these
+    // defaults otherwise). Nothing condenses yet: the mist step receives the ambient vapour (AmbientVaporMixingRatio) for a later
+    // condensation pass and does not use it.
+    float ambientRelativeHumidity = 0.6f;
+    float ambientPressure = 101325.0f;
     // AIR optimization report item 2: dormant air. Once the GPU's check has found no velocity component above AirField::DormantSpeed and
     // ΔT exactly 0 everywhere for AirField::DormantQuietFrames frames, with nothing able to stir the air (no motor reaching the window, no
     // moving-solid change, ambient velocity 0, no mist stepping, no warm air), the velocity is zeroed once and steps are no longer
@@ -503,6 +509,11 @@ public:
     // the solver's ambient, bounded to AirEnvironmentSettings' range, as the reference temperature.
     static AirPressureBuoyancy PressureBuoyancy(const AirFrameRequest& request);
 
+    // Atmosphere follow-up item 6: the ambient water vapour mixing ratio (kg per kg of dry air) of the solver's ambient temperature,
+    // relative humidity and pressure (Bolton's saturation pressure over water); humidity outside 0-1, a pressure outside 10-200 kPa or
+    // a non-finite value give 0 (no ambient vapour).
+    static float AmbientVaporMixingRatio(const AirSolverSettings& solver);
+
     // R1.2a: never called in a packaged runtime (its shaders are not packaged; PackagedShaderInventory.h). An uninitialized field is
     // off: Record treats every request as disabled, so its binding stays invalid and no storage or GPU work exists.
     bool Initialize(ID3D12Device* device, DescriptorHeap& descriptorHeap, ShaderLibrary& shaderLibrary);
@@ -745,8 +756,9 @@ private:
     void PollMistEmitterStatus(std::uint64_t completedFence);
     // `emitters` (emitterCount of them) emit after the step's transport; `step` is the step of the frame (0 counts receiving pieces
     // into the status; AIR.4F.2b, each step has its own Point weight words).
+    // `ambientVapor`: follow-up item 6, the ambient vapour mixing ratio (AmbientVaporMixingRatio) the step's constants carry.
     bool RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next, const AirMistSettings& mist,
-        D3D12_GPU_VIRTUAL_ADDRESS emitters = 0, std::uint32_t emitterCount = 0, std::uint32_t step = 0);
+        float ambientVapor = 0.0f, D3D12_GPU_VIRTUAL_ADDRESS emitters = 0, std::uint32_t emitterCount = 0, std::uint32_t step = 0);
     void RetireStorage(std::uint64_t fence);
     void CollectRetired(std::uint64_t completedFence);
     // Steps due this frame from the accumulator (none while paused).

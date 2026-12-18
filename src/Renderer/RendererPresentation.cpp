@@ -141,7 +141,7 @@ bool Renderer::SetFrameGenerationPresentation(bool enabled)
     if(switched && enabled)
     {
         switched = m_framePresenter.Start(m_swapChain, m_commandContext.GetFence(), m_applicationWidth, m_applicationHeight,
-            DXGI_FORMAT_R8G8B8A8_UNORM, failure);
+            m_swapChain.GetFormat(), failure);
 
         if(!switched)
         {
@@ -184,8 +184,9 @@ bool Renderer::RecreateSwapChain(ID3D12CommandQueue* queue, unsigned int bufferC
     // DXGI allows one swap chain per window: the old one and its buffers are released first (the GPU is idle).
     m_swapChain.Shutdown();
 
+    // F-08: the new swap chain keeps HDR output's format and colour space.
     if(!m_swapChain.Initialize(m_graphicsDevice.GetFactory(), m_graphicsDevice.GetDevice(), queue, m_windowHandle,
-        m_applicationWidth, m_applicationHeight, bufferCount))
+        m_applicationWidth, m_applicationHeight, bufferCount, m_hdrOutputActive))
     {
         Log::Error("Frame Generation present path: the swap chain could not be created with " + std::to_string(bufferCount) +
             " buffers.");
@@ -373,11 +374,11 @@ void Renderer::ApplyFramePresentationRequest()
         m_frameGenerationOutput.Shutdown();
         m_frameGenerationHudless.Shutdown();
         const bool created = drained &&
-            m_frameGenerationOutput.Initialize(device, m_outputWidth, m_outputHeight, DXGI_FORMAT_R8G8B8A8_UNORM,
+            m_frameGenerationOutput.Initialize(device, m_outputWidth, m_outputHeight, GetDisplayImageFormat(),
                 m_rtvDescriptorHeap, m_resourceDescriptorHeap, {0.0f, 0.0f, 0.0f, 1.0f},
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             (m_packagedRuntime || m_frameGenerationHudless.Initialize(device, m_outputWidth, m_outputHeight,
-                DXGI_FORMAT_R8G8B8A8_UNORM, m_rtvDescriptorHeap, m_resourceDescriptorHeap));
+                GetDisplayImageFormat(), m_rtvDescriptorHeap, m_resourceDescriptorHeap));
 
         m_frameGenerationImagesFailed = !created;
 
@@ -483,7 +484,8 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     const unsigned int outputHeight = m_outputHeight;
     const unsigned int renderWidth = inputs.renderWidth;
     const unsigned int renderHeight = inputs.renderHeight;
-    constexpr std::uint32_t format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // F-08: the display image's format (FP16 extended sRGB while HDR output runs); a change recreates the feature.
+    const std::uint32_t format = GetDisplayImageFormat();
 
     if(m_dlssBackend.FrameGenerationCreationNeeded(outputWidth, outputHeight, renderWidth, renderHeight, format))
     {
@@ -531,6 +533,7 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     evaluation.motionVectors = inputs.dlssMotionVectors->GetResource();
     evaluation.hudless = target.hudlessRecorded ? m_frameGenerationHudless.GetResource() : nullptr;
     evaluation.output = m_frameGenerationOutput.GetResource();
+    evaluation.colorBuffersHdr = m_hdrOutputActive;
     evaluation.renderWidth = renderWidth;
     evaluation.renderHeight = renderHeight;
     StoreRowVectorMatrix(evaluation.cameraViewToClip, frameView.projection);
@@ -569,6 +572,30 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
 
 void Renderer::RecordPackagedPresentationCopy(ID3D12GraphicsCommandList* commandList, const PresentationTarget& target)
 {
+    // F-08: HDR output encodes the finished image (and the generated one) into the target as scRGB instead of copying it.
+    if(m_hdrOutputActive)
+    {
+        RecordPresentEncode(commandList, m_finalSceneColor, target.rtv, m_applicationWidth, m_applicationHeight);
+
+        if(target.generatedRecorded && target.generatedResource)
+        {
+            D3D12_RESOURCE_BARRIER generated{};
+            generated.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            generated.Transition.pResource = target.generatedResource;
+            generated.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            generated.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            generated.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            commandList->ResourceBarrier(1, &generated);
+            RecordPresentEncode(commandList, m_frameGenerationOutput, target.generatedRtv, m_applicationWidth,
+                m_applicationHeight);
+            generated.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            generated.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            commandList->ResourceBarrier(1, &generated);
+        }
+
+        return;
+    }
+
     // The real frame: the finished scene image into the target, back in RENDER_TARGET for the rest of the frame.
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -623,16 +650,25 @@ void Renderer::RecordGeneratedFrameUi(ID3D12GraphicsCommandList* commandList, co
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     commandList->ResourceBarrier(1, &barrier);
 
-    commandList->RSSetViewports(1, &viewport);
-    commandList->RSSetScissorRects(1, &scissor);
-    commandList->ClearRenderTargetView(target.generatedRtv, clearColor, 0, nullptr);
-    commandList->OMSetRenderTargets(1, &target.generatedRtv, FALSE, nullptr);
-    ID3D12DescriptorHeap* const heap = m_resourceDescriptorHeap.GetHeap();
-    commandList->SetDescriptorHeaps(1, &heap);
-
     const std::uint64_t sceneTexture = m_resourceDescriptorHeap.GetGPUHandle(m_finalSceneColor.GetSRVIndex()).ptr;
     const std::uint64_t generatedTexture = m_resourceDescriptorHeap.GetGPUHandle(m_frameGenerationOutput.GetSRVIndex()).ptr;
-    m_debugUI.RenderUiOverGeneratedImage(commandList, sceneTexture, generatedTexture);
+
+    if(m_hdrOutputActive)
+    {
+        // F-08: the same UI target and PresentEncode as the real frame (which has already been encoded).
+        RecordUiThroughComposition(commandList, target.generatedRtv, clearColor,
+            [&] { m_debugUI.RenderUiOverGeneratedImage(commandList, sceneTexture, generatedTexture); });
+    }
+    else
+    {
+        commandList->RSSetViewports(1, &viewport);
+        commandList->RSSetScissorRects(1, &scissor);
+        commandList->ClearRenderTargetView(target.generatedRtv, clearColor, 0, nullptr);
+        commandList->OMSetRenderTargets(1, &target.generatedRtv, FALSE, nullptr);
+        ID3D12DescriptorHeap* const heap = m_resourceDescriptorHeap.GetHeap();
+        commandList->SetDescriptorHeaps(1, &heap);
+        m_debugUI.RenderUiOverGeneratedImage(commandList, sceneTexture, generatedTexture);
+    }
 
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;

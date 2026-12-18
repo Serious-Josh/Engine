@@ -147,7 +147,8 @@ struct AirMistConstants
     // AIR.4F.2b, the Point passes: the step of the frame (0 or 1).
     std::uint32_t emitStep = 0;
     std::uint32_t emitBoxSize[3] = {0, 0, 0};
-    std::uint32_t emitPadding1 = 0;
+    // Atmosphere follow-up item 6: the ambient vapour mixing ratio (kg/kg), for a later condensation pass (unused by the shaders yet).
+    float ambientVapor = 0.0f;
 };
 
 static_assert(sizeof(AirMistConstants) == 176);
@@ -1114,6 +1115,24 @@ AirPressureBuoyancy AirField::PressureBuoyancy(const AirFrameRequest& request)
         std::clamp(reference, AirEnvironmentSettings::MinimumAmbientTemperature, AirEnvironmentSettings::MaximumAmbientTemperature) :
         AirEnvironmentSettings{}.ambientTemperature;
     return buoyancy;
+}
+
+float AirField::AmbientVaporMixingRatio(const AirSolverSettings& solver)
+{
+    const double temperature = solver.ambientTemperature;
+    const double humidity = solver.ambientRelativeHumidity;
+    const double pressure = solver.ambientPressure;
+
+    if(!std::isfinite(temperature) || !std::isfinite(humidity) || !std::isfinite(pressure) || humidity < 0.0 || humidity > 1.0 ||
+        pressure < 10000.0 || pressure > 200000.0 || temperature < AirEnvironmentSettings::MinimumAmbientTemperature ||
+        temperature > AirEnvironmentSettings::MaximumAmbientTemperature)
+    {
+        return 0.0f;
+    }
+
+    const double saturation = 611.2 * std::exp(17.67 * (temperature - 273.15) / (temperature - 29.65));
+    const double vapor = (std::min)(humidity * saturation, 0.5 * pressure);
+    return static_cast<float>(0.622 * vapor / (pressure - vapor));
 }
 
 bool AirField::RecordProjection(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
@@ -3377,7 +3396,7 @@ void AirField::PollMistEmitterStatus(std::uint64_t completedFence)
 }
 
 bool AirField::RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
-    const AirMistSettings& mist, D3D12_GPU_VIRTUAL_ADDRESS emitters, std::uint32_t emitterCount, std::uint32_t step)
+    const AirMistSettings& mist, float ambientVapor, D3D12_GPU_VIRTUAL_ADDRESS emitters, std::uint32_t emitterCount, std::uint32_t step)
 {
     const bool countPieces = step == 0;
 
@@ -3399,6 +3418,7 @@ bool AirField::RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuff
     constants.timeStep = static_cast<float>(StepSeconds);
     const double dissipationRate = std::isfinite(mist.dissipationRate) ? (std::max)(0.0, static_cast<double>(mist.dissipationRate)) : 0.0;
     constants.dissipationFactor = static_cast<float>(std::exp(-dissipationRate * StepSeconds));
+    constants.ambientVapor = ambientVapor;
     constants.splitListIndex = m_splitList.GetUAVDescriptorIndex();
     constants.splitArgumentsIndex = m_splitArguments.GetUAVDescriptorIndex();
     const D3D12_GPU_VIRTUAL_ADDRESS address = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -4048,7 +4068,7 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
                     Mark(commandList, "pressure projection");
                 }
 
-                if(mistStepping && !RecordMistStep(commandList, upload, next, request.mist, emitters, emitterCount, step))
+                if(mistStepping && !RecordMistStep(commandList, upload, next, request.mist, AmbientVaporMixingRatio(request.solver), emitters, emitterCount, step))
                 {
                     mistStepping = false;
                 }
@@ -4083,7 +4103,7 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
                 Mark(commandList, "pressure projection");
             }
 
-            if(mistStepping && !RecordMistStep(commandList, upload, next, request.mist, emitters, emitterCount, step))
+            if(mistStepping && !RecordMistStep(commandList, upload, next, request.mist, AmbientVaporMixingRatio(request.solver), emitters, emitterCount, step))
             {
                 mistStepping = false;
             }

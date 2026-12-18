@@ -48,6 +48,9 @@ namespace
         {ProjectWindMovement::Inorganic, "inorganic"},
         {ProjectWindMovement::Organic, "organic"},
         {ProjectWindMovement::All, "all"}};
+    constexpr std::pair<ProjectDisplayBrightness, std::string_view> kDisplayBrightnessModes[] = {
+        {ProjectDisplayBrightness::Auto, "auto"},
+        {ProjectDisplayBrightness::Manual, "manual"}};
     constexpr std::pair<ProjectReflexMode, std::string_view> kReflexModes[] = {
         {ProjectReflexMode::Off, "off"},
         {ProjectReflexMode::On, "on"},
@@ -298,6 +301,14 @@ namespace
         wind.Name("movement", settings.wind.movement, kWindMovements);
         wind.UInt("promotedPlants", settings.wind.promotedPlants, 0, WindRenderingSettings::MaximumPromotedPlants);
         wind.UInt("promotionThousands", settings.wind.promotionThousands, 0, WindRenderingSettings::MaximumPromotionThousands);
+        // F-08 HDR display output: an older file has no group, so HDR output stays off.
+        using Display = DisplayRenderingSettings;
+        const auto display = rendering.Child("display");
+        display.Bool("hdrOutput", settings.display.hdrOutput);
+        display.Name("brightness", settings.display.brightness, kDisplayBrightnessModes);
+        display.Float("paperWhiteNits", settings.display.paperWhiteNits, Display::MinimumPaperWhiteNits,
+            Display::MaximumPaperWhiteNits);
+        display.Float("peakNits", settings.display.peakNits, Display::MinimumPeakNits, Display::MaximumPeakNits);
 
         auto& legacy = settings.legacy;
         const auto legacyReader = rendering.Child("legacy");
@@ -459,6 +470,19 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
         WindRenderingSettings::MaximumPromotionThousands),
         "rendering.wind.promotionThousands was out of range; it was clamped.", warnings, valid);
 
+    if(!IsKnown(kDisplayBrightnessModes, rendering.display.brightness))
+    {
+        Repair(rendering.display.brightness, defaults.display.brightness, "rendering.display.brightness was invalid; using auto.",
+            warnings, valid);
+    }
+
+    Repair(rendering.display.paperWhiteNits, ClampFloat(rendering.display.paperWhiteNits,
+        DisplayRenderingSettings::MinimumPaperWhiteNits, DisplayRenderingSettings::MaximumPaperWhiteNits,
+        defaults.display.paperWhiteNits), "rendering.display.paperWhiteNits was outside 80-500; clamped.", warnings, valid);
+    Repair(rendering.display.peakNits, ClampFloat(rendering.display.peakNits, DisplayRenderingSettings::MinimumPeakNits,
+        DisplayRenderingSettings::MaximumPeakNits, defaults.display.peakNits),
+        "rendering.display.peakNits was outside 400-10000; clamped.", warnings, valid);
+
     if(!IsKnown(kReflexModes, rendering.latency.reflex))
     {
         Repair(rendering.latency.reflex, defaults.latency.reflex, "rendering.latency.reflex was invalid; using off.", warnings,
@@ -544,6 +568,11 @@ std::string_view ToSerializedName(ProjectDisplacementQuality value)
 std::string_view ToSerializedName(ProjectWindMovement value)
 {
     return NameOf(kWindMovements, value);
+}
+
+std::string_view ToSerializedName(ProjectDisplayBrightness value)
+{
+    return NameOf(kDisplayBrightnessModes, value);
 }
 
 std::string_view ToSerializedName(ProjectLightingMode value)
@@ -733,6 +762,12 @@ namespace ProjectSettingsFile
         wind["movement"] = ToSerializedName(source.wind.movement);
         wind["promotedPlants"] = source.wind.promotedPlants;
         wind["promotionThousands"] = source.wind.promotionThousands;
+
+        auto& display = ObjectMember(rendering, "display");
+        display["hdrOutput"] = source.display.hdrOutput;
+        display["brightness"] = ToSerializedName(source.display.brightness);
+        display["paperWhiteNits"] = source.display.paperWhiteNits;
+        display["peakNits"] = source.display.peakNits;
 
         auto& legacy = ObjectMember(rendering, "legacy");
         legacy["reflectionDenoiser"] = ToSerializedName(source.legacy.reflectionDenoiser);
