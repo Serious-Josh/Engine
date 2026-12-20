@@ -422,6 +422,13 @@ void SceneEcsShadow::SetLevels(std::vector<std::string> levelIDs)
 
     // Owners and ids are derived from the level list, so a new list starts the mirror over.
     m_levelIDs = std::move(levelIDs);
+    m_levelIndexes.clear();
+
+    for(std::size_t level = 0; level < m_levelIDs.size(); ++level)
+    {
+        m_levelIndexes.emplace(m_levelIDs[level], static_cast<std::uint32_t>(level));
+    }
+
     Reset();
 }
 
@@ -442,6 +449,7 @@ std::size_t SceneEcsShadow::AddLevel(std::string levelID)
 #endif
     // A standalone scene's single unnamed level becomes row 0 of a list first.
     const std::size_t index = m_levelIDs.size();
+    m_levelIndexes.emplace(levelID, static_cast<std::uint32_t>(index));
     m_levelIDs.push_back(std::move(levelID));
     const std::size_t levelCount = m_levelIDs.size();
     m_entitiesByGuid.resize((std::max)(m_entitiesByGuid.size(), levelCount));
@@ -551,15 +559,15 @@ bool SceneEcsShadow::Locate(std::string_view runtimeID, ObjectKey& key, std::str
     // Composite ids are "<level id>/<original id>"; a level root's id is its bare level id (CompositeWorld).
     const std::size_t separator = runtimeID.find('/');
     const std::string_view levelID = separator == std::string_view::npos ? runtimeID : runtimeID.substr(0, separator);
-    const auto level = std::ranges::find(m_levelIDs, levelID);
+    const auto level = m_levelIndexes.find(levelID);
 
-    if(level == m_levelIDs.end())
+    if(level == m_levelIndexes.end())
     {
         error = "id '" + std::string(runtimeID) + "' belongs to no level of the World";
         return false;
     }
 
-    key.levelIndex = static_cast<std::uint32_t>(level - m_levelIDs.begin());
+    key.levelIndex = level->second;
     key.guid = separator == std::string_view::npos ? std::string() : std::string(runtimeID.substr(separator + 1));
     return true;
 }
@@ -641,12 +649,12 @@ bool SceneEcsShadow::Update(const SceneDocument& document, std::string& error)
         // reorder) it takes the next key past the previous one.
         if(const SceneEcs::DocumentOrder* order = registry.TryGet<SceneEcs::DocumentOrder>(entity); order == nullptr)
         {
-            orderKey += DocumentOrderGap;
+            orderKey = NextOrderKey(orderKey, key.levelIndex);
             registry.Add(entity, SceneEcs::DocumentOrder{orderKey});
         }
         else if(order->key <= orderKey)
         {
-            orderKey += DocumentOrderGap;
+            orderKey = NextOrderKey(orderKey, key.levelIndex);
             registry.Replace(entity, SceneEcs::DocumentOrder{orderKey});
         }
         else
@@ -695,6 +703,9 @@ bool SceneEcsShadow::Update(const SceneDocument& document, std::string& error)
         MirrorOptional(registry, entity, object.airMotor);
         MirrorOptional(registry, entity, object.mistEmitter);
     MirrorOptional(registry, entity, object.threadSet);
+    MirrorOptional(registry, entity, object.streamingSource);
+    MirrorOptional(registry, entity, object.streamingCrossing);
+    MirrorOptional(registry, entity, object.saveState);
     }
 
     m_lastOrderKey = orderKey;
@@ -924,6 +935,31 @@ std::vector<Ecs::Entity> SceneEcsShadow::EntitiesInDocumentOrder() const
     return entities;
 }
 
+std::vector<Ecs::Entity> SceneEcsShadow::LevelEntitiesInDocumentOrder(std::size_t levelIndex) const
+{
+    std::vector<std::pair<std::uint64_t, Ecs::Entity>> keyed;
+    keyed.reserve(LevelEntityCount(levelIndex));
+
+    for(const auto& [guid, entity] : LevelEntities(levelIndex))
+    {
+        if(const SceneEcs::DocumentOrder* order = m_registry->TryGet<SceneEcs::DocumentOrder>(entity))
+        {
+            keyed.emplace_back(order->key, entity);
+        }
+    }
+
+    std::sort(keyed.begin(), keyed.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    std::vector<Ecs::Entity> entities;
+    entities.reserve(keyed.size());
+
+    for(const auto& [orderKey, entity] : keyed)
+    {
+        entities.push_back(entity);
+    }
+
+    return entities;
+}
+
 bool SceneEcsShadow::CompareObject(const SceneObjectDocument& object, Ecs::Entity entity, std::string& error) const
 {
     const Ecs::Registry& registry = *m_registry;
@@ -977,10 +1013,13 @@ bool SceneEcsShadow::CompareObject(const SceneObjectDocument& object, Ecs::Entit
         SameOptional(registry, entity, object.airMotor),
         SameOptional(registry, entity, object.mistEmitter),
         SameOptional(registry, entity, object.threadSet),
+        SameOptional(registry, entity, object.streamingSource),
+        SameOptional(registry, entity, object.streamingCrossing),
+        SameOptional(registry, entity, object.saveState),
     };
     static constexpr const char* optionalNames[] = {"physics", "trigger_collider", "character_controller", "camera",
         "light", "script", "audio_source", "audio_listener", "acoustics", "probe_volume", "voxel", "air_motor",
-        "mist_emitter", "thread_set"};
+        "mist_emitter", "thread_set", "streaming_source", "streaming_crossing", "save_state"};
 
     for(std::size_t component = 0; component < std::size(optionalsMatch); ++component)
     {
@@ -1175,12 +1214,12 @@ bool SceneEcsShadow::ApplyTopology(std::span<const SceneObjectDocument> objects,
         // Document order, as the mirror assigns it.
         if(const SceneEcs::DocumentOrder* order = registry.TryGet<SceneEcs::DocumentOrder>(entity); order == nullptr)
         {
-            orderKey += DocumentOrderGap;
+            orderKey = NextOrderKey(orderKey, registry.Get<SceneEcs::LevelOwner>(entity).levelIndex);
             registry.Add(entity, SceneEcs::DocumentOrder{orderKey});
         }
         else if(order->key <= orderKey)
         {
-            orderKey += DocumentOrderGap;
+            orderKey = NextOrderKey(orderKey, registry.Get<SceneEcs::LevelOwner>(entity).levelIndex);
             registry.Replace(entity, SceneEcs::DocumentOrder{orderKey});
         }
         else
@@ -1403,6 +1442,13 @@ bool SceneEcsShadow::ExtractObject(Ecs::Entity entity, SceneObjectDocument& obje
     return true;
 }
 
+Ecs::Entity SceneEcsShadow::FindEntityOrSpawned(std::string_view runtimeID) const
+{
+    ObjectKey key;
+    std::string error;
+    return Locate(runtimeID, key, error) ? FindLevelEntity(key.levelIndex, key.guid) : Ecs::NullEntity;
+}
+
 Ecs::Entity SceneEcsShadow::FindLevelEntity(std::size_t levelIndex, const std::string& guid) const
 {
     if(guid.empty())
@@ -1543,7 +1589,8 @@ void SceneEcsShadow::RemoveObjects(std::span<const std::string> runtimeIDs, cons
     m_stamp = stamp;
 }
 
-void SceneEcsShadow::InsertObjects(std::span<const SceneStructureDelta::PlacedObject> placed, const Stamp& stamp)
+void SceneEcsShadow::InsertObjects(std::span<const SceneStructureDelta::PlacedObject> placed, const Stamp& stamp,
+    const SharedIdList* existingIDs)
 {
 #ifndef NDEBUG
     CheckOwnerThread("InsertObjects");
@@ -1553,8 +1600,15 @@ void SceneEcsShadow::InsertObjects(std::span<const SceneStructureDelta::PlacedOb
         Ecs::Registry& registry = *m_registry;
         // The entities before the insertion, in document order: final position p of the i-th placed object has the existing
         // entities existing[0, p - i) before it.
-        const std::vector<Ecs::Entity> existing = EntitiesInDocumentOrder();
-        const std::size_t finalCount = existing.size() + placed.size();
+        // The ids the caller knows to be in that order save the sort of every entity.
+        const std::size_t existingCount = AuthoredCount();
+        const bool named = existingIDs != nullptr && existingIDs->size() == existingCount;
+        std::vector<Ecs::Entity> ordered = named ? std::vector<Ecs::Entity>{} : EntitiesInDocumentOrder();
+        const auto existing = [&](std::size_t position)
+        {
+            return named ? FindEntity((*existingIDs)[position]) : ordered[position];
+        };
+        const std::size_t finalCount = existingCount + placed.size();
 
         for(std::size_t index = 0; index < placed.size(); ++index)
         {
@@ -1587,13 +1641,17 @@ void SceneEcsShadow::InsertObjects(std::span<const SceneStructureDelta::PlacedOb
             if(position > 0)
             {
                 previous = index > 0 && placed[index - 1].index == position - 1 ? keyOf(created.back()) :
-                    keyOf(existing[existingBefore - 1]);
+                    keyOf(existing(existingBefore - 1));
             }
 
-            const std::uint64_t following = existingBefore < existing.size() ? keyOf(existing[existingBefore]) :
-                previous + 2 * DocumentOrderGap;
+            ObjectKey objectKey;
+            std::string keyError;
+            const std::uint64_t next = NextOrderKey(previous, Locate(placed[index].object.id, objectKey, keyError) ?
+                objectKey.levelIndex : 0);
+            const std::uint64_t following = existingBefore < existingCount ? keyOf(existing(existingBefore)) :
+                next + DocumentOrderGap;
             const bool gap = following > previous + 1;
-            const std::uint64_t orderKey = gap ? previous + (following - previous) / 2 : previous + 1;
+            const std::uint64_t orderKey = next < following ? next : gap ? previous + (following - previous) / 2 : previous + 1;
             renumber = renumber || !gap;
             created.push_back(CreateRootEntity(placed[index].object, orderKey));
             m_lastOrderKey = (std::max)(m_lastOrderKey, orderKey);
@@ -1624,14 +1682,23 @@ void SceneEcsShadow::InsertObjects(std::span<const SceneStructureDelta::PlacedOb
         {
             // The final order: the existing entities with the created ones merged in at their positions.
             std::uint64_t orderKey = 0;
+
+            if(named)
+            {
+                for(const std::string& id : *existingIDs)
+                {
+                    ordered.push_back(FindEntity(id));
+                }
+            }
+
             std::size_t next = 0;
             std::size_t kept = 0;
 
             for(std::size_t position = 0; position < finalCount; ++position)
             {
                 const bool isNew = next < placed.size() && placed[next].index == position;
-                const Ecs::Entity entity = isNew ? created[next++] : existing[kept++];
-                orderKey += DocumentOrderGap;
+                const Ecs::Entity entity = isNew ? created[next++] : ordered[kept++];
+                orderKey = NextOrderKey(orderKey, registry.Get<SceneEcs::LevelOwner>(entity).levelIndex);
                 registry.Replace(entity, SceneEcs::DocumentOrder{orderKey});
             }
 
@@ -1685,6 +1752,9 @@ Ecs::Entity SceneEcsShadow::CreateRootEntity(const SceneObjectDocument& object, 
     MirrorOptional(registry, entity, object.airMotor);
     MirrorOptional(registry, entity, object.mistEmitter);
     MirrorOptional(registry, entity, object.threadSet);
+    MirrorOptional(registry, entity, object.streamingSource);
+    MirrorOptional(registry, entity, object.streamingCrossing);
+    MirrorOptional(registry, entity, object.saveState);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())
@@ -1737,6 +1807,9 @@ void SceneEcsShadow::AddObject(const SceneObjectDocument& object, const Stamp& s
     MirrorOptional(registry, entity, object.airMotor);
     MirrorOptional(registry, entity, object.mistEmitter);
     MirrorOptional(registry, entity, object.threadSet);
+    MirrorOptional(registry, entity, object.streamingSource);
+    MirrorOptional(registry, entity, object.streamingCrossing);
+    MirrorOptional(registry, entity, object.saveState);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())

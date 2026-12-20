@@ -133,10 +133,15 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
 
-    // W4: a composite World preview uses the World's environment; its inspection replaces the Local Level override controls.
+    // W4: a composite World preview uses the World's environment, so there are no Local Level override controls.
     if(owner && owner->GetCompositeWorld())
     {
-        DrawCompositeWorldInspection(*owner);
+        if(ImGui::Button("World, levels and streaming"))
+        {
+            m_showWorldWindow = true;
+        }
+
+        ImGui::SetItemTooltip("Also under Level > World.");
         return;
     }
 

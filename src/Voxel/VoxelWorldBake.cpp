@@ -8,7 +8,9 @@
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <thread>
+#include <utility>
 
 namespace Voxel
 {
@@ -184,8 +186,30 @@ namespace
         return {};
     }
 
+    void SetExtent(WorldPlan& plan)
+    {
+        if(plan.regions.empty())
+        {
+            return;
+        }
+
+        plan.minimumRegion = {plan.regions.front().key.x, plan.regions.front().key.y, plan.regions.front().key.z};
+        plan.maximumRegion = plan.minimumRegion;
+
+        for(const RegionPlan& region : plan.regions)
+        {
+            const std::int32_t coordinates[3] = {region.key.x, region.key.y, region.key.z};
+
+            for(std::size_t axis = 0; axis < 3; ++axis)
+            {
+                plan.minimumRegion[axis] = (std::min)(plan.minimumRegion[axis], coordinates[axis]);
+                plan.maximumRegion[axis] = (std::max)(plan.maximumRegion[axis], coordinates[axis]);
+            }
+        }
+    }
+
     std::expected<WorldPlan, std::string> Plan(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration, const SnapshotIndex& index,
-        const BakeSettings& settings, std::size_t maximumRegions)
+        const BakeSettings& settings, std::size_t maximumRegions, const RegionFilter& include)
     {
         if(!ValidSettings(settings))
         {
@@ -208,7 +232,7 @@ namespace
             }
 
             auto collected = CollectRegions(minimum, maximum, settings, maximumRegions, keys,
-                [&](const RegionKey& key) { return BoxesOverlap(minimum, maximum, RegionGeometryBounds(key, settings)); });
+                [&](const RegionKey& key) { return (!include || include(key)) && BoxesOverlap(minimum, maximum, RegionGeometryBounds(key, settings)); });
             if(!collected)
             {
                 return std::unexpected(collected.error());
@@ -219,7 +243,7 @@ namespace
         {
             const SnapshotPiece& piece = pieces[pieceIndex];
             auto collected = CollectRegions(piece.minimum, piece.maximum, settings, maximumRegions, keys,
-                [&](const RegionKey& key) { return PieceOverlaps(piece, RegionClassificationBounds(key, settings)); });
+                [&](const RegionKey& key) { return (!include || include(key)) && PieceOverlaps(piece, RegionClassificationBounds(key, settings)); });
             if(!collected)
             {
                 return std::unexpected(collected.error());
@@ -282,21 +306,7 @@ namespace
             plan.regions.push_back({key, hasher.Get(), hasGeometry});
         }
 
-        if(!plan.regions.empty())
-        {
-            plan.minimumRegion = {plan.regions.front().key.x, plan.regions.front().key.y, plan.regions.front().key.z};
-            plan.maximumRegion = plan.minimumRegion;
-            for(const RegionPlan& region : plan.regions)
-            {
-                const std::int32_t coordinates[3] = {region.key.x, region.key.y, region.key.z};
-                for(std::size_t axis = 0; axis < 3; ++axis)
-                {
-                    plan.minimumRegion[axis] = (std::min)(plan.minimumRegion[axis], coordinates[axis]);
-                    plan.maximumRegion[axis] = (std::max)(plan.maximumRegion[axis], coordinates[axis]);
-                }
-            }
-        }
-
+        SetExtent(plan);
         return plan;
     }
 
@@ -332,19 +342,6 @@ namespace
 
         return total >= 1;
     }
-
-    struct JobResult
-    {
-        RegionBakeKind kind = RegionBakeKind::UniformOutside;
-        std::string reference;
-        std::uint32_t brickCount = 0;
-        std::uint64_t byteSize = 0;
-        bool reused = false;
-        bool rejected = false;
-        std::string note;
-        // FNV-1a of the region asset's bytes; zero for uniform regions.
-        std::uint64_t contentHash = 0;
-    };
 
     // Whether a previous region asset can stand for this region unchanged; why not otherwise.
     std::string CheckReusable(AssetStore& store, const ManifestEntry& entry, const RegionPlan& plan, const BakeSettings& settings,
@@ -418,10 +415,27 @@ std::uint64_t ManifestContentHash(const ManifestData& manifest, std::span<const 
 }
 
 std::expected<WorldPlan, std::string> PlanWorld(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration, const BakeSettings& settings,
-    std::size_t maximumRegions)
+    std::size_t maximumRegions, const RegionFilter& include)
 {
     const SnapshotIndex index(snapshot);
-    return Plan(snapshot, acceleration, index, settings, maximumRegions);
+    return Plan(snapshot, acceleration, index, settings, maximumRegions, include);
+}
+
+std::expected<void, std::string> MergePlans(WorldPlan& plan, WorldPlan part)
+{
+    const auto byKey = [](const RegionPlan& left, const RegionPlan& right) { return left.key < right.key; };
+    const auto middle = static_cast<std::ptrdiff_t>(plan.regions.size());
+    plan.regions.insert(plan.regions.end(), part.regions.begin(), part.regions.end());
+    std::inplace_merge(plan.regions.begin(), plan.regions.begin() + middle, plan.regions.end(), byKey);
+
+    if(std::adjacent_find(plan.regions.begin(), plan.regions.end(),
+        [](const RegionPlan& left, const RegionPlan& right) { return left.key == right.key; }) != plan.regions.end())
+    {
+        return std::unexpected("A region is planned twice.");
+    }
+
+    SetExtent(plan);
+    return {};
 }
 
 std::size_t EstimateRegionJobBytes(const BakeSettings& settings) noexcept
@@ -434,80 +448,112 @@ std::size_t EstimateRegionJobBytes(const BakeSettings& settings) noexcept
     return static_cast<std::size_t>(2 * worstRegion + grid * grid * grid * 256 + (std::uint64_t{8} << 20));
 }
 
-std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration,
-    AssetStore& store, const WorldBakeOptions& options)
+WorldBakeBuilder::WorldBakeBuilder(AssetStore& store, WorldBakeOptions options) : m_store(store), m_options(std::move(options))
 {
-    const BakeSettings& settings = options.settings;
-    WorldBakeResult result;
-    WorldBakeStatistics& statistics = result.statistics;
-    const auto note = [&statistics](std::string text) {
-        if(statistics.notes.size() < 32)
-        {
-            statistics.notes.push_back(std::move(text));
-        }
-    };
+    ReadPrevious();
+}
 
-    // Plan.
+WorldBakeBuilder::~WorldBakeBuilder()
+{
+    m_store.Discard(m_staged);
+}
+
+void WorldBakeBuilder::Note(std::string text)
+{
+    if(m_statistics.notes.size() < 32)
+    {
+        m_statistics.notes.push_back(std::move(text));
+    }
+}
+
+bool WorldBakeBuilder::IsCancelled() const
+{
+    return m_options.cancel != nullptr && m_options.cancel->load();
+}
+
+WorldBakeError WorldBakeBuilder::Abandon(bool cancelled, std::string message)
+{
+    m_store.Discard(m_staged);
+    m_staged.clear();
+    return {cancelled, std::move(message)};
+}
+
+void WorldBakeBuilder::ReadPrevious()
+{
+    const auto current = m_options.reuse ? m_store.GetCurrentManifest() : std::nullopt;
+
+    if(!current)
+    {
+        return;
+    }
+
+    const BakeSettings& settings = m_options.settings;
+    ManifestData manifest;
+    const auto bytes = m_store.Read(*current);
+    const DecodeResult decoded = bytes ? DecodeManifest(*bytes, manifest) : DecodeResult{DecodeError::NotVoxelFormat, bytes.error()};
+
+    if(!decoded)
+    {
+        Note("Previous manifest unusable, rebaking everything: " + decoded.message);
+    }
+    else if(manifest.settingsHash != HashBakeSettings(settings) || manifest.baseExponent != settings.baseExponent ||
+        manifest.regionBricks != settings.regionBricks || manifest.narrowBand != settings.narrowBand || manifest.coarseClamp != settings.coarseClamp)
+    {
+        Note("Previous manifest was baked with different settings, rebaking everything.");
+    }
+    else
+    {
+        for(ManifestEntry& entry : manifest.entries)
+        {
+            m_previous.emplace(entry.key, std::move(entry));
+        }
+    }
+}
+
+std::expected<void, WorldBakeError> WorldBakeBuilder::Add(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration,
+    const RegionFilter& include)
+{
+    const BakeSettings& settings = m_options.settings;
     const auto planStart = Clock::now();
     const SnapshotIndex index(snapshot);
-    auto plan = Plan(snapshot, acceleration, index, settings, options.maximumRegions);
+    auto plan = Plan(snapshot, acceleration, index, settings, m_options.maximumRegions, include);
+
     if(!plan)
     {
-        return std::unexpected(WorldBakeError{false, plan.error()});
+        return std::unexpected(Abandon(false, plan.error()));
     }
+
     const std::vector<RegionPlan>& regions = plan->regions;
-    statistics.regionsPlanned = regions.size();
+    const std::size_t first = m_regions.size();
 
-    if(options.regionsTotal != nullptr)
+    if(first + regions.size() > m_options.maximumRegions)
     {
-        options.regionsTotal->store(regions.size());
+        return std::unexpected(Abandon(false, "Geometry spans more than the region limit of " + std::to_string(m_options.maximumRegions) + " regions."));
     }
 
-    // The previous bake, usable only when baked with the same settings.
-    std::map<RegionKey, ManifestEntry> previous;
-    if(options.reuse)
-    {
-        if(const auto current = store.GetCurrentManifest())
-        {
-            ManifestData manifest;
-            const auto bytes = store.Read(*current);
-            const DecodeResult decoded = bytes ? DecodeManifest(*bytes, manifest) : DecodeResult{DecodeError::NotVoxelFormat, bytes.error()};
+    m_regions.insert(m_regions.end(), regions.begin(), regions.end());
+    m_outcomes.resize(m_regions.size());
+    m_statistics.regionsPlanned = m_regions.size();
 
-            if(!decoded)
-            {
-                note("Previous manifest unusable, rebaking everything: " + decoded.message);
-            }
-            else if(manifest.settingsHash != HashBakeSettings(settings) || manifest.baseExponent != settings.baseExponent ||
-                manifest.regionBricks != settings.regionBricks || manifest.narrowBand != settings.narrowBand || manifest.coarseClamp != settings.coarseClamp)
-            {
-                note("Previous manifest was baked with different settings, rebaking everything.");
-            }
-            else
-            {
-                for(ManifestEntry& entry : manifest.entries)
-                {
-                    previous.emplace(entry.key, std::move(entry));
-                }
-            }
-        }
+    if(m_options.regionsTotal != nullptr)
+    {
+        m_options.regionsTotal->fetch_add(regions.size());
     }
-    statistics.planSeconds = SecondsSince(planStart);
+
+    m_statistics.planSeconds += SecondsSince(planStart);
 
     // Bake or reuse each region on bounded workers.
     const auto bakeStart = Clock::now();
-    const std::size_t memoryJobs = (std::max)(std::size_t{1}, options.memoryBudget / EstimateRegionJobBytes(settings));
+    const std::size_t memoryJobs = (std::max)(std::size_t{1}, m_options.memoryBudget / EstimateRegionJobBytes(settings));
     const unsigned jobs = static_cast<unsigned>((std::max)(std::size_t{1},
-        (std::min)({static_cast<std::size_t>((std::max)(1u, options.threads)), memoryJobs, (std::max)(std::size_t{1}, regions.size())})));
-    statistics.concurrentJobs = jobs;
+        (std::min)({static_cast<std::size_t>((std::max)(1u, m_options.threads)), memoryJobs, (std::max)(std::size_t{1}, regions.size())})));
+    m_statistics.concurrentJobs = (std::max)(m_statistics.concurrentJobs, jobs);
 
-    std::vector<JobResult> results(regions.size());
     std::atomic<std::size_t> next{0};
     std::atomic<bool> failed{false};
     std::mutex mutex;
     std::string failure;
-    std::vector<std::string> staged;
 
-    const auto cancelled = [&options] { return options.cancel != nullptr && options.cancel->load(); };
     const auto fail = [&](std::string message) {
         const std::lock_guard lock(mutex);
         if(!failed.exchange(true))
@@ -519,7 +565,7 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
     const auto worker = [&] {
         std::vector<std::uint32_t> scratch;
 
-        while(!failed.load() && !cancelled())
+        while(!failed.load() && !IsCancelled())
         {
             const std::size_t at = next.fetch_add(1);
             if(at >= regions.size())
@@ -528,7 +574,7 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
             }
 
             const RegionPlan& region = regions[at];
-            JobResult& job = results[at];
+            Outcome& job = m_outcomes[first + at];
 
             // Counts the region as done however this iteration ends.
             struct Done
@@ -541,12 +587,12 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
                         counter->fetch_add(1);
                     }
                 }
-            } done{options.regionsDone};
+            } done{m_options.regionsDone};
 
             try
             {
-                const auto entry = previous.find(region.key);
-                if(entry != previous.end() && entry->second.inputHash == region.inputHash)
+                const auto entry = m_previous.find(region.key);
+                if(entry != m_previous.end() && entry->second.inputHash == region.inputHash)
                 {
                     if(entry->second.kind == RegionKind::UniformInside)
                     {
@@ -555,7 +601,7 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
                         continue;
                     }
 
-                    if(const std::string why = CheckReusable(store, entry->second, region, settings, job.contentHash); why.empty())
+                    if(const std::string why = CheckReusable(m_store, entry->second, region, settings, job.contentHash); why.empty())
                     {
                         job.kind = RegionBakeKind::Populated;
                         job.reference = entry->second.reference;
@@ -603,7 +649,7 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
                     return;
                 }
 
-                auto reference = store.Stage(bytes);
+                auto reference = m_store.Stage(bytes);
                 if(!reference)
                 {
                     fail("Staging a region failed: " + reference.error());
@@ -612,7 +658,7 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
 
                 {
                     const std::lock_guard lock(mutex);
-                    staged.push_back(*reference);
+                    m_staged.push_back(*reference);
                 }
 
                 job.reference = *reference;
@@ -644,68 +690,86 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
             thread.join();
         }
     }
-    statistics.bakeSeconds = SecondsSince(bakeStart);
-
-    const auto abandon = [&](bool wasCancelled, std::string message) {
-        store.Discard(staged);
-        return std::unexpected(WorldBakeError{wasCancelled, std::move(message)});
-    };
+    m_statistics.bakeSeconds += SecondsSince(bakeStart);
 
     if(failed.load())
     {
-        return abandon(false, failure);
+        return std::unexpected(Abandon(false, failure));
     }
 
-    if(cancelled())
+    if(IsCancelled())
     {
-        return abandon(true, "The voxel bake was cancelled; nothing was published.");
+        return std::unexpected(Abandon(true, "The voxel bake was cancelled; nothing was published."));
     }
 
-    // Assemble and publish the manifest.
+    return {};
+}
+
+std::expected<PreparedWorldBake, WorldBakeError> WorldBakeBuilder::Finish()
+{
     const auto publishStart = Clock::now();
+    const BakeSettings& settings = m_options.settings;
+    std::vector<std::size_t> order(m_regions.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::sort(order.begin(), order.end(), [this](std::size_t left, std::size_t right) { return m_regions[left].key < m_regions[right].key; });
+    WorldPlan plan;
+    plan.regions.reserve(order.size());
+
+    for(const std::size_t at : order)
+    {
+        if(!plan.regions.empty() && plan.regions.back().key == m_regions[at].key)
+        {
+            return std::unexpected(Abandon(false, "A region was baked twice."));
+        }
+
+        plan.regions.push_back(m_regions[at]);
+    }
+
+    SetExtent(plan);
+    WorldBakeResult result;
     ManifestData& manifest = result.manifest;
     manifest.baseExponent = settings.baseExponent;
     manifest.regionBricks = settings.regionBricks;
     manifest.narrowBand = settings.narrowBand;
     manifest.coarseClamp = settings.coarseClamp;
     manifest.settingsHash = HashBakeSettings(settings);
-    manifest.minimumRegion = plan->minimumRegion;
-    manifest.maximumRegion = plan->maximumRegion;
+    manifest.minimumRegion = plan.minimumRegion;
+    manifest.maximumRegion = plan.maximumRegion;
     std::vector<std::uint64_t> assetHashes;
 
-    for(std::size_t at = 0; at < regions.size(); ++at)
+    for(const std::size_t at : order)
     {
-        const RegionPlan& region = regions[at];
-        const JobResult& job = results[at];
-        statistics.reused += job.reused;
-        statistics.cacheRejected += job.rejected;
-        statistics.baked += !job.reused && job.kind == RegionBakeKind::Populated;
+        const RegionPlan& region = m_regions[at];
+        const Outcome& job = m_outcomes[at];
+        m_statistics.reused += job.reused;
+        m_statistics.cacheRejected += job.rejected;
+        m_statistics.baked += !job.reused && job.kind == RegionBakeKind::Populated;
 
         if(!job.note.empty())
         {
-            note(job.note);
+            Note(job.note);
         }
 
         switch(job.kind)
         {
         case RegionBakeKind::Populated:
-            ++statistics.populated;
-            statistics.stagedBytes += job.reused ? 0 : job.byteSize;
+            ++m_statistics.populated;
+            m_statistics.stagedBytes += job.reused ? 0 : job.byteSize;
             manifest.entries.push_back({region.key, RegionKind::Populated, region.inputHash, job.brickCount, job.byteSize, job.reference});
             assetHashes.push_back(job.contentHash);
             break;
         case RegionBakeKind::UniformInside:
-            ++statistics.uniformInside;
+            ++m_statistics.uniformInside;
             manifest.entries.push_back({region.key, RegionKind::UniformInside, region.inputHash, 0, 0, {}});
             assetHashes.push_back(0);
             break;
         case RegionBakeKind::UniformOutside:
-            ++statistics.uniformOutside;
+            ++m_statistics.uniformOutside;
             break;
         }
     }
 
-    manifest.participationHash = PlanParticipationHash(*plan);
+    manifest.participationHash = PlanParticipationHash(plan);
     result.contentHash = ManifestContentHash(manifest, assetHashes);
 
     std::vector<std::byte> manifestBytes;
@@ -715,24 +779,38 @@ std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const Geometry
     }
     catch(const std::exception& exception)
     {
-        return abandon(false, std::string("Encoding the manifest failed: ") + exception.what());
+        return std::unexpected(Abandon(false, std::string("Encoding the manifest failed: ") + exception.what()));
     }
 
-    auto manifestReference = store.Stage(manifestBytes);
+    auto manifestReference = m_store.Stage(manifestBytes);
     if(!manifestReference)
     {
-        return abandon(false, "Staging the manifest failed: " + manifestReference.error());
+        return std::unexpected(Abandon(false, "Staging the manifest failed: " + manifestReference.error()));
     }
-    staged.push_back(*manifestReference);
+    m_staged.push_back(*manifestReference);
 
-    if(cancelled())
+    if(IsCancelled())
     {
-        return abandon(true, "The voxel bake was cancelled; nothing was published.");
+        return std::unexpected(Abandon(true, "The voxel bake was cancelled; nothing was published."));
     }
 
     result.manifestReference = *manifestReference;
-    statistics.publishSeconds = SecondsSince(publishStart);
-    return PreparedWorldBake{std::move(result), std::move(staged)};
+    m_statistics.publishSeconds = SecondsSince(publishStart);
+    result.statistics = std::move(m_statistics);
+    return PreparedWorldBake{std::move(result), std::exchange(m_staged, {})};
+}
+
+std::expected<PreparedWorldBake, WorldBakeError> PrepareWorldBake(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration,
+    AssetStore& store, const WorldBakeOptions& options)
+{
+    WorldBakeBuilder builder(store, options);
+
+    if(auto added = builder.Add(snapshot, acceleration); !added)
+    {
+        return std::unexpected(added.error());
+    }
+
+    return builder.Finish();
 }
 
 std::expected<WorldBakeResult, WorldBakeError> PublishWorldBake(AssetStore& store, PreparedWorldBake prepared)

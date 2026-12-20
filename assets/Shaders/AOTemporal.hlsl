@@ -1,3 +1,5 @@
+#include "SceneDepth.hlsli"
+
 struct AOTemporalConstants
 {
     row_major float4x4 inverseViewProjection;
@@ -37,7 +39,7 @@ bool ReconstructWorldPosition(int2 pixel, float depth, uint2 dimensions,
 {
     position = 0.0f;
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return false;
     }
@@ -131,7 +133,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     if(any(fullResolution == 0u))
     {
         outputAO[aoPixel] = 1.0f;
-        outputDepth[aoPixel] = 1.0f;
+        outputDepth[aoPixel] = SCENE_DEPTH_FAR;
         outputHistoryLength[aoPixel] = 1.0f;
         return;
     }
@@ -142,7 +144,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 surfaceNormal = surfaceTexture.Load(int3(fullPixel, 0)).rgb;
     outputDepth[aoPixel] = depth;
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         outputAO[aoPixel] = 1.0f;
         outputHistoryLength[aoPixel] = 1.0f;

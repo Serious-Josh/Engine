@@ -55,6 +55,9 @@ enum class RtxdiHistoryDecision : std::uint8_t
 struct RtxdiHistoryPolicy
 {
     bool preserveThroughTransforms = true;
+    // Objects that arrive, leave or change their mesh keep history too, as moved ones do. For callers that know which objects
+    // changed (a streamed Level): the surfaces of the rest of the scene are unchanged. So does a TLAS that moved to a larger buffer.
+    bool preserveThroughGeometry = false;
     bool preserveThroughLightChanges = true;
 };
 

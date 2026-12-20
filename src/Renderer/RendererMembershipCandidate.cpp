@@ -81,13 +81,12 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         return std::nullopt;
     }
 
-    // The frame would wait on this slot fence in Begin moments later. Waiting here
-    // instead of deferring keeps GPU-bound frames from never observing it complete.
+    // Only a candidate that was dropped before its submission completed makes this wait: one candidate is outstanding at a time.
     bool slotCompleted = false;
 
     {
         const StreamingTelemetry::Scope slotWaitTiming(StreamingTelemetry::Metric::CandidateSlotWaitNs);
-        slotCompleted = m_commandContext.WaitForFrameFence(frameSlot);
+        slotCompleted = m_commandContext.WaitForFrameFence(CommandContext::CandidateSlot);
     }
 
     if (!slotCompleted)
@@ -114,7 +113,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
 
         candidate->m_rendererLifetime = m_sceneResourceLifetime;
 
-        if (!BeginTrackedRecording(frameSlot) ||
+        if (!BeginTrackedRecording(CommandContext::CandidateSlot) ||
             !m_rayTracingScene.RecordReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
                 m_commandContext.GetRayTracingCommandList(), m_commandRecordingGeneration, error) ||
             !EndTrackedRecording())
@@ -132,7 +131,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
             return std::nullopt;
         }
 
-        if (!ExecuteTrackedRecording(frameSlot))
+        if (!ExecuteTrackedRecording(CommandContext::CandidateSlot))
         {
             error = "Candidate submission failed or is uncertain; retaining resources for checked recovery.";
             return std::nullopt;

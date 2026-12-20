@@ -98,8 +98,18 @@ struct MaterialAssignmentToken
 
 namespace CookedScene { struct ArchiveScene; }
 class Renderer;
+struct LevelContents;
 struct AirMotorInstance;
 struct MistEmitterInstance;
+
+// A streaming component with its object's presented world transform.
+template<typename Component>
+struct StreamingInstance
+{
+    std::string objectID;
+    Component component;
+    Matrix4 world;
+};
 
 enum class PhysicsPresentationReadiness { Ready, Retry, Stale, Failed };
 
@@ -219,12 +229,23 @@ public:
         std::uint64_t m_validityEpoch = 0;
         bool m_valid = false;
         std::string m_error;
-        std::vector<Ecs::Entity> m_byIndex;
+        mutable std::vector<Ecs::Entity> m_byIndex;
     };
 
     FileSceneRuntime();
     std::optional<PhysicsPresentationAssociation> AssociatePhysicsPresentation(
         Renderer& renderer, const SceneDocument& registeredDocument, std::string& error) const;
+    // World streaming: the accepted association itself after a batch of authored objects joined the scene (`placed`, at their final
+    // document positions) or left it (`removed`), under a new serial: the rest of the scene is not captured again. False, with the
+    // association unchanged, when it does not describe the scene apart from these objects (the caller associates it whole).
+    // Debug compares the result with a whole association.
+    bool UpdatePhysicsPresentationMembership(Renderer& renderer, const SceneDocument& registeredDocument,
+        std::span<const SceneStructureDelta::PlacedObject> placed, std::span<const std::string> removed, std::string& error);
+    // The registry describes the scene as it is now.
+    bool IsRegistryCurrent() const noexcept
+    {
+        return m_ecsShadow && IsEcsRegistryCurrent();
+    }
     // Synchronous prepare/accept at the owning main-thread idle boundary.
     // Repeated apply replaces the complete snapshot. Failure preserves active state.
     bool ApplyPhysicsPresentation(Renderer& renderer, const PhysicsPresentationAssociation& association,
@@ -314,10 +335,15 @@ public:
     // object's accepted presentation pose; a Moving motor's velocity is its presented motion over `frameSeconds`, and zero for a
     // jump faster than AirMotorTeleportSpeed. Owner thread only.
     static constexpr float AirMotorTeleportSpeed = 60.0f;
-    void CaptureAirMotors(double frameSeconds, std::vector<AirMotorInstance>& motors) const;
+    // `activeLevelsOnly`: without those of levels that do not simulate (Play in a World).
+    void CaptureAirMotors(double frameSeconds, std::vector<AirMotorInstance>& motors, bool activeLevelsOnly = false) const;
     // AIR.4F F2 (AirMotorCapture.cpp): the enabled Mist Emitters of the committed scene for this frame, from each object's accepted
     // presentation pose, in document order. Owner thread only.
-    void CaptureMistEmitters(std::vector<MistEmitterInstance>& emitters) const;
+    void CaptureMistEmitters(std::vector<MistEmitterInstance>& emitters, bool activeLevelsOnly = false) const;
+    // World streaming: the enabled Streaming Sources and Crossings of the loaded levels. Owner thread only.
+    void CaptureStreamingSources(std::vector<StreamingInstance<StreamingSourceComponent>>& sources) const;
+    // The enabled ones. Their components are read in place: the pointers last until the scene changes.
+    void CaptureStreamingCrossings(std::vector<StreamingInstance<const StreamingCrossingComponent*>>& crossings) const;
     // AIR.3: appends one wireframe set per Air Motor (selected motors last), like CaptureEditorLightWireframes. AIR.4F F2: and per
     // Mist Emitter, its shape and origin.
     bool CaptureEditorAirMotorWireframes(const Renderer&, EditorColliderOverlay&,
@@ -420,6 +446,11 @@ public:
     // growing the scene and the renderer's membership when fewer are free (slots never grow during Play). False when the
     // scene cannot grow (no membership, a pending transaction); slot-holding spawns are then refused.
     bool ReserveRuntimeSlots(Renderer& renderer, std::size_t count, std::string& error);
+    // How many times the slots grew in place (ReserveRuntimeSlots and in-place insertion).
+    std::uint64_t GetSlotGrowthCount() const noexcept
+    {
+        return m_lastSlotGrowth;
+    }
     // The renderer's last submitted frame fence (a released runtime slot rests until it completes).
     static std::uint64_t LastSubmissionFence(const Renderer& renderer) noexcept;
     std::optional<RenderObjectID> TakeRuntimeSlot(Ecs::Entity entity, const Transform& transform);
@@ -497,13 +528,13 @@ public:
         Done,
         Failed
     };
-    bool BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement, std::span<const SceneObjectDocument> slice,
+    bool BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement, std::vector<SceneObjectDocument>&& slice,
         std::string& error);
     // `reveal`: the last batch also reveals the level (else it stays Resident for RevealLevel, ECS phase 9 9e-9).
     LevelCommitStep AdvanceLevelCommit(Renderer& renderer, FileSceneAssetCatalog& catalog, std::uint64_t budgetNs,
         std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal = true);
     // ECS phase 9 (9e-9): a Resident level revealed (Revealed -> Active, drawn unless eye-hidden); false when not Resident.
-    bool RevealLevel(std::size_t levelRow);
+    bool RevealLevel(std::size_t levelRow, bool activate = true);
     // Every object of the level with a mesh reference presents its mesh (the residency path landed them).
     bool AreLevelMeshesResident(std::size_t levelRow) const;
     // The level's references as its registry entities hold them now (the manifest audit's recount).
@@ -528,6 +559,15 @@ public:
     static constexpr std::size_t LevelCommitMinBatch = 16;
     static constexpr std::size_t LevelCommitMaxBatch = 4096;
     std::size_t m_levelCommitBatchForTesting = 0;
+    // The time per object of the last level's first batch, which sizes the next level's (0 before any). A first batch costs more
+    // per object than the ones after it.
+    double m_firstCommitNsPerObject = 0.0;
+    double m_firstUnloadNsPerObject = 0.0;
+    // A level's batch size for the budget: the first from the last level's first batch.
+    static std::size_t LevelBatchSize(std::uint64_t budgetNs, double nsPerObject)
+    {
+        return std::clamp(static_cast<std::size_t>(static_cast<double>(budgetNs) / nsPerObject), LevelCommitMinBatch, LevelCommitMaxBatch);
+    }
     // ECS phase 9 (9d-3): the level's root and entities deleted in place (tombstones, masked instances), its shadow level removed
     // (GUID table and caches; index and id kept), its row Unloading -> Unloaded. Dirty edits are the caller's to refuse (the dirty
     // pin: FileBackedDemoScene::UnloadCompositeLevel). Refused during Play.
@@ -544,14 +584,18 @@ public:
     // ECS phase 9 (9f): level commits and unloads while a Game Play session presents physics (the runtime streaming path only:
     // every other structural edit stays refused during Play). The last commit batch's objects (positions and documents) and the
     // last unload batch's ids, for the session to follow.
-    void SetPlayLevelStreaming(bool enabled) noexcept
+    // `slotReserve`: the render slots a level joining during Play leaves free for what scripts spawn.
+    void SetPlayLevelStreaming(bool enabled, std::size_t slotReserve = 0) noexcept
     {
         m_playLevelStreaming = enabled;
+        m_playSlotReserve = enabled ? slotReserve : 0;
     }
     bool IsPlayLevelStreaming() const noexcept
     {
         return m_playLevelStreaming;
     }
+    // Play: the last batch also cost its session (bodies, scripts) this much; the next batch is sized for both.
+    void CountLevelCommitSession(std::uint64_t budgetNs, std::uint64_t sessionNs);
     const std::vector<SceneStructureDelta::PlacedObject>& GetLastLevelCommitBatch() const noexcept
     {
         return m_lastLevelCommitBatch;
@@ -590,6 +634,9 @@ public:
     void RemoveLightsFromCache(std::span<const RenderObjectID> slots) noexcept;
     // Its validated-index part: a parent-closed deletion keeps the scene valid, so only the index's pointers are rebuilt.
     void RebuildValidatedIndexAfterDeletion(bool wasValid) noexcept;
+    // The same for a batch: only its slots change.
+    void PatchValidatedIndex(bool wasValid, std::span<const RenderObjectID> removed, std::span<const RenderObjectID> added,
+        std::span<const Ecs::Entity> addedEntities) noexcept;
 
     // ECS phase 5 registry reads for transform consumers (null when the registry does not hold the object): its live authored
     // local (LocalTransform: Editor edits reach it at once, the document when captured) and its Character Controller.
@@ -639,6 +686,9 @@ public:
     bool SetObjectMistEmitter(const SceneObjectMetadata& selection,
         const std::optional<MistEmitterComponent>& expected,
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
+    // `expected` and `replacement` hold the same component, a Streaming Source or a Streaming Crossing.
+    bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+        const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection,
         const std::optional<ThreadSetComponent>& expected,
         const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
@@ -1059,6 +1109,10 @@ private:
     MetadataValidationPass::Fingerprint CaptureMetadataFingerprint() const;
     // The active pass on the owner thread (S0.3); never owned here.
     mutable const MetadataValidationPass* m_metadataPass = nullptr;
+    // The last pass's entity list, kept for the next one (a new allocation of this size costs more than the copy).
+    mutable std::vector<Ecs::Entity> m_metadataPassEntities;
+    // Where DeleteObjectsInPlace last found an object, in document order.
+    std::size_t m_lastRemovedPosition = 0;
 
     // Revised S0.3 (Editor selection performance): entity inspection uses validated, generation-consistent scene state. One full
     // validation result is kept between reads and rebuilt only when it may no longer hold:
@@ -1115,7 +1169,8 @@ private:
     // ECS phase 7 (7a-2): the physics session's inputs from the registry: one object per entity with a Physics, Trigger Collider
     // or Character Controller component, levels in membership order then document order, each with its id, name, live authored
     // transform and those components. False (inputs empty) when the registry is not current.
-    bool CapturePhysicsInputs(SceneDocument& inputs, std::string& error) const;
+    // With `only`, just these objects.
+    bool CapturePhysicsInputs(SceneDocument& inputs, std::string& error, const std::set<std::string_view>* only = nullptr) const;
     // Debug compare: the registry's inputs equal the captured document's physics objects in document order.
     static bool SamePhysicsInputs(const SceneDocument& captured, const SceneDocument& inputs, std::string& detail);
     // ECS phase 7 (7g): per-entity readers for the Editor and Engine, in levels then document order: from the registry when it is
@@ -1216,6 +1271,15 @@ private:
 
     bool SetLevelActive(std::size_t levelIndex, bool active) noexcept;
 
+    // An object with a Light was spawned or destroyed during Play.
+    void AcceptRuntimeLightChange() noexcept
+    {
+        ++m_runtimeLightRevision;
+    }
+
+    // A visible level's state follows its activity (Play in a World, where the two are separate).
+    void SetLevelActivityState(std::size_t levelIndex, bool active);
+
     // ECS phase 8 (8d, 19.7): the live entity `ref` (held by an entity of `ownerLevel`) names, or NullEntity when it is unavailable
     // (its level is not in the session or not resident, no entity has that GUID, or the registry is not current). Never loads.
     Ecs::Entity ResolveEntityRef(const Ecs::EntityRef& ref, std::size_t ownerLevel) const;
@@ -1226,8 +1290,33 @@ private:
     void RecordEntityAvailability();
     std::vector<Ecs::AvailabilityEvent> DrainEntityAvailability();
     bool SetLevelDisplay(std::size_t levelIndex, bool revealed, bool eyeVisible);
+    // A loaded level's placement as edited.
+    std::optional<ScenePlacement> GetLevelPlacement(std::size_t levelIndex) const;
+    // A level of a newly opened World whose entities were left out of its document.
+    void MarkLevelUnloaded(std::size_t levelIndex);
+    // The box around a loaded level's content in the level's own space: its meshes, and the origins of its other entities. None
+    // while a mesh of it is still loading, or when it is empty.
+    std::optional<LevelBounds> ComputeLevelBounds(std::size_t levelIndex) const;
+    // The boxes around the meshes of a loaded level's entities, by entity GUID, in the level's own space (0: the World's objects).
+    std::map<std::string, LevelBounds, std::less<>> ComputeEntityBounds(std::size_t levelIndex) const;
+    // What each document of the World holds, the World first. Walks every loaded object.
+    std::vector<LevelContents> CaptureLevelContents() const;
+    // Authored objects a running game destroyed: not drawn, their Lights and other components off, not found by references, until
+    // they are restored (the game stops) or their level unloads.
+    void RemoveObjects(std::span<const Ecs::Entity> entities);
+    void RestoreRemovedObjects();
+    void ForgetRemovedObjects(std::span<const Ecs::Entity> entities) noexcept;
+    bool IsObjectRemoved(Ecs::Entity entity) const noexcept
+    {
+        return !m_removedEntities.empty() && m_removedEntities.contains(EntityKey(entity));
+    }
+
     // Applies the table's render mask to every live slot (nothing when every level is drawn and no slot is hidden).
     void ApplyLevelRenderMask();
+    // The same for one level's slots.
+    void ApplyLevelRenderMask(std::size_t levelIndex);
+    // Whether any object of the level moved since the registry last took its transform (a gizmo drag in progress).
+    bool LevelHasLiveTransformEdits(std::size_t levelIndex) const;
     // ECS phase 6 (6f): a live slot's DocumentOrder key (0 when the registry has none).
     std::uint64_t GetSlotOrderKey(RenderObjectID slot) const;
 
@@ -1244,6 +1333,8 @@ private:
         Matrix4 current;
         Matrix4 previous;
     };
+    template<typename Component>
+    void DropInactiveLevels(std::vector<ComponentSource<Component>>& sources) const;
     template<typename Component>
     bool CollectComponentSources(std::vector<ComponentSource<Component>>& sources) const;
     template<typename Component>
@@ -1268,6 +1359,8 @@ private:
         std::size_t batch = 0;
     };
     std::optional<LevelCommitJob> m_levelCommit;
+    std::uint64_t m_lastLevelCommitNs = 0;
+    bool m_lastLevelCommitWasFirst = false;
     // ECS phase 9 (9e-8): the level being unloaded in batches.
     struct LevelUnloadJob
     {
@@ -1280,6 +1373,7 @@ private:
     };
     std::optional<LevelUnloadJob> m_levelUnload;
     bool m_playLevelStreaming = false;
+    std::size_t m_playSlotReserve = 0;
     std::vector<SceneStructureDelta::PlacedObject> m_lastLevelCommitBatch;
     std::vector<std::string> m_lastLevelUnloadBatch;
     // ECS phase 9 (9c-3): the entity presenting in each runtime slot (TakeRuntimeSlot / ReleaseRuntimeSlot); Null elsewhere.
@@ -1348,6 +1442,16 @@ private:
         std::vector<std::int32_t> snapshotIndex;
         std::vector<LightType> types;
         std::vector<std::int32_t> entryBySlot;
+
+        struct RuntimeLight
+        {
+            Ecs::Entity entity;
+            Matrix4 world;
+            std::int32_t snapshotIndex = Disabled;
+            LightType type = LightType::Point;
+        };
+        std::vector<RuntimeLight> runtimeLights;
+        std::uint64_t runtimeLightRevision = 0;
     };
 
     mutable std::optional<LightingCache> m_lightingCache;
@@ -1519,9 +1623,19 @@ private:
     // ECS phase 9 (9b-1): advances when a level's drawn state (revealed and eye-visible) changes (SetLevelDisplay); the lighting
     // cache compares it.
     std::uint64_t m_levelRevealRevision = 0;
+    static constexpr std::uint64_t EntityKey(Ecs::Entity entity) noexcept
+    {
+        return (static_cast<std::uint64_t>(entity.generation) << 32) | entity.index;
+    }
+    std::unordered_set<std::uint64_t> m_removedEntities;
     // True unless the object's level is not drawn: a level that is hidden (not revealed) or out of the eye's view (Josh, 9c:
-    // an eye-hidden Local Level's Lights are hidden too and light nothing) leaves its Lights out of the light extract.
-    bool IsLightLevelDrawn(const std::string& objectID) const;
+    // an eye-hidden Local Level's Lights are hidden too and light nothing) leaves its Lights out of the light extract, and its
+    // objects out of the Editor's wireframes.
+    bool IsLevelDrawn(const std::string& objectID) const;
+    bool IsLevelDrawn(Ecs::Entity entity) const;
+    // The Lights of objects spawned during Play: their entities, in creation order. The revision counts joins and departures.
+    std::vector<Ecs::Entity> CollectRuntimeLights() const;
+    std::uint64_t m_runtimeLightRevision = 0;
     int m_ecsShadowDepth = 0;
     // EditDocument handed out the document; the next mirror point resyncs without reporting the change.
     bool m_ecsShadowExternalEdit = false;

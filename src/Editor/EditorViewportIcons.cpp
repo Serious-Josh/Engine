@@ -419,6 +419,11 @@ std::optional<size_t> Editor::PickViewportIcon(const IDemoScene& scene, ImVec2 m
 void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool viewportWasFocused)
 {
     // Game Play hides selection, gizmos and icons; picking cannot select through the game view.
+    if(IsGamePlaying() && m_viewportImage.size.x > 0 && m_viewportImage.size.y > 0)
+    {
+        DrawLoadingScreen(*ImGui::GetForegroundDrawList(), m_viewportImage.position, m_viewportImage.size);
+    }
+
     if(m_viewportImage.size.x <= 0 || m_viewportImage.size.y <= 0 || IsGamePlaying())
     {
         m_viewportGizmoInteractive = false;
@@ -459,7 +464,11 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     layers.SetCurrentChannel(draw, 1);
     ImGui::End();
 
-    DrawTransformGizmo(scene, m_viewportImage.size.x, m_viewportImage.size.y);
+    if(!DrawLevelBoundsGizmo(scene))
+    {
+        DrawTransformGizmo(scene, m_viewportImage.size.x, m_viewportImage.size.y);
+    }
+
     // Gizmo manipulation may update an anchor, so rebuild after it, on every frame.
     EditorPhaseTiming::Scope iconListPhase(PhaseTiming(), EditorPhaseTiming::Phase::TailViewportIconList);
     BuildViewportIcons(scene, icons);
@@ -489,6 +498,8 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawThreadsOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawWeatherOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawLevelStreamingOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawCollisionOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
     }
 
     // Listener facing lines under the icons; the active listener is green, others grey.

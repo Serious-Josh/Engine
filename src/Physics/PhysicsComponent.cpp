@@ -33,7 +33,8 @@ bool PhysicsComponent::operator==(const PhysicsComponent& other) const
            colliderLocalPositionOffset.y == other.colliderLocalPositionOffset.y &&
            colliderLocalPositionOffset.z == other.colliderLocalPositionOffset.z &&
            density == other.density && friction == other.friction && restitution == other.restitution &&
-           generateContactEvents == other.generateContactEvents && airParticipation == other.airParticipation;
+           generateContactEvents == other.generateContactEvents && airParticipation == other.airParticipation &&
+           collisionLevel == other.collisionLevel;
 }
 
 const char* MovingSolidParticipationName(MovingSolidParticipation participation) noexcept
@@ -85,11 +86,22 @@ bool ValidatePhysicsComponent(const PhysicsComponent& component, std::string* er
 
     const bool knownColliderType = component.colliderType == ColliderType::Box ||
         component.colliderType == ColliderType::Sphere ||
-        component.colliderType == ColliderType::Capsule;
+        component.colliderType == ColliderType::Capsule || UsesCollisionGeometry(component.colliderType);
 
     if(!knownColliderType)
     {
         return Fail(errorMessage, "Unsupported physics collider type.");
+    }
+
+    if(component.colliderType == ColliderType::Mesh && component.bodyType != BodyType::Static)
+    {
+        return Fail(errorMessage, "A Mesh collider needs a Static body; use Convex Hull for a body that moves.");
+    }
+
+    if(component.collisionLevel < PhysicsComponent::AutomaticCollisionLevel ||
+        component.collisionLevel > PhysicsComponent::MaximumCollisionLevel)
+    {
+        return Fail(errorMessage, "Physics collision level must be Automatic (-1) or a level of detail from 0 to 7.");
     }
 
     // Every stored float must round-trip through JSON and the strict binary decoder.

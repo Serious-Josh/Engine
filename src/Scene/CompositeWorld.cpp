@@ -81,11 +81,52 @@ namespace
     // Main Cameras: the first keeps the designation.
     void ApplyFrameWidePolicies(CompositeWorld& composite)
     {
+        std::unordered_map<std::string_view, const CompositeWorldSource::Summary*> released;
+
+        for(std::size_t index = 0; index < composite.levels.size(); ++index)
+        {
+            if(composite.localSources[index].released)
+            {
+                released.emplace(composite.levels[index].id, &*composite.localSources[index].released);
+            }
+        }
+
         for(std::size_t index = 0; index < composite.document.objects.size(); ++index)
         {
             auto& object = composite.document.objects[index];
             const auto& entity = composite.entities[index];
             const CompositeWorld::LightReference reference{entity.levelID, entity.originalID};
+            const auto summary = entity.kind == CompositeWorld::EntityKind::LevelRoot ? released.find(entity.levelID) : released.end();
+
+            if(summary != released.end())
+            {
+                for(const std::string& light : summary->second->directionalLights)
+                {
+                    if(!composite.sun)
+                    {
+                        composite.sun = CompositeWorld::LightReference{entity.levelID, light};
+                    }
+                    else
+                    {
+                        composite.suppressedDirectionalLights.push_back({entity.levelID, light});
+                    }
+                }
+
+                for(const std::string& camera : summary->second->mainCameras)
+                {
+                    if(!composite.mainCamera)
+                    {
+                        composite.mainCamera = CompositeWorld::LightReference{entity.levelID, camera};
+                    }
+                    else
+                    {
+                        composite.suppressedMainCameras.push_back({entity.levelID, camera});
+                    }
+                }
+
+                continue;
+            }
+
             const bool enabledDirectional = object.light && object.light->enabled && object.light->type == LightType::Directional;
 
             if(enabledDirectional && !composite.sun)
@@ -100,13 +141,7 @@ namespace
 
             if(object.camera && object.camera->main)
             {
-                const bool firstMain = std::none_of(composite.document.objects.begin(), composite.document.objects.begin() + index,
-                    [](const SceneObjectDocument& earlier)
-                    {
-                        return earlier.camera && earlier.camera->main;
-                    });
-
-                if(!firstMain)
+                if(composite.mainCamera)
                 {
                     object.camera->main = false;
                     composite.suppressedMainCameras.push_back(reference);
@@ -130,14 +165,167 @@ std::string CompositeWorld::RuntimeID(std::string_view levelID, std::string_view
     return id;
 }
 
-const CompositeWorld::Entity* CompositeWorld::Find(std::string_view runtimeID) const
+std::optional<CompositeWorld::Entity> CompositeWorld::Find(std::string_view runtimeID) const
 {
-    const auto found = runtimeIndex.find(std::string(runtimeID));
-    return found == runtimeIndex.end() ? nullptr : &entities[found->second];
+    const std::size_t separator = runtimeID.find('/');
+    const std::string levelID(runtimeID.substr(0, separator));
+
+    if(separator == std::string_view::npos)
+    {
+        return runtimeIndex.contains(levelID) ? std::optional(Entity{EntityKind::LevelRoot, levelID, {}}) : std::nullopt;
+    }
+
+    const std::string originalID(runtimeID.substr(separator + 1));
+
+    if(levelID == worldID)
+    {
+        return Entity{EntityKind::World, levelID, originalID};
+    }
+
+    return runtimeIndex.contains(levelID) ? std::optional(Entity{EntityKind::Local, levelID, originalID}) : std::nullopt;
+}
+
+CompositeWorldSource::Summary CompositeWorldSource::Summarize() const
+{
+    if(released)
+    {
+        return *released;
+    }
+
+    Summary summary;
+    summary.entityCount = document.objects.size();
+
+    for(const SceneObjectDocument& object : document.objects)
+    {
+        summary.lightCount += object.light ? 1 : 0;
+
+        if(object.light && object.light->enabled && object.light->type == LightType::Directional)
+        {
+            summary.directionalLights.push_back(object.id);
+        }
+
+        if(object.camera && object.camera->main)
+        {
+            summary.mainCameras.push_back(object.id);
+        }
+
+        if(object.streamingCrossing && object.streamingCrossing->enabled)
+        {
+            for(const auto* list : {&object.streamingCrossing->load, &object.streamingCrossing->unload})
+            {
+                summary.crossingLevels.insert(summary.crossingLevels.end(), list->begin(), list->end());
+            }
+        }
+    }
+
+    return summary;
+}
+
+std::vector<bool> LevelsStreamingByDistance(const CompositeWorld& composite, std::unordered_set<std::string> named)
+{
+    for(std::size_t index = 0; index < composite.localSources.size(); ++index)
+    {
+        if(!composite.loaded[index])
+        {
+            const CompositeWorldSource::Summary summary = composite.localSources[index].Summarize();
+            named.insert(summary.crossingLevels.begin(), summary.crossingLevels.end());
+        }
+    }
+
+    std::vector<bool> result;
+
+    for(const CompositeWorld::Level& level : composite.levels)
+    {
+        result.push_back(composite.streaming.byDistance && !named.contains(level.id));
+    }
+
+    return result;
+}
+
+void CompositeWorldSource::Release()
+{
+    released = Summarize();
+    std::vector<SceneObjectDocument>().swap(document.objects);
+    std::string().swap(bytes);
+}
+
+void CompositeWorld::SetLevelSource(std::size_t levelIndex, CompositeWorldSource source)
+{
+    const std::string& levelID = levels.at(levelIndex).id;
+    const CompositeWorldSource::Summary summary = source.Summarize();
+    const auto list = [&](const std::vector<std::string>& ids, const std::optional<LightReference>& kept,
+        std::vector<LightReference>& suppressed)
+    {
+        std::erase_if(suppressed, [&](const LightReference& reference) { return reference.levelID == levelID; });
+
+        for(const std::string& id : ids)
+        {
+            if(!kept || kept->levelID != levelID || kept->originalID != id)
+            {
+                suppressed.push_back({levelID, id});
+            }
+        }
+    };
+    list(summary.directionalLights, sun, suppressedDirectionalLights);
+    list(summary.mainCameras, mainCamera, suppressedMainCameras);
+    levels[levelIndex].entityCount = summary.entityCount;
+    levels[levelIndex].lightCount = summary.lightCount;
+    localSources[levelIndex] = std::move(source);
+}
+
+SceneDocument CompositeWorld::LoadedDocument() const
+{
+    if(std::ranges::find(loaded, false) == loaded.end())
+    {
+        return document;
+    }
+
+    std::unordered_set<std::string_view> absent;
+
+    for(std::size_t index = 0; index < levels.size(); ++index)
+    {
+        if(!loaded[index])
+        {
+            absent.insert(levels[index].id);
+        }
+    }
+
+    SceneDocument result = document;
+    result.objects.clear();
+
+    for(std::size_t index = 0; index < document.objects.size(); ++index)
+    {
+        if(!absent.contains(entities[index].levelID))
+        {
+            result.objects.push_back(document.objects[index]);
+        }
+    }
+
+    return result;
+}
+
+bool FitsResidentCapacity(const CompositeWorld& composite, std::string& error)
+{
+    std::size_t total = composite.worldSource.document.objects.size();
+
+    for(std::size_t index = 0; index < composite.levels.size(); ++index)
+    {
+        total += composite.loaded[index] ? composite.levels[index].entityCount + 1 : 0;
+    }
+
+    const std::size_t capacity = SceneHierarchy::Policy{}.maxObjects;
+
+    if(total > capacity)
+    {
+        return Fail(error, "World '" + composite.worldName + "' would hold " + std::to_string(total) + " resident objects; one runtime "
+            "holds at most " + std::to_string(capacity) + ". Load fewer of its Local Levels.");
+    }
+
+    return true;
 }
 
 bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<CompositeWorldSource>& locals, CompositeWorld& composite,
-    std::string& error)
+    std::string& error, bool everyLevelResident)
 {
     // 1. The World and each member, validated on their own and against each other.
     std::string documentError;
@@ -191,7 +379,8 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
                 (local.document.owningWorld.empty() ? std::string("no World") : "World " + local.document.owningWorld) + " as its owner.");
         }
 
-        if(!ValidateSceneDocument(local.document, &documentError))
+        // A released source was validated when it was read.
+        if(!local.released && !ValidateSceneDocument(local.document, &documentError))
         {
             return Fail(error, "Local Level " + Describe(local) + " is invalid: " + documentError);
         }
@@ -208,7 +397,7 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
 
     for(const auto& member : world.document.members)
     {
-        totalLights += CountLights(byID.at(member.level)->document);
+        totalLights += byID.at(member.level)->Summarize().lightCount;
     }
 
     // 2b. Object capacity (8c, 19.4): each level's document is held to the per-level document cap by its own validation above; the
@@ -221,13 +410,18 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
     for(const auto& member : world.document.members)
     {
         const auto& local = *byID.at(member.level);
-        totalObjects += local.document.objects.size();
-        perLevelObjects += "; " + Describe(local) + ": " + std::to_string(local.document.objects.size());
+        const std::size_t entityCount = local.released ? local.released->entityCount : local.document.objects.size();
+        totalObjects += entityCount;
+
+        if(everyLevelResident)
+        {
+            perLevelObjects += "; " + Describe(local) + ": " + std::to_string(entityCount);
+        }
     }
 
     const std::size_t objectCapacity = SceneHierarchy::Policy{}.maxObjects;
 
-    if(totalObjects > objectCapacity)
+    if(everyLevelResident && totalObjects > objectCapacity)
     {
         return Fail(error, "World " + Describe(world) + " would hold " + std::to_string(totalObjects) + " resident objects (its " +
             "entities, its Local Levels' entities and one node per Local Level); one runtime holds at most " +
@@ -243,11 +437,13 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
     candidate.worldSource = world;
     candidate.worldEnvironment = ResolveSceneEnvironment(world.document, nullptr);
     candidate.lightCount = totalLights;
+    candidate.streaming = world.document.levelStreaming;
 
     SceneDocument& document = candidate.document;
     document = world.document;
     document.kind = SceneKind::Local;
     document.members.clear();
+    document.levelStreaming = {};
     document.owningWorld.clear();
     document.environmentOverrides = SceneEnvironmentOverrides{};
     document.objects.clear();
@@ -279,13 +475,16 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
         level.name = local.document.name;
         level.relativePath = local.relativePath;
         level.placement = member.placement;
+        level.streaming = member.streaming;
         level.environment = ResolveSceneEnvironment(local.document, &world.document);
+        level.exposure = local.document.camera.exposure;
         level.differencesFromWorld = DescribeEnvironmentDifferences(candidate.worldEnvironment, level.environment);
-        level.entityCount = local.document.objects.size();
-        level.lightCount = CountLights(local.document);
+        const CompositeWorldSource::Summary summary = local.Summarize();
+        level.entityCount = summary.entityCount;
+        level.lightCount = summary.lightCount;
         candidate.levels.push_back(std::move(level));
         candidate.localSources.push_back(local);
-        candidate.loaded.push_back(true);
+        candidate.loaded.push_back(!local.released);
     }
 
     ApplyFrameWidePolicies(candidate);
@@ -297,7 +496,7 @@ bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<Co
 
     // 4. The composite must satisfy every rule of an ordinary scene (ids, hierarchy transform rules, components).
     // 8c: the composite is a resident set, held to the resident cap (each level's document was held to the document cap above).
-    if(!ValidateSceneDocument(document, &documentError, MaximumResidentEntities))
+    if(!ValidateSceneDocument(document, &documentError, (std::max)(totalObjects, std::size_t{MaximumResidentEntities})))
     {
         return Fail(error, "World " + Describe(world) + " cannot be composed: " + documentError);
     }
@@ -377,6 +576,18 @@ bool ProjectCompositeDocuments(const CompositeWorld& composite, const SceneDocum
     candidate.world.name = composite.worldSource.document.name;
     candidate.world.schemaVersion = composite.worldSource.document.schemaVersion;
     candidate.world.members = composite.worldSource.document.members;
+    candidate.world.levelStreaming = composite.streaming;
+
+    for(std::size_t index = 0; index < composite.levels.size() && index < candidate.world.members.size(); ++index)
+    {
+        candidate.world.members[index].streaming = composite.levels[index].streaming;
+
+        if(!composite.loaded[index])
+        {
+            candidate.world.members[index].placement = composite.levels[index].placement;
+        }
+    }
+
     candidate.world.owningWorld.clear();
     candidate.world.environmentOverrides = composite.worldSource.document.environmentOverrides;
     candidate.world.objects.clear();
@@ -508,7 +719,22 @@ std::vector<bool> DirtyCompositeDocuments(const CompositeWorld& composite, const
 {
     std::vector<bool> dirty;
     dirty.reserve(1 + projection.locals.size());
-    dirty.push_back(!SceneDocumentsEqual(projection.world, composite.worldSource.document));
+
+    // Automatic bounds follow the levels' content and are written with the next save; on their own they are not an edit.
+    SceneDocument world = projection.world;
+
+    for(std::size_t index = 0; index < world.members.size() && index < composite.worldSource.document.members.size(); ++index)
+    {
+        LevelStreamingSettings& streaming = world.members[index].streaming;
+        const LevelStreamingSettings& saved = composite.worldSource.document.members[index].streaming;
+
+        if(!streaming.authoredBounds && !saved.authoredBounds)
+        {
+            streaming.bounds = saved.bounds;
+        }
+    }
+
+    dirty.push_back(!SceneDocumentsEqual(world, composite.worldSource.document));
 
     for(std::size_t index = 0; index < projection.locals.size(); ++index)
     {
@@ -570,6 +796,12 @@ bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument&
     }
 
     std::unordered_set<std::string> present;
+    std::unordered_set<std::string_view> nodes;
+
+    for(const CompositeWorld::Level& level : composite.levels)
+    {
+        nodes.insert(level.id);
+    }
 
     for(const auto& object : candidate.objects)
     {
@@ -580,7 +812,7 @@ bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument&
         const bool localEntity = object.id.find('/') != std::string::npos && !object.id.starts_with(composite.worldID + "/");
 
         // The level-node marker (physics root rule) is exactly "my parent is a Local Level node"; a reparented entity loses it.
-        const bool parentIsNode = std::ranges::any_of(composite.levels, [&](const CompositeWorld::Level& level) { return level.id == object.parentID; });
+        const bool parentIsNode = nodes.contains(object.parentID);
 
         if(object.parentIsLevelNode != parentIsNode)
         {
@@ -595,9 +827,11 @@ bool ValidateCompositeEdit(const CompositeWorld& composite, const SceneDocument&
         }
     }
 
-    for(const auto& level : composite.levels)
+    for(std::size_t index = 0; index < composite.levels.size(); ++index)
     {
-        if(!present.contains(level.id))
+        const CompositeWorld::Level& level = composite.levels[index];
+
+        if(composite.loaded[index] && !present.contains(level.id))
         {
             error = "Local Level node '" + level.name + "' cannot be deleted; remove the Local Level from the World instead.";
             return false;
@@ -652,6 +886,8 @@ bool ComposeLevelSlice(const CompositeWorld& composite, std::size_t levelIndex, 
     // The whole World as an all-at-once build composes it from the current sources (so the level's policy fields are those of
     // the whole World), then the level's range: its root and the entities after it until the next level's root.
     std::vector<CompositeWorldSource> locals = composite.localSources;
+    CompositeWorldSource world = composite.worldSource;
+    world.document.members[levelIndex].placement = composite.levels[levelIndex].placement;
 
     if(source)
     {
@@ -660,7 +896,7 @@ bool ComposeLevelSlice(const CompositeWorld& composite, std::size_t levelIndex, 
 
     CompositeWorld built;
 
-    if(!BuildCompositeWorld(composite.worldSource, locals, built, error))
+    if(!BuildCompositeWorld(world, locals, built, error, false))
     {
         return false;
     }

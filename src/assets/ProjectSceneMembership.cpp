@@ -1,5 +1,6 @@
 #include "assets/ProjectSceneMembership.h"
 
+#include "Core/JobPool.h"
 #include "Project/ProjectPaths.h"
 #include "Scene/SceneEnvironmentResolution.h"
 #include "Scene/SceneDocumentCache.h"
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -179,17 +181,12 @@ namespace
     }
 
     // One prepared change of an operation.
-    struct Change
-    {
-        fs::path relativePath;
-        SceneDocument document;
-        std::optional<std::string> expectedOriginal;
-        bool create = false;
-    };
+    using Change = DocumentChange;
 
     // Checks the post-operation documents against each other, then commits every change and the registry together.
-    void Commit(const ProjectPaths& paths, ProjectAssetRegistry& registry, std::vector<Change>& changes,
-        ProjectAssetRegistry candidate, Result& result)
+    // `written`: each change's file bytes.
+    void Commit(const ProjectPaths& paths, ProjectAssetRegistry& registry, const std::vector<Change>& changes,
+        ProjectAssetRegistry candidate, Result& result, std::vector<std::string>* written = nullptr)
     {
         // Both directions over the changed documents (unchanged ones were checked when read).
         std::map<std::string, const SceneDocument*> byID;
@@ -261,6 +258,11 @@ namespace
         {
             SceneDocumentCache::Seed(paths.GetRoot() / replacements[index].relativePath, replacements[index].bytes,
                 std::move(readBacks[index]), readBackSchemas[index]);
+
+            if(written)
+            {
+                written->push_back(std::move(replacements[index].bytes));
+            }
         }
     }
 
@@ -530,6 +532,39 @@ bool SaveSceneDocuments(const ProjectPaths& paths, ProjectAssetRegistry& registr
     });
 }
 
+bool ReadDocument(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const AssetID& id, DocumentChange& document,
+    std::string& error)
+{
+    return Run(error, [&]
+    {
+        Loaded loaded = Load(paths, registry, id);
+        document = {std::move(loaded.relativePath), std::move(loaded.document), std::move(loaded.bytes), false};
+    });
+}
+
+bool CommitDocuments(const ProjectPaths& paths, ProjectAssetRegistry& registry, const std::vector<DocumentChange>& changes,
+    std::vector<std::string>& written, Result& result, std::string& error)
+{
+    result = {};
+    written.clear();
+    return Run(error, [&]
+    {
+        Require(!changes.empty(), "There is nothing to save.");
+        ProjectAssetRegistry candidate = registry;
+
+        for(const DocumentChange& change : changes)
+        {
+            if(change.create)
+            {
+                RequireNewScenePath(paths, candidate, change.relativePath);
+                Register(candidate, change.document, change.relativePath);
+            }
+        }
+
+        Commit(paths, registry, changes, std::move(candidate), result, &written);
+    });
+}
+
 bool CreateAndAssignLocal(const ProjectPaths& paths, ProjectAssetRegistry& registry, const AssetID& worldID, const NewScene& newLocal,
     const ScenePlacement& placement, Result& result, std::string& error)
 {
@@ -574,6 +609,7 @@ bool UnassignLocal(const ProjectPaths& paths, ProjectAssetRegistry& registry, co
         {
             return member.level == local.document.id;
         });
+        std::erase(world.document.levelStreaming.startLevels, local.document.id);
         local.document.owningWorld.clear();
         StoreEnvironment(local.document, effective);
         local.document.environmentOverrides = SceneEnvironmentOverrides{};
@@ -641,7 +677,7 @@ bool SaveLocalAsNew(const ProjectPaths& paths, ProjectAssetRegistry& registry, c
 }
 
 bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
-    std::vector<std::string>& problems)
+    std::vector<std::string>& problems, const std::atomic<bool>* cancel)
 {
     struct CachedHeader
     {
@@ -653,9 +689,35 @@ bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& reg
     static std::map<std::filesystem::path, CachedHeader> cache;
     const std::lock_guard lock(cacheMutex);
     scenes.clear();
+    const auto records = registry.GetAssets(AssetType::Scene);
+    std::vector<std::optional<SceneInfo>> infos(records.size());
+    std::vector<std::string> failures(records.size());
+    // The files this call had to read, cached once every worker is done.
+    std::vector<std::optional<CachedHeader>> read(records.size());
+    std::optional<AssetReconciliationTransaction::Reader> reader;
 
-    for(const auto& record : registry.GetAssets(AssetType::Scene))
+    try
     {
+        reader.emplace(paths);
+    }
+    catch(const std::exception& exception)
+    {
+        problems.push_back(exception.what());
+        return false;
+    }
+
+    JobPool::Pool::Shared().ParallelFor(records.size(), 16, [&](std::size_t begin, std::size_t end)
+    {
+    for(std::size_t index = begin; index < end; ++index)
+    {
+        const auto& record = records[index];
+
+        if(cancel && cancel->load())
+        {
+            failures[index] = "The scene read was cancelled.";
+            continue;
+        }
+
         try
         {
             const auto path = paths.GetRoot() / record.relativePath;
@@ -667,14 +729,13 @@ bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& reg
             if(!stampError && cached != cache.end() && cached->second.size == size && cached->second.writeTime == writeTime &&
                 cached->second.info.id == record.id && cached->second.info.relativePath == record.relativePath)
             {
-                scenes.push_back(cached->second.info);
+                infos[index] = cached->second.info;
                 continue;
             }
 
             std::string bytes;
             std::string error;
-            Require(AssetReconciliationTransaction::ReadExisting(paths, record.relativePath, bytes, error),
-                "Cannot read " + UTF8(record.relativePath) + ": " + error);
+            Require(reader->Read(record.relativePath, bytes, error), "Cannot read " + UTF8(record.relativePath) + ": " + error);
             SceneDocument header;
             Require(ParseSceneHeader(bytes, header, &error), UTF8(record.relativePath) + " is not a valid scene: " + error);
             Require(header.id == record.id.ToString(), UTF8(record.relativePath) + " no longer has the identity " +
@@ -702,14 +763,32 @@ bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& reg
 
             if(!stampError)
             {
-                cache.insert_or_assign(path, CachedHeader{size, writeTime, info});
+                read[index] = CachedHeader{size, writeTime, info};
             }
 
-            scenes.push_back(std::move(info));
+            infos[index] = std::move(info);
         }
         catch(const std::exception& exception)
         {
-            problems.push_back(exception.what());
+            failures[index] = exception.what();
+        }
+    }
+    });
+
+    for(std::size_t index = 0; index < records.size(); ++index)
+    {
+        if(read[index])
+        {
+            cache.insert_or_assign(paths.GetRoot() / records[index].relativePath, std::move(*read[index]));
+        }
+
+        if(infos[index])
+        {
+            scenes.push_back(std::move(*infos[index]));
+        }
+        else if(!failures[index].empty())
+        {
+            problems.push_back(std::move(failures[index]));
         }
     }
 

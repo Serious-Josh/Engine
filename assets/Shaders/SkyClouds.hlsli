@@ -3875,7 +3875,7 @@ float SkyCloudBlockDistanceLimit(uint2 block)
         const int2 at = clamp(int2((origin + offsets[index]) * scale), int2(0, 0), last);
         const float depth = sceneDepth.Load(int3(at, 0));
 
-        if(depth >= 1.0f)
+        if(!SceneDepthIsSurface(depth))
         {
             return 1.0e5f;
         }
@@ -3901,10 +3901,11 @@ bool SkyCloudPixelCut(uint2 pixel)
     Texture2D<float> sceneDepth = ResourceDescriptorHeap[cloudSceneDepthIndex];
     const float2 scale = float2(float(cloudSceneWidth), float(cloudSceneHeight)) / float2(float(cloudWidth), float(cloudHeight));
     const int2 at = clamp(int2((float2(pixel) + 0.5f) * scale), int2(0, 0), int2(int(cloudSceneWidth) - 1, int(cloudSceneHeight) - 1));
-    return sceneDepth.Load(int3(at, 0)) < 1.0f;
+    return SceneDepthIsSurface(sceneDepth.Load(int3(at, 0)));
 }
 
 
+#include "SceneDepth.hlsli"
 #include "SkyCloudBlueNoise.hlsli"
 
 // The march's step budget for a ray: halved for steep rays (they cross a layer's thickness only); with a Weather Field, in full
@@ -4121,7 +4122,7 @@ void CSCloudMotion(uint3 dispatchThread : SV_DispatchThreadID)
 
     Texture2D<float> sceneDepth = ResourceDescriptorHeap[cloudSceneDepthIndex];
 
-    if(sceneDepth.Load(int3(pixel, 0)) < 1.0f)
+    if(SceneDepthIsSurface(sceneDepth.Load(int3(pixel, 0))))
     {
         return;
     }
@@ -4144,7 +4145,7 @@ void CSCloudMotion(uint3 dispatchThread : SV_DispatchThreadID)
     }
 
     // The pixel's direction through the render camera (jittered, as the sky's vectors are reconstructed).
-    const float4 farPoint = mul(cloudDepthInverseViewProjection, float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f, 1.0f));
+    const float4 farPoint = mul(cloudDepthInverseViewProjection, float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, SCENE_DEPTH_FAR, 1.0f));
     const float3 direction = normalize(farPoint.xyz / farPoint.w);
     // The cloud point a frame ago, relative to the previous camera (as SkyCloudLookupHistory finds it).
     float3 cloudPoint = direction * distanceKm;

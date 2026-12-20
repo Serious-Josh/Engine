@@ -3,6 +3,7 @@
 #include "assets/AssetID.h"
 #include "assets/ArchiveCookedMeshProvider.h"
 #include "Weather/WeatherPlanet.h"
+#include "Weather/WeatherSimulated.h"
 
 #include <array>
 #include <cstddef>
@@ -22,10 +23,12 @@ namespace PackagedWeather
         std::string_view id;
     };
 
-    inline constexpr std::array<File, 3> Files{{
+    inline constexpr std::array<File, 4> Files{{
         {"Weather/Planet/Earth.planet", "00000000-0000-0000-0000-00000000003d"},
         {"Weather/Planet/Earth.global", "00000000-0000-0000-0000-00000000003e"},
         {"Weather/Planet/Procedural.global", "00000000-0000-0000-0000-00000000003f"},
+        // Not a project file: Build Game makes it, so the game's weather does not have to settle first.
+        {Weather::PackagedStartPath, "00000000-0000-0000-0000-000000000040"},
     }};
 
     inline constexpr std::uint32_t PayloadVersion = 1;

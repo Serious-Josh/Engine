@@ -82,6 +82,8 @@ namespace DescriptorJson
                     return As<bool>(field, owner);
                 case FieldType::UInt32:
                     return As<std::uint32_t>(field, owner);
+                case FieldType::Int32:
+                    return As<std::int32_t>(field, owner);
                 case FieldType::Float:
                     return As<float>(field, owner);
                 case FieldType::Float3:
@@ -119,7 +121,6 @@ namespace DescriptorJson
 
                     return std::string(name->name);
                 }
-                case FieldType::Int32:
                 case FieldType::Int64:
                 case FieldType::UInt64:
                 case FieldType::Float2:
@@ -151,6 +152,9 @@ namespace DescriptorJson
                 }
                 case FieldType::UInt32:
                     As<std::uint32_t>(field, owner) = value.get<std::uint32_t>();
+                    return;
+                case FieldType::Int32:
+                    As<std::int32_t>(field, owner) = value.get<std::int32_t>();
                     return;
                 case FieldType::Float:
                     As<float>(field, owner) = persistence.errorLabel.empty() ? value.get<float>() :
@@ -226,7 +230,6 @@ namespace DescriptorJson
 
                     throw std::runtime_error(Expand(persistence.invalidMessage, context, {}, name));
                 }
-                case FieldType::Int32:
                 case FieldType::Int64:
                 case FieldType::UInt64:
                 case FieldType::Float2:

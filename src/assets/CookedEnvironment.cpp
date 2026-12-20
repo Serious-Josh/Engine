@@ -75,6 +75,24 @@ std::optional<HDRImageData> ReadArchive(const CookedScene::ArchiveScene& scene)
     auto bytes=scene.provider->ReadEntry(*id,EngineAssetPak::Type::Resource,Version,MaxBytes);
     return Decode(bytes,*id,scene.metadata.environment->generation);
 }
+std::optional<HDRImageData> ReadArchive(const CookedScene::ArchiveScene& scene, const std::string& reference)
+{
+    if(reference == scene.metadata.document.environmentReference && SceneDocumentSkyType(scene.metadata.document) == SkyType::Hdri)
+    {
+        return ReadArchive(scene);
+    }
+
+    const auto id = AssetID::ParseReference(reference);
+    Check(bool(id), "A Local Level's sky names no asset.");
+    // Build Game writes every HDRI as generation 1.
+    return Decode(scene.provider->ReadEntry(*id, EngineAssetPak::Type::Resource, Version, MaxBytes), *id, 1);
+}
+std::string ArchiveIdentity(const CookedScene::ArchiveScene& scene, const std::string& reference)
+{
+    const auto id = AssetID::ParseReference(reference);
+    Check(bool(id), "The environment names no asset.");
+    return CookedSurface::Identity(*scene.provider, *id);
+}
 std::string ArchiveIdentity(const CookedScene::ArchiveScene& scene)
 {
     if(SceneDocumentSkyType(scene.metadata.document) != SkyType::Hdri)

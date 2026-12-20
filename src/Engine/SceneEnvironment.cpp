@@ -65,12 +65,16 @@ bool LoadProjectEnvironment(Renderer& renderer, const std::filesystem::path& roo
 float Engine::ActiveEnvironmentRadianceScale() const
 {
     const auto* scene=m_demoSceneManager.TryGetActiveScene();
+    if(const auto* owner=dynamic_cast<const FileBackedDemoScene*>(scene); owner && owner->GetCompositeWorld())
+        return EnvironmentRadianceMultiplier(owner->GetShownLightingSettings());
     return EnvironmentRadianceMultiplier(scene ? scene->GetViewSettings().GetLightingSettings() : SceneLightingSettings{});
 }
 // Physical sky S4: the active scene's HDRI rotation (its effective Sky group), applied when the HDRI is resampled into the sky.
 float Engine::ActiveEnvironmentRotationDegrees() const
 {
     const auto* scene=m_demoSceneManager.TryGetActiveScene();
+    if(const auto* owner=dynamic_cast<const FileBackedDemoScene*>(scene); owner && owner->GetCompositeWorld())
+        return owner->GetShownLightingSettings().environmentRotationDegrees;
     return scene ? scene->GetViewSettings().GetLightingSettings().environmentRotationDegrees : 0.0f;
 }
 
@@ -120,35 +124,26 @@ bool Engine::ApplySceneEnvironment(std::string& error, bool activation)
         {
             source = Renderer::NoneEnvironmentSource(scale);
         }
-        else if(scene->IsArchiveActivation())
+        else if(scene->IsArchiveActivation() && !reference.empty())
         {
             const auto archive = scene->ArchiveSource();
-            const auto identity = CookedEnvironment::ArchiveIdentity(*archive);
+            source.identity = CookedEnvironment::ArchiveIdentity(*archive, reference);
+            source.displayName = "Packaged HDRI";
+            source.reference = reference;
+            source.radianceScale = scale;
 
-            if(identity == "neutral")
+            // The archive reader serializes its payload reads; the scene snapshot is immutable and shared.
+            source.load = [archive, reference](std::string&)
             {
-                source = Renderer::NeutralEnvironmentSource(scale);
-            }
-            else
-            {
-                source.identity = identity;
-                source.displayName = "Packaged HDRI";
-                source.reference = reference;
-                source.radianceScale = scale;
+                auto image = CookedEnvironment::ReadArchive(*archive, reference);
 
-                // The archive reader serializes its payload reads; the scene snapshot is immutable and shared.
-                source.load = [archive](std::string&)
+                if(!image)
                 {
-                    auto image = CookedEnvironment::ReadArchive(*archive);
+                    throw std::runtime_error("Missing packaged scene environment.");
+                }
 
-                    if(!image)
-                    {
-                        throw std::runtime_error("Missing packaged scene environment.");
-                    }
-
-                    return std::move(*image);
-                };
-            }
+                return std::move(*image);
+            };
         }
         else if(reference.empty())
         {

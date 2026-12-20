@@ -244,6 +244,9 @@ namespace SceneHierarchy
                 next.children.push_back(std::move(children));
             }
 
+            next.roots.reserve(current.roots.size());
+            next.parentBeforeChild.reserve(kept);
+
             for(const size_t root : current.roots)
             {
                 if(remap[root] != gone)
@@ -454,8 +457,8 @@ namespace SceneHierarchy
             }
 
             Forest next;
-            next.objectIDs = SharedIdList::SharingWith(current.objectIDs);
-            next.parentIDs = SharedIdList::SharingWith(current.parentIDs);
+            next.objectIDs = SharedIdList::SucceedingTo(current.objectIDs);
+            next.parentIDs = SharedIdList::SucceedingTo(current.parentIDs);
             next.objectIDs.resize(count);
             next.parentIDs.resize(count);
             next.parents.resize(count);
@@ -597,8 +600,8 @@ namespace SceneHierarchy
             }
 
             Forest next;
-            next.objectIDs = SharedIdList::SharingWith(current.objectIDs);
-            next.parentIDs = SharedIdList::SharingWith(current.parentIDs);
+            next.objectIDs = SharedIdList::SucceedingTo(current.objectIDs);
+            next.parentIDs = SharedIdList::SucceedingTo(current.parentIDs);
             next.objectIDs.resize(count);
             next.parentIDs.resize(count);
             next.parents.resize(count);

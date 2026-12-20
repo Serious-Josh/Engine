@@ -39,18 +39,31 @@ public:
         std::string& error);
     // ECS phase 9 (9e-7): the same commit in frame-budgeted batches (FileSceneRuntime::BeginLevelCommit / AdvanceLevelCommit);
     // the source becomes the level's baseline when the last batch lands. While it commits, the World's documents do not save.
-    bool BeginStagedLevelCommit(const StagedLevel& staged, std::string& error);
+    // Takes the staged objects and source on success.
+    bool BeginStagedLevelCommit(StagedLevel& staged, std::string& error);
     FileSceneRuntime::LevelCommitStep AdvanceStagedLevelCommit(Renderer& renderer, std::uint64_t budgetNs,
         std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
     // Removes what a batched commit inserted (the level stays unloaded, its baseline unchanged).
     bool CancelStagedLevelCommit(Renderer& renderer, std::string& error);
     // ECS phase 9 (9e-8): an unload in frame-budgeted batches (FileSceneRuntime::BeginLevelUnload / AdvanceLevelUnload), with the
     // dirty pin checked at its start.
-    bool CanUnloadCompositeLevel(std::size_t levelIndex, std::string& error) const;
-    bool BeginCompositeLevelUnload(std::size_t levelIndex, std::string& error);
+    // `discardEdits` drops the level's unsaved edits: its file is what loads next time.
+    bool CanUnloadCompositeLevel(std::size_t levelIndex, std::string& error, bool discardEdits = false) const;
+    // Whether a loaded level differs from its file. Costs nothing for a level untouched since it loaded; a touched one is compared
+    // once per change.
+    bool HasUnsavedLevelEdits(std::size_t levelIndex) const;
+    bool BeginCompositeLevelUnload(std::size_t levelIndex, std::string& error, bool discardEdits = false);
+    bool SetWorldStreamingSettings(const WorldStreamingSettings& settings, std::string& error);
+    bool SetLevelStreamingSettings(std::size_t levelIndex, const LevelStreamingSettings& settings, std::string& error);
+    // An unloading level keeps an unsaved move: its placement is the World's, not its own.
+    void KeepLevelPlacement(std::size_t levelIndex);
+    // Takes the bounds of a loaded level without authored ones from its content, once its meshes are in.
+    void RefreshAutomaticBounds(std::size_t levelIndex);
     FileSceneRuntime::LevelCommitStep AdvanceCompositeLevelUnload(Renderer& renderer, std::uint64_t budgetNs, std::string& error,
         const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     CompositeWorldPolicies CompositePolicies() const;
+    // The World's own document as edited now, without its Local Levels' objects. Null, with the reason, when it cannot be told apart.
+    std::shared_ptr<const SceneDocument> CaptureWorldDocument(std::string& error) const;
     // Writes the dirty documents (or only `onlyDocument`) in one transaction and advances their baselines; `saved` counts them.
     bool SaveCompositeDocuments(const ProjectPaths& paths, ProjectAssetRegistry& registry, std::optional<std::size_t> onlyDocument,
         std::size_t& saved, std::string* errorMessage = nullptr);
@@ -98,6 +111,8 @@ public:
     void BeginStagedInitialization(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
         const Shader* vertexShader, const Shader* pixelShader);
     bool AdvanceStagedInitialization(bool& done);
+    // Why the last staging failed.
+    const std::string& GetStagingError() const noexcept { return m_stagingError; }
 
     void SetProjectAssets(const std::filesystem::path& root, const ProjectAssetRegistry& registry);
     void SetMeshCPUCache(ProjectMeshCPUCache* cache) noexcept { m_meshCPUCache = cache; }
@@ -213,6 +228,8 @@ public:
         const std::optional<AirMotorComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectMistEmitter(const SceneObjectMetadata& selection, const std::optional<MistEmitterComponent>& expected,
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
+    bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+        const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection, const std::optional<ThreadSetComponent>& expected,
         const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectScript(const SceneObjectMetadata& selection, const std::optional<ScriptComponent>& expected,
@@ -324,6 +341,10 @@ public:
     // Re-reads the owning World when asked, re-resolves and shows the result. Returns true when the effective sky reference changed
     // since the last publication (the caller then requests the environment through the S0.5 path).
     bool RefreshEnvironmentPreview(bool rereadWorld);
+    // Shows a Local Level's sky in place of the World's (null: the World's). Never saved, and the World's values stay editable.
+    void ShowLevelSky(const EffectiveSceneEnvironment* level);
+    // The lighting settings the shown sky is prepared with.
+    const SceneLightingSettings& GetShownLightingSettings() const;
     // The environment request the Engine last published (keeps RefreshEnvironmentPreview from requesting it again).
     void NotePublishedEnvironment(const std::string& reference) { m_publishedEnvironmentReference = reference; }
     // Physical sky S0: the effective sky: a file scene's resolved Sky group, an archive activation's own cooked values (packaged
@@ -382,6 +403,7 @@ private:
     };
 
     StagingStep m_stagingStep = StagingStep::Idle;
+    std::string m_stagingError;
     StagingInputs m_stagingInputs;
 
     friend class Editor;
@@ -436,6 +458,13 @@ private:
     void CheckLevelSlice(std::size_t levelIndex, const CompositeWorldSource& source, std::span<const SceneObjectDocument> slice) const;
     // ECS phase 9 (9e-7): the level committing in batches and its source (its baseline once committed).
     std::optional<std::pair<std::size_t, CompositeWorldSource>> m_committingLevel;
+    // HasUnsavedLevelEdits: what each touched level compared as, at its registry revision then.
+    struct ComparedLevel
+    {
+        std::uint64_t revision = 0;
+        bool unsaved = false;
+    };
+    mutable std::map<std::size_t, ComparedLevel> m_comparedLevels;
     std::optional<std::size_t> m_unloadingLevel;
     std::filesystem::path m_projectRoot;
     const ProjectAssetRegistry* m_registry = nullptr;
@@ -445,6 +474,7 @@ private:
     std::string m_environmentWorldProblem;
     bool m_worldHasDirectionalLights = false;
     EffectiveSceneEnvironment m_effectiveEnvironment;
+    std::optional<EffectiveSceneEnvironment> m_levelSky;
     // RefreshEnvironmentPreview's resolution input (environment fields only), kept to avoid per-frame allocations.
     SceneDocument m_environmentInput;
     std::string m_publishedEnvironmentReference;

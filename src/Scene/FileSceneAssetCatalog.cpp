@@ -567,6 +567,46 @@ const ImportedMesh* FileSceneAssetCatalog::GetMeshGeometry(const Mesh& mesh) con
     return nullptr;
 }
 
+std::shared_ptr<const ImportedMesh> FileSceneAssetCatalog::ShareMeshGeometry(std::string_view reference) const
+{
+    if(!m_initialized)
+    {
+        return nullptr;
+    }
+
+    if(ClassifyMeshReference(reference) == MeshReferenceKind::Builtin)
+    {
+        if(const auto shared = m_sharedBuiltinGeometry.find(reference); shared != m_sharedBuiltinGeometry.end())
+        {
+            return shared->second;
+        }
+
+        const Mesh* builtin = FindBuiltinMesh(reference);
+        const ImportedMesh* geometry = builtin ? GetMeshGeometry(*builtin) : nullptr;
+        return geometry ? m_sharedBuiltinGeometry.emplace(std::string(reference), std::make_shared<const ImportedMesh>(*geometry)).first->second :
+            nullptr;
+    }
+
+    const auto id = AssetID::ParseReference(reference);
+
+    if(!id)
+    {
+        return nullptr;
+    }
+
+    const std::string assetID = id->ToString();
+
+    for(const auto& [key, asset] : m_projectMeshes)
+    {
+        if(std::get<1>(key) == assetID && asset->geometry)
+        {
+            return asset->geometry;
+        }
+    }
+
+    return nullptr;
+}
+
 void FileSceneAssetCatalog::SetProjectAssets(
     const ProjectPaths& paths,
     const ProjectAssetRegistry& registry)
@@ -628,6 +668,7 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
     {
         auto* material = FindRetainedMaterial(reference);
         if(material) return material;
+        if(m_archiveStreaming && !fresh) return ResolveArchiveMaterial(reference);
         return fail("Packaged material is not admitted; no loose-file fallback.");
     }
     if(!m_registry)
@@ -649,6 +690,16 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
         if(!record || record->type != AssetType::Material)
         {
             return fail("Material reference is not registered as a Material asset.");
+        }
+
+        if(!fresh && IsRecentReference(reference))
+        {
+            const auto loaded = m_projectMaterials.find(MaterialCacheKey{CanonicalProjectRoot(), id->ToString()});
+
+            if(loaded != m_projectMaterials.end())
+            {
+                return &loaded->second;
+            }
         }
 
         const ProjectPaths paths(m_projectRoot);
@@ -675,6 +726,7 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
 
         if(!fresh && cached != m_projectMaterials.end())
         {
+            RememberReference(reference);
             return &cached->second;
         }
 
@@ -847,6 +899,48 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
     catch(const std::exception& exception)
     {
         return fail("Project material resolution failed: " + std::string(exception.what()));
+    }
+}
+
+Material* FileSceneAssetCatalog::ResolveArchiveMaterial(std::string_view reference)
+{
+    try
+    {
+        const auto id = AssetID::ParseReference(reference);
+
+        if(!id)
+        {
+            throw std::runtime_error("the reference is not canonical.");
+        }
+
+        const CookedMeshSource::ArchiveProvider& provider = *m_archiveScene->provider;
+        const CookedSurface::Material cooked = CookedSurface::DecodeMaterial(provider.ReadEntry(*id, EngineAssetPak::Type::Material,
+            CookedSurface::Version, CookedSurface::MaterialLimit));
+
+        if(cooked.id != *id)
+        {
+            throw std::runtime_error("the entry holds another material.");
+        }
+
+        Material material{};
+        material.pipeline = &m_pipeline;
+        material.texture = &m_whiteTexture;
+        MaterialParameterPropagation::Apply(material, cooked.parameters);
+        std::string digest = CookedSurface::Identity(provider, *id);
+
+        // Its textures stream in as a loose project's do.
+        const MaterialCacheKey key{std::filesystem::path{}, id->ToString()};
+        m_materialSources.insert_or_assign(key, cooked.parameters);
+        m_admittedMaterialDigests.insert_or_assign(key.second, std::move(digest));
+        Material* result = &m_projectMaterials.emplace(key, material).first->second;
+        m_materialBindingRevisions.try_emplace(key, 1);
+        QueueMaterialTextures(key, cooked.parameters);
+        return result;
+    }
+    catch(const std::exception& exception)
+    {
+        m_materialError = "Packaged material " + std::string(reference) + ": " + exception.what();
+        return nullptr;
     }
 }
 
@@ -1169,6 +1263,7 @@ void FileSceneAssetCatalog::Shutdown()
         asset->mesh.Shutdown();
     }
 
+    m_heldSources.clear();
     m_projectMeshes.clear();
     m_cookedMetadata.clear();
     m_meshCPUCache = nullptr;
@@ -1219,6 +1314,7 @@ void FileSceneAssetCatalog::Shutdown()
     }
 
     m_generatedMeshes.clear();
+    m_sharedBuiltinGeometry.clear();
     m_pipeline.Shutdown();
 
     m_vertexLayout = VertexLayout{};
@@ -2084,14 +2180,15 @@ void FileSceneAssetCatalog::SetDisplacementSource(Mesh& mesh, const ImportedMesh
     mesh.SetDisplacementSource(std::move(source));
 }
 
-bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh& mesh)
+bool FileSceneAssetCatalog::CreateMeshLevels(const MeshCreation& creation, const ImportedMesh& geometry, Mesh& mesh,
+    std::string& error)
 {
     mesh.SetRayClusters(geometry.rayClusters);
 
     // A mesh without clusters is drawn by the vertex shader.
     if(MeshClusters::Enabled())
     {
-        mesh.InitializeClusters(m_device, *m_uploader, *m_descriptorHeap, geometry.clusters ? *geometry.clusters :
+        mesh.InitializeClusters(creation.device, *creation.uploader, *creation.descriptorHeap, geometry.clusters ? *geometry.clusters :
             BuildMeshClusters(geometry.vertices, geometry.indices, geometry.metadata.submeshes, geometry.levelMorph));
     }
 
@@ -2107,7 +2204,7 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
         return true;
     }
 
-    if(!geometry.levelMorph.empty() && !mesh.InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
+    if(!geometry.levelMorph.empty() && !mesh.InitializeLevelMorph(creation.device, *creation.uploader, *creation.descriptorHeap,
         geometry.levelMorph.data(), geometry.levelMorph.size() * sizeof(MeshLevelMorph)))
     {
         return false;
@@ -2116,14 +2213,14 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
     for(const ImportedMeshLevel& source : geometry.coarserLevels)
     {
         auto level = std::make_unique<Mesh>();
-        const bool created = level->Initialize(m_device, *m_uploader, *m_descriptorHeap, source.vertices.data(),
-            source.vertices.size(), m_vertexLayout, source.indices.data(), source.indices.size(),
+        const bool created = level->Initialize(creation.device, *creation.uploader, *creation.descriptorHeap, source.vertices.data(),
+            source.vertices.size(), creation.layout, source.indices.data(), source.indices.size(),
             source.silhouetteEdges ? &*source.silhouetteEdges : nullptr) &&
-            (source.vertexColors.empty() || level->InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
+            (source.vertexColors.empty() || level->InitializeVertexColors(creation.device, *creation.uploader, *creation.descriptorHeap,
                 source.vertexColors.data(), source.vertexColors.size())) &&
-            (source.levelMorph.empty() || level->InitializeLevelMorph(m_device, *m_uploader, *m_descriptorHeap,
+            (source.levelMorph.empty() || level->InitializeLevelMorph(creation.device, *creation.uploader, *creation.descriptorHeap,
                 source.levelMorph.data(), source.levelMorph.size() * sizeof(MeshLevelMorph))) &&
-            InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, source.windStream, *level, &mesh.GetWindTrunk());
+            InitializeMeshWind(creation.device, *creation.uploader, *creation.descriptorHeap, geometry, source.windStream, *level, &mesh.GetWindTrunk());
 
         if(!created)
         {
@@ -2131,11 +2228,11 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
         }
 
         level->SetRayClusters(source.rayClusters);
-        std::string error;
+        std::string metadataError;
 
-        if(!level->SetMetadata({source.submeshes, geometry.metadata.materialSlots}, error))
+        if(!level->SetMetadata({source.submeshes, geometry.metadata.materialSlots}, metadataError))
         {
-            m_meshError = "Mesh level metadata is invalid: " + error;
+            error = "Mesh level metadata is invalid: " + metadataError;
             return false;
         }
 
@@ -2149,7 +2246,7 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
                 slots.insert(slots.end(), submesh.indexCount / 3, submesh.materialSlot);
             }
 
-            if(!level->InitializeTriangleSlots(m_device, *m_uploader, *m_descriptorHeap, slots))
+            if(!level->InitializeTriangleSlots(creation.device, *creation.uploader, *creation.descriptorHeap, slots))
             {
                 return false;
             }
@@ -2157,7 +2254,7 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
 
         if(MeshClusters::Enabled())
         {
-            level->InitializeClusters(m_device, *m_uploader, *m_descriptorHeap, source.clusters ? *source.clusters :
+            level->InitializeClusters(creation.device, *creation.uploader, *creation.descriptorHeap, source.clusters ? *source.clusters :
                 BuildMeshClusters(source.vertices, source.indices, source.submeshes, source.levelMorph));
         }
 
@@ -2169,13 +2266,18 @@ bool FileSceneAssetCatalog::CreateMeshLevels(const ImportedMesh& geometry, Mesh&
 
 std::size_t FileSceneAssetCatalog::EstimateGeometryUploadBytes(const ImportedMesh& geometry) const
 {
-    size_t bytes = geometry.vertices.size() * m_vertexLayout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
+    return EstimateGeometryUploadBytes(geometry, m_vertexLayout);
+}
+
+std::size_t FileSceneAssetCatalog::EstimateGeometryUploadBytes(const ImportedMesh& geometry, const VertexLayout& layout)
+{
+    size_t bytes = geometry.vertices.size() * layout.GetStride() + geometry.indices.size() * sizeof(unsigned int) +
         geometry.vertexColors.size() * sizeof(std::uint32_t) + geometry.levelMorph.size() * sizeof(MeshLevelMorph) +
         geometry.windStream.size() * sizeof(std::uint32_t) + (geometry.clusters ? geometry.clusters->words.size() * sizeof(std::uint32_t) : 0);
 
     for(const ImportedMeshLevel& level : geometry.coarserLevels)
     {
-        bytes += level.vertices.size() * m_vertexLayout.GetStride() + level.indices.size() * sizeof(unsigned int) +
+        bytes += level.vertices.size() * layout.GetStride() + level.indices.size() * sizeof(unsigned int) +
             level.vertexColors.size() * sizeof(std::uint32_t) + level.levelMorph.size() * sizeof(MeshLevelMorph) +
             level.windStream.size() * sizeof(std::uint32_t) + (level.clusters ? level.clusters->words.size() * sizeof(std::uint32_t) : 0);
     }
@@ -2183,34 +2285,110 @@ std::size_t FileSceneAssetCatalog::EstimateGeometryUploadBytes(const ImportedMes
     return bytes;
 }
 
-Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
-    std::shared_ptr<const ImportedMesh> prepared, std::shared_ptr<const CookedMeshResidencyEvidence> cooked,
-    Renderer* deferredUploads, Microsoft::WRL::ComPtr<ID3D12Resource> staging, std::size_t stagingCapacity)
+bool FileSceneAssetCatalog::InitializeMeshAsset(const MeshCreation& creation, MeshAsset& asset, std::string& error)
 {
     const MemoryCategoryScope memoryScope(MemoryCategory::MeshesTextures);
-
-    auto asset = std::make_unique<MeshAsset>();
-    asset->geometry = std::move(prepared);
-    asset->cooked = std::move(cooked);
-    const auto& geometry = *asset->geometry;
-    // Mesh loading P2: the preparation job computed the silhouette edges off the main thread.
+    const ImportedMesh& geometry = *asset.geometry;
+    // Mesh loading P2: the preparation job computed the silhouette edges.
     const auto* silhouetteEdges = geometry.silhouetteEdges ? &*geometry.silhouetteEdges : nullptr;
+
+    if(!asset.mesh.Initialize(creation.device, *creation.uploader, *creation.descriptorHeap,
+            geometry.vertices.data(), geometry.vertices.size(), creation.layout,
+            geometry.indices.data(), geometry.indices.size(), silhouetteEdges) ||
+        (!geometry.vertexColors.empty() && !asset.mesh.InitializeVertexColors(creation.device, *creation.uploader,
+            *creation.descriptorHeap, geometry.vertexColors.data(), geometry.vertexColors.size())) ||
+        !InitializeMeshWind(creation.device, *creation.uploader, *creation.descriptorHeap, geometry, geometry.windStream, asset.mesh) ||
+        !CreateMeshLevels(creation, geometry, asset.mesh, error))
+    {
+        if(error.empty())
+        {
+            error = "Failed to create mesh GPU buffers or descriptors.";
+        }
+
+        return false;
+    }
+
+    std::string metadataError;
+
+    if(!asset.mesh.SetMetadata(geometry.metadata, metadataError))
+    {
+        error = "Imported mesh metadata is invalid: " + metadataError;
+        return false;
+    }
+
+    if(!asset.mesh.GetBounds().valid)
+    {
+        error = "Uploaded mesh has invalid bounds.";
+        return false;
+    }
+
+    // Close-range displacement: a displaced draw builds its triangle records from the level 0 geometry the asset keeps.
+    SetDisplacementSource(asset.mesh, geometry, asset.geometry);
+    return true;
+}
+
+struct FileSceneAssetCatalog::MeshBuild::State
+{
+    std::unique_ptr<MeshAsset> asset = std::make_unique<MeshAsset>();
+    DeferredBufferUploadBatch batch;
+    bool succeeded = false;
+};
+
+FileSceneAssetCatalog::MeshBuild::~MeshBuild()
+{
+    if(m_job.Valid())
+    {
+        m_job.Cancel();
+        m_job.Wait();
+    }
+}
+
+std::unique_ptr<FileSceneAssetCatalog::MeshBuild> FileSceneAssetCatalog::StartMeshBuild(std::shared_ptr<const ImportedMesh> geometry,
+    JobPool::Priority priority) const
+{
+    auto build = std::make_unique<MeshBuild>();
+    build->m_state = std::make_shared<MeshBuild::State>();
+    build->m_state->asset->geometry = std::move(geometry);
+    const std::size_t bytes = EstimateGeometryUploadBytes(*build->m_state->asset->geometry);
+    // H1: the batch's uploads share one staging buffer; what does not fit the estimate gets its own.
+    build->m_state->batch.stagingCapacity = bytes + 4096;
+    build->m_job = JobPool::Pool::Shared().Submit(priority, 2 * bytes,
+        [state = build->m_state.get(), creation = MeshCreation{m_device, nullptr, m_descriptorHeap, m_vertexLayout}]
+        (const JobPool::Context&) mutable
+    {
+        ResourceUploader uploader;
+        uploader.InitializeDeferredOnly(creation.device);
+        uploader.SetDeferredBufferBatch(&state->batch);
+        creation.uploader = &uploader;
+        std::string error;
+        state->succeeded = InitializeMeshAsset(creation, *state->asset, error);
+    });
+    return build;
+}
+
+Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
+    std::shared_ptr<const ImportedMesh> prepared, std::shared_ptr<const CookedMeshResidencyEvidence> cooked,
+    Renderer* deferredUploads, MeshBuild* build)
+{
+    std::unique_ptr<MeshAsset> asset;
+    std::string error;
     const bool uploaded = SceneSwitchTiming::MeasureCall(SceneSwitchTiming::Stage::MeshUpload, [&]()
     {
+        if(build && build->Finished() && build->m_state->succeeded && build->m_state->asset->geometry == prepared &&
+            deferredUploads && deferredUploads->CanQueueGeometryUploads(build->m_state->batch.bytes))
+        {
+            asset = std::move(build->m_state->asset);
+            asset->uploadTicket = deferredUploads->QueueGeometryUploads(std::move(build->m_state->batch));
+            m_geometryRenderer = deferredUploads;
+            return asset->uploadTicket != 0;
+        }
+
+        asset = std::make_unique<MeshAsset>();
+        asset->geometry = prepared;
+        const MeshCreation creation{m_device, m_uploader, m_descriptorHeap, m_vertexLayout};
         // S0.8B: an ordinary mesh's copies are deferred to the Renderer when it has room; the buffers, views and tracked
         // states are created exactly as by the synchronous upload.
-        const size_t bytes = EstimateGeometryUploadBytes(geometry);
-
-        const auto initialize = [&]()
-        {
-            return asset->mesh.Initialize(m_device, *m_uploader, *m_descriptorHeap,
-                    geometry.vertices.data(), geometry.vertices.size(), m_vertexLayout,
-                    geometry.indices.data(), geometry.indices.size(), silhouetteEdges) &&
-                (geometry.vertexColors.empty() || asset->mesh.InitializeVertexColors(m_device, *m_uploader, *m_descriptorHeap,
-                    geometry.vertexColors.data(), geometry.vertexColors.size())) &&
-                InitializeMeshWind(m_device, *m_uploader, *m_descriptorHeap, geometry, geometry.windStream, asset->mesh) &&
-                CreateMeshLevels(geometry, asset->mesh);
-        };
+        const size_t bytes = EstimateGeometryUploadBytes(*asset->geometry);
 
         if(deferredUploads && deferredUploads->CanQueueGeometryUploads(bytes))
         {
@@ -2218,15 +2396,8 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
             // H1: the batch's uploads share one staging buffer (one upload-heap allocation per mesh instead of one per buffer);
             // what does not fit the estimate gets its own, as before.
             batch.stagingCapacity = bytes + 4096;
-
-            // A staging buffer made off the main thread for this geometry, when it holds the batch.
-            if(staging && stagingCapacity >= batch.stagingCapacity)
-            {
-                batch.staging = std::move(staging);
-                batch.stagingCapacity = stagingCapacity;
-            }
             m_uploader->SetDeferredBufferBatch(&batch);
-            const bool initialized = initialize();
+            const bool initialized = InitializeMeshAsset(creation, *asset, error);
             m_uploader->SetDeferredBufferBatch(nullptr);
 
             if(!initialized)
@@ -2239,39 +2410,31 @@ Mesh* FileSceneAssetCatalog::CreateProjectMesh(const ProjectMeshCPUCache::Key& k
             return asset->uploadTicket != 0;
         }
 
-        return initialize();
+        return InitializeMeshAsset(creation, *asset, error);
     });
 
     if (!uploaded)
     {
-        m_meshError = "Failed to create mesh GPU buffers or descriptors for asset:" + std::get<1>(key) + ".";
+        m_meshError = (error.empty() ? "Failed to queue mesh uploads." : error) + " Asset:" + std::get<1>(key) + ".";
         return nullptr;
     }
 
-    std::string metadataError;
-
-    if (!asset->mesh.SetMetadata(geometry.metadata, metadataError))
-    {
-        m_meshError = "Imported mesh metadata is invalid: " + metadataError;
-        return nullptr;
-    }
-
-    if (!asset->mesh.GetBounds().valid)
-    {
-        m_meshError = "Uploaded mesh has invalid bounds.";
-        return nullptr;
-    }
-
-    // Close-range displacement: a displaced draw builds its triangle records from the level 0 geometry the asset keeps.
-    SetDisplacementSource(asset->mesh, geometry, asset->geometry);
-
+    asset->cooked = std::move(cooked);
     const auto inserted = m_projectMeshes.emplace(key, std::move(asset));
     inserted.first->second->published = inserted.first->second->uploadTicket == 0;
+    m_meshUploadsPending |= !inserted.first->second->published;
     return &inserted.first->second->mesh;
 }
 
 void FileSceneAssetCatalog::PollMeshUploads(Renderer& renderer)
 {
+    if(!m_meshUploadsPending)
+    {
+        return;
+    }
+
+    m_meshUploadsPending = false;
+
     for(auto entry = m_projectMeshes.begin(); entry != m_projectMeshes.end();)
     {
         MeshAsset& asset = *entry->second;
@@ -2303,12 +2466,18 @@ void FileSceneAssetCatalog::PollMeshUploads(Renderer& renderer)
             continue;
         }
 
+        m_meshUploadsPending |= !asset.published;
         ++entry;
     }
 }
 
 bool FileSceneAssetCatalog::IsMeshUploadPending(std::string_view reference) const
 {
+    if(!m_meshUploadsPending)
+    {
+        return false;
+    }
+
     const auto id = AssetID::ParseReference(reference);
 
     if(!id)
@@ -2325,7 +2494,7 @@ bool FileSceneAssetCatalog::IsMeshUploadPending(std::string_view reference) cons
 
 Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
     const ProjectMeshPreparationService::Completion& completion, std::string* errorMessage, Renderer* deferredUploads,
-    Microsoft::WRL::ComPtr<ID3D12Resource> staging, std::size_t stagingCapacity)
+    MeshBuild* build)
 {
     m_meshError.clear();
     const auto fail = [&](const std::string& message) -> Mesh*
@@ -2355,7 +2524,7 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
             return fail("Prepared mesh completion, authored asset or import policy is invalid.");
         }
 
-        const auto project = std::filesystem::canonical(m_projectRoot);
+        const auto project = CanonicalProjectRoot();
         const auto* record = m_registry->Find(*id);
         const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(project), *m_registry, *id);
 
@@ -2417,7 +2586,7 @@ Mesh* FileSceneAssetCatalog::ResolvePreparedMesh(std::string_view reference,
         Mesh* mesh = nullptr;
         {
             const MeshLoadTiming::AddScope createTiming(createMilliseconds);
-            mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads, std::move(staging), stagingCapacity);
+            mesh = CreateProjectMesh(key, completion.geometry, {}, deferredUploads, build);
         }
 
         if (MeshLoadTiming::Enabled())
@@ -2485,7 +2654,7 @@ Mesh* FileSceneAssetCatalog::FindRetainedMesh(std::string_view reference)
 
     for (const auto& [key, asset] : m_projectMeshes)
     {
-        if (std::get<5>(key) == MeshPreparationSourceKind::FBX &&
+        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) &&
             std::get<1>(key) == id->ToString() && asset->published && asset->geometry)
         {
             return &asset->mesh;
@@ -2658,7 +2827,7 @@ const MeshMetadata* FileSceneAssetCatalog::FindRetainedSlotMetadata(std::string_
 
     for (const auto& [key, asset] : m_projectMeshes)
     {
-        if (std::get<5>(key) == MeshPreparationSourceKind::FBX &&
+        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) &&
             std::get<1>(key) == id->ToString() && asset->published && asset->geometry)
         {
             return &asset->geometry->metadata;
@@ -2674,9 +2843,8 @@ Material* FileSceneAssetCatalog::FindPublishedMaterial(std::string_view referenc
         return retained;
     if(m_archiveScene) return nullptr; // Archive lookup above never probes a project path.
     const auto id = AssetID::ParseReference(reference);
-    std::error_code error;
-    const auto project = std::filesystem::canonical(m_projectRoot, error);
-    if(!m_initialized || !id || error) return nullptr;
+    if(!m_initialized || !id) return nullptr;
+    const auto project = CanonicalProjectRoot();
     for(const auto& version : m_materialVersions)
         if(version->assetID == id && version->projectIdentity == project && renderer.HasPublishedMaterial(version->material))
             return &version->material;

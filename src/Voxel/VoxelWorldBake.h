@@ -27,6 +27,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,9 +53,15 @@ struct WorldPlan
 // FNV-1a over every planned region's packed key and input hash, in plan order: the manifest's participationHash.
 std::uint64_t PlanParticipationHash(const WorldPlan& plan) noexcept;
 
+// Which regions to account for; empty means every one.
+using RegionFilter = std::function<bool(const RegionKey&)>;
+
 // Fails when the plan would exceed `maximumRegions` or the lattice range.
 std::expected<WorldPlan, std::string> PlanWorld(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration,
-    const BakeSettings& settings, std::size_t maximumRegions);
+    const BakeSettings& settings, std::size_t maximumRegions, const RegionFilter& include = {});
+
+// Adds a plan of other regions to one, in key order. Fails when a region is in both.
+std::expected<void, std::string> MergePlans(WorldPlan& plan, WorldPlan part);
 
 // A conservative bound on one region job's working memory: the region data and its encoding at the worst case (every brick
 // allocated), twice over for reuse validation, plus the baker's brick grid.
@@ -120,6 +128,54 @@ struct PreparedWorldBake
     WorldBakeResult result;
     // Region assets staged by this bake, then the manifest, last.
     std::vector<std::string> staged;
+};
+
+// A world bake made in parts, for a World whose geometry does not fit in memory at once. Each part is a snapshot of everything that can
+// reach the regions its filter names; no region may be in two parts. The result equals one bake of all the geometry together. Until
+// Finish succeeds, destroying it discards everything it staged.
+class WorldBakeBuilder
+{
+public:
+    // The store must outlive the builder.
+    WorldBakeBuilder(AssetStore& store, WorldBakeOptions options);
+    ~WorldBakeBuilder();
+    WorldBakeBuilder(const WorldBakeBuilder&) = delete;
+    WorldBakeBuilder& operator=(const WorldBakeBuilder&) = delete;
+
+    std::expected<void, WorldBakeError> Add(const GeometrySnapshot& snapshot, const BakeAcceleration& acceleration,
+        const RegionFilter& include = {});
+    // Stages the manifest. Call once, after the last part.
+    std::expected<PreparedWorldBake, WorldBakeError> Finish();
+
+private:
+    // One region's outcome.
+    struct Outcome
+    {
+        RegionBakeKind kind = RegionBakeKind::UniformOutside;
+        std::string reference;
+        std::uint32_t brickCount = 0;
+        std::uint64_t byteSize = 0;
+        bool reused = false;
+        bool rejected = false;
+        std::string note;
+        // FNV-1a of the region asset's bytes; zero for uniform regions.
+        std::uint64_t contentHash = 0;
+    };
+
+    void ReadPrevious();
+    void Note(std::string text);
+    bool IsCancelled() const;
+    WorldBakeError Abandon(bool cancelled, std::string message);
+
+    AssetStore& m_store;
+    const WorldBakeOptions m_options;
+    WorldBakeStatistics m_statistics;
+    // The previous bake, when baked with the same settings.
+    std::map<RegionKey, ManifestEntry> m_previous;
+    std::vector<RegionPlan> m_regions;
+    // Parallel to m_regions.
+    std::vector<Outcome> m_outcomes;
+    std::vector<std::string> m_staged;
 };
 
 // Plans, bakes or reuses every region and stages the assets and the manifest; publishes nothing. Safe on a worker thread when

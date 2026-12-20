@@ -41,6 +41,8 @@
 // All guides and signals are read from the group tile (see PathTraceSpatialStoreTile). Nothing here is written back
 // to the temporal history.
 
+#include "SceneDepth.hlsli"
+
 struct PathTraceSpatialConstants
 {
     row_major float4x4 inverseCameraRelativeViewProjection;
@@ -82,7 +84,7 @@ ConstantBuffer<PathTraceSpatialConstants> constants : register(b0);
 
 static const float PATH_TRACE_SPATIAL_HALF_MAXIMUM = 65504.0f;
 // The G-buffer stores the material index as fp16, exact up to 2048 (PathTracePrimarySurface.hlsli).
-static const float PATH_TRACE_SPATIAL_MAXIMUM_MATERIALS = 2048.0f;
+static const float PATH_TRACE_SPATIAL_MAXIMUM_MATERIALS = 8192.0f; // MaterialRowChannel.hlsli: row 4096
 // The temporal pass's diffuse demodulation floor (PathTraceTemporal.hlsl).
 static const float PATH_TRACE_SPATIAL_MINIMUM_ALBEDO = 0.02f;
 static const float PATH_TRACE_SPATIAL_LUMINANCE_EPSILON = 1.0e-8f;
@@ -129,7 +131,7 @@ PathTraceSpatialSample PathTraceSpatialLoad(int2 pixel)
     bool exactMaterial = isfinite(surface.w) && surface.w >= 0.0f && surface.w == floor(surface.w) &&
         surface.w < PATH_TRACE_SPATIAL_MAXIMUM_MATERIALS;
 
-    if(!(depth < 1.0f) || !(depth >= 0.0f) || !exactMaterial)
+    if(!SceneDepthIsSurface(depth) || !exactMaterial)
     {
         return result;
     }

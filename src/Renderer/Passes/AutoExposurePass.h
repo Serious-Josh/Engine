@@ -3,6 +3,7 @@
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
 #include "Math/Matrix4.h"
+#include "Math/Vector3.h"
 #include "Renderer/Buffer.h"
 #include "Renderer/CommandContext.h"
 #include "Renderer/ComputePipeline.h"
@@ -13,6 +14,7 @@
 #include "Renderer/UploadBuffer.h"
 #include "Scene/CameraExposure.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -21,7 +23,8 @@
 #include <string>
 
 // Physical Lighting & Exposure, Checkpoint 2: the camera exposure of each frame (AutoExposure.hlsl). Meters the
-// render-extent HDR scene colour before DLSS and tone mapping, adapts on the GPU and leaves one state buffer that the
+// tone mapper's HDR input (after DLSS / Ray Reconstruction, which then read the previous frame's exposure; a frame that snaps
+// also the render-extent colour before them), adapts on the GPU and leaves one state buffer that the
 // tone mapper and the DLSS exposure texture both read, so every consumer applies the same multiplier exactly once.
 // Nothing upstream (lighting, accumulation, SHARC, denoisers) reads it. A small readback ring reports the state to
 // the CPU a few frames late, without waits. Header-only so that it needs no build-system change.
@@ -38,6 +41,10 @@ public:
         float meteredEV100 = 0.0f;
         // The histogram's own EV100, before the sunlight anchor and the weather.
         float histogramEV100 = 0.0f;
+        // Indoor daylight: the smoothed weight on the sunlight anchor (1 with the probe off), the last sky openness and sun visibility.
+        float daylight = 1.0f;
+        float daylightOpenness = 0.0f;
+        float daylightSun = 0.0f;
         std::uint32_t validPixels = 0;
         std::uint32_t invalidPixels = 0;
     };
@@ -49,6 +56,8 @@ public:
         float deltaSeconds = 0.0f;
         // Snap to the target this frame (first frame, camera cut, scene load).
         bool reset = false;
+        // Meter one pixel of every 2 x 2 (the tone mapper's input).
+        bool quarter = false;
         // Clouds colour pass: the incident-meter EV100 of the sunlit light and its weight (0 off; AutoExposure.hlsl).
         float incidentEV100 = 0.0f;
         float incidentWeight = 0.0f;
@@ -59,16 +68,29 @@ public:
         float incidentHold = 0.0f;
         // Under a cumulonimbus: EV added where the metered value is near the anchor.
         float incidentStorm = 0.0f;
-        // The clouds that are composited after this pass, metered over the scene colour (AutoExposure.hlsl): the cloud image's and its
+        // Metering before the clouds are composited: they are metered over the scene colour (AutoExposure.hlsl): the cloud image's and its
         // distance's SRVs (compute-readable), the scene depth at the colour's extent and the camera-relative inverse view-projection
         // it was rasterized with. No depth: no clouds.
         std::uint32_t cloudIndex = UINT32_MAX;
         std::uint32_t cloudDepthIndex = UINT32_MAX;
         DepthBuffer* cloudSceneDepth = nullptr;
         Matrix4 cloudInverseViewProjection = Matrix4::Identity();
+        // Indoor daylight (CSDaylightProbe): the scene TLAS (0: no probe, the anchor applies in full), the camera in world space, the
+        // direction toward the sun and its weight (0 below the horizon), the openness ramp, the smoothing time, the ray length and the
+        // sun ray's share.
+        D3D12_GPU_VIRTUAL_ADDRESS daylightTopLevel = 0;
+        Vector3 daylightCameraPosition{0.0f, 0.0f, 0.0f};
+        Vector3 daylightDirectionToSun{0.0f, 1.0f, 0.0f};
+        float daylightSunAbove = 0.0f;
+        float daylightOpenLow = 0.03f;
+        float daylightOpenHigh = 0.12f;
+        float daylightSeconds = 0.5f;
+        float daylightRayLength = 300.0f;
+        float daylightSunBoost = 0.1f;
     };
 
-    static constexpr std::uint32_t StateBytes = 32;
+    static constexpr std::uint32_t StateBytes = 48;
+    static constexpr std::uint32_t StateWords = StateBytes / 4;
     static constexpr std::uint32_t HistogramBytes = 257 * 4;
 
     const std::string& FailureReason() const { return m_failure; }
@@ -85,7 +107,7 @@ public:
         // Past the ready check, so steady-state frames pay nothing for attribution.
         const MemoryCategoryScope memoryScope(MemoryCategory::CoreRenderer);
 
-        const auto pipeline = [&](const char* entryPoint, ComputePipeline& target)
+        const auto pipeline = [&](const char* entryPoint, ComputePipeline& target, bool topLevel = false)
         {
             ShaderDescription shaderDescription{};
             shaderDescription.path = "AutoExposure.hlsl";
@@ -105,10 +127,22 @@ public:
             constants.shaderRegister = 0;
             constants.visibility = D3D12_SHADER_VISIBILITY_ALL;
             description.rootParameters.push_back(constants);
+
+            // The daylight probe's TLAS: a root SRV at t0.
+            if(topLevel)
+            {
+                RootParameterDescription scene{};
+                scene.type = RootParameterType::ShaderResource;
+                scene.shaderRegister = 0;
+                scene.visibility = D3D12_SHADER_VISIBILITY_ALL;
+                description.rootParameters.push_back(scene);
+            }
+
             return target.Initialize(device, description);
         };
 
-        if(!pipeline("CSClear", m_clear) || !pipeline("CSHistogram", m_histogramPipeline) || !pipeline("CSAdapt", m_adapt))
+        if(!pipeline("CSClear", m_clear) || !pipeline("CSHistogram", m_histogramPipeline) || !pipeline("CSAdapt", m_adapt) ||
+            !pipeline("CSDaylightProbe", m_daylightProbe, true))
         {
             m_failure = "Failed to create the exposure pipelines.";
             Log::Error(m_failure);
@@ -182,10 +216,19 @@ public:
             std::uint32_t cloudDepthIndex;
             std::uint32_t depthIndex;
             float incidentStorm;
-            float cloudPadding[2];
+            std::uint32_t daylightFlags;
+            float daylightSeconds;
             Matrix4 inverseViewProjection;
+            float cameraPosition[3];
+            std::uint32_t frameIndex;
+            float directionToSun[3];
+            float sunAbove;
+            float openLow;
+            float openHigh;
+            float rayLength;
+            float sunBoost;
         };
-        static_assert(sizeof(Constants) == 176, "AutoExposure.hlsl's AutoExposureConstants.");
+        static_assert(sizeof(Constants) == 224, "AutoExposure.hlsl's AutoExposureConstants.");
 
         const CameraExposure& exposure = settings.exposure;
         Constants constants{};
@@ -195,7 +238,7 @@ public:
         constants.width = sceneColor.GetWidth();
         constants.height = sceneColor.GetHeight();
         constants.mode = static_cast<std::uint32_t>(exposure.mode);
-        constants.flags = (settings.reset ? 1u : 0u) | (exposure.locked ? 2u : 0u);
+        constants.flags = (settings.reset ? 1u : 0u) | (exposure.locked ? 2u : 0u) | (settings.quarter ? 4u : 0u);
         constants.referenceEV100 = settings.referenceEV100;
         constants.manualEffectiveEV100 = float(Photometry::ManualEV100(exposure) - double(exposure.compensation));
         constants.compensation = exposure.compensation;
@@ -217,6 +260,21 @@ public:
         constants.cloudDepthIndex = clouds ? settings.cloudDepthIndex : UINT32_MAX;
         constants.depthIndex = clouds ? settings.cloudSceneDepth->GetSRVIndex() : UINT32_MAX;
         constants.inverseViewProjection = settings.cloudInverseViewProjection;
+        const bool daylightProbe = settings.daylightTopLevel != 0 && exposure.mode == ExposureMode::Auto;
+        constants.daylightFlags = daylightProbe ? 1u : 0u;
+        constants.daylightSeconds = settings.daylightSeconds;
+        constants.cameraPosition[0] = settings.daylightCameraPosition.x;
+        constants.cameraPosition[1] = settings.daylightCameraPosition.y;
+        constants.cameraPosition[2] = settings.daylightCameraPosition.z;
+        constants.frameIndex = m_probeFrame++;
+        constants.directionToSun[0] = settings.daylightDirectionToSun.x;
+        constants.directionToSun[1] = settings.daylightDirectionToSun.y;
+        constants.directionToSun[2] = settings.daylightDirectionToSun.z;
+        constants.sunAbove = settings.daylightSunAbove;
+        constants.openLow = settings.daylightOpenLow;
+        constants.openHigh = (std::max)(settings.daylightOpenHigh, settings.daylightOpenLow + 1.0e-3f);
+        constants.rayLength = settings.daylightRayLength;
+        constants.sunBoost = settings.daylightSunBoost;
         const D3D12_GPU_VIRTUAL_ADDRESS address =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -258,12 +316,22 @@ public:
 
         m_histogramPipeline.Bind(commandList);
         commandList->SetComputeRootConstantBufferView(0, address);
-        commandList->Dispatch((constants.width + 15u) / 16u, (constants.height + 15u) / 16u, 1);
+        const std::uint32_t groupPixels = settings.quarter ? 32u : 16u;
+        commandList->Dispatch((constants.width + groupPixels - 1u) / groupPixels, (constants.height + groupPixels - 1u) / groupPixels, 1);
         uavBarrier(m_histogram);
 
         if(clouds)
         {
             settings.cloudSceneDepth->Transition(commandList, depthState);
+        }
+
+        if(daylightProbe)
+        {
+            m_daylightProbe.Bind(commandList);
+            commandList->SetComputeRootConstantBufferView(0, address);
+            commandList->SetComputeRootShaderResourceView(1, settings.daylightTopLevel);
+            commandList->Dispatch(1, 1, 1);
+            uavBarrier(m_state);
         }
 
         m_adapt.Bind(commandList);
@@ -332,7 +400,7 @@ public:
 
             if(SUCCEEDED(slot.readback->Map(0, &range, &data)))
             {
-                std::uint32_t words[8];
+                std::uint32_t words[StateWords];
                 std::memcpy(words, data, StateBytes);
                 D3D12_RANGE written{0, 0};
                 slot.readback->Unmap(0, &written);
@@ -348,6 +416,9 @@ public:
                     m_readback.invalidPixels = words[5];
                     m_readback.valid = words[6] != 0;
                     std::memcpy(&m_readback.histogramEV100, &words[7], 4);
+                    std::memcpy(&m_readback.daylight, &words[8], 4);
+                    std::memcpy(&m_readback.daylightOpenness, &words[9], 4);
+                    std::memcpy(&m_readback.daylightSun, &words[10], 4);
                 }
             }
 
@@ -375,6 +446,7 @@ public:
         m_clear.Shutdown();
         m_histogramPipeline.Shutdown();
         m_adapt.Shutdown();
+        m_daylightProbe.Shutdown();
         m_ready = false;
         m_readback = {};
         m_latestFence = 0;
@@ -392,6 +464,8 @@ private:
     ComputePipeline m_clear;
     ComputePipeline m_histogramPipeline;
     ComputePipeline m_adapt;
+    ComputePipeline m_daylightProbe;
+    std::uint32_t m_probeFrame = 0;
     Buffer m_histogram;
     Buffer m_state;
     std::array<Slot, CommandContext::FrameCount + 1> m_slots{};

@@ -495,6 +495,11 @@ private:
     std::vector<std::uint8_t> m_transformDirty;
     std::vector<RenderObjectID> m_changedPresentation;
     std::vector<std::uint8_t> m_presentationDirty;
+    // Slots whose hierarchy world or presentation history was written since the history last advanced (repeats allowed): the only
+    // ones it has to move on. All of them when the list could not grow.
+    std::vector<RenderObjectID> m_historySlots;
+    bool m_historyAll = false;
+    void NoteHistory(RenderObjectID slot) noexcept;
 };
 
 // Inline, as RenderSlotValue's were: per-slot readers in the renderer call these for every slot each frame.

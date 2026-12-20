@@ -107,6 +107,22 @@ namespace ProjectSceneMembership
     bool SaveLocalAsNew(const ProjectPaths& paths, ProjectAssetRegistry& registry, const SceneDocument& snapshot,
         const std::filesystem::path& destination, Result& result, std::string& error);
 
+    // For operations that change several documents of a World together (ProjectLevelEditing). ReadDocument gives the document and its
+    // exact bytes; CommitDocuments checks the changed documents against each other as every operation here does, writes them all or
+    // none, registers the created ones, and gives each change's written bytes.
+    struct DocumentChange
+    {
+        std::filesystem::path relativePath;
+        SceneDocument document;
+        std::optional<std::string> expectedOriginal;
+        bool create = false;
+    };
+
+    bool ReadDocument(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const AssetID& id, DocumentChange& document,
+        std::string& error);
+    bool CommitDocuments(const ProjectPaths& paths, ProjectAssetRegistry& registry, const std::vector<DocumentChange>& changes,
+        std::vector<std::string>& written, Result& result, std::string& error);
+
     // Read-only, project-wide check of the invariants; one message per problem.
     struct SceneInfo
     {
@@ -126,7 +142,7 @@ namespace ProjectSceneMembership
     // write time), so an unchanged scene is not read again. For checks that need only memberships, such as a World open's claim
     // check; a scene whose header cannot be read is a problem, as in ReadScenes.
     bool ReadSceneHeaders(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
-        std::vector<std::string>& problems);
+        std::vector<std::string>& problems, const std::atomic<bool>* cancel = nullptr);
     bool ReadScenes(const ProjectPaths& paths, const ProjectAssetRegistry& registry, std::vector<SceneInfo>& scenes,
         std::vector<std::string>& problems, const std::atomic<bool>* cancel = nullptr);
     std::vector<std::string> ValidateProject(const std::vector<SceneInfo>& scenes);

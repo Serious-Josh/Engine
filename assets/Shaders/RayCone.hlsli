@@ -1,6 +1,8 @@
 #ifndef ENGINE_RAY_CONE
 #define ENGINE_RAY_CONE
 
+#include "SceneDepth.hlsli"
+
 // Memory phase D (decision MS5): ray cones for the texture level of every material read at a ray hit (Akenine-Moller et al.,
 // "Texture Level of Detail Strategies for Real-Time Ray Tracing", Ray Tracing Gems 2019, and "Improved Shader and Texture Level
 // of Detail Using Ray Cones", JCGT 2021). A cone is a width at the ray's origin and a spread angle; at a hit its width is
@@ -67,9 +69,9 @@ RayCone RayConeFromCamera(float distance, float pixelAngle)
 float RayConeCameraPixelAngle(float4x4 inverseViewProjection, uint2 resolution, float3 direction)
 {
     const float2 step = 2.0f / float2(max(resolution, uint2(1u, 1u)));
-    const float4 axisNear = mul(inverseViewProjection, float4(0.0f, 0.0f, 0.0f, 1.0f));
-    const float4 axisFar = mul(inverseViewProjection, float4(0.0f, 0.0f, 1.0f, 1.0f));
-    const float4 nextFar = mul(inverseViewProjection, float4(0.0f, step.y, 1.0f, 1.0f));
+    const float4 axisNear = mul(inverseViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_NEAR, 1.0f));
+    const float4 axisFar = mul(inverseViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_FAR, 1.0f));
+    const float4 nextFar = mul(inverseViewProjection, float4(0.0f, step.y, SCENE_DEPTH_FAR, 1.0f));
     const float3 origin = axisNear.xyz / axisNear.w;
     const float3 axis = normalize(axisFar.xyz / axisFar.w - origin);
     const float3 next = normalize(nextFar.xyz / nextFar.w - origin);

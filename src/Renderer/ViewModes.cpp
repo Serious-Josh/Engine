@@ -1,4 +1,5 @@
 #include "Renderer/Renderer.h"
+#include "SceneDepth.h"
 #include "Renderer/Displacement/DisplacementPass.h"
 #include "Renderer/Vertex.h"
 
@@ -66,9 +67,9 @@ bool Renderer::EnsureViewModePipelines(unsigned int mode)
 
         if(mode == ModeDepth)
         {
-            description.depthBias = 8;
-            description.slopeScaledDepthBias = 1.5f;
-            description.depthBiasClamp = 0.01f;
+            description.depthBias = -8;
+            description.slopeScaledDepthBias = -1.5f;
+            description.depthBiasClamp = -0.01f;
         }
         else
         {
@@ -81,7 +82,7 @@ bool Renderer::EnsureViewModePipelines(unsigned int mode)
         if(mode >= ModeWireframe)
         {
             description.fillMode = D3D12_FILL_MODE_WIREFRAME;
-            description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            description.depthComparison = SceneDepth::NearerOrEqual;
             description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
             description.alphaBlend = mode == ModeShadedWireframe;
         }
@@ -168,7 +169,7 @@ void Renderer::RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorView
     m_viewModeDepth.Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     const D3D12_CPU_DESCRIPTOR_HANDLE color = m_finalSceneColor.GetRTV();
     const D3D12_CPU_DESCRIPTOR_HANDLE depth = m_viewModeDepth.GetDSV();
-    commandList->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    commandList->ClearDepthStencilView(depth, D3D12_CLEAR_FLAG_DEPTH, SceneDepth::Far, 0, 0, nullptr);
 
     if(viewMode == EditorViewMode::Wireframe)
     {

@@ -54,6 +54,23 @@ bool ValidateCookedMeshResidencyEvidence(const CookedMeshResidencyEvidence& evid
     return true;
 }
 
+void FileSceneAssetCatalog::BeginArchiveStreaming()
+{
+    m_archiveStreaming = m_textureStreamingEnabled = bool(m_archiveScene);
+
+    // The opening scene's meshes are shared by the levels that follow, beyond the tickets they were prepared with.
+    for(auto& [key, asset] : m_projectMeshes)
+    {
+        if(m_archiveStreaming && asset->cooked)
+        {
+            auto evidence = std::make_shared<CookedMeshResidencyEvidence>(*asset->cooked);
+            evidence->current = std::make_shared<std::atomic<bool>>(true);
+            m_cookedMetadata.insert_or_assign(key, evidence);
+            asset->cooked = std::move(evidence);
+        }
+    }
+}
+
 FileSceneAssetCatalog::CookedPreparationResult FileSceneAssetCatalog::RetainPreparedCookedMetadata(
     std::string_view reference, const ProjectMeshPreparationService::Completion& completion,
     const ProjectMeshPreparationService& preparation)
@@ -113,7 +130,8 @@ FileSceneAssetCatalog::CookedPreparationResult FileSceneAssetCatalog::RetainPrep
         evidence->provider = completion.provider;
         evidence->asset = identity.cooked;
         evidence->metadata = completion.metadata;
-        evidence->current = completion.current;
+        // A preparation's evidence ends with its ticket; a streamed level's lasts as long as the archive, which never changes.
+        evidence->current = m_archiveStreaming ? std::make_shared<std::atomic<bool>>(true) : completion.current;
 
         if(!ValidateCookedMeshResidencyEvidence(*evidence, reference, &error))
         {
@@ -133,7 +151,8 @@ FileSceneAssetCatalog::CookedPreparationResult FileSceneAssetCatalog::RetainPrep
 
 FileSceneAssetCatalog::CookedPreparationResult FileSceneAssetCatalog::ResolvePreparedCookedMesh(
     std::string_view reference, const ProjectMeshPreparationService::Completion& completion,
-    const ProjectMeshPreparationService& preparation, const Renderer& renderer, const FileSceneRuntime& runtime)
+    const ProjectMeshPreparationService& preparation, const Renderer& renderer, const FileSceneRuntime& runtime,
+    Renderer* deferredUploads, MeshBuild* build)
 {
     if(completion.status != Status::Available) { return Fail(completion.status, Failure::Completion, completion.error); }
     if(completion.identity.mode != ProjectMeshPreparationService::PreparationMode::Geometry || !completion.geometry)
@@ -177,8 +196,13 @@ FileSceneAssetCatalog::CookedPreparationResult FileSceneAssetCatalog::ResolvePre
                 }
             }
 
-            result.mesh = CreateProjectMesh(key, completion.geometry, result.evidence);
+            result.mesh = CreateProjectMesh(key, completion.geometry, result.evidence, deferredUploads, build);
             if(!result.mesh) { return Fail(Status::Failed, Failure::GPU, m_meshError); }
+        }
+
+        if(const auto created = m_projectMeshes.find(key); created != m_projectMeshes.end() && !created->second->published)
+        {
+            return result; // Its copies are queued; it can be described once they are submitted.
         }
 
         // Upload completion is proved by the existing synchronous uploader.

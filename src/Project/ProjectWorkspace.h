@@ -8,6 +8,8 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 // Personal, per-project Editor state in <ProjectRoot>/.engine/Workspace.json. Not shared project
 // configuration (that is the manifest) and not global preferences.
@@ -60,6 +62,24 @@ public:
     std::optional<std::filesystem::path> ResolveLastScene(
         const ProjectContext& project,
         std::string& errorMessage) const;
+
+    // Which Local Levels this person has loaded in a World: all but the ones listed, or those around the camera.
+    struct WorldLevels
+    {
+        bool aroundCamera = false;
+        std::vector<std::string> unloaded;
+    };
+
+    // The same for every World of the project: the unloaded levels of all of them, and the Worlds that load around the camera.
+    struct EveryWorldLevels
+    {
+        std::vector<std::string> unloaded;
+        std::vector<std::string> aroundCamera;
+    };
+
+    WorldLevels GetWorldLevels(std::string_view worldID) const;
+    EveryWorldLevels GetEveryWorldLevels() const;
+    void SetWorldLevels(const std::string& worldID, const WorldLevels& levels);
 
 private:
     nlohmann::json m_document = nlohmann::json::object();

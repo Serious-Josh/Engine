@@ -186,7 +186,9 @@ namespace SceneHierarchy
                     return Fail(&error, "Cannot generate subtree duplicate identity.");
                 }
 
-                fresh = generated->ToString();
+                // In a World an object's id starts with its level's ("<level>/<id>"): the copy stays in the level.
+                const size_t level = object.id.find('/');
+                fresh = (level == std::string::npos ? std::string() : object.id.substr(0, level + 1)) + generated->ToString();
             }
             while(!used.insert(fresh).second);
 

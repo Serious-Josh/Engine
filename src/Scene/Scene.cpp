@@ -531,6 +531,16 @@ void Scene::NoteBindingWrite(RenderObjectID slot) noexcept
     }
 }
 
+void Scene::AdvanceStructureInPlace() noexcept
+{
+    if(m_structureKeptThrough != m_structureRevision)
+    {
+        m_structureKeptSince = m_structureRevision;
+    }
+
+    m_structureKeptThrough = ++m_structureRevision;
+}
+
 void Scene::ResetBindingJournal() noexcept
 {
     // A reader's sequence is at most the current one; past the floor, none is answered.
@@ -1252,7 +1262,11 @@ void Scene::AppendFreeSlots(std::size_t count)
 #ifndef NDEBUG
     m_bindingMirror.resize(first + count);
 #endif
-    ResetBindingJournal();
+
+    for(RenderObjectID slot = first; slot < first + count; ++slot)
+    {
+        NoteBindingWrite(slot);
+    }
 
     if(HasHierarchy())
     {
@@ -1274,7 +1288,7 @@ void Scene::AppendFreeSlots(std::size_t count)
         m_hierarchyHasChildren.resize(first + count, false);
     }
 
-    ++m_structureRevision;
+    AdvanceStructureInPlace();
 }
 
 // One placement value of one slot (the table's column).
@@ -1301,16 +1315,19 @@ void Scene::WriteRuntimeLocal(RenderObjectID slot, const std::optional<Transform
 void Scene::WritePreviousPresented(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
 {
     m_slots.m_previousPresented[slot] = value;
+    m_slots.NoteHistory(slot);
 }
 
 void Scene::WriteHierarchyWorld(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
 {
     m_slots.m_hierarchyWorlds[slot] = value;
+    m_slots.NoteHistory(slot);
 }
 
 void Scene::WritePreviousHierarchyWorld(RenderObjectID slot, const std::optional<Matrix4>& value) noexcept
 {
     m_slots.m_previousHierarchyWorlds[slot] = value;
+    m_slots.NoteHistory(slot);
 }
 
 bool Scene::CheckSlotTable(std::string* error) const

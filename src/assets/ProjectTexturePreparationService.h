@@ -30,12 +30,26 @@ public:
         size_t archiveBytes = 256 * 1024 * 1024;
     };
 
+    // Streaming phase 1 (p1-04): a source whose content was already hashed (a resident texture's). While the file still has this
+    // size and modification time, a request takes its digest as known instead of reading the whole source twice for it.
+    struct KnownSource
+    {
+        std::uintmax_t bytes = 0;
+        std::filesystem::file_time_type modified;
+        std::string digest;
+        bool operator==(const KnownSource&) const = default;
+    };
+
     struct Options
     {
         unsigned int policyRevision = 1; // Existing PrepareProjectTexture policy.
         // M-13: key of the texture's effective import settings for this interpretation (TextureImport::KeyFor), set by
         // Request. A settings change gives a new identity, so cached CPU results are not reused.
         std::uint64_t importKey = 0;
+        // p1-04: the levels wanted. A partial request takes the digest of an unchanged file (identity, size and write time) from
+        // SourceDigestMemo, and hashes a new one once, under its pin, instead of before and after.
+        TextureMipRange range;
+        std::optional<KnownSource> known;
         bool operator==(const Options&) const = default;
     };
 
@@ -65,6 +79,8 @@ public:
         std::shared_ptr<TextureSourceEvidence> source;
         std::uintmax_t sourceBytes = 0;
         std::filesystem::file_time_type sourceModified;
+        // p1-04: the file bytes this preparation read, hashing included, and what it reads without a range or known source.
+        TextureReadReport read;
     };
 
     ProjectTexturePreparationService();
@@ -81,7 +97,7 @@ public:
         ProjectTextureInterpretation interpretation, Options options, std::uint64_t generation,
         std::uint64_t& ticket, std::string& error);
     bool RequestArchive(std::shared_ptr<const CookedMeshSource::ArchiveProvider>, const AssetID&, ProjectTextureInterpretation,
-        std::uint64_t generation, std::uint64_t& ticket, std::string& error);
+        std::uint64_t generation, std::uint64_t& ticket, std::string& error, TextureMipRange range = {});
     std::optional<Completion> PollArchive(std::uint64_t ticket);
     bool ValidateArchive(const Completion&, std::string& error) const;
     std::optional<Completion> Poll(std::uint64_t ticket, const ProjectPaths& paths,

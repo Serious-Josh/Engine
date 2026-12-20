@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <optional>
+#include <utility>
 
 namespace
 {
@@ -468,17 +469,43 @@ void GameAudioSession::PublishAcousticScene(std::vector<AcousticObject> objects)
         return;
     }
 
-    std::uint64_t id = 0;
+    m_nextAcousticObject = 1;
 
     for(AcousticObject& object : objects)
     {
-        ++id;
-
-        if(m_audio->SetAcousticObject(id, std::move(object.mesh), object.world))
-        {
-            m_acousticObjects.push_back({std::move(object.objectID), id, object.world});
-        }
+        AddAcousticObject(std::move(object));
     }
+}
+
+void GameAudioSession::AddAcousticObject(AcousticObject object)
+{
+    if(!Running() || !m_audio->IsAcousticSimulationAvailable())
+    {
+        return;
+    }
+
+    const std::uint64_t id = m_nextAcousticObject++;
+
+    if(m_audio->SetAcousticObject(id, std::move(object.mesh), object.world))
+    {
+        m_acousticObjects.push_back({std::move(object.objectID), id, object.world});
+    }
+}
+
+void GameAudioSession::RemoveAcousticObjects(std::span<const std::string> objectIDs)
+{
+    const std::set<std::string, std::less<>> objects(objectIDs.begin(), objectIDs.end());
+    std::erase_if(m_acousticObjects, [&](const PublishedAcousticObject& object)
+    {
+        const bool removed = objects.contains(object.objectID);
+
+        if(removed && Running())
+        {
+            m_audio->RemoveAcousticObject(object.id);
+        }
+
+        return removed;
+    });
 }
 
 void GameAudioSession::UpdateAcousticTransforms(const AcousticTransformResolver& resolve)
@@ -514,11 +541,58 @@ void GameAudioSession::SetPoseResolver(PoseResolver resolve)
 void GameAudioSession::RegisterSceneSources(std::vector<SceneSource> sources)
 {
     m_sources.clear();
-    m_sources.reserve(sources.size());
+    AddSceneSources(std::move(sources));
+}
+
+void GameAudioSession::SetSceneSourcesActive(std::span<const std::string> objectIDs, bool active)
+{
+    const std::set<std::string, std::less<>> objects(objectIDs.begin(), objectIDs.end());
+
+    for(SourceState& source : m_sources)
+    {
+        if(source.active == active || !objects.contains(source.authored.objectID))
+        {
+            continue;
+        }
+
+        source.active = active;
+
+        if(active)
+        {
+            if(std::exchange(source.resumes, false) && source.enabled && Running())
+            {
+                StartSource(source);
+            }
+
+            continue;
+        }
+
+        const OwnedEvent* current = source.event && Running() ? FindOwned(*source.event) : nullptr;
+
+        if(current)
+        {
+            source.resumes = IsEventSounding(*current);
+            StopAndRelease(static_cast<std::size_t>(current - m_events.data()));
+            source.event.reset();
+        }
+    }
+}
+
+void GameAudioSession::RemoveSceneSources(std::span<const std::string> objectIDs)
+{
+    SetSceneSourcesActive(objectIDs, false);
+    const std::set<std::string, std::less<>> objects(objectIDs.begin(), objectIDs.end());
+    std::erase_if(m_sources, [&](const SourceState& source) { return objects.contains(source.authored.objectID); });
+}
+
+void GameAudioSession::AddSceneSources(std::vector<SceneSource> sources)
+{
+    m_sources.reserve(m_sources.size() + sources.size());
 
     for(SceneSource& source : sources)
     {
         SourceState state;
+        state.active = source.active;
         state.enabled = source.enabled;
         state.authored = std::move(source);
         m_sources.push_back(std::move(state));
@@ -531,6 +605,11 @@ void GameAudioSession::StartAutoplaySources()
 
     for(SourceState& source : m_sources)
     {
+        if(!source.active)
+        {
+            continue;
+        }
+
         // A script that started, stopped or disabled the source during startup has decided for it.
         const bool autoplay = source.authored.autoplay && source.enabled && !source.autoplayHandled;
         source.autoplayHandled = true;
@@ -1152,6 +1231,11 @@ bool GameAudioSession::PlayAudioSource(std::string_view objectKey)
     if(!source->enabled)
     {
         Warn("AudioSource.Play on '" + source->authored.label + "': the source is disabled; Play is ignored.");
+        return false;
+    }
+
+    if(!source->active)
+    {
         return false;
     }
 

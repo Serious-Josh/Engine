@@ -256,12 +256,13 @@ namespace
 
         const ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
 
-        if(ImGui::BeginTable("Budget categories", 4, flags))
+        if(ImGui::BeginTable("Budget categories", 5, flags))
         {
             ImGui::TableSetupColumn("Category");
             ImGui::TableSetupColumn("Used");
             ImGui::TableSetupColumn("Budget");
             ImGui::TableSetupColumn("Utilization");
+            ImGui::TableSetupColumn("Outside Engine's heaps");
             ImGui::TableHeadersRow();
 
             for(std::size_t index = 0; index < MemoryBudget::CategoryCount; ++index)
@@ -286,6 +287,10 @@ namespace
                 {
                     ImGui::TextColored(UnavailableColor, "-");
                 }
+
+                // Committed resources of the category (cloud, weather and fog volumes, small textures): not in Used.
+                ImGui::TableSetColumnIndex(4);
+                BytesCell(usage.committedBytes != 0, usage.committedBytes);
             }
 
             LabelCell("Pool free (reusable)");

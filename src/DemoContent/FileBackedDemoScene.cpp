@@ -52,7 +52,7 @@ FileBackedDemoScene::FileBackedDemoScene(SceneDocument unsavedDocument)
 }
 
 FileBackedDemoScene::FileBackedDemoScene(std::shared_ptr<CompositeWorld> composite)
-    : m_unsavedDocument(composite->document), m_compositeWorld(std::move(composite))
+    : m_unsavedDocument(composite->LoadedDocument()), m_compositeWorld(std::move(composite))
 {
 }
 
@@ -130,8 +130,10 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
     std::string error;
 
     // Any failure leaves the candidate for its stager to shut down; the step is reset so it cannot resume.
-    const auto fail = [&]()
+    const auto fail = [&](std::string reason)
     {
+        Log::Error("Could not prepare the scene: " + reason);
+        m_stagingError = std::move(reason);
         m_stagingStep = StagingStep::Idle;
         Shutdown();
         return false;
@@ -166,6 +168,14 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
             }
 
             m_runtime->SetEcsShadowLevels(std::move(levelIDs), placements);
+
+            for(std::size_t level = 0; level < m_compositeWorld->loaded.size(); ++level)
+            {
+                if(!m_compositeWorld->loaded[level])
+                {
+                    m_runtime->MarkLevelUnloaded(level + 1);
+                }
+            }
 
             // ECS phase 9 (9d-4): the World-wide roles decided by this all-at-once build, for levels composed on their own.
             SceneLevels::WorldPolicies policies;
@@ -227,6 +237,7 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
         if (!opened)
         {
             Log::Error("Failed to open file-backed scene: " + error);
+            m_stagingError = error;
             m_stagingStep = StagingStep::Idle;
             return false;
         }
@@ -239,8 +250,7 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
         if (!m_assets.Initialize(m_stagingInputs.device, *m_stagingInputs.uploader, *m_stagingInputs.descriptorHeap,
                 m_stagingInputs.vertexShader, m_stagingInputs.pixelShader))
         {
-            Log::Error("Failed to initialize file-backed scene assets.");
-            return fail();
+            return fail("Its GPU resources could not be created.");
         }
 
         if (m_archiveScene)
@@ -260,9 +270,12 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
     case StagingStep::Prepare:
         if (!(metadataOnly ? m_runtime->PrepareMetadata(m_assets, &error) : m_runtime->Prepare(m_assets, &error)))
         {
-            Log::Error("Failed to prepare file-backed scene: " + error + " " +
-                m_assets.GetLastMeshError() + " " + m_assets.GetLastMaterialError());
-            return fail();
+            for(const std::string& detail : {m_assets.GetLastMeshError(), m_assets.GetLastMaterialError()})
+            {
+                error += detail.empty() || error.contains(detail) ? "" : " " + detail;
+            }
+
+            return fail(error);
         }
 
         m_stagingStep = StagingStep::Commit;
@@ -272,8 +285,7 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
         // The commit re-verifies the registry and disk against the preparation, so frames between the steps are safe.
         if (!(metadataOnly ? m_runtime->CommitMetadata(m_assets, &error) : m_runtime->Commit(&error)))
         {
-            Log::Error("Failed to commit file-backed scene: " + error);
-            return fail();
+            return fail(error);
         }
 
         m_stagingStep = StagingStep::Idle;
@@ -318,7 +330,7 @@ void FileBackedDemoScene::AdvanceTextureStreaming(FileSceneAssetCatalog::Texture
     bool forceExpensive, ProjectTexturePreparationService& preparation, Renderer& renderer,
     const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish)
 {
-    if(m_archiveScene || !m_initialized || m_objectMutationCandidate || m_runtime->HasMaterialAssignment())
+    if(!m_initialized || m_objectMutationCandidate || m_runtime->HasMaterialAssignment())
     {
         return;
     }
@@ -820,6 +832,12 @@ bool FileBackedDemoScene::ProjectComposite(CompositeWorldProjection& projection,
     return true;
 }
 
+std::shared_ptr<const SceneDocument> FileBackedDemoScene::CaptureWorldDocument(std::string& error) const
+{
+    CompositeWorldProjection projection;
+    return ProjectComposite(projection, &error) ? std::make_shared<const SceneDocument>(std::move(projection.world)) : nullptr;
+}
+
 bool FileBackedDemoScene::LoadCompositeLevel(Renderer& renderer, std::size_t levelIndex, const CompositeWorldSource* source,
     std::vector<RenderObjectID>& pendingMeshSlots, std::string& error)
 {
@@ -837,7 +855,7 @@ bool FileBackedDemoScene::LoadCompositeLevel(Renderer& renderer, std::size_t lev
 
     // ECS phase 9 (9d-4): the member on its own (O(member)), under the World-wide roles decided when the World opened.
     const CompositeWorldSource& member = source ? *source : m_compositeWorld->localSources[levelIndex];
-    const ScenePlacement& placement = m_compositeWorld->worldSource.document.members[levelIndex].placement;
+    const ScenePlacement& placement = m_compositeWorld->levels[levelIndex].placement;
     std::vector<SceneObjectDocument> slice;
 
     if(!ComposeMemberSlice(m_compositeWorld->worldID, placement, member, CompositePolicies(), slice, error))
@@ -885,7 +903,7 @@ bool FileBackedDemoScene::CommitStagedLevel(Renderer& renderer, const StagedLeve
     return CommitLevelSlice(renderer, staged.levelIndex, staged.source, staged.slice, pendingMeshSlots, error);
 }
 
-bool FileBackedDemoScene::BeginStagedLevelCommit(const StagedLevel& staged, std::string& error)
+bool FileBackedDemoScene::BeginStagedLevelCommit(StagedLevel& staged, std::string& error)
 {
     if(!staged.succeeded)
     {
@@ -902,14 +920,14 @@ bool FileBackedDemoScene::BeginStagedLevelCommit(const StagedLevel& staged, std:
     }
 
     CheckLevelSlice(staged.levelIndex, staged.source, staged.slice);
-    const PlacementTranslation placement = m_compositeWorld->worldSource.document.members[staged.levelIndex].placement.position;
+    const PlacementTranslation placement = m_compositeWorld->levels[staged.levelIndex].placement.position;
 
-    if(!m_runtime->BeginLevelCommit(staged.levelIndex + 1, placement, staged.slice, error))
+    if(!m_runtime->BeginLevelCommit(staged.levelIndex + 1, placement, std::move(staged.slice), error))
     {
         return false;
     }
 
-    m_committingLevel.emplace(staged.levelIndex, staged.source);
+    m_committingLevel.emplace(staged.levelIndex, std::move(staged.source));
     return true;
 }
 
@@ -926,8 +944,17 @@ FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceStagedLevelCommit(
 
     if(step == FileSceneRuntime::LevelCommitStep::Done)
     {
-        m_compositeWorld->localSources[m_committingLevel->first] = std::move(m_committingLevel->second);
-        m_compositeWorld->loaded[m_committingLevel->first] = true;
+        const std::size_t index = m_committingLevel->first;
+        m_compositeWorld->SetLevelSource(index, std::move(m_committingLevel->second));
+        m_compositeWorld->loaded[index] = true;
+        // It is exactly its file, so it counts as unchanged from here. A placement moved while it was unloaded is an edit of the
+        // World.
+        m_runtime->ClearChangedLevel(index + 1);
+
+        if(m_compositeWorld->levels[index].placement != m_compositeWorld->worldSource.document.members[index].placement)
+        {
+            m_runtime->GetEcsShadow()->MarkLevelChanged(0);
+        }
     }
 
     if(step != FileSceneRuntime::LevelCommitStep::Progress)
@@ -957,7 +984,11 @@ void FileBackedDemoScene::CheckLevelSlice(std::size_t levelIndex, const Composit
 #ifndef NDEBUG
     // The slice composed on its own equals the level's slice in an all-at-once build of the same sources (a difference means a
     // World-wide role moved since the World opened, or the composition drifted).
-    if(SceneEcsShadow::CheckEnabled())
+    // An all-at-once build needs every level's content.
+    const bool wholeWorld = std::ranges::none_of(m_compositeWorld->localSources,
+        [](const CompositeWorldSource& level) { return level.released.has_value(); });
+
+    if(SceneEcsShadow::CheckEnabled() && wholeWorld)
     {
         std::vector<SceneObjectDocument> whole;
         std::string wholeError;
@@ -983,26 +1014,81 @@ bool FileBackedDemoScene::CommitLevelSlice(Renderer& renderer, std::size_t level
     std::span<const SceneObjectDocument> slice, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error)
 {
     CheckLevelSlice(levelIndex, source, slice);
-    const PlacementTranslation placement = m_compositeWorld->worldSource.document.members[levelIndex].placement.position;
+    const PlacementTranslation placement = m_compositeWorld->levels[levelIndex].placement.position;
 
     if(!m_runtime->CommitLevel(renderer, m_assets, levelIndex + 1, placement, slice, pendingMeshSlots, error))
     {
         return false;
     }
 
-    m_compositeWorld->localSources[levelIndex] = source;
+    m_compositeWorld->SetLevelSource(levelIndex, source);
     m_compositeWorld->loaded[levelIndex] = true;
     return true;
 
 }
 
-bool FileBackedDemoScene::BeginCompositeLevelUnload(std::size_t levelIndex, std::string& error)
+bool FileBackedDemoScene::SetLevelStreamingSettings(std::size_t levelIndex, const LevelStreamingSettings& settings, std::string& error)
 {
-    if(!CanUnloadCompositeLevel(levelIndex, error) || !m_runtime->BeginLevelUnload(levelIndex + 1, error))
+    if(!m_compositeWorld || levelIndex >= m_compositeWorld->levels.size())
+    {
+        error = "No such Local Level in an open World.";
+        return false;
+    }
+
+    if(const char* problem = ValidateLevelStreamingSettings(settings))
+    {
+        error = problem;
+        return false;
+    }
+
+    m_compositeWorld->levels[levelIndex].streaming = settings;
+    return true;
+}
+
+bool FileBackedDemoScene::SetWorldStreamingSettings(const WorldStreamingSettings& settings, std::string& error)
+{
+    const char* problem = m_compositeWorld ? ValidateWorldStreamingSettings(settings) : "No World is open.";
+
+    if(problem)
+    {
+        error = problem;
+        return false;
+    }
+
+    m_compositeWorld->streaming = settings;
+    return true;
+}
+
+void FileBackedDemoScene::KeepLevelPlacement(std::size_t levelIndex)
+{
+    if(const std::optional<ScenePlacement> placement = m_runtime->GetLevelPlacement(levelIndex + 1))
+    {
+        m_compositeWorld->levels[levelIndex].placement = *placement;
+    }
+}
+
+void FileBackedDemoScene::RefreshAutomaticBounds(std::size_t levelIndex)
+{
+    if(!m_compositeWorld || !m_runtime || levelIndex >= m_compositeWorld->levels.size() || !m_compositeWorld->loaded[levelIndex] ||
+        m_compositeWorld->levels[levelIndex].streaming.authoredBounds)
+    {
+        return;
+    }
+
+    if(const std::optional<LevelBounds> bounds = m_runtime->ComputeLevelBounds(levelIndex + 1))
+    {
+        m_compositeWorld->levels[levelIndex].streaming.bounds = {*bounds};
+    }
+}
+
+bool FileBackedDemoScene::BeginCompositeLevelUnload(std::size_t levelIndex, std::string& error, bool discardEdits)
+{
+    if(!CanUnloadCompositeLevel(levelIndex, error, discardEdits) || !m_runtime->BeginLevelUnload(levelIndex + 1, error))
     {
         return false;
     }
 
+    KeepLevelPlacement(levelIndex);
     m_unloadingLevel = levelIndex;
     return true;
 }
@@ -1021,6 +1107,8 @@ FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceCompositeLevelUnlo
     if(step == FileSceneRuntime::LevelCommitStep::Done)
     {
         m_compositeWorld->loaded[*m_unloadingLevel] = false;
+        // Its next load reads its file.
+        m_compositeWorld->localSources[*m_unloadingLevel].Release();
     }
 
     if(step != FileSceneRuntime::LevelCommitStep::Progress)
@@ -1031,7 +1119,7 @@ FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceCompositeLevelUnlo
     return step;
 }
 
-bool FileBackedDemoScene::CanUnloadCompositeLevel(std::size_t levelIndex, std::string& error) const
+bool FileBackedDemoScene::CanUnloadCompositeLevel(std::size_t levelIndex, std::string& error, bool discardEdits) const
 {
     if(!m_compositeWorld || !m_runtime || levelIndex >= m_compositeWorld->levels.size() || levelIndex >= m_compositeWorld->loaded.size() ||
         !m_compositeWorld->loaded[levelIndex])
@@ -1040,21 +1128,49 @@ bool FileBackedDemoScene::CanUnloadCompositeLevel(std::size_t levelIndex, std::s
         return false;
     }
 
-    // The dirty pin: a level with unsaved edits stays loaded until it is saved (its edits are never dropped).
-    std::vector<bool> dirty;
-
-    if(!GetCompositeDirtyDocuments(dirty, &error))
+    if(discardEdits)
     {
-        return false;
+        return true;
     }
 
-    if(levelIndex + 1 < dirty.size() && dirty[levelIndex + 1])
+    // The dirty pin: a level with unsaved edits stays loaded until it is saved (its edits are never dropped unasked).
+    if(HasUnsavedLevelEdits(levelIndex) || m_runtime->LevelHasLiveTransformEdits(levelIndex + 1))
     {
         error = "Local Level '" + m_compositeWorld->levels[levelIndex].name + "' has unsaved edits; save it before unloading it.";
         return false;
     }
 
     return true;
+}
+
+bool FileBackedDemoScene::HasUnsavedLevelEdits(std::size_t levelIndex) const
+{
+    const SceneEcsShadow* shadow = m_runtime ? m_runtime->GetEcsShadow() : nullptr;
+    const std::size_t row = levelIndex + 1;
+
+    if(!shadow || !m_compositeWorld || levelIndex >= m_compositeWorld->loaded.size() || !m_compositeWorld->loaded[levelIndex])
+    {
+        return false;
+    }
+
+    if(row < shadow->ChangedLevels().size() && !shadow->ChangedLevels()[row])
+    {
+        return false;
+    }
+
+    const std::uint64_t revision = shadow->LevelRevision(row);
+
+    if(const auto compared = m_comparedLevels.find(levelIndex); compared != m_comparedLevels.end() &&
+        compared->second.revision == revision)
+    {
+        return compared->second.unsaved;
+    }
+
+    std::vector<bool> dirty;
+    // A level that cannot be compared stays loaded.
+    const bool unsaved = !GetCompositeDirtyDocuments(dirty, nullptr) || row >= dirty.size() || dirty[row];
+    m_comparedLevels[levelIndex] = {revision, unsaved};
+    return unsaved;
 }
 
 bool FileBackedDemoScene::UnloadCompositeLevel(Renderer& renderer, std::size_t levelIndex, std::string& error)
@@ -1080,6 +1196,8 @@ bool FileBackedDemoScene::UnloadCompositeLevel(Renderer& renderer, std::size_t l
         return false;
     }
 
+    KeepLevelPlacement(levelIndex);
+
     if(!m_runtime->UnloadLevel(renderer, levelIndex + 1, error))
     {
         return false;
@@ -1094,7 +1212,25 @@ bool FileBackedDemoScene::GetCompositeDirtyDocuments(std::vector<bool>& dirty, s
     // ECS phase 4: levels the registry saw no change in since they last compared equal are clean without a projection.
     const std::vector<bool> changed = m_compositeWorld ? m_runtime->GetChangedLevels() : std::vector<bool>{};
 
-    if(m_compositeWorld && changed.size() == 1 + m_compositeWorld->levels.size() && std::ranges::find(changed, true) == changed.end())
+    // Streaming settings live in the World's document only, not in the registry.
+    bool settingsChanged = m_compositeWorld && m_compositeWorld->streaming != m_compositeWorld->worldSource.document.levelStreaming;
+
+    for(std::size_t index = 0; m_compositeWorld && index < m_compositeWorld->levels.size(); ++index)
+    {
+        LevelStreamingSettings saved = m_compositeWorld->worldSource.document.members[index].streaming;
+        const LevelStreamingSettings& current = m_compositeWorld->levels[index].streaming;
+
+        if(!saved.authoredBounds && !current.authoredBounds)
+        {
+            saved.bounds = current.bounds;
+        }
+
+        settingsChanged = settingsChanged || saved != current || (!m_compositeWorld->loaded[index] &&
+            m_compositeWorld->levels[index].placement != m_compositeWorld->worldSource.document.members[index].placement);
+    }
+
+    if(m_compositeWorld && !settingsChanged && changed.size() == 1 + m_compositeWorld->levels.size() &&
+        std::ranges::find(changed, true) == changed.end())
     {
         dirty.assign(changed.size(), false);
         return true;
@@ -1135,6 +1271,12 @@ bool FileBackedDemoScene::SaveCompositeDocuments(const ProjectPaths& paths, Proj
 
         return false;
     }
+
+    for(std::size_t index = 0; index < m_compositeWorld->levels.size(); ++index)
+    {
+        RefreshAutomaticBounds(index);
+    }
+
     CompositeWorldProjection projection;
 
     if(!ProjectComposite(projection, errorMessage))
@@ -1143,13 +1285,30 @@ bool FileBackedDemoScene::SaveCompositeDocuments(const ProjectPaths& paths, Proj
     }
 
     // Document 0 is the World; document i + 1 is levels[i]. Only dirty documents are written, each against its baseline bytes.
-    const auto dirty = DirtyCompositeDocuments(*m_compositeWorld, projection);
+    auto dirty = DirtyCompositeDocuments(*m_compositeWorld, projection);
+
+    // The World file records the automatic bounds of the levels saved with it. A World with edits of its own takes them when it is
+    // saved itself.
+    bool saveWorldBounds = false;
+
+    for(std::size_t index = 0; !dirty[0] && index < m_compositeWorld->levels.size(); ++index)
+    {
+        const bool written = dirty[index + 1] && (!onlyDocument || *onlyDocument == index + 1);
+
+        if(written && projection.world.members[index].streaming.bounds !=
+            m_compositeWorld->worldSource.document.members[index].streaming.bounds)
+        {
+            dirty[0] = true;
+            saveWorldBounds = true;
+            break;
+        }
+    }
     std::vector<ProjectSceneMembership::DocumentSave> saves;
     std::vector<std::size_t> indices;
 
     for(std::size_t index = 0; index < dirty.size(); ++index)
     {
-        if(!dirty[index] || (onlyDocument && *onlyDocument != index))
+        if(!dirty[index] || (onlyDocument && *onlyDocument != index && !(index == 0 && saveWorldBounds)))
         {
             continue;
         }
@@ -1185,6 +1344,8 @@ bool FileBackedDemoScene::SaveCompositeDocuments(const ProjectPaths& paths, Proj
         baseline.document = saves[entry].document;
         SerializeSceneDocument(baseline.document, baseline.bytes);
     }
+
+    m_comparedLevels.clear();
 
     for(std::size_t index = 0; index < m_compositeWorld->levels.size(); ++index)
     {
@@ -1444,6 +1605,22 @@ bool FileBackedDemoScene::SetObjectMistEmitter(const SceneObjectMetadata& select
     }
 
     return m_runtime->SetObjectMistEmitter(selection, expected, replacement, errorMessage);
+}
+
+bool FileBackedDemoScene::SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+    const SceneEcs::ComponentValue& replacement, std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Streaming editing requires an initialized scene without pending structure changes.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetObjectStreaming(selection, expected, replacement, errorMessage);
 }
 
 bool FileBackedDemoScene::SetObjectThreadSet(const SceneObjectMetadata& selection,
@@ -1821,13 +1998,30 @@ bool FileBackedDemoScene::RefreshEnvironmentPreview(bool rereadWorld)
 
 SkyType FileBackedDemoScene::GetEffectiveSkyType() const noexcept
 {
-    if(IsArchiveActivation())
+    if(IsArchiveActivation() && !m_levelSky)
     {
         const auto document = GetSceneSettings();
         return document ? SceneDocumentSkyType(*document) : SkyType::Neutral;
     }
 
-    return EffectiveSkyType(m_effectiveEnvironment);
+    return EffectiveSkyType(m_levelSky ? *m_levelSky : m_effectiveEnvironment);
+}
+
+void FileBackedDemoScene::ShowLevelSky(const EffectiveSceneEnvironment* level)
+{
+    if(!level)
+    {
+        m_levelSky.reset();
+    }
+    else if(!m_levelSky || *m_levelSky != *level)
+    {
+        m_levelSky = *level;
+    }
+}
+
+const SceneLightingSettings& FileBackedDemoScene::GetShownLightingSettings() const
+{
+    return m_levelSky ? m_levelSky->lightingSettings : m_runtime->GetViewSettings().GetLightingSettings();
 }
 
 std::optional<PhysicalSkySettings> FileBackedDemoScene::GetEffectivePhysicalSky() const
@@ -1837,13 +2031,13 @@ std::optional<PhysicalSkySettings> FileBackedDemoScene::GetEffectivePhysicalSky(
         return std::nullopt;
     }
 
-    if(IsArchiveActivation())
+    if(IsArchiveActivation() && !m_levelSky)
     {
         const auto document = GetSceneSettings();
         return document && document->physicalSky ? *document->physicalSky : PhysicalSkySettings{};
     }
 
-    return m_effectiveEnvironment.physicalSky.value_or(PhysicalSkySettings{});
+    return (m_levelSky ? *m_levelSky : m_effectiveEnvironment).physicalSky.value_or(PhysicalSkySettings{});
 }
 
 std::optional<WeatherSettings> FileBackedDemoScene::GetEffectiveWeather() const
@@ -1853,13 +2047,13 @@ std::optional<WeatherSettings> FileBackedDemoScene::GetEffectiveWeather() const
         return std::nullopt;
     }
 
-    if(IsArchiveActivation())
+    if(IsArchiveActivation() && !m_levelSky)
     {
         const auto document = GetSceneSettings();
         return document ? document->weather : std::nullopt;
     }
 
-    return m_effectiveEnvironment.weather;
+    return m_levelSky ? std::nullopt : m_effectiveEnvironment.weather;
 }
 
 std::string FileBackedDemoScene::GetEnvironmentRequestReference() const
@@ -1869,7 +2063,7 @@ std::string FileBackedDemoScene::GetEnvironmentRequestReference() const
         return {};
     }
 
-    return m_runtime->GetViewSettings().GetEnvironmentReference();
+    return m_levelSky ? m_levelSky->environmentReference : m_runtime->GetViewSettings().GetEnvironmentReference();
 }
 
 bool FileBackedDemoScene::GetOverride(const SceneEnvironmentOverrides& overrides, EnvironmentGroup group)

@@ -201,6 +201,7 @@ void VoxelResidencyController::ResetAll(Renderer& renderer)
     m_manifest.reset();
     m_configured = false;
     m_initialPublished = false;
+    m_table.clear();
     m_tableDirty = false;
     m_awaitingManifest = false;
     renderer.ResetVoxelResidency();
@@ -213,7 +214,6 @@ void VoxelResidencyController::ApplyManifest(const Voxel::ManifestData& manifest
     probe.SetManifest(manifest);
     const bool sameSpace = m_configured && manifest.regionBricks == m_regionBricks && manifest.baseExponent == m_baseExponent &&
         probe.Window() == m_window;
-
 
     if(!sameSpace)
     {
@@ -228,6 +228,7 @@ void VoxelResidencyController::ApplyManifest(const Voxel::ManifestData& manifest
         m_baseExponent = manifest.baseExponent;
         m_window = probe.Window();
         m_initialPublished = false;
+        m_table.clear();
 
         if(!m_configured)
         {
@@ -276,6 +277,7 @@ void VoxelResidencyController::TakeResults(double now, Renderer& renderer)
             {
                 // Without a readable manifest nothing is known: everything resident is evicted and every query is unknown.
                 Log::Error("Voxel residency: the scene's voxel manifest cannot be used: " + result.error);
+                AnswerUnknown(renderer);
                 m_planner.ClearManifest();
                 m_manifest.reset();
                 continue;
@@ -340,6 +342,44 @@ void VoxelResidencyController::TakeResults(double now, Renderer& renderer)
     }
 }
 
+void VoxelResidencyController::AnswerUnknown(Renderer& renderer)
+{
+    if(m_configured && m_initialPublished)
+    {
+        std::vector<TableEntry> table(std::size_t{m_window} * m_window * m_window);
+        RecordChange(table);
+        m_table.clear();
+        renderer.SetVoxelResidencyTable(std::move(table));
+    }
+}
+
+void VoxelResidencyController::RecordChange(const std::vector<TableEntry>& table)
+{
+    ++m_change.serial;
+    m_change.regions.clear();
+
+    for(std::size_t slot = 0; slot < table.size(); ++slot)
+    {
+        const TableEntry before = slot < m_table.size() ? m_table[slot] : TableEntry{};
+
+        if(table[slot] == before)
+        {
+            continue;
+        }
+
+        for(const TableEntry& entry : {before, table[slot]})
+        {
+            if(entry.State() != Voxel::Residency::RegionState::Unknown)
+            {
+                m_change.regions.push_back({0, entry.key[0], entry.key[1], entry.key[2]});
+            }
+        }
+    }
+
+    std::ranges::sort(m_change.regions);
+    m_change.regions.erase(std::ranges::unique(m_change.regions).begin(), m_change.regions.end());
+}
+
 void VoxelResidencyController::PublishTable(Renderer& renderer)
 {
     if(!m_configured || !m_tableDirty || !m_planner.HasManifest())
@@ -360,7 +400,10 @@ void VoxelResidencyController::PublishTable(Renderer& renderer)
         }
     }
 
-    renderer.SetVoxelResidencyTable(m_planner.BuildTable());
+    std::vector<TableEntry> table = m_planner.BuildTable();
+    RecordChange(table);
+    m_table = table;
+    renderer.SetVoxelResidencyTable(std::move(table));
     m_initialPublished = true;
     m_tableDirty = false;
     ++m_statistics.tablesSet;
@@ -377,21 +420,16 @@ void VoxelResidencyController::Update(std::uint64_t sceneIdentity, const std::st
         m_scene = sceneIdentity;
     }
 
-    // A rebake, undo or redo: answer unknown at once, read the new manifest, and keep unchanged regions once it is known.
+    // A rebake, undo or redo: the previous bake answers until the new manifest is read, then only the regions that changed reload.
     if(manifestReference != m_manifestReference)
     {
         m_manifestReference = manifestReference;
-
-        if(m_configured && m_initialPublished)
-        {
-            renderer.SetVoxelResidencyTable(std::vector<TableEntry>(std::size_t{m_window} * m_window * m_window));
-        }
-
-        // Residency is kept, not cleared: the new manifest decides what stays. Planning pauses until it is known.
+        // Planning pauses until it is known.
         m_tableDirty = false;
 
         if(manifestReference.empty() || sceneIdentity == 0)
         {
+            AnswerUnknown(renderer);
             m_planner.ClearManifest();
             m_manifest.reset();
             m_store.reset();

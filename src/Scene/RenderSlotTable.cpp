@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <utility>
 
 bool RenderSlotTable::Presents(const Mesh* mesh) const noexcept
 {
@@ -84,6 +85,7 @@ void RenderSlotTable::Replace(std::vector<RenderSlotValue>& objects, std::size_t
     m_presentationDirty.swap(presentationDirty);
     m_changedTransforms.swap(changed);
     m_changedPresentation.clear();
+    m_historyAll = true;
     m_states.swap(states);
     m_fences.swap(fences);
     ClearFreeState();
@@ -131,6 +133,7 @@ void RenderSlotTable::Clear() noexcept
     m_presentationDirty.clear();
     m_changedTransforms.clear();
     m_changedPresentation.clear();
+    m_historySlots.clear();
     m_states.clear();
     m_fences.clear();
     ClearFreeState();
@@ -370,13 +373,31 @@ void RenderSlotTable::ReserveChanges(std::size_t transforms, std::size_t present
     m_changedPresentation.reserve(presentation);
 }
 
+void RenderSlotTable::NoteHistory(RenderObjectID slot) noexcept
+{
+    try
+    {
+        if(m_historySlots.empty() || m_historySlots.back() != slot)
+        {
+            m_historySlots.push_back(slot);
+        }
+    }
+    catch(...)
+    {
+        m_historyAll = true;
+    }
+}
+
 void RenderSlotTable::AdvanceHistory() noexcept
 {
     // Called only after a successful render. Deferred frames never advance this history.
-    for(RenderObjectID slot = 0; slot < m_bindings.size(); ++slot)
+    for(const RenderObjectID slot : m_changedPresentation)
     {
         m_presentationDirty[slot] = 0;
+    }
 
+    const auto advance = [this](RenderObjectID slot)
+    {
         // Hierarchy history advances only here, once per successful render.
         m_previousHierarchyWorlds[slot] = m_hierarchyWorlds[slot];
 
@@ -391,7 +412,56 @@ void RenderSlotTable::AdvanceHistory() noexcept
                 m_previousPresented[slot].reset();
             }
         }
+    };
+
+    if(std::exchange(m_historyAll, false))
+    {
+        m_historySlots.clear();
+
+        for(RenderObjectID slot = 0; slot < m_bindings.size(); ++slot)
+        {
+            advance(slot);
+
+            if(m_previousPresented[slot])
+            {
+                NoteHistory(slot);
+            }
+        }
     }
+    else
+    {
+        std::sort(m_historySlots.begin(), m_historySlots.end());
+        m_historySlots.erase(std::unique(m_historySlots.begin(), m_historySlots.end()), m_historySlots.end());
+        std::size_t kept = 0;
+
+        for(const RenderObjectID slot : m_historySlots)
+        {
+            if(slot >= m_bindings.size())
+            {
+                continue;
+            }
+
+            advance(slot);
+
+            // A pose's history moves on every frame it lasts.
+            if(m_previousPresented[slot])
+            {
+                m_historySlots[kept++] = slot;
+            }
+        }
+
+        m_historySlots.resize(kept);
+    }
+
+#ifndef NDEBUG
+    for(RenderObjectID slot = 0; slot < m_bindings.size(); ++slot)
+    {
+        const std::optional<Matrix4>& world = m_hierarchyWorlds[slot];
+        const std::optional<Matrix4>& previous = m_previousHierarchyWorlds[slot];
+        assert(world.has_value() == previous.has_value() && (!world || std::memcmp(world->m, previous->m, sizeof(world->m)) == 0));
+        assert(m_presentationDirty[slot] == 0);
+    }
+#endif
 
     m_changedPresentation.clear();
 

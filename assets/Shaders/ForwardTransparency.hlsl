@@ -41,11 +41,13 @@
 //   taken just before the refracting draw (CSForwardColorDownsample builds its levels), so the transparents behind it are in it; a
 //   refracted fragment sends T times the copy in src0 and lets only its uncovered part through src1.
 
+#include "SceneDepth.hlsli"
 #include "Triangle.hlsl"
 #include "SceneLights.hlsli"
 #include "SceneRayMask.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
+#include "HazeVisibility.hlsli"
 // F3: PSForward's SHARC twin (ForwardTransparencySharc.hlsl) defines FORWARD_TRANSPARENCY_SHARC 1 and compiles with native 16-bit
 // types, which NVIDIA's headers need (ShaderCompiler::UsesNative16BitTypes). This file compiles without them, and without the headers,
 // which are optional: its SHARC lookup always misses.
@@ -129,6 +131,10 @@ cbuffer ForwardTransparencyConstants : register(b4)
     uint forwardDiffusePreviousPositionIndex;
     uint forwardDiffuseColorUAV;
     uint forwardDiffusePositionUAV;
+
+    // The frame's haze visibility volume (HazeVisibility.hlsli), or 0xFFFFFFFF: the air is open everywhere.
+    uint forwardHazeVisibilityIndex;
+    uint3 forwardHazeVisibilityPadding;
 }
 
 // Per draw: the object's thickness for thick (not thin-walled) transmission's Beer-Lambert (metres).
@@ -191,6 +197,12 @@ groupshared uint g_forwardCount;
 groupshared uint g_forwardSortIndex[255];
 groupshared float g_forwardSortKey[255];
 
+// The front depth target keeps the smallest value (MIN blending) and is cleared to 1; scene depth is largest at the front.
+float ForwardFrontOrder(float depth)
+{
+    return -depth;
+}
+
 float3 ForwardWorldAt(float2 clip, float depth)
 {
     const float4 world = mul(forwardInverseViewProjection, float4(clip, depth, 1.0f));
@@ -200,7 +212,7 @@ float3 ForwardWorldAt(float2 clip, float depth)
 // The camera ray through render-image uv (not normalized).
 float3 ForwardTileRay(float2 uv)
 {
-    return ForwardWorldAt(float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f), 1.0f) - forwardCameraPosition;
+    return ForwardWorldAt(float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f), SCENE_DEPTH_FAR) - forwardCameraPosition;
 }
 
 float3 ForwardTilePlane(float3 a, float3 b, float3 inside)
@@ -290,7 +302,7 @@ void CSForwardLightTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThread
             const float2 uv = (float2(pixel) + 0.5f) / float2(forwardRenderSize);
             const float2 clip = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
             // The sky: the far plane.
-            farthest = max(farthest, length(ForwardWorldAt(clip, depth < 1.0f ? depth : 1.0f) - forwardCameraPosition));
+            farthest = max(farthest, length(ForwardWorldAt(clip, SceneDepthIsSurface(depth) ? depth : SCENE_DEPTH_FAR) - forwardCameraPosition));
         }
     }
 
@@ -826,7 +838,7 @@ bool ForwardHitTableLights(ForwardHit hit, out float3 irradiance)
         const float depth = depthTexture.Load(int3(pixel, 0));
         const float2 centre = (float2(pixel) + 0.5f) / float2(forwardRenderSize);
         const float opaqueDistance = length(ForwardWorldAt(float2(centre.x * 2.0f - 1.0f, 1.0f - centre.y * 2.0f),
-            depth < 1.0f ? depth : 1.0f) - forwardCameraPosition);
+            SceneDepthIsSurface(depth) ? depth : SCENE_DEPTH_FAR) - forwardCameraPosition);
 
         // CSForwardLightTiles' tile end is at least this pixel's distance times 1.001 plus 0.01.
         if(length(hit.position - forwardCameraPosition) > opaqueDistance * 1.001f + 0.01f)
@@ -873,6 +885,74 @@ bool ForwardHitTableLights(ForwardHit hit, out float3 irradiance)
     return true;
 }
 
+// How much of the sky a mirror hit sees: shadow rays in fixed directions around its normal, tilted up (the sky's side), so the
+// answer is the same every frame and adds no noise. Indoors it is 0: without it the sky's light on every reflected surface turned
+// glass in closed rooms white (Josh 2026-12-18).
+float ForwardSkyVisibility(float3 position, float3 normal)
+{
+    const float3 up = float3(0.0f, 1.0f, 0.0f);
+    const float3 side = abs(normal.y) < 0.99f ? normalize(cross(up, normal)) : float3(1.0f, 0.0f, 0.0f);
+    float visible = ForwardSunVisibility(position, normal, normalize(normal + 0.7f * up));
+    visible += ForwardSunVisibility(position, normal, normalize(normal + 0.35f * up + 0.9f * side));
+    visible += ForwardSunVisibility(position, normal, normalize(normal + 0.35f * up - 0.9f * side));
+    return visible / 3.0f;
+}
+
+// A point of a fixed spiral over the unit disc, turned by `turn` (radians).
+float2 ForwardDiscPoint(uint index, uint count, float turn)
+{
+    const float angle = 2.39996323f * float(index) + turn;
+    return sqrt((float(index) + 0.5f) / float(count)) * float2(cos(angle), sin(angle));
+}
+
+// Frosted glass turns the spiral by a random angle at each pixel and frame, which Ray Reconstruction averages to a smooth gradient:
+// fixed rays showed their edges as bands, and a regular pattern of turns showed as a weave.
+float ForwardFrostedTurn(uint2 pixel)
+{
+    return 2.0f * PI * float(ForwardHash(pixel.x + ForwardHash(pixel.y + ForwardHash(forwardFrameIndex))) & 0xFFFFu) / 65536.0f;
+}
+
+// How much of the environment's reflection reaches glass too rough for the mirror ray: shadow rays around the reflected
+// direction, as wide as the roughness blurs it (what blocks the sky is left out of the reflection). Frosted glass takes more rays:
+// its wide cone would show each of a few as a hard-edged band.
+float ForwardReflectionSkyVisibility(float3 position, float3 normal, float3 reflected, float roughness, uint2 pixel)
+{
+    const float3 side = normalize(cross(reflected, abs(reflected.y) < 0.99f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f)));
+    const float3 over = cross(side, reflected);
+    const float spread = 3.0f * roughness * roughness;
+    const bool frosted = roughness >= forwardFrostedRoughness;
+    const uint count = frosted ? 16u : 4u;
+    const float turn = frosted ? ForwardFrostedTurn(pixel) : 0.0f;
+    float visible = 0.0f;
+
+    for(uint index = 0; index < count; ++index)
+    {
+        const float2 offset = spread * ForwardDiscPoint(index, count, turn);
+        visible += ForwardSunVisibility(position, normal, normalize(reflected + offset.x * side + offset.y * over));
+    }
+
+    return visible / float(count);
+}
+
+// The sky's share of the light on frosted glass's diffuse base: cosine-distributed shadow rays.
+float ForwardDiffuseSkyVisibility(float3 position, float3 normal, uint2 pixel)
+{
+    const float3 side = normalize(cross(normal, abs(normal.y) < 0.99f ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f)));
+    const float3 over = cross(side, normal);
+    const uint count = 16u;
+    const float turn = ForwardFrostedTurn(pixel);
+    float visible = 0.0f;
+
+    for(uint index = 0; index < count; ++index)
+    {
+        const float2 disc = ForwardDiscPoint(index, count, turn);
+        visible += ForwardSunVisibility(position, normal, normalize(disc.x * side + disc.y * over +
+            sqrt(max(1.0f - dot(disc, disc), 0.0f)) * normal));
+    }
+
+    return visible / float(count);
+}
+
 // F3: what a mirror ray's hit sends back, lit directly so the reflection stays sharp: its emission, the sun with one shadow ray and
 // the table Lights (ForwardHitTableLights), plus the indirect light from one ray along its normal whose hit reads the cache
 // (ForwardCachedHitRadiance, irradiance pi L; a miss takes the environment's irradiance). Where the table Lights are not available
@@ -906,9 +986,9 @@ float3 ForwardLitHitRadiance(ForwardHit hit)
     if((forwardFlags & FORWARD_MIRROR_DIRECT) != 0u)
     {
         // Glass noise (Josh 20:58Z): no cache at the hit (its bounce and fallback were the mirror's noise and most of its cost).
-        // The environment's irradiance stands in for the bounce as a cheap, steady fill (a hit hidden on screen keeps only the
-        // sun and this fill).
-        irradiance += ForwardEnvironmentIrradiance(hit.normal);
+        // The environment's irradiance, as far as the hit sees the sky, stands in for the bounce as a cheap, steady fill (a hit
+        // hidden on screen keeps only the sun and this fill).
+        irradiance += ForwardEnvironmentIrradiance(hit.normal) * ForwardSkyVisibility(hit.position, hit.normal);
     }
     else
     {
@@ -1063,26 +1143,8 @@ float4 ForwardFog(float2 uv, float distance)
     if((forwardFlags & FORWARD_AERIAL) != 0u)
     {
         Texture2D<float4> volume = ResourceDescriptorHeap[forwardAerialVolumeIndex];
-        const float position = sqrt(saturate(distance / 1000.0f / forwardAerialMaxDistance)) * float(forwardAerialSlices) - 1.0f;
-        const float2 inside = clamp(uv * float(forwardAerialTiles), 0.5f, float(forwardAerialTiles) - 0.5f);
-        const float2 atlasScale = 1.0f / float2(float(forwardAerialSlices * forwardAerialTiles), float(forwardAerialTiles));
-        float4 value;
-
-        if(position < 0.0f)
-        {
-            const float4 first = volume.SampleLevel(forwardLinearClamp, inside * atlasScale, 0.0f);
-            value = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), first, saturate(position + 1.0f));
-        }
-        else
-        {
-            const uint lower = min(uint(position), forwardAerialSlices - 1u);
-            const uint upper = min(lower + 1u, forwardAerialSlices - 1u);
-            const float4 a = volume.SampleLevel(forwardLinearClamp,
-                float2(float(lower * forwardAerialTiles) + inside.x, inside.y) * atlasScale, 0.0f);
-            const float4 b = volume.SampleLevel(forwardLinearClamp,
-                float2(float(upper * forwardAerialTiles) + inside.x, inside.y) * atlasScale, 0.0f);
-            value = lerp(a, b, frac(position));
-        }
+        const float4 value = SkyAerialVisible(volume, forwardHazeVisibilityIndex, forwardLinearClamp, uv, distance / 1000.0f,
+            forwardAerialMaxDistance, forwardAerialSlices, forwardAerialTiles);
 
         // The composite skips a negligible blend (alpha <= 1e-4).
         if(saturate(1.0f - value.a) > 1.0e-4f)
@@ -1316,7 +1378,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         if(lit && (forwardFlags & FORWARD_FRONT_DEPTH) != 0u)
         {
             Texture2D<float> frontDepth = ResourceDescriptorHeap[forwardFrontDepthIndex];
-            frontLayer = input.position.z <= frontDepth.Load(int3(uint2(input.position.xy), 0));
+            frontLayer = ForwardFrontOrder(input.position.z) <= frontDepth.Load(int3(uint2(input.position.xy), 0));
         }
 
         // F3: the rays leave on the viewer's side of the surface (a transparent is not in the opaque scene, so this only avoids the
@@ -1355,12 +1417,21 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
                 float3 prefiltered = environment.SampleLevel(forwardLinearClamp, reflected, mip).rgb;
 
                 // F3: smooth front-layer glass reflects the scene (full weight below half the limit, fading to the environment at it).
-                if(frontLayer && (forwardFlags & FORWARD_MIRROR) != 0u && surface.roughness < forwardMirrorRoughness &&
-                    dot(reflected, viewerNormal) > 0.0f)
+                if(frontLayer && (forwardFlags & FORWARD_MIRROR) != 0u && dot(reflected, viewerNormal) > 0.0f)
                 {
-                    bool hit;
-                    const float3 traced = ForwardRayRadiance(rayOrigin, reflected, true, hit);
-                    prefiltered = lerp(prefiltered, traced, saturate(2.0f - 2.0f * surface.roughness / forwardMirrorRoughness));
+                    const float mirrorWeight = saturate(2.0f - 2.0f * surface.roughness / forwardMirrorRoughness);
+
+                    if(mirrorWeight < 1.0f)
+                    {
+                        prefiltered *= ForwardReflectionSkyVisibility(surface.position, viewerNormal, reflected, surface.roughness,
+                            uint2(input.position.xy));
+                    }
+
+                    if(mirrorWeight > 0.0f)
+                    {
+                        bool hit;
+                        prefiltered = lerp(prefiltered, ForwardRayRadiance(rayOrigin, reflected, true, hit), mirrorWeight);
+                    }
                 }
 
                 specular += prefiltered * directionalAlbedo;
@@ -1388,6 +1459,10 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
                     {
                         incoming = ForwardDiffuseHistory(input, surface.position, incoming);
                     }
+                }
+                else if(frontLayer && (forwardFlags & FORWARD_MIRROR) != 0u && diffuseShare > 1.0e-3f)
+                {
+                    incoming *= ForwardDiffuseSkyVisibility(surface.position, viewerNormal, uint2(input.position.xy));
                 }
 
                 diffuse += diffuseWeight * incoming;
@@ -1487,7 +1562,7 @@ ForwardOutput PSForward(VSOutput input, bool isFrontFace : SV_IsFrontFace)
     {
         Texture2D<float2> frontDepth = ResourceDescriptorHeap[forwardFrontDepthIndex];
 
-        if(input.position.z > frontDepth.Load(int3(uint2(input.position.xy), 0)).y)
+        if(ForwardFrontOrder(input.position.z) > frontDepth.Load(int3(uint2(input.position.xy), 0)).y)
         {
             discard;
         }
@@ -1509,7 +1584,8 @@ float2 PSForwardFrontDepth(VSOutput input, bool isFrontFace : SV_IsFrontFace) : 
         discard;
     }
 
-    return float2(input.position.z, fragment.refracts ? input.position.z : 1.0f);
+    const float order = ForwardFrontOrder(input.position.z);
+    return float2(order, fragment.refracts ? order : 1.0f);
 }
 
 // Glass noise (Josh 18:57Z, option a): the smoothed background refraction reads. Refraction used to read a copy of Ray
@@ -1595,7 +1671,7 @@ float ForwardRefractionViewDepth(uint2 pixel)
     Texture2D<float> depthTexture = ResourceDescriptorHeap[forwardDepthIndex];
     const float depth = depthTexture.Load(int3(pixel, 0));
 
-    if(depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return ForwardRefractionSky;
     }

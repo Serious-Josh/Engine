@@ -11,6 +11,7 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/VoxelSceneAccess.h"
 #include "Engine/VoxelProjectStore.h"
+#include "Engine/WorldVoxelBake.h"
 
 #include <imgui.h>
 
@@ -49,6 +50,43 @@ namespace
     std::optional<VoxelSettings> Normalised(const VoxelSettings& settings)
     {
         return settings == VoxelSettings{} ? std::nullopt : std::optional<VoxelSettings>(settings);
+    }
+
+    // What a World's bake reads: the World as it is now, and its Local Levels' saved files.
+    std::shared_ptr<const WorldVoxelBake::World> DescribeWorld(const FileBackedDemoScene& scene, const ProjectAssetRegistry& registry,
+        std::string& error)
+    {
+        const CompositeWorld& composite = *scene.GetCompositeWorld();
+        auto world = std::make_shared<WorldVoxelBake::World>();
+        world->document = scene.CaptureWorldDocument(error);
+
+        if(!world->document)
+        {
+            return nullptr;
+        }
+
+        std::string unsaved;
+
+        for(std::size_t index = 0; index < composite.levels.size(); ++index)
+        {
+            const CompositeWorld::Level& level = composite.levels[index];
+            // Where an unloaded level is, and a loaded one after a move.
+            world->levels.push_back({level.name, level.relativePath, world->document->members[index].placement});
+
+            if(scene.HasUnsavedLevelEdits(index))
+            {
+                unsaved += (unsaved.empty() ? "" : ", ") + level.name;
+            }
+        }
+
+        if(!unsaved.empty())
+        {
+            error = "Voxels are baked from the saved Local Levels. Save first: " + unsaved + ".";
+            return nullptr;
+        }
+
+        world->project = {scene.GetProjectRoot(), std::make_shared<const ProjectAssetRegistry>(registry)};
+        return world;
     }
 
     ImVec4 StateColor(VoxelScene::BakeState state)
@@ -394,6 +432,34 @@ void Editor::StartVoxelBake(IDemoScene& scene, const ProjectPaths& paths, Projec
         return;
     }
 
+    VoxelScene::BakeJobOptions options;
+    options.threads = (std::max)(1u, std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() - 1 : 1u);
+    options.memoryBudget = std::size_t{1} << 30;
+
+    if(owner->GetCompositeWorld())
+    {
+        const auto world = DescribeWorld(*owner, registry, m_voxelMessage);
+
+        if(!world)
+        {
+            return;
+        }
+
+        VoxelBakeRun run;
+        run.session = *m_historySession;
+        run.sceneBefore = world->document->voxelBake;
+        run.settings = VoxelScene::BakeSettingsFor(*world->document);
+        run.started = std::chrono::steady_clock::now();
+        run.job = std::make_unique<VoxelScene::SceneBakeJob>(run.settings,
+            [world](Voxel::AssetStore& store, const Voxel::WorldBakeOptions& bake) { return WorldVoxelBake::Prepare(*world, store, bake); },
+            std::make_shared<VoxelScene::ProjectAssetStore>(paths, registry, run.sceneBefore ? run.sceneBefore->manifestReference : std::string()),
+            options, m_backgroundTasks);
+        m_voxelBake = std::move(run);
+        m_voxelMessage = "Baking the World and its " + std::to_string(world->levels.size()) + " Local Levels.";
+        m_voxelMessageIsError = false;
+        return;
+    }
+
     // ECS phase 8 (8i-1): the bake's input, from the live document (registry).
     const auto liveDocument = owner->m_runtime->GetLiveDocument();
     const SceneDocument& document = *liveDocument;
@@ -411,10 +477,6 @@ void Editor::StartVoxelBake(IDemoScene& scene, const ProjectPaths& paths, Projec
         m_voxelMessage = "No object participates: mark static meshes Static, or give them a Static physics body.";
         return;
     }
-
-    VoxelScene::BakeJobOptions options;
-    options.threads = (std::max)(1u, std::thread::hardware_concurrency() > 1 ? std::thread::hardware_concurrency() - 1 : 1u);
-    options.memoryBudget = std::size_t{1} << 30;
 
     VoxelBakeRun run;
     run.session = *m_historySession;
@@ -492,6 +554,7 @@ void Editor::RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, co
         {
             m_voxelStatus = m_voxelStatusCheck->Take();
             m_voxelStatusCheck.reset();
+            m_voxelStatusWanted = false;
         }
         return;
     }
@@ -501,9 +564,6 @@ void Editor::RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, co
         return;
     }
 
-    // 8i-1: requested status checks (not per frame), from the live document.
-    const auto liveDocument = owner->m_runtime->GetLiveDocument();
-    const SceneDocument& document = *liveDocument;
     const std::string manifest = owner->m_runtime->GetSceneSettings()->voxelBake ?
         owner->m_runtime->GetSceneSettings()->voxelBake->manifestReference : std::string{};
 
@@ -512,17 +572,51 @@ void Editor::RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, co
         return;
     }
 
+    const auto unavailable = [&](std::string detail)
+    {
+        VoxelScene::BakeStatus status;
+        status.state = manifest.empty() ? VoxelScene::BakeState::NotBaked : VoxelScene::BakeState::Stale;
+        status.manifestReference = manifest;
+        status.detail = std::move(detail);
+        m_voxelStatus = std::move(status);
+    };
+
+    if(owner->GetCompositeWorld())
+    {
+        m_voxelStatusRequested = false;
+        m_voxelStatusManifest = manifest;
+        std::string error;
+        const auto world = DescribeWorld(*owner, registry, error);
+
+        if(!world)
+        {
+            unavailable(std::move(error));
+            return;
+        }
+
+        // Read-only: the check only reads registered assets.
+        m_voxelStatusCheck = std::make_unique<VoxelScene::BakeStatusCheck>(
+            [world, manifest, store = std::make_shared<const VoxelScene::ProjectAssetStore>(paths, registry, manifest)](
+                const std::atomic<bool>* cancel)
+            {
+                const Voxel::BakeSettings settings = VoxelScene::BakeSettingsFor(*world->document);
+                return VoxelScene::EvaluateBakeStatus(settings, manifest, [&](const std::atomic<bool>* stop)
+                    { return WorldVoxelBake::Plan(*world, settings, std::size_t{1} << 20, stop); }, *store, cancel);
+            });
+        return;
+    }
+
+    // 8i-1: requested status checks (not per frame), from the live document.
+    const auto liveDocument = owner->m_runtime->GetLiveDocument();
+    const SceneDocument& document = *liveDocument;
+
     // A scene just opened has its meshes still loading: wait for them rather than report the bake out of date.
     const VoxelScene::SceneAccess access = VoxelSceneAccess::Make(*owner->m_runtime, scene);
     for(const SceneObjectDocument& object : document.objects)
     {
         if(VoxelScene::ResolveParticipation(object).participates && access.mesh(object) == nullptr)
         {
-            VoxelScene::BakeStatus waiting;
-            waiting.manifestReference = manifest;
-            waiting.state = manifest.empty() ? VoxelScene::BakeState::NotBaked : VoxelScene::BakeState::Stale;
-            waiting.detail = "Waiting for scene geometry to load.";
-            m_voxelStatus = std::move(waiting);
+            unavailable("Waiting for scene geometry to load.");
             m_voxelStatusPending = true;
             return;
         }
@@ -535,11 +629,7 @@ void Editor::RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, co
 
     if(!captured)
     {
-        VoxelScene::BakeStatus status;
-        status.state = manifest.empty() ? VoxelScene::BakeState::NotBaked : VoxelScene::BakeState::Stale;
-        status.manifestReference = manifest;
-        status.detail = captured.error();
-        m_voxelStatus = std::move(status);
+        unavailable(captured.error());
         return;
     }
 
@@ -563,24 +653,47 @@ void Editor::PollVoxelBake(IDemoScene& scene, const ProjectPaths& paths, Project
     else if(m_voxelBakeRequested)
     {
         m_voxelBakeRequested = false;
-
-        // W5: per-level voxel bakes are W9 work; a composite World has no single voxel manifest.
-        if(m_compositePreview)
-        {
-            m_voxelMessage = "Voxel baking needs one bake per Local Level and is not available in a World (W9); open the Local Level to bake it.";
-        }
-        else
-        {
-            StartVoxelBake(scene, paths, registry);
-        }
+        StartVoxelBake(scene, paths, registry);
     }
 
-    if(m_showVoxelWindow)
+    if(m_showVoxelWindow || m_voxelStatusWanted)
     {
         RefreshVoxelStatus(scene, paths, registry);
+        m_voxelStatusWanted = m_voxelStatusWanted && (m_voxelStatusRequested || m_voxelStatusCheck);
     }
 
     RefreshVoxelOverlay(scene, paths, registry);
+}
+
+// In the World window, below the stand-ins' buttons.
+void Editor::DrawWorldVoxelStatus()
+{
+    std::string text = "Voxels: ";
+
+    if(m_voxelBake)
+    {
+        text += "baking, " + std::to_string(m_voxelBake->job->Poll().first) + " regions done";
+    }
+    else if(m_voxelStatusCheck)
+    {
+        text += "checking";
+    }
+    else if(m_voxelStatus && m_voxelStatus->manifestReference == m_voxelStatusManifest)
+    {
+        text += VoxelScene::BakeStateToString(m_voxelStatus->state);
+    }
+    else
+    {
+        text += "not checked";
+    }
+
+    ImGui::TextDisabled("%s", text.c_str());
+    const std::string& detail = m_voxelMessageIsError || !m_voxelStatus ? m_voxelMessage : m_voxelStatus->detail;
+
+    if(!detail.empty())
+    {
+        ImGui::SetItemTooltip("%s", detail.c_str());
+    }
 }
 
 void Editor::StopVoxelWork() noexcept
@@ -711,11 +824,16 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         {
             std::snprintf(overlay, sizeof(overlay), "Publishing when the scene is editable");
         }
+        else if(m_compositePreview)
+        {
+            // A World is planned as it is worked through.
+            std::snprintf(overlay, sizeof(overlay), "%zu regions, %.1f s", done, seconds);
+        }
         else
         {
             std::snprintf(overlay, sizeof(overlay), "%zu / %zu regions, %.1f s", done, total, seconds);
         }
-        ImGui::ProgressBar(total > 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f, ImVec2(-1.0f, 0.0f), overlay);
+        ImGui::ProgressBar(m_compositePreview ? -static_cast<float>(ImGui::GetTime()) : total > 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f, ImVec2(-1.0f, 0.0f), overlay);
         if(ImGui::Button("Cancel"))
         {
             m_voxelBake->job->Cancel();

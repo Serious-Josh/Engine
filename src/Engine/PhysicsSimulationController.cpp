@@ -164,6 +164,8 @@ PhysicsSimulationController::Result PhysicsSimulationController::Start(FileScene
         }
 #endif
         m_pendingPresentation = false;
+        m_waitingStale = true;
+        m_preparingStart = m_session->GetAwaitedCollisionCount() != 0;
         m_state = State::Active;
         return {Status::Started};
     }
@@ -188,7 +190,18 @@ bool PhysicsSimulationController::ValidateAuthoredPhysicsTransforms(FileSceneRun
 
     if (!current)
     {
-        result = ValidateAuthoredPhysicsTransformsWhole(runtime, error);
+        // With a current registry the transforms are read slot by slot (a level joining or a mesh landing comes here: the scene is
+        // not captured for it).
+        const bool bySlot = shadow && runtime.IsRegistryCurrent() && mapping.committed &&
+            shadow->AuthoredCount() == m_registeredDocument->objects.size();
+        result = bySlot ? ValidateAuthoredPhysicsTransformsBySlot(runtime, error) : ValidateAuthoredPhysicsTransformsWhole(runtime, error);
+#ifndef NDEBUG
+        if (std::string wholeError; bySlot && SceneEcsShadow::CheckEnabled() &&
+            (ValidateAuthoredPhysicsTransformsWhole(runtime, wholeError) != result || wholeError != error))
+        {
+            SceneEcsShadow::ReportFailure("ValidateAuthoredPhysicsTransforms", "the check by slot differs from the whole check");
+        }
+#endif
         m_authoredCheck.reset();
 
         if (result && shadow)
@@ -246,6 +259,40 @@ bool PhysicsSimulationController::ValidateAuthoredPhysicsTransforms(FileSceneRun
 #endif
 
     return result;
+}
+
+bool PhysicsSimulationController::ValidateAuthoredPhysicsTransformsBySlot(const FileSceneRuntime& runtime, std::string& error) const
+{
+    const auto& slots = runtime.GetScene().GetSlots();
+    const auto& indices = runtime.GetObjectMapping().idToRuntimeIndex;
+
+    for(const SceneObjectDocument& registered : m_registeredDocument->objects)
+    {
+        if(!registered.physics && !registered.triggerCollider && !registered.characterController)
+        {
+            continue;
+        }
+
+        const auto slot = indices.find(registered.id);
+
+        if(slot == indices.end())
+        {
+            error = "A simulated object is no longer in the scene: " + registered.id;
+            return false;
+        }
+
+        const Transform& live = slots.GetLocalTransform(slot->second);
+        const Transform& authored = registered.transform;
+
+        if(live.position.x != authored.position.x || live.position.y != authored.position.y || live.position.z != authored.position.z ||
+            live.rotation.x != authored.rotation.x || live.rotation.y != authored.rotation.y || live.rotation.z != authored.rotation.z)
+        {
+            error = "Authored physics position or rotation changed; start a new simulation session.";
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool PhysicsSimulationController::ValidateAuthoredPhysicsTransformsWhole(FileSceneRuntime& runtime, std::string& error) const
@@ -672,6 +719,50 @@ bool PhysicsSimulationController::AreObjectsTouching(std::uint64_t sessionGenera
         m_session->AreObjectsTouching(objectA, objectB);
 }
 
+PhysicsSimulationController::Placement PhysicsSimulationController::GetPlacement(std::string_view objectID) const
+{
+    Placement placement{std::string(objectID), std::nullopt, std::nullopt};
+
+    if(IsOwningThread() && m_state == State::Active && m_session)
+    {
+        placement.body = m_session->GetBodyMotion(objectID);
+        placement.character = m_session->GetCharacterMotion(objectID);
+    }
+
+    return placement;
+}
+
+bool PhysicsSimulationController::IsEnablePending(std::string_view objectID) const
+{
+    return IsOwningThread() && m_state == State::Active && m_session && m_session->IsEnablePending(objectID);
+}
+
+bool PhysicsSimulationController::SetPlacements(std::uint64_t sessionGeneration, std::span<const Placement> placements, std::string& error)
+{
+    if(!CheckCommandSession(sessionGeneration, "Putting objects back", error))
+    {
+        return false;
+    }
+
+    std::string first;
+
+    for(const Placement& placement : placements)
+    {
+        std::string objectError;
+        const bool placed = (!placement.body || m_session->SetBodyMotion(placement.objectID, *placement.body, &objectError)) &&
+            (!placement.character || m_session->SetCharacterMotion(placement.objectID, *placement.character, &objectError));
+
+        if(!placed && first.empty())
+        {
+            first = objectError;
+        }
+    }
+
+    const bool captured = CaptureForNextPublication(error);
+    error = first.empty() ? error : first;
+    return captured && first.empty();
+}
+
 bool PhysicsSimulationController::SetAllMovableBodiesParticipating(std::uint64_t sessionGeneration, std::string& error)
 {
     if(!CheckCommandSession(sessionGeneration, "Moving-solid participation", error))
@@ -765,6 +856,8 @@ bool PhysicsSimulationController::AddObjects(std::uint64_t sessionGeneration, co
         return false;
     }
 
+    m_waitingStale = true;
+
     if(!m_session->AddObjects(objects, presented, &error))
     {
         return false;
@@ -788,7 +881,8 @@ bool PhysicsSimulationController::AddObjects(std::uint64_t sessionGeneration, co
     return true;
 }
 
-bool PhysicsSimulationController::Reassociate(FileSceneRuntime& runtime, Renderer& renderer, std::string& error)
+bool PhysicsSimulationController::Reassociate(FileSceneRuntime& runtime, Renderer& renderer,
+    std::span<const SceneStructureDelta::PlacedObject> placed, std::span<const std::string> removed, std::string& error)
 {
     m_authoredCheck.reset();
 
@@ -797,15 +891,28 @@ bool PhysicsSimulationController::Reassociate(FileSceneRuntime& runtime, Rendere
         return false;
     }
 
-    const auto association = runtime.AssociatePhysicsPresentation(renderer, *m_registeredDocument, error);
     PhysicsPresentationLease lease;
 
-    if(!association || !runtime.ApplyPhysicsPresentation(renderer, *association, *m_snapshot, error, &lease))
+    // The batch's objects only; the whole scene when its association cannot take them.
+    if(runtime.UpdatePhysicsPresentationMembership(renderer, *m_registeredDocument, placed, removed, error))
     {
-        return false;
+        if(!runtime.ApplyPhysicsPresentation(renderer, runtime.GetPhysicsPresentationSerial(), *m_snapshot, error, &lease))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        Log::Warning("Physics presentation associated with the whole scene: " + error);
+        const auto association = runtime.AssociatePhysicsPresentation(renderer, *m_registeredDocument, error);
+
+        if(!association || !runtime.ApplyPhysicsPresentation(renderer, *association, *m_snapshot, error, &lease))
+        {
+            return false;
+        }
     }
 
-    m_associationSerial = association->GetSerial();
+    m_associationSerial = runtime.GetPhysicsPresentationSerial();
     m_lease = lease;
     m_pendingPresentation = false;
     m_publishedUnpresented = m_unpresented;
@@ -834,13 +941,6 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
 
     // The bodies as Start registers them (the registry's physics inputs: a Local Level root at its world, every simulated object a
     // root), the batch's only.
-    SceneDocument inputs;
-
-    if(!runtime.CapturePhysicsInputs(inputs, error))
-    {
-        return false;
-    }
-
     std::set<std::string_view> batch;
 
     for(const SceneStructureDelta::PlacedObject& entry : placed)
@@ -848,19 +948,26 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
         batch.insert(entry.object.id);
     }
 
+    SceneDocument inputs;
+
+    if(!runtime.CapturePhysicsInputs(inputs, error, &batch))
+    {
+        return false;
+    }
+
     SceneDocument physicsObjects;
     std::vector<std::string> ids;
 
     for(SceneObjectDocument& object : inputs.objects)
     {
-        if(batch.contains(object.id) && !(m_session->IsRegistered(object.id)))
+        if(!m_session->IsRegistered(object.id))
         {
             ids.push_back(object.id);
             physicsObjects.objects.push_back(std::move(object));
         }
     }
 
-    const auto registeredBefore = m_registeredDocument->objects;
+    m_waitingStale = true;
 
     if(!physicsObjects.objects.empty() && !m_session->AddObjects(physicsObjects, true, &error))
     {
@@ -876,7 +983,7 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
             m_session->RemoveObjects(ids, nullptr, &ignored);
         }
 
-        m_registeredDocument->objects = registeredBefore;
+        std::erase_if(m_registeredDocument->objects, [&](const SceneObjectDocument& object) { return batch.contains(object.id); });
         m_authoredCheck.reset();
     };
 
@@ -887,21 +994,27 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
     }
 
     // The registered document takes the objects where the scene's document has them (ascending positions).
-    auto& objects = m_registeredDocument->objects;
+    std::vector<SceneObjectDocument>& objects = m_registeredDocument->objects;
+    std::vector<std::size_t> positions;
+    std::vector<SceneObjectDocument> joining;
+    joining.reserve(placed.size());
 
     for(const SceneStructureDelta::PlacedObject& entry : placed)
     {
-        if(entry.index > objects.size())
+        if(entry.index > objects.size() + positions.size() || (!positions.empty() && entry.index <= positions.back()))
         {
             rollBack();
             error = "An inserted object's position is outside the session's registered document.";
             return false;
         }
 
-        objects.insert(objects.begin() + static_cast<std::ptrdiff_t>(entry.index), entry.object);
+        positions.push_back(entry.index);
+        joining.push_back(entry.object);
     }
 
-    if(!Reassociate(runtime, renderer, error))
+    InsertPlaced(objects, positions, joining);
+
+    if(!Reassociate(runtime, renderer, placed, {}, error))
     {
         rollBack();
         return false;
@@ -941,7 +1054,7 @@ bool PhysicsSimulationController::ForgetPresentedObjects(std::uint64_t sessionGe
 
     const std::set<std::string_view> removed(objectIDs.begin(), objectIDs.end());
     std::erase_if(m_registeredDocument->objects, [&](const SceneObjectDocument& object) { return removed.contains(object.id); });
-    return Reassociate(runtime, renderer, error);
+    return Reassociate(runtime, renderer, {}, objectIDs, error);
 }
 
 bool PhysicsSimulationController::RemoveObjects(std::uint64_t sessionGeneration, std::span<const std::string> objectIDs,
@@ -953,6 +1066,7 @@ bool PhysicsSimulationController::RemoveObjects(std::uint64_t sessionGeneration,
     }
 
     Physics::ScenePhysicsSession::RemovalEvents events;
+    m_waitingStale = true;
 
     if(!m_session->RemoveObjects(objectIDs, &events, &error))
     {
@@ -1111,7 +1225,12 @@ void PhysicsSimulationController::ReleaseSimulation() noexcept
     m_publishedCharacterDiagnostics.reset();
     m_pendingMovingSolids.reset();
     m_publishedMovingSolids.reset();
+    m_waitingCollisions.clear();
+    m_waitingByLevel.clear();
+    m_waitingCursor = 0;
+    m_preparingStart = false;
     m_session.reset();
+    m_collisionLibrary.Trim();
     m_snapshot.reset();
     m_unpresented.reset();
     m_publishedUnpresented.reset();

@@ -1,4 +1,5 @@
 #include "Renderer/Passes/EditorVoxelPass.h"
+#include "../SceneDepth.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DepthBuffer.h"
@@ -51,7 +52,7 @@ PipelineDescription OverlayPipeline(const Shader* vertexShader, const Shader* pi
     description.rootParameters.push_back({RootParameterType::ShaderResource, 1, 0, D3D12_SHADER_VISIBILITY_VERTEX});
     description.depthEnabled = true;
     description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    description.depthComparison = SceneDepth::NearerOrEqual;
     return description;
 }
 }

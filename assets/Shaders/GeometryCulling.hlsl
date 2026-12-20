@@ -22,6 +22,8 @@
 // plane are always visible. Nothing here can hide a slot that is visible this frame: anything the first pass missed is
 // drawn by the second.
 
+#include "SceneDepth.hlsli"
+
 cbuffer CullConstants : register(b0)
 {
     // The rasterization view-projection (jittered while camera jitter is active), the one the depth buffer was drawn
@@ -127,13 +129,13 @@ bool BoxVisible(float3 boundsMin, float3 boundsMax)
         ndcMax = max(ndcMax, ndc);
     }
 
-    if(!all(isfinite(ndcMin)) || !all(isfinite(ndcMax)) || ndcMin.z <= 0.0f)
+    if(!all(isfinite(ndcMin)) || !all(isfinite(ndcMax)) || ndcMax.z >= SCENE_DEPTH_NEAR)
     {
         return true;
     }
 
     // Entirely beyond the far plane or off screen: the rasterizer would clip all of it.
-    if(ndcMin.z > 1.0f || ndcMax.x < -1.0f || ndcMin.x > 1.0f || ndcMax.y < -1.0f || ndcMin.y > 1.0f)
+    if(ndcMax.z < SCENE_DEPTH_FAR || ndcMax.x < -1.0f || ndcMin.x > 1.0f || ndcMax.y < -1.0f || ndcMin.y > 1.0f)
     {
         return false;
     }
@@ -168,17 +170,17 @@ bool BoxVisible(float3 boundsMin, float3 boundsMax)
         ++level;
     }
 
-    float farthest = 0.0f;
+    float farthest = SCENE_DEPTH_NEAR;
 
     for(uint y = texelMin.y; y <= texelMax.y; ++y)
     {
         for(uint x = texelMin.x; x <= texelMax.x; ++x)
         {
-            farthest = max(farthest, HiZLoad(level, x, y));
+            farthest = min(farthest, HiZLoad(level, x, y));
         }
     }
 
-    return ndcMin.z <= farthest;
+    return ndcMax.z >= farthest;
 }
 
 [numthreads(64, 1, 1)]
@@ -311,8 +313,8 @@ void HiZFirst(uint3 id : SV_DispatchThreadID)
     const uint2 source = id.xy * 2u;
     const uint2 last = uint2(depthWidth, depthHeight) - 1u;
     const uint2 other = min(source + 1u, last);
-    const float farthest = max(max(depth.Load(int3(source, 0)), depth.Load(int3(other.x, source.y, 0))),
-        max(depth.Load(int3(source.x, other.y, 0)), depth.Load(int3(other, 0))));
+    const float farthest = min(min(depth.Load(int3(source, 0)), depth.Load(int3(other.x, source.y, 0))),
+        min(depth.Load(int3(source.x, other.y, 0)), depth.Load(int3(other, 0))));
     hiz.Store((info.x + id.y * info.y + id.x) * 4, asuint(farthest));
 }
 
@@ -335,5 +337,5 @@ void HiZDown(uint3 id : SV_DispatchThreadID)
     const float b = asfloat(hiz.Load((parent.x + source.y * parent.y + other.x) * 4));
     const float c = asfloat(hiz.Load((parent.x + other.y * parent.y + source.x) * 4));
     const float d = asfloat(hiz.Load((parent.x + other.y * parent.y + other.x) * 4));
-    hiz.Store((info.x + id.y * info.y + id.x) * 4, asuint(max(max(a, b), max(c, d))));
+    hiz.Store((info.x + id.y * info.y + id.x) * 4, asuint(min(min(a, b), min(c, d))));
 }

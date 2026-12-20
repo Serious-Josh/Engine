@@ -160,10 +160,9 @@ enum class PathTraceReferenceAvailability
     Unavailable
 };
 
-// The G-buffer stores the material index as fp16 (Triangle.hlsl), which represents every integer exactly
-// only up to 2048; beyond that, neighbouring indices collapse. The raster-primary mode is unavailable for
-// larger material tables (MaterialAdmissionLimit is 4096). PathTracePrimarySurface.hlsli matches this.
-inline constexpr std::size_t PathTraceRasterPrimaryMaximumMaterials = 2048;
+// The G-buffer stores the material row in an fp16 channel (MaterialRowChannel.hlsli: exact for every row up to 7167). The
+// raster-primary mode covers the whole material table (MaterialAdmissionLimit). PathTracePrimarySurface.hlsli matches this.
+inline constexpr std::size_t PathTraceRasterPrimaryMaximumMaterials = 4096;
 
 enum class PathTraceRasterPrimaryAvailability
 {

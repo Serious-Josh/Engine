@@ -59,6 +59,11 @@ ParticipationDecision ResolveParticipation(const SceneObjectDocument& object);
 
 const char* ParticipationReasonToString(ParticipationReason reason) noexcept;
 
+// A mesh's triangles where `world` puts them. A mirroring matrix reverses their winding, so solids stay solid. The error completes a
+// sentence about the object: "has ...".
+std::expected<Voxel::MeshInput, std::string> PlaceMesh(const ImportedMesh& mesh, const Matrix4& world, Voxel::ObjectOrientation orientation);
+bool IsMirroring(const Matrix4& world) noexcept;
+
 // How capture reads the live scene. Borrowed for the Capture call only.
 struct SceneAccess
 {
@@ -119,7 +124,13 @@ struct BakeOutcome
 class SceneBakeJob
 {
 public:
+    // Bakes and stages, on the job's thread.
+    using Prepare = std::function<std::expected<Voxel::PreparedWorldBake, Voxel::WorldBakeError>(Voxel::AssetStore&, const Voxel::WorldBakeOptions&)>;
+
     SceneBakeJob(CapturedScene scene, std::shared_ptr<Voxel::AssetStore> store, BakeJobOptions options, BackgroundTaskManager* tasks = nullptr);
+    // Something other than a captured scene.
+    SceneBakeJob(const Voxel::BakeSettings& settings, Prepare prepare, std::shared_ptr<Voxel::AssetStore> store, BakeJobOptions options,
+        BackgroundTaskManager* tasks = nullptr);
     ~SceneBakeJob();
     SceneBakeJob(const SceneBakeJob&) = delete;
     SceneBakeJob& operator=(const SceneBakeJob&) = delete;
@@ -136,7 +147,8 @@ public:
 private:
     void Run();
 
-    CapturedScene m_scene;
+    const Voxel::BakeSettings m_settings;
+    const Prepare m_prepare;
     std::shared_ptr<Voxel::AssetStore> m_store;
     BakeJobOptions m_options;
     BackgroundTaskHandle m_task;
@@ -188,11 +200,19 @@ struct BakeStatus
 // captured scene to compare input hashes. Safe on a worker thread with a store whose Read is; stops early when `cancel` is set.
 BakeStatus EvaluateBakeStatus(const CapturedScene& scene, const Voxel::AssetStore& store, const std::atomic<bool>* cancel = nullptr);
 
+// What a bake now would hold.
+using PlanNow = std::function<std::expected<Voxel::WorldPlan, std::string>(const std::atomic<bool>* cancel)>;
+BakeStatus EvaluateBakeStatus(const Voxel::BakeSettings& settings, const std::string& currentManifest, const PlanNow& planNow,
+    const Voxel::AssetStore& store, const std::atomic<bool>* cancel);
+
 // EvaluateBakeStatus on a background thread. Destroying it cancels and joins.
 class BakeStatusCheck
 {
 public:
+    using Evaluate = std::function<BakeStatus(const std::atomic<bool>* cancel)>;
+
     BakeStatusCheck(CapturedScene scene, std::shared_ptr<const Voxel::AssetStore> store);
+    explicit BakeStatusCheck(Evaluate evaluate);
     ~BakeStatusCheck();
     BakeStatusCheck(const BakeStatusCheck&) = delete;
     BakeStatusCheck& operator=(const BakeStatusCheck&) = delete;
@@ -202,8 +222,6 @@ public:
     BakeStatus Take();
 
 private:
-    CapturedScene m_scene;
-    std::shared_ptr<const Voxel::AssetStore> m_store;
     std::atomic<bool> m_cancel{false};
     std::atomic<bool> m_finished{false};
     BakeStatus m_status;

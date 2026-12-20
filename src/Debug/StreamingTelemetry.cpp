@@ -2,6 +2,7 @@
 #include "Debug/StreamingTelemetry.h"
 
 #include "Core/Log.h"
+#include "Core/StreamingIO.h"
 
 #include <windows.h>
 
@@ -383,6 +384,11 @@ namespace StreamingTelemetry
             std::string(label).c_str(), state.windowLabel.c_str(), seconds, frames.size(), Percentile(execution, 0.50),
             Percentile(execution, 0.95), Percentile(execution, 0.99), maximum, over16, over33, over100);
         Log::Info(summary);
+        // p1-06: how many read batches DirectStorage took, since the start.
+        const StreamingIO::Statistics reads = StreamingIO::GetStatistics();
+        totals += " directStorageBatches=" + std::to_string(reads.batches) + " directStorageBytes=" +
+            std::to_string(reads.storedBytes) + " readFileBatches=" + std::to_string(reads.fileBatches) +
+            " directStorageFallbacks=" + std::to_string(reads.fallbacks);
         Log::Info("[S0] totals" + totals);
 
         // The slowest frames and what they did.

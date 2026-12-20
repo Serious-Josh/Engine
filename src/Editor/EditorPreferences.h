@@ -25,11 +25,12 @@ struct ViewportPreferences
     bool operator==(const ViewportPreferences&) const = default;
 };
 
-// Physical sky S1: which Editor windows reopen at startup. Only the Level > Sky window so far; the other windows' visibility is not
+// Physical sky S1: which Editor windows reopen at startup. The Level menu's windows; the other windows' visibility is not
 // persisted yet.
 struct EditorWindowPreferences
 {
     bool skyWindowVisible = false;
+    bool worldWindowVisible = false;
 
     bool operator==(const EditorWindowPreferences&) const = default;
 };

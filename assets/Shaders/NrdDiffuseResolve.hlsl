@@ -1,3 +1,4 @@
+#include "SceneDepth.hlsli"
 #include "Common.hlsli"
 #define NRD_NORMAL_ENCODING 2
 #define NRD_ROUGHNESS_ENCODING 1
@@ -22,10 +23,10 @@ cbuffer ResolveConstants : register(b0)
     uint padding;
 };
 
-// Matrix4::Perspective stores hardwareDepth = A + B / viewZ with the frame camera's planes (R-27).
+// Positive view Z, with the frame camera's planes (R-27).
 float HardwareDepthToViewZ(float depth)
 {
-    return nearPlane * farPlane / (farPlane - depth * (farPlane - nearPlane));
+    return SceneDepthToViewZ(depth, nearPlane, farPlane);
 }
 
 [numthreads(8, 8, 1)]
@@ -46,7 +47,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 normal = normalTexture.Load(int3(pixel, 0)).rgb;
     float normalLengthSquared = dot(normal, normal);
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f ||
+    if(!SceneDepthIsSurface(depth) ||
        !all(isfinite(normal)) || !isfinite(normalLengthSquared) || normalLengthSquared < 1.0e-8f)
     {
         return;
@@ -86,7 +87,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
             float sampleNormalLengthSquared = dot(sampleNormal, sampleNormal);
             float sampleViewZ = viewZTexture.Load(int3(halfPixel, 0));
 
-            if(!isfinite(sampleDepth) || sampleDepth < 0.0f || sampleDepth >= 1.0f ||
+            if(!SceneDepthIsSurface(sampleDepth) ||
                !all(isfinite(sampleNormal)) || !isfinite(sampleNormalLengthSquared) || sampleNormalLengthSquared < 1.0e-8f ||
                !isfinite(sampleViewZ) || sampleViewZ <= 0.0f || sampleViewZ >= denoisingRange)
             {

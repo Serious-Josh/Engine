@@ -71,7 +71,7 @@ namespace
             return Fail(error, "Render view requires a nonzero render extent.");
         }
 
-        view.projection = Matrix4::Perspective(view.verticalFov, view.aspectRatio, view.nearPlane, view.farPlane);
+        view.projection = Matrix4::ReversedPerspective(view.verticalFov, view.aspectRatio, view.nearPlane, view.farPlane);
         const Matrix4 viewProjection = view.projection * view.view;
 
         if(!IsFinite(view.view) || !IsFinite(view.projection) || !HasCheckedInverse(view.projection, viewProjection))

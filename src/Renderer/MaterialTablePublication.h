@@ -9,7 +9,21 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 #include <vector>
+
+// What a whole-table revision changes.
+enum class MaterialRevisionKind
+{
+    // Anything: lighting and history start over.
+    Edit,
+    // A streamed World's textures arriving in their materials: content, but lighting and history stay (each arrival would
+    // otherwise restart the denoiser for the whole picture, seen as a flash).
+    StreamedTextures,
+    // Memory expansion phase E: texture descriptors naming the same content (a mip-streamed texture recreated at another mip
+    // count): nothing that follows the content changes.
+    BindingOnly
+};
 
 // CPU bookkeeping only. Slot completion/acquisition remains CommandContext's responsibility.
 template<size_t SlotCount>
@@ -29,6 +43,12 @@ struct MaterialTablePublication
     // nothing.
     std::uint64_t contentRevision = 0;
     std::uint64_t lastSubmittedContent = 0;
+
+    // Streaming: the newest content revision that changed a record in use. A row that a material joins or leaves (a Level
+    // streaming in or out) is read by no surface already on screen, so it resets neither lighting nor history; the geometry
+    // using it has its own, regional invalidation.
+    std::uint64_t editRevision = 0;
+    std::uint64_t lastSubmittedEdit = 0;
 
     // Whether two records differ only in their texture descriptors.
     static bool SameExceptTextureBindings(GPUMaterial left, GPUMaterial right)
@@ -148,10 +168,12 @@ struct MaterialTablePublication
         return true;
     }
 
-    // bindingOnly (memory expansion phase E): the records must equal the desired table's except for texture descriptors, and
-    // the revision leaves contentRevision as it is.
-    bool SetSnapshot(const std::vector<GPUMaterial>& records, bool allowTextureBindings = false, bool bindingOnly = false)
+    // BindingOnly: the records must equal the desired table's except for texture descriptors.
+    bool SetSnapshot(const std::vector<GPUMaterial>& records, bool allowTextureBindings = false,
+        MaterialRevisionKind kind = MaterialRevisionKind::Edit)
     {
+        const bool bindingOnly = kind == MaterialRevisionKind::BindingOnly;
+
         if(records.empty() || (!desired.empty() && records.size() != desired.size()) ||
            revision == (std::numeric_limits<std::uint64_t>::max)() || (bindingOnly && desired.empty()))
         {
@@ -212,6 +234,11 @@ struct MaterialTablePublication
             contentRevision = revision;
         }
 
+        if(kind == MaterialRevisionKind::Edit)
+        {
+            editRevision = revision;
+        }
+
         return true;
     }
 
@@ -224,6 +251,7 @@ struct MaterialTablePublication
             // The content the recorded revision carried: contentRevision unless the content changed after the recording.
             lastSubmittedContent = contentRevision <= recordedRevision ? contentRevision :
                 (std::max)(lastSubmittedContent, recordedRevision);
+            lastSubmittedEdit = editRevision <= recordedRevision ? editRevision : (std::max)(lastSubmittedEdit, recordedRevision);
         }
     }
 
@@ -234,6 +262,25 @@ struct MaterialTablePublication
         if(index >= desired.size() || !Valid(record) || revision == UINT64_MAX) return false;
         auto copy = desired;
         copy[index] = record;
+        desired.swap(copy);
+        layeredLobes = UsesLayeredLobes(desired);
+        parallax = UsesParallax(desired);
+        emissive = UsesEmission(desired);
+        ++revision;
+        contentRevision = revision;
+        return true;
+    }
+
+    // Streaming phase 1 (p1-01): a batch of new materials in one revision, into retired rows and rows appended in order.
+    bool Admit(const std::vector<std::pair<size_t, GPUMaterial>>& records, size_t limit)
+    {
+        if(desired.empty() || records.empty() || revision == UINT64_MAX) return false;
+        auto copy = desired;
+        for(const auto& [index, record] : records)
+        {
+            if(index > copy.size() || index >= limit || !Valid(record)) return false;
+            if(index == copy.size()) copy.push_back(record); else copy[index] = record;
+        }
         desired.swap(copy);
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);

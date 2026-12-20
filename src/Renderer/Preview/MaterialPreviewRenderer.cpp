@@ -504,6 +504,7 @@ bool MaterialPreviewRenderer::InitializePipelines(
     geometry.renderTargets.formats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     geometry.renderTargets.formats[3] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     geometry.depthEnabled = true;
+    geometry.depthComparison = D3D12_COMPARISON_FUNC_LESS;
     geometry.depthFormat = DXGI_FORMAT_D32_FLOAT;
     // 32 geometry DWORDs (view-projection, the affine model's top three rows, camera) + 32 preview material DWORDs = 64,
     // the whole root budget.

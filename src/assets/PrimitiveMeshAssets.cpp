@@ -89,7 +89,7 @@ ImportedMesh Generate(ScenePrimitive primitive)
 
 namespace
 {
-void ExportSource(const ImportedMesh& geometry, const std::filesystem::path& path)
+void ExportSource(const ImportedMesh& geometry, const std::filesystem::path& path, const char* format)
 {
     aiScene scene;
     scene.mRootNode=new aiNode("Primitive");
@@ -116,9 +116,14 @@ void ExportSource(const ImportedMesh& geometry, const std::filesystem::path& pat
         mesh.mFaces[index].mIndices=new unsigned int[3]{geometry.indices[index*3],geometry.indices[index*3+1],geometry.indices[index*3+2]};
     }
     Assimp::Exporter exporter;
-    if(exporter.Export(&scene,"fbxa",path.string())!=aiReturn_SUCCESS)
+    if(exporter.Export(&scene,format,path.string())!=aiReturn_SUCCESS)
         throw std::runtime_error(std::string("Primitive FBX export failed: ")+exporter.GetErrorString());
 }
+}
+
+void WriteFBX(const ImportedMesh& geometry, const std::filesystem::path& path)
+{
+    ExportSource(geometry, path, "fbx");
 }
 
 bool Ensure(const ProjectPaths& paths, ProjectAssetRegistry& registry, ScenePrimitive primitive,
@@ -148,7 +153,7 @@ bool Ensure(const ProjectPaths& paths, ProjectAssetRegistry& registry, ScenePrim
             std::filesystem::path source, directory;
             ~Cleanup() { std::error_code ignored; std::filesystem::remove(source,ignored); std::filesystem::remove(directory,ignored); }
         } cleanup{directory/filename,directory};
-        ExportSource(Generate(primitive),cleanup.source);
+        ExportSource(Generate(primitive),cleanup.source,"fbxa");
         // Validate through the exact production importer and cooked-mesh contract before registration.
         const auto imported=ModelImporter::LoadFlattened(cleanup.source,MeshUVOrientation::FlipV);
         const auto cooked=CookedMesh::Encode(imported,{});

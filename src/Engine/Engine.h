@@ -1,6 +1,10 @@
 #pragma once
 
 #include "Scene/LevelStaging.h"
+#include "Scene/LevelEnvironment.h"
+#include "Scene/LevelStreaming.h"
+#include "Scene/StreamingCrossings.h"
+#include "Editor/LevelStreamingControls.h"
 #include <deque>
 #include "Core/Time.h"
 #include "Core/Input.h"
@@ -13,12 +17,17 @@
 
 #include "Renderer/Renderer.h"
 #include "Weather/WeatherSystem.h"
+#include "Engine/GameSaves.h"
+#include "Engine/LevelScripting.h"
 #include "Engine/WeatherScripting.h"
 
 #include "Editor/Editor.h"
 #include "Engine/DxrPreparationTasks.h"
 
+#include "Engine/WorldBakes.h"
+#include "Scene/LevelProxyPresenter.h"
 #include "assets/ProjectAssetRegistry.h"
+#include "assets/ProjectCompositeWorld.h"
 #include "assets/ProjectTexturePreparationService.h"
 #include "assets/ProjectMeshPreparationService.h"
 #include "Scene/FileSceneRuntime.h"
@@ -40,6 +49,7 @@
 #include "Editor/ProjectBrowser.h"
 #include "Editor/ScriptSourceWatcher.h"
 #include <array>
+#include <set>
 #include <chrono>
 
 #include <cstdint>
@@ -326,6 +336,12 @@ class Engine
     AsyncWorkerActivity m_dxrLibraryActivity;
     AsyncWorkerActivity m_dxrPipelineActivity;
     PhysicsSimulationController m_physicsSimulation;
+    // Before a simulation starts: where its Mesh and Convex Hull colliders find their meshes.
+    void ConnectCollisionMeshes(const FileSceneRuntime& runtime);
+    // The collision data of a mesh of the open scene, for the Inspector and the viewport; the first request prepares it.
+    MeshCollisionLibrary::Result FindCollisionData(const std::string& meshReference, Physics::ColliderType type, std::int32_t level);
+    // Each frame of a simulation; true while it must not step yet.
+    bool PrepareCollisions(const FileSceneRuntime& runtime);
     // AIR.4F.3 (diagnostic overlay): the physics session whose movable bodies were opted in as moving solids.
     std::uint64_t m_movingSolidOptInGeneration = 0;
     // Shared by Editor Play and the packaged runtime; borrows m_physicsSimulation.
@@ -340,6 +356,11 @@ class Engine
     // before gameplay starts. A missing list means no banks; a damaged list or bank is logged and skipped (nonfatal).
     void LoadPackagedAudioBanks();
     bool StartPackagedGame(FileSceneRuntime& runtime, std::string& error);
+    // What a built game brings in while it runs: a World's levels, and what scripts spawn. Once before the game starts, then per frame.
+    void PreparePackagedStreaming(FileBackedDemoScene& scene);
+    void StreamPackagedScene(FileBackedDemoScene& scene);
+    // Free render slots a game starts with: for what it spawns, and for the stand-ins of a World's levels.
+    static std::size_t PlaySlotReserve(const FileSceneRuntime& runtime);
     bool AdvancePackagedGame(FileSceneRuntime& runtime, double elapsedSeconds, std::string& error);
     // AS.6B cursor lock policy shared by both hosts. A script's lock request is granted over
     // `area` (client pixels; nullopt while gameplay lacks focus) unless Home or window focus
@@ -416,6 +437,9 @@ class Engine
     bool CommitInsertionInPlace(FileBackedDemoScene& owner, std::span<const SceneStructureDelta::PlacedObject> arriving,
         const char* action);
     void ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots);
+    // Keeps the mesh import queue and the residency scan current across a streamed level's batch.
+    void AcceptStreamedMeshChange(FileBackedDemoScene& owner, std::uint64_t previousRevision,
+        std::span<const SceneStructureDelta::PlacedObject> inserted, std::span<const std::string> removed);
     // ECS phase 9 (9d-3): a Local Level of the open World loaded or unloaded at an idle boundary (no pending operation, residency
     // canceled first); the Engine adopts the new structure and schedules the level's meshes; the scene history clears itself (the structure revision moved outside it; its
     // entries may name the level's objects). Refused during Play. `source` as FileBackedDemoScene::LoadCompositeLevel.
@@ -428,9 +452,132 @@ class Engine
     // ECS phase 9 (9e-8): an unload in frame-budgeted batches, in request order with the loads (the dirty pin checked now and at
     // its start).
     bool RequestCompositeLevelUnload(std::size_t levelIndex, std::string& error);
+    // Looks a staged level's files up on a worker, by its sequence, before its commit asks for them.
+    void WarmLevelAssets(const StagedLevel& staged);
+    std::map<std::uint64_t, JobPool::Handle> m_levelAssetWarming;
     void AdvanceLevelLoads();
+    // Level streaming (LevelStreamingControl.cpp): decides once a frame which Local Levels of the open World load and unload.
+    void AdvanceLevelStreaming(float deltaTime);
+    void ApplyLevelStreamingDecisions(FileBackedDemoScene& owner, float deltaTime);
+    void RefreshStreamedLevels(FileBackedDemoScene& owner);
+    // Chooses whose sky, fog and exposure this frame shows and starts the sky's change. Before the frame reads its sky.
+    void ChooseLevelEnvironment(FileBackedDemoScene* owner, const RendererOptions& options);
+    // Blends the World's fog and exposure with the chosen level's.
+    void ApplyLevelEnvironment(const FileBackedDemoScene* owner, EnvironmentalHazeSettings& haze, MistRenderSettings& mist,
+        RendererOptions& options);
+    void ProcessLevelStreamingRequests(FileBackedDemoScene& owner);
+    LevelStreaming::Level DescribeStreamedLevel(FileBackedDemoScene& owner, std::size_t levelIndex) const;
+    // Takes one level's placement, settings, state and unsaved edits over into the controller.
+    void RefreshStreamedLevel(FileBackedDemoScene& owner, std::size_t levelIndex);
+    // The levels this person had loaded in the World, from their personal workspace file.
+    ProjectCompositeWorld::LevelChoice EditorLevelChoice() const;
+    void RecordEditorLevelSet(const CompositeWorld& world);
+    void KeepLevelLoaded(std::size_t levelIndex, bool keep);
+    SceneLevels::LevelState StreamedLevelState(const FileBackedDemoScene& owner, std::size_t levelIndex) const;
+    bool SubmitLevelLoad(FileBackedDemoScene& owner, std::size_t levelIndex, std::string& error);
+    bool QueueLevelUnload(FileBackedDemoScene& owner, std::size_t levelIndex, std::string& error);
+    void CancelRequestedLevelLoad(std::size_t levelIndex);
+    // Tells the running game's scripts.
+    void DeliverLevelEvents(FileBackedDemoScene& owner, std::size_t first);
+    std::string FindLevelByName(std::string_view name) const;
+    // Play in a World: the game's sources choose the levels, not what the Editor had loaded, and Stop returns to the Editor's.
+    void BeginWorldPlay(FileBackedDemoScene& owner);
+    void EndWorldPlay(FileBackedDemoScene& owner);
+    void RestartLevelStreaming(FileBackedDemoScene& owner);
+    std::vector<LevelStreaming::Source> PlaySources(FileBackedDemoScene& owner, float deltaTime);
+    void SetPlayLevelActive(FileBackedDemoScene& owner, std::size_t levelIndex, bool active);
+    std::optional<std::map<std::string, bool>> HeldLevels() const;
+    void FreezeBodiesOverInactiveLevels(FileBackedDemoScene& owner);
+    bool m_worldPlay = false;
+    std::vector<bool> m_keptBeforePlay;
+    struct PlaySourceMotion
+    {
+        Vector3 position;
+        Vector3 velocity;
+    };
+    std::map<std::string, PlaySourceMotion> m_playSourceMotion;
+    double m_nextBodyFreezeCheck = 0.0;
+    // A loading screen waits: streaming may take long frames.
+    bool IsLoadingScreenShown() const;
+    LevelStreaming::Controller m_levelStreaming;
+    LevelScriptService m_levelScripts{m_levelStreaming, [this](std::string_view name) { return FindLevelByName(name); }};
+    LevelStreamingView m_levelStreamingView;
+    GameSaveService m_gameSaves{m_gameRuntime, [this] { return PlayedScene(); },
+        [this](std::string_view level) { return m_levelScripts.FindLevelID(level); }};
+    // The weather is a loaded game's.
+    bool m_weatherLoaded = false;
+    FileSceneRuntime* PlayedScene();
+    // The loading screen also waits for a loaded game's first sky.
+    bool IsLoadedWeatherPending() const
+    {
+        return m_weatherLoaded && m_weather.IsWaitingForFirstState();
+    }
+    // Before every start of the game.
+    void BeginGameSession(FileSceneRuntime& runtime);
+    // Once per frame, before the game's update. `start` starts the game again after it stopped, which a load does; false when that fails.
+    bool AdvanceGameSaves(FileSceneRuntime& runtime, const std::function<bool(std::string&)>& start, std::string& error);
+    void CancelGameRestart();
+    // Shutdown: a save under way is completed.
+    void FinishGameSaves();
+    bool StartEditorGame(FileSceneRuntime& runtime, std::uint32_t viewWidth, std::uint32_t viewHeight, std::string& error);
+    // After every start. `world`: null in a plain scene.
+    void FinishGameStart(FileSceneRuntime& runtime, FileBackedDemoScene* world);
+    std::uint64_t m_levelStreamingRuntime = 0;
+    double m_levelStreamingSeconds = 0.0;
+    // All levels are taken over on the next frame; otherwise a few each frame, from the cursor.
+    bool m_levelStreamingRefresh = true;
+    std::size_t m_levelStreamingCursor = 0;
+    LevelStreaming::Crossings m_levelCrossings;
+    // Per level, whether it streams by distance, and the loaded Streaming Crossings' lists that came from, of which one is compared
+    // each frame.
+    std::vector<bool> m_levelsByDistance;
+    struct CrossingLists
+    {
+        std::string objectID;
+        std::vector<std::string> load;
+        std::vector<std::string> unload;
+    };
+    std::vector<CrossingLists> m_crossingLists;
+    std::size_t m_crossingListCursor = 0;
+    void RefreshCrossingLists(FileBackedDemoScene& owner,
+        const std::vector<StreamingInstance<const StreamingCrossingComponent*>>& crossings, bool all);
+    // A loaded game's, until its World starts.
+    std::optional<std::map<std::string, bool>> m_savedHeldLevels;
+    LevelStreaming::EnvironmentChooser m_environmentChooser;
+    LevelStreaming::EnvironmentBlend m_environmentBlend;
+    std::optional<std::size_t> m_environmentLevel;
+    // How long the change to or from the chosen level takes: the level's own blend time, kept for the way out.
+    float m_environmentBlendSeconds = 0.0f;
+    bool m_anyOwnEnvironment = false;
+    bool m_anyOwnSky = false;
+    bool m_streamAroundCamera = false;
+    // The World that opened around the camera because its saved set of levels would not fit.
+    std::string m_openedAroundCamera;
+    std::optional<Vector3> m_levelStreamingCamera;
+    // Where this frame's sources are.
+    std::vector<PlacementTranslation> m_levelViewers;
+    // The running World bake, the scene session it belongs to, and what is known of each level's bakes (by level index).
+    std::unique_ptr<WorldBakes::Job> m_worldBake;
+    std::uint64_t m_worldBakeRuntime = 0;
+    std::vector<WorldBakes::LevelStatus> m_levelBakes;
+    // `level`: only that one.
+    void StartWorldBake(FileBackedDemoScene& owner, WorldBakes::Mode mode, std::optional<std::size_t> level = std::nullopt);
+    void AdvanceWorldBake(FileBackedDemoScene* owner);
+    // Levels the person keeps loaded, and those whose unsaved edits they chose to drop.
+    std::vector<bool> m_keptLevels;
+    std::set<std::size_t> m_discardedLevels;
+    // Why each level's unload was last refused.
+    std::map<std::size_t, std::string> m_levelUnloadRefusals;
+    // Loads submitted and not committing yet: level index to loader sequence.
+    std::map<std::size_t, std::uint64_t> m_requestedLevels;
+    double m_lastLevelWorkMilliseconds = 0.0;
+    // Frames in a row in which mesh residency waited because a level's batch took the frame's streaming time.
+    int m_residencyYieldedFrames = 0;
+    // Everything streaming did on the main thread last frame: decisions, level work and mesh publication.
+    double m_lastStreamingMilliseconds = 0.0;
+    double m_lastLevelControlMilliseconds = 0.0;
     void SetLevelLoaderMode(LevelLoader::Mode mode, std::size_t workers = 1);
-    std::uint64_t LevelStateDigest(const FileBackedDemoScene& owner) const;
+    std::uint64_t LevelStateDigest(const FileBackedDemoScene& owner, std::size_t levelIndex) const;
     std::unique_ptr<LevelLoader> m_levelLoader;
     // ECS phase 9 (9d-4): a session (runtime identity) whose Local Levels are loaded at run time gets automatic mesh residency
     // even when it was activated synchronously: a committed level's meshes arrive pending and need the residency path.
@@ -472,9 +619,13 @@ class Engine
     {
         std::size_t levelIndex = 0;
         int frames = 0;
+        std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+        // The residency's published count when `since` was last set: a level whose meshes are still landing goes on waiting.
+        std::size_t published = 0;
     };
     std::vector<RevealWait> m_levelRevealWaits;
-    static constexpr int LevelRevealWaitFrames = 300;
+    // How long a level waits without any mesh landing before it shows without the missing ones (a mesh that cannot load).
+    static constexpr std::chrono::seconds LevelRevealWait{15};
     std::vector<LevelEvent> m_queuedLevelEvents;
     std::vector<LevelEvent> m_deliveredLevelEvents;
     std::uint64_t m_levelEventFrame = 0;
@@ -500,7 +651,9 @@ private:
     std::optional<std::vector<bool>> m_prePlayLoadedLevels;
     bool PlayStreamingActive() const noexcept;
     void RestorePrePlayLevels(FileBackedDemoScene& owner);
-    void QueueLevelEvent(LevelEventType type, const std::string& levelID);
+    void QueueLevelEvent(LevelEventType type, const std::string& levelID, const std::string& error = {});
+    // Whether every material of the level draws with its own textures, so its reveal shows no plain white surface.
+    bool AreLevelTexturesReady(const FileBackedDemoScene& owner, std::size_t levelIndex) const;
     void AdvanceLevelReveals(FileBackedDemoScene& owner);
     // Debug: the aggregate equals the loaded levels' registry recount.
     void AuditLevelReferences(const FileBackedDemoScene& owner) const;
@@ -550,7 +703,7 @@ private:
     void ResolvePackagedAirConfiguration(const FileBackedDemoScene& scene);
     // R1.2b/R1.5b: the packaged frame's fog request: the haze, and the AIR mist while packaged AIR runs, both through the Original
     // Raymarch (RestrictToPackagedVolumetrics); nullopt with neither.
-    std::optional<AirMistRenderRequest> BuildPackagedFogRequest(const FileBackedDemoScene& scene) const;
+    std::optional<AirMistRenderRequest> BuildPackagedFogRequest(const FileBackedDemoScene& scene, RendererOptions& options);
 
     // Checked insertion of one new authored object at the end of the scene, selected after
     // creation, as one history entry. prepareObject builds it from the captured document.
@@ -587,6 +740,11 @@ private:
     float m_appliedEnvironmentRotationDegrees = std::numeric_limits<float>::quiet_NaN();
     // Set on scene activation; the next frame's automatic exposure snaps to its target.
     bool m_exposureResetPending = true;
+    // Whether the last frame was drawn behind the loading screen (TakeExposureReset).
+    bool m_exposureCovered = false;
+    // Whether this frame's automatic exposure snaps to its target: after a scene activation, behind a World's loading screen and
+    // on the first frame after it.
+    bool TakeExposureReset();
     bool AssignSceneEnvironment(size_t index, std::string& error);
     // Builds the game startup scene from its saved file (see ResolveBuildStartupScene). A dirty
     // active startup scene is refused, setting *startupSceneUnsaved, unless saveStartupScene asks
@@ -693,7 +851,14 @@ private:
     void AdvanceSpawnResidency();
     // Threads: every Thread Set's cells as runtime render slots (ThreadCellPresenter), before the spawn residency draws them.
     void AdvanceThreadCells();
+    // The stand-ins of Local Levels that are not loaded. After the levels' own changes, so a reveal swaps the two in one frame.
+    void AdvanceLevelProxies();
+    // Streaming phase 1 (p1-02): FileSceneRuntime::ReserveRuntimeSlots grew the active scene's render slots in place (the
+    // renderer's membership with them), so the frame needs no rebuild of the scene's GPU resources. Only when the renderer had
+    // the structure from before the growth.
+    void AdoptSlotGrowth(const Scene& scene, std::uint64_t structureBefore);
     ThreadCellPresenter m_threadCells;
+    LevelProxyPresenter m_levelProxies;
     void PruneSpawnResidency(FileSceneRuntime& runtime);
     // ECS phase 9 (9c-5): awaiting slots' prerequisites. Imports of meshes that are not resident go to the S0.4 import prefetch
     // (integrated only at the spawn residency's idle boundary); a material not admitted is admitted during Play through the
@@ -725,6 +890,7 @@ private:
     std::size_t m_spawnResidencyBatchLimit = FileSceneRuntime::MaxMeshResidencyBatch;
     // How the outstanding spawn batch ended (set by the publication and rejection paths).
     bool m_spawnResidencyPublished = false;
+    bool m_spawnResidencyDisplaced = false;
     bool m_spawnResidencyOverBudget = false;
     // failedObjectID names the batch entry responsible for a rejection, when known.
     void FinishAutomaticMeshResidency(MeshResidencyPublication::Status status, std::string_view failedObjectID = {});
@@ -754,6 +920,10 @@ private:
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t structureRevision = 0;
         size_t cursor = 0;
+        // Slots a streamed level filled, or a canceled batch gave back: looked at before the scan over every slot goes on. Once
+        // that scan has covered the scene, only these need a look.
+        std::deque<RenderObjectID> pending;
+        bool slotsScanned = false;
         size_t eligible = 0;
         size_t published = 0;
         size_t initiallyResident = 0;
@@ -804,6 +974,8 @@ private:
 
     // W6.4: the smallest adaptive residency batch (the pre-W6.4 fixed size), so no scene batches less than before.
     static constexpr size_t MinimumResidencyBatch = 32;
+    // The same once a scene has opened, where an even frame time counts for more than how soon a level appears.
+    static constexpr size_t MinimumStreamingBatch = 12;
     // Called once per frame after the publication boundary: records the outstanding batch's stage costs and applies a
     // published batch's adaptation.
     void ObserveAutomaticResidencyFrame();
@@ -822,9 +994,8 @@ private:
         std::string meshReference;
         std::uint64_t ticket = 0;
         std::optional<ProjectMeshPreparationService::Completion> completion;
-        // H1: the upload-heap staging buffer for its deferred copies, created on a worker once the completion arrived.
-        std::shared_future<Microsoft::WRL::ComPtr<ID3D12Resource>> staging;
-        std::size_t stagingCapacity = 0;
+        // Its GPU mesh, created on a worker once the completion arrived.
+        std::unique_ptr<FileSceneAssetCatalog::MeshBuild> build;
     };
 
     static constexpr size_t MaxMeshImportPrefetch = 64;
@@ -1250,6 +1421,9 @@ private:
             bool readable = false;
             std::shared_ptr<const SceneDocument> document;
             std::string error;
+            // A World, composed; null with the reason in `error` when it could not be.
+            std::shared_ptr<CompositeWorld> composite;
+            double composeMilliseconds = 0.0;
         };
 
         Editor::FileRequest operation;
@@ -1298,8 +1472,9 @@ private:
     void ContinueEditorSceneOperation();
     // H2: the rest of an Editor file request once its document (Load) is known: World composition, the openable check, the
     // unsaved-changes check, then ContinueEditorSceneOperation. `readable`/`document`/`resolved` are for Load only.
-    void FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, bool readable,
-        const SceneDocument* document, const std::filesystem::path& resolved);
+    // `open` is an open request's finished read; null when there was nothing to read.
+    void FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, const PendingEditorOpen::Result* open,
+        const std::filesystem::path& resolved);
     void RelaunchEditorProject(const std::filesystem::path& manifest, bool created = false);
 
     // A replacement Editor that was created but has not yet shown that it opened its project. This

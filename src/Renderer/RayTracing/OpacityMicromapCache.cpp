@@ -38,6 +38,8 @@ namespace
     constexpr std::size_t KeysPerList = 8;
     constexpr std::size_t BakesPerList = 4;
     constexpr std::size_t BuildsPerList = 8;
+    // A list takes no further build once it has this many triangles: the frame queue runs it between two frames.
+    constexpr std::size_t BuildTrianglesPerList = 150'000;
     constexpr std::uint16_t FourState = 2; // OC1_4_STATE (SDK, NVAPI and D3D12 agree)
     constexpr char FileMagic[4] = {'E', 'O', 'M', 'M'};
     constexpr std::uint32_t FileVersion = 1;
@@ -256,6 +258,8 @@ struct OpacityMicromapCache::Entry
     std::string inputs;
     // Ready without a BLAS: every masked submesh uniformly solid (Answer::opaque).
     bool opaque = false;
+    // Ready without a BLAS: every submesh uniformly transparent (Answer::transparent).
+    bool transparent = false;
     // Ready once its cache file exists (Acquire's bakeOnly).
     bool bakeOnly = false;
     std::uint64_t lastAcquired = 0;
@@ -284,6 +288,22 @@ struct OpacityMicromapCache::Entry
     std::uint64_t unknownMicroTriangles = 0;
     std::uint64_t knownMicroTriangles = 0;
 
+    // The build's inputs, made on a worker once the micromaps are loaded: counting them and filling the upload buffers takes
+    // milliseconds for a tree.
+    struct BuildInputs
+    {
+        std::vector<RayTracingOpacityMicromapUsage> arrayUsage;
+        std::vector<RayTracingOpacityMicromapUsage> blasUsage;
+        ComPtr<ID3D12Resource> data;
+        ComPtr<ID3D12Resource> descs;
+        ComPtr<ID3D12Resource> indices;
+    };
+
+    std::unique_ptr<BuildInputs> buildInputs;
+    // Reads descs, indices and data and writes buildInputs until it finished (nothing else touches them meanwhile).
+    JobPool::Handle buildInputsJob;
+    bool buildInputsStarted = false;
+
     // Build step and result.
     std::vector<ComPtr<ID3D12Resource>> buildResources;
     std::shared_ptr<const BLASMemoryAllocation> array;
@@ -302,8 +322,20 @@ struct OpacityMicromapCache::Entry
     int retirePhase = 0;
     std::uint64_t retireFence = 0;
 
+    void FinishBuildInputsJob()
+    {
+        if(buildInputsStarted)
+        {
+            buildInputsJob.Cancel();
+            buildInputsJob.Wait();
+            buildInputsStarted = false;
+        }
+    }
+
     ~Entry()
     {
+        FinishBuildInputsJob();
+
         if(blas)
         {
             blas->Shutdown();
@@ -318,8 +350,12 @@ OpacityMicromapCache::Answer OpacityMicromapCache::AnswerOf(const Entry& entry)
         return {};
     }
 
-    return entry.opaque ? Answer{nullptr, true, nullptr, {}, nullptr} :
-        Answer{entry.blas.get(), false, entry.array, entry.attachment, entry.micromapIndices};
+    if(entry.opaque || entry.transparent)
+    {
+        return {nullptr, entry.opaque, entry.transparent, nullptr, {}, nullptr};
+    }
+
+    return {entry.blas.get(), false, false, entry.array, entry.attachment, entry.micromapIndices};
 }
 
 OpacityMicromapCache::OpacityMicromapCache() = default;
@@ -376,6 +412,7 @@ bool OpacityMicromapCache::Initialize(ID3D12Device5* device, ID3D12CommandQueue*
 void OpacityMicromapCache::Shutdown()
 {
     ReleaseEntries();
+    FinishWrites();
     m_baker.Shutdown();
     m_list.Reset();
     m_allocator.Reset();
@@ -611,6 +648,17 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
         entry->indexBuffer.Reset();
         entry->geometryLease = {};
     }
+    else if(std::all_of(entry->submeshes.begin(), entry->submeshes.end(),
+                [](const Entry::Submesh& submesh) { return submesh.kind == Entry::Kind::Uniform && submesh.uniformIndex == -1; }))
+    {
+        // Uniformly transparent: hidden from rays, nothing to bake. Reading each such mesh back and building it a second BLAS made
+        // long frames while a Level with much glassware streamed in.
+        entry->step = Entry::Step::Ready;
+        entry->transparent = true;
+        entry->vertexBuffer.Reset();
+        entry->indexBuffer.Reset();
+        entry->geometryLease = {};
+    }
 
     const Answer answer = AnswerOf(*entry);
     m_entries.emplace(std::move(key), std::move(entry));
@@ -836,6 +884,7 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
     std::size_t keys = 0;
     std::size_t bakes = 0;
     std::size_t builds = 0;
+    std::size_t buildTriangles = 0;
     bool recording = false;
 
     auto begin = [&]()
@@ -898,13 +947,19 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
             entry->geometryLease = {};
             entry->textures.clear();
         }
-        else if(entry->step == Entry::Step::Loaded && builds < BuildsPerList)
+        else if(entry->step == Entry::Step::Loaded && !entry->buildInputsStarted)
+        {
+            StartBuildInputs(*entry);
+        }
+        else if(entry->step == Entry::Step::Loaded && builds < BuildsPerList && buildTriangles < BuildTrianglesPerList &&
+            entry->buildInputsJob.Finished())
         {
             begin();
 
             if(RecordBuild(*entry, m_list.Get()))
             {
                 ++builds;
+                buildTriangles += entry->indices.size();
             }
         }
         else if(entry->step == Entry::Step::Built && builds < BuildsPerList)
@@ -1620,82 +1675,120 @@ void OpacityMicromapCache::StoreToDisk(const Entry& entry)
     put(entry.descs.data(), entry.descs.size() * sizeof(OpacityMicromapBaker::MicromapDesc));
     put(entry.indices.data(), entry.indices.size() * 4);
     put(entry.data.data(), entry.data.size());
-    Digest digest{};
-    Hasher hasher;
-    hasher.Add(bytes.data(), bytes.size());
+    std::erase_if(m_writes, [](const JobPool::Handle& write) { return write.Finished(); });
+    const std::uint64_t size = bytes.size();
+    m_writes.push_back(JobPool::Pool::Shared().Submit(JobPool::Priority::Background, size,
+        [bytes = std::move(bytes), file = m_cacheDirectory / (Hex(entry.key) + ".omm")](const JobPool::Context&) mutable
+        {
+            Digest digest{};
+            Hasher hasher;
+            hasher.Add(bytes.data(), bytes.size());
 
-    if(!hasher.Finish(digest))
+            if(!hasher.Finish(digest))
+            {
+                return;
+            }
+
+            bytes.append(reinterpret_cast<const char*>(digest.data()), digest.size());
+            std::error_code error;
+            std::filesystem::create_directories(file.parent_path(), error);
+            std::string failure;
+
+            if(!AtomicFileWrite::Write(file, bytes, failure))
+            {
+                Log::Warning("Opacity micromaps: cache entry not written (" + failure + ").");
+            }
+        }));
+}
+
+void OpacityMicromapCache::FinishWrites()
+{
+    for(const JobPool::Handle& write : m_writes)
     {
-        return;
+        write.Wait();
     }
 
-    put(digest.data(), digest.size());
-    std::error_code error;
-    std::filesystem::create_directories(m_cacheDirectory, error);
-    std::string failure;
+    m_writes.clear();
+}
 
-    if(!AtomicFileWrite::Write(m_cacheDirectory / (Hex(entry.key) + ".omm"), bytes, failure))
+void OpacityMicromapCache::StartBuildInputs(Entry& entry)
+{
+    entry.buildInputs = std::make_unique<Entry::BuildInputs>();
+    entry.buildInputsStarted = true;
+    const std::uint64_t bytes = entry.data.size() * 2 + entry.indices.size() * 4 + entry.descs.size() * 16;
+    entry.buildInputsJob = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, bytes,
+        [&entry, inputs = entry.buildInputs.get(), device = m_device](const JobPool::Context&)
     {
-        Log::Warning("Opacity micromaps: cache entry not written (" + failure + ").");
-    }
+        std::vector<OpacityMicromapBaker::MicromapDesc> descs = entry.descs;
+        std::vector<std::uint8_t> data = entry.data;
+
+        // An array needs at least one micromap: a level-0 placeholder no triangle references.
+        if(descs.empty())
+        {
+            descs.push_back({static_cast<std::uint32_t>(data.size()), 0, FourState});
+            data.push_back(0);
+        }
+
+        data.resize((std::max<std::size_t>)(data.size(), 4));
+
+        // Usage counts: of the array (every desc) and of the BLAS (the indices that name a desc).
+        std::map<std::pair<std::uint16_t, std::uint16_t>, std::uint32_t> arrayUsage;
+        std::map<std::pair<std::uint16_t, std::uint16_t>, std::uint32_t> blasUsage;
+
+        for(const auto& desc : descs)
+        {
+            ++arrayUsage[{desc.subdivisionLevel, desc.format}];
+        }
+
+        for(const std::int32_t index : entry.indices)
+        {
+            if(index >= 0)
+            {
+                ++blasUsage[{descs[index].subdivisionLevel, descs[index].format}];
+            }
+        }
+
+        for(const auto& [levelFormat, count] : arrayUsage)
+        {
+            inputs->arrayUsage.push_back({count, levelFormat.first, levelFormat.second});
+        }
+
+        for(const auto& [levelFormat, count] : blasUsage)
+        {
+            inputs->blasUsage.push_back({count, levelFormat.first, levelFormat.second});
+        }
+
+        inputs->data = Upload(device.Get(), data.data(), data.size());
+        inputs->descs = Upload(device.Get(), descs.data(), descs.size() * sizeof(descs[0]));
+        inputs->indices = Upload(device.Get(), entry.indices.data(), entry.indices.size() * 4);
+    });
 }
 
 bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4* list)
 {
 #if defined(ENGINE_HAS_NVAPI)
-    std::vector<OpacityMicromapBaker::MicromapDesc> descs = entry.descs;
-    std::vector<std::uint8_t> data = entry.data;
+    const std::unique_ptr<Entry::BuildInputs> prepared = std::move(entry.buildInputs);
+    entry.buildInputsStarted = false;
 
-    // An array needs at least one micromap: a level-0 placeholder no triangle references.
-    if(descs.empty())
-    {
-        descs.push_back({static_cast<std::uint32_t>(data.size()), 0, FourState});
-        data.push_back(0);
-    }
-
-    data.resize((std::max<std::size_t>)(data.size(), 4));
-
-    // Usage counts: of the array (every desc) and of the BLAS (the indices that name a desc).
-    std::map<std::pair<std::uint16_t, std::uint16_t>, std::uint32_t> arrayUsage;
-    std::map<std::pair<std::uint16_t, std::uint16_t>, std::uint32_t> blasUsage;
-
-    for(const auto& desc : descs)
-    {
-        ++arrayUsage[{desc.subdivisionLevel, desc.format}];
-    }
-
-    for(const std::int32_t index : entry.indices)
-    {
-        if(index >= 0)
-        {
-            ++blasUsage[{descs[index].subdivisionLevel, descs[index].format}];
-        }
-    }
-
-    std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT> arrayCounts;
-
-    for(const auto& [levelFormat, count] : arrayUsage)
-    {
-        arrayCounts.push_back({count, levelFormat.first,
-            static_cast<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT>(levelFormat.second)});
-    }
-
-    entry.attachment = {};
-
-    for(const auto& [levelFormat, count] : blasUsage)
-    {
-        entry.attachment.usage.push_back({count, levelFormat.first, levelFormat.second});
-    }
-
-    auto dataBuffer = Upload(m_device.Get(), data.data(), data.size());
-    auto descBuffer = Upload(m_device.Get(), descs.data(), descs.size() * sizeof(descs[0]));
-    auto indexBuffer = Upload(m_device.Get(), entry.indices.data(), entry.indices.size() * 4);
-
-    if(!dataBuffer || !descBuffer || !indexBuffer)
+    if(!prepared || !prepared->data || !prepared->descs || !prepared->indices)
     {
         Fail(entry, "upload allocation failed");
         return false;
     }
+
+    const auto& dataBuffer = prepared->data;
+    const auto& descBuffer = prepared->descs;
+    const auto& indexBuffer = prepared->indices;
+    std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT> arrayCounts;
+
+    for(const auto& usage : prepared->arrayUsage)
+    {
+        arrayCounts.push_back({usage.count, usage.subdivisionLevel,
+            static_cast<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT>(usage.format)});
+    }
+
+    entry.attachment = {};
+    entry.attachment.usage = std::move(prepared->blasUsage);
 
     NVAPI_D3D12_BUILD_RAYTRACING_OPACITY_MICROMAP_ARRAY_INPUTS inputs{};
     inputs.flags = NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BUILD_FLAG_PREFER_FAST_TRACE;

@@ -1,5 +1,6 @@
 add_library(EnginePhysics STATIC
     PhysicsWorld.cpp
+    CollisionGeometry.cpp
     PhysicsComponent.cpp
     ColliderScaling.cpp
     TriggerColliderComponent.cpp
@@ -27,7 +28,7 @@ if(NOT ENGINE_BUILD_DIAGNOSTICS)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/NativeSensorDiagnostic.cpp")
-    add_executable(NativeSensorDiagnostic tests/NativeSensorDiagnostic.cpp
+    add_executable(NativeSensorDiagnostic tests/NativeSensorDiagnostic.cpp CollisionGeometry.cpp
         PhysicsComponent.cpp ColliderScaling.cpp TriggerColliderComponent.cpp CharacterControllerComponent.cpp CharacterControllerMover.cpp RuntimePoseSnapshot.cpp
         MovingSolidSnapshot.cpp)
     target_include_directories(NativeSensorDiagnostic PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -40,7 +41,7 @@ endif()
 
 # Test sources are local-only and Git-ignored; a clone without them still builds EnginePhysics.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CharacterControllerNativeDiagnostic.cpp")
-    add_executable(CharacterControllerNativeDiagnostic tests/CharacterControllerNativeDiagnostic.cpp
+    add_executable(CharacterControllerNativeDiagnostic tests/CharacterControllerNativeDiagnostic.cpp CollisionGeometry.cpp
         PhysicsComponent.cpp ColliderScaling.cpp TriggerColliderComponent.cpp CharacterControllerComponent.cpp CharacterControllerMover.cpp RuntimePoseSnapshot.cpp
         MovingSolidSnapshot.cpp)
     target_include_directories(CharacterControllerNativeDiagnostic PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -74,6 +75,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/PhysicsDiagnostic.cpp")
     endif()
 endif()
 
+# Mesh and hull colliders: cooked collision data, and bodies that use it.
+foreach(collision_test IN ITEMS CollisionGeometryTests MeshColliderTests)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${collision_test}.cpp")
+        add_executable(${collision_test} tests/${collision_test}.cpp)
+        target_link_libraries(${collision_test} PRIVATE EnginePhysics)
+
+        if(MSVC)
+            target_compile_options(${collision_test} PRIVATE /EHsc)
+        endif()
+    endif()
+endforeach()
+
 # Collider scaling: effective shapes, migration inversion and collisions over the production EnginePhysics library.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ColliderScalingDiagnostic.cpp")
     add_executable(ColliderScalingDiagnostic tests/ColliderScalingDiagnostic.cpp)
@@ -95,7 +108,7 @@ endif()
 
 # CM.8 local-only interaction diagnostic; compiles World/Session in its own TU like NativeSensorDiagnostic.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CharacterControllerInteractionDiagnostic.cpp")
-    add_executable(CharacterControllerInteractionDiagnostic tests/CharacterControllerInteractionDiagnostic.cpp
+    add_executable(CharacterControllerInteractionDiagnostic tests/CharacterControllerInteractionDiagnostic.cpp CollisionGeometry.cpp
         PhysicsComponent.cpp ColliderScaling.cpp TriggerColliderComponent.cpp CharacterControllerComponent.cpp CharacterControllerMover.cpp
         RuntimePoseSnapshot.cpp MovingSolidSnapshot.cpp)
     target_include_directories(CharacterControllerInteractionDiagnostic PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")

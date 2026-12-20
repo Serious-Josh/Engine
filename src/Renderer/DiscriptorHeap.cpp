@@ -12,10 +12,10 @@ DescriptorHeap::DescriptorHeap(DescriptorHeap&& other) noexcept
       m_capacity(other.m_capacity), m_shaderVisible(other.m_shaderVisible),
       m_freeIndices(std::move(other.m_freeIndices)), m_peakAllocated(other.m_peakAllocated),
       m_failedAllocations(other.m_failedAllocations), m_exhaustionReported(other.m_exhaustionReported),
-      m_deferredFrees(other.m_deferredFrees), m_pendingMutex(std::move(other.m_pendingMutex)),
+      m_deferredFrees(other.m_deferredFrees), m_mutex(std::move(other.m_mutex)),
       m_pendingFrees(std::move(other.m_pendingFrees))
 {
-    other.m_pendingMutex = std::make_unique<std::mutex>();
+    other.m_mutex = std::make_unique<std::mutex>();
     other.m_heap = nullptr;
     other.m_descriptorSize = 0;
     other.m_capacity = 0;
@@ -97,16 +97,16 @@ void DescriptorHeap::Shutdown()
         m_heap = nullptr;
     }
 
+    const std::lock_guard lock(*m_mutex);
     m_freeIndices.clear();
     m_descriptorSize = 0;
     m_capacity = 0;
-
-    const std::lock_guard lock(*m_pendingMutex);
     m_pendingFrees.clear();
 }
 
 unsigned int DescriptorHeap::Allocate()
 {
+    const std::lock_guard lock(*m_mutex);
 
     if (m_freeIndices.empty())
     {
@@ -137,8 +137,15 @@ unsigned int DescriptorHeap::Allocate()
     return index;
 }
 
+size_t DescriptorHeap::GetAvailableCount() const noexcept
+{
+    const std::lock_guard lock(*m_mutex);
+    return m_freeIndices.size();
+}
+
 bool DescriptorHeap::Reserve(unsigned int index)
 {
+    const std::lock_guard lock(*m_mutex);
     const auto found = std::find(m_freeIndices.begin(), m_freeIndices.end(), index);
 
     if(found == m_freeIndices.end())
@@ -158,9 +165,10 @@ void DescriptorHeap::Free(unsigned int index)
         return;
     }
 
+    const std::lock_guard lock(*m_mutex);
+
     if (m_deferredFrees)
     {
-        const std::lock_guard lock(*m_pendingMutex);
         m_pendingFrees.push_back({index});
         return;
     }
@@ -181,7 +189,7 @@ void DescriptorHeap::EnableDeferredFrees()
 
 void DescriptorHeap::Collect(std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence)
 {
-    const std::lock_guard lock(*m_pendingMutex);
+    const std::lock_guard lock(*m_mutex);
 
     if (m_pendingFrees.empty())
     {
@@ -220,16 +228,17 @@ void DescriptorHeap::Collect(std::uint64_t submissionLifetime, std::uint64_t las
 
 size_t DescriptorHeap::GetPendingCount() const
 {
-    const std::lock_guard lock(*m_pendingMutex);
+    const std::lock_guard lock(*m_mutex);
     return m_pendingFrees.size();
 }
 
 DescriptorHeap::Statistics DescriptorHeap::GetStatistics() const noexcept
 {
+    const std::lock_guard lock(*m_mutex);
     Statistics statistics;
     statistics.capacity = m_capacity;
     statistics.available = m_freeIndices.size();
-    statistics.pending = GetPendingCount();
+    statistics.pending = m_pendingFrees.size();
     // Indices waiting for the frame queue are released, not in use.
     statistics.allocated = m_capacity - m_freeIndices.size() - statistics.pending;
     statistics.peakAllocated = m_peakAllocated;

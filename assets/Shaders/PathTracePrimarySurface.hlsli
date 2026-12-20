@@ -7,7 +7,7 @@
 //
 // G-buffer encodings (Triangle.hlsl):
 //   material         RGBA8 UNORM: base colour (clamped to [0, 1], 8-bit), final roughness
-//   surface          RGBA16F: shading normal (normal-mapped, unflipped), material index as float
+//   surface          RGBA16F: shading normal (normal-mapped, unflipped), material row (MaterialRowChannel.hlsli)
 //   geometric normal RGBA16F: the triangle's face normal, oriented like the interpolated normal (as the
 //                    reference path tracer builds it), with the pixel's lift scale as its length
 //                    (PrimarySurfaceLift.hlsli; 1 on ordinary pixels), effective metalness (textured)
@@ -16,14 +16,15 @@
 // These encodings, and the parallax UV offset the G-buffer applies, are the known differences from an
 // RT-primary hit. R3 measures them; nothing here hides them.
 
+#include "SceneDepth.hlsli"
 #include "PathTraceBSDF.hlsli"
+#include "MaterialRowChannel.hlsli"
 // The lift's constants, its distance before the scale and the stored scale's decode (PathTracePrimaryLiftScale).
 #include "PrimarySurfaceLift.hlsli"
 
-// The material index is stored as fp16, which represents every integer exactly only up to 2048. The
-// renderer refuses the raster-primary mode for larger material tables
-// (PathTraceRasterPrimaryMaximumMaterials); this check rejects anything else that is not an exact index.
-static const float PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS = 2048.0f;
+// The stored material row (MaterialRowChannel.hlsli) covers the whole material table. The renderer refuses the raster-primary
+// mode for larger material tables (PathTraceRasterPrimaryMaximumMaterials); this check rejects anything else that is not a row.
+static const uint PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS = 4096u;
 
 struct PathTraceGBufferSample
 {
@@ -210,25 +211,23 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
 {
     vertex = (PathTracePrimaryVertex)0;
 
-    if(!(gBuffer.depth < 1.0f) || !(gBuffer.depth >= 0.0f))
+    if(!SceneDepthIsSurface(gBuffer.depth))
     {
         return false;
     }
 
-    // Material index: an exact integer in [0, min(material count, 2048)).
+    // Material index: a stored row in [0, min(material count, 4096)).
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    float storedIndex = gBuffer.surface.w;
-    bool exactIndex = isfinite(storedIndex) && storedIndex >= 0.0f && storedIndex == floor(storedIndex) &&
-        storedIndex < PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS && storedIndex < float(materialCount);
+    const uint storedRow = MaterialRowDecode(gBuffer.surface.w);
 
-    if(!exactIndex)
+    if(storedRow >= PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS || storedRow >= materialCount)
     {
         return false;
     }
 
-    vertex.materialIndex = uint(storedIndex);
+    vertex.materialIndex = storedRow;
     GPUMaterial material = materials[vertex.materialIndex];
 
     // Position: unprojected relative to the camera, then placed in the world.

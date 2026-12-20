@@ -43,7 +43,9 @@
 // never the REBLUR-normalized diffuse alpha. Both distances: -1 (no sample took that lobe) packs as 0, "no data"; a miss
 // stays PATH_TRACE_HALF_MAXIMUM (NRD_FP16_MAX), and a hit is its length. The specular diagnostics modes do not apply.
 
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
+#include "MaterialRowChannel.hlsli"
 #include "MaterialLayerMaps.hlsli"
 #include "MaterialVertexColor.hlsli"
 #include "ShadingNormal.hlsli"
@@ -155,7 +157,7 @@ NrdPathTraceSurface NrdPathTraceLoadSurface(uint2 pixel)
     Texture2D<float> depthTexture = ResourceDescriptorHeap[constants.depthIndex];
     float depth = depthTexture.Load(int3(pixel, 0));
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return result;
     }
@@ -192,14 +194,14 @@ NrdPathTraceSurface NrdPathTraceLoadSurface(uint2 pixel)
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    float materialIndex = round(surface.w);
+    const uint materialIndex = MaterialRowDecode(surface.w);
 
-    if(materialIndex < 0.0f || materialIndex >= float(materialCount))
+    if(materialIndex >= materialCount)
     {
         return result;
     }
 
-    GPUMaterial material = materials[uint(materialIndex)];
+    GPUMaterial material = materials[materialIndex];
 
     // The surface's layer maps, as the path tracer shaded it.
     [branch]
@@ -210,7 +212,7 @@ NrdPathTraceSurface NrdPathTraceLoadSurface(uint2 pixel)
 
         if(MaterialLoadLayerMapUV(constants.layerMapUVIndex, pixel, mapUV, mapFootprint))
         {
-            MaterialResolveLayerMaps(material, materials, uint(materialIndex), max(materialData.rgb, 0.0f), materialSampler,
+            MaterialResolveLayerMaps(material, materials, materialIndex, max(materialData.rgb, 0.0f), materialSampler,
                 mapUV, mapFootprint);
         }
     }
@@ -218,7 +220,7 @@ NrdPathTraceSurface NrdPathTraceLoadSurface(uint2 pixel)
     [branch]
     if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
     {
-        MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, uint(materialIndex),
+        MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, materialIndex,
             material);
     }
 

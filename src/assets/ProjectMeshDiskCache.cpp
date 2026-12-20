@@ -1,5 +1,6 @@
 #include "assets/ProjectMeshDiskCache.h"
 
+#include "Core/StreamingIO.h"
 #include "assets/CookedMesh.h"
 
 #include <algorithm>
@@ -114,29 +115,26 @@ namespace ProjectMeshDiskCache
     std::optional<ImportedMesh> Read(const std::filesystem::path& entry, std::size_t geometryByteLimit)
     {
         const CookedMesh::Policy policy = PolicyFor(geometryByteLimit);
-        std::ifstream file(entry, std::ios::binary | std::ios::ate);
+        std::vector<std::byte> payload;
 
-        if (!file)
+        // The file is closed again before a damaged entry is removed below.
+        try
+        {
+            const StreamingIO::File file(entry);
+
+            if (file.Size() == 0 || file.Size() > policy.maxPayloadBytes)
+            {
+                return std::nullopt;
+            }
+
+            payload.resize(static_cast<std::size_t>(file.Size()));
+            StreamingIO::Read(file, 0, payload);
+        }
+        catch (const std::runtime_error&)
         {
             return std::nullopt;
         }
 
-        const std::streamoff size = file.tellg();
-
-        if (size <= 0 || static_cast<std::uint64_t>(size) > policy.maxPayloadBytes)
-        {
-            return std::nullopt;
-        }
-
-        std::vector<std::byte> payload(static_cast<std::size_t>(size));
-        file.seekg(0);
-
-        if (!file.read(reinterpret_cast<char*>(payload.data()), size))
-        {
-            return std::nullopt;
-        }
-
-        file.close();
         auto decoded = CookedMesh::Decode(payload, policy);
 
         if (decoded.status != CookedMesh::Status::Success || !decoded.geometry)

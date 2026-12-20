@@ -1,6 +1,8 @@
 #ifndef ENGINE_PRIMARY_SURFACE_LIFT
 #define ENGINE_PRIMARY_SURFACE_LIFT
 
+#include "SceneDepth.hlsli"
+
 // How far a point decoded from the G-buffer's depth is moved along its geometric normal before rays start from it,
 // shared by the path tracer's raster primary (PathTracePrimarySurface.hlsli), the G-buffer pass (Triangle.hlsl) and the
 // passes that trace from the depth target with a world-space inverse view-projection (ray traced shadows, ambient
@@ -20,12 +22,11 @@
 // therefore lifted along the facing geometric normal by 4x that error. RT hits are unaffected.
 static const float PATH_TRACE_PRIMARY_SURFACE_LIFT = 2.0e-4f;
 
-// Far from the camera the depth target's resolution takes over. The stored depth is near 1 there, so one unit in its
-// last place (2^-24) moves the reconstructed point by distance^2 / near x 2^-24 along the view ray: 0.6 m at 1 km and
-// 15 m at 5 km with a 0.1 m near plane, against a proportional lift of 0.2 m and 1 m. A float32 model of the raster path
-// (Triangle.hlsl's vertex shader, an ideal rasterizer, the D32 store and the unprojection below) puts points up to 5
-// units behind distant surfaces. The lift covers 4 units, which passes the proportional lift about 80 m away; the
-// G-buffer pass's lift scale (PathTracePrimaryRasterLiftScale) covers whatever is left.
+// The depth target's own resolution is a second error: one unit in the stored depth's last place, which is 2^-24 of the
+// depth at most. Scene depth is reversed (SceneDepth.hlsli), so it moves the reconstructed point by about 6e-8 of its
+// distance, whatever the distance, and the proportional lift normally covers it. (With 1 at the far plane it was
+// distance^2 / near x 2^-24: 0.6 m at 1 km.) The lift covers 4 units; the G-buffer pass's lift scale
+// (PathTracePrimaryRasterLiftScale) covers whatever is left.
 static const float PATH_TRACE_PRIMARY_DEPTH_RESOLUTION = 4.0f / 16777216.0f;
 
 // The largest lift scale (fp16 holds a normal of this length, and every power of two up to it exactly).
@@ -54,8 +55,9 @@ float PrimarySurfaceLiftDistance(uint2 pixel, uint2 resolution, float depth, flo
     const float2 uv = (float2(pixel) + 0.5f) / float2(resolution);
     const float4 ndc = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depth, 1.0f);
     const float homogeneousW = dot(inverseViewProjectionRow3, ndc);
+    const float depthUnits = depth * PATH_TRACE_PRIMARY_DEPTH_RESOLUTION;
     const float depthLift = abs(dot(geometricNormal, cameraRelativePosition)) *
-        abs(inverseViewProjectionRow3[2]) * PATH_TRACE_PRIMARY_DEPTH_RESOLUTION / abs(homogeneousW);
+        abs(inverseViewProjectionRow3[2]) * depthUnits / abs(homogeneousW);
 
     // Near surfaces keep exactly the proportional lift they always had.
     return max(proportionalLift, depthLift);

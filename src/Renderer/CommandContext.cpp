@@ -80,7 +80,7 @@ bool CommandContext::Initialize(ID3D12Device* device)
         return false;
     }
 
-    for (unsigned int i = 0; i < FrameCount; ++i)
+    for (unsigned int i = 0; i < SlotCount; ++i)
     {
         result = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&m_commandAllocators[i]));
 
@@ -549,7 +549,7 @@ void CommandContext::Shutdown()
         m_commandList = nullptr;
     }
 
-    for (unsigned int i = 0; i < FrameCount; ++i)
+    for (unsigned int i = 0; i < SlotCount; ++i)
     {
         if (m_commandAllocators[i])
         {
@@ -587,7 +587,7 @@ void CommandContext::Shutdown()
 
     m_fenceValue = 0;
 
-    for (unsigned int i = 0; i < FrameCount; ++i)
+    for (unsigned int i = 0; i < SlotCount; ++i)
     {
         m_frameFenceValues[i] = 0;
     }
@@ -601,7 +601,7 @@ bool CommandContext::WaitForFrameFence(unsigned int frameIndex)
     TransitionTiming::Scope er1Scope("GPU WaitForFrameFence", 1.0);
     const StreamingTelemetry::Scope streamingTiming(StreamingTelemetry::Metric::FrameFenceWaitNs,
         StreamingTelemetry::Metric::FrameFenceWaitCalls);
-    if (!m_fence || frameIndex >= FrameCount)
+    if (!m_fence || frameIndex >= SlotCount)
     {
         return false;
     }
@@ -702,7 +702,7 @@ bool CommandContext::Begin(unsigned int frameIndex)
     m_beginFenceWaitMilliseconds = 0.0;
     m_beginResetMilliseconds = 0.0;
 
-    if (frameIndex >= FrameCount)
+    if (frameIndex >= SlotCount)
     {
         return false;
     }
@@ -803,7 +803,7 @@ bool CommandContext::Execute(unsigned int frameIndex)
     m_lastSubmissionFence = 0;
     m_lastCopySubmission = 0;
 
-    if (frameIndex >= FrameCount || m_fenceValue == 0 || m_fenceValue == UINT64_MAX)
+    if (frameIndex >= SlotCount || m_fenceValue == 0 || m_fenceValue == UINT64_MAX)
     {
         AbandonCopyUploads();
         return false;

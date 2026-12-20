@@ -1,3 +1,4 @@
+#include "SceneDepth.hlsli"
 #include "PrimarySurfaceLift.hlsli"
 #include "MaterialAlphaTest.hlsli"
 #include "SceneRayMask.hlsli"
@@ -95,7 +96,7 @@ void AORayGeneration()
 
     const float depth = depthTexture.Load(int3(fullPixel, 0));
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return;
     }

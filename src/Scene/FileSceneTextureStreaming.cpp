@@ -3,11 +3,14 @@
 #include "Scene/SceneSwitchTiming.h"
 #include "Renderer/Renderer.h"
 #include "Renderer/MemoryBudget.h"
+#include "Renderer/MipFeedback.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/CookedSurface.h"
+#include "assets/TextureImportSettings.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 
@@ -22,6 +25,7 @@ namespace
         &Material::aoTexture, &Material::heightTexture, &Material::opacityTexture, &Material::emissionTexture,
         &Material::subsurfaceTexture, &Material::layersTexture, &Material::specularTexture, &Material::anisotropyTexture};
     constexpr size_t kHeightTextureSlot = 6;
+    constexpr size_t kOpacityTextureSlot = 7;
 
     std::array<std::optional<std::string>, CookedSurface::TextureSlotCount> TextureReferences(const MaterialAssetData& data)
     {
@@ -128,18 +132,18 @@ void FileSceneAssetCatalog::QueueMaterialTextures(const MaterialCacheKey& key, c
     }
 }
 
-bool FileSceneAssetCatalog::IsCurrentStreamingBinding(const StreamingBinding& binding,
-    const TextureCacheKey& texture, const Scene& scene) const
+bool FileSceneAssetCatalog::IsOpenStreamingBinding(const StreamingBinding& binding, const TextureCacheKey& texture) const
 {
     const auto material = m_projectMaterials.find(binding.material);
     const auto baseline = m_materialSources.find(binding.material);
     const auto revision = m_materialBindingRevisions.find(binding.material);
     const auto id = AssetID::Parse(binding.material.second);
     const auto* record = id && m_registry ? m_registry->Find(*id) : nullptr;
+    const bool registered = m_archiveScene ? id.has_value() : record && record->type == AssetType::Material;
 
     if(material == m_projectMaterials.end() || baseline == m_materialSources.end() ||
         revision == m_materialBindingRevisions.end() || revision->second != binding.revision ||
-        !record || record->type != AssetType::Material || binding.material.first != std::get<0>(texture))
+        !registered || binding.material.first != std::get<0>(texture))
     {
         return false;
     }
@@ -148,31 +152,102 @@ bool FileSceneAssetCatalog::IsCurrentStreamingBinding(const StreamingBinding& bi
     const auto requested = references[binding.slot] ? AssetID::ParseReference(*references[binding.slot]) : std::nullopt;
     const auto* fallback = binding.slot == 0 ? &m_whiteTexture : nullptr;
 
-    if(!requested || requested->ToString() != std::get<1>(texture) ||
-        Interpretation(binding.slot) != std::get<2>(texture) || material->second.*kTextureMembers[binding.slot] != fallback)
+    return requested && requested->ToString() == std::get<1>(texture) &&
+        Interpretation(binding.slot) == std::get<2>(texture) && material->second.*kTextureMembers[binding.slot] == fallback;
+}
+
+bool FileSceneAssetCatalog::HasOpenPublishedBinding(const TextureCacheKey& key, const StreamingTexture& texture) const
+{
+    return m_textureRenderer && std::any_of(texture.bindings.begin(), texture.bindings.end(), [&](const StreamingBinding& binding)
+    {
+        // The table lookup first: most bindings that stay open belong to materials outside the table, and this runs every frame.
+        const auto material = m_projectMaterials.find(binding.material);
+        return material != m_projectMaterials.end() && m_textureRenderer->HasPublishedMaterial(material->second) &&
+            IsOpenStreamingBinding(binding, key);
+    });
+}
+
+FileSceneAssetCatalog::LiveTexture* FileSceneAssetCatalog::FindShareableTexture(const TextureCacheKey& key,
+    const StreamingTexture& texture) const
+{
+    const auto live = std::find_if(m_liveTextures.rbegin(), m_liveTextures.rend(), [&](const auto& candidate)
+    {
+        return candidate->assetID == std::get<1>(key) && candidate->interpretation == std::get<2>(key);
+    });
+
+    if(live == m_liveTextures.rend())
+    {
+        return nullptr;
+    }
+
+    // Height and opacity bakes read the whole chain; a live texture that mip streaming has reduced does not hold it.
+    const auto streamed = m_mipStreaming.find(live->get());
+    const bool reduced = streamed != m_mipStreaming.end() &&
+        (streamed->second.residentTop != 0 || streamed->second.job != MipStreamingTexture::Job::None);
+
+    if(reduced && std::any_of(texture.bindings.begin(), texture.bindings.end(), [](const StreamingBinding& binding)
+        {
+            return binding.slot == kHeightTextureSlot || binding.slot == kOpacityTextureSlot;
+        }))
+    {
+        return nullptr;
+    }
+
+    const auto id = AssetID::Parse(std::get<1>(key));
+
+    if(m_archiveScene)
+    {
+        return id && (*live)->source.digest == CookedSurface::Identity(*m_archiveScene->provider, *id) ? live->get() : nullptr;
+    }
+
+    const auto* record = id ? m_registry->Find(*id) : nullptr;
+
+    if(!record || record->type != AssetType::Texture)
+    {
+        return nullptr;
+    }
+
+    const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(std::get<0>(key)), *m_registry, *id);
+    const TextureSource& source = (*live)->source;
+    std::error_code error;
+
+    if(resolved.status != AssetAvailability::Available || resolved.resolvedPath != source.path ||
+        std::filesystem::file_size(source.path, error) != source.size || error ||
+        std::filesystem::last_write_time(source.path, error) != source.modified || error ||
+        TextureImport::KeyFor(source.path, std::get<2>(key)) != source.importKey)
+    {
+        return nullptr;
+    }
+
+    return live->get();
+}
+
+bool FileSceneAssetCatalog::IsCurrentStreamingBinding(const StreamingBinding& binding,
+    const TextureCacheKey& texture, const Scene& scene) const
+{
+    if(!IsOpenStreamingBinding(binding, texture))
     {
         return false;
     }
 
     // Catalog versions are retained for transactions/history. Only current scene
     // assignments authorize residency publication; no runtime index is retained.
-    for(const auto& object : scene.GetSlots())
+    if(!m_streamingUsedMaterials)
     {
-        if(object.GetMaterial() == &material->second)
-        {
-            return true;
-        }
+        auto& used = m_streamingUsedMaterials.emplace();
 
-        for(const auto& [slot, assigned] : object.GetSlotMaterials())
+        for(const auto& object : scene.GetSlots())
         {
-            if(assigned == &material->second)
+            used.insert(object.GetMaterial());
+
+            for(const auto& [slot, assigned] : object.GetSlotMaterials())
             {
-                return true;
+                used.insert(assigned);
             }
         }
     }
 
-    return false;
+    return m_streamingUsedMaterials->contains(&m_projectMaterials.at(binding.material));
 }
 
 void FileSceneAssetCatalog::ResetStreamingTexture(StreamingTexture& texture)
@@ -239,6 +314,19 @@ FileSceneAssetCatalog::TextureSource FileSceneAssetCatalog::ValidateStreamingSou
         throw std::runtime_error("Texture completion scene generation or request identity changed.");
     }
 
+    std::string error;
+
+    if(m_archiveScene)
+    {
+        if(!m_texturePreparation->ValidateArchive(*texture.completion, error))
+        {
+            throw std::runtime_error("Texture archive evidence became stale: " + error);
+        }
+
+        return {{}, texture.completion->sourceBytes, texture.completion->sourceModified, texture.completion->identity.digest,
+            texture.completion->identity.options.importKey};
+    }
+
     const auto id = AssetID::Parse(std::get<1>(key));
     const auto* record = id ? m_registry->Find(*id) : nullptr;
     const auto resolved = id ? ProjectAssetResolver::Resolve(ProjectPaths(std::get<0>(key)), *m_registry, *id) : AssetResolution{};
@@ -249,7 +337,6 @@ FileSceneAssetCatalog::TextureSource FileSceneAssetCatalog::ValidateStreamingSou
         throw std::runtime_error("Texture registration or contained source path changed.");
     }
 
-    std::string error;
     if(!m_texturePreparation->ValidateSource(*texture.completion, ProjectPaths(std::get<0>(key)), *m_registry, error))
     {
         throw std::runtime_error("Texture source evidence became stale: " + error);
@@ -265,8 +352,10 @@ void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationSer
     double expensiveBudget, bool forceExpensive)
 {
     m_streamingExpensiveAdvanced = false;
+    m_streamingUsedMaterials.reset();
+    m_streamingRequestsFull = false;
 
-    if(!m_textureStreamingEnabled || !m_initialized || !m_registry || !runtimeIdentity ||
+    if(!m_textureStreamingEnabled || !m_initialized || (!m_registry && !m_archiveStreaming) || !runtimeIdentity ||
         renderer.GetMaterialTableIdentity() == 0 || m_streamingTextures.empty())
     {
         return;
@@ -313,6 +402,15 @@ void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationSer
 
     for(auto& [key, texture] : order)
     {
+        // A material joined the table after this texture was published (a level's materials arrive before its objects).
+        if(texture->phase == Phase::Resident && texture->incomplete && pass != TextureStreamingPass::Expensive &&
+            HasOpenPublishedBinding(*key, *texture))
+        {
+            texture->phase = Phase::Requested;
+            texture->incomplete = false;
+            m_streamingReported = false;
+        }
+
         const auto phase = texture->phase;
 
         if(phase == Phase::Resident || phase == Phase::Failed || Clock::now() < texture->retryAfter)
@@ -320,7 +418,12 @@ void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationSer
             continue;
         }
 
-        const bool expensive = phase == Phase::CPUReady || phase == Phase::Ready;
+        if(phase == Phase::Requested && m_streamingRequestsFull)
+        {
+            continue;
+        }
+
+        const bool expensive = phase == Phase::CPUReady || phase == Phase::Ready || phase == Phase::Shared;
 
         if(pass != TextureStreamingPass::All && expensive != (pass == TextureStreamingPass::Expensive))
         {
@@ -356,6 +459,26 @@ void FileSceneAssetCatalog::AdvanceTextureStreaming(ProjectTexturePreparationSer
     }
 }
 
+bool FileSceneAssetCatalog::RequestTexture(const AssetID& id, const TextureCacheKey& key, ProjectTexturePreparationService::Options options,
+    std::uint64_t& ticket, std::string& error)
+{
+    if(m_archiveScene)
+    {
+        return m_texturePreparation->RequestArchive(m_archiveScene->provider, id, std::get<2>(key), m_streamingGeneration, ticket, error,
+            options.range);
+    }
+
+    return m_texturePreparation->Request(ProjectPaths(std::get<0>(key)), *m_registry, id, std::get<2>(key), std::move(options),
+        m_streamingGeneration, ticket, error);
+}
+
+std::optional<ProjectTexturePreparationService::Completion> FileSceneAssetCatalog::PollTexture(std::uint64_t ticket,
+    const TextureCacheKey& key)
+{
+    return m_archiveScene ? m_texturePreparation->PollArchive(ticket) :
+        m_texturePreparation->Poll(ticket, ProjectPaths(std::get<0>(key)), *m_registry);
+}
+
 void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture,
     const Scene& scene, const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish)
 {
@@ -363,6 +486,29 @@ void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, 
 
     if(texture.phase == Phase::Resident || texture.phase == Phase::Failed)
     {
+        return;
+    }
+
+    if(texture.phase == Phase::Requested && HasOpenPublishedBinding(key, texture) && FindShareableTexture(key, texture))
+    {
+        texture.phase = Phase::Shared;
+        return;
+    }
+
+    if(texture.phase == Phase::Shared)
+    {
+        LiveTexture* shared = FindShareableTexture(key, texture);
+
+        if(!shared)
+        {
+            texture.phase = Phase::Requested; // Pruned or changed meanwhile.
+        }
+        else if(!PublishStreamingTexture(key, texture, scene, mayPublish, shared))
+        {
+            ++m_streamingStatistics.deferred;
+            texture.retryAfter = Clock::now() + std::chrono::milliseconds(16);
+        }
+
         return;
     }
 
@@ -400,15 +546,17 @@ void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, 
     if(texture.phase == Phase::Requested)
     {
         const auto id = AssetID::Parse(std::get<1>(key));
+        ProjectTexturePreparationService::Options options;
+        options.range.fromResidencyFloor = MayLoadCoarse(key, texture);
 
-        if(!m_texturePreparation->Request(ProjectPaths(std::get<0>(key)), *m_registry, *id,
-            std::get<2>(key), {}, m_streamingGeneration, texture.cpuTicket, error))
+        if(!RequestTexture(*id, key, std::move(options), texture.cpuTicket, error))
         {
             if(error.starts_with("Deferred:"))
             {
                 // S0.8A: request capacity frees as completions are collected (every update): retry next update rather
                 // than after the general deferral interval.
                 ++m_streamingStatistics.deferred;
+                m_streamingRequestsFull = true;
                 texture.retryAfter = Clock::now() + std::chrono::milliseconds(1);
                 return;
             }
@@ -425,7 +573,7 @@ void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, 
 
     if(texture.phase == Phase::Preparing)
     {
-        auto completion = m_texturePreparation->Poll(texture.cpuTicket, ProjectPaths(std::get<0>(key)), *m_registry);
+        auto completion = PollTexture(texture.cpuTicket, key);
 
         if(!completion)
         {
@@ -458,8 +606,12 @@ void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, 
     if(texture.phase == Phase::CPUReady)
     {
         ValidateStreamingSource(key, texture);
+        const PreparedProjectTexture& prepared = *texture.completion->prepared;
+        texture.chain = {prepared.width, prepared.height,
+            prepared.firstMip + static_cast<unsigned int>(prepared.subresources.size()), prepared.firstMip};
 
-        if(!m_textureRenderer->QueuePreparedTextureUpload(texture.completion->prepared, texture.gpuTicket, error))
+        if(!m_textureRenderer->QueuePreparedTextureUpload(texture.completion->prepared, texture.gpuTicket, error,
+            texture.chain.firstMip))
         {
             if(error.starts_with("Deferred:"))
             {
@@ -511,15 +663,42 @@ void FileSceneAssetCatalog::AdvanceStreamingTexture(const TextureCacheKey& key, 
         return;
     }
 
+    if(texture.phase == Phase::Ready && texture.chain.firstMip != 0 && !MayLoadCoarse(key, texture))
+    {
+        ResetStreamingTexture(texture); // A material that needs the whole chain joined meanwhile.
+        return;
+    }
+
     if(texture.phase == Phase::Ready && !PublishStreamingTexture(key, texture, scene, mayPublish))
     {
         defer();
     }
 }
 
-bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture,
-    const Scene& scene, const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish)
+// Coarse-first (p1-05): a texture's first load takes the levels that always stay resident, and mip streaming loads finer ones
+// once the material is seen on screen, so a newly revealed level never waits on whole chains. Height and opacity textures
+// feed bakes (displacement pyramid, opacity micromaps) that read the whole chain. Off unless ENGINE_COARSE_TEXTURES=1: opening a
+// scene got no faster with it (NeonCity, Foliage, Foliage_DenseForest), while its finest levels arrived later.
+bool FileSceneAssetCatalog::MayLoadCoarse(const TextureCacheKey& key, const StreamingTexture& texture)
 {
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_COARSE_TEXTURES");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+
+    return enabled && MipFeedback::Enabled() && std::get<2>(key) != ProjectTextureInterpretation::Opacity &&
+        std::none_of(texture.bindings.begin(), texture.bindings.end(), [](const StreamingBinding& binding)
+        {
+            return binding.slot == kHeightTextureSlot || binding.slot == kOpacityTextureSlot;
+        });
+}
+
+bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture,
+    const Scene& scene, const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish, LiveTexture* shared)
+{
+    Texture& published = shared ? shared->texture : texture.uploaded->texture;
+    bool incomplete = false;
     struct Candidate
     {
         Material* target;
@@ -528,12 +707,21 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
 
     std::vector<Candidate> candidates;
     std::map<MaterialCacheKey, MaterialAssetData> checkedMaterials;
-    const ProjectPaths paths(std::get<0>(key));
 
     for(auto& binding : texture.bindings)
     {
-        if(!IsCurrentStreamingBinding(binding, key, scene))
+        if(!IsOpenStreamingBinding(binding, key))
         {
+            continue;
+        }
+
+        // Every material in the table gets the texture, used by an object yet or not: a level's materials are admitted before
+        // its objects are drawn. One outside the table gets it when it is admitted (incomplete).
+        const bool used = IsCurrentStreamingBinding(binding, key, scene);
+
+        if(!used && !m_textureRenderer->HasPublishedMaterial(m_projectMaterials.at(binding.material)))
+        {
+            incomplete = true;
             continue;
         }
 
@@ -548,9 +736,14 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
 
         auto checked = checkedMaterials.find(binding.material);
 
+        if(checked == checkedMaterials.end() && m_archiveScene)
+        {
+            checked = checkedMaterials.emplace(binding.material, baseline).first; // An archived material never changes.
+        }
+
         if(checked == checkedMaterials.end())
         {
-            const auto resolved = ProjectAssetResolver::Resolve(paths, *m_registry, *asset);
+            const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(std::get<0>(key)), *m_registry, *asset);
             MaterialAssetData data;
             std::string error;
 
@@ -571,6 +764,13 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
         }
 
         auto* target = &m_projectMaterials.at(binding.material);
+
+        // Streaming phase 1 (p1-01): a material outside the table has no row of its own to write.
+        if(!m_textureRenderer->HasPublishedMaterial(*target))
+        {
+            return false;
+        }
+
         auto candidate = std::find_if(candidates.begin(), candidates.end(), [target](const Candidate& value)
         {
             return value.target == target;
@@ -582,7 +782,7 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
             candidate = std::prev(candidates.end());
         }
 
-        candidate->value.*kTextureMembers[binding.slot] = &texture.uploaded->texture;
+        candidate->value.*kTextureMembers[binding.slot] = &published;
     }
 
     if(candidates.empty())
@@ -592,7 +792,11 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
         return true;
     }
 
-    ValidateStreamingSource(key, texture);
+    if(!shared)
+    {
+        ValidateStreamingSource(key, texture);
+    }
+
     std::vector<GPUMaterial> table;
     std::string error;
 
@@ -635,7 +839,8 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
     // Allocate all ownership bookkeeping before Renderer accepts the new revision.
     m_liveTextures.reserve(m_liveTextures.size() + 1);
 
-    if(!m_textureRenderer->SubmitMaterialTableRevision(m_streamingTable, table, std::move(leases), &error))
+    if(!m_textureRenderer->SubmitMaterialTableRevision(m_streamingTable, table, std::move(leases), &error,
+        HasLevelReferences() ? MaterialRevisionKind::StreamedTextures : MaterialRevisionKind::Edit))
     {
         if(error.starts_with("Deferred:"))
         {
@@ -652,10 +857,19 @@ bool FileSceneAssetCatalog::PublishStreamingTexture(const TextureCacheKey& key, 
         *candidate.target = candidate.value;
     }
 
-    m_liveTextures.push_back(std::move(texture.uploaded));
-    RegisterMipStreamingTexture(key, *m_liveTextures.back()); // Phase E: its mip range follows its materials' feedback.
+    if(shared)
+    {
+        ++m_streamingStatistics.shared;
+    }
+    else
+    {
+        m_liveTextures.push_back(std::move(texture.uploaded));
+        RegisterMipStreamingTexture(key, *m_liveTextures.back(), texture.chain); // Phase E: its mip range follows its materials' feedback.
+    }
+
     ResetStreamingTexture(texture);
     texture.phase = StreamingTexture::Phase::Resident;
+    texture.incomplete = incomplete;
     ++m_streamingStatistics.publications;
     return true;
 }
@@ -668,6 +882,52 @@ bool FileSceneAssetCatalog::IsTextureStreamingSettled() const
         const auto phase = entry.second.phase;
         return phase == Phase::Resident || phase == Phase::Failed || phase == Phase::Superseded;
     });
+}
+
+bool FileSceneAssetCatalog::AreMaterialTexturesReady(std::string_view reference) const
+{
+    if(!m_textureStreamingEnabled)
+    {
+        return true;
+    }
+
+    const auto id = AssetID::ParseReference(reference);
+    const auto material = id ? m_projectMaterials.find(MaterialCacheKey{CanonicalProjectRoot(), id->ToString()}) : m_projectMaterials.end();
+
+    if(material == m_projectMaterials.end())
+    {
+        return !id; // Built-in materials have no streamed textures.
+    }
+
+    const auto source = m_materialSources.find(material->first);
+
+    if(source == m_materialSources.end())
+    {
+        return true;
+    }
+
+    const auto references = TextureReferences(source->second);
+
+    for(std::size_t slot = 0; slot < references.size(); ++slot)
+    {
+        const Texture* fallback = slot == 0 ? &m_whiteTexture : nullptr;
+
+        if(!references[slot] || material->second.*kTextureMembers[slot] != fallback)
+        {
+            continue;
+        }
+
+        const auto texture = AssetID::ParseReference(*references[slot]);
+        const auto found = texture ? m_streamingTextures.find(TextureCacheKey{material->first.first, texture->ToString(), Interpretation(slot)}) :
+            m_streamingTextures.end();
+
+        if(found != m_streamingTextures.end() && found->second.phase != StreamingTexture::Phase::Failed)
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool FileSceneAssetCatalog::HasFullyStreamedMaterial() const
@@ -771,7 +1031,7 @@ void FileSceneAssetCatalog::ReportTextureStreaming()
     const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - m_streamingActivated).count();
     const auto& counts = m_streamingStatistics;
     Log::Info("File scene texture residency settled: submitted=" + std::to_string(counts.submitted) +
-        ", deduplicated=" + std::to_string(counts.deduplicated) + ", deferred/retried=" + std::to_string(counts.deferred) +
+        ", deduplicated=" + std::to_string(counts.deduplicated) + ", shared=" + std::to_string(counts.shared) + ", deferred/retried=" + std::to_string(counts.deferred) +
         ", CPU completed=" + std::to_string(counts.cpuCompleted) + ", CPU failed=" + std::to_string(counts.cpuFailed) +
         ", GPU completed=" + std::to_string(counts.gpuCompleted) + ", publications=" + std::to_string(counts.publications) +
         ", resident=" + std::to_string(resident) + ", failed=" + std::to_string(counts.failed) +

@@ -3,6 +3,7 @@
 #include <d3d12.h>
 
 #include "ResourceStateTransaction.h"
+#include "SceneDepth.h"
 #include <climits>
 
 class Camera;
@@ -21,7 +22,9 @@ class DepthBuffer
         unsigned int width,
         unsigned int height,
         DescriptorHeap& dsvHeap,
-        DescriptorHeap& resourceHeap);
+        DescriptorHeap& resourceHeap,
+        // The depth it is cleared to; shadow maps, which keep the ordinary convention, pass 1.
+        float farDepth = SceneDepth::Far);
 
     void Shutdown();
 

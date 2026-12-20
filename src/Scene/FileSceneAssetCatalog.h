@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/ProjectMeshPreparationService.h"
+#include "Core/JobPool.h"
 
 #include "Scene/SceneAssetResolver.h"
 #include "Scene/SceneObjectResolver.h"
@@ -28,6 +29,7 @@
 #include <cstdint>
 #include <optional>
 #include <map>
+#include <mutex>
 #include <set>
 #include <memory>
 #include <string>
@@ -37,6 +39,7 @@
 #include <chrono>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 class Scene;
 struct PreparedScene;
@@ -102,6 +105,10 @@ public:
     bool ValidateArchiveMesh(std::string_view reference, const CookedMeshSource::AssetEvidence* evidence,
         const CookedMesh::MetadataSnapshot* metadata, std::string* error) const;
     bool IsArchiveActivation() const noexcept { return bool(m_archiveScene); }
+    // After the opening scene was admitted: materials, textures and meshes of levels (and spawns) that arrive later are read from
+    // the archive as they are needed. The archive never changes, so what was read once stays valid.
+    void BeginArchiveStreaming();
+    bool IsArchiveStreaming() const noexcept { return m_archiveStreaming; }
     const std::shared_ptr<const CookedScene::ArchiveScene>& ArchiveSource() const noexcept { return m_archiveScene; }
     void SetProjectAssets(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     // Threads: where project-relative sidecars (.strands) resolve.
@@ -205,12 +212,33 @@ public:
     // S0.8B: with `deferredUploads`, the geometry's GPU copies are queued with the Renderer instead of uploaded
     // synchronously; the mesh stays unpublished (FindRetainedMesh and residency candidates ignore it) until
     // PollMeshUploads observes their submission. Without it, or when the Renderer's queue is full, as before.
-    // H1: `staging`, when given, is an upload-heap buffer of `stagingCapacity` bytes created off the main thread for this
-    // geometry's deferred copies (used when it holds them all; otherwise the batch creates its own as before).
+    // A mesh being created on a job worker: packing its vertices, clustering its levels, its buffers and views and the fill of its
+    // staging buffer (tens of milliseconds for a large mesh). ResolvePreparedMesh then only queues the copies and keeps the mesh.
+    // It uses nothing of the catalog, so it may outlive it; the Renderer's descriptor heap must outlive it. Its destructor waits
+    // for a running job.
+    class MeshBuild
+    {
+        public:
+        MeshBuild() = default;
+        ~MeshBuild();
+        MeshBuild(const MeshBuild&) = delete;
+        MeshBuild& operator=(const MeshBuild&) = delete;
+        bool Finished() const { return m_job.Finished(); }
+
+        private:
+        friend class FileSceneAssetCatalog;
+        struct State;
+        std::shared_ptr<State> m_state;
+        JobPool::Handle m_job;
+    };
+
+    std::unique_ptr<MeshBuild> StartMeshBuild(std::shared_ptr<const ImportedMesh> geometry, JobPool::Priority priority) const;
+    // `build`, when given, is this geometry's finished worker build; without one (or when it failed) the mesh is created here.
     Mesh* ResolvePreparedMesh(std::string_view reference,
         const ProjectMeshPreparationService::Completion& completion, std::string* errorMessage,
-        Renderer* deferredUploads = nullptr, Microsoft::WRL::ComPtr<ID3D12Resource> staging = {}, std::size_t stagingCapacity = 0);
+        Renderer* deferredUploads = nullptr, MeshBuild* build = nullptr);
     void PollMeshUploads(Renderer& renderer);
+    void HoldMeshSources(bool hold);
     bool IsMeshUploadPending(std::string_view reference) const;
     // H1: the GPU bytes CreateProjectMesh uploads for `geometry` (every buffer of every level), as the deferred queue counts them.
     std::size_t EstimateGeometryUploadBytes(const ImportedMesh& geometry) const;
@@ -228,7 +256,7 @@ public:
     // Owner thread, outside recording. Uses the existing synchronous uploader.
     CookedPreparationResult ResolvePreparedCookedMesh(std::string_view reference,
         const ProjectMeshPreparationService::Completion& completion, const ProjectMeshPreparationService& preparation,
-        const Renderer& renderer, const FileSceneRuntime& runtime);
+        const Renderer& renderer, const FileSceneRuntime& runtime, Renderer* deferredUploads = nullptr, MeshBuild* build = nullptr);
     CookedPreparationResult RetainPreparedCookedMetadata(std::string_view reference,
         const ProjectMeshPreparationService::Completion& completion, const ProjectMeshPreparationService& preparation);
     // Existing upload-complete project mesh only; never imports or uploads.
@@ -250,7 +278,9 @@ public:
     // material references are validated once and an FBX source digest is computed
     // once per resolved path; the pass holds a share-read pin on that path, taken
     // before the digest, so the file cannot change while its digest is reused.
-    // Nothing survives the scope: the next pass validates against disk again.
+    // Nothing survives the scope: the next pass validates against disk again. Except while levels stream (HoldMeshSources): a
+    // pin then stays for the next passes and closes once unused for a quarter of a second, since each level batch runs several
+    // passes over the same files and opening them was most of their cost. A held file still cannot change.
     class ValidationPass
     {
     public:
@@ -273,6 +303,8 @@ public:
 
     // Registered meshes and builtins. CPU geometry shares the catalog borrow lifetime.
     const ImportedMesh* GetMeshGeometry(const Mesh& mesh) const noexcept;
+    // The geometry under a mesh reference, to keep or read on another thread; null while the catalog does not hold it.
+    std::shared_ptr<const ImportedMesh> ShareMeshGeometry(std::string_view reference) const;
     Material* ResolveMaterial(std::string_view reference) override;
     // Call outside active recording. Saved content and fresh dependency resources;
     // never changes existing Material objects. Uploads use the checked synchronous uploader.
@@ -351,6 +383,22 @@ public:
         return rows;
     }
     void AdvanceWarmCache(Renderer& renderer, const Scene& scene, bool quiescent);
+    // Streaming phase 1 (p1-01): a level's materials must be in the renderer's material table before its objects bind them (an
+    // evicted material gave its slot back, and a level can name materials the session never loaded). AdmitLevelMaterials
+    // resolves what `references` names and admits the missing ones in one batch; with a budget it spreads the file reads over
+    // frames. Wait: call again next frame. AdmitUnpublished admits the given catalog materials that are not in the table.
+    enum class MaterialAdmissionStep
+    {
+        Ready,
+        Wait,
+        Failed
+    };
+    MaterialAdmissionStep AdmitLevelMaterials(Renderer& renderer, const std::map<std::string, std::uint32_t>& references,
+        std::uint64_t budgetNs, std::string& error);
+    MaterialAdmissionStep AdmitUnpublished(Renderer& renderer, const std::vector<Material*>& materials, std::string& error);
+    // Whether the material draws with every texture it names (one that failed to load counts as there). False for a material
+    // that has not been resolved.
+    bool AreMaterialTexturesReady(std::string_view reference) const;
     struct WarmCacheStatistics
     {
         std::size_t levels = 0;
@@ -388,14 +436,26 @@ private:
     friend class Renderer;
     std::map<std::string, std::string> m_admittedMaterialDigests;
     // Uploads the geometry's coarser levels of detail into `mesh`.
-    bool CreateMeshLevels(const ImportedMesh& geometry, Mesh& mesh);
+    struct MeshCreation
+    {
+        ID3D12Device* device = nullptr;
+        ResourceUploader* uploader = nullptr;
+        DescriptorHeap* descriptorHeap = nullptr;
+        VertexLayout layout;
+    };
+
+    static bool CreateMeshLevels(const MeshCreation& creation, const ImportedMesh& geometry, Mesh& mesh, std::string& error);
+    struct MeshAsset;
+    // The whole mesh of `asset.geometry`: its buffers and views, its levels and its metadata. Any thread.
+    static bool InitializeMeshAsset(const MeshCreation& creation, MeshAsset& asset, std::string& error);
+    static std::size_t EstimateGeometryUploadBytes(const ImportedMesh& geometry, const VertexLayout& layout);
     // Close-range displacement: hands `mesh` the CPU geometry its displaced triangle records are built from, kept alive by
     // `owner` (null when the catalog itself owns `geometry`).
     static void SetDisplacementSource(Mesh& mesh, const ImportedMesh& geometry, std::shared_ptr<const void> owner);
     Mesh* CreateProjectMesh(const ProjectMeshCPUCache::Key& key,
         std::shared_ptr<const ImportedMesh> geometry,
         std::shared_ptr<const CookedMeshResidencyEvidence> cooked = {}, Renderer* deferredUploads = nullptr,
-        Microsoft::WRL::ComPtr<ID3D12Resource> staging = {}, std::size_t stagingCapacity = 0);
+        MeshBuild* build = nullptr);
     struct MeshAsset
     {
         std::shared_ptr<const ImportedMesh> geometry;
@@ -511,7 +571,9 @@ private:
     static constexpr size_t kMaterialVersionCapacity = 64;
     std::vector<std::unique_ptr<MaterialVersion>> m_materialVersions;
     Material* ResolveMaterialVersion(std::string_view reference, bool fresh);
+    Material* ResolveArchiveMaterial(std::string_view reference);
     std::shared_ptr<const CookedScene::ArchiveScene> m_archiveScene;
+    bool m_archiveStreaming = false;
     std::filesystem::path m_projectRoot;
     const ProjectAssetRegistry* m_registry = nullptr;
     std::string m_materialError;
@@ -549,6 +611,7 @@ private:
         {
             MeshResidencySourceLock pin; // Acquired before the digest was computed.
             std::string digest;
+            std::chrono::steady_clock::time_point lastUsed{};
         };
 
         // S0.7A: the canonical project root and resolved source path of an authored FBX reference, computed once per
@@ -578,6 +641,22 @@ private:
     };
 
     mutable std::optional<ValidationPassState> m_validationPass;
+    bool m_holdMeshSources = false;
+    mutable std::map<std::filesystem::path, ValidationPassState::PinnedSource> m_heldSources; // Engine thread; HoldMeshSources.
+    bool m_meshUploadsPending = false; // Some mesh may still have an upload ticket.
+    // References found available on disk in the last two seconds under this registry revision: a streamed level's objects share a
+    // few meshes and materials, and asking the file system again for each object took most of its insertion.
+    struct RecentReference
+    {
+        const ProjectAssetRegistry* registry = nullptr;
+        std::uint64_t registryRevision = 0;
+        std::filesystem::path projectRoot;
+        std::chrono::steady_clock::time_point checked;
+    };
+    mutable std::mutex m_recentReferencesMutex;
+    mutable std::unordered_map<std::string, RecentReference> m_recentReferences;
+    bool IsRecentReference(std::string_view reference) const;
+    void RememberReference(std::string_view reference) const;
     // ECS phase 9 (9e-0): what a pass's first use of a project mesh source found, kept across passes: its resolution (while the
     // registry's revision and the project root are unchanged) and its content digest (while the locked file is the same file:
     // volume, file index, size and last write time). A pass still locks the file; only the resolution and the digest are reused.
@@ -596,7 +675,9 @@ private:
     };
     mutable std::unordered_map<std::string, SourceCacheEntry> m_sourceCache;
     ValidationPassState* ActiveValidationPass() const noexcept;
-    // std::filesystem::canonical(m_projectRoot), cached by the active validation pass when there is one.
+    mutable std::mutex m_canonicalRootMutex;
+    mutable std::pair<std::filesystem::path, std::filesystem::path> m_canonicalRoot;
+    // std::filesystem::canonical(m_projectRoot), resolved once per project root.
     std::filesystem::path CanonicalProjectRoot() const;
     bool ValidateMetadataMaterialReferenceOnDisk(std::string_view reference, std::string* errorMessage) const;
 
@@ -611,9 +692,18 @@ private:
         size_t slot = 0;
         std::uint64_t revision = 0;
     };
+    // Streaming phase 1 (p1-05): a whole mip chain, and the level of it a resource starts at.
+    struct TextureChain
+    {
+        unsigned int width = 0;
+        unsigned int height = 0;
+        unsigned int mips = 0;
+        unsigned int firstMip = 0;
+    };
     struct StreamingTexture
     {
-        enum class Phase { Requested, Preparing, CPUReady, Uploading, Ready, Resident, Failed, Superseded };
+        // Shared: a live texture already holds this asset; the materials that joined later bind it (no second load).
+        enum class Phase { Requested, Preparing, CPUReady, Uploading, Ready, Shared, Resident, Failed, Superseded };
         Phase phase = Phase::Requested;
 
         std::vector<StreamingBinding> bindings;
@@ -628,9 +718,14 @@ private:
         std::chrono::steady_clock::time_point retryAfter;
         // S0.8A: service priority, in first-queued order (materials queue their textures together, in scene order).
         std::uint64_t sequence = 0;
+        // Streaming phase 1 (p1-05): the prepared chain (coarse-first textures hold its levels from firstMip on).
+        TextureChain chain;
+        // Resident, but a material that names this texture was not in the material table at its publication.
+        bool incomplete = false;
     };
     struct StreamingStatistics
     {
+        size_t shared = 0;
         size_t submitted = 0;
         size_t deduplicated = 0;
         size_t deferred = 0;
@@ -698,7 +793,7 @@ private:
         unsigned int jobTop = 0;
         std::uint64_t cpuTicket = 0;
         std::uint64_t gpuTicket = 0;
-        // Preparing: the full chain once the preparation service delivered it, until the renderer accepts the upload.
+        // Preparing: the chain from jobTop once the preparation service delivered it, until the renderer accepts the upload.
         std::shared_ptr<const PreparedProjectTexture> prepared;
         std::chrono::steady_clock::time_point retryAfter{};
         // Ready: the recreated texture, published by the next PublishMipSwaps.
@@ -717,6 +812,15 @@ private:
     {
         std::uint64_t grows = 0;
         std::uint64_t shrinks = 0;
+        // Streaming phase 1 (p1-04): file bytes the finer loads read, and what whole-chain loads read.
+        std::uint64_t reloadBytesRead = 0;
+        std::uint64_t reloadBytesWhole = 0;
+        // Streaming phase 1 (p1-05): textures on screen that still want finer levels (or are loading them), and how long the
+        // last such spell took (logged once per spell).
+        std::size_t refining = 0;
+        std::size_t refiningPeak = 0;
+        std::chrono::steady_clock::time_point refiningSince{};
+        std::chrono::steady_clock::time_point refinedSince{};
         std::size_t swapsLastFrame = 0;
         std::uint64_t lastFeedbackSerial = 0;
         std::uint64_t reportedSwaps = 0;
@@ -730,7 +834,9 @@ private:
     std::vector<std::vector<std::uint32_t>> m_mipFeedbackHistory;
     std::size_t m_mipFeedbackNext = 0;
     std::vector<std::uint32_t> m_mipFeedbackCombined;
-    void RegisterMipStreamingTexture(const TextureCacheKey& key, LiveTexture& live);
+    void RegisterMipStreamingTexture(const TextureCacheKey& key, LiveTexture& live, const TextureChain& chain);
+    // p1-05: whether a first load may take the coarse levels only (not a texture read by a height or opacity bake).
+    static bool MayLoadCoarse(const TextureCacheKey& key, const StreamingTexture& texture);
     void AdvanceMipStreaming();
     void CancelMipStreamingJob(MipStreamingTexture& state);
     void CancelMipStreaming();
@@ -738,15 +844,33 @@ private:
     void ReportMipStreaming(bool force);
 
     void QueueMaterialTextures(const MaterialCacheKey& key, const MaterialAssetData& data);
+    // Whether the binding's material still names the texture and still draws with the fallback in its place.
+    bool IsOpenStreamingBinding(const StreamingBinding& binding, const TextureCacheKey& texture) const;
+    // Open, and the scene's objects use the material.
     bool IsCurrentStreamingBinding(const StreamingBinding& binding, const TextureCacheKey& texture,
         const Scene& scene) const;
+    // Whether a material in the material table waits for the texture.
+    bool HasOpenPublishedBinding(const TextureCacheKey& key, const StreamingTexture& texture) const;
+    // The live texture with the same source and import settings, or null.
+    LiveTexture* FindShareableTexture(const TextureCacheKey& key, const StreamingTexture& texture) const;
+    // p1-05: the materials the scene's objects use, collected once per AdvanceTextureStreaming (assignments do not change in it)
+    // instead of searching every object for every binding. Empty optional: not collected yet.
+    mutable std::optional<std::unordered_set<const Material*>> m_streamingUsedMaterials;
+    // p1-05: the preparation service refused a request for capacity in this AdvanceTextureStreaming; the textures after it wait
+    // for the next one (a refused request still resolves its source and import settings on disk).
+    bool m_streamingRequestsFull = false;
     void ResetStreamingTexture(StreamingTexture& texture);
     void FailStreamingTexture(StreamingTexture& texture, const std::string& error);
     TextureSource ValidateStreamingSource(const TextureCacheKey& key, const StreamingTexture& texture) const;
+    // From the project's files, or from the archive of a packaged game.
+    bool RequestTexture(const AssetID& id, const TextureCacheKey& key, ProjectTexturePreparationService::Options options,
+        std::uint64_t& ticket, std::string& error);
+    std::optional<ProjectTexturePreparationService::Completion> PollTexture(std::uint64_t ticket, const TextureCacheKey& key);
     void AdvanceStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture, const Scene& scene,
         const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish);
+    // shared: an already live texture to bind instead of the texture's own upload.
     bool PublishStreamingTexture(const TextureCacheKey& key, StreamingTexture& texture, const Scene& scene,
-        const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish);
+        const std::function<bool(const AssetID&, const MaterialAssetData&)>& mayPublish, LiveTexture* shared = nullptr);
     void ReportTextureStreaming();
 
     std::map<TextureCacheKey, Texture> m_projectTextures;
@@ -779,6 +903,8 @@ private:
         ImportedMesh geometry;
     };
     std::map<std::string, std::unique_ptr<GeneratedMesh>, std::less<>> m_generatedMeshes;
+    // ShareMeshGeometry's copies of built-in and generated geometry, which the catalog owns by value.
+    mutable std::map<std::string, std::shared_ptr<const ImportedMesh>, std::less<>> m_sharedBuiltinGeometry;
 
     Texture m_whiteTexture;
 
@@ -818,12 +944,15 @@ private:
     // Frames AdvanceWarmCache ran; while entries over the limit stay blocked, a sweep is retried only every few frames.
     std::uint64_t m_warmFrame = 0;
     std::uint64_t m_warmRetryFrame = 0;
+    // Released assets left bound by the last sweep, and when they are looked at again.
+    static constexpr std::uint64_t kWarmBoundRetryFrames = 120;
+    std::size_t m_warmStillBound = 0;
+    std::uint64_t m_warmBoundRetryFrame = 0;
     void ChangeReferences(const LevelReferences& references, bool add);
     void SweepReleasedAssets(const Scene& scene, std::uint64_t submissionFence);
     std::uint64_t MaterialTextureBytes(const Material& material) const;
     bool EvictWarmMesh(Renderer& renderer, const std::string& id);
     bool EvictWarmMaterial(Renderer& renderer, const std::string& id);
-    void RequeueEvictedMaterial(const std::string& id);
     std::uint64_t WarmCacheLimitBytes() const;
     void ShutdownWarmCache();
     void PublishWarmCacheActivity() const;

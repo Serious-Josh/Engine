@@ -43,7 +43,7 @@ class Camera
 
     Matrix4 GetProjectionMatrix() const
     {
-        return Matrix4::Perspective(m_verticalFov, m_aspectRatio, m_nearPlane, m_farPlane);
+        return Matrix4::ReversedPerspective(m_verticalFov, m_aspectRatio, m_nearPlane, m_farPlane);
     }
 
     const Vector3& GetPosition() const
@@ -83,5 +83,5 @@ class Camera
     float m_verticalFov = 1.04719755f; // 60 degrees
     float m_aspectRatio = 16.0f / 9.0f;
     float m_nearPlane = 0.1f;
-    float m_farPlane = 1000.0f;
+    float m_farPlane = 20000.0f;
 };

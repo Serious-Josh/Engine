@@ -12,6 +12,8 @@
 //            behind the previous camera (previous clip w <= 0) gets 0.
 // Exposure (R16F, 1x1): the fixed exposure the tone mapper applies (ToneMapPass: 1.0); DLSS pInExposureTexture.
 
+#include "SceneDepth.hlsli"
+
 struct DlssInputPreparationConstants
 {
     row_major float4x4 inverseCameraRelativeRenderViewProjection;
@@ -60,7 +62,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
     const float depth = depthTexture.Load(int3(pixel, 0));
     float2 motion = float2(0.0f, 0.0f);
 
-    if(depth < 1.0f)
+    if(SceneDepthIsSurface(depth))
     {
         motion = -motionTexture.Load(int3(pixel, 0)).xy * size;
     }
@@ -68,7 +70,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
     {
         // The sample direction of this pixel: any point on its ray, relative to the camera (far plane, w divided out).
         const float2 uv = (float2(pixel) + 0.5f) / size;
-        const float4 ndc = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f, 1.0f);
+        const float4 ndc = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, SCENE_DEPTH_FAR, 1.0f);
         const float4 farPoint = mul(constants.inverseCameraRelativeRenderViewProjection, ndc);
         const float3 direction = farPoint.xyz / farPoint.w;
 

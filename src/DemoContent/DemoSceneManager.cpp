@@ -380,9 +380,9 @@ bool DemoSceneManager::StageRequestedFileScene(
 
         if(!initialized)
         {
+            const std::string reason = candidate->GetStagingError();
             candidate->Shutdown();
-            return FailFileRequest(errorMessage, "Failed to initialize file scene candidate: " +
-                ProjectPathText(m_requestedFilePath) + ". See initialization diagnostics.");
+            return FailFileRequest(errorMessage, "The scene could not be prepared: " + reason);
         }
 
         candidate->SetAspectRatio(m_aspectRatio);
@@ -458,10 +458,10 @@ bool DemoSceneManager::AdvanceRequestedFileSceneStaging(
 
         if (!m_stagingFileScene->AdvanceStagedInitialization(done))
         {
+            const std::string reason = m_stagingFileScene->GetStagingError();
             m_stagingFileScene->Shutdown();
             m_stagingFileScene.reset();
-            return FailFileRequest(errorMessage, "Failed to initialize file scene candidate: " +
-                ProjectPathText(m_requestedFilePath) + ". See initialization diagnostics.");
+            return FailFileRequest(errorMessage, "The scene could not be prepared: " + reason);
         }
 
         if (!done)

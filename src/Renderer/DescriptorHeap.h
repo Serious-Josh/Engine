@@ -45,7 +45,7 @@ class DescriptorHeap
     // With deferred frees enabled (EnableDeferredFrees), the index becomes allocatable again only after every frame that was
     // recorded before the free has completed on the GPU (Collect); otherwise at once.
     void Free(unsigned int index);
-    size_t GetAvailableCount() const noexcept { return m_freeIndices.size(); }
+    size_t GetAvailableCount() const noexcept;
 
     // Memory expansion phase C: frees of a shader-visible heap read bindlessly (descriptor indices in tables, constants and
     // records of frames still in flight) wait for the frame queue, as TextureMemoryAllocator's ranges do. A streamed texture
@@ -61,7 +61,7 @@ class DescriptorHeap
 
     // True when `count` descriptors can be allocated now. Lets transactions check capacity
     // before allocating anything, so exhaustion is detected without a partial allocation.
-    bool CanAllocate(size_t count) const noexcept { return m_freeIndices.size() >= count; }
+    bool CanAllocate(size_t count) const noexcept { return GetAvailableCount() >= count; }
 
     Statistics GetStatistics() const noexcept;
 
@@ -98,7 +98,8 @@ class DescriptorHeap
     };
 
     bool m_deferredFrees = false;
-    // Frees may come from the thread that releases a texture lease; Collect runs on the renderer's thread.
-    std::unique_ptr<std::mutex> m_pendingMutex = std::make_unique<std::mutex>();
+    // Guards the free and pending indices: streamed meshes are created on job workers, and a texture lease may be released on any
+    // thread; Collect runs on the renderer's thread.
+    std::unique_ptr<std::mutex> m_mutex = std::make_unique<std::mutex>();
     std::vector<PendingFree> m_pendingFrees;
 };

@@ -31,7 +31,7 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
     // ECS phase 9 (9f): during Play only a whole level's batches on the runtime streaming path.
     const bool playStreaming = m_wholeLevelEdit && m_playLevelStreaming;
 
-    if(m_archiveScene || !m_readOnlyReason.empty() || HasPreparedScene() || m_materialAssignment ||
+    if((m_archiveScene && !m_wholeLevelEdit) || !m_readOnlyReason.empty() || HasPreparedScene() || m_materialAssignment ||
         (m_activePresentationAssociation && !playStreaming) ||
         (m_candidateValidator && !m_wholeLevelEdit) || !m_fileScene.HasDocument() || objectIDs.empty())
     {
@@ -113,10 +113,32 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
         const auto& ids = m_hierarchy.GetForest().objectIDs;
         positions = ids.size();
 
-        for(std::size_t index = 0; index < ids.size(); ++index)
+        // A level's objects stand together and leave in batches from its end: look from where the last batch was, outwards, until
+        // all are found.
+        std::size_t above = (std::min)(m_lastRemovedPosition, ids.size());
+        std::size_t below = above;
+        const auto look = [&](std::size_t index)
         {
             removedByIndex[index] = removed.contains(ids[index]) ? 1 : 0;
             present += removedByIndex[index];
+
+            if(removedByIndex[index])
+            {
+                m_lastRemovedPosition = index;
+            }
+        };
+
+        while(present < objectIDs.size() && (below > 0 || above < ids.size()))
+        {
+            if(below > 0)
+            {
+                look(--below);
+            }
+
+            if(above < ids.size())
+            {
+                look(above++);
+            }
         }
     }
     else
@@ -182,7 +204,7 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
         resources.MaskInstance(slot);
     }
 
-    ++m_scene.m_structureRevision;
+    m_scene.AdvanceStructureInPlace();
     m_objectMapping.structureRevision = m_scene.GetStructureRevision();
     InvalidateValidatedObjects();
     m_ecsShadow->RemoveObjects(objectIDs, CurrentEcsShadowStamp());
@@ -213,7 +235,7 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
     }
 
     m_transformSystem->OnSlotsTombstoned(m_scene, slots);
-    RebuildValidatedIndexAfterDeletion(indexWasValid);
+    PatchValidatedIndex(indexWasValid, slots, {}, {});
     PatchRetainedHierarchy(hierarchyWasCurrent, &removedByIndex, {}, {});
     RemoveLightsFromCache(slots);
     edit.toStructureRevision = m_scene.GetStructureRevision();
@@ -717,7 +739,7 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     // ECS phase 9 (9f): during Play only a whole level's batches on the runtime streaming path.
     const bool playStreaming = m_wholeLevelEdit && m_playLevelStreaming;
 
-    if(arriving.empty() || m_archiveScene || !m_readOnlyReason.empty() || HasPreparedScene() || m_materialAssignment ||
+    if(arriving.empty() || (m_archiveScene && !m_wholeLevelEdit) || !m_readOnlyReason.empty() || HasPreparedScene() || m_materialAssignment ||
         (m_activePresentationAssociation && !playStreaming) || (m_candidateValidator && !m_wholeLevelEdit) || !m_fileScene.HasDocument() ||
         !m_ecsShadow ||
         (!m_ecsShadow->Levels().empty() && !m_wholeLevelEdit))
@@ -801,6 +823,25 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         addsLight = addsLight || object.light.has_value();
     }
 
+    // Streaming phase 1 (p1-01): every bound material is in the material table before a slot names it. A streamed level's were
+    // admitted before its commit began (Engine::AdvanceLevelLoads); this covers the other callers.
+    std::vector<Material*> bound;
+
+    for(const RenderSlotValue& value : presented)
+    {
+        bound.push_back(value.GetMaterial());
+
+        for(const auto& [slotID, material] : value.GetSlotMaterials())
+        {
+            bound.push_back(material);
+        }
+    }
+
+    if(catalog.AdmitUnpublished(renderer, bound, error) != FileSceneAssetCatalog::MaterialAdmissionStep::Ready)
+    {
+        return ineligible("An inserted object's material could not join the material table: " + error);
+    }
+
     // Slots: retired ones first (lowest), else new ones with headroom (a sixteenth of the scene, at least 64).
     m_scene.RetireSlots(renderer.m_commandContext.GetCompletedFenceValue());
     // ECS phase 9 (9e-7): kept by the scene (no count over every slot per insertion).
@@ -814,9 +855,12 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     const bool indexWasValid = indexBefore.valid;
     const bool hierarchyWasCurrent = RetainedHierarchyCurrent();
 
-    if(free < arriving.size())
+    // A level joining Play takes none of the slots kept for spawns.
+    const std::size_t needed = arriving.size() + m_playSlotReserve;
+
+    if(free < needed)
     {
-        const std::size_t grow = (std::max)(arriving.size() - free,
+        const std::size_t grow = (std::max)(needed - free,
             (std::max)(std::size_t{64}, m_scene.GetSlots().Count() / 16));
 
         if(!renderer.m_rayTracingScene.AppendEmptySlots(grow))
@@ -891,10 +935,17 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
             document.objects.reserve(finalCount + finalCount / 8 + 128);
         }
 
+        std::vector<std::size_t> places;
+        std::vector<SceneObjectDocument> objects;
+        objects.reserve(arriving.size());
+
         for(const SceneStructureDelta::PlacedObject& placed : arriving)
         {
-            document.objects.insert(document.objects.begin() + static_cast<std::ptrdiff_t>(placed.index), placed.object);
+            places.push_back(placed.index);
+            objects.push_back(placed.object);
         }
+
+        InsertPlaced(document.objects, places, objects);
     }
 
     for(const SceneStructureDelta::PlacedObject& placed : arriving)
@@ -916,10 +967,11 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         }
     }
 
-    ++m_scene.m_structureRevision;
+    m_scene.AdvanceStructureInPlace();
     m_objectMapping.structureRevision = m_scene.GetStructureRevision();
     InvalidateValidatedObjects();
-    m_ecsShadow->InsertObjects(arriving, CurrentEcsShadowStamp());
+    m_ecsShadow->InsertObjects(arriving, CurrentEcsShadowStamp(), forestCurrent ?
+        &m_hierarchy.GetForest().objectIDs : nullptr);
 
     std::vector<SceneHierarchy::State::InsertedObject> forestInserted;
     forestInserted.reserve(arriving.size());
@@ -965,12 +1017,16 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         m_scene.m_hierarchy.hierarchyRevision = m_hierarchy.GetRevision();
     }
 
+    std::vector<Ecs::Entity> entities;
+    entities.reserve(arriving.size());
+
     for(std::size_t index = 0; index < arriving.size(); ++index)
     {
-        m_transformSystem->OnSlotCreated(m_scene, slots[index], m_ecsShadow->FindEntity(arriving[index].object.id));
+        entities.push_back(m_ecsShadow->FindEntity(arriving[index].object.id));
+        m_transformSystem->OnSlotCreated(m_scene, slots[index], entities.back());
     }
 
-    RebuildValidatedIndexAfterDeletion(indexWasValid);
+    PatchValidatedIndex(indexWasValid, {}, slots, entities);
     PatchRetainedHierarchy(hierarchyWasCurrent, nullptr, positions, insertedObjects);
 
     // A new Light changes the light table: the next capture rebuilds it. Otherwise the cache keeps its snapshot.
@@ -1072,7 +1128,7 @@ bool FileSceneRuntime::CreateObjectInPlace(Renderer& renderer, const SceneObject
     m_objectMapping.idToRuntimeIndex.emplace(object.id, *slot);
     m_scene.MutableCommittedBinding(*slot) = presented.GetBinding();
     ++m_scene.MutableBindingRevision(*slot);
-    ++m_scene.m_structureRevision;
+    m_scene.AdvanceStructureInPlace();
     m_objectMapping.structureRevision = m_scene.GetStructureRevision();
     InvalidateValidatedObjects();
     m_ecsShadow->AddObject(object, CurrentEcsShadowStamp());
@@ -1244,7 +1300,7 @@ bool FileSceneRuntime::CommitLevel(Renderer& renderer, FileSceneAssetCatalog& ca
     // ECS phase 9 (9e-7): one batch of everything (the batched commit with no frame budget).
     pendingMeshSlots.clear();
 
-    if(!BeginLevelCommit(levelRow, placement, slice, error))
+    if(!BeginLevelCommit(levelRow, placement, std::vector<SceneObjectDocument>(slice.begin(), slice.end()), error))
     {
         return false;
     }
@@ -1260,7 +1316,7 @@ bool FileSceneRuntime::CommitLevel(Renderer& renderer, FileSceneAssetCatalog& ca
 }
 
 bool FileSceneRuntime::BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement,
-    std::span<const SceneObjectDocument> slice, std::string& error)
+    std::vector<SceneObjectDocument>&& slice, std::string& error)
 {
     error.clear();
     SceneLevels::LevelRow* row = m_levelTable.Find(levelRow);
@@ -1275,7 +1331,7 @@ bool FileSceneRuntime::BeginLevelCommit(std::size_t levelRow, const PlacementTra
 
     LevelCommitJob job;
     job.levelRow = levelRow;
-    job.slice.assign(slice.begin(), slice.end());
+    job.slice = std::move(slice);
     job.batch = m_levelCommitBatchForTesting ? m_levelCommitBatchForTesting : LevelCommitFirstBatch;
 
     // Composite order: after the World's objects and every loaded level's before this one (the registry's per-level counts).
@@ -1294,6 +1350,24 @@ bool FileSceneRuntime::BeginLevelCommit(std::size_t levelRow, const PlacementTra
     return true;
 }
 
+void FileSceneRuntime::CountLevelCommitSession(std::uint64_t budgetNs, std::uint64_t sessionNs)
+{
+    if(budgetNs == 0 || m_levelCommitBatchForTesting || m_lastLevelCommitBatch.empty())
+    {
+        return;
+    }
+
+    const double perObject = static_cast<double>((std::max)(m_lastLevelCommitNs + sessionNs, std::uint64_t{1})) /
+        static_cast<double>(m_lastLevelCommitBatch.size());
+
+    if(m_levelCommit)
+    {
+        m_levelCommit->batch = LevelBatchSize(budgetNs, perObject);
+    }
+
+    m_firstCommitNsPerObject = m_lastLevelCommitWasFirst ? perObject : m_firstCommitNsPerObject;
+}
+
 FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer& renderer, FileSceneAssetCatalog& catalog,
     std::uint64_t budgetNs, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal)
 {
@@ -1308,13 +1382,20 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer&
     LevelCommitJob& job = *m_levelCommit;
     const std::size_t levelRow = job.levelRow;
     const std::size_t remaining = job.slice.size() - job.next;
+    const bool firstBatch = job.next == 0;
+
+    if(firstBatch && budgetNs != 0 && !m_levelCommitBatchForTesting && m_firstCommitNsPerObject > 0.0)
+    {
+        job.batch = LevelBatchSize(budgetNs, m_firstCommitNsPerObject);
+    }
+
     const std::size_t count = budgetNs == 0 && !m_levelCommitBatchForTesting ? remaining : (std::min)(job.batch, remaining);
     std::vector<SceneStructureDelta::PlacedObject> arriving;
     arriving.reserve(count);
 
     for(std::size_t index = job.next; index < job.next + count; ++index)
     {
-        arriving.push_back({job.position + index, job.slice[index]});
+        arriving.push_back({job.position + index, std::move(job.slice[index])});
     }
 
     const auto started = std::chrono::steady_clock::now();
@@ -1354,9 +1435,12 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer&
     else if(budgetNs != 0)
     {
         const double perObject = static_cast<double>((std::max)(elapsed, std::uint64_t{1})) / static_cast<double>((std::max)(count, std::size_t{1}));
-        job.batch = std::clamp(static_cast<std::size_t>(static_cast<double>(budgetNs) / perObject), LevelCommitMinBatch, LevelCommitMaxBatch);
+        job.batch = LevelBatchSize(budgetNs, perObject);
+        m_firstCommitNsPerObject = firstBatch ? perObject : m_firstCommitNsPerObject;
     }
 
+    m_lastLevelCommitNs = elapsed;
+    m_lastLevelCommitWasFirst = firstBatch;
     StreamingTelemetry::Add(StreamingTelemetry::Metric::LevelCommitBatches, 1);
     StreamingTelemetry::AddSample(StreamingTelemetry::Sample::LevelCommitBatch, elapsed);
 
@@ -1388,7 +1472,7 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer&
     return LevelCommitStep::Done;
 }
 
-bool FileSceneRuntime::RevealLevel(std::size_t levelRow)
+bool FileSceneRuntime::RevealLevel(std::size_t levelRow, bool activate)
 {
     SceneLevels::LevelRow* row = m_levelTable.Find(levelRow);
 
@@ -1397,12 +1481,17 @@ bool FileSceneRuntime::RevealLevel(std::size_t levelRow)
         return false;
     }
 
-    // The Editor's levels are revealed and active (W7's controller drives these later).
     m_levelTable.SetState(levelRow, SceneLevels::LevelState::Revealed);
-    m_levelTable.SetState(levelRow, SceneLevels::LevelState::Active);
-    row->active = true;
+
+    // Outside Play a revealed level is active.
+    if(activate)
+    {
+        m_levelTable.SetState(levelRow, SceneLevels::LevelState::Active);
+        row->active = true;
+    }
+
     row->revealed = true;
-    ApplyLevelRenderMask();
+    ApplyLevelRenderMask(levelRow);
     ++m_levelRevealRevision;
     return true;
 }
@@ -1418,19 +1507,23 @@ bool FileSceneRuntime::AreLevelMeshesResident(std::size_t levelRow) const
     const auto& objects = m_scene.GetSlots();
     bool resident = true;
 
-    for(const Ecs::Entity entity : m_ecsShadow->EntitiesInDocumentOrder())
+    for(const auto& [guid, entity] : m_ecsShadow->LevelEntities(levelRow))
     {
-        const SceneEcs::LevelOwner* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
         const SceneEcs::MeshRenderer* renderer = registry.TryGet<SceneEcs::MeshRenderer>(entity);
 
-        if(!owner || owner->levelIndex != levelRow || !renderer || renderer->meshReference.empty())
+        if(!renderer || renderer->meshReference.empty())
         {
             continue;
         }
 
         const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
-        resident = resident && slot != m_objectMapping.idToRuntimeIndex.end() && slot->second < objects.size() &&
+        resident = slot != m_objectMapping.idToRuntimeIndex.end() && slot->second < objects.size() &&
             objects[slot->second].GetMesh() != nullptr;
+
+        if(!resident)
+        {
+            break;
+        }
     }
 
     return resident;
@@ -1447,15 +1540,8 @@ LevelManifest FileSceneRuntime::CountLevelReferences(std::size_t levelRow) const
 
     const Ecs::Registry& registry = m_ecsShadow->Registry();
 
-    for(const Ecs::Entity entity : m_ecsShadow->EntitiesInDocumentOrder())
+    for(const auto& [guid, entity] : m_ecsShadow->LevelEntities(levelRow))
     {
-        const SceneEcs::LevelOwner* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
-
-        if(!owner || owner->levelIndex != levelRow)
-        {
-            continue;
-        }
-
         if(const SceneEcs::MeshRenderer* renderer = registry.TryGet<SceneEcs::MeshRenderer>(entity))
         {
             if(!renderer->meshReference.empty())
@@ -1520,6 +1606,16 @@ bool FileSceneRuntime::UnloadLevel(Renderer& renderer, std::size_t levelRow, std
     return step == LevelCommitStep::Done;
 }
 
+void FileSceneRuntime::SetLevelActivityState(std::size_t levelIndex, bool active)
+{
+    const SceneLevels::LevelRow* row = m_levelTable.Find(levelIndex);
+
+    if(row && row->revealed)
+    {
+        m_levelTable.SetState(levelIndex, active ? SceneLevels::LevelState::Active : SceneLevels::LevelState::Revealed);
+    }
+}
+
 bool FileSceneRuntime::BeginLevelUnload(std::size_t levelRow, std::string& error)
 {
     error.clear();
@@ -1538,16 +1634,10 @@ bool FileSceneRuntime::BeginLevelUnload(std::size_t levelRow, std::string& error
     job.levelRow = levelRow;
     job.before = row->state;
     job.batch = m_levelCommitBatchForTesting ? m_levelCommitBatchForTesting : LevelCommitFirstBatch;
-    const Ecs::Registry& registry = m_ecsShadow->Registry();
 
-    for(const Ecs::Entity entity : m_ecsShadow->EntitiesInDocumentOrder())
+    for(const Ecs::Entity entity : m_ecsShadow->LevelEntitiesInDocumentOrder(levelRow))
     {
-        const SceneEcs::LevelOwner* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
-
-        if(owner && owner->levelIndex == levelRow)
-        {
-            job.ids.push_back(m_ecsShadow->EntityRuntimeID(entity));
-        }
+        job.ids.push_back(m_ecsShadow->EntityRuntimeID(entity));
     }
 
     std::reverse(job.ids.begin(), job.ids.end());
@@ -1556,7 +1646,7 @@ bool FileSceneRuntime::BeginLevelUnload(std::size_t levelRow, std::string& error
     // Hidden from the first batch (its remaining objects draw nothing, its lights leave the extract).
     row->revealed = false;
     row->active = false;
-    ApplyLevelRenderMask();
+    ApplyLevelRenderMask(levelRow);
     ++m_levelRevealRevision;
     return true;
 }
@@ -1575,6 +1665,13 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelUnload(Renderer&
     LevelUnloadJob& job = *m_levelUnload;
     const std::size_t levelRow = job.levelRow;
     const std::size_t remaining = job.ids.size() - job.next;
+    const bool firstBatch = job.next == 0;
+
+    if(firstBatch && budgetNs != 0 && !m_levelCommitBatchForTesting && m_firstUnloadNsPerObject > 0.0)
+    {
+        job.batch = LevelBatchSize(budgetNs, m_firstUnloadNsPerObject);
+    }
+
     const std::size_t count = budgetNs == 0 && !m_levelCommitBatchForTesting ? remaining : (std::min)(job.batch, remaining);
     const auto started = std::chrono::steady_clock::now();
     bool deleted = count == 0;
@@ -1616,7 +1713,7 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelUnload(Renderer&
             m_levelTable.Find(levelRow)->state = job.before;
             m_levelTable.Find(levelRow)->revealed = true;
             m_levelTable.Find(levelRow)->active = true;
-            ApplyLevelRenderMask();
+            ApplyLevelRenderMask(levelRow);
             ++m_levelRevealRevision;
         }
 
@@ -1635,7 +1732,8 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelUnload(Renderer&
     else if(budgetNs != 0 && count != 0)
     {
         const double perObject = static_cast<double>((std::max)(elapsed, std::uint64_t{1})) / static_cast<double>(count);
-        job.batch = std::clamp(static_cast<std::size_t>(static_cast<double>(budgetNs) / perObject), LevelCommitMinBatch, LevelCommitMaxBatch);
+        job.batch = LevelBatchSize(budgetNs, perObject);
+        m_firstUnloadNsPerObject = firstBatch ? perObject : m_firstUnloadNsPerObject;
     }
 
     StreamingTelemetry::Add(StreamingTelemetry::Metric::LevelUnloadBatches, 1);
@@ -1912,6 +2010,53 @@ void FileSceneRuntime::PresentRuntimeSlot(RenderObjectID slot, const std::option
     }
 }
 
+void FileSceneRuntime::PatchValidatedIndex(bool wasValid, std::span<const RenderObjectID> removed,
+    std::span<const RenderObjectID> added, std::span<const Ecs::Entity> addedEntities) noexcept
+{
+    if(!wasValid || !m_validatedIndex || !m_validatedIndex->valid || added.size() != addedEntities.size())
+    {
+        RebuildValidatedIndexAfterDeletion(wasValid);
+        return;
+    }
+
+    try
+    {
+        ValidatedObjectIndex& index = *m_validatedIndex;
+        index.byIndex.resize(m_scene.GetSlots().Count(), Ecs::NullEntity);
+
+        for(const RenderObjectID slot : removed)
+        {
+            index.byIndex[slot] = Ecs::NullEntity;
+        }
+
+        for(std::size_t position = 0; position < added.size(); ++position)
+        {
+            index.byIndex[added[position]] = addedEntities[position];
+        }
+
+        index.storage = CaptureMetadataFingerprint();
+        index.editRevision = m_fileScene.GetEditRevision();
+        index.validityEpoch = m_validityEpoch;
+
+#ifndef NDEBUG
+        if(SceneEcsShadow::CheckEnabled())
+        {
+            const std::vector<Ecs::Entity> patched = index.byIndex;
+            RebuildValidatedIndexAfterDeletion(true);
+
+            if(!m_validatedIndex || m_validatedIndex->byIndex != patched)
+            {
+                SceneEcsShadow::ReportFailure("PatchValidatedIndex", "the patched slot index differs from a rebuild");
+            }
+        }
+#endif
+    }
+    catch(...)
+    {
+        m_validatedIndex.reset();
+    }
+}
+
 void FileSceneRuntime::RebuildValidatedIndexAfterDeletion(bool wasValid) noexcept
 {
     if(!wasValid)
@@ -2062,6 +2207,17 @@ void FileSceneRuntime::RemoveLightsFromCache(std::span<const RenderObjectID> slo
         next.editRevision = m_fileScene.GetEditRevision();
         next.hierarchyRevision = m_scene.GetHierarchyRevision();
         next.levelRevealRevision = cache.levelRevealRevision;
+        next.runtimeLightRevision = cache.runtimeLightRevision;
+        next.runtimeLights = cache.runtimeLights;
+
+        for(LightingCache::RuntimeLight& light : next.runtimeLights)
+        {
+            if(light.snapshotIndex >= 0)
+            {
+                light.snapshotIndex -= static_cast<std::int32_t>(std::lower_bound(removed.begin(), removed.end(),
+                    static_cast<std::uint32_t>(light.snapshotIndex)) - removed.begin());
+            }
+        }
 
 #ifndef NDEBUG
         // ECS phase 6 Debug compare: the patched snapshot holds exactly what a whole capture of the edited scene holds.

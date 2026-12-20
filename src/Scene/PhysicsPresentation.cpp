@@ -10,6 +10,15 @@
 #include <type_traits>
 #include <utility>
 
+namespace
+{
+    std::uint64_t NextAssociationSerial()
+    {
+        static std::atomic<std::uint64_t> nextSerial{0};
+        return ++nextSerial;
+    }
+}
+
 bool FileSceneRuntime::OwnsPhysicsPresentation(const Renderer& renderer, const PhysicsPresentationLease& lease) const noexcept
 {
     return lease.revision != 0 && lease.revision == m_physicsPresentationRevision &&
@@ -149,8 +158,7 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
             return std::nullopt;
         }
         PhysicsPresentationAssociation association;
-        static std::atomic<std::uint64_t> nextSerial{0};
-        association.serial = ++nextSerial;
+        association.serial = NextAssociationSerial();
         association.runtimeIdentity = m_instanceIdentity;
         association.structureRevision = m_scene.GetStructureRevision();
         association.rendererLifetime = renderer.m_sceneResourceLifetime;
@@ -179,6 +187,170 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
     {
         error = exception.what();
         return std::nullopt;
+    }
+}
+
+bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, const SceneDocument& registeredDocument,
+    std::span<const SceneStructureDelta::PlacedObject> placed, std::span<const std::string> removed, std::string& error)
+{
+    error.clear();
+
+    try
+    {
+        if(!m_activePresentationAssociation || !m_ecsShadow || !IsEcsRegistryCurrent() ||
+            !ValidatePhysicsPresentationBoundary(renderer, error))
+        {
+            return false;
+        }
+
+        PhysicsPresentationAssociation& association = *m_activePresentationAssociation;
+        const std::size_t before = association.objects.size();
+
+        if(association.runtimeIdentity != m_instanceIdentity || association.rendererLifetime != renderer.m_sceneResourceLifetime ||
+            association.components.size() != before || association.triggerComponents.size() != before ||
+            association.controllerComponents.size() != before)
+        {
+            error = "The accepted physics presentation belongs to another scene or renderer lifetime.";
+            return false;
+        }
+
+        // Everything that can fail comes first.
+        const std::set<std::string_view> leaving(removed.begin(), removed.end());
+        std::vector<bool> gone(before, false);
+        std::size_t left = 0;
+
+        if(!leaving.empty())
+        {
+            for(std::size_t index = 0; index < before; ++index)
+            {
+                gone[index] = leaving.contains(association.objects[index].objectID);
+                left += gone[index];
+            }
+        }
+
+        const std::size_t count = before - left + placed.size();
+
+        if(left != leaving.size() || count != m_ecsShadow->AuthoredCount() || count != registeredDocument.objects.size())
+        {
+            error = "The scene changed by more than these objects.";
+            return false;
+        }
+
+        std::vector<std::size_t> positions;
+        std::vector<SceneObjectMetadata> objects;
+        std::vector<std::optional<Physics::PhysicsComponent>> components;
+        std::vector<std::optional<Physics::TriggerColliderComponent>> triggers;
+        std::vector<std::optional<Physics::CharacterControllerComponent>> controllers;
+        std::vector<std::pair<std::string, RenderObjectID>> owners;
+        objects.reserve(placed.size());
+
+        for(const SceneStructureDelta::PlacedObject& entry : placed)
+        {
+            const std::optional<SceneObjectDocument> authored = ExtractAuthoredObject(m_ecsShadow->FindEntity(entry.object.id));
+            std::optional<SceneObjectMetadata> identity = GetObjectMetadata(entry.object.id, &error);
+
+            if(!authored || !identity || !SceneObjectDocumentsEqual(*authored, entry.object) || entry.index >= count ||
+                (!positions.empty() && entry.index <= positions.back()))
+            {
+                error = "A joining object is not the scene's: " + entry.object.id;
+                return false;
+            }
+
+            if(authored->physics || authored->characterController)
+            {
+                owners.emplace_back(entry.object.id, identity->runtimeIndex);
+            }
+
+            positions.push_back(entry.index);
+            objects.push_back(std::move(*identity));
+            components.push_back(authored->physics);
+            triggers.push_back(authored->triggerCollider);
+            controllers.push_back(authored->characterController);
+        }
+
+        if(left != 0)
+        {
+            const auto leave = [&gone](auto& values)
+            {
+                std::size_t kept = 0;
+
+                for(std::size_t index = 0; index < gone.size(); ++index)
+                {
+                    if(!gone[index])
+                    {
+                        if(kept != index)
+                        {
+                            values[kept] = std::move(values[index]);
+                        }
+
+                        ++kept;
+                    }
+                }
+
+                values.resize(kept);
+            };
+            leave(association.objects);
+            leave(association.components);
+            leave(association.triggerComponents);
+            leave(association.controllerComponents);
+            std::erase_if(association.poseOwners, [&](const auto& owner) { return leaving.contains(owner.first); });
+        }
+
+        if(!placed.empty())
+        {
+            InsertPlaced(association.objects, positions, objects);
+            InsertPlaced(association.components, positions, components);
+            InsertPlaced(association.triggerComponents, positions, triggers);
+            InsertPlaced(association.controllerComponents, positions, controllers);
+            std::sort(owners.begin(), owners.end());
+            const auto middle = static_cast<std::ptrdiff_t>(association.poseOwners.size());
+            association.poseOwners.insert(association.poseOwners.end(), std::make_move_iterator(owners.begin()),
+                std::make_move_iterator(owners.end()));
+            std::inplace_merge(association.poseOwners.begin(), association.poseOwners.begin() + middle, association.poseOwners.end());
+        }
+
+        // An object keeps its slot while others join and leave; the revisions are the scene's.
+        for(SceneObjectMetadata& object : association.objects)
+        {
+            object.structureRevision = m_objectMapping.structureRevision;
+            object.bindingRevision = m_scene.GetSlots().GetBindingRevision(object.runtimeIndex);
+        }
+
+        association.serial = NextAssociationSerial();
+        association.structureRevision = m_scene.GetStructureRevision();
+        association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
+        association.verified.reset();
+#ifndef NDEBUG
+        GuardPresentationMaterialIndices(renderer, true, false);
+
+        if(SceneEcsShadow::CheckEnabled())
+        {
+            std::string detail;
+            const auto whole = AssociatePhysicsPresentation(renderer, registeredDocument, detail);
+            const auto sameObject = [](const SceneObjectMetadata& one, const SceneObjectMetadata& other)
+            {
+                return one.name == other.name && one.meshReference == other.meshReference &&
+                    one.materialReference == other.materialReference && one.objectID == other.objectID && one.sceneID == other.sceneID &&
+                    one.runtimeIndex == other.runtimeIndex && one.runtimeIdentity == other.runtimeIdentity &&
+                    one.structureRevision == other.structureRevision && one.materialSlotBindings == other.materialSlotBindings &&
+                    one.bindingRevision == other.bindingRevision;
+            };
+
+            if(!whole || !std::ranges::equal(whole->objects, association.objects, sameObject) || whole->components != association.components ||
+                whole->triggerComponents != association.triggerComponents || whole->controllerComponents != association.controllerComponents ||
+                whole->poseOwners != association.poseOwners)
+            {
+                SceneEcsShadow::ReportFailure("UpdatePhysicsPresentationMembership",
+                    "the updated association differs from a whole one " + detail);
+            }
+        }
+#endif
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
     }
 }
 
@@ -718,7 +890,8 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
     }
 
     // ECS phase 8 (8i-2): the collider entities from the registry, every frame the overlay is drawn.
-    const std::vector<ColliderEntity> colliders = CollectColliderEntities();
+    std::vector<ColliderEntity> colliders = CollectColliderEntities();
+    std::erase_if(colliders, [this](const ColliderEntity& collider) { return !IsLevelDrawn(collider.id); });
     // Both optional components count independently, across all six shape/role batches.
     std::size_t colliderCount = 0;
     std::size_t characterCount = 0;
@@ -728,6 +901,12 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
         const auto countComponent = [&](const auto& component, std::size_t role)
         {
             if(!component)
+            {
+                return true;
+            }
+
+            // Mesh and Convex Hull colliders are drawn for the selected objects, from their cooked data (CollisionControls.cpp).
+            if(Physics::UsesCollisionGeometry(component->colliderType))
             {
                 return true;
             }
@@ -795,19 +974,26 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
 
         for(const auto& authoredObject : colliders)
         {
-            const auto objectMetadata = GetObjectMetadata(authoredObject.id, &error);
+            // Only the slot: GetObjectMetadata copies the whole object, too much for each of a World's thousands of colliders.
+            const auto mapped = m_objectMapping.idToRuntimeIndex.find(authoredObject.id);
 
-            if(!objectMetadata)
+            if(mapped == m_objectMapping.idToRuntimeIndex.end() || mapped->second >= m_scene.GetSlots().Count())
             {
+                error = "Collider object has no render slot: " + authoredObject.id;
                 return false;
             }
 
             // Each builder accepts only its own collider type, so a shape can never be
             // drawn with another shape's geometry.
             const RenderSlotView slots(m_scene);
-            const RenderObjectID slot = objectMetadata->runtimeIndex;
+            const RenderObjectID slot = mapped->second;
             const auto appendComponent = [&](const auto& component, bool trigger, bool usePresentation)
             {
+                if(Physics::UsesCollisionGeometry(component.colliderType))
+                {
+                    return true;
+                }
+
                 auto& boxes = trigger ? capturedOverlay.triggerBoxWorldTransforms :
                     capturedOverlay.boxColliderWorldTransforms;
                 auto& spheres = trigger ? capturedOverlay.triggerSphereWorldTransforms :

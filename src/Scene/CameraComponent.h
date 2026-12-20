@@ -24,7 +24,7 @@ struct CameraComponent
     CameraProjection projection = CameraProjection::Perspective;
     float verticalFov = 1.04719755f;
     float nearPlane = 0.1f;
-    float farPlane = 1000.0f;
+    float farPlane = 20000.0f;
     bool main = false;
     // Photographic exposure of this camera (CameraExposure.h); presentation only.
     CameraExposure exposure;

@@ -111,6 +111,25 @@ public:
     // re-enabling without one would leave the native overlaps unchanged and no Enter would ever follow the synthesized Exit.
     bool SetObjectsEnabled(std::span<const std::string> objectIDs, bool enabled, RemovalEvents* endedEvents = nullptr,
         std::string* errorMessage = nullptr);
+    // Objects with a Convex Hull or Mesh collider register without their shape and wait, out of the simulation like a disabled
+    // object, until the owner attaches the cooked data of the object's mesh. Enabling a waiting object takes effect then.
+    struct AwaitedCollision
+    {
+        std::string objectID;
+        ColliderType type = ColliderType::Mesh;
+        // PhysicsComponent::collisionLevel.
+        std::int32_t level = PhysicsComponent::AutomaticCollisionLevel;
+    };
+    std::vector<AwaitedCollision> GetAwaitedCollisions() const;
+    std::size_t GetAwaitedCollisionCount() const noexcept
+    {
+        return m_awaitedCollisions.size() - m_abandonedCollisions;
+    }
+    // The object's data will never come (no mesh, a mesh that cannot collide): it stays out of the simulation and no longer waits.
+    void AbandonCollision(std::string_view objectID);
+    // Between steps. False, with the object still waiting, for an object that does not wait or data it cannot use.
+    bool AttachCollision(std::string_view objectID, std::shared_ptr<const CollisionGeometry> geometry,
+        std::string* errorMessage = nullptr);
     // False while disabled (including a held enable); true for an enabled or unknown ID.
     bool IsObjectEnabled(std::string_view objectID) const;
     // The unpresented objects' poses, sorted by object ID like CapturePoses.
@@ -170,6 +189,24 @@ public:
     bool SetBodyLinearVelocity(std::string_view objectID, const Vector3& velocity, std::string* errorMessage = nullptr);
     // The body's linear velocity (Box3D's, of the center of mass); nullopt for a Static body or an unknown ID.
     std::optional<Vector3> GetBodyLinearVelocity(std::string_view objectID) const;
+    // Saved games: where a moving object is and how it moves, and putting it back there between steps, enabled or disabled.
+    // Pending targets, commands and support are dropped; a jump is a discontinuity of a moving solid. A Kinematic body's linear
+    // velocity is the one scripts gave it. The getters return nullopt for a Static body, another kind of object or an unknown ID.
+    struct CharacterMotion
+    {
+        Vector3 position;
+        float yaw = 0.0f;
+        float verticalVelocity = 0.0f;
+    };
+    std::optional<Body::Motion> GetBodyMotion(std::string_view objectID) const;
+    bool SetBodyMotion(std::string_view objectID, const Body::Motion& motion, std::string* errorMessage = nullptr);
+    std::optional<CharacterMotion> GetCharacterMotion(std::string_view objectID) const;
+    // Disabled, and already asked to be enabled again: that happens with the next step.
+    bool IsEnablePending(std::string_view objectID) const
+    {
+        return m_heldEnables.contains(objectID);
+    }
+    bool SetCharacterMotion(std::string_view objectID, const CharacterMotion& motion, std::string* errorMessage = nullptr);
     // Whether two objects' shapes touch after the last completed step (object-level contact state; any body types
     // whose shapes Box3D lets collide).
     bool AreObjectsTouching(std::string_view objectA, std::string_view objectB) const;
@@ -207,6 +244,7 @@ public:
 private:
     explicit ScenePhysicsSession(const WorldConfig& config);
     void RegisterObjects(const SceneDocument& document);
+    void RegisterBodyShape(const std::string& objectID, const Body& body);
     void RegisterCharacterControllers(const SceneDocument& document);
     // 7c: forgets and destroys the objects (no events); the rollback of AddObjects and the second half of RemoveObjects.
     void Unregister(const std::set<std::string, std::less<>>& objectIDs) noexcept;
@@ -271,6 +309,17 @@ private:
     std::set<std::string, std::less<>> m_disabledObjects;
     std::set<std::string, std::less<>> m_disabledSinceStep;
     std::set<std::string, std::less<>> m_heldEnables;
+
+    struct AwaitedShape
+    {
+        AwaitedCollision request;
+        CollisionDefinition definition;
+        // Whether the object simulates once it has its shape. It is in m_disabledObjects until then.
+        bool enable = true;
+        bool abandoned = false;
+    };
+    std::map<std::string, AwaitedShape, std::less<>> m_awaitedCollisions;
+    std::size_t m_abandonedCollisions = 0;
 
     // Value-owned runtime state per controller; no reference into the authored document.
     struct CharacterControllerRuntime

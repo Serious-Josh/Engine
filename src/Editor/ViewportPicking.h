@@ -72,11 +72,12 @@ namespace ViewportPicking
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         const Matrix4 inverseViewProjection = viewProjection.Inverse();
 
+        // Scene depth is reversed: the near plane is at 1 and the far plane at 0.
         Vector3 nearPoint;
         Vector3 farPoint;
 
-        if (!UnprojectPoint(inverseViewProjection, x, y, 0.0f, nearPoint) ||
-            !UnprojectPoint(inverseViewProjection, x, y, 1.0f, farPoint))
+        if (!UnprojectPoint(inverseViewProjection, x, y, 1.0f, nearPoint) ||
+            !UnprojectPoint(inverseViewProjection, x, y, 0.0f, farPoint))
         {
             return false;
         }

@@ -36,6 +36,7 @@ namespace JobPool
         size_t grain = 1;
         size_t chunks = 0;
         const std::function<void(size_t, size_t)>* body = nullptr;
+        bool background = false;
         std::atomic_size_t next{0};
         std::atomic_size_t done{0};
         std::mutex mutex;
@@ -43,8 +44,9 @@ namespace JobPool
         std::exception_ptr failure;
 
         // Claims and runs chunks until none are left. `body` is read only after a successful claim, and the caller
-        // returns only after every claimed chunk is done, so the reference stays valid.
-        void Work()
+        // returns only after every claimed chunk is done, so the reference stays valid. With `yield`, returns after a chunk
+        // (so always with some progress) once it is non-zero.
+        void Work(const std::atomic_size_t* yield = nullptr)
         {
             for(;;)
             {
@@ -82,12 +84,20 @@ namespace JobPool
                     std::lock_guard lock(mutex);
                     allDone.notify_all();
                 }
+
+                if(yield && yield->load(std::memory_order_relaxed) != 0)
+                {
+                    return;
+                }
             }
         }
     };
 
     namespace
     {
+        // Whether this thread is running Background pool work: its ParallelFor helpers are Background too.
+        thread_local bool t_background = false;
+
         unsigned ReadEnvironmentNumber(const char* name)
         {
 #ifdef _WIN32
@@ -243,6 +253,7 @@ namespace JobPool
             abandoned.insert(abandoned.end(), m_background.begin(), m_background.end());
             m_load.clear();
             m_background.clear();
+            m_queuedLoad.store(0, std::memory_order_relaxed);
         }
 
         for(const auto& job : abandoned)
@@ -287,6 +298,7 @@ namespace JobPool
             }
 
             (priority == Priority::Load ? m_load : m_background).push_back(control);
+            m_queuedLoad.store(m_load.size(), std::memory_order_relaxed);
             ++m_statistics.submitted;
         }
 
@@ -304,17 +316,27 @@ namespace JobPool
     bool Pool::TakeWork(std::unique_lock<std::mutex>&, std::shared_ptr<Detail::Control>& job,
         std::shared_ptr<HelperTask>& helper)
     {
-        // ParallelFor helpers first: their caller is already running and waiting on them.
-        while(!m_helpers.empty())
+        const auto takeHelper = [&helper](std::deque<std::shared_ptr<HelperTask>>& helpers)
         {
-            auto candidate = std::move(m_helpers.front());
-            m_helpers.pop_front();
-
-            if(candidate->next.load(std::memory_order_relaxed) < candidate->chunks)
+            while(!helpers.empty())
             {
-                helper = std::move(candidate);
-                return true;
+                auto candidate = std::move(helpers.front());
+                helpers.pop_front();
+
+                if(candidate->next.load(std::memory_order_relaxed) < candidate->chunks)
+                {
+                    helper = std::move(candidate);
+                    return true;
+                }
             }
+
+            return false;
+        };
+
+        // ParallelFor helpers first: their caller is already running and waiting on them.
+        if(takeHelper(m_helpers))
+        {
+            return true;
         }
 
         const auto dropCancelled = [this](std::deque<std::shared_ptr<Detail::Control>>& queue)
@@ -341,14 +363,20 @@ namespace JobPool
         {
             dropCancelled(m_load);
             dropCancelled(m_background);
+            m_queuedLoad.store(m_load.size(), std::memory_order_relaxed);
+            const bool backgroundOpen = m_load.empty() || m_runningBackground + m_runningBackgroundHelpers < backgroundCap;
             std::deque<std::shared_ptr<Detail::Control>>* queue = nullptr;
 
             if(!m_load.empty() && Admissible(*m_load.front()))
             {
                 queue = &m_load;
             }
-            else if(!m_background.empty() && (m_load.empty() || m_runningBackground < backgroundCap) &&
-                    Admissible(*m_background.front()))
+            else if(backgroundOpen && takeHelper(m_backgroundHelpers))
+            {
+                ++m_runningBackgroundHelpers;
+                return true;
+            }
+            else if(!m_background.empty() && backgroundOpen && Admissible(*m_background.front()))
             {
                 queue = &m_background;
             }
@@ -370,6 +398,7 @@ namespace JobPool
             }
 
             queue->pop_front();
+            m_queuedLoad.store(m_load.size(), std::memory_order_relaxed);
             ++m_running;
             if(candidate->priority == Priority::Background)
             {
@@ -408,12 +437,31 @@ namespace JobPool
 
             if(helper)
             {
-                helper->Work();
+                t_background = helper->background;
+                helper->Work(helper->background ? &m_queuedLoad : nullptr);
+                t_background = false;
+
+                if(helper->background)
+                {
+                    {
+                        std::lock_guard lock(m_mutex);
+                        --m_runningBackgroundHelpers;
+
+                        // Left for a Load job with chunks to go: an idle worker may carry on.
+                        if(helper->next.load(std::memory_order_relaxed) < helper->chunks)
+                        {
+                            m_backgroundHelpers.push_front(std::move(helper));
+                        }
+                    }
+                    m_wake.notify_one();
+                }
+
                 continue;
             }
 
             State result = State::Succeeded;
             std::string error;
+            t_background = job->priority == Priority::Background;
 
             try
             {
@@ -432,6 +480,7 @@ namespace JobPool
                 error = "Unknown exception in job.";
             }
 
+            t_background = false;
             job->function = nullptr; // Release captured inputs before reporting.
 
             {
@@ -464,6 +513,7 @@ namespace JobPool
         task->grain = grain;
         task->chunks = (count + grain - 1) / grain;
         task->body = &body;
+        task->background = t_background;
 
         const size_t helpers = (std::min)(task->chunks - 1, size_t(m_workerCount));
 
@@ -473,7 +523,7 @@ namespace JobPool
                 std::lock_guard lock(m_mutex);
                 for(size_t index = 0; index < helpers; ++index)
                 {
-                    m_helpers.push_back(task);
+                    (task->background ? m_backgroundHelpers : m_helpers).push_back(task);
                 }
             }
             m_wake.notify_all();

@@ -379,6 +379,7 @@ void Editor::DrawMainMenu(
     if(ImGui::BeginMenu("Level"))
     {
         ImGui::MenuItem("Sky", nullptr, &m_showSkyWindow);
+        ImGui::MenuItem("World", nullptr, &m_showWorldWindow);
         ImGui::EndMenu();
     }
 
@@ -483,6 +484,7 @@ void Editor::DrawMainMenu(
     if(ImGui::BeginMenu("Tools"))
     {
         ImGui::MenuItem("Threads", nullptr, &m_threads.windowOpen);
+        ImGui::MenuItem("World Map", nullptr, &m_worldMap.open);
         ImGui::EndMenu();
     }
 
@@ -773,12 +775,14 @@ EditorWindowPreferences Editor::GetWindowPreferences() const
 {
     EditorWindowPreferences preferences;
     preferences.skyWindowVisible = m_showSkyWindow;
+    preferences.worldWindowVisible = m_showWorldWindow;
     return preferences;
 }
 
 void Editor::ApplyWindowPreferences(const EditorWindowPreferences& preferences)
 {
     m_showSkyWindow = preferences.skyWindowVisible;
+    m_showWorldWindow = preferences.worldWindowVisible;
 }
 
 void Editor::ApplyViewportPreferences(const ViewportPreferences& preferences)
@@ -1985,6 +1989,8 @@ void Editor::Draw(
                 DrawObjectVoxelControls(demoScene);
                 DrawObjectProbeVolumeControls(demoScene, projectPaths, assetRegistry);
                 DrawObjectThreadSetControls(demoScene);
+                DrawObjectStreamingControls(demoScene, assetRegistry);
+                DrawSelectedLevelStreaming(demoScene);
                 {
                     EditorPhaseTiming::Scope phase(PhaseTiming(), EditorPhaseTiming::Phase::ComponentAdd);
                     DrawAddComponentControls(demoScene);
@@ -2103,8 +2109,10 @@ void Editor::Draw(
     DrawVoxelWindow(demoScene);
     PollThreadSettle(demoScene, projectPaths);
     DrawThreadsWindow(demoScene);
+    DrawWorldMap(demoScene);
     DrawAirWindow(demoScene, debugUI);
     DrawSkyWindow(demoScene);
+    DrawWorldWindow(demoScene);
     DrawSceneViewport(sceneTextureHandle, sceneWidth, sceneHeight);
     DrawMeshDropTarget(demoScene, projectPaths, assetRegistry);
     DrawMaterialDropTarget(demoScene, projectPaths, assetRegistry);
@@ -2533,6 +2541,35 @@ void Editor::RefreshSceneSelection(const IDemoScene& demoScene)
     if(m_selectedObject != previous) m_objectInspectionRequested = true;
 }
 
+namespace
+{
+    // What a gizmo converts an object's transform through: its parent as it is drawn now.
+    GroupTransform::ParentFrame GizmoParentFrame(const Scene& scene, size_t index)
+    {
+        const auto parent = scene.GetHierarchyParent(index);
+
+        if(!parent)
+        {
+            return {};
+        }
+
+        return GroupTransform::ParentFrame(scene.GetSlots().GetPresentationTransform(*parent).currentModel);
+    }
+
+    bool HasSelectedAncestor(const Scene& scene, const std::vector<size_t>& selected, size_t index)
+    {
+        for(auto parent = scene.GetHierarchyParent(index); parent; parent = scene.GetHierarchyParent(*parent))
+        {
+            if(std::ranges::find(selected, *parent) != selected.end())
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+}
+
 void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Transform& anchorAfter)
 {
     if(usingGizmo && !m_gizmoWasUsing)
@@ -2544,14 +2581,24 @@ void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Tran
             command->edits.reserve(m_selectedObjects.size());
             size_t bytes = sizeof(SceneHistoryEntry) + sizeof(GroupTransformEdit) +
                 m_selectedObjects.size() * sizeof(TransformEdit);
-            const auto& objects = static_cast<const Scene&>(demoScene.GetScene()).GetSlots();
+            const Scene& scene = demoScene.GetScene();
+            const auto& objects = scene.GetSlots();
+            m_gizmoGroupFrames.clear();
+            m_gizmoGroupAnchor = GizmoParentFrame(scene, m_selectedObject).ToWorld(objects.GetLocalTransform(m_selectedObject));
             for(const auto index : m_selectedObjects)
             {
+                // Moved by its parent, which is edited too.
+                if(HasSelectedAncestor(scene, m_selectedObjects, index))
+                {
+                    continue;
+                }
+
                 auto target = CaptureHistoryTarget(demoScene, index);
                 if(!target) { m_gizmoWasUsing = true; return; }
                 if(const auto* persistent = std::get_if<PersistentHistoryTarget>(&*target))
                     bytes += persistent->objectID.capacity() + 1;
                 command->edits.push_back({std::move(*target), objects.GetLocalTransform(index), objects.GetLocalTransform(index)});
+                m_gizmoGroupFrames.push_back(GizmoParentFrame(scene, index));
             }
             if(bytes > kSceneHistoryPayloadBytes || HasPendingSceneHistoryOperation())
             {
@@ -2578,11 +2625,23 @@ void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Tran
         {
             std::vector<Transform> before, after;
             std::vector<RenderObjectTransformUpdate> updates;
-            for(const auto& edit : m_gizmoGroupEdit->edits) before.push_back(edit.before);
+            for(size_t index = 0; index < m_gizmoGroupEdit->edits.size(); ++index)
+            {
+                before.push_back(m_gizmoGroupFrames[index].ToWorld(m_gizmoGroupEdit->edits[index].before));
+            }
+
             const auto mode = m_gizmoGroupEdit->mode == GizmoMode::Translate ? GroupTransform::Mode::Translate :
                 m_gizmoGroupEdit->mode == GizmoMode::Rotate ? GroupTransform::Mode::Rotate : GroupTransform::Mode::Scale;
             std::string error;
-            if(!GroupTransform::Calculate(mode, before.back(), anchorAfter, before, after, error))
+            // W5: a Local Level node is a placement and never scales.
+            const bool scalesLevel = mode == GroupTransform::Mode::Scale && SelectionIncludesLevelRoot(demoScene);
+
+            if(scalesLevel)
+            {
+                error = "A level in a World can be moved and rotated, not scaled.";
+            }
+
+            if(scalesLevel || !GroupTransform::Calculate(mode, m_gizmoGroupAnchor, anchorAfter, before, after, error))
             {
                 if(m_sceneHistoryStatus != "Scene history: " + error) ReportSceneHistoryFailure(error);
             }
@@ -2592,6 +2651,7 @@ void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Tran
                 {
                     const auto resolved = ResolveHistoryTarget(demoScene, m_gizmoGroupEdit->edits[index].target);
                     if(!resolved) { m_gizmoWasUsing = true; return; }
+                    after[index] = m_gizmoGroupFrames[index].ToLocal(after[index], m_gizmoGroupEdit->edits[index].before);
                     updates.push_back({*resolved, after[index]});
                 }
                 if(!ApplyObjectTransformEdits(demoScene, updates))
@@ -2657,27 +2717,11 @@ void Editor::DrawTransformGizmo(
         return;
     }
 
-    // Parented scenes load from schema 9, but a world-space gizmo edit of a child needs the
-    // H.5 world-to-local conversion; writing a decomposed world matrix as its local TRS would
-    // move it. Block the whole gesture as for physics locks; Inspector local edits remain.
-    const bool selectionHasParent = constScene.HasHierarchyParent(m_selectedObject) ||
-        std::any_of(m_selectedObjects.begin(), m_selectedObjects.end(), [&](size_t selected)
-        {
-            return constScene.HasHierarchyParent(selected);
-        });
-
-    if (selectionHasParent)
-    {
-        ImGuizmo::Enable(false);
-        m_gizmoGroupEdit.reset();
-        m_gizmoWasUsing = false;
-        m_gizmoUndoObject = InvalidObjectSelection;
-        m_gizmoHistoryTarget.reset();
-        m_gizmoRotationDrag.reset();
-        return;
-    }
-
-    Transform transform = objects.GetLocalTransform(m_selectedObject);
+    // The gizmo works in World space. A child's transform is local to its parent (every object of a Local Level is a child of its
+    // level's node), so it is converted on the way in and out; the history keeps local transforms.
+    const GroupTransform::ParentFrame parentFrame = GizmoParentFrame(constScene, m_selectedObject);
+    const Transform localTransform = objects.GetLocalTransform(m_selectedObject);
+    Transform transform = parentFrame.ToWorld(localTransform);
 
     const Camera& camera = demoScene.GetViewSettings().GetCamera();
 
@@ -2685,7 +2729,8 @@ void Editor::DrawTransformGizmo(
 
     Matrix4 projection = camera.GetProjectionMatrix().Transpose();
     // Placement reads presentation; manipulation/history below still edit authored Transform.
-    Matrix4 model = objects[m_selectedObject].GetPresentationTransform().currentModel.Transpose();
+    Matrix4 model = parentFrame.IsRoot() ? objects[m_selectedObject].GetPresentationTransform().currentModel.Transpose() :
+        transform.GetModelMatrix().Transpose();
 
     // Append to the image's window: separate root windows have independent display ordering.
     // The first Begin in DrawSceneViewport owns placement, sizing and style for this frame.
@@ -2749,9 +2794,7 @@ void Editor::DrawTransformGizmo(
         {
             // Only the active (anchor) object lands on the grid; the group keeps its relative
             // offsets. Before the first group frame the anchor's authored value is the start.
-            const Vector3 anchorDragStart = m_gizmoGroupEdit ?
-                m_gizmoGroupEdit->edits.back().before.position :
-                transform.position;
+            const Vector3 anchorDragStart = m_gizmoGroupEdit ? m_gizmoGroupAnchor.position : transform.position;
             anchorAfter.position = SnapGizmoTranslation(anchorDragStart, anchorAfter.position);
         }
         else if(gizmoUsing && m_gizmoMode == GizmoMode::Rotate)
@@ -2768,7 +2811,7 @@ void Editor::DrawTransformGizmo(
     if (gizmoUsing && !m_gizmoWasUsing)
     {
         m_gizmoUndoObject = m_selectedObject;
-        m_gizmoUndoStart = transform;
+        m_gizmoUndoStart = localTransform;
         m_gizmoHistoryTarget = CaptureHistoryTarget(demoScene, m_selectedObject);
         m_gizmoHistoryEpoch = m_historyEpoch;
     }
@@ -2790,7 +2833,7 @@ void Editor::DrawTransformGizmo(
             // ImGuizmo reports a continuous drag position derived from the cursor, not from the
             // snapped value fed back each frame, so snapping from the drag start cannot drift.
             const Vector3 continuousPosition{translation[0], translation[1], translation[2]};
-            const Vector3 newPosition = SnapGizmoTranslation(m_gizmoUndoStart.position, continuousPosition);
+            const Vector3 newPosition = SnapGizmoTranslation(parentFrame.ToWorld(m_gizmoUndoStart).position, continuousPosition);
 
             if (newPosition.x != transform.position.x || newPosition.y != transform.position.y ||
                 newPosition.z != transform.position.z)
@@ -2831,7 +2874,7 @@ void Editor::DrawTransformGizmo(
 
         if (changed)
         {
-            ApplyObjectTransformEdit(demoScene, m_selectedObject, transform);
+            ApplyObjectTransformEdit(demoScene, m_selectedObject, parentFrame.ToLocal(transform, m_gizmoUndoStart));
         }
     }
 
@@ -2902,7 +2945,20 @@ void Editor::HandleViewportSelection(
     }
 
     const auto icon = PickViewportIcon(demoScene, io.MousePos);
-    const auto picked = icon ? *icon : PickObject(demoScene, mouse.x, mouse.y, viewportWidth, viewportHeight, m_runtimeSlotOwner);
+    // A distant level's stand-in is hit like an object, so the click does not go through it to what lies behind.
+    const auto slotOwner = [this](size_t slot)
+    {
+        const size_t owner = m_runtimeSlotOwner ? m_runtimeSlotOwner(slot) : InvalidObjectSelection;
+        return owner == InvalidObjectSelection && m_standInLevel && m_standInLevel(slot) ? slot : owner;
+    };
+    const auto picked = icon ? *icon : PickObject(demoScene, mouse.x, mouse.y, viewportWidth, viewportHeight, slotOwner);
+    m_standInNotice.reset();
+
+    if(ReportStandInClick(demoScene, picked, io.MousePos))
+    {
+        return;
+    }
+
     if(picked != InvalidObjectSelection)
     {
         const bool toggleSelectionMembership = io.KeyShift || io.KeyCtrl;
@@ -2937,6 +2993,12 @@ void Editor::HandleTransformUndo(IDemoScene& demoScene)
 
     if(io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false) && !HistoryReplayBlocked())
     {
+        // A change of the World's levels starts a new history; with nothing left in it, that change is the next one back.
+        if(m_historyCursor == 0 && QueueLevelEditUndo(demoScene))
+        {
+            return;
+        }
+
         ReplaySceneHistory(demoScene, false);
     }
 }
@@ -4348,6 +4410,11 @@ void Editor::DrawSceneObjectContextMenu(IDemoScene& scene)
                 ImGui::EndMenu();
             }
 
+            if(const auto* composite = dynamic_cast<const FileBackedDemoScene*>(&scene); composite && !IsSceneEditingLocked())
+            {
+                DrawMoveToLevelMenu(*composite);
+            }
+
             if(ImGui::MenuItem("Delete Object / Subtree"))
             {
                 QueueSceneObjectDeletion(scene, *current);
@@ -4822,6 +4889,10 @@ void Editor::ResetComponentInspection(const SceneEcs::ComponentValue& kind)
         m_threads.editDragging = false;
         m_threads.editBefore.reset();
         m_threads.editDraft.reset();
+        break;
+    case 14:
+    case 15:
+        m_streamingDraft.reset();
         break;
     default:
         // Physics keeps no inspection between frames.
@@ -5731,21 +5802,35 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
 
         if(ImGui::Combo("Body Type", &bodyType, "Static\0Dynamic\0Kinematic\0"))
         {
+            // A moving body cannot collide as triangles; its hull can.
+            if(static_cast<Physics::BodyType>(bodyType) != Physics::BodyType::Static &&
+                candidate.colliderType == Physics::ColliderType::Mesh)
+            {
+                candidate = WithColliderType(*owner, object, Physics::ColliderType::ConvexHull);
+            }
+
             candidate.bodyType = static_cast<Physics::BodyType>(bodyType);
             CommitObjectPhysics(scene, *selection, object.physics, candidate);
         }
 
-        // Combo indices equal the ColliderType values: Box 0, Sphere 1, Capsule 2.
+        // Combo indices equal the ColliderType values.
         int colliderType = static_cast<int>(object.physics->colliderType);
 
-        if(ImGui::Combo("Collider Type", &colliderType, "Box\0Sphere\0Capsule\0"))
+        if(ImGui::Combo("Collider Type", &colliderType, object.meshReference.empty() ? "Box\0Sphere\0Capsule\0" :
+            "Box\0Sphere\0Capsule\0Convex Hull\0Mesh\0"))
         {
-            auto edited = *object.physics;
-            edited.colliderType = static_cast<Physics::ColliderType>(colliderType);
-            CommitObjectPhysics(scene, *selection, object.physics, edited);
+            CommitObjectPhysics(scene, *selection, object.physics,
+                WithColliderType(*owner, object, static_cast<Physics::ColliderType>(colliderType)));
         }
 
-        ImGui::TextWrapped("Full dimensions and local offset in meters; independent of visual scale.");
+        if(Physics::UsesCollisionGeometry(object.physics->colliderType))
+        {
+            DrawCollisionDataControls(*owner, *selection, object);
+        }
+        else
+        {
+            ImGui::TextWrapped("Full dimensions and local offset in meters; independent of visual scale.");
+        }
 
         if(object.physics->colliderType == Physics::ColliderType::Capsule)
         {
@@ -6031,6 +6116,9 @@ bool Editor::QueueHierarchyCreation(IDemoScene& scene, SceneObjectDocument objec
     }
 
     object.parentID = parentID;
+    // W5: in a composite World a new entity joins the editing context's level (namespaced id, level root as parent), as
+    // mesh and primitive creation do; without it the id belongs to no level of the World.
+    owner->m_runtime->ApplyNewEntityPolicy(object);
     edit.after = edit.before;
     auto selection = object.id;
     edit.after.objects.push_back(std::move(object));

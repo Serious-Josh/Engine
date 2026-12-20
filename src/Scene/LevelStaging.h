@@ -23,6 +23,7 @@
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -125,6 +126,8 @@ public:
     std::size_t Outstanding() const;
     // Drops every request not yet handed out (a running stage finishes and is discarded).
     void CancelAll();
+    // Drops one request; the ones after it no longer wait for it.
+    void Cancel(std::uint64_t sequence);
 
 private:
     void Work();
@@ -137,6 +140,8 @@ private:
     std::uint64_t m_nextSequence = 1;
     std::uint64_t m_nextHandOut = 1;
     std::uint64_t m_canceledBelow = 0;
+    // Canceled, and not passed by the hand-out yet.
+    std::set<std::uint64_t> m_canceled;
     bool m_stop = false;
     std::vector<std::thread> m_threads;
 };

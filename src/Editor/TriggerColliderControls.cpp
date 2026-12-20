@@ -454,6 +454,22 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
                     }
                 }
 
+                else if(addKey == "streaming_source" && !latest.streamingSource)
+                {
+                    committed = CommitObjectStreaming(scene, *current, std::optional<StreamingSourceComponent>{},
+                        std::optional<StreamingSourceComponent>{std::in_place});
+                }
+                else if(addKey == "streaming_crossing" && !latest.streamingCrossing)
+                {
+                    committed = CommitObjectStreaming(scene, *current, std::optional<StreamingCrossingComponent>{},
+                        std::optional<StreamingCrossingComponent>{std::in_place});
+                }
+                else if(addKey == "save_state" && !latest.saveState)
+                {
+                    committed = CommitObjectStreaming(scene, *current, std::optional<SaveStateComponent>{},
+                        std::optional<SaveStateComponent>{std::in_place});
+                }
+
                 if(committed)
                 {
                     DismissAddComponentPopup();

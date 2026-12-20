@@ -1,4 +1,5 @@
 #include "assets/CookedScene.h"
+#include "Scene/LevelWarnings.h"
 #include "Core/Log.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneSerializer.h"
@@ -482,6 +483,13 @@ bool FileSceneRuntime::SetObjectMistEmitter(const SceneObjectMetadata& selection
     return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
 }
 
+bool FileSceneRuntime::SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+    const SceneEcs::ComponentValue& replacement, std::string* errorMessage)
+{
+    const ComponentEditRequest edit{&selection, selection.objectID, expected, replacement};
+    return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
+}
+
 bool FileSceneRuntime::SetObjectThreadSet(const SceneObjectMetadata& selection,
     const std::optional<ThreadSetComponent>& expected,
     const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage)
@@ -533,16 +541,6 @@ bool FileSceneRuntime::SetSceneVoxelBake(const std::optional<VoxelBakeSettings>&
     std::string* errorMessage)
 {
     const EcsShadowScope ecsShadow(*this, "SetSceneVoxelBake");
-
-    if(m_candidateValidator)
-    {
-        if(errorMessage)
-        {
-            *errorMessage = "Voxel bake settings belong to each Local Level and are not edited in a World (W9); open the Local Level.";
-        }
-
-        return false;
-    }
 
     if(!m_readOnlyReason.empty())
     {
@@ -1193,6 +1191,7 @@ FileSceneRuntime::MetadataValidationPass::MetadataValidationPass(const FileScene
     m_validityEpoch = index.validityEpoch;
     m_valid = index.valid;
     m_error = index.error;
+    m_byIndex = std::move(runtime.m_metadataPassEntities);
     m_byIndex = index.byIndex;
     runtime.m_metadataPass = this;
 }
@@ -1224,6 +1223,7 @@ FileSceneRuntime::MetadataValidationPass::~MetadataValidationPass()
 #endif
 
     m_runtime.m_metadataPass = m_previous;
+    m_runtime.m_metadataPassEntities = std::move(m_byIndex);
 }
 
 bool FileSceneRuntime::MetadataValidationPass::Matches(const FileSceneRuntime& runtime) const
@@ -2420,11 +2420,238 @@ bool FileSceneRuntime::SetLevelDisplay(std::size_t levelIndex, bool revealed, bo
 
     row->revealed = revealed;
     row->eyeVisible = eyeVisible;
-    ApplyLevelRenderMask();
+    ApplyLevelRenderMask(levelIndex);
     return true;
 }
 
-bool FileSceneRuntime::IsLightLevelDrawn(const std::string& objectID) const
+void FileSceneRuntime::MarkLevelUnloaded(std::size_t levelIndex)
+{
+    if(m_levelTable.SetState(levelIndex, SceneLevels::LevelState::Unloading))
+    {
+        m_levelTable.Find(levelIndex)->revealed = false;
+        m_levelTable.SetState(levelIndex, SceneLevels::LevelState::Unloaded);
+    }
+}
+
+std::optional<ScenePlacement> FileSceneRuntime::GetLevelPlacement(std::size_t levelIndex) const
+{
+    const SceneLevels::LevelRow* row = m_levelTable.Find(levelIndex);
+
+    if(!row || !m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return std::nullopt;
+    }
+
+    const Ecs::Entity root = m_ecsShadow->FindEntity(row->id);
+    const auto* placement = root != Ecs::NullEntity ? m_ecsShadow->Registry().TryGet<SceneEcs::LevelRoot>(root) : nullptr;
+
+    if(!placement)
+    {
+        return std::nullopt;
+    }
+
+    return ScenePlacement{{placement->translation[0], placement->translation[1], placement->translation[2]}, placement->rotation};
+}
+
+namespace
+{
+    Vector3 TransformPoint(const Matrix4& model, float x, float y, float z)
+    {
+        return Vector3(model.m[0][0] * x + model.m[0][1] * y + model.m[0][2] * z + model.m[0][3],
+            model.m[1][0] * x + model.m[1][1] * y + model.m[1][2] * z + model.m[1][3],
+            model.m[2][0] * x + model.m[2][1] * y + model.m[2][2] * z + model.m[2][3]);
+    }
+
+    LevelBounds Union(const LevelBounds& left, const LevelBounds& right)
+    {
+        return {Vector3((std::min)(left.minimum.x, right.minimum.x), (std::min)(left.minimum.y, right.minimum.y),
+            (std::min)(left.minimum.z, right.minimum.z)), Vector3((std::max)(left.maximum.x, right.maximum.x),
+            (std::max)(left.maximum.y, right.maximum.y), (std::max)(left.maximum.z, right.maximum.z))};
+    }
+
+    // A slot's mesh in the space `toLevel` leads to; none without a mesh.
+    std::optional<LevelBounds> MeshBoundsIn(const Matrix4& toLevel, const Mesh* mesh, const Matrix4& presented)
+    {
+        if(!mesh || !mesh->GetBounds().valid)
+        {
+            return std::nullopt;
+        }
+
+        const Matrix4 model = toLevel * presented;
+        const MeshBounds local = mesh->GetRenderBounds();
+        std::optional<LevelBounds> bounds;
+
+        for(int corner = 0; corner < 8; ++corner)
+        {
+            const Vector3 point = TransformPoint(model, (corner & 1) ? local.max.x : local.min.x, (corner & 2) ? local.max.y : local.min.y,
+                (corner & 4) ? local.max.z : local.min.z);
+            bounds = bounds ? Union(*bounds, {point, point}) : LevelBounds{point, point};
+        }
+
+        return bounds;
+    }
+}
+
+std::optional<LevelBounds> FileSceneRuntime::ComputeLevelBounds(std::size_t levelIndex) const
+{
+    const SceneLevels::LevelRow* row = m_levelTable.Find(levelIndex);
+
+    if(!row || !m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return std::nullopt;
+    }
+
+    const auto& slots = m_scene.GetSlots();
+    const auto root = m_objectMapping.idToRuntimeIndex.find(row->id);
+
+    if(root == m_objectMapping.idToRuntimeIndex.end())
+    {
+        return std::nullopt;
+    }
+
+    const Matrix4 toLevel = slots[root->second].GetPresentationModel().Inverse();
+    std::optional<LevelBounds> bounds;
+    bool complete = true;
+
+    m_ecsShadow->MutableRegistry().Each<SceneEcs::LevelOwner>([&](Ecs::Entity entity, const SceneEcs::LevelOwner& owner)
+    {
+        if(owner.levelIndex != levelIndex)
+        {
+            return;
+        }
+
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+
+        if(slot == m_objectMapping.idToRuntimeIndex.end() || slot->second == root->second)
+        {
+            return;
+        }
+
+        const Matrix4 presented = slots[slot->second].GetPresentationModel();
+        std::optional<LevelBounds> box = MeshBoundsIn(toLevel, slots[slot->second].GetMesh(), presented);
+
+        if(!box)
+        {
+            const auto* renderer = m_ecsShadow->Registry().TryGet<SceneEcs::MeshRenderer>(entity);
+            complete = complete && (!renderer || renderer->meshReference.empty());
+            const Vector3 pivot = TransformPoint(toLevel * presented, 0.0f, 0.0f, 0.0f);
+            box = LevelBounds{pivot, pivot};
+        }
+
+        bounds = bounds ? Union(*bounds, *box) : *box;
+    });
+
+    return complete ? bounds : std::nullopt;
+}
+
+std::map<std::string, LevelBounds, std::less<>> FileSceneRuntime::ComputeEntityBounds(std::size_t levelIndex) const
+{
+    std::map<std::string, LevelBounds, std::less<>> result;
+    const SceneLevels::LevelRow* row = m_levelTable.Find(levelIndex);
+
+    if(!row || !m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return result;
+    }
+
+    const auto& slots = m_scene.GetSlots();
+    Matrix4 toLevel = Matrix4::Identity();
+
+    if(levelIndex != 0)
+    {
+        const auto root = m_objectMapping.idToRuntimeIndex.find(row->id);
+
+        if(root == m_objectMapping.idToRuntimeIndex.end())
+        {
+            return result;
+        }
+
+        toLevel = slots[root->second].GetPresentationModel().Inverse();
+    }
+
+    for(const auto& [id, entity] : m_ecsShadow->LevelEntities(levelIndex))
+    {
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+
+        if(slot == m_objectMapping.idToRuntimeIndex.end())
+        {
+            continue;
+        }
+
+        if(const auto box = MeshBoundsIn(toLevel, slots[slot->second].GetMesh(), slots[slot->second].GetPresentationModel()))
+        {
+            result.emplace(id, *box);
+        }
+    }
+
+    return result;
+}
+
+std::vector<LevelContents> FileSceneRuntime::CaptureLevelContents() const
+{
+    std::vector<LevelContents> result;
+
+    if(!m_ecsShadow || !IsEcsRegistryCurrent())
+    {
+        return result;
+    }
+
+    const auto at = [&result](std::size_t levelIndex) -> LevelContents&
+    {
+        result.resize((std::max)(result.size(), levelIndex + 1));
+        return result[levelIndex];
+    };
+    const auto& slots = m_scene.GetSlots();
+
+    m_ecsShadow->MutableRegistry().Each<SceneEcs::LevelOwner>([&](Ecs::Entity entity, const SceneEcs::LevelOwner& owner)
+    {
+        LevelContents& contents = at(owner.levelIndex);
+        const auto* renderer = m_ecsShadow->Registry().TryGet<SceneEcs::MeshRenderer>(entity);
+
+        if(!renderer || renderer->meshReference.empty())
+        {
+            return;
+        }
+
+        ++contents.meshObjects;
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+        const Mesh* mesh = slot != m_objectMapping.idToRuntimeIndex.end() ? slots[slot->second].GetMesh() : nullptr;
+        contents.triangles += mesh ? mesh->GetIndexCount() / 3 : 0;
+    });
+
+    std::vector<StreamingInstance<StreamingSourceComponent>> sources;
+    std::vector<StreamingInstance<const StreamingCrossingComponent*>> crossings;
+    CaptureStreamingSources(sources);
+    CaptureStreamingCrossings(crossings);
+    const auto place = [&](const std::string& id) -> std::pair<LevelContents*, std::string>
+    {
+        const Ecs::Entity entity = m_ecsShadow->FindEntityOrSpawned(id);
+        const auto* owner = entity != Ecs::NullEntity ? m_ecsShadow->Registry().TryGet<SceneEcs::LevelOwner>(entity) : nullptr;
+        const auto* name = entity != Ecs::NullEntity ? m_ecsShadow->Registry().TryGet<SceneEcs::Name>(entity) : nullptr;
+        return {owner ? &at(owner->levelIndex) : nullptr, name ? name->value : id};
+    };
+
+    for(const auto& source : sources)
+    {
+        if(const auto [contents, name] = place(source.objectID); contents)
+        {
+            contents->streamingSources.push_back(name);
+            contents->drivesCrossings = contents->drivesCrossings || (source.component.enabled && source.component.drivesCrossings);
+        }
+    }
+
+    for(const auto& crossing : crossings)
+    {
+        if(const auto [contents, name] = place(crossing.objectID); contents)
+        {
+            contents->crossings.push_back({name, crossing.component->load, crossing.component->unload});
+        }
+    }
+
+    return result;
+}
+
+bool FileSceneRuntime::IsLevelDrawn(const std::string& objectID) const
 {
     if(m_levelRevealRevision == 0)
     {
@@ -2441,7 +2668,58 @@ bool FileSceneRuntime::IsLightLevelDrawn(const std::string& objectID) const
     const Ecs::Entity entity = shadow->FindEntity(objectID);
     const auto* owner = entity != Ecs::NullEntity ? shadow->Registry().TryGet<SceneEcs::LevelOwner>(entity) : nullptr;
     const SceneLevels::LevelRow* row = owner ? m_levelTable.Find(owner->levelIndex) : nullptr;
-    return !row || row->Drawn();
+    return (!row || row->Drawn()) && !IsObjectRemoved(entity);
+}
+
+void FileSceneRuntime::RemoveObjects(std::span<const Ecs::Entity> entities)
+{
+    if(entities.empty())
+    {
+        return;
+    }
+
+    for(const Ecs::Entity entity : entities)
+    {
+        m_removedEntities.insert(EntityKey(entity));
+    }
+
+    std::vector<RenderObjectID> slots;
+
+    for(const Ecs::Entity entity : entities)
+    {
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+
+        if(slot != m_objectMapping.idToRuntimeIndex.end())
+        {
+            slots.push_back(slot->second);
+        }
+    }
+
+    m_scene.SetSlotsRendered(slots, false);
+    // Their Lights leave the extract.
+    ++m_levelRevealRevision;
+    RecordEntityAvailability();
+}
+
+void FileSceneRuntime::RestoreRemovedObjects()
+{
+    if(m_removedEntities.empty())
+    {
+        return;
+    }
+
+    m_removedEntities.clear();
+    ApplyLevelRenderMask();
+    ++m_levelRevealRevision;
+    RecordEntityAvailability();
+}
+
+void FileSceneRuntime::ForgetRemovedObjects(std::span<const Ecs::Entity> entities) noexcept
+{
+    for(const Ecs::Entity entity : entities)
+    {
+        m_removedEntities.erase(EntityKey(entity));
+    }
 }
 
 Ecs::Entity FileSceneRuntime::ResolveEntityRef(const Ecs::EntityRef& ref, std::size_t ownerLevel) const
@@ -2462,7 +2740,8 @@ Ecs::Entity FileSceneRuntime::ResolveEntityRef(const Ecs::EntityRef& ref, std::s
     // Only a resident level's entities resolve (every loaded level is resident until W7 streams them).
     const bool resident = row && row->state != SceneLevels::LevelState::Unloaded && row->state != SceneLevels::LevelState::Loading &&
         row->state != SceneLevels::LevelState::Committing && row->state != SceneLevels::LevelState::Unloading;
-    return resident ? shadow->FindLevelEntity(*level, ref.id) : Ecs::NullEntity;
+    const Ecs::Entity entity = resident ? shadow->FindLevelEntity(*level, ref.id) : Ecs::NullEntity;
+    return entity != Ecs::NullEntity && IsObjectRemoved(entity) ? Ecs::NullEntity : entity;
 }
 
 std::uint32_t FileSceneRuntime::WatchEntityRef(Ecs::EntityRef ref, std::size_t ownerLevel)
@@ -2498,6 +2777,34 @@ std::vector<Ecs::AvailabilityEvent> FileSceneRuntime::DrainEntityAvailability()
     return m_entityAvailability.Drain();
 }
 
+void FileSceneRuntime::ApplyLevelRenderMask(std::size_t levelIndex)
+{
+    if(!m_ecsShadow || !IsEcsRegistryCurrent() || m_levelTable.Size() <= 1)
+    {
+        ApplyLevelRenderMask();
+        return;
+    }
+
+    std::vector<RenderObjectID> slots;
+
+    for(const auto& [guid, entity] : m_ecsShadow->LevelEntities(levelIndex))
+    {
+        if(IsObjectRemoved(entity))
+        {
+            continue;
+        }
+
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+
+        if(slot != m_objectMapping.idToRuntimeIndex.end())
+        {
+            slots.push_back(slot->second);
+        }
+    }
+
+    m_scene.SetSlotsRendered(slots, m_levelTable.IsDrawn(levelIndex));
+}
+
 void FileSceneRuntime::ApplyLevelRenderMask()
 {
     bool anyHidden = false;
@@ -2530,7 +2837,7 @@ void FileSceneRuntime::ApplyLevelRenderMask()
 
         if(slot != m_objectMapping.idToRuntimeIndex.end())
         {
-            (m_levelTable.IsDrawn(owner.levelIndex) ? shown : hidden).push_back(slot->second);
+            (m_levelTable.IsDrawn(owner.levelIndex) && !IsObjectRemoved(entity) ? shown : hidden).push_back(slot->second);
         }
     });
     m_scene.SetSlotsRendered(shown, true);

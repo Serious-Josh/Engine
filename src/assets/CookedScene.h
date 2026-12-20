@@ -13,6 +13,10 @@ struct CompositeWorld;
 
 namespace CookedScene
 {
+    // What a packaged World opens with: every Local Level's objects, or the World's own (its levels stream in). A World without a
+    // Main Camera of its own also opens with the first Local Level that has one, so there is a view from the first frame.
+    enum class WorldContent { AllLevels, WorldOnly };
+
     inline constexpr std::uint32_t LegacyVersion = 1;
     inline constexpr std::uint32_t BoxPhysicsVersion = 2;
     inline constexpr std::uint32_t SpherePhysicsVersion = 3;
@@ -217,7 +221,8 @@ namespace CookedScene
             std::shared_ptr<const CompositeWorld> world = nullptr)
             : sceneAsset(std::move(id)), generation(gen), provider(std::move(source)), metadata(std::move(data)),
               composite(std::move(world)) {}
-        friend std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path&, const std::filesystem::path&, const AssetID&, const Policy&);
+        friend std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path&, const std::filesystem::path&, const AssetID&, const Policy&,
+            WorldContent);
     };
     // Authoring only. Explicit prepared mesh bytes, no path discovery/fallback.
     // Throws diagnostic runtime_error; allocation exceptions propagate.
@@ -225,5 +230,5 @@ namespace CookedScene
     std::vector<std::byte> CookFile(const std::filesystem::path&, std::span<const MeshInput>, const ProjectAssetRegistry&, const Policy& = {});
     Metadata Decode(std::span<const std::byte>, const Policy& = {});
     std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path& toc, const std::filesystem::path& pak,
-        const AssetID& sceneAsset, const Policy& = {});
+        const AssetID& sceneAsset, const Policy& = {}, WorldContent content = WorldContent::AllLevels);
 }

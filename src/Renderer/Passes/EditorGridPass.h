@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../SceneDepth.h"
 #include "Renderer/DepthBuffer.h"
 #include "Renderer/EditorGrid.h"
 #include "Renderer/Pipeline.h"
@@ -38,7 +39,7 @@ public:
         // grid. Conventional depth: cleared to 1, nearer is smaller.
         pipelineDescription.depthEnabled = true;
         pipelineDescription.depthFormat = DXGI_FORMAT_D32_FLOAT;
-        pipelineDescription.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        pipelineDescription.depthComparison = SceneDepth::NearerOrEqual;
         pipelineDescription.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         pipelineDescription.rootParameters.push_back(
             {RootParameterType::Constants, 0, EditorGrid::kConstantCount, D3D12_SHADER_VISIBILITY_PIXEL});

@@ -1,5 +1,6 @@
 #include "EditorColliderPass.h"
 
+#include "../SceneDepth.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/DepthBuffer.h"
 #include "Renderer/RenderTarget.h"
@@ -187,7 +188,7 @@ bool EditorColliderPass::Initialize(ID3D12Device* device, ShaderLibrary& shaderL
     // Read the viewport depth for occlusion without contributing collider geometry to scene depth.
     pipelineDescription.depthEnabled = true;
     pipelineDescription.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    pipelineDescription.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    pipelineDescription.depthComparison = SceneDepth::NearerOrEqual;
     pipelineDescription.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     pipelineDescription.rootParameters.push_back(
         {RootParameterType::Constants, 0, ColliderConstantCount, D3D12_SHADER_VISIBILITY_VERTEX});

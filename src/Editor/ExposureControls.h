@@ -84,6 +84,20 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
                 "past it. ENGINE_EXPOSURE_INCIDENT=0 at start turns it off.");
         }
 
+        bool indoorEase = ExposureIndoorEase().load(std::memory_order_relaxed);
+
+        if(ImGui::Checkbox("Ease off indoors", &indoorEase))
+        {
+            ExposureIndoorEase().store(indoorEase, std::memory_order_relaxed);
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("On by default, not saved, with Anchor to sunlight: rays from the camera measure how much sky it can see "
+                "(and whether the sun reaches it). Indoors, in a tunnel or under a deep overhang the anchor eases off, so a lamp-lit room "
+                "under a noon sun is exposed for the room. Glass counts as a wall. ENGINE_EXPOSURE_INDOOR=0 at start turns it off.");
+        }
+
         bool weatherAware = ExposureWeatherAware().load(std::memory_order_relaxed);
 
         if(ImGui::Checkbox("Darker under thick cloud", &weatherAware))

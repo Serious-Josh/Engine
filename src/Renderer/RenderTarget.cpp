@@ -3,6 +3,7 @@
 #include "Debug/MemoryRegistry.h"
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/TextureMemoryAllocator.h"
 
 #include <string>
@@ -118,6 +119,11 @@ bool RenderTarget::Initialize(
     }
 
     MemoryRegistry::TrackResource(m_resource);
+
+    if (!TextureMemoryAllocator::IsPlaced(m_resource))
+    {
+        MemoryBudget::CountCommitted(m_resource, MemoryBudget::Category::RenderTargets);
+    }
 
     m_state.Reset(D3D12_RESOURCE_STATE_RENDER_TARGET);
 

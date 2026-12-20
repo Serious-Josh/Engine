@@ -368,14 +368,13 @@ PathTracePrimaryRelief RestirPtLoadPrimaryRelief(uint2 pixel, int state, float3 
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    const float storedMaterial = surfaceTexture.Load(int3(pixel, 0)).a;
+    const uint materialIndex = MaterialRowDecode(surfaceTexture.Load(int3(pixel, 0)).a);
 
-    if(!(storedMaterial >= 0.0f) || !(storedMaterial < float(materialCount)))
+    if(materialIndex >= materialCount)
     {
         return relief;
     }
 
-    const uint materialIndex = uint(storedMaterial);
     const GPUMaterial material = materials[materialIndex];
 
     if(!SurfaceDetailUsesParallax(material))

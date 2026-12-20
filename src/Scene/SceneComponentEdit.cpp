@@ -13,7 +13,7 @@ namespace SceneEcs
         template<typename Optional>
         constexpr bool NothrowConstructible = std::is_nothrow_move_constructible_v<typename Optional::value_type>;
 
-        static_assert(std::variant_size_v<ComponentValue> == 14, "ComponentValue must list every optional document component");
+        static_assert(std::variant_size_v<ComponentValue> == 17, "ComponentValue must list every optional document component");
 
         template<std::size_t... Index>
         constexpr bool AllNothrowAssignable(std::index_sequence<Index...>)
@@ -48,6 +48,20 @@ namespace SceneEcs
                 for(const auto& [key, reference] : component.submeshMaterials)
                 {
                     bytes += key.capacity() + reference.capacity() + 64;
+                }
+
+                return bytes;
+            }
+            else if constexpr(std::is_same_v<Component, StreamingCrossingComponent>)
+            {
+                std::size_t bytes = (component.load.capacity() + component.unload.capacity()) * sizeof(std::string);
+
+                for(const std::vector<std::string>* levels : {&component.load, &component.unload})
+                {
+                    for(const std::string& level : *levels)
+                    {
+                        bytes += TextBytes(level);
+                    }
                 }
 
                 return bytes;

@@ -29,6 +29,130 @@ namespace GroupTransform
         return {std::atan2(-rotation.m[1][2], rotation.m[1][1]), y, 0.0f};
     }
 
+    // The space a gizmo edits an object in: position, rotation and scale in the World. A root's are its own transform, unchanged; a
+    // child's are converted through its parent and back. Under a parent of equal scale on all axes this is exactly where the object
+    // is drawn. Under any other the object may be drawn sheared, which no transform can express: the gizmo then leaves the parent's
+    // scale out (the handles sit on the object, and a drag still changes only what it drags).
+    class ParentFrame
+    {
+    public:
+
+        ParentFrame() = default;
+
+        explicit ParentFrame(const Matrix4& parentWorld) : m_world(parentWorld), m_inverse(parentWorld.Inverse()), m_isRoot(false)
+        {
+            Vector3 axes[3];
+            float lengths[3];
+
+            for(size_t axis = 0; axis < 3; ++axis)
+            {
+                axes[axis] = {parentWorld.m[0][axis], parentWorld.m[1][axis], parentWorld.m[2][axis]};
+                lengths[axis] = axes[axis].Length();
+            }
+
+            // Gram-Schmidt: the parent's own chain may be sheared.
+            const Vector3 x = axes[0] * (1.0f / (std::max)(lengths[0], 1.0e-12f));
+            Vector3 y = axes[1] - x * Vector3::Dot(x, axes[1]);
+            y = y * (1.0f / (std::max)(y.Length(), 1.0e-12f));
+            const Vector3 z{x.y * y.z - x.z * y.y, x.z * y.x - x.x * y.z, x.x * y.y - x.y * y.x};
+            const Vector3 basis[3] = {x, y, z};
+
+            for(size_t axis = 0; axis < 3; ++axis)
+            {
+                m_rotation.m[0][axis] = basis[axis].x;
+                m_rotation.m[1][axis] = basis[axis].y;
+                m_rotation.m[2][axis] = basis[axis].z;
+            }
+
+            const bool uniform = std::abs(lengths[0] - lengths[1]) <= 1.0e-4f * lengths[0] &&
+                std::abs(lengths[0] - lengths[2]) <= 1.0e-4f * lengths[0];
+            m_scale = uniform && lengths[0] > 0.0f ? lengths[0] : 1.0f;
+        }
+
+        bool IsRoot() const noexcept
+        {
+            return m_isRoot;
+        }
+
+        Transform ToWorld(const Transform& local) const
+        {
+            if(m_isRoot)
+            {
+                return local;
+            }
+
+            return {Point(m_world, local.position), Euler(m_rotation * Matrix4::Rotation(local.rotation)), local.scale * m_scale};
+        }
+
+        // The local transform of a World-space result. What the edit did not change (against ToWorld of the local transform it
+        // started from) keeps its local value exactly, so nothing is rewritten by rounding.
+        Transform ToLocal(const Transform& world, const Transform& localBefore) const
+        {
+            if(m_isRoot)
+            {
+                return world;
+            }
+
+            const Transform worldBefore = ToWorld(localBefore);
+            Transform local = localBefore;
+
+            if(!Same(world.position, worldBefore.position))
+            {
+                local.position = Point(m_inverse, world.position);
+            }
+
+            const Matrix4 rotation = Matrix4::Rotation(world.rotation);
+            const Matrix4 rotationBefore = Matrix4::Rotation(worldBefore.rotation);
+            bool rotated = false;
+
+            for(size_t row = 0; row < 3; ++row)
+            {
+                for(size_t column = 0; column < 3; ++column)
+                {
+                    rotated = rotated || std::abs(rotation.m[row][column] - rotationBefore.m[row][column]) > 1.0e-6f;
+                }
+            }
+
+            if(rotated)
+            {
+                local.rotation = Euler(m_rotation.Transpose() * rotation);
+            }
+
+            if(!Same(world.scale, worldBefore.scale))
+            {
+                // A ratio, so an axis the drag leaves alone stays exact.
+                local.scale = {Ratio(world.scale.x, worldBefore.scale.x, localBefore.scale.x),
+                    Ratio(world.scale.y, worldBefore.scale.y, localBefore.scale.y),
+                    Ratio(world.scale.z, worldBefore.scale.z, localBefore.scale.z)};
+            }
+
+            return local;
+        }
+
+    private:
+
+        static Vector3 Point(const Matrix4& matrix, const Vector3& point)
+        {
+            return Direction(matrix, point) + Vector3{matrix.m[0][3], matrix.m[1][3], matrix.m[2][3]};
+        }
+
+        static bool Same(const Vector3& a, const Vector3& b)
+        {
+            return a.x == b.x && a.y == b.y && a.z == b.z;
+        }
+
+        static float Ratio(float after, float before, float local)
+        {
+            return after == before || before == 0.0f ? local : (std::max)(0.01f, local * (after / before));
+        }
+
+        Matrix4 m_world = Matrix4::Identity();
+        Matrix4 m_inverse = Matrix4::Identity();
+        Matrix4 m_rotation = Matrix4::Identity();
+        float m_scale = 1.0f;
+        bool m_isRoot = true;
+    };
+
     // All results derive from drag-start TRS values. Reject shear before publishing any result.
     inline bool Calculate(Mode mode, const Transform& anchorBefore, const Transform& anchorAfter,
         std::span<const Transform> before, std::vector<Transform>& after, std::string& error)

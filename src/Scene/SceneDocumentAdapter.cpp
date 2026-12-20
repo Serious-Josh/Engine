@@ -180,7 +180,8 @@ bool SceneDocumentsEqual(
 bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& right)
 {
     if (left.schemaVersion != right.schemaVersion || left.kind != right.kind || left.owningWorld != right.owningWorld ||
-        left.members != right.members || left.environmentOverrides != right.environmentOverrides || left.id != right.id ||
+        left.members != right.members || left.levelStreaming != right.levelStreaming ||
+        left.environmentOverrides != right.environmentOverrides || left.id != right.id ||
         left.name != right.name || left.environmentReference!=right.environmentReference)
     {
         return false;

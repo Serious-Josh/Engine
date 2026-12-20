@@ -62,6 +62,22 @@ public:
         return list;
     }
 
+    // An empty list for a successor of `other` that takes over most of its entries and adds new ones. It shares the arena until that
+    // holds mostly strings of entries long gone (levels streamed in and out); then it starts a new one, and the old arena goes with
+    // the last list that reads it.
+    static SharedIdList SucceedingTo(const SharedIdList& other)
+    {
+        constexpr std::size_t KeptStrings = 16'384;
+        return other.StoredStrings() > 4 * other.size() + KeptStrings ? SharedIdList() : SharingWith(other);
+    }
+
+    // The strings this list's arena holds, for every list that shares it.
+    std::size_t StoredStrings() const
+    {
+        const std::lock_guard lock(m_arena->mutex);
+        return m_arena->strings.size();
+    }
+
     std::size_t size() const noexcept { return m_items.size(); }
     bool empty() const noexcept { return m_items.empty(); }
     const std::string& operator[](std::size_t index) const noexcept { return *m_items[index]; }

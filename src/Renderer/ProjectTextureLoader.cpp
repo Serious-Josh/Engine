@@ -1,4 +1,5 @@
 #include "Scene/SceneSwitchTiming.h"
+#include "Core/StreamingIO.h"
 #include "Debug/MemoryRegistry.h"
 #include "Renderer/ProjectTextureLoader.h"
 #include "Renderer/CopyUploadRing.h"
@@ -14,6 +15,8 @@
 #include "stb_image.h"
 #include <iostream>
 #include <algorithm>
+#include <array>
+#include <fstream>
 #include <cctype>
 #include <limits>
 #include <stdexcept>
@@ -27,7 +30,8 @@ namespace
     {
         if(image.width == 0 || image.height == 0 || image.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
            image.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || image.subresources.empty() ||
-           image.subresources.size() > Texture::CalculateMipLevels(image.width, image.height))
+           image.firstMip >= 32 ||
+           image.firstMip + image.subresources.size() > Texture::CalculateMipLevels(image.width, image.height))
         {
             return false;
         }
@@ -140,8 +144,8 @@ namespace
             return false;
         }
 
-        size_t width = image.width;
-        size_t height = image.height;
+        size_t width = (std::max)(1u, image.width >> image.firstMip);
+        size_t height = (std::max)(1u, image.height >> image.firstMip);
         size_t previousEnd = 0;
 
         for(const auto& mip : image.subresources)
@@ -348,8 +352,123 @@ namespace
         }
     }
 
+    unsigned int FirstMip(const TextureMipRange& range, unsigned int width, unsigned int height, unsigned int mips,
+        DXGI_FORMAT format)
+    {
+        const unsigned int first = range.fromResidencyFloor ? TextureResidencyFloor(width, height, mips, format) : range.firstMip;
+
+        if(first >= mips)
+        {
+            throw std::runtime_error("The texture has no level at the requested first mip.");
+        }
+
+        return first;
+    }
+
+    // Streaming phase 1 (p1-04): the levels of `range` of a 2D DDS whose levels are stored as the GPU takes them (block
+    // compressed, or R16), reading only the header and those levels. A DDS stores a texture's levels finest first without
+    // padding, so they are the file's tail. False (nothing read into image) for any other file, or one whose size is not
+    // exactly its header and levels: the caller then loads it whole. Sets the size, firstMip, subresources and pixels; the
+    // file's format goes to fileFormat.
+    bool ReadDDSRange(const std::filesystem::path& file, const TextureMipRange& range, PreparedProjectTexture& image,
+        DXGI_FORMAT& fileFormat, TextureReadReport* report)
+    {
+        // p1-06: an unreadable file throws, which its callers take as "load it whole" or as a damaged cache entry.
+        const StreamingIO::File input(file);
+        const std::uint64_t fileBytes = input.Size();
+        std::array<std::uint8_t, 148> header{};
+
+        if(fileBytes < header.size())
+        {
+            return false;
+        }
+
+        StreamingIO::Read(input, 0, std::as_writable_bytes(std::span(header)));
+
+        DirectX::TexMetadata metadata{};
+
+        if(FAILED(DirectX::GetMetadataFromDDSMemory(header.data(), header.size(), DirectX::DDS_FLAGS_NONE, metadata)) ||
+            metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.arraySize != 1 || metadata.depth != 1 ||
+            metadata.mipLevels == 0 || metadata.width == 0 || metadata.height == 0 ||
+            metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || metadata.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            metadata.mipLevels > Texture::CalculateMipLevels(static_cast<unsigned int>(metadata.width),
+                static_cast<unsigned int>(metadata.height)) ||
+            (!DirectX::IsCompressed(metadata.format) && metadata.format != DXGI_FORMAT_R16_UNORM))
+        {
+            return false;
+        }
+
+        // The four-character code after the pixel format's size and flags: "DX10" adds the extended header.
+        const bool extended = std::memcmp(header.data() + 84, "DX10", 4) == 0;
+        const std::uint64_t dataStart = extended ? 148 : 128;
+        const unsigned int levels = static_cast<unsigned int>(metadata.mipLevels);
+        const unsigned int width = static_cast<unsigned int>(metadata.width);
+        const unsigned int height = static_cast<unsigned int>(metadata.height);
+        const unsigned int first = FirstMip(range, width, height, levels, metadata.format);
+        std::vector<PreparedProjectTexture::Subresource> subresources;
+        std::uint64_t skipped = 0;
+        std::uint64_t kept = 0;
+
+        for(unsigned int mip = 0; mip < levels; ++mip)
+        {
+            size_t rowPitch = 0;
+            size_t slicePitch = 0;
+
+            if(FAILED(DirectX::ComputePitch(metadata.format, (std::max)(1u, width >> mip), (std::max)(1u, height >> mip),
+                rowPitch, slicePitch)))
+            {
+                return false;
+            }
+
+            if(mip < first)
+            {
+                skipped += slicePitch;
+                continue;
+            }
+
+            subresources.push_back({static_cast<size_t>(kept), rowPitch, slicePitch});
+            kept += slicePitch;
+        }
+
+        if(dataStart + skipped + kept != fileBytes)
+        {
+            return false;
+        }
+
+        std::vector<unsigned char> pixels(static_cast<size_t>(kept));
+        StreamingIO::Read(input, dataStart + skipped, std::as_writable_bytes(std::span(pixels)));
+
+        image.width = width;
+        image.height = height;
+        image.firstMip = first;
+        image.subresources = std::move(subresources);
+        image.pixels = std::move(pixels);
+        fileFormat = metadata.format;
+
+        if(report)
+        {
+            report->bytesRead += header.size() + kept;
+            report->wholeBytes += fileBytes;
+        }
+
+        return true;
+    }
+
+    void ReportWholeRead(const std::filesystem::path& file, TextureReadReport* report)
+    {
+        std::error_code error;
+        const std::uintmax_t bytes = report ? std::filesystem::file_size(file, error) : 0;
+
+        if(report && !error)
+        {
+            report->bytesRead += bytes;
+            report->wholeBytes += bytes;
+        }
+    }
+
     bool ReadCachedTexture(const std::filesystem::path& file, DXGI_FORMAT resourceFormat, DXGI_FORMAT srvFormat,
-        ProjectTextureInterpretation interpretation, PreparedProjectTexture& image)
+        ProjectTextureInterpretation interpretation, const TextureMipRange& range, PreparedProjectTexture& image,
+        TextureReadReport* report)
     {
         std::error_code missing;
 
@@ -360,6 +479,22 @@ namespace
 
         try
         {
+            PreparedProjectTexture ranged;
+            DXGI_FORMAT stored = DXGI_FORMAT_UNKNOWN;
+
+            if(!range.Whole() && ReadDDSRange(file, range, ranged, stored, report) && stored == resourceFormat)
+            {
+                ranged.interpretation = interpretation;
+                ranged.resourceFormat = resourceFormat;
+                ranged.srvFormat = srvFormat;
+
+                if(Validate(ranged))
+                {
+                    image = std::move(ranged);
+                    return true;
+                }
+            }
+
             DirectX::ScratchImage decoded;
 
             if(!DDSLoader::Load(file, decoded))
@@ -400,6 +535,7 @@ namespace
                 return false;
             }
 
+            ReportWholeRead(file, report);
             image = std::move(cached);
             return true;
         }
@@ -575,7 +711,8 @@ namespace
                     cacheFile = TextureImport::CacheFile(import->projectRoot, digest, settings, interpretation, import->effort);
 
                     if(ReadCachedTexture(cacheFile, TextureCompressionEncoder::ResourceFormat(settings.compression),
-                        TextureCompressionEncoder::ShaderFormat(settings.compression, settings.srgb), interpretation, image))
+                        TextureCompressionEncoder::ShaderFormat(settings.compression, settings.srgb), interpretation,
+                        import->range, image, import->report))
                     {
                         return;
                     }
@@ -585,6 +722,7 @@ namespace
 
         if(settings.compression == TextureCompression::R16)
         {
+            ReportWholeRead(path, import ? import->report : nullptr);
             PrepareGray16Texture(path, settings, interpretation, image);
 
             if(!cacheFile.empty())
@@ -595,6 +733,7 @@ namespace
             return;
         }
 
+        ReportWholeRead(path, import ? import->report : nullptr);
         ImageData decoded;
         ImageMipChain mips;
 
@@ -704,23 +843,33 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
             return static_cast<char>(std::tolower(character));
         });
         const bool srgb = TextureInterpretationIsSRGB(interpretation);
+        const TextureMipRange range = import ? import->range : TextureMipRange{};
+        TextureReadReport* const report = import ? import->report : nullptr;
 
         if(interpretation == ProjectTextureInterpretation::Opacity)
         {
+            ReportWholeRead(path, report);
             PrepareOpacity(path, extension, image);
         }
         else if(extension == ".dds")
         {
             DirectX::ScratchImage decoded;
+            DXGI_FORMAT fileFormat = DXGI_FORMAT_UNKNOWN;
+            const bool ranged = !range.Whole() && ReadDDSRange(path, range, image, fileFormat, report);
 
-            if(!DDSLoader::Load(path, decoded))
+            if(!ranged)
             {
-                throw std::runtime_error("Cannot decode DDS texture.");
+                ReportWholeRead(path, report);
+
+                if(!DDSLoader::Load(path, decoded))
+                {
+                    throw std::runtime_error("Cannot decode DDS texture.");
+                }
+
+                fileFormat = decoded.GetMetadata().format;
             }
 
-            const auto& metadata = decoded.GetMetadata();
-
-            switch(metadata.format)
+            switch(fileFormat)
             {
             case DXGI_FORMAT_BC1_UNORM:
             case DXGI_FORMAT_BC1_UNORM_SRGB:
@@ -745,33 +894,38 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
                     throw std::runtime_error("BC4/BC5 textures cannot use sRGB sampling.");
                 }
 
-                image.resourceFormat = image.srvFormat = metadata.format;
+                image.resourceFormat = image.srvFormat = fileFormat;
                 break;
             default:
                 throw std::runtime_error("Unsupported DDS format; supported formats are BC1, BC3, BC4, BC5, and BC7.");
             }
 
-            if(metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-               metadata.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-               metadata.mipLevels > Texture::CalculateMipLevels(static_cast<unsigned int>(metadata.width),
-                   static_cast<unsigned int>(metadata.height)))
+            if(!ranged)
             {
-                throw std::runtime_error("Invalid DDS dimensions or mip count.");
-            }
+                const auto& metadata = decoded.GetMetadata();
 
-            image.width = static_cast<unsigned int>(metadata.width);
-            image.height = static_cast<unsigned int>(metadata.height);
-
-            for(size_t mip = 0; mip < metadata.mipLevels; ++mip)
-            {
-                const auto* level = decoded.GetImage(mip, 0, 0);
-
-                if(!level)
+                if(metadata.width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+                   metadata.height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+                   metadata.mipLevels > Texture::CalculateMipLevels(static_cast<unsigned int>(metadata.width),
+                       static_cast<unsigned int>(metadata.height)))
                 {
-                    throw std::runtime_error("Invalid DDS mip data.");
+                    throw std::runtime_error("Invalid DDS dimensions or mip count.");
                 }
 
-                Append(image, level->pixels, level->rowPitch, level->slicePitch);
+                image.width = static_cast<unsigned int>(metadata.width);
+                image.height = static_cast<unsigned int>(metadata.height);
+
+                for(size_t mip = 0; mip < metadata.mipLevels; ++mip)
+                {
+                    const auto* level = decoded.GetImage(mip, 0, 0);
+
+                    if(!level)
+                    {
+                        throw std::runtime_error("Invalid DDS mip data.");
+                    }
+
+                    Append(image, level->pixels, level->rowPitch, level->slicePitch);
+                }
             }
         }
         else if(extension == ".hdr")
@@ -782,6 +936,7 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
                 throw std::runtime_error("HDR textures require linear interpretation; sRGB and normal-map HDR loading are unsupported.");
             }
 
+            ReportWholeRead(path, report);
             HDRImageData decoded;
 
             if(!ImageLoader::LoadHDR(path, decoded) || decoded.width == 0 || decoded.height == 0 ||
@@ -815,6 +970,11 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
             throw std::runtime_error("Invalid prepared texture dimensions, format, or subresource layout.");
         }
 
+        if(image.firstMip == 0 && range.firstMip != 0 && !range.fromResidencyFloor)
+        {
+            KeepTextureMipRange(image, range);
+        }
+
         prepared = std::move(image);
         return true;
     }
@@ -838,7 +998,7 @@ bool UploadPreparedProjectTexture(ID3D12Device* device, ResourceUploader& upload
         errorMessage->clear();
     }
 
-    if(!device || texture.GetResource() || !Validate(prepared))
+    if(!device || texture.GetResource() || prepared.firstMip != 0 || !Validate(prepared))
     {
         if(errorMessage)
         {
@@ -909,6 +1069,57 @@ bool LoadProjectTexture(ID3D12Device* device, ResourceUploader& uploader, Descri
 bool ValidatePreparedProjectTexture(const PreparedProjectTexture& prepared)
 {
     return Validate(prepared);
+}
+
+unsigned int TextureResidencyFloor(unsigned int width, unsigned int height, unsigned int mips, DXGI_FORMAT format)
+{
+    constexpr unsigned int FloorTexels = 256;
+    const bool blocks = DirectX::IsCompressed(format);
+    unsigned int floor = 0;
+
+    while(floor + 1 < mips)
+    {
+        const unsigned int nextWidth = (std::max)(1u, width >> (floor + 1));
+        const unsigned int nextHeight = (std::max)(1u, height >> (floor + 1));
+
+        if((std::max)(nextWidth, nextHeight) < FloorTexels || (blocks && (nextWidth % 4 != 0 || nextHeight % 4 != 0)))
+        {
+            break;
+        }
+
+        ++floor;
+    }
+
+    return floor;
+}
+
+void KeepTextureMipRange(PreparedProjectTexture& image, const TextureMipRange& range)
+{
+    const unsigned int levels = image.firstMip + static_cast<unsigned int>(image.subresources.size());
+    const unsigned int first = FirstMip(range, image.width, image.height, levels, image.resourceFormat);
+
+    if(first < image.firstMip)
+    {
+        throw std::runtime_error("The prepared texture does not hold the requested first mip.");
+    }
+
+    if(first == image.firstMip)
+    {
+        return;
+    }
+
+    const unsigned int dropped = first - image.firstMip;
+    const size_t start = image.subresources[dropped].offset;
+    // A new vector: the dropped levels' memory goes back.
+    image.pixels = std::vector<unsigned char>(image.pixels.begin() + static_cast<std::ptrdiff_t>(start), image.pixels.end());
+    image.subresources.erase(image.subresources.begin(), image.subresources.begin() + dropped);
+
+    for(auto& level : image.subresources)
+    {
+        level.offset -= start;
+    }
+
+    image.firstMip = first;
 }
 
 PreparedTextureUpload::PreparedTextureUpload(const PreparedProjectTexture& prepared)
@@ -1084,12 +1295,14 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
     try
     {
         // Phase E: a mip-streaming grow uploads the chain from m_firstMip (that level becomes the texture's top).
-        const auto allLevels = static_cast<unsigned int>(m_prepared->subresources.size());
+        const auto allLevels = m_prepared->firstMip + static_cast<unsigned int>(m_prepared->subresources.size());
 
-        if(m_firstMip >= allLevels)
+        if(m_firstMip >= allLevels || m_firstMip < m_prepared->firstMip)
         {
             throw std::runtime_error("Prepared texture has no level at the requested first mip.");
         }
+
+        const unsigned int firstPrepared = m_firstMip - m_prepared->firstMip;
 
         const auto count = allLevels - m_firstMip;
         const unsigned int topWidth = (std::max)(1u, m_prepared->width >> m_firstMip);
@@ -1132,7 +1345,7 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
 
         for(unsigned int index = 0; index < count; ++index)
         {
-            const auto& mip = m_prepared->subresources[m_firstMip + index];
+            const auto& mip = m_prepared->subresources[firstPrepared + index];
 
             if(rows[index] == 0 || rowBytes[index] == 0 || rowBytes[index] > mip.rowPitch ||
                static_cast<UINT64>(rows[index] - 1) * mip.rowPitch + rowBytes[index] > mip.slicePitch ||
@@ -1196,7 +1409,7 @@ PreparedTextureUpload::RecordResult PreparedTextureUpload::Record(ID3D12Device* 
 
         for(unsigned int index = 0; index < count; ++index)
         {
-            const auto& mip = m_prepared->subresources[m_firstMip + index];
+            const auto& mip = m_prepared->subresources[firstPrepared + index];
 
             for(UINT row = 0; row < rows[index]; ++row)
             {

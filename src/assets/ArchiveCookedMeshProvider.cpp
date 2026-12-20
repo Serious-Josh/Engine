@@ -104,6 +104,14 @@ std::vector<std::byte> ArchiveProvider::ReadEntry(const AssetID& id, EngineAsset
         throw std::runtime_error("Archive entry missing, unsupported or exceeds consumer admission.");
     return m_state->reader.Read(id);
 }
+void ArchiveProvider::ReadEntryRange(const AssetID& id, EngineAssetPak::Type type, std::uint32_t version, std::uint64_t offset,
+    std::span<std::byte> out) const
+{
+    const auto* entry = ArchiveEntry(id);
+    if(!entry || entry->type != type || entry->payloadVersion != version)
+        throw std::runtime_error("Archive entry missing or unsupported.");
+    m_state->reader.ReadRange(id, offset, out);
+}
 const MappingEvidence& ArchiveProvider::Mapping() const noexcept { return m_state->mapping; }
 size_t ArchiveProvider::EntryCount() const noexcept { return m_state->assets.size(); }
 std::span<const EngineAssetPak::Entry> ArchiveProvider::Entries() const noexcept { return m_state->reader.Entries(); }

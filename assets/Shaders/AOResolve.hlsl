@@ -1,3 +1,5 @@
+#include "SceneDepth.hlsli"
+
 struct AOResolveConstants
 {
     uint inputAOIndex;
@@ -19,7 +21,7 @@ static const float NORMAL_POWER = 32.0f;
 
 bool ValidDepth(float depth)
 {
-    return isfinite(depth) && depth >= 0.0f && depth < 1.0f;
+    return SceneDepthIsSurface(depth);
 }
 
 bool NormalizeWorldNormal(float3 surfaceNormal, out float3 normal)
@@ -124,7 +126,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
             float2 spatialWeights = float2(x == 0 ? 1.0f - fraction.x : fraction.x,
                                           y == 0 ? 1.0f - fraction.y : fraction.y);
             float relativeDepthDifference = abs(candidateDepth - centerDepth) /
-                max(max(abs(candidateDepth), abs(centerDepth)), 1.0e-6f);
+                max(SCENE_DEPTH_NEAR - min(candidateDepth, centerDepth), 1.0e-6f);
             float depthWeight = exp(-relativeDepthDifference * DEPTH_SENSITIVITY);
             float normalWeight = pow(saturate(dot(centerNormal, candidateNormal)), NORMAL_POWER);
             float weight = spatialWeights.x * spatialWeights.y * depthWeight * normalWeight;

@@ -6,6 +6,7 @@
 #include <cstdint>
 
 struct ID3D12Device;
+struct ID3D12Resource;
 struct IDXGIFactory4;
 
 // Memory expansion phase B: Engine's video-memory budget service (Documentation/Rendering/GPU_Memory_Notes.md).
@@ -78,6 +79,9 @@ namespace MemoryBudget
     {
         std::uint64_t usedBytes = 0;
         std::uint64_t budgetBytes = 0;
+        // Streaming phase 1 (p1-09): committed resources of this category, outside Engine's heaps (CountCommitted). Reported
+        // beside usedBytes, which streaming and residency decide by; not part of Untracked any more.
+        std::uint64_t committedBytes = 0;
     };
 
     struct Snapshot
@@ -119,6 +123,11 @@ namespace MemoryBudget
     Snapshot GetSnapshot();
     // The category's budget minus its use at the last sample (0 when over budget); UINT64_MAX without a budget.
     std::uint64_t GetCategoryHeadroomBytes(Category category);
+
+    // Any thread: a committed default-heap resource counts in its category until D3D12 destroys it (a destruction callback, so
+    // owners need no bookkeeping). Accounting only. Ignored for other heap types. Call once per resource, after creating it:
+    // the cloud and weather volumes, mist textures, and the textures and targets TextureMemoryAllocator declined.
+    void CountCommitted(ID3D12Resource* resource, Category category);
 
     // Any thread: the bytes the warm caches hold now (reported as the WarmCache category's use at the next sample).
     void SetWarmCacheBytes(std::uint64_t bytes);
@@ -169,6 +178,7 @@ namespace MemoryBudget
         std::size_t biased = 0;
         unsigned int maximumBias = 0;
         std::uint64_t feedbackSerial = 0;
+        std::size_t refining = 0; // On screen and waiting for (or loading) finer levels.
     };
     void SetTextureStreamingActivity(const TextureStreamingActivity& activity);
     TextureStreamingActivity GetTextureStreamingActivity();

@@ -173,7 +173,7 @@ bool FileSceneRuntime::CollectComponentSources(std::vector<ComponentSource<Compo
         const auto* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
         const auto* order = registry.TryGet<SceneEcs::DocumentOrder>(entity);
 
-        if(owner && order)
+        if(owner && order && !IsObjectRemoved(entity))
         {
             ordered.emplace_back(owner->levelIndex, order->key, entity);
         }
@@ -240,7 +240,64 @@ void FileSceneRuntime::CollectSources(const std::optional<Component> SceneObject
     }
 }
 
-void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emitters) const
+template<typename Component>
+void FileSceneRuntime::DropInactiveLevels(std::vector<ComponentSource<Component>>& sources) const
+{
+    if(!m_ecsShadow)
+    {
+        return;
+    }
+
+    std::erase_if(sources, [this](const ComponentSource<Component>& source)
+    {
+        const Ecs::Entity entity = m_ecsShadow->FindEntityOrSpawned(source.id);
+        const auto* owner = entity == Ecs::NullEntity ? nullptr : m_ecsShadow->Registry().TryGet<SceneEcs::LevelOwner>(entity);
+        const SceneLevels::LevelRow* row = owner ? m_levelTable.Find(owner->levelIndex) : nullptr;
+        return row && !row->active;
+    });
+}
+
+void FileSceneRuntime::CaptureStreamingSources(std::vector<StreamingInstance<StreamingSourceComponent>>& sources) const
+{
+    sources.clear();
+
+    if(std::this_thread::get_id() != m_ownerThread)
+    {
+        return;
+    }
+
+    std::vector<ComponentSource<StreamingSourceComponent>> found;
+    CollectSources(&SceneObjectDocument::streamingSource, found);
+
+    // One that is off is listed too: a script may switch it on.
+    for(const ComponentSource<StreamingSourceComponent>& source : found)
+    {
+        sources.push_back({source.id, *source.component, source.current});
+    }
+}
+
+void FileSceneRuntime::CaptureStreamingCrossings(std::vector<StreamingInstance<const StreamingCrossingComponent*>>& crossings) const
+{
+    crossings.clear();
+
+    if(std::this_thread::get_id() != m_ownerThread)
+    {
+        return;
+    }
+
+    std::vector<ComponentSource<StreamingCrossingComponent>> found;
+    CollectSources(&SceneObjectDocument::streamingCrossing, found);
+
+    for(const ComponentSource<StreamingCrossingComponent>& source : found)
+    {
+        if(source.component->enabled)
+        {
+            crossings.push_back({source.id, source.component, source.current});
+        }
+    }
+}
+
+void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emitters, bool activeLevelsOnly) const
 {
     emitters.clear();
 
@@ -251,6 +308,11 @@ void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emi
 
     std::vector<ComponentSource<MistEmitterComponent>> sources;
     CollectSources(&SceneObjectDocument::mistEmitter, sources);
+
+    if(activeLevelsOnly)
+    {
+        DropInactiveLevels(sources);
+    }
 
     for(const ComponentSource<MistEmitterComponent>& source : sources)
     {
@@ -307,7 +369,7 @@ void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emi
     }
 }
 
-void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMotorInstance>& motors) const
+void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMotorInstance>& motors, bool activeLevelsOnly) const
 {
     motors.clear();
 
@@ -318,6 +380,11 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
 
     std::vector<ComponentSource<AirMotorComponent>> motorSources;
     CollectSources(&SceneObjectDocument::airMotor, motorSources);
+
+    if(activeLevelsOnly)
+    {
+        DropInactiveLevels(motorSources);
+    }
 
     for(const ComponentSource<AirMotorComponent>& source : motorSources)
     {
@@ -371,6 +438,11 @@ void FileSceneRuntime::CaptureAirMotors(double frameSeconds, std::vector<AirMoto
     // (AirField reports it) and no Air Motor is ever displaced. The jet's tag is the emitter's, which names it in that report.
     std::vector<ComponentSource<MistEmitterComponent>> jetSources;
     CollectSources(&SceneObjectDocument::mistEmitter, jetSources);
+
+    if(activeLevelsOnly)
+    {
+        DropInactiveLevels(jetSources);
+    }
 
     for(const ComponentSource<MistEmitterComponent>& source : jetSources)
     {
@@ -440,6 +512,11 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     // ECS phase 8 (8i-2): the registry's components, every frame the overlay is drawn.
     ForEachAuthored(&SceneObjectDocument::airMotor, "air motor overlay", [&](const std::string& objectID, const AirMotorComponent& motor)
     {
+        if(!IsLevelDrawn(objectID))
+        {
+            return true;
+        }
+
         const auto found = mapping.find(objectID);
         const auto pose = found != mapping.end() && found->second < objects.Count() ?
             PoseOf(objects.GetPresentationTransform(found->second).currentModel) : std::nullopt;
@@ -579,6 +656,11 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     // ECS phase 8 (8i-2): the registry's components, every frame the overlay is drawn.
     ForEachAuthored(&SceneObjectDocument::mistEmitter, "mist emitter overlay", [&](const std::string& objectID, const MistEmitterComponent& emitter)
     {
+        if(!IsLevelDrawn(objectID))
+        {
+            return true;
+        }
+
         const auto found = mapping.find(objectID);
         const auto pose = found != mapping.end() && found->second < objects.Count() ?
             PoseOf(objects.GetPresentationTransform(found->second).currentModel) : std::nullopt;

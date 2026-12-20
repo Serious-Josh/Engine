@@ -58,6 +58,12 @@ bool Editor::QueueSceneObjectDuplication(IDemoScene& scene, const SceneObjectMet
         return false;
     }
 
+    if(owner->GetCompositeWorld() && target.objectID.find('/') == std::string::npos)
+    {
+        error = "A level cannot be duplicated: a World holds each level once.";
+        return false;
+    }
+
     try
     {
         // ECS phase 6 (6f), phase 7 (7g-3): any object or subtree in a standalone scene: the copies and the history delta are

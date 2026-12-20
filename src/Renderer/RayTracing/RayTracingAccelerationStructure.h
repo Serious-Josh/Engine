@@ -95,6 +95,8 @@ struct RayTracingInstanceDescription
     // F4 Cutout shadows (decision N4): every slot material is forward and at least one has shadow mode Cutout, so only shadow
     // rays (SHADOW_RAY_MASK) may meet the instance: the TLAS gives a visible one mask 0x04 (InstanceMaskFor).
     bool shadowRaysOnly = false;
+    // Every triangle is fully transparent to every ray (forward materials only, none Cutout): no ray sees the instance (mask 0).
+    bool unseenByRays = false;
 
     std::size_t bottomLevelIndex = 0;
 

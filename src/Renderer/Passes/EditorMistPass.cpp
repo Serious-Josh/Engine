@@ -5,6 +5,7 @@
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/RenderTarget.h"
 #include "Renderer/ResourceUploader.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/UploadBuffer.h"
@@ -198,7 +199,8 @@ struct EditorMistConstants
     std::uint32_t hazeLampLighting = 0;
     std::uint32_t hazeLampListIndex = UINT32_MAX;
     std::uint32_t hazeLampTilesX = 0;
-    std::uint32_t hazeLampPadding = 0;
+    // HazeVisibilityPass: the haze's sun and ambient light blocked by rooms (UINT32_MAX: open air).
+    std::uint32_t hazeVisibilityIndex = UINT32_MAX;
 };
 
 static_assert(sizeof(EditorMistConstants) == 880);
@@ -646,6 +648,7 @@ bool EditorMistPass::LoadScalarVolume(ResourceUploader& uploader, const NoiseSou
     }
 
     MemoryRegistry::TrackResource(noise, MemoryCategory::AirVolumetrics);
+    MemoryBudget::CountCommitted(noise.Get(), MemoryBudget::Category::Textures);
 
     const unsigned int descriptor = m_descriptorHeap->Allocate();
 
@@ -798,6 +801,7 @@ bool EditorMistPass::LoadCurl(ResourceUploader& uploader, const NoiseSource& sou
     }
 
     MemoryRegistry::TrackResource(curl, MemoryCategory::AirVolumetrics);
+    MemoryBudget::CountCommitted(curl.Get(), MemoryBudget::Category::Textures);
 
     const unsigned int descriptor = m_descriptorHeap->Allocate();
 
@@ -1529,6 +1533,7 @@ bool EditorMistPass::CreateFroxelTexture(const std::array<std::uint32_t, 3>& siz
     }
 
     MemoryRegistry::TrackResource(texture.resource, MemoryCategory::AirVolumetrics);
+    MemoryBudget::CountCommitted(texture.resource.Get(), MemoryBudget::Category::RenderTargets);
 
     texture.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     texture.srv = m_descriptorHeap->Allocate();
@@ -2246,6 +2251,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.irradianceIndex = lighting->environmentIrradiance;
         constants.localShadowDataIndex = lighting->localShadowData;
         constants.skyFrameInfoIndex = lighting->skyFrameInfo;
+        constants.hazeVisibilityIndex = lighting->hazeVisibility;
         // AIR.4F.2d.3d: 1, 2, 4 or 8 samples per piece (anything else falls back to 4).
         // V1c-3: a profiler's override of the rays per piece (0: the request's).
         const std::uint32_t samples = m_diagnosticSunSamples != 0 ? m_diagnosticSunSamples : request.sunVisibilitySamples;

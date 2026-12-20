@@ -46,7 +46,16 @@ namespace EngineAssetPak
         // SHA-256 of the decoded bytes, whatever the codec.
         Digest sha256;
         Codec codec = Codec::Stored;
+        // Which of the archive's parts holds it (0: the archive itself).
+        std::uint32_t part = 0;
     };
+
+    // A game too large for one archive goes on in further ones beside it: Game.toc is followed by Game.2.toc, Game.3.toc and so on
+    // (PartPath), each a complete archive. The first lists the others by identity in the entry PartsID. Reader::Open opens them all.
+    inline constexpr std::uint32_t MaximumParts = 256;
+    AssetID PartsID();
+    // `part` counts from 0, the archive itself.
+    std::filesystem::path PartPath(const std::filesystem::path& archive, std::uint32_t part);
 
     struct WriteOptions
     {
@@ -54,6 +63,8 @@ namespace EngineAssetPak
         bool compress = false;
         int level = 9;
         double minimumSaving = 0.10;
+        // Past the limits, go on in a further part instead of failing.
+        bool parts = false;
     };
 
     // An entry's on-disk form, made by Encode. Encoding is independent of the archive, so several threads may encode while
@@ -90,12 +101,16 @@ namespace EngineAssetPak
         const Entry& Append(const PreparedAsset& asset, const EncodedEntry& encoded);
         void Commit();
 
+        // Over all parts.
         std::size_t EntryCount() const noexcept;
         std::uint64_t PayloadBytes() const noexcept;
+        std::uint32_t PartCount() const noexcept;
 
     private:
         struct State;
         std::unique_ptr<State> m_state;
+        // The further parts, in order.
+        std::vector<std::unique_ptr<State>> m_parts;
     };
 
     // Writes a whole archive from in-memory payloads in AssetID order (tests and small tools). Inputs must remain stable
@@ -111,6 +126,7 @@ namespace EngineAssetPak
         const Entry* Lookup(const AssetID& id) const noexcept;
         const Digest& Identity() const noexcept;
         std::uint32_t FormatVersion() const noexcept;
+        std::uint32_t PartCount() const noexcept;
         // The whole decoded entry, checked against its SHA-256. Allocates Entry::uncompressedBytes: callers admit that
         // size against their own budget first. Safe to call from several threads.
         std::vector<std::byte> Read(const AssetID& id) const;

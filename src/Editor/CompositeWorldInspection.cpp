@@ -49,7 +49,7 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
 {
     const CompositeWorld* composite = owner.GetCompositeWorld();
 
-    if(!composite || !ImGui::CollapsingHeader("World", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!composite || !ImGui::CollapsingHeader("About this World"))
     {
         return;
     }
@@ -57,7 +57,6 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
     const ImVec4 note(1.0f, 0.75f, 0.3f, 1.0f);
     ImGui::Text("World: %s", composite->worldName.c_str());
     ImGui::TextDisabled("%s", composite->worldRelativePath.generic_string().c_str());
-    DrawCompositeDocuments(owner, *composite);
 
     // Frame-wide policies.
     ImGui::SeparatorText("Frame");
@@ -105,7 +104,7 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
     ImGui::SeparatorText("Selection");
     const std::string* selectedID = m_selectedObject != InvalidObjectSelection && owner.m_runtime ?
         SelectedRuntimeID(owner.m_runtime->GetObjectMapping(), m_selectedObject) : nullptr;
-    const CompositeWorld::Entity* entity = selectedID ? composite->Find(*selectedID) : nullptr;
+    const std::optional<CompositeWorld::Entity> entity = selectedID ? composite->Find(*selectedID) : std::nullopt;
 
     if(!entity)
     {
@@ -122,10 +121,13 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
 
     // Local Levels in membership order.
     ImGui::SeparatorText("Local Levels");
+    DrawLevelStreaming(*composite);
+    ImGui::SeparatorText("Placements");
     constexpr float degrees = 180.0f / std::numbers::pi_v<float>;
 
-    for(const auto& level : composite->levels)
+    for(std::size_t index = 0; index < composite->levels.size(); ++index)
     {
+        const CompositeWorld::Level& level = composite->levels[index];
         ImGui::PushID(level.id.c_str());
 
         if(ImGui::TreeNode("level", "%s (%zu entities, %zu lights)", level.name.c_str(), level.entityCount, level.lightCount))
@@ -142,10 +144,11 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
             }
             else
             {
-                ImGui::TextWrapped("Standalone, this Local Level's own %s differ from the World's (not applied in this preview).",
+                ImGui::TextWrapped("Standalone, this Local Level's own %s differ from the World's. Its Streaming settings choose which of them this World shows.",
                     level.differencesFromWorld.c_str());
             }
 
+            DrawLevelStreamingSettings(level, index);
             ImGui::TreePop();
         }
 

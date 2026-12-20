@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Scene/LevelStreamingSettings.h"
 #include "Scene/PlacementTranslation.h"
 #include "Scene/Transform.h"
 #include "Scene/SceneLightingSettings.h"
@@ -10,6 +11,7 @@
 #include "Scene/AirMotorComponent.h"
 #include "Scene/MistEmitterComponent.h"
 #include "Scene/ThreadSetComponent.h"
+#include "Scene/StreamingComponents.h"
 #include "Scene/AirEnvironmentSettings.h"
 #include "Scene/AirSimulationSettings.h"
 #include "Scene/EnvironmentalHazeSettings.h"
@@ -51,7 +53,7 @@ struct SceneCameraDocument
     float verticalFov = 1.04719755f;
     float aspectRatio = 16.0f / 9.0f;
     float nearPlane = 0.1f;
-    float farPlane = 1000.0f;
+    float farPlane = 20000.0f;
     // The Editor viewport camera's own exposure, independent of every scene Camera.
     CameraExposure exposure;
 };
@@ -112,6 +114,11 @@ struct SceneObjectDocument
     // Threads: a Thread Set (wires, cables, ropes, pipes); authored data only. Persisted from schema 35.
     std::optional<ThreadSetComponent> threadSet;
 
+    // World streaming: what Local Levels load around, and boxes that load one. Persisted from schema 38.
+    std::optional<StreamingSourceComponent> streamingSource;
+    std::optional<StreamingCrossingComponent> streamingCrossing;
+    std::optional<SaveStateComponent> saveState;
+
     // Empty means root; otherwise the exact ID of another object in this scene. Persisted from
     // schema 9 / cooked payload 9; historical versions load every object as a root.
     std::string parentID;
@@ -149,6 +156,7 @@ struct SceneMembership
 {
     std::string level;
     ScenePlacement placement;
+    LevelStreamingSettings streaming;
 
     bool operator==(const SceneMembership&) const = default;
 };
@@ -251,7 +259,11 @@ struct SceneDocument
     // Atmosphere and weather (S-20): the scene's "weather" block (WeatherSettingsJson). Earlier documents have none: their sky
     // renders exactly as before.
     static constexpr std::uint32_t kWeatherSchemaVersion = 37;
-    static constexpr std::uint32_t kSchemaVersion = kWeatherSchemaVersion;
+    // World streaming: a member's "streaming" block (distances, priority, always loaded or active, authored bounds), written only
+    // when not the default, a World's "levelStreaming" (by distance, start levels; likewise), and per-object "streamingSource",
+    // "streamingCrossing" and "saveState". Earlier documents read the defaults.
+    static constexpr std::uint32_t kLevelStreamingSchemaVersion = 38;
+    static constexpr std::uint32_t kSchemaVersion = kLevelStreamingSchemaVersion;
 
     std::uint32_t schemaVersion = kSchemaVersion;
 
@@ -261,6 +273,8 @@ struct SceneDocument
     std::string owningWorld;
     // Worlds only: the Local Levels, in authored order. Changed only by ProjectSceneMembership.
     std::vector<SceneMembership> members;
+    // Worlds only.
+    WorldStreamingSettings levelStreaming;
     // Local Levels only (W3): which environment groups use this document's own values.
     SceneEnvironmentOverrides environmentOverrides;
 

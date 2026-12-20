@@ -47,6 +47,11 @@ namespace
     {
         // F4 Cutout shadows: an instance of Cutout transparents is seen by shadow rays only (SceneRayMask.hlsli: every other
         // ray traces SCENE_RAY_MASK, which leaves out 0x04).
+        if (source.unseenByRays)
+        {
+            return 0u;
+        }
+
         if (source.shadowRaysOnly && source.mask != 0)
         {
             return 0x04u;
@@ -90,6 +95,7 @@ bool TopLevelAccelerationStructure::Initialize(
     m_geometryIdentity = 0;
     m_recordingSlot = UINT_MAX;
     m_refitBLASChanges = 0;
+    m_rebuildNeeded = false;
 
     if (!device || !commandList || description.instances.empty() || bottomLevelStructures.empty() ||
         m_resource || m_scratchResource || m_instanceBuffers[0] || m_instanceBuffers[1] ||
@@ -403,6 +409,8 @@ bool TopLevelAccelerationStructure::Update(
         if (instance.AccelerationStructure != before.AccelerationStructure)
         {
             ++m_refitBLASChanges;
+            // Another level of the same mesh fills the same space; another object in a reused slot may be anywhere.
+            m_rebuildNeeded = m_rebuildNeeded || !levelSwap;
         }
 
         if (instanceGeometryChanged)
@@ -458,12 +466,30 @@ bool TopLevelAccelerationStructure::Update(
     buildInputs.NumDescs = static_cast<UINT>(m_instanceDescriptions.size());
     buildInputs.InstanceDescs = m_instanceBuffers[frameIndex]->GetGPUVirtualAddress();
 
-    buildInputs.Flags = m_buildFlags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    // A refit keeps the tree of the last build, whose nodes would stretch from the old object in a reused slot to the new one:
+    // with a level streamed in, rays took several times as long. Building again in place needs no more memory (Initialize sized
+    // the scratch for it). ENGINE_TLAS_REBUILD=0 always refits.
+    static const bool rebuildAllowed = []
+    {
+        const char* setting = std::getenv("ENGINE_TLAS_REBUILD");
+        return !setting || setting[0] != '0';
+    }();
+    const bool rebuild = std::exchange(m_rebuildNeeded, false) && rebuildAllowed;
+    buildInputs.Flags = m_buildFlags;
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDescription{};
 
+    if (rebuild)
+    {
+        m_refitBLASChanges = 0;
+    }
+    else
+    {
+        buildInputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+        buildDescription.SourceAccelerationStructureData = m_resource->GetGPUVirtualAddress();
+    }
+
     buildDescription.Inputs = buildInputs;
-    buildDescription.SourceAccelerationStructureData = m_resource->GetGPUVirtualAddress();
     buildDescription.DestAccelerationStructureData = m_resource->GetGPUVirtualAddress();
     buildDescription.ScratchAccelerationStructureData = m_scratchResource->GetGPUVirtualAddress();
 
@@ -540,6 +566,7 @@ void TopLevelAccelerationStructure::TakeFrom(TopLevelAccelerationStructure& othe
     m_lastUpdateSourceGeometry = std::exchange(other.m_lastUpdateSourceGeometry, 0);
     m_placeholder = other.m_placeholder;
     m_refitBLASChanges = std::exchange(other.m_refitBLASChanges, 0);
+    m_rebuildNeeded = std::exchange(other.m_rebuildNeeded, false);
 }
 
 void TopLevelAccelerationStructure::Shutdown()

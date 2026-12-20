@@ -586,18 +586,9 @@ bool ResourceUploader::UploadBuffer(
 {
     const UploadCallTelemetry telemetry;
 
-    if (!m_device ||
-        !m_commandQueue ||
-        !m_commandAllocator ||
-        !m_commandList)
-    {
-        return false;
-    }
+    const bool canSubmit = m_commandQueue && m_commandAllocator && m_commandList && m_fence && m_fenceEvent;
 
-    if (!m_fence ||
-        !m_fenceEvent ||
-        !destination ||
-        !data)
+    if (!m_device || !destination || !data || (!canSubmit && !m_deferredBatch))
     {
         return false;
     }

@@ -192,11 +192,12 @@ bool RtxdiResources::BeginFrame(const RtxdiLightSet& lights, const RtxdiHistoryS
     {
         decision = RtxdiHistoryDecision::SceneResources;
     }
-    else if(committed.topLevelAddress != signature.topLevelAddress)
+    else if(!policy.preserveThroughGeometry && committed.topLevelAddress != signature.topLevelAddress)
     {
         decision = RtxdiHistoryDecision::TopLevel;
     }
-    else if(committed.topLevelGeometry != signature.topLevelGeometry || signature.topLevelGeometry == 0)
+    else if(signature.topLevelGeometry == 0 ||
+        (!policy.preserveThroughGeometry && committed.topLevelGeometry != signature.topLevelGeometry))
     {
         decision = RtxdiHistoryDecision::Geometry;
     }

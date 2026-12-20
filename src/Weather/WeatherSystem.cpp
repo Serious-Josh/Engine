@@ -438,6 +438,42 @@ namespace Weather
 
     namespace
     {
+        // A Local Level's own clouds, with the scene's simulation kept running behind them.
+        class OwnSkySource final : public StateSource
+        {
+        public:
+            OwnSkySource(std::shared_ptr<StateSource> own, std::shared_ptr<StateSource> hidden, double start) :
+                m_own(std::move(own)), m_hidden(std::move(hidden)), m_hiddenTime(start)
+            {
+            }
+
+            State Produce(double timeSeconds) override
+            {
+                if(timeSeconds >= m_hiddenTime + m_hidden->Interval())
+                {
+                    m_hidden->Produce(timeSeconds);
+                    m_hiddenTime = timeSeconds;
+                }
+
+                return m_own->Produce(timeSeconds);
+            }
+
+            double Interval() const override
+            {
+                return m_hidden->Interval();
+            }
+
+            double SettleTime() const override
+            {
+                return m_hidden->SettleTime();
+            }
+
+        private:
+            std::shared_ptr<StateSource> m_own;
+            std::shared_ptr<StateSource> m_hidden;
+            double m_hiddenTime;
+        };
+
         // A5 mode switch: the outgoing sky (its last state, frozen) fades out in slots S5-S8 while the incoming source's S1-S4 fade
         // in. The incoming stack's own S5-S8 layers wait until the crossfade ends.
         class ModeTransitionSource final : public StateSource
@@ -883,6 +919,28 @@ namespace Weather
         }
     };
 
+    namespace
+    {
+        std::vector<std::byte> CompressSave(const std::string& text)
+        {
+            const std::uint64_t size = text.size();
+            constexpr char Magic[8] = {'E', 'W', 'S', 'A', 'V', 'E', '0', '2'};
+            const std::size_t header = sizeof(Magic) + sizeof(size);
+            std::vector<std::byte> bytes(header + ZSTD_compressBound(text.size()));
+            std::memcpy(bytes.data(), Magic, sizeof(Magic));
+            std::memcpy(bytes.data() + sizeof(Magic), &size, sizeof(size));
+            const std::size_t compressed = ZSTD_compress(bytes.data() + header, bytes.size() - header, text.data(), text.size(), SaveCompressionLevel);
+
+            if(ZSTD_isError(compressed))
+            {
+                throw std::runtime_error(std::string("The weather save could not be compressed: ") + ZSTD_getErrorName(compressed));
+            }
+
+            bytes.resize(header + compressed);
+            return bytes;
+        }
+    }
+
     struct WeatherSystem::Job
     {
         struct Result
@@ -900,6 +958,13 @@ namespace Weather
 
         JobPool::Handle handle;
         std::shared_ptr<Result> result = std::make_shared<Result>();
+    };
+
+    struct WeatherSystem::Save
+    {
+        JobPool::Handle handle;
+        // Written by the job.
+        std::shared_ptr<std::vector<std::byte>> bytes = std::make_shared<std::vector<std::byte>>();
     };
 
     WeatherSystem::WeatherSystem() :
@@ -933,6 +998,11 @@ namespace Weather
         {
             m_job->handle.Cancel();
             m_job->handle.Wait();
+        }
+
+        if(m_save)
+        {
+            m_save->handle.Wait();
         }
     }
 
@@ -991,7 +1061,17 @@ namespace Weather
                 m_problem.clear();
             }
 
+            m_ownSky.reset();
+            m_hiddenSimulation.reset();
+            m_hiddenSettings.reset();
             return;
+        }
+
+        if(m_wantedOwnSky != m_ownSky && (!m_job || m_job->handle.Finished()) && !Saving())
+        {
+            m_ownSky = m_wantedOwnSky;
+            m_ownSkyChanged = true;
+            m_modeTransitionSeconds = m_ownSkySeconds * double(TimeScale());
         }
 
         m_sceneSettings = *settings;
@@ -999,10 +1079,14 @@ namespace Weather
         // A pinned block without a profile draws the sky's own layers, so they are part of its configuration.
         const bool skyMatters = composed.mode == WeatherMode::Pinned && composed.pinnedProfile.empty();
 
-        if(!m_settings || !(*m_settings == composed) || (skyMatters && skyLayers != m_skyLayers))
+        const std::vector<CloudLayerSettings>& layers = m_ownSky ? *m_ownSky : skyLayers;
+
+        if(!m_settings || !(*m_settings == composed) || (skyMatters && layers != m_skyLayers))
         {
-            Reconfigure(composed, skyLayers);
+            Reconfigure(composed, layers);
         }
+
+        m_ownSkyChanged = false;
 
         const double delta = std::clamp(frameDeltaSeconds, 0.0, 0.25) * double(TimeScale());
         m_weatherTime += delta;
@@ -1089,26 +1173,53 @@ namespace Weather
 
         // A script's mode switch crossfades from the sky drawn now.
         const double transitionSeconds = std::exchange(m_modeTransitionSeconds, 0.0);
-        const std::shared_ptr<const State> outgoing = transitionSeconds > 0.0 && m_newer && m_settings && m_settings->mode != settings.mode ?
-            (m_newer->shown ? m_newer->shown : m_newer->state) : nullptr;
+        const std::shared_ptr<const State> outgoing = transitionSeconds > 0.0 && m_newer && m_settings &&
+            (m_settings->mode != settings.mode || m_ownSkyChanged) ? (m_newer->shown ? m_newer->shown : m_newer->state) : nullptr;
+
+        // Behind a level's own sky the scene's simulation lives on.
+        if(m_ownSky && m_simulated)
+        {
+            m_hiddenSimulation = m_simulated;
+            m_hiddenSettings = m_settings;
+        }
+
+        const std::optional<float> timeScale = m_ownSkyChanged ? m_timeScaleOverride : std::nullopt;
 
         // The weather clock runs on across edits (a volume moved in the Editor does not restart the weather).
         Reset();
+        m_timeScaleOverride = timeScale;
         m_settings = settings;
         m_skyLayers = skyLayers;
         m_problem.clear();
         m_planner = std::make_shared<Planner>();
 
+        if(!m_ownSky && m_hiddenSimulation)
+        {
+            if(settings.mode == WeatherMode::Simulated && SimulationKey(settings) == SimulationKey(*m_hiddenSettings))
+            {
+                m_simulated = m_hiddenSimulation;
+                m_simulated->SetVolumes(settings.volumes);
+                m_simulated->SetSteering(settings);
+                m_loggedStart = m_simulated->StartDescription();
+            }
+
+            m_hiddenSimulation.reset();
+            m_hiddenSettings.reset();
+        }
+
         if(settings.mode == WeatherMode::Simulated)
         {
-            m_simulated = std::make_shared<SimulatedSource>(settings, m_planet, m_sceneSun,
-                m_simulatedOptions ? *m_simulatedOptions : SimulatedOptions{}, m_assetsDirectory);
-            m_simulated->SetLibrary(m_library);
-            m_simulated->SetStartCache(m_startCacheDirectory);
-
-            if(m_files)
+            if(!m_simulated)
             {
-                m_simulated->SetFiles(m_files);
+                m_simulated = std::make_shared<SimulatedSource>(settings, m_planet, m_sceneSun,
+                    m_simulatedOptions ? *m_simulatedOptions : SimulatedOptions{}, m_assetsDirectory);
+                m_simulated->SetLibrary(m_library);
+                m_simulated->SetStartCache(m_startCacheDirectory);
+
+                if(m_files)
+                {
+                    m_simulated->SetFiles(m_files);
+                }
             }
 
             m_simulated->RequestProfile(m_profilePlace);
@@ -1149,12 +1260,23 @@ namespace Weather
             return;
         }
 
+        if(m_hiddenSimulation)
+        {
+            m_source = std::make_shared<OwnSkySource>(m_source, m_hiddenSimulation, m_weatherTime);
+        }
+
         if(outgoing)
         {
             m_source = std::make_shared<ModeTransitionSource>(outgoing, m_source, m_weatherTime, transitionSeconds);
         }
 
         Submit(m_weatherTime);
+    }
+
+    void WeatherSystem::SetOwnSky(std::optional<std::vector<CloudLayerSettings>> layers, double seconds)
+    {
+        m_wantedOwnSky = std::move(layers);
+        m_ownSkySeconds = std::clamp(seconds, 0.0, double(WeatherSettings::MaximumTransitionSeconds));
     }
 
     std::shared_ptr<StateSource> WeatherSystem::CreatePinnedSource(const std::vector<CloudLayerSettings>& from,
@@ -1253,6 +1375,15 @@ namespace Weather
         {
             composed.mode = *m_controls.mode;
             composed.pinnedProfile = m_controls.pinnedProfile;
+        }
+
+        if(m_ownSky)
+        {
+            composed.mode = WeatherMode::Pinned;
+            composed.pinnedProfile.clear();
+            composed.volumes.clear();
+            composed.steering.clear();
+            return composed;
         }
 
         const auto named = [](const std::vector<std::string>& names, const std::string& name)
@@ -1467,6 +1598,67 @@ namespace Weather
             m_job->handle.Wait();
         }
 
+        if(m_save)
+        {
+            m_save->handle.Wait();
+        }
+
+        const std::shared_ptr<const Save> save = BeginSaveState();
+        save->handle.Wait();
+        std::string problem;
+
+        if(!TakeSave(*save, bytes, problem))
+        {
+            if(error != nullptr)
+            {
+                *error = problem;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    bool WeatherSystem::Saving() const
+    {
+        return m_save && !m_save->handle.Finished();
+    }
+
+    bool WeatherSystem::CanSaveState() const
+    {
+        return m_settings && (!m_job || m_job->handle.Finished()) && !Saving();
+    }
+
+    bool WeatherSystem::IsSaveFinished(const Save& save)
+    {
+        return save.handle.Finished();
+    }
+
+    void WeatherSystem::WaitForSave(const Save& save)
+    {
+        save.handle.Wait();
+    }
+
+    bool WeatherSystem::TakeSave(const Save& save, std::vector<std::byte>& bytes, std::string& error)
+    {
+        if(save.handle.GetState() != JobPool::State::Succeeded)
+        {
+            error = save.handle.Error();
+            return false;
+        }
+
+        bytes = std::move(*save.bytes);
+        return true;
+    }
+
+    std::shared_ptr<const WeatherSystem::Save> WeatherSystem::BeginSaveState()
+    {
+        if(!CanSaveState())
+        {
+            return nullptr;
+        }
+
         // Follow-up item 2: the save is "EWSAVE02", the payload's size and the payload compressed with zstd (the tiers' doubles are
         // written packed for it; WeatherDynamics WritePacked).
         std::ostringstream stream(std::ios::binary);
@@ -1482,35 +1674,27 @@ namespace Weather
         put(pending ? m_job->result->next->timeSeconds : m_newer ? m_newer->timeSeconds : m_weatherTime);
         put(std::uint8_t(m_timeScaleOverride ? 1 : 0));
         put(m_timeScaleOverride.value_or(1.0f));
-        put(std::uint8_t(m_simulated ? 1 : 0));
-
-        if(m_simulated)
+        // The scene's own simulation, also while a Local Level's sky is drawn instead.
+        const std::shared_ptr<SimulatedSource> simulation = m_simulated ? m_simulated : m_hiddenSimulation;
+        put(std::uint8_t(simulation ? 1 : 0));
+        auto save = std::make_shared<Save>();
+        constexpr std::uint64_t PeakBytes = 128ull * 1024ull * 1024ull;
+        save->handle = JobPool::Pool::Shared().Submit(JobPool::Priority::Background, PeakBytes,
+            [simulation, header = stream.str(), target = save->bytes](const JobPool::Context&)
         {
-            m_simulated->SnapToSavePrecision();
-            m_simulated->Save(stream);
-        }
+            std::ostringstream payload(std::ios::binary);
+            payload.write(header.data(), std::streamsize(header.size()));
 
-        const std::string text = stream.str();
-        const std::uint64_t size = text.size();
-        constexpr char Magic[8] = {'E', 'W', 'S', 'A', 'V', 'E', '0', '2'};
-        const std::size_t header = sizeof(Magic) + sizeof(size);
-        bytes.resize(header + ZSTD_compressBound(text.size()));
-        std::memcpy(bytes.data(), Magic, sizeof(Magic));
-        std::memcpy(bytes.data() + sizeof(Magic), &size, sizeof(size));
-        const std::size_t compressed = ZSTD_compress(bytes.data() + header, bytes.size() - header, text.data(), text.size(), SaveCompressionLevel);
-
-        if(ZSTD_isError(compressed))
-        {
-            if(error != nullptr)
+            if(simulation)
             {
-                *error = std::string("The weather save could not be compressed: ") + ZSTD_getErrorName(compressed);
+                simulation->SnapToSavePrecision();
+                simulation->Save(payload);
             }
 
-            return false;
-        }
-
-        bytes.resize(header + compressed);
-        return true;
+            *target = CompressSave(payload.str());
+        });
+        m_save = save;
+        return save;
     }
 
     bool WeatherSystem::LoadState(const std::vector<std::byte>& bytes, std::string* error)
@@ -1528,6 +1712,20 @@ namespace Weather
         if(!m_settings)
         {
             return fail("There is no weather to load into.");
+        }
+
+        // The save is of the scene's weather; a Local Level's own sky takes over again at the next update.
+        if(m_ownSky && m_hiddenSettings)
+        {
+            if(m_job)
+            {
+                m_job->handle.Wait();
+            }
+
+            m_settings = m_hiddenSettings;
+            m_ownSky.reset();
+            m_hiddenSimulation.reset();
+            m_hiddenSettings.reset();
         }
 
         // "EWSAVE02", the payload's size, the payload compressed (SaveState).
@@ -1554,7 +1752,7 @@ namespace Weather
             return fail("The weather save is damaged.");
         }
 
-        std::istringstream stream(std::move(payload), std::ios::binary);
+        std::size_t place = 0;
         double weatherTime = 0.0;
         double newestTime = 0.0;
         std::uint8_t hasScale = 0;
@@ -1562,7 +1760,14 @@ namespace Weather
         std::uint8_t simulated = 0;
         const auto get = [&](auto& value)
         {
-            return bool(stream.read(reinterpret_cast<char*>(&value), sizeof(value)));
+            if(payload.size() - place < sizeof(value))
+            {
+                return false;
+            }
+
+            std::memcpy(&value, payload.data() + place, sizeof(value));
+            place += sizeof(value);
+            return true;
         };
 
         if(!get(weatherTime) || !get(newestTime) || !get(hasScale) || !get(scale) || !get(simulated) ||
@@ -1591,8 +1796,8 @@ namespace Weather
             }
 
             m_simulated->RequestProfile(m_profilePlace);
-            const std::string rest(std::istreambuf_iterator<char>(stream), {});
-            m_simulated->SetSavedState(rest);
+            payload.erase(0, place);
+            m_simulated->SetSavedState(std::move(payload));
             m_source = m_simulated;
             Submit(newestTime);
         }
@@ -1672,6 +1877,13 @@ namespace Weather
 
     void WeatherSystem::Submit(double timeSeconds)
     {
+        // The worker owns the simulation while it writes it.
+        if(m_save)
+        {
+            m_save->handle.Wait();
+            m_save.reset();
+        }
+
         auto job = std::make_unique<Job>();
         std::shared_ptr<Job::Result> result = job->result;
         std::shared_ptr<StateSource> source = m_source;
@@ -1841,7 +2053,7 @@ namespace Weather
         }
 
         // Keep one state ahead until the source has settled (both states of the pair past its settle time).
-        if(!m_job && m_source && m_newer)
+        if(!m_job && m_source && m_newer && !Saving())
         {
             const double settle = m_source->SettleTime();
             const bool settled = m_older->timeSeconds >= settle && m_newer->timeSeconds >= settle;

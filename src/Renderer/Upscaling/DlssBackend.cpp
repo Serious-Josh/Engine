@@ -1215,7 +1215,8 @@ bool DlssBackend::EnsureFeature(ID3D12GraphicsCommandList* lifecycleList, unsign
     create.Feature.InTargetWidth = outputWidth;
     create.Feature.InTargetHeight = outputHeight;
     create.Feature.InPerfQualityValue = qualities[selected];
-    create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+    create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+        NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     NVSDK_NGX_Handle* handle = nullptr;
     const NVSDK_NGX_Result created = [&]
     {
@@ -1612,7 +1613,8 @@ bool DlssBackend::EnsureRayReconstructionFeature(ID3D12GraphicsCommandList* life
     create.InTargetWidth = outputWidth;
     create.InTargetHeight = outputHeight;
     create.InPerfQualityValue = perfQuality;
-    create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+    create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+        NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
     create.InEnableOutputSubrects = false;
     // The RR model, hinted for every quality mode (NVSDK_NGX_RayReconstruction_Hint_Render_Preset). Default F (Josh,
     // 2026-12-07): on Foliage_DenseForest's sunlit sub-pixel foliage it cut temporal leaf noise 43% against E (boiling leaf
@@ -1848,7 +1850,7 @@ bool DlssBackend::EvaluateFrameGeneration(ID3D12GraphicsCommandList* commandList
     options.cameraFar = evaluation.cameraFar;
     options.cameraFOV = evaluation.cameraFieldOfView;
     options.cameraAspectRatio = evaluation.cameraAspectRatio;
-    options.depthInverted = false;
+    options.depthInverted = true;
     options.cameraMotionIncluded = true;
     // F-08: the colour buffers hold HDR values while HDR display output runs.
     options.colorBuffersHDR = evaluation.colorBuffersHdr;

@@ -140,6 +140,8 @@ class TopLevelAccelerationStructure
     uint64_t m_lastUpdateSourceGeometry = 0;
     const BottomLevelAccelerationStructure* m_placeholder = nullptr;
     std::size_t m_refitBLASChanges = 0;
+    // An instance's geometry was replaced since the last full build: the next Update builds again in place.
+    bool m_rebuildNeeded = false;
 
     // The BLAS an instance references: its registry entry, its opacity-micromap BLAS (M5), or the placeholder.
     const BottomLevelAccelerationStructure* ResolveBottomLevel(const RayTracingInstanceDescription& instance,

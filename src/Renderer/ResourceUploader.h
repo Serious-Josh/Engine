@@ -46,6 +46,8 @@ class ResourceUploader
     ResourceUploader& operator=(const ResourceUploader&) = delete;
 
     bool Initialize(ID3D12Device* device);
+    // An uploader that only fills deferred batches (SetDeferredBufferBatch): no queue, so a job worker can own one.
+    void InitializeDeferredOnly(ID3D12Device* device) noexcept { m_device = device; }
     void Shutdown();
 
     // Unconfirmed post-submission completion aborts before staging or destination teardown.

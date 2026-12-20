@@ -194,7 +194,9 @@ EditorPreferences EditorPreferences::Parse(std::string_view text, LoadResult& re
 
     if(windows != document.end() && windows->is_object())
     {
-        ReadBool(*windows, "sky", preferences.m_windows.skyWindowVisible, result.message, "windows");
+        // "sky", its earlier name, is no longer read: it was stored open for people who had not asked for it.
+        ReadBool(*windows, "skyOpen", preferences.m_windows.skyWindowVisible, result.message, "windows");
+        ReadBool(*windows, "worldOpen", preferences.m_windows.worldWindowVisible, result.message, "windows");
     }
 
     const auto scripts = document.find("scripts");
@@ -281,7 +283,9 @@ std::string EditorPreferences::Serialize() const
         windows = nlohmann::json::object();
     }
 
-    windows["sky"] = m_windows.skyWindowVisible;
+    windows.erase("sky");
+    windows["skyOpen"] = m_windows.skyWindowVisible;
+    windows["worldOpen"] = m_windows.worldWindowVisible;
 
     auto& scripts = document["scripts"];
 

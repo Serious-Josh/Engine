@@ -298,4 +298,10 @@ struct Matrix4
 
         return result;
     }
+
+    // Scene cameras: depth 1 at the near plane and 0 at the far plane (src/Renderer/SceneDepth.h).
+    static Matrix4 ReversedPerspective(float verticalFov, float aspectRatio, float nearPlane, float farPlane)
+    {
+        return Perspective(verticalFov, aspectRatio, farPlane, nearPlane);
+    }
 };

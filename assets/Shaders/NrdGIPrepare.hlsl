@@ -1,4 +1,6 @@
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
+#include "MaterialRowChannel.hlsli"
 
 #define NRD_NORMAL_ENCODING 2
 #define NRD_ROUGHNESS_ENCODING 1
@@ -72,7 +74,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     Texture2D<float> depthTexture = ResourceDescriptorHeap[constants.depthIndex];
     float depth = depthTexture.Load(int3(gbufferPixel, 0));
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return;
     }
@@ -107,14 +109,14 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[constants.materialBufferIndex];
     uint materialCount, materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    float materialID = round(surface.w);
+    const uint materialID = MaterialRowDecode(surface.w);
 
-    if(materialID < 0.0f || materialID >= materialCount)
+    if(materialID >= materialCount)
     {
         return;
     }
 
-    GPUMaterial material = materials[(uint)materialID];
+    GPUMaterial material = materials[materialID];
     float3 normal = normalize(surface.xyz);
     // Preserve the tracer's true mirror branch (RayTracedReflection.hlsl: effective G-buffer roughness <= 0.001); do not
     // square perceptual roughness.

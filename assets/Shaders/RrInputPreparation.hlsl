@@ -32,11 +32,13 @@
 // material sampler). NRD's guides keep F_A only. Each factor applies once. The specular motion of a replaced pixel is its
 // G-buffer motion, already the virtual image's.
 
+#include "SceneDepth.hlsli"
 #include "RrGuides.hlsli"
 #include "MaterialLayerMaps.hlsli"
 #include "MaterialVertexColor.hlsli"
 #include "OpenPBRLobes.hlsli"
 #include "ShadingNormal.hlsli"
+#include "MaterialRowChannel.hlsli"
 
 struct RrInputPreparationConstants
 {
@@ -193,7 +195,7 @@ bool RrSurfaceBehindGlass(float3 position, float3 view, out float3 diffuseAlbedo
 #else
 // The path tracer's material sampler (trilinear wrap); RrPsrChain.hlsli declares the PSR variant's.
 SamplerState materialSampler : register(s1);
-static const float PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS = 2048.0f;
+static const uint PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS = 4096u;
 #endif
 
 static const float RR_HALF_MAXIMUM = 65504.0f;
@@ -276,7 +278,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
     float2 specularMotion = surfaceMotion;
     float4 throughputDiagnostic = float4(1.0f, 1.0f, 1.0f, 0.0f);
     float4 secondMirrorDiagnostic = float4(1.0f, 1.0f, 1.0f, -1.0f);
-    const bool surfacePixel = isfinite(depth) && depth >= 0.0f && depth < 1.0f;
+    const bool surfacePixel = SceneDepthIsSurface(depth);
     float3 color = (surfacePixel ? diffuseExtraction.Load(int3(pixel, 0)).rgb + specular.rgb :
         presentation.Load(int3(pixel, 0)).rgb) * constants.colorScale;
 
@@ -303,19 +305,19 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
         uint materialCount;
         uint materialStride;
         materials.GetDimensions(materialCount, materialStride);
-        float materialIndex = round(surface.w);
-        // A replaced pixel's word is -(i + 1): the virtual surface's material i.
-        const bool replaced = materialIndex < 0.0f;
-        materialIndex = replaced ? -materialIndex - 1.0f : materialIndex;
+        // A replaced pixel's word is the negated row i + 1: the virtual surface's material i.
+        const bool replaced = surface.w < 0.0f;
+        const uint storedRow = MaterialRowDecode(abs(surface.w));
+        const uint materialIndex = replaced && storedRow != MATERIAL_ROW_NONE ? storedRow - 1u : storedRow;
 
         const bool decodable = all(isfinite(worldPosition)) && abs(worldPosition.w) > 1.0e-8f && all(isfinite(surface)) &&
-            all(isfinite(materialData)) && dot(surface.xyz, surface.xyz) > 1.0e-8f && materialIndex >= 0.0f &&
-            materialIndex < float(materialCount) && materialIndex < PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS;
+            all(isfinite(materialData)) && dot(surface.xyz, surface.xyz) > 1.0e-8f &&
+            materialIndex < materialCount && materialIndex < PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS;
 
         if(decodable)
         {
             worldPosition /= worldPosition.w;
-            GPUMaterial material = materials[uint(materialIndex)];
+            GPUMaterial material = materials[materialIndex];
 
             // The surface's layer maps, as the path tracer shaded it.
             [branch]
@@ -326,7 +328,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
 
                 if(MaterialLoadLayerMapUV(constants.layerMapUVIndex, pixel, mapUV, mapFootprint))
                 {
-                    MaterialResolveLayerMaps(material, materials, uint(materialIndex), max(materialData.rgb, 0.0f),
+                    MaterialResolveLayerMaps(material, materials, materialIndex, max(materialData.rgb, 0.0f),
                         materialSampler, mapUV, mapFootprint);
                 }
             }
@@ -335,7 +337,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
             [branch]
             if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
             {
-                MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, uint(materialIndex),
+                MaterialPrimaryVertexColorLobes(constants.vertexColorPrimaryIndex, pixel, materials, materialIndex,
                     material);
             }
 

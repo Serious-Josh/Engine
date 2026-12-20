@@ -1,5 +1,7 @@
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
 #include "PrimarySurfaceLift.hlsli"
+#include "MaterialRowChannel.hlsli"
 
 // Raw metadata for the actual MIS-selected stochastic ray, not a reconstructed
 // or in-lobe specular tracking distance. Geometry hits store RayTCurrent() > 0.
@@ -1387,7 +1389,7 @@ void RayGeneration()
             )
         );
 
-    if(depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         reflectionTexture[pixelIndex] =
             float4(
@@ -1491,7 +1493,7 @@ void RayGeneration()
         );
 
     uint materialIndex =
-        (uint)round(
+        MaterialRowDecode(
             surfaceData.a
         );
 

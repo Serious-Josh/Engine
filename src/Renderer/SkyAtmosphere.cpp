@@ -2,6 +2,7 @@
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/SkyHdriPreparation.h"
 #include "Renderer/UploadBuffer.h"
@@ -650,9 +651,12 @@ namespace
         std::uint32_t slices;
         std::uint32_t tiles;
         float maxDistance;
+
+        std::uint32_t hazeVisibilityIndex;
+        std::uint32_t padding[3];
     };
 
-    static_assert(sizeof(AerialCompositeConstants) == 96, "AerialCompositeConstants must match the HLSL cbuffer layout.");
+    static_assert(sizeof(AerialCompositeConstants) == 112, "AerialCompositeConstants must match the HLSL cbuffer layout.");
 
     constexpr D3D12_RESOURCE_STATES ShaderRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1353,7 +1357,7 @@ bool SkyAtmosphere::Initialize(ID3D12Device* device, ShaderLibrary& shaderLibrar
             DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ShaderRead) &&
         m_multipleScatteringLut.CreateSRV(device, resourceHeap) && m_multipleScatteringLut.CreateUAV(device, resourceHeap) &&
         m_rowWeights.InitializeUnorderedStorage(device, 2 * sizeof(std::uint32_t), m_layout.height, resourceHeap) &&
-        m_aerialVolume.Initialize(device, AerialTiles * AerialSlices, AerialTiles, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        m_aerialVolume.Initialize(device, AerialTiles * AerialSlices, 2 * AerialTiles, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ShaderRead) &&
         m_aerialVolume.CreateSRV(device, resourceHeap) && m_aerialVolume.CreateUAV(device, resourceHeap);
 
@@ -1881,10 +1885,34 @@ bool SkyAtmosphere::CreateAerialComposite(ID3D12Device* device, ShaderLibrary& s
     return m_aerialCompositePipeline.Initialize(device, description);
 }
 
+bool SkyAtmosphere::GetAirLight(double cameraAltitudeMeters, Vector3& directionToLight, float& extinction) const
+{
+    if(!m_published || !m_publishedInputs || m_publishedInputs->hdri)
+    {
+        return false;
+    }
+
+    const BakeInputs& inputs = *m_publishedInputs;
+    const PhysicalSkySettings& sky = inputs.settings;
+    const bool moon = inputs.moonIrradiance.x > 0.0f || inputs.moonIrradiance.y > 0.0f || inputs.moonIrradiance.z > 0.0f;
+    directionToLight = DirectionToSun(inputs.sunDirection);
+
+    if(directionToLight.y < -0.05f && moon)
+    {
+        directionToLight = DirectionToSun(inputs.moonDirection);
+    }
+
+    const double altitudeKm = (std::max)(cameraAltitudeMeters, 0.0) / 1000.0;
+    const auto mean = [](const std::array<float, 3>& value) { return (double(value[0]) + double(value[1]) + double(value[2])) / 3.0; };
+    extinction = float((mean(sky.rayleighScattering) + mean(sky.rayleighAbsorption)) * std::exp(-altitudeKm / double(sky.rayleighScaleHeightKm)) +
+        (mean(sky.mieScattering) + mean(EffectiveMieAbsorption(sky))) * std::exp(-altitudeKm / double(sky.mieScaleHeightKm)));
+    return true;
+}
+
 bool SkyAtmosphere::RecordAerialPerspective(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap,
     UploadBuffer& uploadBuffer, RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection,
     const Vector3& cameraPosition, double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts,
-    const Matrix4* compositeViewProjection)
+    const Matrix4* compositeViewProjection, std::uint32_t hazeVisibilityIndex)
 {
     if(!m_initialized || !m_published || !m_publishedInputs || m_publishedInputs->hdri || !commandList)
     {
@@ -1916,6 +1944,7 @@ bool SkyAtmosphere::RecordAerialPerspective(ID3D12GraphicsCommandList* commandLi
     composite.slices = AerialSlices;
     composite.tiles = AerialTiles;
     composite.maxDistance = AerialMaxDistanceKm;
+    composite.hazeVisibilityIndex = hazeVisibilityIndex;
     const D3D12_GPU_VIRTUAL_ADDRESS compositeConstants =
         uploadBuffer.Allocate(&composite, sizeof(composite), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -2984,6 +3013,7 @@ bool SkyAtmosphere::CreateCloudResources(ID3D12Device* device, ShaderLibrary& sh
         }
 
         MemoryRegistry::TrackResource(volume.resource, MemoryCategory::MeshesTextures);
+        MemoryBudget::CountCommitted(volume.resource.Get(), MemoryBudget::Category::Textures);
         volume.size = size;
         volume.volume3D = volume3D;
         volume.format = format;
@@ -3108,6 +3138,7 @@ bool SkyAtmosphere::CreateCloudResources(ID3D12Device* device, ShaderLibrary& sh
         if(created)
         {
             MemoryRegistry::TrackResource(m_lightVolume.resource, MemoryCategory::MeshesTextures);
+            MemoryBudget::CountCommitted(m_lightVolume.resource.Get(), MemoryBudget::Category::RenderTargets);
             m_lightVolume.state = D3D12_RESOURCE_STATE_COMMON;
             m_lightVolume.srv = resourceHeap.Allocate();
             m_lightVolume.uav = resourceHeap.Allocate();

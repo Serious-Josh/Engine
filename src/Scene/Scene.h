@@ -219,6 +219,12 @@ class Scene
         return id < m_hierarchy.parentSlots.size() && m_hierarchy.parentSlots[id].has_value();
     }
 
+    // The slot of this slot's parent; nothing for a root.
+    std::optional<RenderObjectID> GetHierarchyParent(RenderObjectID id) const noexcept
+    {
+        return HasHierarchyParent(id) ? m_hierarchy.parentSlots[id] : std::nullopt;
+    }
+
     // ECS phase 9 (9h-5): the render slots (bindings, placement, presentation, states, mask, change lists). Every reader outside
     // Scene reads slots here.
     const RenderSlotTable& GetSlots() const noexcept
@@ -278,6 +284,13 @@ class Scene
 
     // The slots written since `since` (sorted, each once), or false when the journal cannot answer.
     bool CollectBindingWrites(std::uint64_t since, std::vector<RenderObjectID>& slots) const;
+
+    // Whether a table by slot taken at this structure revision still holds for every slot that was not written since (objects only
+    // came and went in place). Slots may have been added at the end.
+    bool StructureKeptSlots(std::uint64_t since) const noexcept
+    {
+        return since == m_structureRevision || (since >= m_structureKeptSince && m_structureKeptThrough == m_structureRevision);
+    }
     // Harnesses: a smaller journal (0 answers nothing), to force the overflow fallback.
     void SetBindingJournalCapacityForTesting(std::size_t capacity);
 
@@ -433,6 +446,12 @@ class Scene
 #endif
 
     uint64_t m_structureRevision = 0;
+    // Since this revision every structure change kept the slots in place.
+    uint64_t m_structureKeptSince = 0;
+    uint64_t m_structureKeptThrough = 0;
+    // Structure changes that keep every other slot's content: the slots they touched are in the binding journal and the changed
+    // transforms.
+    void AdvanceStructureInPlace() noexcept;
     // ECS phase 9 (9h-2): see SceneIdentity.
     static SceneIdentity NextIdentity() noexcept;
     const SceneIdentity m_identity = NextIdentity();

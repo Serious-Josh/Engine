@@ -366,6 +366,11 @@ class RayTracingSceneResources
     {
         m_compactRegistry = m_compactRegistry || !m_blasRegistry.bottomLevels.empty();
     }
+    // Meshes of hidden levels still wait for their opaque BLAS (Update spreads them over frames): a level is revealed after them.
+    bool AreOpaqueRebuildsWaiting() const noexcept
+    {
+        return m_opaqueRebuildsWaiting;
+    }
     bool IsRegistryCompactionRequested() const noexcept
     {
         return m_compactRegistry;
@@ -375,7 +380,7 @@ class RayTracingSceneResources
         return m_blasRegistry.bottomLevels.size();
     }
     static constexpr double CompactionFraction = 0.25;
-    static constexpr std::uint64_t CompactionMinBytes = 1ull << 20;
+    static constexpr std::uint64_t CompactionMinBytes = 32ull << 20;
     // Harnesses: compact at the next candidate whatever the dead bytes.
     bool m_forceRegistryCompactionForTesting = false;
     // ECS phase 9 (9e-0): the renderer reassigned every material's table index (a material table rebuild): memberships whose
@@ -792,6 +797,9 @@ class RayTracingSceneResources
     bool EnsureRecordFixup(ID3D12Device* device);
     // A candidate's tables above this fraction of left-behind slot-material entries are rebuilt densely (compacted).
     static constexpr double SlotMaterialWasteFraction = 0.25;
+    // Up to this many unused entries (256 KiB) stay whatever their share: a streamed-out level's are a large share of a small table,
+    // and a whole pass over the World's slots to drop them takes milliseconds.
+    static constexpr std::size_t SlotMaterialWasteFloor = 65536;
 public:
     // Diagnostics (harness): the waste fraction candidates and publications use (a small fixture's table crosses 0.25 with
     // every append).
@@ -926,6 +934,7 @@ private:
     // upload buffer of their own, as before. False when neither could be allocated.
     bool AllocateStaging(ID3D12Device* device, std::uint64_t bytes, StagingSpan& span, void** mapped);
     bool m_compactRegistry = false;
+    bool m_opaqueRebuildsWaiting = false;
     // The ring's size: a candidate's changed records and tails, a publication's record and range, and a dense upload of the
     // tables of a scene of about 50k slots.
     static constexpr std::uint64_t StagingRingBytes = 8ull << 20;

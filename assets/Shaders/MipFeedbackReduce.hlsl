@@ -4,6 +4,7 @@
 // nothing; a wave of one material takes one atomic, and only when it is finer than the stored value.
 
 #include "MipFeedback.hlsli"
+#include "MaterialRowChannel.hlsli"
 
 cbuffer MipFeedbackReduceConstants : register(b0)
 {
@@ -26,8 +27,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         if(footprint < MIP_FEEDBACK_FLOOR_LOG_FOOTPRINT)
         {
             Texture2D<float4> surface = ResourceDescriptorHeap[surfaceIndex];
-            // Stored as float(materialIndex) in a 16-bit float channel (exact up to 2048 rows).
-            materialIndex = uint(surface.Load(int3(id.xy, 0)).w + 0.5f);
+            materialIndex = MaterialRowDecode(surface.Load(int3(id.xy, 0)).w);
         }
     }
 

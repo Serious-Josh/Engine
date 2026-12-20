@@ -3880,6 +3880,7 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         m_voxelGeneration = voxels.generation;
         m_voxelValid = voxels.valid;
         m_resetPending = false;
+        m_fieldStarts += full ? 1 : 0;
 
         // The frame's motors are uploaded once and read by every step, after their visibility (where it must be recomputed) and
         // emission status. Without visibility a motor applies nothing, so a failed recording drops the motors for the frame.

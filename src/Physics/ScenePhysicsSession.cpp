@@ -1,6 +1,7 @@
 #include "Physics/ScenePhysicsSession.h"
 
 #include "Physics/ColliderScaling.h"
+#include "Physics/CollisionGeometry.h"
 
 #include "Scene/SceneDocument.h"
 #include "Scene/SceneHierarchy.h"
@@ -173,6 +174,11 @@ Body CreateColliderBody(World& world, const SceneObjectDocument& object)
     case ColliderType::Capsule:
         return world.CreateCapsule(MakeCapsuleDefinition(object, effective));
 
+    case ColliderType::ConvexHull:
+    case ColliderType::Mesh:
+        return world.CreateUnshaped({object.transform.position, OrientationFromEulerRadians(object.transform.rotation)},
+            effective.bodyType);
+
     default:
         // ValidatePhysicsComponent already rejects unknown collider types.
         throw std::invalid_argument("Unsupported physics collider type.");
@@ -302,16 +308,28 @@ void ScenePhysicsSession::RegisterObjects(const SceneDocument& document)
             {
                 auto body = std::make_shared<Body>(CreateColliderBody(m_world, object));
                 m_objectIDsByContactKey.emplace(body->GetContactKey(), object.id);
-                m_triggerShapeOwners.emplace(body->GetShapeKey(), TriggerShapeOwner{object.id, false});
+                const bool awaitsShape = UsesCollisionGeometry(object.physics->colliderType);
+
+                if(!awaitsShape)
+                {
+                    RegisterBodyShape(object.id, *body);
+                }
 
                 if(object.physics->generateContactEvents)
                 {
                     m_contactNotificationObjects.insert(object.id);
                 }
 
-                if(object.physics->bodyType != BodyType::Static)
+                if(awaitsShape)
                 {
-                    m_movingBodyShapes.emplace(body->GetShapeKey(), object.id);
+                    const PhysicsComponent effective = EffectivePhysicsCollider(object);
+                    AwaitedShape awaited;
+                    awaited.request = {object.id, effective.colliderType, effective.collisionLevel};
+                    awaited.definition = {object.transform.scale, effective.density, effective.colliderLocalPositionOffset,
+                        effective.friction, effective.restitution};
+                    body->SetEnabled(false);
+                    m_disabledObjects.insert(object.id);
+                    m_awaitedCollisions.emplace(object.id, std::move(awaited));
                 }
 
                 m_bodies.emplace(object.id, std::move(body));
@@ -342,6 +360,85 @@ void ScenePhysicsSession::RegisterObjects(const SceneDocument& document)
         {
             throw std::runtime_error("Physics registration failed for object " + object.id + ": " + exception.what());
         }
+    }
+}
+
+void ScenePhysicsSession::RegisterBodyShape(const std::string& objectID, const Body& body)
+{
+    m_triggerShapeOwners.emplace(body.GetShapeKey(), TriggerShapeOwner{objectID, false});
+
+    if(body.GetType() != BodyType::Static)
+    {
+        m_movingBodyShapes.emplace(body.GetShapeKey(), objectID);
+    }
+}
+
+std::vector<ScenePhysicsSession::AwaitedCollision> ScenePhysicsSession::GetAwaitedCollisions() const
+{
+    std::vector<AwaitedCollision> awaited;
+    awaited.reserve(m_awaitedCollisions.size());
+
+    for(const auto& [objectID, shape] : m_awaitedCollisions)
+    {
+        if(!shape.abandoned)
+        {
+            awaited.push_back(shape.request);
+        }
+    }
+
+    return awaited;
+}
+
+void ScenePhysicsSession::AbandonCollision(std::string_view objectID)
+{
+    if(const auto awaited = m_awaitedCollisions.find(objectID); awaited != m_awaitedCollisions.end() && !awaited->second.abandoned)
+    {
+        awaited->second.abandoned = true;
+        ++m_abandonedCollisions;
+    }
+}
+
+bool ScenePhysicsSession::AttachCollision(std::string_view objectID, std::shared_ptr<const CollisionGeometry> geometry,
+    std::string* errorMessage)
+{
+    const auto awaited = m_awaitedCollisions.find(objectID);
+
+    try
+    {
+        if(awaited == m_awaitedCollisions.end() || awaited->second.abandoned)
+        {
+            throw std::invalid_argument("Physics object " + std::string(objectID) + " does not wait for collision data.");
+        }
+
+        const auto wanted = awaited->second.request.type == ColliderType::ConvexHull ? CollisionGeometry::Kind::Hull :
+            CollisionGeometry::Kind::Triangles;
+
+        if(geometry && geometry->GetKind() != wanted)
+        {
+            throw std::invalid_argument("The collision data is of the other kind.");
+        }
+
+        Body& body = *m_bodies.at(awaited->first);
+        m_world.AttachCollision(body, std::move(geometry), awaited->second.definition);
+        RegisterBodyShape(awaited->first, body);
+
+        // The attached trigger, if any, left the sensors' overlap lists with the body; one that was never in them needs no step first.
+        if(awaited->second.enable)
+        {
+            EnableObject(awaited->first);
+        }
+
+        m_awaitedCollisions.erase(awaited);
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = exception.what();
+        }
+
+        return false;
     }
 }
 
@@ -1296,6 +1393,12 @@ bool ScenePhysicsSession::SetObjectsEnabled(std::span<const std::string> objectI
                     continue;
                 }
 
+                if(const auto awaited = m_awaitedCollisions.find(objectID); awaited != m_awaitedCollisions.end())
+                {
+                    awaited->second.enable = true;
+                    continue;
+                }
+
                 if(m_disabledSinceStep.contains(objectID))
                 {
                     m_heldEnables.insert(objectID);
@@ -1315,6 +1418,11 @@ bool ScenePhysicsSession::SetObjectsEnabled(std::span<const std::string> objectI
         for(const std::string& objectID : objects)
         {
             m_heldEnables.erase(objectID);
+
+            if(const auto awaited = m_awaitedCollisions.find(objectID); awaited != m_awaitedCollisions.end())
+            {
+                awaited->second.enable = false;
+            }
 
             if(!m_disabledObjects.contains(objectID))
             {
@@ -1375,6 +1483,13 @@ void ScenePhysicsSession::Unregister(const std::set<std::string, std::less<>>& o
         m_disabledObjects.erase(objectID);
         m_disabledSinceStep.erase(objectID);
         m_heldEnables.erase(objectID);
+
+        if(const auto awaited = m_awaitedCollisions.find(objectID); awaited != m_awaitedCollisions.end())
+        {
+            m_abandonedCollisions -= awaited->second.abandoned ? 1 : 0;
+            m_awaitedCollisions.erase(awaited);
+        }
+
         m_kinematicVelocities.erase(objectID);
         m_pendingKinematicTargets.erase(objectID);
         m_movingKinematicBodies.erase(objectID);
@@ -1741,6 +1856,14 @@ MovingSolidShape CaptureBodyShape(const Body& body)
         break;
     }
 
+    case ColliderType::ConvexHull:
+        shape.type = ColliderType::Box;
+        body.GetHullBounds(shape.center, shape.halfExtents);
+        break;
+
+    case ColliderType::Mesh:
+        throw std::logic_error("A Mesh collider does not move");
+
     case ColliderType::Capsule:
     {
         const CapsuleProperties capsule = body.GetCapsuleProperties();
@@ -2000,6 +2123,125 @@ std::optional<Vector3> ScenePhysicsSession::GetBodyLinearVelocity(std::string_vi
     }
 
     return found->second->GetLinearVelocity();
+}
+
+std::optional<Body::Motion> ScenePhysicsSession::GetBodyMotion(std::string_view objectID) const
+{
+    const auto found = m_bodies.find(objectID);
+
+    if(found == m_bodies.end() || found->second->GetType() == BodyType::Static)
+    {
+        return std::nullopt;
+    }
+
+    Body::Motion motion = found->second->GetMotion();
+
+    if(found->second->GetType() == BodyType::Kinematic)
+    {
+        const auto velocity = m_kinematicVelocities.find(objectID);
+        motion.linearVelocity = velocity == m_kinematicVelocities.end() ? Vector3(0.0f, 0.0f, 0.0f) : velocity->second;
+        motion.angularVelocity = Vector3(0.0f, 0.0f, 0.0f);
+    }
+
+    return motion;
+}
+
+bool ScenePhysicsSession::SetBodyMotion(std::string_view objectID, const Body::Motion& motion, std::string* errorMessage)
+{
+    const auto found = m_bodies.find(objectID);
+
+    if(found == m_bodies.end() || found->second->GetType() == BodyType::Static)
+    {
+        return FailWith(errorMessage, "No moving body is registered for object " + std::string(objectID) + ".");
+    }
+
+    const std::string key(objectID);
+    const bool kinematic = found->second->GetType() == BodyType::Kinematic;
+
+    try
+    {
+        // A Kinematic body's velocity comes from its targets, step by step.
+        found->second->SetMotion(kinematic ? Body::Motion{motion.pose} : motion);
+    }
+    catch(const std::exception& exception)
+    {
+        return FailWith(errorMessage, "Object " + key + " cannot be put back: " + exception.what() + ".");
+    }
+
+    m_pendingKinematicTargets.erase(key);
+    m_movingKinematicBodies.erase(key);
+    m_kinematicVelocities.erase(key);
+
+    if(kinematic && motion.linearVelocity.Length() > 0.0f && std::isfinite(motion.linearVelocity.Length()))
+    {
+        m_kinematicVelocities.emplace(key, motion.linearVelocity);
+    }
+
+    if(m_movingSolidHistory.contains(key))
+    {
+        MarkMovingSolidDiscontinuity(key, motion.pose);
+    }
+
+    if(errorMessage)
+    {
+        errorMessage->clear();
+    }
+
+    return true;
+}
+
+std::optional<ScenePhysicsSession::CharacterMotion> ScenePhysicsSession::GetCharacterMotion(std::string_view objectID) const
+{
+    const auto found = m_characterControllers.find(objectID);
+    return found == m_characterControllers.end() ? std::nullopt : std::optional(CharacterMotion{found->second.pose.position,
+        found->second.yaw, found->second.motion.verticalVelocity});
+}
+
+bool ScenePhysicsSession::SetCharacterMotion(std::string_view objectID, const CharacterMotion& motion, std::string* errorMessage)
+{
+    const auto found = m_characterControllers.find(objectID);
+
+    if(found == m_characterControllers.end())
+    {
+        return FailWith(errorMessage, "No Character Controller is registered for object " + std::string(objectID) + ".");
+    }
+
+    std::string error;
+
+    if(!std::isfinite(motion.yaw) || !std::isfinite(motion.verticalVelocity))
+    {
+        return FailWith(errorMessage, "A character's yaw and vertical velocity must be finite.");
+    }
+
+    const Pose pose{motion.position, OrientationFromEulerRadians({0.0f, motion.yaw, 0.0f})};
+
+    if(!ValidateRuntimePose(pose, &error))
+    {
+        return FailWith(errorMessage, "Invalid character pose: " + error);
+    }
+
+    CharacterControllerRuntime& runtime = found->second;
+    runtime.host.SetKinematicPose(pose);
+    runtime.pose = pose;
+    runtime.yaw = motion.yaw;
+    runtime.centerOffset = RotateVector(pose.orientation, runtime.configuration.localOffset);
+    // The next step finds the ground.
+    runtime.motion = {pose.position + runtime.centerOffset, motion.verticalVelocity, {}};
+    runtime.pendingVelocities.clear();
+    runtime.pendingJumps.clear();
+    runtime.support.reset();
+
+    if(const std::string key(objectID); m_movingSolidHistory.contains(key))
+    {
+        MarkMovingSolidDiscontinuity(key, pose);
+    }
+
+    if(errorMessage)
+    {
+        errorMessage->clear();
+    }
+
+    return true;
 }
 
 bool ScenePhysicsSession::AreObjectsTouching(std::string_view objectA, std::string_view objectB) const

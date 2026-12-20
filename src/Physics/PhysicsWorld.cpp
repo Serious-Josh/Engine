@@ -1,5 +1,7 @@
 #include "PhysicsWorld.h"
 
+#include "Physics/CollisionGeometry.h"
+
 #include <box3d/box3d.h>
 #include <box3d/constants.h>
 
@@ -431,6 +433,8 @@ struct WorldState
 
 struct Body::Impl
 {
+    // A mesh shape refers to this data, so it goes after the body (the destructor below runs first).
+    std::shared_ptr<const CollisionGeometry> collision;
     // A body wrapper must not prolong the world's lifetime.
     std::weak_ptr<WorldState> world;
     b3BodyId bodyId{};
@@ -616,7 +620,12 @@ ColliderType Body::GetColliderType() const
         throw std::logic_error("Physics body has no solid shape");
     }
 
-    // Engine creates hull shapes only for Box colliders.
+    if(m_impl->collision)
+    {
+        return m_impl->collision->GetKind() == CollisionGeometry::Kind::Hull ? ColliderType::ConvexHull : ColliderType::Mesh;
+    }
+
+    // Every other hull shape is a Box collider.
     switch(b3Shape_GetType(m_impl->shapeId))
     {
     case b3_hullShape:
@@ -641,7 +650,7 @@ BoxProperties Body::GetBoxProperties() const
     }
 
     // Box3D asserts on a mismatched shape getter, so check the type first.
-    if(!b3Shape_IsValid(m_impl->shapeId) || b3Shape_GetType(m_impl->shapeId) != b3_hullShape)
+    if(m_impl->collision || !b3Shape_IsValid(m_impl->shapeId) || b3Shape_GetType(m_impl->shapeId) != b3_hullShape)
     {
         throw std::logic_error("Physics body has no box hull");
     }
@@ -662,6 +671,21 @@ BoxProperties Body::GetBoxProperties() const
         b3Shape_GetFriction(m_impl->shapeId),
         b3Shape_GetRestitution(m_impl->shapeId)
     };
+}
+
+void Body::GetHullBounds(Vector3& center, Vector3& halfExtents) const
+{
+    if(GetColliderType() != ColliderType::ConvexHull)
+    {
+        throw std::logic_error("Physics body has no convex hull");
+    }
+
+    // The registered hull: scaled and offset.
+    const b3AABB& bounds = b3Shape_GetHull(m_impl->shapeId)->aabb;
+    const b3Vec3 middle = b3MulSV(0.5f, b3Add(bounds.lowerBound, bounds.upperBound));
+    const b3Vec3 extents = b3MulSV(0.5f, b3Sub(bounds.upperBound, bounds.lowerBound));
+    center = {middle.x, middle.y, middle.z};
+    halfExtents = {extents.x, extents.y, extents.z};
 }
 
 SphereProperties Body::GetSphereProperties() const
@@ -875,6 +899,56 @@ void Body::SetDynamicLinearVelocity(const Vector3& velocity)
     b3Body_SetAwake(m_impl->bodyId, true);
 }
 
+Body::Motion Body::GetMotion() const
+{
+    if(GetType() == BodyType::Static)
+    {
+        throw std::logic_error("A Static body has no motion");
+    }
+
+    return {GetPose(), GetLinearVelocity(), GetAngularVelocity(),
+        m_impl->disabled ? m_impl->disabled->awake : b3Body_IsAwake(m_impl->bodyId)};
+}
+
+void Body::SetMotion(const Motion& motion)
+{
+    const BodyType type = GetType();
+
+    if(type == BodyType::Static)
+    {
+        throw std::logic_error("A Static body has no motion");
+    }
+
+    ValidateBodyPose(motion.pose, type, "restored");
+
+    if(!IsFinite(motion.linearVelocity) || !IsFinite(motion.angularVelocity))
+    {
+        throw std::invalid_argument("A restored body's velocities must be finite");
+    }
+
+    const Quaternion& orientation = motion.pose.orientation;
+    b3Body_SetTransform(m_impl->bodyId, b3ToPos(ToBox3DVector(motion.pose.position)),
+        {{orientation.x, orientation.y, orientation.z}, orientation.w});
+    const b3Vec3 linear = ToBox3DVector(motion.linearVelocity);
+    const b3Vec3 angular = ToBox3DVector(motion.angularVelocity);
+
+    if(m_impl->disabled)
+    {
+        m_impl->disabled = Impl::Kept{linear, angular, motion.awake};
+        return;
+    }
+
+    // A sleeping body ignores velocities, so it wakes first.
+    b3Body_SetAwake(m_impl->bodyId, true);
+    b3Body_SetLinearVelocity(m_impl->bodyId, linear);
+    b3Body_SetAngularVelocity(m_impl->bodyId, angular);
+
+    if(!motion.awake)
+    {
+        b3Body_SetAwake(m_impl->bodyId, false);
+    }
+}
+
 Vector3 Body::GetWorldCenterOfMass() const
 {
     if (!IsValid())
@@ -1074,6 +1148,72 @@ Body World::CreateCapsule(const CapsuleDefinition& definition)
 
     // Ownership passes to the returned wrapper only after every check has succeeded.
     return PublishBody(std::move(bodyImplementation));
+}
+
+Body World::CreateUnshaped(const Pose& pose, BodyType bodyType)
+{
+    ValidateBodyPose(pose, bodyType, "collision");
+    auto bodyImplementation = CreateBodyImplementation(pose, bodyType);
+    bodyImplementation->contactKey = ++m_state->lastContactKey;
+    return Body(std::move(bodyImplementation));
+}
+
+void World::AttachCollision(Body& body, std::shared_ptr<const CollisionGeometry> geometry, const CollisionDefinition& definition)
+{
+    if(!body.IsValid() || body.m_impl->world.lock() != m_state || body.m_impl->contactKey == 0 || body.m_impl->shapeKey != 0)
+    {
+        throw std::invalid_argument("Collision data needs a live body of this world without a shape");
+    }
+
+    if(!geometry)
+    {
+        throw std::invalid_argument("Physics collision data is missing");
+    }
+
+    ValidateShapeMaterial(definition.density, definition.localPositionOffset, definition.friction, definition.restitution, "collision");
+    const Vector3& scale = definition.scale;
+
+    if(!IsFinite(scale) || scale.x == 0.0f || scale.y == 0.0f || scale.z == 0.0f)
+    {
+        throw std::invalid_argument("Physics collision scale must be finite and not zero");
+    }
+
+    Body::Impl& implementation = *body.m_impl;
+    const bool hull = geometry->GetKind() == CollisionGeometry::Kind::Hull;
+
+    if(!hull && b3Body_GetType(implementation.bodyId) != b3_staticBody)
+    {
+        throw std::invalid_argument("A Mesh collider needs a Static body");
+    }
+
+    const b3ShapeDef shapeDefinition = MakeShapeDefinition(definition.density, definition.friction, definition.restitution);
+    const void* const native = geometry->m_native.get();
+    implementation.collision = std::move(geometry);
+
+    // Box3D copies a hull and keeps referring to a mesh.
+    implementation.shapeId = hull ?
+        b3CreateTransformedHullShape(implementation.bodyId, &shapeDefinition, static_cast<const b3HullData*>(native),
+            {ToBox3DVector(definition.localPositionOffset), b3Quat_identity}, ToBox3DVector(scale)) :
+        b3CreateMeshShape(implementation.bodyId, &shapeDefinition, static_cast<const b3MeshData*>(native), ToBox3DVector(scale));
+
+    const float mass = b3Shape_IsValid(implementation.shapeId) ? b3Body_GetMass(implementation.bodyId) : 0.0f;
+    const bool usable = b3Shape_IsValid(implementation.shapeId) && std::isfinite(mass) &&
+        (b3Body_GetType(implementation.bodyId) != b3_dynamicBody || mass > 0.0f);
+
+    if(!usable)
+    {
+        if(b3Shape_IsValid(implementation.shapeId))
+        {
+            b3DestroyShape(implementation.shapeId, true);
+        }
+
+        implementation.shapeId = {};
+        implementation.collision.reset();
+        throw std::runtime_error("The collision data does not make a usable shape at the object's scale");
+    }
+
+    m_state->shapeContactKeys[ShapeKey(implementation.shapeId)] = implementation.contactKey;
+    implementation.shapeKey = m_state->RegisterShape(implementation.shapeId, implementation.bodyId, false);
 }
 
 Body World::CreateSensorBody(const Pose& pose, BodyType bodyType)

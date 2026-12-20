@@ -17,6 +17,8 @@
 #include <sstream>
 // H0 load-hitch stack sampler (local only; inert unless ENGINE_HITCH_SAMPLER_MS is set).
 #include "Engine/tests/HitchSampler.h"
+#include "Engine/tests/StackSampler.h"
+#include "Engine/tests/EcsRegistryDigest.h"
 #endif
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 // S-17 measurement driver (local only): the packaged Main Camera's sideways offset in metres (S17PackagedDriver.inl).
@@ -1654,7 +1656,7 @@ static EnvironmentalHazeSettings WeatherHaze(const Weather::GroundSample& ground
     return haze;
 }
 
-std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBackedDemoScene& scene) const
+std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBackedDemoScene& scene, RendererOptions& options)
 {
     if(!scene.m_runtime)
     {
@@ -1671,6 +1673,8 @@ std::optional<AirMistRenderRequest> Engine::BuildPackagedFogRequest(const FileBa
     {
         fog.haze = WeatherHaze(*m_weatherAmbient, fog.haze, m_weatherHazeWeight);
     }
+
+    ApplyLevelEnvironment(&scene, fog.haze, fog.appearance, options);
 
     // R1.3: the cooked project's Volumetrics settings (Medium on the render extent for archives built before R1.3).
     fog.quality = m_packagedRenderingConfiguration.volumetricQuality;
@@ -1995,8 +1999,16 @@ void Engine::ApplyWeather(RendererOptions& options, const FileBackedDemoScene* s
         m_weather.SetSceneSun(std::array<double, 3>{-double(travel.x), -double(travel.y), -double(travel.z)});
     }
 
+    // A level's own clouds blend with the World's, so a World whose sky has no weather draws its clouds as pinned weather.
+    static const WeatherSettings pinned = []
+    {
+        WeatherSettings value;
+        value.mode = WeatherMode::Pinned;
+        return value;
+    }();
+    const bool blendsSkies = m_anyOwnSky && scene != nullptr && scene->GetCompositeWorld() && options.physicalSky && !settings;
     const std::string previousProblem = m_weather.Problem();
-    m_weather.Update(settings ? &*settings : nullptr, skyLayers, options.frameDeltaSeconds, skyClock);
+    m_weather.Update(settings ? &*settings : blendsSkies ? &pinned : nullptr, skyLayers, options.frameDeltaSeconds, skyClock);
 
     if(m_weather.Problem() != previousProblem && !m_weather.Problem().empty())
     {
@@ -2008,7 +2020,11 @@ void Engine::ApplyWeather(RendererOptions& options, const FileBackedDemoScene* s
     const std::shared_ptr<const Weather::RenderFrame> frame = m_weather.Frame();
     // A5 (DESIGN.md §6): simulated weather sets AIR's ambient wind, gusts and temperature from the ground at the World's origin (the
     // scenes are far smaller than the Local tier's 2 km cells). Pinned weather has no ground physics: AIR keeps the scene's values.
-    m_weatherAmbient = m_weather.Simulated() ? std::optional<Weather::GroundSample>(m_weather.DrawnAt(0.0, 0.0).ground) : std::nullopt;
+    if(!m_weather.SimulatedOutOfSight())
+    {
+        m_weatherAmbient = m_weather.Simulated() ? std::optional<Weather::GroundSample>(m_weather.DrawnAt(0.0, 0.0).ground) : std::nullopt;
+    }
+
     UpdateWeatherHazeGate(options.frameDeltaSeconds);
 
     if(!frame || !options.physicalSky)
@@ -2019,7 +2035,7 @@ void Engine::ApplyWeather(RendererOptions& options, const FileBackedDemoScene* s
     options.physicalSky->cloudLayers = frame->layers;
     options.weather = frame;
     // Weather-aware exposure: simulated weather's cover overhead (pinned stacks: the renderer reads the layers).
-    options.overheadCloudCover = m_weatherAmbient ? m_weatherAmbient->totalCover : -1.0f;
+    options.overheadCloudCover = m_weatherAmbient && m_weather.Simulated() ? m_weatherAmbient->totalCover : -1.0f;
 
     // A5 (DESIGN.md §6): the sky's aerosols follow the weather's humidity (scattering x ((1 - RH) / 0.5)^-0.6, as the haze) and its
     // mixed layer (the aerosol scale height), but only in steps: a change past 15% (or 250 m) rebuilds the sky's tables in the
@@ -2174,8 +2190,8 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     if(request.enabled && scene && scene->m_runtime)
     {
         FrameOrder::Enter(FrameOrder::Phase::AirCapture);
-        scene->m_runtime->CaptureAirMotors(deltaSeconds, request.motors);
-        scene->m_runtime->CaptureMistEmitters(request.mistEmitters);
+        scene->m_runtime->CaptureAirMotors(deltaSeconds, request.motors, m_worldPlay);
+        scene->m_runtime->CaptureMistEmitters(request.mistEmitters, m_worldPlay);
     }
     else
     {
@@ -2630,7 +2646,7 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
         {
             if(!startup.sceneID || startup.width==0 || startup.height==0 || startup.width>8192 || startup.height>8192)
                 throw std::runtime_error("Packaged startup requires a scene ID and dimensions in 1..8192.");
-            m_startupArchive=CookedScene::OpenArchive(startup.toc,startup.pak,*startup.sceneID);
+            m_startupArchive=CookedScene::OpenArchive(startup.toc,startup.pak,*startup.sceneID,{},CookedScene::WorldContent::WorldOnly);
             if(!m_startupArchive->provider->ArchiveEntry(PackagedBootstrap::ShaderID())) throw std::runtime_error("Missing required packaged shader bootstrap entry 00000000-0000-0000-0000-000000000035.");
             environmentImage=CookedEnvironment::ReadArchive(*m_startupArchive);
             environmentIdentity=CookedEnvironment::ArchiveIdentity(*m_startupArchive);
@@ -2699,6 +2715,8 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     m_time.Initialize();
     // Atmosphere S-20: gameplay scripts read and steer the weather.
     m_gameRuntime.SetWeatherService(&m_weatherScripts);
+    m_gameRuntime.SetLevelService(&m_levelScripts);
+    m_gameRuntime.SetSaveService(&m_gameSaves);
 
     const std::filesystem::path executableDirectory = packaged ? std::filesystem::path{} : WindowsWindow::GetExecutableDirectory();
 
@@ -2818,12 +2836,22 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     {
         return m_gameRuntime.IsActive() ? m_gameRuntime.GetAudioSession().GetSourcePathingStatus(objectID) : std::nullopt;
     });
+    m_editor.SetCollisionDataProvider([this](const std::string& meshReference, Physics::ColliderType type, std::int32_t level)
+    {
+        return FindCollisionData(meshReference, type, level);
+    });
     // Threads: a click on a cable's cell selects its Thread Set.
     m_editor.SetRuntimeSlotOwner([this](size_t slot) -> size_t
     {
         const auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
         const auto owner = scene && scene->m_runtime ? m_threadCells.OwnerRenderSlot(*scene->m_runtime, slot) : std::nullopt;
         return owner ? *owner : (std::numeric_limits<size_t>::max)();
+    });
+    m_editor.SetStandInLevel([this](size_t slot) -> std::optional<size_t>
+    {
+        const auto* scene = m_demoSceneManager.TryGetActiveScene();
+        const bool shown = scene && slot < scene->GetScene().GetSlots().Count() && scene->GetScene().IsSlotRendered(slot);
+        return shown ? m_levelProxies.LevelOfSlot(slot) : std::nullopt;
     });
 
     if(packaged)
@@ -3754,10 +3782,14 @@ bool Engine::InitializeScene(SceneSource source)
                 throw std::runtime_error(error);
             }
 
+            PreparePackagedStreaming(*owner);
+
             if(!StartPackagedGame(*owner->m_runtime, error))
             {
                 throw std::runtime_error("Packaged Game Play initialization failed: " + error);
             }
+
+            FinishGameStart(*owner->m_runtime, owner->GetCompositeWorld() ? owner : nullptr);
 
             // R1.5b: AIR's pipelines and noise before the first frame, when the cooked scene requests AIR.
             PreparePackagedAir(*owner);
@@ -4165,6 +4197,11 @@ void Engine::Frame()
         auto* owner = dynamic_cast<FileBackedDemoScene*>(&demo);
         std::string physicsError;
 
+        if(owner)
+        {
+            StreamPackagedScene(*owner);
+        }
+
         if(!owner || !AdvancePackagedGame(*owner->m_runtime, m_time.GetDeltaTime(), physicsError))
         {
             throw std::runtime_error("Packaged game frame failed: " + physicsError);
@@ -4219,6 +4256,19 @@ void Engine::Frame()
         }
 #endif
 
+        if(owner->GetCompositeWorld())
+        {
+            ChooseLevelEnvironment(owner, options);
+            std::string environmentError;
+
+            if(owner->RefreshEnvironmentPreview(false) && !ApplySceneEnvironment(environmentError))
+            {
+                Log::Error("A Local Level's sky could not be shown: " + environmentError);
+            }
+
+            RefreshSceneEnvironmentCalibration();
+        }
+
         // R1.1: the cooked AIR configuration resolves through the shared path (no session override exists here). R1.5b: packaged frames
         // request AIR below when it was initialized for the scene.
         ResolvePackagedAirConfiguration(*owner);
@@ -4248,7 +4298,7 @@ void Engine::Frame()
 
         // R1.2b/R1.3: the cooked environmental haze, built as the Editor builds its request: the cooked mist appearance (payload 35;
         // earlier archives use the defaults) and the cooked project's Volumetrics settings. Only the haze is ever drawn here.
-        options.airMist = BuildPackagedFogRequest(*owner);
+        options.airMist = BuildPackagedFogRequest(*owner, options);
 
         // Archive-only lighting from the cooked document; payloads before 11 carry no Lights, so
         // they render with their legacy sun exactly as before.
@@ -4261,7 +4311,8 @@ void Engine::Frame()
         ApplyWeather(options, owner);
         // S0.5: as in the Editor frame, observe the scene environment request (failure handling).
         PollSceneEnvironment();
-        options.exposureReset = std::exchange(m_exposureResetPending, false);
+        options.exposureReset = TakeExposureReset();
+        options.loadingScreen = m_levelStreamingView.loadingScreen;
         // Cooked-game port: the cooked DLSS Frame Generation toggle, as the Editor passes its saved one each frame (Render
         // switches the present path between frames while Frame Generation is available).
         m_renderer.SetFrameGenerationRequested(IsFrameGenerationRequested(m_packagedRenderingSettings));
@@ -4515,8 +4566,7 @@ void Engine::Frame()
         // The menu remains usable with a hidden/empty viewport. Honor Stop and
         // cleanup retries without advancing time or successful-frame history.
         auto* owner = dynamic_cast<FileBackedDemoScene*>(&activeDemo);
-        ProcessEditorGamePlay(owner ? owner->m_runtime.get() : nullptr, 0.0,
-            owner && !owner->IsArchiveActivation() && !owner->GetCompositeWorld(), 0, 0);
+        ProcessEditorGamePlay(owner ? owner->m_runtime.get() : nullptr, 0.0, owner && !owner->IsArchiveActivation(), 0, 0);
         ProcessEditorPhysicsSimulation(owner ? owner->m_runtime.get() : nullptr, 0.0,
             owner && !owner->IsArchiveActivation() && !owner->GetCompositeWorld());
         m_editor.SuspendViewportInteraction();
@@ -4645,6 +4695,7 @@ void Engine::Frame()
     m_editor.ProcessAssetDeletion(inspectorPaths, m_projectAssetRegistry);
     m_editor.ProcessAssetMove(inspectorPaths, m_projectAssetRegistry);
     m_editor.ProcessSceneMembership(inspectorPaths, m_projectAssetRegistry, activeFileScene);
+    m_editor.ProcessLevelEditing(inspectorPaths, m_projectAssetRegistry, activeFileScene);
 
     // W3: after a membership or World environment change, the open Local Level re-reads its World (never shows stale inherited values).
     if(m_editor.TakeEnvironmentWorldChanged())
@@ -4977,6 +5028,7 @@ void Engine::Frame()
         }
 
         m_renderedSceneStructureRevision = activeScene.GetStructureRevision();
+        Log::Info("Scene resources rebuilt after a scene structure change.");
     }
 
     RendererOptions rendererOptions{};
@@ -5017,7 +5069,7 @@ void Engine::Frame()
     rendererOptions.frameDeltaSeconds = m_time.GetDeltaTime();
     // S0.5: observe the scene environment request (failure handling; the exposure snap is applied by the publication).
     PollSceneEnvironment();
-    rendererOptions.exposureReset = std::exchange(m_exposureResetPending, false);
+    rendererOptions.exposureReset = TakeExposureReset();
 
     const size_t selectedObject = m_editor.GetSelectedObject();
 
@@ -5060,11 +5112,12 @@ void Engine::Frame()
     ProcessViewportMaterialAssignment(activeDemo);
     ProcessIncrementalMaterialAssignment(activeDemo);
     auto* physicsScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo);
-    // W4: a composite World preview is read-only; Play and Physics Simulation are W8 work for Worlds.
+    // A World plays with its levels streaming; the Physics Simulation tool works on ordinary scenes only.
+    const bool playableScene = physicsScene && !physicsScene->IsArchiveActivation();
     const bool editableFileScene = physicsScene && !physicsScene->IsArchiveActivation() && !physicsScene->GetCompositeWorld();
     // Game Play first: while it owns the shared simulation, the Physics Simulation tool steps aside.
     ProcessEditorGamePlay(physicsScene ? physicsScene->m_runtime.get() : nullptr, m_time.GetDeltaTime(),
-        editableFileScene, finalSceneImage.width, finalSceneImage.height);
+        playableScene, finalSceneImage.width, finalSceneImage.height);
     ProcessEditorPhysicsSimulation(physicsScene ? physicsScene->m_runtime.get() : nullptr,
         m_time.GetDeltaTime(), editableFileScene);
     const bool gamePlaying = m_gameRuntime.IsActive();
@@ -5080,7 +5133,7 @@ void Engine::Frame()
             m_gameMessage = "Game Play stopped: " + cameraError;
             Log::Warning(m_gameMessage);
             m_gameStopping = !m_gameRuntime.Stop(*physicsScene->m_runtime, m_renderer);
-            RefreshEditorGameStatus(editableFileScene);
+            RefreshEditorGameStatus(playableScene);
         }
 
         rendererOptions.selectedObject = (std::numeric_limits<std::size_t>::max)();
@@ -5091,7 +5144,7 @@ void Engine::Frame()
     // This stack-owned payload outlives the synchronous Render call; Renderer retains none of it.
     const auto overlayStart = std::chrono::steady_clock::now();
     const auto colliderOverlay = gamePlaying ? std::nullopt : CaptureEditorColliderOverlayForFrame(
-        physicsScene ? physicsScene->m_runtime.get() : nullptr, editableFileScene);
+        physicsScene ? physicsScene->m_runtime.get() : nullptr, playableScene);
     m_frameCpuTimings.overlays = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - overlayStart).count();
     if (colliderOverlay)
     {
@@ -5101,6 +5154,7 @@ void Engine::Frame()
     // Lighting uses the same accepted presentation as the meshes and overlays of this frame.
     if (physicsScene)
     {
+        ChooseLevelEnvironment(physicsScene, rendererOptions);
         // W3: the standalone preview environment (World inheritance, Local overrides). A changed effective sky goes through the S0.5
         // asynchronous environment request; its intensity through the calibration check below.
         if(!physicsScene->IsArchiveActivation() && physicsScene->RefreshEnvironmentPreview(false))
@@ -5264,6 +5318,8 @@ void Engine::Frame()
         {
             fog.haze = WeatherHaze(*m_weatherAmbient, fog.haze, m_weatherHazeWeight);
         }
+
+        ApplyLevelEnvironment(physicsScene, fog.haze, fog.appearance, rendererOptions);
         // R1.3: the project's Volumetrics settings with any session override (the Air window's or the Debug panel's).
         fog.quality = frameRenderingConfiguration.volumetricQuality;
         fog.resolutionBasis = frameRenderingConfiguration.volumetricResolutionBasis;
@@ -5464,6 +5520,8 @@ void Engine::Shutdown()
         ReportPackagedVoxelResidencyTotals();
     }
 
+    FinishGameSaves();
+
     // Gameplay ends before any scene teardown, so every started script receives OnStop.
     if(m_gameRuntime.IsRunning())
     {
@@ -5490,6 +5548,7 @@ void Engine::Shutdown()
     }
 
     CancelMeshResidencyAcceptance();
+    CancelMeshImportPrefetch(); // Waits for running mesh builds: they use the Renderer's descriptor heap.
     m_automaticMeshResidency = {};
     m_automaticResidencyIntent = 0;
 
@@ -6895,7 +6954,7 @@ void Engine::ProcessMeshResidencyDiagnostics()
     if(m_pendingEditorMembership) return;
 #ifdef _DEBUG
     // Deliberate developer chords, ignored while typing into an editor field.
-    if (!ImGui::GetIO().WantTextInput && m_input.IsKeyDown(VK_CONTROL) && m_input.IsKeyDown(VK_SHIFT))
+    if (m_startup.mode == EngineStartup::Mode::Editor && !ImGui::GetIO().WantTextInput && m_input.IsKeyDown(VK_CONTROL) && m_input.IsKeyDown(VK_SHIFT))
     {
         if (m_input.WasKeyPressed(VK_F11))
         {
@@ -6960,7 +7019,7 @@ void Engine::ProcessMeshResidencyDiagnostics()
         {
             const double total = std::chrono::duration<double, std::milli>(MeshLoadTiming::Clock::now() - start).count();
 
-            if (MeshLoadTiming::Enabled() && total > 8.0)
+            if (MeshLoadTiming::Enabled() && total > 5.0)
             {
                 MeshLoadTiming::Log("residencyframe|t=" + std::to_string(MeshLoadTiming::Since()) + "|totalMs=" +
                     std::to_string(total) + "|automaticMs=" + std::to_string(automatic) + "|preparationMs=" +
@@ -6969,13 +7028,46 @@ void Engine::ProcessMeshResidencyDiagnostics()
         }
     } split;
 
-    AdvanceLevelLoads();
+    struct StreamingTime
+    {
+        double& milliseconds;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~StreamingTime()
+        {
+            milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+    } streamingTime{m_lastStreamingMilliseconds};
+
+    const auto streamingStart = std::chrono::steady_clock::now();
+    AdvanceLevelStreaming(m_time.GetDeltaTime());
+    const auto levelWorkStart = std::chrono::steady_clock::now();
+    m_lastLevelControlMilliseconds = std::chrono::duration<double, std::milli>(levelWorkStart - streamingStart).count();
+    // A level batch and a residency batch each fill the frame's streaming budget, so they take turns. In Play only residency
+    // waits (a level's batches run in a fixed number of frames there).
+    const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
+
+    if(playing || m_residencyYieldedFrames == 0)
+    {
+        AdvanceLevelLoads();
+    }
+
+    m_lastLevelWorkMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - levelWorkStart).count();
+    AdvanceLevelProxies();
     AdvanceThreadCells();
     AdvanceSpawnResidency();
 
     {
         const MeshLoadTiming::AddScope timing(split.automatic);
-        AdvanceAutomaticMeshResidency();
+        constexpr double levelBatchMilliseconds = 0.4;
+        constexpr int playYieldLimit = 8;
+        const bool yields = !m_automaticMeshResidency.settled && m_lastLevelWorkMilliseconds > levelBatchMilliseconds &&
+            m_residencyYieldedFrames < (playing ? playYieldLimit : 1);
+        m_residencyYieldedFrames = yields ? m_residencyYieldedFrames + 1 : 0;
+
+        if(!yields)
+        {
+            AdvanceAutomaticMeshResidency();
+        }
     }
 
     AdvanceAssetWarmCache();
@@ -7280,8 +7372,11 @@ bool Engine::BeginMeshResidencyRequest(const SceneObjectMetadata& selection, boo
         m_diagnosticRendererLifetime = m_renderer.GetMaterialTableIdentity();
         m_diagnosticMeshReadiness.reset();
 
-        const auto request = m_meshPreparation.Request(ProjectPaths(scene->GetProjectRoot()), m_projectAssetRegistry,
-            *asset, m_diagnosticCPUPreparation->generation, &m_meshCPUCache);
+        m_diagnosticCPUPreparation->cooked = scene->IsArchiveActivation();
+        const auto request = scene->IsArchiveActivation() ? m_meshPreparation.RequestCooked({scene->ArchiveSource()->provider, *asset,
+                m_diagnosticCPUPreparation->generation, ProjectMeshPreparationService::PreparationMode::Geometry}, m_meshCPUCache) :
+            m_meshPreparation.Request(ProjectPaths(scene->GetProjectRoot()), m_projectAssetRegistry, *asset,
+                m_diagnosticCPUPreparation->generation, &m_meshCPUCache);
         m_diagnosticCPUPreparation->ticket = request.ticket;
 
         if (request.status != ProjectMeshPreparationService::Status::Accepted &&
@@ -7360,6 +7455,11 @@ std::string Engine::GetMeshSourceIdentity(const SceneObjectMetadata& selection) 
             return {};
         }
 
+        if (scene->IsArchiveActivation())
+        {
+            return selection.meshReference; // An archive's content never changes.
+        }
+
         const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(scene->GetProjectRoot()), m_projectAssetRegistry, *asset);
 
         if (resolved.status != AssetAvailability::Available)
@@ -7373,6 +7473,21 @@ std::string Engine::GetMeshSourceIdentity(const SceneObjectMetadata& selection) 
     {
         return {};
     }
+}
+
+bool Engine::TakeExposureReset()
+{
+    // Behind the loading screen the levels are still hidden and the meter sees little but sky (EV 15 over a street that needs 11).
+    // Adapting from there once the screen lifts showed a dark first second. ENGINE_EXPOSURE_START_SNAP=0: as before.
+    static const bool snapBehindLoadingScreen = []
+    {
+        const char* value = std::getenv("ENGINE_EXPOSURE_START_SNAP");
+        return !(value && std::strcmp(value, "0") == 0);
+    }();
+    // Without an open World the view keeps its last value.
+    const bool covered = snapBehindLoadingScreen && m_levelStreamingRuntime != 0 && m_levelStreamingView.loadingScreen.has_value();
+    const bool uncovered = std::exchange(m_exposureCovered, covered);
+    return std::exchange(m_exposureResetPending, false) || covered || uncovered;
 }
 
 void Engine::OnFileSceneActivated(std::chrono::steady_clock::time_point started)
@@ -7441,7 +7556,7 @@ void Engine::StartAutomaticMeshResidency()
     const auto* scene = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
 
     // ECS phase 9 (9d-4): or a session whose Local Levels load at run time (EnsureLevelMeshResidency).
-    if (!scene || scene->IsArchiveActivation() ||
+    if (!scene || (scene->IsArchiveActivation() && !scene->m_assets.IsArchiveStreaming()) ||
         (!scene->IsMetadataOnlyActivation() && scene->GetRuntimeIdentity() != m_levelResidencyRuntime))
     {
         return;
@@ -7587,7 +7702,7 @@ void Engine::FinishAutomaticMeshResidency(MeshResidencyPublication::Status statu
 
     for (const auto& entry : entries)
     {
-        scheduler.cursor = (std::min)(scheduler.cursor, entry.runtimeIndex);
+        scheduler.pending.push_back(entry.runtimeIndex);
 
         if (!failedObjectID.empty() && entry.objectID == failedObjectID)
         {
@@ -7855,7 +7970,8 @@ void Engine::PollMeshImportPrefetch(FileBackedDemoScene& scene)
             continue;
         }
 
-        auto completion = m_meshPreparation.Poll(prefetch.ticket, paths, m_projectAssetRegistry, m_meshCPUCache);
+        auto completion = scene.IsArchiveActivation() ? m_meshPreparation.PollCooked(prefetch.ticket) :
+            m_meshPreparation.Poll(prefetch.ticket, paths, m_projectAssetRegistry, m_meshCPUCache);
 
         if (completion.status != ProjectMeshPreparationService::Status::Pending &&
             completion.status != ProjectMeshPreparationService::Status::Retry)
@@ -7869,7 +7985,7 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
 {
     // Bounded main-thread work per frame: each integration validates the source and uploads the geometry. At least one
     // completion is integrated per idle boundary, so progress never stalls on the budget.
-    constexpr double IntegrationBudgetMilliseconds = 3.0;
+    const double IntegrationBudgetMilliseconds = m_automaticMeshResidency.opening ? 3.0 : 0.5;
     const auto started = std::chrono::steady_clock::now();
     bool integrated = false;
 
@@ -7898,44 +8014,16 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
             break;
         }
 
-        // H1: the batch's staging buffer is created on a worker (an upload-heap allocation of the whole geometry was a large
-        // share of each integration); the completion waits until it exists. Same buffer, same copies.
+        // The mesh is created on a worker; the completion waits until it exists.
         if (uploadBytes != 0 && m_renderer.CanQueueGeometryUploads(uploadBytes) &&
             prefetch->completion->status == ProjectMeshPreparationService::Status::Available)
         {
-            if (!prefetch->staging.valid())
+            if (!prefetch->build)
             {
-                ID3D12Device* device = m_renderer.GetDevice();
-                prefetch->stagingCapacity = uploadBytes + 4096;
-                prefetch->staging = std::async(std::launch::async, [device, capacity = prefetch->stagingCapacity]()
-                {
-                    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
-                    D3D12_HEAP_PROPERTIES heap{};
-                    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-                    D3D12_RESOURCE_DESC description{};
-                    description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                    description.Width = capacity;
-                    description.Height = 1;
-                    description.DepthOrArraySize = 1;
-                    description.MipLevels = 1;
-                    description.SampleDesc.Count = 1;
-                    description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-                    if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))))
-                    {
-                        MemoryRegistry::TrackResource(buffer.Get(), MemoryCategory::UploadReadback);
-                    }
-                    else
-                    {
-                        buffer.Reset(); // The batch creates its own on the main thread, as before.
-                    }
-
-                    return buffer;
-                }).share();
+                prefetch->build = scene.m_assets.StartMeshBuild(prefetch->completion->geometry, JobPool::Priority::Load);
             }
 
-            if (prefetch->staging.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            if (!prefetch->build->Finished())
             {
                 ++prefetch;
                 continue;
@@ -7960,9 +8048,18 @@ void Engine::IntegrateMeshImportPrefetch(FileBackedDemoScene& scene)
         if (cached)
         {
             // S0.8B: prefetched geometry uploads without a main-thread GPU wait; the batch scan waits for its publication.
-            mesh = scene.m_assets.ResolvePreparedMesh(prefetch->meshReference, completion, &error, &m_renderer,
-                prefetch->staging.valid() ? prefetch->staging.get() : Microsoft::WRL::ComPtr<ID3D12Resource>{},
-                prefetch->stagingCapacity);
+            if (scene.IsArchiveActivation())
+            {
+                auto prepared = scene.m_assets.ResolvePreparedCookedMesh(prefetch->meshReference, completion, m_meshPreparation,
+                    m_renderer, *scene.m_runtime, &m_renderer, prefetch->build.get());
+                mesh = prepared.mesh;
+                error = std::move(prepared.error);
+            }
+            else
+            {
+                mesh = scene.m_assets.ResolvePreparedMesh(prefetch->meshReference, completion, &error, &m_renderer,
+                    prefetch->build.get());
+            }
         }
 
         stepTiming.reset();
@@ -8035,8 +8132,10 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
         ++newRequests;
 
         const StreamingTelemetry::Scope requestTiming(StreamingTelemetry::Metric::MeshPrefetchRequestNs);
-        const auto result = m_meshPreparation.Request(ProjectPaths(scene.GetProjectRoot()), m_projectAssetRegistry, *asset,
-            m_meshImportPrefetchGeneration, &m_meshCPUCache);
+        const auto result = scene.IsArchiveActivation() ? m_meshPreparation.RequestCooked({scene.ArchiveSource()->provider, *asset,
+                m_meshImportPrefetchGeneration, ProjectMeshPreparationService::PreparationMode::Geometry}, m_meshCPUCache) :
+            m_meshPreparation.Request(ProjectPaths(scene.GetProjectRoot()), m_projectAssetRegistry, *asset,
+                m_meshImportPrefetchGeneration, &m_meshCPUCache);
 
         if (result.status != ProjectMeshPreparationService::Status::Accepted &&
             result.status != ProjectMeshPreparationService::Status::Available)
@@ -8045,7 +8144,7 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
             return false;
         }
 
-        m_meshImportPrefetch.push_back({reference, result.ticket, std::nullopt});
+        m_meshImportPrefetch.push_back({reference, result.ticket, std::nullopt, nullptr});
         return true;
     };
 
@@ -8065,7 +8164,7 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
     // stops here until a later frame.
     const auto revision = scene.GetScene().GetStructureRevision();
 
-    if (m_meshImportPrefetchOrderRevision != revision || (m_meshImportPrefetchOrder.empty() && m_meshImportPrefetchNext == 0))
+    if (m_meshImportPrefetchOrderRevision != revision)
     {
         const std::vector<FileSceneRuntime::MeshObject>& meshes = CollectFrameMeshObjects(scene);
         std::set<std::string> seen;
@@ -8103,7 +8202,7 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
 namespace
 {
     // W6.4 residency batching controls, read once:
-    //   ENGINE_RESIDENCY_BUDGET_MS=<ms>           main-thread budget of one residency stage (default 8)
+    //   ENGINE_RESIDENCY_BUDGET_MS=<ms>           main-thread budget of one residency stage (default 1)
     //   ENGINE_RESIDENCY_BULK_BUDGET_MS=<ms>      the budget while a scene opens (default 60; mesh loading P5)
     //   ENGINE_RESIDENCY_BATCH=<n>                fixed batch size instead of the adaptive one (32 = the pre-W6.4 behaviour)
     //   ENGINE_RESIDENCY_NEW_GEOMETRY_INDICES=<n> index count of new BLAS geometry one batch may add (default 3,000,000)
@@ -8113,7 +8212,7 @@ namespace
         {
             const char* text = std::getenv("ENGINE_RESIDENCY_BUDGET_MS");
             const double value = text ? std::atof(text) : 0.0;
-            return value > 0.0 ? value : 8.0;
+            return value > 0.0 ? value : 1.0;
         }();
 
         return budget;
@@ -8170,7 +8269,7 @@ void Engine::ObserveAutomaticResidencyFrame()
     {
         // The published batch's last stage was this frame's publication.
         scheduler.batchWorstStageMilliseconds = (std::max)(scheduler.batchWorstStageMilliseconds, stage);
-        const double budget = scheduler.opening ?
+        const double budget = scheduler.opening || IsLoadingScreenShown() ?
             (std::max)(ResidencyStageBudgetMilliseconds(), ResidencyBulkStageBudgetMilliseconds()) :
             ResidencyStageBudgetMilliseconds();
 
@@ -8180,7 +8279,8 @@ void Engine::ObserveAutomaticResidencyFrame()
         }
         else if (scheduler.batchWorstStageMilliseconds > budget)
         {
-            scheduler.adaptiveLimit = (std::max)(MinimumResidencyBatch, scheduler.adaptiveLimit / 2);
+            scheduler.adaptiveLimit = (std::max)(scheduler.opening ? MinimumResidencyBatch : MinimumStreamingBatch,
+                scheduler.adaptiveLimit / 2);
         }
         else if (scheduler.batchWorstStageMilliseconds < budget / 2 && scheduler.completedBatch >= scheduler.adaptiveLimit)
         {
@@ -8479,6 +8579,20 @@ void Engine::AdvanceSpawnPrerequisites(FileBackedDemoScene& scene, bool idle)
         }
     }
 
+    // A built game's materials decode from its archive and join the material table as a streamed level's do.
+    if(scene.IsArchiveActivation())
+    {
+        std::string error;
+
+        if(idle && !nextMaterial.empty() && scene.m_assets.AdmitLevelMaterials(m_renderer, {{nextMaterial, 1}}, 0, error) !=
+            FileSceneAssetCatalog::MaterialAdmissionStep::Wait && !scene.m_assets.FindPublishedMaterial(nextMaterial, m_renderer))
+        {
+            giveUp(nextMaterial, error.empty() ? scene.m_assets.GetLastMaterialError() : error);
+        }
+
+        return;
+    }
+
     // 3. One material admission at a time, through the incremental admission path (not while an Editor material operation owns
     // the preparation service).
     if(!m_spawnMaterialAdmission && !nextMaterial.empty() && !m_pendingViewportMaterialBinding && !m_pendingIncrementalMaterial &&
@@ -8603,10 +8717,27 @@ void Engine::AdvanceThreadCells()
         !m_pendingEditorSceneOperation && !m_pendingMaterialAssignment && !m_pendingIncrementalMaterial &&
         !m_demoSceneManager.HasPendingSceneChange() && !runtime.HasStagedMeshResidency() &&
         MeshResidencyPublication::CanPrepareGeometry(m_renderer, runtime);
+    const std::uint64_t structureBefore = runtime.GetScene().GetStructureRevision();
+    const std::uint64_t growthsBefore = runtime.GetSlotGrowthCount();
     m_threadCells.Advance(runtime, scene->m_assets, m_renderer, mayRestructure);
+
+    if(runtime.GetSlotGrowthCount() != growthsBefore)
+    {
+        AdoptSlotGrowth(runtime.GetScene(), structureBefore);
+        m_editor.AcceptSlotGrowth(*scene, structureBefore);
+    }
+
     const ThreadCellPresenter::Statistics& statistics = m_threadCells.GetStatistics();
     m_editor.SetThreadsStatistics({statistics.sets, statistics.cells, statistics.threads, statistics.triangles,
         statistics.lastGenerationMs});
+}
+
+void Engine::AdoptSlotGrowth(const Scene& scene, std::uint64_t structureBefore)
+{
+    if(structureBefore == m_renderedSceneStructureRevision)
+    {
+        m_renderedSceneStructureRevision = scene.GetStructureRevision();
+    }
 }
 
 void Engine::AdvanceSpawnResidency()
@@ -8674,7 +8805,6 @@ void Engine::AdvanceSpawnResidency()
                 std::to_string(m_spawnResidencyBatchLimit) + (split ? " (BLAS work budget)." : " (published)."));
         }
 
-        m_spawnResidencyPublished = false;
         m_spawnResidencyOverBudget = false;
 
         for(auto& entry : awaiting)
@@ -8682,13 +8812,15 @@ void Engine::AdvanceSpawnResidency()
             const bool inBatch = std::ranges::find(m_spawnResidencyBatch, std::make_pair(entry.slot, entry.entity)) !=
                 m_spawnResidencyBatch.end();
 
-            if(inBatch && !split && ++entry.attempts == 3)
+            if(inBatch && !split && !m_spawnResidencyDisplaced && ++entry.attempts == 3)
             {
                 Log::Warning("Spawned entity in render slot " + std::to_string(entry.slot) +
                     " was not drawn after three residency publications; it stays undrawn.");
             }
         }
 
+        m_spawnResidencyPublished = false;
+        m_spawnResidencyDisplaced = false;
         m_spawnResidencyBatch.clear();
     }
 
@@ -8827,6 +8959,7 @@ void Engine::AdvanceAutomaticMeshResidency()
     {
         const MeshLoadTiming::AddScope timing(slowAdvance.uploads);
         scene->m_assets.PollMeshUploads(m_renderer);
+        scene->m_assets.HoldMeshSources(m_streamAroundCamera || m_worldPlay);
     }
     // S0.4: keep prefetched imports moving every frame (integration itself waits for the idle boundary below).
     {
@@ -8883,6 +9016,8 @@ void Engine::AdvanceAutomaticMeshResidency()
     if (revision != scheduler.structureRevision)
     {
         scheduler.cursor = 0;
+        scheduler.pending.clear();
+        scheduler.slotsScanned = false;
         scheduler.settled = false;
         scheduler.structureRevision = revision;
         scheduler.failures.clear();
@@ -8897,14 +9032,18 @@ void Engine::AdvanceAutomaticMeshResidency()
     const std::array<std::uint64_t, 3> runtimeState{scene->m_runtime->GetFileScene().GetEditRevision(),
         scene->m_runtime->GetValidityEpoch(), scene->m_runtime->GetResidencyRevision()};
 
-    if (scheduler.cursor == 0)
+    if (scheduler.cursor == 0 && scheduler.pending.empty())
     {
         if (scheduler.settled && scheduler.failures.empty() && runtimeState == scheduler.scannedState)
         {
             return;
         }
 
-        scheduler.scanStartState = runtimeState;
+        if (scheduler.settled || !scheduler.slotsScanned)
+        {
+            scheduler.scanStartState = runtimeState;
+            scheduler.slotsScanned = false;
+        }
     }
 
     // Unreachable for an admitted scene: document validation enforces MaximumSceneObjects for flat and hierarchical scenes alike
@@ -8940,16 +9079,39 @@ void Engine::AdvanceAutomaticMeshResidency()
     // or batch can change the catalog.
     std::optional<FileSceneAssetCatalog::ValidationPass> catalogPass(std::in_place, scene->m_assets);
 
-    for (size_t scanned = 0; scanned < scanBudget && scheduler.cursor < objects.size() && batch.size() < limit; ++scanned)
+    const auto scanLeft = [&]
     {
-        const auto index = scheduler.cursor;
+        return !scheduler.pending.empty() || (!scheduler.slotsScanned && scheduler.cursor < objects.size());
+    };
+    const auto advance = [&]
+    {
+        if (scheduler.pending.empty())
+        {
+            ++scheduler.cursor;
+        }
+        else
+        {
+            scheduler.pending.pop_front();
+        }
+    };
+
+    for (size_t scanned = 0; scanned < scanBudget && scanLeft() && batch.size() < limit; ++scanned)
+    {
+        const auto index = scheduler.pending.empty() ? scheduler.cursor : scheduler.pending.front();
 
         // ECS phase 6: a deleted object's slot (tombstoned or free) presents nothing to make resident. ECS phase 9 (9c-3): nor
         // does a runtime slot for this scan (it has no authored metadata; a spawn requests its own residency, keyed by its slot):
         // without the skip, a mesh-less runtime slot in the scan window would stall the scan as "metadata unavailable".
-        if (objects[index].GetMesh() || !scene->GetScene().IsSlotLive(index) || scene->GetScene().IsRuntimeSlot(index))
+        // An object can be both listed and met by the scan over all slots.
+        const bool gathered = std::ranges::any_of(batch, [index](const FileSceneRuntime::MeshResidencyRequest& request)
         {
-            ++scheduler.cursor;
+            return request.selection.runtimeIndex == index;
+        });
+
+        if (gathered || index >= objects.size() || objects[index].GetMesh() || !scene->GetScene().IsSlotLive(index) ||
+            scene->GetScene().IsRuntimeSlot(index))
+        {
+            advance();
             continue;
         }
 
@@ -8977,7 +9139,7 @@ void Engine::AdvanceAutomaticMeshResidency()
 
         if (selection->meshReference.empty() || IsTerminalAutomaticFailure(*selection))
         {
-            ++scheduler.cursor;
+            advance();
             continue;
         }
 
@@ -9015,7 +9177,7 @@ void Engine::AdvanceAutomaticMeshResidency()
                 return;
             }
 
-            ++scheduler.cursor;
+            advance();
             scheduler.isolate.clear();
             std::erase_if(scheduler.failures, [&](const auto& saved)
             {
@@ -9034,7 +9196,7 @@ void Engine::AdvanceAutomaticMeshResidency()
         {
             newGeometryIndices += candidate->mesh->GetIndexCount();
 
-            if (!batch.empty() && newGeometryIndices > ResidencyNewGeometryBudget())
+            if (!batch.empty() && newGeometryIndices > ResidencyNewGeometryBudget() / (scheduler.opening ? 1 : 30))
             {
                 break; // This object starts the next batch.
             }
@@ -9045,7 +9207,7 @@ void Engine::AdvanceAutomaticMeshResidency()
             return saved.selection.objectID == selection->objectID;
         });
         batch.push_back({*selection, *candidate});
-        ++scheduler.cursor;
+        advance();
 
         if (isolated)
         {
@@ -9065,7 +9227,7 @@ void Engine::AdvanceAutomaticMeshResidency()
         return;
     }
 
-    if (scheduler.cursor < objects.size())
+    if (scanLeft())
     {
         return;
     }
@@ -9100,13 +9262,19 @@ void Engine::AdvanceAutomaticMeshResidency()
         MeshLoadTiming::ReportHashedBytes("settled");
 
         scheduler.settled = true;
-        scheduler.opening = false;
+
+        if (std::exchange(scheduler.opening, false))
+        {
+            // The opening's large batches say nothing about what fits beside a running game.
+            scheduler.adaptiveLimit = scheduler.batchLimit = MinimumStreamingBatch;
+        }
     }
 
     // Low-frequency discovery resumes to notice binding/source changes after
     // settlement. No import retry occurs for an unchanged recorded failure.
     scheduler.scannedState = scheduler.scanStartState;
     scheduler.cursor = 0;
+    scheduler.slotsScanned = true;
     scheduler.retryAfter = now + std::chrono::seconds(1);
 }
 
@@ -9380,7 +9548,7 @@ bool Engine::StartBuildGame(BuildGame::Settings settings, std::string& error, bo
 std::optional<EditorColliderOverlay> Engine::CaptureEditorColliderOverlayForFrame(const FileSceneRuntime* runtime, bool editableScene) const
 {
     // Skip construction and capture entirely when hidden. Simulation/presentation still run normally.
-    // Only the Editor frame of an editable scene captures; packaged and archive frames never do.
+    // Only the Editor frame of an editable scene or World captures; packaged and archive frames never do.
     const bool collidersVisible = m_editor.ArePhysicsCollidersVisible();
     const bool frustaVisible = m_editor.AreCameraFrustaVisible();
     const bool lightWireframesVisible = m_editor.AreLightWireframesVisible();

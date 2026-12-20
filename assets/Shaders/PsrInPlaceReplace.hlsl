@@ -35,6 +35,7 @@
 #define PSR_MAX_CHAIN 1
 #endif
 
+#include "SceneDepth.hlsli"
 #include "PathTracePrimarySurface.hlsli"
 #include "PsrEligibility.hlsli"
 #include "SceneRayMask.hlsli"
@@ -122,8 +123,8 @@ struct PsrSamplingDiagnostics
 
 static PsrSamplingDiagnostics g_psrSampling = (PsrSamplingDiagnostics)0;
 
-// The largest material index whose -(i + 1) fp16 stores exactly (PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS).
-static const uint PSR_MAXIMUM_REPLACEMENT_MATERIAL = 2047u;
+// The largest material row a replaced pixel names (PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS - 1).
+static const uint PSR_MAXIMUM_REPLACEMENT_MATERIAL = 4095u;
 // PSR.1's reflected-ray TMax (PathTraceLights.hlsli's PATH_TRACE_DISTANT_LIGHT_DISTANCE).
 static const float PSR_REFLECTED_RAY_MAXIMUM_DISTANCE = 1.0e27f;
 
@@ -754,7 +755,7 @@ PixelOutput PSMain(VertexOutput input)
     const float4 virtualClip = mul(cameraRelativeViewProjection, float4(virtualPoint, 1.0f));
     const float virtualDepth = virtualClip.z / virtualClip.w;
 
-    if(!(virtualClip.w > 0.0f) || !(virtualDepth > 0.0f) || !(virtualDepth < 1.0f))
+    if(!(virtualClip.w > 0.0f) || !(virtualDepth > SCENE_DEPTH_FAR) || !(virtualDepth < SCENE_DEPTH_NEAR))
     {
         PsrStoreDiagnostic(pixel, PSR_DIAGNOSTIC_DEPTH_RANGE, replacementInstance, replacementPrimitive,
             payload.hitDistance, replacementBarycentrics, payload.uv);
@@ -825,14 +826,14 @@ PixelOutput PSMain(VertexOutput input)
         PsrReflectDirection(payload.shadingNormal * facing, chainPlaneNormal) : payload.shadingNormal * facing;
     const float3 chainedGeometricNormal = chained ?
         PsrReflectDirection(payload.geometricNormal * facing, chainPlaneNormal) : payload.geometricNormal * facing;
-    output.surface = float4(PsrReflectDirection(chainedShadingNormal, planeNormal), -(float(payload.materialIndex) + 1.0f));
+    output.surface = float4(PsrReflectDirection(chainedShadingNormal, planeNormal), -MaterialRowEncode(payload.materialIndex + 1u));
     output.geometricNormal = float4(PsrReflectDirection(chainedGeometricNormal, planeNormal),
         replacement.material.metallic);
     // The chain length (M2-A.1's key): 1.0 as the K = 1 pass writes, 2.0 for a two-mirror chain.
     motion.w = chained ? 2.0f : 1.0f;
 #else
     output.surface = float4(PsrReflectDirection(payload.shadingNormal * facing, planeNormal),
-        -(float(payload.materialIndex) + 1.0f));
+        -MaterialRowEncode(payload.materialIndex + 1u));
     output.geometricNormal = float4(PsrReflectDirection(payload.geometricNormal * facing, planeNormal),
         replacement.material.metallic);
 #endif

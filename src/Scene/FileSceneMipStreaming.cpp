@@ -5,7 +5,8 @@
 // floor). A texture wants the level logFootprint + log2(its smaller side), minus a margin of kept levels, over all its materials.
 //
 // Residency: each registered texture has a resident top (the full chain's level the live resource starts at), between 0 and its
-// maximum (the level that is still at least 256 texels; levels below are always resident). Finer levels are loaded at once when
+// maximum (the level that is still at least 256 texels; levels below are always resident). With coarse-first loads
+// (FileSceneTextureStreaming.cpp) most textures start at their maximum. Finer levels are loaded at once when
 // wanted; levels are dropped once the feedback is half a level coarser for a hold time (at once under pressure). Memory pressure
 // adds a bias of dropped levels: hard pressure to every texture, soft pressure (with the Textures category over its share) to
 // the least-wanted (unseen, or wanting less than full size); biases decay once pressure is gone.
@@ -45,14 +46,13 @@ namespace
         &Material::heightTexture, &Material::opacityTexture, &Material::emissionTexture, &Material::subsurfaceTexture,
         &Material::layersTexture, &Material::specularTexture, &Material::anisotropyTexture};
 
-    // Levels at least this wide stay droppable; the floor below them is always resident.
-    constexpr unsigned int kFloorTexels = 256;
     // In flight at once, and started per frame.
-    constexpr std::size_t kMaximumGrows = 3;
+    // Grows: the first views of a coarse-first scene ask for many at once (p1-05); each reads only its own levels. The
+    // preparation service takes 16 requests, shared with the textures still on their first load.
+    constexpr std::size_t kMaximumGrows = 8;
     constexpr std::size_t kMaximumCopies = 4;
-    constexpr std::size_t kMaximumStartsPerFrame = 2;
-    // Material table rows a 16-bit float G-buffer channel names exactly (MipFeedbackReduce.hlsl).
-    constexpr unsigned int kExactRasterRows = 2048;
+    constexpr std::size_t kMaximumStartsPerFrame = 4;
+    constexpr std::size_t kMaximumCopyStartsPerFrame = 2;
 
     double EnvironmentNumber(const char* name, double fallback)
     {
@@ -89,12 +89,6 @@ namespace
         return hold;
     }
 
-    bool BlockCompressed(DXGI_FORMAT format)
-    {
-        return (format >= DXGI_FORMAT_BC1_TYPELESS && format <= DXGI_FORMAT_BC5_SNORM) ||
-            (format >= DXGI_FORMAT_BC6H_TYPELESS && format <= DXGI_FORMAT_BC7_UNORM_SRGB);
-    }
-
     std::uint64_t AllocationBytes(ID3D12Device* device, unsigned int width, unsigned int height, unsigned int mips,
         DXGI_FORMAT format)
     {
@@ -115,7 +109,7 @@ namespace
     }
 }
 
-void FileSceneAssetCatalog::RegisterMipStreamingTexture(const TextureCacheKey& key, LiveTexture& live)
+void FileSceneAssetCatalog::RegisterMipStreamingTexture(const TextureCacheKey& key, LiveTexture& live, const TextureChain& chain)
 {
     const auto interpretation = std::get<2>(key);
     ID3D12Resource* resource = live.texture.GetResource();
@@ -128,31 +122,16 @@ void FileSceneAssetCatalog::RegisterMipStreamingTexture(const TextureCacheKey& k
     }
 
     const D3D12_RESOURCE_DESC description = resource->GetDesc();
-    const unsigned int width = static_cast<unsigned int>(description.Width);
-    const unsigned int height = description.Height;
+    const unsigned int width = chain.width;
+    const unsigned int height = chain.height;
 
     if(description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.DepthOrArraySize != 1 ||
-        description.MipLevels <= 1 || (std::max)(width, height) <= kFloorTexels)
+        description.MipLevels + chain.firstMip != chain.mips || chain.mips <= 1)
     {
         return;
     }
 
-    const bool blocks = BlockCompressed(description.Format);
-    unsigned int maximumTop = 0;
-
-    while(maximumTop + 1 < description.MipLevels)
-    {
-        const unsigned int next = maximumTop + 1;
-        const unsigned int nextWidth = (std::max)(1u, width >> next);
-        const unsigned int nextHeight = (std::max)(1u, height >> next);
-
-        if((std::max)(nextWidth, nextHeight) < kFloorTexels || (blocks && (nextWidth % 4 != 0 || nextHeight % 4 != 0)))
-        {
-            break;
-        }
-
-        maximumTop = next;
-    }
+    const unsigned int maximumTop = TextureResidencyFloor(width, height, chain.mips, description.Format);
 
     if(maximumTop == 0 || live.texture.GetSRVFormat() == DXGI_FORMAT_UNKNOWN)
     {
@@ -170,13 +149,14 @@ void FileSceneAssetCatalog::RegisterMipStreamingTexture(const TextureCacheKey& k
     state.key = key;
     state.fullWidth = width;
     state.fullHeight = height;
-    state.fullMips = description.MipLevels;
+    state.fullMips = chain.mips;
     state.resourceFormat = description.Format;
     state.srvFormat = live.texture.GetSRVFormat();
     state.maximumTop = maximumTop;
-    state.residentTop = 0;
-    state.fullBytes = AllocationBytes(m_device, width, height, description.MipLevels, description.Format);
-    state.residentBytes = state.fullBytes;
+    state.residentTop = chain.firstMip;
+    state.fullBytes = AllocationBytes(m_device, width, height, chain.mips, description.Format);
+    state.residentBytes = chain.firstMip == 0 ? state.fullBytes : AllocationBytes(m_device,
+        static_cast<unsigned int>(description.Width), description.Height, description.MipLevels, description.Format);
     state.coarserSince = {};
     state.lastSeen = Clock::now();
     state.bias = 0;
@@ -298,7 +278,8 @@ bool FileSceneAssetCatalog::PublishMipSwaps()
         row.anisotropyTextureIndex = fresh.anisotropyTextureIndex;
     }
 
-    if(!valid || !m_textureRenderer->SubmitMaterialTableRevision(m_streamingTable, table, std::move(leases), &error, true))
+    if(!valid || !m_textureRenderer->SubmitMaterialTableRevision(m_streamingTable, table, std::move(leases), &error,
+        MaterialRevisionKind::BindingOnly))
     {
         // Back as they were; retried next frame (a deferred dependency capacity), or the swaps are dropped on a hard error.
         for(auto& [live, state] : swaps)
@@ -342,7 +323,7 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
 {
     m_mipCounters.swapsLastFrame = 0;
 
-    if(!MipStreamingEnabled() || !m_textureRenderer || !m_texturePreparation || !m_registry)
+    if(!MipStreamingEnabled() || !m_textureRenderer || !m_texturePreparation || (!m_registry && !m_archiveStreaming))
     {
         MemoryBudget::SetTextureStreamingActivity({});
         return;
@@ -387,8 +368,7 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
 
         if(state.job == Job::Preparing && !state.prepared && state.cpuTicket)
         {
-            const ProjectPaths paths(std::get<0>(state.key));
-            auto completion = m_texturePreparation->Poll(state.cpuTicket, paths, *m_registry);
+            auto completion = PollTexture(state.cpuTicket, state.key);
 
             if(!completion)
             {
@@ -414,7 +394,8 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             const PreparedProjectTexture& prepared = *completion->prepared;
 
             if(prepared.width != state.fullWidth || prepared.height != state.fullHeight ||
-                prepared.subresources.size() != state.fullMips || prepared.resourceFormat != state.resourceFormat)
+                prepared.firstMip + prepared.subresources.size() != state.fullMips || prepared.firstMip > state.jobTop ||
+                prepared.resourceFormat != state.resourceFormat || completion->identity.digest != live->source.digest)
             {
                 // The source changed under the texture (a saved revision republishes it): no more grows from this one.
                 Log::Warning("Mip streaming: " + live->assetID + " no longer matches its source; streaming stops for it.");
@@ -424,6 +405,8 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             }
 
             state.prepared = completion->prepared;
+            m_mipCounters.reloadBytesRead += completion->read.bytesRead;
+            m_mipCounters.reloadBytesWhole += completion->read.wholeBytes;
         }
 
         if(state.job == Job::Preparing && state.prepared)
@@ -563,10 +546,7 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             }
 
             // Height and opacity reads feed bakes (displacement pyramid, opacity micromaps): such a texture keeps its chain.
-            // So does a texture of a material past row 2047: the G-buffer stores the row in a 16-bit float, which names
-            // rows exactly only up to 2048 (MipFeedbackReduce.hlsl), so its raster feedback could land on another row.
-            if(kTextureMembers[slot] == &Material::heightTexture || kTextureMembers[slot] == &Material::opacityTexture ||
-                material->gpuIndex >= kExactRasterRows)
+            if(kTextureMembers[slot] == &Material::heightTexture || kTextureMembers[slot] == &Material::opacityTexture)
             {
                 excluded.insert(found->second);
                 continue;
@@ -588,12 +568,28 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
         m_mipCounters.lastFeedbackSerial = serial;
     }
 
-    // New jobs only once the scene's textures have settled (initial streaming keeps the upload capacity, and warm-cache
-    // eviction waits on settled textures).
-    const bool mayStart = fresh && IsTextureStreamingSettled();
+    // Copies to coarser levels only once the scene's textures have settled (initial streaming keeps the upload capacity, and
+    // warm-cache eviction waits on settled textures). Finer levels also while the last first loads are on the GPU or wait for
+    // their publication, but never ahead of a texture that still has none (p1-05).
+    const bool settled = IsTextureStreamingSettled();
+    const bool firstLoads = !settled && std::any_of(m_streamingTextures.begin(), m_streamingTextures.end(), [](const auto& entry)
+    {
+        return entry.second.phase == StreamingTexture::Phase::Requested || entry.second.phase == StreamingTexture::Phase::Preparing;
+    });
+    const bool mayStart = fresh && !firstLoads;
     std::size_t grows = 0;
     std::size_t copies = 0;
-    std::size_t started = 0;
+    std::size_t copiesStarted = 0;
+    std::size_t refining = 0;
+
+    struct Grow
+    {
+        LiveTexture* live;
+        MipStreamingTexture* state;
+        unsigned int target;
+    };
+
+    std::vector<Grow> wantedGrows;
 
     for(const auto& [live, state] : m_mipStreaming)
     {
@@ -645,6 +641,12 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
         const unsigned int target = (std::min)(state.maximumTop, wanted + state.bias);
         const unsigned int coarserTarget = (std::min)(state.maximumTop, wantedCoarser + state.bias);
 
+        if(target < state.residentTop || state.job == Job::Preparing || state.job == Job::Uploading ||
+            (state.job == Job::Ready && state.jobTop < state.residentTop))
+        {
+            ++refining;
+        }
+
         if(!fresh || state.job != Job::None)
         {
             continue;
@@ -667,7 +669,7 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             state.coarserSince = {};
         }
 
-        if(!mayStart || started >= kMaximumStartsPerFrame || now < state.retryAfter)
+        if(!mayStart || now < state.retryAfter)
         {
             continue;
         }
@@ -676,25 +678,12 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
 
         if(target < state.residentTop)
         {
-            if(grows >= kMaximumGrows)
-            {
-                continue;
-            }
+            wantedGrows.push_back({live, &state, target});
+            continue;
+        }
 
-            const auto id = AssetID::Parse(std::get<1>(state.key));
-
-            if(!id || !m_texturePreparation->Request(ProjectPaths(std::get<0>(state.key)), *m_registry, *id,
-                std::get<2>(state.key), {}, m_streamingGeneration, state.cpuTicket, error))
-            {
-                state.retryAfter = now + (error.starts_with("Deferred:") ? std::chrono::milliseconds(30) :
-                    std::chrono::milliseconds(5000));
-                continue;
-            }
-
-            state.jobTop = target;
-            state.job = Job::Preparing;
-            ++grows;
-            ++started;
+        if(!settled || copiesStarted >= kMaximumCopyStartsPerFrame)
+        {
             continue;
         }
 
@@ -730,10 +719,73 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             state.job = Job::Copying;
             state.coarserSince = {};
             ++copies;
-            ++started;
+            ++copiesStarted;
         }
     }
 
+    // The blurriest first: most levels missing, then the smaller load.
+    std::sort(wantedGrows.begin(), wantedGrows.end(), [](const Grow& left, const Grow& right)
+    {
+        const unsigned int leftMissing = left.state->residentTop - left.target;
+        const unsigned int rightMissing = right.state->residentTop - right.target;
+        return leftMissing != rightMissing ? leftMissing > rightMissing : left.state->fullBytes < right.state->fullBytes;
+    });
+    std::size_t growsStarted = 0;
+
+    for(const Grow& grow : wantedGrows)
+    {
+        if(grows >= kMaximumGrows || growsStarted >= kMaximumStartsPerFrame)
+        {
+            break;
+        }
+
+        MipStreamingTexture& state = *grow.state;
+        const TextureSource& source = grow.live->source;
+        const auto id = AssetID::Parse(std::get<1>(state.key));
+        // Streaming phase 1 (p1-04): only the levels the new texture has, from the source the resident one was made of.
+        ProjectTexturePreparationService::Options options;
+        options.range.firstMip = grow.target;
+        options.known = ProjectTexturePreparationService::KnownSource{source.size, source.modified, source.digest};
+        std::string error;
+
+        if(!id || !RequestTexture(*id, state.key, std::move(options), state.cpuTicket, error))
+        {
+            state.retryAfter = now + (error.starts_with("Deferred:") ? std::chrono::milliseconds(30) :
+                std::chrono::milliseconds(5000));
+            continue;
+        }
+
+        state.jobTop = grow.target;
+        state.job = Job::Preparing;
+        ++grows;
+        ++growsStarted;
+    }
+
+    // One log line per spell of loading finer levels (a scene's opening, a level's arrival): ended once nothing on screen has
+    // wanted a finer level for half a second.
+    if(refining != 0)
+    {
+        if(m_mipCounters.refiningPeak == 0)
+        {
+            m_mipCounters.refiningSince = now;
+        }
+
+        m_mipCounters.refiningPeak = (std::max)(m_mipCounters.refiningPeak, refining);
+        m_mipCounters.refinedSince = now;
+    }
+    else if(m_mipCounters.refiningPeak != 0 && fresh && now - m_mipCounters.refinedSince >= std::chrono::milliseconds(500))
+    {
+        const auto milliseconds = [](Clock::duration duration)
+        {
+            return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+        };
+        Log::Info("Mip streaming: finer levels settled, up to " + std::to_string(m_mipCounters.refiningPeak) +
+            " textures at once, spell ms=" + milliseconds(m_mipCounters.refinedSince - m_mipCounters.refiningSince) +
+            ", activation-to-refined ms=" + milliseconds(m_mipCounters.refinedSince - m_streamingActivated));
+        m_mipCounters.refiningPeak = 0;
+    }
+
+    m_mipCounters.refining = refining;
     ReportMipStreaming(false);
 }
 
@@ -747,6 +799,7 @@ void FileSceneAssetCatalog::ReportMipStreaming(bool force)
     activity.shrinks = m_mipCounters.shrinks;
     activity.swapsLastFrame = m_mipCounters.swapsLastFrame;
     activity.feedbackSerial = m_mipCounters.lastFeedbackSerial;
+    activity.refining = m_mipCounters.refining;
 
     for(const auto& [live, state] : m_mipStreaming)
     {
@@ -776,10 +829,11 @@ void FileSceneAssetCatalog::ReportMipStreaming(bool force)
     constexpr double MiB = 1024.0 * 1024.0;
     char line[512];
     std::snprintf(line, sizeof(line), "Mip streaming: %zu streamed, %zu reduced, resident %.1f of %.1f MiB (saved %.1f MiB), "
-        "swaps %llu finer / %llu coarser, pending %zu loads / %zu copies, bias %zu textures (max %u)", activity.streamed,
+        "swaps %llu finer / %llu coarser, pending %zu loads / %zu copies, bias %zu textures (max %u), reloads read %.1f of %.1f MiB",
+        activity.streamed,
         activity.reduced, activity.residentBytes / MiB, activity.fullBytes / MiB,
         (activity.fullBytes - activity.residentBytes) / MiB, static_cast<unsigned long long>(activity.grows),
         static_cast<unsigned long long>(activity.shrinks), activity.pendingGrows, activity.pendingShrinks, activity.biased,
-        activity.maximumBias);
+        activity.maximumBias, m_mipCounters.reloadBytesRead / MiB, m_mipCounters.reloadBytesWhole / MiB);
     Log::Info(line);
 }

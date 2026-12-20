@@ -1,5 +1,6 @@
 #include <cassert>
 #include "Debug/MemoryRegistry.h"
+#include "Debug/MeshLoadTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Core/Log.h"
 #include <optional>
@@ -620,7 +621,8 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     const auto& registryIndices = state.compaction.enabled ? state.compaction.compactIndices : m_blasRegistry.meshToBottomLevel;
     // Registry index of each BLAS this candidate builds.
     std::unordered_map<const Mesh*, std::size_t> newMeshIndices;
-    const auto ownedMaterials = catalog.GetMaterials();
+    const auto catalogMaterials = catalog.GetMaterials();
+    const std::unordered_set<const Material*> ownedMaterials(catalogMaterials.begin(), catalogMaterials.end());
 
     // A resident object's geometry, slot metadata and slot materials (the candidate's admission rules).
     const auto validateResident = [&](const RenderSlotBinding& object)
@@ -647,7 +649,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             const auto* material = object.GetSlotMaterial(slot.id);
 
             if (!material || material->gpuIndex >= materialCount ||
-                std::find(ownedMaterials.begin(), ownedMaterials.end(), material) == ownedMaterials.end())
+                !ownedMaterials.contains(material))
             {
                 return Fail(error, "Candidate slot material is absent from the retained scene material table.");
             }
@@ -1145,7 +1147,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
 
             const std::size_t appendedSize = tableSize + tail.size();
             const std::size_t waste = appendedSize - (std::min)(live, appendedSize);
-            const bool compact = static_cast<double>(waste) <= m_slotMaterialWasteFractionForTesting * static_cast<double>(appendedSize);
+            const bool compact = waste <= SlotMaterialWasteFloor || static_cast<double>(waste) <= m_slotMaterialWasteFractionForTesting * static_cast<double>(appendedSize);
             const bool few = static_cast<double>(changed.size()) <= RecordPatchFraction * static_cast<double>(objects.size());
             changedOnly = compact && few;
 
@@ -1446,6 +1448,16 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     }
 
     phases.Mark(StreamingTelemetry::Sample::CandidateSnapshot);
+
+    if (MeshLoadTiming::Enabled() && !changedOnly)
+    {
+        MeshLoadTiming::Log("wholecandidate|incremental=" + std::to_string(incremental) + "|compactRegistry=" +
+            std::to_string(m_compactRegistry) + "|slots=" + std::to_string(objects.size()) + "|activeSlots=" +
+            std::to_string(active.materialBindings.size()) + "|instances=" + std::to_string(active.instances.size()) +
+            "|tableCopyJobs=" + std::to_string(m_tableCopyJobs.size()) + "|materialTable=" +
+            std::to_string(active.slotMaterialTable.size()) + "|materialLive=" + std::to_string(active.slotMaterialLive));
+    }
+
     // ECS phase 9 (9b-4 measurement): the tables' allocations and staging fill.
     std::optional<StreamingTelemetry::Scope> tableTiming(std::in_place, StreamingTelemetry::Metric::CandidateTableAllocNs);
 

@@ -1,3 +1,5 @@
+#include "SceneDepth.hlsli"
+
 struct DenoiseConstants
 {
     row_major float4x4 inverseViewProjection;
@@ -79,7 +81,7 @@ void CSMain(
     float centerDepth =
         depthTexture[pixel];
 
-    if(centerDepth >= 1.0f)
+    if(!SceneDepthIsSurface(centerDepth))
     {
         outputTexture[pixel] =
             centerVisibility;
@@ -134,7 +136,7 @@ void CSMain(
                 depthTexture[
                     samplePixel];
 
-            if(sampleDepth >= 1.0f)
+            if(!SceneDepthIsSurface(sampleDepth))
             {
                 continue;
             }

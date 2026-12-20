@@ -1,4 +1,6 @@
 #include "assets/EngineAssetPak.h"
+
+#include "Core/StreamingIO.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -29,6 +31,9 @@
 //     (the end of each block, counted from the end of the table) followed by the blocks. Block k decodes to
 //     min(64 KiB, U - k * 64 KiB) bytes; a block stored at exactly that size is raw, a shorter one is one zstd frame.
 //     The table lives in the payload so the TOC record stays 128 bytes.
+//
+// An archive in parts: the first part has a Resource entry PartsID of payload version 1, the 32-byte identities of parts 2, 3, ...
+// in order. Each of those is an archive of its own in the files PartPath names. No asset is in two parts.
 namespace EngineAssetPak
 {
 namespace
@@ -263,44 +268,33 @@ std::uint64_t BlockDecodedBytes(std::uint64_t decodedBytes, std::uint64_t block)
     return std::min<std::uint64_t>(BlockBytes, decodedBytes - block * BlockBytes);
 }
 
-struct DecompressContext
-{
-    ZSTD_DCtx* context = ZSTD_createDCtx();
-
-    DecompressContext()
-    {
-        Require(context != nullptr, "zstd decoder unavailable.");
-    }
-
-    ~DecompressContext()
-    {
-        ZSTD_freeDCtx(context);
-    }
-
-    DecompressContext(const DecompressContext&) = delete;
-    DecompressContext& operator=(const DecompressContext&) = delete;
-};
-
-// One block: raw when stored at its decoded size, else exactly one zstd frame of exactly that decoded size.
-void DecodeBlock(DecompressContext& decoder, std::span<const std::byte> stored, std::span<std::byte> decoded)
-{
-    Require(!stored.empty() && stored.size() <= decoded.size(), "Invalid archive block size.");
-
-    if (stored.size() == decoded.size())
-    {
-        std::copy(stored.begin(), stored.end(), decoded.begin());
-        return;
-    }
-
-    const size_t result = ZSTD_decompressDCtx(decoder.context, decoded.data(), decoded.size(), stored.data(), stored.size());
-    Require(!ZSTD_isError(result) && result == decoded.size(), "Corrupt compressed archive block.");
-}
+constexpr std::uint32_t PartsPayloadVersion = 1;
+// Kept free in the first archive for the list of parts.
+constexpr std::uint64_t PartsReserveBytes = 64 * 1024;
+static_assert(MaximumParts * sizeof(Digest) < PartsReserveBytes);
 
 void CheckTableEnd(std::uint64_t previousEnd, std::uint64_t end, std::uint64_t decodedBlockBytes)
 {
     Require(end > previousEnd && end - previousEnd <= decodedBlockBytes, "Invalid archive block table.");
 }
 } // namespace
+
+AssetID PartsID()
+{
+    return *AssetID::Parse("00000000-0000-0000-0000-000000000041");
+}
+
+std::filesystem::path PartPath(const std::filesystem::path& archive, std::uint32_t part)
+{
+    if (part == 0)
+    {
+        return archive;
+    }
+
+    std::filesystem::path path = archive;
+    path.replace_extension(L"." + std::to_wstring(part + 1) + archive.extension().wstring());
+    return path;
+}
 
 EncodedEntry Encode(std::span<const std::byte> bytes, const WriteOptions& options)
 {
@@ -373,6 +367,15 @@ struct Writer::State
     std::vector<Entry> entries;
     std::unordered_set<std::string> identities;
     std::uint64_t end = HeaderBytes;
+    std::uint32_t part = 0;
+
+    static std::unique_ptr<State> Begin(const std::filesystem::path& toc, const std::filesystem::path& payload, const Limits& limits,
+                                        const WriteOptions& options);
+    // Whether an entry of this size still fits, with `reserve` entries and their bytes left free.
+    bool Fits(std::uint64_t storedBytes, std::uint32_t alignment, bool reserve) const;
+    const Entry& Append(const PreparedAsset& asset, const EncodedEntry& encoded);
+    // Publishes this part and returns its identity.
+    Digest Commit();
 
     // Deletes only the temporary files this writer created.
     void Discard() noexcept
@@ -402,6 +405,11 @@ Writer::~Writer()
     {
         m_state->Discard();
     }
+
+    for (const auto& part : m_parts)
+    {
+        part->Discard();
+    }
 }
 
 Writer::Writer(Writer&&) noexcept = default;
@@ -415,10 +423,79 @@ Writer& Writer::operator=(Writer&& other) noexcept
             m_state->Discard();
         }
 
+        for (const auto& part : m_parts)
+        {
+            part->Discard();
+        }
+
         m_state = std::move(other.m_state);
+        m_parts = std::move(other.m_parts);
     }
 
     return *this;
+}
+
+std::unique_ptr<Writer::State> Writer::State::Begin(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath,
+                                                    const Limits& limits, const WriteOptions& options)
+{
+    auto owned = std::make_unique<State>();
+    State& state = *owned;
+    state.tocPath = tocPath;
+    state.payloadPath = payloadPath;
+    state.tocTemp = tocPath;
+    state.tocTemp += L".writing";
+    state.payloadTemp = payloadPath;
+    state.payloadTemp += L".writing";
+    state.limits = limits;
+    state.options = options;
+
+    try
+    {
+        // CREATE_NEW refuses concurrent/stale temporary outputs. Never delete files we did not create.
+        state.payload = File(state.payloadTemp, true);
+        state.ownPayload = true;
+        state.toc = File(state.tocTemp, true);
+        state.ownToc = true;
+
+        // Placeholder header: the identity is only known at Commit.
+        const std::array<std::byte, HeaderBytes> placeholder{};
+        state.payload.WriteAt(0, placeholder);
+    }
+    catch (...)
+    {
+        state.Discard();
+        throw;
+    }
+
+    return owned;
+}
+
+bool Writer::State::Fits(std::uint64_t storedBytes, std::uint32_t alignment, bool reserve) const
+{
+    const std::uint64_t entryLimit = std::min(limits.entries, (limits.tocBytes - HeaderBytes) / EntryBytes);
+    const std::uint64_t byteLimit = std::min<std::uint64_t>(limits.archiveBytes, INT64_MAX);
+    const std::uint64_t reservedBytes = reserve ? PartsReserveBytes : 0;
+    const std::uint64_t offset = AlignOffset(end, alignment);
+    return entries.size() + (reserve ? 1 : 0) < entryLimit && offset <= byteLimit && byteLimit - offset >= reservedBytes &&
+           storedBytes <= byteLimit - offset - reservedBytes;
+}
+
+const Entry& Writer::State::Append(const PreparedAsset& asset, const EncodedEntry& encoded)
+{
+    const std::span<const std::byte> stored =
+        encoded.codec == Codec::Stored ? asset.bytes : std::span<const std::byte>(encoded.compressed);
+    Require(entries.size() < limits.entries && entries.size() < (limits.tocBytes - HeaderBytes) / EntryBytes, "TOC admission limit.");
+    Require(Fits(stored.size(), asset.alignment, false), "Archive size limit.");
+    const std::uint64_t offset = AlignOffset(end, asset.alignment);
+
+    static const std::array<std::byte, 4096> zeros{};
+    payload.WriteAt(end, std::span<const std::byte>(zeros).first(static_cast<size_t>(offset - end)));
+    payload.WriteAt(offset, stored);
+    end = offset + stored.size();
+
+    entries.push_back(Entry{asset.id, asset.type, asset.payloadVersion, asset.generation, offset, stored.size(), encoded.decodedBytes,
+                            asset.alignment, encoded.sha256, encoded.codec, part});
+    return entries.back();
 }
 
 Writer Writer::Begin(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath, const Limits& limits,
@@ -430,26 +507,7 @@ Writer Writer::Begin(const std::filesystem::path& tocPath, const std::filesystem
     Require(limits.tocBytes >= HeaderBytes, "TOC admission limit.");
 
     Writer writer;
-    writer.m_state = std::make_unique<State>();
-    State& state = *writer.m_state;
-    state.tocPath = tocPath;
-    state.payloadPath = payloadPath;
-    state.tocTemp = tocPath;
-    state.tocTemp += L".writing";
-    state.payloadTemp = payloadPath;
-    state.payloadTemp += L".writing";
-    state.limits = limits;
-    state.options = options;
-
-    // CREATE_NEW refuses concurrent/stale temporary outputs. Never delete files we did not create.
-    state.payload = File(state.payloadTemp, true);
-    state.ownPayload = true;
-    state.toc = File(state.tocTemp, true);
-    state.ownToc = true;
-
-    // Placeholder header: the identity is only known at Commit.
-    const std::array<std::byte, HeaderBytes> placeholder{};
-    state.payload.WriteAt(0, placeholder);
+    writer.m_state = State::Begin(tocPath, payloadPath, limits, options);
     return writer;
 }
 
@@ -462,115 +520,157 @@ const Entry& Writer::Append(const PreparedAsset& asset)
 const Entry& Writer::Append(const PreparedAsset& asset, const EncodedEntry& encoded)
 {
     Require(m_state != nullptr && m_state->payload.handle != INVALID_HANDLE_VALUE, "Archive writer is not open.");
-    State& state = *m_state;
     Require(IsSupportedType(static_cast<std::uint32_t>(asset.type)) && asset.payloadVersion && asset.generation &&
                 IsValidAlignment(asset.alignment),
             "Invalid prepared asset metadata.");
     Require(encoded.decodedBytes == asset.bytes.size() &&
                 (encoded.codec == Codec::Stored) == encoded.compressed.empty(),
             "Encoded entry does not belong to the prepared asset.");
-    Require(state.entries.size() < state.limits.entries &&
-                state.entries.size() < (state.limits.tocBytes - HeaderBytes) / EntryBytes,
-            "TOC admission limit.");
-    Require(state.identities.insert(asset.id.ToString()).second, "Duplicate asset identity.");
+    Require(!m_state->options.parts || asset.id != PartsID(), "Reserved asset identity.");
 
-    const std::span<const std::byte> stored =
-        encoded.codec == Codec::Stored ? asset.bytes : std::span<const std::byte>(encoded.compressed);
-    const std::uint64_t offset = AlignOffset(state.end, asset.alignment);
-    Require(offset <= state.limits.archiveBytes && stored.size() <= state.limits.archiveBytes - offset &&
-                offset <= INT64_MAX - stored.size(),
-            "Archive size limit.");
+    // The first part knows the identities of all of them.
+    Require(m_state->identities.insert(asset.id.ToString()).second, "Duplicate asset identity.");
 
-    static const std::array<std::byte, 4096> zeros{};
-    state.payload.WriteAt(state.end, std::span<const std::byte>(zeros).first(static_cast<size_t>(offset - state.end)));
-    state.payload.WriteAt(offset, stored);
-    state.end = offset + stored.size();
+    State* state = m_parts.empty() ? m_state.get() : m_parts.back().get();
+    const std::uint64_t storedBytes = encoded.codec == Codec::Stored ? asset.bytes.size() : encoded.compressed.size();
 
-    state.entries.push_back(Entry{asset.id, asset.type, asset.payloadVersion, asset.generation, offset, stored.size(),
-                                  encoded.decodedBytes, asset.alignment, encoded.sha256, encoded.codec});
-    return state.entries.back();
+    if (m_state->options.parts && !state->entries.empty() && !state->Fits(storedBytes, asset.alignment, m_parts.empty()))
+    {
+        const auto part = static_cast<std::uint32_t>(m_parts.size() + 1);
+        Require(part < MaximumParts, "Archive part limit.");
+        m_parts.push_back(State::Begin(PartPath(m_state->tocPath, part), PartPath(m_state->payloadPath, part), m_state->limits,
+                                       m_state->options));
+        state = m_parts.back().get();
+        state->part = part;
+    }
+
+    return state->Append(asset, encoded);
 }
 
 std::size_t Writer::EntryCount() const noexcept
 {
-    return m_state ? m_state->entries.size() : 0;
+    std::size_t count = m_state ? m_state->entries.size() : 0;
+
+    for (const auto& part : m_parts)
+    {
+        count += part->entries.size();
+    }
+
+    return count;
 }
 
 std::uint64_t Writer::PayloadBytes() const noexcept
 {
-    return m_state ? m_state->end : 0;
+    std::uint64_t bytes = m_state ? m_state->end : 0;
+
+    for (const auto& part : m_parts)
+    {
+        bytes += part->end;
+    }
+
+    return bytes;
+}
+
+std::uint32_t Writer::PartCount() const noexcept
+{
+    return m_state ? static_cast<std::uint32_t>(m_parts.size() + 1) : 0;
 }
 
 void Writer::Commit()
 {
     Require(m_state != nullptr && m_state->payload.handle != INVALID_HANDLE_VALUE, "Archive writer is not open.");
-    State& state = *m_state;
 
     try
     {
-        std::vector<const Entry*> sorted;
-        sorted.reserve(state.entries.size());
+        // The first part last: it names the others, so a reader never sees a list without its parts.
+        std::vector<std::byte> parts;
 
-        for (const Entry& entry : state.entries)
+        for (const auto& part : m_parts)
         {
-            sorted.push_back(&entry);
+            const Digest identity = part->Commit();
+            parts.insert(parts.end(), identity.begin(), identity.end());
         }
 
-        std::sort(sorted.begin(), sorted.end(),
-                  [](const Entry* left, const Entry* right)
-                  {
-                      return left->id.ToString() < right->id.ToString();
-                  });
-
-        std::vector<std::byte> toc(HeaderBytes + sorted.size() * EntryBytes);
-
-        for (size_t index = 0; index < sorted.size(); ++index)
+        if (!parts.empty())
         {
-            const Entry& entry = *sorted[index];
-            const size_t recordOffset = HeaderBytes + index * EntryBytes;
-            std::copy_n(reinterpret_cast<const std::byte*>(entry.id.ToString().data()), 36, toc.begin() + recordOffset);
-            WriteUnsigned(toc, recordOffset + EntryTypeOffset, static_cast<std::uint32_t>(entry.type), 4);
-            WriteUnsigned(toc, recordOffset + EntryPayloadVersionOffset, entry.payloadVersion, 4);
-            WriteUnsigned(toc, recordOffset + EntryAlignmentOffset, entry.alignment, 4);
-            WriteUnsigned(toc, recordOffset + EntryGenerationOffset, entry.generation, 8);
-            WriteUnsigned(toc, recordOffset + EntryPayloadOffset, entry.offset, 8);
-            WriteUnsigned(toc, recordOffset + EntryStoredBytesOffset, entry.storedBytes, 8);
-            WriteUnsigned(toc, recordOffset + EntryUncompressedBytesOffset, entry.uncompressedBytes, 8);
-            std::copy(entry.sha256.begin(), entry.sha256.end(), toc.begin() + recordOffset + EntryDigestOffset);
-            WriteUnsigned(toc, recordOffset + EntryCodecOffset, static_cast<std::uint8_t>(entry.codec), 1);
-            WriteUnsigned(toc, recordOffset + EntryBlockShiftOffset, entry.codec == Codec::Zstd ? BlockShift : 0, 1);
+            m_state->Append({PartsID(), Type::Resource, PartsPayloadVersion, 1, parts, 16}, Encode(parts, {}));
         }
 
-        // Zero-initialized TOC reserved/identity bytes participate in this digest.
-        InitializeHeader(toc, TocMagic, state.end, sorted.size());
-        const auto identity = ComputeDigest(toc);
-        std::copy(identity.begin(), identity.end(), toc.begin() + HeaderIdentityOffset);
-        std::array<std::byte, HeaderBytes> header{};
-        InitializeHeader(header, PakMagic, state.end, sorted.size());
-        std::copy(identity.begin(), identity.end(), header.begin() + HeaderIdentityOffset);
-
-        state.payload.WriteAt(0, header);
-        state.toc.WriteAt(0, toc);
-        Require(FlushFileBuffers(state.payload.handle) && FlushFileBuffers(state.toc.handle), "Archive flush failed.");
-        state.payload.Close();
-        state.toc.Close();
-
-        // Payload first, then the TOC that names it: a reader never sees a TOC without its payload.
-        Require(MoveFileExW(state.payloadTemp.c_str(), state.payloadPath.c_str(),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
-                "Payload publication failed.");
-        state.ownPayload = false;
-        Require(MoveFileExW(state.tocTemp.c_str(), state.tocPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
-                "TOC publication failed; pair unavailable until retry.");
-        state.ownToc = false;
+        m_state->Commit();
     }
     catch (...)
     {
-        state.Discard();
+        m_state->Discard();
+
+        for (const auto& part : m_parts)
+        {
+            part->Discard();
+        }
+
         throw;
     }
 
+    m_parts.clear();
     m_state.reset();
+}
+
+Digest Writer::State::Commit()
+{
+    std::vector<const Entry*> sorted;
+    sorted.reserve(entries.size());
+
+    for (const Entry& entry : entries)
+    {
+        sorted.push_back(&entry);
+    }
+
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Entry* left, const Entry* right)
+              {
+                  return left->id.ToString() < right->id.ToString();
+              });
+
+    std::vector<std::byte> records(HeaderBytes + sorted.size() * EntryBytes);
+
+    for (size_t index = 0; index < sorted.size(); ++index)
+    {
+        const Entry& entry = *sorted[index];
+        const size_t recordOffset = HeaderBytes + index * EntryBytes;
+        std::copy_n(reinterpret_cast<const std::byte*>(entry.id.ToString().data()), 36, records.begin() + recordOffset);
+        WriteUnsigned(records, recordOffset + EntryTypeOffset, static_cast<std::uint32_t>(entry.type), 4);
+        WriteUnsigned(records, recordOffset + EntryPayloadVersionOffset, entry.payloadVersion, 4);
+        WriteUnsigned(records, recordOffset + EntryAlignmentOffset, entry.alignment, 4);
+        WriteUnsigned(records, recordOffset + EntryGenerationOffset, entry.generation, 8);
+        WriteUnsigned(records, recordOffset + EntryPayloadOffset, entry.offset, 8);
+        WriteUnsigned(records, recordOffset + EntryStoredBytesOffset, entry.storedBytes, 8);
+        WriteUnsigned(records, recordOffset + EntryUncompressedBytesOffset, entry.uncompressedBytes, 8);
+        std::copy(entry.sha256.begin(), entry.sha256.end(), records.begin() + recordOffset + EntryDigestOffset);
+        WriteUnsigned(records, recordOffset + EntryCodecOffset, static_cast<std::uint8_t>(entry.codec), 1);
+        WriteUnsigned(records, recordOffset + EntryBlockShiftOffset, entry.codec == Codec::Zstd ? BlockShift : 0, 1);
+    }
+
+    // Zero-initialized TOC reserved/identity bytes participate in this digest.
+    InitializeHeader(records, TocMagic, end, sorted.size());
+    const auto identity = ComputeDigest(records);
+    std::copy(identity.begin(), identity.end(), records.begin() + HeaderIdentityOffset);
+    std::array<std::byte, HeaderBytes> header{};
+    InitializeHeader(header, PakMagic, end, sorted.size());
+    std::copy(identity.begin(), identity.end(), header.begin() + HeaderIdentityOffset);
+
+    payload.WriteAt(0, header);
+    toc.WriteAt(0, records);
+    Require(FlushFileBuffers(payload.handle) && FlushFileBuffers(toc.handle), "Archive flush failed.");
+    payload.Close();
+    toc.Close();
+
+    // Payload first, then the TOC that names it: a reader never sees a TOC without its payload.
+    Require(MoveFileExW(payloadTemp.c_str(), payloadPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
+            "Payload publication failed.");
+    ownPayload = false;
+    Require(MoveFileExW(tocTemp.c_str(), tocPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
+            "TOC publication failed; pair unavailable until retry.");
+    ownToc = false;
+    return identity;
 }
 
 void Write(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath,
@@ -603,18 +703,80 @@ void Write(const std::filesystem::path& tocPath, const std::filesystem::path& pa
 
 struct Reader::State
 {
-    explicit State(const std::filesystem::path& path) : payload(path)
+    explicit State(const std::filesystem::path& path) : payload(path), stream(path)
     {
     }
     File payload;
+    // The same file for entry reads (p1-06: through DirectStorage where it is available).
+    StreamingIO::File stream;
     Limits limits;
     Digest identity;
     std::uint32_t version = FormatV1;
+    // Of every part.
     std::vector<Entry> entries;
+    std::vector<std::shared_ptr<const State>> parts;
+
+    static std::shared_ptr<State> Open(const std::filesystem::path& toc, const std::filesystem::path& payload, const Limits& limits);
+
+    const State& Part(const Entry& entry) const
+    {
+        return entry.part == 0 ? *this : *parts[entry.part - 1];
+    }
 };
 
-Reader Reader::Open(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath,
-                    const Limits& limits)
+Reader Reader::Open(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath, const Limits& limits)
+{
+    Reader reader(State::Open(tocPath, payloadPath, limits));
+    const Entry* list = reader.Lookup(PartsID());
+
+    if (!list)
+    {
+        return reader;
+    }
+
+    Require(list->type == Type::Resource && list->payloadVersion == PartsPayloadVersion && list->uncompressedBytes &&
+                list->uncompressedBytes % sizeof(Digest) == 0 && list->uncompressedBytes / sizeof(Digest) < MaximumParts,
+            "Invalid archive part list.");
+    const std::vector<std::byte> identities = reader.Read(PartsID());
+    State& state = *reader.m_state;
+
+    for (std::uint32_t part = 1; part <= identities.size() / sizeof(Digest); ++part)
+    {
+        std::shared_ptr<State> opened = State::Open(PartPath(tocPath, part), PartPath(payloadPath, part), limits);
+        Require(std::equal(opened->identity.begin(), opened->identity.end(), identities.begin() + (part - 1) * sizeof(Digest)),
+                "An archive part belongs to another archive.");
+
+        for (Entry& entry : opened->entries)
+        {
+            entry.part = part;
+            state.entries.push_back(entry);
+        }
+
+        opened->entries = {};
+        state.parts.push_back(std::move(opened));
+    }
+
+    std::sort(state.entries.begin(), state.entries.end(),
+              [](const Entry& left, const Entry& right)
+              {
+                  return left.id.ToString() < right.id.ToString();
+              });
+    Require(std::adjacent_find(state.entries.begin(), state.entries.end(),
+                               [](const Entry& left, const Entry& right)
+                               {
+                                   return left.id == right.id;
+                               }) == state.entries.end(),
+            "An asset is in two archive parts.");
+    return reader;
+}
+
+std::uint32_t Reader::PartCount() const noexcept
+{
+    return static_cast<std::uint32_t>(m_state->parts.size() + 1);
+}
+
+std::shared_ptr<Reader::State> Reader::State::Open(const std::filesystem::path& tocPath, const std::filesystem::path& payloadPath,
+                                                   const Limits& limits)
 {
     File toc(tocPath);
     auto state = std::make_shared<State>(payloadPath);
@@ -751,7 +913,7 @@ Reader Reader::Open(const std::filesystem::path& tocPath, const std::filesystem:
     }
 
     Require(payloadEnd == payloadBytes, "Invalid archive trailing size.");
-    return Reader(std::move(state));
+    return state;
 }
 
 std::span<const Entry> Reader::Entries() const noexcept
@@ -784,35 +946,39 @@ std::vector<std::byte> Reader::Read(const AssetID& id) const
 {
     const auto* entry = Lookup(id);
     Require(entry != nullptr, "Asset is absent from archive.");
+    const State& part = m_state->Part(*entry);
     Require(entry->uncompressedBytes <= SIZE_MAX && entry->storedBytes <= SIZE_MAX, "Payload read allocation limit.");
     std::vector<std::byte> bytes(static_cast<size_t>(entry->uncompressedBytes));
 
     if (entry->codec == Codec::Stored)
     {
-        m_state->payload.Transfer(entry->offset, bytes);
+        StreamingIO::Read(part.stream, entry->offset, bytes);
     }
     else
     {
-        std::vector<std::byte> stored(static_cast<size_t>(entry->storedBytes));
-        m_state->payload.Transfer(entry->offset, stored);
         const std::uint64_t blocks = BlockCount(entry->uncompressedBytes);
         const std::uint64_t tableBytes = blocks * 8;
-        const std::span<const std::byte> data = std::span<const std::byte>(stored).subspan(static_cast<size_t>(tableBytes));
-        DecompressContext decoder;
+        Require(entry->storedBytes > tableBytes, "Invalid archive block table.");
+        const std::uint64_t dataBytes = entry->storedBytes - tableBytes;
+        std::vector<std::byte> table(static_cast<size_t>(tableBytes));
+        part.payload.Transfer(entry->offset, table);
+        std::vector<StreamingIO::Range> ranges;
+        ranges.reserve(static_cast<size_t>(blocks));
         std::uint64_t previousEnd = 0;
 
         for (std::uint64_t block = 0; block < blocks; ++block)
         {
-            const std::uint64_t end = ReadUnsigned(stored, static_cast<size_t>(block * 8), 8);
+            const std::uint64_t end = ReadUnsigned(table, static_cast<size_t>(block * 8), 8);
             const std::uint64_t decoded = BlockDecodedBytes(entry->uncompressedBytes, block);
             CheckTableEnd(previousEnd, end, decoded);
-            Require(end <= data.size(), "Invalid archive block table.");
-            DecodeBlock(decoder, data.subspan(static_cast<size_t>(previousEnd), static_cast<size_t>(end - previousEnd)),
-                        std::span<std::byte>(bytes).subspan(static_cast<size_t>(block * BlockBytes), static_cast<size_t>(decoded)));
+            Require(end <= dataBytes, "Invalid archive block table.");
+            ranges.push_back({entry->offset + tableBytes + previousEnd, end - previousEnd,
+                              std::span<std::byte>(bytes).subspan(static_cast<size_t>(block * BlockBytes), static_cast<size_t>(decoded))});
             previousEnd = end;
         }
 
-        Require(previousEnd == data.size(), "Invalid archive block table.");
+        Require(previousEnd == dataBytes, "Invalid archive block table.");
+        StreamingIO::Read(part.stream, ranges);
     }
 
     Require(ComputeDigest(bytes) == entry->sha256, "Payload SHA-256 mismatch.");
@@ -825,6 +991,7 @@ void Reader::ReadRange(const AssetID& id, std::uint64_t offset, std::span<std::b
     Require(entry != nullptr, "Asset is absent from archive.");
     Require(offset <= entry->uncompressedBytes && out.size() <= entry->uncompressedBytes - offset,
             "Archive range read outside the entry.");
+    const State& part = m_state->Part(*entry);
 
     if (out.empty())
     {
@@ -833,7 +1000,7 @@ void Reader::ReadRange(const AssetID& id, std::uint64_t offset, std::span<std::b
 
     if (entry->codec == Codec::Stored)
     {
-        m_state->payload.Transfer(entry->offset + offset, out);
+        StreamingIO::Read(part.stream, entry->offset + offset, out);
         return;
     }
 
@@ -846,7 +1013,7 @@ void Reader::ReadRange(const AssetID& id, std::uint64_t offset, std::span<std::b
     // The table entries for blocks first..last, plus the end of the block before first.
     const std::uint64_t tableFirst = first ? first - 1 : 0;
     std::vector<std::byte> table(static_cast<size_t>((last - tableFirst + 1) * 8));
-    m_state->payload.Transfer(entry->offset + tableFirst * 8, table);
+    part.payload.Transfer(entry->offset + tableFirst * 8, table);
     const auto tableEnd = [&](std::uint64_t block)
     {
         return ReadUnsigned(table, static_cast<size_t>((block - tableFirst) * 8), 8);
@@ -862,19 +1029,22 @@ void Reader::ReadRange(const AssetID& id, std::uint64_t offset, std::span<std::b
     }
 
     Require(previousEnd <= dataBytes && (last + 1 < blocks || previousEnd == dataBytes), "Invalid archive block table.");
-    Require(previousEnd - dataStart <= SIZE_MAX, "Payload read allocation limit.");
-    std::vector<std::byte> data(static_cast<size_t>(previousEnd - dataStart));
-    m_state->payload.Transfer(entry->offset + tableBytes + dataStart, data);
-
-    DecompressContext decoder;
-    std::vector<std::byte> partial;
+    // Whole blocks decode into the caller's buffer, the partly wanted first and last ones into their own.
+    struct PartialBlock
+    {
+        std::vector<std::byte> decoded;
+        size_t skip = 0;
+        std::span<std::byte> target;
+    };
+    std::vector<StreamingIO::Range> ranges;
+    ranges.reserve(static_cast<size_t>(last - first + 1));
+    std::array<PartialBlock, 2> partials;
+    size_t partialCount = 0;
     std::uint64_t blockStart = dataStart;
 
     for (std::uint64_t block = first; block <= last; ++block)
     {
         const std::uint64_t blockEnd = tableEnd(block);
-        const auto stored = std::span<const std::byte>(data).subspan(static_cast<size_t>(blockStart - dataStart),
-                                                                     static_cast<size_t>(blockEnd - blockStart));
         const std::uint64_t decodedBytes = BlockDecodedBytes(entry->uncompressedBytes, block);
         const std::uint64_t blockOffset = block * BlockBytes;
         // The part of this block the caller asked for, in block and output coordinates.
@@ -882,18 +1052,28 @@ void Reader::ReadRange(const AssetID& id, std::uint64_t offset, std::span<std::b
         const std::uint64_t to = std::min(offset + out.size(), blockOffset + decodedBytes);
         const auto target = out.subspan(static_cast<size_t>(from - offset), static_cast<size_t>(to - from));
 
-        if (from == blockOffset && to == blockOffset + decodedBytes)
+        std::span<std::byte> decoded = target;
+
+        if (from != blockOffset || to != blockOffset + decodedBytes)
         {
-            DecodeBlock(decoder, stored, target);
-        }
-        else
-        {
-            partial.resize(static_cast<size_t>(decodedBytes));
-            DecodeBlock(decoder, stored, partial);
-            std::copy_n(partial.begin() + static_cast<size_t>(from - blockOffset), target.size(), target.begin());
+            PartialBlock& partial = partials[partialCount++];
+            partial.decoded.resize(static_cast<size_t>(decodedBytes));
+            partial.skip = static_cast<size_t>(from - blockOffset);
+            partial.target = target;
+            decoded = partial.decoded;
         }
 
+        ranges.push_back({entry->offset + tableBytes + blockStart, blockEnd - blockStart, decoded});
         blockStart = blockEnd;
+    }
+
+    StreamingIO::Read(part.stream, ranges);
+
+    for (size_t index = 0; index < partialCount; ++index)
+    {
+        const PartialBlock& partial = partials[index];
+        std::copy_n(partial.decoded.begin() + static_cast<std::ptrdiff_t>(partial.skip), partial.target.size(),
+                    partial.target.begin());
     }
 }
 } // namespace EngineAssetPak

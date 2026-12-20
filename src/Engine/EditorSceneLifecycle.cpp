@@ -119,7 +119,7 @@ Engine::SceneSaveResult Engine::SaveEditorScene(FileBackedDemoScene& scene, bool
         if(saveAs)
         {
             m_sceneOperationError = "A World cannot be saved as a new scene: it is composed from the World and its Local Levels. Use "
-                "Save (all changed documents) or save one document from the World panel.";
+                "Save (all changed documents) or save one document from the World window.";
             m_editor.ReportLifecycleMessage(m_sceneOperationError);
             return SceneSaveResult::Failed;
         }
@@ -314,8 +314,7 @@ void Engine::ProcessEditorSceneRequests(IDemoScene& activeScene)
         }
         else
         {
-            FinishEditorFileRequest(std::move(pending.operation), activeScene, result.readable && result.document,
-                result.document.get(), pending.resolved);
+            FinishEditorFileRequest(std::move(pending.operation), activeScene, &result, pending.resolved);
         }
     }
 
@@ -393,28 +392,46 @@ void Engine::ProcessEditorSceneRequests(IDemoScene& activeScene)
 
                 if(!ResolveSceneLocation(GetActiveProject(), operation.path, true, resolved, m_sceneOperationError))
                 {
-                    FinishEditorFileRequest(std::move(operation), activeScene, false, nullptr, resolved);
+                    FinishEditorFileRequest(std::move(operation), activeScene, nullptr, resolved);
                     return;
                 }
 
                 // H2: the read and parse run on a worker (the cache is thread-safe and keeps the parse for the open that
-                // follows); the request continues on the frame it finishes.
+                // follows); the request continues on the frame it finishes. A World is composed there as well (W4: completely,
+                // before the current scene is touched, so an invalid World leaves the active scene in place).
                 PendingEditorOpen pending;
                 pending.operation = std::move(operation);
                 pending.resolved = resolved;
-                pending.parse = std::async(std::launch::async, [resolved]()
+                pending.parse = std::async(std::launch::async, [resolved, paths = GetActiveProject().GetPaths(),
+                    registry = m_projectAssetRegistry, opens = EditorLevelChoice()]()
                 {
                     PendingEditorOpen::Result result;
                     SceneDocumentCache::Parsed parsed;
                     result.readable = SceneDocumentCache::Load(resolved, parsed, &result.error, "Editor open request");
                     result.document = std::move(parsed.document);
+
+                    if(result.readable && result.document->kind == SceneKind::World)
+                    {
+                        const auto composeStart = std::chrono::steady_clock::now();
+                        auto composite = std::make_shared<CompositeWorld>();
+
+                        if(ProjectCompositeWorld::Open(paths, registry, resolved, opens, *composite, result.error) &&
+                            FitsResidentCapacity(*composite, result.error))
+                        {
+                            result.composite = std::move(composite);
+                        }
+
+                        result.composeMilliseconds =
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - composeStart).count();
+                    }
+
                     return result;
                 });
                 m_pendingEditorOpen = std::move(pending);
                 return;
             }
 
-            FinishEditorFileRequest(std::move(operation), activeScene, false, nullptr, {});
+            FinishEditorFileRequest(std::move(operation), activeScene, nullptr, {});
         }
     }
 
@@ -424,33 +441,43 @@ void Engine::ProcessEditorSceneRequests(IDemoScene& activeScene)
     }
 }
 
-void Engine::FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, bool readable,
-    const SceneDocument* document, const std::filesystem::path& resolved)
+void Engine::FinishEditorFileRequest(Editor::FileRequest operation, IDemoScene& activeScene, const PendingEditorOpen::Result* open,
+    const std::filesystem::path& resolved)
 {
     if(operation.type == Editor::FileRequestType::Load)
     {
+        const bool readable = open && open->readable && open->document;
+        const SceneDocument* document = readable ? open->document.get() : nullptr;
         const SceneKind kind = readable ? document->kind : SceneKind::Local;
 
-        // W4: a World opens as a read-only composite of all its Local Levels. It is composed and validated completely
-        // here, before the current scene is touched, so an invalid World leaves the active scene in place.
         if(readable && kind == SceneKind::World)
         {
-            const auto composeStart = std::chrono::steady_clock::now();
-            auto composite = std::make_shared<CompositeWorld>();
+            const std::shared_ptr<CompositeWorld>& composite = open->composite;
+            m_sceneOperationError = open->error;
+            m_openedAroundCamera.clear();
 
-            if(ProjectCompositeWorld::Load(GetActiveProject().GetPaths(), m_projectAssetRegistry, resolved, *composite,
-                m_sceneOperationError))
+            if(composite)
             {
+                if(composite->openedAroundCamera || std::getenv("ENGINE_LEVELS_AROUND_CAMERA"))
+                {
+                    m_openedAroundCamera = composite->worldID;
+                }
+
+                if(composite->openedAroundCamera)
+                {
+                    Log::Info("World '" + composite->worldName + "' is too large to load whole. It opens with the Local Levels around "
+                        "the camera.");
+                }
+
                 for(const auto& problem : composite->unverifiedScenes)
                 {
                     Log::Warning("World '" + composite->worldName + "': membership not verified against an unreadable scene: " +
                         problem);
                 }
 
-                m_pendingCompositeWorld = std::move(composite);
+                m_pendingCompositeWorld = composite;
                 m_compositeWorldTiming = {};
-                m_compositeWorldTiming.composeMilliseconds =
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - composeStart).count();
+                m_compositeWorldTiming.composeMilliseconds = open->composeMilliseconds;
                 m_compositeWorldTiming.requested = std::chrono::steady_clock::now();
                 m_compositeWorldTiming.reported = false;
             }
@@ -817,7 +844,7 @@ Engine::SceneSaveResult Engine::SaveCompositeWorld(FileBackedDemoScene& scene, s
     return SceneSaveResult::Saved;
 }
 
-// W5: a Save or Save All request from the World panel.
+// W5: a Save or Save All request from the World window.
 void Engine::ProcessCompositeSaveRequest(FileBackedDemoScene* scene)
 {
     const auto request = m_editor.TakeCompositeSaveRequest();

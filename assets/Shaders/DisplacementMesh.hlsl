@@ -63,7 +63,7 @@ DisplacementDraw LoadDraw()
 // material's whole extent. The bounds come from the min/max pyramid over a box around the pixel's UV and hold only while
 // the ray's UV travel between them stays inside that box: a box too small grows once to the travel, and failing that the
 // march covers the material's whole extent. A hit above the drawn point shades the pixel as the relief there; its depth
-// stays the drawn surface's (SV_DepthGreaterEqual: GetReliefDepth never moves a pixel forward).
+// stays the drawn surface's (SV_DepthLessEqual: GetReliefDepth never moves a pixel forward).
 static const float DisplacementResidualBoxPixels = 4.0f;
 
 SurfaceDetailResult TriangleResidualResolve(GPUMaterial material, float2 uv, float2 uvDx, float2 uvDy, float3 positionDx,

@@ -25,5 +25,12 @@ bool FileSceneAssetCatalog::ValidateArchiveMesh(std::string_view reference, cons
         if(metadata && (metadata->evidence != binding->payload || metadata->metadata.materialSlots != binding->slots))
             return fail("Cooked scene slot layout differs from verified mesh metadata.");
     }
-    return found || fail("Mesh reference is absent from the packaged scene.");
+    if(found) return true;
+    // A streamed level's mesh: its cooked payload and the World's level list were checked when the archive opened.
+    const auto id = m_archiveStreaming ? AssetID::ParseReference(reference) : std::nullopt;
+    const auto entry = id ? m_archiveScene->provider->Lookup(*id) : CookedMeshSource::LookupResult{};
+    if(!id || entry.status != CookedMeshSource::Status::Success || !entry.evidence) return fail("Mesh reference is absent from the packaged scene.");
+    if((evidence && *evidence != *entry.evidence) || (metadata && metadata->evidence != entry.evidence->payload))
+        return fail("Cooked completion belongs to an incompatible scene archive generation.");
+    return true;
 }

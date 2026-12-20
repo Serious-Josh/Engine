@@ -123,7 +123,7 @@ bool DirectionalShadowMaps::EnsureMaps(ID3D12Device* device, DescriptorHeap& dsv
 
     for(std::uint32_t cascade = 0; cascade < cascadeCount; ++cascade)
     {
-        if(!m_maps[cascade].Initialize(device, resolution, resolution, dsvHeap, resourceHeap))
+        if(!m_maps[cascade].Initialize(device, resolution, resolution, dsvHeap, resourceHeap, 1.0f))
         {
             Log::Error("Failed to create sun shadow map cascade " + std::to_string(cascade) + ".");
             ReleaseMaps();

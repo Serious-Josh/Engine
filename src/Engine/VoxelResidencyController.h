@@ -33,8 +33,8 @@ class Renderer;
 // for publication, so memory stays bounded.
 //
 // The binding stays invalid until the first table of a configuration, published once the initial window has loaded (or
-// failed). When the manifest changes (rebake, undo, redo), an all-unknown table is set at once, so the previous bake is never
-// answered for; the new manifest keeps every unchanged resident region. A scene change resets everything.
+// failed). When the manifest changes (rebake, undo, redo), the previous bake keeps answering until the new manifest is read; then only
+// the regions that differ leave and reload. A scene change resets everything.
 class VoxelResidencyController
 {
 public:
@@ -57,6 +57,20 @@ public:
 
     // Joins the worker; nothing is published afterwards. Before the Renderer shuts down.
     void Stop() noexcept;
+
+    // The regions whose answers differ between the last two tables set: what a consumer that keeps something derived from the voxels has to
+    // derive again. `serial` counts the tables.
+    struct Change
+    {
+        std::uint64_t serial = 0;
+        // Ascending.
+        std::vector<Voxel::RegionKey> regions;
+    };
+
+    const Change& GetLastChange() const noexcept
+    {
+        return m_change;
+    }
 
     // Diagnostics.
     struct Statistics
@@ -113,6 +127,8 @@ private:
     void PruneJobs();
     void TakeResults(double now, Renderer& renderer);
     void PublishTable(Renderer& renderer);
+    void AnswerUnknown(Renderer& renderer);
+    void RecordChange(const std::vector<Voxel::Residency::TableEntry>& table);
 
     Settings m_settings;
     Voxel::Residency::Planner m_planner;
@@ -128,6 +144,9 @@ private:
     std::uint32_t m_window = 0;
     bool m_initialPublished = false;
     bool m_tableDirty = false;
+    // As last set; empty when every answer is unknown.
+    std::vector<Voxel::Residency::TableEntry> m_table;
+    Change m_change;
     // The manifest reference changed and its manifest is being read: residency is kept but nothing is planned.
     bool m_awaitingManifest = false;
     std::map<Voxel::RegionKey, std::uint32_t> m_keySlots;

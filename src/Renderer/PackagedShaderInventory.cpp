@@ -128,6 +128,7 @@ namespace
         {"AutoExposure.hlsl", "CSClear", Compute, Feature::Core},
         {"AutoExposure.hlsl", "CSHistogram", Compute, Feature::Core},
         {"AutoExposure.hlsl", "CSAdapt", Compute, Feature::Core},
+        {"AutoExposure.hlsl", "CSDaylightProbe", Compute, Feature::Core},
         // Physical sky S1: SkyAtmosphere's passes, created at every renderer initialization (EngineRuntime included).
         {"SkyAtmosphere.hlsl", "CSTransmittance", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSMultipleScattering", Compute, Feature::Core},
@@ -138,6 +139,9 @@ namespace
         {"SkyAtmosphere.hlsl", "CSAerialPerspective", Compute, Feature::Core},
         {"SkyAerialPerspective.hlsl", "VSComposite", Vertex, Feature::Core},
         {"SkyAerialPerspective.hlsl", "PSComposite", Pixel, Feature::Core},
+        // Daylight haze blocked by rooms (HazeVisibilityPass).
+        {"HazeVisibility.hlsl", "CSTrace", Compute, Feature::Core},
+        {"HazeVisibility.hlsl", "CSIntegrate", Compute, Feature::Core},
         // Physical sky S5: clouds.
         {"SkyAtmosphere.hlsl", "CSCloudShapeNoise", Compute, Feature::Core},
         {"SkyAtmosphere.hlsl", "CSCloudDetailNoise", Compute, Feature::Core},

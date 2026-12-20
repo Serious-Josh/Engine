@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -108,23 +109,26 @@ bool FileSceneRuntime::CollectAuthoredMaterialReferences(std::set<std::string>& 
     // fields (ExtractObject copies them verbatim).
     // Each is a non-const member (as for OrderedEntities); nothing is written.
     Ecs::Registry& registry = m_ecsShadow->MutableRegistry();
+    // Thousands of entities name a few materials: hashed first (views into the components), ordered once at the end.
+    std::unordered_set<std::string_view> unique;
     registry.Each<SceneEcs::EntityGuid>([&](Ecs::Entity entity, const SceneEcs::EntityGuid&)
     {
         const auto* renderer = registry.TryGet<SceneEcs::MeshRenderer>(entity);
 
         if(!renderer)
         {
-            references.emplace();
+            unique.emplace();
             return;
         }
 
-        references.insert(renderer->materialReference);
+        unique.insert(renderer->materialReference);
 
         for(const auto& [slot, reference] : renderer->materialSlotBindings)
         {
-            references.insert(reference);
+            unique.insert(reference);
         }
     });
+    references.insert(unique.begin(), unique.end());
     return true;
 }
 

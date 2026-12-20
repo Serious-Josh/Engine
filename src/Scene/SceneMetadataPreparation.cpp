@@ -57,6 +57,11 @@ bool FileSceneAssetCatalog::ValidateMetadataMeshReference(std::string_view refer
                 std::string(reference));
         }
 
+        if(IsRecentReference(reference))
+        {
+            return true;
+        }
+
         const auto resolved = ProjectAssetResolver::Resolve(ProjectPaths(project), *m_registry, *id);
 
         if(resolved.status != AssetAvailability::Available)
@@ -70,6 +75,7 @@ bool FileSceneAssetCatalog::ValidateMetadataMeshReference(std::string_view refer
             return Fail(error, "Registered metadata mesh source must have the .fbx extension.");
         }
 
+        RememberReference(reference);
         return true;
     }
     catch(const std::exception& exception)

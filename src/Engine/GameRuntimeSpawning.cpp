@@ -34,6 +34,30 @@ bool IsFiniteTransform(const Transform& transform)
 
     return true;
 }
+
+Physics::Pose CharacterPose(const Physics::ScenePhysicsSession::CharacterMotion& character)
+{
+    return {character.position, {0.0f, std::sin(character.yaw * 0.5f), 0.0f, std::cos(character.yaw * 0.5f)}};
+}
+}
+
+PhysicsSimulationController::Placement GameRuntime::RecordedPlacement(const std::string& id, const SaveGames::ObjectRecord& record)
+{
+    PhysicsSimulationController::Placement placement{id, std::nullopt, std::nullopt};
+
+    if(record.body)
+    {
+        const SaveGames::BodyState& body = *record.body;
+        placement.body = Physics::Body::Motion{{body.position, {body.orientation[0], body.orientation[1], body.orientation[2], body.orientationW}},
+            body.linearVelocity, body.angularVelocity, body.awake};
+    }
+
+    if(record.character)
+    {
+        placement.character = {record.character->position, record.character->yaw, record.character->verticalVelocity};
+    }
+
+    return placement;
 }
 
 bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const SpawnRequest> requests, std::vector<Ecs::Entity>& spawned,
@@ -140,7 +164,7 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
             return false;
         }
 
-        const auto guid = AssetID::Generate();
+        const auto guid = request.guid.empty() ? AssetID::Generate() : AssetID::Parse(request.guid);
 
         if(!guid)
         {
@@ -150,6 +174,13 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
 
         entry.guid = guid->ToString();
         entry.id = shadow->LevelObjectID(request.levelIndex, entry.guid);
+
+        if(m_spawned.contains(entry.id))
+        {
+            error = "Spawned entity " + label + " is already in the scene.";
+            return false;
+        }
+
         entry.physics = request.physics || request.triggerCollider || request.characterController;
 
         if(entry.physics)
@@ -206,9 +237,29 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
         return false;
     }
 
+    // One that comes back is where it was, and moves as it did.
+    std::vector<PhysicsSimulationController::Placement> placements;
+
+    for(std::size_t index = 0; index < requests.size(); ++index)
+    {
+        if(requests[index].state && prepared[index].physics)
+        {
+            if(auto placement = RecordedPlacement(prepared[index].id, *requests[index].state); placement.body || placement.character)
+            {
+                placements.push_back(std::move(placement));
+            }
+        }
+    }
+
+    if(std::string placementError; !placements.empty() && !m_physics.SetPlacements(m_physicsSession, placements, placementError))
+    {
+        Log::Warning("Save state: " + placementError);
+    }
+
     std::vector<Ecs::Entity> created;
     created.reserve(requests.size());
     std::vector<std::optional<RenderObjectID>> slots(requests.size());
+    std::vector<std::optional<Physics::Pose>> poses(requests.size());
     const auto rollBack = [&]
     {
         for(const std::optional<RenderObjectID>& slot : slots)
@@ -229,6 +280,7 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
             }
 
             shadow->DestroyRuntimeEntity(entity);
+            runtime.AcceptRuntimeLightChange();
         }
 
         std::vector<std::string> ids;
@@ -258,7 +310,12 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
             const SpawnRequest& request = requests[index];
             const Ecs::Entity entity = shadow->CreateRuntimeEntity(request.levelIndex, prepared[index].guid, request.name);
             created.push_back(entity);
-            const Matrix4 world = request.transform.GetModelMatrix();
+            const PhysicsSimulationController::Placement placement = request.state ? RecordedPlacement(prepared[index].id, *request.state) :
+                PhysicsSimulationController::Placement{};
+            poses[index] = placement.body ? std::optional<Physics::Pose>(placement.body->pose) :
+                placement.character ? std::optional<Physics::Pose>(CharacterPose(*placement.character)) : std::nullopt;
+            const Matrix4 world = poses[index] ? Physics::ComposeRuntimeModelMatrix(*poses[index], request.transform.scale) :
+                request.transform.GetModelMatrix();
             registry.Add(entity, SceneEcs::WorldTransform{world, world});
 
             if(request.physics)
@@ -281,6 +338,17 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
                 registry.Add(entity, *request.script);
             }
 
+            if(request.saveState)
+            {
+                registry.Add(entity, *request.saveState);
+            }
+
+            if(request.light)
+            {
+                registry.Add(entity, *request.light);
+                runtime.AcceptRuntimeLightChange();
+            }
+
             if(request.holdsSlot)
             {
                 slots[index] = runtime.TakeRuntimeSlot(entity, request.transform);
@@ -288,6 +356,11 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
                 if(!slots[index])
                 {
                     throw std::runtime_error("no free render slot is left");
+                }
+
+                if(poses[index])
+                {
+                    runtime.PresentRuntimeSlot(*slots[index], poses[index]);
                 }
 
                 // ECS phase 9 (9c-4): a drawn spawn's slot is presented pending; the Engine's spawn residency draws it. 9c-5: a
@@ -405,7 +478,7 @@ bool GameRuntime::SpawnEntities(FileSceneRuntime& runtime, std::span<const Spawn
     for(std::size_t index = 0; index < requests.size(); ++index)
     {
         m_spawned.emplace(prepared[index].id, SpawnedEntity{created[index], requests[index].transform.scale, prepared[index].physics,
-            slots[index]});
+            requests[index].light.has_value(), slots[index], requests[index].transform, poses[index]});
     }
 
     spawned = created;
@@ -506,6 +579,11 @@ bool GameRuntime::DestroyEntities(FileSceneRuntime& runtime, std::span<const Ecs
             runtime.ReleaseRuntimeSlot(*spawnedEntity->second.slot, FileSceneRuntime::LastSubmissionFence(*renderer), renderer);
         }
 
+        if(shadow->Registry().Has<LightComponent>(entity))
+        {
+            runtime.AcceptRuntimeLightChange();
+        }
+
         shadow->DestroyRuntimeEntity(entity);
         m_spawned.erase(ids[index]);
     }
@@ -529,7 +607,7 @@ std::vector<std::string> GameRuntime::LevelPhysicsObjects(FileSceneRuntime& runt
     Ecs::Registry& registry = shadow->MutableRegistry();
     registry.Each<SceneEcs::LevelOwner>([&](Ecs::Entity entity, const SceneEcs::LevelOwner& owner)
     {
-        if(owner.levelIndex == levelIndex && (registry.Has<Physics::PhysicsComponent>(entity) ||
+        if(owner.levelIndex == levelIndex && !runtime.IsObjectRemoved(entity) && (registry.Has<Physics::PhysicsComponent>(entity) ||
             registry.Has<Physics::TriggerColliderComponent>(entity) || registry.Has<Physics::CharacterControllerComponent>(entity)))
         {
             objects.push_back(shadow->EntityRuntimeID(entity));
@@ -594,10 +672,10 @@ bool GameRuntime::SetLevelEnabled(FileSceneRuntime& runtime, std::uint32_t level
 
     if(!enabled)
     {
+        SetLevelAudio(runtime, levelIndex, false);
         error.clear();
         return true;
     }
-
 
     for(std::size_t index = 0; index < m_scriptInstances.size(); ++index)
     {
@@ -610,8 +688,110 @@ bool GameRuntime::SetLevelEnabled(FileSceneRuntime& runtime, std::uint32_t level
         }
     }
 
+    SetLevelAudio(runtime, levelIndex, true);
     error.clear();
     return true;
+}
+
+void GameRuntime::WarnBodiesOutsideLevels(FileSceneRuntime& runtime,
+    const std::function<bool(std::uint32_t level, const Vector3&)>& outside)
+{
+    SceneEcsShadow* shadow = runtime.GetEcsShadow();
+
+    if(!IsActive() || !shadow || m_dispatching)
+    {
+        return;
+    }
+
+    Ecs::Registry& registry = shadow->MutableRegistry();
+    registry.Each<Physics::PhysicsComponent>([&](Ecs::Entity entity, const Physics::PhysicsComponent& body)
+    {
+        const auto* owner = body.bodyType == Physics::BodyType::Dynamic ? registry.TryGet<SceneEcs::LevelOwner>(entity) : nullptr;
+
+        if(!owner || owner->levelIndex == 0 || m_warnedLevels.contains(owner->levelIndex) || !IsLevelEnabled(runtime, owner->levelIndex))
+        {
+            return;
+        }
+
+        const std::string id = shadow->EntityRuntimeID(entity);
+        const std::optional<Matrix4> world = PresentedWorldOf(runtime, id);
+
+        if(world && outside(owner->levelIndex, {world->m[0][3], world->m[1][3], world->m[2][3]}))
+        {
+            m_warnedLevels.insert(owner->levelIndex);
+            const auto* name = registry.TryGet<SceneEcs::Name>(entity);
+            Log::Warning("'" + (name ? name->value : id) + "' is well outside the bounds of its Local Level. It unloads with that level; "
+                "enlarge the level's bounds if that could be seen.");
+        }
+    });
+}
+
+void GameRuntime::FreezeWorldBodies(FileSceneRuntime& runtime, const std::function<bool(const Vector3&)>& held)
+{
+    SceneEcsShadow* shadow = runtime.GetEcsShadow();
+
+    if(!IsActive() || !shadow || m_dispatching)
+    {
+        return;
+    }
+
+    std::vector<std::string> freeze;
+    std::vector<std::string> release;
+    Ecs::Registry& registry = shadow->MutableRegistry();
+    const auto check = [&](Ecs::Entity entity)
+    {
+        const auto* owner = registry.TryGet<SceneEcs::LevelOwner>(entity);
+
+        if(!owner || owner->levelIndex != 0 || runtime.IsObjectRemoved(entity))
+        {
+            return;
+        }
+
+        std::string id = shadow->EntityRuntimeID(entity);
+        const std::optional<Matrix4> world = PresentedWorldOf(runtime, id);
+
+        if(!world)
+        {
+            return;
+        }
+
+        const bool frozen = m_frozenBodies.contains(id);
+
+        if(held({world->m[0][3], world->m[1][3], world->m[2][3]}) != frozen)
+        {
+            (frozen ? release : freeze).push_back(std::move(id));
+        }
+    };
+    registry.Each<Physics::PhysicsComponent>([&](Ecs::Entity entity, const Physics::PhysicsComponent& body)
+    {
+        if(body.bodyType == Physics::BodyType::Dynamic)
+        {
+            check(entity);
+        }
+    });
+    registry.Each<Physics::CharacterControllerComponent>([&](Ecs::Entity entity, const Physics::CharacterControllerComponent&)
+    {
+        check(entity);
+    });
+    std::string error;
+
+    if(!freeze.empty() && m_physics.SetObjectsEnabled(m_physicsSession, freeze, false, error))
+    {
+        m_frozenBodies.insert(freeze.begin(), freeze.end());
+    }
+
+    if(!release.empty() && m_physics.SetObjectsEnabled(m_physicsSession, release, true, error))
+    {
+        for(const std::string& id : release)
+        {
+            m_frozenBodies.erase(id);
+        }
+    }
+
+    if(!error.empty())
+    {
+        Log::Warning("World-owned bodies over an inactive Local Level: " + error);
+    }
 }
 
 bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& renderer, std::uint32_t levelIndex,
@@ -631,6 +811,20 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
         return false;
     }
 
+    // What the game remembers of them, before their scripts exist.
+    std::vector<Ecs::Entity> entities;
+
+    for(const SceneStructureDelta::PlacedObject& entry : placed)
+    {
+        if(const Ecs::Entity entity = shadow->FindEntity(entry.object.id); entity != Ecs::NullEntity)
+        {
+            entities.push_back(entity);
+        }
+    }
+
+    NoteAuthoredPlacements(runtime, entities);
+    ApplyRecord(runtime, levelIndex, entities);
+
     // 2. Scripts: constructed now (as at Start), OnStart deferred to the level's activation; a paused level does not update.
     std::vector<ScriptInstance> instances;
     m_scripts->SetObjectResolver(&m_objects);
@@ -646,6 +840,12 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
         }
 
         const Ecs::Entity entity = shadow->FindEntity(object.id);
+
+        if(runtime.IsObjectRemoved(entity))
+        {
+            continue;
+        }
+
         const std::string label = "'" + object.name + "' (" + object.script->className + ")";
         Scripting::ModuleID module{};
         m_objects.runtime = &runtime;
@@ -691,6 +891,18 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
 
     const std::size_t firstInstance = m_scriptInstances.size();
     m_scriptInstances.insert(m_scriptInstances.end(), instances.begin(), instances.end());
+    std::vector<GameAudioSession::SceneSource> sources;
+
+    for(const SceneStructureDelta::PlacedObject& entry : placed)
+    {
+        if(entry.object.audioSource && !runtime.IsObjectRemoved(shadow->FindEntity(entry.object.id)))
+        {
+            sources.push_back(DescribeSource(runtime, levelIndex, entry.object.id, entry.object.name, *entry.object.audioSource));
+        }
+    }
+
+    m_audio.AddSceneSources(std::move(sources));
+    ApplyRecordedAudio(runtime, levelIndex, entities);
     runtime.RecordEntityAvailability();
 
     // A level already active (not the batched path) starts its scripts now.
@@ -717,7 +929,10 @@ bool GameRuntime::OnLevelObjectsRemoving(FileSceneRuntime& runtime, std::span<co
 
     for(const std::string& id : objectIDs)
     {
+        m_authoredPlacements.erase(id);
+        m_turnedObjects.erase(id);
         const Ecs::Entity entity = shadow->FindEntity(id);
+        runtime.ForgetRemovedObjects({&entity, 1});
 
         if(entity != Ecs::NullEntity)
         {
@@ -747,6 +962,8 @@ bool GameRuntime::OnLevelObjectsRemoving(FileSceneRuntime& runtime, std::span<co
         }
     }
 
+    m_audio.RemoveSceneSources(objectIDs);
+    m_audio.RemoveAcousticObjects(objectIDs);
     // Physics: their contacts and overlaps end (End and Exit with the next step).
     return m_physics.RemovePresentedBodies(m_physicsSession, objectIDs, error);
 }
@@ -762,6 +979,90 @@ bool GameRuntime::OnLevelObjectsRemoved(FileSceneRuntime& runtime, Renderer& ren
     runtime.RecordEntityAvailability();
     error.clear();
     return true;
+}
+
+void GameRuntime::ProcessScriptSpawns(FileSceneRuntime& runtime, Renderer& renderer, FileSceneAssetCatalog* catalog)
+{
+    const auto start = std::chrono::steady_clock::now();
+
+    if(!m_objects.destroyQueue.empty())
+    {
+        std::vector<Ecs::Entity> entities = std::exchange(m_objects.destroyQueue, {});
+        std::erase_if(entities, [&](Ecs::Entity entity) { return !runtime.GetEcsShadow()->Registry().IsAlive(entity); });
+        std::string error;
+        const auto authored = std::stable_partition(entities.begin(), entities.end(),
+            [&](Ecs::Entity entity) { return runtime.GetEcsShadow()->IsRuntimeEntity(entity); });
+
+        for(auto root = authored; root != entities.end(); ++root)
+        {
+            if(!DestroyAuthored(runtime, *root, error))
+            {
+                Log::Warning("World::Destroy: " + error);
+            }
+        }
+
+        entities.erase(authored, entities.end());
+
+        for(const Ecs::Entity entity : entities)
+        {
+            ForgetSavedSpawn(runtime, entity);
+        }
+
+        if(!entities.empty() && !DestroyEntities(runtime, entities, error, &renderer))
+        {
+            Log::Warning("World::Destroy: " + error);
+        }
+
+        std::erase_if(m_objects.spawnResults, [&](const auto& result)
+        {
+            return !runtime.GetEcsShadow()->Registry().IsAlive(result.second);
+        });
+    }
+
+    std::size_t done = 0;
+
+    // In order, one at least, the rest over later frames when they do not fit in a small part of this one.
+    while(done < m_objects.spawnQueue.size() &&
+        (done == 0 || std::chrono::steady_clock::now() - start < std::chrono::microseconds(500)))
+    {
+        const auto [handle, request] = std::move(m_objects.spawnQueue[done++]);
+        std::vector<Ecs::Entity> created;
+        std::string error;
+
+        // Its level may have left since it was asked for.
+        if(!runtime.GetLevelTable().IsLoaded(request.levelIndex))
+        {
+            continue;
+        }
+
+        if(SpawnEntities(runtime, {&request, 1}, created, error, &renderer, catalog) && !created.empty())
+        {
+            m_objects.spawnResults.emplace(handle, created.front());
+        }
+        else
+        {
+            Log::Warning("World::Spawn: '" + request.name + "' was not spawned: " + error);
+        }
+    }
+
+    m_objects.spawnQueue.erase(m_objects.spawnQueue.begin(), m_objects.spawnQueue.begin() + static_cast<std::ptrdiff_t>(done));
+}
+
+bool GameRuntime::DestroyLevelSpawns(FileSceneRuntime& runtime, std::uint32_t levelIndex, Renderer& renderer, std::string& error)
+{
+    std::vector<Ecs::Entity> entities;
+
+    for(const auto& [id, spawned] : m_spawned)
+    {
+        const auto* owner = runtime.GetEcsShadow()->Registry().TryGet<SceneEcs::LevelOwner>(spawned.entity);
+
+        if(owner && owner->levelIndex == levelIndex)
+        {
+            entities.push_back(spawned.entity);
+        }
+    }
+
+    return entities.empty() || DestroyEntities(runtime, entities, error, &renderer);
 }
 
 std::string GameRuntime::GetSpawnedEntityID(Ecs::Entity entity) const
@@ -790,7 +1091,7 @@ void GameRuntime::PublishSpawnedPoses(FileSceneRuntime& runtime)
     const Physics::RuntimePoseSnapshot* poses = m_physics.GetPublishedUnpresentedPoses();
     Ecs::Registry& registry = shadow->MutableRegistry();
 
-    for(const auto& [id, spawned] : m_spawned)
+    for(auto& [id, spawned] : m_spawned)
     {
         const SceneEcs::WorldTransform* world = registry.TryGet<SceneEcs::WorldTransform>(spawned.entity);
 
@@ -804,6 +1105,8 @@ void GameRuntime::PublishSpawnedPoses(FileSceneRuntime& runtime)
 
         if(pose)
         {
+            spawned.pose = *pose;
+
             try
             {
                 current = Physics::ComposeRuntimeModelMatrix(*pose, spawned.scale);
@@ -819,7 +1122,7 @@ void GameRuntime::PublishSpawnedPoses(FileSceneRuntime& runtime)
         // 8j: the runtime slot presents the published pose (a spawned root's world is its pose with its own scale).
         if(spawned.slot)
         {
-            runtime.PresentRuntimeSlot(*spawned.slot, pose ? std::optional<Physics::Pose>(*pose) : std::nullopt);
+            runtime.PresentRuntimeSlot(*spawned.slot, spawned.pose);
         }
     }
 }
@@ -838,6 +1141,11 @@ void GameRuntime::ForgetSpawnedEntities(FileSceneRuntime* runtime, std::uint64_t
             }
 
             shadow->DestroyRuntimeEntity(spawned.entity);
+
+            if(spawned.light)
+            {
+                runtime->AcceptRuntimeLightChange();
+            }
         }
     }
 

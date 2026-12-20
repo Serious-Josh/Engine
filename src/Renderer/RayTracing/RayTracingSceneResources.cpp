@@ -302,7 +302,17 @@ bool RayTracingSceneResources::Update(
 
         if (instanceIndex < slots.Count())
         {
-            m_membership->instances.Mutable(instanceIndex).transform = slots.GetPresentationTransform(instanceIndex).currentModel;
+            RayTracingInstanceDescription& pending = m_membership->instances.Mutable(instanceIndex);
+            pending.transform = slots.GetPresentationTransform(instanceIndex).currentModel;
+
+            // The mask too: a level revealed between a batch's preparation and its adoption left the batch's objects without ray
+            // hits (no shadows, sky light inside rooms) until they next moved.
+            if (!pending.IsPlaceholder())
+            {
+                const bool masked = !slots.IsRendered(instanceIndex) ||
+                    (instanceIndex < m_membership->maskedSlots.size() && m_membership->maskedSlots[instanceIndex] != 0);
+                pending.mask = masked ? 0 : 0xFF;
+            }
         }
 
         changedInstanceIndices.push_back(instanceIndex);
@@ -348,6 +358,8 @@ bool RayTracingSceneResources::Update(
         std::shared_ptr<const BLASMemoryAllocation> array;
         // F4 Cutout shadows: every slot material forward, at least one Cutout (RayTracingInstanceDescription).
         bool shadowRaysOnly = false;
+        // Every slot material uniformly transparent (OpacityMicromapCache::Answer::transparent).
+        bool unseenByRays = false;
         // Some slot material is masked or forward.
         bool masked = false;
     };
@@ -393,6 +405,7 @@ bool RayTracingSceneResources::Update(
                     instance.levelBottomLevel : m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex], slotMaterials);
                 way.opacityMicromaps = answer.bottomLevel;
                 way.array = std::move(answer.array);
+                way.unseenByRays = answer.transparent;
 
                 if (answer.bottomLevel || answer.opaque)
                 {
@@ -470,11 +483,12 @@ bool RayTracingSceneResources::Update(
         }
 
         if (instance.flags != flags || instance.opacityMicromapBottomLevel != opacityMicromaps || addressMoved ||
-            instance.shadowRaysOnly != way.shadowRaysOnly)
+            instance.shadowRaysOnly != way.shadowRaysOnly || instance.unseenByRays != way.unseenByRays)
         {
             RayTracingInstanceDescription& changed = m_membership->instances.Mutable(way.instanceIndex);
             changed.flags = flags;
             changed.shadowRaysOnly = way.shadowRaysOnly;
+            changed.unseenByRays = way.unseenByRays;
             changed.opacityMicromapBottomLevel = opacityMicromaps;
             changedInstanceIndices.push_back(way.instanceIndex);
 
@@ -497,6 +511,21 @@ bool RayTracingSceneResources::Update(
             m_opacityMicromaps->BeginAcquire();
         }
 
+        // Building a donated mesh's opaque BLAS again waits its turn while nothing visible needs it (the instances of a level
+        // not revealed yet): a level that arrives can ask for millions of triangles at once, over 20 ms of one frame.
+        constexpr std::size_t OpaqueRebuildTriangles = 300'000;
+        std::size_t rebuiltTriangles = 0;
+        const auto rebuildWaits = [&](const Mesh* mesh, bool neededNow)
+        {
+            if (!neededNow && rebuiltTriangles >= OpaqueRebuildTriangles)
+            {
+                return true;
+            }
+
+            rebuiltTriangles += mesh ? mesh->GetIndexCount() / 3 : 0;
+            return false;
+        };
+
         // Each instance's way, then (M6) each registry BLAS's donation: an instance first takes its OMM BLAS as in M5.
         std::vector<Way> ways;
         // Per registry BLAS: the one OMM BLAS all its instances use (null after a disagreement or an instance without one).
@@ -505,12 +534,14 @@ bool RayTracingSceneResources::Update(
             const BottomLevelAccelerationStructure* source = nullptr;
             std::shared_ptr<const BLASMemoryAllocation> array;
             bool uniform = true;
+            // A visible instance does not use the micromaps the shared BLAS holds now.
+            bool neededNow = false;
+            const Mesh* mesh = nullptr;
         };
         std::unordered_map<std::size_t, Use> uses;
         // The same per built coarser level, over all of the mesh's instances: any of them may take that level later.
         struct LevelUse : Use
         {
-            const Mesh* mesh = nullptr;
         };
         std::unordered_map<std::uint64_t, LevelUse> levelUses;
 
@@ -527,6 +558,26 @@ bool RayTracingSceneResources::Update(
         };
 
         std::set<std::pair<const Mesh*, std::vector<unsigned int>>> warmed;
+        // The micromaps a registry BLAS holds now.
+        const auto donatedArray = [&](std::size_t index) -> const BLASMemoryAllocation*
+        {
+            const auto donated = m_micromapDonations.find(index);
+            return donated == m_micromapDonations.end() ? nullptr : donated->second.array.get();
+        };
+        // Meshes with coarser levels are asked for once per set of materials, so whether a set is visible is known first.
+        std::set<std::pair<const Mesh*, std::vector<unsigned int>>> visible;
+
+        for (std::size_t object = 0; object < objects && micromaps; ++object)
+        {
+            const std::size_t instanceIndex = m_membership->renderObjectToInstance[object];
+            const Mesh* const mesh = instanceIndex < m_membership->instances.size() &&
+                m_membership->instances[instanceIndex].mask != 0 && slots.IsRendered(object) ? slots.GetMesh(object) : nullptr;
+
+            if (mesh && mesh->GetLevelCount() != 0)
+            {
+                visible.emplace(mesh, m_membership->slotMaterialIndices[object]);
+            }
+        }
 
         for (std::size_t object = 0; object < objects; ++object)
         {
@@ -544,10 +595,15 @@ bool RayTracingSceneResources::Update(
 
             if (!mesh || mesh->GetLevelCount() == 0)
             {
-                if (!instance.IsPlaceholder())
+                // An object whose mesh is gone (its level was unloaded) does not decide: its meshes keep what they have until the
+                // next membership drops them, instead of being built again without micromaps for nothing.
+                if (!instance.IsPlaceholder() && slots.GetMesh(object))
                 {
                     const auto [use, first] = uses.try_emplace(instance.bottomLevelIndex);
                     addUse(use->second, first, way.opacityMicromaps, way.array);
+                    use->second.mesh = slots.GetMesh(object);
+                    use->second.neededNow |= instance.mask != 0 && slots.IsRendered(object) &&
+                        way.array.get() != donatedArray(instance.bottomLevelIndex);
                 }
             }
             // Every built level's micromaps stay wanted, whichever level an instance has now: the cache drops the others.
@@ -555,6 +611,7 @@ bool RayTracingSceneResources::Update(
                 warmed.emplace(mesh, m_membership->slotMaterialIndices[object]).second)
             {
                 const auto& slotMaterials = m_membership->slotMaterialIndices[object];
+                const bool seen = visible.contains({mesh, slotMaterials});
                 const auto acquire = [&](const Mesh& geometry, const BottomLevelAccelerationStructure* blas)
                 {
                     return way.masked ? m_opacityMicromaps->Acquire(geometry, blas, slotMaterials) : OpacityMicromapCache::Answer{};
@@ -563,6 +620,8 @@ bool RayTracingSceneResources::Update(
                 OpacityMicromapCache::Answer answer = acquire(*mesh, m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex]);
                 const auto [use, first] = uses.try_emplace(instance.bottomLevelIndex);
                 addUse(use->second, first, answer.bottomLevel, answer.array);
+                use->second.mesh = mesh;
+                use->second.neededNow |= seen && answer.array.get() != donatedArray(instance.bottomLevelIndex);
 
                 for (std::size_t level = 0; level < mesh->GetLevelCount(); ++level)
                 {
@@ -574,6 +633,7 @@ bool RayTracingSceneResources::Update(
                         const auto [levelUse, firstLevel] = levelUses.try_emplace(geometry.GetLevelID());
                         levelUse->second.mesh = &geometry;
                         addUse(levelUse->second, firstLevel, answer.bottomLevel, answer.array);
+                        levelUse->second.neededNow |= seen && answer.array != m_levelBLAS.at(geometry.GetLevelID()).micromapArray;
                     }
                     else if (way.masked && m_opacityMicromaps->CanBakeToDisk())
                     {
@@ -609,6 +669,12 @@ bool RayTracingSceneResources::Update(
                 continue;
             }
 
+            if (!wanted && current && rebuildWaits(use.mesh, use.neededNow))
+            {
+                deferred = true;
+                continue;
+            }
+
             if (wanted != current && ApplyMicromapDonation(commandList, index, wanted ? use.source : nullptr,
                     wanted ? use.array : nullptr))
             {
@@ -639,6 +705,12 @@ bool RayTracingSceneResources::Update(
                 continue;
             }
 
+            if (!donate && rebuildWaits(use.mesh, use.neededNow))
+            {
+                deferred = true;
+                continue;
+            }
+
             if (ApplyLevelDonation(commandList, *use.mesh, level, donate ? use.source : nullptr, donate ? use.array : nullptr))
             {
                 movedLevels.insert(level.blas.get());
@@ -660,6 +732,7 @@ bool RayTracingSceneResources::Update(
             m_opacityMicromaps->EndAcquire();
         }
 
+        m_opaqueRebuildsWaiting = deferred && rebuiltTriangles >= OpaqueRebuildTriangles;
         // A deferred donation is tried again next frame.
         if (!deferred)
         {
@@ -2745,7 +2818,7 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
                 if(textures[index] == 0u)
                 {
                     note(name + ": material " + std::to_string(material) + " " + names[index] +
-                        " texture index 0 (descriptor 0 holds no 2D texture)");
+                        " texture index 0 (descriptor 0 stays empty)");
                 }
             }
         }

@@ -200,6 +200,55 @@ PreparedProjectTexture DecodeTexture(std::span<const std::byte> bytes,const Asse
     }
     Check(r.cursor==bytes.size() && selected.has_value(),"Missing texture interpretation or trailing bytes."); return std::move(*selected);
 }
+PreparedProjectTexture ReadTextureRange(const CookedMeshSource::ArchiveProvider& provider,const AssetID& expected,std::uint64_t generation,
+    ProjectTextureInterpretation interpretation,const TextureMipRange& range,TextureReadReport* report)
+{
+    const auto* entry=provider.ArchiveEntry(expected);
+    Check(entry && entry->uncompressedBytes<=TextureLimit,"Cooked texture byte limit.");
+    const std::uint64_t total=entry->uncompressedBytes;
+    const auto fetch=[&](std::uint64_t offset,std::span<std::byte> out)
+    {
+        Check(offset<=total && out.size()<=total-offset,"Truncated cooked surface.");
+        provider.ReadEntryRange(expected,EngineAssetPak::Type::Texture,Version,offset,out);
+        if(report) report->bytesRead+=out.size();
+    };
+    // Header sizes as EncodeTexture writes them; a variant has at most 15 levels.
+    constexpr size_t EntryHeader=8+4+8+36+4,VariantHeader=6*4+8,Level=3*8,Window=EntryHeader+VariantHeader+15*Level;
+    std::vector<std::byte> window(static_cast<size_t>((std::min)(std::uint64_t(Window),total)));
+    fetch(0,window); Read first{window}; const auto [id,gen]=first.Header("ENGTEX01");
+    Check(id==expected && gen==generation,"Texture identity/generation mismatch.");
+    const auto count=first.U(4); Check(count && count<=7,"Invalid texture variant count.");
+    std::uint64_t position=first.cursor; int previous=-1;
+    for(size_t i=0;i<count;++i)
+    {
+        if(i) { Check(position<=total,"Truncated cooked surface."); window.resize(static_cast<size_t>((std::min)(std::uint64_t(VariantHeader+15*Level),total-position))); fetch(position,window); }
+        Read r{window}; if(!i) r.Raw(EntryHeader);
+        const size_t start=r.cursor; PreparedProjectTexture v; const auto kind=r.U(4);
+        Check(kind<=static_cast<unsigned>(ProjectTextureInterpretation::SRGBColorAlpha) && static_cast<int>(kind)>previous,"Invalid texture interpretation/order.");
+        previous=static_cast<int>(kind); v.interpretation=static_cast<ProjectTextureInterpretation>(kind);
+        v.width=static_cast<unsigned>(r.U(4)); v.height=static_cast<unsigned>(r.U(4)); v.resourceFormat=static_cast<DXGI_FORMAT>(r.U(4)); v.srvFormat=static_cast<DXGI_FORMAT>(r.U(4));
+        const auto mips=r.U(4),n=r.U(8); Check(mips && mips<=15 && n<=TextureLimit,"Invalid mip/pixel count.");
+        std::uint64_t end=0;
+        for(size_t j=0;j<mips;++j)
+        {
+            const auto offset=r.U(8),row=r.U(8),slice=r.U(8); Check(offset==end && offset<=n && slice<=n-offset && row<=SIZE_MAX,"Invalid mip range.");
+            v.subresources.push_back({static_cast<size_t>(offset),static_cast<size_t>(row),static_cast<size_t>(slice)}); end+=slice;
+        }
+        Check(end==n,"Invalid mip total.");
+        const std::uint64_t pixels=position+(r.cursor-start); Check(pixels<=total && n<=total-pixels,"Truncated cooked surface.");
+        if(v.interpretation!=interpretation) { position=pixels+n; continue; }
+        const unsigned levels=static_cast<unsigned>(mips); const unsigned top=range.fromResidencyFloor ? TextureResidencyFloor(v.width,v.height,levels,v.resourceFormat) : range.firstMip;
+        Check(top<levels,"The cooked texture has no level at the requested first mip.");
+        const size_t skipped=v.subresources[top].offset; v.subresources.erase(v.subresources.begin(),v.subresources.begin()+top);
+        for(auto& level:v.subresources) level.offset-=skipped;
+        v.firstMip=top; v.pixels.resize(static_cast<size_t>(n-skipped));
+        fetch(pixels+skipped,std::as_writable_bytes(std::span(v.pixels)));
+        Check(ValidatePreparedProjectTexture(v),"Unsupported cooked texture format/layout.");
+        if(report) report->wholeBytes+=total;
+        return v;
+    }
+    throw std::runtime_error("Missing texture interpretation.");
+}
 MaterialAssetData ReadSourceMaterial(std::string_view text,const std::string& sourceName)
 {
     const auto json=nlohmann::json::parse(text);

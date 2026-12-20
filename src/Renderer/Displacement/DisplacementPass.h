@@ -13,12 +13,14 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 class DescriptorHeap;
 class Mesh;
 class ResourceUploader;
+struct DeferredBufferUploadBatch;
 class ShaderLibrary;
 class Texture;
 class UploadBuffer;
@@ -372,6 +374,12 @@ class DisplacementPass
     bool EnsureBuffers(SelectionBuffers& buffers, ID3D12Device* device, DescriptorHeap& heap, std::uint32_t drawCount,
         std::uint64_t cornerEntries, std::uint64_t serial);
     void RetireBuffers(SelectionBuffers& buffers, std::uint64_t serial);
+    // Buffers created while the frame records are filled by copies on the frame's own list: an upload of the uploader's would make
+    // the main thread wait until the GPU has finished its queued frames.
+    void RecordUploads(ID3D12GraphicsCommandList* commandList, DeferredBufferUploadBatch& batch,
+        std::optional<D3D12_RESOURCE_STATES> finalState, std::uint64_t serial);
+    unsigned int EnsureRecords(Mesh& mesh, ID3D12GraphicsCommandList* commandList, ID3D12Device* device, ResourceUploader& uploader,
+        DescriptorHeap& heap, const float* scale, std::uint64_t serial);
     struct DrawRecord;
     struct SelectConstants;
     bool RecordSelection(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, SelectionBuffers& buffers,
@@ -400,6 +408,14 @@ class DisplacementPass
 
     std::vector<Pyramid> m_pyramids;
     std::vector<Retired> m_retired;
+
+    struct RetiredStaging
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        std::uint64_t serial = 0;
+    };
+
+    std::vector<RetiredStaging> m_retiredStaging;
 
     // Statistics: counters (the first 32 words) and two timestamps per frame slot.
     static constexpr unsigned int ReadbackSlots = 2;

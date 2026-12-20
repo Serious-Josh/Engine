@@ -23,6 +23,7 @@
 #include "Scene/SceneDocument.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneStructureDelta.h"
+#include "Scene/SharedIdList.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -159,6 +160,8 @@ class SceneEcsShadow
     Ecs::Entity FindEntity(std::string_view runtimeID) const;
     // the document object id an entity mirrors;
     std::string EntityRuntimeID(Ecs::Entity entity) const;
+    // FindEntity, and the entities spawned during Play.
+    Ecs::Entity FindEntityOrSpawned(std::string_view runtimeID) const;
     // stages the Add, Replace or Remove that makes `entity`'s component of the value's kind equal the value (nothing when it
     // is absent and stays absent); may allocate, changes nothing;
     void StageComponent(Ecs::EditTransaction& transaction, Ecs::Entity entity, const SceneEcs::ComponentValue& value) const;
@@ -179,7 +182,9 @@ class SceneEcsShadow
     // ECS phase 6 (6f): creates the entities of new objects at their positions of the document after the insertion (ascending
     // positions), each with a DocumentOrder key between its neighbours' (all keys renumbered when no gap is left), then adopts the
     // new stamp. ECS phase 8 (8k-3d): the neighbours are the registry's entities in document order (no document is read).
-    void InsertObjects(std::span<const SceneStructureDelta::PlacedObject> placed, const Stamp& stamp);
+    // `existingIDs`: the authored objects' ids in document order before the insertion, when the caller has them.
+    void InsertObjects(std::span<const SceneStructureDelta::PlacedObject> placed, const Stamp& stamp,
+        const SharedIdList* existingIDs = nullptr);
     // ECS phase 8 (incremental reorder): the entity's DocumentOrder key replaced (a reorder's moved entity, between its new
     // neighbours' keys); its level's revision advances.
     void SetDocumentOrder(Ecs::Entity entity, std::uint64_t key);
@@ -253,6 +258,15 @@ class SceneEcsShadow
     // ECS phase 6 (6c): the registry's entities in document order (by their DocumentOrder keys); on a current registry this is
     // the document's object order.
     std::vector<Ecs::Entity> EntitiesInDocumentOrder() const;
+    // One level's authored entities in document order.
+    std::vector<Ecs::Entity> LevelEntitiesInDocumentOrder(std::size_t levelIndex) const;
+
+    // A level's authored entities by GUID, in no order.
+    const std::unordered_map<std::string, Ecs::Entity>& LevelEntities(std::size_t levelIndex) const noexcept
+    {
+        static const std::unordered_map<std::string, Ecs::Entity> none;
+        return levelIndex < m_entitiesByGuid.size() ? m_entitiesByGuid[levelIndex] : none;
+    }
 
     // ECS phase 8 (8k-3a): the largest DocumentOrder key held (the last authored entity in document order).
     std::uint64_t LastOrderKey() const noexcept
@@ -262,6 +276,15 @@ class SceneEcsShadow
 
     // The gap between consecutive DocumentOrder keys when they are assigned.
     static constexpr std::uint64_t DocumentOrderGap = std::uint64_t{1} << 20;
+
+    // The next key after `previous` for an entity of this level. Each level's keys start at their own block, so a level that
+    // loads between two others finds room there and no other entity is renumbered.
+    static constexpr std::uint64_t NextOrderKey(std::uint64_t previous, std::uint32_t levelIndex) noexcept
+    {
+        const std::uint64_t next = previous + DocumentOrderGap;
+        const std::uint64_t block = static_cast<std::uint64_t>(levelIndex & 0xFFFFFu) << 43;
+        return next > block ? next : block;
+    }
 
     // Per level (the World first, as SetLevels; one level for a standalone scene): whether any of its entities changed (a
     // component, a name, a parent, a transform as stored, a creation or deletion), or, for level 0, the document's own settings,
@@ -300,6 +323,16 @@ class SceneEcsShadow
     // Owned through a pointer so Reset can drop every entity at once.
     std::unique_ptr<Ecs::Registry> m_registry = std::make_unique<Ecs::Registry>();
     std::vector<std::string> m_levelIDs;
+    // Level id -> its place in m_levelIDs (every id lookup starts with its level).
+    struct LevelIDHash
+    {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view id) const noexcept
+        {
+            return std::hash<std::string_view>{}(id);
+        }
+    };
+    std::unordered_map<std::string, std::uint32_t, LevelIDHash, std::equal_to<>> m_levelIndexes;
     // Per level: entity guid -> handle.
     std::vector<std::unordered_map<std::string, Ecs::Entity>> m_entitiesByGuid;
 #ifndef NDEBUG

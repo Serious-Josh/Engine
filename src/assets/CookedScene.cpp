@@ -2319,7 +2319,7 @@ bool ArchiveScene::ValidateReferencesUncached(std::string* error) const
 
 std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path& toc,
                                                 const std::filesystem::path& pak, const AssetID& id,
-                                                const Policy& policy)
+                                                const Policy& policy, WorldContent content)
 {
     const auto opened = CookedMeshSource::ArchiveProvider::OpenArchive(toc, pak);
     Require(bool(opened.provider), "Cannot open cooked scene archive pair.");
@@ -2341,7 +2341,7 @@ std::shared_ptr<const ArchiveScene> OpenArchive(const std::filesystem::path& toc
 
         if (level.metadata.document.kind == SceneKind::World)
         {
-            CookedLevel::ArchiveWorld world = CookedLevel::ComposeArchiveWorld(*opened.provider, std::move(level), policy);
+            CookedLevel::ArchiveWorld world = CookedLevel::ComposeArchiveWorld(*opened.provider, std::move(level), policy, content);
             metadata = std::move(world.metadata);
             composite = std::move(world.composite);
         }

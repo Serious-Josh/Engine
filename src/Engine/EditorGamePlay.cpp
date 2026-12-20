@@ -3,9 +3,18 @@
 #include "assets/ProjectScriptAssets.h"
 #include "Core/Log.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+
+std::size_t Engine::PlaySlotReserve(const FileSceneRuntime& runtime)
+{
+    constexpr std::size_t mostStandIns = 256;
+    // Row 0 is the World itself.
+    const std::size_t levels = (std::max)(runtime.GetLevelTable().Size(), std::size_t{1}) - 1;
+    return GameRuntime::RuntimeSlotReserve + (std::min)(levels, mostStandIns);
+}
 
 bool Engine::IsEditorGameOwningSimulation() const noexcept
 {
@@ -130,6 +139,97 @@ void Engine::RefreshEditorGameStatus(bool compatibleScene)
         m_gameMessage);
 }
 
+bool Engine::StartEditorGame(FileSceneRuntime& runtime, std::uint32_t viewWidth, std::uint32_t viewHeight, std::string& error)
+{
+    // M8.3: a probe generation or bake must have stopped before gameplay simulation touches Steam Audio. The Editor sees the
+    // cancelled job on its next poll and reports it; nothing it produced is published into a playing scene.
+    const auto waited = m_audio.StopAcousticJob();
+    const double waitedMs = std::chrono::duration<double, std::milli>(waited).count();
+
+    if(waitedMs >= 1.0)
+    {
+        Log::Info("Play: waited " + std::to_string(waitedMs) + " ms for the acoustic job to stop.");
+    }
+
+    // Editor Play compiles scripts from the project's saved source files.
+    const auto scripts = [this](Scripting::ScriptHost& host, const AssetID& asset, Scripting::ModuleID& module)
+    {
+        return ProjectScriptAssets::Build(host, GetActiveProject().GetPaths(), m_projectAssetRegistry, asset, module);
+    };
+
+    // M4: the acoustic scene is built from the meshes the scene already holds, once, at Play.
+    GameRuntime::AcousticAssets acousticAssets;
+    acousticAssets.meshGeometry = [this](const Mesh& mesh) -> const ImportedMesh*
+    {
+        return m_demoSceneManager.GetActiveScene().GetMeshGeometry(mesh);
+    };
+    acousticAssets.material = [this](const std::string& reference, std::string* materialError)
+    {
+        return AcousticMaterials::Resolve(reference, &GetActiveProject().GetPaths(), &m_projectAssetRegistry, materialError);
+    };
+    acousticAssets.probeBatch = [this](const std::string& reference, std::string* probeError)
+    {
+        return ProbeBatchAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry, probeError);
+    };
+    acousticAssets.bakedReflections = [this](const std::string& reference)
+    {
+        return BakedReflectionsAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry);
+    };
+    acousticAssets.bakedPathing = [this](const std::string& reference)
+    {
+        return BakedPathingAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry);
+    };
+    m_gameRuntime.SetAcousticAssets(std::move(acousticAssets));
+    // Saved settings apply from each Play: bounces are an input to each simulation run, so no reload or rebuild is needed.
+    m_audio.SetSteamAudioReflectionBounces(static_cast<int>(GetActiveProject().GetProjectSettings().settings.audio.steamAudioReflectionBounces));
+
+    auto* world = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    world = world && world->GetCompositeWorld() ? world : nullptr;
+
+    if(world)
+    {
+        std::set<std::uint32_t> levels;
+
+        for(std::uint32_t row = 1; row <= world->GetCompositeWorld()->levels.size(); ++row)
+        {
+            levels.insert(row);
+        }
+
+        m_gameRuntime.SetInitiallyDisabledLevels(std::move(levels));
+    }
+
+    ConnectCollisionMeshes(runtime);
+
+    BeginGameSession(runtime);
+
+    if(!m_gameRuntime.Start(runtime, m_renderer, true, viewWidth, viewHeight, error, scripts))
+    {
+        return false;
+    }
+
+    m_gameStopping = false;
+    m_gameMessage = m_gameRuntime.GetScriptFault();
+    Log::Info("Game Play started.");
+    FinishGameStart(runtime, world);
+    return true;
+}
+
+void Engine::FinishGameStart(FileSceneRuntime& runtime, FileBackedDemoScene* world)
+{
+    if(auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene()))
+    {
+        // What a saved game had spawned into the World itself; levels bring theirs with them.
+        while(m_gameRuntime.RestoreLevelSpawns(runtime, m_renderer, &owner->m_assets, 0))
+        {
+        }
+    }
+
+    if(world)
+    {
+        BeginWorldPlay(*world);
+    }
+}
+
 void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeconds, bool compatibleScene,
     std::uint32_t viewWidth, std::uint32_t viewHeight)
 {
@@ -151,6 +251,31 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
         UpdateGameCursor(std::nullopt, false);
         RefreshEditorGameStatus(false);
         return;
+    }
+
+    if(m_gameSaves.IsRestarting() && (request == Editor::GameRequest::Stop || m_pendingEditorSceneOperation ||
+        m_demoSceneManager.HasPendingSceneChange() || m_window.ShouldClose()))
+    {
+        CancelGameRestart();
+    }
+
+    if(std::string loadError; !AdvanceGameSaves(*runtime,
+        [&](std::string& startError) { return StartEditorGame(*runtime, viewWidth, viewHeight, startError); }, loadError))
+    {
+        m_gameMessage = "Game Play stopped: " + loadError;
+    }
+
+    if(m_gameSaves.IsRestarting())
+    {
+        RefreshEditorGameStatus(compatibleScene);
+        return;
+    }
+
+    // The Editor's sky is the scene's again, not the loaded game's.
+    if(m_weatherLoaded && !m_gameRuntime.IsActive())
+    {
+        m_weatherLoaded = false;
+        m_weather.Update(nullptr, {}, 0.0, 0.0);
     }
 
     if(m_gameRuntime.IsActive())
@@ -203,8 +328,16 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
             constexpr bool noOsInput = false;
 #endif
 
-            if(!m_gameRuntime.Update(*runtime, m_renderer,
-                {elapsedSeconds, area && !suppressed && !noOsInput ? &m_input : nullptr, captured}, error))
+            // The game waits behind the loading screen until the levels around its start are there, and until what its first step
+            // can touch has its collision.
+            const bool preparing = PrepareCollisions(*runtime);
+
+            if(preparing || m_levelScripts.IsHoldingStart() || IsLoadedWeatherPending())
+            {
+            }
+            else if(!m_gameRuntime.Update(*runtime, m_renderer,
+                {elapsedSeconds, area && !suppressed && !noOsInput ? &m_input : nullptr, captured,
+                    &static_cast<FileBackedDemoScene&>(m_demoSceneManager.GetActiveScene()).m_assets}, error))
             {
                 m_gameMessage = "Game Play stopped: " + error;
                 Log::Warning(m_gameMessage);
@@ -224,20 +357,22 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
 
         if(!compatibleScene || !CanStartEditorPhysics() || !streamingSettled)
         {
-            m_gameMessage = !compatibleScene ? "Game Play requires an editable file-backed scene; a World preview cannot be played yet." :
+            m_gameMessage = !compatibleScene ? "Game Play requires an editable scene or World." :
                 !CanStartEditorPhysics() ? "Finish the current editor operation before playing." :
                 "Wait for the scene's meshes to finish streaming before playing.";
             // 8j: a Play deferred by the slot growth waits for the scene to settle again.
             m_playAfterSlotGrowth = deferredPlay && compatibleScene && CanStartEditorPhysics();
         }
-        else if(runtime->RuntimeSlotCapacity(m_renderer) < GameRuntime::RuntimeSlotReserve && [&]
+        else if(runtime->RuntimeSlotCapacity(m_renderer) < PlaySlotReserve(*runtime) && [&]
             {
                 // 8j: free render slots for slot-holding spawns first (slots never grow during Play); Play starts on a later
                 // frame, once the scene has settled again. When the scene cannot grow, Play starts now without them.
                 std::string slotError;
+                const std::uint64_t structureBefore = runtime->GetScene().GetStructureRevision();
 
-                if(runtime->ReserveRuntimeSlots(m_renderer, GameRuntime::RuntimeSlotReserve, slotError))
+                if(runtime->ReserveRuntimeSlots(m_renderer, PlaySlotReserve(*runtime), slotError))
                 {
+                    AdoptSlotGrowth(runtime->GetScene(), structureBefore);
                     return true;
                 }
 
@@ -249,59 +384,10 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
         }
         else
         {
-            // M8.3: a probe generation or bake must have stopped before gameplay simulation touches Steam Audio. The Editor sees the
-            // cancelled job on its next poll and reports it; nothing it produced is published into a playing scene.
-            const auto waited = m_audio.StopAcousticJob();
-            const double waitedMs = std::chrono::duration<double, std::milli>(waited).count();
-
-            if(waitedMs >= 1.0)
-            {
-                Log::Info("Play: waited " + std::to_string(waitedMs) + " ms for the acoustic job to stop.");
-            }
-
-            // Editor Play compiles scripts from the project's saved source files.
-            const auto scripts = [this](Scripting::ScriptHost& host, const AssetID& asset, Scripting::ModuleID& module)
-            {
-                return ProjectScriptAssets::Build(host, GetActiveProject().GetPaths(), m_projectAssetRegistry, asset, module);
-            };
-
-            // M4: the acoustic scene is built from the meshes the scene already holds, once, at Play.
-            GameRuntime::AcousticAssets acousticAssets;
-            acousticAssets.meshGeometry = [this](const Mesh& mesh) -> const ImportedMesh*
-            {
-                return m_demoSceneManager.GetActiveScene().GetMeshGeometry(mesh);
-            };
-            acousticAssets.material = [this](const std::string& reference, std::string* materialError)
-            {
-                return AcousticMaterials::Resolve(reference, &GetActiveProject().GetPaths(), &m_projectAssetRegistry, materialError);
-            };
-            acousticAssets.probeBatch = [this](const std::string& reference, std::string* probeError)
-            {
-                return ProbeBatchAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry, probeError);
-            };
-            acousticAssets.bakedReflections = [this](const std::string& reference)
-            {
-                return BakedReflectionsAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry);
-            };
-            acousticAssets.bakedPathing = [this](const std::string& reference)
-            {
-                return BakedPathingAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry);
-            };
-            m_gameRuntime.SetAcousticAssets(std::move(acousticAssets));
-            // Saved settings apply from each Play: bounces are an input to each simulation run, so no reload or rebuild is needed.
-            m_audio.SetSteamAudioReflectionBounces(static_cast<int>(GetActiveProject().GetProjectSettings().settings.audio.steamAudioReflectionBounces));
-
-            if(!m_gameRuntime.Start(*runtime, m_renderer, true, viewWidth, viewHeight, error, scripts))
+            if(!StartEditorGame(*runtime, viewWidth, viewHeight, error))
             {
                 m_gameMessage = "Cannot play: " + error;
                 Log::Warning(m_gameMessage);
-            }
-            else
-            {
-                m_gameStopping = false;
-                m_gameMessage = m_gameRuntime.GetScriptFault();
-                Log::Info("Game Play started.");
-
             }
         }
         // As in the packaged runtime, the first elapsed interval is the next frame's.

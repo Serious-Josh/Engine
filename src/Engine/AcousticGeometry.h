@@ -10,7 +10,8 @@
 #include <string>
 #include <vector>
 
-// M4: from Engine's meshes and authored acoustic settings to the audio module's plain, immutable geometry. Main thread.
+// M4: from Engine's meshes and authored acoustic settings to the audio module's plain, immutable geometry. Any thread, with
+// a resolver that may be called there.
 namespace AcousticGeometry
 {
 // The stable identity of one submesh within its mesh: its position and its name together. A reimport that reorders or renames

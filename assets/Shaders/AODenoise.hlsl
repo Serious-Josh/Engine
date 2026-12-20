@@ -1,3 +1,5 @@
+#include "SceneDepth.hlsli"
+
 struct AODenoiseConstants
 {
     row_major float4x4 inverseViewProjection;
@@ -50,7 +52,7 @@ bool ReconstructWorldPosition(uint2 fullPixel, float depth, uint2 fullResolution
 {
     position = 0.0f;
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return false;
     }
@@ -111,7 +113,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint2 fullPixel = AOToFullPixel(aoPixel, fullResolution);
     float centerVisibility = aoTexture.Load(int3(aoPixel, 0));
     float centerDepth = depthTexture.Load(int3(fullPixel, 0));
-    if(!isfinite(centerDepth) || centerDepth < 0.0f || centerDepth >= 1.0f)
+    if(!SceneDepthIsSurface(centerDepth))
     {
         outputTexture[aoPixel] = 1.0f;
         return;
@@ -165,7 +167,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
             uint2 sampleFullPixel = AOToFullPixel(uint2(samplePixel), fullResolution);
             float sampleDepth = depthTexture.Load(int3(sampleFullPixel, 0));
 
-            if(!isfinite(sampleDepth) || sampleDepth < 0.0f || sampleDepth >= 1.0f)
+            if(!SceneDepthIsSurface(sampleDepth))
             {
                 continue;
             }

@@ -1,3 +1,4 @@
+#include "SceneDepth.hlsli"
 #include "NRD/NRD.hlsli"
 
 struct ToneMapConstants
@@ -508,7 +509,7 @@ float4 ToneMapSdr(VSOutput input)
             return float4(1.0f, 0.0f, 1.0f, 1.0f);
         }
 
-        if(depth >= 1.0f)
+        if(!SceneDepthIsSurface(depth))
         {
             return float4(0.0f, 0.0f, 0.0f, 1.0f);
         }

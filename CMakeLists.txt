@@ -117,6 +117,7 @@ FetchContent_MakeAvailable(nlohmann_json)
 
 include(cmake/AgilitySDK.cmake)
 include(cmake/DXC.cmake)
+include(cmake/DirectStorage.cmake)
 include(cmake/DLSS.cmake)
 include(cmake/NVAPI.cmake)
 include(cmake/OMM.cmake)
@@ -156,6 +157,13 @@ endif()
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/tests/JobPool/JobPoolTests.cpp")
     add_executable(JobPoolTests src/Core/tests/JobPool/JobPoolTests.cpp src/Core/JobPool.cpp)
     target_include_directories(JobPoolTests PRIVATE src)
+endif()
+
+# Streaming reads (p1-06): DirectStorage and ReadFile give the same bytes. Local-only diagnostic.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/tests/StreamingIO/StreamingIOTests.cpp")
+    add_executable(StreamingIOTests src/Core/tests/StreamingIO/StreamingIOTests.cpp)
+    target_link_libraries(StreamingIOTests PRIVATE EngineCore)
+    engine_deploy_directstorage(StreamingIOTests)
 endif()
 
 # Threads: curve math, tube and cell meshes, Thread Set data. Local-only diagnostics like the other tests.
@@ -339,6 +347,12 @@ if(ENGINE_BUILD_MATERIAL_TABLE_GENERATOR)
     target_link_libraries(MaterialTableGenerator PRIVATE bcrypt)
 endif()
 
+# Streaming phase 1 (p1-01) local-only test: material table slot reuse and generations. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/MaterialSlotTableTests.cpp")
+    add_executable(MaterialSlotTableTests src/Renderer/tests/MaterialSlotTableTests.cpp)
+    target_include_directories(MaterialSlotTableTests PRIVATE src)
+endif()
+
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp")
     add_executable(MaterialTableTests
         src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp
@@ -415,6 +429,7 @@ add_library(EngineCore OBJECT
     src/Renderer/TextureCompression.cpp
     src/assets/TextureImportSettings.cpp
     src/Core/JobPool.cpp
+    src/Core/StreamingIO.cpp
     external/bc7e/basisu_bc7e_scalar.cpp
     src/Renderer/Diagnostics/FrameHitchDiagnostics.cpp
     src/Renderer/Buffer.cpp
@@ -570,6 +585,8 @@ add_library(EngineCore OBJECT
     src/Editor/WeatherControls.cpp
     src/Engine/PackagedWeather.cpp
     src/Editor/CompositeWorldInspection.cpp
+    src/Editor/LevelStreamingControls.cpp
+    src/Editor/WorldMap.cpp
     src/Editor/ThumbnailAdmission.cpp
     src/Renderer/Passes/RayTracedReflectionPass.cpp
     src/Renderer/Passes/NrdDenoiser.cpp
@@ -580,6 +597,7 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/NrdReflectionResolvePass.cpp
     src/DemoContent/DemoSceneManager.cpp
     src/Renderer/GpuTimestampProfiler.cpp
+    src/assets/LevelProxyBuilder.cpp
     src/assets/MeshLevels.cpp
     src/assets/MeshFoliageLevels.cpp
     src/assets/ModelImporter.cpp
@@ -616,6 +634,8 @@ add_library(EngineCore OBJECT
     src/Scene/VoxelComponents.cpp
     src/Scene/AirMotorComponent.cpp
     src/Scene/MistEmitterComponent.cpp
+    src/Scene/StreamingComponents.cpp
+    src/Scene/StreamingCrossings.cpp
     src/Scene/ThreadSetComponent.cpp
     src/Scene/ThreadSetGenerator.cpp
     src/Scene/ThreadSettle.cpp
@@ -647,13 +667,21 @@ add_library(EngineCore OBJECT
     src/Weather/WeatherGenera.cpp
     src/Weather/WeatherSimulated.cpp
     src/Engine/WeatherScripting.cpp
+    src/Engine/LevelScripting.cpp
+    src/Engine/GameSaves.cpp
     src/Scene/SceneDocumentCache.cpp
     src/Scene/SceneAssetIdentity.cpp
     src/Scene/SceneEnvironmentResolution.cpp
     src/Scene/CompositeWorld.cpp
     src/Scene/LevelStaging.cpp
+    src/Scene/LevelProxyPresenter.cpp
+    src/Scene/LevelStreaming.cpp
+    src/Scene/LevelWarnings.cpp
+    src/Scene/LevelEnvironment.cpp
+    src/Scene/LevelRequests.cpp
     src/assets/ProjectSceneAssets.cpp
     src/assets/ProjectSceneMigration.cpp
+    src/assets/ProjectLevelEditing.cpp
     src/assets/ProjectSceneMembership.cpp
     src/assets/ProjectCompositeWorld.cpp
     src/Scene/ColliderScaleMigration.cpp
@@ -678,6 +706,7 @@ add_library(EngineCore OBJECT
     src/Scene/SceneEcsComponents.cpp
     src/Scene/DescriptorJson.cpp
     src/Scene/DescriptorBinary.cpp
+    src/Scene/SaveGame.cpp
     src/Scene/DescriptorComponentOps.cpp
     src/Scene/SceneEcsShadow.cpp
     src/Scene/SceneExtraction.cpp
@@ -695,10 +724,13 @@ add_library(EngineCore OBJECT
     src/Scene/SceneLightCapture.cpp
     src/Scene/AirMotorCapture.cpp
     src/Engine/PhysicsSimulationController.cpp
+    src/Engine/PhysicsCollisionPreparation.cpp
+    src/Engine/MeshCollisionLibrary.cpp
     src/Engine/EditorPhysicsSimulation.cpp
     src/Engine/PackagedGame.cpp
     src/Engine/GameRuntime.cpp
     src/Engine/GameRuntimeSpawning.cpp
+    src/Engine/GameRuntimeSaves.cpp
     src/Engine/GameRuntimeAudio.cpp
     src/Engine/FrameOrder.cpp
     src/Engine/GameAudioSession.cpp
@@ -716,6 +748,8 @@ add_library(EngineCore OBJECT
     src/Editor/ThreadsControls.cpp
     src/Editor/AirMotorControls.cpp
     src/Editor/MistEmitterControls.cpp
+    src/Editor/StreamingComponentControls.cpp
+    src/Editor/CollisionControls.cpp
     src/Editor/AirControls.cpp
     src/Editor/ProbeVolumeControls.cpp
     src/Editor/ReflectionBakeControls.cpp
@@ -728,6 +762,11 @@ add_library(EngineCore OBJECT
     src/Editor/SceneObjectDuplication.cpp
     src/Editor/SceneObjectDuplicationControls.cpp
     src/Engine/EditorMembership.cpp
+    src/Engine/LevelFiles.cpp
+    src/Engine/LevelProxyBake.cpp
+    src/Engine/WorldBakes.cpp
+    src/Engine/WorldVoxelBake.cpp
+    src/Engine/LevelStreamingControl.cpp
     src/Engine/EditorPersonalSettings.cpp
     src/Engine/EditorSceneLifecycle.cpp
     src/Engine/EditorProjectSettings.cpp
@@ -901,6 +940,12 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Engine/t
     target_link_libraries(ReflectionBakeTests PRIVATE EngineCore)
 endif()
 
+# World streaming local-only regression: a World's voxel bake in parts against one bake of everything. CPU only; run in Release.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Engine/tests/WorldVoxelBakeTests.cpp")
+    add_executable(WorldVoxelBakeTests src/Engine/tests/WorldVoxelBakeTests.cpp)
+    target_link_libraries(WorldVoxelBakeTests PRIVATE EngineCore)
+endif()
+
 # VX.4B local-only regression: voxel participation, scene capture, bake jobs and project persistence. Run in Release.
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Engine/tests/VoxelSceneTests.cpp")
     add_executable(VoxelSceneTests src/Engine/tests/VoxelSceneTests.cpp)
@@ -928,6 +973,13 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     target_link_libraries(DescriptorBinaryTests PRIVATE EngineCore)
     # No incremental link file (about 260 MB per Debug test exe).
     target_link_options(DescriptorBinaryTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+# World streaming, local-only test of saved games (SaveGames): round trip, an older version, refusals, slots. Usage: SaveGameTests <output dir>
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SaveGameTests.cpp")
+    add_executable(SaveGameTests src/Scene/tests/SaveGameTests.cpp)
+    target_link_libraries(SaveGameTests PRIVATE EngineCore)
+    target_link_options(SaveGameTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
 endif()
 
 # ECS phase 9 (9g-2) local-only pins: the v1 cooked-scene bytes (CookedSceneV1BytesTests) and the v2 cooked level codec
@@ -986,6 +1038,23 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/t
     target_link_libraries(SceneMembershipTests PRIVATE EngineCore)
 endif()
 
+# World streaming local-only regression: a Local Level's distant stand-in, its mesh and baked textures. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/LevelProxyTests.cpp")
+    add_executable(LevelProxyTests src/assets/tests/LevelProxyTests.cpp)
+    target_link_libraries(LevelProxyTests PRIVATE EngineCore)
+endif()
+
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/LevelProxyBakeTests.cpp")
+    add_executable(LevelProxyBakeTests src/assets/tests/LevelProxyBakeTests.cpp)
+    target_link_libraries(LevelProxyBakeTests PRIVATE EngineCore)
+endif()
+
+# World streaming local-only regression: moving objects between levels and splitting a level into a grid. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/LevelEditingTests.cpp")
+    add_executable(LevelEditingTests src/assets/tests/LevelEditingTests.cpp)
+    target_link_libraries(LevelEditingTests PRIVATE EngineCore)
+endif()
+
 # W3 local-only regression: Local Level environment overrides and standalone environment resolution.
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SceneEnvironmentTests.cpp")
     add_executable(SceneEnvironmentTests src/Scene/tests/SceneEnvironmentTests.cpp)
@@ -1008,11 +1077,30 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Weather/
     target_compile_definitions(WeatherTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+# Streaming phase 1 (p1-04) local-only regression: texture preparation (source pins, mip ranges from the cache, DDS sources and
+# archives). Its own build of the service has the test hooks, so it links EngineCore's objects without that one. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/TexturePreparation/TexturePreparationTests.cpp")
+    add_executable(TexturePreparationTests src/assets/tests/TexturePreparation/TexturePreparationTests.cpp
+        src/assets/ProjectTexturePreparationService.cpp src/Core/tests/NoErrorDialogs.cpp
+        $<FILTER:$<TARGET_OBJECTS:EngineCore>,EXCLUDE,ProjectTexturePreparationService>)
+    target_include_directories(TexturePreparationTests PRIVATE $<TARGET_PROPERTY:EngineCore,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(TexturePreparationTests PRIVATE $<GENEX_EVAL:$<TARGET_PROPERTY:EngineCore,INTERFACE_LINK_LIBRARIES>>)
+    target_compile_definitions(TexturePreparationTests PRIVATE NOMINMAX ENGINE_TEXTURE_PREPARATION_TESTS)
+endif()
+
 # W4 local-only regression: composite World construction (identity, placement roots, sun policy, refusals).
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/CompositeWorldTests.cpp")
     add_executable(CompositeWorldTests src/Scene/tests/CompositeWorldTests.cpp)
     target_link_libraries(CompositeWorldTests PRIVATE EngineCore)
     target_compile_definitions(CompositeWorldTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# Streaming local-only check: reads a generated test World (src/Engine/tests/StreamingWorld) with the project and scene readers.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Engine/tests/StreamingWorld/GeneratedWorldTests.cpp")
+    add_executable(GeneratedWorldTests src/Engine/tests/StreamingWorld/GeneratedWorldTests.cpp)
+    target_link_libraries(GeneratedWorldTests PRIVATE EngineCore)
+    engine_use_agility(GeneratedWorldTests)
+    target_compile_definitions(GeneratedWorldTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 # ECS phase 9 (9h-5) local-only regression: the render slot table's dual writes against Scene over corpus scenes and a World.
@@ -1221,6 +1309,7 @@ add_custom_command(TARGET EngineRuntime POST_BUILD
     VERBATIM
 )
 engine_deploy_dxc(EngineRuntime)
+engine_deploy_directstorage(EngineRuntime)
 
 add_custom_command(
     TARGET Engine
@@ -1280,6 +1369,7 @@ if(ENGINE_SHARC_AVAILABLE)
 endif()
 
 engine_deploy_dxc(Engine)
+engine_deploy_directstorage(Engine)
 # The Editor and (PS.5E) the packaged runtime both initialize DLSS. EngineRuntime's directory gets the SDK's production
 # runtime too; Build Game ships it only in games whose saved settings can use DLSS (BuildGame.cpp DeployRuntimeFiles).
 engine_deploy_dlss(Engine)
@@ -1322,6 +1412,8 @@ target_include_directories(EngineCore
         external/NRD/Include
         external/NRD/Integration
         external/NRI/Include
+    PRIVATE
+        "${ENGINE_DIRECTSTORAGE_INCLUDE_DIR}"
 )
 
 target_link_libraries(EngineCore

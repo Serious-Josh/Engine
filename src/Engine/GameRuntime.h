@@ -5,6 +5,7 @@
 
 class FileSceneAssetCatalog;
 #include "Ecs/EntityRef.h"
+#include "Engine/AcousticGeometry.h"
 #include "Engine/GameAudioSession.h"
 #include "assets/AcousticMaterial.h"
 #include "assets/BakedPathingAsset.h"
@@ -13,10 +14,13 @@ class FileSceneAssetCatalog;
 #include "assets/ImportedMesh.h"
 #include "Engine/PhysicsSimulationController.h"
 #include "Scene/RenderView.h"
+#include "Scene/SaveGame.h"
 #include "Scripting/ScriptHost.h"
 #include "assets/AssetID.h"
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <map>
@@ -25,6 +29,7 @@ class FileSceneAssetCatalog;
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 class Input;
@@ -47,6 +52,8 @@ public:
         const Input* input = nullptr;
         // The host granted the cursor lock this frame: raw mouse motion reaches scripts only then.
         bool cursorCaptured = false;
+        // What spawned objects take their meshes and materials from; null: nothing drawn can be spawned.
+        FileSceneAssetCatalog* catalog = nullptr;
     };
 
     // Compiles one Script asset into a module of the session's host: project files in the
@@ -82,6 +89,10 @@ public:
     void SetAcousticAssets(AcousticAssets assets) { m_acousticAssets = std::move(assets); }
     // Atmosphere S-20: the weather scripts read and steer (the Engine's); null: none.
     void SetWeatherService(Scripting::WeatherService* weather) noexcept { m_weatherService = weather; }
+    void SetLevelService(Scripting::LevelService* levels) noexcept { m_levelService = levels; }
+    void SetSaveService(Scripting::SaveService* saves) noexcept { m_saveService = saves; }
+    // Tells every started script whose level is active.
+    void DeliverLevelEvent(FileSceneRuntime& runtime, Scripting::LevelEventName event, const std::string& level);
     const GameAudioSession& GetAudioSession() const noexcept { return m_audio; }
 
     // Admits the Main Camera (when required), compiles and validates every enabled Script
@@ -161,6 +172,7 @@ public:
         std::optional<Physics::TriggerColliderComponent> triggerCollider;
         std::optional<Physics::CharacterControllerComponent> characterController;
         std::optional<ScriptComponent> script;
+        std::optional<LightComponent> light;
         // ECS phase 8 (8j): the entity presents in a runtime render slot (an inert root following its world: drawn meshes are
         // phase 9's, with publication during Play). Needs the renderer passed to SpawnEntities.
         bool holdsSlot = false;
@@ -171,6 +183,11 @@ public:
         std::string meshReference;
         std::string materialReference;
         std::map<std::string, std::string> materialSlotBindings;
+        // What the game remembers of it once its level unloads.
+        std::optional<SaveStateComponent> saveState;
+        // One coming back: the id it had, and how it was.
+        std::string guid;
+        std::optional<SaveGames::ObjectRecord> state;
     };
     // Validate-then-commit between frames: physics registration (ScenePhysicsSession::AddObjects), the entities, then the
     // script instances (constructors); any failure leaves nothing spawned. OnStart then runs for each new instance (a fault is a
@@ -181,6 +198,8 @@ public:
     // End and Exit events, published with the next step), then the entities destroyed. Only spawned entities can be destroyed.
     bool DestroyEntities(FileSceneRuntime& runtime, std::span<const Ecs::Entity> entities, std::string& error,
         Renderer* renderer = nullptr);
+    // A level leaves: what was spawned into it leaves first.
+    bool DestroyLevelSpawns(FileSceneRuntime& runtime, std::uint32_t levelIndex, Renderer& renderer, std::string& error);
     std::size_t GetSpawnedEntityCount() const noexcept { return m_spawned.size(); }
     // 8j: the free render slots Game Play start keeps for slot-holding spawns.
     static constexpr std::size_t RuntimeSlotReserve = 64;
@@ -208,6 +227,49 @@ public:
     bool OnLevelObjectsRemoving(FileSceneRuntime& runtime, std::span<const std::string> objectIDs, std::string& error);
     bool OnLevelObjectsRemoved(FileSceneRuntime& runtime, Renderer& renderer, std::span<const std::string> objectIDs, std::string& error);
     // ECS phase 8 (8a): the activity flag lives in the runtime's level table.
+    // D5: the World's own dynamic bodies and characters for which `held` is true stop where they are, and go on with their motion
+    // once it is not (the ground under them belongs to a level that is not active). Only changes cost physics work.
+    // Stands still although its script runs: the level under it is not there yet, or it goes on with the next step.
+    bool IsWaiting(const std::string& objectID) const
+    {
+        return m_frozenBodies.contains(objectID) || m_physics.IsEnablePending(objectID);
+    }
+    void FreezeWorldBodies(FileSceneRuntime& runtime, const std::function<bool(const Vector3&)>& held);
+    // Writes one warning per Local Level when a body of it is farther outside its bounds than it should be. The body stays the level's and
+    // leaves with it, so bounds that are too tight would make it vanish in view.
+    void WarnBodiesOutsideLevels(FileSceneRuntime& runtime, const std::function<bool(std::uint32_t level, const Vector3&)>& outside);
+
+    // Save state (GameRuntimeSaves.cpp). The game remembers each Local Level that leaves the simulation: what moved, changed, was
+    // destroyed or spawned. The level is so again when it comes back, before it is active. Starts empty at every Start, or as the
+    // saved game given to SetNextSave.
+    void SetNextSave(SaveGames::Data data)
+    {
+        m_nextSave = std::move(data);
+    }
+
+    // Records what is loaded and returns everything the game remembers. Between frames only.
+    const SaveGames::Data& CaptureSave(FileSceneRuntime& runtime);
+    // `leaving`: the level is about to unload, else it goes on.
+    void RecordLevel(FileSceneRuntime& runtime, std::uint32_t levelIndex, bool leaving);
+    // What a saved game of this scene names.
+    static std::string GetSaveScene(const FileSceneRuntime& runtime)
+    {
+        return SaveLevelID(runtime, 0);
+    }
+    // Brings back a few of the objects that were spawned into a level before it unloaded, as many as fit in `budget`. True while
+    // more are to come: the level is not to be shown or activated yet.
+    bool RestoreLevelSpawns(FileSceneRuntime& runtime, Renderer& renderer, FileSceneAssetCatalog* catalog, std::uint32_t levelIndex,
+        std::chrono::microseconds budget = std::chrono::microseconds(500));
+    // The variables scripts keep with the game, with a level (by id, loaded or not; empty for the World), or with an
+    // object (its reference). Null where there is no such thing, or none yet and not `create`.
+    SaveGames::Variables& GameVariables() noexcept
+    {
+        return m_saveData.game;
+    }
+
+    SaveGames::Variables* LevelVariables(const FileSceneRuntime& runtime, const std::string& levelID, bool create);
+    SaveGames::Variables* ObjectVariables(FileSceneRuntime& runtime, std::string_view reference, bool create);
+
     static bool IsLevelEnabled(const FileSceneRuntime& runtime, std::uint32_t levelIndex)
     {
         return runtime.GetLevelTable().IsActive(levelIndex);
@@ -260,6 +322,18 @@ private:
         bool IsRigidBodyTouching(std::uint32_t slot, std::uint32_t other) const override;
         bool FindObject(std::string_view name, std::uint32_t& slot) override;
         std::uint32_t GenerationOf(std::uint32_t slot) const override;
+        std::string GetReference(std::uint32_t slot) const override;
+        bool ResolveReference(std::string_view reference, std::uint32_t& slot) override;
+        std::uint64_t Spawn(std::uint32_t original, const float (&position)[3], const std::string& levelID) override;
+        bool GetSpawned(std::uint64_t request, std::uint32_t& slot) override;
+        bool Destroy(std::uint32_t slot) override;
+
+        // What scripts asked for this frame; done at the next frame's start.
+        std::vector<std::pair<std::uint64_t, SpawnRequest>> spawnQueue;
+        // Spawned and authored.
+        std::vector<Ecs::Entity> destroyQueue;
+        std::map<std::uint64_t, Ecs::Entity> spawnResults;
+        std::uint64_t nextSpawn = 1;
         // 7c: the presented world of the slot's object: its render object's, or a spawned entity's WorldTransform.
         std::optional<Matrix4> PresentedWorld(std::uint32_t slot) const;
         bool IsValidGeneration(std::uint32_t slot, std::uint32_t generation) const override;
@@ -332,6 +406,15 @@ private:
     void RunScriptUpdates(FileSceneRuntime& runtime, const Frame& frame);
     void SubmitCharacterRequests(double elapsedSeconds);
     void ReportScriptFault(const std::string& message);
+    // The steps' contact and trigger events, in step order, to the scripts of the objects they name.
+    void DeliverTouchEvents(FileSceneRuntime& runtime);
+    static GameAudioSession::SceneSource DescribeSource(const FileSceneRuntime& runtime, std::uint32_t level, const std::string& id,
+        const std::string& name, const AudioSourceComponent& source);
+    // A level's sounds and acoustic surfaces join and leave with its activity. Its surfaces join a few each frame.
+    void SetLevelAudio(FileSceneRuntime& runtime, std::uint32_t levelIndex, bool active);
+    void AdvanceAcousticJoins(FileSceneRuntime& runtime);
+    std::optional<GameAudioSession::AcousticObject> BuildAcousticObject(FileSceneRuntime& runtime, const std::string& id,
+        const std::string& name, const std::string& meshReference, const AcousticSettings& settings);
     // Audio.2C: selects and places the listener and gives the audio session the scene's Audio Sources and object
     // poses, before any script code runs.
     void BeginSceneAudio(FileSceneRuntime& runtime);
@@ -350,6 +433,7 @@ private:
         std::string name;
         const AudioListenerComponent* listener = nullptr;
         const AudioSourceComponent* source = nullptr;
+        std::uint32_t level = 0;
     };
     struct AcousticObject
     {
@@ -357,6 +441,7 @@ private:
         std::string name;
         std::string meshReference;
         const AcousticSettings* settings = nullptr;
+        std::uint32_t level = 0;
     };
     void CollectAudioObjects(FileSceneRuntime& runtime, std::vector<AudioObject>& objects,
         std::vector<AcousticObject>& acoustics) const;
@@ -366,6 +451,7 @@ private:
     // or its render object's presented model without the registry; Debug compare against the render object.
     std::optional<Matrix4> PresentedWorldOf(const FileSceneRuntime& runtime, std::string_view objectID) const;
     void ReleaseScripts() noexcept;
+    void ProcessScriptSpawns(FileSceneRuntime& runtime, Renderer& renderer, FileSceneAssetCatalog* catalog);
 
     PhysicsSimulationController& m_physics;
     std::uint64_t m_physicsSession = 0;
@@ -380,8 +466,40 @@ private:
     GameAudioSession m_audio;
     AcousticAssets m_acousticAssets;
     Scripting::WeatherService* m_weatherService = nullptr;
+    Scripting::LevelService* m_levelService = nullptr;
+    Scripting::SaveService* m_saveService = nullptr;
     // Audio.2A: the active Audio Listener's object (first enabled in scene order), or empty for the camera fallback.
     std::string m_listenerObjectID;
+    struct AcousticJoin
+    {
+        std::uint32_t level = 0;
+        std::string id;
+        std::string name;
+        std::string meshReference;
+        AcousticSettings settings;
+    };
+    std::deque<AcousticJoin> m_acousticJoins;
+    // Built surfaces by mesh reference and materials, which objects share.
+    using AcousticMeshKey = std::pair<std::string, std::map<std::string, std::string>>;
+    std::map<AcousticMeshKey, std::shared_ptr<const Audio::AcousticMeshData>> m_acousticMeshes;
+    // The surfaces of a level that joins during Play are built on the JobPool, and added once they are there.
+    struct AcousticBuild
+    {
+        JobPool::Handle job;
+        struct Result
+        {
+            std::shared_ptr<const Audio::AcousticMeshData> mesh;
+            AcousticGeometry::BuildReport report;
+        };
+        std::shared_ptr<Result> result;
+    };
+    std::map<AcousticMeshKey, AcousticBuild> m_acousticBuilds;
+    // The session's project acoustic materials as resolved, or why they could not be.
+    std::map<std::string, std::pair<std::optional<AcousticMaterialData>, std::string>> m_acousticMaterials;
+    // True once the join's surface is built (or cannot be); the first call starts its job.
+    bool PrepareAcousticMesh(const AcousticJoin& join);
+    void ReportAcousticBuild(const std::string& name, bool built, const AcousticGeometry::BuildReport& report);
+    void ClearAcoustics();
     std::vector<ScriptInstance> m_scriptInstances;
     std::string m_scriptFault;
     // 7c: the session's module source and built modules (asset reference -> module, classes), kept for spawned scripts.
@@ -393,8 +511,13 @@ private:
         Ecs::Entity entity;
         Vector3 scale;
         bool physics = false;
+        bool light = false;
         // 8j: its runtime render slot, when it holds one.
         std::optional<RenderObjectID> slot;
+        // Where it was spawned.
+        Transform transform;
+        // Its body's last pose: shown while no newer one is published (its level is not active yet, or it just came back).
+        std::optional<Physics::Pose> pose;
     };
     std::unordered_map<std::string, SpawnedEntity> m_spawned;
     // 8j: frames since the physics presentation last published.
@@ -404,6 +527,27 @@ private:
     bool m_dispatching = false;
     // 7d: the levels the next Start begins disabled (8a: the session's activity is the level table's).
     std::set<std::uint32_t> m_initiallyDisabledLevels;
+    std::set<std::string, std::less<>> m_frozenBodies;
+    SaveGames::Data m_saveData;
+    std::optional<SaveGames::Data> m_nextSave;
+    // The loaded objects that can move, as their level's file has them.
+    std::unordered_map<std::string, PhysicsSimulationController::Placement> m_authoredPlacements;
+    // The objects a script turned (SetLocalRotation).
+    std::unordered_set<std::string> m_turnedObjects;
+    // Spawned objects that could not come back; they stay in the record.
+    std::set<std::string, std::less<>> m_failedRestores;
+    static std::string SaveLevelID(const FileSceneRuntime& runtime, std::uint32_t levelIndex);
+    const SaveGames::LevelRecord* FindLevelRecord(const FileSceneRuntime& runtime, std::uint32_t levelIndex) const;
+    void NoteAuthoredPlacements(FileSceneRuntime& runtime, std::span<const Ecs::Entity> entities);
+    void DescribeState(FileSceneRuntime& runtime, Ecs::Entity entity, const std::string& id, SaveGames::ObjectRecord& state) const;
+    // Puts a level's objects as its record has them, except for their sounds (ApplyRecordedAudio, once those are registered).
+    bool ApplyRecord(FileSceneRuntime& runtime, std::uint32_t levelIndex, std::span<const Ecs::Entity> entities);
+    void ApplyRecordedAudio(FileSceneRuntime& runtime, std::uint32_t levelIndex, std::span<const Ecs::Entity> entities);
+    // An authored object and what hangs under it leave the running game.
+    bool DestroyAuthored(FileSceneRuntime& runtime, Ecs::Entity root, std::string& error);
+    void ForgetSavedSpawn(FileSceneRuntime& runtime, Ecs::Entity entity);
+    static PhysicsSimulationController::Placement RecordedPlacement(const std::string& id, const SaveGames::ObjectRecord& record);
+    std::set<std::uint32_t> m_warnedLevels;
     // 7d: the physics object ids of a level's entities (registry order), spawned ones included.
     std::vector<std::string> LevelPhysicsObjects(FileSceneRuntime& runtime, std::uint32_t levelIndex) const;
     // 7d: the owning level of a script slot's entity (0 without the registry).

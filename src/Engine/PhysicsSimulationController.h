@@ -1,10 +1,14 @@
 #pragma once
 
 #include "Scene/SceneStructureDelta.h"
+#include "Engine/MeshCollisionLibrary.h"
 #include "Physics/ScenePhysicsSession.h"
 #include "Scene/FileSceneRuntime.h"
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -103,6 +107,18 @@ public:
     std::optional<Vector3> GetBodyLinearVelocity(std::uint64_t sessionGeneration, std::string_view objectID) const;
     bool AreObjectsTouching(std::uint64_t sessionGeneration, std::string_view objectA, std::string_view objectB) const;
 
+    // Saved games (see ScenePhysicsSession::SetBodyMotion): the objects are put back together and presented at the next publication,
+    // with or without a step. False when any could not be (the others are); `error` names the first.
+    struct Placement
+    {
+        std::string objectID;
+        std::optional<Physics::Body::Motion> body;
+        std::optional<Physics::ScenePhysicsSession::CharacterMotion> character;
+    };
+    Placement GetPlacement(std::string_view objectID) const;
+    bool IsEnablePending(std::string_view objectID) const;
+    bool SetPlacements(std::uint64_t sessionGeneration, std::span<const Placement> placements, std::string& error);
+
     // ECS phase 7 (7c, 7d): objects added to and removed from the active session between frames (ScenePhysicsSession::AddObjects
     // and RemoveObjects: validate-then-commit; a removal's contact End and trigger Exit events are published with the next
     // Update that runs a step). Unpresented objects (gameplay-only spawned entities) never reach the presentation; their poses
@@ -180,6 +196,30 @@ public:
         return m_lastUpdateTriggerEvents;
     }
 
+    // Phase 6, Mesh and Convex Hull colliders. Where the active scene's meshes are found by reference (an empty source: not loaded
+    // yet), and where their cooked data is kept (empty: nowhere).
+    void SetCollisionMeshes(std::function<MeshCollisionLibrary::Source(const std::string&)> meshes, std::filesystem::path cacheDirectory);
+    // Once per frame between steps: requests the data the session's objects wait for and attaches what is ready, for at most
+    // `budgetMilliseconds`. An object whose mesh cannot collide is reported once and stays without collision.
+    void AdvanceCollisions(const FileSceneRuntime& runtime, double budgetMilliseconds);
+    // After Start, until every object that takes part from the first step has its collision: no step may run before that.
+    bool IsPreparingStart() const noexcept
+    {
+        return m_state == State::Active && m_preparingStart;
+    }
+    // Whether an object of the level (0: the scene or World itself) still waits. A level joins the simulation after that.
+    bool IsLevelAwaitingCollisions(const FileSceneRuntime& runtime, std::uint32_t level);
+    // The mesh under a reference, as SetCollisionMeshes finds it; its `read` may be called on any thread.
+    MeshCollisionLibrary::Source FindMeshSource(const std::string& meshReference) const
+    {
+        return m_collisionMeshes ? m_collisionMeshes(meshReference) : MeshCollisionLibrary::Source{};
+    }
+    MeshCollisionLibrary::Result FindCollisionData(const std::string& meshReference, Physics::ColliderType type, std::int32_t level);
+    MeshCollisionLibrary::Statistics GetCollisionStatistics() const
+    {
+        return m_collisionLibrary.GetStatistics();
+    }
+
     static constexpr double FixedStepSeconds = 1.0 / 60.0;
     // Inputs/debt beyond one day are rejected, never silently truncated.
     static constexpr double MaximumAccumulatedSeconds = 86400.0;
@@ -189,6 +229,7 @@ private:
     bool ValidateAuthoredPhysicsTransforms(FileSceneRuntime& runtime, std::string& error) const;
     // The whole check (a captured live document compared by index), as before ECS phase 7.
     bool ValidateAuthoredPhysicsTransformsWhole(FileSceneRuntime& runtime, std::string& error) const;
+    bool ValidateAuthoredPhysicsTransformsBySlot(const FileSceneRuntime& runtime, std::string& error) const;
     // ECS phase 7 (7a-1): the inputs under which the whole check last passed and, per registered physics, trigger or controller
     // object, its slot and authored position and rotation. While the inputs are unchanged only those objects' live transforms can
     // change the result, so only they are compared.
@@ -235,6 +276,27 @@ private:
     // ECS phase 9 (9c-1): the runtime's readiness for the accepted association (serial) and this owner's lease.
     PhysicsPresentationReadiness CheckPresentation(const FileSceneRuntime& runtime, Renderer& renderer, std::string& error) const;
 
+    struct WaitingCollision
+    {
+        std::string objectID;
+        std::string meshReference;
+        Physics::ColliderType type = Physics::ColliderType::Mesh;
+        std::int32_t collisionLevel = 0;
+        std::uint32_t sceneLevel = 0;
+        std::chrono::steady_clock::time_point since;
+    };
+    void RefreshWaitingCollisions(const FileSceneRuntime& runtime);
+    // True once the object no longer waits.
+    bool ResolveCollision(const WaitingCollision& waiting, std::map<std::string, MeshCollisionLibrary::Source>& sources);
+
+    MeshCollisionLibrary m_collisionLibrary;
+    std::function<MeshCollisionLibrary::Source(const std::string&)> m_collisionMeshes;
+    std::vector<WaitingCollision> m_waitingCollisions;
+    std::map<std::uint32_t, std::size_t> m_waitingByLevel;
+    std::size_t m_waitingCursor = 0;
+    bool m_waitingStale = false;
+    bool m_preparingStart = false;
+
     const std::thread::id m_ownerThread = std::this_thread::get_id();
     const std::size_t m_maximumStepsPerUpdate;
     State m_state = State::Inactive;
@@ -244,7 +306,9 @@ private:
     // there). 0 while inactive.
     std::uint64_t m_associationSerial = 0;
     // ECS phase 9 (9f): the association rebuilt from the registered document and accepted with the current poses.
-    bool Reassociate(FileSceneRuntime& runtime, Renderer& renderer, std::string& error);
+    // World streaming: `placed` and `removed` are what changed since the last one.
+    bool Reassociate(FileSceneRuntime& runtime, Renderer& renderer, std::span<const SceneStructureDelta::PlacedObject> placed,
+        std::span<const std::string> removed, std::string& error);
     std::optional<PhysicsPresentationLease> m_lease;
     std::optional<Physics::RuntimePoseSnapshot> m_snapshot;
     // 7c: the unpresented objects' poses captured with m_snapshot, and those published with the last presentation.

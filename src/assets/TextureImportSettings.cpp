@@ -6,8 +6,11 @@
 #include <array>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -90,15 +93,53 @@ namespace TextureImport
         return std::nullopt;
     }
 
+    namespace
+    {
+        // Mip streaming asks for a texture's settings at each of its requests, on the main thread, and opening a file there can
+        // take tens of milliseconds. Settings already read are reused while the sidecar's write time and size are the same.
+        struct ReadSettings
+        {
+            std::filesystem::file_time_type written;
+            std::uintmax_t size = 0;
+            TextureImportSettings settings;
+        };
+        std::mutex g_readSettingsMutex;
+        std::unordered_map<std::wstring, ReadSettings> g_readSettings;
+
+        void ForgetSettings(const std::filesystem::path& meta)
+        {
+            const std::scoped_lock lock(g_readSettingsMutex);
+            g_readSettings.erase(meta.wstring());
+        }
+    }
+
     bool Load(const std::filesystem::path& texture, TextureImportSettings& settings, std::string* error)
     {
         settings = {};
         const auto meta = MetaPath(texture);
         std::error_code missing;
+        // Both come from one attribute query of the file, taken before it is read.
+        const std::filesystem::directory_entry entry(meta, missing);
 
-        if(!std::filesystem::exists(meta, missing))
+        if(missing || !entry.exists(missing))
         {
             return true;
+        }
+
+        std::error_code failed;
+        const auto written = entry.last_write_time(failed);
+        const auto size = failed ? 0 : entry.file_size(failed);
+
+        if(!failed)
+        {
+            const std::scoped_lock lock(g_readSettingsMutex);
+            const auto found = g_readSettings.find(meta.wstring());
+
+            if(found != g_readSettings.end() && found->second.written == written && found->second.size == size)
+            {
+                settings = found->second.settings;
+                return true;
+            }
         }
 
         try
@@ -138,6 +179,13 @@ namespace TextureImport
             parsed.mipmaps = json.value("mipmaps", true);
             parsed.flipGreen = json.value("flipGreen", false);
             settings = parsed;
+
+            if(!failed)
+            {
+                const std::scoped_lock lock(g_readSettingsMutex);
+                g_readSettings.insert_or_assign(meta.wstring(), ReadSettings{written, size, parsed});
+            }
+
             return true;
         }
         catch(const std::exception& exception)
@@ -231,7 +279,9 @@ namespace TextureImport
 
     bool Save(const std::filesystem::path& texture, const TextureImportSettings& settings, std::string* error)
     {
-        return WriteSidecar(MetaPath(texture), Serialize(settings), true, error);
+        const bool saved = WriteSidecar(MetaPath(texture), Serialize(settings), true, error);
+        ForgetSettings(MetaPath(texture));
+        return saved;
     }
 
     bool SaveIfAbsent(const std::filesystem::path& texture, const TextureImportSettings& settings)
@@ -242,7 +292,9 @@ namespace TextureImport
             return false;
         }
         // MoveFileEx without REPLACE_EXISTING fails if another thread created it meanwhile.
-        return WriteSidecar(MetaPath(texture), Serialize(settings), false, nullptr);
+        const bool saved = WriteSidecar(MetaPath(texture), Serialize(settings), false, nullptr);
+        ForgetSettings(MetaPath(texture));
+        return saved;
     }
 
     TextureCompression AutoCompression(ProjectTextureInterpretation interpretation)

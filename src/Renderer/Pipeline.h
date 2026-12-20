@@ -1,5 +1,6 @@
 #pragma once
 
+#include "SceneDepth.h"
 #include "Renderer/VertexLayout.h"
 #include "Renderer/Shader/Shader.h"
 #include "PipelineDescription.h"
@@ -67,7 +68,8 @@ struct PipelineDescription
 
     DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN;
 
-    D3D12_COMPARISON_FUNC depthComparison = D3D12_COMPARISON_FUNC_LESS;
+    // Scene cameras; a pipeline that draws with an ordinary projection (shadow maps, the material preview) sets its own.
+    D3D12_COMPARISON_FUNC depthComparison = SceneDepth::Nearer;
 
     D3D12_DEPTH_WRITE_MASK depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 

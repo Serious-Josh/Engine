@@ -522,6 +522,12 @@ public:
 
     // The next enabled frame re-initializes the whole field (scene change, physics session change, the Air window's Reset). R1.6: the
     // mist's transport clock (the detail noise phase) restarts with it, so a reset field renders as a freshly started one.
+    // How often that happened, the first time and teleports included.
+    std::uint64_t GetFieldStarts() const noexcept
+    {
+        return m_fieldStarts;
+    }
+
     void ResetField() noexcept
     {
         m_resetPending = true;
@@ -1079,6 +1085,7 @@ private:
     bool m_allocated = false;
     AirFieldSettings m_settings;
     bool m_resetPending = true;
+    std::uint64_t m_fieldStarts = 0;
     std::array<std::int32_t, 3> m_minimum{0, 0, 0};
     // What the obstacle mask was last built from.
     std::uint32_t m_voxelGeneration = 0;

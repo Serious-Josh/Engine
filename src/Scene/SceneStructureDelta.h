@@ -12,7 +12,9 @@
 
 #include <cstddef>
 #include <map>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct SceneStructureDelta
@@ -39,6 +41,46 @@ struct SceneStructureDelta
     // Duplication: duplicate id -> source id, for the runtime's material binding reuse on redo.
     std::map<std::string, std::string> bindingSources;
 };
+
+// `arriving` put into `values` at their final positions (ascending). Only the values behind the first position move, and the storage
+// grows with room to spare: a large scene gains a batch without being copied.
+template<typename Value>
+void InsertPlaced(std::vector<Value>& values, std::span<const std::size_t> positions, std::vector<Value>& arriving)
+{
+    const std::size_t before = values.size();
+    const std::size_t count = before + arriving.size();
+
+    if(values.capacity() < count)
+    {
+        std::vector<Value> grown;
+        grown.reserve(count + count / 2);
+
+        for(Value& value : values)
+        {
+            grown.push_back(std::move(value));
+        }
+
+        values = std::move(grown);
+    }
+
+    values.resize(count);
+    std::size_t source = before;
+    std::size_t next = arriving.size();
+
+    for(std::size_t target = count; next > 0;)
+    {
+        --target;
+
+        if(positions[next - 1] == target)
+        {
+            values[target] = std::move(arriving[--next]);
+        }
+        else
+        {
+            values[target] = std::move(values[--source]);
+        }
+    }
+}
 
 // The delta from `before` to `after`; false when they differ outside their objects (not a structural edit).
 bool MakeSceneStructureDelta(const SceneDocument& before, const SceneDocument& after, SceneStructureDelta& delta,

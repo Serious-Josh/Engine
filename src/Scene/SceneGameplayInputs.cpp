@@ -12,7 +12,8 @@
 #include <utility>
 #include <vector>
 
-bool FileSceneRuntime::CapturePhysicsInputs(SceneDocument& inputs, std::string& error) const
+bool FileSceneRuntime::CapturePhysicsInputs(SceneDocument& inputs, std::string& error,
+    const std::set<std::string_view>* only) const
 {
     inputs = {};
 
@@ -38,21 +39,39 @@ bool FileSceneRuntime::CapturePhysicsInputs(SceneDocument& inputs, std::string& 
             ordered.emplace_back(owner->levelIndex, order->key, entity);
         }
     };
-    registry.Each<Physics::PhysicsComponent>([&](Ecs::Entity entity, const Physics::PhysicsComponent&) { consider(entity); });
-    registry.Each<Physics::TriggerColliderComponent>([&](Ecs::Entity entity, const Physics::TriggerColliderComponent&)
+
+    if(only)
     {
-        if(!registry.Has<Physics::PhysicsComponent>(entity))
+        for(const std::string_view id : *only)
         {
-            consider(entity);
+            const Ecs::Entity entity = m_ecsShadow->FindEntity(id);
+
+            if(entity != Ecs::NullEntity && (registry.Has<Physics::PhysicsComponent>(entity) ||
+                registry.Has<Physics::TriggerColliderComponent>(entity) || registry.Has<Physics::CharacterControllerComponent>(entity)))
+            {
+                consider(entity);
+            }
         }
-    });
-    registry.Each<Physics::CharacterControllerComponent>([&](Ecs::Entity entity, const Physics::CharacterControllerComponent&)
+    }
+    else
     {
-        if(!registry.Has<Physics::PhysicsComponent>(entity) && !registry.Has<Physics::TriggerColliderComponent>(entity))
+        registry.Each<Physics::PhysicsComponent>([&](Ecs::Entity entity, const Physics::PhysicsComponent&) { consider(entity); });
+        registry.Each<Physics::TriggerColliderComponent>([&](Ecs::Entity entity, const Physics::TriggerColliderComponent&)
         {
-            consider(entity);
-        }
-    });
+            if(!registry.Has<Physics::PhysicsComponent>(entity))
+            {
+                consider(entity);
+            }
+        });
+        registry.Each<Physics::CharacterControllerComponent>([&](Ecs::Entity entity, const Physics::CharacterControllerComponent&)
+        {
+            if(!registry.Has<Physics::PhysicsComponent>(entity) && !registry.Has<Physics::TriggerColliderComponent>(entity))
+            {
+                consider(entity);
+            }
+        });
+    }
+
     std::sort(ordered.begin(), ordered.end(), [](const auto& left, const auto& right)
     {
         return std::tie(std::get<0>(left), std::get<1>(left)) < std::tie(std::get<0>(right), std::get<1>(right));

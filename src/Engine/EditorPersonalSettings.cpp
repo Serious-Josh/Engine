@@ -7,6 +7,7 @@
 #include <Windows.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <exception>
 #include <format>
 #include <string>
@@ -154,7 +155,10 @@ void Engine::LoadProjectWorkspace()
 
 void Engine::RecordRecentProject()
 {
-    if(!m_personalSettingsActive || !m_activeProject)
+    // An automated run's project is not one the person worked on.
+    const bool automated = std::getenv("ENGINE_NO_ERROR_DIALOGS") != nullptr;
+
+    if(!m_personalSettingsActive || !m_activeProject || automated)
     {
         return;
     }
@@ -218,7 +222,8 @@ void Engine::RecordLastEditedScene()
 
 void Engine::SaveEditorPreferences()
 {
-    if(!m_personalSettingsActive)
+    // An automated run must not overwrite the person's choices.
+    if(!m_personalSettingsActive || std::getenv("ENGINE_NO_ERROR_DIALOGS"))
     {
         return;
     }

@@ -11,7 +11,9 @@
 #include "Engine/BuildGame.h"
 #include "Platform/Windows/ProjectFileAssociation.h"
 #include "Engine/CharacterDriveScheduling.h"
+#include "Engine/MeshCollisionLibrary.h"
 #include "Physics/CharacterControllerDiagnostics.h"
+#include "GroupTransform.h"
 #include "SceneSelection.h"
 #include "ViewportMarquee.h"
 #include "AssetBrowser.h"
@@ -31,6 +33,8 @@
 #include "Engine/VoxelScene.h"
 #include "Engine/VoxelVisualization.h"
 #include "assets/ProbeBatchAsset.h"
+#include "assets/ProjectLevelEditing.h"
+#include "Scene/LevelWarnings.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Project/ProjectContext.h"
 #include "Debug/EditorPhaseTiming.h"
@@ -49,12 +53,14 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <variant>
 #include <memory>
 #include <utility>
 
+#include "Editor/LevelStreamingControls.h"
 #include "Editor/SceneMembershipPanel.h"
 
 class IDemoScene;
@@ -136,6 +142,8 @@ public:
     }
 
     void ProcessSceneMembership(const ProjectPaths& paths, ProjectAssetRegistry& registry, const FileBackedDemoScene* activeScene);
+    // E2: the World map's changes of which level objects belong to, on the saved files.
+    void ProcessLevelEditing(const ProjectPaths& paths, ProjectAssetRegistry& registry, const FileBackedDemoScene* activeScene);
     // W3: a membership or World environment change succeeded since the last call (the open Local Level's World may have changed).
     bool TakeEnvironmentWorldChanged() noexcept { return std::exchange(m_environmentWorldChanged, false); }
     bool RequestApplicationClose();
@@ -234,6 +242,8 @@ public:
     enum class GameRequest { Play, Stop };
     void SetGameStatus(GameState state, bool canPlay, std::string message);
     std::optional<GameRequest> TakeGameRequest();
+    // As the toolbar's Play and Stop buttons ask.
+    void RequestGame(GameRequest request) { m_gameRequest = request; }
     bool IsGamePlaying() const noexcept { return m_gameState != GameState::Editing; }
     // Gameplay receives input only while the viewport it renders into has focus and no ImGui
     // widget or window is capturing the keyboard.
@@ -278,12 +288,35 @@ public:
     // W5: the active scene is a composite World. It is editable; the flag gates World-only restrictions (bakes, Play, Save As) and
     // the per-document Save controls.
     void SetCompositePreview(bool composite) noexcept { m_compositePreview = composite; }
-    // A Save request from the World panel: empty = Save All, otherwise one document (0 = World, i + 1 = Local Level i).
+    // A Save request from the World window: empty = Save All, otherwise one document (0 = World, i + 1 = Local Level i).
     std::optional<std::optional<std::size_t>> TakeCompositeSaveRequest()
     {
         return std::exchange(m_compositeSaveRequest, std::nullopt);
     }
     bool IsCompositePreview() const noexcept { return m_compositePreview; }
+    // The open World's level streaming, filled by the Engine every frame; null without one.
+    void SetLevelStreamingView(const LevelStreamingView* view) noexcept
+    {
+        m_levelStreamingView = view;
+    }
+
+    // Whether the streaming list or the bounds overlay was drawn since the last call.
+    bool TakeLevelStreamingViewUse() noexcept
+    {
+        return std::exchange(m_levelStreamingViewUsed, false);
+    }
+    // Free slots were added for what the scene draws besides its objects (threads): the history stays as it is.
+    void AcceptSlotGrowth(const FileBackedDemoScene& owner, std::uint64_t previousRevision);
+    // A Local Level's batch of objects joined or left the scene whose structure revision was `previousRevision`. Undo history stays,
+    // except entries of the level that unloads (its ID, empty for a load) and those up to the last one recorded by position in the
+    // object order (creating, deleting, reparenting or reordering), which no longer applies.
+    void AcceptLevelStreaming(const FileBackedDemoScene& owner, std::uint64_t previousRevision, std::string_view unloadedLevelID);
+    // A transform, field or popup is being edited: a streamed level waits rather than interrupting it.
+    bool IsEditInProgress() const;
+    std::vector<LevelStreamingRequest> TakeLevelStreamingRequests()
+    {
+        return std::exchange(m_levelStreamingRequests, {});
+    }
     void OnSceneActivated();
     // Interaction cleanup alone does not change the history session or cursor.
     void ResetSceneInteractions();
@@ -571,11 +604,22 @@ public:
     {
         m_pathingStatusProvider = std::move(provider);
     }
+    // The cooked collision data of a mesh, for the Physics Inspector and the selected objects' outlines. Set by the Engine.
+    using CollisionDataProvider = std::function<MeshCollisionLibrary::Result(const std::string&, Physics::ColliderType, std::int32_t)>;
+    void SetCollisionDataProvider(CollisionDataProvider provider)
+    {
+        m_collisionDataProvider = std::move(provider);
+    }
     // Threads: the render slot of the Thread Set object that draws a runtime slot (a cell), or InvalidObjectSelection, so
     // viewport picking selects the set when a cable is clicked. Set by the Engine.
     void SetRuntimeSlotOwner(std::function<size_t(size_t)> resolver)
     {
         m_runtimeSlotOwner = std::move(resolver);
+    }
+    // The level whose stand-in a render slot shows now, so a click on one says why its objects cannot be selected. Set by the Engine.
+    void SetStandInLevel(std::function<std::optional<size_t>(size_t)> resolver)
+    {
+        m_standInLevel = std::move(resolver);
     }
     // Threads: what the cell presenter holds now, for the Threads window.
     struct ThreadsStatistics
@@ -753,6 +797,9 @@ public:
         const std::function<void()>& clear);
     // The frame's draw request while the overlay is shown and published.
     std::optional<EditorVoxelOverlay::Request> GetVoxelOverlayRequest() const;
+    // A World's voxels, asked for in the World window: looked at again, or baked.
+    void RequestVoxelStatus() noexcept { m_voxelStatusRequested = true; m_voxelStatusWanted = true; }
+    void RequestVoxelBake() noexcept { m_voxelBakeRequested = true; }
     bool IsVoxelBakeRunning() const noexcept
     {
         return m_voxelBake.has_value();
@@ -896,6 +943,49 @@ private:
     std::optional<std::optional<std::size_t>> m_compositeSaveRequest;
     std::string m_compositeSaveStatus;
     void DrawCompositeWorldInspection(FileBackedDemoScene& owner);
+    void DrawLevelStreaming(const CompositeWorld& composite);
+    void DrawLevelStreamingSettings(const CompositeWorld::Level& level, std::size_t index);
+    // Level > World.
+    void DrawWorldWindow(IDemoScene& scene);
+    // In the Inspector, for a Local Level's node.
+    void DrawSelectedLevelStreaming(const IDemoScene& scene);
+    bool m_showWorldWindow = false;
+    // The Hierarchy selection the World window's selected level last followed.
+    std::string m_worldWindowFollows;
+    void DrawLoadingScreen(ImDrawList& draw, ImVec2 origin, ImVec2 size) const;
+    // CollisionControls.cpp: what a Mesh or Convex Hull collider collides with, and its edges in the viewport when selected.
+    void DrawCollisionDataControls(FileBackedDemoScene& owner, const SceneObjectMetadata& selection, const SceneObjectDocument& object);
+    void DrawCollisionOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size);
+    // The component after its Collider Type or Body Type changed: a Mesh collider is Static, and a Convex Hull takes the mesh's size
+    // as its box (the AIR and its participation measure that).
+    static Physics::PhysicsComponent WithColliderType(const FileBackedDemoScene& owner, const SceneObjectDocument& object,
+        Physics::ColliderType type);
+    CollisionDataProvider m_collisionDataProvider;
+    struct CollisionOutline
+    {
+        std::weak_ptr<const Physics::CollisionGeometry> geometry;
+        std::vector<Vector3> lines;
+    };
+    std::vector<CollisionOutline> m_collisionOutlines;
+    // The boxes of the World's Streaming Crossings with "Show bounds", and those of the selected ones always.
+    void DrawCrossingOverlay(const FileBackedDemoScene& owner, const CompositeWorld& composite, ImDrawList& draw,
+        const Matrix4& viewProjection, ImVec2 origin, ImVec2 size) const;
+    void DrawLevelStreamingOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size);
+    // A click in the viewport landed on a level's stand-in: the reason nothing was selected, shown there for a few seconds.
+    struct StandInNotice
+    {
+        std::string text;
+        ImVec2 position;
+        double until = 0.0;
+    };
+    std::optional<StandInNotice> m_standInNotice;
+    bool ReportStandInClick(const IDemoScene& scene, size_t slot, ImVec2 position);
+    const LevelStreamingView* m_levelStreamingView = nullptr;
+    bool m_levelStreamingViewUsed = false;
+    std::vector<LevelStreamingRequest> m_levelStreamingRequests;
+    // The level whose unload waits for Save, Discard or Cancel.
+    std::optional<std::size_t> m_unsavedUnload;
+    bool m_showLevelStreamingOverlay = false;
     void DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeWorld& composite);
     std::vector<bool> m_compositeDirty;
     int m_compositeDirtyCountdown = 0;
@@ -1379,6 +1469,10 @@ private:
     void UpdateGroupGizmo(IDemoScene& scene, bool usingGizmo, const Transform& anchorAfter);
     std::unique_ptr<GroupTransformEdit> m_gizmoGroupEdit;
     size_t m_gizmoGroupPayloadBytes = 0;
+    // The frames the group's objects are edited in, one per edit of m_gizmoGroupEdit, and the active object where the drag started
+    // (World space): it may be left out of the edits as the child of another selected object, which carries it along.
+    std::vector<GroupTransform::ParentFrame> m_gizmoGroupFrames;
+    Transform m_gizmoGroupAnchor;
     struct SceneHistorySession
     {
         std::filesystem::path projectIdentity;
@@ -1474,6 +1568,14 @@ private:
     void ValidateAirMotorManagementPopup(IDemoScene& scene);
     void DismissAirMotorManagementPopup();
     void DrawObjectMistEmitterControls(IDemoScene& scene);
+    // Streaming Source and Streaming Crossing (StreamingComponentControls.cpp).
+    void DrawObjectStreamingControls(IDemoScene& scene, const ProjectAssetRegistry& registry);
+    bool CommitObjectStreaming(IDemoScene& scene, const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& before,
+        const SceneEcs::ComponentValue& after);
+    // The value a held slider shows, until it is released and committed.
+    std::optional<SceneEcs::ComponentValue> m_streamingDraft;
+    std::string m_streamingDraftObject;
+    std::string m_streamingEditStatus;
     // AIR.4F F4.4.1: one edit of the scene's mist appearance (the Air window's Mist rendering controls).
     struct MistRenderingEdit
     {
@@ -1778,6 +1880,69 @@ private:
         std::string status;
     };
     void DrawThreadsWindow(IDemoScene& scene);
+
+    // E2: the World map (WorldMap.cpp).
+    struct LevelSelection
+    {
+        std::string levelID;
+        std::vector<std::string> entities;
+    };
+
+    struct LevelEditRequest
+    {
+        enum class Kind
+        {
+            Move,
+            Split,
+            Undo
+        };
+
+        Kind kind = Kind::Move;
+        std::string source;
+        std::string target;
+        std::vector<std::string> entities;
+        float cellSize = 0.0f;
+    };
+
+    struct WorldMapState
+    {
+        bool open = false;
+        // Show every level on the next draw.
+        bool fit = true;
+        bool editBounds = false;
+        bool warningsStale = true;
+        std::string worldID;
+        std::string selected;
+        // The World position in the middle of the map.
+        double centreX = 0.0;
+        double centreZ = 0.0;
+        float metresPerPixel = 1.0f;
+        float cellSize = 64.0f;
+        // What the split preview was made of (level, cell size, its file's bytes), and the level it is shown for.
+        std::tuple<std::string, float, const void*, std::size_t> previewOf;
+        std::map<ProjectLevelEditing::GridCell, std::size_t> preview;
+        std::string previewLevel;
+        std::vector<LevelWarning> warnings;
+    };
+
+    // The selected objects, when all belong to one document of the open World and none is a level itself.
+    std::optional<LevelSelection> SelectedLevelObjects(const FileBackedDemoScene& owner) const;
+    void DrawMoveToLevelMenu(const FileBackedDemoScene& owner);
+    bool QueueLevelEditUndo(const IDemoScene& scene);
+    void DrawWorldMap(IDemoScene& scene);
+    void DrawWorldMapCanvas(FileBackedDemoScene& owner, const CompositeWorld& world, std::optional<std::size_t> selected);
+    void DrawWorldMapSide(FileBackedDemoScene& owner, const CompositeWorld& world, std::optional<std::size_t> selected);
+    void DrawWorldMapLevel(FileBackedDemoScene& owner, const CompositeWorld& world, std::size_t index);
+    // The selected level's box, dragged in the viewport; true while it stands in for the objects' gizmo.
+    bool DrawLevelBoundsGizmo(IDemoScene& scene);
+
+    WorldMapState m_worldMap;
+    std::optional<LevelEditRequest> m_levelEditRequest;
+    ProjectLevelEditing::Undo m_levelEditUndo;
+    std::string m_levelEditUndoWorld;
+    std::vector<std::string> m_levelEditNotes;
+    std::string m_levelEditStatus;
+    bool m_levelEditFailed = false;
     void DrawObjectThreadSetControls(IDemoScene& scene);
     bool CommitObjectThreadSet(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<ThreadSetComponent>& before, const std::optional<ThreadSetComponent>& after);
@@ -1810,6 +1975,7 @@ private:
     std::string m_threadSetDraftObject;
     std::optional<ThreadSetComponent> m_threadSetDraftBase;
     std::function<size_t(size_t)> m_runtimeSlotOwner;
+    std::function<std::optional<size_t>(size_t)> m_standInLevel;
     ThreadsStatistics m_threadsStatistics;
     // The selected set's fill threads (reference and smooth path, local space), regenerated when its data changes: the overlay
     // highlights and the edit tool picks them.
@@ -1830,6 +1996,7 @@ private:
     bool CommitVoxelSettings(IDemoScene& scene, std::vector<VoxelObjectChange> changes);
     bool CommitVoxelBake(IDemoScene& scene, const std::optional<VoxelBakeSettings>& before, const std::optional<VoxelBakeSettings>& after,
         std::string* error);
+    void DrawWorldVoxelStatus();
     void StartVoxelBake(IDemoScene& scene, const ProjectPaths& paths, ProjectAssetRegistry& registry);
     void FinishVoxelBake(IDemoScene& scene);
     void RefreshVoxelStatus(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
@@ -1877,6 +2044,8 @@ private:
     std::optional<VoxelScene::BakeStatus> m_voxelStatus;
     std::string m_voxelStatusManifest;
     bool m_voxelStatusRequested = true;
+    // Looked at although the Voxels window is closed.
+    bool m_voxelStatusWanted = false;
     // Participating meshes were still loading at the last refresh; the status is re-evaluated once they are.
     bool m_voxelStatusPending = false;
 

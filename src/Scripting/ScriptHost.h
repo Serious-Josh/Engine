@@ -1,12 +1,15 @@
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 #include "Scripting/ScriptSources.h"
 
@@ -71,6 +74,35 @@ public:
     {
         return IsValid(slot);
     }
+
+    // A text naming the object for good (its level and its id in it), and the object such a text names while it is in the World.
+    virtual std::string GetReference(std::uint32_t) const
+    {
+        return {};
+    }
+
+    virtual bool ResolveReference(std::string_view, std::uint32_t&)
+    {
+        return false;
+    }
+
+    // Asks for a copy of an object at a position, owned by a level (empty: the World). It exists from the next frame on
+    // (GetSpawned); 0 when the object cannot be copied. Only spawned objects can be destroyed, at the end of the frame.
+    virtual std::uint64_t Spawn(std::uint32_t, const float (&)[3], const std::string&)
+    {
+        return 0;
+    }
+
+    virtual bool GetSpawned(std::uint64_t, std::uint32_t&)
+    {
+        return false;
+    }
+
+    virtual bool Destroy(std::uint32_t)
+    {
+        return false;
+    }
+
     virtual std::string GetName(std::uint32_t slot) const = 0;
     virtual bool GetPosition(std::uint32_t slot, float (&position)[3]) const = 0;
 
@@ -338,6 +370,91 @@ public:
     virtual bool Resume() = 0;
 };
 
+// What a script sees of a Local Level's loading (World::LevelState).
+enum class LevelStateName
+{
+    Unloaded,
+    // Loading, waiting to appear or leaving.
+    Changing,
+    // In the World and visible, its physics and scripts at rest.
+    Loaded,
+    Active
+};
+
+// What happened to a Local Level (World::LevelEvent, EAScript::OnLevelEvent).
+enum class LevelEventName
+{
+    Loading,
+    Loaded,
+    Activated,
+    Deactivating,
+    Unloading,
+    Unloaded,
+    Failed,
+    // A streaming source reached the level before it was active.
+    Stalled
+};
+
+// Two objects touching or ceasing to (EAScript::OnContactBegin, OnContactEnd, OnTriggerEnter, OnTriggerExit).
+enum class TouchEventName
+{
+    ContactBegin,
+    ContactEnd,
+    TriggerEnter,
+    TriggerExit
+};
+
+// Level streaming for scripts (namespace World): levels by asset id or name. Requests are handles; 0 is none. Absent (or an ordinary
+// scene): every call answers "nothing" (0, Unloaded, false, complete).
+class LevelService
+{
+public:
+    virtual ~LevelService() = default;
+
+    // Keeps a level Loaded or Active until the request is released.
+    virtual std::uint64_t RequestLevel(std::string_view level, LevelStateName wanted) = 0;
+    // As RequestLevel(Active), and the loading screen shows until the level is active.
+    virtual std::uint64_t RequestBlocking(std::string_view level) = 0;
+    // Loads what surrounds a position; move there when its progress is 1, then release it.
+    virtual std::uint64_t PrepareTeleport(const float (&position)[3]) = 0;
+    virtual bool Release(std::uint64_t request) = 0;
+    // 0 to 1; a level that cannot load counts as done.
+    virtual float GetProgress(std::uint64_t request) const = 0;
+    virtual LevelStateName GetLevelState(std::string_view level) const = 0;
+    // The level's id; empty when no single level has that name.
+    virtual std::string FindLevelID(std::string_view level) const = 0;
+    // `objectKey`: ObjectResolver::GetObjectKey.
+    virtual bool SetSourceEnabled(const std::string& objectKey, bool enabled) = 0;
+};
+
+using SaveValue = std::variant<bool, std::int64_t, float, std::string, std::array<float, 3>>;
+
+// Saved games for scripts (namespace Save). Variables belong to the game, to a level (loaded or not) or to an object; a "place" names
+// one of them while the game runs, 0 is none. Absent: nothing is kept.
+class SaveService
+{
+public:
+    virtual ~SaveService() = default;
+
+    virtual std::uint32_t GamePlace() = 0;
+    // By asset id or name; empty: the World itself.
+    virtual std::uint32_t LevelPlace(std::string_view level) = 0;
+    // `reference`: ObjectResolver::GetReference.
+    virtual std::uint32_t ObjectPlace(const std::string& reference) = 0;
+    virtual bool Set(std::uint32_t place, std::string_view name, SaveValue value) = 0;
+    virtual std::optional<SaveValue> Get(std::uint32_t place, std::string_view name) = 0;
+    virtual bool Remove(std::uint32_t place, std::string_view name) = 0;
+
+    // Between frames, a little later. False when one is under way already or the slot's name is not allowed.
+    virtual bool Write(std::string_view slot) = 0;
+    virtual bool Load(std::string_view slot) = 0;
+    virtual bool Exists(std::string_view slot) const = 0;
+    virtual bool Delete(std::string_view slot) = 0;
+    virtual bool IsBusy() const = 0;
+    // Whether the last Write or Load worked.
+    virtual bool Succeeded() const = 0;
+};
+
 // Indices into one host's built modules and created instances.
 using ModuleID = std::size_t;
 using InstanceID = std::size_t;
@@ -422,9 +539,18 @@ public:
     void SetAudioService(AudioService* audio) noexcept;
     // Atmosphere S-20: the weather (namespace Weather in scripts); scripts reach it only while their code executes.
     void SetWeatherService(WeatherService* weather) noexcept;
+    // Level streaming (namespace World in scripts); scripts reach it only while their code executes.
+    void SetLevelService(LevelService* levels) noexcept;
+    void SetSaveService(SaveService* saves) noexcept;
+    // Calls the instance's touch callback. `other` is none when that object is already gone: the script gets an invalid handle.
+    Result DeliverTouch(InstanceID instance, TouchEventName event, std::optional<std::uint32_t> other, ExecutionLimits limits = {});
+    // Calls the instance's OnLevelEvent (EAScript's default does nothing).
+    Result DeliverLevelEvent(InstanceID instance, LevelEventName event, const std::string& level, ExecutionLimits limits = {});
 
 private:
     friend class ScriptHostVerification;
+    // `arguments` sets them on the script context (opaque here).
+    Result Deliver(InstanceID instance, const char* declaration, const std::function<bool(void*)>& arguments, ExecutionLimits limits);
     Result InitializeWithLogDeclaration(const char* declaration);
     Result BuildClosure(std::string_view rootSection, const SourceReader& reader, SourceLimits limits, ModuleID* keep);
     Result BuildSnapshotClosure(const SourceSnapshot& snapshot, SourceLimits limits, ModuleID* keep);

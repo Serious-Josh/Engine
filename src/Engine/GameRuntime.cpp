@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <tuple>
 #include "Ecs/Registry.h"
@@ -92,6 +93,117 @@ bool GameRuntime::ObjectTable::Present(std::uint32_t slot) const
     return EntityOf(slot) != Ecs::NullEntity && slot < objectIDs.size() && !objectIDs[slot].empty();
 }
 
+std::string GameRuntime::ObjectTable::GetReference(std::uint32_t slot) const
+{
+    const Ecs::Entity entity = EntityOf(slot);
+
+    if(entity == Ecs::NullEntity)
+    {
+        return {};
+    }
+
+    const SceneEcsShadow& shadow = *runtime->GetEcsShadow();
+    const auto* owner = shadow.Registry().TryGet<SceneEcs::LevelOwner>(entity);
+    const std::size_t level = owner ? owner->levelIndex : 0;
+    const auto* authored = shadow.Registry().TryGet<SceneEcs::EntityGuid>(entity);
+    const auto* spawned = shadow.Registry().TryGet<SceneEcs::RuntimeEntity>(entity);
+    const std::string guid = authored ? authored->id : spawned ? spawned->guid : std::string();
+    // "level id/object id in its level"; a standalone scene has no level id.
+    return (level < shadow.Levels().size() ? shadow.Levels()[level] : std::string()) + "/" + guid;
+}
+
+bool GameRuntime::ObjectTable::ResolveReference(std::string_view reference, std::uint32_t& slot)
+{
+    const std::size_t separator = reference.find('/');
+
+    if(!runtime || runtime->GetRuntimeIdentity() != runtimeIdentity || separator == std::string_view::npos)
+    {
+        return false;
+    }
+
+    const Ecs::Entity entity = runtime->ResolveEntityRef({std::string(reference.substr(0, separator)),
+        std::string(reference.substr(separator + 1))}, 0);
+
+    if(entity == Ecs::NullEntity || !Ensure(entity))
+    {
+        return false;
+    }
+
+    slot = entity.index;
+    return true;
+}
+
+std::uint64_t GameRuntime::ObjectTable::Spawn(std::uint32_t original, const float (&position)[3], const std::string& levelID)
+{
+    // A script that spawns without end stops here, not at the machine's memory.
+    constexpr std::size_t MaximumQueued = 1024;
+    const Ecs::Entity entity = EntityOf(original);
+    const std::optional<std::size_t> level = levelID.empty() ? std::optional<std::size_t>(0) : runtime->GetLevelTable().IndexOf(levelID);
+    const Transform* placed = runtime->GetRegistryLocalTransform(GetObjectKey(original));
+
+    if(entity == Ecs::NullEntity || !level || !runtime->GetLevelTable().IsLoaded(*level) || !placed || spawnQueue.size() >= MaximumQueued)
+    {
+        return 0;
+    }
+
+    const Ecs::Registry& registry = runtime->GetEcsShadow()->Registry();
+    const auto copy = [&]<typename Component>(std::optional<Component>& target)
+    {
+        if(const Component* source = registry.TryGet<Component>(entity))
+        {
+            target = *source;
+        }
+    };
+    SpawnRequest request;
+    request.levelIndex = static_cast<std::uint32_t>(*level);
+    request.name = NameOf(original);
+    request.transform = *placed;
+    request.transform.position = {position[0], position[1], position[2]};
+    copy(request.physics);
+    copy(request.triggerCollider);
+    copy(request.characterController);
+    copy(request.script);
+    copy(request.light);
+    copy(request.saveState);
+
+    if(const auto* mesh = registry.TryGet<SceneEcs::MeshRenderer>(entity); mesh && !mesh->meshReference.empty())
+    {
+        request.holdsSlot = true;
+        request.meshReference = mesh->meshReference;
+        request.materialReference = mesh->materialReference;
+        request.materialSlotBindings = {mesh->materialSlotBindings.begin(), mesh->materialSlotBindings.end()};
+    }
+
+    spawnQueue.emplace_back(nextSpawn, std::move(request));
+    return nextSpawn++;
+}
+
+bool GameRuntime::ObjectTable::GetSpawned(std::uint64_t request, std::uint32_t& slot)
+{
+    const auto found = spawnResults.find(request);
+
+    if(found == spawnResults.end() || EntityOf(found->second.index) != found->second || !Ensure(found->second))
+    {
+        return false;
+    }
+
+    slot = found->second.index;
+    return true;
+}
+
+bool GameRuntime::ObjectTable::Destroy(std::uint32_t slot)
+{
+    const Ecs::Entity entity = EntityOf(slot);
+
+    if(entity == Ecs::NullEntity || runtime->IsObjectRemoved(entity) || std::ranges::find(destroyQueue, entity) != destroyQueue.end())
+    {
+        return false;
+    }
+
+    destroyQueue.push_back(entity);
+    return true;
+}
+
 std::uint32_t GameRuntime::ObjectTable::GenerationOf(std::uint32_t slot) const
 {
     return EntityOf(slot).generation;
@@ -107,7 +219,7 @@ bool GameRuntime::ObjectTable::Ensure(Ecs::Entity entity)
 {
     SceneEcsShadow* shadow = runtime ? runtime->GetEcsShadow() : nullptr;
 
-    if(!shadow || !shadow->Registry().IsAlive(entity))
+    if(!shadow || !shadow->Registry().IsAlive(entity) || runtime->IsObjectRemoved(entity))
     {
         return false;
     }
@@ -223,6 +335,18 @@ bool GameRuntime::ObjectTable::SetRigidBodyVelocity(std::uint32_t slot, const fl
     {
         error = "RigidBody is not valid.";
         return false;
+    }
+
+    // One that waits for the level under it leaves with the new velocity.
+    if(owner->IsWaiting(objectIDs[slot]))
+    {
+        PhysicsSimulationController::Placement placement = owner->m_physics.GetPlacement(objectIDs[slot]);
+
+        if(placement.body)
+        {
+            placement.body->linearVelocity = {velocity[0], velocity[1], velocity[2]};
+            return owner->m_physics.SetPlacements(owner->m_physicsSession, {&placement, 1}, error);
+        }
     }
 
     return owner->m_physics.SetBodyLinearVelocity(owner->m_physicsSession, objectIDs[slot], {velocity[0], velocity[1], velocity[2]},
@@ -354,6 +478,18 @@ bool GameRuntime::ObjectTable::SetCharacterYaw(std::uint32_t slot, float yaw, st
         return false;
     }
 
+    // One that waits for the level under it can still look around.
+    if(owner->IsWaiting(objectIDs[slot]))
+    {
+        PhysicsSimulationController::Placement placement = owner->m_physics.GetPlacement(objectIDs[slot]);
+
+        if(placement.character)
+        {
+            placement.character->yaw = yaw;
+            return owner->m_physics.SetPlacements(owner->m_physicsSession, {&placement, 1}, error);
+        }
+    }
+
     // Immediate: the next publication presents it in this frame, with or without a fixed step.
     return owner->m_physics.SetCharacterYaw(owner->m_physicsSession, objectIDs[slot], yaw, error);
 }
@@ -379,7 +515,8 @@ bool GameRuntime::ObjectTable::FindChild(std::uint32_t slot, std::string_view na
         const auto* childName = registry.TryGet<SceneEcs::Name>(entity);
         const auto* order = registry.TryGet<SceneEcs::DocumentOrder>(entity);
 
-        if(childName && order && childName->value == name && (best == Ecs::NullEntity || order->key < bestKey))
+        if(childName && order && childName->value == name && !runtime->IsObjectRemoved(entity) &&
+            (best == Ecs::NullEntity || order->key < bestKey))
         {
             best = entity;
             bestKey = order->key;
@@ -413,7 +550,7 @@ bool GameRuntime::ObjectTable::FindObject(std::string_view name, std::uint32_t& 
     registry.Each<SceneEcs::Name>([&](Ecs::Entity entity, const SceneEcs::Name& objectName)
     {
         // 7c: scripts never find a spawned (undrawn) entity.
-        if(objectName.value != name || registry.Has<SceneEcs::RuntimeEntity>(entity))
+        if(objectName.value != name || registry.Has<SceneEcs::RuntimeEntity>(entity) || runtime->IsObjectRemoved(entity))
         {
             return;
         }
@@ -478,6 +615,12 @@ bool GameRuntime::ObjectTable::SetLocalRotation(std::uint32_t slot, const float 
     const auto& scene = runtime->GetScene();
     Transform local = scene.GetSlots().GetRuntimeLocalTransform(*index).value_or(scene.GetSlots().GetLocalTransform(*index));
     local.rotation = {rotation[0], rotation[1], rotation[2]};
+
+    if(owner)
+    {
+        owner->m_turnedObjects.insert(objectIDs[slot]);
+    }
+
     return runtime->SetRuntimeLocalTransform(*index, local, &error);
 }
 
@@ -550,6 +693,14 @@ bool GameRuntime::Start(FileSceneRuntime& runtime, Renderer& renderer, bool requ
     m_running = false;
 
     m_physicsSession = 0;
+    m_frozenBodies.clear();
+    m_warnedLevels.clear();
+    m_authoredPlacements.clear();
+    m_turnedObjects.clear();
+    m_failedRestores.clear();
+    runtime.RestoreRemovedObjects();
+    m_saveData = m_nextSave ? std::move(*m_nextSave) : SaveGames::Data{};
+    m_nextSave.reset();
     m_scriptFault.clear();
     m_cursorLockRequested = false;
     RenderView view;
@@ -608,12 +759,58 @@ bool GameRuntime::Start(FileSceneRuntime& runtime, Renderer& renderer, bool requ
         runtime.SetLevelActive(level, false);
     }
 
+    // What the game remembers of the loaded levels (a saved game being loaded), before any script code.
+    SceneEcsShadow& shadow = *runtime.GetEcsShadow();
+    m_physicsSession = m_physics.GetSessionGeneration();
+    std::vector<std::vector<Ecs::Entity>> loaded(runtime.GetLevelTable().Size());
+    bool placed = false;
+
+    for(std::uint32_t level = 0; level < loaded.size(); ++level)
+    {
+        if(runtime.GetLevelTable().IsLoaded(level))
+        {
+            for(const auto& [guid, entity] : shadow.LevelEntities(level))
+            {
+                loaded[level].push_back(entity);
+            }
+
+            NoteAuthoredPlacements(runtime, loaded[level]);
+            placed = ApplyRecord(runtime, level, loaded[level]) || placed;
+        }
+    }
+
+    std::erase_if(pending, [&](const PendingScript& script)
+    {
+        return runtime.IsObjectRemoved(shadow.Registry().EntityAt(script.slot));
+    });
+
+    // The first look at the scene (the camera, the levels around the player) is already at the saved place.
+    if(placed)
+    {
+        const auto published = m_physics.PublishAtBoundary(runtime, renderer);
+
+        if(published.status == PhysicsSimulationController::Status::Failed)
+        {
+            ReleaseScripts();
+            error = published.message;
+            return false;
+        }
+    }
+
+    // Scripts read positions from the registry; a game that starts again has also just put its objects back.
+    runtime.SyncTransformRegistry();
+
     // Gameplay audio is available from the first script code (constructors) on. The session ends with the scripts
     // on every failure below, so a failed Start leaves no sound behind.
     // The camera fallback of the listener is known before the session places it.
     m_mainCamera = requireMainCamera;
     m_audio.Begin();
     BeginSceneAudio(runtime);
+
+    for(std::uint32_t level = 0; level < loaded.size(); ++level)
+    {
+        ApplyRecordedAudio(runtime, level, loaded[level]);
+    }
 
     if(m_scripts)
     {
@@ -684,35 +881,23 @@ namespace
 
 // M4: geometry is immutable once built, and objects with the same mesh and materials share it. The work happens only at Play;
 // afterwards only changed transforms travel.
-void GameRuntime::PublishAcousticScene(FileSceneRuntime& runtime)
+std::optional<GameAudioSession::AcousticObject> GameRuntime::BuildAcousticObject(FileSceneRuntime& runtime, const std::string& id,
+    const std::string& name, const std::string& meshReference, const AcousticSettings& settings)
 {
-    std::vector<GameAudioSession::AcousticObject> published;
-    std::map<std::pair<const ImportedMesh*, std::map<std::string, std::string>>, std::shared_ptr<const Audio::AcousticMeshData>> shared;
-    const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
-    const auto& renderObjects = runtime.GetScene().GetSlots();
-    std::size_t enabled = 0;
-    std::size_t skipped = 0;
-    std::uint64_t triangles = 0;
-    std::vector<AudioObject> audioObjects;
-    std::vector<AcousticObject> acousticObjects;
-    CollectAudioObjects(runtime, audioObjects, acousticObjects);
+    const auto [shared, isNew] = m_acousticMeshes.try_emplace({meshReference, settings.submeshMaterials});
 
-    for(const AcousticObject& object : acousticObjects)
+    if(isNew)
     {
-        if(!object.settings->enabled)
-        {
-            continue;
-        }
-
-        ++enabled;
-        const auto found = mapping.find(object.id);
+        const auto& mapping = runtime.GetObjectMapping().idToRuntimeIndex;
+        const auto& renderObjects = runtime.GetScene().GetSlots();
+        const auto found = mapping.find(id);
         Mesh* const residentMesh = found != mapping.end() && found->second < renderObjects.size() ?
             renderObjects.GetMesh(found->second) : nullptr;
         const ImportedMesh* geometry = nullptr;
 
         if(m_acousticAssets.meshGeometryByReference)
         {
-            geometry = m_acousticAssets.meshGeometryByReference(object.meshReference);
+            geometry = m_acousticAssets.meshGeometryByReference(meshReference);
         }
         else if(residentMesh && m_acousticAssets.meshGeometry)
         {
@@ -721,51 +906,58 @@ void GameRuntime::PublishAcousticScene(FileSceneRuntime& runtime)
 
         if(!geometry || !m_acousticAssets.material)
         {
-            Log::Warning("Acoustics: '" + object.name + "' has no available mesh geometry; it contributes no acoustic surface.");
-            ++skipped;
+            Log::Warning("Acoustics: '" + name + "' has no available mesh geometry; it contributes no acoustic surface.");
+            m_acousticMeshes.erase(shared);
+            return std::nullopt;
+        }
+
+        AcousticGeometry::BuildReport report;
+        shared->second = AcousticGeometry::Build(*geometry, settings, m_acousticAssets.material, report);
+
+        ReportAcousticBuild(name, shared->second != nullptr, report);
+    }
+
+    const std::optional<Matrix4> world = shared->second ? PresentedWorldOf(runtime, id) : std::nullopt;
+
+    if(!world)
+    {
+        return std::nullopt;
+    }
+
+    return GameAudioSession::AcousticObject{id, shared->second, ToAcousticTransform(*world)};
+}
+
+void GameRuntime::PublishAcousticScene(FileSceneRuntime& runtime)
+{
+    std::vector<GameAudioSession::AcousticObject> published;
+    std::vector<AudioObject> audioObjects;
+    std::vector<AcousticObject> acousticObjects;
+    std::size_t enabled = 0;
+    std::uint64_t triangles = 0;
+    ClearAcoustics();
+    CollectAudioObjects(runtime, audioObjects, acousticObjects);
+
+    for(const AcousticObject& object : acousticObjects)
+    {
+        // A level's surfaces join with it.
+        if(!object.settings->enabled || !runtime.GetLevelTable().IsActive(object.level))
+        {
             continue;
         }
 
-        auto& mesh = shared[{geometry, object.settings->submeshMaterials}];
+        ++enabled;
 
-        if(!mesh)
+        if(auto built = BuildAcousticObject(runtime, object.id, object.name, object.meshReference, *object.settings))
         {
-            AcousticGeometry::BuildReport report;
-            mesh = AcousticGeometry::Build(*geometry, *object.settings, m_acousticAssets.material, report);
-
-            for(const std::string& warning : report.warnings)
-            {
-                Log::Warning("Acoustics: '" + object.name + "': " + warning + ".");
-            }
-
-            if(!mesh)
-            {
-                Log::Warning("Acoustics: '" + object.name + "' contributes no acoustic surface: " + report.error + ".");
-            }
+            triangles += built->mesh->triangles.size();
+            published.push_back(std::move(*built));
         }
-
-        if(!mesh)
-        {
-            ++skipped;
-            continue;
-        }
-
-        const std::optional<Matrix4> world = PresentedWorldOf(runtime, object.id);
-
-        if(!world)
-        {
-            ++skipped;
-            continue;
-        }
-
-        triangles += mesh->triangles.size();
-        published.push_back({object.id, mesh, ToAcousticTransform(*world)});
     }
 
     if(enabled > 0)
     {
         Log::Info("Acoustics: " + std::to_string(published.size()) + " of " + std::to_string(enabled) + " enabled objects, " +
-            std::to_string(shared.size()) + " distinct geometries, " + std::to_string(triangles) + " triangles.");
+            std::to_string(m_acousticMeshes.size()) + " distinct geometries, " + std::to_string(triangles) + " triangles.");
     }
 
     m_audio.PublishAcousticScene(std::move(published));
@@ -946,8 +1138,7 @@ void GameRuntime::BeginSceneAudio(FileSceneRuntime& runtime)
         if(object.source)
         {
             const auto& source = *object.source;
-            sources.push_back({object.id, object.name, source.eventGuid, source.enabled, source.autoplay, source.sourceCentricReflections,
-                source.bakedReflections, source.pathing});
+            sources.push_back(DescribeSource(runtime, object.level, object.id, object.name, source));
         }
     }
 
@@ -1121,6 +1312,8 @@ bool GameRuntime::ResolveScriptModule(const ScriptComponent& script, const std::
     {
         m_scripts = std::make_unique<Scripting::ScriptHost>();
         m_scripts->SetWeatherService(m_weatherService);
+        m_scripts->SetLevelService(m_levelService);
+        m_scripts->SetSaveService(m_saveService);
         const auto initialized = m_scripts->Initialize();
 
         if(initialized.status != Scripting::Status::Ready)
@@ -1442,6 +1635,128 @@ void GameRuntime::RunScriptUpdates(FileSceneRuntime& runtime, const Frame& frame
     m_objects.runtime = nullptr;
 }
 
+void GameRuntime::DeliverTouchEvents(FileSceneRuntime& runtime)
+{
+    const auto& contacts = m_physics.GetLastUpdateContactNotifications();
+    const auto& triggers = m_physics.GetLastUpdateTriggerEvents();
+    SceneEcsShadow* shadow = runtime.GetEcsShadow();
+
+    if(!m_scripts || !shadow || (contacts.empty() && triggers.empty()))
+    {
+        return;
+    }
+
+    std::unordered_multimap<std::string_view, std::size_t> receivers;
+
+    for(std::size_t index = 0; index < m_scriptInstances.size(); ++index)
+    {
+        const ScriptInstance& script = m_scriptInstances[index];
+
+        if(script.updating && runtime.GetLevelTable().IsActive(script.level) && script.slot < m_objects.objectIDs.size())
+        {
+            receivers.emplace(m_objects.objectIDs[script.slot], index);
+        }
+    }
+
+    if(receivers.empty())
+    {
+        return;
+    }
+
+    m_objects.runtime = &runtime;
+    m_dispatching = true;
+    const auto deliver = [&](const std::string& receiver, const std::string& other, Scripting::TouchEventName event)
+    {
+        const auto [first, last] = receivers.equal_range(receiver);
+
+        for(auto found = first; found != last; ++found)
+        {
+            ScriptInstance& script = m_scriptInstances[found->second];
+
+            if(!script.updating)
+            {
+                continue;
+            }
+
+            const Ecs::Entity entity = shadow->FindEntityOrSpawned(other);
+            const bool present = entity != Ecs::NullEntity && m_objects.Ensure(entity);
+            const auto result = m_scripts->DeliverTouch(script.instance, event,
+                present ? std::optional<std::uint32_t>(entity.index) : std::nullopt);
+
+            if(!Succeeded(result))
+            {
+                script.updating = false;
+                m_objects.requests[script.slot] = {};
+                ReportScriptFault(ReportScriptResult(result, "Script " + script.label + " touch callback failed"));
+            }
+        }
+    };
+    using Scripting::TouchEventName;
+    std::size_t trigger = 0;
+    const auto deliverTriggers = [&](std::uint64_t before)
+    {
+        for(; trigger < triggers.size() && triggers[trigger].fixedStep < before; ++trigger)
+        {
+            const Physics::TriggerEvent& event = triggers[trigger];
+            const auto name = event.type == Physics::TriggerEventType::Enter ? TouchEventName::TriggerEnter : TouchEventName::TriggerExit;
+            deliver(event.triggerObjectID, event.otherObjectID, name);
+            deliver(event.otherObjectID, event.triggerObjectID, name);
+        }
+    };
+
+    for(const Physics::ContactNotification& notification : contacts)
+    {
+        const Physics::ContactEvent& contact = notification.contact;
+        deliverTriggers(contact.fixedStep);
+        const auto name = contact.type == Physics::ContactEventType::Begin ? TouchEventName::ContactBegin : TouchEventName::ContactEnd;
+
+        if(notification.notifyObjectA)
+        {
+            deliver(contact.objectA, contact.objectB, name);
+        }
+
+        if(notification.notifyObjectB)
+        {
+            deliver(contact.objectB, contact.objectA, name);
+        }
+    }
+
+    deliverTriggers((std::numeric_limits<std::uint64_t>::max)());
+    m_dispatching = false;
+    m_objects.runtime = nullptr;
+}
+
+void GameRuntime::DeliverLevelEvent(FileSceneRuntime& runtime, Scripting::LevelEventName event, const std::string& level)
+{
+    if(!m_scripts || m_dispatching)
+    {
+        return;
+    }
+
+    m_objects.runtime = &runtime;
+    m_dispatching = true;
+
+    for(auto& script : m_scriptInstances)
+    {
+        if(!script.started || !script.updating || !runtime.GetLevelTable().IsActive(script.level))
+        {
+            continue;
+        }
+
+        const auto result = m_scripts->DeliverLevelEvent(script.instance, event, level);
+
+        if(!Succeeded(result))
+        {
+            script.updating = false;
+            m_objects.requests[script.slot] = {};
+            ReportScriptFault(ReportScriptResult(result, "Script " + script.label + " OnLevelEvent failed"));
+        }
+    }
+
+    m_dispatching = false;
+    m_objects.runtime = nullptr;
+}
+
 void GameRuntime::SubmitCharacterRequests(double elapsedSeconds)
 {
     // Exactly the steps the following Update will run (same due-tick arithmetic and step cap).
@@ -1456,6 +1771,12 @@ void GameRuntime::SubmitCharacterRequests(double elapsedSeconds)
 
         if(objectID.empty())
         {
+            continue;
+        }
+
+        if(IsWaiting(objectID))
+        {
+            request = {};
             continue;
         }
 
@@ -1510,6 +1831,7 @@ bool GameRuntime::Update(FileSceneRuntime& runtime, Renderer& renderer, const Fr
 
     // 8d: the frame's EntityRef availability events, drained once at its start (structural changes only record them).
     m_availabilityEvents = runtime.DrainEntityAvailability();
+    ProcessScriptSpawns(runtime, renderer, frame.catalog);
 
     // Scripts run first, so their requests address the steps this frame is about to simulate (frame order: FrameOrder.h).
     FrameOrder::Enter(FrameOrder::Phase::ScriptUpdate);
@@ -1528,6 +1850,7 @@ bool GameRuntime::Update(FileSceneRuntime& runtime, Renderer& renderer, const Fr
         return false;
     }
 
+    DeliverTouchEvents(runtime);
     FrameOrder::Enter(FrameOrder::Phase::Presentation);
     const auto published = m_physics.PublishAtBoundary(runtime, renderer);
 
@@ -1549,6 +1872,7 @@ bool GameRuntime::Update(FileSceneRuntime& runtime, Renderer& renderer, const Fr
         Log::Warning("Game Play physics presentation pending for 120 frames: " + published.message);
     }
 
+    AdvanceAcousticJoins(runtime);
     // Audio follows the poses this frame presents (after scripts and physics).
     UpdateSceneAudio(runtime, frame.deltaSeconds);
     error.clear();
@@ -1587,12 +1911,14 @@ bool GameRuntime::Stop(FileSceneRuntime& runtime, Renderer& renderer)
         RunScriptCallbacks(runtime, Scripting::Lifecycle::Stop);
         // Runtime-only child rotations end with the session; the authored transforms return.
         runtime.ClearRuntimeLocalTransforms();
+        runtime.RestoreRemovedObjects();
     }
 
     // After OnStop (scripts may stop or release their own sounds there), before the scripts are destroyed: every
     // remaining gameplay sound stops now and the mixer returns to its pre-Play state, even if physics cleanup must
     // be retried below.
     m_audio.End();
+    ClearAcoustics();
     ReleaseScripts();
     ForgetSpawnedEntities(runtime.GetRuntimeIdentity() == m_runtimeIdentity ? &runtime : nullptr,
         FileSceneRuntime::LastSubmissionFence(renderer), &renderer);
@@ -1603,6 +1929,12 @@ bool GameRuntime::Stop(FileSceneRuntime& runtime, Renderer& renderer)
         runtime.SetLevelActive(row, true);
     }
 
+    m_frozenBodies.clear();
+    m_warnedLevels.clear();
+    m_authoredPlacements.clear();
+    m_turnedObjects.clear();
+    m_failedRestores.clear();
+    m_saveData = {};
     m_cursorLockRequested = false;
     m_running = false;
     m_physicsSession = 0;

@@ -1,4 +1,5 @@
 #include "SelectionMaskPass.h"
+#include "../SceneDepth.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Core/Log.h"
@@ -69,7 +70,7 @@ bool SelectionMaskPass::Initialize(
     description.depthEnabled = true;
     description.mirroredWindingVariant = true;
     description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    description.depthComparison = SceneDepth::NearerOrEqual;
     description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
 
     RootParameterDescription cameraParameter{};
@@ -91,7 +92,7 @@ bool SelectionMaskPass::Initialize(
     }
 
     // The overlay depth prepass variant: nearest surface wins and is written.
-    description.depthComparison = D3D12_COMPARISON_FUNC_LESS;
+    description.depthComparison = SceneDepth::Nearer;
     description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 
     if (!m_depthPrepassPipeline.Initialize(device, description))
@@ -150,7 +151,7 @@ void SelectionMaskPass::InitializeVariants(ID3D12Device* device, ShaderLibrary& 
         description.depthEnabled = true;
         description.mirroredWindingVariant = true;
         description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-        description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        description.depthComparison = SceneDepth::NearerOrEqual;
         description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
         description.cullMode = (variant & VariantTwoSided) != 0u ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
         description.rootParameters.push_back({RootParameterType::ConstantBuffer, 1, 0, D3D12_SHADER_VISIBILITY_VERTEX});
@@ -166,7 +167,7 @@ void SelectionMaskPass::InitializeVariants(ID3D12Device* device, ShaderLibrary& 
         }
 
         const bool maskBuilt = m_variantPipelines[variant].Initialize(device, description);
-        description.depthComparison = D3D12_COMPARISON_FUNC_LESS;
+        description.depthComparison = SceneDepth::Nearer;
         description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         const bool prepassBuilt = m_variantDepthPrepassPipelines[variant].Initialize(device, description);
 

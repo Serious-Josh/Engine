@@ -1,10 +1,80 @@
 
 #include "assets/ProjectAssetResolver.h"
 
+#include <chrono>
+#include <mutex>
+#include <string>
 #include <system_error>
+#include <unordered_map>
 
 namespace
 {
+    // Resolving directory aliases opens every path component on disk (about 0.3 ms per asset), and level streaming resolves the
+    // same assets many times. The answer only changes when a folder, link or junction is replaced, so it is kept for a while.
+    // Whether the file still exists is checked on every call.
+    class CanonicalPaths
+    {
+        public:
+            std::filesystem::path Resolve(const std::filesystem::path& path, bool mustExist, std::error_code& error)
+            {
+                const auto now = std::chrono::steady_clock::now();
+                error.clear();
+
+                {
+                    const std::lock_guard lock(m_mutex);
+                    const auto found = m_paths.find(path.native());
+
+                    if(found != m_paths.end() && now - found->second.resolvedAt < kLifetime)
+                    {
+                        return found->second.resolved;
+                    }
+                }
+
+                std::filesystem::path resolved = mustExist ? std::filesystem::canonical(path, error) :
+                    std::filesystem::weakly_canonical(path, error);
+
+                if(error)
+                {
+                    return {};
+                }
+
+                const std::lock_guard lock(m_mutex);
+
+                if(m_paths.size() >= kCapacity)
+                {
+                    m_paths.clear();
+                }
+
+                m_paths.insert_or_assign(path.native(), Entry{resolved, now});
+                return resolved;
+            }
+
+            void Forget(const std::filesystem::path& path)
+            {
+                const std::lock_guard lock(m_mutex);
+                m_paths.erase(path.native());
+            }
+
+        private:
+            static constexpr std::chrono::seconds kLifetime{30};
+            static constexpr std::size_t kCapacity = 65536;
+
+            struct Entry
+            {
+                std::filesystem::path resolved;
+                std::chrono::steady_clock::time_point resolvedAt;
+            };
+
+            std::mutex m_mutex;
+            std::unordered_map<std::wstring, Entry> m_paths;
+    };
+
+    CanonicalPaths& ResolvedPaths()
+    {
+        static CanonicalPaths paths;
+        return paths;
+    }
+
     bool IsContainedWithin(
         const std::filesystem::path& child,
         const std::filesystem::path& directory)
@@ -93,14 +163,14 @@ AssetResolution ProjectAssetResolver::Resolve(
     std::error_code error;
 
     // Resolve existing directory aliases, including junctions.
-    const fs::path resolvedRoot = fs::canonical(projectPaths.GetRoot(), error);
+    const fs::path resolvedRoot = ResolvedPaths().Resolve(projectPaths.GetRoot(), true, error);
 
     if(error)
     {
         return { AssetAvailability::Unreadable, {} };
     }
 
-    const fs::path resolvedCategory = fs::canonical(categoryDirectory, error);
+    const fs::path resolvedCategory = ResolvedPaths().Resolve(categoryDirectory, true, error);
 
     if(error)
     {
@@ -121,7 +191,7 @@ AssetResolution ProjectAssetResolver::Resolve(
 
     // weakly_canonical resolves existing path components even when
     // the final asset file does not exist.
-    const fs::path resolvedCandidate = fs::weakly_canonical(candidate, error);
+    const fs::path resolvedCandidate = ResolvedPaths().Resolve(candidate, false, error);
 
     if(error)
     {
@@ -134,6 +204,12 @@ AssetResolution ProjectAssetResolver::Resolve(
     }
 
     const fs::file_status status = fs::status(resolvedCandidate, error);
+
+    // A missing file may come back as a link to somewhere else.
+    if(error || !fs::exists(status))
+    {
+        ResolvedPaths().Forget(candidate);
+    }
 
     if(error == std::errc::no_such_file_or_directory)
     {
@@ -159,4 +235,19 @@ AssetResolution ProjectAssetResolver::Resolve(
         AssetAvailability::Available,
         resolvedCandidate
     };
+}
+
+void ProjectAssetResolver::Warm(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& relativePaths)
+{
+    std::error_code error;
+
+    for(const std::filesystem::path& relative : relativePaths)
+    {
+        const std::filesystem::path resolved = ResolvedPaths().Resolve(projectRoot / relative, false, error);
+
+        if(!error)
+        {
+            std::filesystem::status(resolved, error);
+        }
+    }
 }

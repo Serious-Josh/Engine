@@ -836,7 +836,15 @@ namespace Weather
 
     bool SimulatedSource::LoadStartCache()
     {
-        if(m_startCacheDirectory.empty() || m_planetInjected || !m_files || !StartCacheEnabled() || m_saved)
+        if(m_planetInjected || !m_files || !StartCacheEnabled() || m_saved)
+        {
+            return false;
+        }
+
+        // A built game has no cache directory: its start was made with it.
+        std::optional<std::string> packaged = m_startCacheDirectory.empty() ? m_files(std::string(PackagedStartPath)) : std::nullopt;
+
+        if(m_startCacheDirectory.empty() && !packaged)
         {
             return false;
         }
@@ -852,12 +860,18 @@ namespace Weather
         const std::filesystem::path path = m_startCacheDirectory / (m_startCacheKey + ".ewstart");
         std::error_code exists;
 
-        if(!std::filesystem::is_regular_file(path, exists))
+        if(!packaged && !std::filesystem::is_regular_file(path, exists))
         {
             return false;
         }
 
         std::string file;
+
+        if(packaged)
+        {
+            file = std::move(*packaged);
+        }
+        else
         {
             std::ifstream stream(path, std::ios::binary);
             std::ostringstream bytes;
@@ -938,7 +952,7 @@ namespace Weather
 
     void SimulatedSource::StoreStartCache()
     {
-        if(m_startCacheKey.empty() || m_loading)
+        if(m_startCacheDirectory.empty() || m_startCacheKey.empty() || m_loading)
         {
             return;
         }

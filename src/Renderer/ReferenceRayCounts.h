@@ -159,6 +159,11 @@ public:
     }
     void Abort(unsigned index, std::uint64_t generation) // after this recording was discarded
     {
+        if(index >= std::size(slots))
+        {
+            return; // A candidate submission records no ray counts.
+        }
+
         auto& slot = slots[index];
         if(slot.recorded && slot.generation == generation)
         {

@@ -12,6 +12,7 @@
 #include "Scene/LightComponent.h"
 #include "Scene/MistEmitterComponent.h"
 #include "Scene/ScriptComponent.h"
+#include "Scene/StreamingComponents.h"
 #include "Scene/Transform.h"
 #include "Scene/VoxelComponents.h"
 #include "Scene/SceneDocument.h"

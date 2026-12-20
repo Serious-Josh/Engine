@@ -1,6 +1,7 @@
 #include "assets/CookedLevel.h"
 
 #include "assets/CookedValidation.h"
+#include "Core/JobPool.h"
 #include "Scene/DescriptorBinary.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneSerializer.h"
@@ -11,6 +12,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace CookedLevel
 {
@@ -910,8 +912,10 @@ Payload Decode(std::span<const std::byte> bytes, const CookedScene::Policy& poli
 
 namespace CookedLevel
 {
-ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provider, Payload world, const CookedScene::Policy& policy)
+ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provider, Payload world, const CookedScene::Policy& policy,
+    CookedScene::WorldContent content)
 {
+    const bool worldOnly = content == CookedScene::WorldContent::WorldOnly;
     const SceneDocument& worldDocument = world.metadata.document;
     Require(worldDocument.kind == SceneKind::World && world.levels.size() == worldDocument.members.size(),
         "the startup payload is not a World with a level list.");
@@ -925,29 +929,59 @@ ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provid
     };
 
     CompositeWorldSource worldSource{worldDocument, {}, serialize(worldDocument)};
-    std::vector<CompositeWorldSource> locals;
-    std::vector<CookedScene::Metadata> localMetadata;
-    locals.reserve(worldDocument.members.size());
+    const bool worldHasCamera = !worldSource.Summarize().mainCameras.empty();
+    std::vector<CompositeWorldSource> locals(worldDocument.members.size());
+    std::vector<CookedScene::Metadata> localMetadata(worldDocument.members.size());
 
-    for(std::size_t index = 0; index < worldDocument.members.size(); ++index)
+    // One independent entry per level, so they decode side by side.
+    JobPool::Pool::Shared().ParallelFor(locals.size(), 1, [&](std::size_t begin, std::size_t end)
     {
-        const SceneMembership& member = worldDocument.members[index];
-        const auto id = AssetID::Parse(member.level);
-        const auto* entry = id ? provider.ArchiveEntry(*id) : nullptr;
-        Require(entry && entry->type == EngineAssetPak::Type::Scene && entry->payloadVersion == PayloadVersion,
-            "the World's Local Level " + member.level + " is not a cooked level in the archive.");
-        Payload local = CookedLevel::Decode(provider.ReadEntry(*id, EngineAssetPak::Type::Scene, PayloadVersion, policy.maxBytes), policy);
-        Require(local.metadata.document.kind == SceneKind::Local && local.metadata.document.id == member.level,
-            "the archive entry of Local Level " + member.level + " holds another document.");
-        Require(local.manifest == world.levels[index].manifest, "Local Level " + member.level +
-            "'s manifest differs from the World's level list.");
-        locals.push_back({local.metadata.document, world.levels[index].relativePath, serialize(local.metadata.document)});
-        localMetadata.push_back(std::move(local.metadata));
+        for(std::size_t index = begin; index < end; ++index)
+        {
+            const SceneMembership& member = worldDocument.members[index];
+            const auto id = AssetID::Parse(member.level);
+            const auto* entry = id ? provider.ArchiveEntry(*id) : nullptr;
+            Require(entry && entry->type == EngineAssetPak::Type::Scene && entry->payloadVersion == PayloadVersion,
+                "the World's Local Level " + member.level + " is not a cooked level in the archive.");
+            Payload local = CookedLevel::Decode(provider.ReadEntry(*id, EngineAssetPak::Type::Scene, PayloadVersion, policy.maxBytes), policy);
+            Require(local.metadata.document.kind == SceneKind::Local && local.metadata.document.id == member.level,
+                "the archive entry of Local Level " + member.level + " holds another document.");
+            Require(local.manifest == world.levels[index].manifest, "Local Level " + member.level +
+                "'s manifest differs from the World's level list.");
+            CompositeWorldSource source{local.metadata.document, world.levels[index].relativePath, {}};
+
+            if(worldOnly && (worldHasCamera || source.Summarize().mainCameras.empty()))
+            {
+                source.Release();
+                local.metadata = {};
+            }
+            else
+            {
+                source.bytes = serialize(source.document);
+            }
+
+            locals[index] = std::move(source);
+            localMetadata[index] = std::move(local.metadata);
+        }
+    });
+
+    if(worldOnly)
+    {
+        bool cameraLevel = false;
+
+        for(std::size_t index = 0; index < locals.size(); ++index)
+        {
+            if(!locals[index].released && std::exchange(cameraLevel, true))
+            {
+                locals[index].Release();
+                localMetadata[index] = {};
+            }
+        }
     }
 
     auto composite = std::make_shared<CompositeWorld>();
     std::string error;
-    Require(BuildCompositeWorld(worldSource, locals, *composite, error), "the packaged World does not compose: " + error);
+    Require(BuildCompositeWorld(worldSource, locals, *composite, error, !worldOnly), "the packaged World does not compose: " + error);
 
     // Each composite object's mesh binding: from its level's payload, by its id there.
     const auto bindingsByID = [](const CookedScene::Metadata& metadata)
@@ -964,32 +998,44 @@ ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provid
     std::map<std::string, std::map<std::string, const std::optional<CookedScene::MeshBinding>*>> levels;
     levels.emplace(worldDocument.id, bindingsByID(world.metadata));
 
-    for(const CookedScene::Metadata& metadata : localMetadata)
+    for(std::size_t index = 0; index < locals.size(); ++index)
     {
-        levels.emplace(metadata.document.id, bindingsByID(metadata));
+        if(!locals[index].released)
+        {
+            levels.emplace(localMetadata[index].document.id, bindingsByID(localMetadata[index]));
+        }
     }
 
     ArchiveWorld result;
-    result.metadata.document = composite->document;
+    result.metadata.document = composite->LoadedDocument();
     result.metadata.environment = world.metadata.environment;
     result.metadata.payloadVersion = PayloadVersion;
     Require(composite->entities.size() == composite->document.objects.size(), "the composite's entity table does not match its objects.");
 
     for(const CompositeWorld::Entity& entity : composite->entities)
     {
+        const auto level = levels.find(entity.levelID);
+
+        // A level that is not loaded has no objects in the document, not even its root.
+        if(level == levels.end())
+        {
+            Require(worldOnly, "a composite entity names an unknown level " + entity.levelID + ".");
+            continue;
+        }
+
         if(entity.kind == CompositeWorld::EntityKind::LevelRoot)
         {
             result.metadata.meshes.emplace_back();
             continue;
         }
 
-        const auto level = levels.find(entity.levelID);
-        Require(level != levels.end(), "a composite entity names an unknown level " + entity.levelID + ".");
         const auto binding = level->second.find(entity.originalID);
         Require(binding != level->second.end(), "a composite entity names an unknown object " + entity.originalID + ".");
         result.metadata.meshes.push_back(*binding->second);
     }
 
+    Require(result.metadata.meshes.size() == result.metadata.document.objects.size(),
+        "the loaded document does not match its mesh bindings.");
     result.composite = std::move(composite);
     return result;
 }

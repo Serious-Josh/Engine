@@ -14,6 +14,39 @@
 static_assert(EditorColliderOverlay::MaxColliders == 2 * MaximumResidentEntities,
     "The Editor overlay holds two optional colliders per object at the resident cap");
 
+bool FileSceneRuntime::IsLevelDrawn(Ecs::Entity entity) const
+{
+    const auto* owner = m_ecsShadow->Registry().TryGet<SceneEcs::LevelOwner>(entity);
+    const SceneLevels::LevelRow* row = owner ? m_levelTable.Find(owner->levelIndex) : nullptr;
+    return (!row || row->Drawn()) && !IsObjectRemoved(entity);
+}
+
+std::vector<Ecs::Entity> FileSceneRuntime::CollectRuntimeLights() const
+{
+    std::vector<Ecs::Entity> lights;
+
+    // None was ever spawned.
+    if(m_runtimeLightRevision == 0 || !m_ecsShadow)
+    {
+        return lights;
+    }
+
+    const Ecs::Registry& registry = m_ecsShadow->Registry();
+
+    if(const Ecs::ComponentPoolBase* pool = registry.PoolOf(Ecs::ComponentTypeIdOf<LightComponent>()))
+    {
+        for(const Ecs::Entity entity : pool->Entities())
+        {
+            if(registry.Has<SceneEcs::RuntimeEntity>(entity) && registry.Has<SceneEcs::WorldTransform>(entity))
+            {
+                lights.push_back(entity);
+            }
+        }
+    }
+
+    return lights;
+}
+
 std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLightingShared(std::string& error) const
 {
     error.clear();
@@ -38,7 +71,8 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
     // Lights that the snapshot holds moved, they are updated in place (a patched snapshot) instead of rebuilding every Light.
     const bool sameInputs = m_lightingCache && m_lightingCache->storage == storage && m_lightingCache->editRevision == editRevision &&
         m_lightingCache->hierarchyRevision == hierarchyRevision && m_lightingCache->lightingSettings == lightingSettings &&
-        m_lightingCache->levelRevealRevision == m_levelRevealRevision && m_lightingCache->entryBySlot.size() == objects.Count();
+        m_lightingCache->levelRevealRevision == m_levelRevealRevision && m_lightingCache->runtimeLightRevision == m_runtimeLightRevision &&
+        m_lightingCache->entryBySlot.size() == objects.Count();
 
     if(sameInputs)
     {
@@ -82,7 +116,19 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
             }
         }
 
-        if(moved.empty())
+        std::vector<std::size_t> movedRuntime;
+
+        for(std::size_t index = 0; index < cache.runtimeLights.size(); ++index)
+        {
+            const Matrix4& current = m_ecsShadow->Registry().Get<SceneEcs::WorldTransform>(cache.runtimeLights[index].entity).current;
+
+            if(std::memcmp(&current, &cache.runtimeLights[index].world, sizeof(Matrix4)) != 0)
+            {
+                movedRuntime.push_back(index);
+            }
+        }
+
+        if(moved.empty() && movedRuntime.empty())
         {
             return cache.snapshot;
         }
@@ -119,8 +165,41 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
             placed.emplace_back(static_cast<std::uint32_t>(index), std::move(light));
         }
 
+        for(const std::size_t entry : movedRuntime)
+        {
+            const LightingCache::RuntimeLight& source = cache.runtimeLights[entry];
+
+            if(source.snapshotIndex == LightingCache::Disabled)
+            {
+                continue;
+            }
+
+            ResolvedSceneLight light;
+
+            if(source.snapshotIndex >= 0)
+            {
+                light = cache.snapshot->additionalLights[static_cast<std::size_t>(source.snapshotIndex)];
+            }
+
+            if(source.snapshotIndex < 0 || source.type == LightType::Directional ||
+                !ResolveLightWorldPlacement(m_ecsShadow->Registry().Get<SceneEcs::WorldTransform>(source.entity).current, light.type,
+                    light.position, light.direction))
+            {
+                patchable = false;
+                break;
+            }
+
+            placed.emplace_back(static_cast<std::uint32_t>(source.snapshotIndex), std::move(light));
+        }
+
         if(patchable && LightExtractionEnabled())
         {
+            for(const std::size_t entry : movedRuntime)
+            {
+                cache.runtimeLights[entry].world =
+                    m_ecsShadow->Registry().Get<SceneEcs::WorldTransform>(cache.runtimeLights[entry].entity).current;
+            }
+
             for(const std::size_t entry : moved)
             {
                 cache.lightWorlds[entry].second = objects.GetPresentationModel(cache.lightWorlds[entry].first);
@@ -192,6 +271,7 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
     cache.editRevision = editRevision;
     cache.hierarchyRevision = hierarchyRevision;
     cache.levelRevealRevision = m_levelRevealRevision;
+    cache.runtimeLightRevision = m_runtimeLightRevision;
     cache.lightingSettings = lightingSettings;
     cache.snapshot = snapshot;
     cache.entryBySlot.assign(objects.Count(), -1);
@@ -210,7 +290,7 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
         // A hidden level's Light is not in the snapshot; moving it changes nothing (revealing the level rebuilds).
         std::int32_t index = LightingCache::Disabled;
 
-        if(light.enabled && IsLightLevelDrawn(objectID))
+        if(light.enabled && IsLevelDrawn(objectID))
         {
             const auto held = indexByID.find(objectID);
             index = held != indexByID.end() ? held->second :
@@ -232,6 +312,17 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
         cache.lightWorlds.emplace_back(found->second, objects.GetPresentationModel(found->second));
         return true;
     });
+
+    for(const Ecs::Entity entity : CollectRuntimeLights())
+    {
+        const Ecs::Registry& registry = m_ecsShadow->Registry();
+        const LightComponent& light = registry.Get<LightComponent>(entity);
+        const std::string id = m_ecsShadow->EntityRuntimeID(entity);
+        const auto held = indexByID.find(id);
+        cache.runtimeLights.push_back({entity, registry.Get<SceneEcs::WorldTransform>(entity).current,
+            !light.enabled || !IsLevelDrawn(entity) ? LightingCache::Disabled : held != indexByID.end() ? held->second :
+            LightingCache::Rejected, light.type});
+    }
 
     m_lightingCache = std::move(cache);
     return snapshot;
@@ -258,7 +349,9 @@ bool FileSceneRuntime::CaptureSceneLighting(SceneLightingSnapshot& snapshot, std
 
         if(found == mapping.end() || found->second >= objects.Count())
         {
-            return std::nullopt;
+            const Ecs::Entity entity = m_ecsShadow ? m_ecsShadow->FindEntityOrSpawned(id) : Ecs::NullEntity;
+            const auto* world = entity != Ecs::NullEntity ? m_ecsShadow->Registry().TryGet<SceneEcs::WorldTransform>(entity) : nullptr;
+            return world ? std::optional<Matrix4>(world->current) : std::nullopt;
         }
 
         return objects.GetPresentationTransform(found->second).currentModel;
@@ -270,7 +363,7 @@ bool FileSceneRuntime::CaptureSceneLighting(SceneLightingSnapshot& snapshot, std
     ForEachAuthored(&SceneObjectDocument::light, "lighting snapshot", [&](const std::string& id, const LightComponent& light)
         {
             // ECS phase 9 (9b-1): a level that is not drawn (hidden, or out of the eye's view) leaves its Lights out of the extract.
-            if(!IsLightLevelDrawn(id))
+            if(!IsLevelDrawn(id))
             {
                 return true;
             }
@@ -279,6 +372,16 @@ bool FileSceneRuntime::CaptureSceneLighting(SceneLightingSnapshot& snapshot, std
             values.push_back(&light);
             return true;
         });
+
+    for(const Ecs::Entity entity : CollectRuntimeLights())
+    {
+        if(IsLevelDrawn(entity))
+        {
+            ids.push_back(m_ecsShadow->EntityRuntimeID(entity));
+            values.push_back(&m_ecsShadow->Registry().Get<LightComponent>(entity));
+        }
+    }
+
     std::vector<SceneLightSource> lights(ids.size());
 
     for(std::size_t index = 0; index < ids.size(); ++index)
@@ -574,7 +677,7 @@ bool FileSceneRuntime::CaptureEditorLightWireframes(const Renderer& renderer, Ed
             {
                 const LightWireframeCache::Entry& value = cache.entries[entry];
 
-                if(!value.mapped || isSelected(value.slot))
+                if(!value.mapped || isSelected(value.slot) || !IsLevelDrawn(value.id))
                 {
                     continue;
                 }
@@ -601,7 +704,7 @@ bool FileSceneRuntime::CaptureEditorLightWireframes(const Renderer& renderer, Ed
             const LightWireframeCache::Entry& value = cache.entries[entry];
             const bool selected = value.mapped && isSelected(value.slot);
 
-            if(!chosen.empty() && !chosen[entry] && !selected)
+            if((!chosen.empty() && !chosen[entry] && !selected) || !IsLevelDrawn(value.id))
             {
                 continue;
             }
@@ -749,7 +852,8 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
         {
             const auto found = mapping.find(lights[index].id);
 
-            if(found == mapping.end() || found->second >= objects.Count() || isSelected(found->second))
+            if(found == mapping.end() || found->second >= objects.Count() || isSelected(found->second) ||
+                !IsLevelDrawn(lights[index].id))
             {
                 continue;
             }
@@ -775,8 +879,8 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
         const auto found = mapping.find(lights[index].id);
         const bool selected = found != mapping.end() && isSelected(found->second);
 
-        // Not drawn (beyond the budget and not selected): not checked either.
-        if(!chosen.empty() && !chosen[index] && !selected)
+        // Not drawn (beyond the budget and not selected, or in a hidden level): not checked either.
+        if((!chosen.empty() && !chosen[index] && !selected) || !IsLevelDrawn(lights[index].id))
         {
             continue;
         }

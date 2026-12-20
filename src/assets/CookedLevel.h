@@ -74,6 +74,7 @@ namespace CookedLevel
     // files (BuildCompositeWorld; source bytes are the documents' canonical serialization, since a packaged game never saves).
     // `metadata` describes the composite document: every object's mesh binding comes from its level's payload (level roots have
     // none), the environment binding is the World's (A1). Throws std::runtime_error.
+    // WorldOnly: every level is still read and checked, but only its summary is kept, and `metadata` describes what is loaded.
     struct ArchiveWorld
     {
         CookedScene::Metadata metadata;
@@ -81,5 +82,5 @@ namespace CookedLevel
     };
 
     ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provider, Payload world,
-        const CookedScene::Policy& policy = {});
+        const CookedScene::Policy& policy = {}, CookedScene::WorldContent content = CookedScene::WorldContent::AllLevels);
 }

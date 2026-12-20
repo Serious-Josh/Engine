@@ -1,5 +1,6 @@
 #include "Renderer/Passes/ForwardTransparencyPass.h"
 
+#include "../SceneDepth.h"
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
 #include "Renderer/DepthBuffer.h"
@@ -107,7 +108,7 @@ bool ForwardTransparencyPass::Initialize(ID3D12Device* device, ShaderLibrary& sh
             description.rootParameters.push_back({RootParameterType::Constants, 5, 2, D3D12_SHADER_VISIBILITY_PIXEL});
             description.depthEnabled = true;
             description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-            description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+            description.depthComparison = SceneDepth::NearerOrEqual;
             description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
             description.dualSourceBlend = drawKind == ForwardDrawKind::Shade;
             description.opacityBlend = drawKind == ForwardDrawKind::LayerOpacity;

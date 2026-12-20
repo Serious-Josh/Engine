@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <memory>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -166,10 +168,19 @@ namespace
         return fs::exists(status);
     }
 
+    // The lock file refuses every second session; inside this process a second one waits for the first instead.
+    std::mutex& SessionMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
     struct Session
     {
+        std::unique_lock<std::mutex> processLock{SessionMutex()};
         fs::path root;
         fs::path directory;
+        std::set<fs::path> pinned;
         std::vector<std::unique_ptr<Handle>> pins;
         std::unique_ptr<Handle> lock;
 
@@ -182,7 +193,7 @@ namespace
             {
                 prefix /= part;
 
-                if(!prefix.has_root_directory())
+                if(!prefix.has_root_directory() || pinned.contains(prefix))
                 {
                     continue;
                 }
@@ -195,6 +206,7 @@ namespace
                 Require(GetFileInformationByHandle(handle->value, &info) != FALSE &&
                     !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "Unsafe directory " + prefix.string());
                 pins.push_back(std::move(handle));
+                pinned.insert(prefix);
             }
         }
 
@@ -613,6 +625,41 @@ void AssetReconciliationTransaction::InjectFaultForTesting(FaultStage stage, std
     g_faultIndex = index;
 }
 #endif
+
+struct AssetReconciliationTransaction::Reader::State
+{
+    Session session;
+    // Guards the session's pins.
+    std::mutex mutex;
+};
+
+AssetReconciliationTransaction::Reader::Reader(const ProjectPaths& paths) : m_state(new State{Session(paths), {}})
+{
+    Require(!Exists(m_state->session.directory), "Transaction recovery required before reading project documents");
+}
+
+AssetReconciliationTransaction::Reader::~Reader() = default;
+
+bool AssetReconciliationTransaction::Reader::Read(const std::filesystem::path& relativePath, std::string& bytes, std::string& error)
+{
+    error.clear();
+
+    try
+    {
+        fs::path target;
+        {
+            const std::lock_guard lock(m_state->mutex);
+            target = m_state->session.Target(relativePath);
+        }
+        bytes = ::Read(target);
+        return true;
+    }
+    catch(const std::exception& exception)
+    {
+        error = exception.what();
+        return false;
+    }
+}
 
 bool AssetReconciliationTransaction::ReadExisting(
     const ProjectPaths& paths,

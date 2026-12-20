@@ -142,6 +142,15 @@ namespace Weather
         // The Editor's sounding view: simulated states carry the column at world (x, z) km from now on (nullopt: none).
         void RequestProfile(std::optional<std::array<double, 2>> placeKm);
 
+        // Draws these cloud layers instead of the scene's weather (a Local Level with its own sky), or nullopt: the scene's weather again.
+        // Crossfades over `seconds` of game time. The scene's weather runs on unseen, so it returns as it has become.
+        void SetOwnSky(std::optional<std::vector<CloudLayerSettings>> layers, double seconds);
+        // True while the scene's own simulation runs unseen: what it last said about the ground still holds.
+        bool SimulatedOutOfSight() const
+        {
+            return m_hiddenSimulation != nullptr || (m_frame && m_settings && m_settings->mode == WeatherMode::Simulated && !m_newer);
+        }
+
         // Weather time (seconds since the weather started) and the time scale in use (the block's, or a script's).
         double TimeSeconds() const
         {
@@ -177,6 +186,25 @@ namespace Weather
         // A5 saves: the weather clock, the script controls and (simulated) every tier's full state; Load needs the same scene block.
         // Blocks until the worker is idle. False (and `error`) when there is no weather or the bytes do not fit.
         bool SaveState(std::vector<std::byte>& bytes, std::string* error = nullptr);
+        // The same on a worker, as the weather is now; it runs on meanwhile and its next state waits for the save. Null when there is
+        // none to save or the worker is busy (CanSaveState): ask again next frame.
+        struct Save;
+        std::shared_ptr<const Save> BeginSaveState();
+        bool CanSaveState() const;
+        static bool IsSaveFinished(const Save& save);
+        static void WaitForSave(const Save& save);
+        // Once finished: the bytes, or what went wrong.
+        static bool TakeSave(const Save& save, std::vector<std::byte>& bytes, std::string& error);
+        // There is weather to save.
+        bool IsRunning() const
+        {
+            return m_settings.has_value();
+        }
+        // Loaded or just begun, and not drawn yet.
+        bool IsWaitingForFirstState() const
+        {
+            return m_settings && !m_newer && m_problem.empty();
+        }
         bool LoadState(const std::vector<std::byte>& bytes, std::string* error = nullptr);
 
         // Pinned weather: moves to a profile's layer stack over `seconds` of weather time (0: at once). Slots both stacks fill keep
@@ -256,6 +284,14 @@ namespace Weather
         std::optional<WeatherSettings> m_sceneSettings;
         ScriptControls m_controls;
         double m_modeTransitionSeconds = 0.0;
+        // The own sky asked for and the one drawn: it changes between worker jobs, which may be running the simulation.
+        std::optional<std::vector<CloudLayerSettings>> m_wantedOwnSky;
+        std::optional<std::vector<CloudLayerSettings>> m_ownSky;
+        double m_ownSkySeconds = 0.0;
+        bool m_ownSkyChanged = false;
+        // The scene's simulation and its block while an own sky is drawn.
+        std::shared_ptr<SimulatedSource> m_hiddenSimulation;
+        std::optional<WeatherSettings> m_hiddenSettings;
         std::vector<CloudLayerSettings> m_skyLayers;
         std::shared_ptr<StateSource> m_source;
         std::shared_ptr<SimulatedSource> m_simulated;
@@ -268,6 +304,8 @@ namespace Weather
         FileReader m_files;
         std::shared_ptr<Planner> m_planner;
         std::unique_ptr<Job> m_job;
+        std::shared_ptr<Save> m_save;
+        bool Saving() const;
         std::shared_ptr<Keyframe> m_older;
         std::shared_ptr<Keyframe> m_newer;
         // The weather times the drawn blend of the pair runs between: the older state's time (or the newer one's arrival if later)

@@ -131,7 +131,7 @@ public:
     static constexpr unsigned int TransmittanceHeight = 64;
     static constexpr unsigned int MultipleScatteringSize = 32;
     // S3 (§4.7): the sky-view map per set (the background for camera rays), and the aerial-perspective volume: Tiles x Tiles screen
-    // tiles by Slices depth slices up to AerialMaxDistanceKm, as a 2D atlas.
+    // tiles by Slices depth slices up to AerialMaxDistanceKm, as a 2D atlas (its lower half the sky's part of the light).
     static constexpr unsigned int SkyViewWidth = 384;
     static constexpr unsigned int SkyViewHeight = 192;
     static constexpr unsigned int AerialTiles = 32;
@@ -261,6 +261,7 @@ public:
     // geometry pixels, before haze and mist. Builds the frame's volume for the camera, then draws a full-screen blend. The command
     // list's descriptor heaps, pipelines, viewports and render targets are changed; the depth's state is restored.
     // betweenParts, when given, is called after the volume (true) and after the composite (false), for timing.
+    // hazeVisibilityIndex: HazeVisibilityPass's volume, so that rooms block the haze (UINT32_MAX: open air).
     // compositeViewProjection (S-17 fog before upscaling): the camera the depth was rasterized with (jittered, render extent),
     // for the composite's pixel-to-world mapping; the volume keeps the unjittered viewProjection. Null: viewProjection.
     // Forward transparency F1: the aerial-perspective volume's SRV (valid for the frame after RecordAerialPerspective built it).
@@ -271,7 +272,11 @@ public:
     bool RecordAerialPerspective(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         RenderTarget& sceneColor, DepthBuffer& depth, const Matrix4& viewProjection, const Vector3& cameraPosition,
         double cameraAltitudeMeters, const std::function<void(bool)>& betweenParts = {},
-        const Matrix4* compositeViewProjection = nullptr);
+        const Matrix4* compositeViewProjection = nullptr, std::uint32_t hazeVisibilityIndex = UINT32_MAX);
+
+    // What HazeVisibilityPass needs of the published sky: the direction toward the light its air scatters (the sun, or the moon while the
+    // sun is down), and the air's extinction per metre at an altitude. False without a published physical sky.
+    bool GetAirLight(double cameraAltitudeMeters, Vector3& directionToLight, float& extinction) const;
 
     // S5 (§14.3): the clouds. The camera-cloud targets follow the output size (quarter resolution); they are created and
     // released with the renderer's other screen targets, after its GPU drain (0 releases them).

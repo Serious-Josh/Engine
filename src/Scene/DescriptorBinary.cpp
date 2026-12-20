@@ -54,6 +54,7 @@ namespace DescriptorBinary
                 case FieldType::Bool:
                     return 1;
                 case FieldType::UInt32:
+                case FieldType::Int32:
                 case FieldType::Enum:
                 case FieldType::Float:
                 case FieldType::String:
@@ -156,6 +157,9 @@ namespace DescriptorBinary
                     return;
                 case FieldType::UInt32:
                     records.U32(As<std::uint32_t>(field, owner));
+                    return;
+                case FieldType::Int32:
+                    records.U32(static_cast<std::uint32_t>(As<std::int32_t>(field, owner)));
                     return;
                 case FieldType::Enum:
                     records.U32(badEnum ? 0xFFFFFFFFu : DescriptorComponentOps::ReadEnum(field, owner));
@@ -425,6 +429,9 @@ namespace DescriptorBinary
                 }
                 case FieldType::UInt32:
                     As<std::uint32_t>(field, owner) = record.U32();
+                    return;
+                case FieldType::Int32:
+                    As<std::int32_t>(field, owner) = static_cast<std::int32_t>(record.U32());
                     return;
                 case FieldType::Enum:
                 {

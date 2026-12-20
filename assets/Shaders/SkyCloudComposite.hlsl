@@ -7,6 +7,7 @@
 // 1 - (1 - T), so a small T (a disk behind a thick cloud: 60,000 x T against a cloud near 1) keeps its value instead of rounding
 // to 1 - alpha in the blender, and thin clouds need no light / (1 - T) division.
 
+#include "SceneDepth.hlsli"
 #include "Common.hlsli"
 
 cbuffer CloudCompositeConstants : register(b0)
@@ -53,7 +54,7 @@ float4 PSComposite(CompositeVertex input) : SV_Target0
     // (Josh 15:00Z: the offset is 0 by default now, SkyAtmosphere.cpp: applied, RR bounced a whole-screen deck after camera moves.)
     const float2 cloudUv = input.uv + cloudUvOffset;
 
-    if(depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         // Clouds pass 2: Catmull-Rom (five bilinear taps) instead of bilinear: the cloud image is coarser than the render
         // resolution, and bilinear's blur stacked on the reconstruction's left every deck soft. Clamped to the four nearest texels'

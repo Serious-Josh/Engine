@@ -35,6 +35,10 @@ class CommandContext
 {
     public:
     static constexpr unsigned int FrameCount = 2;
+    // A slot of its own for a submission made between frames (a mesh residency candidate). On a frame's slot, that frame's Begin would
+    // then wait for it, and with it for all earlier frames: the GPU ran dry once per published batch.
+    static constexpr unsigned int CandidateSlot = FrameCount;
+    static constexpr unsigned int SlotCount = FrameCount + 1;
 
     CommandContext() = default;
 
@@ -267,7 +271,7 @@ class CommandContext
     double m_beginResetMilliseconds = 0.0;
 
     ID3D12CommandQueue* m_commandQueue = nullptr;
-    ID3D12CommandAllocator* m_commandAllocators[FrameCount]{};
+    ID3D12CommandAllocator* m_commandAllocators[SlotCount]{};
     ID3D12GraphicsCommandList* m_commandList = nullptr;
 
     ID3D12GraphicsCommandList4* m_rayTracingCommandList = nullptr;
@@ -283,7 +287,7 @@ class CommandContext
 
     ID3D12Fence* m_fence = nullptr;
     unsigned long long m_fenceValue = 0;
-    unsigned long long m_frameFenceValues[FrameCount]{};
+    unsigned long long m_frameFenceValues[SlotCount]{};
     uint64_t m_submissionLifetime = 0;
     uint64_t m_lastSubmissionFence = 0;
     uint64_t m_nextRetentionID = 1;

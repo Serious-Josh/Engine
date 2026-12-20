@@ -92,6 +92,7 @@ void Engine::ProcessEditorPhysicsSimulation(FileSceneRuntime* runtime, double el
         }
         else
         {
+            ConnectCollisionMeshes(*runtime);
             const auto result = m_physicsSimulation.Start(*runtime, m_renderer);
             if (result.status != Status::Started)
             {
@@ -126,7 +127,7 @@ void Engine::ProcessEditorPhysicsSimulation(FileSceneRuntime* runtime, double el
         }
         // This seam is called once per editor frame, outside all command recording.
         // A publication retry never reuses this frame's elapsed time.
-        const auto update = m_physicsSimulation.Update(*runtime, m_renderer, elapsedSeconds);
+        const auto update = m_physicsSimulation.Update(*runtime, m_renderer, PrepareCollisions(*runtime) ? 0.0 : elapsedSeconds);
         if (update.status != Status::Updated)
         {
             m_physicsMessage = "Physics stopped: " + update.message;

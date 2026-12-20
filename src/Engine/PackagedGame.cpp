@@ -3,9 +3,13 @@
 #include "assets/ArchiveCookedMeshProvider.h"
 #include "assets/BakedPathingAsset.h"
 #include "assets/CookedMesh.h"
+#include "Core/Log.h"
+#include "DemoContent/FileBackedDemoScene.h"
 
+#include <chrono>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 
 bool Engine::StartPackagedGame(FileSceneRuntime& runtime, std::string& error)
@@ -193,9 +197,60 @@ bool Engine::StartPackagedGame(FileSceneRuntime& runtime, std::string& error)
         return resolution;
     };
     m_gameRuntime.SetAcousticAssets(std::move(acousticAssets));
+    ConnectCollisionMeshes(runtime);
 
+    BeginGameSession(runtime);
     return m_gameRuntime.Start(runtime, m_renderer, m_packagedMainCamera, m_window.GetWidth(), m_window.GetHeight(),
         error, scripts);
+}
+
+void Engine::PreparePackagedStreaming(FileBackedDemoScene& scene)
+{
+    FileSceneRuntime& runtime = *scene.m_runtime;
+    scene.m_assets.BeginArchiveStreaming();
+    const std::uint64_t structureBefore = runtime.GetScene().GetStructureRevision();
+    std::string error;
+
+    if(!runtime.ReserveRuntimeSlots(m_renderer, PlaySlotReserve(runtime), error))
+    {
+        Log::Warning("The game starts without free render slots for spawned entities: " + error);
+    }
+
+    AdoptSlotGrowth(runtime.GetScene(), structureBefore);
+
+    if(!scene.GetCompositeWorld())
+    {
+        return;
+    }
+
+    std::set<std::uint32_t> levels;
+
+    for(std::uint32_t row = 1; row <= scene.GetCompositeWorld()->levels.size(); ++row)
+    {
+        levels.insert(row);
+    }
+
+    m_gameRuntime.SetInitiallyDisabledLevels(std::move(levels));
+    // Takes the World over; BeginWorldPlay then follows the game's sources.
+    AdvanceLevelStreaming(0.0f);
+}
+
+void Engine::StreamPackagedScene(FileBackedDemoScene& scene)
+{
+    // The Editor frame's order: arrivals, textures, then what is ready joins the scene before anything simulates or draws.
+    using Clock = std::chrono::steady_clock;
+    const auto milliseconds = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
+    ProcessSceneTextureStreaming(false);
+    const auto residency = Clock::now();
+    ProcessMeshResidencyDiagnostics();
+    m_frameCpuTimings.residency = milliseconds(residency);
+    const auto textures = Clock::now();
+    ProcessSceneTextureStreaming(true);
+    m_frameCpuTimings.textureStreaming = milliseconds(textures);
+    const auto accept = Clock::now();
+    AcceptPreparedMeshResidencyForFrame(scene);
+    m_frameCpuTimings.acceptResidency = milliseconds(accept);
+    ObserveAutomaticResidencyFrame();
 }
 
 bool Engine::AdvancePackagedGame(FileSceneRuntime& runtime, double elapsedSeconds, std::string& error)
@@ -206,6 +261,42 @@ bool Engine::AdvancePackagedGame(FileSceneRuntime& runtime, double elapsedSecond
         return false;
     }
 
+    auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    FileBackedDemoScene* const world = scene && scene->GetCompositeWorld() ? scene : nullptr;
+    const auto restart = [&](std::string& startError)
+    {
+        if(world)
+        {
+            std::set<std::uint32_t> levels;
+
+            for(std::uint32_t row = 1; row <= world->GetCompositeWorld()->levels.size(); ++row)
+            {
+                levels.insert(row);
+            }
+
+            m_gameRuntime.SetInitiallyDisabledLevels(std::move(levels));
+        }
+
+        if(!StartPackagedGame(runtime, startError))
+        {
+            return false;
+        }
+
+        FinishGameStart(runtime, world);
+        return true;
+    };
+
+    if(!AdvanceGameSaves(runtime, restart, error))
+    {
+        return false;
+    }
+
+    if(m_gameSaves.IsRestarting())
+    {
+        UpdateGameCursor(std::nullopt, false);
+        return true;
+    }
+
     // The packaged window always owns gameplay input, except while a released cursor lock waits
     // for the click that recaptures it.
     const WindowsWindow::CursorRectangle client{0, 0, static_cast<int>(m_window.GetWidth()),
@@ -213,7 +304,14 @@ bool Engine::AdvancePackagedGame(FileSceneRuntime& runtime, double elapsedSecond
     const bool captured = UpdateGameCursor(client, m_input.WasMouseButtonPressed(MouseButton::Left));
     const bool suppressed = m_gameRuntime.WantsCursorLock() && !captured;
 
-    if(!m_gameRuntime.Update(runtime, m_renderer, {elapsedSeconds, suppressed ? nullptr : &m_input, captured}, error))
+    // As in Editor Play: no step before what it can touch has its collision, nor before the levels around the start are there.
+    if(PrepareCollisions(runtime) || m_levelScripts.IsHoldingStart() || IsLoadedWeatherPending())
+    {
+        return true;
+    }
+
+    if(!m_gameRuntime.Update(runtime, m_renderer, {elapsedSeconds, suppressed ? nullptr : &m_input, captured,
+        scene ? &scene->m_assets : nullptr}, error))
     {
         UpdateGameCursor(std::nullopt, false);
         return false;

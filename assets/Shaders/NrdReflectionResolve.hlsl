@@ -1,4 +1,6 @@
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
+#include "MaterialRowChannel.hlsli"
 #include "NRD/NRD.hlsli"
 
 // Matches the 176-byte Engine contract: matrices at 0/64, descriptor at 160.
@@ -38,7 +40,7 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     Texture2D<float> depthTexture = ResourceDescriptorHeap[constants.depthIndex];
     float depth = depthTexture.Load(int3(pixel, 0));
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return;
     }
@@ -73,14 +75,14 @@ void CSMain(uint3 dispatchThreadID : SV_DispatchThreadID)
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[constants.materialBufferIndex];
     uint materialCount, materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    float materialID = round(surface.w);
+    const uint materialID = MaterialRowDecode(surface.w);
 
-    if(materialID < 0.0f || materialID >= materialCount)
+    if(materialID >= materialCount)
     {
         return;
     }
 
-    GPUMaterial material = materials[(uint)materialID];
+    GPUMaterial material = materials[materialID];
     float3 normal = normalize(surface.xyz);
     // Preserve the tracer's true mirror branch (RayTracedReflection.hlsl: effective G-buffer roughness <= 0.001); do not
     // square perceptual roughness. Must match NrdReflectionPrepare.hlsl: NRD remodulates with the demodulation roughness.

@@ -3,12 +3,15 @@
 #include "assets/BakedReflectionsAsset.h"
 #include "assets/BakedPathingAsset.h"
 #include "Engine/BuildGame.h"
+#include "Engine/LevelProxyBake.h"
+#include "Engine/WorldVoxelBake.h"
 #include "Engine/PackagedAudioBanks.h"
 #include "Engine/PackagedBootstrap.h"
 #include "Engine/PackagedOpacityMicromaps.h"
 #include "Engine/PackagedRenderingSettings.h"
 #include "Engine/PackagedWeather.h"
 #include "Weather/WeatherProfiles.h"
+#include "Weather/WeatherSimulated.h"
 #include "Engine/VoxelArchiveStore.h"
 #include "Engine/VoxelProjectStore.h"
 #include "Engine/VoxelScene.h"
@@ -49,6 +52,7 @@
 #include <map>
 #include <cctype>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -239,6 +243,27 @@ std::vector<const SceneDocument*> LevelDocuments(const Request& request)
     return documents;
 }
 
+// The distant stand-ins of a World's levels that have one.
+std::vector<LevelProxyAsset> LevelStandIns(const Request& request)
+{
+    std::vector<LevelProxyAsset> standIns;
+
+    for(const SceneMembership& member : request.document.members)
+    {
+        if(member.streaming.proxy)
+        {
+            standIns.push_back(member.streaming.proxy);
+        }
+    }
+
+    return standIns;
+}
+
+LevelFiles::Project ProjectFiles(const Request& request)
+{
+    return {ProjectPaths(request.project).GetRoot(), std::make_shared<const ProjectAssetRegistry>(request.registry)};
+}
+
 // References point only into the shared Service state retained by the worker capture.
 // A concrete reporter avoids allocating a type-erased callback at each stage boundary.
 struct BuildProgress
@@ -347,7 +372,16 @@ struct BuildAssets
     {
         writeOptions.compress = true;
         writeOptions.level = 3;
-        writer = EngineAssetPak::Writer::Begin(staging / "Game.toc", staging / "Game.eap", {}, writeOptions);
+        writeOptions.parts = true;
+        EngineAssetPak::Limits limits;
+
+        // For tests of games in several archives: fewer entries in each.
+        if(const char* entries = std::getenv("ENGINE_BUILD_GAME_ARCHIVE_ENTRIES"); entries && std::atoi(entries) > 1)
+        {
+            limits.entries = static_cast<std::uint64_t>(std::atoi(entries));
+        }
+
+        writer = EngineAssetPak::Writer::Begin(staging / "Game.toc", staging / "Game.eap", limits, writeOptions);
         privateBytesPeak = privateBytesAtStart;
     }
 
@@ -386,9 +420,12 @@ struct BuildAssets
     // R1.4a: the decoded geometry of every mesh a voxel participant uses, kept from mesh cooking (only for a scene with a bake) so
     // the bake check captures exactly what was cooked. Keyed by mesh asset ID.
     std::map<std::string, std::shared_ptr<const ImportedMesh>> voxelMeshes;
-    // The scene's validated voxel bake, once cooked: what the written archive must read back as.
-    std::optional<VoxelScene::CapturedScene> voxelScene;
+    // The checked voxel bake, once cooked: what the written archive must read back as.
+    std::string voxelManifest;
+    std::function<VoxelScene::BakeStatus(const Voxel::AssetStore&)> voxelStatus;
     std::uint64_t voxelContentHash = 0;
+    // A World as it was saved, before its threads became meshes: what its voxels were baked from.
+    std::shared_ptr<const SceneDocument> savedWorld;
     std::size_t voxelEntries = 0;
 
     // Threads (T5): the cooked meshes BakeThreadSets made from Thread Set cells, by asset ID (not registered assets).
@@ -444,10 +481,6 @@ struct BuildAssets
     void Append(CookedSurface::Asset asset, const std::string& name = {})
     {
         const std::string label = std::string(TypeName(asset.type)) + " " + (name.empty() ? asset.id.ToString() : name);
-        const std::uint64_t entryLimit = EngineAssetPak::Limits{}.entries;
-        Require(identities.size() < entryLimit, "The game needs more than " + std::to_string(entryLimit) + " archive entries (at " + label +
-            ", " + std::to_string(voxelEntries) + " of them voxel assets so far), and a game archive holds at most " +
-            std::to_string(entryLimit) + ". Use larger voxels or bricks per region, bake fewer objects, or split the game, then build again.");
         Require(!identities.contains(asset.id.ToString()), "The " + label + " is packaged twice under the same asset identity.");
 
         // The output drive keeps outputDriveReserveBytes free while the archive grows (checked every 64 MiB written).
@@ -502,8 +535,8 @@ struct BuildAssets
 
         char summary[256];
         std::snprintf(summary, sizeof(summary), "Build Game archive: %zu entries, %.1f MiB decoded, %.1f MiB stored (%.1f%%), "
-            "Game.eap %.1f MiB. Editor private memory %.0f MiB at the start, peak %.0f MiB.", EntryCount(), decoded / 1048576.0,
-            stored / 1048576.0, decoded ? 100.0 * stored / decoded : 100.0, writer.PayloadBytes() / 1048576.0,
+            "Game.eap %.1f MiB in %u part(s). Editor private memory %.0f MiB at the start, peak %.0f MiB.", EntryCount(), decoded / 1048576.0,
+            stored / 1048576.0, decoded ? 100.0 * stored / decoded : 100.0, writer.PayloadBytes() / 1048576.0, writer.PartCount(),
             privateBytesAtStart / 1048576.0, privateBytesPeak / 1048576.0);
         Log::Info(summary + lines);
     }
@@ -578,6 +611,12 @@ std::uint64_t EstimateOutputBytes(const Request& request)
                 add(reference, 1);
             }
         }
+    }
+
+    for(const LevelProxyAsset& standIn : LevelStandIns(request))
+    {
+        add(standIn.mesh, 2);
+        add(standIn.material, 1);
     }
 
     return total;
@@ -861,29 +900,7 @@ std::string VoxelRebakeAdvice(const SceneDocument& document)
 // After the scene: scene cooking treats every earlier asset as a mesh input.
 void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
-    // ECS phase 9 (9g-4, G3): a World build packages no voxel bake. The Editor cannot bake a World (W9: one bake per Local Level),
-    // and its World preview uses none, so a level's own bake is named here and left out; its settings stay in its payload.
-    if(request.composite)
-    {
-        std::string baked;
-
-        for(const SceneDocument* level : LevelDocuments(request))
-        {
-            if(RequiresVoxelBake(*level))
-            {
-                baked += (baked.empty() ? "" : ", ") + ("'" + level->name + "'");
-            }
-        }
-
-        if(!baked.empty())
-        {
-            Log::Info("Build Game: the voxel bake of " + baked + " is not packaged; a World uses no voxel bake until per-level "
-                "bakes exist (W9), as the Editor's World preview.");
-        }
-
-        return;
-    }
-
+    // A World has one bake over all its levels; what a level baked for itself is only used when it is a game of its own.
     if(!RequiresVoxelBake(request.document))
     {
         return;
@@ -895,44 +912,42 @@ void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgre
     const ProjectPaths paths(request.project);
     const VoxelScene::ProjectAssetStore projectStore(paths, request.registry, manifestReference);
 
-    // Capacity first, from the manifest alone, so an archive that cannot hold the bake is refused before every region is read. A
-    // manifest that does not read or decode is left to the bake check, which names the problem.
-    if(const auto manifestBytes = projectStore.Read(manifestReference))
+    std::function<VoxelScene::BakeStatus(const Voxel::AssetStore&)> check;
+
+    if(request.composite)
     {
-        Voxel::ManifestData manifest;
+        WorldVoxelBake::World world;
+        world.project = ProjectFiles(request);
+        world.document = build.savedWorld;
 
-        if(Voxel::DecodeManifest(*manifestBytes, manifest))
+        for(std::size_t index = 0; index < request.locals.size(); ++index)
         {
-            std::size_t populated = 0;
-            std::uint64_t populatedBytes = 0;
-
-            for(const Voxel::ManifestEntry& entry : manifest.entries)
-            {
-                if(entry.kind == Voxel::RegionKind::Populated)
-                {
-                    ++populated;
-                    populatedBytes += entry.byteSize;
-                }
-            }
-
-            const std::uint64_t entryLimit = EngineAssetPak::Limits{}.entries;
-            const std::uint64_t voxelEntries = populated + 1;
-            Require(build.EntryCount() + voxelEntries <= entryLimit, "The scene's voxel bake cannot be packaged: it needs " +
-                std::to_string(voxelEntries) + " archive entries (its manifest and " + std::to_string(populated) +
-                " populated regions), the game's other assets need " + std::to_string(build.EntryCount()) +
-                ", and a game archive holds at most " + std::to_string(entryLimit) +
-                ". Use larger voxels or bricks per region (fewer, larger regions), or bake fewer objects, then bake again.");
-            // M-14: no byte limit here any more; regions stream into the archive one at a time (populatedBytes is only logged).
-            Log::Info("Build Game voxel bake: " + std::to_string(populated) + " populated regions, " + Mebibytes(populatedBytes) + ".");
+            const LevelSource& local = request.locals[index];
+            world.levels.push_back({local.document.name, local.relativePath, world.document->members[index].placement});
         }
+
+        const Voxel::BakeSettings settings = VoxelScene::BakeSettingsFor(*world.document);
+        auto plan = WorldVoxelBake::Plan(world, settings, std::size_t{1} << 20, nullptr);
+        Require(plan.has_value(), "The World's voxel bake cannot be checked: " + (plan ? std::string{} : plan.error()) + advice);
+        check = [settings, manifestReference, plan = std::move(*plan)](const Voxel::AssetStore& assets)
+        {
+            return VoxelScene::EvaluateBakeStatus(settings, manifestReference,
+                [&plan](const std::atomic<bool>*) -> std::expected<Voxel::WorldPlan, std::string> { return plan; }, assets, nullptr);
+        };
+    }
+    else
+    {
+        // The Editor's bake check, on the saved scene's capture.
+        auto captured = VoxelScene::Capture(request.document, MakeDocumentVoxelAccess(request.document, build));
+        Require(captured.has_value(), "The scene's voxel bake cannot be checked: " + (captured ? std::string{} : captured.error()) + advice);
+        check = [scene = std::make_shared<const VoxelScene::CapturedScene>(std::move(*captured))](const Voxel::AssetStore& assets)
+        {
+            return VoxelScene::EvaluateBakeStatus(*scene, assets);
+        };
     }
 
-    // The Editor's bake check, on the saved scene's capture.
-    auto captured = VoxelScene::Capture(request.document, MakeDocumentVoxelAccess(request.document, build));
-    Require(captured.has_value(), "The scene's voxel bake cannot be checked: " + (captured ? std::string{} : captured.error()) + advice);
-
     RetainingVoxelStore store(projectStore);
-    const VoxelScene::BakeStatus status = VoxelScene::EvaluateBakeStatus(*captured, store);
+    const VoxelScene::BakeStatus status = check(store);
 
     Require(status.state == VoxelScene::BakeState::UpToDate, "The scene's voxel bake " + manifestReference + " is " +
         VoxelScene::BakeStateToString(status.state) + ": " + status.detail + advice);
@@ -969,7 +984,8 @@ void CookVoxelBake(const Request& request, BuildAssets& build, const BuildProgre
     }
 
     build.voxelContentHash = *status.contentHash;
-    build.voxelScene = std::move(*captured);
+    build.voxelManifest = manifestReference;
+    build.voxelStatus = std::move(check);
     Log::Info("Build Game voxel bake: " + manifestReference + ", " + std::to_string(status.populated) + " populated and " +
         std::to_string(status.uniformInside) + " Uniform Inside regions, " + std::to_string(cooked.size()) + " archive entries.");
 }
@@ -1247,9 +1263,78 @@ void NoteMicromapSurface(const CookedSurface::Asset& asset, BuildAssets& build)
     }
 }
 
+// What a World's author should know before shipping it. Nothing here stops the game from working.
+void CheckLevels(const Request& request)
+{
+    const LevelFiles::Project project = ProjectFiles(request);
+    std::string missing, outdated;
+    std::unordered_set<std::string> named;
+    const auto collect = [&named](const SceneDocument& document)
+    {
+        const CompositeWorldSource::Summary summary = CompositeWorldSource{document}.Summarize();
+        named.insert(summary.crossingLevels.begin(), summary.crossingLevels.end());
+    };
+    collect(request.document);
+
+    for(const LevelSource& local : request.locals)
+    {
+        collect(local.document);
+    }
+
+    for(std::size_t index = 0; index < request.locals.size(); ++index)
+    {
+        const LevelSource& local = request.locals[index];
+        const LevelStreamingSettings& streaming = request.document.members[index].streaming;
+
+        if(streaming.alwaysLoaded)
+        {
+            continue;
+        }
+
+        if(std::ranges::any_of(local.document.objects, [](const SceneObjectDocument& object) { return object.camera && object.camera->main; }))
+        {
+            Log::Warning("Build Game: the Main Camera is in the Local Level '" + local.document.name + "', and is gone when that level unloads. "
+                "Keep the camera and the player in the World itself.");
+        }
+
+        if(streaming.proxy.inputHash.empty())
+        {
+            missing += (missing.empty() ? "'" : ", '") + local.document.name + "'";
+            continue;
+        }
+
+        const auto current = LevelProxyBake::InputHash(project, {local.id.ToString(), local.document.name, local.relativePath, streaming,
+            request.document.levelStreaming.byDistance && !named.contains(local.id.ToString())});
+
+        if(!current || *current != streaming.proxy.inputHash)
+        {
+            outdated += (outdated.empty() ? "'" : ", '") + local.document.name + "'";
+        }
+    }
+
+    if(!missing.empty())
+    {
+        Log::Warning("Build Game: these Local Levels have no distant stand-in and are not seen while unloaded: " + missing + ".");
+    }
+
+    if(!outdated.empty())
+    {
+        Log::Warning("Build Game: these Local Levels changed after their distant stand-in was baked: " + outdated + ". Bake them again in the "
+            "World window.");
+    }
+}
+
 void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
     std::set<std::string> meshIDs;
+
+    for (const LevelProxyAsset& standIn : LevelStandIns(request))
+    {
+        const auto assetID = AssetID::ParseReference(standIn.mesh);
+        Require(bool(assetID), "A Local Level's distant stand-in names no registered mesh.");
+        meshIDs.insert(assetID->ToString());
+    }
+
     for (const auto& object : request.Content().objects)
     {
         if (!object.meshReference.empty() && !build.bakedThreadMeshes.contains(object.meshReference.substr(
@@ -1314,7 +1399,30 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     const fs::path projectRoot = ProjectPaths(request.project).GetRoot();
     std::vector<MeshItem> items;
 
-    for (const auto& meshIDText : meshIDs)
+    // Level by level in the archive, so that loading one reads mostly in order. What several levels use comes with the first of them.
+    std::vector<std::string> ordered;
+    {
+        std::set<std::string> remaining = meshIDs;
+
+        for (const SceneDocument* document : LevelDocuments(request))
+        {
+            std::set<std::string> own;
+
+            for (const auto& object : document->objects)
+            {
+                if (const auto assetID = AssetID::ParseReference(object.meshReference); assetID && remaining.erase(assetID->ToString()))
+                {
+                    own.insert(assetID->ToString());
+                }
+            }
+
+            ordered.insert(ordered.end(), own.begin(), own.end());
+        }
+
+        ordered.insert(ordered.end(), remaining.begin(), remaining.end());
+    }
+
+    for (const auto& meshIDText : ordered)
     {
         const auto assetID = *AssetID::Parse(meshIDText);
         const auto* assetRecord = request.registry.Find(assetID);
@@ -1521,7 +1629,45 @@ fs::path EditorAssetsDirectory(const Request& request)
     return request.shaderRoot.parent_path();
 }
 
-void CookWeatherData(const Request& request, BuildAssets& build)
+// Simulated weather needs a while to settle before its first state. The build does that once, or takes it from the project's cache
+// where the Editor has left it, and the game starts from there.
+std::vector<std::byte> CookWeatherStart(const Request& request, const BuildProgress& progress)
+{
+    Weather::SimulatedOptions options;
+    options.provisionalStart = false;
+    const Weather::FileReader files = Weather::DirectoryFiles(EditorAssetsDirectory(request));
+    const std::string key = Weather::SimulatedSource::StartCacheKey(*request.document.weather, options, files);
+
+    if (key.empty())
+    {
+        return {};
+    }
+
+    const fs::path directory = ProjectPaths(request.project).GetRoot() / "Cache" / "Weather";
+    const fs::path path = directory / (key + ".ewstart");
+
+    if (!fs::is_regular_file(path))
+    {
+        progress.Report(.53f, "Letting the World's weather settle...");
+        Weather::SimulatedSource source(*request.document.weather, nullptr, std::make_shared<Weather::SceneSun>(), options);
+        source.SetFiles(files);
+        source.SetStartCache(directory);
+        auto library = std::make_shared<Weather::ProfileLibrary>();
+        Weather::LoadProfileLibrary(EditorAssetsDirectory(request), *library);
+        source.SetLibrary(std::move(library));
+        source.Produce(0.0);
+    }
+
+    if (!fs::is_regular_file(path))
+    {
+        return {};
+    }
+
+    Pin pin(path);
+    return ReadPinned(pin, path, PackagedWeather::MaximumBytes, "the weather start");
+}
+
+void CookWeatherData(const Request& request, BuildAssets& build, const BuildProgress& progress)
 {
     if (!RequestHasWeather(request))
     {
@@ -1543,6 +1689,21 @@ void CookWeatherData(const Request& request, BuildAssets& build)
         auto bytes = ReadPinned(pin, source, PackagedWeather::MaximumBytes, "the weather file " + std::string(file.relativePath));
         build.Append({id, EngineAssetPak::Type::Resource, PackagedWeather::PayloadVersion, std::move(bytes)},
             "weather " + std::string(file.relativePath));
+    }
+
+    if (request.document.weather && request.document.weather->mode == WeatherMode::Simulated)
+    {
+        std::vector<std::byte> start = CookWeatherStart(request, progress);
+
+        if (start.empty())
+        {
+            Log::Warning("Build Game: the World's weather could not be started in advance; the game settles it while it runs.");
+        }
+        else
+        {
+            build.Append({PackagedWeather::ID(PackagedWeather::Files.back()), EngineAssetPak::Type::Resource, PackagedWeather::PayloadVersion,
+                std::move(start)}, "weather start");
+        }
     }
 }
 
@@ -1640,7 +1801,7 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
 
     // Each texture and material goes to the archive as soon as it is encoded (M-14: no per-scene surface batch). A World's
     // levels share surfaces; each is packaged once.
-    for (const ScenePayload& payload : payloads)
+    const auto cookSurfaces = [&](const CookedScene::Metadata& metadata)
     {
         // M-14 (decision C6): textures cook on the JobPool and arrive here in AssetID order, already encoded.
         CookedSurface::CookOptions options;
@@ -1652,7 +1813,7 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
         }
 
         const auto surfaceStart = std::chrono::steady_clock::now();
-        CookedSurface::CookDependencies(CookedLevel::Decode(payload.bytes).metadata, ProjectPaths(request.project), request.registry,
+        CookedSurface::CookDependencies(metadata, ProjectPaths(request.project), request.registry,
             [&](CookedSurface::Asset&& asset)
             {
                 if (dependencies.insert(asset.id.ToString()).second)
@@ -1663,6 +1824,31 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
                 }
             }, 1, options);
         build.surfaceMilliseconds += MillisecondsSince(surfaceStart);
+    };
+
+    for (const ScenePayload& payload : payloads)
+    {
+        cookSurfaces(CookedLevel::Decode(payload.bytes).metadata);
+    }
+
+    if (const std::vector<LevelProxyAsset> standIns = LevelStandIns(request); !standIns.empty())
+    {
+        // As if one scene showed them all.
+        CookedScene::Metadata metadata;
+        metadata.document.id = request.document.id;
+        metadata.document.name = "Distant stand-ins";
+
+        for (const LevelProxyAsset& standIn : standIns)
+        {
+            SceneObjectDocument object;
+            object.id = HashedUUID("level-stand-in:" + standIn.mesh + standIn.material + std::to_string(metadata.document.objects.size()));
+            object.name = "Stand-in";
+            object.meshReference = standIn.mesh;
+            object.materialReference = standIn.material;
+            metadata.document.objects.push_back(std::move(object));
+        }
+
+        cookSurfaces(metadata);
     }
 
     for (ScenePayload& payload : payloads)
@@ -2138,13 +2324,13 @@ void WriteAndVerifyArchives(const Request& request, const AssetID& sceneAssetID,
 
         // R1.4a: the archived bake is the bake that was checked. Read back through the archive store, as the game will read it,
         // it must still be up to date for the same capture and have the same content hash (every region's bytes).
-        if(build.voxelScene)
+        if(build.voxelStatus)
         {
             const auto& cookedBake = verifiedScene->metadata.document.voxelBake;
-            Require(cookedBake && cookedBake->manifestReference == build.voxelScene->currentManifest,
+            Require(cookedBake && cookedBake->manifestReference == build.voxelManifest,
                 "The packaged scene does not reference the cooked voxel bake.");
             const VoxelScene::ArchiveAssetStore archiveStore(verifiedScene->provider, cookedBake->manifestReference);
-            const VoxelScene::BakeStatus archived = VoxelScene::EvaluateBakeStatus(*build.voxelScene, archiveStore);
+            const VoxelScene::BakeStatus archived = build.voxelStatus(archiveStore);
             Require(archived.state == VoxelScene::BakeState::UpToDate && archived.contentHash == build.voxelContentHash,
                 "The packaged voxel bake does not read back as the checked bake: " + archived.detail);
         }
@@ -2164,7 +2350,8 @@ void DeployRuntimeFiles(const Request& request, const AssetID& sceneAssetID,
     };
     copyRuntimeFile(request.runtimeDirectory / "EngineRuntime.exe", request.settings.title + ".exe");
     copyRuntimeFile(request.runtimeDirectory / "AngelScriptNotices.txt", "AngelScriptNotices.txt");
-    std::set<std::string> requiredDLLs{"NRD.dll", "NRI.dll", "dxcompiler.dll", "dxil.dll"};
+    std::set<std::string> requiredDLLs{"NRD.dll", "NRI.dll", "dxcompiler.dll", "dxil.dll",
+        "dstorage.dll", "dstoragecore.dll"};
     unsigned int assimpDLLCount = 0;
     unsigned int textureDLLCount = 0;
     for (const auto& entry : fs::directory_iterator(request.runtimeDirectory))
@@ -2172,7 +2359,8 @@ void DeployRuntimeFiles(const Request& request, const AssetID& sceneAssetID,
         const auto fileName = entry.path().filename().string();
         if (entry.path().extension() == ".dll" &&
             (fileName == "NRD.dll" || fileName == "NRI.dll" || fileName == "dxcompiler.dll" ||
-             fileName == "dxil.dll" || fileName.starts_with("assimp-") || fileName.starts_with("DirectXTex")))
+             fileName == "dxil.dll" || fileName == "dstorage.dll" || fileName == "dstoragecore.dll" ||
+             fileName.starts_with("assimp-") || fileName.starts_with("DirectXTex")))
         {
             copyRuntimeFile(entry.path(), fileName);
             deploymentFiles.push_back(fileName);
@@ -2187,9 +2375,15 @@ void DeployRuntimeFiles(const Request& request, const AssetID& sceneAssetID,
             }
         }
     }
-    Require(deploymentFiles.size() == 10 && requiredDLLs.empty() &&
+    Require(deploymentFiles.size() == 12 && requiredDLLs.empty() &&
         assimpDLLCount == 1 && textureDLLCount == 1,
         "Runtime directory is missing required DLLs or has ambiguous dependency versions; build EngineRuntime first.");
+
+    for(std::uint32_t part = 1; fs::exists(EngineAssetPak::PartPath(stagingDirectory / "Game.toc", part)); ++part)
+    {
+        deploymentFiles.push_back(UTF8Path(EngineAssetPak::PartPath("Game.toc", part)));
+        deploymentFiles.push_back(UTF8Path(EngineAssetPak::PartPath("Game.eap", part)));
+    }
 
     // dxcompiler.dll and dxil.dll never ship without the license texts of the DXC package they came from.
     for(const auto* fileName : {"DXC-LICENSE-MS.txt", "DXC-LICENSE-MIT.txt", "DXC-LICENSE-LLVM.txt"})
@@ -2523,6 +2717,13 @@ bool Service::Start(Request request, std::string& error)
                     return milliseconds;
                 };
                 BuildAssets build(stagingDirectory, progress);
+
+                if(request.composite)
+                {
+                    build.savedWorld = std::make_shared<const SceneDocument>(request.document);
+                    CheckLevels(request);
+                }
+
                 BakeThreadSets(request, build, progress);
                 const double threadsMilliseconds = stage();
                 CookMeshAssets(request, build, progress);
@@ -2538,7 +2739,7 @@ bool Service::Start(Request request, std::string& error)
                 CookBakedPathing(request, build);
                 CookVoxelBake(request, build, progress);
                 CookOpacityMicromaps(request, build, progress);
-                CookWeatherData(request, build);
+                CookWeatherData(request, build, progress);
                 const double otherMilliseconds = stage();
                 CompilePackagedShaders(request, build, progress);
                 const double shaderMilliseconds = stage();

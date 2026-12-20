@@ -1,5 +1,7 @@
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
 #include "ShadingNormal.hlsli"
+#include "MaterialRowChannel.hlsli"
 #include "SkyFrame.hlsli"
 
 static const float RT_REFLECTION_ROUGHNESS_FADE_START = 0.30f;
@@ -365,12 +367,12 @@ float4 PSMain(VSOutput input) : SV_Target0
             )
         );
 
-    if(lightingDebugView == 32u && (!isfinite(depth) || depth < 0.0f || depth >= 1.0f))
+    if(lightingDebugView == 32u && !SceneDepthIsSurface(depth))
     {
         return float4(0.0f, 0.0f, 0.0f, 1.0f);
     }
 
-    if(depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         float3 worldDirection =
             ReconstructWorldDirection(
@@ -488,7 +490,7 @@ float4 PSMain(VSOutput input) : SV_Target0
         );
 
     uint gpuMaterialIndex =
-        (uint)round(
+        MaterialRowDecode(
             surfaceData.a
         );
 

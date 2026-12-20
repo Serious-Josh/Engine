@@ -1,4 +1,6 @@
+#include "SceneDepth.hlsli"
 #include "PrimarySurfaceLift.hlsli"
+#include "MaterialRowChannel.hlsli"
 #include "SurfaceDetail.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialAlphaTest.hlsli"
@@ -384,14 +386,13 @@ float GetReliefVisibility(uint2 pixel, uint2 dimensions, float depth, float3 rel
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    float storedMaterial = surfaceTexture.Load(int3(pixel, 0)).a;
+    const uint materialIndex = MaterialRowDecode(surfaceTexture.Load(int3(pixel, 0)).a);
 
-    if(!(storedMaterial >= 0.0f) || !(storedMaterial < float(materialCount)))
+    if(materialIndex >= materialCount)
     {
         return 1.0f;
     }
 
-    uint materialIndex = uint(storedMaterial);
     GPUMaterial material = materials[materialIndex];
 
     if(!SurfaceDetailUsesParallax(material))
@@ -558,7 +559,7 @@ void RayGeneration()
     outputDepthTexture[pixelIndex] =
         depth;
 
-    if(depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         visibilityTexture[pixelIndex] =
             1.0f;
@@ -650,9 +651,9 @@ void RayGeneration()
         uint materialCount;
         uint materialStride;
         materials.GetDimensions(materialCount, materialStride);
-        const float materialWord = round(surfaceTexture.Load(int3(pixelIndex, 0)).a);
-        backSide = materialWord >= 0.0f && materialWord < float(materialCount) &&
-            MaterialIsTranslucent(materials[uint(materialWord)]) && dot(geometricNormal, sampledDirectionToLight) < 0.0f;
+        const uint materialRow = MaterialRowDecode(surfaceTexture.Load(int3(pixelIndex, 0)).a);
+        backSide = materialRow < materialCount &&
+            MaterialIsTranslucent(materials[materialRow]) && dot(geometricNormal, sampledDirectionToLight) < 0.0f;
     }
 
     float currentVisibility = 1.0f;

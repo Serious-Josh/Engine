@@ -1,5 +1,6 @@
 #include "Renderer/Displacement/DisplacementPass.h"
 
+#include "../SceneDepth.h"
 #include "Core/Log.h"
 #include "Renderer/DescriptorHeap.h"
 #include "Renderer/Displacement/DisplacementMeshData.h"
@@ -9,6 +10,7 @@
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/ShaderData.h"
 #include "Renderer/Texture.h"
+#include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/UploadBuffer.h"
 #include "Renderer/Vertex.h"
 
@@ -562,6 +564,7 @@ void DisplacementPass::Shutdown()
     }
 
     m_retired.clear();
+    m_retiredStaging.clear();
     m_frame.draws.Shutdown();
     m_frame.counters.Shutdown();
     m_frame.arguments.Shutdown();
@@ -675,8 +678,60 @@ void DisplacementPass::RetireBuffer(Buffer& buffer, std::uint64_t serial)
     }
 }
 
+void DisplacementPass::RecordUploads(ID3D12GraphicsCommandList* commandList, DeferredBufferUploadBatch& batch,
+    std::optional<D3D12_RESOURCE_STATES> finalState, std::uint64_t serial)
+{
+    std::vector<D3D12_RESOURCE_BARRIER> barriers;
+
+    for(DeferredBufferUpload& upload : batch.uploads)
+    {
+        // A fresh COMMON buffer is promoted to COPY_DEST by its copy.
+        TextureMemoryAllocator::RecordActivation(commandList, upload.destination, D3D12_RESOURCE_STATE_COMMON);
+        commandList->CopyBufferRegion(upload.destination, upload.destinationOffset, upload.staging.Get(), upload.stagingOffset,
+            upload.size);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = upload.destination;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        barrier.Transition.StateAfter = finalState.value_or(upload.finalState);
+        barriers.push_back(barrier);
+
+        if(m_retiredStaging.empty() || m_retiredStaging.back().buffer != upload.staging)
+        {
+            m_retiredStaging.push_back({upload.staging, serial});
+        }
+    }
+
+    if(!barriers.empty())
+    {
+        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    }
+
+    batch = {};
+}
+
+unsigned int DisplacementPass::EnsureRecords(Mesh& mesh, ID3D12GraphicsCommandList* commandList, ID3D12Device* device,
+    ResourceUploader& uploader, DescriptorHeap& heap, const float* scale, std::uint64_t serial)
+{
+    DeferredBufferUploadBatch batch;
+    uploader.SetDeferredBufferBatch(&batch);
+    const unsigned int index = mesh.EnsureDisplacementRecords(device, uploader, heap, scale);
+    uploader.SetDeferredBufferBatch(nullptr);
+
+    // A failed creation has released its buffer: nothing to fill.
+    if(index != UINT_MAX)
+    {
+        RecordUploads(commandList, batch, std::nullopt, serial);
+    }
+
+    return index;
+}
+
 void DisplacementPass::CollectRetired(std::uint64_t serial)
 {
+    std::erase_if(m_retiredStaging, [&](const RetiredStaging& retired) { return serial >= retired.serial + 4; });
+
     // Kept until the frames that may read them have completed (as GeometryCulling's).
     for(std::size_t index = 0; index < m_retired.size();)
     {
@@ -1231,8 +1286,8 @@ bool DisplacementPass::StartRaySelection(RayMesh& entry, ID3D12GraphicsCommandLi
     ResourceUploader& uploader, UploadBuffer& upload, DescriptorHeap& heap, std::uint64_t serial)
 {
     Mesh& mesh = *entry.request.mesh;
-    const unsigned int triangleBuffer = mesh.EnsureDisplacementRecords(device, uploader, heap,
-        entry.request.scaled ? entry.request.scale : nullptr);
+    const unsigned int triangleBuffer = EnsureRecords(mesh, commandList, device, uploader, heap,
+        entry.request.scaled ? entry.request.scale : nullptr, serial);
 
     if(triangleBuffer == UINT_MAX || mesh.GetVertexStride() != 28)
     {
@@ -1524,7 +1579,14 @@ bool DisplacementPass::EmitRayMesh(RayMesh& entry, ID3D12GraphicsCommandList* co
 
     auto built = std::make_unique<Mesh>();
 
-    if(!built->InitializeDisplacedRayTracing(device, uploader, heap, seed))
+    DeferredBufferUploadBatch uploads;
+    uploads.stagingCapacity = seed.vertexWords.size_bytes() + seed.recordIndices.size_bytes() + seed.structureIndices.size_bytes() +
+        seed.slots.size_bytes() + 64;
+    uploader.SetDeferredBufferBatch(&uploads);
+    const bool initialized = built->InitializeDisplacedRayTracing(device, uploader, heap, seed);
+    uploader.SetDeferredBufferBatch(nullptr);
+
+    if(!initialized)
     {
         return false;
     }
@@ -1552,6 +1614,8 @@ bool DisplacementPass::EmitRayMesh(RayMesh& entry, ID3D12GraphicsCommandList* co
         return false;
     }
 
+    // The mesh tracks its seeded buffers from COMMON (Buffer::InitializeGPUWritableSeeded).
+    RecordUploads(commandList, uploads, D3D12_RESOURCE_STATE_COMMON, serial);
     built->BeginDisplacedRayTracingWrites(commandList);
 
     if(leaves > 0)
@@ -1928,8 +1992,8 @@ bool DisplacementPass::Record(ID3D12GraphicsCommandList* commandList, ID3D12Devi
         // A scaled instance's records keep its relief in world metres (as parallax mapping measures it).
         float scale[3];
         const bool scaled = DisplacementMeshData::QuantisedInstanceScale(draw.model, scale);
-        const unsigned int triangleBuffer = draw.mesh->EnsureDisplacementRecords(device, uploader, heap,
-            scaled ? scale : nullptr);
+        const unsigned int triangleBuffer = EnsureRecords(*draw.mesh, commandList, device, uploader, heap,
+            scaled ? scale : nullptr, input.frameSerial);
 
         if(triangleBuffer == UINT_MAX)
         {
@@ -2200,9 +2264,9 @@ bool DisplacementPass::InitializeViewModePipelines(ID3D12Device* device, unsigne
             if(mode == 0)
             {
                 // Pushed back so the lines drawn on the same triangles pass (Renderer::RecordViewMode).
-                description.depthBias = 8;
-                description.slopeScaledDepthBias = 1.5f;
-                description.depthBiasClamp = 0.01f;
+                description.depthBias = -8;
+                description.slopeScaledDepthBias = -1.5f;
+                description.depthBiasClamp = -0.01f;
             }
             else
             {
@@ -2215,7 +2279,7 @@ bool DisplacementPass::InitializeViewModePipelines(ID3D12Device* device, unsigne
             if(mode >= 2)
             {
                 description.fillMode = D3D12_FILL_MODE_WIREFRAME;
-                description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                description.depthComparison = SceneDepth::NearerOrEqual;
                 description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
                 description.alphaBlend = mode == 3;
             }

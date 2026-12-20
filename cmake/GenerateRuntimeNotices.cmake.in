@@ -53,6 +53,12 @@ string(APPEND notices "===== MaterialX (OpenPBR fuzz lobe) =====\n${text}\n\n")
 file(READ "${agility_license}" text)
 string(APPEND notices "===== DirectX 12 Agility SDK @ENGINE_AGILITY_SDK_PACKAGE_VERSION@ =====\n${text}\n\n")
 
+# dstorage.dll and dstoragecore.dll.
+foreach(license IN ITEMS LICENSE.txt NOTICES.txt)
+    file(READ "@directstorage_SOURCE_DIR@/${license}" text)
+    string(APPEND notices "===== DirectStorage @ENGINE_DIRECTSTORAGE_VERSION@ ${license} =====\n${text}\n\n")
+endforeach()
+
 # dxcompiler.dll and dxil.dll: every license text shipped in the DXC package, also deployed as DXC-*.txt.
 foreach(license IN LISTS dxc_licenses)
     file(READ "${license}" text)

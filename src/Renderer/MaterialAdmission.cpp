@@ -157,13 +157,13 @@ struct MaterialAdmissionState
             return Retry("Material-table descriptors unavailable.");
         const auto count = renderer.m_materialPublication.desired.size();
         // Memory expansion phase C: a retired slot whose frames completed is reused before the table grows.
-        const bool reuseSlot = !renderer.m_freeMaterialSlots.empty();
-        if(!reuseSlot && count >= Renderer::MaterialAdmissionLimit && !renderer.m_pendingMaterialSlots.empty())
+        const MaterialSlotTable::Plan plan = renderer.m_materialSlots.PlanSlots(1, Renderer::MaterialAdmissionLimit);
+        if(plan.status == MaterialSlotTable::PlanStatus::Wait)
             return Retry("Retired material-table slots await their frames.");
-        if(!reuseSlot && (count >= Renderer::MaterialAdmissionLimit || count + 1 > UINT_MAX ||
-            count + 1 > (std::numeric_limits<size_t>::max)() / sizeof(GPUMaterial)))
+        if(plan.status != MaterialSlotTable::PlanStatus::Ready)
             return {Status::Unsupported, nullptr, "Incremental material-table capacity exhausted."};
-        const unsigned int slotIndex = reuseSlot ? renderer.m_freeMaterialSlots.back() : static_cast<unsigned int>(count);
+        const bool reuseSlot = plan.reused != 0;
+        const unsigned int slotIndex = plan.slots.front().index;
 
         Material material;
         material.pipeline = &assets.m_pipeline;
@@ -180,7 +180,7 @@ struct MaterialAdmissionState
                 *destinations[slot] = dependency.reused ? dependency.reused : &dependency.uploaded->texture;
             }
         material.gpuIndex = slotIndex; // Private staging only.
-        material.gpuGeneration = reuseSlot ? renderer.m_materialSlotGenerations.at(slotIndex) + 1 : 1;
+        material.gpuGeneration = plan.slots.front().generation;
         auto publication = renderer.m_materialPublication;
         if(reuseSlot ? !publication.Replace(slotIndex, material.GetGPUData()) :
             !publication.Append(material.GetGPUData(), Renderer::MaterialAdmissionLimit))
@@ -217,8 +217,7 @@ struct MaterialAdmissionState
         auto* publishedMaterial = reuseMaterial ? &cached->second : &materials.begin()->second;
         auto identities = renderer.m_publishedMaterialIdentities;
         if(reuseSlot) identities.at(slotIndex) = publishedMaterial; else identities.push_back(publishedMaterial);
-        auto generations = renderer.m_materialSlotGenerations;
-        if(reuseSlot) generations.at(slotIndex) = material.gpuGeneration; else generations.push_back(material.gpuGeneration);
+        renderer.m_materialSlots.Reserve(plan);
         assets.m_liveTextures.reserve(assets.m_liveTextures.size() + dependencies.size());
         std::array<std::unique_ptr<MaterialTableReplacement>, CommandContext::FrameCount> replacements;
         // A reused slot keeps the table's size: the frame slots' buffers are reused, only their contents change.
@@ -263,13 +262,8 @@ struct MaterialAdmissionState
             if(dependency.uploaded) assets.m_liveTextures.push_back(std::move(dependency.uploaded));
         renderer.m_materialPublication = std::move(publication);
         renderer.m_publishedMaterialIdentities.swap(identities);
-        renderer.m_materialSlotGenerations.swap(generations);
-        if(reuseSlot)
-        {
-            renderer.m_freeMaterialSlots.pop_back();
-            ++renderer.m_materialSlotsReused;
-        }
-        else
+        renderer.m_materialSlots.Commit(plan);
+        if(!reuseSlot)
             renderer.m_materialReplacements.swap(replacements);
         return {Status::Ready, publishedMaterial, {}};
     }
@@ -351,8 +345,7 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
             if(catalog.m_projectMaterials.contains(key) != catalog.m_materialSources.contains(key) ||
                 catalog.m_projectMaterials.contains(key) != catalog.m_materialBindingRevisions.contains(key))
                 return {Status::Unsupported, nullptr, "Inconsistent unpublished catalog material ownership."};
-            if(m_materialPublication.desired.size() >= MaterialAdmissionLimit && m_freeMaterialSlots.empty() &&
-                m_pendingMaterialSlots.empty())
+            if(m_materialSlots.PlanSlots(1, MaterialAdmissionLimit).status == MaterialSlotTable::PlanStatus::Full)
                 return {Status::Unsupported, nullptr, "Incremental material capacity exhausted."};
             if(std::any_of(m_materialReplacements.begin(), m_materialReplacements.end(), [](const auto& value) { return bool(value); }))
                 return {Status::Retry, nullptr, "Material-table generation awaits completed frame-slot reuse."};

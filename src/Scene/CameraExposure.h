@@ -42,6 +42,17 @@ inline std::atomic<bool>& ExposureWeatherAware()
     return enabled;
 }
 
+// Indoor daylight (thread "Make auto exposure work indoors under daylight", Josh 2026-12-19): the sunlight anchor eases off where the
+// camera sees little sky. A daylight probe (AutoExposure.hlsl CSDaylightProbe) casts cosine-weighted rays over the upper hemisphere from
+// the camera through the scene TLAS, plus one toward the sun; the share that escapes scales the anchor's weight, so a lamp-lit room
+// under a noon sun meters as itself. On by default, session only: ENGINE_EXPOSURE_INDOOR=0 at start turns it off, the camera exposure
+// checkbox live.
+inline std::atomic<bool>& ExposureIndoorEase()
+{
+    static std::atomic<bool> enabled{[] { const char* value = std::getenv("ENGINE_EXPOSURE_INDOOR"); return !(value && *value == '0'); }()};
+    return enabled;
+}
+
 struct CameraExposure
 {
     static constexpr float MinimumAperture = 0.5f;

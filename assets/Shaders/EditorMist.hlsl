@@ -25,10 +25,12 @@
 // the exact integral over a segment of constant density and light, so F4.2's cut-off last segment is weighted correctly. Lit mist is
 // scene radiance: the Renderer composites it into the HDR scene colour before tone mapping.
 
+#include "SceneDepth.hlsli"
 #include "AirPath.hlsli"
 #include "SceneRayMask.hlsli"
 #include "AirMistRender.hlsli"
 #include "SceneLights.hlsli"
+#include "HazeVisibility.hlsli"
 
 cbuffer EditorMistConstants : register(b0)
 {
@@ -244,7 +246,9 @@ cbuffer EditorMistConstants : register(b0)
     uint hazeLampLighting;
     uint hazeLampListIndex;
     uint hazeLampTilesX;
-    uint hazeLampPadding;
+    // The frame's haze visibility volume (HazeVisibility.hlsli): rooms block the haze's sun and ambient light and the AIR
+    // mist's ambient light. 0xFFFFFFFF: open air.
+    uint hazeVisibilityIndex;
 };
 
 // AIR.4F F4.3: the scene's Light table (SceneLightConstants), as deferred lighting binds it.
@@ -1165,7 +1169,7 @@ float3 FroxelRayDirection(float2 uv)
 {
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     // S-17: the volumes' own (unjittered) camera.
-    const float4 world = mul(froxelClipToWorld, float4(clip, 1.0, 1.0));
+    const float4 world = mul(froxelClipToWorld, float4(clip, SCENE_DEPTH_FAR, 1.0));
     return normalize(world.xyz / world.w - cameraPosition);
 }
 
@@ -1481,8 +1485,8 @@ void CSFroxelResolve(uint3 froxel : SV_DispatchThreadID)
 // 1 when unbounded). Each medium scatters with its own albedo (mist: its colour; haze: hazeAlbedo; both times the scattering tint and strength), so
 // a segment's scattered light is (sigma_mist albedo_mist L_mist + sigma_haze albedo_haze L_haze) / sigma x (1 - exp(-sigma ds)).
 //   - L_mist is the march's light at the sample, with the mist's per-piece sun visibility;
-//   - L_haze is the same light with the sun unshadowed: geometry does not shadow the haze (there is no visibility outside the mist's
-//     bricks, nor beyond the window);
+//   - L_haze is the same light, its sun and ambient blocked only by rooms (HazeDaylight): air that sees a fair share of the sky counts as
+//     outdoors and keeps both in full;
 //   - the multiple-scattering isotropy follows the total optical depth crossed (haze included).
 // Inside the AIR window the ray is marched at the mist's steps. Where nothing but haze lies (a clear brick, or anywhere without mist marched,
 // or beyond the window) the haze is integrated exactly: for constant albedo and light, any extinction profile scatters
@@ -1853,10 +1857,74 @@ float HazeDepth(float from, float to, float3 rayDirection, bool bounded)
     return hazeExtinction * integral;
 }
 
-// The light the haze scatters toward the camera at a point, per unit scattering coefficient: the march's light with the sun unshadowed.
-float3 HazeLight(float3 world, float3 rayDirection, float3 ambientRadiance, float isotropy)
+// The thread's column of the haze visibility volume (the entry points that light haze or mist set it); negative: nothing is blocked.
+static float2 g_hazeColumn = float2(-1.0, -1.0);
+
+// The (sky, sun) weights of the haze's daylight at a camera distance: 0 in a closed room, 1 outdoors.
+float2 HazeDaylightAt(float t)
 {
-    return lightingEnabled != 0 ? InScattered(world, rayDirection, 1.0, ambientRadiance, isotropy, 0.0) : float3(1.0, 1.0, 1.0);
+    if(hazeVisibilityIndex == 0xFFFFFFFFu || g_hazeColumn.x < 0.0)
+    {
+        return float2(1.0, 1.0);
+    }
+
+    return HazeVisibilityAt(hazeVisibilityIndex, noiseSampler, g_hazeColumn, t);
+}
+
+// The share of the AIR mist's ambient light that reaches a camera distance: the sky's weight. The mist's sun has its own visibility.
+float MistAmbientShare(float t)
+{
+    return HazeDaylightAt(t).x;
+}
+
+// The same weights over the haze of [from, to), each part weighted by the light it sends to `from`. A long interval is cut into
+// pieces that grow with distance; a ray whose air is open all the way costs one lookup.
+static const uint HazeDaylightPieces = 8;
+
+float2 HazeDaylight(float from, float to, float3 rayDirection, bool bounded)
+{
+    if(hazeVisibilityIndex == 0xFFFFFFFFu || g_hazeColumn.x < 0.0 || from >= HAZE_VISIBILITY_FAR)
+    {
+        return float2(1.0, 1.0);
+    }
+
+    const float reach = min(to, HAZE_VISIBILITY_FAR);
+
+    if(all(HazeVisibilityMean(hazeVisibilityIndex, noiseSampler, g_hazeColumn, reach) > 0.999))
+    {
+        return float2(1.0, 1.0);
+    }
+
+    const float first = max(from, 1.0);
+
+    if(to < 1.5 * first)
+    {
+        return HazeDaylightAt(0.5 * (from + to));
+    }
+
+    const float growth = log(reach / first) / float(HazeDaylightPieces);
+    float2 hidden = float2(0.0, 0.0);
+    float through = 1.0;
+    float start = from;
+
+    for(uint piece = 0; piece < HazeDaylightPieces; ++piece)
+    {
+        const float end = piece + 1 == HazeDaylightPieces ? reach : first * exp(float(piece + 1) * growth);
+        const float depth = HazeDepth(start, end, rayDirection, bounded);
+        hidden += through * OneMinusExp(depth) * (1.0 - HazeDaylightAt(0.5 * (start + end)));
+        through *= exp(-depth);
+        start = end;
+    }
+
+    return saturate(1.0 - hidden / max(OneMinusExp(HazeDepth(from, to, rayDirection, bounded)), 1e-12));
+}
+
+// The light the haze scatters toward the camera at a point, per unit scattering coefficient: the march's light, the sun shadowed only by
+// rooms (`daylight`, HazeDaylight).
+float3 HazeLight(float3 world, float3 rayDirection, float3 ambientRadiance, float isotropy, float2 daylight)
+{
+    return lightingEnabled != 0 ? InScattered(world, rayDirection, daylight.y, ambientRadiance * daylight.x, isotropy, 0.0) :
+        float3(1.0, 1.0, 1.0);
 }
 
 // The haze alone over [from, to): exact for its extinction profile, lit at each subinterval's middle.
@@ -1885,7 +1953,8 @@ void AddHazeInterval(float from, float to, uint subintervals, float3 rayDirectio
 
         const float isotropy = ScatteringIsotropy(opticalDepth, meanAlbedo);
         const float3 world = cameraPosition + rayDirection * (0.5 * (start + end));
-        color += transmittance * OneMinusExp(depth) * albedo * HazeLight(world, rayDirection, ambientRadiance, isotropy);
+        color += transmittance * OneMinusExp(depth) * albedo *
+            HazeLight(world, rayDirection, ambientRadiance, isotropy, HazeDaylight(start, end, rayDirection, bounded));
         transmittance *= exp(-depth);
         opticalDepth += depth;
     }
@@ -2224,7 +2293,7 @@ float3 HazeLampListedLights(uint first, bool nearShare, float3 world, float3 ray
 // The camera ray through reduced-image uv (not normalized).
 float3 HazeLampRay(float2 uv)
 {
-    return WorldAt(float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), 1.0) - cameraPosition;
+    return WorldAt(float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), SCENE_DEPTH_FAR) - cameraPosition;
 }
 
 // The side plane through the camera and the rays a and b (a unit normal toward `inside`).
@@ -2296,13 +2365,13 @@ void CSHazeLampTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, 
         Texture2D<float> depthTexture = ResourceDescriptorHeap[NonUniformResourceIndex(depthIndex)];
         const float depth = depthTexture.Load(int3(fullPixel, 0));
         const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        float rayEnd = length(WorldAt(clip, depth < 1.0 ? depth : 1.0) - cameraPosition);
+        float rayEnd = length(WorldAt(clip, SceneDepthIsSurface(depth) ? depth : SCENE_DEPTH_FAR) - cameraPosition);
 
-        if(!(depth < 1.0) && mistActive != 0)
+        if(!SceneDepthIsSurface(depth) && mistActive != 0)
         {
             const float3 low = float3(field.minimum) * field.cellSize;
             const float3 high = float3(field.minimum + int3(field.dimensions)) * field.cellSize;
-            const float2 span = BoxSpan(cameraPosition, normalize(WorldAt(clip, 1.0) - cameraPosition), low, high);
+            const float2 span = BoxSpan(cameraPosition, normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition), low, high);
             rayEnd = span.x < span.y ? max(rayEnd, span.y) : rayEnd;
         }
 
@@ -2435,8 +2504,9 @@ void AddHazeIntervalHybrid(float2 uv, float from, float to, uint subintervals, f
         const float isotropy = ScatteringIsotropy(opticalDepth, meanAlbedo);
         const float middle = 0.5 * (start + end);
         const float3 world = cameraPosition + rayDirection * middle;
-        const float3 light = lightingEnabled != 0 ? InScatteredHybrid(uv, middle, world, rayDirection, 1.0, ambientRadiance, isotropy, 0.0) :
-            float3(1.0, 1.0, 1.0);
+        const float2 daylight = HazeDaylight(start, end, rayDirection, bounded);
+        const float3 light = lightingEnabled != 0 ? InScatteredHybrid(uv, middle, world, rayDirection, daylight.y,
+            ambientRadiance * daylight.x, isotropy, 0.0) : float3(1.0, 1.0, 1.0);
         color += transmittance * OneMinusExp(depth) * albedo * light;
         transmittance *= exp(-depth);
         opticalDepth += depth;
@@ -2534,7 +2604,7 @@ bool ClipToSpotCone(GPULight light, float3 rayDirection, inout float start, inou
 }
 
 // S-18: a haze-only interval [from, to) lit per Light instead of at one point. The sun, the ambient and directional
-// table Lights do not change along the ray (the haze takes the sun unshadowed), so they are lit once, exactly, at the middle. Each point
+// table Lights do not change along the ray (rooms block the first two, HazeDaylight), so they are lit once, at the middle. Each point
 // or spot table Light whose range sphere the ray crosses within the interval adds one equi-angular sample over that crossing (pdf
 // proportional to 1 / distance^2 to the Light, which cancels the inverse-square falloff, so the cone's apex and edges resolve with one
 // sample), weighted by the haze's local extinction and its transmittance from `from`. `jitter` in [0, 1) is the pixel's per-frame
@@ -2568,9 +2638,10 @@ void AddHazeIntervalLamps(float from, float to, float3 rayDirection, float3 ambi
         return;
     }
 
-    // The ray-invariant light, exactly: ambient, sun and directional table Lights.
+    // The ray-invariant light: ambient and sun as far as rooms let them in, and directional table Lights.
     const float3 middle = cameraPosition + rayDirection * (0.5 * (from + to));
-    float3 constant = InScatteredBase(middle, rayDirection, 1.0, ambientRadiance, isotropy, 0.0);
+    const float2 daylight = HazeDaylight(from, to, rayDirection, bounded);
+    float3 constant = InScatteredBase(middle, rayDirection, daylight.y, ambientRadiance * daylight.x, isotropy, 0.0);
     float3 local = float3(0.0, 0.0, 0.0);
     uint listBase;
     const uint count = HazeLampListOpen(listBase);
@@ -2821,7 +2892,7 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
     // Fog step 2: the pixel's uv, for the hybrid lighting's froxel lookups (the *VolumeLights kernels only).
     const float2 pixelUV = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
     // The sky lies at the camera's far plane along this ray.
-    const float rayEnd = sceneDistance < NoGeometry ? sceneDistance : length(WorldAt(clip, 1.0) - cameraPosition);
+    const float rayEnd = sceneDistance < NoGeometry ? sceneDistance : length(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
     float3 color = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
     float opticalDepth = 0.0;
@@ -2978,32 +3049,34 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
                                 sample.sunVisibility;
                             const float indirect = sunSource == SunFromFroxelLit || sunSource == SunFromFroxelLitLocal ?
                                 FroxelIndirectFiltered(uv, t) : sample.indirect;
+                            const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
                             if(froxelLights)
                             {
-                                radiance += mistShare * mistScattering * InScatteredHybrid(uv, t, world, direction, sunVisibility, ambientRadiance,
-                                    isotropy, indirect);
+                                radiance += mistShare * mistScattering * InScatteredHybrid(uv, t, world, direction, sunVisibility,
+                                    mistAmbient, isotropy, indirect);
                             }
                             else
                             {
                                 radiance += mistShare * mistScattering * (sunSource == SunFromFroxelLitLocal ?
-                                    InScatteredFroxelLights(world, direction, sunVisibility, ambientRadiance, isotropy, indirect, FroxelLocalLightsFiltered(uv, t)) :
-                                    InScattered(world, direction, sunVisibility, ambientRadiance, isotropy, indirect));
+                                    InScatteredFroxelLights(world, direction, sunVisibility, mistAmbient, isotropy, indirect, FroxelLocalLightsFiltered(uv, t)) :
+                                    InScattered(world, direction, sunVisibility, mistAmbient, isotropy, indirect));
                             }
                         }
 
                         if(hazeShare > 0.0)
                         {
                             const float2 uv = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+                            const float2 daylight = HazeDaylightAt(t);
                             if(froxelLights)
                             {
-                                radiance += hazeShare * hazeScattering * InScatteredHybrid(uv, t, world, direction, 1.0, hazeAmbientRadiance,
-                                    isotropy, 0.0);
+                                radiance += hazeShare * hazeScattering * InScatteredHybrid(uv, t, world, direction, daylight.y,
+                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
                             }
                             else
                             {
                                 radiance += hazeShare * hazeScattering * (sunSource == SunFromFroxelLitLocal ?
-                                    InScatteredFroxelLights(world, direction, 1.0, hazeAmbientRadiance, isotropy, 0.0, FroxelLocalLightsFiltered(uv, t)) :
-                                    InScattered(world, direction, 1.0, hazeAmbientRadiance, isotropy, 0.0));
+                                    InScatteredFroxelLights(world, direction, daylight.y, hazeAmbientRadiance * daylight.x, isotropy, 0.0, FroxelLocalLightsFiltered(uv, t)) :
+                                    InScattered(world, direction, daylight.y, hazeAmbientRadiance * daylight.x, isotropy, 0.0));
                             }
                         }
                     }
@@ -3050,12 +3123,13 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
 
     // The full-resolution pixel under this reduced pixel's centre: its depth ends the ray.
     const float2 uv = (float2(thread.xy) + 0.5) / float2(reducedSize);
+    g_hazeColumn = uv;
     const uint2 fullPixel = min(uint2(uv * float2(fullSize)), fullSize - 1);
     Texture2D<float> depthTexture = ResourceDescriptorHeap[NonUniformResourceIndex(depthIndex)];
     const float depth = depthTexture.Load(int3(fullPixel, 0));
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
-    const float sceneDistance = depth < 1.0 ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
+    const float3 direction = normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
+    const float sceneDistance = SceneDepthIsSurface(depth) ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
 
     const float3 low = float3(field.minimum) * field.cellSize;
     const float3 high = float3(field.minimum + int3(field.dimensions)) * field.cellSize;
@@ -3199,14 +3273,15 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
                     const float isotropy = ScatteringIsotropy(opticalDepth, dot(tintedAlbedo, float3(1.0, 1.0, 1.0) / 3.0));
                     const float sunVisibility = sunSource != SunFromCells ? FroxelSunVisibilityFrom(sunSource, uv, t) :
                         sample.sunVisibility;
+                    const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
                     if(froxelLights)
                     {
                         color += transmittance * absorbed * tintedAlbedo * InScatteredHybrid(uv, t, world, direction, sunVisibility,
-                            ambientRadiance, isotropy, sample.indirect);
+                            mistAmbient, isotropy, sample.indirect);
                     }
                     else
                     {
-                        color += transmittance * absorbed * tintedAlbedo * InScattered(world, direction, sunVisibility, ambientRadiance,
+                        color += transmittance * absorbed * tintedAlbedo * InScattered(world, direction, sunVisibility, mistAmbient,
                             isotropy, sample.indirect);
                     }
                 }
@@ -3250,12 +3325,13 @@ void RaymarchAtmosphere(uint3 thread, bool bounded, uint sunSource, bool renderV
     HazeLampSetTile(thread.xy);
     // As CSRaymarch: the full-resolution depth under this reduced pixel's centre ends the ray.
     const float2 uv = (float2(thread.xy) + 0.5) / float2(reducedSize);
+    g_hazeColumn = uv;
     const uint2 fullPixel = min(uint2(uv * float2(fullSize)), fullSize - 1);
     Texture2D<float> depthTexture = ResourceDescriptorHeap[NonUniformResourceIndex(depthIndex)];
     const float depth = depthTexture.Load(int3(fullPixel, 0));
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
-    const float sceneDistance = depth < 1.0 ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
+    const float3 direction = normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
+    const float sceneDistance = SceneDepthIsSurface(depth) ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
     const uint pixelIndex = thread.x + reducedSize.x * thread.y;
     RWByteAddressBuffer result = ResourceDescriptorHeap[NonUniformResourceIndex(resultIndex)];
     RWByteAddressBuffer distances = ResourceDescriptorHeap[NonUniformResourceIndex(distanceIndex)];
@@ -3801,9 +3877,9 @@ void RaymarchIntegrated(uint3 thread, bool bounded)
     Texture2D<float> depthTexture = ResourceDescriptorHeap[NonUniformResourceIndex(depthIndex)];
     const float depth = depthTexture.Load(int3(fullPixel, 0));
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
-    const float sceneDistance = depth < 1.0 ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
-    const float rayEnd = sceneDistance < NoGeometry ? sceneDistance : length(WorldAt(clip, 1.0) - cameraPosition);
+    const float3 direction = normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
+    const float sceneDistance = SceneDepthIsSurface(depth) ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
+    const float rayEnd = sceneDistance < NoGeometry ? sceneDistance : length(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
 
     const float4 integrated = FroxelIntegratedAt(uv, rayEnd);
     float3 color = integrated.rgb + NearLights(uv, direction, rayEnd, bounded);
@@ -3924,7 +4000,7 @@ float4 PSComposite(CompositeVertex input) : SV_Target
     const float depth = depthTexture.Load(int3(fullPixel, 0));
     const float2 uv = (float2(fullPixel) + 0.5) / float2(fullSize);
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float sceneDistance = depth < 1.0 ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
+    const float sceneDistance = SceneDepthIsSurface(depth) ? length(WorldAt(clip, depth) - cameraPosition) : NoGeometry;
 
     // The reduced samples around the pixel, each weighted by a spatial kernel and by how well its scene distance matches this pixel's;
     // where none matches (a silhouette finer than the reduced target), the best-matching sample alone, so foreground mist never
@@ -4006,8 +4082,9 @@ void CSTransparentHazeVolume(uint3 froxel : SV_DispatchThreadID)
     const float2 uv = (float2(froxel.xy) + 0.5) / float2(transparentHazeSize.xy);
     const uint2 reducedPixel = min(uint2(uv * float2(reducedSize)), reducedSize - 1);
     HazeLampSetTile(reducedPixel);
+    g_hazeColumn = uv;
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
+    const float3 direction = normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
     const float distance = transparentHazeNear * exp(float(froxel.z) * transparentHazeLogPerSlice);
     const bool bounded = transparentHazeBounded != 0;
 
@@ -4106,13 +4183,14 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
     const float2 uv = (float2(column) + 0.5) / float2(transparentHazeSize.xy);
     const uint2 reducedPixel = min(uint2(uv * float2(reducedSize)), reducedSize - 1);
     HazeLampSetTile(reducedPixel);
+    g_hazeColumn = uv;
     const float2 clip = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    const float3 direction = normalize(WorldAt(clip, 1.0) - cameraPosition);
+    const float3 direction = normalize(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
     const float2 pixelUV = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
 
     // The ray ends at the first slice at or beyond the farthest geometry (so a slice interpolated against the one behind it is exact).
     const float farthest = asfloat(transparentColumnFarthest);
-    const float geometryEnd = farthest < NoGeometry ? farthest : length(WorldAt(clip, 1.0) - cameraPosition);
+    const float geometryEnd = farthest < NoGeometry ? farthest : length(WorldAt(clip, SCENE_DEPTH_FAR) - cameraPosition);
     const float endIndex = ceil(log(max(geometryEnd, transparentHazeNear) / transparentHazeNear) / transparentHazeLogPerSlice);
     const uint endSlice = uint(clamp(endIndex, 0.0, float(TransparentVolumeSlices - 1)));
     const float rayEnd = TransparentSliceDistance(endSlice);
@@ -4239,29 +4317,33 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
 
                         if(mistShare > 0.0)
                         {
+                            const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
+
                             if(froxelLights)
                             {
                                 radiance += mistShare * mistScattering * InScatteredHybrid(pixelUV, t, world, direction, sample.sunVisibility,
-                                    ambientRadiance, isotropy, sample.indirect);
+                                    mistAmbient, isotropy, sample.indirect);
                             }
                             else
                             {
-                                radiance += mistShare * mistScattering * InScattered(world, direction, sample.sunVisibility, ambientRadiance,
+                                radiance += mistShare * mistScattering * InScattered(world, direction, sample.sunVisibility, mistAmbient,
                                     isotropy, sample.indirect);
                             }
                         }
 
                         if(hazeShare > 0.0)
                         {
+                            const float2 daylight = HazeDaylightAt(t);
+
                             if(froxelLights)
                             {
-                                radiance += hazeShare * hazeScattering * InScatteredHybrid(pixelUV, t, world, direction, 1.0,
-                                    hazeAmbientRadiance, isotropy, 0.0);
+                                radiance += hazeShare * hazeScattering * InScatteredHybrid(pixelUV, t, world, direction, daylight.y,
+                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
                             }
                             else
                             {
-                                radiance += hazeShare * hazeScattering * InScattered(world, direction, 1.0, hazeAmbientRadiance, isotropy,
-                                    0.0);
+                                radiance += hazeShare * hazeScattering * InScattered(world, direction, daylight.y,
+                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
                             }
                         }
                     }

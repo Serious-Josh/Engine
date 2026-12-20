@@ -16,6 +16,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct WeatherClimate;
@@ -34,6 +35,8 @@ namespace Weather
     // the old model's start. ENGINE_WEATHER_START_CACHE=0 turns the cache off.
     // =============================================================================================================================
     inline constexpr std::uint32_t kStartCacheVersion = 2;
+    // A built game's start (a start cache file), asked of the FileReader when there is no cache directory.
+    inline constexpr std::string_view PackagedStartPath = "Weather/Start.ewstart";
 
     class AreaWeather;
     class GlobalWeather;

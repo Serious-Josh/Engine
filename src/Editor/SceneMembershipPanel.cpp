@@ -121,7 +121,7 @@ void SceneMembershipPanel::Refresh(const ProjectPaths& paths, const ProjectAsset
 
         try
         {
-            ProjectSceneMembership::ReadScenes(readPaths, readRegistry, read->scenes, read->problems, &read->cancel);
+            ProjectSceneMembership::ReadSceneHeaders(readPaths, readRegistry, read->scenes, read->problems, &read->cancel);
         }
         catch(const std::exception& exception)
         {

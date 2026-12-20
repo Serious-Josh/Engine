@@ -27,6 +27,8 @@
 // (spatial radiance) and 3 (spatial - temporal difference) of the final iteration; the other views come from the
 // D.3B.2 diagnostic entry point. Nothing here writes the temporal history.
 
+#include "SceneDepth.hlsli"
+
 struct PathTraceAtrousConstants
 {
     row_major float4x4 inverseCameraRelativeViewProjection;
@@ -67,7 +69,7 @@ struct PathTraceAtrousConstants
 ConstantBuffer<PathTraceAtrousConstants> constants : register(b0);
 
 static const float PATH_TRACE_ATROUS_HALF_MAXIMUM = 65504.0f;
-static const float PATH_TRACE_ATROUS_MAXIMUM_MATERIALS = 2048.0f;
+static const float PATH_TRACE_ATROUS_MAXIMUM_MATERIALS = 8192.0f; // MaterialRowChannel.hlsli: row 4096
 
 static const float PATH_TRACE_ATROUS_MINIMUM_ALBEDO = 0.02f;
 static const float PATH_TRACE_ATROUS_LUMINANCE_EPSILON = 1.0e-8f;
@@ -134,7 +136,7 @@ PathTraceAtrousSample PathTraceAtrousLoadGuides(int2 pixel)
     bool exactMaterial = isfinite(surface.w) && surface.w >= 0.0f && surface.w == floor(surface.w) &&
         surface.w < PATH_TRACE_ATROUS_MAXIMUM_MATERIALS;
 
-    if(!(depth < 1.0f) || !(depth >= 0.0f) || !exactMaterial)
+    if(!SceneDepthIsSurface(depth) || !exactMaterial)
     {
         return result;
     }

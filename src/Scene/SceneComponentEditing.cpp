@@ -157,6 +157,17 @@ namespace
         threadSet.sceneMessage = "Thread Set editing requires an initialized scene without pending structure changes.";
         threadSet.historyLabel = "Threads";
 
+        Rules& streamingSource = table[14];
+        streamingSource = Rules::Inspector("SetObjectStreaming", "Streaming authoring requires an idle editable scene.",
+            "Streaming target belongs to a stale scene selection.", "The streaming component changed since inspection; edit rejected.",
+            true, true);
+        streamingSource.sceneMessage = "Streaming editing requires an initialized scene without pending structure changes.";
+        streamingSource.historyLabel = "Streaming Source";
+        table[15] = streamingSource;
+        table[15].historyLabel = "Streaming Crossing";
+        table[16] = streamingSource;
+        table[16].historyLabel = "Save State";
+
         return table;
     }
 }
@@ -298,6 +309,30 @@ void FileSceneRuntime::CommitMeshRendererWrite(bool prepared, Ecs::EditTransacti
     }
 
     MirrorEcsShadow(operation);
+}
+
+bool FileSceneRuntime::LevelHasLiveTransformEdits(std::size_t levelIndex) const
+{
+    if(!m_ecsShadow)
+    {
+        return true;
+    }
+
+    const auto& objects = m_scene.GetSlots();
+
+    for(const auto& [guid, entity] : m_ecsShadow->LevelEntities(levelIndex))
+    {
+        const SceneEcs::LocalTransform* stored = m_ecsShadow->Registry().TryGet<SceneEcs::LocalTransform>(entity);
+        const auto slot = m_objectMapping.idToRuntimeIndex.find(m_ecsShadow->EntityRuntimeID(entity));
+
+        if(!stored || slot == m_objectMapping.idToRuntimeIndex.end() || slot->second >= objects.size() ||
+            !SameTransform(objects.GetLocalTransform(slot->second), stored->value))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 std::vector<bool> FileSceneRuntime::GetChangedLevels() const

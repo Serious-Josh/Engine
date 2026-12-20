@@ -6,6 +6,7 @@
 #include "Scene/SceneDocumentAdapter.h"
 #include "Scene/SceneEcsShadow.h"
 #include "Scene/SceneHierarchyEdits.h"
+#include "assets/ProjectCompositeWorld.h"
 #include <exception>
 #include <string>
 #include <new>
@@ -542,6 +543,20 @@ bool Engine::LoadCompositeLevel(std::size_t levelIndex, const CompositeWorldSour
         return false;
     }
 
+    CompositeWorldSource read;
+
+    if(!source && levelIndex < owner->GetCompositeWorld()->localSources.size() &&
+        owner->GetCompositeWorld()->localSources[levelIndex].released)
+    {
+        if(!ProjectCompositeWorld::ReadSource(GetActiveProject().GetPaths(),
+            owner->GetCompositeWorld()->localSources[levelIndex].relativePath, read, error))
+        {
+            return false;
+        }
+
+        source = &read;
+    }
+
     CancelMeshResidencyAcceptance();
     std::vector<RenderObjectID> pending;
 
@@ -554,7 +569,7 @@ bool Engine::LoadCompositeLevel(std::size_t levelIndex, const CompositeWorldSour
     EnsureLevelMeshResidency(*owner);
     ScheduleInsertedMeshes(*owner, pending);
     m_levelCommitLog.Record({m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id, true,
-        source ? LevelDigest(source->bytes) : 0, LevelStateDigest(*owner)});
+        source ? LevelDigest(source->bytes) : 0, LevelStateDigest(*owner, levelIndex)});
     return true;
 }
 
@@ -580,7 +595,7 @@ bool Engine::UnloadCompositeLevel(std::size_t levelIndex, std::string& error)
     m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
     m_editor.PublishRestoredObjectSelection(*owner, std::nullopt, std::string(m_demoSceneManager.GetActiveSceneName()), false);
     m_levelCommitLog.Record({m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id, false, 0,
-        LevelStateDigest(*owner)});
+        LevelStateDigest(*owner, levelIndex)});
 
     // ECS phase 9 (9e-9): a batch-committed level unloaded whole leaves the World's counts too.
     if(const auto manifest = m_levelManifests.find(levelIndex); manifest != m_levelManifests.end())
@@ -614,8 +629,23 @@ void Engine::SetLevelLoaderMode(LevelLoader::Mode mode, std::size_t workers)
 
 bool Engine::RequestCompositeLevelLoad(std::size_t levelIndex, std::string& error)
 {
+    error.clear();
     auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
-    const CompositeWorld* composite = owner ? owner->GetCompositeWorld() : nullptr;
+
+    if(!owner || !SubmitLevelLoad(*owner, levelIndex, error))
+    {
+        error = error.empty() ? "Only an unloaded Local Level of the open World can be requested." : error;
+        return false;
+    }
+
+    KeepLevelLoaded(levelIndex, true);
+    return true;
+}
+
+bool Engine::SubmitLevelLoad(FileBackedDemoScene& scene, std::size_t levelIndex, std::string& error)
+{
+    FileBackedDemoScene* owner = &scene;
+    const CompositeWorld* composite = owner->GetCompositeWorld();
 
     if(!composite || levelIndex >= composite->levels.size() || composite->loaded[levelIndex])
     {
@@ -625,7 +655,7 @@ bool Engine::RequestCompositeLevelLoad(std::size_t levelIndex, std::string& erro
 
     if(!m_levelLoader)
     {
-        SetLevelLoaderMode(LevelLoader::Mode::Threaded);
+        SetLevelLoaderMode(LevelLoader::Mode::Threaded, 2);
     }
 
     // The request carries copies only (the worker reads the member's file itself).
@@ -633,13 +663,19 @@ bool Engine::RequestCompositeLevelLoad(std::size_t levelIndex, std::string& erro
     request.levelIndex = levelIndex;
     request.levelID = composite->levels[levelIndex].id;
     request.worldID = composite->worldID;
-    request.placement = composite->worldSource.document.members[levelIndex].placement;
+    request.placement = composite->levels[levelIndex].placement;
     request.projectRoot = owner->GetProjectRoot();
     request.relativePath = composite->localSources[levelIndex].relativePath;
+
+    if(owner->IsArchiveActivation())
+    {
+        request.archive = owner->ArchiveSource()->provider;
+    }
+
     request.policies = owner->m_runtime->GetLevelTable().GetWorldPolicies();
     QueueLevelEvent(LevelEventType::Loading, request.levelID);
     m_levelRequestFrames[levelIndex] = m_levelEventFrame;
-    m_levelLoader->Submit(std::move(request));
+    m_requestedLevels[levelIndex] = m_levelLoader->Submit(std::move(request));
     return true;
 }
 
@@ -649,8 +685,14 @@ void Engine::AdvanceLevelLoads()
 
     // ECS phase 9 (9e-9): last frame's lifecycle events delivered at the start of this one.
     ++m_levelEventFrame;
+    const std::size_t firstLevelEvent = m_deliveredLevelEvents.size();
     m_deliveredLevelEvents.insert(m_deliveredLevelEvents.end(), m_queuedLevelEvents.begin(), m_queuedLevelEvents.end());
     m_queuedLevelEvents.clear();
+
+    if(auto* playing = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene()))
+    {
+        DeliverLevelEvents(*playing, firstLevelEvent);
+    }
 
     if(m_deliveredLevelEvents.size() > 1024)
     {
@@ -666,6 +708,7 @@ void Engine::AdvanceLevelLoads()
 
     for(StagedLevel& staged : completed)
     {
+        WarmLevelAssets(staged);
         m_stagedLevels.push_back(std::move(staged));
     }
 
@@ -675,7 +718,7 @@ void Engine::AdvanceLevelLoads()
     const bool streaming = owner && owner->m_runtime && owner->m_runtime->IsLevelStreaming();
     // ECS phase 9 (9f): during Game Play (the Editor's or a runtime session's) only on the runtime streaming path
     // (SetPlayLevelStreaming).
-    const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
+    const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive() || m_gameSaves.IsRestarting();
     const bool playStreaming = playing && PlayStreamingActive();
 
     if(owner && owner->m_runtime && owner->GetCompositeWorld())
@@ -687,9 +730,15 @@ void Engine::AdvanceLevelLoads()
         }
 
         // D1: back to the pre-Play level set once Play has stopped.
-        if(!playing && m_prePlayLoadedLevels)
+        if(!playing && m_prePlayLoadedLevels && m_startup.mode == EngineStartup::Mode::Editor)
         {
+            m_levelScripts.Reset();
             RestorePrePlayLevels(*owner);
+
+            if(m_worldPlay)
+            {
+                EndWorldPlay(*owner);
+            }
         }
 
         if(!playing || playStreaming)
@@ -700,10 +749,11 @@ void Engine::AdvanceLevelLoads()
 
     if(owner && owner->m_runtime)
     {
-        owner->m_runtime->SetPlayLevelStreaming(playStreaming);
+        owner->m_runtime->SetPlayLevelStreaming(playStreaming, playStreaming ? PlaySlotReserve(*owner->m_runtime) : 0);
     }
 
     if(!owner || !owner->GetCompositeWorld() || (playing && !playStreaming) || m_demoSceneManager.HasPendingSceneChange() ||
+        (!streaming && !playing && m_editor.IsEditInProgress()) ||
         (!streaming && ((m_stagedLevels.empty() && m_pendingLevelUnloads.empty()) || m_pendingEditorMembership ||
         m_pendingSceneObjectCreation || m_pendingSceneObjectDeletion || m_pendingSceneObjectRestoration || m_pendingMaterialAssignment ||
         m_pendingEditorSceneOperation)))
@@ -718,7 +768,7 @@ void Engine::AdvanceLevelLoads()
         const std::size_t levelIndex = m_pendingLevelUnloads.front();
         m_pendingLevelUnloads.pop_front();
 
-        if(!owner->BeginCompositeLevelUnload(levelIndex, error))
+        if(!owner->BeginCompositeLevelUnload(levelIndex, error, m_discardedLevels.contains(levelIndex)))
         {
             Log::Warning("Local Level " + std::to_string(levelIndex) + " was not unloaded: " + error);
             return;
@@ -732,22 +782,35 @@ void Engine::AdvanceLevelLoads()
         if(playStreaming)
         {
             std::string disableError;
-            QueueLevelEvent(LevelEventType::Deactivating, m_unloadingLevelRecord->levelID);
+
+            if(GameRuntime::IsLevelEnabled(*owner->m_runtime, static_cast<std::uint32_t>(levelIndex + 1)))
+            {
+                QueueLevelEvent(LevelEventType::Deactivating, m_unloadingLevelRecord->levelID);
+            }
+
+            m_gameRuntime.RecordLevel(*owner->m_runtime, static_cast<std::uint32_t>(levelIndex + 1), true);
 
             if(!m_gameRuntime.SetLevelEnabled(*owner->m_runtime, static_cast<std::uint32_t>(levelIndex + 1), false, disableError))
             {
                 Log::Warning("Local Level " + m_unloadingLevelRecord->levelID + " could not leave the simulation: " + disableError);
             }
 
-            Log::Warning("Local Level '" + owner->GetCompositeWorld()->levels[levelIndex].name +
-                "' unloads during Play: references to its objects resolve empty.");
-            ++m_playLevelUnloadWarnings;
+            if(!m_gameRuntime.DestroyLevelSpawns(*owner->m_runtime, static_cast<std::uint32_t>(levelIndex + 1), m_renderer, disableError))
+            {
+                Log::Warning("Objects spawned into Local Level " + m_unloadingLevelRecord->levelID + " could not leave: " + disableError);
+            }
+
+            if(!m_worldPlay)
+            {
+                Log::Warning("Local Level '" + owner->GetCompositeWorld()->levels[levelIndex].name +
+                    "' unloads during Play: references to its objects resolve empty.");
+                ++m_playLevelUnloadWarnings;
+            }
         }
         QueueLevelEvent(LevelEventType::Hidden, m_unloadingLevelRecord->levelID);
         QueueLevelEvent(LevelEventType::Unloading, m_unloadingLevelRecord->levelID);
         std::erase_if(m_levelRevealWaits, [&](const RevealWait& wait) { return wait.levelIndex == levelIndex; });
         m_levelCommitWaitFrames = 0;
-        m_editor.PublishRestoredObjectSelection(*owner, std::nullopt, std::string(m_demoSceneManager.GetActiveSceneName()), false);
     }
     else if(!streaming)
     {
@@ -756,19 +819,54 @@ void Engine::AdvanceLevelLoads()
         {
             const auto requested = m_levelRequestFrames.find(m_stagedLevels.front().levelIndex);
 
-            if(requested != m_levelRequestFrames.end() && m_levelEventFrame < requested->second + PlayCommitDelayFrames)
+            if(!m_worldPlay && requested != m_levelRequestFrames.end() && m_levelEventFrame < requested->second + PlayCommitDelayFrames)
             {
+                return;
+            }
+        }
+
+        // Its files are being looked up on a worker; the commit would otherwise do that here, object by object.
+        if(const auto warming = m_levelAssetWarming.find(m_stagedLevels.front().sequence); warming != m_levelAssetWarming.end())
+        {
+            if(!warming->second.Finished())
+            {
+                return;
+            }
+
+            m_levelAssetWarming.erase(warming);
+        }
+
+        // Streaming phase 1 (p1-01): the level's materials join the material table before its first object binds one. Until they
+        // have, the level stays staged, so its reveal waits too.
+        if(m_stagedLevels.front().succeeded)
+        {
+            using Step = FileSceneAssetCatalog::MaterialAdmissionStep;
+            const Step admitted = owner->m_assets.AdmitLevelMaterials(m_renderer, m_stagedLevels.front().manifest.materials,
+                LevelCommitBudgetNs(), error);
+
+            if(admitted == Step::Wait)
+            {
+                return;
+            }
+
+            if(admitted == Step::Failed)
+            {
+                Log::Warning("Staged Local Level " + m_stagedLevels.front().levelID + " was not committed: " + error);
+                QueueLevelEvent(LevelEventType::Failed, m_stagedLevels.front().levelID, error);
+                m_requestedLevels.erase(m_stagedLevels.front().levelIndex);
+                m_stagedLevels.pop_front();
                 return;
             }
         }
 
         StagedLevel staged = std::move(m_stagedLevels.front());
         m_stagedLevels.pop_front();
+        m_requestedLevels.erase(staged.levelIndex);
 
         if(!owner->BeginStagedLevelCommit(staged, error))
         {
             Log::Warning("Staged Local Level " + staged.levelID + " was not committed: " + error);
-            QueueLevelEvent(LevelEventType::Failed, staged.levelID);
+            QueueLevelEvent(LevelEventType::Failed, staged.levelID, error);
             return;
         }
 
@@ -784,6 +882,8 @@ void Engine::AdvanceLevelLoads()
     }
 
     m_levelCommitWaitFrames = 0;
+    // A spawned object's publication that gives way to the level is not one that failed.
+    m_spawnResidencyDisplaced = m_spawnResidencyOutstanding && !m_spawnResidencyPublished;
     CancelMeshResidencyAcceptance();
 
     if(owner->m_runtime->IsLevelUnloading())
@@ -794,8 +894,11 @@ void Engine::AdvanceLevelLoads()
         {
             return !playStreaming || m_gameRuntime.OnLevelObjectsRemoving(*owner->m_runtime, ids, sessionError);
         };
+        const std::uint64_t previousRevision = owner->GetScene().GetStructureRevision();
         const auto unloaded = owner->AdvanceCompositeLevelUnload(m_renderer, LevelCommitBudgetNs(), error, beforeDelete);
+        m_editor.AcceptLevelStreaming(*owner, previousRevision, m_unloadingLevelRecord ? m_unloadingLevelRecord->levelID : std::string());
         m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+        AcceptStreamedMeshChange(*owner, previousRevision, {}, owner->m_runtime->GetLastLevelUnloadBatch());
 
         if(playStreaming && unloaded != FileSceneRuntime::LevelCommitStep::Failed &&
             !m_gameRuntime.OnLevelObjectsRemoved(*owner->m_runtime, m_renderer, owner->m_runtime->GetLastLevelUnloadBatch(), sessionError))
@@ -825,8 +928,18 @@ void Engine::AdvanceLevelLoads()
         }
         else if(unloaded == FileSceneRuntime::LevelCommitStep::Done && m_unloadingLevelRecord)
         {
-            m_unloadingLevelRecord->stateDigest = LevelStateDigest(*owner);
             QueueLevelEvent(LevelEventType::Unloaded, m_unloadingLevelRecord->levelID);
+
+            // Its file is its content again.
+            for(std::size_t level = 0; level < owner->GetCompositeWorld()->levels.size(); ++level)
+            {
+                if(owner->GetCompositeWorld()->levels[level].id == m_unloadingLevelRecord->levelID)
+                {
+                    m_unloadingLevelRecord->stateDigest = LevelStateDigest(*owner, level);
+                    m_discardedLevels.erase(level);
+                    owner->m_runtime->ClearChangedLevel(level + 1);
+                }
+            }
 
             // The level's manifest leaves the World's counts.
             for(auto manifest = m_levelManifests.begin(); manifest != m_levelManifests.end(); ++manifest)
@@ -856,13 +969,16 @@ void Engine::AdvanceLevelLoads()
     }
 
     std::vector<RenderObjectID> pending;
+    const std::uint64_t previousRevision = owner->GetScene().GetStructureRevision();
     const auto step = owner->AdvanceStagedLevelCommit(m_renderer, LevelCommitBudgetNs(), pending, error);
+    m_editor.AcceptLevelStreaming(*owner, previousRevision, {});
 
     // 9f: during Play the batch's objects join the session: bodies disabled, scripts constructed with OnStart deferred.
     if(playStreaming && step != FileSceneRuntime::LevelCommitStep::Failed && m_committingLevelRecord)
     {
         std::string sessionError;
         const auto levelIndex = static_cast<std::uint32_t>(m_committingManifest ? m_committingManifest->first + 1 : 0);
+        const auto sessionStart = std::chrono::steady_clock::now();
 
         if(!m_gameRuntime.OnLevelObjectsInserted(*owner->m_runtime, m_renderer, levelIndex, owner->m_runtime->GetLastLevelCommitBatch(),
             sessionError))
@@ -871,6 +987,9 @@ void Engine::AdvanceLevelLoads()
             Log::Error("A Play-time level commit could not join the session; stopping Game Play: " + sessionError);
             m_gameStopping = !m_gameRuntime.Stop(*owner->m_runtime, m_renderer);
         }
+
+        owner->m_runtime->CountLevelCommitSession(LevelCommitBudgetNs(), static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sessionStart).count()));
     }
 
     if(step == FileSceneRuntime::LevelCommitStep::Failed)
@@ -880,7 +999,7 @@ void Engine::AdvanceLevelLoads()
 
         if(m_committingLevelRecord)
         {
-            QueueLevelEvent(LevelEventType::Failed, m_committingLevelRecord->levelID);
+            QueueLevelEvent(LevelEventType::Failed, m_committingLevelRecord->levelID, error);
         }
 
         m_committingLevelRecord.reset();
@@ -889,12 +1008,13 @@ void Engine::AdvanceLevelLoads()
     }
 
     m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+    AcceptStreamedMeshChange(*owner, previousRevision, owner->m_runtime->GetLastLevelCommitBatch(), {});
     EnsureLevelMeshResidency(*owner);
     ScheduleInsertedMeshes(*owner, pending);
 
     if(step == FileSceneRuntime::LevelCommitStep::Done && m_committingLevelRecord)
     {
-        m_committingLevelRecord->stateDigest = LevelStateDigest(*owner);
+        m_committingLevelRecord->stateDigest = m_committingManifest ? LevelStateDigest(*owner, m_committingManifest->first) : 0;
         QueueLevelEvent(LevelEventType::Committed, m_committingLevelRecord->levelID);
 
         // The level's manifest joins the World's counts; its reveal waits for its gate.
@@ -902,6 +1022,10 @@ void Engine::AdvanceLevelLoads()
         {
             m_committingManifest->second.AddTo(m_levelAssetReferences);
             m_levelRevealWaits.push_back({m_committingManifest->first, 0});
+            // p1-08: the level's objects and their materials are in the scene and not drawn yet; request what they need now
+            // (a material kept from before changes no table revision, which is what the hint otherwise goes by).
+            m_sceneTierHintScene = nullptr;
+            UpdateSceneMaterialTierHint();
             m_levelManifests[m_committingManifest->first] = std::move(m_committingManifest->second);
             m_committingManifest.reset();
         }
@@ -912,30 +1036,106 @@ void Engine::AdvanceLevelLoads()
     }
 }
 
-void Engine::QueueLevelEvent(LevelEventType type, const std::string& levelID)
+void Engine::WarmLevelAssets(const StagedLevel& staged)
 {
+    const auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!staged.succeeded || !owner || m_startup.mode != EngineStartup::Mode::Editor)
+    {
+        return;
+    }
+
+    std::vector<std::filesystem::path> files;
+
+    for(const auto* references : {&staged.manifest.meshes, &staged.manifest.materials})
+    {
+        for(const auto& [reference, count] : *references)
+        {
+            const auto id = AssetID::ParseReference(reference);
+
+            if(const AssetRecord* record = id ? m_projectAssetRegistry.Find(*id) : nullptr)
+            {
+                files.push_back(record->relativePath);
+            }
+        }
+    }
+
+    // Levels unloaded or canceled before their commit.
+    std::erase_if(m_levelAssetWarming, [](const auto& entry) { return entry.second.Finished(); });
+
+    if(!files.empty())
+    {
+        m_levelAssetWarming[staged.sequence] = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, 0,
+            [root = owner->GetProjectRoot(), files = std::move(files)](const JobPool::Context&)
+        {
+            ProjectAssetResolver::Warm(root, files);
+        });
+    }
+}
+
+void Engine::QueueLevelEvent(LevelEventType type, const std::string& levelID, const std::string& error)
+{
+    if(type == LevelEventType::Failed)
+    {
+        if(const std::optional<std::size_t> level = m_levelStreaming.FindLevel(levelID))
+        {
+            m_levelStreaming.ReportFailure(*level, m_levelStreamingSeconds, error);
+        }
+    }
+
     m_queuedLevelEvents.push_back({type, levelID, m_levelEventFrame});
+}
+
+bool Engine::AreLevelTexturesReady(const FileBackedDemoScene& owner, std::size_t levelIndex) const
+{
+    const auto manifest = m_levelManifests.find(levelIndex);
+    return manifest == m_levelManifests.end() || std::ranges::all_of(manifest->second.materials, [&](const auto& material)
+    {
+        return owner.m_assets.AreMaterialTexturesReady(material.first);
+    });
 }
 
 void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
 {
-    // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them), or the wait budget
-    // spent (a mesh that cannot load does not hold its level hidden); its lights reach the extract with the reveal.
+    // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them) and every texture bound, or the wait budget
+    // spent (a mesh that cannot load does not hold its level hidden); its lights reach the extract with the reveal. Also the
+    // pipelines its materials need first (p1-08), so the reveal compiles none on this thread. Play's activation frame stays
+    // fixed: it does not follow compile timing.
     for(auto wait = m_levelRevealWaits.begin(); wait != m_levelRevealWaits.end();)
     {
         const std::size_t row = wait->levelIndex + 1;
         ++wait->frames;
+
+        if(wait->published != m_automaticMeshResidency.published)
+        {
+            wait->published = m_automaticMeshResidency.published;
+            wait->since = std::chrono::steady_clock::now();
+        }
+
         // 9f: during Play the level activates a fixed number of frames after its last batch (the activation frame does not follow
         // residency timing); its bodies are enabled and its scripts start before the reveal.
         const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
-        const bool ready = playing ? wait->frames >= PlayActivationDelayFrames :
-            owner.m_runtime->AreLevelMeshesResident(row) || wait->frames >= LevelRevealWaitFrames;
+        // Play in a World has no fixed frame: the sources decide what is active.
+        const bool ready = playing && !m_worldPlay ? wait->frames >= PlayActivationDelayFrames &&
+                !m_physicsSimulation.IsLevelAwaitingCollisions(*owner.m_runtime, static_cast<std::uint32_t>(row)) :
+            (owner.m_runtime->AreLevelMeshesResident(row) && m_renderer.AreFirstUsePipelinesReady() &&
+                !m_renderer.AreOpaqueRebuildsWaiting() && AreLevelTexturesReady(owner, wait->levelIndex)) ||
+                std::chrono::steady_clock::now() - wait->since >= LevelRevealWait;
 
-        if(ready)
+        // What was spawned into it earlier comes back first, a few objects per frame.
+        if(ready && playing && m_gameRuntime.RestoreLevelSpawns(*owner.m_runtime, m_renderer, &owner.m_assets, static_cast<std::uint32_t>(row)))
+        {
+            ++wait;
+        }
+        else if(ready)
         {
             std::string enableError;
 
-            if(playing && !m_gameRuntime.SetLevelEnabled(*owner.m_runtime, static_cast<std::uint32_t>(row), true, enableError))
+            if(m_worldPlay)
+            {
+                // Its activation is the controller's decision.
+            }
+            else if(playing && !m_gameRuntime.SetLevelEnabled(*owner.m_runtime, static_cast<std::uint32_t>(row), true, enableError))
             {
                 Log::Warning("Local Level " + owner.GetCompositeWorld()->levels[wait->levelIndex].id + " could not join the simulation: " +
                     enableError);
@@ -945,7 +1145,7 @@ void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
                 QueueLevelEvent(LevelEventType::Activated, owner.GetCompositeWorld()->levels[wait->levelIndex].id);
             }
 
-            if(owner.m_runtime->RevealLevel(row))
+            if(owner.m_runtime->RevealLevel(row, !m_worldPlay))
             {
                 QueueLevelEvent(LevelEventType::Revealed, owner.GetCompositeWorld()->levels[wait->levelIndex].id);
             }
@@ -1076,8 +1276,21 @@ bool Engine::RequestCompositeLevelUnload(std::size_t levelIndex, std::string& er
     error.clear();
     auto* owner = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
 
-    if(!owner || !owner->GetCompositeWorld() || (IsEditorGameOwningSimulation() && !PlayStreamingActive()) ||
-        !owner->CanUnloadCompositeLevel(levelIndex, error) ||
+    if(!owner || !QueueLevelUnload(*owner, levelIndex, error))
+    {
+        return false;
+    }
+
+    KeepLevelLoaded(levelIndex, false);
+    return true;
+}
+
+bool Engine::QueueLevelUnload(FileBackedDemoScene& scene, std::size_t levelIndex, std::string& error)
+{
+    const FileBackedDemoScene* owner = &scene;
+
+    if(!owner->GetCompositeWorld() || (IsEditorGameOwningSimulation() && !PlayStreamingActive()) ||
+        !owner->CanUnloadCompositeLevel(levelIndex, error, m_discardedLevels.contains(levelIndex)) ||
         std::find(m_pendingLevelUnloads.begin(), m_pendingLevelUnloads.end(), levelIndex) != m_pendingLevelUnloads.end())
     {
         if(error.empty())
@@ -1112,28 +1325,71 @@ bool Engine::CancelLevelCommit(std::string& error)
 
 std::uint64_t Engine::LevelCommitBudgetNs() const
 {
-    static const std::uint64_t budget = []
+    static const std::optional<std::uint64_t> budget = []
     {
         const char* value = std::getenv("ENGINE_LEVEL_COMMIT_BUDGET_MS");
-        const double milliseconds = value && *value ? std::atof(value) : 2.0;
-        return static_cast<std::uint64_t>((std::max)(milliseconds, 0.0) * 1.0e6);
+        return value && *value ? std::optional(static_cast<std::uint64_t>((std::max)(std::atof(value), 0.0) * 1.0e6)) : std::nullopt;
     }();
+    constexpr std::uint64_t editingBudget = 1'000'000;
+    // A batch and what its session does with it.
+    constexpr std::uint64_t playBudget = 1'500'000;
+    constexpr std::uint64_t loadingScreenBudget = 30'000'000;
 
-    return budget;
+    if(IsLoadingScreenShown())
+    {
+        return budget.value_or(loadingScreenBudget);
+    }
+
+    const bool editing = m_startup.mode == EngineStartup::Mode::Editor && !IsEditorGameOwningSimulation();
+    return budget.value_or(editing ? editingBudget : playBudget);
 }
 
-std::uint64_t Engine::LevelStateDigest(const FileBackedDemoScene& owner) const
+void Engine::AcceptStreamedMeshChange(FileBackedDemoScene& owner, std::uint64_t previousRevision,
+    std::span<const SceneStructureDelta::PlacedObject> inserted, std::span<const std::string> removed)
 {
-    // The level rows (id, state) and the registry's entity count per level: the same commits in the same order give the same digest.
-    const SceneEcsShadow* shadow = owner.m_runtime->GetEcsShadow();
-    const SceneLevels::LevelTable& table = owner.m_runtime->GetLevelTable();
-    std::string text;
+    const std::uint64_t revision = owner.GetScene().GetStructureRevision();
+    AutomaticMeshResidency& scheduler = m_automaticMeshResidency;
 
-    for(std::size_t level = 0; level < table.Size(); ++level)
+    // Both lists already cover the scene before the batch: only the batch's own objects are looked at. The arriving meshes join
+    // the import queue's end.
+    if(m_meshImportPrefetchOrderRevision == previousRevision && m_meshImportPrefetchRuntime == owner.GetRuntimeIdentity())
     {
-        text += table.Find(level)->id + ':' + SceneLevels::LevelStateName(table.Find(level)->state) + ':' +
-            std::to_string(shadow ? shadow->LevelEntityCount(level) : 0) + ';';
+        if(m_meshImportPrefetchNext == m_meshImportPrefetchOrder.size())
+        {
+            m_meshImportPrefetchOrder.clear();
+            m_meshImportPrefetchNext = 0;
+        }
+
+        for(const SceneStructureDelta::PlacedObject& placed : inserted)
+        {
+            const std::string& reference = placed.object.meshReference;
+
+            if(!reference.empty() && std::find(m_meshImportPrefetchOrder.begin() + static_cast<std::ptrdiff_t>(m_meshImportPrefetchNext),
+                m_meshImportPrefetchOrder.end(), reference) == m_meshImportPrefetchOrder.end() &&
+                !owner.m_assets.FindRetainedMesh(reference))
+            {
+                m_meshImportPrefetchOrder.push_back(reference);
+            }
+        }
+
+        m_meshImportPrefetchOrderRevision = revision;
     }
+
+    // Objects that left need no scan for meshes to load. A recorded failure keeps the whole rescan, which forgets it.
+    if(inserted.empty() && scheduler.enabled && scheduler.structureRevision == previousRevision && scheduler.failures.empty())
+    {
+        scheduler.structureRevision = revision;
+        scheduler.eligible -= (std::min)(scheduler.eligible, removed.size());
+    }
+}
+
+std::uint64_t Engine::LevelStateDigest(const FileBackedDemoScene& owner, std::size_t levelIndex) const
+{
+    // The level's row (id, state) and entity count: the same commits in the same order give the same digests.
+    const SceneEcsShadow* shadow = owner.m_runtime->GetEcsShadow();
+    const SceneLevels::LevelRow* row = owner.m_runtime->GetLevelTable().Find(levelIndex + 1);
+    const std::string text = row ? row->id + ':' + SceneLevels::LevelStateName(row->state) + ':' +
+        std::to_string(shadow ? shadow->LevelEntityCount(levelIndex + 1) : 0) : std::string();
 
     return LevelDigest(text);
 }
@@ -1145,12 +1401,18 @@ void Engine::ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vecto
         return;
     }
 
-    // The scan resumes at the first inserted slot (the structure changed), so the new objects are found at once.
+    // The inserted slots are looked at next; a scan in progress goes on after them.
     auto& scheduler = m_automaticMeshResidency;
     scheduler.structureRevision = owner.GetScene().GetStructureRevision();
-    // ECS phase 9 (9d-4): an unsettled scan keeps its earlier cursor (a canceled batch's entries went back to the scan there).
-    const RenderObjectID first = *std::min_element(slots.begin(), slots.end());
-    scheduler.cursor = scheduler.settled ? first : (std::min)(scheduler.cursor, first);
+    scheduler.pending.insert(scheduler.pending.end(), slots.begin(), slots.end());
+
+    if(scheduler.settled && scheduler.cursor != 0)
+    {
+        // A periodic look over a settled scene: nothing in it waits for a mesh.
+        scheduler.cursor = 0;
+        scheduler.slotsScanned = true;
+    }
+
     scheduler.settled = false;
     scheduler.retryAfter = std::chrono::steady_clock::now();
     m_residencyPublicationHoldUntil = m_renderer.GetFrameSerial() + 2;

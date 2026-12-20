@@ -1,3 +1,4 @@
+#include "SceneDepth.hlsli"
 #include "MaterialLighting.hlsli"
 #include "SceneLights.hlsli"
 #include "DiffuseHDRIConfig.hlsli"
@@ -724,7 +725,7 @@ void GIRayGeneration()
 
     const float depth = depthTexture.Load(int3(gbufferPixel, 0));
 
-    if(!isfinite(depth) || depth < 0.0f || depth >= 1.0f)
+    if(!SceneDepthIsSurface(depth))
     {
         return;
     }
@@ -787,8 +788,8 @@ void GIRayGeneration()
     // Phase D: the camera pixel's cone at the G-buffer point (its width there; this pass traces at half resolution, but the
     // surface was seen through a full-resolution pixel), widened by the cosine lobe the GI ray samples.
     {
-        const float4 nearPoint = mul(inverseViewProjection, float4(ndc, 0.0f, 1.0f));
-        const float4 farPoint = mul(inverseViewProjection, float4(ndc, 1.0f, 1.0f));
+        const float4 nearPoint = mul(inverseViewProjection, float4(ndc, SCENE_DEPTH_NEAR, 1.0f));
+        const float4 farPoint = mul(inverseViewProjection, float4(ndc, SCENE_DEPTH_FAR, 1.0f));
         const float3 near = nearPoint.xyz / nearPoint.w;
         const float3 far = farPoint.xyz / farPoint.w;
         // The camera end of the view ray (reversed or not): the nearer end to the surface.

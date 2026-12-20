@@ -40,6 +40,11 @@ constexpr const char* EAScriptSource =
     "    void OnStop() {}\n"
     "    void OnUpdate(float deltaTime) {}\n"
     "    void OnReload() {}\n"
+    "    void OnLevelEvent(World::LevelEvent event, const string &in level) {}\n"
+    "    void OnContactBegin(const SceneObject &in other) {}\n"
+    "    void OnContactEnd(const SceneObject &in other) {}\n"
+    "    void OnTriggerEnter(const SceneObject &in other) {}\n"
+    "    void OnTriggerExit(const SceneObject &in other) {}\n"
     "}\n";
 constexpr const char* OwnerProperty = "eaOwner_";
 
@@ -51,6 +56,14 @@ struct ObjectHandle
 {
     std::uint64_t world = 0;
     std::uint32_t slot = 0;
+    std::uint32_t reserved = 0;
+};
+
+// Script-visible place saved variables belong to: plain data copied by value. The default one holds nothing.
+struct SaveHandle
+{
+    std::uint64_t world = 0;
+    std::uint32_t place = 0;
     std::uint32_t reserved = 0;
 };
 
@@ -755,6 +768,8 @@ struct ScriptHost::Impl
     InputSource* input = nullptr;
     AudioService* audio = nullptr;
     WeatherService* weather = nullptr;
+    LevelService* levels = nullptr;
+    SaveService* saves = nullptr;
     std::size_t logCount = 0;
     // Next behaviour module name suffix (BuildClosure).
     std::uint64_t moduleSerial = 0;
@@ -800,14 +815,19 @@ struct ScriptHost::Impl
 
     // Runs one prepared call under the budget; the context never survives it. Fills
     // result.status and diagnostics. created receives a factory's returned object.
+    // Sets a callback's arguments; false when one does not fit.
+    using Arguments = std::function<bool(asIScriptContext&)>;
+
     void Run(asIScriptFunction& function, asIScriptObject* object, const ExecutionLimits& limits,
-        std::string_view diagnosticSection, asIScriptObject** created, const float* argument = nullptr)
+        std::string_view diagnosticSection, asIScriptObject** created, const float* argument = nullptr,
+        const Arguments& arguments = {})
     {
         Budget budget{limits.statements, std::chrono::steady_clock::now() + limits.timeout};
         std::unique_ptr<asIScriptContext, ContextDeleter> context(engine->CreateContext());
 
         if(!context || context->Prepare(&function) < 0 || (object && context->SetObject(object) < 0) ||
             (argument && context->SetArgFloat(0, *argument) < 0) ||
+            (arguments && !arguments(*context)) ||
             context->SetLineCallback(asFUNCTION(CheckBudget), &budget, asCALL_CDECL) < 0)
         {
             AddDiagnostic(result, "Cannot prepare bounded execution context.");
@@ -1466,6 +1486,387 @@ struct ScriptHost::Impl
     bool WeatherAvailable() const noexcept
     {
         return weather && executing && owner == std::this_thread::get_id();
+    }
+
+    // Runs one level-streaming call; `fallback` without a World or on any failure.
+    template<typename Value, typename Call>
+    static Value LevelCall(asIScriptGeneric* generic, Value fallback, Call call)
+    {
+        Impl& state = State(generic);
+
+        try
+        {
+            return state.levels && state.executing && state.owner == std::this_thread::get_id() ? call(*state.levels) : fallback;
+        }
+        catch(...)
+        {
+            return fallback;
+        }
+    }
+
+    static const std::string& LevelArgument(asIScriptGeneric* generic, asUINT index)
+    {
+        return *static_cast<const std::string*>(generic->GetArgObject(index));
+    }
+
+    static void ObjectGetReference(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ObjectHandle& object = *static_cast<const ObjectHandle*>(generic->GetObject());
+        std::string reference = state.Resolves(object) ? state.resolver->GetReference(object.slot) : std::string();
+        generic->SetReturnObject(&reference);
+    }
+
+    bool CanResolve() const noexcept
+    {
+        return resolver && world != 0 && executing && owner == std::this_thread::get_id();
+    }
+
+    static void WorldSpawn(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ObjectHandle& original = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+        const std::string& level = LevelArgument(generic, 2);
+        std::uint64_t request = 0;
+
+        try
+        {
+            const std::string levelID = level.empty() || !state.levels ? std::string() : state.levels->FindLevelID(level);
+
+            if(state.Resolves(original) && (level.empty() || !levelID.empty()))
+            {
+                const float place[3] = {position.x, position.y, position.z};
+                request = state.resolver->Spawn(original.slot, place, levelID);
+            }
+        }
+        catch(...)
+        {
+            request = 0;
+        }
+
+        generic->SetReturnQWord(request);
+    }
+
+    static void WorldGetSpawned(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        ObjectHandle found{};
+        std::uint32_t slot = 0;
+
+        try
+        {
+            if(state.CanResolve() && state.resolver->GetSpawned(generic->GetArgQWord(0), slot))
+            {
+                found = {state.world, slot, state.resolver->GenerationOf(slot)};
+            }
+        }
+        catch(...)
+        {
+            found = {};
+        }
+
+        generic->SetReturnObject(&found);
+    }
+
+    static void WorldDestroy(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ObjectHandle& object = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        bool destroyed = false;
+
+        try
+        {
+            destroyed = state.Resolves(object) && state.resolver->Destroy(object.slot);
+        }
+        catch(...)
+        {
+            destroyed = false;
+        }
+
+        generic->SetReturnByte(destroyed);
+    }
+
+    static void WorldResolve(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        ObjectHandle found{};
+        std::uint32_t slot = 0;
+
+        try
+        {
+            if(state.CanResolve() && state.resolver->ResolveReference(LevelArgument(generic, 0), slot))
+            {
+                found = {state.world, slot, state.resolver->GenerationOf(slot)};
+            }
+        }
+        catch(...)
+        {
+            found = {};
+        }
+
+        generic->SetReturnObject(&found);
+    }
+
+    static void LevelRequest(asIScriptGeneric* generic)
+    {
+        generic->SetReturnQWord(LevelCall(generic, std::uint64_t{0}, [&](LevelService& levels)
+        {
+            return levels.RequestLevel(LevelArgument(generic, 0), static_cast<LevelStateName>(generic->GetArgDWord(1)));
+        }));
+    }
+
+    static void LevelRequestBlocking(asIScriptGeneric* generic)
+    {
+        generic->SetReturnQWord(LevelCall(generic, std::uint64_t{0}, [&](LevelService& levels)
+        {
+            return levels.RequestBlocking(LevelArgument(generic, 0));
+        }));
+    }
+
+    static void LevelPrepareTeleport(asIScriptGeneric* generic)
+    {
+        generic->SetReturnQWord(LevelCall(generic, std::uint64_t{0}, [&](LevelService& levels)
+        {
+            const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(0));
+            const float place[3] = {position.x, position.y, position.z};
+            return levels.PrepareTeleport(place);
+        }));
+    }
+
+    static void LevelRelease(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(LevelCall(generic, false, [&](LevelService& levels) { return levels.Release(generic->GetArgQWord(0)); }));
+    }
+
+    static void LevelGetProgress(asIScriptGeneric* generic)
+    {
+        generic->SetReturnFloat(LevelCall(generic, 1.0f, [&](LevelService& levels) { return levels.GetProgress(generic->GetArgQWord(0)); }));
+    }
+
+    static void LevelIsReady(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(LevelCall(generic, true, [&](LevelService& levels)
+        {
+            return levels.GetProgress(generic->GetArgQWord(0)) >= 1.0f;
+        }));
+    }
+
+    static void LevelGetState(asIScriptGeneric* generic)
+    {
+        generic->SetReturnDWord(static_cast<asDWORD>(LevelCall(generic, LevelStateName::Unloaded, [&](LevelService& levels)
+        {
+            return levels.GetLevelState(LevelArgument(generic, 0));
+        })));
+    }
+
+    static void LevelSetSourceEnabled(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& object = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        generic->SetReturnByte(LevelCall(generic, false, [&](LevelService& levels)
+        {
+            return State(generic).Resolves(object) && levels.SetSourceEnabled(State(generic).resolver->GetObjectKey(object.slot), generic->GetArgByte(1) != 0);
+        }));
+    }
+
+    // Runs one save call; `fallback` without saves or on any failure.
+    template<typename Value, typename Call>
+    static Value SaveCall(asIScriptGeneric* generic, Value fallback, Call call)
+    {
+        Impl& state = State(generic);
+
+        try
+        {
+            return state.saves && state.executing && state.owner == std::this_thread::get_id() ? call(*state.saves) : fallback;
+        }
+        catch(...)
+        {
+            return fallback;
+        }
+    }
+
+    static void ReturnPlace(asIScriptGeneric* generic, std::uint32_t place)
+    {
+        SaveHandle handle{State(generic).world, place};
+        generic->SetReturnObject(&handle);
+    }
+
+    static void ConstructSaveHandle(asIScriptGeneric* generic)
+    {
+        new(generic->GetObject()) SaveHandle();
+    }
+
+    // The place of the Data object called; 0 when it is of another run of the game.
+    static std::uint32_t SavePlace(asIScriptGeneric* generic)
+    {
+        const SaveHandle& handle = *static_cast<const SaveHandle*>(generic->GetObject());
+        return handle.world == State(generic).world ? handle.place : 0;
+    }
+
+    static void SaveGame(asIScriptGeneric* generic)
+    {
+        ReturnPlace(generic, SaveCall(generic, 0u, [](SaveService& saves) { return saves.GamePlace(); }));
+    }
+
+    static void SaveLevel(asIScriptGeneric* generic)
+    {
+        ReturnPlace(generic, SaveCall(generic, 0u, [&](SaveService& saves) { return saves.LevelPlace(LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveObject(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& object = *static_cast<const ObjectHandle*>(generic->GetObject());
+        ReturnPlace(generic, SaveCall(generic, 0u, [&](SaveService& saves)
+        {
+            return State(generic).Resolves(object) ? saves.ObjectPlace(State(generic).resolver->GetReference(object.slot)) : 0u;
+        }));
+    }
+
+    template<typename Value>
+    static void SaveSet(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves)
+        {
+            SaveValue value;
+
+            if constexpr(std::is_same_v<Value, bool>)
+            {
+                value = generic->GetArgByte(1) != 0;
+            }
+            else if constexpr(std::is_same_v<Value, int>)
+            {
+                value = static_cast<std::int64_t>(static_cast<int>(generic->GetArgDWord(1)));
+            }
+            else if constexpr(std::is_same_v<Value, std::int64_t>)
+            {
+                value = static_cast<std::int64_t>(generic->GetArgQWord(1));
+            }
+            else if constexpr(std::is_same_v<Value, float>)
+            {
+                value = generic->GetArgFloat(1);
+            }
+            else if constexpr(std::is_same_v<Value, std::string>)
+            {
+                value = LevelArgument(generic, 1);
+            }
+            else
+            {
+                const ScriptVector3& vector = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+                value = std::array<float, 3>{vector.x, vector.y, vector.z};
+            }
+
+            return saves.Set(SavePlace(generic), LevelArgument(generic, 0), std::move(value));
+        }));
+    }
+
+    // Whole and decimal numbers read as each other; any other kind gives the fallback.
+    template<typename Value>
+    static Value SaveGet(asIScriptGeneric* generic, Value fallback)
+    {
+        return SaveCall(generic, fallback, [&](SaveService& saves)
+        {
+            const std::optional<SaveValue> value = saves.Get(SavePlace(generic), LevelArgument(generic, 0));
+
+            if(!value)
+            {
+                return fallback;
+            }
+
+            if constexpr(std::is_same_v<Value, std::int64_t>)
+            {
+                if(const float* number = std::get_if<float>(&*value))
+                {
+                    return std::abs(*number) < 9.0e18f ? static_cast<std::int64_t>(*number) : fallback;
+                }
+            }
+            else if constexpr(std::is_same_v<Value, float>)
+            {
+                if(const std::int64_t* number = std::get_if<std::int64_t>(&*value))
+                {
+                    return static_cast<float>(*number);
+                }
+            }
+
+            const Value* held = std::get_if<Value>(&*value);
+            return held ? *held : fallback;
+        });
+    }
+
+    static void SaveGetBool(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveGet<bool>(generic, generic->GetArgByte(1) != 0) ? 1 : 0);
+    }
+
+    static void SaveGetInt(asIScriptGeneric* generic)
+    {
+        const std::int64_t value = SaveGet<std::int64_t>(generic, static_cast<int>(generic->GetArgDWord(1)));
+        generic->SetReturnDWord(static_cast<asDWORD>(static_cast<int>(std::clamp<std::int64_t>(value, INT32_MIN, INT32_MAX))));
+    }
+
+    static void SaveGetInt64(asIScriptGeneric* generic)
+    {
+        generic->SetReturnQWord(static_cast<asQWORD>(SaveGet<std::int64_t>(generic, static_cast<std::int64_t>(generic->GetArgQWord(1)))));
+    }
+
+    static void SaveGetFloat(asIScriptGeneric* generic)
+    {
+        generic->SetReturnFloat(SaveGet<float>(generic, generic->GetArgFloat(1)));
+    }
+
+    static void SaveGetString(asIScriptGeneric* generic)
+    {
+        std::string value = SaveGet<std::string>(generic, LevelArgument(generic, 1));
+        generic->SetReturnObject(&value);
+    }
+
+    static void SaveGetVector3(asIScriptGeneric* generic)
+    {
+        const ScriptVector3& fallback = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+        const auto value = SaveGet<std::array<float, 3>>(generic, {fallback.x, fallback.y, fallback.z});
+        ReturnVector(generic, {value[0], value[1], value[2]});
+    }
+
+    static void SaveHas(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves)
+        {
+            return saves.Get(SavePlace(generic), LevelArgument(generic, 0)).has_value();
+        }));
+    }
+
+    static void SaveRemove(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves) { return saves.Remove(SavePlace(generic), LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveWrite(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves) { return saves.Write(LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveLoad(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves) { return saves.Load(LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveExists(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves) { return saves.Exists(LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveDelete(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [&](SaveService& saves) { return saves.Delete(LevelArgument(generic, 0)); }));
+    }
+
+    static void SaveIsBusy(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [](SaveService& saves) { return saves.IsBusy(); }));
+    }
+
+    static void SaveSucceeded(asIScriptGeneric* generic)
+    {
+        generic->SetReturnByte(SaveCall(generic, false, [](SaveService& saves) { return saves.Succeeded(); }));
     }
 
     static void ConstructWeatherReading(asIScriptGeneric* generic)
@@ -2225,6 +2626,96 @@ Result ScriptHost::InitializeWithLogDeclaration(const char* declaration)
         require(candidate->RegisterGlobalFunction("bool Resume()", asFUNCTION(Impl::WeatherResume), asCALL_GENERIC, &state));
         require(candidate->SetDefaultNamespace(""));
 
+        // Level streaming.
+        require(candidate->SetDefaultNamespace("World"));
+        require(candidate->RegisterEnum("LevelState"));
+
+        for(const auto& [name, value] : {std::pair("Unloaded", LevelStateName::Unloaded), std::pair("Changing", LevelStateName::Changing),
+            std::pair("Loaded", LevelStateName::Loaded), std::pair("Active", LevelStateName::Active)})
+        {
+            require(candidate->RegisterEnumValue("LevelState", name, static_cast<int>(value)));
+        }
+
+        require(candidate->RegisterEnum("LevelEvent"));
+
+        for(const auto& [name, value] : {std::pair("Loading", LevelEventName::Loading), std::pair("Loaded", LevelEventName::Loaded),
+            std::pair("Activated", LevelEventName::Activated), std::pair("Deactivating", LevelEventName::Deactivating),
+            std::pair("Unloading", LevelEventName::Unloading), std::pair("Unloaded", LevelEventName::Unloaded),
+            std::pair("Failed", LevelEventName::Failed), std::pair("Stalled", LevelEventName::Stalled)})
+        {
+            require(candidate->RegisterEnumValue("LevelEvent", name, static_cast<int>(value)));
+        }
+
+        require(candidate->RegisterGlobalFunction("uint64 RequestLevel(const string &in, LevelState)", asFUNCTION(Impl::LevelRequest),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("uint64 RequestBlocking(const string &in)", asFUNCTION(Impl::LevelRequestBlocking),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("uint64 PrepareTeleport(const Vector3 &in)", asFUNCTION(Impl::LevelPrepareTeleport),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Release(uint64)", asFUNCTION(Impl::LevelRelease), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool IsReady(uint64)", asFUNCTION(Impl::LevelIsReady), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("float GetProgress(uint64)", asFUNCTION(Impl::LevelGetProgress), asCALL_GENERIC,
+            &state));
+        require(candidate->RegisterGlobalFunction("LevelState GetLevelState(const string &in)", asFUNCTION(Impl::LevelGetState),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool SetSourceEnabled(const SceneObject &in, bool)",
+            asFUNCTION(Impl::LevelSetSourceEnabled), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("uint64 Spawn(const SceneObject &in, const Vector3 &in, const string &in level = '')",
+            asFUNCTION(Impl::WorldSpawn), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("SceneObject GetSpawned(uint64)", asFUNCTION(Impl::WorldGetSpawned), asCALL_GENERIC,
+            &state));
+        require(candidate->RegisterGlobalFunction("bool Destroy(const SceneObject &in)", asFUNCTION(Impl::WorldDestroy), asCALL_GENERIC,
+            &state));
+        require(candidate->RegisterGlobalFunction("SceneObject Resolve(const string &in)", asFUNCTION(Impl::WorldResolve), asCALL_GENERIC,
+            &state));
+        require(candidate->SetDefaultNamespace(""));
+        require(candidate->RegisterObjectMethod("SceneObject", "string GetReference() const", asFUNCTION(Impl::ObjectGetReference),
+            asCALL_GENERIC, &state));
+
+        // Saved games.
+        require(candidate->SetDefaultNamespace("Save"));
+        require(candidate->RegisterObjectType("Data", sizeof(SaveHandle), asOBJ_VALUE | asOBJ_POD | asOBJ_APP_CLASS_C | asOBJ_APP_CLASS_ALLINTS));
+        require(candidate->RegisterObjectBehaviour("Data", asBEHAVE_CONSTRUCT, "void f()", asFUNCTION(Impl::ConstructSaveHandle),
+            asCALL_GENERIC));
+
+        for(const auto& [declaration, function] : {
+            std::pair("bool Set(const string &in, bool) const", asFUNCTION(Impl::SaveSet<bool>)),
+            std::pair("bool Set(const string &in, int) const", asFUNCTION(Impl::SaveSet<int>)),
+            std::pair("bool Set(const string &in, int64) const", asFUNCTION(Impl::SaveSet<std::int64_t>)),
+            std::pair("bool Set(const string &in, float) const", asFUNCTION(Impl::SaveSet<float>)),
+            std::pair("bool Set(const string &in, const string &in) const", asFUNCTION(Impl::SaveSet<std::string>)),
+            std::pair("bool Set(const string &in, const Vector3 &in) const", asFUNCTION(Impl::SaveSet<ScriptVector3>)),
+            std::pair("bool GetBool(const string &in, bool fallback = false) const", asFUNCTION(Impl::SaveGetBool)),
+            std::pair("int GetInt(const string &in, int fallback = 0) const", asFUNCTION(Impl::SaveGetInt)),
+            std::pair("int64 GetInt64(const string &in, int64 fallback = 0) const", asFUNCTION(Impl::SaveGetInt64)),
+            std::pair("float GetFloat(const string &in, float fallback = 0) const", asFUNCTION(Impl::SaveGetFloat)),
+            std::pair("string GetString(const string &in, const string &in fallback = '') const", asFUNCTION(Impl::SaveGetString)),
+            std::pair("Vector3 GetVector3(const string &in, const Vector3 &in fallback = Vector3()) const", asFUNCTION(Impl::SaveGetVector3)),
+            std::pair("bool Has(const string &in) const", asFUNCTION(Impl::SaveHas)),
+            std::pair("bool Remove(const string &in) const", asFUNCTION(Impl::SaveRemove))})
+        {
+            require(candidate->RegisterObjectMethod("Data", declaration, function, asCALL_GENERIC, &state));
+        }
+
+        for(const auto& [declaration, function] : {
+            std::pair("Data Game()", asFUNCTION(Impl::SaveGame)),
+            std::pair("bool Write(const string &in)", asFUNCTION(Impl::SaveWrite)),
+            std::pair("bool Load(const string &in)", asFUNCTION(Impl::SaveLoad)),
+            std::pair("bool Exists(const string &in)", asFUNCTION(Impl::SaveExists)),
+            std::pair("bool Delete(const string &in)", asFUNCTION(Impl::SaveDelete)),
+            std::pair("bool IsBusy()", asFUNCTION(Impl::SaveIsBusy)),
+            std::pair("bool Succeeded()", asFUNCTION(Impl::SaveSucceeded))})
+        {
+            require(candidate->RegisterGlobalFunction(declaration, function, asCALL_GENERIC, &state));
+        }
+
+        require(candidate->SetDefaultNamespace("World"));
+        require(candidate->RegisterGlobalFunction("Save::Data GetLevelSave(const string &in level)", asFUNCTION(Impl::SaveLevel),
+            asCALL_GENERIC, &state));
+        require(candidate->SetDefaultNamespace(""));
+        require(candidate->RegisterObjectMethod("SceneObject", "Save::Data GetSave() const", asFUNCTION(Impl::SaveObject), asCALL_GENERIC,
+            &state));
+
         // Build an empty module to validate the complete configuration, including the
         // upstream string add-on whose registration entry point returns void.
         std::unique_ptr<asIScriptModule, ModuleDeleter> probe(candidate->GetModule("configuration", asGM_ALWAYS_CREATE));
@@ -2916,6 +3407,69 @@ Result ScriptHost::Update(InstanceID instance, float deltaTime, ExecutionLimits 
     return state.result;
 }
 
+Result ScriptHost::Deliver(InstanceID instance, const char* declaration, const std::function<bool(void*)>& arguments, ExecutionLimits limits)
+{
+    auto& state = *m_impl;
+
+    if(!state.IsAvailable())
+    {
+        return {Status::InvalidRequest};
+    }
+
+    state.result = {Status::Failed};
+
+    if(!state.engine || instance >= state.instances.size() || !state.instances[instance].object || !ValidLimits(limits))
+    {
+        AddDiagnostic(state.result, "An event requires a live instance and bounded limits.");
+        state.result.status = Status::InvalidRequest;
+        return state.result;
+    }
+
+    auto& target = state.instances[instance];
+    const auto& snapshot = *state.behaviours[target.module].snapshot;
+    auto* method = target.object->GetObjectType()->GetMethodByDecl(declaration);
+
+    if(!method)
+    {
+        AddDiagnostic(state.result, std::string("Missing method: ") + declaration, snapshot.rootSection);
+        state.result.status = Status::MissingFunction;
+        AttributeDiagnostics(state.result, snapshot);
+        return state.result;
+    }
+
+    state.Run(*method, target.object.get(), limits, snapshot.rootSection, nullptr, nullptr,
+        [&](asIScriptContext& context) { return arguments(&context); });
+    AttributeDiagnostics(state.result, snapshot);
+    return state.result;
+}
+
+Result ScriptHost::DeliverLevelEvent(InstanceID instance, LevelEventName event, const std::string& level, ExecutionLimits limits)
+{
+    std::string name = level;
+    return Deliver(instance, "void OnLevelEvent(World::LevelEvent, const string &in)", [&](void* opaque)
+    {
+        auto& context = *static_cast<asIScriptContext*>(opaque);
+        return context.SetArgDWord(0, static_cast<asDWORD>(event)) >= 0 && context.SetArgObject(1, &name) >= 0;
+    }, limits);
+}
+
+Result ScriptHost::DeliverTouch(InstanceID instance, TouchEventName event, std::optional<std::uint32_t> other, ExecutionLimits limits)
+{
+    static constexpr const char* Declarations[] = {"void OnContactBegin(const SceneObject &in)", "void OnContactEnd(const SceneObject &in)",
+        "void OnTriggerEnter(const SceneObject &in)", "void OnTriggerExit(const SceneObject &in)"};
+    ObjectHandle handle{};
+
+    if(other && m_impl->resolver)
+    {
+        handle = {m_impl->world, *other, m_impl->resolver->GenerationOf(*other)};
+    }
+
+    return Deliver(instance, Declarations[static_cast<std::size_t>(event)], [&](void* opaque)
+    {
+        return static_cast<asIScriptContext*>(opaque)->SetArgObject(0, &handle) >= 0;
+    }, limits);
+}
+
 Result ScriptHost::DescribeApi(std::string& declarations)
 {
     auto& state = *m_impl;
@@ -2978,6 +3532,16 @@ void ScriptHost::SetInputSource(InputSource* input) noexcept
 void ScriptHost::SetAudioService(AudioService* audio) noexcept
 {
     m_impl->audio = audio;
+}
+
+void ScriptHost::SetLevelService(LevelService* levels) noexcept
+{
+    m_impl->levels = levels;
+}
+
+void ScriptHost::SetSaveService(SaveService* saves) noexcept
+{
+    m_impl->saves = saves;
 }
 
 void ScriptHost::SetWeatherService(WeatherService* weather) noexcept

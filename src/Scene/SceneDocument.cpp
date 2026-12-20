@@ -132,6 +132,11 @@ bool ValidateSceneDocument(
             return Fail(errorMessage, "A Local Level cannot list member Local Levels.");
         }
 
+        if(document.levelStreaming != WorldStreamingSettings{})
+        {
+            return Fail(errorMessage, "Only a World has level streaming settings.");
+        }
+
         if(!document.owningWorld.empty() && (!AssetID::Parse(document.owningWorld) || document.owningWorld == document.id))
         {
             return Fail(errorMessage, "Invalid owning World '" + document.owningWorld + "': it must be another scene's canonical GUID.");
@@ -142,6 +147,11 @@ bool ValidateSceneDocument(
         if(!document.owningWorld.empty())
         {
             return Fail(errorMessage, "A World cannot have an owning World.");
+        }
+
+        if(const char* problem = ValidateWorldStreamingSettings(document.levelStreaming))
+        {
+            return Fail(errorMessage, problem);
         }
 
         std::unordered_set<std::string> levels;
@@ -163,6 +173,11 @@ bool ValidateSceneDocument(
                 !IsFinite(member.placement.rotation))
             {
                 return Fail(errorMessage, "The placement of Local Level " + member.level + " is not finite.");
+            }
+
+            if(const char* problem = ValidateLevelStreamingSettings(member.streaming))
+            {
+                return Fail(errorMessage, "Streaming of Local Level " + member.level + ": " + problem);
             }
         }
     }
@@ -528,6 +543,21 @@ bool ValidateSceneObjectComponents(const SceneObjectDocument& object, std::strin
     if(object.threadSet && !Threads::ValidateThreadSetData(object.threadSet->data, componentError))
     {
         return Fail(errorMessage, "Invalid Thread Set for object " + object.id + ": " + componentError);
+    }
+
+    if(object.streamingSource && !ValidateStreamingSource(*object.streamingSource, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Streaming Source for object " + object.id + ": " + componentError);
+    }
+
+    if(object.streamingCrossing && !ValidateStreamingCrossing(*object.streamingCrossing, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Streaming Crossing for object " + object.id + ": " + componentError);
+    }
+
+    if(object.saveState && !ValidateSaveState(*object.saveState, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Save State for object " + object.id + ": " + componentError);
     }
 
     if(object.voxel && !ValidateVoxelSettings(*object.voxel, &componentError))

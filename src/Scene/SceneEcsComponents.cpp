@@ -3,11 +3,16 @@
 #include "Core/Log.h"
 #include "Scene/DescriptorComponentOps.h"
 
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 // ECS phase 3: the field tables. Each table lists a component's fields in the order the scene reader reads them (which
 // decides which of several faults is reported first); the comments name what the order and the messages reproduce.
@@ -102,6 +107,8 @@ namespace SceneEcs
             {"Box", static_cast<std::uint32_t>(Physics::ColliderType::Box)},
             {"Sphere", static_cast<std::uint32_t>(Physics::ColliderType::Sphere), SphereSchema},
             {"Capsule", static_cast<std::uint32_t>(Physics::ColliderType::Capsule), CapsuleSchema},
+            {"Convex Hull", static_cast<std::uint32_t>(Physics::ColliderType::ConvexHull), SceneDocument::kLevelStreamingSchemaVersion},
+            {"Mesh", static_cast<std::uint32_t>(Physics::ColliderType::Mesh), SceneDocument::kLevelStreamingSchemaVersion},
         };
 
         constexpr EnumName TriggerColliderNames[] = {
@@ -208,6 +215,9 @@ namespace SceneEcs
                 .enumNames = ParticipationNames, .enumBytes = sizeof(Physics::MovingSolidParticipation),
                 .persistence = EnumMessages("Physics airParticipation must be Automatic, Always or Never.",
                     "Physics airParticipation must be Automatic, Always or Never.", MovingSolidParticipationSchema)},
+            {.name = "collisionLevel", .type = FieldType::Int32, .offset = offsetof(Physics::PhysicsComponent, collisionLevel),
+                .persistence = {.sinceVersion = SceneDocument::kLevelStreamingSchemaVersion, .write = FieldWrite::WhenNotDefault,
+                    .read = FieldRead::Optional, .typeMessage = "Physics collisionLevel must be a whole number."}},
             {.name = "boxDimensions", .type = FieldType::Struct, .offset = offsetof(Physics::PhysicsComponent, boxDimensions),
                 .nested = &PhysicsBox},
             {.name = "colliderLocalPositionOffset", .type = FieldType::Float3,
@@ -786,6 +796,129 @@ namespace SceneEcs
             {.name = "data", .type = FieldType::Custom, .offset = offsetof(ThreadSetComponent, data), .custom = &ThreadSetDataCodec},
         };
 
+        const std::vector<std::string>& LevelList(const void* value)
+        {
+            return *static_cast<const std::vector<std::string>*>(value);
+        }
+
+        // World streaming.
+        const FieldDescriptor StreamingSourceFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(StreamingSourceComponent, enabled)},
+            {.name = "distanceScale", .type = FieldType::Float, .offset = offsetof(StreamingSourceComponent, distanceScale),
+                .range = Range(0.0, StreamingSourceComponent::MaximumDistanceScale),
+                .persistence = Labeled("Streaming Source distance scale")},
+            {.name = "predictSeconds", .type = FieldType::Float, .offset = offsetof(StreamingSourceComponent, predictSeconds),
+                .units = "s", .range = Range(0.0, StreamingSourceComponent::MaximumPredictSeconds),
+                .persistence = Labeled("Streaming Source look-ahead")},
+            {.name = "priority", .type = FieldType::Int32, .offset = offsetof(StreamingSourceComponent, priority)},
+            {.name = "drivesCrossings", .type = FieldType::Bool, .offset = offsetof(StreamingSourceComponent, drivesCrossings)},
+            {.name = "drivesEnvironment", .type = FieldType::Bool, .offset = offsetof(StreamingSourceComponent, drivesEnvironment)},
+        };
+
+        constexpr EnumName CrossingWantedNames[] = {
+            {"Loaded", static_cast<std::uint32_t>(StreamingCrossingComponent::Wanted::Loaded)},
+            {"Active", static_cast<std::uint32_t>(StreamingCrossingComponent::Wanted::Active)},
+        };
+
+        // A list of asset IDs.
+        const Ecs::CustomFieldCodec LevelListCodec{
+            .equal = [](const void* left, const void* right) { return LevelList(left) == LevelList(right); },
+            .copy = [](void* target, const void* source) { *static_cast<std::vector<std::string>*>(target) = LevelList(source); },
+            .toJson = [](const void* value)
+            {
+                // Asset IDs need no escaping; validation refuses anything else.
+                std::string json = "[";
+
+                for(const std::string& level : LevelList(value))
+                {
+                    json += (json.size() > 1 ? ",\"" : "\"") + level + "\"";
+                }
+
+                return json + "]";
+            },
+            .fromJson = [](void* value, std::string_view json, std::string& error)
+            {
+                const nlohmann::json parsed = nlohmann::json::parse(json, nullptr, false);
+
+                if(!parsed.is_array() || !std::ranges::all_of(parsed, [](const auto& entry) { return entry.is_string(); }))
+                {
+                    error = "expected a list of Local Levels";
+                    return false;
+                }
+
+                *static_cast<std::vector<std::string>*>(value) = parsed.get<std::vector<std::string>>();
+                return true;
+            },
+            .toBytes = [](const void* value)
+            {
+                std::string text;
+
+                for(const std::string& level : LevelList(value))
+                {
+                    text += level + '\n';
+                }
+
+                const auto bytes = std::as_bytes(std::span(text));
+                return std::vector<std::byte>(bytes.begin(), bytes.end());
+            },
+            .fromBytes = [](void* value, std::span<const std::byte> bytes, std::string& error)
+            {
+                auto& levels = *static_cast<std::vector<std::string>*>(value);
+                std::string level;
+                levels.clear();
+
+                for(const std::byte byte : bytes)
+                {
+                    if(byte != std::byte{'\n'})
+                    {
+                        level += static_cast<char>(byte);
+                        continue;
+                    }
+
+                    levels.push_back(std::exchange(level, {}));
+                }
+
+                error = level.empty() ? "" : "the list of Local Levels is cut short";
+                return level.empty();
+            }};
+
+        const FieldDescriptor StreamingCrossingFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(StreamingCrossingComponent, enabled)},
+            {.name = "load", .type = FieldType::Custom, .offset = offsetof(StreamingCrossingComponent, load), .custom = &LevelListCodec},
+            {.name = "unload", .type = FieldType::Custom, .offset = offsetof(StreamingCrossingComponent, unload), .custom = &LevelListCodec},
+            {.name = "size", .type = FieldType::FloatArray3, .offset = offsetof(StreamingCrossingComponent, size), .units = "m"},
+            {.name = "wanted", .type = FieldType::Enum, .offset = offsetof(StreamingCrossingComponent, wanted),
+                .enumNames = CrossingWantedNames, .enumBytes = sizeof(StreamingCrossingComponent::Wanted),
+                .persistence = EnumMessages("A Streaming Crossing's levels must become Loaded or Active.")},
+        };
+
+        constexpr EnumName SavePolicyNames[] = {
+            {"Save", static_cast<std::uint32_t>(SaveStateComponent::Policy::Save)},
+            {"Session", static_cast<std::uint32_t>(SaveStateComponent::Policy::Session)},
+            {"Reset", static_cast<std::uint32_t>(SaveStateComponent::Policy::Reset)},
+        };
+
+        const FieldDescriptor SaveStateFields[] = {
+            {.name = "policy", .type = FieldType::Enum, .offset = offsetof(SaveStateComponent, policy), .enumNames = SavePolicyNames,
+                .enumBytes = sizeof(SaveStateComponent::Policy),
+                .persistence = EnumMessages("A Save State's policy must be Save, Session or Reset.")},
+        };
+
+        bool ValidateSaveStateValue(const void* value, std::string& error)
+        {
+            return ValidateSaveState(*static_cast<const SaveStateComponent*>(value), &error);
+        }
+
+        bool ValidateStreamingSourceValue(const void* value, std::string& error)
+        {
+            return ValidateStreamingSource(*static_cast<const StreamingSourceComponent*>(value), &error);
+        }
+
+        bool ValidateStreamingCrossingValue(const void* value, std::string& error)
+        {
+            return ValidateStreamingCrossing(*static_cast<const StreamingCrossingComponent*>(value), &error);
+        }
+
         constexpr std::string_view ExcludesController[] = {"character_controller"};
         constexpr std::string_view ExcludesPhysics[] = {"physics"};
 
@@ -853,6 +986,14 @@ namespace SceneEcs
                 MistFields, MistChecks, ValidateMist, "Invalid Mist Emitter: {error}");
             Register<ThreadSetComponent>(registry, {"thread_set", "threadSet", "Thread Set", "Thread Set", "thread_set"},
                 ThreadSetFields, {}, ValidateThreadSet, "Invalid Thread Set: {error}");
+            Register<StreamingSourceComponent>(registry,
+                {"streaming_source", "streamingSource", "Streaming Source", "Streaming Source", "streaming_source"},
+                StreamingSourceFields, {}, ValidateStreamingSourceValue, "Invalid Streaming Source: {error}");
+            Register<StreamingCrossingComponent>(registry,
+                {"streaming_crossing", "streamingCrossing", "Streaming Crossing", "Streaming Crossing", "streaming_crossing"},
+                StreamingCrossingFields, {}, ValidateStreamingCrossingValue, "Invalid Streaming Crossing: {error}");
+            Register<SaveStateComponent>(registry, {"save_state", "saveState", "Save State", "Save State", "save_state"},
+                SaveStateFields, {}, ValidateSaveStateValue, "Invalid Save State: {error}");
             return registry;
         }
     }
@@ -918,6 +1059,9 @@ namespace SceneEcs
             Slot<&SceneObjectDocument::airMotor>("air_motor"),
             Slot<&SceneObjectDocument::mistEmitter>("mist_emitter"),
             Slot<&SceneObjectDocument::threadSet>("thread_set"),
+            Slot<&SceneObjectDocument::streamingSource>("streaming_source"),
+            Slot<&SceneObjectDocument::streamingCrossing>("streaming_crossing"),
+            Slot<&SceneObjectDocument::saveState>("save_state"),
         };
     }
 

@@ -4,6 +4,7 @@
 #include "Renderer/TextureMemoryAllocator.h"
 
 #include <d3d12.h>
+#include <d3dcommon.h>
 #include <dxgi1_6.h>
 #include <windows.h>
 #include <wrl/client.h>
@@ -50,6 +51,7 @@ namespace
         std::atomic<MemoryBudget::Pressure> pressure{MemoryBudget::Pressure::None};
         std::atomic<bool> budgetAvailable{false};
         std::atomic<std::uint64_t> warmCacheBytes{0};
+        std::array<std::atomic<std::uint64_t>, MemoryBudget::CategoryCount> committedBytes{};
         // Phase C activity (own lock: published from the frame loop, read by the Editor UI).
         std::mutex activityMutex;
         MemoryBudget::WarmCacheActivity warmCacheActivity;
@@ -150,8 +152,16 @@ namespace
             live(BudgetClass::AccelerationStructures);
         categories[static_cast<std::size_t>(Category::WarmCache)].usedBytes = state.warmCacheBytes.load();
         categories[static_cast<std::size_t>(Category::UploadStaging)].usedBytes = snapshot.nonLocalUsageBytes;
+        std::uint64_t counted = pool.reservedBytes;
+
+        for(std::size_t index = 0; index < MemoryBudget::CategoryCount; ++index)
+        {
+            categories[index].committedBytes = state.committedBytes[index].load(std::memory_order_relaxed);
+            counted += categories[index].committedBytes;
+        }
+
         categories[static_cast<std::size_t>(Category::Untracked)].usedBytes =
-            snapshot.localUsageBytes > pool.reservedBytes ? snapshot.localUsageBytes - pool.reservedBytes : 0;
+            snapshot.localUsageBytes > counted ? snapshot.localUsageBytes - counted : 0;
 
         for(std::size_t index = 0; index < MemoryBudget::CategoryCount; ++index)
         {
@@ -305,6 +315,48 @@ void MemoryBudget::Update()
 
     state.nextSample = now + SampleInterval;
     Sample(state);
+}
+
+void MemoryBudget::CountCommitted(ID3D12Resource* resource, Category category)
+{
+    struct Record
+    {
+        std::size_t category = 0;
+        std::uint64_t bytes = 0;
+    };
+
+    D3D12_HEAP_PROPERTIES heap{};
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3DDestructionNotifier> notifier;
+
+    if(!resource || FAILED(resource->GetHeapProperties(&heap, nullptr)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT ||
+        FAILED(resource->GetDevice(IID_PPV_ARGS(&device))) || FAILED(resource->QueryInterface(IID_PPV_ARGS(&notifier))))
+    {
+        return;
+    }
+
+    const D3D12_RESOURCE_DESC description = resource->GetDesc();
+    const std::uint64_t bytes = device->GetResourceAllocationInfo(0, 1, &description).SizeInBytes;
+
+    if(bytes == UINT64_MAX)
+    {
+        return;
+    }
+
+    auto* record = new Record{static_cast<std::size_t>(category), bytes};
+    State().committedBytes[record->category].fetch_add(bytes, std::memory_order_relaxed);
+    UINT cookie = 0;
+    const auto destroyed = [](void* data)
+    {
+        const auto* entry = static_cast<Record*>(data);
+        State().committedBytes[entry->category].fetch_sub(entry->bytes, std::memory_order_relaxed);
+        delete entry;
+    };
+
+    if(FAILED(notifier->RegisterDestructionCallback(destroyed, record, &cookie)))
+    {
+        destroyed(record);
+    }
 }
 
 MemoryBudget::Pressure MemoryBudget::GetPressure()

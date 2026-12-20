@@ -1,5 +1,7 @@
-// Photographic and automatic exposure (Physical Lighting & Exposure, Checkpoint 2; CameraExposure.h). Reads the
-// render-extent HDR scene colour only: lighting, accumulation, SHARC and denoiser inputs never see exposure.
+// Photographic and automatic exposure (Physical Lighting & Exposure, Checkpoint 2; CameraExposure.h). Reads the HDR
+// scene colour only: lighting, accumulation, SHARC and denoiser inputs never see exposure. Every lighting mode meters the tone
+// mapper's input (denoised, upscaled, with fog, clouds and glass), one pixel of every 2 x 2 (FLAG_QUARTER). A frame that snaps
+// first meters the render-extent colour before DLSS too, for DLSS / Ray Reconstruction.
 //
 // CSClear:     zeroes the histogram and the state (once, after creation).
 // CSHistogram: 256-bin histogram of per-pixel physical EV100, log2(L_phys * 100 / K), over [meteringMin, meteringMax].
@@ -14,14 +16,25 @@
 //              (first frame, camera cut, scene load) snaps to the target; lock holds the adapted value. Then it
 //              clears the histogram for the next frame.
 //
-// State (raw, 8 words): 0 effective EV100, 1 multiplier, 2 target EV100, 3 metered EV100, 4 valid pixels,
-// 5 invalid pixels, 6 initialized, 7 the histogram's own EV100 (before the sunlight anchor). Histogram (raw): words 0..255 bins,
+// CSDaylightProbe (indoor daylight, 2026-12-19): before CSAdapt, while the sunlight anchor and its "Ease off indoors" are on and
+//              a TLAS exists. 64 cosine-weighted rays over the upper hemisphere from the camera (a golden-angle spiral, rotated and
+//              re-stratified each frame) and one toward the sun. The share that escapes (no hit within rayLength) is the camera's sky
+//              openness, what an upward incident meter sees of the sky dome; the sun ray adds a little (sunBoost). The daylight weight
+//              smoothstep(openLow, openHigh, openness + sunBoost * sun), smoothed over daylightSeconds, scales the anchor's weight in
+//              CSAdapt: a lamp-lit room under a noon sun meters as itself, the street keeps the anchor. Every instance counts (mask
+//              0xFF: glass is a wall), forced opaque (a dense canopy reads partly closed).
+//
+// State (raw, 12 words): 0 effective EV100, 1 multiplier, 2 target EV100, 3 metered EV100, 4 valid pixels,
+// 5 invalid pixels, 6 initialized, 7 the histogram's own EV100 (before the sunlight anchor), 8 the smoothed daylight weight (1 with
+// the probe off), 9 the last openness, 10 the last sun visibility, 11 the probe's history valid. Histogram (raw): words 0..255 bins,
 // 256 invalid pixels.
 //
-// Clouds (ns-look, 2026-12-18): the physical sky's clouds are composited after this pass (before DLSS, on Ray Reconstruction frames
-// into another target), so the scene colour here is the cloud-free sky: every overcast metered as a clear day. CSHistogram applies the
+// Clouds (ns-look, 2026-12-18), metering before DLSS only: the physical sky's clouds are composited later (on Ray Reconstruction frames
+// into another target), so that scene colour is the cloud-free sky: every overcast metered as a clear day. CSHistogram applies the
 // last cloud image to each pixel itself, as the composite does (colour x transmittance + light). The image is a frame old, which the
 // adaptation hides.
+
+#include "SceneDepth.hlsli"
 
 struct AutoExposureConstants
 {
@@ -32,7 +45,7 @@ struct AutoExposureConstants
 
     uint height;
     uint mode;     // 0 Manual, 1 Auto (ExposureMode).
-    uint flags;    // 1 reset, 2 locked.
+    uint flags;    // 1 reset, 2 locked, 4 one pixel of every 2 x 2, the place in it moving each frame.
     float referenceEV100;
 
     float manualEffectiveEV100;
@@ -66,10 +79,23 @@ struct AutoExposureConstants
     // Under a cumulonimbus: EV added where the metered value is near the anchor (its underside about as bright as sunlit cloud), none
     // from 2 EV below it (a dark base needs no more).
     float incidentStorm;
-    float2 cloudPadding;
+    // Indoor daylight: 1 when CSDaylightProbe ran this frame (CSAdapt then reads its weight), and its smoothing time (seconds).
+    uint daylightFlags;
+    float daylightSeconds;
 
     // Camera-relative (the camera at the origin), of the camera the depth was rasterized with.
     row_major float4x4 inverseViewProjection;
+
+    // Indoor daylight probe: the camera in world space (the TLAS's space), the frame (rotates the rays), the direction toward the sun
+    // and its weight (0 below the horizon), the openness ramp, the ray length (m) and the sun ray's share.
+    float3 cameraPosition;
+    uint frameIndex;
+    float3 directionToSun;
+    float sunAbove;
+    float openLow;
+    float openHigh;
+    float rayLength;
+    float sunBoost;
 };
 
 ConstantBuffer<AutoExposureConstants> constants : register(b0);
@@ -78,11 +104,20 @@ static const uint BIN_COUNT = 256u;
 static const uint INVALID_WORD = 256u;
 static const uint FLAG_RESET = 1u;
 static const uint FLAG_LOCKED = 2u;
+static const uint FLAG_QUARTER = 4u;
+static const uint STATE_WORDS = 12u;
+static const uint DAYLIGHT_PROBE_RAYS = 64u;
+// The probe ignores the first 0.3 m (a first-person body or held item around the camera).
+static const float DAYLIGHT_PROBE_TMIN = 0.3f;
 // log2(100 / K) with K = 12.5, and log2(0.18 * 100 / K) = log2(1.44): the metering and pre-scale constants.
 static const float LOG2_METER = 3.0f;
 static const float LOG2_PRESCALE = 0.526068811667588f;
 
 groupshared uint sharedBins[BIN_COUNT];
+groupshared uint sharedOpenRays;
+groupshared uint sharedSunVisible;
+
+RaytracingAccelerationStructure daylightScene : register(t0);
 
 // The scene colour with the clouds over it: all of them over the sky, only those in front over geometry (SkyCloudComposite.hlsl's rule,
 // at the nearest cloud texel).
@@ -110,7 +145,7 @@ float3 ApplyClouds(uint2 pixel, float3 color)
     const float depth = depthTexture.Load(int3(pixel, 0));
     float inFront = 1.0f;
 
-    if(depth < 1.0f)
+    if(SceneDepthIsSurface(depth))
     {
         Texture2D<float> cloudDepth = ResourceDescriptorHeap[constants.cloudDepthIndex];
         const float4 world = mul(constants.inverseViewProjection, float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, depth, 1.0f));
@@ -132,7 +167,7 @@ void CSClear()
         histogram.Store(word * 4u, 0u);
     }
 
-    for(uint stateWord = 0; stateWord < 8u; ++stateWord)
+    for(uint stateWord = 0; stateWord < STATE_WORDS; ++stateWord)
     {
         state.Store(stateWord * 4u, 0u);
     }
@@ -145,10 +180,13 @@ void CSHistogram(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex
     GroupMemoryBarrierWithGroupSync();
     RWByteAddressBuffer histogram = ResourceDescriptorHeap[constants.histogramIndex];
 
-    if(id.x < constants.width && id.y < constants.height)
+    const bool quarter = (constants.flags & FLAG_QUARTER) != 0u;
+    const uint2 pixel = quarter ? id.xy * 2u + uint2(constants.frameIndex & 1u, (constants.frameIndex >> 1u) & 1u) : id.xy;
+
+    if(pixel.x < constants.width && pixel.y < constants.height)
     {
         Texture2D<float4> sceneColor = ResourceDescriptorHeap[constants.sceneColorIndex];
-        float3 color = ApplyClouds(id.xy, sceneColor.Load(int3(id.xy, 0)).rgb);
+        float3 color = ApplyClouds(pixel, sceneColor.Load(int3(pixel, 0)).rgb);
         float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
 
         if(!all(isfinite(color)) || !isfinite(luminance) || luminance < 0.0f)
@@ -175,6 +213,77 @@ void CSHistogram(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex
     if(sharedBins[groupIndex] != 0u)
     {
         histogram.InterlockedAdd(groupIndex * 4u, sharedBins[groupIndex]);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void CSDaylightProbe(uint index : SV_GroupIndex)
+{
+    if(index == 0u)
+    {
+        sharedOpenRays = 0u;
+        sharedSunVisible = 0u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Cosine-weighted over the upper hemisphere (+y up): sin(theta) = sqrt(u), stratified in u, spread in azimuth by the golden angle;
+    // the frame moves both offsets, so the smoothed weight sees many more directions than 64.
+    const float frameShift = frac(float(constants.frameIndex % 4096u) * 0.618033989f);
+    const float u = (float(index) + frameShift) / float(DAYLIGHT_PROBE_RAYS);
+    const float sinTheta = sqrt(u);
+    const float phi = float(index) * 2.39996323f + frameShift * 6.28318531f;
+    const float3 direction = float3(sinTheta * cos(phi), sqrt(saturate(1.0f - u)), sinTheta * sin(phi));
+
+    RayDesc ray;
+    ray.Origin = constants.cameraPosition;
+    ray.Direction = direction;
+    ray.TMin = DAYLIGHT_PROBE_TMIN;
+    ray.TMax = constants.rayLength;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(daylightScene, RAY_FLAG_NONE, 0xFFu, ray);
+    query.Proceed();
+
+    if(query.CommittedStatus() == COMMITTED_NOTHING)
+    {
+        InterlockedAdd(sharedOpenRays, 1u);
+    }
+
+    if(index == 0u && constants.sunAbove > 0.0f)
+    {
+        RayDesc sunRay;
+        sunRay.Origin = constants.cameraPosition;
+        sunRay.Direction = constants.directionToSun;
+        sunRay.TMin = DAYLIGHT_PROBE_TMIN;
+        sunRay.TMax = max(constants.rayLength * 4.0f, 2000.0f);
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> sunQuery;
+        sunQuery.TraceRayInline(daylightScene, RAY_FLAG_NONE, 0xFFu, sunRay);
+        sunQuery.Proceed();
+        sharedSunVisible = sunQuery.CommittedStatus() == COMMITTED_NOTHING ? 1u : 0u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if(index == 0u)
+    {
+        RWByteAddressBuffer state = ResourceDescriptorHeap[constants.stateIndex];
+        const float openness = float(sharedOpenRays) / float(DAYLIGHT_PROBE_RAYS);
+        const float sun = float(sharedSunVisible) * saturate(constants.sunAbove);
+        const float daylight = smoothstep(constants.openLow, constants.openHigh, openness + constants.sunBoost * sun);
+        const bool history = state.Load(6u * 4u) != 0u && state.Load(11u * 4u) != 0u && (constants.flags & FLAG_RESET) == 0u;
+        float smoothed = daylight;
+
+        if(history)
+        {
+            const float previous = saturate(asfloat(state.Load(8u * 4u)));
+            smoothed = previous + (daylight - previous) *
+                (1.0f - exp(-max(constants.deltaSeconds, 0.0f) / max(constants.daylightSeconds, 1.0e-3f)));
+        }
+
+        state.Store(8u * 4u, asuint(smoothed));
+        state.Store(9u * 4u, asuint(openness));
+        state.Store(10u * 4u, asuint(sun));
+        state.Store(11u * 4u, 1u);
     }
 }
 
@@ -230,13 +339,17 @@ void CSAdapt(uint groupIndex : SV_GroupIndex)
         }
 
         const float histogramEV100 = metered;
+        // Indoor daylight: the probe's smoothed weight (CSDaylightProbe, this frame), else the anchor applies in full as before.
+        const bool daylightProbe = (constants.daylightFlags & 1u) != 0u;
+        const float daylight = daylightProbe ? saturate(asfloat(state.Load(8u * 4u))) : 1.0f;
+        const float incidentWeight = saturate(constants.incidentWeight) * daylight;
 
-        if(constants.incidentWeight > 0.0f)
+        if(incidentWeight > 0.0f)
         {
             const float anchored = clamp(metered, constants.incidentEV100 - constants.incidentBand, constants.incidentEV100);
             const float held = lerp(anchored, constants.incidentEV100, saturate(constants.incidentHold)) + constants.incidentDarken +
                 constants.incidentStorm * smoothstep(-2.0f, 0.0f, anchored - constants.incidentEV100);
-            metered = lerp(metered, held, saturate(constants.incidentWeight));
+            metered = lerp(metered, held, incidentWeight);
         }
 
         float target = metered - constants.compensation;
@@ -273,6 +386,13 @@ void CSAdapt(uint groupIndex : SV_GroupIndex)
         state.Store(5u * 4u, histogram.Load(INVALID_WORD * 4u));
         state.Store(6u * 4u, 1u);
         state.Store(7u * 4u, asuint(histogramEV100));
+
+        if(!daylightProbe)
+        {
+            // Off: report full daylight, and the probe snaps when it runs again.
+            state.Store(8u * 4u, asuint(1.0f));
+            state.Store(11u * 4u, 0u);
+        }
     }
 
     // Every bin was read above (the barrier), so the clear for the next frame cannot race the read.

@@ -162,7 +162,7 @@ bool LocalShadowAtlas::EnsureAtlas(ID3D12Device* device, DescriptorHeap& dsvHeap
 
     const MemoryCategoryScope memoryScope(MemoryCategory::LegacyRayTracing);
 
-    if(!m_atlas.Initialize(device, AtlasWidth, AtlasHeight, dsvHeap, resourceHeap))
+    if(!m_atlas.Initialize(device, AtlasWidth, AtlasHeight, dsvHeap, resourceHeap, 1.0f))
     {
         Log::Error("Failed to create the local light shadow atlas; point and spot Lights stay unshadowed.");
         m_atlas.Shutdown();

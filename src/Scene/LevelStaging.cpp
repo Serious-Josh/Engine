@@ -1,13 +1,14 @@
 #include "Scene/LevelStaging.h"
 
+#include "Core/StreamingIO.h"
 #include "Scene/SceneDocumentCache.h"
 #include "Scene/SceneSerializer.h"
 #include "assets/CookedLevel.h"
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 #include <set>
+#include <span>
+#include <stdexcept>
 
 std::uint64_t LevelDigest(std::string_view bytes, std::uint64_t seed) noexcept
 {
@@ -23,6 +24,8 @@ std::uint64_t LevelDigest(std::string_view bytes, std::uint64_t seed) noexcept
 
 StagedLevel StageLevel(const LevelStageRequest& request)
 {
+    // p1-06: a level's own payload passes the textures and meshes other levels are reading.
+    const StreamingIO::PriorityScope priority(StreamingIO::Priority::Blocking);
     StagedLevel staged;
     staged.sequence = request.sequence;
     staged.levelIndex = request.levelIndex;
@@ -65,15 +68,19 @@ StagedLevel StageLevel(const LevelStageRequest& request)
         {
             // The exact bytes (the level's new save baseline), then the parse (shared with any reader of the same bytes).
             const std::filesystem::path path = request.projectRoot / request.relativePath;
-            std::ifstream input(path, std::ios::binary);
 
-            if(!input)
+            try
+            {
+                const StreamingIO::File input(path);
+                staged.source.bytes.resize(static_cast<std::size_t>(input.Size()));
+                StreamingIO::Read(input, 0, std::as_writable_bytes(std::span(staged.source.bytes)));
+            }
+            catch(const std::runtime_error&)
             {
                 staged.error = "Cannot read " + request.relativePath.generic_string() + ".";
                 return staged;
             }
 
-            staged.source.bytes.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
             SceneDocumentCache::Parsed parsed;
 
             if(!SceneDocumentCache::Parse(path, staged.source.bytes, parsed, &error, "LevelStaging"))
@@ -223,7 +230,7 @@ void LevelLoader::Work()
         {
             std::lock_guard lock(m_mutex);
 
-            if(staged.sequence > m_canceledBelow)
+            if(staged.sequence > m_canceledBelow && staged.sequence >= m_nextHandOut && !m_canceled.contains(staged.sequence))
             {
                 m_done.emplace(staged.sequence, std::move(staged));
             }
@@ -259,8 +266,15 @@ void LevelLoader::Poll(std::vector<StagedLevel>& completed)
     std::lock_guard lock(m_mutex);
 
     // In request order only: a later completion waits for every earlier one.
-    for(auto next = m_done.find(m_nextHandOut); next != m_done.end(); next = m_done.find(m_nextHandOut))
+    for(auto next = m_done.find(m_nextHandOut); next != m_done.end() || m_canceled.contains(m_nextHandOut);
+        next = m_done.find(m_nextHandOut))
     {
+        if(next == m_done.end())
+        {
+            m_canceled.erase(m_nextHandOut++);
+            continue;
+        }
+
         completed.push_back(std::move(next->second));
         m_done.erase(next);
         ++m_nextHandOut;
@@ -278,8 +292,23 @@ void LevelLoader::CancelAll()
     std::lock_guard lock(m_mutex);
     m_queue.clear();
     m_done.clear();
+    m_canceled.clear();
     m_canceledBelow = m_nextSequence - 1;
     m_nextHandOut = m_nextSequence;
+}
+
+void LevelLoader::Cancel(std::uint64_t sequence)
+{
+    std::lock_guard lock(m_mutex);
+
+    if(sequence < m_nextHandOut || sequence >= m_nextSequence)
+    {
+        return;
+    }
+
+    std::erase_if(m_queue, [&](const LevelStageRequest& request) { return request.sequence == sequence; });
+    m_done.erase(sequence);
+    m_canceled.insert(sequence);
 }
 
 LevelManifest LevelManifest::FromObjects(std::span<const SceneObjectDocument> objects)

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,6 +45,22 @@ namespace AssetReconciliationTransaction
         const std::filesystem::path& relativePath,
         std::string& bytes,
         std::string& error);
+
+    // ReadExisting for many files: the project is locked once, for the reader's lifetime. Read may be called from several
+    // threads. Construction throws when the project cannot be read (an interrupted transaction, another program's lock).
+    class Reader
+    {
+    public:
+        explicit Reader(const ProjectPaths& paths);
+        ~Reader();
+        Reader(const Reader&) = delete;
+        Reader& operator=(const Reader&) = delete;
+        bool Read(const std::filesystem::path& relativePath, std::string& bytes, std::string& error);
+
+    private:
+        struct State;
+        std::unique_ptr<State> m_state;
+    };
 
 #if defined(_DEBUG)
     // W1.3 diagnostics (Debug builds only): simulates process death at one stage of the next Commit or Recover. The interrupted

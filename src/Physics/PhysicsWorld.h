@@ -70,6 +70,19 @@ struct CapsuleDefinition
     float restitution = 0.0f;
 };
 
+class CollisionGeometry;
+
+// The cooked shape of a body from World::CreateUnshaped. The geometry is in mesh units; `scale` takes it to metres and may mirror it.
+// A Triangles geometry needs a Static body and takes no offset.
+struct CollisionDefinition
+{
+    Vector3 scale{1.0f, 1.0f, 1.0f};
+    float density = 1.0f;
+    Vector3 localPositionOffset{0.0f, 0.0f, 0.0f};
+    float friction = 0.5f;
+    float restitution = 0.0f;
+};
+
 // Copied from the registered Box3D shape, rather than cached creation inputs.
 struct BoxProperties
 {
@@ -193,6 +206,8 @@ public:
     BoxProperties GetBoxProperties() const;
     SphereProperties GetSphereProperties() const;
     CapsuleProperties GetCapsuleProperties() const;
+    // The box around a Convex Hull, in the body's frame.
+    void GetHullBounds(Vector3& center, Vector3& halfExtents) const;
     float GetMass() const;
     Vector3 GetWorldCenterOfMass() const;
     // World-space velocities from Box3D: linear of the center of mass (m/s), angular (rad/s).
@@ -211,6 +226,17 @@ public:
     // AS.7 rigid-body scripting: sets a Dynamic body's world linear velocity (center of mass, m/s) between steps and
     // wakes it; Box3D integrates it with gravity, contacts and damping from the next step. Throws for other body types.
     void SetDynamicLinearVelocity(const Vector3& velocity);
+    // Where a Dynamic or Kinematic body is and how it moves. Setting it is a jump between steps (saved games): nothing is pushed on
+    // the way. A disabled body keeps it for its enable. Both throw for a Static body, setting also for an invalid pose or motion.
+    struct Motion
+    {
+        Pose pose;
+        Vector3 linearVelocity;
+        Vector3 angularVelocity;
+        bool awake = true;
+    };
+    Motion GetMotion() const;
+    void SetMotion(const Motion& motion);
     // ECS phase 7 (7d): native disable and enable (b3Body_Disable, b3Body_Enable). A disabled body leaves the simulation: its
     // contacts are destroyed, its shapes (and attached sensors) leave the broad-phase, its pose is kept. Box3D drops the body's
     // velocity and sleep state; this wrapper keeps them and restores them on enable, so the body resumes exactly as it was.
@@ -249,6 +275,10 @@ public:
     Body CreateBox(const BoxDefinition& definition);
     Body CreateSphere(const SphereDefinition& definition);
     Body CreateCapsule(const CapsuleDefinition& definition);
+    // A body whose collision data is still loading: no shape, no mass. AttachCollision gives it the shape, once; until then it must
+    // stay disabled (Body::SetEnabled). The body keeps the geometry alive.
+    Body CreateUnshaped(const Pose& pose, BodyType bodyType);
+    void AttachCollision(Body& body, std::shared_ptr<const CollisionGeometry> geometry, const CollisionDefinition& definition);
     // Shape-free host. It is not a registered solid/contact participant. Static hosts carry
     // authored triggers of non-controller objects; Kinematic hosts follow a controller.
     Body CreateSensorBody(const Pose& pose, BodyType bodyType = BodyType::Static);

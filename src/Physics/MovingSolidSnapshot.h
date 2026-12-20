@@ -24,6 +24,7 @@ enum class MovingSolidKind
 //   Box:     halfExtents about center (no local rotation exists for boxes);
 //   Sphere:  radius about center;
 //   Capsule: radius about the segment lowerCenter..upperCenter (local rotation included).
+// A Convex Hull is published as the Box around it.
 struct MovingSolidShape
 {
     ColliderType type = ColliderType::Box;

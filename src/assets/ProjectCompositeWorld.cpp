@@ -1,10 +1,16 @@
 #include "assets/ProjectCompositeWorld.h"
 
+#include "Core/JobPool.h"
 #include "Project/ProjectPaths.h"
 #include "Scene/SceneDocumentCache.h"
 #include "assets/AssetReconciliationTransaction.h"
 #include "assets/ProjectAssetRegistry.h"
 #include "assets/ProjectSceneMembership.h"
+#include "Scene/SceneHierarchy.h"
+
+#include <atomic>
+#include <exception>
+#include <unordered_map>
 
 namespace ProjectCompositeWorld
 {
@@ -16,29 +22,125 @@ namespace ProjectCompositeWorld
             return false;
         }
 
-        bool ReadSource(const ProjectPaths& paths, const std::filesystem::path& relativePath, CompositeWorldSource& source,
+        bool ParseSource(const ProjectPaths& paths, const std::filesystem::path& relativePath, CompositeWorldSource& source,
             std::string& error)
         {
-            std::string loadError;
+            std::string parseError;
             SceneDocumentCache::Parsed parsed;
 
-            // The exact bytes are kept as the save baseline: Save hands them to the transaction as the expected original, so a file
-            // changed on disk since it was read is never overwritten. The document is parsed once per content (W6.0) and copied,
-            // because composition edits it.
-            if(!AssetReconciliationTransaction::ReadExisting(paths, relativePath, source.bytes, loadError) ||
-                !SceneDocumentCache::Parse(paths.GetRoot() / relativePath, source.bytes, parsed, &loadError, "ProjectCompositeWorld"))
+            if(!SceneDocumentCache::Parse(paths.GetRoot() / relativePath, source.bytes, parsed, &parseError, "ProjectCompositeWorld"))
             {
-                return Fail(error, "Cannot read " + relativePath.generic_string() + ": " + loadError);
+                return Fail(error, "Cannot read " + relativePath.generic_string() + ": " + parseError);
             }
 
             source.document = SceneDocumentCache::Copy(*parsed.document);
             source.relativePath = relativePath;
             return true;
         }
+
+        // Reads every member's file (`locals` holds their paths) on the job pool. With `opens`, a level that does not open loaded
+        // keeps only its summary; `tooLarge` is set when the levels it names do not fit in one runtime together.
+        bool ReadMembers(const ProjectPaths& paths, const SceneDocument& world, const LevelChoice* opens,
+            std::vector<CompositeWorldSource>& locals, bool& tooLarge, std::string& error)
+        {
+            const std::size_t capacity = SceneHierarchy::Policy{}.maxObjects;
+            std::atomic<std::size_t> resident = world.objects.size();
+            std::vector<std::string> failures(locals.size());
+
+            try
+            {
+                AssetReconciliationTransaction::Reader reader(paths);
+                JobPool::Pool::Shared().ParallelFor(locals.size(), 4, [&](std::size_t begin, std::size_t end)
+                {
+                    for(std::size_t index = begin; index < end; ++index)
+                    {
+                        CompositeWorldSource& local = locals[index];
+                        const std::filesystem::path relativePath = local.relativePath;
+                        std::string failure;
+
+                        if(!reader.Read(relativePath, local.bytes, failure))
+                        {
+                            failures[index] = "Cannot read " + relativePath.generic_string() + ": " + failure;
+                            continue;
+                        }
+
+                        if(!ParseSource(paths, relativePath, local, failures[index]) || !opens)
+                        {
+                            continue;
+                        }
+
+                        const bool opening = (*opens)(world.id, world.members[index], false);
+                        const std::size_t total = opening ? resident += local.document.objects.size() + 1 : resident.load();
+
+                        if(!opening || (total > capacity && !(*opens)(world.id, world.members[index], true)))
+                        {
+                            local.Release();
+                        }
+                    }
+                });
+            }
+            catch(const std::exception& exception)
+            {
+                return Fail(error, exception.what());
+            }
+
+            for(std::string& failure : failures)
+            {
+                if(!failure.empty())
+                {
+                    return Fail(error, std::move(failure));
+                }
+            }
+
+            tooLarge = opens && resident > capacity;
+
+            for(std::size_t index = 0; tooLarge && index < locals.size(); ++index)
+            {
+                if(!locals[index].released && !(*opens)(world.id, world.members[index], true))
+                {
+                    locals[index].Release();
+                }
+            }
+
+            return true;
+        }
+
+        bool LoadWorld(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const std::filesystem::path& worldPath,
+            const LevelChoice* opens, bool everyLevelResident, CompositeWorld& composite, std::string& error);
+    }
+
+    bool ReadSource(const ProjectPaths& paths, const std::filesystem::path& relativePath, CompositeWorldSource& source,
+        std::string& error)
+    {
+        std::string loadError;
+
+        // The exact bytes are kept as the save baseline: Save hands them to the transaction as the expected original, so a file
+        // changed on disk since it was read is never overwritten. The document is parsed once per content (W6.0) and copied,
+        // because composition edits it.
+        if(!AssetReconciliationTransaction::ReadExisting(paths, relativePath, source.bytes, loadError))
+        {
+            return Fail(error, "Cannot read " + relativePath.generic_string() + ": " + loadError);
+        }
+
+        return ParseSource(paths, relativePath, source, error);
     }
 
     bool Load(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const std::filesystem::path& worldPath,
-        CompositeWorld& composite, std::string& error)
+        CompositeWorld& composite, std::string& error, bool everyLevelResident)
+    {
+        return LoadWorld(paths, registry, worldPath, nullptr, everyLevelResident, composite, error);
+    }
+
+    bool Open(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const std::filesystem::path& worldPath,
+        const LevelChoice& opens, CompositeWorld& composite, std::string& error)
+    {
+        return LoadWorld(paths, registry, worldPath, &opens, false, composite, error);
+    }
+
+    namespace
+    {
+    bool LoadWorld(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const std::filesystem::path& worldPath,
+        const LevelChoice* opens, bool everyLevelResident, CompositeWorld& composite, std::string& error)
     {
         std::error_code relativeError;
         const auto worldRelative = std::filesystem::relative(worldPath, paths.GetRoot(), relativeError);
@@ -65,11 +167,26 @@ namespace ProjectCompositeWorld
         // so headers are read (and cached per file stamp) instead of whole scenes.
         ProjectSceneMembership::ReadSceneHeaders(paths, registry, scenes, problems);
 
-        std::vector<CompositeWorldSource> locals;
-        locals.reserve(world.document.members.size());
+        // The other World that lists a Local Level, if any.
+        std::unordered_map<std::string_view, const ProjectSceneMembership::SceneInfo*> claims;
 
-        for(const auto& member : world.document.members)
+        for(const auto& other : scenes)
         {
+            if(other.kind == SceneKind::World && other.id.ToString() != world.document.id)
+            {
+                for(const SceneMembership& listed : other.members)
+                {
+                    claims.emplace(listed.level, &other);
+                }
+            }
+        }
+
+        const std::vector<SceneMembership>& members = world.document.members;
+        std::vector<CompositeWorldSource> locals(members.size());
+
+        for(std::size_t index = 0; index < members.size(); ++index)
+        {
+            const SceneMembership& member = members[index];
             const auto id = AssetID::Parse(member.level);
             const auto* record = id ? registry.Find(*id) : nullptr;
 
@@ -79,37 +196,29 @@ namespace ProjectCompositeWorld
                     ", which is not a registered scene (missing or deleted).");
             }
 
-            for(const auto& other : scenes)
+            if(const auto claim = claims.find(member.level); claim != claims.end())
             {
-                const bool otherWorld = other.kind == SceneKind::World && other.id.ToString() != world.document.id;
-
-                if(otherWorld && std::any_of(other.members.begin(), other.members.end(), [&](const SceneMembership& listed)
-                    {
-                        return listed.level == member.level;
-                    }))
-                {
-                    return Fail(error, "Local Level " + member.level + " is listed by World '" + world.document.name + "' and by World '" +
-                        other.name + "' (" + other.relativePath.generic_string() + ").");
-                }
+                const ProjectSceneMembership::SceneInfo& other = *claim->second;
+                return Fail(error, "Local Level " + member.level + " is listed by World '" + world.document.name + "' and by World '" +
+                    other.name + "' (" + other.relativePath.generic_string() + ").");
             }
 
-            CompositeWorldSource local;
-
-            if(!ReadSource(paths, record->relativePath, local, error))
-            {
-                return false;
-            }
-
-            locals.push_back(std::move(local));
+            locals[index].relativePath = record->relativePath;
         }
 
-        if(!BuildCompositeWorld(world, locals, composite, error))
+        bool tooLarge = false;
+
+        if(!ReadMembers(paths, world.document, opens, locals, tooLarge, error) ||
+            !BuildCompositeWorld(world, locals, composite, error, everyLevelResident))
         {
             return false;
         }
 
+        composite.openedAroundCamera = tooLarge;
+
         // Reported, never hidden: the members themselves were fully validated, but a World that could not be read may still list one.
         composite.unverifiedScenes = std::move(problems);
         return true;
+    }
     }
 }

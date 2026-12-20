@@ -23,6 +23,10 @@ namespace CookedMeshSource
         static ArchiveOpenResult OpenArchive(const std::filesystem::path& toc, const std::filesystem::path& payload, const ArchivePolicy& policy = {});
         const EngineAssetPak::Entry* ArchiveEntry(const AssetID& id) const noexcept;
         std::vector<std::byte> ReadEntry(const AssetID& id, EngineAssetPak::Type type, std::uint32_t version, size_t maxBytes) const;
+        // p1-04: part of an entry (EngineAssetPak::Reader::ReadRange: the block table and each block's decode are checked, the
+        // entry's SHA-256 is not).
+        void ReadEntryRange(const AssetID& id, EngineAssetPak::Type type, std::uint32_t version, std::uint64_t offset,
+            std::span<std::byte> out) const;
         const MappingEvidence& Mapping() const noexcept override;
         size_t EntryCount() const noexcept override;
         // Metadata-only enumeration; includes non-mesh entries, which Lookup rejects.

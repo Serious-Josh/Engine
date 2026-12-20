@@ -7,6 +7,8 @@
 // the grid never writes depth. Constants and formulas mirror src/Renderer/EditorGrid.h.
 //
 // Forty root constants; CPU Matrix4 and HLSL both use row-major storage with column vectors.
+#include "SceneDepth.hlsli"
+
 cbuffer GridConstants : register(b0)
 {
     row_major float4x4 clipFromCameraRelative;
@@ -103,9 +105,9 @@ float AxisCoverage(float worldCoordinate, float worldDerivative)
 
 PixelOutput PSMain(VertexOutput input)
 {
-    // Reconstruct the camera-relative ray between the near (z = 0) and far (z = 1) planes.
-    const float4 nearHomogeneous = mul(cameraRelativeFromClip, float4(input.clipXY, 0.0, 1.0));
-    const float4 farHomogeneous = mul(cameraRelativeFromClip, float4(input.clipXY, 1.0, 1.0));
+    // Reconstruct the camera-relative ray between the near and far planes.
+    const float4 nearHomogeneous = mul(cameraRelativeFromClip, float4(input.clipXY, SCENE_DEPTH_NEAR, 1.0));
+    const float4 farHomogeneous = mul(cameraRelativeFromClip, float4(input.clipXY, SCENE_DEPTH_FAR, 1.0));
     const float3 rayOrigin = nearHomogeneous.xyz / nearHomogeneous.w;
     const float3 rayDirection = farHomogeneous.xyz / farHomogeneous.w - rayOrigin;
 

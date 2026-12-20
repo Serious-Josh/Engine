@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Core/JobPool.h"
 #include "Renderer/RayTracing/OpacityMicromapBaker.h"
 #include "Renderer/RayTracing/RayTracingAccelerationStructure.h"
 #include "Renderer/Texture.h"
@@ -188,6 +189,9 @@ public:
         // Every masked submesh is uniformly solid (no opacity texture, geometry opacity at or above the cutoff): the shared
         // BLAS (opaque geometry) without FORCE_NON_OPAQUE is exact, and no OMM BLAS is built.
         bool opaque = false;
+        // Every submesh is uniformly transparent (glass drawn forward): no ray hits the mesh, so its instances are hidden from rays
+        // and no OMM BLAS is built.
+        bool transparent = false;
         // With bottomLevel: its micromap array (M6: a registry BLAS that adopts bottomLevel's result keeps it alive).
         std::shared_ptr<const BLASMemoryAllocation> array;
         // Foliage wind: with bottomLevel, the micromaps' linkage (array and per-triangle index buffer) and that index buffer,
@@ -256,6 +260,8 @@ private:
     void FinishKey(Entry& entry);
     bool RecordBakes(Entry& entry, ID3D12GraphicsCommandList4* list);
     void CompleteBakes(Entry& entry);
+    // A loaded entry's usage counts and upload buffers, on a worker; RecordBuild records the build once they are ready.
+    void StartBuildInputs(Entry& entry);
     bool RecordBuild(Entry& entry, ID3D12GraphicsCommandList4* list);
     void CompleteBuild(Entry& entry);
     void RecordCompaction(Entry& entry, ID3D12GraphicsCommandList4* list);
@@ -266,7 +272,10 @@ private:
     void ComputeKey(Entry& entry);
     // diskBlob: the cache file a worker already read for the entry's key (KeyHash), used in place of reading it here.
     bool LoadFromDisk(Entry& entry, std::optional<Blob>* diskBlob = nullptr);
+    // The file is hashed, written and flushed on a worker: a flush can take 100 ms. Until it is there, another entry with its key
+    // bakes again.
     void StoreToDisk(const Entry& entry);
+    void FinishWrites();
     std::uint64_t UsedBytes() const;
     void ReleaseGarbage();
 
@@ -276,6 +285,7 @@ private:
     BLASMemoryPool* m_pool = nullptr;
     OpacityMicromapBaker m_baker;
     std::filesystem::path m_cacheDirectory;
+    std::vector<JobPool::Handle> m_writes;
     std::map<Digest, std::vector<std::byte>> m_shippedBlobs;
 
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> m_allocator;

@@ -22,6 +22,7 @@
 //     r = sum(k T dV) / sum(k T),   c = max(minConfidence, (1 - saturate(sensitivity r))^2)
 //   and writes c, with c = 1 wherever no valid measurement contributed.
 
+#include "SceneDepth.hlsli"
 #include "RtxdiLights.hlsli"
 #include "PrimarySurfaceLift.hlsli"
 #include "MaterialAlphaTest.hlsli"
@@ -362,7 +363,7 @@ void CSProbe(uint3 dispatchThreadID : SV_DispatchThreadID)
     Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[probeConstants.geometricNormalIndex];
     float depth = depthTexture.Load(int3(pixel, 0));
 
-    if(!isfinite(depth) || depth <= 0.0f || depth >= 1.0f || rtxdiCurrentLightCount == 0u)
+    if(!SceneDepthIsSurface(depth) || rtxdiCurrentLightCount == 0u)
     {
         NrdConfidenceWriteInvalid(records, address);
         return;

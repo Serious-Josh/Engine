@@ -2,6 +2,8 @@
 #ifndef HIZ_VISIBILITY_HLSLI
 #define HIZ_VISIBILITY_HLSLI
 
+#include "SceneDepth.hlsli"
+
 struct HiZPyramid
 {
     uint bufferIndex;
@@ -28,12 +30,12 @@ bool HiZBoxVisible(HiZPyramid pyramid, uint4 levels[16], float4 corners[8])
         ndcMax = max(ndcMax, ndc);
     }
 
-    if(!all(isfinite(ndcMin)) || !all(isfinite(ndcMax)) || ndcMin.z <= 0.0f)
+    if(!all(isfinite(ndcMin)) || !all(isfinite(ndcMax)) || ndcMax.z >= SCENE_DEPTH_NEAR)
     {
         return true;
     }
 
-    if(ndcMin.z > 1.0f || ndcMax.x < -1.0f || ndcMin.x > 1.0f || ndcMax.y < -1.0f || ndcMin.y > 1.0f)
+    if(ndcMax.z < SCENE_DEPTH_FAR || ndcMax.x < -1.0f || ndcMin.x > 1.0f || ndcMax.y < -1.0f || ndcMin.y > 1.0f)
     {
         return false;
     }
@@ -64,17 +66,17 @@ bool HiZBoxVisible(HiZPyramid pyramid, uint4 levels[16], float4 corners[8])
     }
 
     RWByteAddressBuffer hiz = ResourceDescriptorHeap[pyramid.bufferIndex];
-    float farthest = 0.0f;
+    float farthest = SCENE_DEPTH_NEAR;
 
     for(uint y = texelMin.y; y <= texelMax.y; ++y)
     {
         for(uint x = texelMin.x; x <= texelMax.x; ++x)
         {
-            farthest = max(farthest, asfloat(hiz.Load((levels[level].x + y * levels[level].y + x) * 4u)));
+            farthest = min(farthest, asfloat(hiz.Load((levels[level].x + y * levels[level].y + x) * 4u)));
         }
     }
 
-    return ndcMin.z <= farthest;
+    return ndcMax.z >= farthest;
 }
 
 #endif

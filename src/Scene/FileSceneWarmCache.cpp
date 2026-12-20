@@ -7,6 +7,7 @@
 #include "Core/Log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <unordered_set>
@@ -83,11 +84,6 @@ void FileSceneAssetCatalog::ChangeReferences(const LevelReferences& references, 
         else if(evicted.erase(id) != 0)
         {
             ++m_warmStatistics.misses;
-
-            if(!mesh)
-            {
-                RequeueEvictedMaterial(id);
-            }
         }
     };
 
@@ -395,33 +391,22 @@ bool FileSceneAssetCatalog::EvictWarmMaterial(Renderer& renderer, const std::str
         }
     }
 
-    // The material keeps its table slot and record identity (a Local Level's reload binds the same Material without an admission
-    // step); only its textures go. Its record switches to the fallbacks in a new table revision first, so no frame after it
-    // samples a texture this eviction frees, and the revision's leases keep every other material's textures.
-    Material fallback = material;
-    fallback.texture = &m_whiteTexture;
-    fallback.normalTexture = nullptr;
-    fallback.roughnessTexture = nullptr;
-    fallback.metallicTexture = nullptr;
-    fallback.armTexture = nullptr;
-    fallback.aoTexture = nullptr;
-    fallback.heightTexture = nullptr;
-    fallback.opacityTexture = nullptr;
-    fallback.emissionTexture = nullptr;
-    fallback.subsurfaceTexture = nullptr;
-    fallback.layersTexture = nullptr;
-    fallback.specularTexture = nullptr;
-    fallback.anisotropyTexture = nullptr;
-
+    // Streaming phase 1 (p1-01): the material leaves the table. Its slot gets a neutral record in a new table revision and is
+    // reused once the frames recorded before have completed; that revision's leases keep every other material's textures. A
+    // level that comes back resolves the material again and admits it before its objects bind it (AdmitLevelMaterials).
     std::vector<Texture*> used;
     std::vector<Texture::Dependency> leases;
 
     for(Material* other : GetMaterials())
     {
-        const Material& value = other == &material ? fallback : *other;
-        Texture* textures[] = {value.texture, value.normalTexture, value.roughnessTexture, value.metallicTexture,
-            value.armTexture, value.aoTexture, value.heightTexture, value.opacityTexture, value.emissionTexture,
-            value.subsurfaceTexture, value.layersTexture, value.specularTexture, value.anisotropyTexture};
+        if(other == &material)
+        {
+            continue;
+        }
+
+        Texture* textures[] = {other->texture, other->normalTexture, other->roughnessTexture, other->metallicTexture,
+            other->armTexture, other->aoTexture, other->heightTexture, other->opacityTexture, other->emissionTexture,
+            other->subsurfaceTexture, other->layersTexture, other->specularTexture, other->anisotropyTexture};
 
         for(Texture* texture : textures)
         {
@@ -433,30 +418,17 @@ bool FileSceneAssetCatalog::EvictWarmMaterial(Renderer& renderer, const std::str
         }
     }
 
-    if(renderer.HasPublishedMaterial(material))
+    // Deferred (a recording in flight): the entry stays and is retried.
+    if(std::string error; renderer.HasPublishedMaterial(material) &&
+        !renderer.RetireMaterialSlot(material, std::move(leases), &error))
     {
-        const std::uint64_t identity = renderer.GetMaterialTableIdentity();
-        std::vector<GPUMaterial> table;
-        std::string error;
-
-        if(!renderer.CopyMaterialTableSnapshot(identity, table, &error) || material.gpuIndex >= table.size())
-        {
-            return false;
-        }
-
-        table[material.gpuIndex] = fallback.GetGPUData();
-
-        // Deferred (retention capacity, a recording in flight): the entry stays and is retried.
-        if(!renderer.SubmitMaterialTableRevision(identity, table, std::move(leases), &error))
-        {
-            return false;
-        }
+        return false;
     }
 
-    static_assert(std::is_nothrow_copy_assignable_v<Material>);
-    material = fallback;
-    // Old bindings cannot publish into the evicted material; a miss queues new ones (RequeueEvictedMaterial).
-    ++m_materialBindingRevisions[key];
+    m_projectMaterials.erase(found);
+    m_materialSources.erase(key);
+    m_materialBindingRevisions.erase(key);
+    m_admittedMaterialDigests.erase(id);
 
     for(auto entry = m_streamingTextures.begin(); entry != m_streamingTextures.end();)
     {
@@ -478,18 +450,82 @@ bool FileSceneAssetCatalog::EvictWarmMaterial(Renderer& renderer, const std::str
     return true;
 }
 
-void FileSceneAssetCatalog::RequeueEvictedMaterial(const std::string& id)
+FileSceneAssetCatalog::MaterialAdmissionStep FileSceneAssetCatalog::AdmitLevelMaterials(Renderer& renderer,
+    const std::map<std::string, std::uint32_t>& references, std::uint64_t budgetNs, std::string& error)
 {
-    // A miss: the level bound the evicted material again (still published, with fallback textures); stream its textures again.
+    error.clear();
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<Material*> unpublished;
+
+    for(const auto& [reference, count] : references)
+    {
+        if(FindPublishedMaterial(reference, renderer))
+        {
+            continue;
+        }
+
+        if(!FindRetainedMaterial(reference))
+        {
+            // Reading a material's file costs main-thread time: the rest of the level's go on next frame.
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started);
+
+            if(budgetNs != 0 && static_cast<std::uint64_t>(elapsed.count()) >= budgetNs)
+            {
+                return MaterialAdmissionStep::Wait;
+            }
+
+            if(!ResolveMaterial(reference))
+            {
+                continue; // The commit reports the object that names it.
+            }
+        }
+
+        if(Material* material = FindRetainedMaterial(reference))
+        {
+            unpublished.push_back(material);
+        }
+    }
+
+    return AdmitUnpublished(renderer, unpublished, error);
+}
+
+FileSceneAssetCatalog::MaterialAdmissionStep FileSceneAssetCatalog::AdmitUnpublished(Renderer& renderer,
+    const std::vector<Material*>& materials, std::string& error)
+{
+    std::vector<Material*> batch;
+
+    for(Material* material : materials)
+    {
+        if(material && !renderer.HasPublishedMaterial(*material) &&
+            std::find(batch.begin(), batch.end(), material) == batch.end())
+        {
+            batch.push_back(material);
+        }
+    }
+
+    // Until a level's references arrive they count as released: if nothing binds them (a canceled or failed commit), the next
+    // sweep moves them into the warm cache.
     for(const auto& [key, material] : m_projectMaterials)
     {
-        const auto source = m_materialSources.find(key);
-
-        if(key.second == id && source != m_materialSources.end() && m_textureStreamingEnabled &&
-            m_materialBindingRevisions.contains(key))
+        if(std::find(batch.begin(), batch.end(), &material) != batch.end() && !m_materialReferences.contains("asset:" + key.second))
         {
-            QueueMaterialTextures(key, source->second);
+            m_releasedMaterials.insert(key.second);
         }
+    }
+
+    if(batch.empty())
+    {
+        return MaterialAdmissionStep::Ready;
+    }
+
+    switch(renderer.AdmitStreamedMaterials(batch, error))
+    {
+    case MaterialSlotTable::PlanStatus::Ready:
+        return MaterialAdmissionStep::Ready;
+    case MaterialSlotTable::PlanStatus::Wait:
+        return MaterialAdmissionStep::Wait;
+    default:
+        return MaterialAdmissionStep::Failed;
     }
 }
 
@@ -530,7 +566,9 @@ void FileSceneAssetCatalog::AdvanceWarmCache(Renderer& renderer, const Scene& sc
     const std::uint64_t limit = WarmCacheLimitBytes();
     m_warmStatistics.limitBytes = limit;
 
-    const bool released = !m_releasedMeshes.empty() || !m_releasedMaterials.empty();
+    // Released assets the last sweep found still bound (a spawn or a stand-in uses them) do not call for a sweep every frame.
+    const std::size_t waiting = m_releasedMeshes.size() + m_releasedMaterials.size();
+    const bool released = waiting != 0 && (waiting != m_warmStillBound || m_warmFrame >= m_warmBoundRetryFrame);
     const bool over = m_warmStatistics.bytes > limit && !m_warmCache.empty();
 
     if(!quiescent || (!released && !over) || (!released && m_warmFrame < m_warmRetryFrame))
@@ -542,6 +580,8 @@ void FileSceneAssetCatalog::AdvanceWarmCache(Renderer& renderer, const Scene& sc
 
     ++m_warmSweeps;
     SweepReleasedAssets(scene, renderer.GetEditorSubmissionFence());
+    m_warmStillBound = m_releasedMeshes.size() + m_releasedMaterials.size();
+    m_warmBoundRetryFrame = m_warmFrame + kWarmBoundRetryFrames;
 
     const std::uint64_t completed = renderer.GetEditorCompletedFence();
     std::size_t evictions = 0;
@@ -614,6 +654,8 @@ void FileSceneAssetCatalog::ShutdownWarmCache()
     m_warmSweeps = 0;
     m_warmFrame = 0;
     m_warmRetryFrame = 0;
+    m_warmStillBound = 0;
+    m_warmBoundRetryFrame = 0;
     MemoryBudget::SetWarmCacheBytes(0);
     MemoryBudget::SetWarmCacheActivity({});
 }

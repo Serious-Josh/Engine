@@ -12,6 +12,7 @@
 #define SCENE_LIGHTS_MOON_CLOUD_SHADOW 1
 // Emissive mesh lights: table lights of type SCENE_LIGHT_MESH are sampled here (PathTraceSampleMeshLight, defined below).
 #define PATH_TRACE_MESH_LIGHTS 1
+#include "SceneDepth.hlsli"
 #include "PathTraceBSDF.hlsli"
 #include "PathTraceLights.hlsli"
 #include "SkyFrame.hlsli"
@@ -1078,9 +1079,9 @@ float3 PathTraceMissEnvironmentRadiance(float3 direction, float previousPdf)
 float PathTraceCameraPixelAngle(float3 direction)
 {
     const float2 step = 2.0f / float2(resolution);
-    const float4 axisNear = mul(inverseViewProjection, float4(0.0f, 0.0f, 0.0f, 1.0f));
-    const float4 axisFar = mul(inverseViewProjection, float4(0.0f, 0.0f, 1.0f, 1.0f));
-    const float4 nextFar = mul(inverseViewProjection, float4(0.0f, step.y, 1.0f, 1.0f));
+    const float4 axisNear = mul(inverseViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_NEAR, 1.0f));
+    const float4 axisFar = mul(inverseViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_FAR, 1.0f));
+    const float4 nextFar = mul(inverseViewProjection, float4(0.0f, step.y, SCENE_DEPTH_FAR, 1.0f));
     const float3 origin = axisNear.xyz / axisNear.w;
     const float3 axis = normalize(axisFar.xyz / axisFar.w - origin);
     const float3 next = normalize(nextFar.xyz / nextFar.w - origin);
@@ -1672,11 +1673,11 @@ float3 PathTraceDirectLighting(PathTraceSurface surface, float3 position, inout 
 
 void PathTraceCameraRay(uint2 pixel, float2 jitter, out float3 origin, out float3 direction, out float maximumDistance)
 {
-    // D3D depth: near plane at 0, far plane at 1. The ray spans exactly the raster frustum.
+    // The ray spans exactly the raster frustum.
     float2 uv = (float2(pixel) + jitter) / float2(resolution);
     float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-    float4 nearPoint = mul(inverseViewProjection, float4(ndc, 0.0f, 1.0f));
-    float4 farPoint = mul(inverseViewProjection, float4(ndc, 1.0f, 1.0f));
+    float4 nearPoint = mul(inverseViewProjection, float4(ndc, SCENE_DEPTH_NEAR, 1.0f));
+    float4 farPoint = mul(inverseViewProjection, float4(ndc, SCENE_DEPTH_FAR, 1.0f));
     origin = nearPoint.xyz / nearPoint.w;
     float3 segment = farPoint.xyz / farPoint.w - origin;
     maximumDistance = length(segment);
@@ -1966,7 +1967,7 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     const PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(uint2(pixel), depthTexture, materialTexture,
         surfaceTexture, geometricNormalTexture);
 
-    if(!(gBuffer.depth < 1.0f) || !(gBuffer.depth >= 0.0f))
+    if(!SceneDepthIsSurface(gBuffer.depth))
     {
         return bridgeSurface;
     }
@@ -1976,10 +1977,9 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     uint materialCount;
     uint materialStride;
     materials.GetDimensions(materialCount, materialStride);
-    const float storedIndex = gBuffer.surface.w;
+    const uint storedRow = MaterialRowDecode(gBuffer.surface.w);
 
-    if(!(isfinite(storedIndex) && storedIndex >= 0.0f && storedIndex == floor(storedIndex) &&
-        storedIndex < PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS && storedIndex < float(materialCount)))
+    if(storedRow >= PATH_TRACE_PRIMARY_MAXIMUM_MATERIALS || storedRow >= materialCount)
     {
         return bridgeSurface;
     }
@@ -2036,9 +2036,9 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     bridgeSurface.surface.normalDotView = normalDotView;
     bridgeSurface.surface.baseColor = gBuffer.material.rgb;
 #if defined(PATH_TRACE_TRANSMISSION)
-    bridgeSurface.surface.baseColor *= PathTraceGlassDiffuseScale(materials[uint(storedIndex)]);
+    bridgeSurface.surface.baseColor *= PathTraceGlassDiffuseScale(materials[storedRow]);
 #endif
-    bridgeSurface.surface.material.lobeFlags = materials[uint(storedIndex)].lobeFlags;
+    bridgeSurface.surface.material.lobeFlags = materials[storedRow].lobeFlags;
     bridgeSurface.surface.material.roughness = saturate(gBuffer.material.w);
     bridgeSurface.surface.material.metallic = saturate(gBuffer.geometricNormal.w);
 
@@ -2047,7 +2047,7 @@ RAB_Surface PathTraceHybridGiLoadSurface(int2 pixel, bool previousFrame)
     {
         bridgeSurface.surface.rayBackLift = 2.0f * lift;
         bridgeSurface.surface.material.subsurfaceTransmission = MaterialSubsurfaceTransmissionFromFront(
-            materials[uint(storedIndex)], gBuffer.material.rgb);
+            materials[storedRow], gBuffer.material.rgb);
     }
 
     bridgeSurface.valid = true;
@@ -2083,7 +2083,7 @@ RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame)
         geometricNormalTexture);
 
     // Background pixels have no surface.
-    if(gBuffer.depth >= 1.0f)
+    if(!SceneDepthIsSurface(gBuffer.depth))
     {
         return bridgeSurface;
     }
@@ -2642,7 +2642,7 @@ int PathTraceLoadRasterPrimaryVertex(uint2 pixel, out float3 position, out PathT
     PathTraceGBufferSample gBuffer = PathTraceLoadGBuffer(pixel, depthTexture, materialTexture, surfaceTexture,
         geometricNormalTexture);
 
-    if(gBuffer.depth >= 1.0f)
+    if(!SceneDepthIsSurface(gBuffer.depth))
     {
         float3 origin;
         float maximumDistance;
@@ -2721,8 +2721,8 @@ struct PathTraceExtraction
 // forward axis (the RTXDI bridge's linear depth), the axis taken from the camera-relative inverse view-projection.
 float PathTraceExtractionDiffuseNormalization(float3 position)
 {
-    float4 nearPoint = mul(inverseCameraRelativeViewProjection, float4(0.0f, 0.0f, 0.0f, 1.0f));
-    float4 farPoint = mul(inverseCameraRelativeViewProjection, float4(0.0f, 0.0f, 1.0f, 1.0f));
+    float4 nearPoint = mul(inverseCameraRelativeViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_NEAR, 1.0f));
+    float4 farPoint = mul(inverseCameraRelativeViewProjection, float4(0.0f, 0.0f, SCENE_DEPTH_FAR, 1.0f));
     float3 forward = normalize(farPoint.xyz / farPoint.w - nearPoint.xyz / nearPoint.w);
     float viewZ = abs(dot(forward, position - cameraPosition));
     return PATH_TRACE_EXTRACTION_HIT_DISTANCE_A + viewZ * PATH_TRACE_EXTRACTION_HIT_DISTANCE_B;

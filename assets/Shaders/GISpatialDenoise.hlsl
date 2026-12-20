@@ -1,3 +1,5 @@
+#include "SceneDepth.hlsli"
+
 cbuffer GISpatialDenoiseConstants : register(b0)
 {
     uint inputIndex;
@@ -16,15 +18,15 @@ cbuffer GISpatialDenoiseConstants : register(b0)
     uint padding0;
 };
 
-// Matrix4::Perspective: D3D depth [0, 1], positive view Z, the frame camera's planes (R-27).
+// Positive view Z, with the frame camera's planes (R-27).
 float HardwareDepthToViewZ(float depth)
 {
-    return nearPlane * farPlane / (farPlane - depth * (farPlane - nearPlane));
+    return SceneDepthToViewZ(depth, nearPlane, farPlane);
 }
 
 bool ValidDepth(float depth)
 {
-    return isfinite(depth) && depth >= 0.0f && depth < 1.0f;
+    return SceneDepthIsSurface(depth);
 }
 
 bool ValidNormal(float3 normal)

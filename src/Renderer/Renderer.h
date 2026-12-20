@@ -25,6 +25,7 @@
 #include "StructuredBuffer.h"
 #include "MaterialTablePublication.h"
 #include "MaterialDependencyRetention.h"
+#include "MaterialSlotTable.h"
 #include "MaterialAdmission.h"
 #include "ProjectTextureLoader.h"
 #include "CommandContext.h"
@@ -79,6 +80,7 @@
 #include "Passes/RrInputPreparationPass.h"
 #include "Passes/ReSTIRPTPass.h"
 #include "Passes/AutoExposurePass.h"
+#include "Passes/HazeVisibilityPass.h"
 #include "Upscaling/DlssBackend.h"
 #include "Latency/ReflexLatency.h"
 #include "Presentation/FramePresenter.h"
@@ -295,6 +297,10 @@ struct RendererOptions
     // Snap automatic exposure to its target this frame (scene activation); camera cuts and reference-exposure
     // changes snap on their own.
     bool exposureReset = false;
+    // Replaces the viewing camera's exposure (a World's Local Level with its own).
+    std::optional<CameraExposure> levelExposure;
+    // Built games: how much of what the game waits for has arrived (0-1); covers the frame while set.
+    std::optional<float> loadingScreen;
     // Physical sky S1: the scene's effective physical sky while its effective sky type is Physical
     // (FileBackedDemoScene::GetEffectivePhysicalSky, or the Sky window's held drag). Absent: the S0.5 environment (HDRI, neutral
     // or none) lights the frame. Copied by value.
@@ -661,6 +667,11 @@ class Renderer
     // and adopted at the pass's first use instead of being compiled on the render thread there. Without a pipeline worker, or
     // in a packaged runtime (cooked bytecode), the first use creates them as before.
     void RequestFirstUsePipelines(bool displacement, bool forward);
+    // Streaming phase 1 (p1-08): false while a requested job above is still queued or being created, so a level's reveal can
+    // wait for the pipelines its materials need.
+    bool AreFirstUsePipelinesReady() const;
+    // A hidden level's meshes still wait for their ray tracing geometry (RayTracingSceneResources::AreOpaqueRebuildsWaiting).
+    bool AreOpaqueRebuildsWaiting() const noexcept { return m_rayTracingScene.AreOpaqueRebuildsWaiting(); }
 
     void SetSceneMaterialTierHint(ReSTIRPTMaterialTier tier, std::uint64_t revision)
     {
@@ -1425,6 +1436,11 @@ class Renderer
         std::uint64_t reused = 0;
     };
     MaterialSlotStatistics GetMaterialSlotStatistics() const noexcept;
+    // Streaming phase 1 (p1-01): gives each catalog material that is not in the table a slot (retired ones first, else the table
+    // grows by the batch) and publishes its record as it stands (a streamed level's materials start with fallback textures; their
+    // textures stream in after). Wait: the table is at its limit and retired slots still wait for their frames. Nothing changes
+    // unless it returns Ready. Engine thread, outside recording.
+    MaterialSlotTable::PlanStatus AdmitStreamedMaterials(std::span<Material* const> materials, std::string& error);
     // Memory expansion phase C (warm cache eviction): whether renderer state that outlives a frame still names the mesh
     // (any of its levels) or the material (or its textures): ray tracing membership and registry, wind poses, displaced
     // ray tracing meshes and height pyramids. While true the scene catalog keeps the asset (and, for a registry entry,
@@ -1476,10 +1492,9 @@ class Renderer
         std::string* errorMessage = nullptr);
 
     // Complete table + owning leases. Every referenced texture descriptor must be covered.
-    // bindingOnly (memory expansion phase E): the records differ from the published ones only in texture descriptors that name
-    // the same content (a mip-streamed texture recreated at another mip count), so lighting, history and cache keys stay.
     bool SubmitMaterialTableRevision(std::uint64_t identity, const std::vector<GPUMaterial>& records,
-        std::vector<Texture::Dependency> dependencies, std::string* errorMessage = nullptr, bool bindingOnly = false);
+        std::vector<Texture::Dependency> dependencies, std::string* errorMessage = nullptr,
+        MaterialRevisionKind kind = MaterialRevisionKind::Edit);
     // Memory expansion phase E: a texture recreated from another's coarser mips, GPU to GPU on a frame list (the ticket follows
     // QueuePreparedTextureUpload's lifecycle: GetPreparedTextureUploadState, TakeCompletedPreparedTextureUpload, Cancel).
     bool QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::uint64_t& ticket, std::string& error);
@@ -2899,7 +2914,7 @@ private:
     // configuration does not render Legacy (they are created again by the first Legacy frame, as after retirement).
     void ReleaseUnusedLegacyTextures();
     void RecordPreparationScreen(ID3D12GraphicsCommandList* commandList, D3D12_CPU_DESCRIPTOR_HANDLE output, unsigned int width,
-        unsigned int height, bool drawProgress) const;
+        unsigned int height, std::optional<float> progressShown) const;
     // Stage 4.3/4.5: set by unlit frames, so the first lit one snaps the auto exposure instead of adapting from black.
     bool m_exposureSnapAfterUnlitFrames = false;
     // ns-look: the last frame's exposure snapped without (or with another view's) clouds: snap once more when they are there.
@@ -3146,21 +3161,21 @@ private:
     // ECS phase 9 (9b-2): regional invalidation for ray-traced geometry changes (hide, reveal, delete, residency arrival).
     // The TLAS geometry identity the ReSTIR PT history and SHARC last saw; the counter the history signature hashes in place
     // of the TLAS identity (it advances only for a change no region covers); this frame's regions (world spheres, from the
-    // changed slots' bounds before and after), their merged sphere, the scene's bounding radius, and the per-slot change bits
-    // the temporal pass reads (t3). The frame serial says which frame they belong to.
+    // changed slots' bounds before and after; neighbours share one when there are many), and the per-slot change bits the
+    // temporal pass reads (t3). The frame serial says which frame they belong to.
     std::uint64_t m_restirPtGeometryCommitted = 0;
     std::uint64_t m_restirPtUncoveredGeometry = 0;
+    // Whether this frame's change (m_restirPtGeometryFrame) lists every changed object.
+    bool m_restirPtGeometryCovered = false;
+    // ResetSceneHistory calls (Level streaming must cause none).
+    std::uint64_t m_sceneHistoryResets = 0;
     std::vector<std::array<float, 4>> m_restirPtGeometryRegions;
-    std::array<float, 4> m_restirPtGeometryMergedRegion{};
-    float m_restirPtGeometrySceneRadius = 0.0f;
     std::vector<std::uint32_t> m_restirPtGeometryChangedBits;
     std::uint64_t m_restirPtGeometryFrame = UINT64_MAX;
     // Cost measurement only (harness): run the bit test every frame with every bit clear.
     bool m_restirPtGeometryBitsProbe = false;
-    // Above this fraction of the scene's bounding radius a merged region is no better than a global drop.
-    static constexpr float GeometryRegionGlobalFraction = 0.5f;
     void FinishReSTIRPTGeometryChanges(bool covered, const std::vector<std::uint32_t>& slots,
-        const std::vector<std::array<float, 6>>& before, const Vector3& sceneLow, const Vector3& sceneHigh);
+        const std::vector<std::array<float, 6>>& before);
     float m_restirPtReconnectionMinDistance = 0.0f;
     void RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex,
         D3D12_GPU_VIRTUAL_ADDRESS constantsAddress, D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
@@ -4043,6 +4058,8 @@ private:
     bool RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
     // Physical Lighting C2: this frame's camera exposure, read by tone mapping and the DLSS exposure texture.
     AutoExposurePass m_autoExposurePass;
+    // How much daylight reaches the air along the view rays: rooms block the sky's haze.
+    HazeVisibilityPass m_hazeVisibilityPass;
     bool m_exposureInitialized = false;
     RenderViewIdentity m_exposureViewIdentity;
     float m_exposureReferenceEV100 = 0.0f;
@@ -4332,20 +4349,8 @@ private:
 
     std::vector<const Material*> m_publishedMaterialIdentities;
     // Memory expansion phase C: per-slot generations, slots free for reuse, and retired slots waiting for the frame queue.
-    struct PendingMaterialSlot
-    {
-        unsigned int index = 0;
-        bool stamped = false;
-        std::uint64_t submissionLifetime = 0;
-        std::uint64_t reusableAfterFence = 0;
-    };
-    std::vector<std::uint32_t> m_materialSlotGenerations;
-    std::vector<unsigned int> m_freeMaterialSlots;
-    std::vector<PendingMaterialSlot> m_pendingMaterialSlots;
-    std::uint64_t m_materialSlotsRetired = 0;
-    std::uint64_t m_materialSlotsReused = 0;
+    MaterialSlotTable m_materialSlots;
     void CollectMaterialSlots();
-    void ResetMaterialSlots(std::size_t count);
     MaterialTablePublication<CommandContext::FrameCount> m_materialPublication;
     // Masked materials (UpdateMaskedMaterials): the masked entries of the desired material table, the publication revision
     // they were read at, and a revision that changes only when the masked set does (0 while nothing is masked).

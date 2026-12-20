@@ -3,7 +3,9 @@
 // volume SkyAtmosphere::RecordAerialPerspective built this frame at its distance from the camera and blends straight alpha
 // (light / (1 - T), 1 - T), which gives scene * T + light. Sky pixels (depth 1) already carry the atmosphere and are untouched.
 
+#include "SceneDepth.hlsli"
 #include "Common.hlsli"
+#include "HazeVisibility.hlsli"
 
 cbuffer AerialPerspectiveConstants : register(b0)
 {
@@ -17,6 +19,10 @@ cbuffer AerialPerspectiveConstants : register(b0)
     uint tiles;
     // Kilometres; scene units are metres.
     float maxDistance;
+
+    // The frame's haze visibility volume (HazeVisibility.hlsli), or 0xFFFFFFFF: the air is open everywhere.
+    uint hazeVisibilityIndex;
+    uint3 padding;
 }
 
 SamplerState linearClamp : register(s0);
@@ -35,20 +41,12 @@ CompositeVertex VSComposite(uint vertex : SV_VertexID)
     return output;
 }
 
-// One slice of the atlas at a tile-space uv (bilinear inside the slice only).
-float4 SampleSlice(Texture2D<float4> volume, float2 uv, uint slice)
-{
-    const float2 inside = clamp(uv * float(tiles), 0.5f, float(tiles) - 0.5f);
-    const float2 atlas = float2(float(slice * tiles) + inside.x, inside.y) / float2(float(slices * tiles), float(tiles));
-    return volume.SampleLevel(linearClamp, atlas, 0.0f);
-}
-
 float4 PSComposite(CompositeVertex input) : SV_Target0
 {
     Texture2D<float> depthTexture = ResourceDescriptorHeap[depthIndex];
     const float depth = depthTexture.Load(int3(int2(input.position.xy), 0));
 
-    if(!(depth < 1.0f))
+    if(!SceneDepthIsSurface(depth))
     {
         return float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -56,22 +54,8 @@ float4 PSComposite(CompositeVertex input) : SV_Target0
     const float4 world = mul(inverseViewProjection, float4(input.uv.x * 2.0f - 1.0f, 1.0f - input.uv.y * 2.0f, depth, 1.0f));
     const float distance = length(world.xyz / world.w - cameraPosition) / 1000.0f;
 
-    // Slice k ends at maxDistance ((k + 1) / slices)^2; before the first slice, blend from nothing.
     Texture2D<float4> volume = ResourceDescriptorHeap[volumeIndex];
-    const float position = sqrt(saturate(distance / maxDistance)) * float(slices) - 1.0f;
-    float4 value;
-
-    if(position < 0.0f)
-    {
-        value = lerp(float4(0.0f, 0.0f, 0.0f, 1.0f), SampleSlice(volume, input.uv, 0u), saturate(position + 1.0f));
-    }
-    else
-    {
-        const uint lower = min(uint(position), slices - 1u);
-        const uint upper = min(lower + 1u, slices - 1u);
-        value = lerp(SampleSlice(volume, input.uv, lower), SampleSlice(volume, input.uv, upper), frac(position));
-    }
-
+    const float4 value = SkyAerialVisible(volume, hazeVisibilityIndex, linearClamp, input.uv, distance, maxDistance, slices, tiles);
     const float alpha = saturate(1.0f - value.a);
     return alpha > 1.0e-4f ? float4(value.rgb / alpha, alpha) : float4(0.0f, 0.0f, 0.0f, 0.0f);
 }

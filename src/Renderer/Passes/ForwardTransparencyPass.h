@@ -147,9 +147,13 @@ struct ForwardTransparencyConstants
     std::uint32_t diffusePreviousPositionIndex = 0;
     std::uint32_t diffuseColorUAV = 0;
     std::uint32_t diffusePositionUAV = 0;
+
+    // HazeVisibilityPass's volume (Aerial), UINT32_MAX: open air everywhere.
+    std::uint32_t hazeVisibilityIndex = UINT32_MAX;
+    std::uint32_t hazeVisibilityPadding[3]{};
 };
 
-static_assert(sizeof(ForwardTransparencyConstants) == 64 + 15 * 16);
+static_assert(sizeof(ForwardTransparencyConstants) == 64 + 16 * 16);
 
 // F2: what a forward draw writes.
 enum class ForwardDrawKind : std::uint32_t

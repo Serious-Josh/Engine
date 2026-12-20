@@ -15,6 +15,7 @@
 //   Box      max(width, height, depth)
 //   Sphere   2 * radius
 //   Capsule  cylinderHeight + 2 * radius (the axis length, never shorter than the diameter)
+//   Convex Hull  as Box: the Editor keeps the mesh's size in the box dimensions
 // The extent is measured in the collider's own frame, independent of its pose. A body exactly one cell long participates.
 
 #include "Physics/ColliderScaling.h"
@@ -57,6 +58,8 @@ inline float MovingSolidExtent(const PhysicsComponent& authored, const Vector3& 
     case ColliderType::Capsule:
         return effective.capsuleCylinderHeight + 2.0f * effective.capsuleRadius;
     case ColliderType::Box:
+    case ColliderType::ConvexHull:
+    case ColliderType::Mesh:
         break;
     }
 

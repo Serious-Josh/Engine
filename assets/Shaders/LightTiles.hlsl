@@ -6,6 +6,7 @@
 //
 // List layout per tile (LightTileBytes): uint count, then count Light indices. A tile that touches more than
 // LightTileCapacity Lights stores LightTileOverflow as its count, and its pixels walk the whole table.
+#include "SceneDepth.hlsli"
 #include "SceneLights.hlsli"
 
 static const uint LightTileSize = 16u;
@@ -42,7 +43,7 @@ float3 TileWorldAt(float2 clip, float depth)
 // The camera ray through render-image uv (not normalized).
 float3 TileRay(float2 uv)
 {
-    return TileWorldAt(float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f), 1.0f) - tileCameraPosition;
+    return TileWorldAt(float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f), SCENE_DEPTH_FAR) - tileCameraPosition;
 }
 
 float3 TilePlane(float3 a, float3 b, float3 inside)
@@ -127,7 +128,7 @@ void CSLightTiles(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID, uin
             const float depth = depthTexture.Load(int3(pixel, 0));
 
             // The sky has no surface to light.
-            if(depth < 1.0f)
+            if(SceneDepthIsSurface(depth))
             {
                 const float2 uv = (float2(pixel) + 0.5f) / float2(tileRenderSize);
                 const float2 clip = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);

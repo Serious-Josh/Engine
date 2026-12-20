@@ -12,6 +12,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +63,8 @@ public:
         bool bakedReflections = false;
         // M9.5: the event may also be heard along baked paths (AudioSourceComponent::pathing).
         bool pathing = false;
+        // Its level simulates; a source of one that does not is silent.
+        bool active = true;
     };
 
     // Engine's world matrices (row-indexed storage, column-vector math): translation is column 3, local +Z and +Y
@@ -87,6 +90,11 @@ public:
     // Audio.2C: records every Audio Source of the running scene before any script code runs, so scripts can control
     // them from their constructors and OnStart on.
     void RegisterSceneSources(std::vector<SceneSource> sources);
+    // A Local Level's sources join, go quiet or sound again with the level, and leave with it. A source that was sounding when its
+    // level went quiet starts again when it returns.
+    void AddSceneSources(std::vector<SceneSource> sources);
+    void SetSceneSourcesActive(std::span<const std::string> objectIDs, bool active);
+    void RemoveSceneSources(std::span<const std::string> objectIDs);
     // Whether the active Audio Listener hears baked shared reflections (M8.4). Baked: the given volumes' REVERB layers are registered and the
     // shared reverb is looked up from them, withheld wherever they do not cover the listener; with none usable it is reported unavailable and
     // silent, never simulated in real time instead. Not baked: realtime, as before. Call once per session, after the acoustic scene.
@@ -131,6 +139,9 @@ public:
     // M4: replaces this session's acoustic scene. Without snapshot synchronization there is no geometry simulation: geometry
     // is not sent, and when objects asked for it a warning says so. Project settings are never changed. End clears it.
     void PublishAcousticScene(std::vector<AcousticObject> objects);
+    // The same for objects that join or leave a running scene.
+    void AddAcousticObject(AcousticObject object);
+    void RemoveAcousticObjects(std::span<const std::string> objectIDs);
     // M7: held until End, which releases it. Nothing consumes it until M8.
     void LoadProbeBatch(const std::string& objectName, std::span<const std::byte> batch, std::size_t probes);
     // M4, once per gameplay frame: a moved object is sent to the worker only when its transform really changed. Null removes it
@@ -202,6 +213,8 @@ private:
         bool enabled = true;
         // Autoplay has run, or a script started or stopped the source first: autoplay never starts it again.
         bool autoplayHandled = false;
+        bool active = true;
+        bool resumes = false;
         // The source's current event while the session owns it.
         std::optional<Audio::EventHandle> event;
     };
@@ -273,4 +286,5 @@ private:
     };
 
     std::vector<PublishedAcousticObject> m_acousticObjects;
+    std::uint64_t m_nextAcousticObject = 1;
 };

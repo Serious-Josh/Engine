@@ -39,6 +39,8 @@
 // and history length zero. Optionally the result is presented: remodulated diffuse + specular replaces the path
 // tracer's presentation value on surface pixels; background pixels keep it.
 
+#include "SceneDepth.hlsli"
+
 struct PathTraceTemporalConstants
 {
     row_major float4x4 inverseCameraRelativeViewProjection;
@@ -99,8 +101,8 @@ struct PathTraceTemporalConstants
 ConstantBuffer<PathTraceTemporalConstants> constants : register(b0);
 
 static const float PATH_TRACE_TEMPORAL_HALF_MAXIMUM = 65504.0f;
-// The G-buffer stores the material index as fp16, exact up to 2048 (PathTracePrimarySurface.hlsli).
-static const float PATH_TRACE_TEMPORAL_MAXIMUM_MATERIALS = 2048.0f;
+// The stored value of material row 4096 (MaterialRowChannel.hlsli); equal stored values mean equal rows.
+static const float PATH_TRACE_TEMPORAL_MAXIMUM_MATERIALS = 8192.0f;
 // The diffuse demodulation albedo floor: bounds the division's amplification to 50.
 static const float PATH_TRACE_TEMPORAL_MINIMUM_ALBEDO = 0.02f;
 
@@ -170,7 +172,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
     float materialIndex = surfaceTexture.Load(int3(pixel, 0)).w;
 
     // No vertex-0 surface: no signal and no history. The presentation keeps the path tracer's value.
-    if(!(depth < 1.0f) || !(depth >= 0.0f) || !PathTraceTemporalExactMaterial(materialIndex))
+    if(!SceneDepthIsSurface(depth) || !PathTraceTemporalExactMaterial(materialIndex))
     {
         outputDiffuse[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         outputSpecular[pixel] = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -238,7 +240,7 @@ void CSMain(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             float tapDepth = previousDepthTexture.Load(int3(tapPixel, 0));
 
-            if(!(tapDepth < 1.0f) || !(tapDepth >= 0.0f) ||
+            if(!SceneDepthIsSurface(tapDepth) ||
                 previousSurfaceTexture.Load(int3(tapPixel, 0)).w != materialIndex)
             {
                 continue;

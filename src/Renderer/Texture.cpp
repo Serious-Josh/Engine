@@ -1,6 +1,7 @@
 #include "Texture.h"
 #include "Debug/FrameResourceObserver.h"
 #include "Debug/MemoryRegistry.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
@@ -117,6 +118,7 @@ bool Texture::Initialize(
     }
 
     MemoryRegistry::TrackResource(m_resource);
+    MemoryBudget::CountCommitted(m_resource, MemoryBudget::Category::Textures);
 
     m_subresourceStates.Reset(std::vector<D3D12_RESOURCE_STATES>(1, D3D12_RESOURCE_STATE_COPY_DEST));
 
@@ -210,6 +212,12 @@ bool Texture::Initialize(
     if (trackMemory)
     {
         MemoryRegistry::TrackResource(m_resource);
+    }
+
+    if (!placed)
+    {
+        MemoryBudget::CountCommitted(m_resource, flags != D3D12_RESOURCE_FLAG_NONE ? MemoryBudget::Category::RenderTargets :
+            MemoryBudget::Category::Textures);
     }
 
     const unsigned int subresourceCount = arraySize * mipLevels;

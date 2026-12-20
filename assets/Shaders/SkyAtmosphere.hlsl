@@ -6,6 +6,7 @@
 // The mips and the cubes of the inactive set ([5]) are the existing EnvironmentMip, EquirectangularToCubemap, DiffuseIrradiance and
 // GGXMultiscatterIrradiance passes. Every pass reads one constant buffer, SkyAtmosphereConstants (SkyAtmosphere.cpp mirrors it).
 
+#include "SceneDepth.hlsli"
 #include "SkyAtmosphereCommon.hlsli"
 
 cbuffer SkyAtmosphereConstants : register(b0)
@@ -515,6 +516,8 @@ void CSSkyView(uint3 dispatchThread : SV_DispatchThreadID)
 // the camera through aerialSlices slices at distances aerialMaxDistance * ((k + 1) / slices)^2 and stores, per slice, the light
 // the atmosphere scatters toward the camera over that distance (render units, rgb) and the mean transmittance (alpha; a grey
 // transmittance, as Unreal's volume). The volume is a 2D atlas: slice k occupies columns [k * tiles, (k + 1) * tiles).
+// Rows [tiles, 2 tiles) hold the part of that light the sky scattered in (multiple scattering; the rest is the sun's and the
+// moon's), so that rooms can block each by its own visibility (HazeVisibility.hlsli SkyAerialVisible).
 static const uint SKY_AERIAL_TILES = 32u;
 static const uint SKY_AERIAL_SUBSTEPS = 2u;
 
@@ -526,9 +529,9 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
         return;
     }
 
-    // The tile centre's view direction (standard depth: the far plane at z = 1).
+    // The tile centre's view direction.
     const float2 uv = (float2(dispatchThread.xy) + 0.5f) / float(SKY_AERIAL_TILES);
-    const float4 farPoint = mul(aerialInverseViewProjection, float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 1.0f, 1.0f));
+    const float4 farPoint = mul(aerialInverseViewProjection, float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, SCENE_DEPTH_FAR, 1.0f));
     const float3 direction = normalize(farPoint.xyz / farPoint.w - aerialCameraPosition);
     const SkyAtmosphereParameters atmosphere = LoadSkyAtmosphere();
     const SkyRay ray = MakeSkyRay(atmosphere, cameraAltitude, direction);
@@ -544,6 +547,7 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
     const float moonRayleighPhase = SkyRayleighPhase(cosMoonView);
     const float moonMiePhase = SkyCornetteShanksPhase(atmosphere.miePhaseG, cosMoonView);
     float3 scattered = float3(0.0f, 0.0f, 0.0f);
+    float3 skyScattered = float3(0.0f, 0.0f, 0.0f);
     float3 moonScattered = float3(0.0f, 0.0f, 0.0f);
     float3 throughput = float3(1.0f, 1.0f, 1.0f);
     float previous = 0.0f;
@@ -570,6 +574,7 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
                 medium.scattering * multipleScattering;
             const float3 segment = SkySegmentIntegral(medium.extinction, segmentTransmittance, step);
             scattered += throughput * source * segment;
+            skyScattered += throughput * medium.scattering * multipleScattering * segment;
 
             if(moon)
             {
@@ -587,6 +592,9 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
         light = all(isfinite(light)) ? max(light, 0.0f) : float3(0.0f, 0.0f, 0.0f);
         const float transmittance = saturate(dot(throughput, float3(1.0f, 1.0f, 1.0f) / 3.0f));
         output[uint2(slice * SKY_AERIAL_TILES + dispatchThread.x, dispatchThread.y)] = float4(light, transmittance);
+        float3 sky = skyScattered * sunIrradiance * skyLuminanceFactor;
+        sky = all(isfinite(sky)) ? max(sky, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+        output[uint2(slice * SKY_AERIAL_TILES + dispatchThread.x, SKY_AERIAL_TILES + dispatchThread.y)] = float4(sky, 1.0f);
     }
 }
 

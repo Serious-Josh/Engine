@@ -185,6 +185,68 @@ std::string ProjectWorkspace::Serialize() const
     return document.dump(4) + "\n";
 }
 
+ProjectWorkspace::WorldLevels ProjectWorkspace::GetWorldLevels(std::string_view worldID) const
+{
+    static const nlohmann::json none = nlohmann::json::object();
+    const auto child = [](const nlohmann::json& parent, std::string_view key) -> const nlohmann::json&
+    {
+        if(!parent.is_object())
+        {
+            return none;
+        }
+
+        const auto found = parent.find(key);
+        return found != parent.end() ? *found : none;
+    };
+    WorldLevels levels;
+    const nlohmann::json& world = child(child(child(m_document, "editor"), "worlds"), worldID);
+    const nlohmann::json& around = child(world, "streamAroundCamera");
+    levels.aroundCamera = around.is_boolean() && around.get<bool>();
+
+    for(const nlohmann::json& level : child(world, "unloadedLevels"))
+    {
+        if(level.is_string())
+        {
+            levels.unloaded.push_back(level.get<std::string>());
+        }
+    }
+
+    return levels;
+}
+
+ProjectWorkspace::EveryWorldLevels ProjectWorkspace::GetEveryWorldLevels() const
+{
+    EveryWorldLevels every;
+    const auto editor = m_document.is_object() ? m_document.find("editor") : m_document.end();
+
+    if(editor == m_document.end() || !editor->is_object() || !editor->contains("worlds") || !(*editor)["worlds"].is_object())
+    {
+        return every;
+    }
+
+    for(const auto& [worldID, unused] : (*editor)["worlds"].items())
+    {
+        const WorldLevels levels = GetWorldLevels(worldID);
+        every.unloaded.insert(every.unloaded.end(), levels.unloaded.begin(), levels.unloaded.end());
+
+        if(levels.aroundCamera)
+        {
+            every.aroundCamera.push_back(worldID);
+        }
+    }
+
+    return every;
+}
+
+void ProjectWorkspace::SetWorldLevels(const std::string& worldID, const WorldLevels& levels)
+{
+    nlohmann::json& editor = m_document["editor"];
+    editor = editor.is_object() ? editor : nlohmann::json::object();
+    nlohmann::json& worlds = editor["worlds"];
+    worlds = worlds.is_object() ? worlds : nlohmann::json::object();
+    worlds[worldID] = {{"streamAroundCamera", levels.aroundCamera}, {"unloadedLevels", levels.unloaded}};
+}
+
 const std::string& ProjectWorkspace::GetIdentity() const noexcept
 {
     return m_identity;

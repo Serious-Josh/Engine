@@ -1,4 +1,5 @@
 #include "Renderer/Passes/EditorAirPass.h"
+#include "../SceneDepth.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DepthBuffer.h"
@@ -158,7 +159,7 @@ bool EditorAirPass::Initialize(ID3D12Device* device, ShaderLibrary& shaderLibrar
     // Occluded by the scene; contributes nothing to its depth.
     description.depthEnabled = true;
     description.depthFormat = DXGI_FORMAT_D32_FLOAT;
-    description.depthComparison = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    description.depthComparison = SceneDepth::NearerOrEqual;
     description.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     description.rootParameters.push_back({RootParameterType::Constants, 0, ConstantCount, D3D12_SHADER_VISIBILITY_VERTEX});
 

@@ -303,7 +303,7 @@ bool Renderer::SelectMeshLevels(const Scene& scene, const RenderView& view, cons
     levelView.nearPlane = view.nearPlane;
     levelView.outputHeight = static_cast<float>(m_outputHeight);
     const bool keepPixels = levelView == m_meshLevelView && m_meshLevelPixelsScene == scene.GetIdentity() &&
-        m_meshLevelPixelsStructure == scene.GetStructureRevision() &&
+        scene.StructureKeptSlots(m_meshLevelPixelsStructure) &&
         (m_gpuProfilerFrameSerial == m_meshLevelPixelsSerial + 1 || m_gpuProfilerFrameSerial == m_meshLevelPixelsSerial);
     m_meshLevelView = levelView;
     m_meshLevelPixelsScene = scene.GetIdentity();

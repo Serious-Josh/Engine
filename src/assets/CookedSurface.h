@@ -66,6 +66,11 @@ namespace CookedSurface
     Material DecodeMaterial(std::span<const std::byte>);
     std::vector<std::byte> EncodeTexture(const AssetID&, std::uint64_t, std::span<const PreparedProjectTexture> variants);
     PreparedProjectTexture DecodeTexture(std::span<const std::byte>, const AssetID&, std::uint64_t, ProjectTextureInterpretation);
+    // Streaming phase 1 (p1-04): one variant's levels in `range`, reading only the archive blocks they and the headers before
+    // them touch. Checks everything DecodeTexture checks on what it reads; the entry's SHA-256 needs every byte, so it is
+    // checked by whole reads only.
+    PreparedProjectTexture ReadTextureRange(const CookedMeshSource::ArchiveProvider&, const AssetID&, std::uint64_t generation,
+        ProjectTextureInterpretation, const TextureMipRange& range, TextureReadReport* report = nullptr);
     // Development only. Each texture AssetID appears once, with required interpretation variants. M-14: every cooked
     // texture, then every material, is handed to `sink` as soon as it is encoded, so a scene's surfaces are never all in
     // memory at once (Build Game appends them straight to the archive). Textures before the materials that hash them.

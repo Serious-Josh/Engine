@@ -6,6 +6,7 @@
 // on an emulation of what PathTraceLoadGBuffer reads back: 8-bit UNORM roughness, 8-bit sRGB base colour, fp16
 // normals, metallic and material index, and the D32 depth of this fragment. maxPathDepth > 0 is checked on the CPU.
 
+#include "SceneDepth.hlsli"
 #include "PathTracePrimarySurface.hlsli"
 #include "PsrIdentity.hlsli"
 
@@ -38,7 +39,7 @@ bool PsrRasterEligible(uint2 pixel, float depth, float4 material, float4 surface
 
     // deltaSpecular is decoded roughness <= PATH_TRACE_DELTA_ROUGHNESS, which only a zero byte satisfies; every other
     // fragment is ineligible, and the delta-only decode below never reads the material tables.
-    if(!(gBuffer.depth < 1.0f) || gBuffer.material.a > PATH_TRACE_DELTA_ROUGHNESS)
+    if(!SceneDepthIsSurface(gBuffer.depth) || gBuffer.material.a > PATH_TRACE_DELTA_ROUGHNESS)
     {
         return false;
     }

@@ -145,6 +145,74 @@ Voxel::BakeSettings BakeSettingsFor(const SceneDocument& document)
     return settings;
 }
 
+bool IsMirroring(const Matrix4& world) noexcept
+{
+    const auto& m = world.m;
+    const double determinant = double(m[0][0]) * (double(m[1][1]) * m[2][2] - double(m[1][2]) * m[2][1]) -
+        double(m[0][1]) * (double(m[1][0]) * m[2][2] - double(m[1][2]) * m[2][0]) +
+        double(m[0][2]) * (double(m[1][0]) * m[2][1] - double(m[1][1]) * m[2][0]);
+    return determinant < 0.0;
+}
+
+std::expected<Voxel::MeshInput, std::string> PlaceMesh(const ImportedMesh& mesh, const Matrix4& world, Voxel::ObjectOrientation orientation)
+{
+    if(!Finite(world))
+    {
+        return std::unexpected("has a non-finite world transform");
+    }
+
+    if(mesh.indices.size() % 3 != 0)
+    {
+        return std::unexpected("has an index count that is not a multiple of three");
+    }
+
+    const auto& m = world.m;
+    const bool mirrored = IsMirroring(world);
+    Voxel::MeshInput input;
+    input.orientation = orientation;
+    input.positions.reserve(mesh.vertices.size());
+
+    for(const Vertex& vertex : mesh.vertices)
+    {
+        const double p[3] = {vertex.position[0], vertex.position[1], vertex.position[2]};
+        Voxel::Point transformed;
+
+        for(std::size_t row = 0; row < 3; ++row)
+        {
+            transformed[row] = double(m[row][0]) * p[0] + double(m[row][1]) * p[1] + double(m[row][2]) * p[2] + double(m[row][3]);
+
+            if(!std::isfinite(transformed[row]))
+            {
+                return std::unexpected("has non-finite vertex positions in world space");
+            }
+        }
+
+        input.positions.push_back(transformed);
+    }
+
+    input.triangles.reserve(mesh.indices.size() / 3);
+
+    for(std::size_t index = 0; index < mesh.indices.size(); index += 3)
+    {
+        std::array<std::uint32_t, 3> triangle{mesh.indices[index], mesh.indices[index + 1], mesh.indices[index + 2]};
+
+        if(std::ranges::any_of(triangle, [&](std::uint32_t vertex) { return vertex >= mesh.vertices.size(); }))
+        {
+            return std::unexpected("has a triangle index out of range");
+        }
+
+        // A mirroring world matrix reverses winding; reversing it back keeps outward meshes outward.
+        if(mirrored)
+        {
+            std::swap(triangle[1], triangle[2]);
+        }
+
+        input.triangles.push_back(triangle);
+    }
+
+    return input;
+}
+
 std::expected<CapturedScene, std::string> Capture(const SceneDocument& document, const SceneAccess& access, const Voxel::SnapshotOptions& options)
 {
     if(document.voxelBake)
@@ -206,12 +274,6 @@ std::expected<CapturedScene, std::string> Capture(const SceneDocument& document,
             continue;
         }
 
-        if(!Finite(*world))
-        {
-            problems.push_back(Describe(*object) + " has a non-finite world transform");
-            continue;
-        }
-
         std::array<std::uint32_t, 16> bits{};
         for(std::size_t index = 0; index < 16; ++index)
         {
@@ -225,65 +287,18 @@ std::expected<CapturedScene, std::string> Capture(const SceneDocument& document,
             continue;
         }
 
-        if(mesh->indices.size() % 3 != 0)
+        auto input = PlaceMesh(*mesh, *world, decision.orientation);
+
+        if(!input)
         {
-            problems.push_back(Describe(*object) + " has an index count that is not a multiple of three");
+            problems.push_back(Describe(*object) + " " + input.error());
             continue;
         }
 
-        const auto& m = world->m;
-        const double determinant = double(m[0][0]) * (double(m[1][1]) * m[2][2] - double(m[1][2]) * m[2][1]) -
-            double(m[0][1]) * (double(m[1][0]) * m[2][2] - double(m[1][2]) * m[2][0]) +
-            double(m[0][2]) * (double(m[1][0]) * m[2][1] - double(m[1][1]) * m[2][0]);
-        const bool mirrored = determinant < 0.0;
-        report.mirrored += mirrored;
-
-        Voxel::MeshInput input;
-        input.orientation = decision.orientation;
-        input.positions.reserve(mesh->vertices.size());
-        bool finite = true;
-
-        for(const Vertex& vertex : mesh->vertices)
-        {
-            const double p[3] = {vertex.position[0], vertex.position[1], vertex.position[2]};
-            Voxel::Point transformed;
-            for(std::size_t row = 0; row < 3; ++row)
-            {
-                transformed[row] = double(m[row][0]) * p[0] + double(m[row][1]) * p[1] + double(m[row][2]) * p[2] + double(m[row][3]);
-                finite = finite && std::isfinite(transformed[row]);
-            }
-            input.positions.push_back(transformed);
-        }
-
-        if(!finite)
-        {
-            problems.push_back(Describe(*object) + " has non-finite vertex positions in world space");
-            continue;
-        }
-
-        bool indicesValid = true;
-        input.triangles.reserve(mesh->indices.size() / 3);
-        for(std::size_t index = 0; index + 2 < mesh->indices.size(); index += 3)
-        {
-            std::array<std::uint32_t, 3> triangle{mesh->indices[index], mesh->indices[index + 1], mesh->indices[index + 2]};
-            indicesValid = indicesValid && triangle[0] < mesh->vertices.size() && triangle[1] < mesh->vertices.size() && triangle[2] < mesh->vertices.size();
-            // A mirroring world matrix reverses winding; reversing it back keeps outward meshes outward.
-            if(mirrored)
-            {
-                std::swap(triangle[1], triangle[2]);
-            }
-            input.triangles.push_back(triangle);
-        }
-
-        if(!indicesValid)
-        {
-            problems.push_back(Describe(*object) + " has a triangle index out of range");
-            continue;
-        }
-
+        report.mirrored += IsMirroring(*world);
         ++report.participating;
-        report.triangles += input.triangles.size();
-        inputs.push_back(std::move(input));
+        report.triangles += input->triangles.size();
+        inputs.push_back(std::move(*input));
     }
 
     if(!problems.empty())
@@ -309,7 +324,19 @@ std::expected<CapturedScene, std::string> Capture(const SceneDocument& document,
 // ---------------------------------------------------------------------------------------------------------------------------
 
 SceneBakeJob::SceneBakeJob(CapturedScene scene, std::shared_ptr<Voxel::AssetStore> store, BakeJobOptions options, BackgroundTaskManager* tasks) :
-    m_scene(std::move(scene)),
+    SceneBakeJob(scene.settings,
+        [snapshot = scene.snapshot](Voxel::AssetStore& target, const Voxel::WorldBakeOptions& bake)
+        {
+            return Voxel::PrepareWorldBake(*snapshot, Voxel::BakeAcceleration(*snapshot), target, bake);
+        },
+        std::move(store), options, tasks)
+{
+}
+
+SceneBakeJob::SceneBakeJob(const Voxel::BakeSettings& settings, Prepare prepare, std::shared_ptr<Voxel::AssetStore> store, BakeJobOptions options,
+    BackgroundTaskManager* tasks) :
+    m_settings(settings),
+    m_prepare(std::move(prepare)),
     m_store(std::move(store)),
     m_options(options)
 {
@@ -346,9 +373,8 @@ SceneBakeJob::~SceneBakeJob()
 
 void SceneBakeJob::Run()
 {
-    const Voxel::BakeAcceleration acceleration(*m_scene.snapshot);
     Voxel::WorldBakeOptions options;
-    options.settings = m_scene.settings;
+    options.settings = m_settings;
     options.threads = m_options.threads;
     options.memoryBudget = m_options.memoryBudget;
     options.maximumRegions = m_options.maximumRegions;
@@ -356,7 +382,7 @@ void SceneBakeJob::Run()
     options.cancel = &m_cancel;
     options.regionsTotal = &m_total;
     options.regionsDone = &m_done;
-    m_prepared = Voxel::PrepareWorldBake(*m_scene.snapshot, acceleration, *m_store, options);
+    m_prepared = m_prepare(*m_store, options);
     m_finished = true;
 }
 
@@ -430,7 +456,7 @@ std::expected<BakeOutcome, Voxel::WorldBakeError> SceneBakeJob::Finish()
 
     BakeOutcome outcome;
     outcome.manifestReference = published->manifestReference;
-    outcome.settings = m_scene.settings;
+    outcome.settings = m_settings;
     outcome.statistics = published->statistics;
     outcome.contentHash = contentHash;
     m_task.Complete("Voxel bake published: " + std::to_string(outcome.statistics.populated) + " populated regions.");
@@ -475,17 +501,27 @@ const char* BakeStateToString(BakeState state) noexcept
 
 BakeStatus EvaluateBakeStatus(const CapturedScene& scene, const Voxel::AssetStore& store, const std::atomic<bool>* cancel)
 {
+    const PlanNow plan = [&scene](const std::atomic<bool>*)
+    {
+        return Voxel::PlanWorld(*scene.snapshot, Voxel::BakeAcceleration(*scene.snapshot), scene.settings, std::size_t{1} << 20);
+    };
+    return EvaluateBakeStatus(scene.settings, scene.currentManifest, plan, store, cancel);
+}
+
+BakeStatus EvaluateBakeStatus(const Voxel::BakeSettings& settings, const std::string& currentManifest, const PlanNow& planNow,
+    const Voxel::AssetStore& store, const std::atomic<bool>* cancel)
+{
     BakeStatus status;
-    status.manifestReference = scene.currentManifest;
+    status.manifestReference = currentManifest;
     const auto cancelled = [cancel] { return cancel != nullptr && cancel->load(); };
 
-    if(scene.currentManifest.empty())
+    if(currentManifest.empty())
     {
         status.detail = "The scene has no published voxel bake.";
         return status;
     }
 
-    const auto manifestBytes = store.Read(scene.currentManifest);
+    const auto manifestBytes = store.Read(currentManifest);
     if(!manifestBytes)
     {
         status.state = BakeState::Missing;
@@ -541,9 +577,9 @@ BakeStatus EvaluateBakeStatus(const CapturedScene& scene, const Voxel::AssetStor
 
     status.contentHash = Voxel::ManifestContentHash(manifest, assetHashes);
 
-    if(manifest.settingsHash != Voxel::HashBakeSettings(scene.settings) || manifest.baseExponent != scene.settings.baseExponent ||
-        manifest.regionBricks != scene.settings.regionBricks || manifest.narrowBand != scene.settings.narrowBand ||
-        manifest.coarseClamp != scene.settings.coarseClamp)
+    if(manifest.settingsHash != Voxel::HashBakeSettings(settings) || manifest.baseExponent != settings.baseExponent ||
+        manifest.regionBricks != settings.regionBricks || manifest.narrowBand != settings.narrowBand ||
+        manifest.coarseClamp != settings.coarseClamp)
     {
         status.state = BakeState::SettingsChanged;
         status.detail = "The scene's voxel settings differ from the published bake's.";
@@ -551,8 +587,7 @@ BakeStatus EvaluateBakeStatus(const CapturedScene& scene, const Voxel::AssetStor
     }
 
     // Compare with what a bake of the captured scene would plan: the same regions with the same inputs, or how many differ.
-    const Voxel::BakeAcceleration acceleration(*scene.snapshot);
-    const auto plan = Voxel::PlanWorld(*scene.snapshot, acceleration, scene.settings, std::size_t{1} << 20);
+    const auto plan = planNow(cancel);
     if(!plan)
     {
         status.state = BakeState::Stale;
@@ -595,11 +630,15 @@ BakeStatus EvaluateBakeStatus(const CapturedScene& scene, const Voxel::AssetStor
 }
 
 BakeStatusCheck::BakeStatusCheck(CapturedScene scene, std::shared_ptr<const Voxel::AssetStore> store) :
-    m_scene(std::move(scene)),
-    m_store(std::move(store))
+    BakeStatusCheck([scene = std::move(scene), store = std::move(store)](const std::atomic<bool>* cancel)
+        { return EvaluateBakeStatus(scene, *store, cancel); })
 {
-    m_thread = std::thread([this] {
-        m_status = EvaluateBakeStatus(m_scene, *m_store, &m_cancel);
+}
+
+BakeStatusCheck::BakeStatusCheck(Evaluate evaluate)
+{
+    m_thread = std::thread([this, evaluate = std::move(evaluate)] {
+        m_status = evaluate(&m_cancel);
         m_finished = true;
     });
 }

@@ -97,6 +97,7 @@ FileSceneAssetCatalog::ValidationPass::ValidationPass(const FileSceneAssetCatalo
     {
         catalog.m_validationPass.emplace();
         catalog.m_validationPass->owner = std::this_thread::get_id();
+        catalog.m_validationPass->sources = std::exchange(catalog.m_heldSources, {});
         m_outermost = true;
     }
 }
@@ -105,25 +106,57 @@ FileSceneAssetCatalog::ValidationPass::~ValidationPass()
 {
     if(m_outermost)
     {
-        m_catalog.m_validationPass.reset(); // Releases every pass-held source pin.
+        if(m_catalog.m_holdMeshSources)
+        {
+            m_catalog.m_heldSources = std::move(m_catalog.m_validationPass->sources);
+        }
+
+        m_catalog.m_validationPass.reset(); // Releases every pass-held source pin that is not held.
     }
+}
+
+void FileSceneAssetCatalog::HoldMeshSources(bool hold)
+{
+    constexpr std::chrono::milliseconds HoldTime{250};
+    m_holdMeshSources = hold;
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(m_heldSources, [&](const auto& entry) { return !hold || now - entry.second.lastUsed > HoldTime; });
+}
+
+bool FileSceneAssetCatalog::IsRecentReference(std::string_view reference) const
+{
+    constexpr std::chrono::seconds Lifetime{2};
+    const std::scoped_lock lock(m_recentReferencesMutex);
+    const auto found = m_recentReferences.find(std::string(reference));
+    return found != m_recentReferences.end() && m_registry && found->second.registry == m_registry &&
+        found->second.registryRevision == m_registry->GetRevision() && found->second.projectRoot == m_projectRoot &&
+        std::chrono::steady_clock::now() - found->second.checked < Lifetime;
+}
+
+void FileSceneAssetCatalog::RememberReference(std::string_view reference) const
+{
+    const std::scoped_lock lock(m_recentReferencesMutex);
+    m_recentReferences[std::string(reference)] = {m_registry, m_registry->GetRevision(), m_projectRoot,
+        std::chrono::steady_clock::now()};
 }
 
 std::filesystem::path FileSceneAssetCatalog::CanonicalProjectRoot() const
 {
-    auto* pass = ActiveValidationPass();
-
-    if(!pass)
+    if(m_archiveScene)
     {
-        return std::filesystem::canonical(m_projectRoot);
+        return {}; // An archive has no folder; its assets are keyed by an empty one.
     }
 
-    if(!pass->canonicalProject)
+    // The open project's folder keeps its place for the session; resolving it for each object of a streamed level took longer than
+    // the rest of the object.
+    const std::scoped_lock lock(m_canonicalRootMutex);
+
+    if(m_canonicalRoot.first != m_projectRoot || m_canonicalRoot.second.empty())
     {
-        pass->canonicalProject = std::filesystem::canonical(m_projectRoot);
+        m_canonicalRoot = {m_projectRoot, std::filesystem::canonical(m_projectRoot)};
     }
 
-    return *pass->canonicalProject;
+    return m_canonicalRoot.second;
 }
 
 FileSceneAssetCatalog::ValidationPassState* FileSceneAssetCatalog::ActiveValidationPass() const noexcept
@@ -331,12 +364,17 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
             return reject("Residency candidate project, registration, type or contained source changed.");
         }
 
-        const ValidationPassState::PinnedSource* pinned = nullptr;
+        ValidationPassState::PinnedSource* pinned = nullptr;
 
         if(pass)
         {
             const auto found = pass->sources.find(resolution.path);
             pinned = found == pass->sources.end() ? nullptr : &found->second;
+
+            if(pinned)
+            {
+                pinned->lastUsed = std::chrono::steady_clock::now();
+            }
         }
 
         // A source already pinned by this pass is locked by duplicating the pass handle: the same file object, so writer
@@ -428,7 +466,8 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
                 if(passHandle != INVALID_HANDLE_VALUE)
                 {
                     pass->sources.emplace(resolution.path,
-                        ValidationPassState::PinnedSource{MeshResidencySourceLock(passHandle), digest});
+                        ValidationPassState::PinnedSource{MeshResidencySourceLock(passHandle), digest,
+                            std::chrono::steady_clock::now()});
                 }
             }
         }
@@ -469,7 +508,7 @@ Material* FileSceneAssetCatalog::ResolveResidencyMaterial(std::string_view refer
     // user's assignment to the ordinary material cache entry for the same AssetID.
     for(const auto& version : m_materialVersions)
     {
-        if(id && version->assetID == id && version->projectIdentity == std::filesystem::canonical(m_projectRoot) &&
+        if(id && version->assetID == id && version->projectIdentity == CanonicalProjectRoot() &&
             &version->material == retained)
         {
             return retained;

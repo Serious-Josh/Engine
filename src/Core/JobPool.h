@@ -24,7 +24,10 @@
 //
 // Scheduling:
 // - Two priority classes. Load (something visible is waiting) always runs first. Background (cache fill, re-encodes after
-//   an Inspector Save, prefetch) never takes more than half the workers while a Load job is queued.
+//   an Inspector Save, prefetch, weather steps) never takes more than half the workers while a Load job is queued.
+// - The ParallelFor helpers of a Background job are Background work too (streaming phase 1, p1-07): they count towards that
+//   half, start after a Load job that can run, and leave after their current chunk when one is queued. Helpers of any other
+//   caller come first: that caller is already running and waits on them.
 // - First-in first-out within a class. A class's head job blocks the rest of its class until it is admitted, so a large
 //   job cannot starve.
 // - Memory admission: a job declares its estimated peak bytes. It starts only while the running jobs' sum plus its own
@@ -154,12 +157,16 @@ namespace JobPool
         std::deque<std::shared_ptr<Detail::Control>> m_load;
         std::deque<std::shared_ptr<Detail::Control>> m_background;
         std::deque<std::shared_ptr<HelperTask>> m_helpers;
+        std::deque<std::shared_ptr<HelperTask>> m_backgroundHelpers;
         std::vector<std::thread> m_workers;
         unsigned m_workerCount = 0; // Set before any worker starts; workers read it, never m_workers.
         std::uint64_t m_budget = 0;
         std::uint64_t m_admittedBytes = 0;
         size_t m_running = 0;
         size_t m_runningBackground = 0;
+        size_t m_runningBackgroundHelpers = 0;
+        // m_load.size(), readable without the lock by helpers between chunks.
+        std::atomic_size_t m_queuedLoad{0};
         bool m_stopping = false;
         Statistics m_statistics;
         bool m_lowerPriority = true;

@@ -6,6 +6,7 @@
 #include "MeshLevelBlend.hlsli"
 #include "VertexPacking.hlsli"
 #include "MipFeedback.hlsli"
+#include "MaterialRowChannel.hlsli"
 
 #ifdef TRIANGLE_DISPLACEMENT
 // DisplacementMesh.hlsl: a displaced pixel's residual parallax march.
@@ -85,7 +86,7 @@ struct PSOutput
 struct PSParallaxOutput
 {
     PSOutput targets;
-    float depth : SV_DepthGreaterEqual;
+    float depth : SV_DepthLessEqual;
 };
 
 // What a pixel's motion vector is made from: the clip positions of its point now (without jitter) and a frame ago, and
@@ -338,10 +339,10 @@ PathTracePrimaryCamera GetLiftCamera()
 }
 
 // The depth the rasterizer would store for a world point (the jittered viewProjection). Never in front of
-// rasterizedDepth, which SV_DepthGreaterEqual promises, and never the background's 1.
+// rasterizedDepth, which SV_DepthLessEqual promises, and never the background's.
 float GetReliefDepth(float3 worldPosition, float rasterizedDepth)
 {
-    const float largestSurfaceDepth = 0.99999994f;
+    const float smallestSurfaceDepth = 1.0e-30f;
     float4 clipPosition = mul(viewProjection, float4(worldPosition, 1.0f));
     float depth = clipPosition.z / clipPosition.w;
 
@@ -350,7 +351,7 @@ float GetReliefDepth(float3 worldPosition, float rasterizedDepth)
         return rasterizedDepth;
     }
 
-    return max(min(depth, largestSurfaceDepth), rasterizedDepth);
+    return min(max(depth, smallestSurfaceDepth), rasterizedDepth);
 }
 
 // The motion inputs of the point worldOffset away from the rasterized one (the visible point of a relief). The offset
@@ -746,7 +747,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         }
     }
 
-    output.surface = float4(mappedNormal, float(materialIndex));
+    output.surface = float4(mappedNormal, MaterialRowEncode(materialIndex));
 
     // Every OpenPBR material has a metalness (base_metalness), textured by ARM blue or the metallic texture.
     float effectiveMetallic = saturate(material.metallic);
@@ -1125,7 +1126,7 @@ float4 ViewModeUnlitColor(VSOutput input, PSOutput targets)
 struct ViewModeParallaxOutput
 {
     float4 color : SV_Target0;
-    float depth : SV_DepthGreaterEqual;
+    float depth : SV_DepthLessEqual;
 };
 
 float4 PSUnlit(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0

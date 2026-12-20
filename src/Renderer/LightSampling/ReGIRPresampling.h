@@ -48,9 +48,10 @@ struct ReGIRSettings
     // 8 the representative spot factor (point-light noise fix #2). 0 for ReSTIR DI; the renderer sets ReSTIR PT's per
     // frame.
     std::uint32_t targetFlags = 0;
-    // M4.3.5: ReGIR runs only above this many RTXDI local lights (CountReGIRLocalLights); at or below it the uniform
-    // candidates already cover the local lights well.
-    std::uint32_t localLightThreshold = 64;
+    // M4.3.5: ReGIR and the light list sampler run only above this many RTXDI local lights (CountReGIRLocalLights); at or below it the
+    // uniform candidates do. 0: one sampler for every scene, so the noise level (and the exposure metered from it) does not change as
+    // Levels with lights stream in and out. It costs scenes with few lights nothing measurable.
+    std::uint32_t localLightThreshold = 0;
 };
 
 // The window in M4.1 cell coordinates (it may extend beyond the M4.1 grid) and RTXDI's view of it.

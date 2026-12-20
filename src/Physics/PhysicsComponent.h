@@ -2,6 +2,7 @@
 
 #include "Math/Vector3.h"
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -18,8 +19,18 @@ enum class ColliderType
 {
     Box = 0,
     Sphere = 1,
-    Capsule = 2
+    Capsule = 2,
+    // The convex hull of the object's own mesh.
+    ConvexHull = 3,
+    // The triangles of the object's own mesh. Static bodies only.
+    Mesh = 4
 };
+
+// Whether the shape comes from cooked collision data (CollisionGeometry) instead of the authored dimensions.
+constexpr bool UsesCollisionGeometry(ColliderType type) noexcept
+{
+    return type == ColliderType::ConvexHull || type == ColliderType::Mesh;
+}
 
 // R1.5: whether a body joins AIR's moving-solid overlay. Authored per body; in effect only while the scene's
 // AirSimulationSettings::movingSolids is on, and only for Dynamic and Kinematic bodies (a Static body never participates, whatever
@@ -71,6 +82,13 @@ struct PhysicsComponent
     float density = 1000.0f;
     float friction = 0.5f;
     float restitution = 0.0f;
+
+    // Mesh colliders: which of the mesh's levels of detail collides, 0 the full detail. Automatic: the coarsest that stays within
+    // AutomaticCollisionError of it.
+    static constexpr std::int32_t AutomaticCollisionLevel = -1;
+    static constexpr std::int32_t MaximumCollisionLevel = 7;
+    static constexpr float AutomaticCollisionError = 0.02f;
+    std::int32_t collisionLevel = AutomaticCollisionLevel;
 
     // Opt-in to gameplay-facing contact Begin/End notifications for this object. The
     // collider stays solid: geometry, mass, materials and collision response are unchanged.

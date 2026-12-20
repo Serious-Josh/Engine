@@ -15,6 +15,7 @@
 // extrapolate depth from that sample's true position, so overlay depth tests and outlines no longer follow the jitter
 // phase. With jitter 0 every expression reduces to the unjittered one.
 
+#include "SceneDepth.hlsli"
 #include "PathTraceSharcDiagnosticConfig.hlsli"
 
 struct PresentationResolveConstants
@@ -83,7 +84,7 @@ float SurfaceSlope(Texture2D<float> depthTexture, uint2 pixel, int2 axis, uint2 
 
         const float neighbourDepth = depthTexture.Load(int3(neighbour, 0));
 
-        if(neighbourDepth >= 1.0f)
+        if(!SceneDepthIsSurface(neighbourDepth))
         {
             continue;
         }
@@ -126,8 +127,8 @@ float ResolvedDepth(uint2 renderPixel, float2 samplePosition)
     const uint2 lastRenderPixel = uint2(resolveConstants.renderWidth - 1u, resolveConstants.renderHeight - 1u);
     const float depth = depthTexture.Load(int3(renderPixel, 0));
 
-    // The sky (depth 1) has no surface to follow.
-    if(depth >= 1.0f)
+    // The sky has no surface to follow.
+    if(!SceneDepthIsSurface(depth))
     {
         return depth;
     }
@@ -159,25 +160,24 @@ float PackHistory(float distanceSquared, uint misses)
 // Whether any render pixel around this one shows about this depth.
 bool DepthSeenNear(uint2 renderPixel, float depth)
 {
-    // Relative to the distance from the far plane, since depth values crowd together there.
+    // Relative to the depth, which falls with distance.
     static const float Tolerance = 0.002f;
     Texture2D<float> depthTexture = ResourceDescriptorHeap[resolveConstants.depthIndex];
     const int2 lastRenderPixel = int2(resolveConstants.renderWidth - 1u, resolveConstants.renderHeight - 1u);
-    float nearest = 1.0f;
-    float farthest = 0.0f;
+    float nearest = SCENE_DEPTH_FAR;
+    float farthest = SCENE_DEPTH_NEAR;
 
     for(int y = -1; y <= 1; ++y)
     {
         for(int x = -1; x <= 1; ++x)
         {
             const float neighbour = depthTexture.Load(int3(clamp(int2(renderPixel) + int2(x, y), 0, lastRenderPixel), 0));
-            nearest = min(nearest, neighbour);
-            farthest = max(farthest, neighbour);
+            nearest = max(nearest, neighbour);
+            farthest = min(farthest, neighbour);
         }
     }
 
-    const float fromFar = 1.0f - depth;
-    return fromFar <= (1.0f - nearest) * (1.0f + Tolerance) && fromFar >= (1.0f - farthest) * (1.0f - Tolerance);
+    return depth <= nearest * (1.0f + Tolerance) && depth >= farthest * (1.0f - Tolerance);
 }
 
 // Depth alone, for the Editor overlays. Under a still camera each pixel keeps the sample nearest its centre out of all the

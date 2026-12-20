@@ -315,6 +315,127 @@ namespace
         };
     }
 
+    // Only what differs from the defaults is written.
+    Json ToJson(const LevelStreamingSettings& value)
+    {
+        const LevelStreamingSettings defaults;
+        Json result = Json::object();
+        const auto write = [&result](const char* name, const auto& field, const auto& fallback)
+        {
+            if(field != fallback)
+            {
+                result[name] = field;
+            }
+        };
+
+        write("loadDistance", value.loadDistance, defaults.loadDistance);
+        write("unloadDistance", value.unloadDistance, defaults.unloadDistance);
+        write("activationDistance", value.activationDistance, defaults.activationDistance);
+        write("deactivationDistance", value.deactivationDistance, defaults.deactivationDistance);
+        write("proxyDistance", value.proxyDistance, defaults.proxyDistance);
+        write("priority", value.priority, defaults.priority);
+        write("alwaysLoaded", value.alwaysLoaded, defaults.alwaysLoaded);
+        write("alwaysActive", value.alwaysActive, defaults.alwaysActive);
+        write("authoredBounds", value.authoredBounds, defaults.authoredBounds);
+        write("ownSky", value.ownSky, defaults.ownSky);
+        write("ownFog", value.ownFog, defaults.ownFog);
+        write("ownExposure", value.ownExposure, defaults.ownExposure);
+        write("environmentBlendSeconds", value.environmentBlendSeconds, defaults.environmentBlendSeconds);
+
+        for(const LevelBounds& box : value.bounds)
+        {
+            result["bounds"].push_back({{"minimum", ToJson(box.minimum)}, {"maximum", ToJson(box.maximum)}});
+        }
+
+        // A level baked and found empty keeps its hash, so it is not baked again.
+        if(!value.proxy.inputHash.empty())
+        {
+            result["proxy"] = {{"mesh", value.proxy.mesh}, {"material", value.proxy.material}, {"inputHash", value.proxy.inputHash}};
+        }
+
+        return result;
+    }
+
+    Json ToJson(const WorldStreamingSettings& value)
+    {
+        return {{"byDistance", value.byDistance}, {"startLevels", value.startLevels}};
+    }
+
+    WorldStreamingSettings ReadWorldStreaming(const Json& value)
+    {
+        ValidateFields(value, {"byDistance", "startLevels"});
+        return {value.at("byDistance").get<bool>(), value.at("startLevels").get<std::vector<std::string>>()};
+    }
+
+    // "byDistance" was a setting of each level before it was the World's; the World reads it.
+    LevelStreamingSettings ReadLevelStreaming(const Json& value)
+    {
+        ValidateFields(value, {"loadDistance", "unloadDistance", "activationDistance", "deactivationDistance", "proxyDistance", "priority",
+            "byDistance", "alwaysLoaded", "alwaysActive", "authoredBounds", "ownSky", "ownFog", "ownExposure", "environmentBlendSeconds",
+            "bounds", "proxy"});
+        LevelStreamingSettings result;
+        const auto distance = [&value](const char* name, float& field)
+        {
+            if(const auto found = value.find(name); found != value.end())
+            {
+                field = ReadNumber(*found, name);
+            }
+        };
+        const auto flag = [&value](const char* name, bool& field)
+        {
+            if(const auto found = value.find(name); found != value.end())
+            {
+                field = found->get<bool>();
+            }
+        };
+
+        distance("loadDistance", result.loadDistance);
+        distance("unloadDistance", result.unloadDistance);
+        distance("activationDistance", result.activationDistance);
+        distance("deactivationDistance", result.deactivationDistance);
+        distance("proxyDistance", result.proxyDistance);
+        flag("alwaysLoaded", result.alwaysLoaded);
+        flag("alwaysActive", result.alwaysActive);
+        flag("authoredBounds", result.authoredBounds);
+        flag("ownSky", result.ownSky);
+        flag("ownFog", result.ownFog);
+        flag("ownExposure", result.ownExposure);
+        distance("environmentBlendSeconds", result.environmentBlendSeconds);
+
+        if(const auto found = value.find("priority"); found != value.end())
+        {
+            if(!found->is_number_integer())
+            {
+                throw std::runtime_error("priority must be a whole number.");
+            }
+
+            result.priority = found->get<int>();
+        }
+
+        if(const auto found = value.find("bounds"); found != value.end())
+        {
+            if(!found->is_array())
+            {
+                throw std::runtime_error("bounds must be a list.");
+            }
+
+            for(const Json& box : *found)
+            {
+                ValidateFields(box, {"minimum", "maximum"});
+                result.bounds.push_back({ReadVector3(box.at("minimum")), ReadVector3(box.at("maximum"))});
+            }
+        }
+
+        if(const auto found = value.find("proxy"); found != value.end())
+        {
+            ValidateFields(*found, {"mesh", "material", "inputHash"});
+            result.proxy = {found->at("mesh").get<std::string>(), found->at("material").get<std::string>(),
+                found->at("inputHash").get<std::string>()};
+        }
+
+        return result;
+    }
+
     // Physical sky S0: the scene JSON names of the sky type and the physical sky's enums.
     const char* SkyTypeName(SkyType type)
     {
@@ -865,7 +986,7 @@ namespace
         // The descriptor key ("trigger_collider"); empty for a gate-only step.
         std::string_view key;
         // Gate-only steps: the persisted keys any of which triggers the gate.
-        std::array<std::string_view, 2> gateKeys{};
+        std::array<std::string_view, 3> gateKeys{};
         // A block from a scene older than this is refused with gateMessage.
         std::uint32_t gateVersion = 0;
         std::string_view gateMessage;
@@ -873,6 +994,8 @@ namespace
         bool gateInsideWrapper = false;
         // Prefixed to every fault of the block ("{id}" expands); empty: faults are reported as they are.
         std::string_view wrapper;
+        // The block as it is written now.
+        Json (*migrate)(Json block) = nullptr;
         // Keys the data version accepts beyond the descriptor's fields (legacy fields read by afterFields).
         std::span<const std::string_view> (*extraKeys)(std::uint32_t schemaVersion) = nullptr;
         // After the key check, before the value checks.
@@ -967,6 +1090,22 @@ namespace
     }
 
     // In the reader's order: which block's fault is reported first when several are bad.
+    // A Streaming Crossing named one level and what it made of it, and held it only while a source was inside or beyond the box. The
+    // level moves to the Load list; nothing else of it has a meaning any more.
+    Json MigrateStreamingCrossing(Json block)
+    {
+        if(block.is_object() && (block.contains("level") || block.contains("passThrough")))
+        {
+            const std::string level = block.value("level", std::string());
+            block.erase("level");
+            block.erase("passThrough");
+            block["load"] = level.empty() ? Json::array() : Json::array({level});
+            block["unload"] = Json::array();
+        }
+
+        return block;
+    }
+
     const ComponentCodec ComponentCodecs[] = {
         {.key = "physics", .wrapper = "Invalid physics for object {id}: "},
         {.key = "trigger_collider", .gateVersion = SceneDocument::kTriggerColliderSchemaVersion,
@@ -997,6 +1136,11 @@ namespace
             .gateMessage = "Voxel fields require scene schema version 19."},
         {.key = "thread_set", .gateVersion = SceneDocument::kThreadSetSchemaVersion,
             .gateMessage = "Thread Sets require scene schema version 35.", .wrapper = "Invalid Thread Set for object {id}: "},
+        {.gateKeys = {"streamingSource", "streamingCrossing", "saveState"}, .gateVersion = SceneDocument::kLevelStreamingSchemaVersion,
+            .gateMessage = "Streaming Sources, Streaming Crossings and Save States require scene schema version 38."},
+        {.key = "streaming_source"},
+        {.key = "streaming_crossing", .migrate = MigrateStreamingCrossing},
+        {.key = "save_state"},
         {.key = "probe_volume"},
         {.key = "audio_source"},
         {.key = "audio_listener"},
@@ -1062,7 +1206,8 @@ namespace
                 throw std::runtime_error(std::string(codec.gateMessage));
             }
 
-            const Json& block = item.at(persistedKey);
+            const Json migrated = codec.migrate != nullptr ? codec.migrate(item.at(persistedKey)) : Json();
+            const Json& block = codec.migrate != nullptr ? migrated : item.at(persistedKey);
             DescriptorJson::ValidateKeys(structure, block, state.schemaVersion,
                 codec.extraKeys != nullptr ? codec.extraKeys(state.schemaVersion) : std::span<const std::string_view>{});
 
@@ -1190,11 +1335,23 @@ namespace
 
             for(const auto& member : document.members)
             {
-                members.push_back({{"level", member.level}, {"placement", {{"position", ToJson(member.placement.position)},
-                    {"rotation", ToJson(member.placement.rotation)}}}});
+                Json entry = {{"level", member.level}, {"placement", {{"position", ToJson(member.placement.position)},
+                    {"rotation", ToJson(member.placement.rotation)}}}};
+
+                if(member.streaming != LevelStreamingSettings{})
+                {
+                    entry["streaming"] = ToJson(member.streaming);
+                }
+
+                members.push_back(std::move(entry));
             }
 
             scene["members"] = std::move(members);
+
+            if(document.levelStreaming != WorldStreamingSettings{})
+            {
+                scene["levelStreaming"] = ToJson(document.levelStreaming);
+            }
         }
 
         if(document.voxelBake)
@@ -1316,7 +1473,7 @@ namespace
 
     SceneDocument FromJson(const Json& value, const LegacyLightingMigrationOptions& migration = {})
     {
-        ValidateFields(value, {"schemaVersion", "kind", "owningWorld", "members", "environmentOverrides", "id", "name", "camera", "directionalLight", "objects", "environmentReference", "lightingSettings",
+        ValidateFields(value, {"schemaVersion", "kind", "owningWorld", "members", "levelStreaming", "environmentOverrides", "id", "name", "camera", "directionalLight", "objects", "environmentReference", "lightingSettings",
             "voxelBake", "mistRendering", "airEnvironment", "airSimulation", "environmentalHaze", "sky", "weather"});
         const auto& schemaVersion = value.at("schemaVersion");
         if (!schemaVersion.is_number_integer() ||
@@ -1356,7 +1513,8 @@ namespace
              schemaVersion != SceneDocument::kCloudSchemaVersion &&
              schemaVersion != SceneDocument::kThreadSetSchemaVersion &&
              schemaVersion != SceneDocument::kWindGustSchemaVersion &&
-             schemaVersion != SceneDocument::kWeatherSchemaVersion))
+             schemaVersion != SceneDocument::kWeatherSchemaVersion &&
+             schemaVersion != SceneDocument::kLevelStreamingSchemaVersion))
         {
             throw std::runtime_error("Unsupported scene schema version.");
         }
@@ -1406,6 +1564,11 @@ namespace
             const char* const required = result.kind == SceneKind::World ? "members" : "owningWorld";
             const char* const forbidden = result.kind == SceneKind::World ? "owningWorld" : "members";
 
+            if(result.kind == SceneKind::Local && value.contains("levelStreaming"))
+            {
+                throw std::runtime_error("A Local Level cannot have \"levelStreaming\".");
+            }
+
             if(!value.contains(required))
             {
                 throw std::runtime_error(std::string("Scene schema ") + std::to_string(SceneDocument::kMembershipSchemaVersion) +
@@ -1443,9 +1606,11 @@ namespace
                     throw std::runtime_error("members must be an array.");
                 }
 
+                std::size_t notByDistance = 0;
+
                 for(const auto& item : members)
                 {
-                    ValidateFields(item, {"level", "placement"});
+                    ValidateFields(item, {"level", "placement", "streaming"});
                     const auto& placement = item.at("placement");
                     // Placement is translation and rotation only: a scale (or any other field) is refused.
                     ValidateFields(placement, {"position", "rotation"});
@@ -1459,7 +1624,35 @@ namespace
                     member.level = item.at("level").get<std::string>();
                     member.placement.position = ReadPlacementTranslation(placement.at("position"));
                     member.placement.rotation = ReadVector3(placement.at("rotation"));
+
+                    if(const auto streaming = item.find("streaming"); streaming != item.end())
+                    {
+                        if(schemaVersion.get<std::uint32_t>() < SceneDocument::kLevelStreamingSchemaVersion)
+                        {
+                            throw std::runtime_error("Unsupported scene field: streaming (introduced in scene schema " +
+                                std::to_string(SceneDocument::kLevelStreamingSchemaVersion) + ").");
+                        }
+
+                        member.streaming = ReadLevelStreaming(*streaming);
+                        notByDistance += streaming->value("byDistance", true) ? 0 : 1;
+                    }
+
                     result.members.push_back(std::move(member));
+                }
+
+                // A World none of whose levels loaded by distance streams without it. In any other, the levels that did not are the
+                // ones its Streaming Crossings name, which load through crossings only.
+                result.levelStreaming.byDistance = result.members.empty() || notByDistance < result.members.size();
+
+                if(const auto streaming = value.find("levelStreaming"); streaming != value.end())
+                {
+                    if(schemaVersion.get<std::uint32_t>() < SceneDocument::kLevelStreamingSchemaVersion)
+                    {
+                        throw std::runtime_error("Unsupported scene field: levelStreaming (introduced in scene schema " +
+                            std::to_string(SceneDocument::kLevelStreamingSchemaVersion) + ").");
+                    }
+
+                    result.levelStreaming = ReadWorldStreaming(*streaming);
                 }
             }
         }
@@ -2018,7 +2211,8 @@ namespace
         {
             ValidateFields(item, {"id", "parentID", "name", "transform", "meshReference", "materialReference",
                 "materialSlotBindings", "physics", "triggerCollider", "characterController", "camera", "light", "script",
-                "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet"});
+                "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet",
+                "streamingSource", "streamingCrossing", "saveState"});
             if (legacySchema && item.contains("physics"))
             {
                 throw std::runtime_error("Physics fields require scene schema version 2.");

@@ -1,6 +1,7 @@
 #include "assets/CookedSurface.h"
 #include "Debug/StreamingTelemetry.h"
 #include "assets/ProjectTexturePreparationService.h"
+#include "assets/SourceDigestMemo.h"
 #include "assets/TextureImportSettings.h"
 
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
@@ -248,6 +249,7 @@ struct ProjectTexturePreparationService::State
         std::shared_ptr<const PreparedProjectTexture> prepared;
         std::shared_ptr<TextureSourceEvidence> source;
         std::string error;
+        TextureReadReport read;
     };
 
     struct Subscriber
@@ -368,6 +370,23 @@ struct ProjectTexturePreparationService::State
             Identity completedIdentity;
             std::string error;
             size_t reservation = 0;
+            TextureReadReport read;
+
+            // p1-04: the prepared image as its consumers hold it. Its reservation shrinks to the pixels it keeps: the rest
+            // covered the decoder, and holding it until the GPU took the copy kept other textures waiting.
+            const auto retain = [&](std::unique_ptr<PreparedProjectTexture> image)
+            {
+                const size_t kept = (std::min)(reservation, image->pixels.capacity());
+                const auto accounting = bytes;
+                bytes->fetch_sub(reservation - kept);
+                reservation = 0; // The deleter owns accounting even if shared-pointer allocation throws.
+                return std::shared_ptr<const PreparedProjectTexture>(image.release(),
+                    [accounting, kept](const PreparedProjectTexture* value)
+                    {
+                        delete value;
+                        accounting->fetch_sub(kept);
+                    });
+            };
 
             try
             {
@@ -382,11 +401,22 @@ struct ProjectTexturePreparationService::State
                     const auto previous = bytes->fetch_add(reservation);
                     if(previous > limits.retainedBytes - reservation)
                     { bytes->fetch_sub(reservation); reservation = 0; throw std::runtime_error("Deferred: retained texture memory exhausted."); }
-                    auto raw = identity.archive->ReadEntry(id,EngineAssetPak::Type::Texture,CookedSurface::Version,limits.archiveBytes);
-                    auto image = std::make_unique<PreparedProjectTexture>(CookedSurface::DecodeTexture(raw,id,identity.contentGeneration,identity.interpretation));
+                    auto image = std::make_unique<PreparedProjectTexture>();
+
+                    if(identity.options.range.Whole())
+                    {
+                        auto raw = identity.archive->ReadEntry(id,EngineAssetPak::Type::Texture,CookedSurface::Version,limits.archiveBytes);
+                        *image = CookedSurface::DecodeTexture(raw,id,identity.contentGeneration,identity.interpretation);
+                        read = {entry->uncompressedBytes, entry->uncompressedBytes};
+                    }
+                    else
+                    {
+                        *image = CookedSurface::ReadTextureRange(*identity.archive,id,identity.contentGeneration,
+                            identity.interpretation,identity.options.range,&read);
+                    }
+
                     ++decodes;
-                    const auto retained = reservation; auto accounting = bytes; reservation = 0;
-                    prepared = std::shared_ptr<const PreparedProjectTexture>(image.release(),[accounting,retained](const PreparedProjectTexture* p){ delete p; accounting->fetch_sub(retained); });
+                    prepared = retain(std::move(image));
                     evidence = std::make_shared<TextureSourceEvidence>(); evidence->identity = identity; evidence->bytes = entry->uncompressedBytes;
                     completedIdentity = identity;
                 }
@@ -407,8 +437,35 @@ struct ProjectTexturePreparationService::State
 #ifdef ENGINE_TEXTURE_PREPARATION_TESTS
                 Observe(TestStage::Pinned);
 #endif
-                ++hashes;
-                identity.digest = Digest(identity.path);
+                const auto& known = identity.options.known;
+                const bool partial = !identity.options.range.Whole();
+                const std::string fileIdentity = partial ? SourceDigestMemo::Identity(source.handle) : std::string{};
+
+                if(known && !known->digest.empty() && known->bytes == evidence->bytes && known->modified == evidence->modified)
+                {
+                    identity.digest = known->digest;
+                }
+                else if(partial)
+                {
+                    identity.digest = SourceDigestMemo::Find(identity.path, fileIdentity);
+                }
+
+                // Once for a partial request (below); the pin refuses writers meanwhile.
+                const bool knownSource = partial || !identity.digest.empty();
+
+                if(identity.digest.empty())
+                {
+                    ++hashes;
+                    identity.digest = Digest(identity.path);
+                    read.bytesRead += evidence->bytes;
+
+                    if(partial)
+                    {
+                        SourceDigestMemo::Store(identity.path, fileIdentity, identity.digest);
+                    }
+                }
+
+                read.wholeBytes += evidence->bytes * 2; // Hashed before and after the preparation.
                 {
                     std::lock_guard cacheLock(mutex);
                     if(stop || !Wanted(job)) throw std::runtime_error("Texture preparation canceled.");
@@ -435,24 +492,30 @@ struct ProjectTexturePreparationService::State
                     ProjectTextureImportContext import;
                     import.projectRoot = identity.project;
                     import.sourceDigest = identity.digest;
+                    import.range = identity.options.range;
+                    import.report = &read;
                     if(!PrepareProjectTexture(job->identity.path, job->identity.interpretation, import, *image, &error))
                         throw std::runtime_error(error);
                     if(image->pixels.capacity() > reservation)
                         throw std::runtime_error("Prepared data exceeds reservation.");
-                    const auto retained = reservation;
-                    auto accounting = bytes;
-                    reservation = 0; // The deleter owns accounting even if shared-pointer allocation throws.
-                    prepared = std::shared_ptr<const PreparedProjectTexture>(image.release(),
-                        [accounting, retained](const PreparedProjectTexture* value)
-                        {
-                            delete value;
-                            accounting->fetch_sub(retained);
-                        });
-                    reservation = 0;
+                    prepared = retain(std::move(image));
                 }
-                ++hashes;
-                if(Digest(identity.path) != identity.digest)
-                    throw std::runtime_error("Texture content changed during preparation.");
+
+                if(knownSource)
+                {
+                    // The pin refuses writers; the file still has the size and time its digest was taken with.
+                    if(std::filesystem::file_size(identity.path) != evidence->bytes ||
+                        std::filesystem::last_write_time(identity.path) != evidence->modified)
+                        throw std::runtime_error("Texture content changed during preparation.");
+                }
+                else
+                {
+                    ++hashes;
+                    read.bytesRead += evidence->bytes;
+                    if(Digest(identity.path) != identity.digest)
+                        throw std::runtime_error("Texture content changed during preparation.");
+                }
+
                 evidence->identity = std::move(identity);
                 completedIdentity = evidence->identity; // Fallible copy before the completion critical section.
                 evidence->handle = source.Release();
@@ -497,6 +560,7 @@ struct ProjectTexturePreparationService::State
                     }
                     catch(const std::bad_alloc&) {}
                 }
+                job->read = read;
                 job->prepared = std::move(prepared);
                 job->error = std::move(error);
                 job->done = true;
@@ -758,7 +822,7 @@ bool ProjectTexturePreparationService::RequestIdentity(Identity identity,std::ui
     catch(const std::exception& e) { ticket=0; error=e.what(); return false; }
 }
 bool ProjectTexturePreparationService::RequestArchive(std::shared_ptr<const CookedMeshSource::ArchiveProvider> archive,const AssetID& id,
-    ProjectTextureInterpretation interpretation,std::uint64_t generation,std::uint64_t& ticket,std::string& error)
+    ProjectTextureInterpretation interpretation,std::uint64_t generation,std::uint64_t& ticket,std::string& error,TextureMipRange range)
 {
     ticket=0;
     try
@@ -769,6 +833,7 @@ bool ProjectTexturePreparationService::RequestArchive(std::shared_ptr<const Cook
             throw std::runtime_error("Missing/unsupported archive texture or stale request generation.");
         Identity identity; identity.assetID=id.ToString(); identity.digest=CookedSurface::Identity(*archive,id);
         identity.interpretation=interpretation; identity.contentGeneration=entry->generation; identity.archive=std::move(archive);
+        identity.options.range=range;
         return RequestIdentity(std::move(identity),generation,ticket,error);
     }
     catch(const std::exception& e) { error=e.what(); return false; }
@@ -799,6 +864,7 @@ std::optional<ProjectTexturePreparationService::Completion> ProjectTexturePrepar
         {
             completion.sourceBytes = completion.source->bytes;
             completion.sourceModified = completion.source->modified;
+            completion.read = subscriber.job->read;
         }
         m_state->subscribers.erase(found);
     }

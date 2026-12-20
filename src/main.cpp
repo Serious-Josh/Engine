@@ -8,6 +8,7 @@
 
 #include <Windows.h>
 
+#include <crtdbg.h>
 #include <cstdlib>
 #include <string_view>
 #include <filesystem>
@@ -167,8 +168,32 @@ namespace
     }
 }
 
+#if ENGINE_VERIFICATION_ENABLED
+// An unattended run reports a failed assertion or abort in its log and exits; it never opens a dialog on the desktop.
+static void ReportFailuresWithoutDialogs()
+{
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_error_mode(_OUT_TO_STDERR);
+
+    for(const int report : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT})
+    {
+        _CrtSetReportMode(report, _CRTDBG_MODE_FILE);
+        _CrtSetReportFile(report, _CRTDBG_FILE_STDERR);
+    }
+}
+#endif
+
 int main(int argc, char** argv)
 {
+#if ENGINE_VERIFICATION_ENABLED
+    if((argc > 1 && std::string_view(argv[1]).starts_with("--")) || std::getenv("ENGINE_S0_DRIVER_LOADS") ||
+        std::getenv("ENGINE_NO_ERROR_DIALOGS"))
+    {
+        ReportFailuresWithoutDialogs();
+    }
+#endif
+
     EditorCommandLine commandLine;
 
     if(!ReadEditorCommandLine(commandLine))

@@ -5,6 +5,7 @@
 #include "Project/ProjectPaths.h"
 
 #include <filesystem>
+#include <vector>
 
 enum class AssetAvailability
 {
@@ -28,4 +29,7 @@ class ProjectAssetResolver
             const ProjectPaths& projectPaths,
             const ProjectAssetRegistry& registry,
             const AssetID& id);
+        // Any thread: looks these files up on disk, so that a Resolve of their assets soon after does not wait for it. Reads
+        // only file attributes and directory links.
+        static void Warm(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& relativePaths);
 };

@@ -45,6 +45,34 @@ inline bool TextureInterpretationIsSRGB(ProjectTextureInterpretation interpretat
 
 enum class TextureEncodeEffort : std::uint8_t;
 
+// Streaming phase 1 (p1-04): the levels of a mip chain a request needs, from firstMip to the coarsest. A block-compressed DDS
+// (a project file or a Cache/Textures entry) reads only those levels from disk; any other source decodes whole and keeps them.
+struct TextureMipRange
+{
+    unsigned int firstMip = 0;
+    // Start at the texture's residency floor (TextureResidencyFloor) instead of firstMip: the coarse levels that always stay
+    // resident, for a first load that refines later. Only where those levels can be read alone; a source that decodes whole
+    // keeps its whole chain, so it is not decoded again to refine.
+    bool fromResidencyFloor = false;
+
+    bool Whole() const noexcept
+    {
+        return firstMip == 0 && !fromResidencyFloor;
+    }
+    bool operator==(const TextureMipRange&) const = default;
+};
+
+// The coarsest level that may be a texture's top: at least 256 texels on its longer side and, for a block-compressed format,
+// a multiple of four on both. 0 for a texture that is never reduced.
+unsigned int TextureResidencyFloor(unsigned int width, unsigned int height, unsigned int mips, DXGI_FORMAT format);
+
+// What a preparation read from disk, and what it reads without a range (diagnostics).
+struct TextureReadReport
+{
+    std::uint64_t bytesRead = 0;
+    std::uint64_t wholeBytes = 0;
+};
+
 // M-13 import compression context for PNG/JPG/TGA/BMP/PSD/GIF sources (assets/TextureImportSettings.h). Without it, or
 // with an empty project root, sources load uncompressed exactly as before.
 struct ProjectTextureImportContext
@@ -53,6 +81,8 @@ struct ProjectTextureImportContext
     std::string sourceDigest;          // Content digest of the source (cache key); empty disables the cache.
     TextureEncodeEffort effort{};      // Fast (Editor) by default; Best for Build Game.
     bool persistAutoAssignment = true; // T3: write the first-use choice into the .meta sidecar.
+    TextureMipRange range;             // p1-04: the levels wanted; the cache always stores the whole chain.
+    TextureReadReport* report = nullptr;
 };
 
 // Owned CPU image. Offsets refer only to pixels, never to decoder storage.
@@ -64,8 +94,11 @@ struct PreparedProjectTexture
         size_t rowPitch = 0;
         size_t slicePitch = 0;
     };
+    // The whole chain's level 0, whatever part of it `subresources` holds.
     unsigned int width = 0;
     unsigned int height = 0;
+    // p1-04: the level subresources[0] is (TextureMipRange). The whole chain has firstMip + subresources.size() levels.
+    unsigned int firstMip = 0;
     DXGI_FORMAT resourceFormat = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
 
@@ -83,6 +116,9 @@ bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInte
     PreparedProjectTexture& prepared, std::string* errorMessage = nullptr);
 bool PrepareProjectTexture(const std::filesystem::path& path, ProjectTextureInterpretation interpretation,
     const ProjectTextureImportContext& import, PreparedProjectTexture& prepared, std::string* errorMessage = nullptr);
+
+// Drops the levels above `range` from a whole chain (p1-04). Throws when the chain has no level there.
+void KeepTextureMipRange(PreparedProjectTexture& image, const TextureMipRange& range);
 
 // Validates prepared layout before GPU allocation. Uses the existing checked synchronous uploader.
 // Destination must be empty; failure never replaces a live texture or its retained descriptors.
@@ -135,7 +171,7 @@ public:
     // S0.8A: shares the immutable prepared data instead of copying it (the copy was ~3.5 ms of main-thread time per 4K
     // texture). The lease is released once Record has written the staging buffer, as the copy was.
     // Memory expansion phase E: firstMip > 0 uploads only the levels from firstMip on (a mip-streaming grow; that level is the
-    // texture's top).
+    // texture's top). It counts in the whole chain and is at least the prepared firstMip (p1-04).
     explicit PreparedTextureUpload(std::shared_ptr<const PreparedProjectTexture> prepared, unsigned int firstMip = 0);
     ~PreparedTextureUpload();
     PreparedTextureUpload(const PreparedTextureUpload&) = delete;

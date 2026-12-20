@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // W4: a World opened in the Editor as one transient composite document (Engine_World_Local_Level_Architecture §12.1, [C6]).
@@ -36,6 +37,24 @@ struct CompositeWorldSource
     std::filesystem::path relativePath;
     // The exact file bytes the document was read from: the save baseline and the external-modification check.
     std::string bytes;
+
+    // What the World needs of a Local Level that is not loaded.
+    struct Summary
+    {
+        std::size_t entityCount = 0;
+        std::size_t lightCount = 0;
+        // Original ids of the enabled Directional Lights and of the Main Cameras, in document order.
+        std::vector<std::string> directionalLights;
+        std::vector<std::string> mainCameras;
+        // The Local Levels its enabled Streaming Crossings name.
+        std::vector<std::string> crossingLevels;
+    };
+
+    // Set while the objects and bytes are dropped; loading the level reads its file again.
+    std::optional<Summary> released;
+
+    Summary Summarize() const;
+    void Release();
 };
 
 struct CompositeWorld
@@ -46,13 +65,17 @@ struct CompositeWorld
         std::string name;
         std::filesystem::path relativePath;
         ScenePlacement placement;
-        // The Local Level's own resolved environment (W3 rules, against this World). Inspection only: the frame uses the World's.
+        // The Local Level's own resolved environment (W3 rules, against this World) and viewport exposure. A frame uses the World's
+        // unless `streaming` asks for the level's own.
         EffectiveSceneEnvironment environment;
+        CameraExposure exposure;
         // The groups in which that environment differs from the World's (empty when none): what the Local Level would show
         // standalone but does not in the World preview.
         std::string differencesFromWorld;
         std::size_t entityCount = 0;
         std::size_t lightCount = 0;
+        // As edited in this session; the World's file holds the last saved values. Automatic bounds follow the loaded content.
+        LevelStreamingSettings streaming;
     };
 
     enum class EntityKind
@@ -89,6 +112,8 @@ struct CompositeWorld
     std::vector<std::string> unverifiedScenes;
     SceneDocument document;
     std::vector<Level> levels;
+    // As edited in this session, like a level's own.
+    WorldStreamingSettings streaming;
     // Parallel to document.objects.
     std::vector<Entity> entities;
     std::unordered_map<std::string, std::size_t> runtimeIndex;
@@ -103,19 +128,35 @@ struct CompositeWorld
     // compares against them for per-document dirty state; Save replaces a baseline only after its file was committed.
     CompositeWorldSource worldSource;
     std::vector<CompositeWorldSource> localSources;
+    // The levels that were meant to load would not fit in one runtime, so the World opens with those around the camera.
+    bool openedAroundCamera = false;
     // ECS phase 9 (9d-3): per level (`levels` order), whether its entities are in the session's runtime. The composite document,
-    // entities and runtime index above always describe every level (as built); an unloaded level saves as its baseline.
+    // entities and runtime index above describe the levels as built: every node, and the content of the levels whose sources had
+    // theirs; an unloaded level saves as its baseline.
     std::vector<bool> loaded;
 
-    const Entity* Find(std::string_view runtimeID) const;
+    // The document without the entities of levels that are not loaded: what a session opens with.
+    SceneDocument LoadedDocument() const;
+    // The owner of an entity of any level, loaded or not (from its id alone), or none for an id of no level of this World.
+    std::optional<Entity> Find(std::string_view runtimeID) const;
+    // A loading level's source as read now; its lights and cameras that another one overrides are listed again from it.
+    void SetLevelSource(std::size_t levelIndex, CompositeWorldSource source);
     static std::string RuntimeID(std::string_view levelID, std::string_view originalID);
 };
 
 // Validates the World and its members and builds the composite. `locals` must hold one source per World member (any order). Fails,
 // leaving `composite` unchanged, on any invalid document, membership mismatch, cross-level parent reference, object capacity overflow
 // or composite validation failure; nothing is skipped silently.
+// `everyLevelResident` false: the levels together may exceed what one runtime holds, because only some of them load.
 bool BuildCompositeWorld(const CompositeWorldSource& world, const std::vector<CompositeWorldSource>& locals, CompositeWorld& composite,
-    std::string& error);
+    std::string& error, bool everyLevelResident = true);
+
+// Per level, whether sources load it by coming near: the World streams by distance and no Streaming Crossing names the level. `named`:
+// the levels named by the crossings of what is loaded; those of unloaded levels are added from their files.
+std::vector<bool> LevelsStreamingByDistance(const CompositeWorld& composite, std::unordered_set<std::string> named);
+
+// Whether the loaded levels fit in one runtime.
+bool FitsResidentCapacity(const CompositeWorld& composite, std::string& error);
 
 // W5: the inverse of BuildCompositeWorld. Splits an edited composite document back into the World and Local Level documents:
 //   - entities go to their owning level with the runtime namespace removed (a parent that is the level root becomes "no parent");

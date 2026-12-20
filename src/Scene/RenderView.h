@@ -40,7 +40,7 @@ struct RenderViewIdentity
 
 // One coherent, frame-local view. Values only: no scene object, component pointer, GPU resource
 // or submission authority. Matrices use Engine's row-indexed storage with column-vector math:
-// view rows are (right, up, forward), +Z forward, and projection is Matrix4::Perspective.
+// view rows are (right, up, forward), +Z forward, and projection is Matrix4::ReversedPerspective.
 struct RenderView
 {
     RenderViewIdentity identity;

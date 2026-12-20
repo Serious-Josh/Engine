@@ -39,7 +39,9 @@ enum class ClaimKind : std::uint8_t
     AlwaysActive,
     Blocking,
     Editor,
-    DirtyPin
+    DirtyPin,
+    // The World's start levels.
+    Start
 };
 
 // One claim on a level: who asks, what kind of claim and the state it wants. The wanted state of a level is the highest any of
@@ -106,7 +108,6 @@ struct LevelRow
     // Render mask inputs: the level is drawn when revealed (its commit passed the reveal gate) and eye-visible.
     bool revealed = true;
     bool eyeVisible = true;
-    std::vector<LevelClaim> claims;
     // 8b (D2): a Local Level's placement translation in double (zero for row 0). The LevelRoot component takes it while the
     // root object's float position is still its conversion; a moved root's edited float position wins.
     PlacementTranslation placement;
@@ -205,10 +206,9 @@ public:
 
         row->state = state;
 
-        // An unloaded row keeps its id and index (a later load reuses it) but no claims and no simulation.
+        // An unloaded row keeps its id and index (a later load reuses it) but no simulation.
         if(state == LevelState::Unloaded)
         {
-            row->claims.clear();
             row->active = false;
         }
 
@@ -258,62 +258,6 @@ public:
     {
         const LevelRow* row = Find(index);
         return !row || row->Drawn();
-    }
-
-    // Claim storage (stub API until W7's controller): adds or replaces the owner's claim of that kind; removes it.
-    bool Claim(std::size_t index, const LevelClaim& claim)
-    {
-        LevelRow* row = Find(index);
-
-        if(!row)
-        {
-            return false;
-        }
-
-        for(LevelClaim& existing : row->claims)
-        {
-            if(existing.owner == claim.owner && existing.kind == claim.kind)
-            {
-                existing = claim;
-                return true;
-            }
-        }
-
-        row->claims.push_back(claim);
-        return true;
-    }
-
-    bool Release(std::size_t index, const std::string& owner, ClaimKind kind)
-    {
-        LevelRow* row = Find(index);
-
-        if(!row)
-        {
-            return false;
-        }
-
-        const auto before = row->claims.size();
-        std::erase_if(row->claims, [&](const LevelClaim& claim) { return claim.owner == owner && claim.kind == kind; });
-        return row->claims.size() != before;
-    }
-
-    // The highest state any claim asks for (Unloaded when none).
-    LevelState WantedState(std::size_t index) const noexcept
-    {
-        const LevelRow* row = Find(index);
-        LevelState wanted = LevelState::Unloaded;
-
-        if(!row)
-        {
-            return wanted;
-        }
-
-        for(const LevelClaim& claim : row->claims)
-        {
-            wanted = static_cast<std::uint8_t>(claim.wanted) > static_cast<std::uint8_t>(wanted) ? claim.wanted : wanted;
-        }
-
-        return wanted;
     }
 
 private:

@@ -3,6 +3,7 @@
 #include "Debug/MemoryRegistry.h"
 #include "DescriptorHeap.h"
 #include "Core/Log.h"
+#include "Renderer/MemoryBudget.h"
 #include "Renderer/TextureMemoryAllocator.h"
 
 #include <string>
@@ -12,7 +13,8 @@ bool DepthBuffer::Initialize(
     unsigned int width,
     unsigned int height,
     DescriptorHeap& dsvHeap,
-    DescriptorHeap& resourceHeap)
+    DescriptorHeap& resourceHeap,
+    float farDepth)
 {
     if (!device || width == 0 || height == 0)
     {
@@ -41,7 +43,7 @@ bool DepthBuffer::Initialize(
 
     D3D12_CLEAR_VALUE clearValue{};
     clearValue.Format = DXGI_FORMAT_D32_FLOAT;
-    clearValue.DepthStencil.Depth = 1.0f;
+    clearValue.DepthStencil.Depth = farDepth;
     clearValue.DepthStencil.Stencil = 0;
 
     // Engine-owned memory on the renderer's thread, which the allocator activates on the frame recording
@@ -63,6 +65,11 @@ bool DepthBuffer::Initialize(
     }
 
     MemoryRegistry::TrackResource(m_resource);
+
+    if (!TextureMemoryAllocator::IsPlaced(m_resource))
+    {
+        MemoryBudget::CountCommitted(m_resource, MemoryBudget::Category::RenderTargets);
+    }
 
     m_state.Reset(D3D12_RESOURCE_STATE_DEPTH_WRITE);
 

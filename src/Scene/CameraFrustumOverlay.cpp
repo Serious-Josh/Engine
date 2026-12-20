@@ -52,6 +52,11 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
 
     for(const CameraObject& object : cameras)
     {
+        if(!IsLevelDrawn(object.id))
+        {
+            continue;
+        }
+
         if(!object.slot || *object.slot >= objects.size())
         {
             rejected.push_back(object.name);
