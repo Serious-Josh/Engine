@@ -128,6 +128,7 @@ void Engine::LoadProjectWorkspace()
     }
 
     ProjectWorkspace::LoadResult result;
+    FinishProjectWorkspaceWrite();
     m_projectWorkspace = ProjectWorkspace::Load(*m_activeProject, result);
     m_projectWorkspaceStatus = result.status;
     m_projectWorkspaceSaved = m_projectWorkspace->Serialize();
@@ -216,7 +217,7 @@ void Engine::RecordLastEditedScene()
 
     if(changed)
     {
-        SaveProjectWorkspace();
+        SaveProjectWorkspaceOnWorker();
     }
 }
 
@@ -250,8 +251,77 @@ void Engine::SaveEditorPreferences()
     m_editorPreferencesStatus = PersonalSettingsFile::Status::Loaded;
 }
 
+void Engine::FinishProjectWorkspaceWrite()
+{
+    if(!m_projectWorkspaceWrite)
+    {
+        return;
+    }
+
+    m_projectWorkspaceWriteJob.Wait();
+    const auto write = std::move(m_projectWorkspaceWrite);
+    m_projectWorkspaceWrite.reset();
+    m_projectWorkspaceWriteJob = {};
+
+    if(!write->succeeded)
+    {
+        Log::Warning("Project workspace not saved: " + write->error);
+        return;
+    }
+
+    m_projectWorkspaceSaved = write->contents;
+    m_projectWorkspaceStatus = PersonalSettingsFile::Status::Loaded;
+}
+
+void Engine::SaveProjectWorkspaceOnWorker()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_WORKSPACE_ASYNC_SAVE");
+        return !value || *value != '0';
+    }();
+
+    if(!enabled)
+    {
+        SaveProjectWorkspace();
+        return;
+    }
+
+    // One write at a time, in order: an earlier one still running is finished first.
+    FinishProjectWorkspaceWrite();
+
+    if(!m_personalSettingsActive || !m_projectWorkspace || !m_activeProject)
+    {
+        return;
+    }
+
+    auto write = std::make_shared<ProjectWorkspaceWrite>();
+    write->contents = m_projectWorkspace->Serialize();
+
+    if(write->contents == m_projectWorkspaceSaved)
+    {
+        return;
+    }
+
+    try
+    {
+        m_projectWorkspaceWriteJob = JobPool::Pool::Shared().Submit(JobPool::Priority::Background, 0,
+            [write, path = ProjectWorkspace::FilePath(*m_activeProject), status = m_projectWorkspaceStatus](const JobPool::Context&)
+            {
+                write->succeeded = PersonalSettingsFile::Save(path, status, write->contents, write->error);
+            });
+        m_projectWorkspaceWrite = std::move(write);
+    }
+    catch(...)
+    {
+        SaveProjectWorkspace();
+    }
+}
+
 void Engine::SaveProjectWorkspace()
 {
+    FinishProjectWorkspaceWrite();
+
     if(!m_personalSettingsActive || !m_projectWorkspace || !m_activeProject)
     {
         return;

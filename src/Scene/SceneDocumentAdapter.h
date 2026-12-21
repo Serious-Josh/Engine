@@ -2,6 +2,7 @@
 
 #include "Scene/SceneDocument.h"
 
+#include <memory>
 #include <string>
 
 class Scene;
@@ -36,4 +37,16 @@ bool SceneDocumentsEqual(
 
 // The two parts of SceneDocumentsEqual: everything but the objects (the object count excluded), and one object.
 bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& right);
+// T-15: every field of the document except its objects (copying a large scene's objects only to clear them was a long
+// main-thread step of opening it). A new SceneDocument field belongs here too.
+SceneDocument CopySceneDocumentHeader(const SceneDocument& document);
+// T-15: SceneObjectDocumentsEqual(object, copy) for a copy of the object whose transform is replaced by `transform`, without
+// making the copy.
+bool SceneObjectDocumentEqualsWithTransform(const SceneObjectDocument& object, const Transform& transform);
+// T-15: frees a document that nothing references any more on a background worker (a large scene's objects took tens of ms
+// to free on the main thread). Documents are plain data, so where they are freed changes nothing else.
+// ENGINE_SCENE_DOCUMENT_WORKER_FREE=0: freed here, as before.
+void FreeSceneDocumentOnWorker(SceneDocument&& document) noexcept;
+// The same for a shared document: the reference is dropped on the worker (it frees the document when it was the last one).
+void FreeSceneDocumentOnWorker(std::shared_ptr<const SceneDocument>&& document) noexcept;
 bool SceneObjectDocumentsEqual(const SceneObjectDocument& left, const SceneObjectDocument& right);

@@ -1,6 +1,8 @@
 #include "Scene/LevelStaging.h"
 
 #include "Core/StreamingIO.h"
+#include "Debug/StreamingTelemetry.h"
+#include "Scene/ResidencyPacing.h"
 #include "Scene/SceneDocumentCache.h"
 #include "Scene/SceneSerializer.h"
 #include "assets/CookedLevel.h"
@@ -30,6 +32,7 @@ StagedLevel StageLevel(const LevelStageRequest& request)
     staged.sequence = request.sequence;
     staged.levelIndex = request.levelIndex;
     staged.levelID = request.levelID;
+    StreamingTelemetry::PhaseClock phases;
 
     try
     {
@@ -37,8 +40,8 @@ StagedLevel StageLevel(const LevelStageRequest& request)
 
         if(request.archive)
         {
-            // ECS phase 9 (9g-6): the cooked Local payload, decoded here on the worker (a packaged game never saves, so the
-            // canonical serialization stands in for file bytes).
+            // ECS phase 9 (9g-6): the cooked Local payload, decoded here on the worker. A packaged game never saves, so there is no
+            // save baseline to keep (ENGINE_STREAM_PREPARED=0: the canonical serialization stands in for it, as before).
             const auto id = AssetID::Parse(request.levelID);
 
             if(!id)
@@ -47,8 +50,11 @@ StagedLevel StageLevel(const LevelStageRequest& request)
                 return staged;
             }
 
-            const CookedLevel::Payload payload = CookedLevel::Decode(request.archive->ReadEntry(*id, EngineAssetPak::Type::Scene,
-                CookedLevel::PayloadVersion, CookedScene::Policy{}.maxBytes));
+            const auto entry = request.archive->ReadEntry(*id, EngineAssetPak::Type::Scene, CookedLevel::PayloadVersion,
+                CookedScene::Policy{}.maxBytes);
+            phases.Mark(StreamingTelemetry::Sample::StageRead);
+            const CookedLevel::Payload payload = CookedLevel::Decode(entry);
+            phases.Mark(StreamingTelemetry::Sample::StageDecode);
 
             if(payload.metadata.document.kind != SceneKind::Local)
             {
@@ -58,7 +64,11 @@ StagedLevel StageLevel(const LevelStageRequest& request)
 
             staged.source.document = payload.metadata.document;
 
-            if(!SerializeSceneDocument(staged.source.document, staged.source.bytes, &error))
+            if(ResidencyPacing::PreparedRecordsEnabled())
+            {
+                staged.contentHash = LevelDigest({reinterpret_cast<const char*>(entry.data()), entry.size()});
+            }
+            else if(!SerializeSceneDocument(staged.source.document, staged.source.bytes, &error))
             {
                 staged.error = "Cannot serialize the cooked Local Level " + request.levelID + ": " + error;
                 return staged;
@@ -81,6 +91,7 @@ StagedLevel StageLevel(const LevelStageRequest& request)
                 return staged;
             }
 
+            phases.Mark(StreamingTelemetry::Sample::StageRead);
             SceneDocumentCache::Parsed parsed;
 
             if(!SceneDocumentCache::Parse(path, staged.source.bytes, parsed, &error, "LevelStaging"))
@@ -90,10 +101,17 @@ StagedLevel StageLevel(const LevelStageRequest& request)
             }
 
             staged.source.document = SceneDocumentCache::Copy(*parsed.document);
+            phases.Mark(StreamingTelemetry::Sample::StageDecode);
         }
 
         staged.source.relativePath = request.relativePath;
-        staged.contentHash = LevelDigest(staged.source.bytes);
+
+        if(!staged.source.bytes.empty())
+        {
+            staged.contentHash = LevelDigest(staged.source.bytes);
+        }
+
+        phases.Mark(StreamingTelemetry::Sample::StageBaseline);
 
         if(staged.source.document.id != request.levelID)
         {
@@ -116,6 +134,7 @@ StagedLevel StageLevel(const LevelStageRequest& request)
             return staged;
         }
 
+        phases.Mark(StreamingTelemetry::Sample::StageCompose);
         std::set<std::string> meshes;
         std::set<std::string> materials;
         std::set<std::string> scripts;
@@ -149,6 +168,13 @@ StagedLevel StageLevel(const LevelStageRequest& request)
         staged.materialReferences.assign(materials.begin(), materials.end());
         staged.scriptReferences.assign(scripts.begin(), scripts.end());
         staged.manifest = LevelManifest::FromObjects(staged.slice);
+        phases.Mark(StreamingTelemetry::Sample::StageReferences);
+        // An invalid object is left to the commit, which names it.
+        staged.componentsValidated = std::ranges::all_of(staged.slice, [](const SceneObjectDocument& object)
+        {
+            return ValidateSceneObjectComponents(object);
+        });
+        phases.Mark(StreamingTelemetry::Sample::StageChecks);
         staged.succeeded = true;
     }
     catch(const std::exception& exception)

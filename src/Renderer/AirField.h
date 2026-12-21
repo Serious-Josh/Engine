@@ -534,6 +534,13 @@ public:
         m_mistSeconds = 0.0;
     }
 
+    // Verification: the GPU's emission, mist and activity results are read when their frame slot comes round again, so always the same
+    // number of frames after the frame that wrote them, instead of as soon as the GPU finished.
+    void SetRepeatableReadbacks(bool enabled) noexcept
+    {
+        m_repeatableReadbacks = enabled;
+    }
+
     // AIR.4F: the next frame with mist enabled zeroes all of it.
     void ClearMist() noexcept
     {
@@ -759,7 +766,7 @@ private:
     bool RecordMistEmitterStatus(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
         D3D12_GPU_VIRTUAL_ADDRESS emitters, std::uint32_t emitterCount);
     void CopyMistEmitterStatus(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
-    void PollMistEmitterStatus(std::uint64_t completedFence);
+    void PollMistEmitterStatus(std::uint64_t completedFence, unsigned int frameIndex);
     // `emitters` (emitterCount of them) emit after the step's transport; `step` is the step of the frame (0 counts receiving pieces
     // into the status; AIR.4F.2b, each step has its own Point weight words).
     // `ambientVapor`: follow-up item 6, the ambient vapour mixing ratio (AmbientVaporMixingRatio) the step's constants carry.
@@ -793,9 +800,9 @@ private:
     // AIR.4D D2: the visibility dispatches, the emission status and its copy, then a barrier before the steps.
     bool RecordMotorWork(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next, D3D12_GPU_VIRTUAL_ADDRESS motors,
         std::uint32_t motorCount, const std::vector<std::uint32_t>& recompute, unsigned int frameIndex);
-    void PollEmissionStatus(std::uint64_t completedFence);
+    void PollEmissionStatus(std::uint64_t completedFence, unsigned int frameIndex);
     // AIR optimization report items 1, 2 and 4: the activity readbacks (see ActivitySlot).
-    void PollActivity(std::uint64_t completedFence);
+    void PollActivity(std::uint64_t completedFence, unsigned int frameIndex);
     bool RecordActivityReset(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next);
     bool RecordZeroVelocity(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next);
     void RecordActivityCopy(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex, std::uint64_t heatEpoch);
@@ -1009,6 +1016,7 @@ private:
 
     Buffer m_activity;
     std::array<ActivitySlot, 3> m_activitySlots;
+    bool m_repeatableReadbacks = false;
     std::uint64_t m_activityEpoch = 1;
     std::uint64_t m_heatEpoch = 0;
     // Item 1: whether any piece may hold a non-zero ΔT.

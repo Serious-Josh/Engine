@@ -9,6 +9,7 @@
 #include "Renderer/UploadBuffer.h"
 #include "Renderer/Vertex.h"
 #include "Renderer/Wind/WindSway.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -672,6 +673,7 @@ void WindPass::UploadClusterSource(ClusterSource& source, ID3D12GraphicsCommandL
         return;
     }
 
+    MemoryReleaseLog::Watch(upload->Get(), "Wind");
     const std::uint64_t cornerOffset = (vertexBytes + 255) / 256 * 256;
     std::memcpy(mapped, clusters.vertices.data(), vertexBytes);
     std::memcpy(mapped + cornerOffset, clusters.corners.data(), cornerBytes);

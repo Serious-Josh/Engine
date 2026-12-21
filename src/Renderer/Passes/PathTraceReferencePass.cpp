@@ -380,8 +380,8 @@ namespace
         return std::filesystem::path("DirectLighting") / "ReGIR" / path.filename();
     }
 
-    // ReSTIR DI estimator update (default since 2026-12-01): the direct pass split into dispatches (initial sampling, reuse,
-    // shading, and PSR's resolve first). ENGINE_RTXDI_SPLIT=0 keeps the fused single dispatch (A/B and fallback testing).
+    // ReSTIR DI estimator update (default since 2026-12-01): the direct pass split into dispatches (initial sampling, then
+    // shading). ENGINE_RTXDI_SPLIT=0 keeps the fused single dispatch (A/B and fallback testing).
     bool SplitDirectRequested()
     {
         static const bool requested = []
@@ -2721,17 +2721,6 @@ bool PathTraceReferencePass::ExecuteHybridFireflyClamp(
     return true;
 }
 
-unsigned int PathTraceReferencePass::EnsureReuseSurfaceRecord(
-    ID3D12Device* device,
-    DescriptorHeap& descriptorHeap,
-    std::uint64_t lastSubmissionFence,
-    std::uint64_t completedFence)
-{
-    // One slot per RTXDI reservoir array (3), each of seven 12-byte planes (RtxdiBridgeLoadReuseRecord).
-    return EnsureSplitSampleBuffer(m_reuseSurfaceRecord, L"Path Trace ReSTIR DI Reuse Surfaces", device, descriptorHeap, 21u,
-        lastSubmissionFence, completedFence);
-}
-
 unsigned int PathTraceReferencePass::EnsureSplitSampleBuffer(
     SplitSampleBuffer& target,
     const wchar_t* name,
@@ -2824,7 +2813,6 @@ void PathTraceReferencePass::ReleaseSplitDirectRadiance()
 {
     ReleaseSplitSampleBuffer(m_splitDirectRadiance);
     ReleaseSplitSampleBuffer(m_splitDirectDiffuse);
-    ReleaseSplitSampleBuffer(m_reuseSurfaceRecord);
     ReleaseSplitSampleBuffer(m_hybridGiSamples);
 }
 
@@ -2906,10 +2894,6 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
 
     if(std::all_of(stages.begin(), stages.end(), [](const RayTracingPipeline* stage) { return stage != nullptr; }))
     {
-        // By stage - 1.
-        static const wchar_t* const stageEvents[3] = {L"Engine/PT/ReSTIRDI/DirectInitial", L"Engine/PT/ReSTIRDI/DirectReuse",
-            L"Engine/PT/ReSTIRDI/DirectShading"};
-
         for(std::uint32_t stage = 0u; stage < stages.size(); ++stage)
         {
             if(stage != 0u)
@@ -2922,7 +2906,8 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
 
             stages[stage]->Bind(commandList);
             bindRootParameters();
-            BeginPathTraceEvent(commandList, stageEvents[stageOrder[stage] - 1u]);
+            BeginPathTraceEvent(commandList, stageOrder[stage] == 1u ? L"Engine/PT/ReSTIRDI/DirectInitial" :
+                L"Engine/PT/ReSTIRDI/DirectShading");
             stages[stage]->Dispatch(commandList, width, height);
             EndPathTraceEvent(commandList);
         }
@@ -2983,11 +2968,6 @@ std::uint64_t PathTraceReferencePass::GetResourceBytes() const
     if(m_splitDirectRadiance.buffer.GetResource())
     {
         bytes += pixels * m_splitDirectRadiance.samples * SplitDirectRadianceStride;
-    }
-
-    if(m_reuseSurfaceRecord.buffer.GetResource())
-    {
-        bytes += pixels * m_reuseSurfaceRecord.samples * SplitDirectRadianceStride;
     }
 
     if(m_hybridGiSamples.buffer.GetResource())
@@ -3495,11 +3475,6 @@ void PathTraceReferencePass::AttachStageVariants(GraphicsDevice& device, ShaderL
             }
         }
     }
-}
-
-bool PathTraceReferencePass::SplitDirectPassRequested()
-{
-    return SplitDirectRequested();
 }
 
 bool PathTraceReferencePass::HybridGiRequested()

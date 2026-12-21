@@ -21,7 +21,7 @@ namespace MeshArena
         D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
-    // Null when disabled or out of memory. Any thread.
+    // Null when disabled or out of memory. Any thread. Scratch is pooled without the arena too (ENGINE_BLAS_SCRATCH_POOL=0: not).
     std::shared_ptr<const BLASMemoryAllocation> AllocateMeshData(ID3D12Device* device, std::size_t bytes);
     std::shared_ptr<const BLASMemoryAllocation> AllocateScratch(ID3D12Device* device, std::uint64_t bytes);
 

@@ -31,6 +31,7 @@ void ApplyReferenceOverrides(const RenderingOverrides& overrides, RenderingDiagn
         diagnostics.referenceQuality = quality;
     }
 
+    diagnostics.pathTraceDenoiserForTesting = overrides.pathTraceDenoiserForTesting;
 }
 
 bool IsOverridden(const RenderingOverrides& overrides, RenderingOverrideField field)

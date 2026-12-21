@@ -17,6 +17,7 @@
 #include "Renderer/ShaderData.h"
 #include "Scene/FileSceneRuntime.h"
 #include "Scene/FileSceneAssetCatalog.h"
+#include "Scene/ResidencyPacing.h"
 
 #include <wrl/client.h>
 #include <algorithm>
@@ -294,6 +295,13 @@ struct RayTracingSceneResources::CandidateState
     std::uint64_t generation = 0;
     std::uint64_t fence = 0;
     std::uint64_t fenceLifetime = 0;
+    // May be adopted once submitted: its GPU work runs on the frame queue ahead of every frame that uses it, so nothing needs
+    // to wait for it on the CPU. Only a candidate that keeps the live TLAS (the frame's refit would overwrite the instances a new
+    // TLAS still has to read). Its staging then stays until the fence (ReleaseAdoptedStaging); the replaced membership it copies
+    // from does too, as this submission is among its uses.
+    bool adoptableOnSubmission = false;
+    // Its own recording: while that is the last one begun, no frame ran since preparation.
+    std::uint64_t recordedGeneration = 0;
     bool uncertain = false;
     bool failed = false;
     bool valid = true;
@@ -317,7 +325,11 @@ struct RayTracingSceneResources::CandidateState
         newBLAS.clear();
         blasPointers.clear();
         dependencies.clear();
+        ReleaseStaging();
+    }
 
+    void ReleaseStaging()
+    {
         for (auto& upload : uploads)
         {
             upload.Reset();
@@ -378,11 +390,14 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     // copies only the arriving objects' (charged below with each proposal).
     std::size_t metadataBytes = incremental ? 0 : objects.size() * (sizeof(RenderSlotValue) * 3 + sizeof(SceneObjectMetadata));
 
-    // ECS phase 8 (8i-1): a full candidate build, from the live document (registry).
-    const auto liveDocument = incremental ? nullptr : runtime.GetLiveDocument();
+    // ECS phase 8 (8i-1): a full candidate build, from the live document (registry). Not for a compaction of the registry while
+    // levels stream: each of its objects was charged when it arrived, and the document is a copy of the whole scene.
+    const bool chargeDocument = !incremental &&
+        !(m_compactRegistry && !membershipSource && previous && ResidencyPacing::PreparedRecordsEnabled());
+    const auto liveDocument = chargeDocument ? runtime.GetLiveDocument() : nullptr;
 
     static const std::vector<SceneObjectDocument> none;
-    const std::vector<SceneObjectDocument>& authoredObjects = incremental ? none : liveDocument->objects;
+    const std::vector<SceneObjectDocument>& authoredObjects = liveDocument ? liveDocument->objects : none;
 
     for (const auto& authored : authoredObjects)
     {
@@ -488,11 +503,19 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
 
     for (const auto& proposal : proposals)
     {
-        const auto metadata = runtime.ResolveResidencyIdentity(proposal.objectID, proposal.entity, proposal.slot, &error);
-        auto source = catalog.ValidateMeshResidencyCandidate(proposal.mesh,
-            metadata ? metadata->meshReference : std::string_view{}, &error);
+        std::optional<SceneObjectMetadata> resolved;
+        std::optional<MeshResidencySourceLock> source;
 
-        if (!metadata || !source || metadata->GetMeshResidency(objects[metadata->runtimeIndex]) != SceneMeshResidency::Pending ||
+        if (!proposal.checked)
+        {
+            resolved = runtime.ResolveResidencyIdentity(proposal.objectID, proposal.entity, proposal.slot, &error);
+            source.emplace(catalog.ValidateMeshResidencyCandidate(proposal.mesh,
+                resolved ? std::string_view(resolved->meshReference) : std::string_view{}, &error));
+        }
+
+        const SceneObjectMetadata* const metadata = proposal.checked ? proposal.checked : resolved ? &*resolved : nullptr;
+
+        if (!metadata || (!proposal.checked && !*source) || metadata->GetMeshResidency(objects[metadata->runtimeIndex]) != SceneMeshResidency::Pending ||
             !proposedIndices.insert(metadata->runtimeIndex).second)
         {
             if (error.empty())
@@ -509,7 +532,11 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             return std::nullopt;
         }
 
-        sourceLocks.push_back(std::move(source));
+        if (!proposal.checked)
+        {
+            sourceLocks.push_back(std::move(*source));
+        }
+
         state.proposalOriginals.emplace_back(metadata->runtimeIndex, objects[metadata->runtimeIndex]);
         arriving.emplace_back(metadata->runtimeIndex, objects[metadata->runtimeIndex]);
         auto& object = arriving.back().second;
@@ -528,7 +555,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         binding.mesh = proposal.mesh.mesh;
         // Metadata preparation already resolved these current bindings using
         // the catalog fallback policy. Reuse them without synchronous asset loads.
-        if (!catalog.ValidateMetadataMaterialReference(metadata->materialReference, &error) || !binding.material)
+        if ((!proposal.checked && !catalog.ValidateMetadataMaterialReference(metadata->materialReference, &error)) || !binding.material)
         {
             return std::nullopt;
         }
@@ -544,7 +571,8 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             if (authored != metadata->materialSlotBindings.end())
             {
                 const auto retained = retainedSlots.find(slot.id);
-                if (!catalog.ValidateMetadataMaterialReference(authored->second, &error) || retained == retainedSlots.end())
+                if ((!proposal.checked && !catalog.ValidateMetadataMaterialReference(authored->second, &error)) ||
+                    retained == retainedSlots.end())
                 {
                     Fail(error, "Candidate override has no validated retained material.");
                     return std::nullopt;
@@ -621,11 +649,22 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     const auto& registryIndices = state.compaction.enabled ? state.compaction.compactIndices : m_blasRegistry.meshToBottomLevel;
     // Registry index of each BLAS this candidate builds.
     std::unordered_map<const Mesh*, std::size_t> newMeshIndices;
-    const auto catalogMaterials = catalog.GetMaterials();
-    const std::unordered_set<const Material*> ownedMaterials(catalogMaterials.begin(), catalogMaterials.end());
+    // Collected when first asked: a batch whose caller checked its materials does not need it.
+    std::unordered_set<const Material*> ownedMaterials;
+    const auto ownsMaterial = [&](const Material* material)
+    {
+        if (ownedMaterials.empty())
+        {
+            const auto catalogMaterials = catalog.GetMaterials();
+            ownedMaterials.insert(catalogMaterials.begin(), catalogMaterials.end());
+        }
+
+        return ownedMaterials.contains(material);
+    };
+    const bool materialsChecked = std::ranges::all_of(proposals, [](const ResidencyProposal& proposal) { return proposal.checked; });
 
     // A resident object's geometry, slot metadata and slot materials (the candidate's admission rules).
-    const auto validateResident = [&](const RenderSlotBinding& object)
+    const auto validateResident = [&](const RenderSlotBinding& object, bool ownershipChecked = false)
     {
         const auto& mesh = *object.mesh;
         const auto& metadata = mesh.GetMetadata();
@@ -649,7 +688,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
             const auto* material = object.GetSlotMaterial(slot.id);
 
             if (!material || material->gpuIndex >= materialCount ||
-                !ownedMaterials.contains(material))
+                (!ownershipChecked && !ownsMaterial(material)))
             {
                 return Fail(error, "Candidate slot material is absent from the retained scene material table.");
             }
@@ -924,7 +963,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 [](const CandidateState::GeometryDependency& existing, const Mesh* key) { return std::less<const Mesh*>{}(existing.mesh, key); });
             const bool known = (found != baseEnd && found->mesh == &mesh) || addedMeshes.contains(&mesh);
 
-            if (!validateResident(object))
+            if (!validateResident(object, materialsChecked))
             {
                 return std::nullopt;
             }
@@ -1276,7 +1315,11 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         if (!changedOnly)
         {
             gpuInstances = records.ToVector();
-            snapshot.instances.Assign(fitsLiveTopLevel ? active.instances.size() : TLASInstanceCapacity(objects.size()),
+            const bool outgrown = ResidencyPacing::KeepTopLevelEnabled() && !active.instances.empty() &&
+                objects.size() > active.instances.size();
+            const std::size_t newCapacity = outgrown ? ResidencyPacing::GrownInstanceCapacity(objects.size()) :
+                TLASInstanceCapacity(objects.size());
+            snapshot.instances.Assign(fitsLiveTopLevel ? active.instances.size() : newCapacity,
                 RayTracingInstanceDescription{});
             snapshot.renderObjectToInstance.Assign(objects.size(), InvalidInstanceIndex);
             bool consistent = true;
@@ -1419,9 +1462,20 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
                 }
             }
 
-            state.sharesTopLevel = !TopLevelKeepDisabled() &&
+            // The update after the adoption builds the kept structure again in place, so changes before it do not add up.
+            const bool rebuiltInPlace = blasChanges != 0 && ResidencyPacing::KeepTopLevelEnabled() &&
+                TopLevelAccelerationStructure::RebuildsInPlace();
+            state.sharesTopLevel = !TopLevelKeepDisabled() && (rebuiltInPlace ||
                 static_cast<double>(active.topLevel.GetRefitBLASChanges() + blasChanges) <=
-                RefitRebuildFraction() * static_cast<double>(snapshot.instances.size());
+                RefitRebuildFraction() * static_cast<double>(snapshot.instances.size()));
+        }
+
+        if (!state.sharesTopLevel && StreamingTelemetry::Enabled())
+        {
+            Log::Info("Candidate with its own top level: " + std::string(fitsLiveTopLevel ? "refit limit" : "does not fit the live one") +
+                ", incremental " + std::to_string(incremental) + ", slots " + std::to_string(objects.size()) + ", live instances " +
+                std::to_string(active.instances.size()) + ", live count " + std::to_string(active.topLevel.GetInstanceCount()) +
+                ", refit changes " + std::to_string(active.topLevel.GetRefitBLASChanges()) + ".");
         }
 
         m_forceTopLevelRebuildForTesting = false;
@@ -1616,6 +1670,13 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     std::sort(state.proposalOriginals.begin(), state.proposalOriginals.end(),
         [](const auto& left, const auto& right) { return left.first < right.first; });
     state.proposals = proposals;
+
+    for (auto& proposal : state.proposals)
+    {
+        proposal.checked = nullptr; // The caller's, for this preparation only.
+    }
+
+    state.adoptableOnSubmission = state.sharesTopLevel && ResidencyPacing::OverlapEnabled();
     state.failed = false;
 
     if (failure)
@@ -1628,6 +1689,14 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
     StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateSlots, objects.size());
     ReplacementCandidate result;
     result.m_state = m_candidate;
+    std::uint64_t newTriangles = 0;
+
+    for (const Mesh* mesh : state.newMeshes)
+    {
+        newTriangles += mesh->GetIndexCount() / 3;
+    }
+
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CandidateNewTriangles, newTriangles);
     return result;
 }
 
@@ -1641,6 +1710,7 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
 
     auto& state = *m_candidate;
     state.generation = generation; // Pin before the first build/copy command.
+    state.recordedGeneration = generation;
     state.failed = true;
 
     for (std::size_t index = 0; index < state.newMeshes.size(); ++index)
@@ -1762,6 +1832,8 @@ bool RayTracingSceneResources::RecordReplacementCandidate(ID3D12Device5* device,
 
     snapshot.topLevel.SetPlaceholder(m_placeholderBottomLevel.get());
 
+    const StreamingTelemetry::SampleScope topLevelSample(StreamingTelemetry::Sample::CandidateTopLevel);
+
     if (!snapshot.instances.empty() && !snapshot.topLevel.Initialize(device, commands, description, state.blasPointers))
     {
         return Fail(error, "Candidate TLAS recording failed.");
@@ -1832,6 +1904,17 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
     {
         return Fail(error, "Candidate object identity or material binding changed.");
     }
+
+#ifdef NDEBUG
+    // Adopted in the frame that prepared it: nothing was recorded, bound or indexed since, so preparation's own checks still stand.
+    // Debug repeats them below.
+    if (ResidencyPacing::PreparedRecordsEnabled() && state.adoptableOnSubmission &&
+        state.recordedGeneration == m_lastRecordingGeneration && state.bindingScene == runtime.GetScene().GetIdentity() &&
+        state.bindingSequence == runtime.GetScene().GetBindingSequence() && state.materialIndexStamp == m_materialIndexStamp)
+    {
+        return true;
+    }
+#endif
 
     // ECS phase 9 (9e-0): the slots the scene's binding journal wrote since preparation; every other slot keeps its binding and
     // revision (every revision advance writes the binding, and so does a tombstone). Unknown: every slot.
@@ -1993,8 +2076,16 @@ bool RayTracingSceneResources::ValidateCandidateBindings(const CandidateState& s
         }
     }
 
-    for (const auto& dependency : state.dependencies)
+    // Geometry and BLASes change in frames: none ran since a candidate that is adopted as it is submitted was prepared, so the
+    // walk over every resident mesh of the World is left to the others (and to Debug).
+    bool checkGeometry = state.recordedGeneration != m_lastRecordingGeneration;
+#ifndef NDEBUG
+    checkGeometry = true;
+#endif
+
+    for (std::size_t index = 0; checkGeometry && index < state.dependencies.size(); ++index)
     {
+        const auto& dependency = state.dependencies[index];
         const auto& mesh = *dependency.mesh; // Scene/session checked before any asset borrow.
 
         if (mesh.GetVertexBufferResource() != dependency.vertices.Get() ||
@@ -2114,7 +2205,7 @@ RayTracingSceneResources::CandidateStatus RayTracingSceneResources::PollReplacem
         return CandidateStatus::Failed;
     }
 
-    if (completed < state.fence)
+    if (completed < state.fence && !state.adoptableOnSubmission)
     {
         return CandidateStatus::Pending;
     }
@@ -2141,6 +2232,14 @@ RayTracingSceneResources::CandidateStatus RayTracingSceneResources::PollReplacem
 
         for (std::size_t index = 0; index < instances.size(); ++index)
         {
+            // Instances still shared with the live membership are kept current by its own updates.
+            if (index % ChunkedTable<RayTracingInstanceDescription>::ChunkSize == 0 && state.adoptableOnSubmission &&
+                instances.SharesChunk(m_membership->instances, index))
+            {
+                index += ChunkedTable<RayTracingInstanceDescription>::ChunkSize - 1;
+                continue;
+            }
+
             const auto& instance = instances[index];
 
             if (instance.IsPlaceholder())
@@ -2615,6 +2714,10 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
         const auto& after = state.snapshot->instances;
         const std::size_t count = (std::min)(after.size(), before.size());
         constexpr std::size_t chunk = ChunkedTable<RayTracingInstanceDescription>::ChunkSize;
+        const bool compareAddresses = ResidencyPacing::CompareInstanceAddresses();
+        const bool countStale = StreamingTelemetry::Enabled();
+        std::size_t stale = 0;
+        std::size_t stalePlain = 0;
 
         for (std::size_t first = 0; first < count; first += chunk)
         {
@@ -2630,7 +2733,26 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
                 {
                     state.changedInstances.push_back(index);
                 }
+                // The registry is the new one already. Equal numbers may still be other geometry (a compaction renumbers it).
+                else if ((compareAddresses || countStale) &&
+                    !m_membership->topLevel.HoldsGeometryOf(index, after[index], m_blasRegistry.bottomLevelPointers))
+                {
+                    ++stale;
+                    stalePlain += before[index].levelBottomLevel || before[index].opacityMicromapBottomLevel ? 0 : 1;
+
+                    if (compareAddresses)
+                    {
+                        state.changedInstances.push_back(index);
+                    }
+                }
             }
+        }
+
+        if (countStale && stale != 0)
+        {
+            Log::Info("Adopted top level: " + std::to_string(stale) + " instance(s) with the same number and mask name other geometry, " +
+                std::to_string(stalePlain) + " of them at full detail; registry compacted " +
+                std::to_string(state.compaction.enabled) + (compareAddresses ? ", updated." : ", left as they are."));
         }
 
         state.changedInstances.insert(state.changedInstances.end(), m_membership->pendingInstances.begin(),
@@ -2700,17 +2822,32 @@ void RayTracingSceneResources::AdoptPreparedCandidate(
         m_opacityMicromaps->NoteMembershipReplaced();
     }
 
-    // Candidate copy/build completion was proved before commit. Upload buffers
-    // are no longer GPU dependencies; geometry and BLAS pins remain retained.
-    for (auto& upload : state.uploads)
+    // Unless adopted on submission, the candidate's copies and builds completed before: staging (the upload buffers, and 9b-4's
+    // copied tables and fix-up constants) is no longer a GPU dependency. Geometry and BLAS pins remain retained.
+    if (!state.adoptableOnSubmission)
     {
-        upload.Reset();
+        state.ReleaseStaging();
     }
 
-    // ECS phase 9 (9b-4): the copied tables' sources and the fix-up constants, likewise.
-    state.tableCopy = {};
     state.valid = false;
     m_candidate.reset(); // Active snapshot now retains the candidate dependency owner.
+}
+
+void RayTracingSceneResources::ReleaseAdoptedStaging(std::uint64_t lifetime, std::uint64_t completed)
+{
+    if (!m_membership || !m_membership->dependencyOwner)
+    {
+        return;
+    }
+
+    // Created non-const (the active snapshot holds it const).
+    auto& owner = const_cast<CandidateState&>(*m_membership->dependencyOwner);
+
+    if (owner.adoptableOnSubmission && owner.fenceLifetime == lifetime && completed >= owner.fence)
+    {
+        owner.ReleaseStaging();
+        owner.adoptableOnSubmission = false;
+    }
 }
 
 void RayTracingSceneResources::RepinActiveDependency(const BottomLevelAccelerationStructure* blas)

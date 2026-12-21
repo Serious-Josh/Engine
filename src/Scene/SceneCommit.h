@@ -57,8 +57,11 @@ bool CommitPreparedScene(
 // Separate pending-only transaction. Same inactive scene / checked GPU-safety
 // precondition as full commit. Use FileSceneRuntime::CommitMetadata for catalog
 // revalidation. No geometry upload or renderer publication occurs here.
+// T-15: `documentValidated` when the caller has just validated exactly this document (PrepareSceneMetadata in the same call):
+// its persistence validation is not run a second time.
 bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& scene, SceneViewSettings& settings,
-    SceneObjectMapping& mapping, std::string* errorMessage = nullptr, SceneHierarchyTopology hierarchy = {});
+    SceneObjectMapping& mapping, std::string* errorMessage = nullptr, SceneHierarchyTopology hierarchy = {},
+    bool documentValidated = false);
 
 // Editor-only replacement: validates each prepared binding against the authored
 // document. Resident borrows must come from retained catalog geometry; pending

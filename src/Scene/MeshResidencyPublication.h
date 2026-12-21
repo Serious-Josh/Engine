@@ -1,8 +1,10 @@
 #pragma once
 
 #include "Renderer/RayTracing/RayTracingSceneResources.h"
+#include "Scene/FileSceneRuntime.h"
 #include "Scene/MeshResidency.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <optional>
@@ -52,6 +54,9 @@ public:
     // scene preparation, rather than accepting an unrelated membership handle.
     bool Prepare(Renderer& renderer, const FileSceneRuntime& runtime,
         FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken, std::string& error);
+    // Staging's own checks, for a Prepare in the same frame (PreparedProof); anything later checks again.
+    void KeepStagedChecks(const Renderer& renderer, const FileSceneRuntime& runtime, const MeshResidencyToken& sceneToken,
+        MeshResidencySourcePins&& pins);
     void Cancel() noexcept;
     bool HasCandidate() const noexcept { return m_candidate.has_value(); }
 
@@ -64,6 +69,9 @@ public:
     static bool PrepareSelectionMask(Renderer& renderer, const FileSceneRuntime& runtime,
         FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken, std::string& error);
     static void CancelSelectionMask(Renderer& renderer) noexcept;
+
+    // The same for entries whose preparation the caller just validated.
+    static bool PrepareValidatedSelectionMask(Renderer& renderer, const FileSceneRuntime& runtime, std::string& error);
 
     // Engine-thread observation, not a pure/read-only predicate: it may reserve
     // adoption storage. Ready applies only now; no source lock escapes this call.
@@ -87,11 +95,12 @@ private:
 
     // Shared sequence, deliberately rerun at final acceptance. Optional outputs
     // retain the source pin and staged evidence only for the immediate commit.
+    // `preparedPins`: the pins of the validation Prepare made, when nothing it read has changed since (see PreparedProof).
     static Readiness CheckPrepared(Renderer& renderer, const FileSceneRuntime& runtime,
         FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken,
         const RayTracingSceneResources::ReplacementCandidate& candidate, unsigned int frameSlot,
         std::optional<MeshResidencySourcePins>* sourcePins,
-        RayTracingSceneResources::AdoptionEvidence* adoptionEvidence);
+        RayTracingSceneResources::AdoptionEvidence* adoptionEvidence, MeshResidencySourcePins* preparedPins = nullptr);
     void ApplyPreparedPublication(Renderer& renderer, FileSceneRuntime& runtime,
         const RayTracingSceneResources::AdoptionEvidence& evidence) noexcept;
 
@@ -99,6 +108,27 @@ private:
     std::optional<RayTracingSceneResources::ReplacementCandidate> m_candidate;
     MeshResidencyToken m_sceneToken;
     std::uint64_t m_rendererLifetime = 0;
+
+    // Prepare's validation, for a publication at the same frame's boundary: the source files stay pinned from it, and it holds while
+    // the document, the bindings, the residency and the frame are the ones it read.
+    struct PreparedProof
+    {
+        MeshResidencySourcePins pins;
+        FileSceneRuntime::AuthoredStamp authored;
+        std::uint64_t residencyRevision = 0;
+        std::uint64_t structureRevision = 0;
+        std::uint64_t bindingSequence = 0;
+        std::uint64_t frame = 0;
+
+        bool Holds(const Renderer& renderer, const FileSceneRuntime& runtime) const;
+    };
+    std::optional<PreparedProof> m_proof;
+    // Staging's, until the next Prepare.
+    std::optional<PreparedProof> m_stagedProof;
+    MeshResidencyToken m_stagedToken;
+    // Diagnostics: when the candidate was submitted, and the boundaries it was tried at.
+    std::chrono::steady_clock::time_point m_submitted{};
+    std::uint64_t m_boundaries = 0;
 
     // ApplyPreparedPublication is the only commit path. All fallible work is
     // completed by CheckPrepared, whose source pin survives through the swaps.

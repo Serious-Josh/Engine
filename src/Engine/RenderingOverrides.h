@@ -31,7 +31,6 @@
     X(dlss, pathTracing.dlss) \
     X(dlssQuality, pathTracing.dlssQuality) \
     X(cameraJitter, pathTracing.cameraJitter) \
-    X(denoiser, pathTracing.denoiser) \
     X(denoiserView, pathTracing.denoiserView) \
     X(denoiserSignal, pathTracing.denoiserSignal) \
     X(viewExposureStops, pathTracing.viewExposureStops) \
@@ -44,12 +43,14 @@
     X(volumetricResolutionBasis, volumetrics.resolutionBasis)
 
 // Debug-only Reference Path Tracer development overrides (name, type). No project setting reaches Reference;
-// without these it renders with its fixed internal quality.
+// without these it renders with its fixed internal quality. R-45: pathTraceDenoiserForTesting is set by verification
+// harnesses only (no panel control); it replaces Path Tracing's Ray Reconstruction (RenderingDiagnostics).
 #define ENGINE_REFERENCE_DEBUG_OVERRIDES(X) \
     X(referenceSamplesPerFrame, std::uint32_t) \
     X(referenceMaxPathDepth, std::uint32_t) \
     X(referenceRouletteFromDepth, std::uint32_t) \
-    X(referenceSampleTarget, std::uint32_t)
+    X(referenceSampleTarget, std::uint32_t) \
+    X(pathTraceDenoiserForTesting, PathTraceDenoiserMode)
 
 enum class RenderingOverrideField
 {

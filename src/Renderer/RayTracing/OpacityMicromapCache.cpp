@@ -5,6 +5,7 @@
 #include "Renderer/Mesh.h"
 #include "Renderer/RayTracing/BLASMemoryPool.h"
 #include "Renderer/RayTracing/BottomLevelAccelerationStructure.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -40,6 +41,20 @@ namespace
     constexpr std::size_t BuildsPerList = 8;
     // A list takes no further build once it has this many triangles: the frame queue runs it between two frames.
     constexpr std::size_t BuildTrianglesPerList = 150'000;
+    // With workers (below): no further step is recorded in a frame once recording took this long.
+    constexpr double RecordMilliseconds = 1.0;
+
+    // The buffers a step needs are created and released on workers: the driver can make either wait for milliseconds, which made
+    // every second frame long after a level with foliage arrived. ENGINE_OMM_WORKERS=0: on the render thread, as before.
+    bool WorkersEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char* value = std::getenv("ENGINE_OMM_WORKERS");
+            return !value || value[0] != '0';
+        }();
+        return enabled;
+    }
     constexpr std::uint16_t FourState = 2; // OC1_4_STATE (SDK, NVAPI and D3D12 agree)
     constexpr char FileMagic[4] = {'E', 'O', 'M', 'M'};
     constexpr std::uint32_t FileVersion = 1;
@@ -145,6 +160,7 @@ namespace
             return nullptr;
         }
 
+        MemoryReleaseLog::Watch(resource.Get(), "Opacity micromaps");
         return resource;
     }
 
@@ -166,6 +182,53 @@ namespace
         buffer->Unmap(0, nullptr);
         return buffer;
     }
+
+#if defined(ENGINE_HAS_NVAPI)
+    std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT> ArrayUsageCounts(
+        const std::vector<RayTracingOpacityMicromapUsage>& usages)
+    {
+        std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT> counts;
+
+        for(const auto& usage : usages)
+        {
+            counts.push_back({usage.count, usage.subdivisionLevel,
+                static_cast<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT>(usage.format)});
+        }
+
+        return counts;
+    }
+
+    // `counts` must outlive the result.
+    NVAPI_D3D12_BUILD_RAYTRACING_OPACITY_MICROMAP_ARRAY_INPUTS DescribeArray(
+        const std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT>& counts, ID3D12Resource& data, ID3D12Resource& descs)
+    {
+        NVAPI_D3D12_BUILD_RAYTRACING_OPACITY_MICROMAP_ARRAY_INPUTS inputs{};
+        inputs.flags = NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BUILD_FLAG_PREFER_FAST_TRACE;
+        inputs.numOMMUsageCounts = static_cast<NvU32>(counts.size());
+        inputs.pOMMUsageCounts = counts.data();
+        inputs.inputBuffer = data.GetGPUVirtualAddress();
+        inputs.perOMMDescs = {descs.GetGPUVirtualAddress(), sizeof(OpacityMicromapBaker::MicromapDesc)};
+        return inputs;
+    }
+
+    // Zero sizes on failure.
+    NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO ArrayPrebuildInfo(ID3D12Device5* device,
+        const NVAPI_D3D12_BUILD_RAYTRACING_OPACITY_MICROMAP_ARRAY_INPUTS& inputs)
+    {
+        NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO info{};
+        NVAPI_GET_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO_PARAMS parameters{};
+        parameters.version = NVAPI_GET_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO_PARAMS_VER;
+        parameters.pDesc = &inputs;
+        parameters.pInfo = &info;
+
+        if(NvAPI_D3D12_GetRaytracingOpacityMicromapArrayPrebuildInfo(device, &parameters) != NVAPI_OK)
+        {
+            info = {};
+        }
+
+        return info;
+    }
+#endif
 
     D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
         UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
@@ -263,9 +326,18 @@ struct OpacityMicromapCache::Entry
     // Ready once its cache file exists (Acquire's bakeOnly).
     bool bakeOnly = false;
     std::uint64_t lastAcquired = 0;
+    // P-17: the partial pass that last acquired it (EndPartialAcquire).
+    std::uint64_t lastPartial = 0;
     std::uint64_t pendingFence = 0;
 
-    // Key step.
+    // Key step. The readback buffer while a worker creates it (the job shares it, so nothing waits when the entry goes first).
+    struct KeyBuffer
+    {
+        ComPtr<ID3D12Resource> resource;
+    };
+
+    std::shared_ptr<KeyBuffer> keyBuffer;
+    JobPool::Handle keyBufferJob;
     ComPtr<ID3D12Resource> keyReadback;
     std::uint64_t keyVertexBytes = 0;
     std::uint64_t keyIndexBytes = 0;
@@ -297,6 +369,11 @@ struct OpacityMicromapCache::Entry
         ComPtr<ID3D12Resource> data;
         ComPtr<ID3D12Resource> descs;
         ComPtr<ID3D12Resource> indices;
+        // With workers: the array's size and the buffers its build and compaction need.
+        std::uint64_t arrayBytes = 0;
+        ComPtr<ID3D12Resource> scratch;
+        ComPtr<ID3D12Resource> compactedSize;
+        ComPtr<ID3D12Resource> compactedSizeReadback;
     };
 
     std::unique_ptr<BuildInputs> buildInputs;
@@ -406,6 +483,7 @@ bool OpacityMicromapCache::Initialize(ID3D12Device5* device, ID3D12CommandQueue*
 
     m_enabled = true;
     ++m_revision;
+    ++m_fullRevision;
     return true;
 }
 
@@ -440,18 +518,30 @@ void OpacityMicromapCache::SetMaterials(std::vector<MaterialInput> materials)
             material.masked ? UvTransformKey(material) : std::pair<std::uint64_t, std::uint64_t>{});
     };
 
-    bool changed = materials.size() != m_materials.size();
+    // P-17: a table of the same size whose changes are signatures (a masked texture arriving, one at a time while a scene
+    // loads) changes only the answers for meshes drawn with those materials; anything else changes every answer.
+    const bool resized = materials.size() != m_materials.size();
+    std::vector<unsigned int> changed;
 
-    for(std::size_t index = 0; !changed && index < materials.size(); ++index)
+    for(std::size_t index = 0; !resized && index < materials.size(); ++index)
     {
-        changed = signature(materials[index]) != signature(m_materials[index]);
+        if(signature(materials[index]) != signature(m_materials[index]))
+        {
+            changed.push_back(static_cast<unsigned int>(index));
+        }
     }
 
     m_materials = std::move(materials);
 
-    if(changed)
+    if(resized)
     {
         ++m_revision;
+        ++m_fullRevision;
+    }
+    else if(!changed.empty())
+    {
+        ++m_revision;
+        m_changedMaterials.insert(m_changedMaterials.end(), changed.begin(), changed.end());
     }
 }
 
@@ -523,6 +613,7 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
     {
         Entry& entry = *found->second;
         entry.lastAcquired = m_acquirePass;
+        entry.lastPartial = m_partialPass;
         return AnswerOf(entry);
     }
 
@@ -535,6 +626,7 @@ OpacityMicromapCache::Answer OpacityMicromapCache::Acquire(const Mesh& mesh,
     entry->shared = sharedBottomLevel;
     entry->boundingRadius = sharedBottomLevel->GetBoundingRadius();
     entry->lastAcquired = m_acquirePass;
+    entry->lastPartial = m_partialPass;
     bool eligible = false;
     bool anyMasked = false;
 
@@ -681,6 +773,22 @@ void OpacityMicromapCache::EndAcquire()
     }
 }
 
+void OpacityMicromapCache::EndPartialAcquire(const std::unordered_set<const Mesh*>& meshes)
+{
+    for(auto it = m_entries.begin(); it != m_entries.end();)
+    {
+        if(it->second->lastPartial != m_partialPass && meshes.contains(it->second->mesh))
+        {
+            Retire(std::move(it->second));
+            it = m_entries.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
 void OpacityMicromapCache::InvalidateMesh(const Mesh* mesh)
 {
     bool removed = false;
@@ -702,6 +810,7 @@ void OpacityMicromapCache::InvalidateMesh(const Mesh* mesh)
     if(removed)
     {
         ++m_revision;
+        ++m_fullRevision;
     }
 }
 
@@ -723,7 +832,10 @@ void OpacityMicromapCache::ReleaseEntries()
     ReleaseGarbage();
     m_listInFlight = false;
     m_budgetWarned = false;
+    m_changedMeshes.clear();
+    m_changedMaterials.clear();
     ++m_revision;
+    ++m_fullRevision;
 }
 
 void OpacityMicromapCache::ReleaseGarbage()
@@ -736,7 +848,20 @@ void OpacityMicromapCache::ReleaseGarbage()
     m_garbageBottomLevels.clear();
     m_garbageArrays.clear();
     m_garbageJobs.clear();
+    ReleaseOnWorker(std::move(m_garbage));
     m_garbage.clear();
+}
+
+void OpacityMicromapCache::ReleaseOnWorker(std::vector<ComPtr<ID3D12Resource>> resources)
+{
+    if(resources.empty() || !WorkersEnabled())
+    {
+        return;
+    }
+
+    std::erase_if(m_writes, [](const JobPool::Handle& write) { return write.Finished(); });
+    m_writes.push_back(JobPool::Pool::Shared().Submit(JobPool::Priority::Background, 0,
+        [resources = std::move(resources)](const JobPool::Context&) mutable { resources.clear(); }));
 }
 
 std::uint64_t OpacityMicromapCache::UsedBytes() const
@@ -793,6 +918,8 @@ void OpacityMicromapCache::Fail(Entry& entry, const std::string& reason)
     entry.jobs.clear();
     entry.buildResources.clear();
     ++m_revision;
+    // P-17: only this mesh's answers changed (the scene revisits only its instances).
+    m_changedMeshes.push_back(entry.mesh);
     Log::Warning("Opacity micromaps: a mesh keeps the exact alpha test (" + reason + ").");
 }
 
@@ -886,6 +1013,12 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
     std::size_t builds = 0;
     std::size_t buildTriangles = 0;
     bool recording = false;
+    const auto started = std::chrono::steady_clock::now();
+    const auto hasTime = [&]
+    {
+        return !recording || !WorkersEnabled() ||
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() < RecordMilliseconds;
+    };
 
     auto begin = [&]()
     {
@@ -904,6 +1037,13 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
         const Entry& entry = *item.second;
         return !entry.bakeOnly && entry.step != Entry::Step::Ready && entry.step != Entry::Step::Failed;
     });
+    // P-17: key buffers held by waiting bake-only entries do not count, or bake-only entries that got theirs while nothing
+    // else was queued would keep the entries they wait for from ever getting one (every entry stalled).
+    std::size_t keyBuffers = static_cast<std::size_t>(std::ranges::count_if(m_entries, [&](const auto& item)
+    {
+        return item.second->step == Entry::Step::Queued && item.second->keyBuffer != nullptr &&
+            !(item.second->bakeOnly && busy);
+    }));
 
     for(auto& [key, entry] : m_entries)
     {
@@ -913,13 +1053,23 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
             continue;
         }
 
-        if(entry->step == Entry::Step::Queued && keys < KeysPerList)
+        if(entry->step == Entry::Step::Queued && WorkersEnabled() && !entry->keyBuffer)
+        {
+            // A few at a time: a readback holds whole textures.
+            if(keyBuffers < KeysPerList)
+            {
+                PrepareKey(*entry);
+                ++keyBuffers;
+            }
+        }
+        else if(entry->step == Entry::Step::Queued && keys < KeysPerList && hasTime() &&
+            (!entry->keyBuffer || entry->keyBufferJob.Finished()))
         {
             begin();
             RecordKey(*entry, m_list.Get());
             ++keys;
         }
-        else if(entry->step == Entry::Step::Keyed && bakes < BakesPerList)
+        else if(entry->step == Entry::Step::Keyed && bakes < BakesPerList && hasTime())
         {
             // Without a textured submesh there is nothing to bake.
             if(!m_baker.IsAvailable() && std::any_of(entry->submeshes.begin(), entry->submeshes.end(),
@@ -952,7 +1102,7 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
             StartBuildInputs(*entry);
         }
         else if(entry->step == Entry::Step::Loaded && builds < BuildsPerList && buildTriangles < BuildTrianglesPerList &&
-            entry->buildInputsJob.Finished())
+            entry->buildInputsJob.Finished() && hasTime())
         {
             begin();
 
@@ -962,7 +1112,7 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
                 buildTriangles += entry->indices.size();
             }
         }
-        else if(entry->step == Entry::Step::Built && builds < BuildsPerList)
+        else if(entry->step == Entry::Step::Built && builds < BuildsPerList && hasTime())
         {
             begin();
             RecordCompaction(*entry, m_list.Get());
@@ -980,6 +1130,7 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
         Log::Error("Opacity micromaps: the cache's command list failed to close; micromaps are off.");
         m_enabled = false;
         ++m_revision;
+        ++m_fullRevision;
         return;
     }
 
@@ -999,7 +1150,7 @@ void OpacityMicromapCache::Advance(std::uint64_t lastSubmittedFrameFence, std::u
     }
 }
 
-void OpacityMicromapCache::RecordKey(Entry& entry, ID3D12GraphicsCommandList4* list)
+std::uint64_t OpacityMicromapCache::LayOutKey(Entry& entry)
 {
     // Readback layout: vertex buffer range, index buffer range, each texture's mip 0 (placed footprints, 512-aligned).
     entry.keyVertexBytes = static_cast<std::uint64_t>(entry.vertexCount) * entry.vertexStride;
@@ -1018,7 +1169,31 @@ void OpacityMicromapCache::RecordKey(Entry& entry, ID3D12GraphicsCommandList4* l
         bytes += total;
     }
 
-    entry.keyReadback = CreateBuffer(m_device.Get(), bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    return bytes;
+}
+
+void OpacityMicromapCache::PrepareKey(Entry& entry)
+{
+    const std::uint64_t bytes = LayOutKey(entry);
+    entry.keyBuffer = std::make_shared<Entry::KeyBuffer>();
+    entry.keyBufferJob = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, 0,
+        [buffer = entry.keyBuffer, device = m_device, bytes](const JobPool::Context&)
+        {
+            buffer->resource = CreateBuffer(device.Get(), bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        });
+}
+
+void OpacityMicromapCache::RecordKey(Entry& entry, ID3D12GraphicsCommandList4* list)
+{
+    if(entry.keyBuffer)
+    {
+        entry.keyReadback = std::move(entry.keyBuffer->resource);
+        entry.keyBuffer.reset();
+    }
+    else
+    {
+        entry.keyReadback = CreateBuffer(m_device.Get(), LayOutKey(entry), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
 
     if(!entry.keyReadback)
     {
@@ -1160,6 +1335,7 @@ void OpacityMicromapCache::FinishKey(Entry& entry)
     KeyHash result = entry.keyHash.get();
     const D3D12_RANGE written{0, 0};
     entry.keyReadback->Unmap(0, &written);
+    ReleaseOnWorker({entry.keyReadback});
     entry.keyReadback.Reset();
     entry.inputs = std::move(result.summary);
 
@@ -1761,6 +1937,22 @@ void OpacityMicromapCache::StartBuildInputs(Entry& entry)
         inputs->data = Upload(device.Get(), data.data(), data.size());
         inputs->descs = Upload(device.Get(), descs.data(), descs.size() * sizeof(descs[0]));
         inputs->indices = Upload(device.Get(), entry.indices.data(), entry.indices.size() * 4);
+
+#if defined(ENGINE_HAS_NVAPI)
+        if(WorkersEnabled() && inputs->data && inputs->descs && inputs->indices)
+        {
+            const auto counts = ArrayUsageCounts(inputs->arrayUsage);
+            const auto description = DescribeArray(counts, *inputs->data.Get(), *inputs->descs.Get());
+            const auto sizes = ArrayPrebuildInfo(device.Get(), description);
+            inputs->arrayBytes = sizes.resultDataMaxSizeInBytes;
+            inputs->scratch = CreateBuffer(device.Get(), (std::max<std::uint64_t>)(sizes.scratchDataSizeInBytes, 256),
+                D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            inputs->compactedSize = CreateBuffer(device.Get(), 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            inputs->compactedSizeReadback = CreateBuffer(device.Get(), 256, D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+#endif
     });
 }
 
@@ -1779,32 +1971,23 @@ bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4*
     const auto& dataBuffer = prepared->data;
     const auto& descBuffer = prepared->descs;
     const auto& indexBuffer = prepared->indices;
-    std::vector<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_USAGE_COUNT> arrayCounts;
-
-    for(const auto& usage : prepared->arrayUsage)
-    {
-        arrayCounts.push_back({usage.count, usage.subdivisionLevel,
-            static_cast<NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT>(usage.format)});
-    }
-
+    const auto arrayCounts = ArrayUsageCounts(prepared->arrayUsage);
     entry.attachment = {};
     entry.attachment.usage = std::move(prepared->blasUsage);
 
-    NVAPI_D3D12_BUILD_RAYTRACING_OPACITY_MICROMAP_ARRAY_INPUTS inputs{};
-    inputs.flags = NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_BUILD_FLAG_PREFER_FAST_TRACE;
-    inputs.numOMMUsageCounts = static_cast<NvU32>(arrayCounts.size());
-    inputs.pOMMUsageCounts = arrayCounts.data();
-    inputs.inputBuffer = dataBuffer->GetGPUVirtualAddress();
-    inputs.perOMMDescs = {descBuffer->GetGPUVirtualAddress(), sizeof(OpacityMicromapBaker::MicromapDesc)};
-
+    const auto inputs = DescribeArray(arrayCounts, *dataBuffer.Get(), *descBuffer.Get());
     NVAPI_D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO prebuildInfo{};
-    NVAPI_GET_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO_PARAMS prebuild{};
-    prebuild.version = NVAPI_GET_RAYTRACING_OPACITY_MICROMAP_ARRAY_PREBUILD_INFO_PARAMS_VER;
-    prebuild.pDesc = &inputs;
-    prebuild.pInfo = &prebuildInfo;
 
-    if(NvAPI_D3D12_GetRaytracingOpacityMicromapArrayPrebuildInfo(m_device.Get(), &prebuild) != NVAPI_OK ||
-        prebuildInfo.resultDataMaxSizeInBytes == 0)
+    if(WorkersEnabled())
+    {
+        prebuildInfo.resultDataMaxSizeInBytes = prepared->arrayBytes;
+    }
+    else
+    {
+        prebuildInfo = ArrayPrebuildInfo(m_device.Get(), inputs);
+    }
+
+    if(prebuildInfo.resultDataMaxSizeInBytes == 0)
     {
         Fail(entry, "OMM array prebuild failed");
         return false;
@@ -1812,8 +1995,9 @@ bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4*
 
     std::string error;
     entry.array = BLASMemoryPool::Allocate(m_pool, m_device.Get(), prebuildInfo.resultDataMaxSizeInBytes, error);
-    auto scratch = CreateBuffer(m_device.Get(), (std::max<std::uint64_t>)(prebuildInfo.scratchDataSizeInBytes, 256),
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    auto scratch = WorkersEnabled() ? prepared->scratch :
+        CreateBuffer(m_device.Get(), (std::max<std::uint64_t>)(prebuildInfo.scratchDataSizeInBytes, 256),
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 
     if(!entry.array || !scratch)
     {
@@ -1868,10 +2052,11 @@ bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4*
     entry.blasBytes = entry.blas->GetResultAllocation() ? entry.blas->GetResultAllocation()->GetSize() : 0;
 
     // The compacted size, written after the build (Initialize ended with the result's UAV barrier) and read back.
-    auto compactedSize = CreateBuffer(m_device.Get(), 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    entry.compactedSizeReadback = CreateBuffer(m_device.Get(), 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-        D3D12_RESOURCE_FLAG_NONE);
+    auto compactedSize = WorkersEnabled() ? prepared->compactedSize :
+        CreateBuffer(m_device.Get(), 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    entry.compactedSizeReadback = WorkersEnabled() ? prepared->compactedSizeReadback :
+        CreateBuffer(m_device.Get(), 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
     if(compactedSize && entry.compactedSizeReadback)
     {
@@ -1914,6 +2099,7 @@ bool OpacityMicromapCache::RecordBuild(Entry& entry, ID3D12GraphicsCommandList4*
 
 void OpacityMicromapCache::CompleteBuild(Entry& entry)
 {
+    ReleaseOnWorker(std::move(entry.buildResources));
     entry.buildResources.clear();
     entry.compactedBytes = 0;
 
@@ -1929,6 +2115,7 @@ void OpacityMicromapCache::CompleteBuild(Entry& entry)
             entry.compactedSizeReadback->Unmap(0, &written);
         }
 
+        ReleaseOnWorker({entry.compactedSizeReadback});
         entry.compactedSizeReadback.Reset();
     }
 
@@ -1970,6 +2157,8 @@ void OpacityMicromapCache::MarkReady(Entry& entry)
 {
     entry.step = Entry::Step::Ready;
     ++m_revision;
+    // P-17: only this mesh's answers changed (the scene revisits only its instances).
+    m_changedMeshes.push_back(entry.mesh);
 
     const std::uint64_t used = UsedBytes();
 

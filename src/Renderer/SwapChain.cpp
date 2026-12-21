@@ -1,8 +1,6 @@
 #include "SwapChain.h"
 #include "Core/Log.h"
-#ifdef _DEBUG
 #include "GraphicsDevice.h"
-#endif
 
 #include <string>
 
@@ -110,9 +108,7 @@ bool SwapChain::Resize(
     if (FAILED(result))
     {
         Log::Error("Failed to resize swap-chain buffers. HRESULT: " + std::to_string(result));
-#ifdef _DEBUG
         GraphicsDevice::ReportDeviceRemovedData(m_device, "SwapChain::Resize ResizeBuffers");
-#endif
         return false;
     }
 
@@ -290,9 +286,7 @@ bool SwapChain::Present()
         Log::Error("Failed to present swap chain. Back-buffer index: " + std::to_string(m_currentBackBuffer) +
                    "; HRESULT: " + std::to_string(result));
 
-#ifdef _DEBUG
         GraphicsDevice::ReportDeviceRemovedData(m_device, "SwapChain::Present");
-#endif
         return false;
     }
 

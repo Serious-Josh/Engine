@@ -165,13 +165,6 @@ PreparationStep Renderer::PrepareConfiguration(const ConfigurationIdentity& iden
         note("Ray Reconstruction input pipelines", PrepareRrInputPipelines(), 64u);
     }
 
-    // Lighting Mode switch hitch: the NRD Hybrid instance of a request that denoises with it is created ahead of the switch
-    // (about 50 ms in the switching frame otherwise), its SDK part on a thread of its own.
-    if(RequestsNrdHybridInstance(identity) && due(128u))
-    {
-        note("NRD Hybrid instance", PrepareNrdHybridDenoiser(identity), 128u);
-    }
-
     // M0c.5 Stage 5.5: a request for DLSS waits for NGX, initialized on its own thread from here or from InitializeProject (the
     // presented configuration keeps rendering, so enabling DLSS mid-session no longer stalls a frame). The switching frame
     // then sizes the scene once, at NGX's extent. A failed NGX is not a preparation failure: as before, DLSS is unavailable and
@@ -256,7 +249,6 @@ float Renderer::EstimatePreparationProgress(const ConfigurationIdentity& identit
     }
 
     expectedSets |= RequestsRayReconstructionInputs(identity) ? 64u : 0u;
-    expectedSets |= RequestsNrdHybridInstance(identity) ? 128u : 0u;
     const int setCount = std::popcount(expectedSets);
     const int readySets = std::popcount(expectedSets & m_preparedSteps);
     const double units = static_cast<double>(libraries.size() + static_cast<std::size_t>(setCount));
@@ -329,9 +321,6 @@ const RenderingConfiguration& Renderer::SelectPresentedConfiguration(const Rende
 
     if(identity == preparation.GetStatus().presented)
     {
-        // A background NRD Hybrid creation whose request was withdrawn is completed once it finishes, so NRD retention
-        // tracks (and in time retires) the instance like any other.
-        PollNrdHybridCreation(false);
         preparation.PresentSameIdentity(requested);
         return Presented();
     }
@@ -348,7 +337,36 @@ const RenderingConfiguration& Renderer::SelectPresentedConfiguration(const Rende
     }
 
     std::string detail;
-    const PreparationStep step = PrepareConfiguration(identity, detail);
+    PreparationStep step = PreparationStep::Failed;
+
+    // R-45: Path Tracing needs Ray Reconstruction. Where it is unavailable (or failed) the request fails here with the reason,
+    // logged once and retried quietly every interval, rather than switching and failing to activate every interval.
+    if(requested.lightingMode == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT &&
+        requested.denoiser == PathTraceDenoiserMode::RayReconstruction)
+    {
+        detail = RayReconstructionUnavailableReason();
+    }
+
+    if(detail.empty())
+    {
+        step = PrepareConfiguration(identity, detail);
+    }
+    else
+    {
+        // The Editor's lighting-mode UI reads this availability (EvaluatePathTraceReSTIRPT never runs while Ray Tracing stays
+        // presented).
+        const PathTraceModeAvailability unavailable{PathTraceRasterPrimaryAvailability::Unavailable,
+            "Path Tracing needs DLSS Ray Reconstruction. " + detail};
+
+        if(m_restirPtAvailability != unavailable)
+        {
+            m_restirPtAvailability = unavailable;
+            Log::Warning("Path Tracing unavailable, rendering Ray Tracing: " + unavailable.reason);
+        }
+
+        detail = "Path Tracing is unavailable, rendering Ray Tracing: " + unavailable.reason;
+    }
+
     preparation.Prepared(requested, step, detail, now);
     return Presented();
 }
@@ -423,14 +441,6 @@ bool Renderer::IsPendingConfigurationNrdGroup(int group) const
 
     switch(static_cast<NrdRetentionGroup>(group))
     {
-    case NrdRetentionGroup::Relax:
-        return denoiser == PathTraceDenoiserMode::NrdRelax;
-    case NrdRetentionGroup::RawDiffuseHitDistance:
-        return denoiser == PathTraceDenoiserMode::NrdRelax || denoiser == PathTraceDenoiserMode::NrdHybrid;
-    case NrdRetentionGroup::PathTraceReblur:
-        return denoiser == PathTraceDenoiserMode::NrdReblur;
-    case NrdRetentionGroup::Hybrid:
-        return denoiser == PathTraceDenoiserMode::NrdHybrid;
     case NrdRetentionGroup::EngineDenoiser:
         return denoiser == PathTraceDenoiserMode::Engine;
     case NrdRetentionGroup::Legacy:
@@ -487,14 +497,6 @@ bool Renderer::RequestsRayReconstructionInputs(const ConfigurationIdentity& iden
 {
     return m_pendingRayReconstructionRequested && IsRasterPrimaryReSTIRMode(identity.lightingMode) &&
         identity.denoiser != PathTraceDenoiserMode::Off;
-}
-
-// The raster-primary ReSTIR modes denoise with the NRD Hybrid instance unless Ray Reconstruction replaces it (RR frames
-// never run NRD).
-bool Renderer::RequestsNrdHybridInstance(const ConfigurationIdentity& identity) const
-{
-    return IsRasterPrimaryReSTIRMode(identity.lightingMode) && identity.denoiser == PathTraceDenoiserMode::NrdHybrid &&
-        !RequestsRayReconstructionInputs(identity);
 }
 
 // Lighting Mode switch hitch: the Ray Reconstruction input pipelines, built on the pipeline worker (with its own

@@ -814,7 +814,7 @@ float HardDirectionalVisibility(float3 worldPosition, float3 worldNormal)
     visibilityPayload.hitDistance = RAW_REFLECTION_RAY_INVALID;
     TraceRay(scene,
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        SHADOW_RAY_MASK, 1, 1, 1, visibilityRay, visibilityPayload);
+        SHADOW_RAY_MASK, 1, HIT_GROUP_GEOMETRY_STRIDE, 1, visibilityRay, visibilityPayload);
     return visibilityPayload.hitDistance == RAW_REFLECTION_RAY_MISS ? 1.0f : 0.0f;
 }
 
@@ -1708,7 +1708,7 @@ void RayGeneration()
             RAY_FLAG_NONE,
             SCENE_RAY_MASK,
             0,
-            1,
+            HIT_GROUP_GEOMETRY_STRIDE,
             0,
             ray,
             payload
@@ -1764,7 +1764,7 @@ void RayGeneration()
             trackingRay.Direction = trackingDirection;
             TrackingPayload trackingPayload;
             trackingPayload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-            TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 1, 1, 1,
+            TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 1, HIT_GROUP_GEOMETRY_STRIDE, 1,
                 trackingRay, trackingPayload);
             trackingHitDistance = trackingPayload.hitDistance;
         }
@@ -1806,7 +1806,7 @@ void RayGeneration()
                 bounce2Payload.coneWidth = payload.coneWidth;
                 bounce2Payload.coneSpread = payload.coneSpread;
                 bounce2Payload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-                TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, bounce2Ray, bounce2Payload);
+                TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, HIT_GROUP_GEOMETRY_STRIDE, 0, bounce2Ray, bounce2Payload);
 
                 float3 tertiaryRadiance = float3(0.0f, 0.0f, 0.0f);
                 if(bounce2Payload.hitDistance > 0.0f)
@@ -1874,7 +1874,7 @@ void RayGeneration()
                         bounce2Payload.coneWidth = payload.coneWidth;
                         bounce2Payload.coneSpread = payload.coneSpread;
                         bounce2Payload.hitDistance = RAW_REFLECTION_RAY_INVALID;
-                        TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, bounce2Ray, bounce2Payload);
+                        TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, HIT_GROUP_GEOMETRY_STRIDE, 0, bounce2Ray, bounce2Payload);
 
                         float3 tertiaryRadiance = float3(0.0f, 0.0f, 0.0f);
                         if(bounce2Payload.hitDistance > 0.0f)

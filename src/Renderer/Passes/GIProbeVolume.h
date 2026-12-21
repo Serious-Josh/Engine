@@ -53,6 +53,13 @@ public:
     // The textures and buffers (created on first use); the pipelines stay.
     void ReleaseResources();
 
+    // Every probe starts again from its next update, as in a new volume.
+    void RestartProbes() noexcept
+    {
+        ++m_generation;
+        m_updateOffset = 0;
+    }
+
     // Updates this frame's share of the probes. Returns the data buffer's descriptor for readers, or UINT32_MAX (no volume
     // this frame: readers fall back to the unoccluded sky irradiance).
     std::uint32_t Record(ID3D12GraphicsCommandList* commandList, ID3D12Device* device, DescriptorHeap& descriptorHeap,

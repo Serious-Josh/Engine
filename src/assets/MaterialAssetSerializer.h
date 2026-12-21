@@ -3,6 +3,8 @@
 #include "assets/MaterialAssetData.h"
 
 #include <nlohmann/json.hpp>
+#include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
@@ -33,4 +35,14 @@ class MaterialAssetSerializer
             const std::filesystem::path& path,
             MaterialAssetData& material,
             std::string* errorMessage = nullptr);
+
+        // C9 (W-20b): a level's material files are read and parsed on a worker before its commit admits them, so the main thread
+        // does not wait on the disk. Any thread: LoadFromFile into a cache, keyed by the path and the file's write time and size
+        // (read before and after; a file that changed meanwhile is not kept). TakePreloaded (any thread) hands over and removes
+        // an entry whose write time and size match the caller's, the same result LoadFromFile would give for those bytes.
+        // ENGINE_LEVEL_MATERIAL_PRELOAD=0: Preload does nothing, every admission reads on the main thread (before C9).
+        static bool PreloadEnabled();
+        static void Preload(const std::filesystem::path& path);
+        static bool TakePreloaded(const std::filesystem::path& path, std::filesystem::file_time_type modified,
+            std::uintmax_t size, MaterialAssetData& material);
 };

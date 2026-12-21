@@ -1,6 +1,7 @@
 #include "Renderer/RayTracing/OpacityMicromapBaker.h"
 
 #include "Core/Log.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <windows.h>
 
@@ -44,6 +45,7 @@ namespace
             return nullptr;
         }
 
+        MemoryReleaseLog::Watch(resource.Get(), "Opacity micromaps");
         return resource;
     }
 

@@ -377,6 +377,13 @@ void RayTracingSceneResources::ConfirmLevels(std::uint64_t generation)
         {
             level.buildGeneration = 0;
             m_compaction.scan = true;
+
+            // P-17: a level's micromaps are asked for once its BLAS can be referenced (the opacity pass skips levels
+            // without one), so the meshes with this level are revisited.
+            if (m_maskedMaterialRevision != 0)
+            {
+                m_micromapChangedLevels.insert(id);
+            }
         }
 
         if (level.upgrade && level.upgradeGeneration == generation)

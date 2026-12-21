@@ -199,7 +199,7 @@ struct EditorMistConstants
     std::uint32_t hazeLampLighting = 0;
     std::uint32_t hazeLampListIndex = UINT32_MAX;
     std::uint32_t hazeLampTilesX = 0;
-    // HazeVisibilityPass: the haze's sun and ambient light blocked by rooms (UINT32_MAX: open air).
+    // HazeVisibilityPass: the sun and ambient light that reach the haze (UINT32_MAX: open air).
     std::uint32_t hazeVisibilityIndex = UINT32_MAX;
 };
 

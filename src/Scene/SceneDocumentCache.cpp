@@ -3,6 +3,7 @@
 #include "Core/Log.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneSerializer.h"
+#include "Scene/SceneDocumentAdapter.h"
 
 #include <Windows.h>
 
@@ -272,6 +273,15 @@ namespace SceneDocumentCache
     {
         const StreamingTelemetry::Scope copyTiming(Metric::SceneDocumentCopyNs, Metric::SceneDocumentCopies);
         return document;
+    }
+
+    SceneDocument Copy(const SceneDocument& document, std::size_t objectCapacity)
+    {
+        const StreamingTelemetry::Scope copyTiming(Metric::SceneDocumentCopyNs, Metric::SceneDocumentCopies);
+        SceneDocument copy = CopySceneDocumentHeader(document);
+        copy.objects.reserve((std::max)(objectCapacity, document.objects.size()));
+        copy.objects.insert(copy.objects.end(), document.objects.begin(), document.objects.end());
+        return copy;
     }
 
     void Clear()

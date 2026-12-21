@@ -1,6 +1,7 @@
 // ECS phase 7 (7g): per-entity readers for the Editor and Engine (cameras, meshes, the shadow owner) from the registry.
 #include "Scene/FileSceneRuntime.h"
 
+#include "Debug/StreamingTelemetry.h"
 #include "Ecs/Registry.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneEcsShadow.h"
@@ -134,6 +135,8 @@ bool FileSceneRuntime::CollectAuthoredMaterialReferences(std::set<std::string>& 
 
 void FileSceneRuntime::CollectMeshObjects(std::vector<MeshObject>& meshes) const
 {
+    const StreamingTelemetry::SampleScope walkSample(StreamingTelemetry::Sample::MeshObjectWalk);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::MeshObjectWalkCount, m_objectMapping.idToRuntimeIndex.size());
     meshes.clear();
     const auto& mapping = m_objectMapping.idToRuntimeIndex;
     const auto documentMeshes = [&](std::vector<MeshObject>& result)

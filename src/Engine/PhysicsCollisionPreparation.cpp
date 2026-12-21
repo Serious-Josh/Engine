@@ -1,6 +1,7 @@
 #include "Core/Log.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Engine/Engine.h"
+#include "Engine/PackagedCollision.h"
 #include "Engine/PhysicsSimulationController.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneEcsShadow.h"
@@ -8,6 +9,8 @@
 #include "assets/CookedMesh.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace
@@ -234,6 +237,22 @@ void Engine::ConnectCollisionMeshes(const FileSceneRuntime& runtime)
                     return std::shared_ptr<const ImportedMesh>(
                         CookedMesh::Decode(provider->ReadEntry(id, entry.type, entry.payloadVersion, policy.maxDecodedBytes), policy).geometry);
                 };
+                source.stored = [provider, id = *id](Physics::ColliderType type, std::int32_t level)
+                    -> std::shared_ptr<const Physics::CollisionGeometry>
+                {
+                    const AssetID stored = PackagedCollision::ID(id, type, level);
+
+                    // ENGINE_PACKAGED_COLLISION=0: cook from the mesh at game start, as before.
+                    if(const char* value = std::getenv("ENGINE_PACKAGED_COLLISION");
+                        (value && std::string_view(value) == "0") || !provider->ArchiveEntry(stored))
+                    {
+                        return nullptr;
+                    }
+
+                    std::string error;
+                    return Physics::CollisionGeometry::Load(provider->ReadEntry(stored, EngineAssetPak::Type::Resource,
+                        PackagedCollision::PayloadVersion, PackagedCollision::MaximumPayloadBytes), error);
+                };
             }
 
             return source;
@@ -241,11 +260,13 @@ void Engine::ConnectCollisionMeshes(const FileSceneRuntime& runtime)
         return;
     }
 
+    // Without an open project (an Engine that runs a scene on its own) there is no cache folder: geometry is cooked each time.
+    const std::filesystem::path cache = HasActiveProject() ? GetActiveProject().GetRoot() / "Cache" / "Collision" : std::filesystem::path{};
     m_physicsSimulation.SetCollisionMeshes([this](const std::string& reference)
     {
         const auto* owner = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
         return MeshCollisionLibrary::Source{owner ? owner->m_assets.ShareMeshGeometry(reference) : nullptr, nullptr};
-    }, GetActiveProject().GetRoot() / "Cache" / "Collision");
+    }, cache);
 }
 
 bool Engine::PrepareCollisions(const FileSceneRuntime& runtime)

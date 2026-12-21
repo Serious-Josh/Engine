@@ -103,6 +103,7 @@ bool FileBackedDemoScene::InitializeWithPolicy(ID3D12Device* device, ResourceUpl
 
     BeginStagedInitialization(device, uploader, descriptorHeap, vertexShader, pixelShader);
     m_stagingInputs.metadataOnly = metadataOnly;
+    m_stagingInputs.warmCaches = false;
     bool done = false;
 
     while (!done)
@@ -119,7 +120,7 @@ bool FileBackedDemoScene::InitializeWithPolicy(ID3D12Device* device, ResourceUpl
 void FileBackedDemoScene::BeginStagedInitialization(ID3D12Device* device, ResourceUploader& uploader,
     DescriptorHeap& descriptorHeap, const Shader* vertexShader, const Shader* pixelShader)
 {
-    m_stagingInputs = {device, &uploader, &descriptorHeap, vertexShader, pixelShader, true};
+    m_stagingInputs = {device, &uploader, &descriptorHeap, vertexShader, pixelShader, true, true};
     m_stagingStep = m_initialized ? StagingStep::Idle : StagingStep::Open;
 }
 
@@ -143,6 +144,26 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
     {
     case StagingStep::Open:
     {
+        // T-15: a worker's open, finished (or still running: the next frame looks again).
+        if(m_stagedOpen)
+        {
+            if(!m_stagedOpenJob.Finished())
+            {
+                return true;
+            }
+
+            if(!FinishStagedOpen(error))
+            {
+                Log::Error("Failed to open file-backed scene: " + error);
+                m_stagingError = error;
+                m_stagingStep = StagingStep::Idle;
+                return false;
+            }
+
+            m_stagingStep = StagingStep::Assets;
+            return true;
+        }
+
         // Initialization is performed while this scene is inactive. Engine remains responsible for GPU synchronization
         // when replacing a previously active scene.
         Shutdown();
@@ -229,6 +250,27 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
                 registerCompositeLevels();
             }
         }
+        else if(m_stagingInputs.warmCaches && []
+            {
+                static const bool enabled = []
+                {
+                    const char* value = std::getenv("ENGINE_SCENE_OPEN_WORKER");
+                    return !value || *value != '0';
+                }();
+                return enabled;
+            }())
+        {
+            // T-15: the runtime is this scene's own and nothing else reads it while it stages; this thread waits for the
+            // worker (FinishStagedOpen) before it touches the runtime again.
+            auto staged = std::make_shared<StagedOpen>();
+            m_stagedOpenJob = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, 0,
+                [runtime = m_runtime.get(), path = m_scenePath, staged](const JobPool::Context&)
+                {
+                    staged->opened = runtime->Open(path, &staged->error);
+                });
+            m_stagedOpen = std::move(staged);
+            return true;
+        }
         else
         {
             opened = m_runtime->Open(m_scenePath, &error);
@@ -292,12 +334,30 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
         m_initialized = true;
         m_metadataOnlyActivation = metadataOnly;
 
+        // T-15: a staged scene warms its first-use caches in the next frames, before it is handed over.
+        if(m_stagingInputs.warmCaches && FileSceneRuntime::WarmAfterCommitEnabled())
+        {
+            m_stagingStep = StagingStep::Warm;
+            m_warmStep = 0;
+        }
+
         // W3: resolve the preview environment before the Engine requests the scene environment, so the first request is the
         // effective sky (no request for a sky that is immediately replaced).
         ReadEnvironmentWorld();
         RefreshEnvironmentPreview(false);
         m_publishedEnvironmentReference = GetEnvironmentRequestReference();
-        done = true;
+        done = m_stagingStep == StagingStep::Idle;
+        return true;
+
+    case StagingStep::Warm:
+        // Each step fills a cache the first frames of the active scene read (the same values, computed earlier); one that is
+        // stale by then is rebuilt as before. A step that fails changes nothing: its reader reports it as before.
+        if(!m_runtime->WarmAfterCommit(m_warmStep++))
+        {
+            m_stagingStep = StagingStep::Idle;
+            done = true;
+        }
+
         return true;
 
     case StagingStep::Idle:
@@ -306,8 +366,34 @@ bool FileBackedDemoScene::AdvanceStagedInitialization(bool& done)
     }
 }
 
+FileBackedDemoScene::~FileBackedDemoScene()
+{
+    std::string error;
+    (void)FinishStagedOpen(error);
+}
+
+bool FileBackedDemoScene::FinishStagedOpen(std::string& error)
+{
+    if(!m_stagedOpen)
+    {
+        return false;
+    }
+
+    m_stagedOpenJob.Wait();
+    const bool ran = m_stagedOpenJob.GetState() == JobPool::State::Succeeded;
+    const auto result = std::move(m_stagedOpen);
+    error = ran ? result->error : m_stagedOpenJob.Error();
+    m_stagedOpen.reset();
+    m_stagedOpenJob = {};
+    m_runtime->AdoptWorkerOpen();
+    return ran && result->opened;
+}
+
 void FileBackedDemoScene::Shutdown()
 {
+    std::string stagedOpenError;
+    (void)FinishStagedOpen(stagedOpenError);
+
     // This must only run after Engine has safely released any
     // renderer resources referencing this scene.
     m_initialized = false;
@@ -922,7 +1008,8 @@ bool FileBackedDemoScene::BeginStagedLevelCommit(StagedLevel& staged, std::strin
     CheckLevelSlice(staged.levelIndex, staged.source, staged.slice);
     const PlacementTranslation placement = m_compositeWorld->levels[staged.levelIndex].placement.position;
 
-    if(!m_runtime->BeginLevelCommit(staged.levelIndex + 1, placement, std::move(staged.slice), error))
+    if(!m_runtime->BeginLevelCommit(staged.levelIndex + 1, placement, std::move(staged.slice), error,
+        staged.componentsValidated))
     {
         return false;
     }
@@ -932,7 +1019,8 @@ bool FileBackedDemoScene::BeginStagedLevelCommit(StagedLevel& staged, std::strin
 }
 
 FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceStagedLevelCommit(Renderer& renderer, std::uint64_t budgetNs,
-    std::vector<RenderObjectID>& pendingMeshSlots, std::string& error)
+    std::vector<RenderObjectID>& pendingMeshSlots, std::string& error,
+    const std::function<bool(std::span<const std::string>)>& beforeDelete)
 {
     if(!m_committingLevel || !m_runtime || !m_compositeWorld)
     {
@@ -940,7 +1028,7 @@ FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceStagedLevelCommit(
         return FileSceneRuntime::LevelCommitStep::Failed;
     }
 
-    const auto step = m_runtime->AdvanceLevelCommit(renderer, m_assets, budgetNs, pendingMeshSlots, error, false);
+    const auto step = m_runtime->AdvanceLevelCommit(renderer, m_assets, budgetNs, pendingMeshSlots, error, false, beforeDelete);
 
     if(step == FileSceneRuntime::LevelCommitStep::Done)
     {
@@ -965,7 +1053,8 @@ FileSceneRuntime::LevelCommitStep FileBackedDemoScene::AdvanceStagedLevelCommit(
     return step;
 }
 
-bool FileBackedDemoScene::CancelStagedLevelCommit(Renderer& renderer, std::string& error)
+bool FileBackedDemoScene::CancelStagedLevelCommit(Renderer& renderer, std::string& error,
+    const std::function<bool(std::span<const std::string>)>& beforeDelete)
 {
     error.clear();
 
@@ -975,7 +1064,7 @@ bool FileBackedDemoScene::CancelStagedLevelCommit(Renderer& renderer, std::strin
     }
 
     m_committingLevel.reset();
-    return m_runtime->CancelLevelCommit(renderer, error);
+    return m_runtime->CancelLevelCommit(renderer, error, beforeDelete);
 }
 
 void FileBackedDemoScene::CheckLevelSlice(std::size_t levelIndex, const CompositeWorldSource& source,

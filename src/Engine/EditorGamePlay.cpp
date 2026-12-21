@@ -180,8 +180,12 @@ bool Engine::StartEditorGame(FileSceneRuntime& runtime, std::uint32_t viewWidth,
         return BakedPathingAssets::Resolve(reference, GetActiveProject().GetPaths(), m_projectAssetRegistry);
     };
     m_gameRuntime.SetAcousticAssets(std::move(acousticAssets));
-    // Saved settings apply from each Play: bounces are an input to each simulation run, so no reload or rebuild is needed.
-    m_audio.SetSteamAudioReflectionBounces(static_cast<int>(GetActiveProject().GetProjectSettings().settings.audio.steamAudioReflectionBounces));
+    // Saved settings apply from each Play: bounces are an input to each simulation run, so no reload or rebuild is needed. Without an
+    // open project the audio keeps its default.
+    if(HasActiveProject())
+    {
+        m_audio.SetSteamAudioReflectionBounces(static_cast<int>(GetActiveProject().GetProjectSettings().settings.audio.steamAudioReflectionBounces));
+    }
 
     auto* world = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
     world = world && world->GetCompositeWorld() ? world : nullptr;
@@ -373,6 +377,13 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
                 if(runtime->ReserveRuntimeSlots(m_renderer, PlaySlotReserve(*runtime), slotError))
                 {
                     AdoptSlotGrowth(runtime->GetScene(), structureBefore);
+
+                    // Free slots are no edit: the undo history outlives Play.
+                    if(const auto* owner = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene()))
+                    {
+                        m_editor.AcceptSlotGrowth(*owner, structureBefore);
+                    }
+
                     return true;
                 }
 

@@ -18,6 +18,8 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 class BLASMemoryAllocation;
@@ -178,6 +180,14 @@ public:
 
     // Changes whenever Acquire may answer differently (an entry became ready or failed, materials or meshes changed).
     std::uint64_t GetRevision() const noexcept { return m_revision; }
+    // P-17: changes with the revision except when only entries became ready or failed (MarkReady, Fail) or only some
+    // materials' signatures changed (SetMaterials): then only the meshes TakeChangedMeshes names, and the meshes drawn with
+    // the materials TakeChangedMaterials names, answer differently, so the scene revisits only their instances.
+    std::uint64_t GetFullRevision() const noexcept { return m_fullRevision; }
+    // The meshes whose entries became ready or failed since the last call (duplicates possible), cleared by the call.
+    std::vector<const Mesh*> TakeChangedMeshes() { return std::exchange(m_changedMeshes, {}); }
+    // The material table indices whose signatures changed since the last call (duplicates possible), cleared by the call.
+    std::vector<unsigned int> TakeChangedMaterials() { return std::exchange(m_changedMaterials, {}); }
 
     // One opacity-flag pass of the scene: entries not acquired between Begin and End are retired.
     void BeginAcquire();
@@ -209,6 +219,10 @@ public:
     // Whether a bakeOnly entry can be made (the Editor, with the baker).
     bool CanBakeToDisk() const;
     void EndAcquire();
+    // P-17: a pass over only some meshes' instances (RayTracingSceneResources' partial opacity pass). Their entries that
+    // were not acquired between Begin and End are retired, as a full pass retires them; every other entry is left as it is.
+    void BeginPartialAcquire() noexcept { ++m_partialPass; }
+    void EndPartialAcquire(const std::unordered_set<const Mesh*>& meshes);
 
     // A mesh's geometry changed (BLAS rebuild): its entries are retired.
     void InvalidateMesh(const Mesh* mesh);
@@ -255,6 +269,9 @@ private:
     };
 
     static Answer AnswerOf(const Entry& entry);
+    // The key readback's layout; returns its size. PrepareKey also creates it, on a worker.
+    std::uint64_t LayOutKey(Entry& entry);
+    void PrepareKey(Entry& entry);
     void RecordKey(Entry& entry, ID3D12GraphicsCommandList4* list);
     void CompleteKey(Entry& entry);
     void FinishKey(Entry& entry);
@@ -276,6 +293,8 @@ private:
     // bakes again.
     void StoreToDisk(const Entry& entry);
     void FinishWrites();
+    // Releases resources no list uses any more on a worker: the driver can take milliseconds to free one.
+    void ReleaseOnWorker(std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> resources);
     std::uint64_t UsedBytes() const;
     void ReleaseGarbage();
 
@@ -298,7 +317,11 @@ private:
     std::map<std::vector<std::uint64_t>, std::unique_ptr<Entry>> m_entries;
     std::vector<std::unique_ptr<Entry>> m_retired;
     std::uint64_t m_revision = 1;
+    std::uint64_t m_fullRevision = 1;
+    std::vector<const Mesh*> m_changedMeshes;
+    std::vector<unsigned int> m_changedMaterials;
     std::uint64_t m_acquirePass = 0;
+    std::uint64_t m_partialPass = 0;
     bool m_budgetWarned = false;
     // Resources of failed steps that a recorded or in-flight list may still reference (released at its completion).
     std::vector<std::unique_ptr<OpacityMicromapBaker::Job>> m_garbageJobs;

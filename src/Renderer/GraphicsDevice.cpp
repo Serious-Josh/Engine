@@ -1,6 +1,7 @@
 #include "GraphicsDevice.h"
 #include "Renderer/RayTracing/RayClusters.h"
 #include "Core/Log.h"
+#include "Debug/MemoryReleaseLog.h"
 #include "Renderer/PipelineStateCache.h"
 
 #include <Windows.h>
@@ -147,7 +148,6 @@ namespace
     }
 }
 
-#ifdef _DEBUG
 namespace
 {
     // DRED operation names for the operations Engine records; anything else is reported by number.
@@ -223,6 +223,14 @@ void GraphicsDevice::ReportDeviceRemovedData(
     const HRESULT reason = device->GetDeviceRemovedReason();
 
     if (SUCCEEDED(reason))
+    {
+        return;
+    }
+
+    // ENGINE_DIAG_RELEASE_LOG=1.
+    MemoryReleaseLog::Print();
+
+    if (!IsDredEnabled())
     {
         return;
     }
@@ -441,7 +449,21 @@ void GraphicsDevice::ReportDeviceRemovedData(
 
     dred->Release();
 }
+
+bool GraphicsDevice::IsDredEnabled()
+{
+#ifdef _DEBUG
+    return true;
+#else
+    // ENGINE_DIAG_DRED=1: a Release build records GPU breadcrumbs and page faults too, for hangs that only happen at speed.
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_DIAG_DRED");
+        return value && std::atoi(value) != 0;
+    }();
+    return enabled;
 #endif
+}
 
 bool GraphicsDevice::Initialize()
 {
@@ -489,12 +511,13 @@ bool GraphicsDevice::Initialize()
         Log::Warning("D3D12GetDebugInterface failed; continuing without the D3D12 CPU debug layer. HRESULT: " +
                      std::to_string(debugResult));
     }
+#endif
 
     ID3D12DeviceRemovedExtendedDataSettings* dredSettings = nullptr;
 
-    const HRESULT dredResult = D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings));
+    const HRESULT dredResult = IsDredEnabled() ? D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings)) : S_FALSE;
 
-    if (SUCCEEDED(dredResult))
+    if (dredSettings)
     {
         dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
         dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
@@ -502,12 +525,11 @@ bool GraphicsDevice::Initialize()
         Log::Info("D3D12 DRED automatic breadcrumbs and page-fault tracking requested before device creation.");
         dredSettings->Release();
     }
-    else
+    else if (IsDredEnabled())
     {
         Log::Warning("D3D12 DRED settings unavailable; continuing without requesting DRED tracking. HRESULT: " +
                      std::to_string(dredResult));
     }
-#endif
 
     HRESULT result = CreateDXGIFactory2(0, IID_PPV_ARGS(&m_factory));
 

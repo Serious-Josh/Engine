@@ -1,4 +1,5 @@
 #include "Core/Log.h"
+#include "Debug/StreamingTelemetry.h"
 #include "Engine/PhysicsSimulationController.h"
 #include "Scene/SceneEcsShadow.h"
 #include "Scene/MovingSolidParticipants.h"
@@ -196,10 +197,16 @@ bool PhysicsSimulationController::ValidateAuthoredPhysicsTransforms(FileSceneRun
             shadow->AuthoredCount() == m_registeredDocument->objects.size();
         result = bySlot ? ValidateAuthoredPhysicsTransformsBySlot(runtime, error) : ValidateAuthoredPhysicsTransformsWhole(runtime, error);
 #ifndef NDEBUG
-        if (std::string wholeError; bySlot && SceneEcsShadow::CheckEnabled() &&
-            (ValidateAuthoredPhysicsTransformsWhole(runtime, wholeError) != result || wholeError != error))
+        // The messages are compared only where both fail: a check that passes leaves `error` as the caller passed it.
+        if (bySlot && SceneEcsShadow::CheckEnabled())
         {
-            SceneEcsShadow::ReportFailure("ValidateAuthoredPhysicsTransforms", "the check by slot differs from the whole check");
+            std::string wholeError;
+            const bool whole = ValidateAuthoredPhysicsTransformsWhole(runtime, wholeError);
+
+            if (whole != result || (!whole && wholeError != error))
+            {
+                SceneEcsShadow::ReportFailure("ValidateAuthoredPhysicsTransforms", "the check by slot differs from the whole check");
+            }
         }
 #endif
         m_authoredCheck.reset();
@@ -885,17 +892,21 @@ bool PhysicsSimulationController::Reassociate(FileSceneRuntime& runtime, Rendere
     std::span<const SceneStructureDelta::PlacedObject> placed, std::span<const std::string> removed, std::string& error)
 {
     m_authoredCheck.reset();
+    StreamingTelemetry::PhaseClock parts;
 
     if(!CaptureForNextPublication(error))
     {
         return false;
     }
 
+    parts.Mark(StreamingTelemetry::Sample::SessionSnapshot);
     PhysicsPresentationLease lease;
 
     // The batch's objects only; the whole scene when its association cannot take them.
     if(runtime.UpdatePhysicsPresentationMembership(renderer, *m_registeredDocument, placed, removed, error))
     {
+        parts.Mark(StreamingTelemetry::Sample::SessionMembership);
+
         if(!runtime.ApplyPhysicsPresentation(renderer, runtime.GetPhysicsPresentationSerial(), *m_snapshot, error, &lease))
         {
             return false;
@@ -912,6 +923,7 @@ bool PhysicsSimulationController::Reassociate(FileSceneRuntime& runtime, Rendere
         }
     }
 
+    parts.Mark(StreamingTelemetry::Sample::SessionApply);
     m_associationSerial = runtime.GetPhysicsPresentationSerial();
     m_lease = lease;
     m_pendingPresentation = false;
@@ -939,6 +951,7 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
         return false;
     }
 
+    StreamingTelemetry::PhaseClock parts;
     // The bodies as Start registers them (the registry's physics inputs: a Local Level root at its world, every simulated object a
     // root), the batch's only.
     std::set<std::string_view> batch;
@@ -968,6 +981,7 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
     }
 
     m_waitingStale = true;
+    parts.Mark(StreamingTelemetry::Sample::SessionInputs);
 
     if(!physicsObjects.objects.empty() && !m_session->AddObjects(physicsObjects, true, &error))
     {
@@ -993,6 +1007,7 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
         return false;
     }
 
+    parts.Mark(StreamingTelemetry::Sample::SessionBodies);
     // The registered document takes the objects where the scene's document has them (ascending positions).
     std::vector<SceneObjectDocument>& objects = m_registeredDocument->objects;
     std::vector<std::size_t> positions;
@@ -1013,6 +1028,7 @@ bool PhysicsSimulationController::InsertPresentedObjects(std::uint64_t sessionGe
     }
 
     InsertPlaced(objects, positions, joining);
+    parts.Mark(StreamingTelemetry::Sample::SessionDocument);
 
     if(!Reassociate(runtime, renderer, placed, {}, error))
     {
@@ -1229,6 +1245,13 @@ void PhysicsSimulationController::ReleaseSimulation() noexcept
     m_waitingByLevel.clear();
     m_waitingCursor = 0;
     m_preparingStart = false;
+
+    if(const MeshCollisionLibrary::Statistics collision = m_collisionLibrary.GetStatistics(); m_session && collision.meshes > 0)
+    {
+        Log::Info("Physics: mesh collision this session: " + std::to_string(collision.loaded) + " loaded, " +
+            std::to_string(collision.cooked) + " cooked, " + std::to_string(collision.failed) + " failed.");
+    }
+
     m_session.reset();
     m_collisionLibrary.Trim();
     m_snapshot.reset();

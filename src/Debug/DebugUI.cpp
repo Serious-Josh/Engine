@@ -930,7 +930,7 @@ void DebugUI::DrawPerformanceWindow(
             };
             // Path Tracing (hybrid, 2026-12-02): RTXDI direct + bounce kernel + ReSTIR GI + SHARC + DLSS RR. The
             // PathTraceReference region wraps all path-tracing passes in both Path Tracing and the Reference Path
-            // Tracer; PathTraceSplitDirect is the RTXDI direct pass. The NRD rows only run as the RR fallback.
+            // Tracer; PathTraceSplitDirect is the RTXDI direct pass.
             drawVisibilityMedian("Total GPU frame", GpuTimestampProfiler::Region::TotalFrame);
             drawVisibilityMedian("Path tracing (all passes)", GpuTimestampProfiler::Region::PathTraceReference);
             drawVisibilityMedian("RTXDI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
@@ -938,15 +938,12 @@ void DebugUI::DrawPerformanceWindow(
             drawVisibilityMedian("ReSTIR GI", GpuTimestampProfiler::Region::HybridGi);
             drawVisibilityMedian("SHARC training", GpuTimestampProfiler::Region::RadianceCacheTraining);
             drawVisibilityMedian("DLSS RR", GpuTimestampProfiler::Region::RrEvaluate);
-            drawVisibilityMedian("NRD hybrid diffuse (RR fallback)", GpuTimestampProfiler::Region::NrdHybridDiffuse);
-            drawVisibilityMedian("NRD hybrid specular (RR fallback)", GpuTimestampProfiler::Region::NrdHybridSpecular);
 
             ImGui::TextUnformatted("Path tracing (this frame)");
             drawGpuTiming("  All path-tracing passes", GpuTimestampProfiler::Region::PathTraceReference);
             drawGpuTiming("    RTXDI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
             drawGpuTiming("    Bounce kernel", GpuTimestampProfiler::Region::RestirPtInitial);
             drawGpuTiming("    ReSTIR GI", GpuTimestampProfiler::Region::HybridGi);
-            drawGpuTiming("  NRD path-trace denoise (Reference)", GpuTimestampProfiler::Region::NrdPathTraceDenoise);
 
             ImGui::TextUnformatted("Global illumination");
             drawGpuTiming("  Ray-Traced GI", GpuTimestampProfiler::Region::RayTracedGI);
@@ -1688,10 +1685,6 @@ void DebugUI::DrawPathTraceReferenceSettings()
             ImGui::TextDisabled("SHARC radiance cache: unavailable (NVIDIA SHARC is not usable here)");
         }
 
-        // Residual boiling P1: what a perfect mirror shows is lit with the adaptive light walk instead of the bounce
-        // vertices' draw (off by default since 2026-12-02).
-        ImGui::Checkbox("Mirror reflections: adaptive light walk", &m_restirPtMirrorX1);
-
         // Window noise (2026-12-08): what the bounce kernel does about rare bright paths.
         ImGui::Checkbox("Sample glowing signs behind glass", &m_pathStability.chainMeshLights);
         if(ImGui::IsItemHovered())
@@ -1873,19 +1866,11 @@ void DebugUI::DrawPathTraceReferenceSettings()
             "pixel. Also counts the geometry pass's triangles and overdraw (under Triangles). Session only.");
     }
 
-    // RR.1D: selected as the PT denoiser ("DLSS Ray Reconstruction (experimental)"). Its quality is the DLSS control above:
-    // off renders DLAA (native), on renders the preset. Requested and effective state come from the renderer.
-    ImGui::SeparatorText("DLSS Ray Reconstruction (experimental)");
-
-    if(IsRayReconstructionSelected())
-    {
-        ImGui::TextWrapped("Selected as the PT denoiser. It replaces NRD Hybrid and Super Resolution; quality: %s.",
-            dlssEnabled ? "the DLSS preset above" : "DLAA (native; enable DLSS above for a preset)");
-    }
-    else
-    {
-        ImGui::TextDisabled("Select \"DLSS Ray Reconstruction (experimental)\" as the PT denoiser to use it.");
-    }
+    // R-45: Path Tracing's only denoiser. Its quality is the DLSS control above: off renders DLAA (native), on renders the
+    // preset. Requested and effective state come from the renderer; without it Path Tracing is unavailable.
+    ImGui::SeparatorText("DLSS Ray Reconstruction");
+    ImGui::TextWrapped("Path Tracing's denoiser (it replaces Super Resolution); quality: %s. Without it Path Tracing is "
+        "unavailable and Ray Tracing renders.", dlssEnabled ? "the DLSS preset above" : "DLAA (native; enable DLSS above for a preset)");
 
     ImGui::TextWrapped("%s", m_rayReconstructionState.c_str());
 
@@ -1938,56 +1923,10 @@ void DebugUI::DrawPathTraceReferenceSettings()
                         m_pathTraceCameraJitterPhaseCount, m_pathTraceCameraJitterX, m_pathTraceCameraJitterY);
         }
 
-        // NRD.2: only the implemented modes are offered, in ProjectPathTraceDenoiser order. NRD.4B: REBLUR
-        // (experimental); NRD.RELAX.4: RELAX (experimental); HYBRID.5: the hybrid (experimental, the default).
-        // RR.1D: DLSS Ray Reconstruction (experimental, Editor only).
-        const char* denoiserModes[] = {"Off", "Engine", "NRD REBLUR (experimental)", "NRD RELAX (experimental)",
-                                       "NRD Hybrid (experimental)", "DLSS Ray Reconstruction (experimental)"};
-        OverrideCombo("PT denoiser", pathTracing.denoiser, denoiserModes, IM_ARRAYSIZE(denoiserModes),
-            overrides.denoiser, RenderingOverrideField::denoiser);
-
+        // R-45: Path Tracing is denoised by DLSS Ray Reconstruction only (above); there is no denoiser to choose.
         if (!m_pathTraceDenoiserPreparation.empty())
         {
             ImGui::TextWrapped("%s", m_pathTraceDenoiserPreparation.c_str());
-        }
-
-        // RR.1D: Ray Reconstruction maps to the hybrid configuration but never runs NRD, so NRD's status does not apply.
-        if (IsNrdPathTraceDenoiserMode(GetSelectedPathTraceDenoiserMode()) && !IsRayReconstructionSelected())
-        {
-            if (!m_pathTraceNrdStatus.empty())
-            {
-                ImGui::TextWrapped("%s", m_pathTraceNrdStatus.c_str());
-            }
-
-            if (ImGui::Button("Reset PT denoiser history"))
-            {
-                ++m_pathTraceDenoiserStages.historyResetRequest;
-            }
-        }
-
-        // DENOISE.1: stage isolation for diagnosing the denoiser; the defaults are the production pipeline.
-        if (GetSelectedPathTraceDenoiserMode() == PathTraceDenoiserMode::Engine)
-        {
-            const char* spatialFilters[] = {"Off", "5x5 single pass", "A-trous, 1 iteration",
-                                            "A-trous, 2 iterations (default)"};
-            int spatialFilter = static_cast<int>(m_pathTraceDenoiserStages.spatialFilter);
-            ImGui::Checkbox("PT temporal history", &m_pathTraceDenoiserStages.temporalHistory);
-            ImGui::Combo("PT spatial filter", &spatialFilter, spatialFilters, IM_ARRAYSIZE(spatialFilters));
-            m_pathTraceDenoiserStages.spatialFilter = static_cast<PathTraceSpatialFilter>(spatialFilter);
-
-            if (ImGui::Button("Reset PT denoiser history"))
-            {
-                ++m_pathTraceDenoiserStages.historyResetRequest;
-            }
-
-            // DENOISE.3B (experimental, off by default).
-            ImGui::Checkbox("PT extended diffuse history (experimental)", &m_pathTraceDenoiserStages.extendedDiffuseHistory);
-
-            if (!m_pathTraceDenoiserStages.temporalHistory)
-            {
-                ImGui::TextWrapped(spatialFilter == 0 ? "Raw: this frame's samples, no denoising."
-                                                      : "Spatial only: this frame's samples, spatially filtered.");
-            }
         }
 
         DrawSharcSettings();
@@ -2087,7 +2026,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
     }
     else if (isPathTracing && m_pathTracingAvailability.availability == PathTraceRasterPrimaryAvailability::Unavailable)
     {
-        ImGui::TextWrapped("Unavailable, rendering Legacy: %s", m_pathTracingAvailability.reason.c_str());
+        ImGui::TextWrapped("Path Tracing is unavailable, rendering Ray Tracing: %s", m_pathTracingAvailability.reason.c_str());
     }
     else if (!isPathTracing && m_pathTraceAvailability == PathTraceReferenceAvailability::Unavailable)
     {

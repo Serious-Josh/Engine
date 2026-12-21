@@ -67,8 +67,14 @@ public:
     // the last list that reads it.
     static SharedIdList SucceedingTo(const SharedIdList& other)
     {
+        return other.NeedsNewArena() ? SharedIdList() : SharingWith(other);
+    }
+
+    // Whether this list's arena holds mostly strings of entries long gone.
+    bool NeedsNewArena() const
+    {
         constexpr std::size_t KeptStrings = 16'384;
-        return other.StoredStrings() > 4 * other.size() + KeptStrings ? SharedIdList() : SharingWith(other);
+        return StoredStrings() > 4 * size() + KeptStrings;
     }
 
     // The strings this list's arena holds, for every list that shares it.

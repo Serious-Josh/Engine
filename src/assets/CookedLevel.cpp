@@ -229,7 +229,9 @@ ByteWriter WriteSettings(const SceneDocument& document)
     settings.objects.clear();
     std::string json;
     std::string error;
-    Require(SerializeSceneDocument(settings, json, &error), "the scene settings cannot be written: " + error);
+    // The call first: the message is built from the error it fills.
+    const bool written = SerializeSceneDocument(settings, json, &error);
+    Require(written, "the scene settings cannot be written: " + error);
     Require(json.size() <= NoIndex, "the scene settings exceed 4 GiB.");
     ByteWriter writer;
     writer.U32(SceneDocument::kSchemaVersion);
@@ -594,8 +596,8 @@ SceneDocument ReadSettings(ByteReader& reader)
     const std::span<const std::byte> json = reader.Take(bytes);
     SceneDocument header;
     std::string error;
-    Require(ParseSceneHeader(std::string_view(reinterpret_cast<const char*>(json.data()), json.size()), header, &error),
-        "the scene settings are invalid: " + error);
+    const bool parsed = ParseSceneHeader(std::string_view(reinterpret_cast<const char*>(json.data()), json.size()), header, &error);
+    Require(parsed, "the scene settings are invalid: " + error);
     return header;
 }
 
@@ -924,7 +926,8 @@ ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provid
     {
         std::string bytes;
         std::string error;
-        Require(SerializeSceneDocument(document, bytes, &error), "a decoded document cannot be serialized: " + error);
+        const bool written = SerializeSceneDocument(document, bytes, &error);
+        Require(written, "a decoded document cannot be serialized: " + error);
         return bytes;
     };
 
@@ -981,7 +984,8 @@ ArchiveWorld ComposeArchiveWorld(const CookedMeshSource::ArchiveProvider& provid
 
     auto composite = std::make_shared<CompositeWorld>();
     std::string error;
-    Require(BuildCompositeWorld(worldSource, locals, *composite, error, !worldOnly), "the packaged World does not compose: " + error);
+    const bool composed = BuildCompositeWorld(worldSource, locals, *composite, error, !worldOnly);
+    Require(composed, "the packaged World does not compose: " + error);
 
     // Each composite object's mesh binding: from its level's payload, by its id there.
     const auto bindingsByID = [](const CookedScene::Metadata& metadata)

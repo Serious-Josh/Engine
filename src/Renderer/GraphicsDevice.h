@@ -15,11 +15,11 @@ class GraphicsDevice
     bool Initialize();
     void Shutdown();
 
-#ifdef _DEBUG
+    // Whether GPU breadcrumbs and page faults are recorded: always in Debug, with ENGINE_DIAG_DRED=1 in Release.
+    static bool IsDredEnabled();
     static void ReportDeviceRemovedData(
         ID3D12Device* device,
         const char* operationContext);
-#endif
 
     ID3D12Device* GetDevice() const;
     IDXGIFactory4* GetFactory() const;

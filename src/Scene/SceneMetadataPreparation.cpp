@@ -9,6 +9,7 @@
 #include "assets/MaterialAssetSerializer.h"
 
 #include <array>
+#include <cstdlib>
 #include <exception>
 #include <set>
 #include <type_traits>
@@ -390,9 +391,9 @@ bool PrepareSceneMetadata(const SceneDocument& document, FileSceneAssetCatalog& 
 }
 
 bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& scene, SceneViewSettings& settings,
-    SceneObjectMapping& mapping, std::string* error, SceneHierarchyTopology hierarchy)
+    SceneObjectMapping& mapping, std::string* error, SceneHierarchyTopology hierarchy, bool documentValidated)
 {
-    if(!ValidateSceneDocumentPersistence(prepared.document, error))
+    if(!documentValidated && !ValidateSceneDocumentPersistence(prepared.document, error))
     {
         return false;
     }
@@ -402,7 +403,15 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
         return Fail(error, "Prepared metadata object count does not match its authored document.");
     }
 
-    SceneDocument validation = prepared.document;
+    // T-15: the transform check below compares each object with its runtime transform in place (copying the whole document to
+    // compare it was a long main-thread step of a large scene's commit). ENGINE_SCENE_COPY_TRIM=0: the copy, as before.
+    static const bool compareInPlace = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_COPY_TRIM");
+        return !value || *value != '0';
+    }();
+    SceneDocument validation = compareInPlace ? SceneDocument{} : prepared.document;
+    bool transformsMatch = !compareInPlace || SceneDocumentHeadersEqual(prepared.document, prepared.document);
     SceneObjectMapping newMapping;
     std::vector<RenderSlotValue> objects;
     // ECS phase 6 (6f): capacity for in-place insertions (free slots grow by a sixteenth, at least 64), so growing the
@@ -440,12 +449,20 @@ bool CommitPreparedMetadataScene(const PreparedMetadataScene& prepared, Scene& s
             }
         }
 
-        validation.objects[index].transform = runtime.transform;
+        if(compareInPlace)
+        {
+            transformsMatch = transformsMatch && SceneObjectDocumentEqualsWithTransform(authored, runtime.transform);
+        }
+        else
+        {
+            validation.objects[index].transform = runtime.transform;
+        }
+
         newMapping.idToRuntimeIndex.emplace(authored.id, index);
         objects.push_back(runtime);
     }
 
-    if(!SceneDocumentsEqual(prepared.document, validation))
+    if(compareInPlace ? !transformsMatch : !SceneDocumentsEqual(prepared.document, validation))
     {
         return Fail(error, "Prepared metadata transforms differ from the authored document.");
     }

@@ -345,7 +345,7 @@ struct AirMistLighting
     std::uint32_t localShadowData = UINT32_MAX;
     // Clouds pass 2 (light shafts): the sky frame information (the clouds' shadow on the sun), UINT32_MAX: the sun is not shadowed by clouds.
     std::uint32_t skyFrameInfo = UINT32_MAX;
-    // HazeVisibilityPass's volume: rooms block the haze's sun and ambient light and the mist's ambient, UINT32_MAX: open air everywhere.
+    // HazeVisibilityPass's volume: the light that reaches the haze and the mist's ambient light, UINT32_MAX: open air everywhere.
     std::uint32_t hazeVisibility = UINT32_MAX;
 };
 
@@ -607,6 +607,12 @@ public:
     UINT GetLastStampCount() const noexcept
     {
         return m_lastStampCount;
+    }
+
+    // The next execution starts a new froxel history (and its jitter sequence).
+    void InvalidateFroxelHistory() noexcept
+    {
+        m_froxelHistory.valid = false;
     }
 
     // V1b-1: whether the last execution blended history into the froxel volume, and how many consecutive executions have accumulated

@@ -232,6 +232,26 @@ size_t DescriptorHeap::GetPendingCount() const
     return m_pendingFrees.size();
 }
 
+void DescriptorHeap::CollectReleased(std::vector<std::uint8_t>& released) const
+{
+    const std::lock_guard lock(*m_mutex);
+    released.assign(m_capacity, 0);
+
+    for (const unsigned int index : m_freeIndices)
+    {
+        released[index] = 1;
+    }
+
+    for (const PendingFree& pending : m_pendingFrees)
+    {
+        // Not stamped yet: released during this frame, whose own fence it will wait for.
+        if (pending.stamped)
+        {
+            released[pending.index] = 1;
+        }
+    }
+}
+
 DescriptorHeap::Statistics DescriptorHeap::GetStatistics() const noexcept
 {
     const std::lock_guard lock(*m_mutex);

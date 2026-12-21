@@ -2,8 +2,10 @@
 #include "Renderer/MeshArena.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Scene/FileSceneRuntime.h"
+#include "Scene/ResidencyPacing.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Debug/StreamingTelemetry.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <exception>
 
@@ -14,6 +16,12 @@ void Renderer::CollectBLASMemory()
         return;
     }
 
+    if (AccelerationStructureLedger::Enabled())
+    {
+        AccelerationStructureLedger::BeginFrame();
+    }
+
+    MemoryReleaseLog::BeginFrame(m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
     m_blasMemoryPool.Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
         m_commandContext.GetCompletedFenceValue());
     MeshArena::Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
@@ -81,12 +89,21 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         return std::nullopt;
     }
 
-    // Only a candidate that was dropped before its submission completed makes this wait: one candidate is outstanding at a time.
+    // One candidate is outstanding at a time: one that was dropped before its submission completed is waited for, on its own slot.
+    // Published ones may still run on the GPU; the next takes another slot.
+    m_rayTracingScene.CollectReplacementCandidate(m_commandContext);
+
+    if (!m_rayTracingScene.HasReplacementCandidate())
+    {
+        m_candidateSlot = ResidencyPacing::OverlapEnabled() ? m_commandContext.SelectCandidateSlot() : CommandContext::CandidateSlot;
+    }
+
     bool slotCompleted = false;
 
     {
         const StreamingTelemetry::Scope slotWaitTiming(StreamingTelemetry::Metric::CandidateSlotWaitNs);
-        slotCompleted = m_commandContext.WaitForFrameFence(CommandContext::CandidateSlot);
+        const StreamingTelemetry::SampleScope slotWaitSample(StreamingTelemetry::Sample::CandidateSlotWait);
+        slotCompleted = m_commandContext.WaitForFrameFence(m_candidateSlot);
     }
 
     if (!slotCompleted)
@@ -113,10 +130,25 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
 
         candidate->m_rendererLifetime = m_sceneResourceLifetime;
 
-        if (!BeginTrackedRecording(CommandContext::CandidateSlot) ||
-            !m_rayTracingScene.RecordReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
-                m_commandContext.GetRayTracingCommandList(), m_commandRecordingGeneration, error) ||
-            !EndTrackedRecording())
+        const bool opened = [&]
+        {
+            const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateOpenList);
+            return BeginTrackedRecording(m_candidateSlot);
+        }();
+
+        const auto record = [&]
+        {
+            const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateRecord);
+            return m_rayTracingScene.RecordReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
+                m_commandContext.GetRayTracingCommandList(), m_commandRecordingGeneration, error);
+        };
+        const auto close = [&]
+        {
+            const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateCloseList);
+            return EndTrackedRecording();
+        };
+
+        if (!opened || !record() || !close())
         {
             if (m_commandRecordingGeneration && !m_commandSubmissionAttempted)
             {
@@ -131,7 +163,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
             return std::nullopt;
         }
 
-        if (!ExecuteTrackedRecording(CommandContext::CandidateSlot))
+        const StreamingTelemetry::SampleScope submitSample(StreamingTelemetry::Sample::CandidateSubmit);
+
+        if (!ExecuteTrackedRecording(m_candidateSlot))
         {
             error = "Candidate submission failed or is uncertain; retaining resources for checked recovery.";
             return std::nullopt;

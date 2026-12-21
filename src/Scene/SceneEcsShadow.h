@@ -141,6 +141,15 @@ class SceneEcsShadow
     void CheckOwnerThread(std::string_view operation) const noexcept;
 #endif
 
+    // T-15: a shadow built by a worker (a staged scene's open) is handed to the thread that calls this, once the worker has
+    // finished with it.
+    void AdoptOwnerThread() noexcept
+    {
+#ifndef NDEBUG
+        m_ownerThread = std::this_thread::get_id();
+#endif
+    }
+
     std::uint64_t Generation() const noexcept
     {
         return m_generation;
@@ -336,7 +345,7 @@ class SceneEcsShadow
     // Per level: entity guid -> handle.
     std::vector<std::unordered_map<std::string, Ecs::Entity>> m_entitiesByGuid;
 #ifndef NDEBUG
-    const std::thread::id m_ownerThread = std::this_thread::get_id();
+    std::thread::id m_ownerThread = std::this_thread::get_id();
 #endif
     // Per entity index: the mirror pass that last saw it (stale entities are destroyed).
     std::vector<std::uint64_t> m_seenPass;

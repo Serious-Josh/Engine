@@ -350,18 +350,28 @@ ConfigurationReadiness Renderer::EvaluateConfigurationReadiness(const RenderingC
                     at(ReadinessDependency::DenoiserInstance) = Make(ReadinessState::Ready);
                 }
                 break;
-            case PathTraceDenoiserMode::NrdReblur:
-                at(ReadinessDependency::DenoiserInstance) = ObserveNrdInstance(m_nrdPathTraceDenoiser, m_nrdPathTraceCreationFailed,
-                    m_sceneWidth, m_sceneHeight, "REBLUR");
+            case PathTraceDenoiserMode::RayReconstruction:
+            {
+                // R-45: Path Tracing's only denoiser. Unavailable or failed, Path Tracing itself is unavailable.
+                const DlssFeatureStatus& feature = m_dlssBackend.GetRayReconstructionFeatureStatus();
+                const std::string unavailable = RayReconstructionUnavailableReason();
+
+                if(!unavailable.empty())
+                {
+                    at(ReadinessDependency::DenoiserInstance) = Make(ReadinessState::Failed, unavailable);
+                }
+                else if(feature.active && feature.renderWidth == m_sceneWidth && feature.renderHeight == m_sceneHeight &&
+                    feature.outputWidth == m_outputWidth && feature.outputHeight == m_outputHeight)
+                {
+                    at(ReadinessDependency::DenoiserInstance) = Make(ReadinessState::Ready);
+                }
+                else
+                {
+                    at(ReadinessDependency::DenoiserInstance) = Make(ReadinessState::Preparing,
+                        "Ray Reconstruction feature created on its first frame");
+                }
                 break;
-            case PathTraceDenoiserMode::NrdRelax:
-                at(ReadinessDependency::DenoiserInstance) = ObserveNrdInstance(m_nrdRelaxDenoiser, m_nrdRelaxCreationFailed,
-                    m_sceneWidth, m_sceneHeight, "RELAX");
-                break;
-            case PathTraceDenoiserMode::NrdHybrid:
-                at(ReadinessDependency::DenoiserInstance) = ObserveNrdInstance(m_nrdHybridDenoiser, m_nrdHybridCreationFailed,
-                    m_sceneWidth, m_sceneHeight, "hybrid");
-                break;
+            }
             case PathTraceDenoiserMode::Off:
                 break;
             }

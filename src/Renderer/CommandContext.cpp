@@ -3,12 +3,13 @@
 #include "Debug/CpuFrameTiming.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Core/Log.h"
+#include "Renderer/LoggedWait.h"
 #include "ResourceStateTransaction.h"
 #include "TextureMemoryAllocator.h"
-#ifdef _DEBUG
 #include "GraphicsDevice.h"
-#endif
 
+#include <algorithm>
+#include <optional>
 #include <wrl/client.h>
 
 #include <string>
@@ -593,6 +594,20 @@ void CommandContext::Shutdown()
     }
 }
 
+unsigned int CommandContext::SelectCandidateSlot() const
+{
+    const unsigned long long* const first = m_frameFenceValues + CandidateSlot;
+    return static_cast<unsigned int>(std::min_element(first, first + CandidateSlotCount) - m_frameFenceValues);
+}
+
+unsigned int CommandContext::CountCandidatesInFlight() const
+{
+    const std::uint64_t completed = GetCompletedFenceValue();
+    const unsigned long long* const first = m_frameFenceValues + CandidateSlot;
+    return static_cast<unsigned int>(std::count_if(first, first + CandidateSlotCount,
+        [completed](unsigned long long fence) { return fence > completed; }));
+}
+
 // Blocks until the GPU has finished the last submission that used this frame
 // slot's allocator. Shared by Begin and by callers that record on that allocator
 // before the frame does; failures and device removal are reported here.
@@ -621,9 +636,7 @@ bool CommandContext::WaitForFrameFence(unsigned int frameIndex)
         {
             const HRESULT reason = device->GetDeviceRemovedReason();
             Log::Error("Frame fence reports device removal; removal HRESULT: " + std::to_string(reason));
-#ifdef _DEBUG
             GraphicsDevice::ReportDeviceRemovedData(device, "CommandContext::Begin frame fence");
-#endif
             device->Release();
         }
     };
@@ -650,7 +663,10 @@ bool CommandContext::WaitForFrameFence(unsigned int frameIndex)
         m_beginWaitedForFence = true;
 
         const auto waitStart = CpuTiming::Clock::now();
-        const DWORD waitResult = WaitForSingleObject(static_cast<HANDLE>(m_fenceEvent), INFINITE);
+        const DWORD waitResult = WaitLogged(static_cast<HANDLE>(m_fenceEvent), "The frame fence wait", [&]
+        {
+            return "fence " + std::to_string(m_fence->GetCompletedValue()) + " of " + std::to_string(frameFenceValue);
+        });
         m_beginFenceWaitMilliseconds = CpuTiming::MillisecondsSince(waitStart);
 
         if (waitResult == WAIT_FAILED)
@@ -720,6 +736,7 @@ bool CommandContext::Begin(unsigned int frameIndex)
     ID3D12CommandAllocator* commandAllocator = m_commandAllocators[frameIndex];
 
     CpuTiming::ScopedDuration resetDuration(m_beginResetMilliseconds);
+    std::optional<StreamingTelemetry::SampleScope> resetSample(std::in_place, StreamingTelemetry::Sample::ListReset);
 
     HRESULT result = commandAllocator->Reset();
 
@@ -729,6 +746,7 @@ bool CommandContext::Begin(unsigned int frameIndex)
     }
 
     result = m_commandList->Reset(commandAllocator, nullptr);
+    resetSample.reset();
 
     if (FAILED(result))
     {
@@ -739,6 +757,7 @@ bool CommandContext::Begin(unsigned int frameIndex)
     ResourceStateTransaction::BeginRecording(m_commandList, m_rayTracingCommandList);
     // Placed render-thread targets created since the last recording (or whose activation was discarded) are activated
     // first; the ones created while this recording is open, at once (TextureMemoryAllocator.h).
+    const StreamingTelemetry::SampleScope activationSample(StreamingTelemetry::Sample::ListActivations);
     TextureMemoryAllocator::BeginFrameRecording(m_commandList);
     return true;
 }
@@ -1052,7 +1071,10 @@ ID3D12GraphicsCommandList* CommandContext::BeginLifecycleCommands()
     if (m_lifecycleFenceValue != 0 && m_fence->GetCompletedValue() < m_lifecycleFenceValue)
     {
         if (FAILED(m_fence->SetEventOnCompletion(m_lifecycleFenceValue, static_cast<HANDLE>(m_fenceEvent))) ||
-            WaitForSingleObject(static_cast<HANDLE>(m_fenceEvent), INFINITE) != WAIT_OBJECT_0 ||
+            WaitLogged(static_cast<HANDLE>(m_fenceEvent), "The lifecycle submission wait", [&]
+            {
+                return "fence " + std::to_string(m_fence->GetCompletedValue()) + " of " + std::to_string(m_lifecycleFenceValue);
+            }) != WAIT_OBJECT_0 ||
             m_fence->GetCompletedValue() == UINT64_MAX)
         {
             Log::Error("Failed waiting for the previous lifecycle submission.");
@@ -1159,9 +1181,7 @@ bool CommandContext::WaitForGPU()
         {
             const HRESULT reason = device->GetDeviceRemovedReason();
             Log::Error("GPU fence reports device removal; removal HRESULT: " + std::to_string(reason));
-#ifdef _DEBUG
             GraphicsDevice::ReportDeviceRemovedData(device, "CommandContext::WaitForGPU idle fence");
-#endif
             device->Release();
         }
     };
@@ -1209,7 +1229,10 @@ bool CommandContext::WaitForGPU()
             return false;
         }
 
-        const DWORD waitResult = WaitForSingleObject(static_cast<HANDLE>(m_fenceEvent), INFINITE);
+        const DWORD waitResult = WaitLogged(static_cast<HANDLE>(m_fenceEvent), "The GPU-idle wait", [&]
+        {
+            return "fence " + std::to_string(m_fence->GetCompletedValue()) + " of " + std::to_string(fenceValue);
+        });
 
         if (waitResult != WAIT_OBJECT_0)
         {
@@ -1511,9 +1534,7 @@ SubmissionFenceStatus CommandContext::QuerySubmissionFenceStatus(SubmissionFence
     if (completed == UINT64_MAX || FAILED(reason))
     {
         Log::Error("Submission fence query reports device removal. HRESULT: " + std::to_string(reason));
-#ifdef _DEBUG
         GraphicsDevice::ReportDeviceRemovedData(device, "CommandContext::QuerySubmissionFenceStatus");
-#endif
         device->Release();
         return SubmissionFenceStatus::Error;
     }

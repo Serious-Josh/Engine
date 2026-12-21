@@ -1413,10 +1413,6 @@ static const uint RESTIR_PT_LIST_X1_ONLY = 16u;
 #define RESTIR_PT_LIST_PRODUCTION 1
 #endif
 
-// Residual boiling P1 (experimental, restirPtRegirPadding.x bit 10, off by default): the first non-delta vertex of a camera
-// mirror chain takes x1's light sampler and candidate count (RestirPtNeeSamplingVertex).
-static const uint RESTIR_PT_MIRROR_CHAIN_X1 = 1024u;
-
 // True at the first vertex behind a camera chain of delta lobes (mirrors, clear glass): a surface the camera sees directly.
 // lobes holds the sampled lobes of x1 and x2, two bits each.
 bool RestirPtBehindDeltaChain(uint vertex, uint lobes)
@@ -1426,24 +1422,15 @@ bool RestirPtBehindDeltaChain(uint vertex, uint lobes)
     return (vertex == 2u && (lobes & 3u) == deltaX1) || (vertex == 3u && (lobes & 15u) == deltaX1X2);
 }
 
-// The vertex whose light-sampling rules (sampler and candidate count) apply to table-light NEE at `vertex`: the vertex
-// itself, or 1 where P1 is on and every earlier vertex of the camera path was a delta (mirror) bounce, so this vertex is
-// what the camera sees in the mirror. `lobes` holds the sampled lobes of x1 and x2 (2 bits each, RestirPtPrefixState).
-// Proposal only: candidates keep their unbiased weights and p_1, and the RNG dimensions stay the vertex's own.
-uint RestirPtNeeSamplingVertex(uint vertex, uint lobes)
-{
-    return (restirPtRegirPadding.x & RESTIR_PT_MIRROR_CHAIN_X1) != 0u && RestirPtBehindDeltaChain(vertex, lobes) ? 1u : vertex;
-}
-
 // Window noise (2026-12-08): light sampling takes emissive mesh lights at a vertex behind a delta chain as it does at x1.
 // BSDF hits alone find a neon sign so rarely that Ray Reconstruction loses a quarter of its light behind NeonCity's windows.
 static const uint RESTIR_PT_CHAIN_MESH_LIGHTS = 2048u;
 
-// Off with P1's x1 rules there, whose list walk proposes no mesh lights.
+// (R-40: residual boiling P1, x1's light walk at a mirror chain's first rough vertex, was removed 2026-12-20; it had been off
+// in the hybrid since 2026-12-02. Restore from git history if wanted.)
 bool RestirPtSamplesMeshLights(uint vertex, uint lobes)
 {
-    return (restirPtRegirPadding.x & (RESTIR_PT_CHAIN_MESH_LIGHTS | RESTIR_PT_MIRROR_CHAIN_X1)) ==
-        RESTIR_PT_CHAIN_MESH_LIGHTS && RestirPtBehindDeltaChain(vertex, lobes);
+    return (restirPtRegirPadding.x & RESTIR_PT_CHAIN_MESH_LIGHTS) != 0u && RestirPtBehindDeltaChain(vertex, lobes);
 }
 
 uint RestirPtCandidatesAtVertex(uint vertex)
@@ -1560,9 +1547,7 @@ struct RestirPtWalkEntry
     PathTraceLightSample lightSample;
 };
 
-// samplingVertex: the vertex whose sampler and candidate count apply (RestirPtNeeSamplingVertex; `vertex` itself unless P1
-// gives a mirror chain's first rough vertex x1's rules). `vertex` keeps the random-number dimensions and diagnostics.
-float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint seed, uint vertex, uint samplingVertex,
+float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint seed, uint vertex,
     bool meshLights, uint tileBase, inout uint shadowRays, out float3 diffuse, out uint lightIndex, out RestirPtNeeParts parts,
     out float sourceWeight)
 {
@@ -1619,7 +1604,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     uint waveRepeats = 0u;
 
     ByteAddressBuffer tiles = ResourceDescriptorHeap[restirPtLightTileIndex];
-    const uint candidates = RestirPtCandidatesAtVertex(samplingVertex);
+    const uint candidates = RestirPtCandidatesAtVertex(vertex);
     // The vertex's light-independent BSDF terms, shared by every candidate evaluation below (prepare/evaluate split).
     const PathTraceBSDFPrepared bsdfPrepared = PathTracePrepareBSDF(surface);
 
@@ -1737,7 +1722,7 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
 
     const uint listMode = restirPtRegirPadding.x;
     const bool listSampler = (listMode & RESTIR_PT_LIST_ON) != 0u;
-    const bool listVertex = (listMode & RESTIR_PT_LIST_X1_ONLY) == 0u || samplingVertex == 1u;
+    const bool listVertex = (listMode & RESTIR_PT_LIST_X1_ONLY) == 0u || vertex == 1u;
     const bool listsAvailable = restirPtLightSamplingIndex != 0xFFFFFFFFu && restirPtRegirLightsIndex != 0xFFFFFFFFu &&
         listSampling.valid != 0u && listSampling.tableLightCount == sceneLightCount;
 
@@ -2571,8 +2556,8 @@ float RestirPtEnvironmentAverageLuminance(PathTraceEnvironment environment)
 // vertices where the stream has energy, those it ran at, the sum of p in 1/64 units (a short window keeps it in 32 bits),
 // and E / E_local in decades
 // (log10 below -4, -4..-3, .., 0..1, 1..2, at least 2, and E_local = 0): 9 bins, 12 words per stream.
-// The counter buffer's last 24 words (ReSTIRPTPass::CounterCount; the PNC event log's tail, written only with its log on).
-static const uint RESTIR_PT_COUNTER_ROULETTE = 14384u + 128u * 68u * 20u - 24u;
+// The counter buffer's last 24 words (ReSTIRPTPass::CounterCount = 14384 + 32).
+static const uint RESTIR_PT_COUNTER_ROULETTE = 14384u + 32u - 24u;
 
 void RestirPtCountDistantRoulette(uint stream, bool eligible, bool runs, float probability, float estimate,
     float localEstimate)
@@ -3438,7 +3423,7 @@ RestirPtReconnection RestirPtEscapeReconnection(RestirPtPrefixState prefix, uint
 // 0), and, in counters builds, path vertices visited at x1, x2, x3, those with a layered material, and (the split's first
 // kernel) the pixels it listed and those it traced, at the counter buffer's last 32 to 25th words.
 static const uint RESTIR_PT_LAYERED_LOBE_FLAGS = 15u;
-static const uint RESTIR_PT_COUNTER_LAYERED = 14384u + 128u * 68u * 20u - 32u;
+static const uint RESTIR_PT_COUNTER_LAYERED = 14384u + 32u - 32u;
 
 #if defined(PATH_TRACE_TRANSMISSION)
 // -----------------------------------------------------------------------------
@@ -3906,7 +3891,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             // Finite table lights: RIS over the light tile.
             float sourceWeight;
             float3 contribution = RestirPtTableLightNee(surface, position, seed, vertex,
-                RestirPtNeeSamplingVertex(vertex, prefix.lobes), RestirPtSamplesMeshLights(vertex, prefix.lobes),
+                RestirPtSamplesMeshLights(vertex, prefix.lobes),
                 RestirPtTileBase(pixel, sampleIndex, vertex),
                 result.shadowRays, diffuse, lightIndex, parts, sourceWeight);
 
@@ -4589,7 +4574,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 // M5.2 temporal neighbour (specification section 6.1)
 // -----------------------------------------------------------------------------
 
-// A primary surface from the previous frame's G-buffer, reconstructed as RtxdiBridgeLoadSurface does for ReSTIR DI (the
+// A primary surface from the previous frame's G-buffer, reconstructed as RtxdiBridgeLoadSurface does for ReSTIR GI (the
 // previous camera, the previous G-buffer slot): its position, its surface seen from the previous camera, and its linear
 // depth along the previous camera's forward axis.
 struct RestirPtPrimarySurface

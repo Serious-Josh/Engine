@@ -5,6 +5,8 @@
 #include "Renderer/Renderer.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/FileSceneRuntime.h"
+#include "Scene/ResidencyPacing.h"
+#include "Scene/SceneEcsShadow.h"
 
 #include <exception>
 #include <optional>
@@ -17,6 +19,17 @@
 static_assert(FileSceneRuntime::MaxMeshResidencyBatch == RayTracingSceneResources::MaxCandidateProposals,
     "One renderer candidate must be able to carry every entry of a residency batch.");
 
+bool MeshResidencyPublication::PreparedProof::Holds(const Renderer& renderer, const FileSceneRuntime& runtime) const
+{
+    const Scene& scene = runtime.GetScene();
+    // C9: a split batch prepares in the frame after staging (ResidencyPacing::PreparationSplitEnabled).
+    const std::uint64_t serial = renderer.GetFrameSerial();
+    const bool frameHolds = frame == serial || (ResidencyPacing::PreparationSplitEnabled() && frame + 1 == serial);
+    return pins && frameHolds && authored == runtime.GetAuthoredStamp() &&
+        residencyRevision == runtime.GetResidencyRevision() && structureRevision == scene.GetStructureRevision() &&
+        bindingSequence == scene.GetBindingSequence();
+}
+
 MeshResidencyPublication::Readiness MeshResidencyPublication::Check(Renderer& renderer,
     const FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken,
     const RayTracingSceneResources::ReplacementCandidate& candidate, unsigned int frameSlot)
@@ -28,7 +41,7 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
     const FileSceneRuntime& runtime, FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken,
     const RayTracingSceneResources::ReplacementCandidate& candidate, unsigned int frameSlot,
     std::optional<MeshResidencySourcePins>* sourcePins,
-    RayTracingSceneResources::AdoptionEvidence* adoptionEvidence)
+    RayTracingSceneResources::AdoptionEvidence* adoptionEvidence, MeshResidencySourcePins* preparedPins)
 {
     const auto result = [](Status status, std::string message, std::string failedObjectID = {})
     {
@@ -93,19 +106,25 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         // CheckPrepared reads the runtime only (it is const here), so the pass cannot span a mutation.
         const FileSceneRuntime::MetadataValidationPass metadataPass(runtime);
 
-        // Reject a superseded scene binding even while GPU preparation is pending.
+        // A superseded scene binding is rejected, naming its object, even while GPU preparation is pending.
         // This identity check acquires no source lock and performs no GPU work.
-        std::optional<StreamingTelemetry::Scope> detailTiming(std::in_place, StreamingTelemetry::Metric::PublicationIdentityNs);
+        std::optional<StreamingTelemetry::Scope> detailTiming;
 
-        if (!runtime.ValidatePreparedMeshResidencyIdentity(sceneToken, catalog, &error, &failedObjectID))
+        // Poll proves completion/provenance, then current bindings and transforms.
+        std::string candidateError;
+        detailTiming.emplace(StreamingTelemetry::Metric::PublicationPollNs);
+        const auto candidateStatus = renderer.PollDXRMembershipCandidate(candidate, runtime, catalog, candidateError);
+        detailTiming.emplace(StreamingTelemetry::Metric::PublicationIdentityNs);
+
+        // A ready batch's identity is checked with its sources below.
+        if (candidateStatus != RayTracingSceneResources::CandidateStatus::Ready &&
+            !runtime.ValidatePreparedMeshResidencyIdentity(sceneToken, catalog, &error, &failedObjectID))
         {
             return result(Status::Stale, std::move(error), std::move(failedObjectID));
         }
 
-        // Poll proves completion/provenance, then current bindings and transforms.
-        detailTiming.emplace(StreamingTelemetry::Metric::PublicationPollNs);
-        const auto candidateStatus = renderer.PollDXRMembershipCandidate(candidate, runtime, catalog, error);
         detailTiming.reset();
+        error = std::move(candidateError);
 
         if (candidateStatus == RayTracingSceneResources::CandidateStatus::Pending)
         {
@@ -128,7 +147,24 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         // commit. The pass ends with this function, before any later recording.
         const FileSceneAssetCatalog::ValidationPass validationPass(catalog);
         detailTiming.emplace(StreamingTelemetry::Metric::PublicationSourceValidationNs);
-        auto sources = runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error, &failedObjectID);
+        MeshResidencySourcePins sources;
+
+        if (preparedPins)
+        {
+            sources = std::move(*preparedPins);
+#ifndef NDEBUG
+            if (!runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error, &failedObjectID))
+            {
+                SceneEcsShadow::ReportFailure("MeshResidencyPublication", "a batch changed behind its preparation: " + error);
+                sources = {};
+            }
+#endif
+        }
+        else
+        {
+            sources = runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error, &failedObjectID);
+        }
+
         detailTiming.reset();
 
         if (!sources)
@@ -245,12 +281,19 @@ bool MeshResidencyPublication::PrepareSelectionMask(Renderer& renderer, const Fi
     try
     {
         auto sources = runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error);
+        return sources && PrepareValidatedSelectionMask(renderer, runtime, error);
+    }
+    catch (const std::exception& exception)
+    {
+        error = "Selection-mask preparation failed: " + std::string(exception.what());
+        return false;
+    }
+}
 
-        if (!sources)
-        {
-            return false;
-        }
-
+bool MeshResidencyPublication::PrepareValidatedSelectionMask(Renderer& renderer, const FileSceneRuntime& runtime, std::string& error)
+{
+    try
+    {
         // One selection-mask pipeline serves the whole batch, so every entry must
         // share the first entry's layout.
         const auto& entries = runtime.m_meshResidency->entries;
@@ -361,10 +404,28 @@ void MeshResidencyPublication::CancelSelectionMask(Renderer& renderer) noexcept
     renderer.m_selectionMaskCandidateLifetime = 0;
 }
 
+void MeshResidencyPublication::KeepStagedChecks(const Renderer& renderer, const FileSceneRuntime& runtime,
+    const MeshResidencyToken& sceneToken, MeshResidencySourcePins&& pins)
+{
+    m_stagedProof.reset();
+
+    if (pins && ResidencyPacing::ReuseStagedChecksEnabled())
+    {
+        const Scene& scene = runtime.GetScene();
+        m_stagedProof.emplace(std::move(pins), runtime.GetAuthoredStamp(), runtime.GetResidencyRevision(),
+            scene.GetStructureRevision(), scene.GetBindingSequence(), renderer.GetFrameSerial());
+        m_stagedToken = sceneToken;
+    }
+}
+
 bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntime& runtime,
     FileSceneAssetCatalog& catalog, const MeshResidencyToken& sceneToken, std::string& error)
 {
     error.clear();
+
+    const StreamingTelemetry::SampleScope prepareSample(StreamingTelemetry::Sample::ResidencyPrepare);
+    // Serves this one attempt.
+    std::optional<PreparedProof> staged = std::exchange(m_stagedProof, std::nullopt);
 
     if (std::this_thread::get_id() != m_thread || m_candidate)
     {
@@ -391,6 +452,7 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
     try
     {
         std::vector<RayTracingSceneResources::ResidencyProposal> proposals;
+        std::optional<PreparedProof> proof;
 
         {
             // Closes before candidate recording; no pass pin spans GPU work.
@@ -399,16 +461,27 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
             // validation serves them (the runtime is const here).
             const FileSceneRuntime::MetadataValidationPass metadataPass(runtime);
 
-            std::optional<MeshLoadTiming::AddScope> selectionTiming(std::in_place, split.selection);
-
-            if (!PrepareSelectionMask(renderer, runtime, catalog, sceneToken, error))
+            if (!CanPrepareGeometry(renderer, runtime))
             {
+                error = "Selection-mask preparation requires the active scene and an idle, valid renderer boundary.";
                 return false;
             }
 
-            selectionTiming.reset();
             std::optional<MeshLoadTiming::AddScope> validationTiming(std::in_place, split.validation);
-            auto sources = runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error);
+            std::optional<StreamingTelemetry::SampleScope> sourcesSample(std::in_place, StreamingTelemetry::Sample::PrepareSources);
+            const bool stagedHolds = staged && m_stagedToken == sceneToken && staged->Holds(renderer, runtime) &&
+                runtime.ValidatePreparedMeshResidencyTransaction(sceneToken, catalog, &error);
+            MeshResidencySourcePins sources = stagedHolds ? std::move(staged->pins) :
+                runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &error);
+#ifndef NDEBUG
+            if (std::string again; stagedHolds && !runtime.ValidatePreparedMeshResidency(sceneToken, catalog, &again))
+            {
+                Log::Error("Mesh residency: staging's answer differs from a whole check: " + again);
+                error = again;
+                return false;
+            }
+#endif
+            sourcesSample.reset();
             validationTiming.reset();
 
             if (!sources)
@@ -416,15 +489,37 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
                 return false;
             }
 
+            const MeshLoadTiming::AddScope selectionTiming(split.selection);
+
+            {
+                const StreamingTelemetry::SampleScope maskSample(StreamingTelemetry::Sample::PrepareSelectionMask);
+
+                if (!PrepareValidatedSelectionMask(renderer, runtime, error))
+                {
+                    return false;
+                }
+            }
+
             const auto& entries = runtime.m_meshResidency->entries;
             split.entries = entries.size();
             proposals.reserve(entries.size());
+            // The proof below keeps the pins while the candidate is made, so it need not resolve and check the objects again.
+            const bool reuse = ResidencyPacing::ReuseStagedChecksEnabled();
 
             for (const auto& entry : entries)
             {
-                proposals.push_back({entry.selection.objectID, entry.selection.entity, entry.selection.runtimeIndex, entry.candidate});
+                proposals.push_back({entry.selection.objectID, entry.selection.entity, entry.selection.runtimeIndex, entry.candidate,
+                    reuse ? &entry.selection : nullptr});
             }
-        } // Release source pins before command recording/submission.
+
+            // A batch published in this frame keeps its pins until then; nothing waits for the GPU in between.
+            if (ResidencyPacing::OverlapEnabled() && ResidencyPacing::PreparedRecordsEnabled())
+            {
+                const Scene& scene = runtime.GetScene();
+                proof.emplace(std::move(sources), runtime.GetAuthoredStamp(), runtime.GetResidencyRevision(),
+                    scene.GetStructureRevision(), scene.GetBindingSequence(), renderer.GetFrameSerial());
+            }
+        } // Otherwise the source pins are released before command recording/submission.
 
         std::optional<MeshLoadTiming::AddScope> membershipTiming(std::in_place, split.membership);
         auto candidate = renderer.PrepareDXRMembershipCandidate(runtime, catalog, proposals,
@@ -437,8 +532,11 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
         }
 
         m_candidate = std::move(candidate);
+        m_proof = std::move(proof);
         m_sceneToken = sceneToken;
         m_rendererLifetime = renderer.m_sceneResourceLifetime;
+        m_submitted = std::chrono::steady_clock::now();
+        m_boundaries = 0;
         return true;
     }
     catch (const std::exception& exception)
@@ -464,6 +562,8 @@ MeshResidencyPublication::AcceptanceResult MeshResidencyPublication::PublishAtBo
     // S0.0 diagnostics: every boundary attempt with a candidate, including Retry results.
     const StreamingTelemetry::Scope publicationTiming(StreamingTelemetry::Metric::PublicationNs,
         StreamingTelemetry::Metric::PublicationAttempts);
+    const StreamingTelemetry::SampleScope publishSample(StreamingTelemetry::Sample::ResidencyPublish);
+    ++m_boundaries;
 
     if (runtime.GetRuntimeIdentity() != m_sceneToken.runtimeIdentity ||
         renderer.m_sceneResourceLifetime != m_rendererLifetime ||
@@ -479,8 +579,10 @@ MeshResidencyPublication::AcceptanceResult MeshResidencyPublication::PublishAtBo
     // Transform refresh may submit candidate-only work and necessarily returns Retry.
     std::optional<MeshResidencySourcePins> sourcePins;
     RayTracingSceneResources::AdoptionEvidence evidence;
+    // Serves this one attempt; a later boundary validates again.
+    std::optional<PreparedProof> proof = std::exchange(m_proof, std::nullopt);
     auto readiness = CheckPrepared(renderer, runtime, catalog, m_sceneToken, *m_candidate,
-        renderer.GetFrameSlot(), &sourcePins, &evidence);
+        renderer.GetFrameSlot(), &sourcePins, &evidence, proof && proof->Holds(renderer, runtime) ? &proof->pins : nullptr);
     AcceptanceResult result{readiness.status, std::move(readiness.message)};
     result.failedObjectID = std::move(readiness.failedObjectID);
 
@@ -500,6 +602,8 @@ MeshResidencyPublication::AcceptanceResult MeshResidencyPublication::PublishAtBo
     result.published = true;
     StreamingTelemetry::Add(StreamingTelemetry::Metric::Publications, 1);
     StreamingTelemetry::Add(StreamingTelemetry::Metric::PublicationEntries, m_sceneToken.entryCount);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::ResidencyInFlight, StreamingTelemetry::ElapsedNanoseconds(m_submitted));
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::ResidencyBoundaries, m_boundaries);
     const StreamingTelemetry::Scope applyTiming(StreamingTelemetry::Metric::PublicationApplyNs);
     ApplyPreparedPublication(renderer, runtime, evidence);
     return result;
@@ -510,6 +614,8 @@ void MeshResidencyPublication::Cancel() noexcept
     // Dropping the handle never frees recorded/in-flight candidate resources:
     // RayTracingSceneResources retains its manager pin until checked collection.
     m_candidate.reset();
+    m_proof.reset();
+    m_stagedProof.reset();
     m_sceneToken = {};
     m_rendererLifetime = 0;
 }

@@ -10,22 +10,6 @@
 #include <cstring>
 #include <string>
 
-RTXDI_DISpatioTemporalResamplingParameters RtxdiResources::SpatioTemporalParameters()
-{
-    RTXDI_DISpatioTemporalResamplingParameters parameters = rtxdi::GetDefaultReSTIRDISpatioTemporalResamplingParams();
-    parameters.biasCorrectionMode = ReSTIRDI_SpatioTemporalBiasCorrectionMode::Raytraced;
-    parameters.discountNaiveSamples = 0;
-    // RTXPT D.2C.2R: a reservoir history cap of 4 (SDK default 20). Long-lived high-weight reservoirs near steep
-    // target gradients (a spot light's cone edge) persisted and propagated as bright sparkles; cap 4 removes most
-    // of them with no measured bias or cost.
-    parameters.maxHistoryLength = 4;
-    // ReSTIR DI estimator update (2026-12-01): 2 disocclusion boost samples (SDK default 8), the extra spatial neighbours
-    // a pixel takes when its temporal history is short. Boost 8 cost the split direct pass 0.3-0.9 ms more on NeonCity
-    // (two alternated A/B pairs, 2026-12-01; Josh chose 2).
-    parameters.numDisocclusionBoostSamples = 2;
-    return parameters;
-}
-
 bool RtxdiResources::Initialize(
     ID3D12Device* device,
     DescriptorHeap& descriptorHeap,
@@ -47,10 +31,6 @@ bool RtxdiResources::Initialize(
     staticParameters.RenderHeight = height;
     staticParameters.CheckerboardSamplingMode = rtxdi::CheckerboardMode::Off;
     m_context.emplace(staticParameters);
-
-    // Fused mode: each frame reads the previous output array and writes the next one (UpdateBufferIndices).
-    m_context->SetResamplingMode(rtxdi::ReSTIRDI_ResamplingMode::FusedSpatiotemporal);
-    m_context->SetSpatioTemporalResamplingParameters(SpatioTemporalParameters());
 
     // The SDK's own pitch; ReservoirArrayElements must agree, since the shaders address with these values.
     const RTXDI_ReservoirBufferParameters parameters = m_context->GetReservoirBufferParameters();
@@ -163,17 +143,8 @@ bool RtxdiResources::BeginFrame(const RtxdiLightSet& lights, const RtxdiHistoryS
     }
 
     // Always derived from the committed context, so an abandoned recording never advances the rotation.
-    PendingFrame pending{*m_context, lights, signature};
+    PendingFrame pending{*m_context, signature};
     pending.context.SetFrameIndex(m_frameIndex + 1);
-
-    // SetFrameIndex refreshes the permutation-sampling random number only for the standalone temporal pass. Fused
-    // mode needs it refreshed too: a fixed value pairs every pixel with the same temporal partner each frame, and
-    // since the permutation is its own inverse the pair trades one history back and forth (RTXPT.3 diagnostic:
-    // per-frame estimates correlated 0.9 two frames apart). Same convention as the temporal pass.
-    RTXDI_DISpatioTemporalResamplingParameters spatioTemporalParameters =
-        pending.context.GetSpatioTemporalResamplingParameters();
-    spatioTemporalParameters.uniformRandomNumber = rtxdi::JenkinsHash(m_frameIndex + 1);
-    pending.context.SetSpatioTemporalResamplingParameters(spatioTemporalParameters);
 
     // Previous reservoirs are reusable only against the same geometry and materials, and only when the previous surfaces
     // they were computed on can be reconstructed. Moved instances keep history unless the conservative policy is chosen.
@@ -215,31 +186,11 @@ bool RtxdiResources::BeginFrame(const RtxdiLightSet& lights, const RtxdiHistoryS
 
     RtxdiFrame candidate;
     candidate.reservoirBufferParameters = pending.context.GetReservoirBufferParameters();
-    candidate.bufferIndices = pending.context.GetBufferIndices();
     candidate.runtimeParameters = pending.context.GetRuntimeParams();
     candidate.lightBufferParameters = lights.bufferParameters;
-    candidate.spatioTemporalParameters = pending.context.GetSpatioTemporalResamplingParameters();
+    candidate.giRandomNumber = rtxdi::JenkinsHash(candidate.runtimeParameters.frameIndex);
     candidate.historyValid = historyUsable;
     candidate.lightRecords = lights.records;
-
-    std::vector<std::int32_t> currentToPrevious;
-    std::vector<std::int32_t> previousToCurrent;
-
-    if(historyUsable)
-    {
-        BuildRtxdiLightTranslation(m_committedLights, lights, policy.preserveThroughLightChanges, currentToPrevious,
-            previousToCurrent);
-        candidate.previousLightRecords = m_committedLights.records;
-    }
-    else
-    {
-        currentToPrevious.assign(lights.records.size(), -1);
-    }
-
-    candidate.previousLightCount = static_cast<std::uint32_t>(previousToCurrent.size());
-    candidate.lightTranslation = std::move(currentToPrevious);
-    candidate.lightTranslation.insert(candidate.lightTranslation.end(), previousToCurrent.begin(),
-        previousToCurrent.end());
 
     m_pending.emplace(std::move(pending));
     m_lastFrameUsedHistory = historyUsable;
@@ -250,11 +201,7 @@ bool RtxdiResources::BeginFrame(const RtxdiLightSet& lights, const RtxdiHistoryS
 bool RtxdiResources::RecordLightData(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, UploadBuffer& upload,
     const RtxdiFrame& frame, std::uint64_t lastSubmittedFence, std::uint64_t completedFence)
 {
-    const std::size_t currentCount = frame.lightRecords.size();
-    const std::size_t previousCount = frame.previousLightRecords.size();
-
-    if(!m_initialized || !device || !commandList || frame.previousLightCount != previousCount ||
-        frame.lightTranslation.size() != currentCount + previousCount)
+    if(!m_initialized || !device || !commandList)
     {
         return false;
     }
@@ -262,7 +209,10 @@ bool RtxdiResources::RecordLightData(ID3D12Device* device, ID3D12GraphicsCommand
     ReleaseCompletedLightData(completedFence);
 
     // Many-light M3: the size is computed in 64 bits and checked before it is narrowed or allocated.
-    const std::uint64_t neededBytes = (std::max)(RtxdiLightDataLayout::Bytes(currentCount, previousCount), std::uint64_t{4});
+    // An empty frame still writes one word, so every frame records the same copy.
+    const std::uint32_t emptyFrame = 0;
+    const std::uint64_t recordBytes = RtxdiLightDataLayout::Bytes(frame.lightRecords.size());
+    const std::uint64_t neededBytes = (std::max)(recordBytes, std::uint64_t{sizeof(emptyFrame)});
     std::string growthError;
 
     if(!GrowLightData(device, neededBytes, lastSubmittedFence, growthError))
@@ -271,39 +221,22 @@ bool RtxdiResources::RecordLightData(ID3D12Device* device, ID3D12GraphicsCommand
         return false;
     }
 
-    // An empty frame still writes one word, so every frame records the same copy. The staging bytes keep their capacity.
-    std::vector<std::uint8_t>& bytes = m_lightDataStaging;
-    bytes.assign(static_cast<std::size_t>(neededBytes), 0);
-    std::uint8_t* destination = bytes.data();
-
-    const auto append = [&](const void* source, std::size_t size)
-    {
-        if(size != 0)
-        {
-            std::memcpy(destination, source, size);
-            destination += size;
-        }
-    };
-
-    append(frame.lightRecords.data(), frame.lightRecords.size() * RtxdiLightDataLayout::RecordBytes);
-    append(frame.previousLightRecords.data(), frame.previousLightRecords.size() * RtxdiLightDataLayout::RecordBytes);
-    append(frame.lightTranslation.data(), frame.lightTranslation.size() * RtxdiLightDataLayout::TranslationBytes);
-
+    const void* const records = recordBytes != 0 ? static_cast<const void*>(frame.lightRecords.data()) : &emptyFrame;
     UploadLocation source;
 
-    if(upload.Allocate(bytes.data(), bytes.size(), 16, source) == 0)
+    if(upload.Allocate(records, static_cast<std::size_t>(neededBytes), 16, source) == 0)
     {
         return false;
     }
 
     m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-    commandList->CopyBufferRegion(m_lightData.GetResource(), 0, source.resource, source.offset, bytes.size());
+    commandList->CopyBufferRegion(m_lightData.GetResource(), 0, source.resource, source.offset, neededBytes);
     m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return true;
 }
 
-bool RtxdiResources::ReserveLightData(ID3D12Device* device, std::size_t currentCount, std::size_t previousCount,
-    std::uint64_t lastSubmittedFence, std::uint64_t completedFence, std::string& error)
+bool RtxdiResources::ReserveLightData(ID3D12Device* device, std::size_t lightCount, std::uint64_t lastSubmittedFence,
+    std::uint64_t completedFence, std::string& error)
 {
     if(!m_initialized || !device)
     {
@@ -312,7 +245,7 @@ bool RtxdiResources::ReserveLightData(ID3D12Device* device, std::size_t currentC
     }
 
     ReleaseCompletedLightData(completedFence);
-    const std::uint64_t neededBytes = (std::max)(RtxdiLightDataLayout::Bytes(currentCount, previousCount), std::uint64_t{4});
+    const std::uint64_t neededBytes = (std::max)(RtxdiLightDataLayout::Bytes(lightCount), std::uint64_t{4});
     return GrowLightData(device, neededBytes, lastSubmittedFence, error);
 }
 
@@ -387,7 +320,6 @@ void RtxdiResources::CommitFrame()
 
     m_context = m_pending->context;
     m_frameIndex = m_context->GetFrameIndex();
-    m_committedLights = std::move(m_pending->lights);
     m_committedSignature = m_pending->signature;
     m_historyValid = true;
     m_pending.reset();
@@ -401,7 +333,6 @@ void RtxdiResources::AbandonFrame()
 void RtxdiResources::InvalidateHistory()
 {
     m_pending.reset();
-    m_committedLights = {};
     m_committedSignature = {};
     m_historyValid = false;
 }

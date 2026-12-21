@@ -66,13 +66,6 @@ namespace
         {ProjectDlssQuality::Quality, "quality"},
         {ProjectDlssQuality::Balanced, "balanced"},
         {ProjectDlssQuality::Performance, "performance"}};
-    constexpr std::pair<ProjectPathTraceDenoiser, std::string_view> kDenoisers[] = {
-        {ProjectPathTraceDenoiser::Off, "off"},
-        {ProjectPathTraceDenoiser::Engine, "engine"},
-        {ProjectPathTraceDenoiser::NrdReblur, "nrdReblur"},
-        {ProjectPathTraceDenoiser::NrdRelax, "nrdRelax"},
-        {ProjectPathTraceDenoiser::NrdHybrid, "nrdHybrid"},
-        {ProjectPathTraceDenoiser::DlssRayReconstruction, "dlssRayReconstruction"}};
     constexpr std::pair<ProjectPathTraceEstimator, std::string_view> kEstimators[] = {
         {ProjectPathTraceEstimator::ReSTIRDI, "restirDI"},
         {ProjectPathTraceEstimator::ReSTIRPTEnhanced, "restirPTEnhanced"}};
@@ -339,7 +332,8 @@ namespace
 
         const auto denoising = pathTracingReader.Child("denoising");
         denoising.Bool("cameraJitter", pathTracing.cameraJitter);
-        denoising.Name("denoiser", pathTracing.denoiser, kDenoisers);
+        // R-45: Path Tracing is denoised by DLSS Ray Reconstruction only. A saved "denoiser" (off, engine, nrdReblur,
+        // nrdRelax, nrdHybrid or dlssRayReconstruction) is no longer read: every value loads as Ray Reconstruction.
         denoising.Name("view", pathTracing.denoiserView, kDenoiserViews);
         denoising.Name("signal", pathTracing.denoiserSignal, kDenoiserSignals);
         denoising.Float("viewExposureStops", pathTracing.viewExposureStops, PT::MinimumViewExposureStops,
@@ -529,12 +523,6 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
             "rendering.pathTracing.dlss.quality was invalid; using quality.", warnings, valid);
     }
 
-    if(!IsKnown(kDenoisers, pathTracing.denoiser))
-    {
-        Repair(pathTracing.denoiser, pathTracingDefaults.denoiser,
-            "rendering.pathTracing.denoising.denoiser was invalid; using nrdHybrid.", warnings, valid);
-    }
-
     if(!IsKnown(kDenoiserViews, pathTracing.denoiserView))
     {
         Repair(pathTracing.denoiserView, pathTracingDefaults.denoiserView,
@@ -598,11 +586,6 @@ std::string_view ToSerializedName(ProjectPsrMode value)
 std::string_view ToSerializedName(ProjectDlssQuality value)
 {
     return NameOf(kDlssQualities, value);
-}
-
-std::string_view ToSerializedName(ProjectPathTraceDenoiser value)
-{
-    return NameOf(kDenoisers, value);
 }
 
 std::string_view ToSerializedName(ProjectPathTraceEstimator value)
@@ -794,7 +777,8 @@ namespace ProjectSettingsFile
 
         auto& denoising = ObjectMember(pathTracing, "denoising");
         denoising["cameraJitter"] = pt.cameraJitter;
-        denoising["denoiser"] = ToSerializedName(pt.denoiser);
+        // R-45: always Ray Reconstruction, so an older Engine opening this project selects it too.
+        denoising["denoiser"] = "dlssRayReconstruction";
         denoising["view"] = ToSerializedName(pt.denoiserView);
         denoising["signal"] = ToSerializedName(pt.denoiserSignal);
         denoising["viewExposureStops"] = pt.viewExposureStops;

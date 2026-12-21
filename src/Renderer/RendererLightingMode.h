@@ -75,24 +75,18 @@ struct PathTraceReferenceSettings
     bool operator==(const PathTraceReferenceSettings&) const = default;
 };
 
-// NRD.2: the denoiser of the raster-primary path-traced modes. Off presents the progressive mean; Engine is the RTXPT
-// D.2/D.3 temporal and spatial denoiser. NrdReblur (NRD.4B) and NrdRelax (NRD.RELAX.4) are standalone NRD denoisers;
-// NrdHybrid (HYBRID.5) is RELAX diffuse plus REBLUR specular from one NRD instance. All three are experimental. The values
-// are stable.
+// The denoiser of the raster-primary path-traced mode (Path Tracing). R-45 (Josh, 2026-12-20): Path Tracing is denoised by
+// DLSS Ray Reconstruction only; without it Path Tracing is unavailable and Ray Tracing renders. RayReconstruction is what
+// Path Tracing always runs: the path tracer extracts its signal for RR, and a Path Tracing frame RR does not evaluate (an
+// unlit frame, or one before RR takes effect) presents through the Engine stages. Off presents the progressive mean
+// (Reference and diagnostics); Engine is the RTXPT D.2/D.3 temporal and spatial denoiser, which no setting selects any more.
+// The NRD path-tracing denoisers (REBLUR, RELAX, the NRD Hybrid) were removed with R-45.
 enum class PathTraceDenoiserMode
 {
     Off,
     Engine,
-    NrdReblur,
-    NrdRelax,
-    NrdHybrid
+    RayReconstruction
 };
-
-inline bool IsNrdPathTraceDenoiserMode(PathTraceDenoiserMode mode)
-{
-    return mode == PathTraceDenoiserMode::NrdReblur || mode == PathTraceDenoiserMode::NrdRelax ||
-        mode == PathTraceDenoiserMode::NrdHybrid;
-}
 
 // SHARC is NVIDIA SHARC v1.8.3 (Documentation/Rendering/NVIDIA_SHARC_Integration_A.md). Build Game cooks its shaders
 // (PS.5D) when the SHARC headers are present; a build without them reports SHARC unavailable in packaged games. Engine's

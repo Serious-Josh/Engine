@@ -3,9 +3,8 @@
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Core/Log.h"
-#ifdef _DEBUG
+#include "Renderer/LoggedWait.h"
 #include "GraphicsDevice.h"
-#endif
 
 #include <algorithm>
 #include <cstring>
@@ -37,9 +36,7 @@ namespace
     {
         Log::Error(message);
         Log::Error("Upload device removal HRESULT: " + std::to_string(device->GetDeviceRemovedReason()));
-#ifdef _DEBUG
         GraphicsDevice::ReportDeviceRemovedData(device, "ResourceUploader::FailUploadSynchronization");
-#endif
         Log::Error("Upload work may still be in flight; aborting without staging release or resource teardown.");
         std::abort();
     }
@@ -542,7 +539,10 @@ bool ResourceUploader::FinishUpload(ID3D12Resource* uploadBuffer)
         {
             // S0.0 diagnostics: the calling thread blocks here until the copy completes.
             const StreamingTelemetry::Scope waitTiming(StreamingTelemetry::Metric::UploadWaitNs);
-            waitResult = WaitForSingleObject(static_cast<HANDLE>(m_fenceEvent), INFINITE);
+            waitResult = WaitLogged(static_cast<HANDLE>(m_fenceEvent), "The upload fence wait", [&]
+            {
+                return "fence " + std::to_string(m_fence->GetCompletedValue());
+            });
         }
 
         if (waitResult == WAIT_FAILED)

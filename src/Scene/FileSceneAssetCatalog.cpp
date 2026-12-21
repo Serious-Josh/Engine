@@ -2,6 +2,7 @@
 #include "Debug/MemoryRegistry.h"
 #include "Scene/PreparedScene.h"
 #include "Scene/FileSceneAssetCatalog.h"
+#include "Debug/StreamingTelemetry.h"
 #include "Renderer/MeshArena.h"
 #include "Scene/MaterialParameterPropagation.h"
 #include "Core/Log.h"
@@ -26,6 +27,7 @@
 #include "Debug/MeshLoadTiming.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <atomic>
 #include <cctype>
@@ -741,7 +743,9 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
         const auto modified = std::filesystem::last_write_time(resolved.resolvedPath);
         const auto size = std::filesystem::file_size(resolved.resolvedPath);
 
-        if(!MaterialAssetSerializer::LoadFromFile(resolved.resolvedPath, data, &error))
+        // C9 (W-20b): a level's materials were usually read and parsed on a worker already (WarmLevelAssets).
+        if(!MaterialAssetSerializer::TakePreloaded(resolved.resolvedPath, modified, size, data) &&
+            !MaterialAssetSerializer::LoadFromFile(resolved.resolvedPath, data, &error))
         {
             return fail("Failed to load material " + std::string(reference) + ": " + error);
         }
@@ -2652,10 +2656,15 @@ Mesh* FileSceneAssetCatalog::FindRetainedMesh(std::string_view reference)
         return nullptr;
     }
 
-    for (const auto& [key, asset] : m_projectMeshes)
+    const std::string text = id->ToString();
+
+    // Ordered by asset id, so one mesh's versions are together.
+    for (auto found = m_projectMeshes.lower_bound(MeshCacheKey::FirstOf(text));
+        found != m_projectMeshes.end() && std::get<1>(found->first) == text; ++found)
     {
-        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) &&
-            std::get<1>(key) == id->ToString() && asset->published && asset->geometry)
+        const auto& [key, asset] = *found;
+
+        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) && asset->published && asset->geometry)
         {
             return &asset->mesh;
         }
@@ -2665,7 +2674,7 @@ Mesh* FileSceneAssetCatalog::FindRetainedMesh(std::string_view reference)
 }
 
 bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& authored,
-    ResolvedSceneObject& output, std::string* errorMessage)
+    ResolvedSceneObject& output, std::string* errorMessage, SharedReferences* shared)
 {
     const auto fail = [&](const std::string& message)
     {
@@ -2676,8 +2685,52 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
 
         return false;
     };
+    const bool timed = shared && StreamingTelemetry::Enabled();
+    // Only successful answers are shared; a failure is found, and explained, for each object.
+    const auto resolveMaterial = [&](const std::string& reference) -> Material*
+    {
+        if (shared)
+        {
+            if (const auto found = shared->materials.find(reference); found != shared->materials.end())
+            {
+                return found->second;
+            }
+        }
 
-    if (!ValidateMetadataMeshReference(authored.meshReference, errorMessage))
+        const auto lookup = timed ? StreamingTelemetry::Clock::now() : StreamingTelemetry::Clock::time_point{};
+        Material* const resolved = ResolveMaterial(reference);
+
+        if (timed)
+        {
+            shared->materialNanoseconds += StreamingTelemetry::ElapsedNanoseconds(lookup);
+        }
+
+        // This catalog's own resolver only returns its own materials; a streamed level does not search them all to confirm it.
+        assert(!resolved || OwnsMaterial(*resolved));
+
+        if (!resolved || (!shared && !OwnsMaterial(*resolved)))
+        {
+            return nullptr;
+        }
+
+        if (shared)
+        {
+            shared->materials.emplace(reference, resolved);
+        }
+
+        return resolved;
+    };
+    const auto sharedMesh = shared ? shared->meshes.find(authored.meshReference) : decltype(shared->meshes.end()){};
+    const bool meshKnown = shared && sharedMesh != shared->meshes.end();
+    const auto meshCheck = timed && !meshKnown ? StreamingTelemetry::Clock::now() : StreamingTelemetry::Clock::time_point{};
+    bool meshValid = meshKnown || ValidateMetadataMeshReference(authored.meshReference, errorMessage);
+
+    if (timed && !meshKnown)
+    {
+        shared->meshCheckNanoseconds += StreamingTelemetry::ElapsedNanoseconds(meshCheck);
+    }
+
+    if (!meshValid)
     {
         // Undo may restore an authored instance after its source file disappears.
         // Missing is reported only after resolver containment checks succeed.
@@ -2700,10 +2753,10 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
         }
     }
 
-    const auto reference = authored.materialReference.empty() ? "builtin:default" : authored.materialReference;
-    Material* material = ResolveMaterial(reference);
+    const std::string reference = authored.materialReference.empty() ? "builtin:default" : authored.materialReference;
+    Material* material = resolveMaterial(reference);
 
-    if (!material || !OwnsMaterial(*material))
+    if (!material)
     {
         return fail("Editor object material ownership/resolution failed: " + GetLastMaterialError());
     }
@@ -2714,8 +2767,19 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
     object.meshBindingEmpty = authored.meshReference.empty();
 
     RenderSlotBinding runtime;
-    runtime.mesh = FindRetainedMesh(authored.meshReference);
+    const auto meshFind = timed && !meshKnown ? StreamingTelemetry::Clock::now() : StreamingTelemetry::Clock::time_point{};
+    runtime.mesh = meshKnown ? sharedMesh->second : FindRetainedMesh(authored.meshReference);
     runtime.material = material;
+
+    if (timed && !meshKnown)
+    {
+        shared->meshFindNanoseconds += StreamingTelemetry::ElapsedNanoseconds(meshFind);
+    }
+
+    if (shared && !meshKnown && meshValid)
+    {
+        shared->meshes.emplace(authored.meshReference, runtime.mesh);
+    }
 
     if (runtime.mesh)
     {
@@ -2732,9 +2796,9 @@ bool FileSceneAssetCatalog::PrepareEditorObject(const SceneObjectDocument& autho
             return fail("Editor object has an unknown resident material slot: " + slot);
         }
 
-        Material* overrideMaterial = ResolveMaterial(overrideReference);
+        Material* overrideMaterial = resolveMaterial(overrideReference);
 
-        if (!overrideMaterial || !OwnsMaterial(*overrideMaterial))
+        if (!overrideMaterial)
         {
             return fail("Editor object override material ownership/resolution failed: " + GetLastMaterialError());
         }
@@ -2825,10 +2889,15 @@ const MeshMetadata* FileSceneAssetCatalog::FindRetainedSlotMetadata(std::string_
         return nullptr;
     }
 
-    for (const auto& [key, asset] : m_projectMeshes)
+    const std::string text = id->ToString();
+
+    // Ordered by asset id, so one mesh's versions are together.
+    for (auto found = m_projectMeshes.lower_bound(MeshCacheKey::FirstOf(text));
+        found != m_projectMeshes.end() && std::get<1>(found->first) == text; ++found)
     {
-        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) &&
-            std::get<1>(key) == id->ToString() && asset->published && asset->geometry)
+        const auto& [key, asset] = *found;
+
+        if ((std::get<5>(key) == MeshPreparationSourceKind::FBX || m_archiveStreaming) && asset->published && asset->geometry)
         {
             return &asset->geometry->metadata;
         }
@@ -2870,13 +2939,9 @@ Material* FileSceneAssetCatalog::FindRetainedMaterial(std::string_view reference
         return nullptr;
     }
 
-    for (auto& [key, material] : m_projectMaterials)
-    {
-        if (std::get<1>(key) == id->ToString())
-        {
-            return &material;
-        }
-    }
+    const std::string text = id->ToString();
 
-    return nullptr;
+    // Ordered by asset id (MaterialCacheKey).
+    const auto found = m_projectMaterials.lower_bound(MaterialCacheKey{std::filesystem::path{}, text});
+    return found != m_projectMaterials.end() && found->first.second == text ? &found->second : nullptr;
 }

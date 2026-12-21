@@ -1,10 +1,13 @@
 #include "Scene/SceneDocumentAdapter.h"
+#include "Core/JobPool.h"
 #include "Scene/SceneViewSettings.h"
 #include "Scene/SceneEcsComponents.h"
 
 #include "Scene/Scene.h"
 #include "Scene/SceneCommit.h"
 
+#include <cstdlib>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -177,6 +180,83 @@ bool SceneDocumentsEqual(
     return true;
 }
 
+void FreeSceneDocumentOnWorker(SceneDocument&& document) noexcept
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_DOCUMENT_WORKER_FREE");
+        return !value || *value != '0';
+    }();
+
+    // Small documents are not worth a job.
+    if(!enabled || document.objects.size() < 1024)
+    {
+        SceneDocument released = std::move(document);
+        return;
+    }
+
+    try
+    {
+        auto released = std::make_shared<SceneDocument>(std::move(document));
+        JobPool::Pool::Shared().Submit(JobPool::Priority::Background, 0,
+            [released = std::move(released)](const JobPool::Context&) mutable { released.reset(); });
+    }
+    catch(...)
+    {
+        // Not handed off: freed here (the moved-from document keeps nothing, or the shared copy is released by the unwind).
+    }
+}
+
+void FreeSceneDocumentOnWorker(std::shared_ptr<const SceneDocument>&& document) noexcept
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_DOCUMENT_WORKER_FREE");
+        return !value || *value != '0';
+    }();
+
+    if(!enabled || !document || document->objects.size() < 1024)
+    {
+        document.reset();
+        return;
+    }
+
+    try
+    {
+        JobPool::Pool::Shared().Submit(JobPool::Priority::Background, 0,
+            [released = std::move(document)](const JobPool::Context&) mutable { released.reset(); });
+    }
+    catch(...)
+    {
+        document.reset();
+    }
+}
+
+SceneDocument CopySceneDocumentHeader(const SceneDocument& document)
+{
+    SceneDocument header;
+    header.schemaVersion = document.schemaVersion;
+    header.kind = document.kind;
+    header.owningWorld = document.owningWorld;
+    header.members = document.members;
+    header.levelStreaming = document.levelStreaming;
+    header.environmentOverrides = document.environmentOverrides;
+    header.id = document.id;
+    header.name = document.name;
+    header.environmentReference = document.environmentReference;
+    header.skyType = document.skyType;
+    header.physicalSky = document.physicalSky;
+    header.camera = document.camera;
+    header.lightingSettings = document.lightingSettings;
+    header.voxelBake = document.voxelBake;
+    header.mistRendering = document.mistRendering;
+    header.airEnvironment = document.airEnvironment;
+    header.airSimulation = document.airSimulation;
+    header.environmentalHaze = document.environmentalHaze;
+    header.weather = document.weather;
+    return header;
+}
+
 bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& right)
 {
     if (left.schemaVersion != right.schemaVersion || left.kind != right.kind || left.owningWorld != right.owningWorld ||
@@ -208,6 +288,14 @@ bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& r
     if(left.environmentalHaze != right.environmentalHaze) return false;
 
     return left.skyType == right.skyType && left.physicalSky == right.physicalSky;
+}
+
+bool SceneObjectDocumentEqualsWithTransform(const SceneObjectDocument& object, const Transform& transform)
+{
+    // The identity, reference and binding fields equal themselves; the components are compared as SceneObjectDocumentsEqual
+    // does (a value that does not equal itself fails there too).
+    return SceneEcs::DocumentComponentsEqual(object, object) && SameVector(object.transform.position, transform.position) &&
+        SameVector(object.transform.rotation, transform.rotation) && SameVector(object.transform.scale, transform.scale);
 }
 
 bool SceneObjectDocumentsEqual(const SceneObjectDocument& a, const SceneObjectDocument& b)

@@ -17,7 +17,8 @@ struct ID3D12Resource;
 //
 // Build boundary: only the Editor executable (Engine) links MemoryRegistry.cpp. Every other consumer of EngineCore,
 // including the packaged EngineRuntime, resolves these functions from MemoryRegistryDisabled.cpp, whose bodies are
-// empty. Packaged games therefore contain no sentinel type, no allocation-size queries and no registration state.
+// empty. Packaged games therefore contain no sentinel type, no allocation-size queries and no registration state, except for
+// the hang diagnostics that TrackResource passes resources to in every build (MemoryReleaseLog.h, off by default).
 enum class MemoryCategory : std::uint8_t
 {
     CoreRenderer,

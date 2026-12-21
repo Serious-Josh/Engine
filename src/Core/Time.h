@@ -17,6 +17,12 @@ class Time
     // ENGINE_VERIFICATION_FIXED_FRAME_TIME=<seconds> at Initialize; a verifier may also set or clear it. Release and
     // non-verification builds always measure.
     void SetFixedDeltaForVerification(std::optional<double> seconds);
+
+    // True while frames report a fixed delta: rendering state must then not depend on wall-clock timing anywhere.
+    bool HasFixedDeltaForVerification() const
+    {
+        return m_fixedDeltaForVerification.has_value();
+    }
 #endif
 
     private:

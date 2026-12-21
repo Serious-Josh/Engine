@@ -9,6 +9,11 @@
 class SceneAssetResolver;
 class FileSceneAssetCatalog;
 
+// T-15: frees resolved objects nothing references any more on a background worker, as FreeSceneDocumentOnWorker does for
+// documents. Their bindings hold strings and non-owning pointers only, so freeing them releases no engine resource.
+// ENGINE_SCENE_DOCUMENT_WORKER_FREE=0: freed here, as before.
+void FreeResolvedObjectsOnWorker(std::vector<ResolvedSceneObject>&& objects) noexcept;
+
 struct PreparedScene
 {
     std::string environmentReference;

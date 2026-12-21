@@ -692,7 +692,7 @@ void RayGeneration()
             RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
             SHADOW_RAY_MASK,
             0,
-            1,
+            HIT_GROUP_GEOMETRY_STRIDE,
             0,
             ray,
             payload

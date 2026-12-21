@@ -57,6 +57,8 @@ class DescriptorHeap
     // fence has completed or the submission lifetime changed.
     void Collect(std::uint64_t submissionLifetime, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
     size_t GetPendingCount() const;
+    // Diagnostics: per index, 1 when a frame recorded now must not read it (free, or released before this frame began).
+    void CollectReleased(std::vector<std::uint8_t>& released) const;
     unsigned int GetCapacity() const noexcept { return m_capacity; }
 
     // True when `count` descriptors can be allocated now. Lets transactions check capacity

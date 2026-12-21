@@ -20,89 +20,69 @@ inline constexpr std::uint32_t RtxdiInitialEnvironmentSamples = 1;
 inline constexpr std::uint32_t RtxdiInitialBrdfSamples = 1;
 
 
-// PT.2B: the frame's RTXDI light data, a raw buffer the direct pass reads (RtxdiResources::GetLightDataSRVIndex). In order:
-// currentLightCount records, previousLightCount records (RtxdiLightRecord, 64 bytes each), then currentLightCount
-// current-to-previous and previousLightCount previous-to-current translation entries (int32, -1 for no counterpart).
+// PT.2B: the frame's RTXDI light data, a raw buffer the direct pass reads (RtxdiResources::GetLightDataSRVIndex): one
+// RtxdiLightRecord (64 bytes) per light of the frame.
 struct RtxdiLightDataLayout
 {
     static constexpr std::uint32_t RecordBytes = sizeof(RtxdiLightRecord);
-    static constexpr std::uint32_t TranslationBytes = sizeof(std::int32_t);
-    // Many-light M2: the initial allocation (both frames with the sun, the HDRI and one table light); the buffer grows with
-    // the light count (RtxdiResources::RecordLightData).
-    static constexpr std::uint32_t InitialBytes = 2 * 3 * (RecordBytes + TranslationBytes);
+    // Many-light M2: the initial allocation (the sun, the HDRI and one table light); the buffer grows with the light count
+    // (RtxdiResources::RecordLightData).
+    static constexpr std::uint32_t InitialBytes = 3 * RecordBytes;
     // Many-light M3: shaders address the buffer with 32-bit byte offsets, so the whole layout must stay within 4 GiB.
-    // Sizes and offsets are computed in 64 bits so a caller can check them against this before narrowing.
+    // Sizes are computed in 64 bits so a caller can check them against this before narrowing.
     static constexpr std::uint64_t MaximumBytes = UINT32_MAX;
 
-    static constexpr std::uint64_t PreviousRecordsOffset(std::uint64_t currentCount) noexcept
+    static constexpr std::uint64_t Bytes(std::uint64_t lightCount) noexcept
     {
-        return currentCount * RecordBytes;
-    }
-
-    static constexpr std::uint64_t TranslationOffset(std::uint64_t currentCount, std::uint64_t previousCount) noexcept
-    {
-        return (currentCount + previousCount) * RecordBytes;
-    }
-
-    static constexpr std::uint64_t Bytes(std::uint64_t currentCount, std::uint64_t previousCount) noexcept
-    {
-        return (currentCount + previousCount) * (RecordBytes + TranslationBytes);
+        return lightCount * RecordBytes;
     }
 };
 
 static_assert(RtxdiLightDataLayout::RecordBytes == 64);
 
 // Root constant buffer b2 of the ReSTIR DI direct pass (PathTraceReSTIRDIDirectCS) only; identical layout to
-// RtxdiConstants in PathTraceReference.hlsl. NrdHistoryConfidence.hlsli reads the leading rows up to motionIndex.
+// RtxdiConstants in PathTraceReference.hlsl.
 struct PathTraceRtxdiConstants
 {
     RTXDI_LightBufferParameters lightBuffer{};
     RTXDI_ReservoirBufferParameters reservoirBuffer{};
-    RTXDI_DIBufferIndices bufferIndices{};
 
     // RWStructuredBuffer<RTXDI_PackedDIReservoir> UAV in the resource descriptor heap.
     std::uint32_t reservoirBufferIndex = 0;
     std::uint32_t localLightSamples = 0;
     std::uint32_t infiniteLightSamples = 0;
-    // WNP.2: 1 shadow-tests the selected initial sample before reuse (PathTraceReference.hlsl rtxdiInitialVisibility).
+    // WNP.2: 1 shadow-tests the selected initial sample (PathTraceReference.hlsl rtxdiInitialVisibility).
     std::uint32_t initialVisibility = 0;
 
-    // PT.2B: the raw SRV of the frame's light data (RtxdiLightDataLayout) and its two record counts.
+    // PT.2B: the raw SRV of the frame's light data (RtxdiLightDataLayout) and its record count.
     std::uint32_t lightDataIndex = 0xFFFFFFFFu;
     std::uint32_t currentLightCount = 0;
-    std::uint32_t previousLightCount = 0;
     // PT.2B, Reservoir environment strategy only: candidates per path sample (RTXDI's numEnvironmentSamples and
     // numBrdfSamples); 0 elsewhere.
     std::uint32_t environmentSamples = 0;
-
     std::uint32_t brdfSamples = 0;
-    // 1 when previous reservoirs, previous surfaces, previous light records and the translation may be read.
-    std::uint32_t historyValid = 0;
-    // Buffer<float2> neighbor offsets and the G-buffer motion texture (current UV - previous UV, view-depth delta).
+
+    // ReSTIR GI reuse: Buffer<float2> neighbor offsets and the G-buffer motion texture (current UV - previous UV,
+    // view-depth delta).
     std::uint32_t neighborOffsetsIndex = 0;
     std::uint32_t motionIndex = 0;
+    // PT.2A: 1 lets final shading reuse the initial-visibility result for a provably identical ray.
+    std::uint32_t reuseInitialVisibility = 0;
+    // ReSTIR GI temporal reuse: the frame's permutation-sampling random number (RtxdiFrame::giRandomNumber).
+    std::uint32_t giRandomNumber = 0;
 
-    // RTXPT.3 R3.5/R3.6: fused spatiotemporal reuse.
     RTXDI_RuntimeParameters runtime{};
-    RTXDI_DISpatioTemporalResamplingParameters spatioTemporal{};
 
+    // ReSTIR GI reuse: the previous frame's G-buffer and camera, set while history is usable.
     std::uint32_t previousDepthIndex = 0;
     std::uint32_t previousSurfaceIndex = 0;
     std::uint32_t previousGeometricNormalIndex = 0;
     std::uint32_t previousMaterialIndex = 0;
 
-    // PT.2A: 1 lets final shading reuse the initial-visibility result for a provably identical ray; 2 (diagnostics) also
-    // traces that ray and counts disagreements.
-    std::uint32_t reuseInitialVisibility = 0;
-    // PT.2A diagnostics: RtxdiDiagnosticCounter UAV, or UINT32_MAX (no counting).
-    std::uint32_t diagnosticCountersIndex = 0xFFFFFFFFu;
-    std::uint32_t padding0 = 0;
-    std::uint32_t padding1 = 0;
-
     // Linear depth is dot(forward, position - camera position) for the current and the previous camera.
     float previousCameraPosition[3]{};
-    // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces (raw UAV), or 0xFFFFFFFF.
-    std::uint32_t reuseSurfaceIndex = 0xFFFFFFFFu;
+    // M4.3 ReGIR: the presampled slots' UAV, or 0xFFFFFFFF (Renderer::PrepareRtxdiFrame).
+    std::uint32_t padding0 = 0;
     float cameraForward[3]{};
     // ReSTIR GI for the hybrid (step 2, former padding): the GI reservoirs (structured UAV), or 0xFFFFFFFF; 1 when last
     // frame's GI reservoirs may be reused.
@@ -120,27 +100,26 @@ struct PathTraceRtxdiConstants
     float giBoilingStart = 30.0f;
     float giBoilingEnd = 50.0f;
     std::uint32_t giBoilingByDistance = 0;
-    std::uint32_t giBoilingPadding[3]{};
+    // The published light-sampling buffer the direct pass's light walk reads, or 0xFFFFFFFF (Renderer::PrepareRtxdiFrame).
+    std::uint32_t padding1 = 0;
+    std::uint32_t giBoilingPadding[2]{};
 };
 
 static_assert(sizeof(RTXDI_LightBufferParameters) == 48);
 static_assert(sizeof(RTXDI_ReservoirBufferParameters) == 16);
-static_assert(sizeof(RTXDI_DIBufferIndices) == 32);
 static_assert(sizeof(RTXDI_RuntimeParameters) == 16);
-static_assert(sizeof(RTXDI_DISpatioTemporalResamplingParameters) == 48);
 static_assert(sizeof(Matrix4) == 64);
 static_assert(offsetof(PathTraceRtxdiConstants, reservoirBuffer) == 48);
-static_assert(offsetof(PathTraceRtxdiConstants, bufferIndices) == 64);
-static_assert(offsetof(PathTraceRtxdiConstants, reservoirBufferIndex) == 96);
-static_assert(offsetof(PathTraceRtxdiConstants, lightDataIndex) == 112);
-static_assert(offsetof(PathTraceRtxdiConstants, brdfSamples) == 128);
+static_assert(offsetof(PathTraceRtxdiConstants, reservoirBufferIndex) == 64);
+static_assert(offsetof(PathTraceRtxdiConstants, lightDataIndex) == 80);
+static_assert(offsetof(PathTraceRtxdiConstants, neighborOffsetsIndex) == 96);
 // HLSL starts each structure member on a 16-byte register.
-static_assert(offsetof(PathTraceRtxdiConstants, runtime) == 144);
-static_assert(offsetof(PathTraceRtxdiConstants, spatioTemporal) == 160);
-static_assert(offsetof(PathTraceRtxdiConstants, previousDepthIndex) == 208);
-static_assert(offsetof(PathTraceRtxdiConstants, reuseInitialVisibility) == 224);
-static_assert(offsetof(PathTraceRtxdiConstants, previousCameraPosition) == 240);
-static_assert(offsetof(PathTraceRtxdiConstants, previousInverseCameraRelativeViewProjection) == 288);
+static_assert(offsetof(PathTraceRtxdiConstants, runtime) == 112);
+static_assert(offsetof(PathTraceRtxdiConstants, previousDepthIndex) == 128);
+static_assert(offsetof(PathTraceRtxdiConstants, previousCameraPosition) == 144);
+static_assert(offsetof(PathTraceRtxdiConstants, cameraForward) == 160);
+static_assert(offsetof(PathTraceRtxdiConstants, previousCameraForward) == 176);
+static_assert(offsetof(PathTraceRtxdiConstants, previousInverseCameraRelativeViewProjection) == 192);
 // Matches the HLSL cbuffer size DXC reflects for RtxdiConstants.
-static_assert(offsetof(PathTraceRtxdiConstants, giBoilingNear) == 352);
-static_assert(sizeof(PathTraceRtxdiConstants) == 384);
+static_assert(offsetof(PathTraceRtxdiConstants, giBoilingNear) == 256);
+static_assert(sizeof(PathTraceRtxdiConstants) == 288);

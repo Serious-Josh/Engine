@@ -2904,7 +2904,7 @@ void AirField::RecordActivityCopy(ID3D12GraphicsCommandList* commandList, unsign
     slot.recorded = true;
 }
 
-void AirField::PollActivity(std::uint64_t completedFence)
+void AirField::PollActivity(std::uint64_t completedFence, unsigned int frameIndex)
 {
     // Oldest first, so the recovery counters' differences follow the frames' order.
     std::array<ActivitySlot*, std::tuple_size_v<decltype(m_activitySlots)>> ready{};
@@ -2912,7 +2912,8 @@ void AirField::PollActivity(std::uint64_t completedFence)
 
     for(ActivitySlot& slot : m_activitySlots)
     {
-        if(slot.fence != 0 && slot.fence <= completedFence && slot.readback)
+        if(slot.fence != 0 && slot.fence <= completedFence && slot.readback &&
+            (!m_repeatableReadbacks || &slot == &m_activitySlots[frameIndex % m_activitySlots.size()]))
         {
             ready[count++] = &slot;
         }
@@ -3016,11 +3017,12 @@ void AirField::MarkSubmitted(unsigned int frameIndex, std::uint64_t fence) noexc
     }
 }
 
-void AirField::PollEmissionStatus(std::uint64_t completedFence)
+void AirField::PollEmissionStatus(std::uint64_t completedFence, unsigned int frameIndex)
 {
     for(StatusSlot& slot : m_statusSlots)
     {
-        if(slot.fence == 0 || slot.fence > completedFence || !slot.readback)
+        if(slot.fence == 0 || slot.fence > completedFence || !slot.readback ||
+            (m_repeatableReadbacks && &slot != &m_statusSlots[frameIndex % m_statusSlots.size()]))
         {
             continue;
         }
@@ -3356,11 +3358,12 @@ void AirField::CopyMistEmitterStatus(ID3D12GraphicsCommandList* commandList, uns
     slot.recorded = true;
 }
 
-void AirField::PollMistEmitterStatus(std::uint64_t completedFence)
+void AirField::PollMistEmitterStatus(std::uint64_t completedFence, unsigned int frameIndex)
 {
     for(StatusSlot& slot : m_mistStatusSlots)
     {
-        if(slot.fence == 0 || slot.fence > completedFence || !slot.readback)
+        if(slot.fence == 0 || slot.fence > completedFence || !slot.readback ||
+            (m_repeatableReadbacks && &slot != &m_mistStatusSlots[frameIndex % m_mistStatusSlots.size()]))
         {
             continue;
         }
@@ -3593,9 +3596,9 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
     std::uint64_t completedFence)
 {
     CollectRetired(completedFence);
-    PollEmissionStatus(completedFence);
-    PollMistEmitterStatus(completedFence);
-    PollActivity(completedFence);
+    PollEmissionStatus(completedFence, frameIndex);
+    PollMistEmitterStatus(completedFence, frameIndex);
+    PollActivity(completedFence, frameIndex);
     m_lastStepCount = 0;
     // AIR optimization report item 1: heating emitters uploaded from here on make ΔT possibly non-zero again.
     const std::uint64_t heatEpoch = m_heatEpoch;

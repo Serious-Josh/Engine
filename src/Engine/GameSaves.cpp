@@ -266,7 +266,9 @@ void Engine::BeginGameSession(FileSceneRuntime& runtime)
     }
 
 #endif
-    m_gameSaves.m_directory = runtime.IsArchiveActivation() ? PackagedSaveDirectory() : GetActiveProject().GetRoot() / ".engine" / "Saves";
+    // Neither an archive nor an open project: there is no folder, and saving reports that.
+    m_gameSaves.m_directory = runtime.IsArchiveActivation() ? PackagedSaveDirectory() :
+        HasActiveProject() ? GetActiveProject().GetRoot() / ".engine" / "Saves" : std::filesystem::path{};
 }
 
 bool Engine::AdvanceGameSaves(FileSceneRuntime& runtime, const std::function<bool(std::string&)>& start, std::string& error)

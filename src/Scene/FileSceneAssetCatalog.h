@@ -195,9 +195,20 @@ public:
     // Synchronous loading outside active recording. Borrows remain stable until Shutdown.
     // Changed source content requires a scene reload; live geometry is never replaced.
     Mesh* ResolveMesh(std::string_view reference) override;
-    // Editor mutation only: reuses upload-complete catalog geometry, never imports.
+    // What the references of one insertion's objects resolved to. Lives for that insertion only: nothing changes the catalog then.
+    struct SharedReferences
+    {
+        std::unordered_map<std::string, Mesh*> meshes;
+        std::unordered_map<std::string, Material*> materials;
+        // Diagnostics (streaming telemetry): the time of the first lookups of meshes (the check, then finding it) and of materials.
+        std::uint64_t meshCheckNanoseconds = 0;
+        std::uint64_t meshFindNanoseconds = 0;
+        std::uint64_t materialNanoseconds = 0;
+    };
+
+    // Editor mutation only: reuses upload-complete catalog geometry, never imports. With `shared`, each reference is resolved once.
     bool PrepareEditorObject(const SceneObjectDocument& authored, ResolvedSceneObject& object,
-        std::string* errorMessage);
+        std::string* errorMessage, SharedReferences* shared = nullptr);
     Mesh* FindRetainedMesh(std::string_view reference);
     const MeshMetadata* FindRetainedSlotMetadata(std::string_view reference) const;
 
@@ -578,7 +589,22 @@ private:
     const ProjectAssetRegistry* m_registry = nullptr;
     std::string m_materialError;
 
-    using MaterialCacheKey = std::pair<std::filesystem::path, std::string>;
+    // A material's project folder and id. Ordered by id first, and equal folders are recognised by their text: a project has one
+    // folder, and comparing paths part by part at every step of a lookup cost more than the lookup.
+    struct MaterialCacheKey : std::pair<std::filesystem::path, std::string>
+    {
+        using std::pair<std::filesystem::path, std::string>::pair;
+
+        friend bool operator<(const MaterialCacheKey& left, const MaterialCacheKey& right)
+        {
+            if(const int order = left.second.compare(right.second); order != 0)
+            {
+                return order < 0;
+            }
+
+            return left.first.native() != right.first.native() && left.first < right.first;
+        }
+    };
 
     std::map<MaterialCacheKey, Material> m_projectMaterials;
 
@@ -635,6 +661,19 @@ private:
         std::unordered_map<std::string, ResolvedMaterial> resolvedMaterials;
         std::map<std::filesystem::path, PinnedSource> sources; // Resolved FBX path.
         std::unordered_map<std::string, ResolvedSource> resolutions; // Exact authored reference.
+
+        // A mesh that passed the whole residency check in this pass: its geometry and its source, which the pass keeps locked.
+        struct CheckedMesh
+        {
+            std::string reference;
+            D3D12_GPU_VIRTUAL_ADDRESS vertexAddress = 0;
+            D3D12_GPU_VIRTUAL_ADDRESS indexAddress = 0;
+            std::uint64_t registryRevision = 0;
+            const PinnedSource* source = nullptr; // An FBX file's.
+            std::shared_ptr<const CookedMeshResidencyEvidence> cookedPreparation;
+            std::shared_ptr<const void> cookedAcceptance;
+        };
+        std::unordered_map<const Mesh*, CheckedMesh> checkedMeshes;
         // S0.7B: the canonical project root, resolved once per pass (the project directory cannot be replaced during one
         // read-only Engine-thread operation).
         std::optional<std::filesystem::path> canonicalProject;

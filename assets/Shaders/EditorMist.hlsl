@@ -246,8 +246,8 @@ cbuffer EditorMistConstants : register(b0)
     uint hazeLampLighting;
     uint hazeLampListIndex;
     uint hazeLampTilesX;
-    // The frame's haze visibility volume (HazeVisibility.hlsli): rooms block the haze's sun and ambient light and the AIR
-    // mist's ambient light. 0xFFFFFFFF: open air.
+    // The frame's haze light cache (HazeVisibility.hlsli): the sun and ambient light that reach the haze, and the AIR mist's ambient
+    // light. 0xFFFFFFFF: open air.
     uint hazeVisibilityIndex;
 };
 
@@ -1485,8 +1485,7 @@ void CSFroxelResolve(uint3 froxel : SV_DispatchThreadID)
 // 1 when unbounded). Each medium scatters with its own albedo (mist: its colour; haze: hazeAlbedo; both times the scattering tint and strength), so
 // a segment's scattered light is (sigma_mist albedo_mist L_mist + sigma_haze albedo_haze L_haze) / sigma x (1 - exp(-sigma ds)).
 //   - L_mist is the march's light at the sample, with the mist's per-piece sun visibility;
-//   - L_haze is the same light, its sun and ambient blocked only by rooms (HazeDaylight): air that sees a fair share of the sky counts as
-//     outdoors and keeps both in full;
+//   - L_haze is the same light with the sun and ambient that reach the air there (HazeDaylight, the haze light cache);
 //   - the multiple-scattering isotropy follows the total optical depth crossed (haze included).
 // Inside the AIR window the ray is marched at the mist's steps. Where nothing but haze lies (a clear brick, or anywhere without mist marched,
 // or beyond the window) the haze is integrated exactly: for constant albedo and light, any extinction profile scatters
@@ -1857,42 +1856,45 @@ float HazeDepth(float from, float to, float3 rayDirection, bool bounded)
     return hazeExtinction * integral;
 }
 
-// The thread's column of the haze visibility volume (the entry points that light haze or mist set it); negative: nothing is blocked.
+// The thread's column of the haze visibility volume (the entry points that light haze or mist set it); negative: open air.
 static float2 g_hazeColumn = float2(-1.0, -1.0);
 
-// The (sky, sun) weights of the haze's daylight at a camera distance: 0 in a closed room, 1 outdoors.
-float2 HazeDaylightAt(float t)
+// The haze's daylight at a camera distance: rgb the ambient light that arrives over the open sky's, a the sun's visibility (both 1 in open
+// air, 0 in a closed dark room).
+float4 HazeDaylightAt(float t)
 {
     if(hazeVisibilityIndex == 0xFFFFFFFFu || g_hazeColumn.x < 0.0)
     {
-        return float2(1.0, 1.0);
+        return float4(1.0, 1.0, 1.0, 1.0);
     }
 
     return HazeVisibilityAt(hazeVisibilityIndex, noiseSampler, g_hazeColumn, t);
 }
 
-// The share of the AIR mist's ambient light that reaches a camera distance: the sky's weight. The mist's sun has its own visibility.
-float MistAmbientShare(float t)
+// The AIR mist's ambient light at a camera distance over the open sky's. The mist's sun has its own visibility.
+float3 MistAmbientShare(float t)
 {
-    return HazeDaylightAt(t).x;
+    return HazeDaylightAt(t).rgb;
 }
 
-// The same weights over the haze of [from, to), each part weighted by the light it sends to `from`. A long interval is cut into
+// The same over the haze of [from, to), each part weighted by the light it sends to `from`. A long interval is cut into
 // pieces that grow with distance; a ray whose air is open all the way costs one lookup.
 static const uint HazeDaylightPieces = 8;
 
-float2 HazeDaylight(float from, float to, float3 rayDirection, bool bounded)
+float4 HazeDaylight(float from, float to, float3 rayDirection, bool bounded)
 {
     if(hazeVisibilityIndex == 0xFFFFFFFFu || g_hazeColumn.x < 0.0 || from >= HAZE_VISIBILITY_FAR)
     {
-        return float2(1.0, 1.0);
+        return float4(1.0, 1.0, 1.0, 1.0);
     }
 
     const float reach = min(to, HAZE_VISIBILITY_FAR);
 
-    if(all(HazeVisibilityMean(hazeVisibilityIndex, noiseSampler, g_hazeColumn, reach) > 0.999))
+    const float4 mean = HazeVisibilityMean(hazeVisibilityIndex, noiseSampler, g_hazeColumn, reach);
+
+    if(all(mean > 0.999) && all(mean < 1.001))
     {
-        return float2(1.0, 1.0);
+        return float4(1.0, 1.0, 1.0, 1.0);
     }
 
     const float first = max(from, 1.0);
@@ -1903,7 +1905,7 @@ float2 HazeDaylight(float from, float to, float3 rayDirection, bool bounded)
     }
 
     const float growth = log(reach / first) / float(HazeDaylightPieces);
-    float2 hidden = float2(0.0, 0.0);
+    float4 hidden = float4(0.0, 0.0, 0.0, 0.0);
     float through = 1.0;
     float start = from;
 
@@ -1916,14 +1918,15 @@ float2 HazeDaylight(float from, float to, float3 rayDirection, bool bounded)
         start = end;
     }
 
-    return saturate(1.0 - hidden / max(OneMinusExp(HazeDepth(from, to, rayDirection, bounded)), 1e-12));
+    // Above 1 where the air gets more light than under the open sky.
+    return max(1.0 - hidden / max(OneMinusExp(HazeDepth(from, to, rayDirection, bounded)), 1e-12), 0.0);
 }
 
-// The light the haze scatters toward the camera at a point, per unit scattering coefficient: the march's light, the sun shadowed only by
-// rooms (`daylight`, HazeDaylight).
-float3 HazeLight(float3 world, float3 rayDirection, float3 ambientRadiance, float isotropy, float2 daylight)
+// The light the haze scatters toward the camera at a point, per unit scattering coefficient: the march's light with the sun and
+// ambient that reach the air (`daylight`, HazeDaylight).
+float3 HazeLight(float3 world, float3 rayDirection, float3 ambientRadiance, float isotropy, float4 daylight)
 {
-    return lightingEnabled != 0 ? InScattered(world, rayDirection, daylight.y, ambientRadiance * daylight.x, isotropy, 0.0) :
+    return lightingEnabled != 0 ? InScattered(world, rayDirection, daylight.a, ambientRadiance * daylight.rgb, isotropy, 0.0) :
         float3(1.0, 1.0, 1.0);
 }
 
@@ -2504,9 +2507,9 @@ void AddHazeIntervalHybrid(float2 uv, float from, float to, uint subintervals, f
         const float isotropy = ScatteringIsotropy(opticalDepth, meanAlbedo);
         const float middle = 0.5 * (start + end);
         const float3 world = cameraPosition + rayDirection * middle;
-        const float2 daylight = HazeDaylight(start, end, rayDirection, bounded);
-        const float3 light = lightingEnabled != 0 ? InScatteredHybrid(uv, middle, world, rayDirection, daylight.y,
-            ambientRadiance * daylight.x, isotropy, 0.0) : float3(1.0, 1.0, 1.0);
+        const float4 daylight = HazeDaylight(start, end, rayDirection, bounded);
+        const float3 light = lightingEnabled != 0 ? InScatteredHybrid(uv, middle, world, rayDirection, daylight.a,
+            ambientRadiance * daylight.rgb, isotropy, 0.0) : float3(1.0, 1.0, 1.0);
         color += transmittance * OneMinusExp(depth) * albedo * light;
         transmittance *= exp(-depth);
         opticalDepth += depth;
@@ -2604,7 +2607,7 @@ bool ClipToSpotCone(GPULight light, float3 rayDirection, inout float start, inou
 }
 
 // S-18: a haze-only interval [from, to) lit per Light instead of at one point. The sun, the ambient and directional
-// table Lights do not change along the ray (rooms block the first two, HazeDaylight), so they are lit once, at the middle. Each point
+// table Lights do not change along the ray (the first two as they reach its air, HazeDaylight), so they are lit once, at the middle. Each point
 // or spot table Light whose range sphere the ray crosses within the interval adds one equi-angular sample over that crossing (pdf
 // proportional to 1 / distance^2 to the Light, which cancels the inverse-square falloff, so the cone's apex and edges resolve with one
 // sample), weighted by the haze's local extinction and its transmittance from `from`. `jitter` in [0, 1) is the pixel's per-frame
@@ -2638,10 +2641,10 @@ void AddHazeIntervalLamps(float from, float to, float3 rayDirection, float3 ambi
         return;
     }
 
-    // The ray-invariant light: ambient and sun as far as rooms let them in, and directional table Lights.
+    // The ray-invariant light: ambient and sun as they reach the air, and directional table Lights.
     const float3 middle = cameraPosition + rayDirection * (0.5 * (from + to));
-    const float2 daylight = HazeDaylight(from, to, rayDirection, bounded);
-    float3 constant = InScatteredBase(middle, rayDirection, daylight.y, ambientRadiance * daylight.x, isotropy, 0.0);
+    const float4 daylight = HazeDaylight(from, to, rayDirection, bounded);
+    float3 constant = InScatteredBase(middle, rayDirection, daylight.a, ambientRadiance * daylight.rgb, isotropy, 0.0);
     float3 local = float3(0.0, 0.0, 0.0);
     uint listBase;
     const uint count = HazeLampListOpen(listBase);
@@ -3066,17 +3069,17 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
                         if(hazeShare > 0.0)
                         {
                             const float2 uv = float2(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-                            const float2 daylight = HazeDaylightAt(t);
+                            const float4 daylight = HazeDaylightAt(t);
                             if(froxelLights)
                             {
-                                radiance += hazeShare * hazeScattering * InScatteredHybrid(uv, t, world, direction, daylight.y,
-                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
+                                radiance += hazeShare * hazeScattering * InScatteredHybrid(uv, t, world, direction, daylight.a,
+                                    hazeAmbientRadiance * daylight.rgb, isotropy, 0.0);
                             }
                             else
                             {
                                 radiance += hazeShare * hazeScattering * (sunSource == SunFromFroxelLitLocal ?
-                                    InScatteredFroxelLights(world, direction, daylight.y, hazeAmbientRadiance * daylight.x, isotropy, 0.0, FroxelLocalLightsFiltered(uv, t)) :
-                                    InScattered(world, direction, daylight.y, hazeAmbientRadiance * daylight.x, isotropy, 0.0));
+                                    InScatteredFroxelLights(world, direction, daylight.a, hazeAmbientRadiance * daylight.rgb, isotropy, 0.0, FroxelLocalLightsFiltered(uv, t)) :
+                                    InScattered(world, direction, daylight.a, hazeAmbientRadiance * daylight.rgb, isotropy, 0.0));
                             }
                         }
                     }
@@ -4333,17 +4336,17 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
 
                         if(hazeShare > 0.0)
                         {
-                            const float2 daylight = HazeDaylightAt(t);
+                            const float4 daylight = HazeDaylightAt(t);
 
                             if(froxelLights)
                             {
-                                radiance += hazeShare * hazeScattering * InScatteredHybrid(pixelUV, t, world, direction, daylight.y,
-                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
+                                radiance += hazeShare * hazeScattering * InScatteredHybrid(pixelUV, t, world, direction, daylight.a,
+                                    hazeAmbientRadiance * daylight.rgb, isotropy, 0.0);
                             }
                             else
                             {
-                                radiance += hazeShare * hazeScattering * InScattered(world, direction, daylight.y,
-                                    hazeAmbientRadiance * daylight.x, isotropy, 0.0);
+                                radiance += hazeShare * hazeScattering * InScattered(world, direction, daylight.a,
+                                    hazeAmbientRadiance * daylight.rgb, isotropy, 0.0);
                             }
                         }
                     }

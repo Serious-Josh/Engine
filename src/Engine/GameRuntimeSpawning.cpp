@@ -1,5 +1,6 @@
 // ECS phase 7 (7c): gameplay-only entities spawned and destroyed during Play (GameRuntime::SpawnEntities, DestroyEntities).
 #include "Engine/GameRuntime.h"
+#include "Debug/StreamingTelemetry.h"
 #include "Scene/FileSceneAssetCatalog.h"
 
 #include "Core/Log.h"
@@ -811,6 +812,7 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
         return false;
     }
 
+    StreamingTelemetry::PhaseClock parts;
     // What the game remembers of them, before their scripts exist.
     std::vector<Ecs::Entity> entities;
 
@@ -904,6 +906,7 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
     m_audio.AddSceneSources(std::move(sources));
     ApplyRecordedAudio(runtime, levelIndex, entities);
     runtime.RecordEntityAvailability();
+    parts.Mark(StreamingTelemetry::Sample::SessionScripts);
 
     // A level already active (not the batched path) starts its scripts now.
     if(runtime.GetLevelTable().IsActive(levelIndex))

@@ -1259,8 +1259,8 @@ bool ShaderCompiler::UsesNative16BitTypes(const std::filesystem::path& shaderPat
         }
     }
 
-    // Forward transparency F3: the forward pass's SHARC twin reads the cache's packed fp16 data.
-    if(shaderPath.filename() == "ForwardTransparencySharc.hlsl")
+    // Forward transparency F3 and the haze light cache: their SHARC twins read the cache's packed fp16 data.
+    if(shaderPath.filename() == "ForwardTransparencySharc.hlsl" || shaderPath.filename() == "HazeVisibilitySharc.hlsl")
     {
         return true;
     }

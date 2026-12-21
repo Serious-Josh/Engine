@@ -42,9 +42,11 @@ public:
     // Takes the staged objects and source on success.
     bool BeginStagedLevelCommit(StagedLevel& staged, std::string& error);
     FileSceneRuntime::LevelCommitStep AdvanceStagedLevelCommit(Renderer& renderer, std::uint64_t budgetNs,
-        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error);
+        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     // Removes what a batched commit inserted (the level stays unloaded, its baseline unchanged).
-    bool CancelStagedLevelCommit(Renderer& renderer, std::string& error);
+    bool CancelStagedLevelCommit(Renderer& renderer, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     // ECS phase 9 (9e-8): an unload in frame-budgeted batches (FileSceneRuntime::BeginLevelUnload / AdvanceLevelUnload), with the
     // dirty pin checked at its start.
     // `discardEdits` drops the level's unsaved edits: its file is what loads next time.
@@ -85,6 +87,8 @@ public:
 
     FileBackedDemoScene(const FileBackedDemoScene&) = delete;
     FileBackedDemoScene& operator=(const FileBackedDemoScene&) = delete;
+    // T-15: waits for a staged open still running on a worker.
+    ~FileBackedDemoScene() override;
 
     bool Initialize(
         ID3D12Device* device,
@@ -390,6 +394,8 @@ private:
         Assets,
         Prepare,
         Commit,
+        // T-15: the committed scene's first-use caches, one per frame (see FileSceneRuntime::WarmAfterCommit).
+        Warm,
     };
 
     struct StagingInputs
@@ -400,9 +406,23 @@ private:
         const Shader* vertexShader = nullptr;
         const Shader* pixelShader = nullptr;
         bool metadataOnly = true;
+        // Staged (one step per frame) rather than initialized in one call: only then are the caches warmed as steps.
+        bool warmCaches = false;
     };
 
     StagingStep m_stagingStep = StagingStep::Idle;
+    std::size_t m_warmStep = 0;
+    // T-15: a staged scene file's open (parse, document copy and registry build, 100+ ms for a large scene) runs on a worker;
+    // the runtime is not touched here until it has finished. ENGINE_SCENE_OPEN_WORKER=0: opened in its staging frame.
+    struct StagedOpen
+    {
+        bool opened = false;
+        std::string error;
+    };
+    std::shared_ptr<StagedOpen> m_stagedOpen;
+    JobPool::Handle m_stagedOpenJob;
+    // Waits for the worker's open and hands the runtime back to this thread. False when it did not open the scene.
+    bool FinishStagedOpen(std::string& error);
     std::string m_stagingError;
     StagingInputs m_stagingInputs;
 

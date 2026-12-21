@@ -139,7 +139,11 @@ namespace
         {"SkyAtmosphere.hlsl", "CSAerialPerspective", Compute, Feature::Core},
         {"SkyAerialPerspective.hlsl", "VSComposite", Vertex, Feature::Core},
         {"SkyAerialPerspective.hlsl", "PSComposite", Pixel, Feature::Core},
-        // Daylight haze blocked by rooms (HazeVisibilityPass).
+        // The haze light cache (HazeVisibilityPass), its trace with the SHARC radiance cache, and the visibility grid before it
+        // (ENGINE_HAZE_LIGHT_CACHE=0).
+        {"HazeVisibility.hlsl", "CSTraceLight", Compute, Feature::Core},
+        {"HazeVisibility.hlsl", "CSIntegrateLight", Compute, Feature::Core},
+        {"HazeVisibilitySharc.hlsl", "CSTraceLight", Compute, Feature::Sharc},
         {"HazeVisibility.hlsl", "CSTrace", Compute, Feature::Core},
         {"HazeVisibility.hlsl", "CSIntegrate", Compute, Feature::Core},
         // Physical sky S5: clouds.
@@ -187,7 +191,8 @@ namespace
         {"ReflectionContributionLimit.hlsl", "CSMain", Compute, Feature::Legacy},
         {"ShadowDenoise.hlsl", "CSMain", Compute, Feature::Legacy},
 
-        // The Engine denoiser (PathTraceTemporalPass, PathTraceSpatialPass) and NrdPathTracePreparePass.
+        // The Engine denoiser (PathTraceTemporalPass, PathTraceSpatialPass). R-45 removed NrdPathTracePreparePass's rows
+        // with Path Tracing's NRD denoisers.
         {"PathTraceTemporal.hlsl", "CSMain", Compute, Feature::PathTraceDenoiser},
         {"PathTraceSpatial.hlsl", "CSMain", Compute, Feature::PathTraceDenoiser},
         {"PathTraceSpatial.hlsl", "CSDiagnostic", Compute, Feature::PathTraceDenoiser},
@@ -196,15 +201,6 @@ namespace
         {"PathTraceSpatialAtrous.hlsl", "CSSecond", Compute, Feature::PathTraceDenoiser},
         {"PathTraceSpatialAtrous.hlsl", "CSFirstPresentDiagnostic", Compute, Feature::PathTraceDenoiser},
         {"PathTraceSpatialAtrous.hlsl", "CSSecondDiagnostic", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSPrepare", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolve", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolveDenoised", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSPrepareRelax", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolveRelax", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolveDenoisedRelax", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolveRelaxSignalView", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSPrepareHybrid", Compute, Feature::PathTraceDenoiser},
-        {"NrdPathTracePrepare.hlsl", "CSResolveDenoisedHybrid", Compute, Feature::PathTraceDenoiser},
         // M4.3.5: ReGIR presampling (Renderer::PrepareReGIRFrame), on by default with the ReSTIR DI ReGIR permutations.
         {"ReGIRPresample.hlsl", "main", Compute, Feature::PathTracing},
         // Point-light noise fix #1: ReSTIR PT's exact cell-proposal build (Renderer::PrepareReGIRFrame loads it beside main;

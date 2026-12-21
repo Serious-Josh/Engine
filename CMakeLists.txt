@@ -166,6 +166,18 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Core/tes
     engine_deploy_directstorage(StreamingIOTests)
 endif()
 
+# Mesh residency pacing (batch cost fit, batches on the GPU). Local-only diagnostic.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/ResidencyPacingTests.cpp")
+    add_executable(ResidencyPacingTests src/Scene/tests/ResidencyPacingTests.cpp)
+    target_include_directories(ResidencyPacingTests PRIVATE src)
+endif()
+
+# The object tree: appending a batch in place against rebuilding. Local-only diagnostic.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SceneHierarchyAppendTests.cpp")
+    add_executable(SceneHierarchyAppendTests src/Scene/tests/SceneHierarchyAppendTests.cpp)
+    target_include_directories(SceneHierarchyAppendTests PRIVATE src)
+endif()
+
 # Threads: curve math, tube and cell meshes, Thread Set data. Local-only diagnostics like the other tests.
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/ThreadMathTests.cpp")
     add_executable(ThreadMathTests src/Renderer/tests/ThreadMathTests.cpp src/Renderer/Geometry/ThreadMath.cpp)
@@ -280,6 +292,14 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/t
         src/assets/AssetReconciliationTransaction.cpp src/assets/ProjectAssetRename.cpp
         src/assets/ProjectAssetDeletion.cpp src/assets/MaterialAssetSerializer.cpp src/Core/Log.cpp)
     target_link_libraries(ScriptAssetTests PRIVATE EngineScriptAssets nlohmann_json ole32)
+endif()
+
+# Masked materials M1 local-only: coverage-preserving opacity mips and the serializer's opacity fields.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/OpacityTexturePreparationTests.cpp")
+    add_executable(OpacityTexturePreparationTests src/Renderer/tests/OpacityTexturePreparationTests.cpp
+        src/Renderer/OpacityTexturePreparation.cpp src/assets/MaterialAssetSerializer.cpp src/assets/AssetID.cpp)
+    target_include_directories(OpacityTexturePreparationTests PRIVATE src)
+    target_link_libraries(OpacityTexturePreparationTests PRIVATE nlohmann_json ole32)
 endif()
 
 # Audio.1B local-only regression: AudioBank discovery and registry persistence (no FMOD needed).
@@ -591,8 +611,6 @@ add_library(EngineCore OBJECT
     src/Renderer/Passes/RayTracedReflectionPass.cpp
     src/Renderer/Passes/NrdDenoiser.cpp
     src/Renderer/Passes/NrdPreparePass.cpp
-    src/Renderer/Passes/NrdPathTracePreparePass.cpp
-    src/Renderer/Passes/NrdHistoryConfidencePass.cpp
     src/Renderer/Passes/ReflectionContributionLimitPass.cpp
     src/Renderer/Passes/NrdReflectionResolvePass.cpp
     src/DemoContent/DemoSceneManager.cpp
@@ -735,6 +753,7 @@ add_library(EngineCore OBJECT
     src/Engine/FrameOrder.cpp
     src/Engine/GameAudioSession.cpp
     src/Engine/PackagedAudioBanks.cpp
+    src/Engine/PackagedCollision.cpp
     src/Engine/PackagedOpacityMicromaps.cpp
     src/Engine/EditorGamePlay.cpp
     src/Engine/CharacterDriveScheduling.cpp
@@ -791,6 +810,10 @@ add_library(EngineCore OBJECT
     src/assets/ProjectMeshCPUCache.cpp
     src/assets/ProjectMaterialAssetService.cpp
 )
+# Engine.cpp exceeds the default COFF section limit in Debug (C1128).
+if(MSVC)
+    set_source_files_properties(src/Engine/Engine.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/bigobj>")
+endif()
 
 target_compile_definitions(EngineCore PRIVATE
     ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1287,6 +1310,12 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     target_link_libraries(ResidencyValidationPassTests PRIVATE EngineCore)
     engine_use_agility(ResidencyValidationPassTests)
     target_compile_definitions(ResidencyValidationPassTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+# Local-only acceleration-structure memory pool regression (software D3D12 device), same guard.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/BLASMemoryPoolTests.cpp")
+    add_executable(BLASMemoryPoolTests src/Renderer/tests/BLASMemoryPoolTests.cpp)
+    target_link_libraries(BLASMemoryPoolTests PRIVATE EngineCore)
+    engine_use_agility(BLASMemoryPoolTests)
 endif()
 # Local-only headless Build Game Agility deployment and ownership regression, same guard.
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Engine/tests/BuildGameDeploymentTests.cpp")

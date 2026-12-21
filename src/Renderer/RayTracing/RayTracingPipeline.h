@@ -100,7 +100,7 @@ class RayTracingPipeline
     }
 
     // ReSTIR DI estimator update (split direct pass, default): a direct pass split into dispatches
-    // (PATH_TRACE_RTXDI_STAGE 1 initial sampling, 2 fused reuse, 3 shading, 6 PSR resolve; 4 and 5 unused). Null when
+    // (PATH_TRACE_RTXDI_STAGE 1 initial sampling, 3 shading, 7-9 ReSTIR GI, 10 firefly clamp; the rest unused). Null when
     // absent.
     RayTracingPipeline* GetStageVariant(std::uint32_t stage) const
     {

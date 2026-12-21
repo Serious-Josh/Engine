@@ -1,4 +1,5 @@
 #include "Debug/MemoryRegistry.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <atomic>
 #include <d3d12.h>
@@ -265,6 +266,7 @@ namespace MemoryRegistry
         }
 
         const MemoryCategory resolvedCategory = ResolveCategory(resource, category);
+        MemoryReleaseLog::Watch(resource, CategoryName(resolvedCategory));
 
         std::uint64_t bytes = 0;
         const bool sized = QueryAllocationBytes(resource, bytes);

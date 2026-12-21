@@ -5,6 +5,7 @@
 #include "Debug/StreamingTelemetry.h"
 #include "Core/Log.h"
 #include "BottomLevelAccelerationStructure.h"
+#include "BLASMemoryPool.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Math/Matrix4.h"
 
@@ -116,6 +117,8 @@ bool TopLevelAccelerationStructure::Initialize(
 
     m_instanceDescriptions.resize(description.instances.size());
     m_instanceLevels.assign(description.instances.size(), 0);
+    const bool checkReferences = AccelerationStructureLedger::Enabled();
+    m_instanceAllocations.assign(checkReferences ? description.instances.size() : 0, 0);
 
     for (std::size_t i = 0; i < description.instances.size(); ++i)
     {
@@ -147,6 +150,11 @@ bool TopLevelAccelerationStructure::Initialize(
         instance.Flags = static_cast<D3D12_RAYTRACING_INSTANCE_FLAGS>(sourceInstance.flags);
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
+
+        if (checkReferences)
+        {
+            m_instanceAllocations[i] = AccelerationStructureLedger::FindAllocation(instance.AccelerationStructure);
+        }
     }
 
     const UINT64 instanceBufferSize = sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * m_instanceDescriptions.size();
@@ -397,6 +405,11 @@ bool TopLevelAccelerationStructure::Update(
 
         instance.AccelerationStructure = bottomLevel->GetGPUAddress();
 
+        if (instanceIndex < m_instanceAllocations.size())
+        {
+            m_instanceAllocations[instanceIndex] = AccelerationStructureLedger::FindAllocation(instance.AccelerationStructure);
+        }
+
         // Another level of detail of the same mesh is not a geometry change: temporal history stays valid.
         const std::uint8_t atLevel = sourceInstance.levelBottomLevel ? 1 : 0;
         const bool levelSwap = atLevel != 0 || m_instanceLevels[instanceIndex] != 0;
@@ -469,12 +482,7 @@ bool TopLevelAccelerationStructure::Update(
     // A refit keeps the tree of the last build, whose nodes would stretch from the old object in a reused slot to the new one:
     // with a level streamed in, rays took several times as long. Building again in place needs no more memory (Initialize sized
     // the scratch for it). ENGINE_TLAS_REBUILD=0 always refits.
-    static const bool rebuildAllowed = []
-    {
-        const char* setting = std::getenv("ENGINE_TLAS_REBUILD");
-        return !setting || setting[0] != '0';
-    }();
-    const bool rebuild = std::exchange(m_rebuildNeeded, false) && rebuildAllowed;
+    const bool rebuild = std::exchange(m_rebuildNeeded, false) && RebuildsInPlace();
     buildInputs.Flags = m_buildFlags;
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC buildDescription{};
@@ -512,6 +520,24 @@ bool TopLevelAccelerationStructure::Update(
     m_geometryIdentity = geometryIdentity;
     m_recordingSlot = frameIndex;
     return true;
+}
+
+bool TopLevelAccelerationStructure::HoldsGeometryOf(std::size_t index, const RayTracingInstanceDescription& instance,
+    const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures) const noexcept
+{
+    const BottomLevelAccelerationStructure* const bottomLevel = ResolveBottomLevel(instance, bottomLevelStructures);
+    return bottomLevel && index < m_instanceDescriptions.size() &&
+        m_instanceDescriptions[index].AccelerationStructure == bottomLevel->GetGPUAddress();
+}
+
+bool TopLevelAccelerationStructure::RebuildsInPlace()
+{
+    static const bool allowed = []
+    {
+        const char* setting = std::getenv("ENGINE_TLAS_REBUILD");
+        return !setting || setting[0] != '0';
+    }();
+    return allowed;
 }
 
 bool TopLevelAccelerationStructure::RefreshBLASReferences(
@@ -558,6 +584,7 @@ void TopLevelAccelerationStructure::TakeFrom(TopLevelAccelerationStructure& othe
     m_buildFlags = other.m_buildFlags;
     m_instanceDescriptions.swap(other.m_instanceDescriptions);
     m_instanceLevels.swap(other.m_instanceLevels);
+    m_instanceAllocations.swap(other.m_instanceAllocations);
     other.m_instanceDescriptions.clear();
     m_recordingIdentity = std::exchange(other.m_recordingIdentity, 0);
     m_geometryIdentity = std::exchange(other.m_geometryIdentity, 0);

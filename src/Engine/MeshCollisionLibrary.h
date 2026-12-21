@@ -40,6 +40,8 @@ public:
     {
         std::shared_ptr<const ImportedMesh> mesh;
         std::function<std::shared_ptr<const ImportedMesh>()> read;
+        // Optional, asked first and on the job: the data as Build Game stored it; null when there is none.
+        std::function<std::shared_ptr<const Physics::CollisionGeometry>(Physics::ColliderType, std::int32_t)> stored;
 
         explicit operator bool() const noexcept
         {

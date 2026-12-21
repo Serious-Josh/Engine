@@ -59,7 +59,10 @@ void VoxelResidencyController::Run()
             std::unique_lock lock(m_mutex);
 
             // Bounded: no new work while enough packed regions wait for publication.
-            m_wake.wait(lock, [this] { return m_stopping || (!m_jobs.empty() && m_results.size() < m_settings.maximumPendingResults); });
+            m_wake.wait(lock, [this]
+            {
+                return m_stopping || (!m_jobs.empty() && m_results.size() < m_settings.maximumPendingResults && (!m_repeatable || m_loading));
+            });
 
             if(m_stopping)
             {
@@ -84,6 +87,8 @@ void VoxelResidencyController::Run()
                 m_results.push_back(std::move(result));
             }
         }
+
+        m_loaded.notify_one();
     }
 }
 
@@ -241,6 +246,51 @@ void VoxelResidencyController::ApplyManifest(const Voxel::ManifestData& manifest
     m_planner.SetManifest(manifest);
     m_manifest = std::make_shared<const Voxel::ManifestData>(manifest);
     m_tableDirty = true;
+}
+
+void VoxelResidencyController::SetRepeatable(bool enabled)
+{
+    {
+        std::lock_guard lock(m_mutex);
+
+        if(m_repeatable == enabled)
+        {
+            return;
+        }
+
+        m_repeatable = enabled;
+    }
+
+    m_wake.notify_all();
+}
+
+void VoxelResidencyController::LoadRepeatably(Renderer& renderer)
+{
+    bool loaded = false;
+
+    {
+        std::unique_lock lock(m_mutex);
+
+        if(!m_repeatable)
+        {
+            return;
+        }
+
+        m_loading = true;
+        m_wake.notify_one();
+        m_loaded.wait(lock, [this]
+        {
+            return m_stopping || (!m_busy && (m_jobs.empty() || m_results.size() >= m_settings.maximumPendingResults));
+        });
+        m_loading = false;
+        loaded = !m_results.empty();
+    }
+
+    // Whether evicted storage is free again must not depend on how far the GPU is.
+    if(loaded || !m_deferred.empty())
+    {
+        renderer.WaitForGPU();
+    }
 }
 
 void VoxelResidencyController::TakeResults(double now, Renderer& renderer)
@@ -447,6 +497,7 @@ void VoxelResidencyController::Update(std::uint64_t sceneIdentity, const std::st
         }
     }
 
+    LoadRepeatably(renderer);
     TakeResults(now, renderer);
 
     if(m_awaitingManifest)

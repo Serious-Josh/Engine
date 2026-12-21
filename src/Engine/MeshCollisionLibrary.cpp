@@ -225,6 +225,17 @@ MeshCollisionLibrary::Result MeshCollisionLibrary::Request(const std::string& re
         entry.job = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, peakBytes,
             [source, type, level, directory = m_cacheDirectory, cooked = entry.cooked](const JobPool::Context&)
         {
+            if(source.stored)
+            {
+                cooked->geometry = source.stored(type, level);
+                cooked->fromCache = cooked->geometry != nullptr;
+
+                if(cooked->geometry)
+                {
+                    return;
+                }
+            }
+
             const auto mesh = source.mesh ? source.mesh : source.read();
 
             if(!mesh)

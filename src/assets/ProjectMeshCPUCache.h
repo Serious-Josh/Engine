@@ -5,6 +5,7 @@
 #include "assets/MeshImportUnits.h"
 
 #include <atomic>
+#include <compare>
 #include <list>
 #include <memory>
 #include <string>
@@ -35,8 +36,43 @@ public:
         {
         }
 
-        bool operator==(const Key&) const = default;
-        auto operator<=>(const Key&) const = default;
+        // Ordered by asset id first, and equal folders are recognised by their text: a project has one folder, and comparing paths
+        // part by part at every step of a lookup cost more than the lookup.
+        friend bool operator==(const Key& left, const Key& right)
+        {
+            return std::is_eq(left <=> right);
+        }
+
+        friend std::partial_ordering operator<=>(const Key& left, const Key& right)
+        {
+            const auto& [leftProject, leftAsset, leftDigest, leftRevision, leftUV, leftKind, leftUnits] = static_cast<const KeyFields&>(left);
+            const auto& [rightProject, rightAsset, rightDigest, rightRevision, rightUV, rightKind, rightUnits] =
+                static_cast<const KeyFields&>(right);
+
+            if (const auto order = leftAsset <=> rightAsset; order != 0)
+            {
+                return order;
+            }
+
+            if (leftProject.native() != rightProject.native())
+            {
+                if (const auto order = leftProject <=> rightProject; order != 0)
+                {
+                    return order;
+                }
+            }
+
+            return std::tie(leftDigest, leftRevision, leftUV, leftKind, leftUnits) <=>
+                std::tie(rightDigest, rightRevision, rightUV, rightKind, rightUnits);
+        }
+
+        // Not after any key of this asset (an empty folder and digest come first).
+        static Key FirstOf(std::string asset)
+        {
+            Key first;
+            std::get<1>(static_cast<KeyFields&>(first)) = std::move(asset);
+            return first;
+        }
     };
 
     struct Limits

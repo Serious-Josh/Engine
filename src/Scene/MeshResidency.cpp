@@ -4,6 +4,8 @@
 #include "Renderer/Vertex.h"
 #include "assets/CookedSurface.h"
 #include "Scene/MeshResidency.h"
+#include "Scene/ResidencyPacing.h"
+#include "Core/Log.h"
 #include "Scene/FileSceneRuntime.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
@@ -12,9 +14,14 @@
 
 #include <Windows.h>
 #include <algorithm>
+#include <condition_variable>
+#include <cstdlib>
 #include <exception>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace
 {
@@ -29,11 +36,109 @@ namespace
     }
 }
 
+namespace
+{
+    // C9 (W-20b): released source pins close on a worker, so the main thread does not wait in CloseHandle (a batch releases one
+    // pin per object). The pin's guarantee ends with its acceptance either way; the file stays open a little longer.
+    // ENGINE_RESIDENCY_WORKER_CLOSE=0: closed where released (before C9).
+    bool WorkerCloseEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char* value = std::getenv("ENGINE_RESIDENCY_WORKER_CLOSE");
+            return !value || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    // One thread closes the released handles, woken per release; Submitting a pool job per release cost as much as the close.
+    class HandleCloser
+    {
+        public:
+            HandleCloser() : m_thread([this] { Run(); }) {}
+
+            ~HandleCloser()
+            {
+                {
+                    const std::lock_guard lock(m_mutex);
+                    m_stopping = true;
+                }
+
+                m_changed.notify_one();
+                m_thread.join();
+            }
+
+            void Close(HANDLE handle)
+            {
+                {
+                    const std::lock_guard lock(m_mutex);
+                    m_handles.push_back(handle);
+                }
+
+                m_changed.notify_one();
+            }
+
+        private:
+            void Run()
+            {
+                SetThreadDescription(GetCurrentThread(), L"Mesh source pin closer");
+                std::vector<HANDLE> handles;
+
+                while(true)
+                {
+                    {
+                        std::unique_lock lock(m_mutex);
+                        m_changed.wait(lock, [&] { return m_stopping || !m_handles.empty(); });
+                        handles.swap(m_handles);
+
+                        if(handles.empty() && m_stopping)
+                        {
+                            return;
+                        }
+                    }
+
+                    for(HANDLE handle : handles)
+                    {
+                        CloseHandle(handle);
+                    }
+
+                    handles.clear();
+                }
+            }
+
+            std::mutex m_mutex;
+            std::condition_variable m_changed;
+            std::vector<HANDLE> m_handles;
+            bool m_stopping = false;
+            std::thread m_thread;
+    };
+
+    void CloseOnWorker(HANDLE handle)
+    {
+        try
+        {
+            static HandleCloser closer;
+            closer.Close(handle);
+        }
+        catch(...)
+        {
+            CloseHandle(handle);
+        }
+    }
+}
+
 MeshResidencySourceLock::~MeshResidencySourceLock()
 {
     if(m_handle)
     {
-        CloseHandle(m_handle);
+        if(WorkerCloseEnabled())
+        {
+            CloseOnWorker(m_handle);
+        }
+        else
+        {
+            CloseHandle(m_handle);
+        }
     }
 }
 
@@ -129,7 +234,7 @@ bool FileSceneAssetCatalog::IsRecentReference(std::string_view reference) const
     const std::scoped_lock lock(m_recentReferencesMutex);
     const auto found = m_recentReferences.find(std::string(reference));
     return found != m_recentReferences.end() && m_registry && found->second.registry == m_registry &&
-        found->second.registryRevision == m_registry->GetRevision() && found->second.projectRoot == m_projectRoot &&
+        found->second.registryRevision == m_registry->GetRevision() && found->second.projectRoot.native() == m_projectRoot.native() &&
         std::chrono::steady_clock::now() - found->second.checked < Lifetime;
 }
 
@@ -255,6 +360,54 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
         ownedGeometry = owned->second->geometry.get();
     }
 
+    auto* const checkedPass = !builtin && ResidencyPacing::CheckMeshesOnceEnabled() ? ActiveValidationPass() : nullptr;
+    const std::uint64_t registryRevision = m_registry ? m_registry->GetRevision() : 0;
+#ifndef NDEBUG
+    static thread_local bool checkingAgain = false;
+    const bool useChecked = checkedPass && !checkingAgain;
+#else
+    const bool useChecked = checkedPass != nullptr;
+#endif
+
+    if(const auto checked = useChecked ? checkedPass->checkedMeshes.find(ownedMesh) : decltype(checkedPass->checkedMeshes.end()){};
+        useChecked && checked != checkedPass->checkedMeshes.end() && checked->second.reference == reference &&
+        checked->second.vertexAddress == candidate.vertexAddress && checked->second.indexAddress == candidate.indexAddress &&
+        checked->second.registryRevision == registryRevision && checked->second.cookedPreparation == candidate.cooked)
+    {
+        HANDLE handle = nullptr;
+
+        if(!cooked && !DuplicateHandle(GetCurrentProcess(), static_cast<HANDLE>(checked->second.source->pin.m_handle),
+            GetCurrentProcess(), &handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        {
+            handle = nullptr;
+        }
+
+        MeshResidencySourceLock source(handle);
+
+        if(cooked)
+        {
+            source.m_cookedPreparation = checked->second.cookedPreparation;
+            source.m_cookedAcceptance = checked->second.cookedAcceptance;
+        }
+
+#ifndef NDEBUG
+        checkingAgain = true;
+        std::string again;
+        const bool passes = static_cast<bool>(ValidateMeshResidencyCandidate(candidate, reference, &again));
+        checkingAgain = false;
+
+        if(!passes)
+        {
+            Log::Error("Residency mesh check: the kept answer differs from a whole check: " + again);
+        }
+#endif
+
+        if(source)
+        {
+            return source;
+        }
+    }
+
     const auto& mesh = *ownedMesh;
     const auto& geometry = *ownedGeometry;
     std::string metadataError;
@@ -307,6 +460,14 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
             return reject(std::string(acceptance.message));
         }
         source.m_cookedAcceptance = acceptance.lease;
+
+        if(checkedPass && source)
+        {
+            checkedPass->checkedMeshes.insert_or_assign(ownedMesh, ValidationPassState::CheckedMesh{std::string(reference),
+                candidate.vertexAddress, candidate.indexAddress, registryRevision, nullptr, source.m_cookedPreparation,
+                source.m_cookedAcceptance});
+        }
+
         return source;
     }
 
@@ -478,6 +639,16 @@ MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
             return reject("Residency candidate source content changed; prepare a new candidate.");
         }
 
+        if(checkedPass)
+        {
+            // Only while the pass itself keeps the file locked.
+            if(const auto kept = checkedPass->sources.find(resolution.path); kept != checkedPass->sources.end())
+            {
+                checkedPass->checkedMeshes.insert_or_assign(ownedMesh, ValidationPassState::CheckedMesh{std::string(reference),
+                    candidate.vertexAddress, candidate.indexAddress, registryRevision, &kept->second, nullptr, nullptr});
+            }
+        }
+
         return source;
     }
     catch(const std::exception& exception)
@@ -521,8 +692,13 @@ Material* FileSceneAssetCatalog::ResolveResidencyMaterial(std::string_view refer
 
 std::optional<MeshResidencyToken> FileSceneRuntime::PrepareMeshResidencyBatch(
     std::span<const MeshResidencyRequest> requests, FileSceneAssetCatalog& catalog, std::string* error,
-    std::string* failedObjectID)
+    std::string* failedObjectID, MeshResidencySourcePins* pins)
 {
+    if(pins)
+    {
+        pins->locks.clear();
+    }
+
     if(error)
     {
         error->clear();
@@ -556,9 +732,55 @@ std::optional<MeshResidencyToken> FileSceneRuntime::PrepareMeshResidencyBatch(
     // The pass ends with this block, before the staging below mutates the runtime.
     std::optional<MetadataValidationPass> metadataPass(std::in_place, *this);
 
+    // For `pins`: what ValidatePreparedMeshResidency checks beyond the entry's own preparation, each material once per batch.
+    bool proven = pins != nullptr;
+    MeshResidencySourcePins held;
+    std::vector<const Mesh*> pinnedMeshes;
+    std::vector<std::pair<std::string_view, const Material*>> checkedMaterials;
+    const auto materialHolds = [&](std::string_view reference, const Material* material)
+    {
+        const std::pair check{reference, material};
+
+        if(std::ranges::find(checkedMaterials, check) != checkedMaterials.end())
+        {
+            return true;
+        }
+
+        std::string ignored;
+
+        if(!catalog.ValidateRetainedResidencyMaterial(reference, material, &ignored))
+        {
+            return false;
+        }
+
+        checkedMaterials.push_back(check);
+        return true;
+    };
+    const auto entryHolds = [&](const MeshResidencyEntry& entry)
+    {
+        const SceneObjectMetadata& selection = entry.selection;
+        const auto& slots = entry.candidate.mesh->GetMetadata().materialSlots;
+
+        if((entry.candidate.sourceKind == MeshResidencyCandidate::SourceKind::Cooked && !m_cookedPublicationAuthorized) ||
+            m_scene.GetSlots()[selection.runtimeIndex].GetMaterial() != entry.fallback ||
+            selection.bindingRevision == (std::numeric_limits<std::uint64_t>::max)() ||
+            entry.runtimeSlots.size() != slots.size() || !materialHolds(selection.materialReference, entry.fallback))
+        {
+            return false;
+        }
+
+        // Slots without an authored material hold the fallback, checked above.
+        return std::ranges::all_of(selection.materialSlotBindings, [&](const auto& authored)
+        {
+            const auto staged = entry.runtimeSlots.find(authored.first);
+            return staged != entry.runtimeSlots.end() && materialHolds(authored.second, staged->second);
+        });
+    };
+
     for(const auto& request : requests)
     {
-        auto entry = PrepareMeshResidencyEntry(request, catalog, prepared.entries, error);
+        std::optional<MeshResidencySourceLock> pin;
+        auto entry = PrepareMeshResidencyEntry(request, catalog, prepared.entries, error, proven ? &pin : nullptr);
 
         if(!entry)
         {
@@ -571,6 +793,18 @@ std::optional<MeshResidencyToken> FileSceneRuntime::PrepareMeshResidencyBatch(
         }
 
         prepared.entries.push_back(std::move(*entry));
+        proven = proven && pin && *pin && entryHolds(prepared.entries.back());
+
+        if(proven && std::ranges::find(pinnedMeshes, request.candidate.mesh) == pinnedMeshes.end())
+        {
+            pinnedMeshes.push_back(request.candidate.mesh);
+            held.locks.push_back(std::move(*pin));
+        }
+    }
+
+    if(proven)
+    {
+        *pins = std::move(held);
     }
 
     metadataPass.reset();
@@ -590,7 +824,7 @@ std::optional<MeshResidencyToken> FileSceneRuntime::PrepareMeshResidency(const S
 
 std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMeshResidencyEntry(
     const MeshResidencyRequest& request, FileSceneAssetCatalog& catalog, std::span<const MeshResidencyEntry> staged,
-    std::string* error) const
+    std::string* error, std::optional<MeshResidencySourceLock>* pin) const
 {
     const auto& selection = request.selection;
     const auto& candidate = request.candidate;
@@ -689,6 +923,11 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
     {
         // Recheck after fallible material work; never substitute a new mapping.
         return std::nullopt;
+    }
+
+    if(pin)
+    {
+        pin->emplace(std::move(source));
     }
 
     return prepared;

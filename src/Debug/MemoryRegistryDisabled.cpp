@@ -1,4 +1,5 @@
 #include "Debug/MemoryRegistry.h"
+#include "Debug/MemoryReleaseLog.h"
 
 // Linked by every EngineCore consumer except the Editor, whose MemoryRegistry.cpp object takes precedence over this
 // library member. Keep this file's function set identical to MemoryRegistry.cpp: the linker then never loads this
@@ -7,8 +8,10 @@
 
 namespace MemoryRegistry
 {
-    void TrackResource(ID3D12Resource*, MemoryCategory)
+    void TrackResource(ID3D12Resource* resource, MemoryCategory category)
     {
+        // Diagnostics only; off by default.
+        MemoryReleaseLog::Watch(resource, CategoryName(category));
     }
 
     MemoryRegistrySnapshot Snapshot()

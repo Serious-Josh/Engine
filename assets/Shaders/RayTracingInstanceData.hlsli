@@ -15,6 +15,10 @@
 #define CANDIDATE_TRIANGLE_INDEX(query) (query).CandidatePrimitiveIndex()
 #endif
 
+// TraceRay's geometry multiplier. Every geometry of a BLAS uses the same hit groups, and with clusters the geometry index is the
+// cluster's first triangle: any other value reads a hit group far past the shader table, which hangs the GPU.
+static const uint HIT_GROUP_GEOMETRY_STRIDE = 0u;
+
 struct RayTracingInstanceData
 {
     uint vertexBufferIndex;

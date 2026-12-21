@@ -86,6 +86,7 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include <filesystem>
 #include <fstream>
 #include <algorithm>
+#include <ranges>
 #include <array>
 #include <system_error>
 #include <cstdlib>
@@ -188,12 +189,8 @@ namespace
         {
         case PathTraceDenoiserMode::Engine:
             return "Engine";
-        case PathTraceDenoiserMode::NrdReblur:
-            return "NRD REBLUR";
-        case PathTraceDenoiserMode::NrdRelax:
-            return "NRD RELAX";
-        case PathTraceDenoiserMode::NrdHybrid:
-            return "NRD Hybrid";
+        case PathTraceDenoiserMode::RayReconstruction:
+            return "DLSS Ray Reconstruction";
         case PathTraceDenoiserMode::Off:
         default:
             return "Off";
@@ -1761,7 +1758,21 @@ std::uint64_t Engine::UpdateVoxelResidency(const FileBackedDemoScene* scene, boo
     };
 
     const Vector3 residencyCamera = m_voxelResidencyCameraOverride.value_or(camera);
-    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+
+#if defined(ENGINE_HAS_VERIFICATION)
+    // With a fixed frame time nothing the image shows may depend on wall-clock timing (S-15).
+    const bool repeatable = m_time.HasFixedDeltaForVerification();
+    m_renderer.SetRepeatableFrames(repeatable);
+    m_voxelResidency.SetRepeatable(repeatable);
+
+    if(repeatable)
+    {
+        m_repeatableSeconds += m_time.GetDeltaTime();
+        now = m_repeatableSeconds;
+    }
+#endif
+
     m_voxelResidency.Update(residencyScene, manifest, makeStore, {residencyCamera.x, residencyCamera.y, residencyCamera.z}, now,
         m_renderer);
     return residencyScene;
@@ -2453,14 +2464,15 @@ void Engine::ReportPackagedLightingMode(double renderMilliseconds)
 
     if(IsRasterPrimaryReSTIRMode(status.active))
     {
-        // PS.5F: the effective denoiser, and the requested one while it prepares or after it failed. Ray Reconstruction
-        // denoises in NRD Hybrid's place (the configuration's denoiser stays NRD Hybrid), so it is named when it ran.
+        // PS.5F: the effective denoiser, and the requested one while it prepares or after it failed. R-45: the configuration's
+        // denoiser is Ray Reconstruction; a frame it did not evaluate presented through the Engine stages.
         const std::string failure = m_renderer.GetPathTraceDenoiserFailure();
         const PathTraceDenoiserMode effectiveDenoiser = m_renderer.GetPathTraceDenoiserMode();
         const PathTraceDenoiserMode requestedDenoiser = m_packagedRenderingConfiguration.denoiser;
         const bool rayReconstructionActive = m_renderer.IsRayReconstructionActiveLastFrame();
         report += std::string(" | Denoiser: ") +
-            (rayReconstructionActive ? "DLSS Ray Reconstruction" : DescribeDenoiser(effectiveDenoiser));
+            (rayReconstructionActive ? "DLSS Ray Reconstruction" : effectiveDenoiser == PathTraceDenoiserMode::RayReconstruction ?
+            "none this frame (Ray Reconstruction not evaluated)" : DescribeDenoiser(effectiveDenoiser));
 
         if(effectiveDenoiser != requestedDenoiser)
         {
@@ -3962,8 +3974,9 @@ void Engine::AcceptPreparedMeshResidencyForFrame(IDemoScene& activeDemo)
     m_meshResidencyAcceptance.reset();
 
     // ECS phase 6 (6f): an in-place insertion's mesh publishes after the frame the insertion lands in (its validation and
-    // adoption stay off that frame).
-    if (m_meshResidencyPublication.HasCandidate() && m_renderer.GetFrameSerial() < m_residencyPublicationHoldUntil)
+    // adoption stay off that frame). Overlapped batches share the frame with a commit instead, each within its budget.
+    if (m_meshResidencyPublication.HasCandidate() && !ResidencyPacing::OverlapEnabled() &&
+        m_renderer.GetFrameSerial() < m_residencyPublicationHoldUntil)
     {
         return;
     }
@@ -5106,6 +5119,7 @@ void Engine::Frame()
     const auto acceptStart = std::chrono::steady_clock::now();
     AcceptPreparedMeshResidencyForFrame(activeDemo);
     m_frameCpuTimings.acceptResidency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acceptStart).count();
+    m_lastStreamingMilliseconds += m_frameCpuTimings.acceptResidency;
     ObserveAutomaticResidencyFrame();
 
     // Accept bindings before physics validates and publishes the current presentation.
@@ -5603,6 +5617,9 @@ void Engine::Shutdown()
             std::abort();
         }
     }
+
+    // T-15: a workspace write still on a worker is finished (and its result taken) first.
+    FinishProjectWorkspaceWrite();
 
     // Personal state is written once here (and at its own change points), never per frame. Safe
     // after partial startup: each save is a no-op unless its state was loaded.
@@ -7035,15 +7052,23 @@ void Engine::ProcessMeshResidencyDiagnostics()
         ~StreamingTime()
         {
             milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+            if (StreamingTelemetry::Enabled() && milliseconds > 2.0)
+            {
+                Log::Info("Streaming frame over 2 ms: " + std::to_string(milliseconds) + " ms; us: " +
+                    StreamingTelemetry::DescribeFrameSamples());
+            }
         }
     } streamingTime{m_lastStreamingMilliseconds};
+    StreamingTelemetry::BeginFrameSamples();
 
     const auto streamingStart = std::chrono::steady_clock::now();
     AdvanceLevelStreaming(m_time.GetDeltaTime());
     const auto levelWorkStart = std::chrono::steady_clock::now();
     m_lastLevelControlMilliseconds = std::chrono::duration<double, std::milli>(levelWorkStart - streamingStart).count();
-    // A level batch and a residency batch each fill the frame's streaming budget, so they take turns. In Play only residency
-    // waits (a level's batches run in a fixed number of frames there).
+    // A level batch and a residency batch share the frame's streaming budget, or take turns when they do not fit together; in
+    // Play only residency waits then (a level's batches run in a fixed number of frames there).
+    const bool overlapped = ResidencyPacing::OverlapEnabled();
     const bool playing = IsEditorGameOwningSimulation() || m_gameRuntime.IsActive();
 
     if(playing || m_residencyYieldedFrames == 0)
@@ -7055,12 +7080,25 @@ void Engine::ProcessMeshResidencyDiagnostics()
     AdvanceLevelProxies();
     AdvanceThreadCells();
     AdvanceSpawnResidency();
+    const double streamingSpent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - streamingStart).count();
+    m_residencyBudgetMilliseconds = (std::max)(ResidencyPacing::FrameBudgetMilliseconds - streamingSpent,
+        ResidencyPacing::GuaranteedMilliseconds);
+
+    {
+        const GpuTimestampProfiler::Results& gpu = m_renderer.GetStatistics().gpuTimings;
+        m_residencySpareGpu.Observe(m_time.GetDeltaTime() * 1000.0, (gpu.validRegions & 1) != 0 ? gpu.milliseconds[0] : 0.0,
+            m_residencyTriangles.SpentMilliseconds());
+        m_residencyTriangles.BeginFrame(m_residencySpareGpu.Milliseconds(), ResidencyPacing::MaximumTrianglesPerFrame());
+    }
 
     {
         const MeshLoadTiming::AddScope timing(split.automatic);
         constexpr double levelBatchMilliseconds = 0.4;
         constexpr int playYieldLimit = 8;
-        const bool yields = !m_automaticMeshResidency.settled && m_lastLevelWorkMilliseconds > levelBatchMilliseconds &&
+        const bool fits = overlapped ? IsLoadingScreenShown() || streamingSpent +
+            m_residencyCost.Estimate(ResidencyPacing::BatchCost::MinimumBatch) <= ResidencyPacing::SharedFrameMilliseconds() :
+            m_lastLevelWorkMilliseconds <= levelBatchMilliseconds;
+        const bool yields = !fits && m_lastLevelWorkMilliseconds > levelBatchMilliseconds && !m_automaticMeshResidency.settled &&
             m_residencyYieldedFrames < (playing ? playYieldLimit : 1);
         m_residencyYieldedFrames = yields ? m_residencyYieldedFrames + 1 : 0;
 
@@ -7081,6 +7119,17 @@ void Engine::ProcessMeshResidencyDiagnostics()
     {
         return;
     }
+
+    // C9: a batch staged in this frame prepares its candidate in the next.
+    if (ResidencyPacing::PreparationSplitEnabled() && m_residencyRequestAutomatic &&
+        m_residencySubmittedFrame == m_renderer.GetFrameSerial() && !m_automaticMeshResidency.opening && !IsLoadingScreenShown())
+    {
+        m_residencyPreparationDeferredFrame = m_residencySubmittedFrame;
+        m_residencyPreparationWaiting = true;
+        return;
+    }
+
+    m_residencyPreparationWaiting = false;
 
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
 
@@ -7702,7 +7751,7 @@ void Engine::FinishAutomaticMeshResidency(MeshResidencyPublication::Status statu
 
     for (const auto& entry : entries)
     {
-        scheduler.pending.push_back(entry.runtimeIndex);
+        scheduler.pending.AddFirst(entry.runtimeIndex);
 
         if (!failedObjectID.empty() && entry.objectID == failedObjectID)
         {
@@ -8170,9 +8219,11 @@ bool Engine::PrefetchMeshImports(FileBackedDemoScene& scene, const SceneObjectMe
         std::set<std::string> seen;
         m_meshImportPrefetchOrder.clear();
 
+        // T-15: each distinct reference is classified once (the same answer for every object that names it; classifying all
+        // of a large scene's objects was a long step of its first frames).
         for (const auto& object : meshes)
         {
-            if (prefetchable(object.meshReference) && seen.insert(object.meshReference).second)
+            if (seen.insert(object.meshReference).second && prefetchable(object.meshReference))
             {
                 m_meshImportPrefetchOrder.push_back(object.meshReference);
             }
@@ -8264,6 +8315,35 @@ void Engine::ObserveAutomaticResidencyFrame()
     auto& scheduler = m_automaticMeshResidency;
     const double stage = (std::max)(m_frameCpuTimings.residency, m_frameCpuTimings.acceptResidency);
     MeshLoadTiming::BatchFrame(m_frameCpuTimings.residency, m_frameCpuTimings.acceptResidency);
+    const std::uint64_t frameSerial = m_renderer.GetFrameSerial();
+    const double batchMilliseconds = m_frameCpuTimings.residency + m_frameCpuTimings.acceptResidency -
+        m_lastLevelControlMilliseconds - m_lastLevelWorkMilliseconds;
+
+    // C9: the staging half of a split batch, for its preparation frame.
+    if (m_residencyPreparationDeferredFrame == frameSerial)
+    {
+        m_residencySplitStageMilliseconds = batchMilliseconds;
+    }
+
+    if (scheduler.adaptationPending && ResidencyPacing::OverlapEnabled())
+    {
+        // The whole batch ran in this frame, unless its publication had to wait; a split batch (C9) in this frame and the one
+        // before it, measured by its larger half.
+        if (m_residencySubmittedFrame == frameSerial)
+        {
+            m_residencyCost.Observe(scheduler.completedBatch, batchMilliseconds);
+        }
+        else if (m_residencyPreparationDeferredFrame == m_residencySubmittedFrame && m_residencySubmittedFrame + 1 == frameSerial)
+        {
+            m_residencyCost.Observe(scheduler.completedBatch, (std::max)(m_residencySplitStageMilliseconds, batchMilliseconds));
+        }
+
+        // The batch's own budget sizes it (AdvanceAutomaticMeshResidency).
+        scheduler.adaptiveLimit = FixedResidencyBatch() ? FixedResidencyBatch() : FileSceneRuntime::MaxMeshResidencyBatch;
+        scheduler.batchLimit = scheduler.adaptiveLimit;
+        scheduler.adaptationPending = false;
+        return;
+    }
 
     if (scheduler.adaptationPending)
     {
@@ -8318,6 +8398,7 @@ void Engine::SubmitAutomaticResidencyBatch(FileBackedDemoScene& scene,
         m_residencyRequestSelection = batch.front().selection;
         m_residencyRequestSourceIdentity.clear();
         m_residencyRequestAutomatic = true;
+        m_residencySubmittedFrame = m_renderer.GetFrameSerial();
 
         std::string error;
         std::string failedObjectID;
@@ -8325,7 +8406,15 @@ void Engine::SubmitAutomaticResidencyBatch(FileBackedDemoScene& scene,
 
         {
             const MeshLoadTiming::AddScope stageTiming(stageMilliseconds);
-            m_diagnosticMeshToken = scene.m_runtime->PrepareMeshResidencyBatch(batch, scene.m_assets, &error, &failedObjectID);
+            const StreamingTelemetry::SampleScope stageSample(StreamingTelemetry::Sample::ResidencyStage);
+            MeshResidencySourcePins pins;
+            m_diagnosticMeshToken = scene.m_runtime->PrepareMeshResidencyBatch(batch, scene.m_assets, &error, &failedObjectID,
+                ResidencyPacing::ReuseStagedChecksEnabled() ? &pins : nullptr);
+
+            if (m_diagnosticMeshToken)
+            {
+                m_meshResidencyPublication.KeepStagedChecks(m_renderer, *scene.m_runtime, *m_diagnosticMeshToken, std::move(pins));
+            }
         }
 
         if (!m_diagnosticMeshToken)
@@ -8721,6 +8810,13 @@ void Engine::AdvanceThreadCells()
     const std::uint64_t growthsBefore = runtime.GetSlotGrowthCount();
     m_threadCells.Advance(runtime, scene->m_assets, m_renderer, mayRestructure);
 
+    // T-15: the first full dirty check is prepared at the same quiet boundary (extraction here, the compare on a worker), so
+    // leaving a large scene does not serialize it on that frame.
+    if(mayRestructure)
+    {
+        runtime.PrepareDirtyCheck();
+    }
+
     if(runtime.GetSlotGrowthCount() != growthsBefore)
     {
         AdoptSlotGrowth(runtime.GetScene(), structureBefore);
@@ -9016,7 +9112,7 @@ void Engine::AdvanceAutomaticMeshResidency()
     if (revision != scheduler.structureRevision)
     {
         scheduler.cursor = 0;
-        scheduler.pending.clear();
+        scheduler.pending.Clear();
         scheduler.slotsScanned = false;
         scheduler.settled = false;
         scheduler.structureRevision = revision;
@@ -9032,7 +9128,7 @@ void Engine::AdvanceAutomaticMeshResidency()
     const std::array<std::uint64_t, 3> runtimeState{scene->m_runtime->GetFileScene().GetEditRevision(),
         scene->m_runtime->GetValidityEpoch(), scene->m_runtime->GetResidencyRevision()};
 
-    if (scheduler.cursor == 0 && scheduler.pending.empty())
+    if (scheduler.cursor == 0 && scheduler.pending.Empty())
     {
         if (scheduler.settled && scheduler.failures.empty() && runtimeState == scheduler.scannedState)
         {
@@ -9057,11 +9153,29 @@ void Engine::AdvanceAutomaticMeshResidency()
         return;
     }
 
+    StreamingTelemetry::PhaseClock gatherClock;
+
     // Scan cheap resident indices in bounded batches, gathering pending objects
     // whose geometry is built-in or already catalog-retained (verified under a
     // pin). The first object that needs a worker import is requested alone
     // through the existing path; once imported, its later instances batch.
-    const size_t limit = (std::min)(scheduler.batchLimit, FileSceneRuntime::MaxMeshResidencyBatch);
+    size_t limit = (std::min)(scheduler.batchLimit, FileSceneRuntime::MaxMeshResidencyBatch);
+
+    if (ResidencyPacing::OverlapEnabled())
+    {
+        if (!m_residencyDepth.Admit(m_renderer.GetMembershipCandidatesInFlight()))
+        {
+            return; // The GPU is behind: this frame adds nothing.
+        }
+
+        if (!FixedResidencyBatch())
+        {
+            const double budget = scheduler.opening || IsLoadingScreenShown() ?
+                (std::max)(m_residencyBudgetMilliseconds, ResidencyBulkStageBudgetMilliseconds()) : m_residencyBudgetMilliseconds;
+            limit = (std::min)(limit, m_residencyCost.BatchFor(budget, FileSceneRuntime::MaxMeshResidencyBatch));
+        }
+    }
+
     // Bounded per-frame scan, wide enough that resident objects interleaved in
     // the scene do not cut a full batch short.
     const size_t scanBudget = (std::max)(std::size_t{32}, 4 * limit);
@@ -9079,25 +9193,59 @@ void Engine::AdvanceAutomaticMeshResidency()
     // or batch can change the catalog.
     std::optional<FileSceneAssetCatalog::ValidationPass> catalogPass(std::in_place, scene->m_assets);
 
+    // Objects whose new acceleration structure does not fit into this frame; they go back in front of their level.
+    struct Deferred
+    {
+        ResidencyOrder& pending;
+        std::vector<std::pair<std::size_t, RenderObjectID>> objects;
+
+        void Return()
+        {
+            for (const auto& [level, slot] : objects | std::views::reverse)
+            {
+                pending.Return(level, slot);
+            }
+
+            objects.clear();
+        }
+
+        ~Deferred()
+        {
+            Return();
+        }
+    } deferred{scheduler.pending, {}};
+    constexpr std::size_t MaximumDeferred = 4;
+    const bool bulk = scheduler.opening || IsLoadingScreenShown();
+    const bool budgetsTriangles = !bulk && ResidencyPacing::OverlapEnabled() && ResidencyPacing::MaximumTrianglesPerFrame() > 0;
+
+    if (!scheduler.pending.Empty())
+    {
+        scheduler.pending.Choose([&](std::size_t level)
+        {
+            const auto& reports = m_levelStreaming.Reports();
+            return level < reports.size() ? reports[level].distance : -1.0f;
+        });
+    }
+
     const auto scanLeft = [&]
     {
-        return !scheduler.pending.empty() || (!scheduler.slotsScanned && scheduler.cursor < objects.size());
+        return !scheduler.pending.Empty() || (!scheduler.slotsScanned && scheduler.cursor < objects.size());
     };
     const auto advance = [&]
     {
-        if (scheduler.pending.empty())
+        if (scheduler.pending.Empty())
         {
             ++scheduler.cursor;
         }
         else
         {
-            scheduler.pending.pop_front();
+            scheduler.pending.PopFront();
         }
     };
 
     for (size_t scanned = 0; scanned < scanBudget && scanLeft() && batch.size() < limit; ++scanned)
     {
-        const auto index = scheduler.pending.empty() ? scheduler.cursor : scheduler.pending.front();
+        const auto index = scheduler.pending.Empty() ? scheduler.cursor : scheduler.pending.Front();
 
         // ECS phase 6: a deleted object's slot (tombstoned or free) presents nothing to make resident. ECS phase 9 (9c-3): nor
         // does a runtime slot for this scan (it has no authored metadata; a spawn requests its own residency, keyed by its slot):
@@ -9192,13 +9340,36 @@ void Engine::AdvanceAutomaticMeshResidency()
             return;
         }
 
-        if (candidate->mesh && !m_renderer.HasStableBLAS(candidate->mesh) && newGeometry.insert(candidate->mesh).second)
+        if (candidate->mesh && !newGeometry.contains(candidate->mesh) && !m_renderer.HasStableBLAS(candidate->mesh))
         {
-            newGeometryIndices += candidate->mesh->GetIndexCount();
+            const std::size_t indices = candidate->mesh->GetIndexCount();
 
-            if (!batch.empty() && newGeometryIndices > ResidencyNewGeometryBudget() / (scheduler.opening ? 1 : 30))
+            if (budgetsTriangles && !m_residencyTriangles.Allows(indices / 3))
+            {
+                // Objects behind it that only need meshes already built still go out in this frame.
+                deferred.objects.emplace_back(scheduler.pending.Empty() ? ResidencyOrder::NoLevel : scheduler.pending.FrontLevel(), index);
+                advance();
+
+                if (isolated || deferred.objects.size() >= MaximumDeferred)
+                {
+                    break;
+                }
+
+                continue;
+            }
+
+            newGeometryIndices += indices;
+
+            if (!budgetsTriangles && !batch.empty() && newGeometryIndices > ResidencyNewGeometryBudget() / (bulk ? 1 : 30))
             {
                 break; // This object starts the next batch.
+            }
+
+            newGeometry.insert(candidate->mesh);
+
+            if (budgetsTriangles)
+            {
+                m_residencyTriangles.Spend(indices / 3);
             }
         }
 
@@ -9216,11 +9387,13 @@ void Engine::AdvanceAutomaticMeshResidency()
         }
     }
 
+    deferred.Return();
     catalogPass.reset();
     metadataPass.reset(); // Before staging mutates the runtime.
 
     if (!batch.empty())
     {
+        gatherClock.Total(StreamingTelemetry::Sample::ResidencyGather);
         scheduler.settled = false;
         ++scheduler.requests;
         SubmitAutomaticResidencyBatch(*scene, batch);

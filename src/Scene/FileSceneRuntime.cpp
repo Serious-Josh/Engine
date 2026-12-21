@@ -35,6 +35,90 @@ namespace
     static_assert(std::is_nothrow_move_assignable_v<SceneHierarchy::State>);
 }
 
+bool FileSceneRuntime::WarmAfterCommitEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_LOAD_WARM_STEPS");
+        return !value || *value != '0';
+    }();
+    return enabled;
+}
+
+bool FileSceneRuntime::WarmAfterCommit(std::size_t step)
+{
+    switch(step)
+    {
+    case 0:
+        (void)GetSlotEntity(0);
+        return true;
+    case 1:
+        (void)GetHierarchySnapshot(nullptr);
+        return true;
+    case 2:
+        // Only the registry's extraction is a cache (the document fallback is counted as a fallback).
+        if(m_ecsShadow && IsEcsRegistryCurrent())
+        {
+            (void)GetLiveDocument();
+        }
+
+        return true;
+    default:
+        return false;
+    }
+}
+
+FileSceneRuntime::~FileSceneRuntime()
+{
+    // T-15: a large scene's documents took tens of ms to free on the frame that replaced it. They are plain data; the
+    // members that own engine resources are destroyed here as before.
+    if(!m_fileScene.ObjectsReleased())
+    {
+        SceneDocument objects;
+        objects.objects = m_fileScene.TakeObjects();
+        FreeSceneDocumentOnWorker(std::move(objects));
+    }
+
+    DropPreparedHierarchy();
+
+    if(m_preparedMetadata)
+    {
+        FreeSceneDocumentOnWorker(std::move(m_preparedMetadata->document));
+    }
+
+    FreeSceneDocumentOnWorker(std::move(m_liveDocument));
+    FreeSceneDocumentOnWorker(std::move(m_verificationDocument));
+
+    // The registry (every entity's components) and the saved-bytes serialization (its result, and the objects it was given)
+    // are plain data too. Nothing reads them from here on: no member's destructor uses them.
+    static const bool workerFree = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_DOCUMENT_WORKER_FREE");
+        return !value || *value != '0';
+    }();
+
+    if(workerFree && (m_ecsShadow || m_savedBytes))
+    {
+        struct Released
+        {
+            std::unique_ptr<SceneEcsShadow> shadow;
+            std::optional<std::shared_future<std::optional<std::string>>> savedBytes;
+        };
+        auto released = std::make_shared<Released>(Released{std::move(m_ecsShadow), std::move(m_savedBytes)});
+        m_savedBytes.reset();
+
+        try
+        {
+            JobPool::Pool::Shared().Submit(JobPool::Priority::Background, 0,
+                [released = std::move(released)](const JobPool::Context&) mutable { released.reset(); });
+        }
+        catch(...)
+        {
+            // Not handed off: freed here by the unwind.
+        }
+    }
+}
+
 FileSceneRuntime::FileSceneRuntime()
     : m_instanceIdentity(nextRuntimeIdentity.fetch_add(1, std::memory_order_relaxed))
 {
@@ -2158,8 +2242,71 @@ bool FileSceneRuntime::PrepareMetadata(FileSceneAssetCatalog& catalog, std::stri
 
     m_preparedScene.reset();
     CancelMeshResidency();
+    DropPreparedHierarchy();
     m_preparedMetadata = std::move(prepared);
+    StartPreparedHierarchy();
     return true;
+}
+
+void FileSceneRuntime::StartPreparedHierarchy()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_HIERARCHY_PREPARE_WORKER");
+        return !value || *value != '0';
+    }();
+
+    DropPreparedHierarchy();
+
+    if(!enabled || !m_preparedMetadata)
+    {
+        return;
+    }
+
+    try
+    {
+        auto prepared = std::make_shared<PreparedCommitHierarchy>();
+        prepared->base = m_hierarchy;
+        prepared->state = m_hierarchy;
+        const std::vector<SceneObjectDocument>* objects = &m_preparedMetadata->document.objects;
+        m_preparedHierarchyJob = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, 0,
+            [prepared, objects](const JobPool::Context&)
+            {
+                std::vector<std::string_view> slotIDs;
+                slotIDs.reserve(objects->size());
+
+                for(const auto& object : *objects)
+                {
+                    slotIDs.push_back(object.id);
+                }
+
+                prepared->succeeded = PrepareCommitHierarchy(prepared->state, *objects, slotIDs, prepared->topology,
+                    &prepared->error);
+            });
+        m_preparedHierarchy = std::move(prepared);
+    }
+    catch(...)
+    {
+        DropPreparedHierarchy();
+    }
+}
+
+void FileSceneRuntime::DropPreparedHierarchy() noexcept
+{
+    if(m_preparedHierarchyJob.Valid())
+    {
+        try
+        {
+            m_preparedHierarchyJob.Cancel();
+            m_preparedHierarchyJob.Wait();
+        }
+        catch(...)
+        {
+        }
+    }
+
+    m_preparedHierarchyJob = {};
+    m_preparedHierarchy.reset();
 }
 
 bool FileSceneRuntime::CommitMetadata(FileSceneAssetCatalog& catalog, std::string* error)
@@ -2202,22 +2349,71 @@ bool FileSceneRuntime::CommitMetadata(FileSceneAssetCatalog& catalog, std::strin
     }
 
     // Archive and loose metadata commits install the same validated forest atomically.
-    auto hierarchy = m_hierarchy;
+    SceneHierarchy::State hierarchy;
     SceneHierarchyTopology topology;
-    std::vector<std::string_view> slotIDs;
-    slotIDs.reserve(verified.objects.size());
+    bool hierarchyPrepared = false;
 
-    for(const auto& object : verified.objects)
+    // T-15: the worker's build, when it started from this hierarchy and its slots are these objects (its document equals
+    // this one: checked above).
+    if(m_preparedHierarchy)
     {
-        slotIDs.push_back(object.id);
+        m_preparedHierarchyJob.Wait();
+        PreparedCommitHierarchy& prepared = *m_preparedHierarchy;
+        const auto& preparedObjects = m_preparedMetadata->document.objects;
+        bool usable = m_preparedHierarchyJob.GetState() == JobPool::State::Succeeded &&
+            prepared.base.GetRevision() == m_hierarchy.GetRevision() &&
+            prepared.base.GetSharedForest() == m_hierarchy.GetSharedForest() &&
+            preparedObjects.size() == verified.objects.size();
+
+        for(std::size_t index = 0; usable && index < verified.objects.size(); ++index)
+        {
+            usable = verified.objects[index].id == preparedObjects[index].id;
+        }
+
+        if(usable)
+        {
+            if(!prepared.succeeded)
+            {
+                if(error)
+                {
+                    *error = prepared.error;
+                }
+
+                return false;
+            }
+
+            hierarchy = std::move(prepared.state);
+            topology = std::move(prepared.topology);
+            hierarchyPrepared = true;
+        }
     }
 
-    if(!PrepareCommitHierarchy(hierarchy, verified.document.objects, slotIDs, topology, error))
+    if(!hierarchyPrepared)
     {
-        return false;
+        hierarchy = m_hierarchy;
+        std::vector<std::string_view> slotIDs;
+        slotIDs.reserve(verified.objects.size());
+
+        for(const auto& object : verified.objects)
+        {
+            slotIDs.push_back(object.id);
+        }
+
+        if(!PrepareCommitHierarchy(hierarchy, verified.document.objects, slotIDs, topology, error))
+        {
+            return false;
+        }
     }
 
-    if(!CommitPreparedMetadataScene(verified, m_scene, m_viewSettings, m_objectMapping, error, std::move(topology)))
+    // T-15: PrepareSceneMetadata above validated this document (it copied it into `verified` after its validation), so the
+    // commit does not validate it again. ENGINE_SCENE_COPY_TRIM=0: validated twice, as before.
+    static const bool validatedOnce = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_COPY_TRIM");
+        return !value || *value != '0';
+    }();
+
+    if(!CommitPreparedMetadataScene(verified, m_scene, m_viewSettings, m_objectMapping, error, std::move(topology), validatedOnce))
     {
         return false;
     }
@@ -2226,6 +2422,9 @@ bool FileSceneRuntime::CommitMetadata(FileSceneAssetCatalog& catalog, std::strin
     DiscardPreparedScene();
     // ECS phase 9 (9h-7): the commit cleared the render mask; hidden levels hide their new slots again.
     ApplyLevelRenderMask();
+    // T-15: the verified copy of the document is no longer needed (freed on a worker).
+    FreeSceneDocumentOnWorker(std::move(verified.document));
+    FreeResolvedObjectsOnWorker(std::move(verified.objects));
     return true;
 }
 
@@ -3031,16 +3230,20 @@ void FileSceneRuntime::SettleDocument(const char* operation) noexcept
                 // The header only: the document's objects are now released (empty).
                 *probe = m_fileScene.GetDocument();
                 probe->objects = std::move(objects);
-                savedBytes = std::async(std::launch::async, [probe]() -> std::optional<std::string>
+                // T-15: the task drops its document when it has serialized it (the task's state lives as long as the bytes,
+                // so the objects were otherwise freed with the runtime, on the main thread).
+                savedBytes = std::async(std::launch::async, [probe]() mutable -> std::optional<std::string>
                 {
                     try
                     {
                         std::string bytes;
-                        return SerializeSceneDocument(*probe, bytes, nullptr) ? std::optional<std::string>(std::move(bytes)) :
-                            std::nullopt;
+                        const bool serialized = SerializeSceneDocument(*probe, bytes, nullptr);
+                        probe.reset();
+                        return serialized ? std::optional<std::string>(std::move(bytes)) : std::nullopt;
                     }
                     catch(...)
                     {
+                        probe.reset();
                         return std::nullopt;
                     }
                 }).share();
@@ -3058,6 +3261,7 @@ void FileSceneRuntime::SettleDocument(const char* operation) noexcept
         }
 
         m_savedBytes = std::move(savedBytes);
+        ++m_savedBytesSerial;
         m_ecsShadow->AdoptStamp(CurrentEcsShadowStamp());
         ++m_releaseCounts.releases;
         SceneEcsShadow::CountDocumentEvent(SceneEcsShadow::DocumentEvent::Released);
@@ -3085,6 +3289,7 @@ bool FileSceneRuntime::RestoreDocumentObjects(const char* operation, std::string
 
     m_fileScene.RestoreObjects(std::move(extracted.objects));
     m_savedBytes.reset();
+    ++m_savedBytesSerial;
     m_ecsShadow->AdoptStamp(CurrentEcsShadowStamp());
     ++m_releaseCounts.restorations;
     SceneEcsShadow::CountDocumentEvent(SceneEcsShadow::DocumentEvent::Restored);
@@ -3459,6 +3664,12 @@ bool FileSceneRuntime::CheckUnsavedChanges(
         return true;
     }
 
+    // T-15: a check prepared for this very revision gives the clean revision (waiting for its worker if needed).
+    if(registry)
+    {
+        HarvestPreparedDirtyCheck(true);
+    }
+
     if(registry && m_cleanRevision && m_cleanRevision->first == shadow->Generation() &&
         m_cleanRevision->second == shadow->LevelRevision(0))
     {
@@ -3508,6 +3719,128 @@ bool FileSceneRuntime::CheckUnsavedChanges(
     }
 
     return true;
+}
+
+void FileSceneRuntime::HarvestPreparedDirtyCheck(bool wait) const
+{
+    if(!m_preparedDirtyCheck)
+    {
+        return;
+    }
+
+    SceneEcsShadow* shadow = m_ecsShadow.get();
+    const bool current = shadow && IsEcsRegistryCurrent() && !m_fileScene.IsDirty() && m_fileScene.ObjectsReleased() &&
+        m_savedBytesSerial == m_preparedDirtyCheck->savedBytesSerial &&
+        m_preparedDirtyCheck->revision == std::pair{shadow->Generation(), shadow->LevelRevision(0)};
+    JobPool::Handle& job = m_preparedDirtyCheck->job;
+
+    if(current && !job.Finished())
+    {
+        if(!wait)
+        {
+            return;
+        }
+
+        job.Wait();
+    }
+
+    // A stale one is dropped (cancelled if still queued; a running one finishes unobserved).
+    if(!current)
+    {
+        job.Cancel();
+    }
+
+    const bool equal = current && job.GetState() == JobPool::State::Succeeded && m_preparedDirtyCheck->objectsEqual->load() == 1;
+
+    if(equal)
+    {
+        m_cleanRevision = m_preparedDirtyCheck->revision;
+        ++m_dirtyFullChecks;
+    }
+
+    m_preparedDirtyCheck.reset();
+}
+
+void FileSceneRuntime::PrepareDirtyCheck()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_DIRTY_CHECK_PREPARE");
+        return !value || *value != '0';
+    }();
+
+    if(!enabled)
+    {
+        return;
+    }
+
+    HarvestPreparedDirtyCheck(false);
+    SceneEcsShadow* shadow = m_ecsShadow.get();
+
+    if(m_preparedDirtyCheck || !m_readOnlyReason.empty() || !m_fileScene.HasDocument() || !m_fileScene.ObjectsReleased() ||
+        m_fileScene.IsDirty() || !m_savedBytes || !shadow || !IsEcsRegistryCurrent() || !shadow->GetLevelSettings(0))
+    {
+        return;
+    }
+
+    const std::pair revision{shadow->Generation(), shadow->LevelRevision(0)};
+
+    if(m_cleanRevision == revision)
+    {
+        return;
+    }
+
+    // Only once the registry has kept this revision for a second (not while edits or streaming move it).
+    const auto now = std::chrono::steady_clock::now();
+
+    if(revision != m_dirtyCheckStableRevision)
+    {
+        m_dirtyCheckStableRevision = revision;
+        m_dirtyCheckStableSince = now;
+        return;
+    }
+
+    if(now - m_dirtyCheckStableSince < std::chrono::seconds(1))
+    {
+        return;
+    }
+
+    // The same compare as CheckUnsavedChanges' released-document path: the captured objects under the document's own header
+    // serialize to the saved bytes exactly when they are unchanged.
+    try
+    {
+        SceneDocument candidate;
+
+        if(!ExtractSceneDocument(*shadow, m_scene, m_viewSettings, m_objectMapping, candidate, nullptr))
+        {
+            m_dirtyCheckStableSince = now;
+            return;
+        }
+
+        auto probe = std::make_shared<SceneDocument>(m_fileScene.GetDocument());
+        probe->objects = std::move(candidate.objects);
+        PreparedDirtyCheck prepared;
+        prepared.revision = revision;
+        prepared.savedBytesSerial = m_savedBytesSerial;
+        prepared.objectsEqual = std::make_shared<std::atomic<int>>(-1);
+        // The admission estimate: the serialized text and its copy (SavedBytes would wait for the bytes here).
+        const std::uint64_t bytes = static_cast<std::uint64_t>(probe->objects.size()) * 2048;
+        prepared.job = JobPool::Pool::Shared().Submit(JobPool::Priority::Background, bytes,
+            [probe, savedBytes = *m_savedBytes, result = prepared.objectsEqual](const JobPool::Context& context)
+        {
+            std::string serialized;
+            const std::optional<std::string>& saved = savedBytes.get();
+            const bool equal = saved && !context.CancelRequested() && SerializeSceneDocument(*probe, serialized, nullptr) &&
+                serialized == *saved;
+            result->store(equal ? 1 : 0);
+        });
+        m_preparedDirtyCheck = std::move(prepared);
+    }
+    catch(...)
+    {
+        // Nothing prepared: the dirty check compares on its own frame, as before.
+        m_dirtyCheckStableSince = now;
+    }
 }
 
 std::unique_ptr<FileSceneRuntime> FileSceneRuntime::PrepareObjectCreation(

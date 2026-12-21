@@ -1,7 +1,9 @@
 #pragma once
 
 #include "Scene/LevelStaging.h"
+#include "Core/JobPool.h"
 #include "Scene/FileScene.h"
+#include "Scene/SceneDocumentAdapter.h"
 #include "Renderer/EditorColliderOverlay.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneViewSettings.h"
@@ -22,6 +24,7 @@
 #include <memory>
 #include <span>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <future>
 #include <chrono>
@@ -233,6 +236,8 @@ public:
     };
 
     FileSceneRuntime();
+    // T-15: frees its documents (the scene's objects, the live document cache) on a worker; the rest as before.
+    ~FileSceneRuntime();
     std::optional<PhysicsPresentationAssociation> AssociatePhysicsPresentation(
         Renderer& renderer, const SceneDocument& registeredDocument, std::string& error) const;
     // World streaming: the accepted association itself after a batch of authored objects joined the scene (`placed`, at their final
@@ -287,6 +292,8 @@ public:
     // Scene's installed topology no longer matches this runtime's validated hierarchy state or
     // the current document's IDs/parents (for example after a raw EditDocument change).
     bool ValidateHierarchyAssociation(std::string* errorMessage = nullptr) const;
+    // What that check last passed for: the registry, the hierarchy's and each level's revision.
+    std::vector<std::uint64_t> HierarchyAssociationKey() const;
 
     FileSceneRuntime(const FileSceneRuntime&) = delete;
     FileSceneRuntime& operator=(const FileSceneRuntime&) = delete;
@@ -521,25 +528,29 @@ public:
     // sizes the following one to the frame budget (`budgetNs`, 0: everything left); the last one moves the row to Active. A
     // committing level is hidden, and while it commits the scene refuses saves, other level loads and unloads, Play, material
     // assignments and membership preparation. A failed batch unloads what was inserted. CancelLevelCommit removes the inserted
-    // objects (the row Unloaded).
+    // objects (the row Unloaded). Both call `beforeDelete` with those objects' ids first, as AdvanceLevelUnload does, and leave the
+    // deleted ones in GetLastLevelUnloadBatch (empty: nothing had been inserted): a Play session holds them already.
     enum class LevelCommitStep
     {
         Progress,
         Done,
         Failed
     };
+    // `componentsValidated`: every object of the slice already passed ValidateSceneObjectComponents.
     bool BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement, std::vector<SceneObjectDocument>&& slice,
-        std::string& error);
+        std::string& error, bool componentsValidated = false);
     // `reveal`: the last batch also reveals the level (else it stays Resident for RevealLevel, ECS phase 9 9e-9).
     LevelCommitStep AdvanceLevelCommit(Renderer& renderer, FileSceneAssetCatalog& catalog, std::uint64_t budgetNs,
-        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal = true);
+        std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal = true,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     // ECS phase 9 (9e-9): a Resident level revealed (Revealed -> Active, drawn unless eye-hidden); false when not Resident.
     bool RevealLevel(std::size_t levelRow, bool activate = true);
     // Every object of the level with a mesh reference presents its mesh (the residency path landed them).
     bool AreLevelMeshesResident(std::size_t levelRow) const;
     // The level's references as its registry entities hold them now (the manifest audit's recount).
     LevelManifest CountLevelReferences(std::size_t levelRow) const;
-    bool CancelLevelCommit(Renderer& renderer, std::string& error);
+    bool CancelLevelCommit(Renderer& renderer, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     bool IsLevelCommitting() const noexcept
     {
         return m_levelCommit.has_value();
@@ -571,7 +582,8 @@ public:
     // ECS phase 9 (9d-3): the level's root and entities deleted in place (tombstones, masked instances), its shadow level removed
     // (GUID table and caches; index and id kept), its row Unloading -> Unloaded. Dirty edits are the caller's to refuse (the dirty
     // pin: FileBackedDemoScene::UnloadCompositeLevel). Refused during Play.
-    bool UnloadLevel(Renderer& renderer, std::size_t levelRow, std::string& error);
+    bool UnloadLevel(Renderer& renderer, std::size_t levelRow, std::string& error,
+        const std::function<bool(std::span<const std::string>)>& beforeDelete = {});
     // ECS phase 9 (9e-8, P8): the same unload in batches over frames. BeginLevelUnload moves the row to Unloading (nothing is
     // removed yet) and takes the level's objects in reverse document order (children before their parents); each
     // AdvanceLevelUnload deletes the next batch in place, sized to the frame budget (0: everything left); the last one removes
@@ -925,9 +937,11 @@ public:
     static constexpr size_t MaxMeshResidencyBatch = 1024;
 
     // All-or-nothing: stages every request as one transaction, or none. On
-    // failure, failedObjectID names the request responsible.
+    // failure, failedObjectID names the request responsible. pins: filled when staging proved all that
+    // ValidatePreparedMeshResidency would prove now, else left empty.
     std::optional<MeshResidencyToken> PrepareMeshResidencyBatch(std::span<const MeshResidencyRequest> requests,
-        FileSceneAssetCatalog& catalog, std::string* errorMessage = nullptr, std::string* failedObjectID = nullptr);
+        FileSceneAssetCatalog& catalog, std::string* errorMessage = nullptr, std::string* failedObjectID = nullptr,
+        MeshResidencySourcePins* pins = nullptr);
     // One-entry batch.
     std::optional<MeshResidencyToken> PrepareMeshResidency(const SceneObjectMetadata& selection,
         FileSceneAssetCatalog& catalog, const MeshResidencyCandidate& candidate, std::string* errorMessage = nullptr);
@@ -941,8 +955,17 @@ public:
 
     void DiscardPreparedScene() noexcept
     {
+        DropPreparedHierarchy();
         CancelMeshResidency();
         m_preparedScene.reset();
+
+        // T-15: the prepared document (a whole scene's objects) is freed on a worker.
+        if(m_preparedMetadata)
+        {
+            FreeSceneDocumentOnWorker(std::move(m_preparedMetadata->document));
+            FreeResolvedObjectsOnWorker(std::move(m_preparedMetadata->objects));
+        }
+
         m_preparedMetadata.reset();
     }
 
@@ -975,6 +998,27 @@ public:
     bool CheckUnsavedChanges(
         bool& dirty,
         std::string* errorMessage = nullptr) const;
+
+    // T-15: the first full dirty check of a clean released document, prepared at a quiet moment (the caller's): the objects
+    // are extracted here, then serialized and compared with the saved bytes on a worker. A result counts only when the
+    // registry's revision and the saved bytes did not move meanwhile; then CheckUnsavedChanges takes the header-only path
+    // instead of serializing a large scene on the frame that leaves it. Waits until the revision was stable for a second.
+    // ENGINE_DIRTY_CHECK_PREPARE=0: off (the first check serializes on the main thread, as before).
+    void PrepareDirtyCheck();
+    // T-15: after Open ran on a worker (a staged scene), hands what it built to the calling thread.
+    void AdoptWorkerOpen() noexcept
+    {
+        if(m_ecsShadow)
+        {
+            m_ecsShadow->AdoptOwnerThread();
+        }
+    }
+    // T-15: after a staged commit, fills one of the caches the scene's first frames read (each was a 30-60 ms step of the
+    // frame that first needed it, for a large scene): 0 the transform system's slot table, 1 the hierarchy snapshot,
+    // 2 the live document. False when `step` is past the last. The same values, computed earlier.
+    // ENGINE_LOAD_WARM_STEPS=0: no warm steps (the caches fill when first read, as before).
+    static bool WarmAfterCommitEnabled();
+    bool WarmAfterCommit(std::size_t step);
 
     bool Save(std::string* errorMessage = nullptr);
 
@@ -1357,6 +1401,7 @@ private:
         std::vector<SceneObjectDocument> slice;
         std::size_t next = 0;
         std::size_t batch = 0;
+        bool componentsValidated = false;
     };
     std::optional<LevelCommitJob> m_levelCommit;
     std::uint64_t m_lastLevelCommitNs = 0;
@@ -1526,6 +1571,20 @@ private:
     // 8g-3: the registry (generation, level-0 revision) at which its objects last matched the clean document; dirty checks at the
     // same revision compare only the header. Counters for the verifiers.
     mutable std::optional<std::pair<std::uint64_t, std::uint64_t>> m_cleanRevision;
+    // T-15 (PrepareDirtyCheck): the worker's compare and the state it was prepared at; the revision last seen and since when.
+    struct PreparedDirtyCheck
+    {
+        std::pair<std::uint64_t, std::uint64_t> revision;
+        std::uint64_t savedBytesSerial = 0;
+        JobPool::Handle job;
+        // -1 while the job runs, then 1 when the objects serialize to the saved bytes, 0 otherwise.
+        std::shared_ptr<std::atomic<int>> objectsEqual;
+    };
+    mutable std::optional<PreparedDirtyCheck> m_preparedDirtyCheck;
+    std::pair<std::uint64_t, std::uint64_t> m_dirtyCheckStableRevision{};
+    std::chrono::steady_clock::time_point m_dirtyCheckStableSince{};
+    // Takes a finished (or, with wait, a pending) prepared check: a clean revision when it still applies.
+    void HarvestPreparedDirtyCheck(bool wait) const;
     // 8k-3c: the registry state (generation, hierarchy revision, level revisions) the hierarchy association last matched.
     mutable std::vector<std::uint64_t> m_hierarchyAssociationKey;
     // 8i-1: GetLiveDocument's cache and its key (registry generation, every level's revision).
@@ -1543,6 +1602,12 @@ public:
     std::uint64_t GetDirtyFullChecks() const noexcept
     {
         return m_dirtyFullChecks;
+    }
+
+    // T-15 tests: the next CheckUnsavedChanges runs the full compare (as when no check was prepared).
+    void ForgetCleanRevisionForTesting() const noexcept
+    {
+        m_cleanRevision.reset();
     }
 
     // ECS phase 8 (8k-3d): the document's object releases, restorations for whole-scene operations, deferred releases (the
@@ -1592,6 +1657,8 @@ private:
     // released objects (a large scene's serialization was a long main-thread step of every scene commit); the dirty check waits
     // for it only when it needs the bytes. An empty result: serialization failed (no bytes, as before).
     std::optional<std::shared_future<std::optional<std::string>>> m_savedBytes;
+    // T-15: changes whenever m_savedBytes is set or reset (a prepared dirty check compared against older bytes is dropped).
+    std::uint64_t m_savedBytesSerial = 0;
     const std::string* SavedBytes() const;
     mutable DocumentReleaseCounts m_releaseCounts;
     mutable SceneDocument m_verificationDocument;
@@ -1677,7 +1744,8 @@ private:
     struct MeshResidencyEntry;
     struct MeshResidencyPreparation;
     std::optional<MeshResidencyEntry> PrepareMeshResidencyEntry(const MeshResidencyRequest& request,
-        FileSceneAssetCatalog& catalog, std::span<const MeshResidencyEntry> staged, std::string* errorMessage) const;
+        FileSceneAssetCatalog& catalog, std::span<const MeshResidencyEntry> staged, std::string* errorMessage,
+        std::optional<MeshResidencySourceLock>* pin) const;
     bool ValidatePreparedMeshResidencyTransaction(const MeshResidencyToken& token,
         const FileSceneAssetCatalog& catalog, std::string* errorMessage) const;
     std::optional<SceneObjectMetadata> ValidatePreparedMeshResidencyEntry(const MeshResidencyEntry& prepared,
@@ -1775,4 +1843,21 @@ private:
 
     std::optional<PreparedScene> m_preparedScene;
     std::optional<PreparedMetadataScene> m_preparedMetadata;
+    // T-15: the commit's hierarchy (PrepareCommitHierarchy over the prepared document) built on a worker between the metadata
+    // preparation and its commit. The commit uses it only when the hierarchy it started from is still the runtime's and the
+    // commit's slots are the prepared objects (the document itself is checked equal first); otherwise it builds it as before.
+    // The job reads m_preparedMetadata->document: everything that changes or frees it drops the job first.
+    // ENGINE_HIERARCHY_PREPARE_WORKER=0: built in the commit, as before.
+    struct PreparedCommitHierarchy
+    {
+        SceneHierarchy::State base;
+        SceneHierarchy::State state;
+        SceneHierarchyTopology topology;
+        bool succeeded = false;
+        std::string error;
+    };
+    std::shared_ptr<PreparedCommitHierarchy> m_preparedHierarchy;
+    JobPool::Handle m_preparedHierarchyJob;
+    void StartPreparedHierarchy();
+    void DropPreparedHierarchy() noexcept;
 };

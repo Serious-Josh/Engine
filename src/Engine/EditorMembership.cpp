@@ -1,3 +1,4 @@
+#include "Debug/StreamingTelemetry.h"
 #include "Engine/Engine.h"
 #include "Editor/ScenePrimitiveCreation.h"
 #include "Project/ProjectPaths.h"
@@ -7,6 +8,8 @@
 #include "Scene/SceneEcsShadow.h"
 #include "Scene/SceneHierarchyEdits.h"
 #include "assets/ProjectCompositeWorld.h"
+#include "assets/MaterialAssetSerializer.h"
+#include "assets/ProjectAssetResolver.h"
 #include <exception>
 #include <string>
 #include <new>
@@ -567,7 +570,7 @@ bool Engine::LoadCompositeLevel(std::size_t levelIndex, const CompositeWorldSour
 
     m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
     EnsureLevelMeshResidency(*owner);
-    ScheduleInsertedMeshes(*owner, pending);
+    ScheduleInsertedMeshes(*owner, pending, levelIndex);
     m_levelCommitLog.Record({m_levelCommitLog.Records().size() + 1, owner->GetCompositeWorld()->levels[levelIndex].id, true,
         source ? LevelDigest(source->bytes) : 0, LevelStateDigest(*owner, levelIndex)});
     return true;
@@ -679,8 +682,25 @@ bool Engine::SubmitLevelLoad(FileBackedDemoScene& scene, std::size_t levelIndex,
     return true;
 }
 
+namespace
+{
+    // C7 (W-20): a level's batch waits for the next frame when this frame's level work before it already used a quarter of the batch
+    // budget. Starting a commit (admitting the level's materials, setting up the commit) costs 0.6-1.4 ms, so a level's first batch
+    // runs in the frame after it. ENGINE_LEVEL_BATCH_DEFER=0: the batch runs in the same frame (before C7).
+    bool LevelBatchDeferEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char* value = std::getenv("ENGINE_LEVEL_BATCH_DEFER");
+            return !value || value[0] != '0';
+        }();
+        return enabled;
+    }
+}
+
 void Engine::AdvanceLevelLoads()
 {
+    const auto levelWorkStart = std::chrono::steady_clock::now();
     // ECS phase 9 (9f): unloads and reveals run without a loader too (it is created by the first load request).
 
     // ECS phase 9 (9e-9): last frame's lifecycle events delivered at the start of this one.
@@ -875,11 +895,27 @@ void Engine::AdvanceLevelLoads()
         m_committingManifest = std::make_pair(staged.levelIndex, staged.manifest);
     }
 
-    // A batch waits (up to four frames) for an outstanding mesh residency candidate rather than discarding it.
-    if(m_meshResidencyPublication.HasCandidate() && ++m_levelCommitWaitFrames < 4)
+    // A batch waits (up to four frames) for an outstanding mesh residency candidate rather than discarding it; C9: also for a
+    // staged batch whose candidate is prepared next frame.
+    if((m_meshResidencyPublication.HasCandidate() || (m_residencyPreparationWaiting && m_diagnosticMeshToken)) &&
+        ++m_levelCommitWaitFrames < 4)
     {
         return;
     }
+
+    // C7: the batch goes in the next frame when what ran before it took a quarter of its budget (not under the loading screen, whose
+    // budget is a whole frame's). Never two frames in a row, so slow work before it every frame cannot hold a level back.
+    static bool deferredLastFrame = false;
+
+    if(const std::uint64_t budget = LevelCommitBudgetNs(); LevelBatchDeferEnabled() && !deferredLastFrame && budget != 0 &&
+        !IsLoadingScreenShown() && static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - levelWorkStart).count()) * 4 >= budget)
+    {
+        deferredLastFrame = true;
+        return;
+    }
+
+    deferredLastFrame = false;
 
     m_levelCommitWaitFrames = 0;
     // A spawned object's publication that gives way to the level is not one that failed.
@@ -970,8 +1006,22 @@ void Engine::AdvanceLevelLoads()
 
     std::vector<RenderObjectID> pending;
     const std::uint64_t previousRevision = owner->GetScene().GetStructureRevision();
-    const auto step = owner->AdvanceStagedLevelCommit(m_renderer, LevelCommitBudgetNs(), pending, error);
+    // A batch that fails takes the earlier ones out again; during Play those have joined the session.
+    std::string leaveError;
+    const auto beforeDelete = [&](std::span<const std::string> ids)
+    {
+        return !playStreaming || m_gameRuntime.OnLevelObjectsRemoving(*owner->m_runtime, ids, leaveError);
+    };
+    const auto step = owner->AdvanceStagedLevelCommit(m_renderer, LevelCommitBudgetNs(), pending, error, beforeDelete);
+
+    if(playStreaming && step == FileSceneRuntime::LevelCommitStep::Failed)
+    {
+        FinishCanceledLevelSession(*owner, leaveError);
+    }
+
+    StreamingTelemetry::PhaseClock batchParts;
     m_editor.AcceptLevelStreaming(*owner, previousRevision, {});
+    batchParts.Mark(StreamingTelemetry::Sample::CommitEditor);
 
     // 9f: during Play the batch's objects join the session: bodies disabled, scripts constructed with OnStart deferred.
     if(playStreaming && step != FileSceneRuntime::LevelCommitStep::Failed && m_committingLevelRecord)
@@ -992,6 +1042,8 @@ void Engine::AdvanceLevelLoads()
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sessionStart).count()));
     }
 
+    batchParts.Mark(StreamingTelemetry::Sample::CommitSession);
+
     if(step == FileSceneRuntime::LevelCommitStep::Failed)
     {
         Log::Warning("Staged Local Level " + (m_committingLevelRecord ? m_committingLevelRecord->levelID : std::string()) +
@@ -1010,7 +1062,8 @@ void Engine::AdvanceLevelLoads()
     m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
     AcceptStreamedMeshChange(*owner, previousRevision, owner->m_runtime->GetLastLevelCommitBatch(), {});
     EnsureLevelMeshResidency(*owner);
-    ScheduleInsertedMeshes(*owner, pending);
+    ScheduleInsertedMeshes(*owner, pending, m_committingManifest ? m_committingManifest->first : ResidencyOrder::NoLevel);
+    batchParts.Mark(StreamingTelemetry::Sample::CommitMeshQueue);
 
     if(step == FileSceneRuntime::LevelCommitStep::Done && m_committingLevelRecord)
     {
@@ -1046,6 +1099,8 @@ void Engine::WarmLevelAssets(const StagedLevel& staged)
     }
 
     std::vector<std::filesystem::path> files;
+    // C9 (W-20b): the material files are also read and parsed on the worker (MaterialAssetSerializer::Preload).
+    std::vector<std::filesystem::path> materials;
 
     for(const auto* references : {&staged.manifest.meshes, &staged.manifest.materials})
     {
@@ -1056,6 +1111,12 @@ void Engine::WarmLevelAssets(const StagedLevel& staged)
             if(const AssetRecord* record = id ? m_projectAssetRegistry.Find(*id) : nullptr)
             {
                 files.push_back(record->relativePath);
+
+                if(references == &staged.manifest.materials && record->type == AssetType::Material &&
+                    MaterialAssetSerializer::PreloadEnabled())
+                {
+                    materials.push_back(record->relativePath);
+                }
             }
         }
     }
@@ -1066,9 +1127,17 @@ void Engine::WarmLevelAssets(const StagedLevel& staged)
     if(!files.empty())
     {
         m_levelAssetWarming[staged.sequence] = JobPool::Pool::Shared().Submit(JobPool::Priority::Load, 0,
-            [root = owner->GetProjectRoot(), files = std::move(files)](const JobPool::Context&)
+            [root = owner->GetProjectRoot(), files = std::move(files), materials = std::move(materials)](const JobPool::Context&)
         {
             ProjectAssetResolver::Warm(root, files);
+
+            for(const std::filesystem::path& material : materials)
+            {
+                if(const std::filesystem::path resolved = ProjectAssetResolver::ResolveForWarm(root, material); !resolved.empty())
+                {
+                    MaterialAssetSerializer::Preload(resolved);
+                }
+            }
         });
     }
 }
@@ -1318,9 +1387,42 @@ bool Engine::CancelLevelCommit(std::string& error)
     m_committingLevelRecord.reset();
     m_levelCommitWaitFrames = 0;
     CancelMeshResidencyAcceptance();
-    const bool cancelled = owner->CancelStagedLevelCommit(m_renderer, error);
+    // During Play the batches that landed have joined the session: their scripts and bodies leave it as at an unload.
+    const bool playStreaming = PlayStreamingActive();
+    std::string sessionError;
+    const auto beforeDelete = [&](std::span<const std::string> ids)
+    {
+        return !playStreaming || m_gameRuntime.OnLevelObjectsRemoving(*owner->m_runtime, ids, sessionError);
+    };
+    const bool cancelled = owner->CancelStagedLevelCommit(m_renderer, error, beforeDelete);
     m_renderedSceneStructureRevision = owner->GetScene().GetStructureRevision();
+
+    if(playStreaming)
+    {
+        FinishCanceledLevelSession(*owner, sessionError);
+    }
+
     return cancelled;
+}
+
+void Engine::FinishCanceledLevelSession(FileBackedDemoScene& owner, std::string sessionError)
+{
+    const std::vector<std::string>& removed = owner.m_runtime->GetLastLevelUnloadBatch();
+
+    if(sessionError.empty() && (removed.empty() ||
+        m_gameRuntime.OnLevelObjectsRemoved(*owner.m_runtime, m_renderer, removed, sessionError)))
+    {
+        if(!removed.empty())
+        {
+            Log::Info("A level load stopped part-way during Play: " + std::to_string(removed.size()) + " objects left the session.");
+        }
+
+        return;
+    }
+
+    m_lastLevelStreamError = "canceled load session: " + sessionError;
+    Log::Error("A canceled Play-time level load left the session inconsistent; stopping Game Play: " + sessionError);
+    m_gameStopping = !m_gameRuntime.Stop(*owner.m_runtime, m_renderer);
 }
 
 std::uint64_t Engine::LevelCommitBudgetNs() const
@@ -1394,7 +1496,7 @@ std::uint64_t Engine::LevelStateDigest(const FileBackedDemoScene& owner, std::si
     return LevelDigest(text);
 }
 
-void Engine::ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots)
+void Engine::ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots, std::size_t level)
 {
     if(slots.empty())
     {
@@ -1404,7 +1506,7 @@ void Engine::ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vecto
     // The inserted slots are looked at next; a scan in progress goes on after them.
     auto& scheduler = m_automaticMeshResidency;
     scheduler.structureRevision = owner.GetScene().GetStructureRevision();
-    scheduler.pending.insert(scheduler.pending.end(), slots.begin(), slots.end());
+    scheduler.pending.Add(ResidencyOrder::NearestFirst() ? level : ResidencyOrder::NoLevel, slots);
 
     if(scheduler.settled && scheduler.cursor != 0)
     {

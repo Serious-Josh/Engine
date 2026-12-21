@@ -1,9 +1,11 @@
 #pragma once
 
+#include "Scene/ResidencyPacing.h"
 #include "Scene/SceneDocument.h"
 #include "Scene/SharedIdList.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -177,7 +179,7 @@ namespace SceneHierarchy
                 return Fail(error, "Hierarchy revision is exhausted.");
             }
 
-            m_forest = std::make_shared<const Forest>(std::move(candidate));
+            m_forest = std::make_shared<Forest>(std::move(candidate));
             ++m_revision;
             return true;
         }
@@ -263,7 +265,7 @@ namespace SceneHierarchy
                 }
             }
 
-            m_forest = std::make_shared<const Forest>(std::move(next));
+            m_forest = std::make_shared<Forest>(std::move(next));
             ++m_revision;
             return true;
         }
@@ -284,7 +286,7 @@ namespace SceneHierarchy
             next.children.emplace_back();
             next.roots.push_back(index);
             next.parentBeforeChild.push_back(index);
-            m_forest = std::make_shared<const Forest>(std::move(next));
+            m_forest = std::make_shared<Forest>(std::move(next));
             ++m_revision;
             return true;
         }
@@ -385,7 +387,7 @@ namespace SceneHierarchy
                 return false;
             }
 
-            m_forest = std::make_shared<const Forest>(std::move(next));
+            m_forest = std::make_shared<Forest>(std::move(next));
             ++m_revision;
             return true;
         }
@@ -405,6 +407,11 @@ namespace SceneHierarchy
         // a cycle among the new objects.
         bool InsertObjects(const std::vector<InsertedObject>& inserted)
         {
+            if(CanAppendInPlace(inserted))
+            {
+                return AppendInPlace(inserted);
+            }
+
             const Forest& current = *m_forest;
             const std::size_t count = current.objectIDs.size() + inserted.size();
 
@@ -559,7 +566,7 @@ namespace SceneHierarchy
                 }
             }
 
-            m_forest = std::make_shared<const Forest>(std::move(next));
+            m_forest = std::make_shared<Forest>(std::move(next));
             ++m_revision;
             return true;
         }
@@ -656,7 +663,7 @@ namespace SceneHierarchy
                 next.parentBeforeChild.push_back(position);
             }
 
-            m_forest = std::make_shared<const Forest>(std::move(next));
+            m_forest = std::make_shared<Forest>(std::move(next));
             ++m_revision;
             return true;
         }
@@ -665,7 +672,7 @@ namespace SceneHierarchy
         // The revision still advances so a cached revision from the previous scene cannot match.
         void Reset()
         {
-            m_forest = std::make_shared<const Forest>();
+            m_forest = std::make_shared<Forest>();
 
             if(m_revision != (std::numeric_limits<std::uint64_t>::max)())
             {
@@ -678,8 +685,9 @@ namespace SceneHierarchy
             return *m_forest;
         }
 
-        // ECS phase 6: the same forest, shared (immutable); copies of the state and the Editor's hierarchy tree reuse it.
-        const std::shared_ptr<const Forest>& GetSharedForest() const noexcept
+        // ECS phase 6: the same forest, shared; copies of the state and the Editor's hierarchy tree reuse it. It never changes while
+        // anyone else holds it.
+        std::shared_ptr<const Forest> GetSharedForest() const noexcept
         {
             return m_forest;
         }
@@ -690,7 +698,166 @@ namespace SceneHierarchy
         }
 
     private:
-        std::shared_ptr<const Forest> m_forest = std::make_shared<const Forest>();
+        // A level's batch usually goes after every object there is. Nothing is renumbered then, so a forest nobody else holds takes
+        // the batch in place. A list with mostly strings of objects long gone takes the rebuilding path, which drops them.
+        bool CanAppendInPlace(const std::vector<InsertedObject>& inserted) const
+        {
+            const std::size_t count = m_forest->objectIDs.size();
+
+            for(std::size_t index = 0; index < inserted.size(); ++index)
+            {
+                if(inserted[index].position != count + index)
+                {
+                    return false;
+                }
+            }
+
+            return ResidencyPacing::PreparedRecordsEnabled() && m_forest.use_count() == 1 &&
+                !m_forest->objectIDs.NeedsNewArena() && !m_forest->parentIDs.NeedsNewArena();
+        }
+
+        // Every check comes before the first change; a failed allocation takes the batch out again.
+        bool AppendInPlace(const std::vector<InsertedObject>& inserted)
+        {
+            constexpr std::size_t Unknown = (std::numeric_limits<std::size_t>::max)();
+            // Pairs with another thread's release of its last reference.
+            std::atomic_thread_fence(std::memory_order_acquire);
+            Forest& forest = *m_forest;
+            const std::size_t oldCount = forest.objectIDs.size();
+
+            if(m_revision == (std::numeric_limits<std::uint64_t>::max)())
+            {
+                return false;
+            }
+
+            std::unordered_map<std::string_view, std::size_t> positions;
+            positions.reserve(inserted.size());
+
+            for(const InsertedObject& object : inserted)
+            {
+                if(!positions.emplace(object.id, object.position).second)
+                {
+                    return false;
+                }
+            }
+
+            std::unordered_map<std::string_view, std::size_t> oldParents;
+
+            for(const InsertedObject& object : inserted)
+            {
+                if(!object.parentID.empty() && !positions.contains(object.parentID))
+                {
+                    oldParents.emplace(object.parentID, Unknown);
+                }
+            }
+
+            // From the end: a parent in the same level arrived just before.
+            std::size_t missing = oldParents.size();
+
+            for(std::size_t index = oldCount; index > 0 && missing > 0; --index)
+            {
+                if(const auto found = oldParents.find(forest.objectIDs[index - 1]); found != oldParents.end())
+                {
+                    found->second = index - 1;
+                    --missing;
+                }
+            }
+
+            std::vector<std::optional<std::size_t>> parents(inserted.size());
+
+            for(std::size_t index = 0; index < inserted.size(); ++index)
+            {
+                const InsertedObject& object = inserted[index];
+
+                if(object.parentID.empty())
+                {
+                    continue;
+                }
+
+                const auto fresh = positions.find(object.parentID);
+                parents[index] = fresh != positions.end() ? fresh->second : oldParents.at(object.parentID);
+
+                if(*parents[index] == Unknown || *parents[index] == object.position)
+                {
+                    return false;
+                }
+            }
+
+            // Each new object after its parent; a round that places nothing means a cycle.
+            std::vector<std::size_t> order;
+            order.reserve(inserted.size());
+            std::vector<std::uint8_t> placed(inserted.size(), 0);
+
+            while(order.size() < inserted.size())
+            {
+                const std::size_t before = order.size();
+
+                for(std::size_t index = 0; index < inserted.size(); ++index)
+                {
+                    if(!placed[index] && (!parents[index] || *parents[index] < oldCount || placed[*parents[index] - oldCount]))
+                    {
+                        order.push_back(inserted[index].position);
+                        placed[index] = 1;
+                    }
+                }
+
+                if(order.size() == before)
+                {
+                    return false;
+                }
+            }
+
+            const std::size_t oldRoots = forest.roots.size();
+
+            try
+            {
+                for(std::size_t index = 0; index < inserted.size(); ++index)
+                {
+                    forest.objectIDs.push_back(inserted[index].id);
+                    forest.parentIDs.push_back(inserted[index].parentID);
+                    forest.parents.push_back(parents[index]);
+                    forest.children.emplace_back();
+
+                    if(!parents[index])
+                    {
+                        forest.roots.push_back(inserted[index].position);
+                    }
+                }
+
+                for(std::size_t index = 0; index < inserted.size(); ++index)
+                {
+                    if(parents[index])
+                    {
+                        forest.children[*parents[index]].push_back(inserted[index].position);
+                    }
+                }
+
+                forest.parentBeforeChild.insert(forest.parentBeforeChild.end(), order.begin(), order.end());
+            }
+            catch(...)
+            {
+                for(const std::optional<std::size_t>& parent : parents)
+                {
+                    while(parent && *parent < oldCount && !forest.children[*parent].empty() && forest.children[*parent].back() >= oldCount)
+                    {
+                        forest.children[*parent].pop_back();
+                    }
+                }
+
+                forest.objectIDs.resize(oldCount);
+                forest.parentIDs.resize(oldCount);
+                forest.parents.resize(oldCount);
+                forest.children.resize(oldCount);
+                forest.roots.resize(oldRoots);
+                forest.parentBeforeChild.resize(oldCount);
+                throw;
+            }
+
+            ++m_revision;
+            return true;
+        }
+
+        std::shared_ptr<Forest> m_forest = std::make_shared<Forest>();
         std::uint64_t m_revision = 0;
     };
 }

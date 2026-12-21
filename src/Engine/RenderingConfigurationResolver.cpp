@@ -30,26 +30,6 @@ namespace
         return ReflectionDenoiserMode::Nrd;
     }
 
-    PathTraceDenoiserMode ToPathTraceDenoiser(ProjectPathTraceDenoiser denoiser)
-    {
-        switch(denoiser)
-        {
-        case ProjectPathTraceDenoiser::Off:
-            return PathTraceDenoiserMode::Off;
-        case ProjectPathTraceDenoiser::Engine:
-            return PathTraceDenoiserMode::Engine;
-        case ProjectPathTraceDenoiser::NrdReblur:
-            return PathTraceDenoiserMode::NrdReblur;
-        case ProjectPathTraceDenoiser::NrdRelax:
-            return PathTraceDenoiserMode::NrdRelax;
-        // RR.1D: Ray Reconstruction reads the hybrid configuration's extraction; the renderer skips NRD on RR frames.
-        case ProjectPathTraceDenoiser::DlssRayReconstruction:
-        case ProjectPathTraceDenoiser::NrdHybrid:
-        default:
-            return PathTraceDenoiserMode::NrdHybrid;
-        }
-    }
-
     PathTraceDenoiserView ToDenoiserView(ProjectPathTraceDenoiserView view)
     {
         switch(view)
@@ -102,8 +82,8 @@ namespace
         return quality;
     }
 
-    // Path Tracing's denoiser views and stage isolation run only with the Engine/NRD denoisers, which only
-    // Path Tracing has.
+    // Path Tracing's denoiser views and stage isolation run only with the Engine denoiser, which Path Tracing presents
+    // through on the frames Ray Reconstruction does not evaluate.
     PathTraceDenoiserVisualization ToDenoiserVisualization(const PathTracingRenderingSettings& pathTracing)
     {
         PathTraceDenoiserVisualization visualization;
@@ -229,8 +209,12 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
 
     if(isPathTracing)
     {
-        configuration.denoiser = ToPathTraceDenoiser(pathTracing.denoiser);
-        configuration.rayReconstructionRequested = pathTracing.denoiser == ProjectPathTraceDenoiser::DlssRayReconstruction;
+        // R-45 (Josh, 2026-12-20): Path Tracing is denoised by DLSS Ray Reconstruction only; the renderer makes Path Tracing
+        // unavailable (and renders Ray Tracing) where Ray Reconstruction is unavailable or fails.
+        // Verification harnesses alone may replace it (RenderingDiagnostics::pathTraceDenoiserForTesting; no setting or
+        // panel reaches it): Off for the raw accumulation, or the Engine denoiser.
+        configuration.denoiser = diagnostics.pathTraceDenoiserForTesting.value_or(PathTraceDenoiserMode::RayReconstruction);
+        configuration.rayReconstructionRequested = configuration.denoiser == PathTraceDenoiserMode::RayReconstruction;
         configuration.denoiserVisualization = ToDenoiserVisualization(pathTracing);
         configuration.cameraJitter = pathTracing.cameraJitter;
         configuration.renderScaleIndex = ToRenderScaleIndex(pathTracing, diagnostics);

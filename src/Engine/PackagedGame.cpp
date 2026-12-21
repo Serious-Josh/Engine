@@ -250,6 +250,7 @@ void Engine::StreamPackagedScene(FileBackedDemoScene& scene)
     const auto accept = Clock::now();
     AcceptPreparedMeshResidencyForFrame(scene);
     m_frameCpuTimings.acceptResidency = milliseconds(accept);
+    m_lastStreamingMilliseconds += m_frameCpuTimings.acceptResidency;
     ObserveAutomaticResidencyFrame();
 }
 

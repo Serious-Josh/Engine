@@ -71,10 +71,17 @@ class TopLevelAccelerationStructure
         return m_refitBLASChanges;
     }
 
+    // Whether an update that gives an instance other geometry builds the tree again in place (ENGINE_TLAS_REBUILD=0: refits).
+    static bool RebuildsInPlace();
+
     std::size_t GetInstanceCount() const noexcept
     {
         return m_instanceCount;
     }
+
+    // Whether instance `index`, as last written, names the geometry that `instance` resolves to now.
+    bool HoldsGeometryOf(std::size_t index, const RayTracingInstanceDescription& instance,
+        const std::vector<const BottomLevelAccelerationStructure*>& bottomLevelStructures) const noexcept;
 
     // ECS phase 9 (9b-3): the BLAS instances with bottomLevelIndex PlaceholderBottomLevel reference (set before a build).
     void SetPlaceholder(const BottomLevelAccelerationStructure* placeholder) noexcept
@@ -83,6 +90,18 @@ class TopLevelAccelerationStructure
     }
 
     D3D12_GPU_VIRTUAL_ADDRESS GetGPUAddress() const;
+
+    // Diagnostics (AccelerationStructureLedger): the instances as last written, and the allocation each one's address belonged
+    // to at that moment (0: none was live there; empty with the check off).
+    const std::vector<D3D12_RAYTRACING_INSTANCE_DESC>& GetWrittenInstances() const noexcept
+    {
+        return m_instanceDescriptions;
+    }
+
+    const std::vector<std::uint64_t>& GetWrittenAllocations() const noexcept
+    {
+        return m_instanceAllocations;
+    }
 
     // Identity of the last successful build or update recording, or 0 after a failed one. Diagnostics compare it to
     // detect whether a TLAS was recorded again.
@@ -131,6 +150,7 @@ class TopLevelAccelerationStructure
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> m_instanceDescriptions;
     // Per instance: it last referenced a coarser level's BLAS.
     std::vector<std::uint8_t> m_instanceLevels;
+    std::vector<std::uint64_t> m_instanceAllocations;
     std::vector<bool> m_pendingInstanceUpdates[FrameCount];
     std::vector<std::size_t> m_pendingInstanceIndices[FrameCount];
     uint64_t m_recordingIdentity = 0;

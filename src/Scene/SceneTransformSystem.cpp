@@ -234,7 +234,9 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
                 Erase<SceneEcs::SimulationPose>(registry, entity);
             }
 
-            const PresentationTransform presented = scene.m_slots.GetPresentationTransform(slot);
+            // The authored world, without foliage wind's sway: the sway is rendering-only (Scene::EvaluatePresentedWorlds), and
+            // a copy taken here would freeze one frame's sway into the world children and other readers place from.
+            const PresentationTransform presented = scene.m_slots.GetUnswayedPresentationTransform(slot);
             Store(registry, entity, SceneEcs::WorldTransform{presented.currentModel, presented.previousModel});
 
             // A composite World's Local Level node: its placement, translation in double. 8b (D2): the level table's double
@@ -630,7 +632,8 @@ void SceneTransformSystem::OnSlotCreated(Scene& scene, RenderObjectID slot, Ecs:
     try
     {
         Ecs::Registry& registry = m_runtime.m_ecsShadow->MutableRegistry();
-        const PresentationTransform presented = scene.m_slots.GetPresentationTransform(slot);
+        // Unswayed, as in the full sync above.
+        const PresentationTransform presented = scene.m_slots.GetUnswayedPresentationTransform(slot);
         m_entityBySlot[slot] = entity;
         Store(registry, entity, SceneEcs::RenderSlot{slot});
 

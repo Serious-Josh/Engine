@@ -2,14 +2,18 @@
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
+#include "Debug/StreamingTelemetry.h"
+#include "Debug/MemoryReleaseLog.h"
 #include "Renderer/TextureMemoryAllocator.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,6 +40,7 @@ namespace
     HRESULT CreatePoolBuffer(ID3D12Device* device, const BLASMemoryPool::Settings& settings, std::uint64_t bytes,
         ComPtr<ID3D12Resource>& resource)
     {
+        const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::PoolBlockCreate);
         D3D12_HEAP_PROPERTIES heapProperties{};
         heapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
@@ -67,6 +72,158 @@ namespace
             settings.state, nullptr, IID_PPV_ARGS(&resource));
     }
 } // namespace
+
+namespace
+{
+    struct LedgerRecord
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t freedFrame = 0;
+        bool live = true;
+    };
+
+    struct LedgerState
+    {
+        std::mutex mutex;
+        std::uint64_t frame = 1;
+        std::uint64_t lastAllocation = 0;
+        std::map<D3D12_GPU_VIRTUAL_ADDRESS, std::uint64_t> live;
+        // Kept for the session: the switch is for short diagnostic runs.
+        std::unordered_map<std::uint64_t, LedgerRecord> records;
+    };
+
+    // Never destroyed: allocations may be released during static destruction.
+    LedgerState& Ledger()
+    {
+        static LedgerState* const state = new LedgerState();
+        return *state;
+    }
+
+    void LedgerAllocated(D3D12_GPU_VIRTUAL_ADDRESS address, std::uint64_t bytes)
+    {
+        if(!AccelerationStructureLedger::Enabled())
+        {
+            return;
+        }
+
+        LedgerState& state = Ledger();
+        const std::lock_guard lock(state.mutex);
+        const std::uint64_t allocation = ++state.lastAllocation;
+        state.live[address] = allocation;
+        state.records[allocation] = {address, bytes, 0, true};
+    }
+
+    void LedgerFreed(D3D12_GPU_VIRTUAL_ADDRESS address)
+    {
+        if(!AccelerationStructureLedger::Enabled() || address == 0)
+        {
+            return;
+        }
+
+        LedgerState& state = Ledger();
+        const std::lock_guard lock(state.mutex);
+        const auto found = state.live.find(address);
+
+        if(found != state.live.end())
+        {
+            LedgerRecord& record = state.records[found->second];
+            record.live = false;
+            record.freedFrame = state.frame;
+            state.live.erase(found);
+        }
+    }
+} // namespace
+
+bool AccelerationStructureLedger::Enabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_DIAG_TLAS_CHECK");
+        return value && (std::string_view(value) == "1" || std::string_view(value) == "2");
+    }();
+    return enabled;
+}
+
+bool AccelerationStructureLedger::SelfTest()
+{
+    static const bool selfTest = []
+    {
+        const char* value = std::getenv("ENGINE_DIAG_TLAS_CHECK");
+        return value && std::string_view(value) == "2";
+    }();
+    return selfTest;
+}
+
+void AccelerationStructureLedger::PretendFreed(std::uint64_t allocation)
+{
+    D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+    {
+        LedgerState& state = Ledger();
+        const std::lock_guard lock(state.mutex);
+        const auto found = state.records.find(allocation);
+        address = found != state.records.end() && found->second.live ? found->second.address : 0;
+    }
+    LedgerFreed(address);
+}
+
+AccelerationStructureLedger::Counts AccelerationStructureLedger::GetCounts()
+{
+    LedgerState& state = Ledger();
+    const std::lock_guard lock(state.mutex);
+    return {state.lastAllocation, state.live.size()};
+}
+
+void AccelerationStructureLedger::BeginFrame()
+{
+    LedgerState& state = Ledger();
+    const std::lock_guard lock(state.mutex);
+    ++state.frame;
+}
+
+std::uint64_t AccelerationStructureLedger::GetFrame()
+{
+    LedgerState& state = Ledger();
+    const std::lock_guard lock(state.mutex);
+    return state.frame;
+}
+
+std::uint64_t AccelerationStructureLedger::FindAllocation(D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    LedgerState& state = Ledger();
+    const std::lock_guard lock(state.mutex);
+    const auto found = state.live.find(address);
+    return found == state.live.end() ? 0 : found->second;
+}
+
+AccelerationStructureLedger::Fate AccelerationStructureLedger::GetFate(std::uint64_t allocation)
+{
+    LedgerState& state = Ledger();
+    const std::lock_guard lock(state.mutex);
+    const auto found = state.records.find(allocation);
+
+    if(found == state.records.end())
+    {
+        return {};
+    }
+
+    const LedgerRecord& record = found->second;
+    Fate fate{true, record.live, record.bytes, record.freedFrame, false};
+
+    if(!record.live)
+    {
+        // The live allocation with the highest start below the freed range's end: does it reach into the range?
+        auto next = state.live.lower_bound(record.address + record.bytes);
+
+        if(next != state.live.begin())
+        {
+            const auto& [address, owner] = *std::prev(next);
+            fate.reused = address + state.records.at(owner).bytes > record.address;
+        }
+    }
+
+    return fate;
+}
 
 struct BLASMemoryAllocation::Block
 {
@@ -191,8 +348,22 @@ void BLASMemoryAllocation::PoolState::ReturnRange(Block& block, std::uint64_t of
     block.freeRanges.emplace_hint(next, offset, size);
 }
 
+namespace
+{
+    std::uint64_t RetainedDedicatedLimit()
+    {
+        static const std::uint64_t limit = []
+        {
+            const char* value = std::getenv("ENGINE_BLAS_KEEP_LARGE");
+            return value && std::string_view(value) == "0" ? 0ull : BLASMemoryPool::RetainedDedicatedBytes;
+        }();
+        return limit;
+    }
+}
+
 std::uint32_t BLASMemoryAllocation::PoolState::ReleaseUnretainedBlocks(std::uint64_t& releasedBytes)
 {
+    std::uint64_t retainedDedicatedBytes = 0;
     std::uint32_t retainedEmptyBlocks = 0;
     std::uint32_t releasedBlocks = 0;
 
@@ -208,6 +379,12 @@ std::uint32_t BLASMemoryAllocation::PoolState::ReleaseUnretainedBlocks(std::uint
         if(retained)
         {
             ++retainedEmptyBlocks;
+            return false;
+        }
+
+        if(!shutDown && block->dedicated && retainedDedicatedBytes + block->capacity <= RetainedDedicatedLimit())
+        {
+            retainedDedicatedBytes += block->capacity;
             return false;
         }
 
@@ -266,10 +443,13 @@ void BLASMemoryAllocation::PoolState::Free(Block* block, std::uint64_t offset, s
 
     ++block->pendingRanges;
     pendingRanges.push_back({block, offset, size});
+    MemoryReleaseLog::Record(MemoryReleaseLog::Event::PoolRangeReleased, size, block->address + offset, settings.name);
 }
 
 BLASMemoryAllocation::~BLASMemoryAllocation()
 {
+    LedgerFreed(m_address);
+
     if(m_pool)
     {
         m_pool->Free(m_block, m_offset, m_size, m_requestedBytes);
@@ -304,6 +484,7 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::AllocateCommitted(ID
     allocation->m_address = allocation->m_resource->GetGPUVirtualAddress();
     allocation->m_size = bytes;
     allocation->m_requestedBytes = bytes;
+    LedgerAllocated(allocation->m_address, bytes);
     return allocation;
 }
 
@@ -335,8 +516,22 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
 
     if(size > state.settings.blockBytes / 2)
     {
-        chosenBlock = state.CreateBlock(device, AlignUp(size, CommittedResourceGranularity), true, error);
-        createdBlock = true;
+        // The smallest kept block that fits, unless it would waste more than a quarter.
+        for(const auto& block : state.blocks)
+        {
+            if(block->dedicated && block->IsEmpty() && block->capacity >= size && block->capacity - size <= size / 4 &&
+                (!chosenBlock || block->capacity < chosenBlock->capacity))
+            {
+                chosenBlock = block.get();
+                chosenRangeSize = block->capacity;
+            }
+        }
+
+        if(!chosenBlock)
+        {
+            chosenBlock = state.CreateBlock(device, AlignUp(size, CommittedResourceGranularity), true, error);
+            createdBlock = true;
+        }
     }
     else
     {
@@ -403,6 +598,7 @@ std::shared_ptr<const BLASMemoryAllocation> BLASMemoryPool::Allocate(BLASMemoryP
     allocation->m_address = chosenBlock->address + chosenOffset;
     allocation->m_offset = chosenOffset;
     allocation->m_size = size;
+    LedgerAllocated(allocation->m_address, size);
 
     if(createdBlock)
     {

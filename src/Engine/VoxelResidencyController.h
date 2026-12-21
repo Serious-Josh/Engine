@@ -55,6 +55,10 @@ public:
         const std::function<std::shared_ptr<const Voxel::AssetStore>()>& makeStore, const std::array<double, 3>& camera, double now,
         Renderer& renderer);
 
+    // Verification with a fixed frame time: regions load only inside Update, which waits for them (at most maximumPendingResults a frame) and
+    // for the GPU to release evicted storage, so the same regions appear in the same frame of every run. `now` must then be simulated time.
+    void SetRepeatable(bool enabled);
+
     // Joins the worker; nothing is published afterwards. Before the Renderer shuts down.
     void Stop() noexcept;
 
@@ -126,6 +130,7 @@ private:
     void Enqueue(Job job);
     void PruneJobs();
     void TakeResults(double now, Renderer& renderer);
+    void LoadRepeatably(Renderer& renderer);
     void PublishTable(Renderer& renderer);
     void AnswerUnknown(Renderer& renderer);
     void RecordChange(const std::vector<Voxel::Residency::TableEntry>& table);
@@ -163,6 +168,10 @@ private:
     std::deque<Result> m_results;
     bool m_busy = false;
     bool m_stopping = false;
+    // Repeatable loading: the worker decodes only while LoadRepeatably waits, which m_loaded wakes after each asset.
+    bool m_repeatable = false;
+    bool m_loading = false;
+    std::condition_variable m_loaded;
     std::uint64_t m_generation = 1;
     std::uint64_t m_decoded = 0;
     std::uint64_t m_manifestsDecoded = 0;

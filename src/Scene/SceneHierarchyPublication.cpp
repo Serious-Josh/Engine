@@ -196,6 +196,18 @@ bool FileSceneRuntime::BuildHierarchyTopology(const SceneHierarchy::State& state
     return MapForestToSlots(forest, objects, state.GetRevision(), count, slotOf, topology, errorMessage);
 }
 
+std::vector<std::uint64_t> FileSceneRuntime::HierarchyAssociationKey() const
+{
+    std::vector<std::uint64_t> key{m_ecsShadow->Generation(), m_hierarchy.GetRevision()};
+
+    for(std::size_t level = 0; level < (std::max)(m_ecsShadowLevels.size(), std::size_t{1}); ++level)
+    {
+        key.push_back(m_ecsShadow->LevelRevision(level));
+    }
+
+    return key;
+}
+
 bool FileSceneRuntime::ValidateHierarchyAssociation(std::string* errorMessage) const
 {
     // Nothing is installed before the first commit; there is no graph to be stale against.
@@ -221,13 +233,7 @@ bool FileSceneRuntime::ValidateHierarchyAssociation(std::string* errorMessage) c
         return Fail(errorMessage, "The scene's registry is not current.");
     }
 
-    std::vector<std::uint64_t> key{m_ecsShadow->Generation(), m_hierarchy.GetRevision()};
-
-    for(std::size_t level = 0; level < (std::max)(m_ecsShadowLevels.size(), std::size_t{1}); ++level)
-    {
-        key.push_back(m_ecsShadow->LevelRevision(level));
-    }
-
+    std::vector<std::uint64_t> key = HierarchyAssociationKey();
     const bool matched = m_hierarchyAssociationKey == key;
     const Ecs::Registry& registry = m_ecsShadow->Registry();
     const auto parentOf = [&](Ecs::Entity entity)

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -136,6 +137,9 @@ private:
     void Fail(std::string failure);
     void RecordPresent(Clock::time_point time, bool generated);
     void WaitForPresentFence(std::uint64_t value, void* event) const;
+    // Waits on m_changed until `ready`, naming the wait in the log every 10 s it lasts. Called with m_mutex held through `lock`.
+    template<typename Ready>
+    void WaitForPresentThread(std::unique_lock<std::mutex>& lock, const char* what, const Ready& ready);
 
     // Fixed objects (Initialize/Shutdown).
     ID3D12Device* m_device = nullptr;
@@ -166,6 +170,10 @@ private:
     // Shared between the threads (m_mutex).
     mutable std::mutex m_mutex;
     std::condition_variable m_changed;
+    // Under m_mutex: the present thread has returned from Run.
+    bool m_threadEnded = false;
+    // What the present thread is doing, for the log of a wait on it that lasts.
+    std::atomic<const char*> m_threadActivity{"starting"};
     std::deque<Request> m_requests;
     bool m_stopping = false;
     std::string m_failure;

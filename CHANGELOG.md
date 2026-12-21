@@ -4,6 +4,92 @@ All notable changes will be documented in this file.
 The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-20
+### Added
+- **Built games**: Cooked mesh collision is stored with the game instead of
+being built while levels load.
+- **Diagnostics**: Timers for ever part of loading a level
+(ENGINE_STREAMING_TELEMETRY=1).
+- **Diagnostics**: GPU hang recorder (DRED) that also works in Release
+builds (ENGINE_DIAG_DRED=1).
+- **Diagnostics**: Ray tracing address check: each frame, no instance may name
+freed memory and no visible object a released descriptor
+(ENGINE_DIAG_TLAS_CHECK=1).
+- **Diagnostics**: GPU memory release log, printed when the GPU stops
+(ENGINE_DIAG_RELEASE_LOG=1), and an option to keep upload buffers alive
+(ENGINE_DIAG_KEEP_UPLOADS=1).
+- **Diagnostics**: Opacity micromap pass log (ENGINE_OMM_PASS_LOG=1);
+
+### Removed
+- **Path Tracing**: NRD REBLUR, RELAX, and Hybrid denoisers for Path Tracing,
+with their settings and UI (Ray Tracing mode keeps NRD).
+- **Path Tracing**: Mirror-chain x1 light walk (off by default), with
+ENGINE_RESTIR_PT_MIRROR_X1 and it's Editor control.
+- **Path Tracing**: Unused ReSTIR DI temporal and spatial reuse code.
+
+### Changed
+- **Streaming**: Two to four mesh batches are in flight at once, and a batch no
+longer waits for the GPU before the next one starts. Levels in test worlds appear
+in around 0.4 s instead of the previously recorded 6.45 s; in built games it's around
+0.06 s instead of previously recorded 0.23 s.
+- **Streaming**: New ray tracing geometry is limited by triangles per frame, and
+the nearest levels load first.
+- **Streaming**: A level's objects join the object tree in place instead of
+rebuilding it.
+- **Streaming**: Cheaper mesh and material lookups; each mesh in a batch is
+checked once instead of up to three times per object.
+- **Streaming**: Starting a level's commit and running its first batch no longer
+happen in the same frame; the batch moves to the next frame when needed. Built games
+now have 1-2 main-thread frames over 2 ms per run instead of 14-15.
+- **Streaming**: Less main-thread work per streamed mesh batch. A batch's preparation
+is split over two frames, a level's material files are read adn parsed on a worker
+thread in the Editor, and mesh file handles are closed on their own thread. Main-thread
+frames over 2 ms dropped from 26 to 16 in a test World and from 7 to 2 in a ligher one.
+- **Scene loading**: Less main-thread work while loading and switching scenes. The
+first unsaved changes check, opening a scene file (parsing and the ECS registry build),
+building the hierarchy, freeing large documents, and writing Workspace.json run on
+worker threads, and staged scenes warm up over several frames. The worse loading frame
+on the largest test scene dropped from about 180 ms to about 100 ms.
+- **Ray Tracing**: The scene structure is kept while levels stream in, and opacity
+micromaps are prepared on worker threads.
+- **Ray Tracing**: Memory for building new geometry is reused instead of created for
+every mesh.
+- **Ray Tracing**: When only some meshes' opacity micromaps or masked textures change,
+the opacity pass revists only those meshes' instances instead of every instance.
+- **Path Tracing**: Path Tracing now requires DLSS Ray Reconstruction. When
+Ray Reconstruction is unavailable or fails, Ray Tracing renders instead and
+the reason shows in the log, the DLSS readout and the lighting-mode UI
+(ENGINE_RR_UNAVAILABLE=1 forces this).
+- **Path Tracing**: Saved projects that name a former Path Tracing denoiser load
+as Ray Reconstruction.
+- **Play**: A level joining a running game is checked on its own instead of checking the
+entire World again.
+- **Haze**: Haze and mist are lit by the light measured in each cell of the haze volume
+(haze light cache) instead of an indoor/outdoor switch, in Path Tracing and Ray Tracing.
+Shaded places such as dense forests are now darker, as they should be.
+- **Diagnostics**: Info and warning log lines are flushed right away, and waits for
+the GPU, the Frame Generation present thread and first-use pipelines log a line
+every 10 s.
+- **Built Games**: Build Game ships nvngx_dlssd.dll with Path Tracing games, and
+warns when it can't find it.
+
+### Fixed
+- Objects whose detail level changed while a batch was prepared could keep pointing
+at the old geometry.
+- A level load that was canceled or failed part-way left its objects in the
+game session, so the next unload stopped the game ("A Play-time level unload left
+the session inconsistent").
+- Starting Play cleared the Editor's undo history.
+- With the async split on, the AIR overlay and tone mapping did not draw.
+- Mesh colliders, saves, and audio settings failed when on project was open;
+cooked-level errors now show their reasons.
+- Frames under the fixed frame clock were not repeatable: AIR, mist, haze,
+fog dither, and GI probes now restart with the history reset.
+- Ray Tracing mode hung the GPU with Mega Geometry enabled.
+- Objects waying in the wind could keep one frame's sway in their ECS transform,
+which Debug builds reported as an "ECS shadow mismatch".
+
+
 ## [0.5.0] - 2026-12-19
 ### Added
 - **Streaming**: Local Levels load and unload while the game or Editor runs, by

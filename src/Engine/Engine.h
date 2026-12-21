@@ -35,6 +35,8 @@
 #include <future>
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/MeshResidencyPublication.h"
+#include "Scene/ResidencyOrder.h"
+#include "Scene/ResidencyPacing.h"
 #include "Scene/SceneMembershipPublication.h"
 #include "Scene/SceneMaterialBindingPublication.h"
 #include "Scene/ThreadCellPresenter.h"
@@ -436,7 +438,9 @@ class Engine
     // pending meshes. False (counted and logged as a fallback to the membership path, nothing changed) when not possible.
     bool CommitInsertionInPlace(FileBackedDemoScene& owner, std::span<const SceneStructureDelta::PlacedObject> arriving,
         const char* action);
-    void ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots);
+    // `level` is the World's Local Level they came with, if any.
+    void ScheduleInsertedMeshes(FileBackedDemoScene& owner, const std::vector<RenderObjectID>& slots,
+        std::size_t level = ResidencyOrder::NoLevel);
     // Keeps the mesh import queue and the residency scan current across a streamed level's batch.
     void AcceptStreamedMeshChange(FileBackedDemoScene& owner, std::uint64_t previousRevision,
         std::span<const SceneStructureDelta::PlacedObject> inserted, std::span<const std::string> removed);
@@ -573,6 +577,19 @@ class Engine
     double m_lastLevelWorkMilliseconds = 0.0;
     // Frames in a row in which mesh residency waited because a level's batch took the frame's streaming time.
     int m_residencyYieldedFrames = 0;
+    // Mesh batches' pacing: the main-thread time this frame's batch may take, what batches cost, how many the GPU may hold, and
+    // the frame the current batch was submitted in.
+    double m_residencyBudgetMilliseconds = ResidencyPacing::FrameBudgetMilliseconds;
+    ResidencyPacing::BatchCost m_residencyCost;
+    ResidencyPacing::Depth m_residencyDepth;
+    ResidencyPacing::TriangleBudget m_residencyTriangles;
+    ResidencyPacing::SpareGpuTime m_residencySpareGpu;
+    std::uint64_t m_residencySubmittedFrame = 0;
+    // C9 (W-20b): a streamed mesh batch is staged in one frame and its candidate prepared in the next
+    // (ResidencyPreparationSplitEnabled). The frame whose preparation moved, whether it still waits, and what staging cost there.
+    std::uint64_t m_residencyPreparationDeferredFrame = 0;
+    bool m_residencyPreparationWaiting = false;
+    double m_residencySplitStageMilliseconds = 0.0;
     // Everything streaming did on the main thread last frame: decisions, level work and mesh publication.
     double m_lastStreamingMilliseconds = 0.0;
     double m_lastLevelControlMilliseconds = 0.0;
@@ -665,6 +682,8 @@ private:
     std::uint64_t LevelCommitBudgetNs() const;
     // Stops the batched commit under way (what it inserted is removed; the level stays unloaded).
     bool CancelLevelCommit(std::string& error);
+    // During Play, after a load that was canceled or failed part-way: the session forgets the objects it had taken (or stops).
+    void FinishCanceledLevelSession(FileBackedDemoScene& owner, std::string sessionError);
     LevelCommitLog m_levelCommitLog;
     std::uint64_t m_inPlaceStructureFallbacks = 0;
     // The first renderer frame serial at which a residency publication may happen (the frame after an insertion lands).
@@ -816,6 +835,11 @@ private:
     void RecordLastEditedScene();
     void SaveEditorPreferences();
     void SaveProjectWorkspace();
+    // T-15: the same save with the file write (a flushed atomic replace, 20-60 ms) on a worker; used when a scene activation
+    // records the last edited scene. ENGINE_WORKSPACE_ASYNC_SAVE=0: written here, as before.
+    void SaveProjectWorkspaceOnWorker();
+    // Waits for a worker write and takes its result (every other save, load and shutdown goes through here first).
+    void FinishProjectWorkspaceWrite();
 
     bool m_personalSettingsActive = false;
     std::filesystem::path m_personalSettingsDirectory;
@@ -825,6 +849,14 @@ private:
     std::optional<ProjectWorkspace> m_projectWorkspace;
     PersonalSettingsFile::Status m_projectWorkspaceStatus = PersonalSettingsFile::Status::Missing;
     std::string m_projectWorkspaceSaved;
+    struct ProjectWorkspaceWrite
+    {
+        std::string contents;
+        bool succeeded = false;
+        std::string error;
+    };
+    std::shared_ptr<ProjectWorkspaceWrite> m_projectWorkspaceWrite;
+    JobPool::Handle m_projectWorkspaceWriteJob;
 
     // ImGui keeps this pointer until its context is destroyed in Renderer shutdown.
     std::string m_imguiSettingsPath;
@@ -922,7 +954,7 @@ private:
         size_t cursor = 0;
         // Slots a streamed level filled, or a canceled batch gave back: looked at before the scan over every slot goes on. Once
         // that scan has covered the scene, only these need a look.
-        std::deque<RenderObjectID> pending;
+        ResidencyOrder pending;
         bool slotsScanned = false;
         size_t eligible = 0;
         size_t published = 0;
@@ -1280,6 +1312,12 @@ private:
     Editor m_editor;
     // VX.5: keeps the active scene's baked voxel regions near the camera resident on the GPU, for obstacle queries.
     VoxelResidencyController m_voxelResidency;
+
+#if defined(ENGINE_HAS_VERIFICATION)
+    // The residency's clock while frames have a fixed delta.
+    double m_repeatableSeconds = 0.0;
+#endif
+
     // R1.4b: feeds the controller for `scene` (or none): its runtime identity, its bake's manifest, and a store for the scene's
     // source (the project's registered assets for a file scene, the activation's archive for an archive scene). Not admitted, or
     // without a bake, the controller is told there is nothing (identity 0), which retires any residency and does no work.

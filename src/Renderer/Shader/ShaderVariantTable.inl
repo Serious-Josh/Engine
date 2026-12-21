@@ -10,10 +10,6 @@
 // Ray Tracing mode L5: the deferred composite's base OpenPBR tier (coat, fuzz, thin film and anisotropy compiled out,
 // MaterialLighting.hlsli), used while no published material has one (DeferredLightingPass).
 {"DeferredLightingBase.hlsl", "DeferredLighting.hlsl", "OPENPBR_LAYERED_LOBES=0", ""},
-// NRD RELAX R.9B diagnostics: the confidence filter and mapping (CSFilter). See NrdHistoryConfidence.hlsli.
-{"NrdHistoryConfidenceFilter.hlsl", "NrdHistoryConfidence.hlsli", "NRD_CONFIDENCE_FILTER=1", ""},
-// NRD RELAX R.9B diagnostics: the paired-visibility probe pass (CSProbe). See NrdHistoryConfidence.hlsli.
-{"NrdHistoryConfidenceProbe.hlsl", "NrdHistoryConfidence.hlsli", "NRD_CONFIDENCE_PROBE=1", ""},
 // RR.1B: the DLSS Ray Reconstruction input preparation with RR_INPUT_PSR (PsrDenoise.hlsli), on frames that light replaced
 // pixels. Cooked for packaged games since the cooked-game port (PackagedShaderInventory, Feature::RayReconstruction).
 {"RrInputPreparationPsr.hlsl", "RrInputPreparation.hlsl", "RR_INPUT_PSR=1", ""},

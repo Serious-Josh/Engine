@@ -11,6 +11,41 @@
 
 class BLASMemoryPool;
 
+// Diagnostics, off by default (ENGINE_DIAG_TLAS_CHECK=1): which acceleration-structure allocation each GPU address belonged to,
+// so a TLAS instance that still names freed memory is found on the CPU (RayTracingSceneResources::CheckGPUReferences), also
+// after another allocation took the same address.
+namespace AccelerationStructureLedger
+{
+    bool Enabled();
+    // The frame whose recording comes next (Renderer::CollectBLASMemory): memory freed within a frame is not reused before
+    // that frame's fence, so only references to memory freed in an earlier one are wrong.
+    void BeginFrame();
+    std::uint64_t GetFrame();
+    // The live allocation that starts at `address` (0: none).
+    std::uint64_t FindAllocation(D3D12_GPU_VIRTUAL_ADDRESS address);
+
+    struct Fate
+    {
+        bool known = false;
+        bool live = false;
+        std::uint64_t bytes = 0;
+        std::uint64_t freedFrame = 0;
+        // Another allocation covers the address now.
+        bool reused = false;
+    };
+    Fate GetFate(std::uint64_t allocation);
+
+    struct Counts
+    {
+        std::uint64_t allocated = 0;
+        std::uint64_t live = 0;
+    };
+    Counts GetCounts();
+    // ENGINE_DIAG_TLAS_CHECK=2: the check proves itself by recording one allocation in use as freed (the memory stays).
+    bool SelfTest();
+    void PretendFreed(std::uint64_t allocation);
+}
+
 // One bottom-level acceleration structure's result memory: a 256-byte-aligned range of a pool block, or a committed
 // buffer of its own when it was allocated without a pool. Reference counted: the BLAS holds one reference and every
 // membership candidate that pins the BLAS holds another. The range returns to its pool when the last reference drops,
@@ -79,8 +114,8 @@ private:
 //
 // Blocks: standard blocks are kept for the session, so a scene switch reuses the previous scene's BLAS memory instead
 // of freeing and reallocating it. Up to RetainedEmptyBlocks empty blocks are kept in reserve; beyond that, empty blocks
-// are released once their ranges' fences have completed. A dedicated block is released as soon as its BLAS's range is
-// reusable, just as its committed resource would have been.
+// are released once their ranges' fences have completed. Dedicated blocks are kept the same way, up to
+// RetainedDedicatedBytes, and serve the next large result that fills at least four fifths of one.
 //
 // Compaction-ready: ranges of any size can be allocated and freed independently. A compacted copy can take a new range
 // and free the original one, with no block-level bookkeeping.
@@ -89,6 +124,8 @@ class BLASMemoryPool
 public:
     static constexpr std::uint64_t BlockBytes = 8ull * 1024ull * 1024ull;
     static constexpr std::uint32_t RetainedEmptyBlocks = 8;
+    // Empty blocks of large results kept for the next large one; creating one took up to 5 ms. ENGINE_BLAS_KEEP_LARGE=0: none.
+    static constexpr std::uint64_t RetainedDedicatedBytes = 48ull * 1024ull * 1024ull;
 
     // The defaults are for BLAS results. MeshArena sub-allocates its buffers with the same pool.
     struct Settings

@@ -513,7 +513,13 @@ void SceneEcsShadow::Mirror(const SceneDocument& document, const Stamp& stamp, s
     // 8f: the document's scene-level settings, replaced only when they changed.
     if(m_levelSettings.size() != 1 || !m_levelSettings[0].header || !SceneDocumentHeadersEqual(*m_levelSettings[0].header, document))
     {
-        auto header = std::make_shared<SceneDocument>(document);
+        // T-15: the header alone (the objects were copied and cleared: tens of ms for a large scene).
+        static const bool copyHeaderOnly = []
+        {
+            const char* value = std::getenv("ENGINE_SCENE_COPY_TRIM");
+            return !value || *value != '0';
+        }();
+        auto header = std::make_shared<SceneDocument>(copyHeaderOnly ? CopySceneDocumentHeader(document) : document);
         header->objects.clear();
         header->objects.shrink_to_fit();
         m_levelSettings.assign(1, SceneEcs::LevelSettings{std::move(header)});

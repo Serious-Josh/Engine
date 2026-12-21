@@ -121,89 +121,6 @@ namespace
     constexpr nrd::Identifier RayTracingGIIdentifier = 1;
     constexpr std::uint32_t HybridNrdQueuedFrames = 2;
 
-    // NRD.4B path-traced REBLUR: one REBLUR_DIFFUSE_SPECULAR instance, SDK defaults except the hit-distance parameters
-    // the extraction and prepare pass normalize with (NrdPathTracePrepareConstants, PathTraceReference.hlsl), area 3x3
-    // hit-distance reconstruction (a 1 spp pixel often has no sample of one lobe; the default pre-pass radii stay on, as
-    // reconstruction requires) and diffuse material comparison (no diffuse blending across the dielectric/metal ID).
-    constexpr nrd::Identifier PathTraceNrdIdentifier = 0;
-    // The prepare pass's no-surface view Z is 2 * range + 1; surfaces beyond the range are left undenoised.
-    constexpr float PathTraceNrdDenoisingRange = 1000.0f;
-
-    NrdDenoiser::Description PathTraceNrdDescription()
-    {
-        NrdDenoiser::Description description;
-        description.name = "PathTraceREBLUR";
-        description.denoisers.push_back({PathTraceNrdIdentifier, nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR});
-        description.queuedFrameCount = HybridNrdQueuedFrames;
-        // ER.1 Phase 3.1: retained while inactive and evicted only after its last use completed.
-        description.externallySynchronized = true;
-        return description;
-    }
-
-    nrd::ReblurSettings PathTraceNrdSettings()
-    {
-        const NrdPathTracePrepareConstants prepare{};
-        nrd::ReblurSettings settings;
-        settings.hitDistanceParameters.A = prepare.hitDistanceA;
-        settings.hitDistanceParameters.B = prepare.hitDistanceB;
-        settings.hitDistanceParameters.C = prepare.hitDistanceC;
-        settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
-        settings.minMaterialForDiffuse = 0.0f;
-        return settings;
-    }
-
-    // NRD.RELAX.3 diagnostic RELAX: one RELAX_DIFFUSE_SPECULAR instance of its own. SDK defaults (nrd::RelaxSettings{})
-    // except:
-    //   - hit-distance reconstruction AREA_3X3: Engine's vertex-0 lobe selection is probabilistic, so a pixel can lack
-    //     one lobe's sample ("hitT = 0 for the skipped lobe"); NRDSettings.h requires reconstruction then, and the default
-    //     non-zero pre-pass radii it also requires stay on. Engine's selection does not meet the [1/4, 3/4] + Bayer
-    //     condition that guarantees a 3x3 sample (NRDRelax0.md section 9), so this is the conservative setting, not a
-    //     guarantee.
-    //   - antilag off (accelerationAmount 0, resetAmount 0): the SDK README's instruction for an initial integration.
-    //   - NRD.RELAX.5D: 5 A-trous iterations, set explicitly. NRD.RELAX.5C's 4 measured better and cost about 10 % less
-    //     (NRDRelax5B.md, NRDRelax5C.md), but showed low-frequency noise across surfaces during and just after camera
-    //     movement in the Editor (NRDRelax5D.md).
-    // Nothing else is tuned; REBLUR's settings are not reused.
-    constexpr nrd::Identifier PathTraceRelaxIdentifier = 0;
-
-    NrdDenoiser::Description PathTraceRelaxDescription()
-    {
-        NrdDenoiser::Description description;
-        description.name = "PathTraceRELAX";
-        description.denoisers.push_back({PathTraceRelaxIdentifier, nrd::Denoiser::RELAX_DIFFUSE_SPECULAR});
-        description.queuedFrameCount = HybridNrdQueuedFrames;
-        // ER.1 Phase 3.1: retained while inactive and evicted only after its last use completed.
-        description.externallySynchronized = true;
-        return description;
-    }
-
-    nrd::RelaxSettings PathTraceRelaxSettings()
-    {
-        nrd::RelaxSettings settings;
-        settings.hitDistanceReconstructionMode = nrd::HitDistanceReconstructionMode::AREA_3X3;
-        settings.antilagSettings.accelerationAmount = 0.0f;
-        settings.antilagSettings.resetAmount = 0.0f;
-        settings.atrousIterationNum = 5;
-        return settings;
-    }
-
-    constexpr nrd::Identifier PathTraceHybridDiffuseIdentifier = 17;
-    constexpr nrd::Identifier PathTraceHybridSpecularIdentifier = 29;
-
-    NrdDenoiser::Description PathTraceHybridDescription()
-    {
-        NrdDenoiser::Description description;
-        description.name = "PathTraceHybridDiagnostic";
-        description.denoisers = {
-            {PathTraceHybridDiffuseIdentifier, nrd::Denoiser::RELAX_DIFFUSE},
-            {PathTraceHybridSpecularIdentifier, nrd::Denoiser::REBLUR_SPECULAR}};
-        description.queuedFrameCount = HybridNrdQueuedFrames;
-        // M0c.3 Phase B: like RELAX and path-traced REBLUR (ER.1 Phase 3.1), so NRD retention can evict it without a wait;
-        // every other path that destroys it drains the GPU first.
-        description.externallySynchronized = true;
-        return description;
-    }
-
     NrdDenoiser::Description HybridNrdReflectionDescription()
     {
         // ER.1 Phase 3.1: retained across path tracing and evicted only after its last use completed.
@@ -569,7 +486,18 @@ bool Renderer::Initialize(
     m_packagedRuntime = !packagedShaders.empty();
     // Cooked-game port: Ray Reconstruction runs in packaged games too (Build Game deploys nvngx_dlssd.dll beside the
     // game when the project selects it, user decision 2026-11-26), so NGX is queried for it there as in the Editor.
-    m_dlssBackend.SetRayReconstructionPermitted(true);
+    // R-45 verification: ENGINE_RR_UNAVAILABLE=1 turns Ray Reconstruction off for the process (NotPermitted), as on a PC
+    // without it: Path Tracing is then unavailable and Ray Tracing renders.
+    const char* const rayReconstructionUnavailable = std::getenv("ENGINE_RR_UNAVAILABLE");
+    const bool rayReconstructionPermitted =
+        !(rayReconstructionUnavailable && std::string_view(rayReconstructionUnavailable) == "1");
+
+    if(!rayReconstructionPermitted)
+    {
+        Log::Warning("DLSS Ray Reconstruction turned off by ENGINE_RR_UNAVAILABLE=1 (Path Tracing renders Ray Tracing).");
+    }
+
+    m_dlssBackend.SetRayReconstructionPermitted(rayReconstructionPermitted);
     // FG.1, cooked-game port: Frame Generation too (nvngx_dlssg.dll ships when the saved settings enable it; a packaged
     // frame generates from its offscreen final image, RecordPackagedPresentationCopy).
     m_dlssBackend.SetFrameGenerationPermitted(true);
@@ -590,189 +518,6 @@ bool Renderer::Initialize(
     m_frameHitchDiagnostics.loggingEnabled = IsFrameHitchDiagnosticsEnabled() &&
         GetEnvironmentVariableA("ENGINE_FRAME_HITCH_LOGGING", frameHitchLogging, sizeof(frameHitchLogging)) == 1 &&
         frameHitchLogging[0] == '1';
-
-    // NRD RELAX diagnostics, each applied on top of PathTraceRelaxSettings() into the one override that regular RELAX
-    // and the hybrid's RELAX diffuse share; every other RELAX setting stays production.
-    //   R.2 ENGINE_NRD_RELAX_ANTILAG exactly "1": the SDK's default antilag (nrd::RelaxAntilagSettings{}) in place of
-    //   the production off. R.8 exactly "2": NVIDIA RTXPT's antilag (Rtxpt/NRD/NrdConfig.cpp, NRD 4.17.3), acceleration
-    //   0.55, reset 0.5, spatial sigma 2.5, temporal sigma 0.3; its other RELAX settings are not taken. "0", unset or
-    //   anything else: production.
-    //   R.5 ENGINE_NRD_RELAX_DIFFUSE_HISTORY exactly "16": diffuseMaxAccumulatedFrameNum 16 in place of 30 (still above
-    //   diffuseMaxFastAccumulatedFrameNum 6 and historyFixFrameNum 3). "30", unset or anything else: production.
-    //   R.7 ENGINE_NRD_RELAX_DIFFUSE_PREPASS exactly "0": diffusePrepassBlurRadius 0 in place of 30 (specular stays 50,
-    //   reconstruction stays AREA_3X3). An approved diagnostic deviation: NRD 4.17.3 documents both prepass radii as
-    //   required with probabilistic lobe selection. Engine's rough-surface diffuse has no probabilistic zeros, but its
-    //   indirect diffuse on delta-specular surfaces with a diffuse layer does. "30", unset or anything else: production.
-    {
-        nrd::RelaxSettings relaxSettings = PathTraceRelaxSettings();
-        std::string selectors;
-
-        char relaxAntilag[2]{};
-
-        const bool antilagRead =
-            GetEnvironmentVariableA("ENGINE_NRD_RELAX_ANTILAG", relaxAntilag, sizeof(relaxAntilag)) == 1;
-
-        if (antilagRead && relaxAntilag[0] == '1')
-        {
-            relaxSettings.antilagSettings = nrd::RelaxAntilagSettings{};
-            selectors += " ENGINE_NRD_RELAX_ANTILAG=1 (SDK defaults)";
-        }
-        else if (antilagRead && relaxAntilag[0] == '2')
-        {
-            relaxSettings.antilagSettings.accelerationAmount = 0.55f;
-            relaxSettings.antilagSettings.resetAmount = 0.5f;
-            relaxSettings.antilagSettings.spatialSigmaScale = 2.5f;
-            relaxSettings.antilagSettings.temporalSigmaScale = 0.3f;
-            selectors += " ENGINE_NRD_RELAX_ANTILAG=2 (RTXPT)";
-        }
-
-        char relaxDiffuseHistory[3]{};
-
-        if (GetEnvironmentVariableA("ENGINE_NRD_RELAX_DIFFUSE_HISTORY", relaxDiffuseHistory,
-            sizeof(relaxDiffuseHistory)) == 2 && std::string(relaxDiffuseHistory) == "16")
-        {
-            relaxSettings.diffuseMaxAccumulatedFrameNum = 16;
-            selectors += " ENGINE_NRD_RELAX_DIFFUSE_HISTORY";
-        }
-
-        char relaxDiffusePrepass[2]{};
-
-        if (GetEnvironmentVariableA("ENGINE_NRD_RELAX_DIFFUSE_PREPASS", relaxDiffusePrepass,
-            sizeof(relaxDiffusePrepass)) == 1 && relaxDiffusePrepass[0] == '0')
-        {
-            relaxSettings.diffusePrepassBlurRadius = 0.0f;
-            selectors += " ENGINE_NRD_RELAX_DIFFUSE_PREPASS";
-        }
-
-        // M4.2C firefly investigation: ENGINE_NRD_RELAX_ANTI_FIREFLY exactly "1" enables RELAX's anti-firefly filter
-        // (SDK default off for RELAX; REBLUR's, which the hybrid's specular uses, is on). Unset or anything else:
-        // production.
-        char relaxAntiFirefly[2]{};
-
-        if (GetEnvironmentVariableA("ENGINE_NRD_RELAX_ANTI_FIREFLY", relaxAntiFirefly, sizeof(relaxAntiFirefly)) == 1 &&
-            relaxAntiFirefly[0] == '1')
-        {
-            relaxSettings.enableAntiFirefly = true;
-            selectors += " ENGINE_NRD_RELAX_ANTI_FIREFLY";
-        }
-
-        if (!selectors.empty())
-        {
-            m_nrdRelaxSettingsOverride = relaxSettings;
-        }
-
-        Log::Info("NRD RELAX: diffusePrepassBlurRadius " + std::to_string(relaxSettings.diffusePrepassBlurRadius) +
-            ", specularPrepassBlurRadius " + std::to_string(relaxSettings.specularPrepassBlurRadius) +
-            ", diffuseMaxAccumulatedFrameNum " +
-            std::to_string(relaxSettings.diffuseMaxAccumulatedFrameNum) + ", specularMaxAccumulatedFrameNum " +
-            std::to_string(relaxSettings.specularMaxAccumulatedFrameNum) + ", antilag accelerationAmount " +
-            std::to_string(relaxSettings.antilagSettings.accelerationAmount) + ", resetAmount " +
-            std::to_string(relaxSettings.antilagSettings.resetAmount) + ", spatialSigmaScale " +
-            std::to_string(relaxSettings.antilagSettings.spatialSigmaScale) + ", temporalSigmaScale " +
-            std::to_string(relaxSettings.antilagSettings.temporalSigmaScale) +
-            (selectors.empty() ? " (production)" : " (" + selectors.substr(1) + ")"));
-    }
-
-    // NRD RELAX R.9A diagnostics: ENGINE_NRD_RELAX_HISTORY_CONFIDENCE exactly "1" or "2" enables NRD history confidence
-    // for regular RELAX with a constant diffuse confidence of 1 or 0.1 (specular 1). Anything else, or unset, is
-    // production (confidence disabled). The hybrid's instance never enables it.
-    char relaxHistoryConfidence[2]{};
-
-    if (GetEnvironmentVariableA("ENGINE_NRD_RELAX_HISTORY_CONFIDENCE", relaxHistoryConfidence,
-        sizeof(relaxHistoryConfidence)) == 1 && (relaxHistoryConfidence[0] == '1' || relaxHistoryConfidence[0] == '2'))
-    {
-        m_nrdRelaxHistoryConfidence = static_cast<std::uint32_t>(relaxHistoryConfidence[0] - '0');
-    }
-
-    // NRD RELAX R.9B diagnostics: ENGINE_NRD_RELAX_CONFIDENCE_PROBES exactly "1" generates the paired-visibility history
-    // confidence for signal views 4, 5 and 6. It is bound to NRD only under ENGINE_NRD_RELAX_GENERATED_CONFIDENCE.
-    // Anything else, or unset, is off.
-    char confidenceProbes[2]{};
-    m_nrdConfidenceProbesEnabled = GetEnvironmentVariableA("ENGINE_NRD_RELAX_CONFIDENCE_PROBES", confidenceProbes,
-        sizeof(confidenceProbes)) == 1 && confidenceProbes[0] == '1';
-
-    // NRD RELAX R.9C diagnostics: ENGINE_NRD_RELAX_GENERATED_CONFIDENCE exactly "1" binds the probe confidence as regular
-    // RELAX's diffuse history confidence (specular 1). It enables the probes, and replaces the R.9A constant confidence
-    // rather than combining with it. Anything else, or unset, is off.
-    char generatedConfidence[2]{};
-    m_nrdRelaxGeneratedConfidence = GetEnvironmentVariableA("ENGINE_NRD_RELAX_GENERATED_CONFIDENCE",
-        generatedConfidence, sizeof(generatedConfidence)) == 1 && generatedConfidence[0] == '1';
-
-    if(m_nrdRelaxGeneratedConfidence)
-    {
-        if(m_nrdRelaxHistoryConfidence != 0)
-        {
-            Log::Warning("NRD RELAX history confidence: ENGINE_NRD_RELAX_HISTORY_CONFIDENCE=" +
-                std::to_string(m_nrdRelaxHistoryConfidence) + " ignored; ENGINE_NRD_RELAX_GENERATED_CONFIDENCE=1 "
-                "takes precedence (the sources are exclusive).");
-            m_nrdRelaxHistoryConfidence = 0;
-        }
-
-        m_nrdConfidenceProbesEnabled = true;
-        Log::Info("NRD RELAX history confidence: generated (ENGINE_NRD_RELAX_GENERATED_CONFIDENCE=1), diffuse from the "
-            "confidence probes (1.0 on frames without them), specular 1.0; regular RELAX only");
-    }
-    else
-    {
-        Log::Info(m_nrdRelaxHistoryConfidence == 0 ? std::string("NRD RELAX history confidence: disabled (production)") :
-            std::string("NRD RELAX history confidence: enabled, diffuse ") +
-            (m_nrdRelaxHistoryConfidence == 1 ? "1.0" : "0.1 (R16F 0.0999756)") +
-            ", specular 1.0 (ENGINE_NRD_RELAX_HISTORY_CONFIDENCE=" + std::to_string(m_nrdRelaxHistoryConfidence) + ")");
-    }
-
-    // R.9F: strict single-character selector; never enables generated confidence or probe allocation by itself.
-    char confidenceStrength[2]{};
-    const DWORD confidenceStrengthLength = GetEnvironmentVariableA("ENGINE_NRD_RELAX_CONFIDENCE_STRENGTH",
-        confidenceStrength, sizeof(confidenceStrength));
-
-    if(confidenceStrengthLength != 0)
-    {
-        if(confidenceStrengthLength != 1 || (confidenceStrength[0] != '1' && confidenceStrength[0] != '2' &&
-            confidenceStrength[0] != '4' && confidenceStrength[0] != '6'))
-        {
-            Log::Warning("NRD RELAX confidence strength: unsupported ENGINE_NRD_RELAX_CONFIDENCE_STRENGTH; "
-                "expected exactly 1, 2, 4 or 6; override ignored.");
-        }
-        else if(confidenceStrength[0] != '1' && !m_nrdRelaxGeneratedConfidence)
-        {
-            Log::Warning("NRD RELAX confidence strength: override ignored; "
-                "ENGINE_NRD_RELAX_GENERATED_CONFIDENCE=1 is required.");
-        }
-        else
-        {
-            m_nrdRelaxConfidenceStrength = static_cast<std::uint32_t>(confidenceStrength[0] - '0');
-        }
-    }
-
-    Log::Info("NRD RELAX confidence strength: " + std::to_string(m_nrdRelaxConfidenceStrength) +
-        (m_nrdRelaxConfidenceStrength == 1 ? " (original R.9C mapping)" :
-        " (filtered confidence exponent; View 5 displays strengthened confidence, NRD samples it bilinearly)"));
-
-    Log::Info(m_nrdConfidenceProbesEnabled ?
-        std::string("NRD RELAX confidence probes: enabled, one probe per 2x2 "
-            "pixels, records 32 B, signal RG32F, confidence R16F, " +
-            std::to_string(NrdHistoryConfidencePass::RaysPerProbe) + " shadow rays per probe, " +
-            std::to_string(NrdHistoryConfidencePass::FilterPasses) + " filter passes; " +
-            (m_nrdRelaxGeneratedConfidence ? "bound to NRD as IN_DIFF_CONFIDENCE" : "not bound to NRD")) :
-        std::string("NRD RELAX confidence probes: disabled"));
-
-    // NRD RELAX R.4 diagnostics: ENGINE_NRD_RELAX_SIGNAL_VIEW exactly "1" (RTXDI direct diffuse), "2" (RELAX's diffuse
-    // input) or "3" (RELAX's denoised diffuse) presents that signal in place of RELAX's production resolve. R.9B: "4" (raw
-    // probe visibility change), "5" (probe confidence) and (R.9B.2) "6" (probe state), shown only while the probes run.
-    // Anything else, or unset, is production.
-    char relaxSignalView[2]{};
-
-    if (GetEnvironmentVariableA("ENGINE_NRD_RELAX_SIGNAL_VIEW", relaxSignalView, sizeof(relaxSignalView)) == 1 &&
-        relaxSignalView[0] >= '1' && relaxSignalView[0] <= '6')
-    {
-        m_nrdRelaxSignalView = static_cast<std::uint32_t>(relaxSignalView[0] - '0');
-        constexpr const char* signalNames[] = {"", "A, RTXDI direct diffuse", "B, RELAX diffuse input",
-            "C, RELAX denoised diffuse", "4, raw probe visibility change (previous-frame space)",
-            "5, probe history confidence (previous-frame space)",
-            "6, probe state before filtering (previous-frame space)"};
-        Log::Info(std::string("NRD RELAX signal view: ") + signalNames[m_nrdRelaxSignalView] +
-            " (ENGINE_NRD_RELAX_SIGNAL_VIEW)");
-    }
 
     m_applicationWidth = width;
     m_applicationHeight = height;
@@ -1100,13 +845,6 @@ bool Renderer::Initialize(
             boiling.enabled = environment("ENGINE_GI_BOILING_BY_DISTANCE") != "0";
             m_debugUI.SetGiBoilingDistance(boiling);
         }
-        // Residual boiling P1 (on by default, user decision 2026-11-24): ENGINE_RESTIR_PT_MIRROR_X1=0 turns off x1's light
-        // sampler at camera mirror chains' first non-delta vertex (ReSTIRPTSettings::mirrorChainX1Sampling).
-        // Table-light NEE optimization (2026-12-02, Josh's visual check): off by default in the hybrid (=1 turns it on).
-        const std::string mirrorX1 = environment("ENGINE_RESTIR_PT_MIRROR_X1");
-        m_restirPtSettings.mirrorChainX1Sampling = !mirrorX1.empty() && mirrorX1 != "0";
-        m_restirPtUiMirrorX1 = m_restirPtSettings.mirrorChainX1Sampling;
-        m_debugUI.SetRestirPtMirrorX1(m_restirPtUiMirrorX1);
         // Window noise (2026-12-08): ENGINE_PT_GLASS_MESH_LIGHTS=0, ENGINE_PT_PATH_REGULARIZATION=<roughness floor> (0 off) and
         // ENGINE_PT_INDIRECT_LIMIT=<luminance> (0 off); the Editor controls start from them.
         {
@@ -2643,33 +2381,6 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // RTXPT D.2B temporal history is sized for the old extent; the next temporal frame creates it again.
     m_pathTraceTemporalPass.ReleaseHistory();
     m_pathTraceSpatialPass.ReleaseIntermediate();
-    // NRD.3: sized for the old extent; the next diagnostic frame creates them again. NRD.RELAX.2: the RELAX preparation too
-    // (the raw diffuse hit distance went with the path tracer's resize).
-    m_nrdPathTracePreparePass.ReleaseTextures();
-    m_nrdRelaxPreparePass.ReleaseTextures();
-    // NRD.4B: the GPU is idle here; the next REBLUR frame creates the instance again (CLEAR_AND_RESTART). A new extent
-    // also retries a failed creation.
-    m_nrdPathTraceDenoiser.Shutdown();
-    m_nrdPathTraceValidationTexture.Shutdown();
-    m_nrdPathTraceCreationFailed = false;
-    m_nrdPathTraceHistoryValid = false;
-    m_nrdPathTraceExecutedLastFrame = false;
-    // NRD.RELAX.3: the same for the diagnostic RELAX instance (recreated with CLEAR_AND_RESTART by its next frame).
-    m_nrdRelaxDenoiser.Shutdown();
-    m_nrdRelaxResolvedTexture.Shutdown();
-    m_nrdRelaxConfidenceOne.Shutdown();
-    m_nrdRelaxConfidenceLow.Shutdown();
-    m_nrdConfidencePass.Shutdown();
-    m_nrdRelaxCreationFailed = false;
-    m_nrdRelaxHistoryValid = false;
-    m_nrdRelaxExecutedLastFrame = false;
-    // HYBRID.3: the same for the hybrid diagnostic instance and its inputs.
-    m_nrdHybridDenoiser.Shutdown();
-    m_nrdHybridPreparePass.ReleaseTextures();
-    m_nrdHybridCreationFailed = false;
-    m_nrdHybridHistoryValid = false;
-    m_nrdHybridExecutedLastFrame = false;
-    m_nrdHybridDispatchedThisFrame = false;
 
     // Recreated only if a PT mode already allocated it; a new extent also clears an earlier failure.
     InvalidatePreviousGBufferHistory();
@@ -4866,6 +4577,7 @@ bool Renderer::TakeFirstUsePipelines(FirstUsePipelineJob& job)
 
     job.taken = true;
     const auto started = std::chrono::steady_clock::now();
+    auto nextReport = started + std::chrono::seconds(10);
     RayTracingPipelineJobState state = m_pipelineWorker->GetState(job.key);
 
     while(state == RayTracingPipelineJobState::Queued || state == RayTracingPipelineJobState::Creating)
@@ -4880,6 +4592,12 @@ bool Renderer::TakeFirstUsePipelines(FirstUsePipelineJob& job)
 
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         state = m_pipelineWorker->GetState(job.key);
+
+        if(std::chrono::steady_clock::now() >= nextReport)
+        {
+            nextReport += std::chrono::seconds(10);
+            Log::Warning(std::string(job.key) + ": the render thread is still waiting for its pipelines at first use.");
+        }
     }
 
     const std::optional<RayTracingPipelineOutcome> outcome = m_pipelineWorker->TakeCompleted(job.key);
@@ -6627,6 +6345,16 @@ void Renderer::ResetSceneHistory()
     m_upscalerHistoryResetPending = true;
     InvalidatePreviousGBufferHistory();
     m_rtxdiResources.InvalidateHistory();
+
+    if(m_repeatableFrames)
+    {
+        m_airField.ResetField();
+        m_airField.ClearMist();
+        m_editorMistPass.InvalidateFroxelHistory();
+        m_hazeVisibilityPass.InvalidateHistory();
+        m_legacyLighting.probeVolume.RestartProbes();
+        m_fogDitherFrame = 0;
+    }
 }
 
 void Renderer::LoadMaterialTables(std::span<const std::byte> packagedMaterialTables)
@@ -6851,68 +6579,10 @@ void Renderer::ReleaseRayTracingGIDenoiser()
     m_nrdGIExecutedLastFrame = false;
 }
 
-void Renderer::ReleaseNrdPathTraceDiagnostic()
-{
-    TransitionTiming::Scope er1Scope("ReleaseNrdPathTraceDiagnostic");
-    if(!m_nrdPathTracePreparePass.HasTextures())
-    {
-        return;
-    }
-
-    // Submitted frames may still read or write the textures.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for the GPU before releasing the path-traced NRD preparation; it is kept.");
-        return;
-    }
-
-    m_nrdPathTracePreparePass.ReleaseTextures();
-}
-
-void Renderer::ReleaseNrdRelaxPrepareDiagnostic()
-{
-    TransitionTiming::Scope er1Scope("ReleaseNrdRelaxPrepareDiagnostic");
-    const bool releaseRawDistance = !m_nrdHybridDispatchDiagnostic &&
-        m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdHybrid &&
-        m_pathTraceReferencePass.HasRawDiffuseHitDistanceResources();
-
-    if(!m_nrdRelaxPreparePass.IsInitialized() && !m_nrdRelaxPreparePass.HasTextures() &&
-        !releaseRawDistance)
-    {
-        return;
-    }
-
-    // Submitted frames may still use the pipelines or textures.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for the GPU before releasing the RELAX preparation; it is kept.");
-        return;
-    }
-
-    // NRD.RELAX.2B: the raw-distance extraction pipelines go with it, so ordinary rendering holds none.
-    m_nrdRelaxPreparePass.Shutdown();
-    // HYBRID.3 (diagnostic) and HYBRID.5 (selected) consume the same optional raw-distance producer independently of
-    // standalone RELAX.
-    if(releaseRawDistance)
-    {
-        m_pathTraceReferencePass.ReleaseRawDiffuseHitDistanceResources();
-    }
-}
-
 bool Renderer::IsNrdRetentionGroupAllocated(NrdRetentionGroup group) const
 {
     switch(group)
     {
-    case NrdRetentionGroup::Relax:
-        return m_nrdRelaxDenoiser.IsInitialized() || m_nrdRelaxResolvedTexture.GetResource() ||
-            m_nrdRelaxPreparePass.IsInitialized() || m_nrdRelaxPreparePass.HasTextures();
-    case NrdRetentionGroup::RawDiffuseHitDistance:
-        return m_pathTraceReferencePass.HasRawDiffuseHitDistanceResources();
-    case NrdRetentionGroup::PathTraceReblur:
-        return m_nrdPathTraceDenoiser.IsInitialized() || m_nrdPathTraceValidationTexture.GetResource() ||
-            m_nrdPathTracePreparePass.HasTextures();
-    case NrdRetentionGroup::Hybrid:
-        return m_nrdHybridDenoiser.IsInitialized() || m_nrdHybridPreparePass.HasTextures();
     case NrdRetentionGroup::EngineDenoiser:
         return m_pathTraceTemporalPass.HasHistoryTextures() || m_pathTraceSpatialPass.HasIntermediate();
     case NrdRetentionGroup::Legacy:
@@ -6925,25 +6595,13 @@ bool Renderer::IsNrdRetentionGroupAllocated(NrdRetentionGroup group) const
 }
 
 // Whether this recording may reference the group. Selection counts even on frames the denoiser does not dispatch.
-// M0c.3 Phase B: the path-traced groups are active only on recordings that render a path-traced mode (and the diagnostics
-// that hold them regardless), so a session in Legacy lets them retire. The raw diffuse hit distance is shared by RELAX and
-// the hybrid, so it is its own group, active for either; the Engine denoiser's group is active while it is selected or
-// ran on the previous frame (a fallback when an NRD denoiser could not be created).
+// M0c.3 Phase B: the path-traced group is active only on recordings that render a path-traced mode, so a session in
+// Legacy lets it retire. The Engine denoiser's group is active while it is selected or ran on the previous frame (Path
+// Tracing frames that Ray Reconstruction did not evaluate present through its stages).
 bool Renderer::IsNrdRetentionGroupActive(NrdRetentionGroup group, bool runPathTrace) const
 {
-    const bool relaxDiagnostic = m_nrdRelaxPrepareDiagnostic || m_nrdRelaxDispatchDiagnostic || m_nrdHybridDispatchDiagnostic;
-
     switch(group)
     {
-    case NrdRetentionGroup::Relax:
-        return (runPathTrace && m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax) || relaxDiagnostic;
-    case NrdRetentionGroup::RawDiffuseHitDistance:
-        return (runPathTrace && (m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax ||
-            m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid)) || relaxDiagnostic;
-    case NrdRetentionGroup::PathTraceReblur:
-        return (runPathTrace && m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdReblur) || m_nrdPathTraceDiagnostic;
-    case NrdRetentionGroup::Hybrid:
-        return (runPathTrace && m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid) || m_nrdHybridDispatchDiagnostic;
     case NrdRetentionGroup::EngineDenoiser:
         return runPathTrace && (m_pathTraceDenoiserMode == PathTraceDenoiserMode::Engine || m_pathTraceTemporalRanLastFrame);
     case NrdRetentionGroup::Legacy:
@@ -7017,14 +6675,7 @@ void Renderer::UpdateNrdRetention(bool runPathTrace)
             continue;
         }
 
-        // The raw diffuse hit distance group is an input shared by RELAX and the hybrid, not a denoiser of its own: it is
-        // not counted against the no-budget limit, so keeping the most recently used denoiser keeps its input as well
-        // (it still retires through the grace period or pressure). Counting it made RELAX and its input two groups with
-        // the same last-active frame, and the tie evicted RELAX at once.
-        if(group != NrdRetentionGroup::RawDiffuseHitDistance)
-        {
-            ++inactiveGroups;
-        }
+        ++inactiveGroups;
 
         if(!state.residency.submissionUncertain && (!leastRecent ||
             state.lastActiveFrame < m_nrdRetention[static_cast<size_t>(*leastRecent)].lastActiveFrame))
@@ -7092,8 +6743,7 @@ bool Renderer::EvictNrdRetentionGroup(NrdRetentionGroup group, bool underPressur
     };
 
     // An instance that would wait for the GPU in Destroy is never evicted here; the release paths that drain own it.
-    const bool external = synchronized(m_nrdRelaxDenoiser) && synchronized(m_nrdPathTraceDenoiser) &&
-        synchronized(m_nrdHybridDenoiser) && synchronized(m_nrdReflectionDenoiser) && synchronized(m_nrdGIDenoiser);
+    const bool external = synchronized(m_nrdReflectionDenoiser) && synchronized(m_nrdGIDenoiser);
 
     if(!external)
     {
@@ -7107,45 +6757,6 @@ bool Renderer::EvictNrdRetentionGroup(NrdRetentionGroup group, bool underPressur
 
     switch(group)
     {
-    case NrdRetentionGroup::Relax:
-        nrdReportedMegabytes = m_nrdRelaxDenoiser.IsInitialized() ? m_nrdRelaxDenoiser.GetTotalMemoryUsageInMb() : 0.0;
-        m_nrdRelaxDenoiser.Shutdown();
-        m_nrdRelaxResolvedTexture.Shutdown();
-        m_nrdRelaxConfidenceOne.Shutdown();
-        m_nrdRelaxConfidenceLow.Shutdown();
-        m_nrdConfidencePass.Shutdown();
-        m_nrdRelaxPreparePass.Shutdown();
-        m_nrdRelaxCreationFailed = false;
-        m_nrdRelaxHistoryValid = false;
-        m_nrdRelaxExecutedLastFrame = false;
-        m_nrdRelaxFailure.clear();
-        name = "RELAX";
-        break;
-    case NrdRetentionGroup::RawDiffuseHitDistance:
-        m_pathTraceReferencePass.ReleaseRawDiffuseHitDistanceResources();
-        name = "raw diffuse hit distance";
-        break;
-    case NrdRetentionGroup::PathTraceReblur:
-        nrdReportedMegabytes = m_nrdPathTraceDenoiser.IsInitialized() ? m_nrdPathTraceDenoiser.GetTotalMemoryUsageInMb() : 0.0;
-        m_nrdPathTraceDenoiser.Shutdown();
-        m_nrdPathTraceValidationTexture.Shutdown();
-        m_nrdPathTracePreparePass.ReleaseTextures();
-        m_nrdPathTraceHistoryValid = false;
-        m_nrdPathTraceExecutedLastFrame = false;
-        name = "path-traced REBLUR";
-        break;
-    case NrdRetentionGroup::Hybrid:
-        // The preparation pass keeps its pipelines (Initialize is a no-op on the next hybrid frame); its textures go.
-        nrdReportedMegabytes = m_nrdHybridDenoiser.IsInitialized() ? m_nrdHybridDenoiser.GetTotalMemoryUsageInMb() : 0.0;
-        m_nrdHybridDenoiser.Shutdown();
-        m_nrdHybridPreparePass.ReleaseTextures();
-        m_nrdHybridCreationFailed = false;
-        m_nrdHybridHistoryValid = false;
-        m_nrdHybridExecutedLastFrame = false;
-        m_nrdHybridDispatchedThisFrame = false;
-        m_nrdHybridKey.reset();
-        name = "path-traced hybrid";
-        break;
     case NrdRetentionGroup::EngineDenoiser:
         // Created again by the next temporal or spatial frame (EnsureHistory, EnsureIntermediate), starting a new history.
         m_pathTraceTemporalPass.ReleaseHistory();
@@ -7241,13 +6852,10 @@ PathTraceLibraryNeeds Renderer::GetPathTraceLibraryNeeds(RendererLightingMode mo
     const bool split = needs.primary == PathTracePrimary::RasterReSTIRDI;
     const bool rasterPrimary = split;
 
-    // RecordPathTraceReference: the denoisers record signal extraction; RELAX, the hybrid and their diagnostics also
-    // record the raw diffuse hit distance.
+    // RecordPathTraceReference: the denoisers (Ray Reconstruction and the Engine stages) record signal extraction. R-45:
+    // nothing requests the raw diffuse hit distance since Path Tracing's NRD denoisers were removed.
     const bool extract = rasterPrimary && denoiser != PathTraceDenoiserMode::Off;
     needs.extraction = extract;
-    needs.rawDiffuseHitDistance = extract && (denoiser == PathTraceDenoiserMode::NrdRelax ||
-        denoiser == PathTraceDenoiserMode::NrdHybrid || m_nrdHybridDispatchDiagnostic || m_nrdRelaxPrepareDiagnostic ||
-        m_nrdRelaxDispatchDiagnostic);
     needs.radianceCache = sharc && rasterPrimary;
     needs.radianceCacheImplementation = m_pathTraceReferencePass.GetRadianceCacheImplementation();
     // Startup work (4.1): ReSTIR PT Enhanced prepares only what its frames dispatch (GetRequiredLibraries).
@@ -7455,9 +7063,9 @@ ShaderLibraryPreparation Renderer::PrepareDxrLibraries(RendererLightingMode requ
     return combined;
 }
 
-// ER.1 Phase 2: an NRD denoiser whose libraries (the raw-distance producer for RELAX and the hybrid) are not prepared
-// is not switched to: the previous effective denoiser keeps presenting, so no frame records it half-created. A
-// request that changes before its libraries are ready is simply never activated.
+// ER.1 Phase 2: a denoiser whose libraries (its extraction exports) are not prepared is not switched to: the previous
+// effective denoiser keeps presenting, so no frame records it half-created. A request that changes before its libraries
+// are ready is simply never activated.
 PathTraceDenoiserMode Renderer::GateDenoiserRequest(RendererLightingMode requestedMode, PathTraceDenoiserMode requested)
 {
     const PathTraceDenoiserMode previous = m_pathTraceDenoiserMode;
@@ -8002,12 +7610,8 @@ void Renderer::InvalidatePreviousGBufferHistory()
     m_pendingPreviousGBufferCopy.reset();
 
     // RTXPT D.2B: temporal history is validated against the previous G-buffer, so it never outlives it (scene
-    // history resets, camera cuts, resize, failed frames, path-tracing entry and primary changes). NRD.4B: neither does
-    // REBLUR's. NRD.RELAX.3: nor RELAX's.
+    // history resets, camera cuts, resize, failed frames, path-tracing entry and primary changes).
     m_pathTraceTemporalPass.InvalidateHistory();
-    m_nrdPathTraceHistoryValid = false;
-    m_nrdRelaxHistoryValid = false;
-    m_nrdHybridHistoryValid = false;
 }
 
 void Renderer::RecordPreviousGBufferCopy(ID3D12GraphicsCommandList* commandList, const PreviousGBufferCamera& camera)
@@ -8105,6 +7709,12 @@ void Renderer::EvaluatePathTraceReSTIRPT()
     {
         status = {PathTraceRasterPrimaryAvailability::Unavailable, std::move(prerequisite)};
     }
+    else if(std::string rayReconstruction = RayReconstructionUnavailableReason(); !rayReconstruction.empty())
+    {
+        // R-45: Path Tracing runs only with DLSS Ray Reconstruction; without it this PC renders Ray Tracing.
+        status = {PathTraceRasterPrimaryAvailability::Unavailable,
+            "Path Tracing needs DLSS Ray Reconstruction. " + std::move(rayReconstruction)};
+    }
     else if(!EnsureReSTIRPT())
     {
         status = {PathTraceRasterPrimaryAvailability::Unavailable, "ReSTIR PT: " + m_restirPtPass.GetFailure()};
@@ -8122,7 +7732,7 @@ void Renderer::EvaluatePathTraceReSTIRPT()
         }
         else
         {
-            Log::Info("Path Tracing unavailable, rendering Legacy: " + status.reason);
+            Log::Warning("Path Tracing unavailable, rendering Ray Tracing: " + status.reason);
         }
     }
 }
@@ -8211,14 +7821,6 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     m_restirPtSettings.chainMeshLights = stability.chainMeshLights;
     m_restirPtSettings.roughnessFloor = stability.roughnessFloor;
     m_restirPtSettings.indirectLimit = stability.indirectLimit;
-
-    // Residual boiling P1: the Editor's mirror-chain x1 sampling, applied only when it changes (proposal only, so the
-    // history is kept).
-    if(const bool mirrorX1 = m_debugUI.GetRestirPtMirrorX1(); mirrorX1 != m_restirPtUiMirrorX1)
-    {
-        m_restirPtUiMirrorX1 = mirrorX1;
-        m_restirPtSettings.mirrorChainX1Sampling = mirrorX1;
-    }
 
     // P-03: the Editor's path-traced glass reflection floor, applied only when it changes.
     if(const bool floor = m_debugUI.GetRestirPtGlassReflectionFloor(); floor != m_restirPtUiGlassReflectionFloor)
@@ -8382,15 +7984,12 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     // and _X1_ONLY in RestirPtInitialBody.hlsli).
     const ReGIRListMode& listMode = ReGIRListModeFromEnvironment();
     const std::uint32_t listModeBits = 4u | (listMode.x1Only ? 16u : 0u);
-    // Bit 10: residual boiling P1, x1's light sampler at the first non-delta vertex of camera mirror chains (applies to the
-    // list sampler and the light tiles alike).
-    constexpr std::uint32_t mirrorChainX1Bit = 1024u;
+    // (Bit 10, residual boiling P1's mirror-chain x1 light walk, was removed 2026-12-20, R-40.)
     // Bit 11: emissive mesh lights sampled there too (RESTIR_PT_CHAIN_MESH_LIGHTS).
     constexpr std::uint32_t chainMeshLightsBit = 2048u;
     // (Bits 0 and 1, the M5.6 x1 exact check and the point-light-noise log, and bits 11-12, the light-traced bounce test,
     // belonged to plain ReSTIR PT's investigations and were retired with it on 2026-12-02.)
     constants.regirPadding[0] = (ReGIRListPrototype(m_packagedRuntime) && m_restirPtSettings.regirListPrototype ? listModeBits : 0u) |
-        (m_restirPtSettings.mirrorChainX1Sampling ? mirrorChainX1Bit : 0u) |
         (m_restirPtSettings.chainMeshLights ? chainMeshLightsBit : 0u);
     // Window noise: path regularization, and the indirect limit in this frame's render units.
     constants.roughnessFloor = m_restirPtSettings.roughnessFloor;
@@ -9742,7 +9341,7 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     environment.height = constants.environmentHeight;
     environment.totalWeight = constants.environmentTotalWeight;
 
-    // RTXPT.3 R3.5: previous reservoirs are reusable only against identical visibility geometry and materials
+    // RTXPT.3 R3.5: previous GI reservoirs are reusable only against identical visibility geometry and materials
     // (the renderer's accumulation-reset identities) and with the previous frame's surfaces (R4 history).
     RtxdiHistorySignature signature;
     signature.sceneResourceLifetime = m_sceneResourceLifetime;
@@ -9759,7 +9358,6 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
         CompiledRtxdiEnvironmentStrategy());
     RtxdiHistoryPolicy policy;
     policy.preserveThroughTransforms = m_rtxdiPreserveHistoryThroughTransforms;
-    policy.preserveThroughLightChanges = m_rtxdiPreserveHistoryThroughLightChanges;
     // Path Tracing's ReSTIR GI: a Level streaming in or out changes the traced geometry on many frames. Dropping the whole
     // history on each showed as a flash of the indirect light, so it stays while every changed object is known.
     policy.preserveThroughGeometry = m_restirPtFrameThisFrame &&
@@ -9780,19 +9378,17 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     PathTraceRtxdiConstants rtxdiConstants{};
     rtxdiConstants.lightBuffer = frame.lightBufferParameters;
     rtxdiConstants.reservoirBuffer = frame.reservoirBufferParameters;
-    rtxdiConstants.bufferIndices = frame.bufferIndices;
     rtxdiConstants.reservoirBufferIndex = m_rtxdiResources.GetReservoirUAVIndex();
     rtxdiConstants.localLightSamples = m_rtxdiLocalLightSamplesForTesting != 0 ? m_rtxdiLocalLightSamplesForTesting :
         RtxdiInitialLocalLightSamples;
     rtxdiConstants.infiniteLightSamples = m_rtxdiInfiniteLightSamplesForTesting != 0 ?
         m_rtxdiInfiniteLightSamplesForTesting : RtxdiInitialInfiniteLightSamples;
-    // Hybrid frames reuse no DI reservoir (see hybridFrame below), so the initial shadow ray would only repeat the final one,
+    // Hybrid frames reuse no DI reservoir, so the initial shadow ray would only repeat the final one,
     // which the direct pass always traces. It also tested a point other than the one the reservoir kept on mesh lights, which
     // discarded visible samples and darkened rooms lit by emissive meshes (measured, build/fuzzpt).
     rtxdiConstants.initialVisibility = m_rtxdiInitialVisibility && !m_restirPtFrameThisFrame ? 1u : 0u;
     rtxdiConstants.lightDataIndex = m_rtxdiResources.GetLightDataSRVIndex();
     rtxdiConstants.currentLightCount = static_cast<std::uint32_t>(frame.lightRecords.size());
-    rtxdiConstants.previousLightCount = frame.previousLightCount;
 
     if(strategy == RtxdiEnvironmentStrategy::Reservoir)
     {
@@ -9803,16 +9399,11 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     }
 
     rtxdiConstants.runtime = frame.runtimeParameters;
-    rtxdiConstants.spatioTemporal = frame.spatioTemporalParameters;
-    // ReSTIR DI estimator update (hybrid, 2026-12-01, Josh: "make no reuse hybrid's default"): hybrid frames use RTXDI's
-    // initial sampling (RIS) only. Under Ray Reconstruction its temporal and spatial reuse measured no better than none on
-    // NeonCity and about 28% worse on the colored ManyLight fixture (correlated input), and looked worse in Josh's pass.
-    const bool hybridFrame = m_restirPtFrameThisFrame;
-    rtxdiConstants.historyValid = frame.historyValid && !hybridFrame && RtxdiResources::DIReservoirHistory ? 1u : 0u;
+    rtxdiConstants.giRandomNumber = frame.giRandomNumber;
 
     // ReSTIR GI for the hybrid (step 2): the GI reservoirs, and whether last frame's may be reused (RTXDI's history
     // decision, and the GI reuse passes recorded last frame).
-    if(hybridFrame && PathTraceReferencePass::HybridGiRequested())
+    if(PathTraceReferencePass::HybridGiRequested())
     {
         rtxdiConstants.giReservoirIndex = m_rtxdiResources.EnsureGIReservoirs(m_graphicsDevice.GetDevice());
         rtxdiConstants.giHistoryValid = rtxdiConstants.giReservoirIndex != UINT_MAX && frame.historyValid &&
@@ -9830,22 +9421,7 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
         rtxdiConstants.giBoilingStart = boiling.startDistance;
         rtxdiConstants.giBoilingEnd = boiling.endDistance;
     }
-    rtxdiConstants.reuseInitialVisibility = !m_rtxdiReuseInitialVisibility ? 0u :
-        m_rtxdiVerifyInitialVisibilityReuseForTesting ? 2u : 1u;
-    rtxdiConstants.diagnosticCountersIndex = m_rtxdiDiagnosticCountersIndexForTesting;
-    // ReSTIR DI estimator update: the split direct pass's compact reuse surfaces. Without them the split pass stores none
-    // and reuses no history.
-    if(PathTraceReferencePass::SplitDirectPassRequested() && !hybridFrame)
-    {
-        rtxdiConstants.reuseSurfaceIndex = m_pathTraceReferencePass.EnsureReuseSurfaceRecord(m_graphicsDevice.GetDevice(),
-            m_resourceDescriptorHeap, m_commandContext.GetLastSubmissionFenceValue(),
-            m_commandContext.GetCompletedFenceValue());
-
-        if(rtxdiConstants.reuseSurfaceIndex == UINT_MAX)
-        {
-            rtxdiConstants.historyValid = 0u;
-        }
-    }
+    rtxdiConstants.reuseInitialVisibility = m_rtxdiReuseInitialVisibility ? 1u : 0u;
     rtxdiConstants.neighborOffsetsIndex = m_rtxdiResources.GetNeighborOffsetsSRVIndex();
     // M4.3 ReGIR (experimental): this frame's presampled slots (their UAV, read by the DirectLighting/ReGIR permutation the
     // pass then selects), or none. Production permutations never read padding0.
@@ -10193,9 +9769,6 @@ void Renderer::ApplySharcSettings(const SharcSettings& requested, bool rasterPri
         // must not be blended with it.
         m_pathTraceResetPending = true;
         m_pathTraceTemporalPass.InvalidateHistory();
-        m_nrdPathTraceHistoryValid = false;
-        m_nrdRelaxHistoryValid = false;
-        m_nrdHybridHistoryValid = false;
     }
 
     if(!settings.enabled)
@@ -10212,26 +9785,12 @@ void Renderer::ApplySharcSettings(const SharcSettings& requested, bool rasterPri
 
 void Renderer::ApplyPathTraceDenoiser(PathTraceDenoiserMode requested, bool rasterPrimary)
 {
-    // NRD.4B: REBLUR is implemented; NRD.RELAX.4: so is RELAX; HYBRID.5: so is the hybrid.
     const PathTraceDenoiserMode mode = rasterPrimary ? requested : PathTraceDenoiserMode::Off;
-
-    // NRD.4B: histories never cross modes; entering or leaving REBLUR restarts its history. NRD.RELAX.4: RELAX's too, and a
-    // mode change retries a failed RELAX creation. HYBRID.5: the same for the hybrid.
-    if(mode != m_pathTraceDenoiserMode)
-    {
-        m_nrdPathTraceHistoryValid = false;
-        m_nrdPathTraceCreationFailed = false;
-        m_nrdRelaxHistoryValid = false;
-        m_nrdHybridHistoryValid = false;
-        m_nrdRelaxCreationFailed = false;
-        m_nrdHybridCreationFailed = false;
-    }
-
     m_pathTraceDenoiserMode = mode;
-    // REBLUR, (NRD.RELAX.4) RELAX and (HYBRID.5) the hybrid keep the Engine stages enabled: a frame they cannot denoise
-    // falls back to them (RecordPathTraceReference skips them on frames an NRD mode presents).
-    const bool denoise = mode == PathTraceDenoiserMode::Engine || mode == PathTraceDenoiserMode::NrdReblur ||
-        mode == PathTraceDenoiserMode::NrdRelax || mode == PathTraceDenoiserMode::NrdHybrid;
+    // R-45: Ray Reconstruction keeps the Engine stages enabled, as the NRD Hybrid configuration it replaced did: a Path
+    // Tracing frame Ray Reconstruction does not evaluate presents through them (RecordPathTraceReference skips them on Ray
+    // Reconstruction frames).
+    const bool denoise = mode == PathTraceDenoiserMode::Engine || mode == PathTraceDenoiserMode::RayReconstruction;
 
     if(denoise == m_pathTraceDenoiserOption)
     {
@@ -10608,12 +10167,17 @@ void Renderer::PublishDlssReadout()
     }
     else if(!m_rrFailure.empty())
     {
-        rrState = "Failed; NRD Hybrid fallback";
+        // R-45: no NRD fallback; Path Tracing is unavailable and Ray Tracing renders (EvaluatePathTraceReSTIRPT).
+        rrState = "Failed; Path Tracing unavailable, rendering Ray Tracing";
+    }
+    else if(!m_rayReconstructionEffective && rr.availability != DlssRayReconstructionAvailability::Available)
+    {
+        rrState = std::string("Selected but unavailable (") + DlssRayReconstructionAvailabilityName(rr.availability) +
+            "); Path Tracing unavailable, rendering Ray Tracing";
     }
     else if(!m_rayReconstructionEffective)
     {
-        rrState = std::string("Selected but unavailable (") + DlssRayReconstructionAvailabilityName(rr.availability) +
-            "); NRD Hybrid renders";
+        rrState = "Selected but inactive at this render scale; the Engine denoiser stages present";
     }
     else if(m_rrEvaluatedLastFrame)
     {
@@ -10639,7 +10203,7 @@ void Renderer::PublishDlssReadout()
     rrDetail += std::string(" Requested: ") + (m_rayReconstructionRequested ? "yes" : "no") +
         "; effective: " + (m_rayReconstructionEffective ? "yes" : "no") + "; last frame: " +
         (m_rrEvaluatedLastFrame ? "evaluated" : m_rrInactiveReason[0] != '\0' ? m_rrInactiveReason : "not evaluated") + ".";
-    if(!m_rrFailure.empty()) rrDetail += " Failure: " + m_rrFailure + " (NRD Hybrid fallback).";
+    if(!m_rrFailure.empty()) rrDetail += " Failure: " + m_rrFailure + " (Path Tracing unavailable; Ray Tracing renders).";
     if(m_rrEvaluatedLastFrame && !rrFeature.detail.empty()) rrDetail += " " + rrFeature.detail;
 
     if(m_rayReconstructionRequested && !m_rayReconstructionEffective && m_rrFailure.empty() &&
@@ -11017,11 +10581,42 @@ void Renderer::FailRayReconstruction(const std::string& stage, const std::string
 
     if(m_rrFailure.empty())
     {
-        Log::Warning("DLSS Ray Reconstruction: " + failure + "; NRD Hybrid fallback scheduled.");
+        // R-45: Path Tracing has no other denoiser; it becomes unavailable and Ray Tracing renders until Ray
+        // Reconstruction is retried (DLSS Ray Reconstruction readout, Retry).
+        Log::Warning("DLSS Ray Reconstruction: " + failure +
+            "; Path Tracing is unavailable and Ray Tracing renders until Ray Reconstruction is retried.");
         m_rrFailure = failure;
     }
 
     m_rrEvaluatedLastFrame = false;
+}
+
+// R-45: Path Tracing is denoised by DLSS Ray Reconstruction only (Josh, 2026-12-20). Empty while Ray Reconstruction is
+// available, or NGX has not reported yet, and no failure is latched; otherwise why Path Tracing cannot run.
+std::string Renderer::RayReconstructionUnavailableReason() const
+{
+    if(!m_rrFailure.empty())
+    {
+        return "DLSS Ray Reconstruction failed (" + m_rrFailure + ")";
+    }
+
+    const DlssRayReconstructionStatus& rr = m_dlssBackend.GetStatus().rayReconstruction;
+
+    if(rr.availability == DlssRayReconstructionAvailability::Available ||
+        rr.availability == DlssRayReconstructionAvailability::NotInitialized)
+    {
+        return {};
+    }
+
+    std::string reason = std::string("DLSS Ray Reconstruction is unavailable (") +
+        DlssRayReconstructionAvailabilityName(rr.availability) + ")";
+
+    if(!rr.detail.empty())
+    {
+        reason += ": " + rr.detail;
+    }
+
+    return reason;
 }
 
 bool Renderer::EnsureRayReconstructionFeature(std::string& failure)
@@ -11269,10 +10864,6 @@ void Renderer::ApplyPathTraceDenoiserStages(const PathTraceDenoiserStages& stage
     {
         m_pathTraceTemporalHistoryDisabled = !stages.temporalHistory;
         m_pathTraceTemporalPass.InvalidateHistory();
-        // NRD.4B: the explicit history reset (historyResetRequest) restarts REBLUR too, and (NRD.RELAX.3) RELAX.
-        m_nrdPathTraceHistoryValid = false;
-        m_nrdRelaxHistoryValid = false;
-        m_nrdHybridHistoryValid = false;
     }
 }
 
@@ -11308,10 +10899,6 @@ bool Renderer::RecordPathTraceReference(
     D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress,
     const PathTraceReferenceSettings& settings)
 {
-    m_nrdPathTraceDiagnosticRanLastFrame = false;
-    m_pathTraceRawDiffuseHitDistanceLastFrame = false;
-    m_nrdRelaxPrepareDiagnosticRanLastFrame = false;
-
     // Stage 1: decide whether the running mean is still valid for this frame's inputs. The camera is identified by its
     // unjittered projection, so jitter alone never restarts accumulation (UPSCALING.2B).
     PathTraceAccumulationKey key{};
@@ -11366,15 +10953,12 @@ bool Renderer::RecordPathTraceReference(
     const std::uint32_t accumulated = m_pathTraceStatus.accumulatedSamples;
     const std::uint32_t remaining = settings.maxAccumulatedSamples > accumulated ?
         settings.maxAccumulatedSamples - accumulated : 0u;
-    // UPSCALING.3C: DLSS mode never holds a converged image; it traces every frame. NRD.4B: neither does NRD REBLUR,
-    // which needs a fresh sample every frame (a held frame would break its history).
-    // NRD.RELAX.4: RELAX, like REBLUR, needs fresh samples every frame (its history, not the progressive mean, converges).
-    // HYBRID.5: so does the hybrid.
-    // RR.1C: so does Ray Reconstruction (its history converges, not the progressive mean).
+    // UPSCALING.3C: DLSS mode never holds a converged image; it traces every frame. RR.1C: neither does Ray
+    // Reconstruction (its history converges, not the progressive mean). R-45: Path Tracing's Ray Reconstruction
+    // configuration traces every frame also when Ray Reconstruction does not evaluate it, as the NRD Hybrid
+    // configuration it replaced did.
     const bool traceEveryFrame = m_dlssModeThisFrame || m_rrModeThisFrame ||
-        m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdReblur ||
-        m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax ||
-        m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid;
+        m_pathTraceDenoiserMode == PathTraceDenoiserMode::RayReconstruction;
     const std::uint32_t frameSamples = traceEveryFrame ? settings.samplesPerFrame :
         (std::min)(settings.samplesPerFrame, remaining);
 
@@ -11387,9 +10971,6 @@ bool Renderer::RecordPathTraceReference(
 
     m_pathTraceExtractedLastFrame = false;
     m_pathTraceTemporalRanLastFrame = false;
-    m_nrdPathTracePresentedLastFrame = false;
-    m_nrdRelaxPresentedLastFrame = false;
-    m_nrdHybridPresentedLastFrame = false;
     m_pathTraceSpatialRanLastFrame = false;
     m_pathTraceSpatialRequested = false;
     m_pathTraceScalarViewLastFrame = false;
@@ -11584,8 +11165,9 @@ bool Renderer::RecordPathTraceReference(
         // RTXPT D.1B.2: diagnostics-requested signal extraction records the extraction exports, which accumulate
         // exactly as the production ones. Anything it cannot create leaves the frame on the production exports.
         bool extract = false;
-        // NRD.RELAX.2B: whether this frame records the raw-distance extraction pipelines.
-        bool rawExtraction = false;
+        // NRD.RELAX.2B: whether this frame records the raw-distance extraction pipelines. R-45: never (nothing reads the
+        // raw diffuse hit distance since Path Tracing's NRD denoisers were removed).
+        const bool rawExtraction = false;
 
         if(m_pathTraceSignalExtraction && primary == PathTracePrimary::RasterReSTIRDI)
         {
@@ -11608,39 +11190,6 @@ bool Renderer::RecordPathTraceReference(
             {
                 constants.diffuseOutputIndex = m_pathTraceReferencePass.GetDiffuseTexture().GetUAVIndex();
                 constants.specularOutputIndex = m_pathTraceReferencePass.GetSpecularTexture().GetUAVIndex();
-
-                // NRD.RELAX.2: the raw diffuse hit distance, beside the unchanged extraction outputs. NRD.RELAX.2B: it
-                // comes from the raw-distance extraction pipelines (their own libraries), created here on first use.
-                // Without them or the texture the frame records the legacy extraction and the RELAX preparation does
-                // not run.
-                if(m_nrdHybridDispatchDiagnostic || m_nrdRelaxPrepareDiagnostic || m_nrdRelaxDispatchDiagnostic ||
-                    m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax ||
-                    m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid)
-                {
-                    std::string rawFailure;
-                    Texture* rawDiffuseHitDistance = nullptr;
-
-                    if(restirPtFrame || m_pathTraceReferencePass.EnsureSignalExtraction(m_graphicsDevice, m_shaderLibrary,
-                        m_resourceDescriptorHeap, primary, rawFailure, true))
-                    {
-                        rawDiffuseHitDistance = m_pathTraceReferencePass.EnsureRawDiffuseHitDistanceTexture(
-                            m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap);
-                    }
-                    else if(rawFailure != m_rawDiffuseHitDistanceFailure)
-                    {
-                        // NRD.RELAX.4: a sticky failure is reported once per distinct reason, not every frame.
-                        Log::Error("Raw diffuse hit distance extraction is unavailable: " + rawFailure);
-                        m_rawDiffuseHitDistanceFailure = rawFailure;
-                    }
-
-                    if(rawDiffuseHitDistance)
-                    {
-                        m_rawDiffuseHitDistanceFailure.clear();
-                        rawDiffuseHitDistance->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                        constants.rawDiffuseHitDistanceIndex = rawDiffuseHitDistance->GetUAVIndex();
-                        rawExtraction = true;
-                    }
-                }
             }
             else
             {
@@ -11879,15 +11428,6 @@ bool Renderer::RecordPathTraceReference(
                 m_referenceRayCounts.Cancel(commandList, frameIndex, m_activeRecordingGeneration);
         }
 
-        // NRD RELAX R.9B diagnostics: the confidence probes, on raster ReSTIR DI frames under the RELAX denoiser.
-        if(m_nrdConfidenceProbesEnabled && usesRtxdi && rtxdiConstantsAddress != 0 &&
-            m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax)
-        {
-            RecordNrdConfidenceProbes(commandList, constants, frameLighting, settings, primary,
-                sceneLightConstantsAddress, rtxdiConstantsAddress);
-        }
-
-        // NRD.RELAX.2B: only a dispatch that actually wrote the raw distance lets this frame read it.
 #if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
         if(m_pathTraceReferencePass.WroteSharcDiagnostic())
         {
@@ -11897,52 +11437,11 @@ bool Renderer::RecordPathTraceReference(
             m_sharcDiagnosticPresentedThisFrame = true;
         }
 #endif
-        m_pathTraceRawDiffuseHitDistanceLastFrame = m_pathTraceReferencePass.WroteRawDiffuseHitDistance();
-
-        // NRD.4B: REBLUR denoises this frame's extraction in place of the Engine stages. Everything that can fail is
-        // done here, before anything is recorded; a frame it cannot denoise falls back to the Engine stages below.
-        const bool nrdFrame = m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdReblur &&
-            m_pathTraceExtractedLastFrame && BeginPathTraceNrdFrame(primary, view, cameraProjection, frameLighting, settings);
-
-        // NRD.RELAX.4: the same for RELAX, which also needs this frame's raw diffuse hit distance. Without it, or when
-        // anything fallible fails, the Engine stages present this frame.
-        bool relaxFrame = false;
-
-        if(m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax && m_pathTraceExtractedLastFrame)
-        {
-            if(!m_pathTraceRawDiffuseHitDistanceLastFrame)
-            {
-                ReportNrdRelaxUnavailable("the raw diffuse hit distance was not produced");
-            }
-            else
-            {
-                relaxFrame = BeginNrdRelaxFrame(primary, view, cameraProjection, frameLighting, settings);
-            }
-        }
-
-        // HYBRID.5: the same for the hybrid (RELAX diffuse and REBLUR specular from one instance).
-        bool hybridFrame = false;
-
-        // RR.1C: never on a Ray Reconstruction frame, which reconstructs the extraction itself (NRD and RR never run on
-        // the same frame; the gap restarts the hybrid's history when NRD returns).
-        if(m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid && m_pathTraceExtractedLastFrame &&
-            !m_rrModeThisFrame)
-        {
-            if(!m_pathTraceRawDiffuseHitDistanceLastFrame)
-            {
-                ReportNrdHybridUnavailable("the raw diffuse hit distance was not produced");
-            }
-            else
-            {
-                hybridFrame = BeginNrdHybridFrame(primary, view, cameraProjection, frameLighting, settings);
-            }
-        }
 
         // RTXPT D.2B: temporal reconstruction consumes this frame's extraction outputs, so it runs only on frames
         // that extracted, before the presentation copy below. It is timed inside the path-tracing region, which
         // therefore includes it in temporal frames (diagnostics only; without it the region is unchanged).
-        if(m_pathTraceTemporal && m_pathTraceExtractedLastFrame && !nrdFrame && !relaxFrame && !hybridFrame &&
-            !m_rrModeThisFrame)
+        if(m_pathTraceTemporal && m_pathTraceExtractedLastFrame && !m_rrModeThisFrame)
         {
             // RTXPT D.3B: decided first, because the spatial pass replaces the temporal pass's own presentation. A
             // D.3B.0 diagnostic view also runs it, for display only.
@@ -11972,64 +11471,6 @@ bool Renderer::RecordPathTraceReference(
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceSpatial);
             m_pathTraceSpatialRanLastFrame = true;
             m_pathTraceScalarViewLastFrame = IsScalarPathTraceDenoiserView(m_pathTraceVisualization.view);
-        }
-
-        // NRD.4B: REBLUR's denoised radiance replaces the presentation's surface pixels; the background keeps the path
-        // tracer's own value.
-        if(nrdFrame)
-        {
-            RecordPathTraceNrd(commandList, frameIndex, view, inverseViewProjection, cameraPosition);
-            m_nrdPathTracePresentedLastFrame = true;
-        }
-
-        // NRD.RELAX.4: RELAX's denoised radiance replaces the presentation's surface pixels, as REBLUR's does. A dispatch
-        // that is not recorded leaves the path tracer's own frame mean presented (never an earlier RELAX output) and
-        // commits no history.
-        if(relaxFrame)
-        {
-            m_nrdRelaxPresentedLastFrame = RecordNrdRelax(commandList, frameIndex, view, inverseViewProjection,
-                cameraPosition, &m_pathTraceReferencePass.GetOutputTexture());
-        }
-
-        // HYBRID.5: the hybrid's denoised radiance replaces the presentation's surface pixels, as RELAX's does. Only a
-        // complete pair is resolved; otherwise the path tracer's own frame mean stays presented and no history commits.
-        if(hybridFrame)
-        {
-            MarkDredStage(commandList, L"Path tracing: NRD hybrid");
-            m_nrdHybridPresentedLastFrame = RecordNrdHybrid(commandList, frameIndex, view, inverseViewProjection,
-                cameraPosition, &m_pathTraceReferencePass.GetOutputTexture());
-        }
-
-        // NRD.3 diagnostics: reads this frame's raw extraction and G-buffer and writes only its own textures.
-        if(m_nrdPathTraceDiagnostic && m_pathTraceExtractedLastFrame)
-        {
-            m_nrdPathTraceDiagnosticRanLastFrame = RecordNrdPathTraceDiagnostic(commandList, frameIndex, view,
-                inverseViewProjection, cameraPosition);
-        }
-
-        // NRD.RELAX.2 diagnostics: the same reads, its own textures; nothing is dispatched to RELAX.
-        if(m_nrdRelaxPrepareDiagnostic && m_pathTraceExtractedLastFrame && m_pathTraceRawDiffuseHitDistanceLastFrame)
-        {
-            m_nrdRelaxPrepareDiagnosticRanLastFrame = RecordNrdRelaxPrepareDiagnostic(commandList, view,
-                inverseViewProjection, cameraPosition);
-        }
-
-        // NRD.RELAX.3 diagnostics: RELAX on this frame's RELAX inputs, into its own textures only. A frame without a
-        // fresh raw diffuse hit distance records nothing, which is a gap for RELAX's history.
-        // NRD.RELAX.4: never as well as the selected RELAX, which already resolves into the diagnostic texture.
-        if(m_nrdRelaxDispatchDiagnostic && m_pathTraceExtractedLastFrame && m_pathTraceRawDiffuseHitDistanceLastFrame &&
-            m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdRelax)
-        {
-            RecordNrdRelaxDispatchDiagnostic(commandList, frameIndex, primary, view, cameraProjection,
-                inverseViewProjection, cameraPosition, frameLighting, settings);
-        }
-
-        // HYBRID.5: never as well as the selected hybrid, which owns the same instance (one NewFrame per frame).
-        if(m_nrdHybridDispatchDiagnostic && !m_nrdHybridSkipFrame && m_pathTraceExtractedLastFrame &&
-            m_pathTraceRawDiffuseHitDistanceLastFrame && m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdHybrid)
-        {
-            RecordNrdHybridDiagnostic(commandList, frameIndex, primary, view, cameraProjection,
-                inverseViewProjection, cameraPosition, frameLighting, settings);
         }
 
         if(usesRtxdi)
@@ -12203,464 +11644,6 @@ bool Renderer::RecordPathTraceTemporal(
     return true;
 }
 
-NrdPathTracePrepareConstants Renderer::MakeNrdPathTracePrepareConstants(
-    ID3D12GraphicsCommandList* commandList,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition)
-{
-    constexpr D3D12_RESOURCE_STATES shaderRead =
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    m_gBuffer.GetDepth().Transition(commandList, shaderRead);
-    m_gBuffer.GetMaterial().Transition(commandList, shaderRead);
-    m_gBuffer.GetSurface().Transition(commandList, shaderRead);
-    m_gBuffer.GetGeometricNormal().Transition(commandList, shaderRead);
-    m_gBuffer.GetMotion().Transition(commandList, shaderRead);
-    Texture& rawDiffuse = m_pathTraceReferencePass.GetDiffuseTexture();
-    Texture& rawSpecular = m_pathTraceReferencePass.GetSpecularTexture();
-    rawDiffuse.Transition(commandList, shaderRead);
-    rawSpecular.Transition(commandList, shaderRead);
-
-    NrdPathTracePrepareConstants constants{};
-    constants.inverseViewProjection = inverseViewProjection;
-    constants.view = view;
-    constants.cameraPosition[0] = cameraPosition.x;
-    constants.cameraPosition[1] = cameraPosition.y;
-    constants.cameraPosition[2] = cameraPosition.z;
-    constants.denoisingRange = PathTraceNrdDenoisingRange;
-    constants.radianceScale = m_nrdPathTraceRadianceScale;
-    constants.specularHitDistanceMode = m_nrdPathTraceSpecularHitDistanceMode;
-    constants.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
-    constants.materialIndex = m_gBuffer.GetMaterial().GetSRVIndex();
-    constants.surfaceIndex = m_gBuffer.GetSurface().GetSRVIndex();
-    constants.geometricNormalIndex = m_gBuffer.GetGeometricNormal().GetSRVIndex();
-    constants.motionIndex = m_gBuffer.GetMotion().GetSRVIndex();
-    constants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
-    constants.rawDiffuseIndex = rawDiffuse.GetDescriptorIndex();
-    constants.rawSpecularIndex = rawSpecular.GetDescriptorIndex();
-    constants.layerMapUVIndex = LayerMapUVIndex();
-    constants.vertexColorPrimaryIndex = m_vertexColorPrimaryThisFrame;
-    return constants;
-}
-
-bool Renderer::RecordNrdPathTraceDiagnostic(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition)
-{
-    if(!m_nrdPathTracePreparePass.Initialize(m_graphicsDevice, m_shaderLibrary) ||
-        !m_nrdPathTracePreparePass.EnsureTextures(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, true))
-    {
-        return false;
-    }
-
-    const NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view,
-        inverseViewProjection, cameraPosition);
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
-    m_nrdPathTracePreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
-    return true;
-}
-
-bool Renderer::RecordNrdRelaxPrepareDiagnostic(
-    ID3D12GraphicsCommandList* commandList,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition)
-{
-    if(!m_nrdRelaxPreparePass.Initialize(m_graphicsDevice, m_shaderLibrary, NrdPathTracePreparePass::Encoding::Relax) ||
-        !m_nrdRelaxPreparePass.EnsureTextures(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, true))
-    {
-        return false;
-    }
-
-    NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view, inverseViewProjection,
-        cameraPosition);
-    Texture& rawDiffuseHitDistance = m_pathTraceReferencePass.GetRawDiffuseHitDistanceTexture();
-    rawDiffuseHitDistance.Transition(commandList,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    constants.rawDiffuseHitDistanceIndex = rawDiffuseHitDistance.GetDescriptorIndex();
-    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    m_nrdRelaxPreparePass.ExecuteResolve(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    return true;
-}
-
-bool Renderer::EnsureNrdHybridDenoiser()
-{
-    if(m_nrdHybridDenoiser.IsInitialized())
-    {
-        return true;
-    }
-
-    TransitionTiming::Scope er1Scope("EnsureNrdHybridDenoiser");
-
-    if(m_nrdHybridCreationFailed)
-    {
-        return false;
-    }
-
-    const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-
-    // Lighting Mode switch hitch: a creation the configuration's preparation started is completed here, waiting for it if it
-    // still runs (a resize since then released it, so it is always for this extent).
-    if(m_nrdHybridDenoiser.IsCreating())
-    {
-        return PollNrdHybridCreation(true) == NrdDenoiser::CreationProgress::Initialized;
-    }
-
-    NrdDenoiser::Description description = PathTraceHybridDescription();
-
-    if(std::exchange(m_nrdHybridFailCreationForTesting, false) ||
-        !m_nrdHybridDenoiser.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(),
-            m_resourceDescriptorHeap, m_sceneWidth, m_sceneHeight, description))
-    {
-        // NrdDenoiser::Initialize leaves nothing behind on failure (NRD.RELAX.1).
-        m_nrdHybridCreationFailed = true;
-        return false;
-    }
-
-    ReportNrdHybridCreated();
-    return true;
-}
-
-// Completes a creation that NrdDenoiser::BeginInitialize started (without wait: only once it finished). A failure is sticky
-// as Initialize's is: the next frame that needs the instance falls back without trying again until the extent changes.
-NrdDenoiser::CreationProgress Renderer::PollNrdHybridCreation(bool wait)
-{
-    if(!m_nrdHybridDenoiser.IsCreating())
-    {
-        return m_nrdHybridDenoiser.IsInitialized() ? NrdDenoiser::CreationProgress::Initialized :
-            NrdDenoiser::CreationProgress::None;
-    }
-
-    const NrdDenoiser::CreationProgress progress = m_nrdHybridDenoiser.FinishInitialize(m_resourceDescriptorHeap, wait);
-
-    if(progress == NrdDenoiser::CreationProgress::Initialized)
-    {
-        ReportNrdHybridCreated();
-    }
-    else if(progress == NrdDenoiser::CreationProgress::Failed)
-    {
-        m_nrdHybridCreationFailed = true;
-    }
-
-    return progress;
-}
-
-void Renderer::ReportNrdHybridCreated()
-{
-    ++m_nrdHybridCreations;
-    m_nrdHybridInstanceNew = true;
-    Log::Info("NRD hybrid diagnostic initialized at " + std::to_string(m_nrdHybridDenoiser.GetWidth()) + "x" +
-        std::to_string(m_nrdHybridDenoiser.GetHeight()) + ": persistent " +
-        std::to_string(m_nrdHybridDenoiser.GetPersistentMemoryUsageInMb()) + " MiB, transient " +
-        std::to_string(m_nrdHybridDenoiser.GetAliasableMemoryUsageInMb()) + " MiB.");
-}
-
-// Lighting Mode switch hitch: the NRD Hybrid instance of a pending request that renders at the current extent, created
-// ahead of its switch: the SDK's part (about 50 ms) on the instance's own creation thread, its outputs here once that has
-// finished. A request that resizes the scene is left to its switching frame, since the resize releases the instance (as
-// is a test that injects a creation failure). Never a preparation failure: a failed creation is sticky, and the switching
-// frame falls back exactly as when it creates the instance itself.
-ShaderLibraryPreparation Renderer::PrepareNrdHybridDenoiser(const ConfigurationIdentity& identity)
-{
-    ShaderLibraryPreparation result{};
-    result.state = ShaderLibraryPreparationState::Ready;
-    const bool atCurrentExtent = m_renderScale == RenderScale::Native &&
-        static_cast<RenderScale>(identity.renderScaleIndex) == RenderScale::Native && m_sceneWidth != 0 &&
-        m_sceneHeight != 0;
-
-    if(m_nrdHybridDenoiser.IsInitialized() || m_nrdHybridCreationFailed || m_nrdHybridFailCreationForTesting ||
-        !atCurrentExtent)
-    {
-        return result;
-    }
-
-    if(!m_nrdHybridDenoiser.IsCreating())
-    {
-        const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-
-        if(m_nrdHybridDenoiser.BeginInitialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(),
-            m_sceneWidth, m_sceneHeight, PathTraceHybridDescription()))
-        {
-            result.state = ShaderLibraryPreparationState::PreparingPipelines;
-        }
-
-        return result;
-    }
-
-    if(PollNrdHybridCreation(false) == NrdDenoiser::CreationProgress::Running)
-    {
-        result.state = ShaderLibraryPreparationState::PreparingPipelines;
-    }
-
-    return result;
-}
-
-void Renderer::ReleaseNrdHybridDenoiser()
-{
-    TransitionTiming::Scope er1Scope("ReleaseNrdHybridDenoiser");
-    if(!m_nrdHybridDenoiser.IsInitialized() && !m_nrdHybridPreparePass.IsInitialized() && !m_nrdHybridCreationFailed)
-    {
-        return;
-    }
-
-    // Lifecycle-only drain. There is no wait between filters or on steady frames.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait before releasing the NRD hybrid denoiser; resources retained.");
-        return;
-    }
-
-    m_nrdHybridDenoiser.Shutdown();
-    m_nrdHybridPreparePass.Shutdown();
-    m_nrdHybridCreationFailed = false;
-    m_nrdHybridHistoryValid = false;
-    m_nrdHybridExecutedLastFrame = false;
-    m_nrdHybridDispatchedThisFrame = false;
-    m_nrdHybridKey.reset();
-}
-
-void Renderer::ReportNrdHybridUnavailable(const std::string& reason)
-{
-    // HYBRID.5, as RELAX's (NRD.RELAX.4): as the selected denoiser the Engine stages present instead; as the diagnostic
-    // nothing is presented. Either way the frame is a gap in the hybrid's history.
-    const bool selected = m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid;
-    m_nrdHybridHistoryValid = false;
-
-    if(reason != m_nrdHybridFailure)
-    {
-        Log::Warning(selected ? "NRD Hybrid could not denoise this frame (" + reason + "); the Engine denoiser is used." :
-            "NRD hybrid diagnostic could not run this frame (" + reason + ").");
-    }
-
-    m_nrdHybridFailure = reason;
-
-    if(selected)
-    {
-        m_debugUI.SetPathTraceNrdStatus("NRD Hybrid unavailable (" + reason + "); using Engine.");
-    }
-}
-
-bool Renderer::BeginNrdHybridFrame(
-    PathTracePrimary primary,
-    const Matrix4& view,
-    const Matrix4& cameraProjection,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings)
-{
-    if(!EnsureNrdHybridDenoiser())
-    {
-        ReportNrdHybridUnavailable("the hybrid instance could not be created");
-        return false;
-    }
-
-    // The NRD inputs only; the hybrid has no bypass reconstructions.
-    if(!m_nrdHybridPreparePass.Initialize(m_graphicsDevice, m_shaderLibrary, NrdPathTracePreparePass::Encoding::Hybrid) ||
-        !m_nrdHybridPreparePass.EnsureTextures(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, false))
-    {
-        ReportNrdHybridUnavailable("the hybrid input textures could not be created");
-        return false;
-    }
-
-
-    // RESTART sources as REBLUR's: the temporal key, a frame gap and a change between PSR and ordinary frames; the shared
-    // invalidations clear the flag directly.
-    const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
-
-    if(!m_nrdHybridKey || !SamePathTraceTemporalKey(*m_nrdHybridKey, key) || !m_nrdHybridExecutedLastFrame)
-    {
-        m_nrdHybridHistoryValid = false;
-    }
-
-    m_nrdHybridKey = key;
-    m_nrdHybridAccumulationMode = m_nrdHybridInstanceNew ? nrd::AccumulationMode::CLEAR_AND_RESTART :
-        m_nrdHybridHistoryValid ? nrd::AccumulationMode::CONTINUE : nrd::AccumulationMode::RESTART;
-    const bool continuing = m_nrdHybridAccumulationMode == nrd::AccumulationMode::CONTINUE;
-    const float jitter[2] = {m_cameraJitterStatus.active ? m_cameraJitterStatus.x : 0.0f,
-        m_cameraJitterStatus.active ? m_cameraJitterStatus.y : 0.0f};
-
-    // REBLUR's validated conventions (NRD.3 section 8, NRDRelax2.md section 7): unjittered matrices, jitter separately,
-    // G-buffer motion scaled by (-1, -1, 1), the preparation's denoising range. Without history the previous frame is
-    // this one.
-    NrdDenoiser::FrameSettings frameSettings;
-    frameSettings.view = view;
-    frameSettings.projection = cameraProjection;
-    frameSettings.previousView = continuing ? m_nrdHybridPreviousView : view;
-    frameSettings.previousProjection = continuing ? m_nrdHybridPreviousProjection : cameraProjection;
-    frameSettings.jitter[0] = jitter[0];
-    frameSettings.jitter[1] = jitter[1];
-    frameSettings.previousJitter[0] = continuing ? m_nrdHybridPreviousJitter[0] : jitter[0];
-    frameSettings.previousJitter[1] = continuing ? m_nrdHybridPreviousJitter[1] : jitter[1];
-    frameSettings.motionVectorScale[0] = -1.0f;
-    frameSettings.motionVectorScale[1] = -1.0f;
-    frameSettings.motionVectorScale[2] = 1.0f;
-    frameSettings.frameIndex = m_nrdHybridFrameIndex;
-    frameSettings.denoisingRange = PathTraceNrdDenoisingRange;
-    frameSettings.accumulationMode = m_nrdHybridAccumulationMode;
-
-    m_nrdHybridDenoiser.NewFrame();
-    nrd::RelaxSettings diffuseSettings = m_nrdRelaxSettingsOverride ? *m_nrdRelaxSettingsOverride :
-        PathTraceRelaxSettings();
-    nrd::ReblurSettings specularSettings = PathTraceNrdSettings();
-
-    if(!m_nrdHybridDenoiser.SetCommonSettings(frameSettings) ||
-        !m_nrdHybridDenoiser.SetDenoiserSettings(PathTraceHybridDiffuseIdentifier, diffuseSettings) ||
-        !m_nrdHybridDenoiser.SetDenoiserSettings(PathTraceHybridSpecularIdentifier, specularSettings))
-    {
-        ReportNrdHybridUnavailable("NRD rejected the hybrid frame settings");
-        return false;
-    }
-
-    // Committed only if RecordNrdHybrid records a complete pair and the frame is submitted.
-    m_nrdHybridPendingView = view;
-    m_nrdHybridPendingProjection = cameraProjection;
-    m_nrdHybridPendingJitter[0] = jitter[0];
-    m_nrdHybridPendingJitter[1] = jitter[1];
-    return true;
-}
-
-bool Renderer::RecordNrdHybridDiagnostic(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    PathTracePrimary primary,
-    const Matrix4& view,
-    const Matrix4& cameraProjection,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings)
-{
-    // Everything that can fail, before anything is recorded; then preparation and both filters, never presented.
-    return BeginNrdHybridFrame(primary, view, cameraProjection, frameLighting, settings) &&
-        RecordNrdHybrid(commandList, frameIndex, view, inverseViewProjection, cameraPosition, nullptr);
-}
-
-bool Renderer::RecordNrdHybrid(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition,
-    Texture* presentation)
-{
-    // HYBRID.1's validated packing: radiance scale 64 and the raw (not normalized) diffuse hit distance.
-    auto constants = MakeNrdPathTracePrepareConstants(commandList, view, inverseViewProjection, cameraPosition);
-    constants.radianceScale = 64.0f;
-    constants.specularHitDistanceMode = 0;
-    constants.resolveComponents = m_nrdHybridResolveComponents;
-    auto& rawDistance = m_pathTraceReferencePass.GetRawDiffuseHitDistanceTexture();
-    rawDistance.Transition(commandList,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    constants.rawDiffuseHitDistanceIndex = rawDistance.GetDescriptorIndex();
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridPrepare);
-    m_nrdHybridPreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridPrepare);
-
-    NrdDenoiser::Inputs inputs;
-    inputs.motion = m_nrdHybridPreparePass.GetMotion().GetResource();
-    inputs.normalRoughness = &m_nrdHybridPreparePass.GetNormalRoughness();
-    inputs.viewZ = &m_nrdHybridPreparePass.GetViewZ();
-    inputs.diffuseRadianceHitDistance = &m_nrdHybridPreparePass.GetDiffuse();
-    inputs.specularRadianceHitDistance = &m_nrdHybridPreparePass.GetSpecular();
-
-    // Each Denoise call constructs a fresh SDK snapshot. Shared scratch is ordered on this command list.
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridDiffuse);
-    const bool diffuseRecorded = m_nrdHybridDenoiser.Denoise(commandList, PathTraceHybridDiffuseIdentifier, inputs);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridDiffuse);
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridSpecular);
-    const bool specularRecorded = diffuseRecorded && !std::exchange(m_nrdHybridFailSpecularForTesting, false) &&
-        m_nrdHybridDenoiser.Denoise(commandList, PathTraceHybridSpecularIdentifier, inputs);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridSpecular);
-
-    // NRD binds its own descriptor heap and root signature.
-    ID3D12DescriptorHeap* heaps[] = {m_resourceDescriptorHeap.GetHeap()};
-    commandList->SetDescriptorHeaps(1, heaps);
-    m_nrdHybridDispatchedThisFrame = diffuseRecorded && specularRecorded;
-
-    if(!m_nrdHybridDispatchedThisFrame)
-    {
-        // Even a recorded diffuse half is neither presented nor committed (camera and history stay as they were).
-        ReportNrdHybridUnavailable("the hybrid did not record a complete pair");
-        return false;
-    }
-
-    // HYBRID.5 production resolve: surface pixels of the presentation, as RELAX's and REBLUR's. The path tracer wrote the
-    // presentation earlier in this list, so that write is ordered first.
-    if(presentation)
-    {
-        m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridResolve);
-        presentation->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        D3D12_RESOURCE_BARRIER presentationBarrier{};
-        presentationBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        presentationBarrier.UAV.pResource = presentation->GetResource();
-        commandList->ResourceBarrier(1, &presentationBarrier);
-        m_nrdHybridPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, constants,
-            m_nrdHybridDenoiser.GetDiffuseOutput(PathTraceHybridDiffuseIdentifier),
-            m_nrdHybridDenoiser.GetSpecularOutput(PathTraceHybridSpecularIdentifier), *presentation, m_sceneWidth,
-            m_sceneHeight);
-        m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdHybridResolve);
-        m_debugUI.SetPathTraceNrdStatus("");
-    }
-
-    m_nrdHybridFailure.clear();
-    return true;
-}
-
-bool Renderer::EnsureNrdRelaxDenoiser()
-{
-    const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-
-    TransitionTiming::Scope er1Scope("EnsureNrdRelaxDenoiser", 0.5);
-    // ER.1 Phase 3: a retained instance is reused only while its description still matches; otherwise it is released
-    // (after the GPU drains) and created again.
-    if(m_nrdRelaxDenoiser.IsInitialized() && m_nrdRelaxCreatedPromoteFloat16To32 != m_nrdRelaxPromoteFloat16To32)
-    {
-        ReleaseNrdRelaxDenoiser();
-    }
-
-    if(m_nrdRelaxDenoiser.IsInitialized())
-    {
-        return true;
-    }
-
-    if(m_nrdRelaxCreationFailed)
-    {
-        return false;
-    }
-
-    NrdDenoiser::Description description = PathTraceRelaxDescription();
-    description.promoteFloat16to32 = m_nrdRelaxPromoteFloat16To32;
-
-    if(std::exchange(m_nrdRelaxFailCreationForTesting, false) ||
-        !m_nrdRelaxDenoiser.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(),
-            m_resourceDescriptorHeap, m_sceneWidth, m_sceneHeight, description))
-    {
-        // NrdDenoiser::Initialize leaves nothing behind on failure (NRD.RELAX.1).
-        m_nrdRelaxCreationFailed = true;
-        return false;
-    }
-
-    ++m_nrdRelaxCreations;
-    m_nrdRelaxCreatedPromoteFloat16To32 = description.promoteFloat16to32;
-    m_nrdRelaxInstanceNew = true;
-    Log::Info("NRD RELAX diagnostic initialized at " + std::to_string(m_sceneWidth) + "x" +
-        std::to_string(m_sceneHeight) + ": persistent " + std::to_string(m_nrdRelaxDenoiser.GetPersistentMemoryUsageInMb()) +
-        " MiB, transient " + std::to_string(m_nrdRelaxDenoiser.GetAliasableMemoryUsageInMb()) + " MiB.");
-    return true;
-}
-
 // Masked materials: the ray tracing scene's instance opacity flags follow the desired material table's masked set
 // (RayTracingSceneResources::SetMaskedMaterials). The revision changes only when the set of masked indices does, so
 // parameter edits and appended opaque materials leave every instance as it is, and opaque scenes never touch the TLAS.
@@ -12814,10 +11797,25 @@ void Renderer::UpdateMaskedMaterials()
         if (m_opacityMicromaps.GetRevision() != m_opacityMicromapRevisionSeen)
         {
             m_opacityMicromapRevisionSeen = m_opacityMicromaps.GetRevision();
+            // P-17: entries that only became ready or failed, or materials whose signatures changed (a masked texture
+            // arriving), change only their meshes' answers, so the ray tracing scene revisits only those meshes' instances;
+            // anything else (a resized material table, invalidation, teardown) revisits every instance. ENGINE_OMM_PARTIAL=0 keeps the previous behaviour (every change revisits every instance).
+            static const bool partial = [] { const char* value = std::getenv("ENGINE_OMM_PARTIAL"); return !value || *value != '0'; }();
+            const bool full = !partial || m_opacityMicromaps.GetFullRevision() != m_opacityMicromapFullRevisionSeen;
+            m_opacityMicromapFullRevisionSeen = m_opacityMicromaps.GetFullRevision();
+            const std::vector<const Mesh*> changedMeshes = m_opacityMicromaps.TakeChangedMeshes();
+            const std::vector<unsigned int> changedMaterials = m_opacityMicromaps.TakeChangedMaterials();
 
             if (std::any_of(m_maskedMaterials.begin(), m_maskedMaterials.end(), [](std::uint8_t value) { return value != 0; }))
             {
-                ++m_maskedMaterialRevision;
+                if (full)
+                {
+                    ++m_maskedMaterialRevision;
+                }
+                else
+                {
+                    m_rayTracingScene.NoteMicromapsChanged(changedMeshes, changedMaterials);
+                }
             }
         }
     }
@@ -12827,578 +11825,6 @@ void Renderer::UpdateMaskedMaterials()
     {
         m_rayTracingScene.SetMaskedMaterials(m_maskedMaterials, m_maskedMaterialRevision);
     }
-}
-
-void Renderer::RecordNrdConfidenceProbes(
-    ID3D12GraphicsCommandList* commandList,
-    const PathTraceReferenceConstants& constants,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings,
-    PathTracePrimary primary,
-    D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstants,
-    D3D12_GPU_VIRTUAL_ADDRESS rtxdiConstants)
-{
-    bool recreated = false;
-
-    if(!m_nrdConfidencePass.Initialize(m_graphicsDevice, m_shaderLibrary) ||
-        !m_nrdConfidencePass.EnsureResources(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, recreated))
-    {
-        return;
-    }
-
-    NrdConfidenceProbeIdentity identity;
-    identity.sceneResourceLifetime = m_sceneResourceLifetime;
-    identity.lights = MakePathTraceTemporalKey(primary, frameLighting, settings);
-    identity.environment[0] = constants.environmentTextureIndex;
-    identity.environment[1] = constants.environmentConditionalCDFIndex;
-    identity.environment[2] = constants.environmentMarginalCDFIndex;
-    identity.environment[3] = constants.environmentWidth;
-    identity.environment[4] = constants.environmentHeight;
-    identity.environmentTotalWeight = constants.environmentTotalWeight;
-    identity.skyGeneration = m_frameSkyGeneration;
-    identity.width = m_sceneWidth;
-    identity.height = m_sceneHeight;
-
-    const NrdConfidenceProbeIdentity* committed = m_nrdConfidenceCommittedIdentity ?
-        &*m_nrdConfidenceCommittedIdentity : nullptr;
-    const char* state = "valid";
-
-    if(recreated)
-    {
-        state = "reset: probe resources (re)created";
-    }
-    else if(!m_nrdConfidenceExecutedLastFrame || !committed)
-    {
-        state = "reset: no probe frame immediately before";
-    }
-    else if(committed->sceneResourceLifetime != identity.sceneResourceLifetime)
-    {
-        state = "reset: scene resources changed";
-    }
-    else if(!SamePathTraceTemporalKey(committed->lights, identity.lights))
-    {
-        state = "reset: lights, sun or path settings changed";
-    }
-    else if(std::memcmp(committed->environment, identity.environment, sizeof(identity.environment)) != 0 ||
-        committed->environmentTotalWeight != identity.environmentTotalWeight ||
-        committed->skyGeneration != identity.skyGeneration)
-    {
-        state = "reset: environment changed";
-    }
-    else if(committed->width != identity.width || committed->height != identity.height)
-    {
-        state = "reset: render extent changed";
-    }
-
-    const bool previousValid = std::strcmp(state, "valid") == 0;
-
-    // Changes only: a steady state logs once.
-    if(m_nrdConfidenceHistoryState != state)
-    {
-        m_nrdConfidenceHistoryState = state;
-        Log::Info("NRD RELAX confidence probes: " + std::to_string(m_nrdConfidencePass.GetProbeWidth()) + "x" +
-            std::to_string(m_nrdConfidencePass.GetProbeHeight()) + " probes, record history " + state);
-    }
-
-    constexpr D3D12_RESOURCE_STATES shaderRead =
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    m_gBuffer.GetDepth().Transition(commandList, shaderRead);
-    m_gBuffer.GetSurface().Transition(commandList, shaderRead);
-    m_gBuffer.GetGeometricNormal().Transition(commandList, shaderRead);
-
-    NrdHistoryConfidenceProbeConstants probe;
-    probe.inverseViewProjection = constants.inverseViewProjection;
-    std::memcpy(probe.cameraPosition, constants.cameraPosition, sizeof(probe.cameraPosition));
-    probe.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
-    probe.surfaceIndex = m_gBuffer.GetSurface().GetSRVIndex();
-    probe.geometricNormalIndex = m_gBuffer.GetGeometricNormal().GetSRVIndex();
-    probe.frameIndex = m_nrdConfidenceFrameIndex;
-    probe.previousValid = previousValid ? 1u : 0u;
-    std::memcpy(probe.sunDirectionToLight, constants.sunDirectionToLight, sizeof(probe.sunDirectionToLight));
-    probe.sunCosAngularRadius = constants.sunCosAngularRadius;
-    std::memcpy(probe.sunIrradiance, constants.sunIrradiance, sizeof(probe.sunIrradiance));
-    probe.environmentTextureIndex = constants.environmentTextureIndex;
-    probe.environmentConditionalCDFIndex = constants.environmentConditionalCDFIndex;
-    probe.environmentMarginalCDFIndex = constants.environmentMarginalCDFIndex;
-    probe.environmentWidth = constants.environmentWidth;
-    probe.environmentHeight = constants.environmentHeight;
-    probe.environmentTotalWeight = constants.environmentTotalWeight;
-    probe.instanceDataIndex = constants.instanceDataIndex;
-    probe.materialBufferIndex = constants.materialBufferIndex;
-
-    // The filter measures plane distances from the camera the evaluated records were made with.
-    const float* recordCamera = previousValid ? m_nrdConfidenceCommittedCamera : constants.cameraPosition;
-
-    if(!m_nrdConfidencePass.Execute(commandList, m_uploadBuffer, probe, sceneLightConstants, rtxdiConstants,
-        m_rayTracingScene.GetTopLevel().GetGPUAddress(), recordCamera, m_nrdRelaxConfidenceStrength))
-    {
-        return;
-    }
-
-    // Committed only once the frame is submitted (CommitSubmittedFrameState's RELAX block).
-    m_nrdConfidencePendingIdentity = identity;
-    std::memcpy(m_nrdConfidencePendingCamera, constants.cameraPosition, sizeof(m_nrdConfidencePendingCamera));
-    m_nrdConfidenceDispatchedThisFrame = true;
-}
-
-void Renderer::ReleaseNrdRelaxDenoiser()
-{
-    TransitionTiming::Scope er1Scope("ReleaseNrdRelaxDenoiser");
-    if(!m_nrdRelaxDenoiser.IsInitialized() && !m_nrdRelaxResolvedTexture.GetResource() && !m_nrdRelaxCreationFailed &&
-        !m_nrdRelaxConfidenceOne.GetResource())
-    {
-        return;
-    }
-
-    // Submitted frames may still read or write the instance's resources.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for the GPU before releasing the NRD RELAX diagnostic; it is kept.");
-        return;
-    }
-
-    m_nrdRelaxDenoiser.Shutdown();
-    m_nrdRelaxResolvedTexture.Shutdown();
-    m_nrdRelaxConfidenceOne.Shutdown();
-    m_nrdRelaxConfidenceLow.Shutdown();
-    m_nrdConfidencePass.Shutdown();
-    m_nrdRelaxCreationFailed = false;
-    m_nrdRelaxHistoryValid = false;
-    m_nrdRelaxExecutedLastFrame = false;
-    m_nrdRelaxFailure.clear();
-    Log::Info("NRD RELAX diagnostic released.");
-}
-
-void Renderer::ReleaseNrdRelaxDiagnosticTexture()
-{
-    TransitionTiming::Scope er1Scope("ReleaseNrdRelaxDiagnosticTexture");
-    if(!m_nrdRelaxResolvedTexture.GetResource())
-    {
-        return;
-    }
-
-    // Submitted frames may still write it.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for the GPU before releasing the NRD RELAX diagnostic texture; it is kept.");
-        return;
-    }
-
-    m_nrdRelaxResolvedTexture.Shutdown();
-}
-
-void Renderer::ReportNrdRelaxUnavailable(const std::string& reason)
-{
-    // NRD.RELAX.4: as the selected denoiser the Engine stages present instead; as the diagnostic nothing is recorded.
-    const bool selected = m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax;
-
-    if(reason != m_nrdRelaxFailure)
-    {
-        Log::Warning(selected ? "NRD RELAX could not denoise this frame (" + reason + "); the Engine denoiser is used." :
-            "NRD RELAX diagnostic could not run this frame (" + reason + "); nothing was recorded.");
-    }
-
-    m_nrdRelaxFailure = reason;
-
-    if(selected)
-    {
-        m_debugUI.SetPathTraceNrdStatus("NRD RELAX unavailable (" + reason + "); using Engine.");
-    }
-}
-
-bool Renderer::BeginNrdRelaxFrame(
-    PathTracePrimary primary,
-    const Matrix4& view,
-    const Matrix4& cameraProjection,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings)
-{
-    TransitionTiming::Scope er1Scope("BeginNrdRelaxFrame", 0.5);
-    if(!EnsureNrdRelaxDenoiser())
-    {
-        ReportNrdRelaxUnavailable("the RELAX instance could not be created");
-        return false;
-    }
-
-    // The RELAX.2 bypass reconstructions only while that diagnostic runs.
-    if(!m_nrdRelaxPreparePass.Initialize(m_graphicsDevice, m_shaderLibrary, NrdPathTracePreparePass::Encoding::Relax) ||
-        !m_nrdRelaxPreparePass.EnsureTextures(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, m_nrdRelaxPrepareDiagnostic))
-    {
-        ReportNrdRelaxUnavailable("the RELAX input textures could not be created");
-        return false;
-    }
-
-    // NRD.RELAX.3: the diagnostic resolved texture only while the dispatch diagnostic is requested.
-    if(m_nrdRelaxDispatchDiagnostic && !m_nrdRelaxResolvedTexture.GetResource())
-    {
-        ID3D12Device* device = m_graphicsDevice.GetDevice();
-
-        if(!m_nrdRelaxResolvedTexture.Initialize(device, m_sceneWidth, m_sceneHeight, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
-            !m_nrdRelaxResolvedTexture.CreateSRV(device, m_resourceDescriptorHeap) ||
-            !m_nrdRelaxResolvedTexture.CreateUAV(device, m_resourceDescriptorHeap))
-        {
-            m_nrdRelaxResolvedTexture.Shutdown();
-            ReportNrdRelaxUnavailable("the RELAX resolved texture could not be created");
-            return false;
-        }
-
-        m_nrdRelaxResolvedTexture.GetResource()->SetName(L"NRD RELAX Resolved (diagnostic)");
-    }
-
-
-    // RESTART sources as REBLUR's: the temporal key, a frame gap and a change between PSR and ordinary frames; the shared
-    // invalidations clear the flag directly.
-    const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
-
-    if(!m_nrdRelaxKey || !SamePathTraceTemporalKey(*m_nrdRelaxKey, key) || !m_nrdRelaxExecutedLastFrame)
-    {
-        m_nrdRelaxHistoryValid = false;
-    }
-
-    m_nrdRelaxKey = key;
-    m_nrdRelaxAccumulationMode = m_nrdRelaxInstanceNew ? nrd::AccumulationMode::CLEAR_AND_RESTART :
-        m_nrdRelaxHistoryValid ? nrd::AccumulationMode::CONTINUE : nrd::AccumulationMode::RESTART;
-    const bool continuing = m_nrdRelaxAccumulationMode == nrd::AccumulationMode::CONTINUE;
-    const float jitter[2] = {m_cameraJitterStatus.active ? m_cameraJitterStatus.x : 0.0f,
-        m_cameraJitterStatus.active ? m_cameraJitterStatus.y : 0.0f};
-
-    // REBLUR's validated conventions (NRD.3 section 8, NRDRelax2.md section 7): unjittered matrices, jitter separately,
-    // G-buffer motion scaled by (-1, -1, 1), the preparation's denoising range. Without history the previous frame is
-    // this one.
-    NrdDenoiser::FrameSettings frameSettings;
-    frameSettings.view = view;
-    frameSettings.projection = cameraProjection;
-    frameSettings.previousView = continuing ? m_nrdRelaxPreviousView : view;
-    frameSettings.previousProjection = continuing ? m_nrdRelaxPreviousProjection : cameraProjection;
-    frameSettings.jitter[0] = jitter[0];
-    frameSettings.jitter[1] = jitter[1];
-    frameSettings.previousJitter[0] = continuing ? m_nrdRelaxPreviousJitter[0] : jitter[0];
-    frameSettings.previousJitter[1] = continuing ? m_nrdRelaxPreviousJitter[1] : jitter[1];
-    frameSettings.motionVectorScale[0] = -1.0f;
-    frameSettings.motionVectorScale[1] = -1.0f;
-    frameSettings.motionVectorScale[2] = 1.0f;
-    frameSettings.frameIndex = m_nrdRelaxFrameIndex;
-    frameSettings.denoisingRange = PathTraceNrdDenoisingRange;
-    frameSettings.accumulationMode = m_nrdRelaxAccumulationMode;
-
-    // NRD RELAX R.9A: the constant confidence textures, unordered-access capable as every NRD input must be. R.9C uses
-    // the 1 for the specular confidence and for frames without probes.
-    const bool historyConfidence = m_nrdRelaxHistoryConfidence != 0 || m_nrdRelaxGeneratedConfidence;
-
-    if(historyConfidence && !m_nrdRelaxConfidenceOne.GetResource())
-    {
-        ID3D12Device* device = m_graphicsDevice.GetDevice();
-        const bool created = m_nrdRelaxConfidenceOne.Initialize(device, 1, 1, DXGI_FORMAT_R16_FLOAT, m_rtvDescriptorHeap,
-            m_resourceDescriptorHeap, {1.0f, 1.0f, 1.0f, 1.0f}, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
-            (m_nrdRelaxGeneratedConfidence ||
-            m_nrdRelaxConfidenceLow.Initialize(device, 1, 1, DXGI_FORMAT_R16_FLOAT, m_rtvDescriptorHeap,
-            m_resourceDescriptorHeap, {0.1f, 0.1f, 0.1f, 0.1f}, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
-
-        if(!created)
-        {
-            m_nrdRelaxConfidenceOne.Shutdown();
-            m_nrdRelaxConfidenceLow.Shutdown();
-            ReportNrdRelaxUnavailable("the history confidence textures could not be created");
-            return false;
-        }
-
-        m_nrdRelaxConfidenceOne.GetResource()->SetName(L"NRD RELAX History Confidence 1 (diagnostic)");
-        if(m_nrdRelaxConfidenceLow.GetResource())
-        {
-            m_nrdRelaxConfidenceLow.GetResource()->SetName(L"NRD RELAX History Confidence 0.1 (diagnostic)");
-        }
-    }
-
-    frameSettings.historyConfidence = historyConfidence;
-
-    m_nrdRelaxDenoiser.NewFrame();
-    nrd::RelaxSettings relaxSettings = m_nrdRelaxSettingsOverride ? *m_nrdRelaxSettingsOverride : PathTraceRelaxSettings();
-
-    if(!m_nrdRelaxDenoiser.SetCommonSettings(frameSettings) ||
-        !m_nrdRelaxDenoiser.SetDenoiserSettings(PathTraceRelaxIdentifier, relaxSettings))
-    {
-        ReportNrdRelaxUnavailable("NRD rejected the RELAX frame settings");
-        return false;
-    }
-
-    // Committed only if RecordNrdRelax records the dispatch and the frame is submitted.
-    m_nrdRelaxPendingView = view;
-    m_nrdRelaxPendingProjection = cameraProjection;
-    m_nrdRelaxPendingJitter[0] = jitter[0];
-    m_nrdRelaxPendingJitter[1] = jitter[1];
-    return true;
-}
-
-bool Renderer::RecordNrdRelax(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition,
-    Texture* presentation)
-{
-    const NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view,
-        inverseViewProjection, cameraPosition);
-    NrdPathTracePrepareConstants relaxConstants = constants;
-    Texture& rawDiffuseHitDistance = m_pathTraceReferencePass.GetRawDiffuseHitDistanceTexture();
-    rawDiffuseHitDistance.Transition(commandList,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    relaxConstants.rawDiffuseHitDistanceIndex = rawDiffuseHitDistance.GetDescriptorIndex();
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxPrepare);
-    m_nrdRelaxPreparePass.ExecutePrepare(commandList, m_uploadBuffer, relaxConstants, m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxPrepare);
-
-    NrdDenoiser::Inputs inputs;
-    inputs.motion = m_nrdRelaxPreparePass.GetMotion().GetResource();
-    inputs.normalRoughness = &m_nrdRelaxPreparePass.GetNormalRoughness();
-    inputs.viewZ = &m_nrdRelaxPreparePass.GetViewZ();
-    inputs.diffuseRadianceHitDistance = &m_nrdRelaxPreparePass.GetDiffuse();
-    inputs.specularRadianceHitDistance = &m_nrdRelaxPreparePass.GetSpecular();
-
-    // NRD RELAX R.9A: refill the 1x1 constants (no reliance on earlier contents) and leave them shader-readable.
-    if(m_nrdRelaxHistoryConfidence != 0 || m_nrdRelaxGeneratedConfidence)
-    {
-        constexpr float one[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        constexpr float low[4] = {0.1f, 0.1f, 0.1f, 0.1f};
-        constexpr D3D12_RESOURCE_STATES shaderRead =
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        RenderTarget& diffuseConfidence = m_nrdRelaxHistoryConfidence == 2 ? m_nrdRelaxConfidenceLow :
-            m_nrdRelaxConfidenceOne;
-
-        m_nrdRelaxConfidenceOne.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        commandList->ClearRenderTargetView(m_nrdRelaxConfidenceOne.GetRTV(), one, 0, nullptr);
-        m_nrdRelaxConfidenceOne.Transition(commandList, shaderRead);
-
-        // Generated confidence needs only the neutral constant (specular and missing-probe fallback).
-        if(!m_nrdRelaxGeneratedConfidence)
-        {
-            m_nrdRelaxConfidenceLow.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            commandList->ClearRenderTargetView(m_nrdRelaxConfidenceLow.GetRTV(), low, 0, nullptr);
-            m_nrdRelaxConfidenceLow.Transition(commandList, shaderRead);
-        }
-
-        inputs.diffuseConfidence = diffuseConfidence.GetResource();
-        inputs.specularConfidence = m_nrdRelaxConfidenceOne.GetResource();
-
-        // R.9C: only this frame's probe confidence, which is already in the previous frame's pixel space NRD samples it
-        // in (NRD 4.17.3 RELAX_TemporalAccumulation.cs.hlsl: prevUVSMB, bilinear). Reprojecting here would apply motion
-        // twice. Without it, 1: no evidence of change.
-        const bool generated = m_nrdRelaxGeneratedConfidence && m_nrdConfidenceDispatchedThisFrame;
-
-        if(generated)
-        {
-            Texture& probeConfidence = m_nrdConfidencePass.GetConfidence();
-            probeConfidence.Transition(commandList, shaderRead);
-            inputs.diffuseConfidence = probeConfidence.GetResource();
-        }
-        else if(m_nrdRelaxGeneratedConfidence && !m_nrdRelaxGeneratedConfidenceFallbackReported)
-        {
-            Log::Warning("NRD RELAX generated confidence: no confidence probes this frame (select Raster ReSTIR DI); "
-                "IN_DIFF_CONFIDENCE 1.0 is bound instead.");
-            m_nrdRelaxGeneratedConfidenceFallbackReported = true;
-        }
-
-        if(!m_nrdRelaxConfidenceReported && (generated || !m_nrdRelaxGeneratedConfidence))
-        {
-            Log::Info(std::string("NRD RELAX history confidence: first confidence dispatch, isHistoryConfidenceAvailable "
-                "1, IN_DIFF_CONFIDENCE ") + (generated ? "generated (" +
-                std::to_string(m_nrdConfidencePass.GetProbeWidth()) + "x" +
-                std::to_string(m_nrdConfidencePass.GetProbeHeight()) + " R16F)" :
-                m_nrdRelaxHistoryConfidence == 1 ? "1.0" : "0.1") + ", IN_SPEC_CONFIDENCE 1.0 (1x1 R16F)");
-            m_nrdRelaxConfidenceReported = true;
-        }
-    }
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxDenoise);
-    const bool recorded = m_nrdRelaxDenoiser.Denoise(commandList, PathTraceRelaxIdentifier, inputs);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxDenoise);
-
-    // NRD binds its own descriptor heap and root signature.
-    ID3D12DescriptorHeap* descriptorHeaps[] = {m_resourceDescriptorHeap.GetHeap()};
-    commandList->SetDescriptorHeaps(1, descriptorHeaps);
-
-    if(!recorded)
-    {
-        ReportNrdRelaxUnavailable("the RELAX dispatch was not recorded");
-        return false;
-    }
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxResolve);
-    Texture& diffuseOutput = m_nrdRelaxDenoiser.GetDiffuseOutput(PathTraceRelaxIdentifier);
-    Texture& specularOutput = m_nrdRelaxDenoiser.GetSpecularOutput(PathTraceRelaxIdentifier);
-
-    // NRD.RELAX.4 production resolve: surface pixels of the presentation, as REBLUR's. The path tracer wrote the
-    // presentation earlier in this list, so that write is ordered first.
-    if(presentation)
-    {
-        presentation->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        D3D12_RESOURCE_BARRIER presentationBarrier{};
-        presentationBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        presentationBarrier.UAV.pResource = presentation->GetResource();
-        commandList->ResourceBarrier(1, &presentationBarrier);
-
-        NrdPathTracePrepareConstants presentConstants = relaxConstants;
-        presentConstants.relaxDiagnosticResolve = 0;
-
-        // NRD RELAX R.4 diagnostics: one diffuse signal in place of the production resolve. A needs this frame's split
-        // direct diffuse buffer (raster ReSTIR DI with extraction); without it, or without the pipeline, the production
-        // resolve presents.
-        // R.9B: views 4, 5 and 6 need this frame's confidence probes.
-        const bool directAvailable = m_pathTraceReferencePass.WroteSplitDirectDiffuse();
-        const bool probeView = m_nrdRelaxSignalView >= 4 && m_nrdRelaxSignalView <= 6;
-        const bool signalView = m_nrdRelaxSignalView != 0 &&
-            (m_nrdRelaxSignalView != 1 || directAvailable) &&
-            (!probeView || m_nrdConfidenceDispatchedThisFrame) &&
-            m_nrdRelaxPreparePass.EnsureRelaxSignalView(m_graphicsDevice, m_shaderLibrary);
-
-        if(signalView)
-        {
-            NrdRelaxSignalViewConstants signalViewConstants;
-            signalViewConstants.mode = m_nrdRelaxSignalView;
-            signalViewConstants.splitDirectDiffuseIndex = directAvailable ?
-                m_pathTraceReferencePass.GetSplitDirectDiffuseUAVIndex() : 0;
-            signalViewConstants.samplesPerFrame = m_pathTraceReferencePass.GetSplitDirectDiffuseSamples();
-
-            if(probeView)
-            {
-                signalViewConstants.probeTextureIndex = m_nrdRelaxSignalView == 4 ?
-                    m_nrdConfidencePass.GetSignal().GetDescriptorIndex() : m_nrdRelaxSignalView == 5 ?
-                    m_nrdConfidencePass.GetConfidence().GetDescriptorIndex() :
-                    m_nrdConfidencePass.GetState().GetDescriptorIndex();
-            }
-
-            m_nrdRelaxPreparePass.ExecuteRelaxSignalView(commandList, m_uploadBuffer, presentConstants,
-                signalViewConstants, diffuseOutput, *presentation, m_sceneWidth, m_sceneHeight);
-            // The production resolve leaves both outputs shader-readable; so does this frame.
-            specularOutput.Transition(commandList,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
-        else
-        {
-            if(m_nrdRelaxSignalView != 0 && !m_nrdRelaxSignalViewFallbackReported)
-            {
-                const char* reason = m_nrdRelaxSignalView == 1 && !directAvailable ?
-                    "no split direct diffuse; select Raster ReSTIR DI" : probeView && !m_nrdConfidenceDispatchedThisFrame ?
-                    "no confidence probes this frame; set ENGINE_NRD_RELAX_CONFIDENCE_PROBES=1 and select Raster ReSTIR DI" :
-                    "pipeline not created";
-                Log::Warning("NRD RELAX signal view unavailable this frame (" + std::string(reason) +
-                    "); the production resolve presents.");
-                m_nrdRelaxSignalViewFallbackReported = true;
-            }
-
-            m_nrdRelaxPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, presentConstants, diffuseOutput,
-                specularOutput, *presentation, m_sceneWidth, m_sceneHeight);
-        }
-    }
-
-    // NRD.RELAX.3 diagnostic resolve (every pixel, never presented), also on production frames while requested.
-    if(m_nrdRelaxDispatchDiagnostic && m_nrdRelaxResolvedTexture.GetResource())
-    {
-        NrdPathTracePrepareConstants diagnosticConstants = relaxConstants;
-        diagnosticConstants.relaxDiagnosticResolve = 1;
-        m_nrdRelaxPreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, diagnosticConstants, diffuseOutput,
-            specularOutput, m_nrdRelaxResolvedTexture, m_sceneWidth, m_sceneHeight);
-    }
-
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdRelaxResolve);
-
-    m_nrdRelaxFailure.clear();
-    m_nrdRelaxDispatchedThisFrame = true;
-
-    if(presentation)
-    {
-        m_debugUI.SetPathTraceNrdStatus("");
-    }
-
-    return true;
-}
-
-bool Renderer::RecordNrdRelaxDispatchDiagnostic(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    PathTracePrimary primary,
-    const Matrix4& view,
-    const Matrix4& cameraProjection,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings)
-{
-    // Everything that can fail, before anything is recorded; then preparation, RELAX and the diagnostic resolve only.
-    return BeginNrdRelaxFrame(primary, view, cameraProjection, frameLighting, settings) &&
-        RecordNrdRelax(commandList, frameIndex, view, inverseViewProjection, cameraPosition, nullptr);
-}
-
-nrd::ReblurSettings Renderer::PathTraceNrdProductionSettings()
-{
-    return PathTraceNrdSettings();
-}
-
-bool Renderer::EnsurePathTraceNrdDenoiser()
-{
-    const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-
-    TransitionTiming::Scope er1Scope("EnsurePathTraceNrdDenoiser", 0.5);
-    // ER.1 Phase 3: as RELAX's, a retained instance is reused only with an unchanged description.
-    if(m_nrdPathTraceDenoiser.IsInitialized() &&
-        m_nrdPathTraceCreatedPromoteFloat16To32 != m_nrdPathTracePromoteFloat16To32)
-    {
-        ReleasePathTraceNrdDenoiser();
-    }
-
-    if(m_nrdPathTraceDenoiser.IsInitialized())
-    {
-        return true;
-    }
-
-    if(m_nrdPathTraceCreationFailed)
-    {
-        return false;
-    }
-
-    NrdDenoiser::Description description = PathTraceNrdDescription();
-    description.promoteFloat16to32 = m_nrdPathTracePromoteFloat16To32;
-
-    if(!m_nrdPathTraceDenoiser.Initialize(m_graphicsDevice.GetDevice(), m_commandContext.GetCommandQueue(),
-        m_resourceDescriptorHeap, m_sceneWidth, m_sceneHeight, description))
-    {
-        m_nrdPathTraceCreationFailed = true;
-        return false;
-    }
-
-    ++m_nrdPathTraceCreations;
-    m_nrdPathTraceCreatedPromoteFloat16To32 = description.promoteFloat16to32;
-    m_nrdPathTraceInstanceNew = true;
-    Log::Info("NRD path-traced REBLUR initialized at " + std::to_string(m_sceneWidth) + "x" +
-        std::to_string(m_sceneHeight) + ": persistent " +
-        std::to_string(m_nrdPathTraceDenoiser.GetPersistentMemoryUsageInMb()) + " MiB, transient " +
-        std::to_string(m_nrdPathTraceDenoiser.GetAliasableMemoryUsageInMb()) + " MiB.");
-    return true;
-}
-
-void Renderer::ReleasePathTraceNrdDenoiser()
-{
-    TransitionTiming::Scope er1Scope("ReleasePathTraceNrdDenoiser");
-    if(!m_nrdPathTraceDenoiser.IsInitialized() && !m_nrdPathTraceValidationTexture.GetResource())
-    {
-        return;
-    }
-
-    // Submitted frames may still read or write the instance's resources.
-    if(!m_commandContext.WaitForGPU())
-    {
-        Log::Error("Failed to wait for the GPU before releasing NRD path-traced REBLUR; it is kept.");
-        return;
-    }
-
-    m_nrdPathTraceDenoiser.Shutdown();
-    m_nrdPathTraceValidationTexture.Shutdown();
-    m_nrdPathTraceHistoryValid = false;
-    m_nrdPathTraceExecutedLastFrame = false;
-    Log::Info("NRD path-traced REBLUR released.");
 }
 
 std::string Renderer::GetPathTraceDenoiserFailure() const
@@ -13413,163 +11839,13 @@ std::string Renderer::GetPathTraceDenoiserFailure() const
         return "the Engine denoiser's compute pipelines could not be created; frames are not denoised";
     }
 
-    switch(m_pathTraceDenoiserMode)
+    // R-45: Ray Reconstruction has no fallback denoiser; its failure makes Path Tracing unavailable.
+    if(m_pathTraceDenoiserMode == PathTraceDenoiserMode::RayReconstruction)
     {
-    case PathTraceDenoiserMode::NrdReblur:
-        return m_nrdPathTraceFailure;
-    case PathTraceDenoiserMode::NrdRelax:
-        return m_nrdRelaxFailure;
-    case PathTraceDenoiserMode::NrdHybrid:
-        return m_nrdHybridFailure;
-    default:
-        return {};
-    }
-}
-
-void Renderer::ReportPathTraceNrdUnavailable(const std::string& reason)
-{
-    if(reason != m_nrdPathTraceFailure)
-    {
-        Log::Warning("NRD REBLUR could not denoise this frame (" + reason + "); the Engine denoiser is used.");
+        return RayReconstructionUnavailableReason();
     }
 
-    m_nrdPathTraceFailure = reason;
-    m_debugUI.SetPathTraceNrdStatus("NRD REBLUR unavailable (" + reason + "); using Engine.");
-}
-
-bool Renderer::BeginPathTraceNrdFrame(
-    PathTracePrimary primary,
-    const Matrix4& view,
-    const Matrix4& cameraProjection,
-    const FrameLighting& frameLighting,
-    const PathTraceReferenceSettings& settings)
-{
-    if(!EnsurePathTraceNrdDenoiser())
-    {
-        ReportPathTraceNrdUnavailable("the NRD instance could not be created");
-        return false;
-    }
-
-    // The NRD.3 diagnostic's reconstructions are created only while it runs.
-    if(!m_nrdPathTracePreparePass.Initialize(m_graphicsDevice, m_shaderLibrary) ||
-        !m_nrdPathTracePreparePass.EnsureTextures(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_sceneWidth,
-            m_sceneHeight, m_nrdPathTraceDiagnostic))
-    {
-        ReportPathTraceNrdUnavailable("the NRD input textures could not be created");
-        return false;
-    }
-
-    if(m_nrdPathTraceValidation && !m_nrdPathTraceValidationTexture.GetResource())
-    {
-        ID3D12Device* device = m_graphicsDevice.GetDevice();
-
-        if(!m_nrdPathTraceValidationTexture.Initialize(device, m_sceneWidth, m_sceneHeight, 1, 1,
-            DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS) || !m_nrdPathTraceValidationTexture.CreateSRV(device,
-            m_resourceDescriptorHeap) || !m_nrdPathTraceValidationTexture.CreateUAV(device, m_resourceDescriptorHeap))
-        {
-            m_nrdPathTraceValidationTexture.Shutdown();
-            ReportPathTraceNrdUnavailable("the NRD validation texture could not be created");
-            return false;
-        }
-    }
-
-
-    // RESTART sources checked here: the temporal key (as the Engine temporal pass), a frame gap, and (PSR.2) a change
-    // between PSR and ordinary frames.
-    const PathTraceTemporalKey key = MakePathTraceTemporalKey(primary, frameLighting, settings);
-
-    if(!m_nrdPathTraceKey || !SamePathTraceTemporalKey(*m_nrdPathTraceKey, key) || !m_nrdPathTraceExecutedLastFrame)
-    {
-        m_nrdPathTraceHistoryValid = false;
-    }
-
-    m_nrdPathTraceKey = key;
-    m_nrdPathTraceAccumulationMode = m_nrdPathTraceInstanceNew ? nrd::AccumulationMode::CLEAR_AND_RESTART :
-        m_nrdPathTraceHistoryValid ? nrd::AccumulationMode::CONTINUE : nrd::AccumulationMode::RESTART;
-    const bool continuing = m_nrdPathTraceAccumulationMode == nrd::AccumulationMode::CONTINUE;
-    const float jitter[2] = {m_cameraJitterStatus.active ? m_cameraJitterStatus.x : 0.0f,
-        m_cameraJitterStatus.active ? m_cameraJitterStatus.y : 0.0f};
-
-    // Unjittered matrices; jitter passes unchanged (NRD.3 section 8). Without history the previous frame is this one.
-    NrdDenoiser::FrameSettings frameSettings;
-    frameSettings.view = view;
-    frameSettings.projection = cameraProjection;
-    frameSettings.previousView = continuing ? m_nrdPathTracePreviousView : view;
-    frameSettings.previousProjection = continuing ? m_nrdPathTracePreviousProjection : cameraProjection;
-    frameSettings.jitter[0] = jitter[0];
-    frameSettings.jitter[1] = jitter[1];
-    frameSettings.previousJitter[0] = continuing ? m_nrdPathTracePreviousJitter[0] : jitter[0];
-    frameSettings.previousJitter[1] = continuing ? m_nrdPathTracePreviousJitter[1] : jitter[1];
-    // G-buffer motion is current UV - previous UV and previous - current view Z (NRD.3 section 8.2).
-    frameSettings.motionVectorScale[0] = -1.0f;
-    frameSettings.motionVectorScale[1] = -1.0f;
-    frameSettings.motionVectorScale[2] = 1.0f;
-    frameSettings.frameIndex = m_nrdPathTraceFrameIndex;
-    frameSettings.denoisingRange = PathTraceNrdDenoisingRange;
-    frameSettings.accumulationMode = m_nrdPathTraceAccumulationMode;
-    frameSettings.enableValidation = m_nrdPathTraceValidation;
-
-    m_nrdPathTraceDenoiser.NewFrame();
-    nrd::ReblurSettings reblurSettings = m_nrdPathTraceSettingsOverride ? *m_nrdPathTraceSettingsOverride :
-        PathTraceNrdSettings();
-
-
-    if(!m_nrdPathTraceDenoiser.SetCommonSettings(frameSettings) ||
-        !m_nrdPathTraceDenoiser.SetDenoiserSettings(PathTraceNrdIdentifier, reblurSettings))
-    {
-        ReportPathTraceNrdUnavailable("NRD rejected the frame settings");
-        return false;
-    }
-
-    m_nrdPathTracePendingView = view;
-    m_nrdPathTracePendingProjection = cameraProjection;
-    m_nrdPathTracePendingJitter[0] = jitter[0];
-    m_nrdPathTracePendingJitter[1] = jitter[1];
-    m_nrdPathTraceFailure.clear();
-    m_debugUI.SetPathTraceNrdStatus("");
-    return true;
-}
-
-void Renderer::RecordPathTraceNrd(
-    ID3D12GraphicsCommandList* commandList,
-    unsigned int frameIndex,
-    const Matrix4& view,
-    const Matrix4& inverseViewProjection,
-    const Vector3& cameraPosition)
-{
-    const NrdPathTracePrepareConstants constants = MakeNrdPathTracePrepareConstants(commandList, view,
-        inverseViewProjection, cameraPosition);
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-    m_nrdPathTracePreparePass.ExecutePrepare(commandList, m_uploadBuffer, constants, m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTracePrepare);
-
-    NrdDenoiser::Inputs inputs;
-    inputs.motion = m_nrdPathTracePreparePass.GetMotion().GetResource();
-    inputs.normalRoughness = &m_nrdPathTracePreparePass.GetNormalRoughness();
-    inputs.viewZ = &m_nrdPathTracePreparePass.GetViewZ();
-    inputs.diffuseRadianceHitDistance = &m_nrdPathTracePreparePass.GetDiffuse();
-    inputs.specularRadianceHitDistance = &m_nrdPathTracePreparePass.GetSpecular();
-    inputs.validation = m_nrdPathTraceValidation ? &m_nrdPathTraceValidationTexture : nullptr;
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceDenoise);
-    m_nrdPathTraceDenoiser.Denoise(commandList, PathTraceNrdIdentifier, inputs);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceDenoise);
-
-    // NRD binds its own descriptor heap and root signature.
-    ID3D12DescriptorHeap* descriptorHeaps[] = {m_resourceDescriptorHeap.GetHeap()};
-    commandList->SetDescriptorHeaps(1, descriptorHeaps);
-
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
-    NrdPathTracePrepareConstants resolveConstants = constants;
-    resolveConstants.resolveComponents = m_nrdPathTraceResolveComponents;
-    m_nrdPathTracePreparePass.ExecuteDenoisedResolve(commandList, m_uploadBuffer, resolveConstants,
-        m_nrdPathTraceDenoiser.GetDiffuseOutput(PathTraceNrdIdentifier),
-        m_nrdPathTraceDenoiser.GetSpecularOutput(PathTraceNrdIdentifier), m_pathTraceReferencePass.GetOutputTexture(),
-        m_sceneWidth, m_sceneHeight);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::NrdPathTraceResolve);
-
-    m_nrdPathTraceDispatchedThisFrame = true;
+    return {};
 }
 
 void Renderer::RecordPathTraceSpatial(ID3D12GraphicsCommandList* commandList, const Matrix4& view,
@@ -14919,9 +13195,6 @@ bool Renderer::RecordRenderFrame(
             m_sharcSettings.enabled = false;
             m_pathTraceResetPending = true;
             m_pathTraceTemporalPass.InvalidateHistory();
-            m_nrdPathTraceHistoryValid = false;
-            m_nrdRelaxHistoryValid = false;
-            m_nrdHybridHistoryValid = false;
         }
 
         m_pathTraceReferencePass.SetRadianceCacheImplementation(cacheImplementation);
@@ -15126,6 +13399,12 @@ bool Renderer::RecordRenderFrame(
         }
 
         m_pendingGeometryTLASRefresh[frameIndex] = false;
+    }
+
+    // ENGINE_DIAG_TLAS_CHECK=1: no instance this frame traces names freed memory or descriptors (CPU only, logged).
+    if (AccelerationStructureLedger::Enabled() && hasRenderableMeshes)
+    {
+        m_rayTracingScene.CheckGPUReferences(m_resourceDescriptorHeap, m_materialPublication.desired);
     }
 
     // Assemble/upload constants in place; later camera/light/sample writes remain stateful.
@@ -15424,15 +13703,7 @@ bool Renderer::RecordRenderFrame(
     // A copy left from an earlier, unsubmitted recording never carries over, nor does its temporal history write.
     m_pendingPreviousGBufferCopy.reset();
     m_pathTraceTemporalPass.AbandonPendingHistory();
-    m_nrdPathTraceDispatchedThisFrame = false;
-    if(m_nrdHybridDispatchedThisFrame)
-    {
-        m_nrdHybridHistoryValid = false;
-    }
 
-    m_nrdHybridDispatchedThisFrame = false;
-    m_nrdRelaxDispatchedThisFrame = false;
-    m_nrdConfidenceDispatchedThisFrame = false;
     m_previousGBufferAvailableThisFrame = false;
     m_rtxdiResources.AbandonFrame();
 
@@ -15505,9 +13776,10 @@ bool Renderer::RecordRenderFrame(
         FailDlss("Frame eligibility", jitterApplies ? m_dlssFallbackReason :
             "not an active raster-primary or Ray Tracing frame");
 
-    // RR.1C: an RR frame is a raster-primary path-traced frame of the NRD Hybrid configuration (whose extraction RR reads;
-    // NRD itself is not dispatched). Other lighting modes and unlit frames present through the resolve without a failure;
-    // a different denoiser, a failed feature or a lost runtime latch the fallback.
+    // RR.1C: an RR frame is a raster-primary path-traced frame of the Ray Reconstruction configuration (whose extraction RR
+    // reads). Other lighting modes and unlit frames present through the resolve without a failure; a different denoiser,
+    // a failed feature or a lost runtime latch the failure, which makes Path Tracing unavailable (R-45: it renders Ray
+    // Tracing until Ray Reconstruction is retried).
     m_rrModeThisFrame = false;
     m_rrInactiveReason = "";
 
@@ -15526,9 +13798,9 @@ bool Renderer::RecordRenderFrame(
         {
             FailRayReconstruction("Frame eligibility", "Ray Reconstruction is unavailable");
         }
-        else if(m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdHybrid)
+        else if(m_pathTraceDenoiserMode != PathTraceDenoiserMode::RayReconstruction)
         {
-            FailRayReconstruction("Frame eligibility", "Ray Reconstruction replaces the NRD Hybrid denoiser, which is not selected");
+            FailRayReconstruction("Frame eligibility", "the frame's Path Tracing denoiser is not Ray Reconstruction");
         }
         else if(rrFeatureFailed)
         {
@@ -15773,35 +14045,15 @@ bool Renderer::RecordRenderFrame(
         sceneLightConstants.lightCount = activeLighting->table.lightCount;
     }
 
-    // Many-light M3: RTXDI's light data is grown here too, before any consumer reads the frame's lights. It holds this
-    // frame's lights (the table plus at most the sun and HDRI) and, for history, the committed previous frame's.
+    // Many-light M3: RTXDI's light data is grown here too, before any consumer reads the frame's lights: the table plus at most
+    // the sun and HDRI.
     bool tablePublished = lightBufferResult == SceneLightBuffer::RecordResult::Published;
-    bool rtxdiHistoryDropped = false;
 
     if(tablePublished && m_rtxdiResources.IsInitialized())
     {
-        // The steady state needs room for this frame's lights and a history at least as large, whether or not the previous
-        // frame recorded RTXDI (frames that do not, such as Legacy or preparation frames, commit nothing). Reserving for it
-        // keeps the decision below stable from frame to frame.
-        const std::size_t currentLights = std::size_t{uploadedLighting->table.lightCount} + 2;
-        const std::size_t previousLights = (std::max)(m_rtxdiResources.GetCommittedLightCount(), currentLights);
-        const auto reserve = [&](std::size_t previous)
-        {
-            return m_rtxdiResources.ReserveLightData(m_graphicsDevice.GetDevice(), currentLights, previous,
-                m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(),
-                lightPublicationError);
-        };
-
-        if(!reserve(previousLights))
-        {
-            // Without history the light data holds only this frame's lights: the table still renders, without temporal
-            // reuse, rather than alternating between frames with and without lights. Only if even that fails does the
-            // frame go without table lights.
-            const std::string historyError = lightPublicationError;
-            rtxdiHistoryDropped = reserve(0);
-            tablePublished = rtxdiHistoryDropped;
-            lightPublicationError = historyError;
-        }
+        tablePublished = m_rtxdiResources.ReserveLightData(m_graphicsDevice.GetDevice(),
+            std::size_t{uploadedLighting->table.lightCount} + 2, m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue(), lightPublicationError);
     }
 
     // A table that either buffer cannot hold is not published at all: the whole frame renders without table lights. Every
@@ -15825,18 +14077,16 @@ bool Renderer::RecordRenderFrame(
         sceneLightConstants.lightCount = 0;
     }
 
-    // Reservoirs refer to the previous frame's lights. Without the table, or without room for the previous lights, they are
-    // dropped; RTXDI's light data then needs only this frame's lights, which the reservation above (or, without the table,
-    // its initial allocation of the sun and HDRI) holds.
-    if(!tablePublished || rtxdiHistoryDropped)
+    // Without the table the GI history, lit by the previous frame's lights, is dropped; RTXDI's light data then holds only the
+    // sun and HDRI (its initial allocation).
+    if(!tablePublished)
     {
         m_rtxdiResources.InvalidateHistory();
 
         if(!m_sceneLightPublicationFailing)
         {
-            Log::Error("Scene lights could not be published in full (" + lightPublicationError + "); " +
-                (tablePublished ? "rendering without RTXDI temporal reuse" : "rendering without scene lights") +
-                " until they can be.");
+            Log::Error("Scene lights could not be published in full (" + lightPublicationError +
+                "); rendering without scene lights until they can be.");
             m_sceneLightPublicationFailing = true;
             ++m_sceneLightPublicationFailureEpisodes;
         }
@@ -16219,69 +14469,6 @@ bool Renderer::RecordRenderFrame(
     }
 #endif
 
-    // NRD.3: a cleared diagnostic request frees its textures (one GPU wait, before this frame records anything that
-    // could reference them). NRD.4B: path-traced REBLUR owns the same preparation textures while it is the denoiser, so
-    // they are kept then (released on the first frame of another mode).
-    // ER.1 Phase 3: a retained path-traced REBLUR keeps them for its next activation.
-    if(!m_nrdPathTraceDiagnostic && m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdReblur &&
-        !m_nrdPathTraceDenoiser.IsInitialized())
-    {
-        ReleaseNrdPathTraceDiagnostic();
-    }
-
-    // HYBRID.3: the same for the hybrid diagnostic's instance and preparation. HYBRID.5: the selected hybrid holds them as
-    // well.
-    const bool hybridSelected = m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdHybrid;
-
-    if(!hybridSelected)
-    {
-        m_nrdHybridPresentedLastFrame = false;
-    }
-
-    // M0c.3 Phase B: a deselected hybrid is kept by NRD retention (evicted after the grace period, never waiting) instead of
-    // being released here with a GPU wait. Like an inactive RELAX, its next frame starts with CLEAR_AND_RESTART.
-    if(!m_nrdHybridDispatchDiagnostic && !hybridSelected && m_nrdHybridDenoiser.IsInitialized())
-    {
-        m_nrdHybridInstanceNew = true;
-        m_nrdHybridHistoryValid = false;
-    }
-
-    // NRD.RELAX.2: the same for the RELAX preparation diagnostic. NRD.RELAX.3: the RELAX dispatch diagnostic uses the same
-    // preparation and raw distance, and holds its own instance.
-    // NRD.RELAX.4: the selected RELAX holds the instance and the preparation as well.
-    const bool relaxSelected = m_pathTraceDenoiserMode == PathTraceDenoiserMode::NrdRelax;
-
-    if(!relaxSelected)
-    {
-        m_nrdRelaxPresentedLastFrame = false;
-    }
-
-    // ER.1 Phase 3: an inactive RELAX keeps its instance, preparation and raw-distance producer until resize, an
-    // incompatible configuration or shutdown. It is marked new, so its next frame starts with CLEAR_AND_RESTART exactly as
-    // a recreated instance did; nothing of its earlier history is reused.
-    if(!m_nrdRelaxDispatchDiagnostic && !relaxSelected && m_nrdRelaxDenoiser.IsInitialized())
-    {
-        m_nrdRelaxInstanceNew = true;
-        m_nrdRelaxHistoryValid = false;
-    }
-
-    if(!m_nrdRelaxDispatchDiagnostic)
-    {
-        ReleaseNrdRelaxDiagnosticTexture();
-    }
-
-    // NRD.4B, ER.1 Phase 3: an inactive path-traced REBLUR is kept the same way.
-    if(m_pathTraceDenoiserMode != PathTraceDenoiserMode::NrdReblur)
-    {
-        m_nrdPathTracePresentedLastFrame = false;
-
-        if(m_nrdPathTraceDenoiser.IsInitialized())
-        {
-            m_nrdPathTraceInstanceNew = true;
-            m_nrdPathTraceHistoryValid = false;
-        }
-    }
-
     // ER.1 Phase 3.1: this recording's NRD groups are marked used; an inactive one may be evicted (never waiting).
     UpdateNrdRetention(runPathTrace);
 
@@ -16399,6 +14586,7 @@ bool Renderer::RecordRenderFrame(
             return !(value && std::string_view(value) == "0");
         }();
         std::uint32_t probeDataIndex = UINT32_MAX;
+        m_probeDataIndexThisFrame = UINT32_MAX;
 
         if(m_localShadowDataIndex != UINT32_MAX && probeVolumeEnabled)
         {
@@ -16422,6 +14610,7 @@ bool Renderer::RecordRenderFrame(
             probeInputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
             probeDataIndex = m_legacyLighting.probeVolume.Record(commandList, m_graphicsDevice.GetDevice(),
                 m_resourceDescriptorHeap, m_uploadBuffer, probeInputs);
+            m_probeDataIndexThisFrame = probeDataIndex;
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::GIProbeVolume);
         }
 
@@ -17223,11 +15412,9 @@ bool Renderer::RecordRenderFrame(
             inputs.outputWidth = m_outputWidth;
             inputs.outputHeight = m_outputHeight;
             inputs.color = &m_sceneColor;
-            // NRD.4B: REBLUR's presentation is per-frame denoised colour, as the Engine denoiser's is; NRD.RELAX.4: RELAX's too;
-            // HYBRID.5: the hybrid's too.
-            inputs.colorIsPerFrameDenoised = (runPathTrace && m_pathTracePendingSamples > 0 && ((m_pathTraceTemporalRanLastFrame &&
-                (m_pathTraceSpatialRanLastFrame || m_pathTraceTemporalPresentation)) || m_nrdPathTracePresentedLastFrame ||
-                m_nrdRelaxPresentedLastFrame || m_nrdHybridPresentedLastFrame)) || legacyUpscaledFrame;
+            // The Engine denoiser's presentation is per-frame denoised colour.
+            inputs.colorIsPerFrameDenoised = (runPathTrace && m_pathTracePendingSamples > 0 && (m_pathTraceTemporalRanLastFrame &&
+                (m_pathTraceSpatialRanLastFrame || m_pathTraceTemporalPresentation))) || legacyUpscaledFrame;
             inputs.depth = &m_gBuffer.GetDepth();
             inputs.engineMotion = &m_gBuffer.GetMotion();
             inputs.dlssMotionVectors = &m_dlssInputPreparationPass.GetMotionVectors();
@@ -17366,7 +15553,7 @@ bool Renderer::RecordRenderFrame(
     // Forward transparency F1: whether the last depth-fog composite built the aerial-perspective volume (the transparents' fog
     // reads it).
     bool aerialVolumeBuilt = false;
-    // HazeVisibilityPass's volume of this frame: rooms block the daylight haze of everything below (UINT32_MAX: open air).
+    // HazeVisibilityPass's volume of this frame: the light that reaches the air, for the haze of everything below (UINT32_MAX: open air).
     std::uint32_t hazeVisibility = UINT32_MAX;
     const auto recordHazeVisibility = [&](DepthBuffer& depth)
     {
@@ -17377,6 +15564,10 @@ bool Renderer::RecordRenderFrame(
             return;
         }
 
+        constexpr D3D12_RESOURCE_STATES read =
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ActiveEnvironment().GetSourceTexture().Transition(commandList, read);
+        ActiveEnvironment().GetDiffuseIrradiance().Transition(commandList, read);
         HazeVisibilityPass::Inputs inputs;
         inputs.viewProjection = currentViewProjection;
         inputs.cameraPosition = frameView.position;
@@ -17389,6 +15580,31 @@ bool Renderer::RecordRenderFrame(
             inputs.extinction)))
         {
             inputs.directionToLight = light.direction * -1.0f;
+        }
+
+        // What the rays of the haze light cache bring back.
+        inputs.environmentIndex = ActiveEnvironment().GetSourceTexture().GetDescriptorIndex();
+        inputs.irradianceIndex = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
+        inputs.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+        inputs.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
+        inputs.emissionScale = m_materialPublication.emissive ? m_emissionRenderScale : 0.0f;
+        inputs.sunDirectionToLight = light.direction * -1.0f;
+        inputs.sunRadiance = light.color * light.intensity;
+        inputs.skyFrameInfoIndex = m_skyAtmosphere.IsInitialized() ? m_skyAtmosphere.GetFrameInfoIndex() : UINT32_MAX;
+        inputs.sharcAvailable = NvidiaSharcCapabilityFailure().empty() && (!m_shaderLibrary.IsPackaged() ||
+            m_shaderLibrary.HasPackagedShader("HazeVisibilitySharc.hlsl", "CSTraceLight", ShaderStage::Compute));
+
+        if(m_forwardSharcConstants && m_forwardSharcFrameSerial == m_gpuProfilerFrameSerial)
+        {
+            inputs.sharc = &*m_forwardSharcConstants;
+        }
+
+        if(legacyUpscaledFrame)
+        {
+            inputs.shadowDataIndex = m_localShadowDataIndex;
+            inputs.probeDataIndex = m_probeDataIndexThisFrame;
+            inputs.lightBufferIndex = sceneLightConstants.lightBufferIndex;
+            inputs.lightCount = sceneLightConstants.lightCount;
         }
 
         hazeVisibility = m_hazeVisibilityPass.Record(m_graphicsDevice.GetDevice(), commandList, m_shaderLibrary,
@@ -17465,7 +15681,7 @@ bool Renderer::RecordRenderFrame(
         // AIR async compute: the mist and the AIR views below are AIR's readers. When AIR went to the compute queue this frame,
         // the recording continues from its first reader on a second direct list that waits for AIR's compute work (RecordAirWork,
         // SplitForAirReaders; later calls change nothing).
-        commandList = SplitForAirReaders(commandList, frameIndex);
+        commandList = SplitForAirReaders(commandList, frameIndex, color.GetWidth(), color.GetHeight());
 
         if(commandList == nullptr)
         {
@@ -18050,7 +16266,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     // AIR async compute: the unlit mist and the AIR views below are AIR's readers too (no change when the split happened above).
-    commandList = SplitForAirReaders(commandList, frameIndex);
+    commandList = SplitForAirReaders(commandList, frameIndex, m_outputWidth, m_outputHeight);
 
     if(commandList == nullptr)
     {
@@ -18479,62 +16695,6 @@ bool Renderer::RecordRenderFrame(
     CommitModeResourceSubmission(m_legacyLighting.retention);
     CommitModeResourceSubmission(m_pathTracingResidency);
 
-    // NRD.4B: a submitted REBLUR frame is the previous frame of the next; any other submitted frame is a gap.
-    if(m_nrdPathTraceDispatchedThisFrame)
-    {
-        m_nrdPathTracePreviousView = m_nrdPathTracePendingView;
-        m_nrdPathTracePreviousProjection = m_nrdPathTracePendingProjection;
-        m_nrdPathTracePreviousJitter[0] = m_nrdPathTracePendingJitter[0];
-        m_nrdPathTracePreviousJitter[1] = m_nrdPathTracePendingJitter[1];
-        m_nrdPathTraceHistoryValid = true;
-        m_nrdPathTraceInstanceNew = false;
-        ++m_nrdPathTraceFrameIndex;
-    }
-
-    m_nrdPathTraceExecutedLastFrame = m_nrdPathTraceDispatchedThisFrame;
-    m_nrdPathTraceDispatchedThisFrame = false;
-
-    // NRD.RELAX.3: the same for the diagnostic RELAX instance.
-    if(m_nrdRelaxDispatchedThisFrame)
-    {
-        m_nrdRelaxPreviousView = m_nrdRelaxPendingView;
-        m_nrdRelaxPreviousProjection = m_nrdRelaxPendingProjection;
-        m_nrdRelaxPreviousJitter[0] = m_nrdRelaxPendingJitter[0];
-        m_nrdRelaxPreviousJitter[1] = m_nrdRelaxPendingJitter[1];
-        m_nrdRelaxHistoryValid = true;
-        m_nrdRelaxInstanceNew = false;
-        ++m_nrdRelaxFrameIndex;
-        ++m_nrdRelaxSubmittedDispatches;
-    }
-
-    m_nrdRelaxExecutedLastFrame = m_nrdRelaxDispatchedThisFrame;
-    m_nrdRelaxDispatchedThisFrame = false;
-
-    // NRD RELAX R.9B: this submitted frame's probe records become the next frame's previous records.
-    if(m_nrdConfidenceDispatchedThisFrame)
-    {
-        m_nrdConfidenceCommittedIdentity = m_nrdConfidencePendingIdentity;
-        std::memcpy(m_nrdConfidenceCommittedCamera, m_nrdConfidencePendingCamera, sizeof(m_nrdConfidenceCommittedCamera));
-        ++m_nrdConfidenceFrameIndex;
-    }
-
-    m_nrdConfidenceExecutedLastFrame = m_nrdConfidenceDispatchedThisFrame;
-    m_nrdConfidenceDispatchedThisFrame = false;
-    // HYBRID.3: the complete pair commits as one observation after submission.
-    if(m_nrdHybridDispatchedThisFrame)
-    {
-        m_nrdHybridPreviousView = m_nrdHybridPendingView;
-        m_nrdHybridPreviousProjection = m_nrdHybridPendingProjection;
-        m_nrdHybridPreviousJitter[0] = m_nrdHybridPendingJitter[0];
-        m_nrdHybridPreviousJitter[1] = m_nrdHybridPendingJitter[1];
-        m_nrdHybridHistoryValid = true;
-        m_nrdHybridInstanceNew = false;
-        ++m_nrdHybridFrameIndex;
-        ++m_nrdHybridSubmittedDispatches;
-    }
-
-    m_nrdHybridExecutedLastFrame = m_nrdHybridDispatchedThisFrame;
-    m_nrdHybridDispatchedThisFrame = false;
     m_rtxdiResources.CommitFrame();
     // ReSTIR GI for the hybrid: the committed frame recorded the GI reuse passes (the next frame may read their history).
     m_hybridGiReuseLastFrame = m_hybridGiReuseThisFrame;
@@ -18842,17 +17002,6 @@ void Renderer::Shutdown()
     m_pathTraceReferencePass.Shutdown();
     m_pathTraceTemporalPass.Shutdown();
     m_pathTraceSpatialPass.Shutdown();
-    m_nrdPathTracePreparePass.Shutdown();
-    m_nrdRelaxPreparePass.Shutdown();
-    m_nrdHybridDenoiser.Shutdown();
-    m_nrdHybridPreparePass.Shutdown();
-    m_nrdRelaxDenoiser.Shutdown();
-    m_nrdRelaxResolvedTexture.Shutdown();
-    m_nrdRelaxConfidenceOne.Shutdown();
-    m_nrdRelaxConfidenceLow.Shutdown();
-    m_nrdConfidencePass.Shutdown();
-    m_nrdPathTraceDenoiser.Shutdown();
-    m_nrdPathTraceValidationTexture.Shutdown();
     // ER.1 Phase 3.1: everything above was released after the drain; nothing remains to retire.
     m_nrdRetention = {};
     m_nrdRetentionStatus = {};
@@ -19218,7 +17367,8 @@ bool Renderer::MistAsyncFrontEndAllowedByEnvironment()
     return allowed;
 }
 
-ID3D12GraphicsCommandList* Renderer::SplitForAirReaders(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex)
+ID3D12GraphicsCommandList* Renderer::SplitForAirReaders(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex, unsigned int width,
+    unsigned int height)
 {
     if(!m_airSplitPending)
     {
@@ -19234,9 +17384,14 @@ ID3D12GraphicsCommandList* Renderer::SplitForAirReaders(ID3D12GraphicsCommandLis
         return nullptr;
     }
 
-    // A new list starts without state: the frame's shader-visible heap again (each pass sets its own root signature and targets).
+    // A new list starts without state: the frame's shader-visible heap again, and the viewport and scissor, which tone mapping and
+    // the AIR overlays draw with but do not set (each pass sets its own root signature, topology and targets).
     ID3D12DescriptorHeap* heaps[] = {m_resourceDescriptorHeap.GetHeap()};
     second->SetDescriptorHeaps(1, heaps);
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    second->RSSetViewports(1, &viewport);
+    second->RSSetScissorRects(1, &scissor);
     MarkDredStage(second, L"Frame: after AIR's compute work");
     m_airField.PrepareForFrameReaders(second);
     return second;
@@ -19590,10 +17745,21 @@ bool Renderer::PrepareVolumetrics()
         m_volumetricShaders = std::move(shaders);
         m_volumetricState = VolumetricState::Preparing;
         Log::Info("AIR and volumetrics requested: compiling their shaders on the pipeline worker.");
-        return false;
+
+        if(!m_repeatableFrames)
+        {
+            return false;
+        }
     }
 
     RayTracingPipelineWorker* const volumetricWorker = m_volumetricWorker ? m_volumetricWorker.get() : m_pipelineWorker.get();
+
+    // Repeatable frames: AIR starts in the frame that first requests it, however long its shaders take.
+    while(m_repeatableFrames && (volumetricWorker->GetState(JobKey) == RayTracingPipelineJobState::Queued ||
+        volumetricWorker->GetState(JobKey) == RayTracingPipelineJobState::Creating))
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
     if(volumetricWorker->GetState(JobKey) != RayTracingPipelineJobState::Completed)
     {
@@ -21081,7 +19247,6 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadSceneLightsForTesting(const GPULight* 
 void Renderer::MarkDredStage([[maybe_unused]] ID3D12GraphicsCommandList* commandList,
     [[maybe_unused]] const wchar_t* stage) const
 {
-#ifndef NDEBUG
     static const bool markersEnabled = std::getenv("ENGINE_DIAG_DRED_MARKERS") != nullptr;
 
     if(markersEnabled && commandList && stage)
@@ -21099,7 +19264,6 @@ void Renderer::MarkDredStage([[maybe_unused]] ID3D12GraphicsCommandList* command
         const UINT bytes = static_cast<UINT>((std::wcslen(stage) + 1) * sizeof(wchar_t));
         commandList->SetMarker(0, stage, bytes);
     }
-#endif
 }
 
 #ifndef NDEBUG

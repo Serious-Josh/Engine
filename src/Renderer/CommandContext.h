@@ -35,10 +35,12 @@ class CommandContext
 {
     public:
     static constexpr unsigned int FrameCount = 2;
-    // A slot of its own for a submission made between frames (a mesh residency candidate). On a frame's slot, that frame's Begin would
-    // then wait for it, and with it for all earlier frames: the GPU ran dry once per published batch.
+    // Slots of their own for submissions made between frames (mesh residency candidates). On a frame's slot, that frame's Begin would
+    // then wait for it, and with it for all earlier frames: the GPU ran dry once per published batch. Several, so a batch can be
+    // recorded while the GPU still works on earlier ones.
     static constexpr unsigned int CandidateSlot = FrameCount;
-    static constexpr unsigned int SlotCount = FrameCount + 1;
+    static constexpr unsigned int CandidateSlotCount = 4;
+    static constexpr unsigned int SlotCount = FrameCount + CandidateSlotCount;
 
     CommandContext() = default;
 
@@ -190,6 +192,11 @@ class CommandContext
     uint64_t GetSubmissionLifetime() const { return m_submissionLifetime; }
 
     uint64_t GetFrameFenceValue(unsigned int frameIndex) const;
+
+    // The candidate slot whose last submission is the oldest (finished ones first), and how many candidate slots the GPU has not
+    // finished.
+    unsigned int SelectCandidateSlot() const;
+    unsigned int CountCandidatesInFlight() const;
 
     // FG.2: the frame queue's fence, which the Frame Generation present thread waits on (read-only use: it never signals).
     ID3D12Fence* GetFence() const

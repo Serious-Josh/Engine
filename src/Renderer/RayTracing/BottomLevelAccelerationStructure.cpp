@@ -412,6 +412,7 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
         prebuild.version = NVAPI_GET_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO_EX_PARAMS_VER;
         prebuild.pDesc = &micromapInputs;
         prebuild.pInfo = &prebuildInfo;
+        const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::BlasSizes);
 
         if (NvAPI_D3D12_GetRaytracingAccelerationStructurePrebuildInfoEx(device, &prebuild) != NVAPI_OK)
         {
@@ -423,6 +424,7 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
     }
     else
     {
+        const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::BlasSizes);
         device->GetRaytracingAccelerationStructurePrebuildInfo(&buildInputs, &prebuildInfo);
     }
 
@@ -463,6 +465,7 @@ bool BottomLevelAccelerationStructure::InitializeBuild(
         return false;
     }
 
+    const StreamingTelemetry::SampleScope buildSample(StreamingTelemetry::Sample::BlasBuildCalls);
     // A reused range needs only the aliasing barrier: the build writes the scratch and the result in full. A pool block is
     // activated by its first BLAS (later calls do nothing).
     TextureMemoryAllocator::RecordActivation(commandList, m_scratch->GetResource(), D3D12_RESOURCE_STATE_COMMON);

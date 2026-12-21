@@ -3,6 +3,7 @@
 #include "Scene/SceneDocumentCache.h"
 #include "Scene/SceneSerializer.h"
 
+#include <cstdlib>
 #include <utility>
 
 namespace
@@ -59,8 +60,24 @@ bool FileScene::Open(
         return false;
     }
 
-    m_document = SceneDocumentCache::Copy(*loaded.document);
-    ReserveInsertionCapacity();
+    // T-15: copied straight into a vector with the insertion room (ENGINE_SCENE_COPY_TRIM=0: copied, then grown, as before).
+    static const bool reservedCopy = []
+    {
+        const char* value = std::getenv("ENGINE_SCENE_COPY_TRIM");
+        return !value || *value != '0';
+    }();
+
+    if(reservedCopy)
+    {
+        const std::size_t count = loaded.document->objects.size();
+        m_document = SceneDocumentCache::Copy(*loaded.document, count + count / 8 + 128);
+    }
+    else
+    {
+        m_document = SceneDocumentCache::Copy(*loaded.document);
+        ReserveInsertionCapacity();
+    }
+
     m_path = path;
     ++m_editRevision;
 

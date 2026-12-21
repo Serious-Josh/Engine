@@ -40,13 +40,17 @@ void Enter(Phase phase) noexcept
     // One frame at a time, on the thread that runs Engine::Frame (its first caller).
     static const std::thread::id owner = std::this_thread::get_id();
     static Phase last = Phase::FrameStart;
+    // Only Engine::Frame has an order: a fixture that advances a game without ever running a frame is not checked.
+    static bool framesRun = false;
 
     if(std::this_thread::get_id() != owner || !SceneEcsShadow::CheckEnabled())
     {
         return;
     }
 
-    if(phase != Phase::FrameStart && static_cast<std::uint8_t>(phase) < static_cast<std::uint8_t>(last))
+    framesRun = framesRun || phase == Phase::FrameStart;
+
+    if(framesRun && phase != Phase::FrameStart && static_cast<std::uint8_t>(phase) < static_cast<std::uint8_t>(last))
     {
         try
         {

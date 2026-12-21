@@ -193,16 +193,6 @@ class DebugUI
     void SetPathStability(const PathStabilitySettings& settings) { m_pathStability = settings; }
     const PathStabilitySettings& GetPathStability() const { return m_pathStability; }
 
-    // Residual boiling P1 (experimental): x1's light sampler for camera mirror chains.
-    void SetRestirPtMirrorX1(bool mirrorX1)
-    {
-        m_restirPtMirrorX1 = mirrorX1;
-    }
-
-    bool GetRestirPtMirrorX1() const
-    {
-        return m_restirPtMirrorX1;
-    }
 
     // Path Tracing's ReSTIR GI outlier (boiling) filter strength by camera distance (2026-12-06). The Renderer seeds it at
     // startup (ENGINE_GI_BOILING_BY_DISTANCE=0 starts it off) and reads it every frame.
@@ -363,19 +353,6 @@ class DebugUI
         m_sharcStatus = status;
     }
 
-    // The selector's value: the effective Path Tracing denoiser (the enums share their order up to NrdHybrid). RR.1D: Ray
-    // Reconstruction runs the hybrid configuration's path tracer, so its selection reads as NrdHybrid here.
-    PathTraceDenoiserMode GetSelectedPathTraceDenoiserMode() const
-    {
-        const ProjectPathTraceDenoiser denoiser = GetEffectiveRenderingSettings().pathTracing.denoiser;
-        return denoiser == ProjectPathTraceDenoiser::DlssRayReconstruction ? PathTraceDenoiserMode::NrdHybrid :
-            static_cast<PathTraceDenoiserMode>(denoiser);
-    }
-    bool IsRayReconstructionSelected() const
-    {
-        return GetEffectiveRenderingSettings().pathTracing.denoiser == ProjectPathTraceDenoiser::DlssRayReconstruction;
-    }
-
     // DLSS eligibility against the transition and denoiser state last published to the panel (the shared rules).
     bool IsDlssConfigurationEligible() const
     {
@@ -458,12 +435,6 @@ class DebugUI
     }
 
     // The renderer's jitter of the last recorded frame (render pixels), shown under the control.
-    // NRD.4B: why REBLUR fell back to the Engine denoiser (empty while it denoises).
-    void SetPathTraceNrdStatus(const std::string& status)
-    {
-        m_pathTraceNrdStatus = status;
-    }
-
     // ER.1 Phase 2: why the selected denoiser is not active yet (its libraries compile or failed); empty otherwise.
     void SetPathTraceDenoiserPreparation(const std::string& status)
     {
@@ -519,6 +490,11 @@ class DebugUI
     void SetPathTracingAvailability(const PathTraceModeAvailability& availability)
     {
         m_pathTracingAvailability = availability;
+    }
+    // R-45: whether Path Tracing can render here (it needs DLSS Ray Reconstruction), and why not, as last published.
+    const PathTraceModeAvailability& GetPathTracingAvailability() const
+    {
+        return m_pathTracingAvailability;
     }
 
     // Async DXR preparation: the Renderer's transition snapshot from the last recording. Set before the
@@ -712,7 +688,6 @@ class DebugUI
 
     // Path Tracing's bounce-kernel toggles. The Renderer seeds every value at startup; these initial values match its
     // launch defaults.
-    bool m_restirPtMirrorX1 = false;
     PathStabilitySettings m_pathStability;
     bool m_restirPtRegir = true;
     bool m_restirPtGlassReflectionFloor = true;
@@ -770,7 +745,6 @@ class DebugUI
     bool m_sharcNvidiaFeedback = true;
     SharcStatus m_sharcStatus;
     void DrawSharcSettings();
-    std::string m_pathTraceNrdStatus;
     std::string m_pathTraceDenoiserPreparation;
     PathTraceDenoiserStages m_pathTraceDenoiserStages{};
     std::string m_dlssState = "Not initialized";

@@ -53,6 +53,22 @@ namespace
     }
 }
 
+namespace
+{
+    // Temporary build memory comes from shared blocks even without the mesh arena: while levels stream in, every new structure
+    // otherwise created a buffer of its own. ENGINE_BLAS_SCRATCH_POOL=0: one buffer per build, as before.
+    bool ScratchPooled()
+    {
+        static const bool enabled = []()
+        {
+            const char* value = std::getenv("ENGINE_BLAS_SCRATCH_POOL");
+            return !value || std::string_view(value) != "0";
+        }();
+
+        return enabled || MeshArena::Enabled();
+    }
+}
+
 bool MeshArena::Enabled()
 {
     static const bool enabled = []()
@@ -71,7 +87,7 @@ std::shared_ptr<const BLASMemoryAllocation> MeshArena::AllocateMeshData(ID3D12De
 
 std::shared_ptr<const BLASMemoryAllocation> MeshArena::AllocateScratch(ID3D12Device* device, std::uint64_t bytes)
 {
-    return Enabled() ? Allocate(ScratchPool(), device, bytes) : nullptr;
+    return ScratchPooled() ? Allocate(ScratchPool(), device, bytes) : nullptr;
 }
 
 void MeshArena::ReleaseAfterRecording(std::shared_ptr<const void> resource)

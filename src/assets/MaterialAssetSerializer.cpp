@@ -6,10 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1467,4 +1471,117 @@ bool MaterialAssetSerializer::LoadFromFile(
 
         return false;
     }
+}
+
+namespace
+{
+    // C9: parsed material files waiting for their admission (MaterialAssetSerializer::Preload).
+    struct PreloadedMaterial
+    {
+        std::filesystem::file_time_type modified{};
+        std::uintmax_t size = 0;
+        MaterialAssetData data;
+        std::chrono::steady_clock::time_point loadedAt{};
+    };
+
+    // Entries never taken (a level unloaded before its commit) go after this long, and the cache never holds more than this.
+    constexpr auto kPreloadLifetime = std::chrono::seconds(60);
+    constexpr std::size_t kPreloadCapacity = 4096;
+
+    std::mutex& PreloadMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    std::unordered_map<std::wstring, PreloadedMaterial>& PreloadedMaterials()
+    {
+        static std::unordered_map<std::wstring, PreloadedMaterial> materials;
+        return materials;
+    }
+}
+
+bool MaterialAssetSerializer::PreloadEnabled()
+{
+    static const bool enabled = []
+    {
+        const char* value = std::getenv("ENGINE_LEVEL_MATERIAL_PRELOAD");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+}
+
+void MaterialAssetSerializer::Preload(const std::filesystem::path& path)
+{
+    if(!PreloadEnabled())
+    {
+        return;
+    }
+
+    std::error_code error;
+    const auto modified = std::filesystem::last_write_time(path, error);
+    const auto size = error ? 0 : std::filesystem::file_size(path, error);
+
+    if(error)
+    {
+        return;
+    }
+
+    PreloadedMaterial entry{modified, size, {}, std::chrono::steady_clock::now()};
+
+    // A file that fails to load is left to the admission, which reports the error itself.
+    if(!LoadFromFile(path, entry.data, nullptr))
+    {
+        return;
+    }
+
+    // The bytes read belong to this write time and size only if neither changed while reading.
+    if(std::filesystem::last_write_time(path, error) != modified || error || std::filesystem::file_size(path, error) != size || error)
+    {
+        return;
+    }
+
+    const std::lock_guard lock(PreloadMutex());
+    auto& materials = PreloadedMaterials();
+
+    if(materials.size() >= kPreloadCapacity)
+    {
+        std::erase_if(materials, [now = entry.loadedAt](const auto& item) { return now - item.second.loadedAt > kPreloadLifetime; });
+
+        if(materials.size() >= kPreloadCapacity)
+        {
+            materials.clear();
+        }
+    }
+
+    materials.insert_or_assign(path.native(), std::move(entry));
+}
+
+bool MaterialAssetSerializer::TakePreloaded(const std::filesystem::path& path, std::filesystem::file_time_type modified,
+    std::uintmax_t size, MaterialAssetData& material)
+{
+    if(!PreloadEnabled())
+    {
+        return false;
+    }
+
+    const std::lock_guard lock(PreloadMutex());
+    auto& materials = PreloadedMaterials();
+    const auto found = materials.find(path.native());
+
+    if(found == materials.end())
+    {
+        return false;
+    }
+
+    const bool matches = found->second.modified == modified && found->second.size == size &&
+        std::chrono::steady_clock::now() - found->second.loadedAt <= kPreloadLifetime;
+
+    if(matches)
+    {
+        material = std::move(found->second.data);
+    }
+
+    materials.erase(found);
+    return matches;
 }

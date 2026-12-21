@@ -602,8 +602,20 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         ApplyLightingModeChoice(lightingModeChoice, draft);
     }
 
-    Tooltip("Path Tracing: ReSTIR DI direct light, ReSTIR GI and a path-traced bounce, with the SHARC radiance cache.");
+    Tooltip("Path Tracing: ReSTIR DI direct light, ReSTIR GI and a path-traced bounce, with the SHARC radiance cache, denoised\n"
+        "by DLSS Ray Reconstruction. Without Ray Reconstruction (no NVIDIA RTX GPU, its runtime missing, or it failed) Path\n"
+        "Tracing is unavailable and Ray Tracing renders.");
     SessionOverrideNote(debugUI, Field::lightingMode);
+
+    // R-45: Path Tracing needs DLSS Ray Reconstruction. Where it cannot render, say so here rather than show it as selected.
+    if(lightingModeChoice == LightingModeChoice::PathTracing &&
+        debugUI.GetPathTracingAvailability().availability == PathTraceRasterPrimaryAvailability::Unavailable)
+    {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Path Tracing is unavailable on this PC, rendering Ray Tracing: %s",
+            debugUI.GetPathTracingAvailability().reason.c_str());
+        ImGui::PopTextWrapPos();
+    }
     const char* toneMappers[] = {"AgX", "GT7"};
     DraftCombo("Tonemapper", draft.toneMapper, toneMappers);
     Tooltip("Final display mapping only; the lighting and accumulation are unchanged.");
@@ -781,8 +793,8 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
         ImGui::SeparatorText("DLSS Super Resolution");
         ImGui::Checkbox("Enable DLSS", &pathTracing.dlss);
-        Tooltip("Needs a PT denoiser; DLSS activates once the lighting mode and the denoiser are prepared.\n"
-            "With DLSS Ray Reconstruction as the PT denoiser this selects its quality: off renders DLAA (native), on the preset.");
+        Tooltip("Selects DLSS Ray Reconstruction's quality: off renders DLAA (native), on the preset. Ray Tracing uses it for\n"
+            "DLSS Super Resolution.");
         SessionOverrideNote(debugUI, Field::dlss);
         ImGui::BeginDisabled(!pathTracing.dlss);
         const char* dlssQualities[] = {"Quality", "Balanced", "Performance"};
@@ -799,13 +811,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
             "instead of drawn over the image by the forward layer. Other glass, and every other lighting mode, keep the forward\n"
             "layer. Off: no path-traced glass code is built or run.");
         SessionOverrideNote(debugUI, Field::pathTracedTransparency);
-        const char* denoisers[] = {"Off", "Engine", "NRD REBLUR (experimental)", "NRD RELAX (experimental)",
-            "NRD Hybrid (experimental)", "DLSS Ray Reconstruction (experimental)"};
-        DraftCombo("PT denoiser", pathTracing.denoiser, denoisers);
-        Tooltip("NRD Hybrid (RELAX diffuse, REBLUR specular) is the default.\n"
-            "DLSS Ray Reconstruction (experimental, Editor only) replaces NRD and DLSS Super Resolution; the DLSS setting above\n"
-            "selects its quality. It falls back to NRD Hybrid when unavailable, and packaged games always use NRD Hybrid.");
-        SessionOverrideNote(debugUI, Field::denoiser);
+        ImGui::TextDisabled("PT denoiser: DLSS Ray Reconstruction (the only one; its quality is the DLSS setting above).");
         const char* denoiserViews[] = {"Normal", "Temporal (demodulated)", "Spatial (demodulated)",
             "Spatial - temporal difference", "Estimated uncertainty", "History length", "Raw extraction"};
         DraftCombo("PT denoiser view", pathTracing.denoiserView, denoiserViews);

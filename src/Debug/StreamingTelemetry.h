@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 // S0.0 scene-streaming diagnostics. Observational only: nothing here changes streaming, scheduling, synchronization or
@@ -363,6 +364,74 @@ namespace StreamingTelemetry
         // ECS phase 9 (9e-7): one batched level commit's batch (9e-8: and an unload's).
         LevelCommitBatch,
         LevelUnloadBatch,
+        // The parts of one level batch, in order (CommitObjects is a count, not a time): checks; looking up each object's
+        // materials; joining the material table; slots; parent links; the document; ids and bindings; the registry; the object
+        // tree; the remaining tables. Then what the Engine does with the batch: the Editor, the Play session, queueing its meshes.
+        CommitObjects,
+        CommitChecks,
+        CommitMaterials,
+        CommitAdmission,
+        CommitSlots,
+        CommitParents,
+        CommitDocument,
+        CommitMapping,
+        CommitRegistry,
+        CommitTree,
+        CommitTables,
+        CommitEditor,
+        CommitSession,
+        CommitMeshQueue,
+        // A batch joining a running game (CommitSession's parts).
+        SessionInputs,
+        SessionBodies,
+        SessionDocument,
+        SessionSnapshot,
+        SessionMembership,
+        SessionApply,
+        SessionScripts,
+        // Staging one level on the loader's worker: its bytes, the decode (JSON or cooked), the save baseline of a cooked one,
+        // composing its slice, its reference lists, and the component check.
+        StageRead,
+        StageDecode,
+        StageBaseline,
+        StageCompose,
+        StageReferences,
+        StageChecks,
+        // CommitMaterials' parts: checking a batch's distinct meshes, finding their loaded geometry, and finding its materials.
+        LookupMeshCheck,
+        LookupMeshFind,
+        LookupMaterial,
+        // One walk over every mesh object of the scene, and how many it found (a count).
+        MeshObjectWalk,
+        MeshObjectWalkCount,
+        // A mesh batch: staging it, from its submission to its publication (time, then boundaries tried: a count), and the
+        // triangles of its new acceleration structures (a count).
+        ResidencyGather,
+        ResidencyStage,
+        ResidencyPrepare,
+        ResidencyPublish,
+        ResidencyInFlight,
+        ResidencyBoundaries,
+        CandidateNewTriangles,
+        // Recording a batch's acceleration structures: waiting for and opening its command list, the driver's size queries, new
+        // memory blocks, the build calls, and the submission; and new buffers for the candidate's tables.
+        CandidateOpenList,
+        BlasSizes,
+        PoolBlockCreate,
+        BlasBuildCalls,
+        CandidateSubmit,
+        CandidateTableCreate,
+        // The rest of a batch's preparation: checking its sources, its selection mask, waiting for a command list slot, and recording
+        // and closing the list.
+        PrepareSources,
+        PrepareSelectionMask,
+        CandidateSlotWait,
+        CandidateRecord,
+        CandidateCloseList,
+        // Of recording, a new TLAS; of opening a list, its allocator and list reset and the pending texture activations.
+        CandidateTopLevel,
+        ListReset,
+        ListActivations,
 
         Count
     };
@@ -371,6 +440,9 @@ namespace StreamingTelemetry
     std::vector<std::uint64_t> ReadSamples(Sample sample);
     void ClearSamples();
     const char* SampleName(Sample sample);
+    // The samples since BeginFrameSamples, summed by name, those of 50 us and more ("name=us ..."); empty when disabled.
+    void BeginFrameSamples();
+    std::string DescribeFrameSamples();
 
     // Records the time since construction as one sample (when enabled).
     class SampleScope

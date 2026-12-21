@@ -1,6 +1,7 @@
 #include "DlssBackend.h"
 
 #include "Core/Log.h"
+#include "Debug/MemoryReleaseLog.h"
 #include "Renderer/ResourceStateTransaction.h"
 #include "Renderer/TextureMemoryAllocator.h"
 
@@ -969,6 +970,7 @@ namespace
         if(SUCCEEDED(device->CreateCommittedResource(heapProperties, D3D12_HEAP_FLAG_NONE, description, initialState,
             nullptr, IID_PPV_ARGS(resource))))
         {
+            MemoryReleaseLog::Watch(*resource, "DLSS");
             g_ngxCommittedResources.fetch_add(1, std::memory_order_relaxed);
             g_ngxCommittedBytes.fetch_add(bytes, std::memory_order_relaxed);
             const std::size_t reason = description->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 0 :

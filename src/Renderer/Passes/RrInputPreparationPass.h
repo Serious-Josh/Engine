@@ -354,8 +354,8 @@ public:
 
 private:
     // b0 constants; the PSR variant adds b1 (PsrDenoiseConstants), t0 (the replacement pass's transforms) and s0, exactly as
-    // NRD's PSR preparation (NrdPathTracePreparePass), and (RR.1C) t1, the TLAS, and s1, the path tracer's material sampler,
-    // for the second mirror of a two-mirror chain.
+    // the former NRD PSR preparation (NrdPathTracePreparePass, removed by R-45), and (RR.1C) t1, the TLAS, and s1, the path
+    // tracer's material sampler, for the second mirror of a two-mirror chain.
     bool CreatePipeline(ID3D12Device* device, ShaderLibrary& shaderLibrary, bool psr, ComputePipeline& pipeline)
     {
         if(!BuildPipeline(device, shaderLibrary, psr, pipeline, m_failure))

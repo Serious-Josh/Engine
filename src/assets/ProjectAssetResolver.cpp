@@ -237,6 +237,14 @@ AssetResolution ProjectAssetResolver::Resolve(
     };
 }
 
+std::filesystem::path ProjectAssetResolver::ResolveForWarm(const std::filesystem::path& projectRoot,
+    const std::filesystem::path& relativePath)
+{
+    std::error_code error;
+    std::filesystem::path resolved = ResolvedPaths().Resolve(projectRoot / relativePath, false, error);
+    return error ? std::filesystem::path{} : resolved;
+}
+
 void ProjectAssetResolver::Warm(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& relativePaths)
 {
     std::error_code error;

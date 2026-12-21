@@ -59,24 +59,9 @@ class GpuTimestampProfiler
         DlssEvaluate,
         // UPSCALING.3C.4 Editor overlay depth/mask prepass (jittered Editor frames only), before ToneMap.
         EditorOverlayPrepass,
-        // NRD.3 path-traced NRD preparation and bypass reconstruction (diagnostic only), after PathTraceSpatial.
-        NrdPathTracePrepare,
-        NrdPathTraceResolve,
-        // NRD.4B path-traced REBLUR dispatch, between NrdPathTracePrepare and NrdPathTraceResolve.
-        NrdPathTraceDenoise,
         // NRD.4B: the Engine denoiser's temporal pass, nested inside PathTraceReference (its spatial pass is
-        // PathTraceSpatial).
+        // PathTraceSpatial). R-45 removed the path-traced NRD regions (REBLUR, RELAX, the NRD Hybrid) around it.
         PathTraceTemporal,
-        // NRD.RELAX.3 diagnostic RELAX dispatch (never presented): preparation, RELAX and the diagnostic resolve, after
-        // the path-tracing work of the frame.
-        NrdRelaxPrepare,
-        NrdRelaxDenoise,
-        NrdRelaxResolve,
-        NrdHybridPrepare,
-        NrdHybridDiffuse,
-        NrdHybridSpecular,
-        // HYBRID.5: the selected hybrid's production resolve.
-        NrdHybridResolve,
         // PSR.1a-P: the primary surface replacement record pass and the PSR raster primary, nested inside
         // PathTraceReference on frames that record PSR.
         PathTracePsrRecord,

@@ -1,12 +1,14 @@
 #ifndef ENGINE_HAZE_VISIBILITY
 #define ENGINE_HAZE_VISIBILITY
 
-// Daylight haze blocked by rooms (build/haze-indoor/DESIGN.md): how much of the sky's and the sun's light reaches the air along each
-// view ray, as a camera-aligned froxel volume (HazeVisibility.hlsl builds it, HazeVisibilityPass.h mirrors these constants). Slice k
-// covers the camera distances [near exp(k s), near exp((k + 1) s)) metres with s = ln(far / near) / slices; slice 0 also covers the air
-// before it. A texel holds (sky, sun) weights, 1 in open air:
-//   xy the extinction-weighted mean from the camera to the slice's far end, zw the weights in the slice itself.
-// Beyond the far distance air counts as open.
+// The haze light cache (build/haze-lighting/DESIGN.md): how much light reaches the air along each view ray, as a camera-aligned froxel
+// volume (HazeVisibility.hlsl builds it, HazeVisibilityPass.h mirrors these constants). Slice k covers the camera distances
+// [near exp(k s), near exp((k + 1) s)) metres with s = ln(far / near) / slices; slice 0 also covers the air before it. A texel holds
+//   rgb  R: the ambient light that arrives (sky and bounced light) over the unoccluded sky's, per channel. 1 in open air, 0 in a closed
+//        dark room, above 1 beside sunlit surfaces (at most 4);
+//   a    the sun's visibility.
+// The texture has two halves of HAZE_VISIBILITY_SIZE.z slices: first the extinction-weighted means from the camera to each slice's far
+// end, then the values in the slices themselves. Beyond the far distance air counts as open.
 static const uint3 HAZE_VISIBILITY_SIZE = uint3(64u, 36u, 32u);
 static const float HAZE_VISIBILITY_NEAR = 0.5f;
 static const float HAZE_VISIBILITY_FAR = 256.0f;
@@ -24,30 +26,33 @@ float HazeVisibilityDistance(float slice)
     return HAZE_VISIBILITY_NEAR * exp(slice * HAZE_VISIBILITY_LOG_STEP);
 }
 
-// The volume at (uv, slice coordinate / slices), kept between the outer texel centres so that a wrapping sampler clamps too.
-float4 HazeVisibilitySample(uint volumeIndex, SamplerState linearSampler, float3 coordinate)
+// One half of the volume (0: the means, 1: the slices' own values) at (uv, slice coordinate / slices), kept between the half's outer texel
+// centres so that neither the halves mix nor a wrapping sampler wraps.
+float4 HazeVisibilitySample(uint volumeIndex, SamplerState linearSampler, float3 coordinate, float half)
 {
     Texture3D<float4> volume = ResourceDescriptorHeap[NonUniformResourceIndex(volumeIndex)];
     const float3 margin = 0.5f / float3(HAZE_VISIBILITY_SIZE);
-    return volume.SampleLevel(linearSampler, clamp(coordinate, margin, 1.0f - margin), 0.0f);
+    coordinate = clamp(coordinate, margin, 1.0f - margin);
+    coordinate.z = 0.5f * (coordinate.z + half);
+    return volume.SampleLevel(linearSampler, coordinate, 0.0f);
 }
 
-// The mean (sky, sun) weights from the camera to a distance of at most HAZE_VISIBILITY_FAR.
-float2 HazeVisibilityMean(uint volumeIndex, SamplerState linearSampler, float2 uv, float distance)
+// The mean (R, sun visibility) from the camera to a distance of at most HAZE_VISIBILITY_FAR.
+float4 HazeVisibilityMean(uint volumeIndex, SamplerState linearSampler, float2 uv, float distance)
 {
     // Texel k's centre stands for the slice's far end, slice coordinate k + 1.
-    return HazeVisibilitySample(volumeIndex, linearSampler, float3(uv, (HazeVisibilitySlice(distance) - 0.5f) / float(HAZE_VISIBILITY_SIZE.z))).xy;
+    return HazeVisibilitySample(volumeIndex, linearSampler, float3(uv, (HazeVisibilitySlice(distance) - 0.5f) / float(HAZE_VISIBILITY_SIZE.z)), 0.0f);
 }
 
-// The (sky, sun) weights of the air at a distance.
-float2 HazeVisibilityAt(uint volumeIndex, SamplerState linearSampler, float2 uv, float distance)
+// (R, sun visibility) of the air at a distance.
+float4 HazeVisibilityAt(uint volumeIndex, SamplerState linearSampler, float2 uv, float distance)
 {
     if(distance >= HAZE_VISIBILITY_FAR)
     {
-        return float2(1.0f, 1.0f);
+        return float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    return HazeVisibilitySample(volumeIndex, linearSampler, float3(uv, HazeVisibilitySlice(distance) / float(HAZE_VISIBILITY_SIZE.z))).zw;
+    return HazeVisibilitySample(volumeIndex, linearSampler, float3(uv, HazeVisibilitySlice(distance) / float(HAZE_VISIBILITY_SIZE.z)), 1.0f);
 }
 
 // One value of the aerial-perspective atlas (SkyAtmosphere.hlsl CSAerialPerspective) at a distance (km): rgb the in-scattered light and
@@ -71,8 +76,8 @@ float4 SkyAerialSample(Texture2D<float4> atlas, SamplerState linearClamp, float2
     return lerp(first, atlas.SampleLevel(linearClamp, float2(float(upper * tiles) + inside.x, inside.y) * scale, 0.0f), frac(position));
 }
 
-// The aerial perspective to a distance (km), without the light that rooms block: what the blocked air of the first HAZE_VISIBILITY_FAR
-// metres would have scattered in is taken away, the sky's and the sun's part each by its own weight. volumeIndex 0xFFFFFFFF: all open.
+// The aerial perspective to a distance (km), with the light that reaches the air of the first HAZE_VISIBILITY_FAR metres in place of open
+// air's: the sky's part times the mean R, the sun's times its mean visibility. volumeIndex 0xFFFFFFFF: all open.
 float4 SkyAerialVisible(Texture2D<float4> atlas, uint volumeIndex, SamplerState linearClamp, float2 uv, float distance, float maxDistance,
     uint slices, uint tiles)
 {
@@ -81,14 +86,15 @@ float4 SkyAerialVisible(Texture2D<float4> atlas, uint volumeIndex, SamplerState 
     if(volumeIndex != 0xFFFFFFFFu)
     {
         const float reach = min(distance, HAZE_VISIBILITY_FAR / 1000.0f);
-        const float2 hidden = 1.0f - HazeVisibilityMean(volumeIndex, linearClamp, uv, reach * 1000.0f);
+        // Negative where the air gets more light than under the open sky.
+        const float4 hidden = 1.0f - HazeVisibilityMean(volumeIndex, linearClamp, uv, reach * 1000.0f);
 
-        if(any(hidden > 0.001f))
+        if(any(abs(hidden) > 0.001f))
         {
             const float3 total = reach < distance ?
                 SkyAerialSample(atlas, linearClamp, uv, reach, maxDistance, slices, tiles, false).rgb : value.rgb;
             const float3 sky = SkyAerialSample(atlas, linearClamp, uv, reach, maxDistance, slices, tiles, true).rgb;
-            value.rgb = max(value.rgb - max(total - sky, 0.0f) * hidden.y - sky * hidden.x, 0.0f);
+            value.rgb = max(value.rgb - max(total - sky, 0.0f) * hidden.a - sky * hidden.rgb, 0.0f);
         }
     }
 

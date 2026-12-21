@@ -1,6 +1,7 @@
 #include "Renderer/LightSampling/LightSamplingBuffer.h"
 
 #include "Debug/MemoryRegistry.h"
+#include "Debug/MemoryReleaseLog.h"
 #include "Renderer/DescriptorHeap.h"
 
 #include <d3d12.h>
@@ -42,6 +43,7 @@ namespace
             return nullptr;
         }
 
+        MemoryReleaseLog::Watch(staging, "Light sampling");
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
 

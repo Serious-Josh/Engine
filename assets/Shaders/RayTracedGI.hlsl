@@ -408,7 +408,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
             environmentPayload.visible = 0u;
             // Launched from raygen after the primary trace; hit group 1 (visibility: its any-hit only), miss record 1.
             TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-                SHADOW_RAY_MASK, 1, 1, 1, environmentRay, environmentPayload);
+                SHADOW_RAY_MASK, 1, HIT_GROUP_GEOMETRY_STRIDE, 1, environmentRay, environmentPayload);
             if(environmentPayload.visible != 0u)
             {
                 // Lambertian BRDF times the sampler's cosine/PDF irradiance weight.
@@ -501,7 +501,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
         GIVisibilityPayload localVisibility;
         localVisibility.visible = 0u;
         TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-            SHADOW_RAY_MASK, 1, 1, 1, localRay, localVisibility);
+            SHADOW_RAY_MASK, 1, HIT_GROUP_GEOMETRY_STRIDE, 1, localRay, localVisibility);
         localRadiance += (diffuseColor / PI) * incidence * cosine * float(localVisibility.visible);
     }
 
@@ -540,9 +540,9 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     visibilityRay.TMax = 10000.0f;
     GIVisibilityPayload visibilityPayload;
     visibilityPayload.visible = 0u; // A hit leaves this unchanged because closest-hit is skipped.
-    // Hit group 1 (visibility: its any-hit only), geometry stride 1, visibility miss record 1.
+    // Hit group 1 (visibility: its any-hit only), visibility miss record 1.
     TraceRay(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        SHADOW_RAY_MASK, 1, 1, 1, visibilityRay, visibilityPayload);
+        SHADOW_RAY_MASK, 1, HIT_GROUP_GEOMETRY_STRIDE, 1, visibilityRay, visibilityPayload);
 
     return environmentRadiance + (diffuseColor / PI) * max(lightConstants.lightColor, 0.0f) *
         lightConstants.lightIntensity * NdotL * float(visibilityPayload.visible);
@@ -802,7 +802,7 @@ void GIRayGeneration()
     }
 
     // Keep tracing in ray generation so later iterative bounces need no recursion.
-    TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, 1, 0, ray, payload);
+    TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, HIT_GROUP_GEOMETRY_STRIDE, 0, ray, payload);
 
     hitDistanceTexture[pixel] = payload.hitDistance;
     // L3c (R-25, Metro): ambient obscurance from this ray, replacing the separate RTAO ray. A hit nearer than the radius

@@ -2,6 +2,7 @@
 
 #include "Core/Log.h"
 #include "Renderer/ResourceStateTransaction.h"
+#include "Debug/MemoryReleaseLog.h"
 
 #include <wrl/client.h>
 
@@ -305,6 +306,7 @@ namespace
                 }
 
                 reservedBytes -= heap->capacity;
+                MemoryReleaseLog::Record(MemoryReleaseLog::Event::HeapReleased, heap->capacity, 0);
                 return true;
             });
         }
@@ -509,6 +511,7 @@ namespace
                 return;
             }
 
+            MemoryReleaseLog::Record(MemoryReleaseLog::Event::RangeReleased, allocation.size, m_identifier);
             PendingRange range{allocation.heap, allocation.offset, allocation.size, m_identifier};
             ++allocation.heap->pendingRanges;
             state.pendingRanges.push_back(range);
@@ -735,6 +738,7 @@ namespace
                 chosenRangeSize = heap->capacity;
                 state.heaps.push_back(std::move(heap));
                 createdHeap = true;
+                MemoryReleaseLog::Record(MemoryReleaseLog::Event::HeapCreated, chosenHeap->capacity, 0);
             }
 
             chosenHeap->TakeFree(chosenOffset, chosenRangeSize, size);
@@ -810,6 +814,8 @@ namespace
             }
         }
 
+        MemoryReleaseLog::MarkPlaced(placed.Get());
+        MemoryReleaseLog::Record(MemoryReleaseLog::Event::RangePlaced, size, identifier);
         *resource = placed.Detach();
         return S_OK;
     }
@@ -991,6 +997,7 @@ namespace
             range.heap->ReturnFree(range.offset, range.size);
             --range.heap->pendingRanges;
             TraceEvent('F', range.identifier);
+            MemoryReleaseLog::Record(MemoryReleaseLog::Event::RangeReusable, range.size, range.identifier);
             return true;
         };
 
@@ -1460,6 +1467,7 @@ void TextureMemoryAllocator::ApplyResidencyPriorities()
         if(SUCCEEDED(device->SetResidencyPriority(1, &pageable, &priority)))
         {
             heap->appliedPriority = desired;
+            MemoryReleaseLog::Record(MemoryReleaseLog::Event::PriorityChanged, heap->capacity, static_cast<std::uint32_t>(desired));
         }
     }
 }

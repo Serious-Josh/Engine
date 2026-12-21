@@ -226,6 +226,8 @@ namespace StreamingTelemetry
         {
             std::mutex mutex;
             std::array<std::vector<std::uint64_t>, static_cast<std::size_t>(Sample::Count)> samples;
+            // Sums since BeginFrameSamples.
+            std::array<std::uint64_t, static_cast<std::size_t>(Sample::Count)> frame{};
         };
 
         SampleStore& Samples()
@@ -247,6 +249,7 @@ namespace StreamingTelemetry
             SampleStore& store = Samples();
             std::lock_guard lock(store.mutex);
             store.samples[static_cast<std::size_t>(sample)].push_back(nanoseconds);
+            store.frame[static_cast<std::size_t>(sample)] += nanoseconds;
         }
         catch(...)
         {
@@ -272,12 +275,52 @@ namespace StreamingTelemetry
         }
     }
 
+    void BeginFrameSamples()
+    {
+        if(Enabled())
+        {
+            SampleStore& store = Samples();
+            std::lock_guard lock(store.mutex);
+            store.frame.fill(0);
+        }
+    }
+
+    std::string DescribeFrameSamples()
+    {
+        std::string text;
+
+        if(Enabled())
+        {
+            SampleStore& store = Samples();
+            std::lock_guard lock(store.mutex);
+
+            for(std::size_t index = 0; index < store.frame.size(); ++index)
+            {
+                if(const std::uint64_t microseconds = store.frame[index] / 1000; microseconds >= 50)
+                {
+                    text += std::string(SampleName(static_cast<Sample>(index))) + "=" + std::to_string(microseconds) + " ";
+                }
+            }
+        }
+
+        return text;
+    }
+
     const char* SampleName(Sample sample)
     {
         static constexpr std::array<const char*, static_cast<std::size_t>(Sample::Count)> names = {
             "CandidateObjects", "CandidateProposals", "CandidateInstances", "CandidateSnapshot", "CandidateTables", "CandidateTotal",
             "CandidateValidate", "CandidatePoll", "CandidateAdoptionPrepare", "CandidateAdopt", "BindingPrepare", "BindingPublish", "CandidateSlots",
             "CandidateProposalCount", "CandidateProposalSources", "CandidateValidateSources", "LevelCommitBatch", "LevelUnloadBatch",
+            "CommitObjects", "CommitChecks", "CommitMaterials", "CommitAdmission", "CommitSlots", "CommitParents", "CommitDocument",
+            "CommitMapping", "CommitRegistry", "CommitTree", "CommitTables", "CommitEditor", "CommitSession", "CommitMeshQueue",
+            "SessionInputs", "SessionBodies", "SessionDocument", "SessionSnapshot", "SessionMembership", "SessionApply", "SessionScripts",
+            "StageRead", "StageDecode", "StageBaseline", "StageCompose", "StageReferences", "StageChecks",
+            "LookupMeshCheck", "LookupMeshFind", "LookupMaterial",
+            "MeshObjectWalk", "MeshObjectWalkCount", "ResidencyGather", "ResidencyStage", "ResidencyPrepare", "ResidencyPublish", "ResidencyInFlight", "ResidencyBoundaries",
+            "CandidateNewTriangles", "CandidateOpenList", "BlasSizes", "PoolBlockCreate", "BlasBuildCalls", "CandidateSubmit",
+            "CandidateTableCreate", "PrepareSources", "PrepareSelectionMask", "CandidateSlotWait", "CandidateRecord", "CandidateCloseList",
+            "CandidateTopLevel", "ListReset", "ListActivations",
         };
 
         return names[static_cast<std::size_t>(sample)];

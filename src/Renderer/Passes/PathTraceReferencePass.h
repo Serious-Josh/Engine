@@ -439,12 +439,6 @@ class PathTraceReferencePass
         GpuTimestampProfiler& profiler,
         unsigned int frameIndex);
 
-    unsigned int EnsureReuseSurfaceRecord(
-        ID3D12Device* device,
-        DescriptorHeap& descriptorHeap,
-        std::uint64_t lastSubmissionFence,
-        std::uint64_t completedFence);
-
     // Records the hybrid's direct pass (RTXDI initial sampling, visibility and shading, no reuse) and a UAV barrier on the
     // direct radiance, which the ReSTIR PT kernels read next. Records nothing unless the direct pipeline and the direct
     // radiance exist. The bindings are those of Execute, plus the RTXDI constants (root b2); constantsAddress must name
@@ -629,8 +623,6 @@ class PathTraceReferencePass
     // M4.3.5: the ReSTIR DI direct passes' ReGIR permutations (DirectLighting/ReGIR) are prepared by default; ENGINE_REGIR=0
     // disables ReGIR entirely (no permutations, no presampling: uniform local-light candidates as before M4.3).
     static bool ReGIRLibrariesRequested();
-    // ReSTIR DI estimator update: the direct pass split into dispatches (default; ENGINE_RTXDI_SPLIT=0 fused).
-    static bool SplitDirectPassRequested();
     // R-48: the compute update shader's thread-group width (PATH_TRACE_SHARC_NV_TRAINING_GROUP_SIZE, PathTraceSharcNvTraining.hlsli).
     static constexpr std::uint32_t SharcTrainingComputeGroupSize = 64u;
     // ReSTIR DI estimator update (experimental hybrid, ENGINE_RESTIR_PT_HYBRID=1): ReSTIR PT frames record the RTXDI direct
@@ -835,9 +827,6 @@ class PathTraceReferencePass
     SplitSampleBuffer m_splitDirectRadiance;
     // RTXPT D.1B.2: the diffuse part of m_splitDirectRadiance (signal extraction only).
     SplitSampleBuffer m_splitDirectDiffuse;
-    // ReSTIR DI estimator update (experimental): the split direct pass's PSR resolve record.
-    // ReSTIR DI estimator update (experimental): the split direct pass's compact reuse surfaces, three slots of seven planes.
-    SplitSampleBuffer m_reuseSurfaceRecord;
     // ReSTIR GI for the hybrid (step 1): the GI samples, and the direct pipeline whose stage 7 shades them.
     SplitSampleBuffer m_hybridGiSamples;
     RayTracingPipeline* m_hybridDirectPipeline = nullptr;

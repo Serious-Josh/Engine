@@ -18,12 +18,12 @@
 class DescriptorHeap;
 class UploadBuffer;
 
-// RTXPT.3 R3.5 / PT.2A: what previous reservoirs were computed against. Reuse always needs the same scene resources,
-// the same TLAS (address) referencing the same geometry (TopLevelAccelerationStructure::GetGeometryIdentity: no rebuilt
-// BLAS, membership change or re-resolved instance) and the same materials (previous-surface target PDFs).
-// topLevelRecording changes with every TLAS recording, including transform-only updates. Before PT.2A it was part of the
-// required identity, so any moving object discarded all history; it is now compared only under the conservative policy.
-// When it differs, bias-correction visibility of previous surfaces is traced through the moved TLAS (RtxdiReuseBridge.hlsli).
+// What the previous frame's ReSTIR GI reservoirs were computed against. (ReSTIR DI reuses nothing since 2026-12-01; its
+// reuse code was removed on 2026-12-20.) Reuse always needs the same scene resources, the same TLAS (address) referencing the
+// same geometry (TopLevelAccelerationStructure::GetGeometryIdentity: no rebuilt BLAS, membership change or re-resolved
+// instance) and the same materials. topLevelRecording changes with every TLAS recording, including transform-only updates; it
+// is compared only under the conservative policy. When it differs, bias-correction visibility of previous surfaces is traced
+// through the moved TLAS.
 struct RtxdiHistorySignature
 {
     std::uint64_t sceneResourceLifetime = 0;
@@ -49,47 +49,37 @@ enum class RtxdiHistoryDecision : std::uint8_t
 };
 
 // Which changes keep history. preserveThroughTransforms (PT.2A): moved instances keep history; otherwise any TLAS recording
-// change drops it. preserveThroughLightChanges (PT.2B): a light that moved or changed keeps its samples (translated by stable
-// key, evaluated with its previous record by bias correction); otherwise only lights whose whole identity is unchanged
-// translate. Both off is the pre-PT.2A conservative behaviour.
+// change drops it.
 struct RtxdiHistoryPolicy
 {
     bool preserveThroughTransforms = true;
     // Objects that arrive, leave or change their mesh keep history too, as moved ones do. For callers that know which objects
     // changed (a streamed Level): the surfaces of the rest of the scene are unchanged. So does a TLAS that moved to a larger buffer.
     bool preserveThroughGeometry = false;
-    bool preserveThroughLightChanges = true;
 };
 
-// What one ReSTIR DI recording may use. Values only; valid until the next BeginFrame, CommitFrame,
+// What one direct pass recording and its ReSTIR GI reuse may use. Values only; valid until the next BeginFrame, CommitFrame,
 // AbandonFrame or InvalidateHistory.
 struct RtxdiFrame
 {
     RTXDI_ReservoirBufferParameters reservoirBufferParameters{};
-    RTXDI_DIBufferIndices bufferIndices{};
     RTXDI_RuntimeParameters runtimeParameters{};
     RTXDI_LightBufferParameters lightBufferParameters{};
-    RTXDI_DISpatioTemporalResamplingParameters spatioTemporalParameters{};
+    // ReSTIR GI's permutation sampling: a new value every frame, since a fixed one pairs every pixel with the same temporal
+    // partner each frame (RTXPT.3 diagnostic: per-frame estimates correlated 0.9 two frames apart).
+    std::uint32_t giRandomNumber = 0;
 
-    // False: no shader may read temporalResamplingInputBufferIndex this frame, and every translation entry
-    // is -1.
+    // False: no shader may read the previous frame's GI reservoirs or surfaces this frame.
     bool historyValid = false;
 
-    // PT.2B: the light data RecordLightData copies to the GPU. The previous records are those the previous reservoirs were
-    // computed with (empty without history).
+    // PT.2B: the light data RecordLightData copies to the GPU.
     std::vector<RtxdiLightRecord> lightRecords;
-    std::vector<RtxdiLightRecord> previousLightRecords;
-    // currentToPrevious (one entry per current light) followed by previousToCurrent (one per previous light).
-    std::vector<std::int32_t> lightTranslation;
-    std::uint32_t previousLightCount = 0;
 };
 
-// RTXPT.3: renderer-owned RTXDI state of the raster-primary ReSTIR DI variant (uniform local-light selection,
-// fused spatiotemporal reuse, no RIS or presampling resources). Owns one RWStructuredBuffer of
-// RTXDI_PackedDIReservoir holding the SDK's three reservoir arrays in its block-linear layout, the SDK's
-// neighbor-offset table (immutable), the light data buffer (PT.2B, RtxdiLightDataLayout, rewritten every frame), the
-// SDK's ReSTIRDIContext that rotates the arrays, and the light set and history signature the previous reservoirs refer
-// to.
+// RTXPT.3: renderer-owned RTXDI state of Path Tracing's direct pass (RTXDI initial sampling, no reuse) and ReSTIR GI. Owns
+// the DI reservoir buffer (RTXDI_PackedDIReservoir in the SDK's block-linear layout), the GI reservoirs, the SDK's
+// neighbor-offset table (immutable), the light data buffer (PT.2B, RtxdiLightDataLayout, rewritten every frame), the SDK's
+// ReSTIRDIContext (reservoir layout and frame index) and the history signature the previous GI reservoirs refer to.
 //
 // Lifetime follows PreviousGBufferHistory and the WaitForGPU model: Initialize, Resize and Shutdown release
 // immediately, so the caller guarantees the queue is idle. History follows R4: BeginFrame prepares a pending
@@ -98,20 +88,13 @@ struct RtxdiFrame
 class RtxdiResources
 {
     public:
-    // DI reservoir history (Josh, 2026-12-01): Path Tracing's ReSTIR DI does no reuse, so the DI reservoir buffer holds one
-    // array (the split direct pass's initial reservoirs); the SDK's three only with history. Must match the shaders'
-    // PATH_TRACE_RTXDI_DI_HISTORY (PathTraceReference.hlsl).
-    static constexpr bool DIReservoirHistory = false;
-    static constexpr std::uint32_t ReservoirArrayCount = DIReservoirHistory ? rtxdi::c_NumReSTIRDIReservoirBuffers : 1u;
+    // Path Tracing's ReSTIR DI does no reuse (Josh, 2026-12-01), so the DI reservoir buffer holds one array: the split direct
+    // pass's initial reservoirs (PATH_TRACE_RTXDI_INITIAL_RESERVOIR_ARRAY, PathTraceReference.hlsl).
+    static constexpr std::uint32_t ReservoirArrayCount = 1u;
     static constexpr std::uint32_t ReservoirStride = sizeof(RTXDI_PackedDIReservoir);
     static constexpr std::uint32_t NeighborOffsetCount = 8192;
 
     static_assert(ReservoirStride == 24, "RTXDI_PackedDIReservoir layout changed; check RtxdiResources sizing.");
-
-    // RTXPT.3 R3.5/R3.6 fixed fused spatiotemporal configuration (approved Gates 2 and 4): the SDK defaults with
-    // ray-traced bias correction and naive-sample discounting off (it is inconsistent with that correction's
-    // normalization in the pinned SDK), and (RTXPT D.2C.2R) maxHistoryLength 4. The boiling filter is never applied.
-    static RTXDI_DISpatioTemporalResamplingParameters SpatioTemporalParameters();
 
     RtxdiResources() = default;
 
@@ -139,8 +122,7 @@ class RtxdiResources
     // Prepares this recording from the committed state and the frame's light set. History is usable only if
     // a committed frame exists, the previous surfaces it was computed on are available (`previousSurfacesAvailable`)
     // and its signature matches `signature`: every field except topLevelRecording, which must also match only without
-    // policy.preserveThroughTransforms. Lights translate under policy.preserveThroughLightChanges
-    // (BuildRtxdiLightTranslation). Replaces any earlier pending frame. Returns false, leaving `frame` untouched, while
+    // policy.preserveThroughTransforms. Replaces any earlier pending frame. Returns false, leaving `frame` untouched, while
     // unallocated.
     bool BeginFrame(const RtxdiLightSet& lights, const RtxdiHistorySignature& signature,
         bool previousSurfacesAvailable, const RtxdiHistoryPolicy& policy, RtxdiFrame& frame);
@@ -153,18 +135,12 @@ class RtxdiResources
     bool RecordLightData(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, UploadBuffer& upload,
         const RtxdiFrame& frame, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
 
-    // Many-light M3: grows the light data, as RecordLightData would, so it can hold a frame of `currentCount` lights with
-    // `previousCount` previous lights. The renderer calls it before any consumer reads the frame's lights, so an allocation
-    // failure is found while the frame can still be lit consistently without table lights. False (with `error`) while
-    // unallocated, above the 32-bit addressable size, or when the allocation fails; the current buffer is then unchanged.
-    bool ReserveLightData(ID3D12Device* device, std::size_t currentCount, std::size_t previousCount,
-        std::uint64_t lastSubmittedFence, std::uint64_t completedFence, std::string& error);
-
-    // The light count the next frame's translation would read as previous lights (0 without usable committed history).
-    std::size_t GetCommittedLightCount() const noexcept
-    {
-        return m_historyValid ? m_committedLights.records.size() : 0;
-    }
+    // Many-light M3: grows the light data, as RecordLightData would, so it can hold a frame of `lightCount` lights. The
+    // renderer calls it before any consumer reads the frame's lights, so an allocation failure is found while the frame can
+    // still be lit consistently without table lights. False (with `error`) while unallocated, above the 32-bit addressable
+    // size, or when the allocation fails; the current buffer is then unchanged.
+    bool ReserveLightData(ID3D12Device* device, std::size_t lightCount, std::uint64_t lastSubmittedFence,
+        std::uint64_t completedFence, std::string& error);
 
     std::uint64_t GetLightDataCapacityBytes() const noexcept
     {
@@ -177,7 +153,7 @@ class RtxdiResources
         m_lightDataCapacityLimitForTesting = bytes;
     }
 
-    // After the recording's command list was submitted: its reservoirs and lights become the previous frame.
+    // After the recording's command list was submitted: its GI reservoirs become the previous frame's.
     // Does nothing without a pending frame.
     void CommitFrame();
 
@@ -249,7 +225,7 @@ class RtxdiResources
     static std::uint64_t ReservoirArrayElements(unsigned int width, unsigned int height);
 
     private:
-    // Local diagnostics only (RTXPT.3 direct-light investigation): reads and overrides m_context's reuse parameters.
+    // Local diagnostics only: reads m_context's reservoir layout.
     friend class SceneHierarchyVerification;
 
     bool CreateReservoirUAV(ID3D12Device* device, DescriptorHeap& descriptorHeap, std::uint64_t elements);
@@ -260,7 +236,6 @@ class RtxdiResources
     struct PendingFrame
     {
         rtxdi::ReSTIRDIContext context;
-        RtxdiLightSet lights;
         RtxdiHistorySignature signature;
     };
 
@@ -281,15 +256,13 @@ class RtxdiResources
     };
 
     std::deque<RetiredLightData> m_retiredLightData;
-    std::vector<std::uint8_t> m_lightDataStaging;
     DescriptorHeap* m_descriptorHeap = nullptr;
     unsigned int m_reservoirUAVIndex = UINT_MAX;
     ID3D12Resource* m_neighborOffsets = nullptr;
     unsigned int m_neighborOffsetsSRVIndex = UINT_MAX;
 
     std::optional<rtxdi::ReSTIRDIContext> m_context;
-    // The lights and signature m_context's last output reservoirs refer to; meaningful only while m_historyValid.
-    RtxdiLightSet m_committedLights;
+    // What the last committed frame's GI reservoirs refer to; meaningful only while m_historyValid.
     RtxdiHistorySignature m_committedSignature;
     std::optional<PendingFrame> m_pending;
     std::uint32_t m_frameIndex = 0;

@@ -7,6 +7,7 @@
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneEcsShadow.h"
 #include "Scene/FileSceneAssetCatalog.h"
+#include "Scene/ResidencyPacing.h"
 #include "Scene/SceneLighting.h"
 
 #include <algorithm>
@@ -728,6 +729,10 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
 {
     error.clear();
     pendingMeshSlots.clear();
+    StreamingTelemetry::PhaseClock commitParts;
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CommitObjects, arriving.size());
+    const bool timed = StreamingTelemetry::Enabled();
+    std::uint64_t materialNanoseconds = 0;
     const auto ineligible = [&](const std::string& reason)
     {
         error = reason;
@@ -777,6 +782,14 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         return ineligible("An inserted object id repeats.");
     }
 
+    FileSceneAssetCatalog::SharedReferences references;
+    FileSceneAssetCatalog::SharedReferences* const sharedReferences =
+        ResidencyPacing::PreparedRecordsEnabled() ? &references : nullptr;
+    bool componentsValidated = m_wholeLevelEdit && m_levelCommit && m_levelCommit->componentsValidated;
+#ifndef NDEBUG
+    componentsValidated = false;
+#endif
+
     for(std::size_t index = 0; index < arriving.size(); ++index)
     {
         const SceneObjectDocument& object = arriving[index].object;
@@ -795,15 +808,18 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         if(arriving[index].index >= finalCount || (index > 0 && arriving[index].index <= arriving[index - 1].index) ||
             !parentKnown || rootOnly || (object.parentIsLevelNode && !m_wholeLevelEdit) || object.id.empty() ||
             m_objectMapping.idToRuntimeIndex.contains(object.id) || (object.camera && object.camera->main && !m_wholeLevelEdit) ||
-            !ValidateSceneObjectComponents(object, &validation))
+            (!componentsValidated && !ValidateSceneObjectComponents(object, &validation)))
         {
             return ineligible("An inserted object is not a valid new object: " + object.id);
         }
 
         // Presented as the membership path resolves it; a mesh stays pending until the residency path publishes it.
         ResolvedSceneObject resolved;
+        const auto lookupStart = timed ? StreamingTelemetry::Clock::now() : StreamingTelemetry::Clock::time_point{};
+        const bool prepared = catalog.PrepareEditorObject(object, resolved, &error, sharedReferences);
+        materialNanoseconds += timed ? StreamingTelemetry::ElapsedNanoseconds(lookupStart) : 0;
 
-        if(!catalog.PrepareEditorObject(object, resolved, &error) || !resolved.renderObject.GetMaterial())
+        if(!prepared || !resolved.renderObject.GetMaterial())
         {
             return ineligible("An inserted object's material is not resident: " + object.id + (error.empty() ? "" : " (" + error + ")"));
         }
@@ -822,6 +838,13 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         presented.push_back(std::move(value));
         addsLight = addsLight || object.light.has_value();
     }
+
+    // CommitChecks includes the lookups, which CommitMaterials gives on their own.
+    commitParts.Mark(StreamingTelemetry::Sample::CommitChecks);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::CommitMaterials, materialNanoseconds);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::LookupMeshCheck, references.meshCheckNanoseconds);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::LookupMeshFind, references.meshFindNanoseconds);
+    StreamingTelemetry::AddSample(StreamingTelemetry::Sample::LookupMaterial, references.materialNanoseconds);
 
     // Streaming phase 1 (p1-01): every bound material is in the material table before a slot names it. A streamed level's were
     // admitted before its commit began (Engine::AdvanceLevelLoads); this covers the other callers.
@@ -842,6 +865,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         return ineligible("An inserted object's material could not join the material table: " + error);
     }
 
+    commitParts.Mark(StreamingTelemetry::Sample::CommitAdmission);
+
     // Slots: retired ones first (lowest), else new ones with headroom (a sixteenth of the scene, at least 64).
     m_scene.RetireSlots(renderer.m_commandContext.GetCompletedFenceValue());
     // ECS phase 9 (9e-7): kept by the scene (no count over every slot per insertion).
@@ -854,6 +879,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     const ValidatedObjectIndex& indexBefore = CurrentValidatedIndex();
     const bool indexWasValid = indexBefore.valid;
     const bool hierarchyWasCurrent = RetainedHierarchyCurrent();
+    const bool parentsWereChecked = ResidencyPacing::KeepSessionChecksEnabled() &&
+        m_hierarchyAssociationKey == HierarchyAssociationKey();
 
     // A level joining Play takes none of the slots kept for spawns.
     const std::size_t needed = arriving.size() + m_playSlotReserve;
@@ -899,6 +926,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         m_scene.MarkTransformDirty(slots[index]);
     }
 
+    commitParts.Mark(StreamingTelemetry::Sample::CommitSlots);
+
     if(parented)
     {
         std::string topologyError;
@@ -915,6 +944,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
             return ineligible("The inserted objects' hierarchy cannot be installed: " + topologyError);
         }
     }
+
+    commitParts.Mark(StreamingTelemetry::Sample::CommitParents);
 
     // Commit.
     // Ascending positions: each insertion lands where the edit recorded it (only the objects after it move). ECS phase 8 (8k-3d):
@@ -954,6 +985,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         insertedObjects.push_back(&placed.object);
     }
 
+    commitParts.Mark(StreamingTelemetry::Sample::CommitDocument);
+
     for(std::size_t index = 0; index < arriving.size(); ++index)
     {
         const RenderObjectID slot = slots[index];
@@ -970,8 +1003,10 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     m_scene.AdvanceStructureInPlace();
     m_objectMapping.structureRevision = m_scene.GetStructureRevision();
     InvalidateValidatedObjects();
+    commitParts.Mark(StreamingTelemetry::Sample::CommitMapping);
     m_ecsShadow->InsertObjects(arriving, CurrentEcsShadowStamp(), forestCurrent ?
         &m_hierarchy.GetForest().objectIDs : nullptr);
+    commitParts.Mark(StreamingTelemetry::Sample::CommitRegistry);
 
     std::vector<SceneHierarchy::State::InsertedObject> forestInserted;
     forestInserted.reserve(arriving.size());
@@ -981,10 +1016,14 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         forestInserted.push_back({placed.index, placed.object.id, placed.object.parentID});
     }
 
-    if(!(forestCurrent && m_hierarchy.InsertObjects(forestInserted)))
+    const bool insertedInTree = forestCurrent && m_hierarchy.InsertObjects(forestInserted);
+
+    if(!insertedInTree)
     {
         m_hierarchy.Update(BuildRegistrySkeleton(), &error);
     }
+
+    commitParts.Mark(StreamingTelemetry::Sample::CommitTree);
 
 #ifndef NDEBUG
     // ECS phase 7 Debug compare: the incremental forest has a whole build's objects, parents, children and roots, and an
@@ -1015,6 +1054,24 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
     if(m_scene.HasHierarchy())
     {
         m_scene.m_hierarchy.hierarchyRevision = m_hierarchy.GetRevision();
+    }
+
+    // The registry and the tree took the same parents for the new objects, and those of the others did not change.
+    if(parentsWereChecked && insertedInTree)
+    {
+        m_hierarchyAssociationKey = HierarchyAssociationKey();
+#ifndef NDEBUG
+        if(SceneEcsShadow::CheckEnabled())
+        {
+            std::string parentError;
+            m_hierarchyAssociationKey.clear();
+
+            if(!ValidateHierarchyAssociation(&parentError))
+            {
+                SceneEcsShadow::ReportFailure("InsertObjectsInPlace", "the kept parent check differs from a whole one: " + parentError);
+            }
+        }
+#endif
     }
 
     std::vector<Ecs::Entity> entities;
@@ -1048,6 +1105,8 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
             }
         }
     }
+
+    commitParts.Mark(StreamingTelemetry::Sample::CommitTables);
 
     edit.addedSlots = slots;
     edit.toStructureRevision = m_scene.GetStructureRevision();
@@ -1316,7 +1375,7 @@ bool FileSceneRuntime::CommitLevel(Renderer& renderer, FileSceneAssetCatalog& ca
 }
 
 bool FileSceneRuntime::BeginLevelCommit(std::size_t levelRow, const PlacementTranslation& placement,
-    std::vector<SceneObjectDocument>&& slice, std::string& error)
+    std::vector<SceneObjectDocument>&& slice, std::string& error, bool componentsValidated)
 {
     error.clear();
     SceneLevels::LevelRow* row = m_levelTable.Find(levelRow);
@@ -1332,6 +1391,7 @@ bool FileSceneRuntime::BeginLevelCommit(std::size_t levelRow, const PlacementTra
     LevelCommitJob job;
     job.levelRow = levelRow;
     job.slice = std::move(slice);
+    job.componentsValidated = componentsValidated && ResidencyPacing::PreparedRecordsEnabled();
     job.batch = m_levelCommitBatchForTesting ? m_levelCommitBatchForTesting : LevelCommitFirstBatch;
 
     // Composite order: after the World's objects and every loaded level's before this one (the registry's per-level counts).
@@ -1369,9 +1429,11 @@ void FileSceneRuntime::CountLevelCommitSession(std::uint64_t budgetNs, std::uint
 }
 
 FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer& renderer, FileSceneAssetCatalog& catalog,
-    std::uint64_t budgetNs, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal)
+    std::uint64_t budgetNs, std::vector<RenderObjectID>& pendingMeshSlots, std::string& error, bool reveal,
+    const std::function<bool(std::span<const std::string>)>& beforeDelete)
 {
     error.clear();
+    m_lastLevelUnloadBatch.clear();
 
     if(!m_levelCommit)
     {
@@ -1409,7 +1471,7 @@ FileSceneRuntime::LevelCommitStep FileSceneRuntime::AdvanceLevelCommit(Renderer&
         // What earlier batches inserted is removed; the row ends Unloaded.
         const std::string insertError = error;
         std::string unloadError;
-        CancelLevelCommit(renderer, unloadError);
+        CancelLevelCommit(renderer, unloadError, beforeDelete);
         error = insertError + (unloadError.empty() ? "" : " (unwinding: " + unloadError + ")");
         return LevelCommitStep::Failed;
     }
@@ -1564,9 +1626,11 @@ LevelManifest FileSceneRuntime::CountLevelReferences(std::size_t levelRow) const
     return manifest;
 }
 
-bool FileSceneRuntime::CancelLevelCommit(Renderer& renderer, std::string& error)
+bool FileSceneRuntime::CancelLevelCommit(Renderer& renderer, std::string& error,
+    const std::function<bool(std::span<const std::string>)>& beforeDelete)
 {
     error.clear();
+    m_lastLevelUnloadBatch.clear();
 
     if(!m_levelCommit)
     {
@@ -1585,10 +1649,11 @@ bool FileSceneRuntime::CancelLevelCommit(Renderer& renderer, std::string& error)
     }
 
     // The inserted part is unloaded as a loaded level is (Committing -> Unloading -> Unloaded).
-    return UnloadLevel(renderer, levelRow, error);
+    return UnloadLevel(renderer, levelRow, error, beforeDelete);
 }
 
-bool FileSceneRuntime::UnloadLevel(Renderer& renderer, std::size_t levelRow, std::string& error)
+bool FileSceneRuntime::UnloadLevel(Renderer& renderer, std::size_t levelRow, std::string& error,
+    const std::function<bool(std::span<const std::string>)>& beforeDelete)
 {
     // ECS phase 9 (9e-8): one batch of everything (the batched unload with no frame budget).
     if(!BeginLevelUnload(levelRow, error))
@@ -1597,11 +1662,16 @@ bool FileSceneRuntime::UnloadLevel(Renderer& renderer, std::size_t levelRow, std
     }
 
     LevelCommitStep step = LevelCommitStep::Progress;
+    std::vector<std::string> removed;
 
     while(step == LevelCommitStep::Progress)
     {
-        step = AdvanceLevelUnload(renderer, 0, error);
+        step = AdvanceLevelUnload(renderer, 0, error, beforeDelete);
+        removed.insert(removed.end(), m_lastLevelUnloadBatch.begin(), m_lastLevelUnloadBatch.end());
     }
+
+    // Every object that left, also when a later batch failed.
+    m_lastLevelUnloadBatch = std::move(removed);
 
     return step == LevelCommitStep::Done;
 }

@@ -1,24 +1,13 @@
 #ifndef ENGINE_RTXDI_REUSE_BRIDGE
 #define ENGINE_RTXDI_REUSE_BRIDGE
 
-// RTXPT.3 R3.5/R3.6: the RTXDI application-bridge callbacks for fused spatiotemporal reuse
-// (RTXDI_DISpatioTemporalResampling). Included after RtxdiApplicationBridge.hlsli, by the raster-primary ReSTIR
-// DI library only. The temporal neighbor and the spatial neighbors both come from the previous frame's
-// reservoirs and surfaces; there is no same-frame spatial pass.
+// RTXDI's application-bridge callbacks for ReSTIR GI's temporal and spatial reuse. Included after
+// RtxdiApplicationBridge.hlsli by the direct pass's GI reuse stages (PATH_TRACE_RTXDI_STAGE 8 and 9) only. ReSTIR DI reuses
+// nothing; its callbacks were removed on 2026-12-20.
 //
 // The includer provides, before including this file:
 //   RAB_Surface RtxdiBridgeLoadSurface(int2 pixel, bool previousFrame);  (invalid outside the view or background)
-//   bool RtxdiBridgeVisible(RAB_Surface surface, RAB_LightSample lightSample);
-//   int RtxdiBridgeTranslateLightIndex(int lightIndex, bool currentToPrevious);  (-1: no reusable counterpart)
-//   int2 RtxdiBridgeViewSize();
 //   #define RTXDI_NEIGHBOR_OFFSETS_BUFFER   (a Buffer<float2>)
-//
-// Ray-traced bias correction (the approved configuration) weights each previous neighbor by its target times
-// its visibility, which assumes stored reservoirs no longer hold occluded samples: the includer stores with
-// RTXDI_StoreVisibilityInDIReservoir(..., discardIfInvisible = true). Previous-surface visibility is traced
-// through the current TLAS. While no transform changed since the reused frame, that TLAS is the previous one and the
-// test is exact. PT.2A keeps history through transform-only updates (any other geometry change still drops it); the
-// previous TLAS is not retained, so after moved transforms the test sees the current occluders (see below).
 
 struct RAB_Material
 {
@@ -31,7 +20,7 @@ struct RAB_Material
 RAB_Material RAB_GetMaterial(RAB_Surface surface)
 {
     RAB_Material material;
-    // Without the layer-map presence bits, which the compact reuse record does not keep.
+    // Without the layer-map presence bits: a map does not change which lobes a surface has.
     material.lobeFlags = surface.surface.material.lobeFlags & ~GPU_MATERIAL_MAP_FLAGS;
     material.roughness = surface.surface.material.roughness;
     material.metallic = surface.surface.material.metallic;
@@ -76,25 +65,5 @@ int2 RAB_ClampSamplePositionIntoView(int2 pixelPosition, bool previousFrame)
 {
     return pixelPosition;
 }
-
-int RAB_TranslateLightIndex(uint lightIndex, bool currentToPrevious)
-{
-    return RtxdiBridgeTranslateLightIndex(int(lightIndex), currentToPrevious);
-}
-
-// Visibility of a light sample from a previous surface, for the bias-correction weight of that neighbor. The sample was
-// formed at previousSurface, so the ray starts there; currentSurface is the SDK's fallback and is not needed.
-// PT.2A, after moved transforms: the ray still starts at the previous surface but meets the current occluders, a
-// transient bias in the MIS normalization near moving objects and their shadows. RTXDI's documented alternative, starting
-// from currentSurface (the temporal neighbor's fallback) toward the same light point, measured clearly more biased (up to
-// 6-7% of 16 x 16 tiles off by more than 5%, against 2% here; PT2A_ReSTIR_DI_History_Visibility.md). Shading is unaffected:
-// the selected sample is always shadow-tested from the current surface through the current TLAS.
-bool RAB_GetTemporalConservativeVisibility(RAB_Surface currentSurface, RAB_Surface previousSurface,
-    RAB_LightSample lightSample)
-{
-    return previousSurface.valid && lightSample.sample.valid && RtxdiBridgeVisible(previousSurface, lightSample);
-}
-
-#include "Rtxdi/DI/SpatioTemporalResampling.hlsli"
 
 #endif

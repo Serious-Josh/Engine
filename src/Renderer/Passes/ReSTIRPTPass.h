@@ -109,12 +109,6 @@ struct ReSTIRPTSettings
     // the ReGIR slots. The Editor's "Adaptive x1 light sampling" or ENGINE_RESTIR_PT_LIST_START=off switches it off at run
     // time; ENGINE_RESTIR_PT_LIST_PROTOTYPE=0 compiles it out (then this is ignored).
     bool regirListPrototype = true;
-    // Residual boiling P1 (on by default, user decision 2026-11-24; ENGINE_RESTIR_PT_MIRROR_X1=0 or the Editor turns it off):
-    // the first non-delta vertex of a camera mirror chain (x2 behind a delta x1, or x3 behind delta x1 and x2) shades what the
-    // camera sees in the mirror, so its table-light NEE uses x1's light sampler and candidate count instead of the
-    // deep-vertex ones. Proposal only (each candidate keeps its unbiased weight and p_1), so it is not part of the history
-    // signature. Documentation/Rendering/ReSTIR_PT_Residual_Boiling_Investigation.md.
-    bool mirrorChainX1Sampling = true;
     // Window noise (2026-12-08): light sampling takes emissive mesh lights at a surface seen through clear glass or in a mirror
     // (RESTIR_PT_CHAIN_MESH_LIGHTS). ENGINE_PT_GLASS_MESH_LIGHTS=0 turns it off.
     bool chainMeshLights = true;
@@ -393,9 +387,10 @@ class ReSTIRPTPass
     // 64 counters, then the T-2.1 round 3 diagnostics (test only, self-shift runs): histograms, energy sums and dumps (see
     // RESTIR_PT_COUNTER_GEOMETRY .. RESTIR_PT_COUNTER_DUMPS in RestirPtInitialBody.hlsli). M5.6 Stage 0: 80 words from 14208,
     // the zero-contribution classification (RESTIR_PT_COUNTER_ZERO); M5.6 O0 investigation: 64 words from 14288
-    // (RESTIR_PT_COUNTER_ZERO2); M5.6 B5: 32 words from 14352 (RESTIR_PT_COUNTER_SHIFTS). Point-light noise investigation
-    // (temporary): 128 x 68 records of 20 words from 14384 (RESTIR_PT_COUNTER_PNC_LOG).
-    static constexpr std::uint32_t CounterCount = 14384 + 128 * 68 * 20;
+    // (RESTIR_PT_COUNTER_ZERO2); M5.6 B5: 32 words from 14352 (RESTIR_PT_COUNTER_SHIFTS). Then the last 32 words: the layered
+    // split (RESTIR_PT_COUNTER_LAYERED, 8 words) and the distant roulette (RESTIR_PT_COUNTER_ROULETTE, 24 words). R-15: the
+    // retired point-light noise log (128 x 68 records of 20 words) no longer pads the buffer.
+    static constexpr std::uint32_t CounterCount = 14384 + 32;
     static constexpr std::uint64_t LightTileEntryBytes = 8;
 
     ReSTIRPTPass() = default;

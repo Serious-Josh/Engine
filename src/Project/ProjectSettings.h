@@ -54,19 +54,6 @@ enum class ProjectDlssQuality
     Performance
 };
 
-enum class ProjectPathTraceDenoiser
-{
-    Off,
-    Engine,
-    NrdReblur,
-    NrdRelax,
-    NrdHybrid,
-    // RR.1D: experimental DLSS Ray Reconstruction (Editor only). The path tracer runs as for NrdHybrid, whose signal extraction RR
-    // reads; RR replaces NRD and DLSS Super Resolution. dlss and dlssQuality select its preset (dlss off: DLAA). Unavailable or
-    // failed, NRD Hybrid renders (plus Super Resolution at a preset); packaged games always render NRD Hybrid.
-    DlssRayReconstruction
-};
-
 // M5.1: Path Tracing's light-transport estimator. ReSTIRDI is production (ReSTIR DI direct light plus the indirect path tracer);
 // ReSTIRPTEnhanced is the experimental unified ReSTIR PT Enhanced renderer (configuration B), Editor-only: packaged games
 // always render ReSTIRDI.
@@ -134,11 +121,12 @@ struct PathTracingRenderingSettings
 
     ProjectPsrMode psrMode = ProjectPsrMode::TwoBounce;
 
+    // Path Tracing is denoised by DLSS Ray Reconstruction only (R-45; without it Ray Tracing renders): dlss and dlssQuality
+    // select its preset (dlss off: DLAA).
     bool dlss = false;
     ProjectDlssQuality dlssQuality = ProjectDlssQuality::Quality;
 
     bool cameraJitter = false;
-    ProjectPathTraceDenoiser denoiser = ProjectPathTraceDenoiser::NrdHybrid;
     ProjectPathTraceDenoiserView denoiserView = ProjectPathTraceDenoiserView::Normal;
     ProjectPathTraceDenoiserSignal denoiserSignal = ProjectPathTraceDenoiserSignal::Diffuse;
     float viewExposureStops = 0.0f;
@@ -419,7 +407,6 @@ std::string_view ToSerializedName(ProjectToneMapper value);
 std::string_view ToSerializedName(ProjectReflectionDenoiser value);
 std::string_view ToSerializedName(ProjectPsrMode value);
 std::string_view ToSerializedName(ProjectDlssQuality value);
-std::string_view ToSerializedName(ProjectPathTraceDenoiser value);
 std::string_view ToSerializedName(ProjectPathTraceEstimator value);
 std::string_view ToSerializedName(ProjectPathTraceDenoiserView value);
 std::string_view ToSerializedName(ProjectPathTraceDenoiserSignal value);

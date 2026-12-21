@@ -7,6 +7,8 @@
 #include "Engine/WorldVoxelBake.h"
 #include "Engine/PackagedAudioBanks.h"
 #include "Engine/PackagedBootstrap.h"
+#include "Engine/MeshCollisionLibrary.h"
+#include "Engine/PackagedCollision.h"
 #include "Engine/PackagedOpacityMicromaps.h"
 #include "Engine/PackagedRenderingSettings.h"
 #include "Engine/PackagedWeather.h"
@@ -427,6 +429,9 @@ struct BuildAssets
     // A World as it was saved, before its threads became meshes: what its voxels were baked from.
     std::shared_ptr<const SceneDocument> savedWorld;
     std::size_t voxelEntries = 0;
+
+    // The collision data the mesh cook made, held until after the scene cook, which takes every earlier asset for a mesh.
+    std::vector<std::pair<AssetID, std::vector<std::byte>>> collisions;
 
     // Threads (T5): the cooked meshes BakeThreadSets made from Thread Set cells, by asset ID (not registered assets).
     std::set<std::string> bakedThreadMeshes;
@@ -1363,6 +1368,21 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         }
     }
 
+    // What the game's Mesh and Convex Hull colliders ask for, by mesh: the collider type and its level of detail.
+    std::map<std::string, std::set<std::pair<Physics::ColliderType, std::int32_t>>> collisionUses;
+
+    for (const auto& object : request.Content().objects)
+    {
+        if (object.physics && Physics::UsesCollisionGeometry(object.physics->colliderType))
+        {
+            if (const auto assetID = AssetID::ParseReference(object.meshReference))
+            {
+                const bool hull = object.physics->colliderType == Physics::ColliderType::ConvexHull;
+                collisionUses[assetID->ToString()].emplace(object.physics->colliderType, hull ? 0 : object.physics->collisionLevel);
+            }
+        }
+    }
+
     const CookedMesh::Policy meshPolicy;
     const std::string meshBudget = "A cooked mesh holds at most " + Mebibytes(meshPolicy.maxDecodedBytes) + " of geometry (" +
         Mebibytes(meshPolicy.maxPayloadBytes) + " per payload): split it into smaller meshes in your modelling tool, then build again.";
@@ -1383,6 +1403,7 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         bool voxel = false;
         bool micromaps = false;
         std::uint64_t estimate = 0;
+        std::set<std::pair<Physics::ColliderType, std::int32_t>> collisions;
     };
     struct CookedMeshItem
     {
@@ -1392,6 +1413,8 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         std::shared_ptr<const ImportedMesh> geometry;
         // M6: the texture coordinates and indices of a mesh with masked use (opacity micromap keys).
         std::shared_ptr<const BuildAssets::MicromapMesh> micromaps;
+        std::vector<std::pair<AssetID, std::vector<std::byte>>> collisions;
+        std::vector<std::string> collisionErrors;
         bool cacheHit = false;
     };
 
@@ -1437,9 +1460,12 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
         // Import peak, as mesh preparation estimates it (12 bytes per source byte plus 8 MiB), within the pool's budget.
         const bool voxel = voxelMeshIDs.contains(meshIDText);
         const bool micromaps = build.micromapMeshIDs.contains(meshIDText);
+        const auto collisions = collisionUses.find(meshIDText);
+        const bool collides = collisions != collisionUses.end();
         items.push_back({assetID, RecordName(*assetRecord), " (" + Mebibytes(sourceBytes) + " source)", resolvedAsset.resolvedPath,
-            build.sourcePins.back()->handle, assetRecord->meshImportUnits, voxel || micromaps, voxel, micromaps,
-            (std::min)(sourceBytes * 12 + 8ull * 1024 * 1024, pool.MemoryBudget())});
+            build.sourcePins.back()->handle, assetRecord->meshImportUnits, voxel || micromaps || collides, voxel,
+            micromaps, (std::min)(sourceBytes * 12 + 8ull * 1024 * 1024, pool.MemoryBudget()),
+            collides ? collisions->second : decltype(MeshItem::collisions){}});
     }
 
     const auto cook = [&](std::size_t index, const JobPool::Context&)
@@ -1538,6 +1564,23 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
             result.micromaps = std::move(micromaps);
         }
 
+        // Through the Editor's cache: what Play already cooked is only read here.
+        for (const auto& [type, level] : item.collisions)
+        {
+            const MeshCollisionLibrary::Cooked cooked =
+                MeshCollisionLibrary::Prepare(*result.geometry, type, level, projectRoot / "Cache" / "Collision");
+
+            if (cooked.geometry)
+            {
+                result.collisions.emplace_back(PackagedCollision::ID(item.id, type, level), cooked.geometry->Payload());
+            }
+            else
+            {
+                // The collider is left out in Play too; the game says so for each object.
+                result.collisionErrors.push_back(cooked.error);
+            }
+        }
+
         if (!item.voxel)
         {
             result.geometry.reset();
@@ -1563,6 +1606,13 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
             build.voxelMeshes[items[index].id.ToString()] = std::move(cooked.geometry);
         }
 
+        std::ranges::move(cooked.collisions, std::back_inserter(build.collisions));
+
+        for (const std::string& error : cooked.collisionErrors)
+        {
+            Log::Warning("Build Game: mesh " + items[index].name + " has no collision: " + error);
+        }
+
         if (cooked.micromaps)
         {
             build.micromapMeshes[items[index].id.ToString()] = std::move(cooked.micromaps);
@@ -1583,6 +1633,24 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     }
     Log::Info("Build Game meshes: " + std::to_string(items.size()) + " cooked, " + std::to_string(cacheHits) +
         " from the project's mesh cache, " + std::to_string(items.size() - cacheHits) + " imported.");
+}
+
+void AppendMeshCollisions(BuildAssets& build)
+{
+    std::uint64_t bytes = 0;
+
+    for (auto& [id, payload] : build.collisions)
+    {
+        bytes += payload.size();
+        build.Append({id, EngineAssetPak::Type::Resource, PackagedCollision::PayloadVersion, std::move(payload)}, "mesh collision");
+    }
+
+    if (!build.collisions.empty())
+    {
+        Log::Info("Build Game collision: " + std::to_string(build.collisions.size()) + " meshes and hulls, " + Mebibytes(bytes) + ".");
+    }
+
+    build.collisions.clear();
 }
 
 // ECS phase 9 (9g-4): the scene payloads, cooked v2 (CookedLevel). A standalone scene is one Local payload under its identity; a
@@ -2417,21 +2485,30 @@ void DeployRuntimeFiles(const Request& request, const AssetID& sceneAssetID,
 
     deploymentFiles.emplace_back("AngelScriptNotices.txt");
 
-    // PS.5E: DLSS Super Resolution's runtime, only for saved settings that can use it (Path Tracing with a denoiser;
-    // without one DLSS is never eligible). NGX loads nvngx_dlss.dll from beside the executable. The runtime directory
-    // holds the SDK's production lib/Windows_x86_64/rel copy (engine_deploy_dlss(EngineRuntime)); the watermarked
-    // development DLL is never deployed there. A game that requests DLSS is never built without its runtime.
+    // PS.5E: DLSS Super Resolution's runtime, only for saved settings that can use it (Path Tracing with DLSS on). NGX
+    // loads nvngx_dlss.dll from beside the executable. The runtime directory holds the SDK's production
+    // lib/Windows_x86_64/rel copy (engine_deploy_dlss(EngineRuntime)); the watermarked development DLL is never deployed
+    // there. A game that requests DLSS is never built without its runtime.
     // Cooked-game port: Ray Reconstruction (nvngx_dlssd.dll) and Frame Generation (nvngx_dlssg.dll) ship the same way,
     // each only when the saved settings select it (user decision 2026-11-26). NGX initializes only with the Super
     // Resolution runtime beside the executable, so either one also ships nvngx_dlss.dll.
     const RenderingSettings& rendering = request.projectSettings.rendering;
     const bool pathTracing = rendering.lightingMode == ProjectLightingMode::PathTracing;
-    const bool rayReconstructionSelected = pathTracing &&
-        rendering.pathTracing.denoiser == ProjectPathTraceDenoiser::DlssRayReconstruction;
+    // R-45: Path Tracing is denoised by Ray Reconstruction only, so a Path Tracing game ships it whenever the runtime
+    // directory has it. It is not required: a game without it renders Ray Tracing, as on a PC without Ray Reconstruction.
+    const bool rayReconstructionAvailable = fs::is_regular_file(request.runtimeDirectory / "nvngx_dlssd.dll") &&
+        fs::is_regular_file(request.runtimeDirectory / "nvngx_dlss.dll");
+    const bool rayReconstructionSelected = pathTracing && rayReconstructionAvailable;
     const bool frameGenerationSelected = rendering.frameGeneration.enabled;
-    const bool superResolutionSelected = pathTracing && rendering.pathTracing.dlss &&
-        rendering.pathTracing.denoiser != ProjectPathTraceDenoiser::Off;
+    const bool superResolutionSelected = pathTracing && rendering.pathTracing.dlss;
     const bool dlssUsable = superResolutionSelected || rayReconstructionSelected || frameGenerationSelected;
+
+    if(pathTracing && !rayReconstructionAvailable)
+    {
+        Log::Warning("Build Game: the runtime directory has no DLSS Ray Reconstruction runtime (nvngx_dlssd.dll and "
+            "nvngx_dlss.dll), so Path Tracing is unavailable in this game and it renders Ray Tracing. Build EngineRuntime "
+            "with the NVIDIA DLSS SDK to ship it.");
+    }
 
     // One NGX runtime: required when a selected feature needs it, named in the failure, and deployed beside the game.
     const auto deployDlssRuntime = [&](const char* fileName, const std::string& feature)
@@ -2731,6 +2808,7 @@ bool Service::Start(Request request, std::string& error)
                 CookSceneAssets(request, sceneAssetID, build, progress);
                 const double sceneMilliseconds = stage();
                 // After the scene: scene cooking treats every earlier asset as a mesh input.
+                AppendMeshCollisions(build);
                 CookScriptAssets(request, build, progress);
                 CookAudioBanks(request, build, progress);
                 CookAcousticMaterials(request, build);

@@ -49,7 +49,7 @@ struct LevelStageRequest
     std::filesystem::path relativePath;
     SceneLevels::WorldPolicies policies;
     // ECS phase 9 (9g-6): when set, the level is read from this archive (its cooked v2 Local payload under the asset ID levelID)
-    // and decoded on the worker instead of reading the file; the source bytes are then the document's canonical serialization.
+    // and decoded on the worker instead of reading the file. A packaged game never saves, so the source then has no bytes.
     std::shared_ptr<const CookedMeshSource::ArchiveProvider> archive;
 };
 
@@ -80,6 +80,8 @@ struct StagedLevel
     std::string error;
     CompositeWorldSource source;
     std::vector<SceneObjectDocument> slice;
+    // Every object of the slice passed ValidateSceneObjectComponents, on the staging thread.
+    bool componentsValidated = false;
     // The member's own object ids (its GUID table), in document order.
     std::vector<std::string> guids;
     // What the level references (P9's manifest input): mesh and material references, script assets.
@@ -88,7 +90,7 @@ struct StagedLevel
     std::vector<std::string> scriptReferences;
     // ECS phase 9 (9e-9): the slice's manifest.
     LevelManifest manifest;
-    // FNV-1a of the source bytes.
+    // FNV-1a of the bytes read (the file's, or the archive entry's).
     std::uint64_t contentHash = 0;
 };
 

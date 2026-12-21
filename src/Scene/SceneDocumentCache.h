@@ -48,6 +48,9 @@ namespace SceneDocumentCache
 
     // A private, editable copy of a shared document.
     SceneDocument Copy(const SceneDocument& document);
+    // T-15: the same copy with room for `objectCapacity` objects (reserving after the copy copied every object again: their
+    // move may throw, so the vector copies them when it grows).
+    SceneDocument Copy(const SceneDocument& document, std::size_t objectCapacity);
 
     void Clear();
 

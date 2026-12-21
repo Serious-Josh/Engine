@@ -1,5 +1,6 @@
 #include "Scene/FileSceneRuntime.h"
 #include <atomic>
+#include "Scene/ResidencyPacing.h"
 #include "Scene/SceneDocumentAdapter.h"
 #include "Renderer/Renderer.h"
 #include "Renderer/RenderSlotView.h"
@@ -232,9 +233,24 @@ bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, c
 
         if(left != leaving.size() || count != m_ecsShadow->AuthoredCount() || count != registeredDocument.objects.size())
         {
-            error = "The scene changed by more than these objects.";
+            error = "The scene changed by more than these objects (" + std::to_string(before) + " presented, " +
+                std::to_string(left) + " of " + std::to_string(leaving.size()) + " leaving, " + std::to_string(placed.size()) +
+                " joining; the scene has " + std::to_string(m_ecsShadow->AuthoredCount()) + ", physics " +
+                std::to_string(registeredDocument.objects.size()) + ").";
             return false;
         }
+
+        // The objects that stay were checked when this batch's insertion or removal began, and nothing else changed since.
+        const InPlaceStructureEdit& edit = m_lastInPlaceStructureEdit;
+        const auto& verified = association.verified;
+        const bool keepCheck = ResidencyPacing::KeepSessionChecksEnabled() && verified && verified->association == &association &&
+            verified->registry == m_ecsShadow.get() && verified->registryGeneration == m_ecsShadow->Generation() &&
+            verified->authoredCount == before && verified->mappingStructureRevision == verified->structureRevision &&
+            edit.addedSlots.size() == placed.size() && edit.removedSlots.size() == left &&
+            verified->editRevision == edit.fromEditRevision && m_fileScene.GetEditRevision() == edit.toEditRevision &&
+            verified->structureRevision == edit.fromStructureRevision &&
+            m_scene.GetStructureRevision() == edit.toStructureRevision &&
+            m_objectMapping.structureRevision == edit.toStructureRevision;
 
         std::vector<std::size_t> positions;
         std::vector<SceneObjectMetadata> objects;
@@ -319,7 +335,20 @@ bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, c
         association.serial = NextAssociationSerial();
         association.structureRevision = m_scene.GetStructureRevision();
         association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
-        association.verified.reset();
+
+        // The joining objects were checked one by one above. Debug builds still compare with the whole check.
+        if(keepCheck)
+        {
+            const auto revisions = m_scene.GetSlots().GetBindingRevisions();
+            association.verified = PhysicsPresentationAssociation::VerifiedInputs{m_ecsShadow.get(), m_ecsShadow->Generation(), count,
+                m_fileScene.GetEditRevision(), m_scene.GetStructureRevision(), m_objectMapping.structureRevision,
+                {revisions.begin(), revisions.end()}, &association};
+        }
+        else
+        {
+            association.verified.reset();
+        }
+
 #ifndef NDEBUG
         GuardPresentationMaterialIndices(renderer, true, false);
 
@@ -530,11 +559,11 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
     const bool hierarchyWasCurrent = indexWasCurrent && m_retainedHierarchy && m_retainedHierarchy->storage == storageBefore &&
         m_retainedHierarchy->editRevision == m_fileScene.GetEditRevision() && m_retainedHierarchy->validityEpoch == m_validityEpoch;
     InvalidateValidatedObjects(); // Revised S0.3: runtime bindings or presentation change here.
-    const auto keepIndex = [&]
+    const auto stampIndex = [&]
     {
         if (!indexWasCurrent || !m_validatedIndex)
         {
-            return;
+            return false;
         }
 
         m_validatedIndex->storage = CaptureMetadataFingerprint();
@@ -544,6 +573,15 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
         {
             m_retainedHierarchy->storage = m_validatedIndex->storage;
             m_retainedHierarchy->validityEpoch = m_validityEpoch;
+        }
+
+        return true;
+    };
+    const auto keepIndex = [&]
+    {
+        if (!stampIndex())
+        {
+            return;
         }
 
 #ifndef NDEBUG
@@ -562,6 +600,12 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
         }
 #endif
     };
+
+    // Nothing has changed yet: the checks below read the index as it is, instead of building it again from every object.
+    if (ResidencyPacing::KeepSessionChecksEnabled())
+    {
+        stampIndex();
+    }
 
     error.clear();
     try

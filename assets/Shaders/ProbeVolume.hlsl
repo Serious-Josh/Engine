@@ -1,6 +1,6 @@
 // Ray Tracing mode L3b: the probe volume's update (ProbeVolume.hlsli for the layout and the readers).
 // CSProbeTrace: one group per probe updated this frame, one ray per thread in a spherical Fibonacci set rotated every frame.
-//   A hit is shaded cheaply, as Metro Exodus Enhanced shades its GI hits: the material's average colour (its texture's last
+//   A hit is shaded cheaply (ProbeHitShading.hlsli), as Metro Exodus Enhanced shades its GI hits: the material's average colour (its texture's last
 //   mip), the sun through its cascades and the atlas's shadowed Lights (ShadowData.hlsli, no shadow rays), the previous
 //   frame's probes for the further bounces, and its average emission. A miss takes the sky. Writes radiance and distance.
 // CSProbeBlend: the same group per probe blends its rays into the probe's irradiance and distance texels with hysteresis,
@@ -10,6 +10,7 @@
 #include "SceneRayMask.hlsli"
 #include "ShadowData.hlsli"
 #include "ProbeVolume.hlsli"
+#include "ProbeHitShading.hlsli"
 
 static const uint ProbeRays = 64u;
 
@@ -108,21 +109,7 @@ float4 ProbeTrace(float3 origin, float3 direction)
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     const RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
     const uint primitive = COMMITTED_TRIANGLE_INDEX(query);
-    uint3 indices = uint3(primitive * 3u, primitive * 3u + 1u, primitive * 3u + 2u);
-
-    if(instance.indexed != 0u)
-    {
-        ByteAddressBuffer indexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.indexBufferIndex)];
-        indices = indexBuffer.Load3(primitive * 3u * 4u);
-    }
-
-    ByteAddressBuffer vertexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBufferIndex)];
-    const float3 position0 = asfloat(vertexBuffer.Load3(indices.x * instance.vertexStride));
-    const float3 position1 = asfloat(vertexBuffer.Load3(indices.y * instance.vertexStride));
-    const float3 position2 = asfloat(vertexBuffer.Load3(indices.z * instance.vertexStride));
-    float3 normal = mul(cross(position1 - position0, position2 - position0), (float3x3)query.CommittedWorldToObject3x4());
-    const float lengthSquared = dot(normal, normal);
-    normal = lengthSquared > 1.0e-30f && isfinite(lengthSquared) ? normal * rsqrt(lengthSquared) : -direction;
+    float3 normal = ProbeHitNormal(instance, primitive, (float3x3)query.CommittedWorldToObject3x4(), direction);
     const float distance = query.CommittedRayT();
     const bool backFace = dot(normal, direction) > 0.0f;
     const uint hitMaterial = ResolveHitMaterial(instance, primitive);
@@ -148,79 +135,12 @@ float4 ProbeTrace(float3 origin, float3 direction)
     }
 
     const float3 position = origin + direction * distance;
-    float3 albedo = 0.5f;
-    float3 emission = 0.0f;
+    float3 albedo;
+    float3 emission;
+    ProbeHitMaterial(materials, materialCount, hitMaterial, probeMaterialSampler, emissionScale, albedo, emission);
 
-    if(hitMaterial < materialCount)
-    {
-        const GPUMaterial material = materials[hitMaterial];
-        float3 average = 1.0f;
-
-        if(material.textureIndex != 0xFFFFFFFFu)
-        {
-            // The texture's last mip: its average colour (Metro shades GI hits with a per-object average, no texture).
-            Texture2D<float4> texture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-            average = texture.SampleLevel(probeMaterialSampler, float2(0.5f, 0.5f), 16.0f).rgb;
-        }
-
-        albedo = saturate(material.baseWeight) * saturate(material.baseColor * average) * (1.0f - saturate(material.metallic));
-        emission = MaterialEmission(material, probeMaterialSampler, float2(0.5f, 0.5f), 16.0f) * emissionScale;
-        albedo = all(isfinite(albedo)) ? albedo : 0.0f;
-        emission = all(isfinite(emission)) ? max(emission, 0.0f) : 0.0f;
-    }
-
-    // Direct light: the sun through its cascades, the shadowed Lights through the atlas.
-    float3 irradiance = 0.0f;
-    const float sunCosine = saturate(dot(normal, sunDirectionToLight));
-
-    if(sunCosine > 0.0f && any(sunRadiance > 0.0f))
-    {
-        float visibility;
-
-        if(ShadowDataHeader(shadowDataIndex).x != 0u)
-        {
-            visibility = ShadowDataSunVisibility(shadowDataIndex, probeLinearClamp, position, normal, sunDirectionToLight);
-        }
-        else
-        {
-            // No cascades this frame (ray-traced sun shadows, the High setting): one shadow ray.
-            RayDesc shadowRay;
-            shadowRay.Origin = position + normal * 0.01f;
-            shadowRay.Direction = sunDirectionToLight;
-            shadowRay.TMin = 0.0f;
-            shadowRay.TMax = 1.0e5f;
-            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> shadowQuery;
-            shadowQuery.TraceRayInline(probeScene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, SHADOW_RAY_MASK, shadowRay);
-            MATERIAL_ALPHA_TEST_PROCEED_SHADOW(shadowQuery, instanceDataIndex, materialBufferIndex)
-            visibility = shadowQuery.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 0.0f : 1.0f;
-        }
-
-        irradiance += sunRadiance * sunCosine * visibility;
-    }
-
-    // L9: the point and spot Lights whose range reaches the hit's world grid cell (through their maps where they have one).
-    const uint2 cellLights = ShadowDataCellLights(shadowDataIndex, position);
-
-    for(uint shadowed = 0u; shadowed < cellLights.y; ++shadowed)
-    {
-        const uint lightIndex = ShadowDataCellLight(shadowDataIndex, cellLights, shadowed);
-
-        if(lightIndex >= lightCount)
-        {
-            continue;
-        }
-
-        const GPULight light = SceneLightLoad(lightBufferIndex, lightIndex);
-        float3 toLight;
-        const float3 incidence = EvaluateSceneLightIncidence(light, position, toLight);
-        const float cosine = saturate(dot(normal, toLight));
-
-        if(cosine > 0.0f && all(isfinite(incidence)) && any(incidence > 0.0f))
-        {
-            irradiance += incidence * cosine * ShadowDataLocalVisibility(shadowDataIndex, probeLinearClamp, lightIndex,
-                light.position, position, normal, 1u);
-        }
-    }
+    float3 irradiance = ProbeHitLightIrradiance(probeScene, probeLinearClamp, shadowDataIndex, instanceDataIndex, materialBufferIndex,
+        lightBufferIndex, lightCount, sunDirectionToLight, sunRadiance, position, normal);
 
     // Further bounces: the previous frame's probes at the hit (the sky fills what they do not cover).
     const float4 probes = ProbeVolumeIrradiance(probeDataIndex, probeLinearClamp, position, normal, direction);

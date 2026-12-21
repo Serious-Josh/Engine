@@ -500,15 +500,96 @@ bool RayTracingSceneResources::Update(
         }
     };
 
-    // All of them when the masked set or the micromap cache changed or this membership has not applied them yet, otherwise
-    // only those whose level of detail changed.
-    if (m_membership->maskedMaterialRevision != m_maskedMaterialRevision)
+    // All of them when the masked set or the micromap cache changed or this membership has not applied them yet. P-17: when
+    // only some meshes' micromap entries became ready or failed (NoteMicromapsChanged), only the instances of those meshes
+    // (and their donations); otherwise only those whose level of detail changed.
+    const bool fullOpacityPass = m_membership->maskedMaterialRevision != m_maskedMaterialRevision;
+    // Without micromaps nothing answers differently per mesh (the flags follow the masked set alone).
+    if (!micromaps)
+    {
+        m_micromapChangedMeshes.clear();
+        m_micromapChangedMaterials.clear();
+        m_micromapChangedLevels.clear();
+    }
+
+    const bool partialOpacityPass = !fullOpacityPass && micromaps &&
+        (!m_micromapChangedMeshes.empty() || !m_micromapChangedMaterials.empty() || !m_micromapChangedLevels.empty());
+
+    // The meshes drawn with a changed material join the changed meshes (all their instances are revisited).
+    if (partialOpacityPass && !m_micromapChangedMaterials.empty())
     {
         const std::size_t objects = (std::min)(slots.Count(), m_membership->slotMaterialIndices.size());
 
+        for (std::size_t object = 0; object < objects; ++object)
+        {
+            const auto& materials = m_membership->slotMaterialIndices[object];
+
+            if (std::any_of(materials.begin(), materials.end(),
+                    [&](unsigned int material) { return m_micromapChangedMaterials.contains(material); }))
+            {
+                if (const Mesh* const mesh = slots.GetMesh(object))
+                {
+                    m_micromapChangedMeshes.insert(mesh);
+                }
+            }
+        }
+
+        m_micromapChangedMaterials.clear();
+    }
+    // P-17: whether an object's mesh, or one of its levels, is among the changed meshes (every object in a full pass).
+    std::unordered_map<const Mesh*, bool> revisitedMeshes;
+    const auto revisit = [&](std::size_t object)
+    {
+        if (fullOpacityPass)
+        {
+            return true;
+        }
+
+        const Mesh* const mesh = slots.GetMesh(object);
+
+        if (!mesh)
+        {
+            return false;
+        }
+
+        const auto [known, first] = revisitedMeshes.try_emplace(mesh, false);
+
+        if (first)
+        {
+            bool changed = m_micromapChangedMeshes.contains(mesh);
+
+            for (std::size_t level = 0; !changed && level < mesh->GetLevelCount(); ++level)
+            {
+                changed = m_micromapChangedMeshes.contains(&mesh->GetLevel(level)) ||
+                    m_micromapChangedLevels.contains(mesh->GetLevel(level).GetLevelID());
+            }
+
+            known->second = changed;
+        }
+
+        return known->second;
+    };
+    // P-17 diagnostics: ENGINE_OMM_PASS_LOG=1 logs each opacity pass (OMMPASS|full or partial, objects visited, instances
+    // changed, main-thread ms).
+    static const bool opacityPassLog = [] { const char* value = std::getenv("ENGINE_OMM_PASS_LOG"); return value && *value == '1'; }();
+    const auto opacityPassStart = opacityPassLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const std::size_t opacityPassChangesBefore = changedInstanceIndices.size();
+
+    if (fullOpacityPass || partialOpacityPass)
+    {
+        const std::size_t objects = (std::min)(slots.Count(), m_membership->slotMaterialIndices.size());
+
+        // A partial pass retires only its own meshes' unasked entries (the others are still wanted).
         if (micromaps)
         {
-            m_opacityMicromaps->BeginAcquire();
+            if (fullOpacityPass)
+            {
+                m_opacityMicromaps->BeginAcquire();
+            }
+            else
+            {
+                m_opacityMicromaps->BeginPartialAcquire();
+            }
         }
 
         // Building a donated mesh's opaque BLAS again waits its turn while nothing visible needs it (the instances of a level
@@ -569,6 +650,11 @@ bool RayTracingSceneResources::Update(
 
         for (std::size_t object = 0; object < objects && micromaps; ++object)
         {
+            if (!revisit(object))
+            {
+                continue;
+            }
+
             const std::size_t instanceIndex = m_membership->renderObjectToInstance[object];
             const Mesh* const mesh = instanceIndex < m_membership->instances.size() &&
                 m_membership->instances[instanceIndex].mask != 0 && slots.IsRendered(object) ? slots.GetMesh(object) : nullptr;
@@ -583,7 +669,7 @@ bool RayTracingSceneResources::Update(
         {
             const std::size_t instanceIndex = m_membership->renderObjectToInstance[object];
 
-            if (instanceIndex == InvalidInstanceIndex || instanceIndex >= m_membership->instances.size())
+            if (instanceIndex == InvalidInstanceIndex || instanceIndex >= m_membership->instances.size() || !revisit(object))
             {
                 continue;
             }
@@ -727,19 +813,57 @@ bool RayTracingSceneResources::Update(
                 std::find(moved.begin(), moved.end(), instance.bottomLevelIndex) != moved.end()));
         }
 
-        if (micromaps)
+        if (micromaps && fullOpacityPass)
         {
             m_opacityMicromaps->EndAcquire();
         }
+        else if (micromaps)
+        {
+            // The revisited meshes and their levels: the meshes whose entries this pass asked for again.
+            std::unordered_set<const Mesh*> revisited;
+
+            for (const auto& [mesh, changed] : revisitedMeshes)
+            {
+                if (changed)
+                {
+                    revisited.insert(mesh);
+
+                    for (std::size_t level = 0; level < mesh->GetLevelCount(); ++level)
+                    {
+                        revisited.insert(&mesh->GetLevel(level));
+                    }
+                }
+            }
+
+            m_opacityMicromaps->EndPartialAcquire(revisited);
+        }
 
         m_opaqueRebuildsWaiting = deferred && rebuiltTriangles >= OpaqueRebuildTriangles;
-        // A deferred donation is tried again next frame.
+        // A deferred donation is tried again next frame (a partial pass keeps its meshes for it).
         if (!deferred)
         {
-            m_membership->maskedMaterialRevision = m_maskedMaterialRevision;
+            if (fullOpacityPass)
+            {
+                m_membership->maskedMaterialRevision = m_maskedMaterialRevision;
+            }
+
+            m_micromapChangedMeshes.clear();
+            m_micromapChangedMaterials.clear();
+            m_micromapChangedLevels.clear();
+        }
+
+        if (opacityPassLog)
+        {
+            Log::Info(std::string("OMMPASS|") + (fullOpacityPass ? "full" : "partial") + "|objects=" + std::to_string(objects) +
+                "|visited=" + std::to_string(ways.size()) + "|changedInstances=" +
+                std::to_string(changedInstanceIndices.size() - opacityPassChangesBefore) + "|ms=" +
+                std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - opacityPassStart).count()) +
+                (deferred ? "|deferred" : ""));
         }
     }
-    else
+
+    // Level-of-detail swaps: a full pass covered them.
+    if (!fullOpacityPass)
     {
         for (const std::uint32_t slot : m_levelSwaps)
         {
@@ -1178,6 +1302,53 @@ void RayTracingSceneResources::DropMicromapDonation(std::size_t bottomLevelIndex
         m_compaction.retired.push_back(std::move(retired));
         m_micromapDonations.erase(donated);
     }
+}
+
+std::string RayTracingSceneResources::OpacityStateSummaryForTesting() const
+{
+    if (!m_membership)
+    {
+        return "none";
+    }
+
+    std::uint64_t hash = 1469598103934665603ull;
+    std::size_t own = 0;
+    std::size_t donated = 0;
+    std::size_t forced = 0;
+    const auto mix = [&](std::uint64_t value)
+    {
+        hash = (hash ^ value) * 1099511628211ull;
+    };
+
+    for (std::size_t index = 0; index < m_membership->instances.size(); ++index)
+    {
+        const RayTracingInstanceDescription& instance = m_membership->instances[index];
+        bool viaDonation = false;
+
+        if (instance.levelMesh)
+        {
+            const auto level = m_levelBLAS.find(instance.levelMesh->GetLevelID());
+            viaDonation = level != m_levelBLAS.end() && level->second.micromapArray != nullptr;
+        }
+        else if (!instance.IsPlaceholder())
+        {
+            const auto donation = m_micromapDonations.find(instance.bottomLevelIndex);
+            viaDonation = donation != m_micromapDonations.end() && donation->second.array != nullptr;
+        }
+
+        const bool viaOwn = instance.opacityMicromapBottomLevel != nullptr;
+        own += viaOwn ? 1 : 0;
+        donated += viaDonation && !viaOwn ? 1 : 0;
+        forced += instance.flags != 0 ? 1 : 0;
+        mix(index);
+        mix(instance.flags | (std::uint64_t(instance.mask) << 8) | (std::uint64_t(instance.shadowRaysOnly) << 16) |
+            (std::uint64_t(instance.unseenByRays) << 17) | (std::uint64_t(viaOwn) << 18) | (std::uint64_t(viaDonation) << 19));
+    }
+
+    char text[160];
+    std::snprintf(text, sizeof(text), "instances=%zu|forceNonOpaque=%zu|ownOMM=%zu|donatedOMM=%zu|hash=%016llx",
+        m_membership->instances.size(), forced, own, donated, static_cast<unsigned long long>(hash));
+    return text;
 }
 
 void RayTracingSceneResources::RetryMicromapDonations()
@@ -1965,6 +2136,7 @@ bool RayTracingSceneResources::AcquireTable(ID3D12Device* device, DescriptorHeap
     }
 
     const unsigned int capacity = count + (std::max)(count / 4, 64u);
+    const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateTableCreate);
     StreamingTelemetry::Add(StreamingTelemetry::Metric::PooledTableCreations, 1);
     return unordered ? table.InitializeUnorderedStorage(device, elementSize, capacity, heap) :
         table.InitializeStorage(device, elementSize, capacity, heap);
@@ -2319,6 +2491,7 @@ bool RayTracingSceneResources::BeginMembershipRecording(std::uint64_t generation
     }
 
     m_membership->recordingGeneration = generation;
+    m_lastRecordingGeneration = generation;
     return true;
 }
 
@@ -2459,6 +2632,8 @@ void RayTracingSceneResources::CollectRetiredMemberships(const CommandContext& c
     {
         return; // Device loss and unavailable fences are never completion proof.
     }
+
+    ReleaseAdoptedStaging(lifetime, completed);
 
     for(auto& bindings : m_retiredMaterialBindings)
     {
@@ -2827,3 +3002,223 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
     return findings;
 }
 #endif
+
+struct RayTracingSceneResources::ReferenceCheck
+{
+    static constexpr std::size_t DetailLimit = 120;
+
+    std::uint64_t frames = 0;
+    std::uint64_t instances = 0;
+    // Findings, one per instance and frame.
+    std::uint64_t freedVisible = 0;
+    std::uint64_t freedHidden = 0;
+    std::uint64_t reusedVisible = 0;
+    std::uint64_t reusedHidden = 0;
+    std::uint64_t otherVisible = 0;
+    std::uint64_t otherHidden = 0;
+    std::uint64_t staleDescriptions = 0;
+    std::uint64_t descriptors = 0;
+    std::uint64_t framesWithFreed = 0;
+    // Distinct findings already logged.
+    std::set<std::pair<std::size_t, std::uint64_t>> seen;
+    std::size_t details = 0;
+    std::vector<std::uint8_t> released;
+};
+
+void RayTracingSceneResources::CheckGPUReferences(const DescriptorHeap& heap, const std::vector<GPUMaterial>& materials)
+{
+    if (!m_membership)
+    {
+        return;
+    }
+
+    if (!m_referenceCheck)
+    {
+        m_referenceCheck = std::make_shared<ReferenceCheck>();
+        Log::Info("TLAS check on: instance addresses, records and materials are compared with live memory every frame.");
+    }
+
+    ReferenceCheck& check = *m_referenceCheck;
+    const MembershipSnapshot& membership = *m_membership;
+    const auto& written = membership.topLevel.GetWrittenInstances();
+    const auto& allocations = membership.topLevel.GetWrittenAllocations();
+    const std::uint64_t frame = AccelerationStructureLedger::GetFrame();
+    ++check.frames;
+
+    // A description may name a retired detail level: only pointers known to be alive are followed.
+    std::unordered_set<const BottomLevelAccelerationStructure*> levels;
+
+    for (const auto& [id, level] : m_levelBLAS)
+    {
+        levels.insert(level.blas.get());
+    }
+
+    const auto report = [&](std::size_t index, std::uint64_t key, const std::string& text)
+    {
+        if (!check.seen.emplace(index, key).second || check.details >= ReferenceCheck::DetailLimit)
+        {
+            return;
+        }
+
+        ++check.details;
+        const RayTracingInstanceDescription& instance = membership.instances[index];
+        const Mesh* const mesh = index < membership.materialBindings.size() ? membership.materialBindings[index].mesh : nullptr;
+        Log::Warning("TLAS check: frame " + std::to_string(frame) + ", slot " + std::to_string(index) + " (" +
+            (written[index].InstanceMask != 0 ? "visible" : "hidden") + ", at " +
+            std::to_string(instance.transform.m[0][3]) + " " + std::to_string(instance.transform.m[1][3]) + " " +
+            std::to_string(instance.transform.m[2][3]) + ", " + (instance.IsPlaceholder() ? std::string("placeholder") :
+            mesh ? "mesh of " + std::to_string(mesh->GetIndexCount() / 3) + " triangles, " +
+            (instance.levelMesh ? "level of " + std::to_string(instance.levelMesh->GetIndexCount() / 3) : std::string("full detail")) :
+            std::string("mesh gone")) + "): " + text);
+    };
+
+    const std::size_t count = (std::min)((std::min)(written.size(), allocations.size()), membership.instances.size());
+    check.instances = count;
+    bool freedThisFrame = false;
+
+    if (AccelerationStructureLedger::SelfTest() && check.frames == 600)
+    {
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            if (written[index].InstanceMask != 0)
+            {
+                Log::Info("TLAS check self-test: the geometry of slot " + std::to_string(index) + " counts as freed from now on.");
+                AccelerationStructureLedger::PretendFreed(allocations[index]);
+                break;
+            }
+        }
+    }
+
+    for (std::size_t index = 0; index < count; ++index)
+    {
+        const RayTracingInstanceDescription& instance = membership.instances[index];
+        const bool visible = written[index].InstanceMask != 0;
+        const auto fate = AccelerationStructureLedger::GetFate(allocations[index]);
+
+        if (!fate.known || (!fate.live && fate.freedFrame < frame))
+        {
+            freedThisFrame = true;
+            ++(visible ? check.freedVisible : check.freedHidden);
+
+            if (fate.reused)
+            {
+                ++(visible ? check.reusedVisible : check.reusedHidden);
+            }
+
+            report(index, allocations[index] * 4, fate.known ? "its geometry memory (" + std::to_string(fate.bytes) +
+                " bytes) was freed in frame " + std::to_string(fate.freedFrame) + (fate.reused ? " and holds other data now" : "") :
+                "its address was not allocated when it was written");
+        }
+
+        // What the description resolves to (TopLevelAccelerationStructure::ResolveBottomLevel), micromap structures aside.
+        if (instance.IsPlaceholder() || instance.opacityMicromapBottomLevel)
+        {
+            continue;
+        }
+
+        const BottomLevelAccelerationStructure* expected = nullptr;
+
+        if (instance.levelBottomLevel)
+        {
+            if (!levels.contains(instance.levelBottomLevel))
+            {
+                ++check.staleDescriptions;
+                report(index, allocations[index] * 4 + 1, "its description names a retired detail level");
+                continue;
+            }
+
+            expected = instance.levelBottomLevel;
+        }
+        else if (instance.bottomLevelIndex < m_blasRegistry.bottomLevelPointers.size())
+        {
+            expected = m_blasRegistry.bottomLevelPointers[instance.bottomLevelIndex];
+        }
+
+        if (expected && expected->GetGPUAddress() != written[index].AccelerationStructure)
+        {
+            ++(visible ? check.otherVisible : check.otherHidden);
+            report(index, allocations[index] * 4 + 2, "it names other geometry than its description");
+        }
+    }
+
+    check.framesWithFreed += freedThisFrame ? 1 : 0;
+
+    // Descriptors the hit shaders (and the guides made from them) read for the visible instances.
+    heap.CollectReleased(check.released);
+    const auto isReleased = [&](unsigned int index)
+    {
+        return index != UINT_MAX && (index >= check.released.size() || check.released[index] != 0);
+    };
+    std::unordered_set<unsigned int> used;
+
+    for (std::size_t slot = 0; slot < count && slot < membership.instanceRecords.size(); ++slot)
+    {
+        if (written[slot].InstanceMask == 0 || membership.instances[slot].IsPlaceholder() ||
+            membership.renderObjectToInstance.size() <= slot || membership.renderObjectToInstance[slot] != slot)
+        {
+            continue;
+        }
+
+        const RayTracingInstanceData record = m_levelRecordsActive ? LevelRecord(slot) : membership.PatchedRecord(slot);
+        const std::pair<const char*, unsigned int> buffers[] = {{"vertex", record.vertexBufferIndex},
+            {"index", record.indexBufferIndex}, {"silhouette edge", record.silhouetteEdgeBufferIndex},
+            {"vertex colour", record.vertexColorBufferIndex}, {"slot material", record.slotMaterialBufferIndex},
+            {"triangle slot", record.triangleSlotBufferIndex}};
+
+        for (const auto& [name, index] : buffers)
+        {
+            if (isReleased(index))
+            {
+                ++check.descriptors;
+                report(slot, std::uint64_t(index) * 4 + 3, std::string("its ") + name + " buffer descriptor " +
+                    std::to_string(index) + " is released");
+            }
+        }
+
+        if (slot < membership.slotMaterialIndices.size())
+        {
+            used.insert(membership.slotMaterialIndices[slot].begin(), membership.slotMaterialIndices[slot].end());
+        }
+    }
+
+    for (const unsigned int index : used)
+    {
+        if (index >= materials.size())
+        {
+            ++check.descriptors;
+            continue;
+        }
+
+        const GPUMaterial& material = materials[index];
+
+        for (const unsigned int texture : {material.textureIndex, material.normalTextureIndex, material.roughnessTextureIndex,
+            material.metallicTextureIndex, material.armTextureIndex, material.aoTextureIndex, material.heightTextureIndex,
+            material.opacityTextureIndex, material.emissionTextureIndex, material.subsurfaceTextureIndex,
+            material.layersTextureIndex, material.specularTextureIndex, material.anisotropyTextureIndex})
+        {
+            if (isReleased(texture))
+            {
+                ++check.descriptors;
+
+                if (check.seen.emplace(SIZE_MAX - index, texture).second && check.details < ReferenceCheck::DetailLimit)
+                {
+                    ++check.details;
+                    Log::Warning("TLAS check: frame " + std::to_string(frame) + ", material " + std::to_string(index) +
+                        ": texture descriptor " + std::to_string(texture) + " is released");
+                }
+            }
+        }
+    }
+
+    if (check.frames % 600 == 0)
+    {
+        Log::Info("TLAS check totals: " + std::to_string(check.frames) + " frames, " + std::to_string(check.instances) +
+            " instances; freed memory: " + std::to_string(check.freedVisible) + " visible, " + std::to_string(check.freedHidden) +
+            " hidden, in " + std::to_string(check.framesWithFreed) + " frames (holding other data: " +
+            std::to_string(check.reusedVisible) + " visible, " + std::to_string(check.reusedHidden) + " hidden); other geometry: " +
+            std::to_string(check.otherVisible) + " visible, " + std::to_string(check.otherHidden) + " hidden; retired levels " +
+            std::to_string(check.staleDescriptions) + "; released descriptors " + std::to_string(check.descriptors) +
+            "; allocations " + std::to_string(AccelerationStructureLedger::GetCounts().allocated) + " made, " +
+            std::to_string(AccelerationStructureLedger::GetCounts().live) + " live.");
+    }
+}

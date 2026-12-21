@@ -10,13 +10,14 @@ namespace Log
     void Info(std::string_view message)
     {
         if(auto sink=outputSink.load()) { sink("Info",message); return; }
-        std::cout << "[Info] " << message << "\n";
+        // Flushed per line: a redirected log otherwise loses its last 4 KB when the process hangs or is ended.
+        std::cout << "[Info] " << message << "\n" << std::flush;
     }
 
     void Warning(std::string_view message)
     {
         if(auto sink=outputSink.load()) { sink("Warning",message); return; }
-        std::cout << "[Warning] " << message << "\n";
+        std::cout << "[Warning] " << message << "\n" << std::flush;
     }
 
     void Error(std::string_view message)

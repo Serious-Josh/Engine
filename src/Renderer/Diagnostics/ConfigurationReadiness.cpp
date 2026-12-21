@@ -29,12 +29,8 @@ namespace
             return "Off";
         case PathTraceDenoiserMode::Engine:
             return "Engine";
-        case PathTraceDenoiserMode::NrdReblur:
-            return "REBLUR";
-        case PathTraceDenoiserMode::NrdRelax:
-            return "RELAX";
-        case PathTraceDenoiserMode::NrdHybrid:
-            return "hybrid";
+        case PathTraceDenoiserMode::RayReconstruction:
+            return "Ray Reconstruction";
         }
 
         return "?";

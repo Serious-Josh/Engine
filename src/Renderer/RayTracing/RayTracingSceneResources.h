@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 
 class Mesh;
 class Scene;
@@ -40,6 +41,7 @@ class Renderer;
 class ShaderLibrary;
 class FileSceneRuntime;
 class FileSceneAssetCatalog;
+struct SceneObjectMetadata;
 class BLASMemoryPool;
 class UploadBuffer;
 class OpacityMicromapCache;
@@ -96,11 +98,12 @@ class RayTracingSceneResources
         return m_membership && !m_membership->pendingInstances.empty();
     }
 
-    // True while the membership's instance opacity flags do not reflect the current masked materials (SetMaskedMaterials):
-    // the per-frame TLAS update applies them.
+    // True while the membership's instance opacity flags do not reflect the current masked materials (SetMaskedMaterials)
+    // or (P-17) some meshes' micromap answers (NoteMicromapsChanged): the per-frame TLAS update applies them.
     bool HasPendingOpacityFlags() const noexcept
     {
-        return m_membership && m_membership->maskedMaterialRevision != m_maskedMaterialRevision;
+        return m_membership && (m_membership->maskedMaterialRevision != m_maskedMaterialRevision ||
+            !m_micromapChangedMeshes.empty() || !m_micromapChangedMaterials.empty() || !m_micromapChangedLevels.empty());
     }
 
     // Masked materials: which material table indices are masked (non-zero entries: MaskedMaterial*), and a revision that changes when that
@@ -119,6 +122,21 @@ class RayTracingSceneResources
     {
         return m_maskedMaterialRevision;
     }
+
+    // P-17: only these meshes' and these materials' micromap answers changed (OpacityMicromapCache::TakeChangedMeshes,
+    // TakeChangedMaterials) while the masked set did not: the next Update revisits only the instances whose mesh, or one of
+    // its levels, is among them or is drawn by some instance with one of the materials (every instance of such a mesh, so
+    // its registry and level BLAS donations are decided over all of them), instead of the whole membership. A full pass
+    // covers them too.
+    void NoteMicromapsChanged(const std::vector<const Mesh*>& meshes, const std::vector<unsigned int>& materials)
+    {
+        m_micromapChangedMeshes.insert(meshes.begin(), meshes.end());
+        m_micromapChangedMaterials.insert(materials.begin(), materials.end());
+    }
+
+    // P-17 verification: a summary of every instance's opacity state (flags, mask, whether it reaches micromaps through its
+    // own OMM BLAS or a donated registry or level BLAS), comparable between runs.
+    std::string OpacityStateSummaryForTesting() const;
 
     // The capacity a membership of `slots` slots builds with.
     static std::size_t TLASInstanceCapacity(std::size_t slots) noexcept
@@ -147,6 +165,9 @@ class RayTracingSceneResources
         std::size_t slot = 0;
         // Catalog-owned, already uploaded geometry; no import/upload here.
         MeshResidencyCandidate mesh;
+        // The object as the caller just checked it, with its mesh and materials, while the caller keeps the sources pinned; null:
+        // checked here. Valid only while the candidate is prepared.
+        const SceneObjectMetadata* checked = nullptr;
     };
 
     class ReplacementCandidate
@@ -347,6 +368,10 @@ class RayTracingSceneResources
     std::size_t ValidateStagedRecords(const std::vector<GPUMaterial>& publishedMaterials, std::size_t limit,
         std::string& report) const;
 #endif
+    // Diagnostics (ENGINE_DIAG_TLAS_CHECK=1, CPU only), after a frame's TLAS update: every instance as written to the TLAS names
+    // acceleration-structure memory that is still allocated, and the geometry its description resolves to; every visible
+    // instance's record and materials name descriptors that are not released. Logs new findings and running totals.
+    void CheckGPUReferences(const DescriptorHeap& heap, const std::vector<GPUMaterial>& materials);
     std::size_t GetInstanceCount() const;
     bool ValidateMaterialBindings(const Scene& scene) const;
     // ECS phase 9 (9e-8): BLAS registry compaction. A registry entry is dead when no slot of `scene` binds its mesh (an unloaded
@@ -421,6 +446,11 @@ class RayTracingSceneResources
     void MembershipNotSubmitted(std::uint64_t generation);
     void DiscardMembershipRecording(std::uint64_t generation);
     void CollectRetiredMemberships(const CommandContext& context);
+
+    bool HasReplacementCandidate() const noexcept
+    {
+        return m_candidate != nullptr;
+    }
 
     // Why a candidate could not be prepared. Callers must not treat exhaustion as a
     // transient synchronization deferral: retrying it unchanged cannot succeed.
@@ -630,15 +660,21 @@ class RayTracingSceneResources
         FileSceneAssetCatalog& catalog, std::string& error) const;
     bool HasMatchingCandidateSubmissionState(const ReplacementCandidate& handle) const noexcept;
     void ShutdownReplacementCandidate();
+    // The active membership's staging, once the GPU finished the candidate that built it (published before that).
+    void ReleaseAdoptedStaging(std::uint64_t lifetime, std::uint64_t completed);
     // One independently owned candidate; manager pin prevents destruction on
     // handle cancellation while recorded/submitted work still references it.
     std::shared_ptr<CandidateState> m_candidate;
+    // The last recording begun (a frame's or a candidate's).
+    std::uint64_t m_lastRecordingGeneration = 0;
 #ifndef NDEBUG
     // The first per-frame update after an adoption checks every live instance's transform against its presentation.
     bool m_checkTransformsAfterAdoption = false;
 #endif
 
     BLASMemoryPool* m_blasMemoryPool = nullptr;
+    struct ReferenceCheck;
+    std::shared_ptr<ReferenceCheck> m_referenceCheck;
     OpacityMicromapCache* m_opacityMicromaps = nullptr;
 
     // Threads phase 8 (AdvanceBLASCompaction).
@@ -956,6 +992,10 @@ private:
     // Masked materials (SetMaskedMaterials).
     std::vector<std::uint8_t> m_maskedMaterials;
     std::uint64_t m_maskedMaterialRevision = 0;
+    std::unordered_set<const Mesh*> m_micromapChangedMeshes;
+    std::unordered_set<unsigned int> m_micromapChangedMaterials;
+    // P-17: levels of detail whose BLAS became usable (ConfirmLevels): their meshes are revisited as changed meshes.
+    std::unordered_set<std::uint64_t> m_micromapChangedLevels;
     // The binding journal's answer (reused storage).
     mutable std::vector<std::size_t> m_bindingWrites;
 

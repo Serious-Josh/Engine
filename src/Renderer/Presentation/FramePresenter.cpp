@@ -1,6 +1,7 @@
 #include "Renderer/Presentation/FramePresenter.h"
 
 #include "Core/Log.h"
+#include "Renderer/LoggedWait.h"
 #include "Renderer/SwapChain.h"
 #include "Renderer/TextureMemoryAllocator.h"
 
@@ -39,6 +40,21 @@ namespace
         barrier.Transition.StateBefore = before;
         barrier.Transition.StateAfter = after;
         return barrier;
+    }
+}
+
+template<typename Ready>
+void FramePresenter::WaitForPresentThread(std::unique_lock<std::mutex>& lock, const char* what, const Ready& ready)
+{
+    const Clock::time_point start = Clock::now();
+
+    while(!m_changed.wait_for(lock, std::chrono::milliseconds(LoggedWaitMilliseconds), ready))
+    {
+        Log::Warning(std::string("Frame Generation: ") + what + " has been waiting for " +
+            std::to_string(static_cast<int>(Milliseconds(Clock::now() - start) / 1000.0)) + " s (present thread: " +
+            m_threadActivity.load() + "; " + std::to_string(m_requests.size()) + " requests queued, " + std::to_string(m_presents) +
+            " presents, frame fence " + std::to_string(m_frameFence->GetCompletedValue()) + ", present fence " +
+            std::to_string(m_presentFence->GetCompletedValue()) + ").");
     }
 }
 
@@ -233,6 +249,7 @@ bool FramePresenter::Start(SwapChain& swapChain, ID3D12Fence* frameFence, unsign
         m_realFrameIntervalMilliseconds = 0.0;
         m_requests.clear();
         m_stopping = false;
+        m_threadEnded = false;
         m_failure.clear();
         m_pendingReads = {};
         m_lastReadFenceValue = {};
@@ -246,6 +263,13 @@ bool FramePresenter::Start(SwapChain& swapChain, ID3D12Fence* frameFence, unsign
     m_thread = std::thread([this]()
     {
         Run();
+
+        {
+            const std::lock_guard lock(m_mutex);
+            m_threadEnded = true;
+        }
+
+        m_changed.notify_all();
     });
 
     Log::Info("Frame Generation present path started: " + std::to_string(width) + "x" + std::to_string(height) + ", " +
@@ -263,6 +287,12 @@ void FramePresenter::Stop()
         }
 
         m_changed.notify_all();
+
+        {
+            std::unique_lock lock(m_mutex);
+            WaitForPresentThread(lock, "stopping the present path", [this]() { return m_threadEnded; });
+        }
+
         m_thread.join();
 
         // The present queue idle: nothing reads the composites or the swap chain's buffers any more.
@@ -298,7 +328,7 @@ bool FramePresenter::AcquireComposite(Composite& composite)
 
     {
         std::unique_lock lock(m_mutex);
-        m_changed.wait(lock, [&]()
+        WaitForPresentThread(lock, "the frame's wait for a free composite", [&]()
         {
             return m_pendingReads[index] == 0 || !m_failure.empty();
         });
@@ -422,6 +452,7 @@ void FramePresenter::Run()
 
         {
             std::unique_lock lock(m_mutex);
+            m_threadActivity = "waiting for a frame";
             m_changed.wait(lock, [&]()
             {
                 return !m_requests.empty() || m_stopping;
@@ -436,6 +467,8 @@ void FramePresenter::Run()
             request = m_requests.front();
             m_requests.pop_front();
         }
+
+        m_threadActivity = "waiting for the frame's GPU work";
 
         if(!WaitForFrame(request.frameFenceValue))
         {
@@ -484,6 +517,7 @@ void FramePresenter::Run()
             }
 
             const auto halfInterval = std::chrono::duration<double, std::milli>(realFrameInterval * 0.5);
+            m_threadActivity = "pacing the real frame";
             WaitUntilOrNextFrame(ready + std::chrono::duration_cast<Clock::duration>(halfInterval));
         }
 
@@ -557,7 +591,9 @@ bool FramePresenter::PresentComposite(unsigned int composite, bool generated)
 {
     // Stage 1: a list whose previous copy has completed.
     const unsigned int listIndex = static_cast<unsigned int>(m_presents % ListCount);
+    m_threadActivity = "waiting for an earlier present's copy";
     WaitForPresentFence(m_listFenceValues[listIndex], m_presentThreadEvent);
+    m_threadActivity = "recording a present's copy";
     ID3D12CommandAllocator* const allocator = m_allocators[listIndex].Get();
     ID3D12GraphicsCommandList* const list = m_lists[listIndex].Get();
 
@@ -586,7 +622,9 @@ bool FramePresenter::PresentComposite(unsigned int composite, bool generated)
     m_queue->ExecuteCommandLists(1, lists);
 
     // Stage 3: present, then the fence that tells the render thread the composite is no longer read.
+    m_threadActivity = "inside Present";
     const bool presented = m_swapChain->Present();
+    m_threadActivity = "after Present";
     const Clock::time_point presentTime = Clock::now();
     const std::uint64_t value = ++m_presentFenceValue;
 
@@ -675,6 +713,10 @@ void FramePresenter::WaitForPresentFence(std::uint64_t value, void* event) const
 
     if(SUCCEEDED(m_presentFence->SetEventOnCompletion(value, event)))
     {
-        WaitForSingleObject(event, INFINITE);
+        WaitLogged(event, "The present fence wait", [&]
+        {
+            return "fence " + std::to_string(m_presentFence->GetCompletedValue()) + " of " + std::to_string(value) + ", present thread: " +
+                m_threadActivity.load();
+        });
     }
 }
