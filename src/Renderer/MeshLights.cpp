@@ -114,11 +114,12 @@ bool MeshLightBuffer::Grow(ID3D12Device* device, DescriptorHeap& descriptorHeap,
 }
 
 bool MeshLightBuffer::Prepare(ID3D12Device* device, DescriptorHeap& descriptorHeap, ID3D12GraphicsCommandList* commandList,
-    UploadBuffer& upload, const Scene& scene, float renderUnitsPerNit, std::uint64_t lastSubmittedFence,
-    std::uint64_t completedFence, MeshLightFrame& frame, std::string& error)
+    UploadBuffer& upload, const Scene& scene, std::span<const DecalLight> decalLights, float renderUnitsPerNit,
+    std::uint64_t lastSubmittedFence, std::uint64_t completedFence, MeshLightFrame& frame, std::string& error)
 {
     frame = {};
     m_pendingCount = 0;
+    m_pendingUpload = false;
 
     std::erase_if(m_retired,
         [&](RetiredBuffer& retired)
@@ -252,15 +253,111 @@ bool MeshLightBuffer::Prepare(ID3D12Device* device, DescriptorHeap& descriptorHe
         records.push_back(record);
     }
 
+    // p5-emissive-lights: the decal lights after the mesh lights (the CDF pass builds only the first meshLightCount records).
+    const std::uint32_t meshLightCount = static_cast<std::uint32_t>(records.size());
+
+    // Cost pass: the decal lights in groups (DecalLightGroup), one table light and record each; the members' records and their
+    // power CDF follow the records (offsets set below, once the record count is known).
+    struct GroupData
+    {
+        std::uint32_t record = 0;
+        std::vector<DecalLightRecord> members;
+        std::vector<float> cdf;
+    };
+
+    const std::vector<DecalLightGroup> decalGroups = GroupDecalLights(decalLights);
+    std::vector<GroupData> groupData;
+    std::uint32_t groupedDecalLights = 0;
+
+    if(records.size() + decalGroups.size() > MaximumLights)
+    {
+        error = "The scene's mesh and decal lights exceed the light limit (" + std::to_string(MaximumLights) + ").";
+        return false;
+    }
+
+    for(const DecalLightGroup& group : decalGroups)
+    {
+        GroupData data;
+        double range = 0.0;
+        double totalPower = 0.0;
+        double cumulative = 0.0;
+
+        for(const std::uint32_t member : group.members)
+        {
+            const DecalLight& decalLight = decalLights[member];
+            const DecalLightRecord& decal = decalLight.record;
+            const float emission[3] = {decal.emissionRed, decal.emissionGreen, decal.emissionBlue};
+            const double luminance = (std::max)(Luminance(emission), 0.0);
+            const double offset[3] = {decal.centre[0] - group.centre[0], decal.centre[1] - group.centre[1],
+                decal.centre[2] - group.centre[2]};
+            const double memberRange = std::sqrt(offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2]) +
+                double{decalLight.radius} + double{m_rangeScale} * std::sqrt(luminance);
+            const double share = (std::max)(decalLight.emittedLuminanceArea, 0.0);
+
+            if(!(luminance > 0.0) || !(share > 0.0) || !std::isfinite(memberRange) || !std::isfinite(share))
+            {
+                continue;
+            }
+
+            range = (std::max)(range, memberRange);
+            totalPower += share;
+            cumulative += share;
+            data.members.push_back(decal);
+            data.cdf.push_back(static_cast<float>(cumulative));
+        }
+
+        const double power = (std::max)(CandidatePowerScale * totalPower * renderUnitsPerNit, 1.0e-12);
+
+        if(data.members.empty() || !std::isfinite(power))
+        {
+            continue;
+        }
+
+        GPULight light{};
+        light.position[0] = static_cast<float>(group.centre[0]);
+        light.position[1] = static_cast<float>(group.centre[1]);
+        light.position[2] = static_cast<float>(group.centre[2]);
+        light.type = 5u; // SCENE_LIGHT_MESH
+        light.direction[1] = -1.0f;
+        light.range = static_cast<float>(range);
+        light.radiance[0] = light.radiance[1] = light.radiance[2] = static_cast<float>(power);
+        light.cosOuterCone = std::bit_cast<float>(static_cast<std::uint32_t>(records.size()));
+        light.cosInnerCone = static_cast<float>(group.radius);
+        frame.lights.push_back(light);
+        frame.ids.push_back("decal-light-group:" + std::to_string(decalLights[group.members.front()].key));
+        data.record = static_cast<std::uint32_t>(records.size());
+        records.push_back(MeshLightRecord{});
+        groupedDecalLights += static_cast<std::uint32_t>(data.members.size());
+        groupData.push_back(std::move(data));
+    }
+
     if(records.empty())
     {
         return false;
     }
 
-    // Per light after the records: its CDF (one float per triangle), its guide table, then its triangles (16-byte aligned).
+    // The decal light groups' members (64 bytes each) and CDFs after the records; each group's record: the group marker, member
+    // count, members' offset and CDF's offset.
     std::uint64_t offset = HeaderBytes + records.size() * RecordBytes;
+    const std::uint64_t groupSectionStart = offset;
 
-    for(MeshLightRecord& record : records)
+    for(GroupData& group : groupData)
+    {
+        MeshLightRecord& record = records[group.record];
+        record.instanceIndex = DecalLightGroupMarker;
+        record.cdfOffset = static_cast<std::uint32_t>(group.members.size());
+        record.triangleCount = static_cast<std::uint32_t>(offset);
+        offset += group.members.size() * sizeof(DecalLightRecord);
+        record.triangleOffset = static_cast<std::uint32_t>(offset);
+        offset += group.cdf.size() * sizeof(float);
+        offset = (offset + 15u) & ~std::uint64_t{15};
+    }
+
+    const std::uint64_t groupSectionBytes = offset - groupSectionStart;
+
+    // Per mesh light after those: its CDF (one float per triangle), its guide table, then its triangles (16-byte aligned).
+
+    for(MeshLightRecord& record : std::span(records).first(meshLightCount))
     {
         record.cdfOffset = static_cast<std::uint32_t>(offset);
         offset += std::uint64_t{record.triangleCount} * 4u + (std::uint64_t{GuideEntries} + 1u) * 4u;
@@ -291,13 +388,20 @@ bool MeshLightBuffer::Prepare(ID3D12Device* device, DescriptorHeap& descriptorHe
         light.padding[2] = std::bit_cast<float>(srv);
     }
 
-    // Header (count) and records in one upload.
-    std::vector<unsigned char> data(HeaderBytes + records.size() * RecordBytes, 0);
+    // Header (count), records and the decal light groups' section in one upload.
+    std::vector<unsigned char> data(HeaderBytes + records.size() * RecordBytes + groupSectionBytes, 0);
     const std::uint32_t count = static_cast<std::uint32_t>(records.size());
     std::memcpy(data.data(), &count, sizeof(count));
     std::memcpy(data.data() + 4, &m_rangeScale, sizeof(m_rangeScale));
     std::memcpy(data.data() + 8, &m_referenceArea, sizeof(m_referenceArea));
     std::memcpy(data.data() + HeaderBytes, records.data(), records.size() * RecordBytes);
+
+    for(const GroupData& group : groupData)
+    {
+        const MeshLightRecord& record = records[group.record];
+        std::memcpy(data.data() + record.triangleCount, group.members.data(), group.members.size() * sizeof(DecalLightRecord));
+        std::memcpy(data.data() + record.triangleOffset, group.cdf.data(), group.cdf.size() * sizeof(float));
+    }
 
     std::uint64_t signature = HashBytes(14695981039346656037ull, data.data(), data.size());
     signature = HashBytes(signature, frame.lights.data(), frame.lights.size() * sizeof(GPULight));
@@ -317,18 +421,25 @@ bool MeshLightBuffer::Prepare(ID3D12Device* device, DescriptorHeap& descriptorHe
 
         m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
         commandList->CopyBufferRegion(m_buffer.GetResource(), 0, source.resource, source.offset, data.size());
-        m_pendingCount = count;
+        m_pendingCount = meshLightCount;
+        m_pendingUpload = true;
         m_pendingSignature = signature;
         // Until RecordCdf builds the CDFs, the buffer holds no complete set.
         m_builtSignature = 0;
     }
 
-    if(count != m_loggedCount || triangles != m_loggedTriangles)
+    const std::uint32_t decalGroupCount = count - meshLightCount;
+
+    if(meshLightCount != m_loggedCount || triangles != m_loggedTriangles || groupedDecalLights != m_loggedDecalCount ||
+        decalGroupCount != m_loggedDecalGroupCount)
     {
-        m_loggedCount = count;
+        m_loggedCount = meshLightCount;
         m_loggedTriangles = triangles;
-        Log::Info("Emissive mesh lights: " + std::to_string(count) + " objects, " + std::to_string(triangles) +
-            " triangles.");
+        m_loggedDecalCount = groupedDecalLights;
+        m_loggedDecalGroupCount = decalGroupCount;
+        Log::Info("Emissive mesh lights: " + std::to_string(meshLightCount) + " objects, " + std::to_string(triangles) +
+            " triangles; " + std::to_string(groupedDecalLights) + " decal lights in " + std::to_string(decalGroupCount) +
+            " groups.");
     }
 
     frame.count = count;
@@ -343,6 +454,13 @@ bool MeshLightBuffer::RecordCdf(ID3D12GraphicsCommandList* commandList, UploadBu
     if(!m_buffer.GetResource())
     {
         return false;
+    }
+
+    if(m_pendingUpload && m_pendingCount == 0)
+    {
+        // Decal lights only: their records need no CDF.
+        m_builtSignature = m_pendingSignature;
+        m_pendingUpload = false;
     }
 
     if(m_pendingCount != 0)
@@ -367,6 +485,7 @@ bool MeshLightBuffer::RecordCdf(ID3D12GraphicsCommandList* commandList, UploadBu
         commandList->Dispatch(m_pendingCount, 1, 1);
         m_builtSignature = m_pendingSignature;
         m_pendingCount = 0;
+        m_pendingUpload = false;
     }
 
     m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -391,6 +510,7 @@ void MeshLightBuffer::Shutdown()
     m_buffer.Shutdown();
     m_capacity = 0;
     m_pendingCount = 0;
+    m_pendingUpload = false;
     m_builtSignature = 0;
     m_pendingSignature = 0;
 }

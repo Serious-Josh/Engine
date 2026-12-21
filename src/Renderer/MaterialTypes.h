@@ -82,7 +82,8 @@ enum class MaterialDistantCutout : std::uint32_t
 };
 
 // Vertex colours: the material value one channel of the mesh's vertex colour multiplies. BlendMask is reserved for material
-// blending and changes nothing yet. GPUMaterial::layerFlags keeps 3 bits for it.
+// blending and changes nothing yet. Accumulation (decal phase P4) adds the channel to an accumulation amount instead: red grime,
+// green soot, blue dust, alpha wetness (0-2), on surfaces that accept accumulation. GPUMaterial::layerFlags keeps 3 bits for it.
 enum class MaterialVertexColorRoute : std::uint32_t
 {
     None = 0,
@@ -91,7 +92,8 @@ enum class MaterialVertexColorRoute : std::uint32_t
     CoatWeight = 3,
     FuzzWeight = 4,
     SpecularWeight = 5,
-    BlendMask = 6
+    BlendMask = 6,
+    Accumulation = 7
 };
 
 // Forward transparency: when a forward material is drawn. Default: at render resolution after the fog composite, before
@@ -116,4 +118,50 @@ enum class MaterialRefractionModel : std::uint32_t
 inline bool MaterialRendersForward(MaterialOpacityMode mode, float transmissionWeight)
 {
     return mode == MaterialOpacityMode::Blend || mode == MaterialOpacityMode::Additive || transmissionWeight > 0.0f;
+}
+
+// Decals (decision DC7, design build/decals/Decal_System_Design.md §9): the eight decal groups. A material belongs to some
+// groups, a decal has a receiver mask, and the decal applies where the two share a bit.
+namespace MaterialDecalGroup
+{
+    inline constexpr std::uint8_t Structure = 1u << 0u;
+    inline constexpr std::uint8_t Floor = 1u << 1u;
+    inline constexpr std::uint8_t Props = 1u << 2u;
+    inline constexpr std::uint8_t Vehicles = 1u << 3u;
+    inline constexpr std::uint8_t Glass = 1u << 4u;
+    inline constexpr std::uint8_t Foliage = 1u << 5u;
+    inline constexpr std::uint8_t Characters = 1u << 6u;
+    inline constexpr std::uint8_t Custom = 1u << 7u;
+    inline constexpr std::uint8_t All = 0xFFu;
+    // Every group but Glass and Foliage: an ordinary material's groups and a new decal's receiver mask.
+    inline constexpr std::uint8_t Default = All & ~(Glass | Foliage);
+    inline constexpr unsigned int Count = 8u;
+
+    inline constexpr const char* Names[Count] = {"Structure", "Floor", "Props", "Vehicles", "Glass", "Foliage", "Characters",
+        "Custom"};
+}
+
+// A material's decal groups when it does not set its own: forward (transparent) materials are Glass; masked two-sided materials
+// are Foliage (wind is a mesh option, so the material cannot see it; leaves and grass are the masked two-sided case); every other
+// material is in every group but Glass and Foliage.
+inline std::uint8_t MaterialAutomaticDecalGroups(MaterialOpacityMode mode, float transmissionWeight, bool twoSided)
+{
+    if(MaterialRendersForward(mode, transmissionWeight))
+    {
+        return MaterialDecalGroup::Glass;
+    }
+
+    if(mode == MaterialOpacityMode::Masked && twoSided)
+    {
+        return MaterialDecalGroup::Foliage;
+    }
+
+    return MaterialDecalGroup::Default;
+}
+
+// Surface accumulation (DC3 §8.2) when a material sets no porosity of its own: porous dielectrics (0.5), non-porous metals.
+inline float MaterialAutomaticPorosity(float metallic)
+{
+    const float clampedMetallic = metallic < 0.0f ? 0.0f : (metallic > 1.0f ? 1.0f : metallic);
+    return 0.5f * (1.0f - clampedMetallic);
 }

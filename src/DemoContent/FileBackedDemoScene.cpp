@@ -14,6 +14,9 @@
 #include "Scene/SceneDocumentCache.h"
 #include "Scene/SceneSerializer.h"
 #include "assets/ProjectSceneMembership.h"
+#include "assets/ArchiveCookedMeshProvider.h"
+#include "Scene/Accumulation/AccumulationFiles.h"
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include "Renderer/Mesh.h"
@@ -67,6 +70,197 @@ void FileBackedDemoScene::SetProjectAssets(
     {
         m_scenePath = m_projectRoot / m_scenePath;
     }
+}
+
+bool FileBackedDemoScene::CaptureSceneDecals(DecalFrameInput& frame, std::string& error)
+{
+    const bool archive = IsArchiveActivation();
+
+    if((!archive && !m_registry) || !m_runtime->GetFileScene().HasDocument())
+    {
+        // Every decal removed (a scene without decals hands over an empty set once, then nothing changes).
+        frame = DecalFrameInput{};
+        frame.kind = DecalFrameInput::Kind::Full;
+        error.clear();
+        return true;
+    }
+
+    // Decal phase P3: a packaged game has no registry; its decal materials are read from the archive (ResolveDecalMaterial).
+    static const ProjectAssetRegistry noRegistry;
+    return m_runtime->CaptureSceneDecals(frame, m_assets, m_projectRoot, archive ? noRegistry : *m_registry, error);
+}
+
+std::filesystem::path FileBackedDemoScene::AccumulationPathOf(std::uint32_t owner, const std::string& levelID) const
+{
+    // The scene's own row: its file; a World's level: the level's registered scene.
+    if(owner == 0u || levelID.empty())
+    {
+        return m_scenePath.empty() ? std::filesystem::path{} : Accumulation::SidecarPath(m_scenePath);
+    }
+
+    const std::optional<AssetID> id = AssetID::Parse(levelID);
+    const AssetRecord* record = id && m_registry ? m_registry->Find(*id) : nullptr;
+    return record ? Accumulation::SidecarPath(m_projectRoot / record->relativePath) : std::filesystem::path{};
+}
+
+bool FileBackedDemoScene::LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks) const
+{
+    bricks.clear();
+    std::vector<std::byte> bytes;
+    std::string source;
+
+    if(m_archiveScene)
+    {
+        // A packaged game: the archive entry derived from the level's id (row 0: the scene's own).
+        const std::optional<AssetID> level = owner == 0u || levelID.empty() ? std::optional<AssetID>(m_archiveScene->sceneAsset) :
+            AssetID::Parse(levelID);
+        const std::optional<AssetID> entry = level ? Accumulation::PackagedID(*level) : std::nullopt;
+
+        if(!entry || !m_archiveScene->provider || !m_archiveScene->provider->ArchiveEntry(*entry))
+        {
+            return true;
+        }
+
+        try
+        {
+            bytes = m_archiveScene->provider->ReadEntry(*entry, EngineAssetPak::Type::Resource,
+                Accumulation::PackagedPayloadVersion, Accumulation::PackagedLimit);
+        }
+        catch(const std::exception& exception)
+        {
+            Log::Error(std::string("Accumulation: a level's packaged bricks cannot be read: ") + exception.what());
+            return false;
+        }
+
+        source = "the archive";
+    }
+    else
+    {
+        const std::filesystem::path path = AccumulationPathOf(owner, levelID);
+        std::error_code error;
+
+        if(path.empty() || !std::filesystem::is_regular_file(path, error))
+        {
+            return true;
+        }
+
+        std::ifstream file(path, std::ios::binary);
+        const std::vector<char> characters((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+        if(!file.good() && !file.eof())
+        {
+            Log::Error("Accumulation: cannot read " + path.string() + ".");
+            return false;
+        }
+
+        bytes.resize(characters.size());
+        std::memcpy(bytes.data(), characters.data(), characters.size());
+        source = path.string();
+    }
+
+    std::string error;
+
+    if(!Accumulation::Store::Decode(bytes, bricks, &error))
+    {
+        Log::Error("Accumulation: " + source + " holds " + error + "; the level starts without accumulation.");
+        return false;
+    }
+
+    return true;
+}
+
+void FileBackedDemoScene::CaptureSceneAccumulation(Accumulation::FrameInput& frame)
+{
+    if(!m_runtime->GetFileScene().HasDocument())
+    {
+        frame = Accumulation::FrameInput{};
+        return;
+    }
+
+    const auto loader = [this](std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks)
+    {
+        return LoadAccumulation(owner, levelID, bricks);
+    };
+
+    m_runtime->CaptureAccumulation(frame, loader, {});
+}
+
+void FileBackedDemoScene::PaintAccumulation(std::span<const Accumulation::Splat> splats)
+{
+    if(splats.empty() || m_archiveScene)
+    {
+        return;
+    }
+
+    m_runtime->SplatAccumulation(splats);
+    m_accumulationUnsaved = true;
+}
+
+bool FileBackedDemoScene::CopyAccumulation(std::span<const std::uint64_t> keys, Accumulation::BrickSet& bricks) const
+{
+    if(m_archiveScene || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return false;
+    }
+
+    bricks = m_runtime->GetAccumulation().CopyBricks(keys);
+    return true;
+}
+
+bool FileBackedDemoScene::RestoreAccumulation(std::span<const std::uint64_t> keys, const Accumulation::BrickSet& bricks)
+{
+    if(m_archiveScene || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return false;
+    }
+
+    m_runtime->GetAccumulation().ReplaceBricks(0u, keys, bricks);
+    m_accumulationUnsaved = true;
+    return true;
+}
+
+bool FileBackedDemoScene::SaveAccumulation(const std::filesystem::path& scenePath, std::string* errorMessage)
+{
+    // Only the scene's own bricks are its to write; the file exists once something was painted.
+    if(!m_accumulationUnsaved || scenePath.empty() || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return true;
+    }
+
+    const std::vector<std::byte> bytes = Accumulation::Store::Encode(m_runtime->GetAccumulation().CopyOwner(0u));
+    const std::filesystem::path path = Accumulation::SidecarPath(scenePath);
+    const std::filesystem::path temporary = path.string() + ".tmp";
+    std::error_code error;
+
+    {
+        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+
+        if(!file.good())
+        {
+            if(errorMessage)
+            {
+                *errorMessage = "Cannot write the scene's accumulation file " + temporary.string() + ".";
+            }
+
+            return false;
+        }
+    }
+
+    std::filesystem::rename(temporary, path, error);
+
+    if(error)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Cannot replace the scene's accumulation file " + path.string() + ": " + error.message();
+        }
+
+        return false;
+    }
+
+    m_accumulationUnsaved = false;
+    return true;
 }
 
 bool FileBackedDemoScene::Initialize(
@@ -638,7 +832,8 @@ bool FileBackedDemoScene::Save(std::string* errorMessage)
         return false;
     }
 
-    return m_runtime->Save(errorMessage);
+    // Decal phase P4: the painted accumulation goes beside the scene.
+    return m_runtime->Save(errorMessage) && SaveAccumulation(m_scenePath, errorMessage);
 }
 
 bool FileBackedDemoScene::SaveAs(const std::filesystem::path& path, std::string* errorMessage, bool replaceExisting)
@@ -675,7 +870,14 @@ bool FileBackedDemoScene::SaveAs(const std::filesystem::path& path, std::string*
     // The runtime adopted the path only after the transactional write succeeded.
     m_scenePath = std::move(savedPath);
     m_unsavedDocument.reset();
-    return true;
+
+    // Decal phase P4: the accumulation goes beside the new file (all of it, painted since or not).
+    if(m_runtime->IsAccumulationLoaded(0u) && m_runtime->GetAccumulation().OwnerBrickCount(0u) != 0)
+    {
+        m_accumulationUnsaved = true;
+    }
+
+    return SaveAccumulation(m_scenePath, errorMessage);
 }
 
 std::optional<SceneObjectMetadata> FileBackedDemoScene::GetObjectMetadata(
@@ -1694,6 +1896,22 @@ bool FileBackedDemoScene::SetObjectMistEmitter(const SceneObjectMetadata& select
     }
 
     return m_runtime->SetObjectMistEmitter(selection, expected, replacement, errorMessage);
+}
+
+bool FileBackedDemoScene::SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
+    const std::optional<DecalComponent>& replacement, std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Decal editing requires an initialized scene without pending structure changes.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetObjectDecal(selection, expected, replacement, errorMessage);
 }
 
 bool FileBackedDemoScene::SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,

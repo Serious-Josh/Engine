@@ -55,6 +55,29 @@ struct ExecutionLimits
     std::chrono::milliseconds timeout{100};
 };
 
+// Decal phase P3: a runtime decal a script asks for (namespace Decals): a decal material (asset reference or project path) on the
+// surface at `position` facing along `normal`, `size` metres across; `lifetime` seconds before it fades (0: until it is evicted,
+// faded or its level unloads).
+struct DecalSpawnRequest
+{
+    std::string material;
+    float position[3] = {};
+    float normal[3] = {0.0f, 1.0f, 0.0f};
+    float size = 1.0f;
+    float lifetime = 0.0f;
+};
+
+// Decal phase P3: the accumulation amounts scripts read and write (namespace Accumulation; the volume arrives in phase P4).
+enum class AccumulationChannel : std::uint8_t
+{
+    Grime,
+    Soot,
+    Dust,
+    Wet,
+    Snow,
+    Ice
+};
+
 // AS.5 answers for the owner handles scripts hold. The host never owns a resolver; the gameplay
 // runtime installs one only while the objects it describes are alive. Slots are runtime-local.
 class ObjectResolver
@@ -99,6 +122,33 @@ public:
     }
 
     virtual bool Destroy(std::uint32_t)
+    {
+        return false;
+    }
+
+    // Decal phase P3: runtime decals, owned by a level (`levelID`; empty: the World). A handle; 0 when refused.
+    virtual std::uint64_t SpawnDecal(const DecalSpawnRequest&, const std::string&)
+    {
+        return 0;
+    }
+
+    virtual bool FadeDecal(std::uint64_t, float)
+    {
+        return false;
+    }
+
+    virtual bool IsDecalAlive(std::uint64_t) const
+    {
+        return false;
+    }
+
+    // Decal phase P3: the mean amount of a channel within a sphere, and adding to it (until phase P4: nothing to read or write).
+    virtual float ReadAccumulation(const float (&)[3], float, AccumulationChannel) const
+    {
+        return 0.0f;
+    }
+
+    virtual bool WriteAccumulation(const float (&)[3], float, AccumulationChannel, float)
     {
         return false;
     }
@@ -423,6 +473,11 @@ public:
     virtual LevelStateName GetLevelState(std::string_view level) const = 0;
     // The level's id; empty when no single level has that name.
     virtual std::string FindLevelID(std::string_view level) const = 0;
+    // Decal phase P3: the loaded level whose bounds hold a position (the highest priority where they overlap); empty: none.
+    virtual std::string FindLevelAt(const float (&)[3]) const
+    {
+        return {};
+    }
     // `objectKey`: ObjectResolver::GetObjectKey.
     virtual bool SetSourceEnabled(const std::string& objectKey, bool enabled) = 0;
 };

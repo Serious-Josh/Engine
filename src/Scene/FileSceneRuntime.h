@@ -19,7 +19,13 @@
 #include "Scene/SceneLevelTable.h"
 #include "Ecs/EntityRef.h"
 #include "Scene/SceneTransformSystem.h"
+#include "Renderer/Decals/DecalScene.h"
+#include "Scene/DecalComponent.h"
+#include "Scene/Accumulation/AccumulationBricks.h"
+#include "Renderer/Texture.h"
 
+#include <array>
+#include <deque>
 #include <optional>
 #include <memory>
 #include <span>
@@ -31,6 +37,7 @@
 #include <string>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <thread>
 #include <vector>
 #include "assets/AssetID.h"
@@ -328,6 +335,108 @@ public:
     // process-unique `revision`; a reused one keeps its revision, so consumers can skip their own rebuilds. Null (with
     // `error`) where CaptureSceneLighting fails. Owner thread only.
     std::shared_ptr<const SceneLightingSnapshot> CaptureSceneLightingShared(std::string& error) const;
+
+    // Decal phase P0: the frame's decal change for Renderer::SetSceneDecals. An unchanged scene costs a few comparisons; moved
+    // decals (the transform system's feed) are a patch of only those; edits, hierarchy and level reveals rebuild the set (the
+    // renderer then diffs it, so its GPU work still follows the change). Decal materials load on first use (synchronously,
+    // through the asset catalog's texture cache). False on a failure the caller reports; `frame` then removes every decal.
+    bool CaptureSceneDecals(DecalFrameInput& frame, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry, std::string& error) const;
+    // A .decalmaterial changed on disk: every decal material reloads at the next capture.
+    void InvalidateDecalMaterials() noexcept
+    {
+        ++m_decalMaterialRevision;
+    }
+
+    // Decal phase P3 (DC9, SceneRuntimeDecals.cpp): decals a running game spawns (impacts, splats, footprints). A fixed ring of
+    // RuntimeDecalCapacity slots, oldest first: when it is full the oldest fade out to make room. Each decal belongs to the Local
+    // Level it landed in: it shows while that level is drawn and leaves when the level unloads. The renderer gets only the
+    // decals that changed (spawned, fading, removed); they never reset lighting history.
+    static constexpr std::uint32_t RuntimeDecalCapacity = 4096;
+
+    struct RuntimeDecalSpawn
+    {
+        // A decal material: an asset reference (asset:<id>) or its project path (Decals/Splat.decalmaterial).
+        std::string material;
+        // The decal's box: its unit cube ([-0.5, 0.5]^3) projects along local -Z.
+        Matrix4 world = Matrix4::Identity();
+        // The owning level's row (0: the World).
+        std::uint32_t owner = 0;
+        float opacity = 1.0f;
+        std::int32_t priority = 0;
+        std::uint8_t receiverMask = MaterialDecalGroup::Default;
+        // Seconds it lasts before it fades out (0: until something removes it), and how long that fade takes.
+        float lifetime = 0.0f;
+        float fadeSeconds = 1.0f;
+    };
+
+    // The decal's handle; 0 when refused (no material, or its level is not loaded).
+    std::uint64_t SpawnRuntimeDecal(const RuntimeDecalSpawn& spawn);
+    // A spawned decal's box: `size` metres across, centred on `position`, projecting along -normal (local +Y upright on walls,
+    // along world +Z on floors, then turned `rotation` radians about the normal), as deep as half its size (at least 10 cm).
+    // False for a zero normal, a size not above 0 or a non-finite position.
+    static bool RuntimeDecalWorld(const Vector3& position, const Vector3& normal, float size, float rotation, Matrix4& world);
+    // Fades a runtime decal out over `seconds` (0: gone at the next capture); false for a handle that is no longer alive.
+    bool FadeRuntimeDecal(std::uint64_t handle, float seconds);
+    bool IsRuntimeDecalAlive(std::uint64_t handle) const;
+    // Game time: lifetimes run out and fades advance (only the decals that change are visited).
+    void AdvanceRuntimeDecals(double deltaSeconds);
+    // Every runtime decal leaves (the game stopped).
+    void ClearRuntimeDecals();
+
+    std::uint32_t GetRuntimeDecalCount() const noexcept
+    {
+        return m_runtimeDecals.live;
+    }
+
+    bool HasRuntimeDecals(std::uint32_t owner) const
+    {
+        return m_runtimeDecals.byOwner.contains(owner);
+    }
+
+    // A level's runtime decals whose material keeps them in saved games (DecalMaterialData::saveRuntimeDecals); `lifetime` is
+    // what is left of it.
+    void CollectSavedRuntimeDecals(std::uint32_t owner, std::vector<RuntimeDecalSpawn>& decals) const;
+    // Decal phase P4 (SceneAccumulation.cpp): the accumulation volume (grime, soot, dust, wetness, snow and ice in 6.25 cm
+    // voxels). Its bricks belong to levels: a level's bricks arrive when it loads (from the loader, its saved file) and leave
+    // when it unloads (the unloading hook may keep them first). Splats change it at once; CaptureAccumulation hands the renderer
+    // this frame's changes. During Play the bricks are snapshot at the start and restored at the end.
+    using AccumulationLoader = std::function<bool(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet&)>;
+    using AccumulationUnloading = std::function<void(std::uint32_t owner, const std::string& levelID)>;
+
+    Accumulation::Store& GetAccumulation() noexcept
+    {
+        return m_accumulation.store;
+    }
+
+    const Accumulation::Store& GetAccumulation() const noexcept
+    {
+        return m_accumulation.store;
+    }
+
+    // Who owns a new brick (the level holding its centre); unset: the scene's own row 0.
+    void SetAccumulationOwnerLookup(Accumulation::Store::OwnerOf lookup)
+    {
+        m_accumulation.ownerOf = std::move(lookup);
+    }
+
+    // Splats from any writer (brush, scripts, particles, weather); at most Accumulation::SplatsPerFrame a frame are kept.
+    void SplatAccumulation(std::span<const Accumulation::Splat> splats);
+    // Levels that loaded or unloaded since the last call take or give their bricks; then this frame's changes.
+    void CaptureAccumulation(Accumulation::FrameInput& frame, const AccumulationLoader& loader,
+        const AccumulationUnloading& unloading);
+    // The levels whose bricks are in the store (loaded through CaptureAccumulation).
+    bool IsAccumulationLoaded(std::uint32_t owner) const
+    {
+        return m_accumulation.loaded.contains(owner);
+    }
+
+    // Every brick leaves and loads again from the loader at the next capture (a new scene, or the files changed).
+    void ReloadAccumulation();
+    // Play: the bricks as they were at the start come back at the end.
+    void BeginAccumulationSession();
+    void EndAccumulationSession();
+
     // LIGHT.1: appends one wireframe set per Light (selected Lights last) to an overlay that is
     // empty or already captured for this scene and renderer, like CaptureEditorCameraFrusta.
     // Editable scenes only. A Light whose world is invalid is omitted and named in `rejected`.
@@ -547,6 +656,9 @@ public:
     bool RevealLevel(std::size_t levelRow, bool activate = true);
     // Every object of the level with a mesh reference presents its mesh (the residency path landed them).
     bool AreLevelMeshesResident(std::size_t levelRow) const;
+    // Decal phase P3: the level's decals are in the decal set (the last decal capture saw the level's objects) and none waits
+    // for its decal material's textures. Part of the reveal gate.
+    bool AreLevelDecalsReady(std::size_t levelRow) const;
     // The level's references as its registry entities hold them now (the manifest audit's recount).
     LevelManifest CountLevelReferences(std::size_t levelRow) const;
     bool CancelLevelCommit(Renderer& renderer, std::string& error,
@@ -701,6 +813,8 @@ public:
     // `expected` and `replacement` hold the same component, a Streaming Source or a Streaming Crossing.
     bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
+    bool SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
+        const std::optional<DecalComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection,
         const std::optional<ThreadSetComponent>& expected,
         const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
@@ -1500,6 +1614,216 @@ private:
     };
 
     mutable std::optional<LightingCache> m_lightingCache;
+
+    // Decal phase P0: CaptureSceneDecals's last set and the inputs it was built from, and the decal material table (one row per
+    // .decalmaterial reference; the retained textures keep their descriptors alive while a row names them).
+    struct DecalCache
+    {
+        MetadataValidationPass::Fingerprint storage;
+        std::uint64_t editRevision = 0;
+        std::uint64_t hierarchyRevision = 0;
+        std::uint64_t levelRevealRevision = 0;
+        std::uint64_t materialRevision = 0;
+        // Phase P3: the structure revision, for patching in-place edits (level commit and unload batches).
+        std::uint64_t structureRevision = 0;
+        std::vector<DecalInstance> instances;
+        // Per entry, its runtime slot (UnmappedSlot: removed by an in-place edit; the hole stays until Compact).
+        std::vector<RenderObjectID> slots;
+        std::size_t holes = 0;
+        // Per runtime slot, its instances entry (-1: no decal).
+        std::vector<std::int32_t> entryBySlot;
+
+        // Decal phase P2: decals attached to an object follow it. Their world is the parent's presented world times the
+        // decal's authored placement relative to the parent's authored world, checked every frame (attached decals only).
+        struct Attached
+        {
+            std::size_t entry = 0;
+            RenderObjectID parentSlot = 0;
+            Matrix4 relative = Matrix4::Identity();
+        };
+
+        std::vector<Attached> attached;
+
+        // Decal phase P3: each Local Level's entries and whether the level was drawn at their last visibility, so a reveal
+        // touches only the revealed level's decals.
+        std::map<std::uint32_t, std::vector<std::size_t>> entriesByOwner;
+        std::map<std::uint32_t, bool> ownerDrawn;
+
+        // Decal phase P3: decals whose material's textures are still loading; they join once the library's ready serial
+        // moves (and leave with their objects).
+        struct Waiting
+        {
+            std::string objectID;
+            Ecs::Entity entity = Ecs::NullEntity;
+            RenderObjectID slot = 0;
+            std::uint32_t owner = 0;
+            DecalComponent decal;
+        };
+
+        std::vector<Waiting> waiting;
+        std::uint64_t readySerial = 0;
+    };
+
+    // Decal phase P3 (SceneDecalCapture.cpp): a decal material failure count and the first failure, for one log line.
+    struct DecalCaptureFailures
+    {
+        std::size_t count = 0;
+        std::string first;
+    };
+
+    // The authored worlds a full capture places attached decals with, computed on the first attached decal.
+    struct DecalAuthoredWorlds
+    {
+        bool computed = false;
+        bool ready = false;
+        std::vector<Matrix4> worlds;
+    };
+
+    // One decal entity into the cache (and `added`): its instance, visible as its level is drawn. `authored` null: an attached
+    // decal keeps its presented place on its parent (an inserted object presents its authored world).
+    void AddDecalEntry(DecalCache& cache, const std::string& objectID, Ecs::Entity entity, const DecalComponent& decal,
+        RenderObjectID slot, DecalAuthoredWorlds* authored, FileSceneAssetCatalog& catalog,
+        const std::filesystem::path& projectRoot, const ProjectAssetRegistry& registry, DecalCaptureFailures& failures,
+        std::vector<DecalInstance>& added) const;
+    // The last in-place structural edit applied to the cache (removed slots' decals out, inserted objects' decals in), when the
+    // cache was built exactly before it; false: rebuild.
+    bool PatchDecalStructure(DecalCache& cache, DecalFrameInput& frame, FileSceneAssetCatalog& catalog,
+        const std::filesystem::path& projectRoot, const ProjectAssetRegistry& registry, DecalCaptureFailures& failures) const;
+    // The decals of levels whose drawn state changed since the cache's last reveal revision turn visible or hidden.
+    void FlipRevealedDecals(DecalCache& cache, DecalFrameInput& frame) const;
+    // Drops the holes in-place removals left (amortized: only once they outnumber the live entries).
+    static void CompactDecalCache(DecalCache& cache);
+
+    struct DecalMaterialLibrary
+    {
+        std::uint64_t revision = 0;
+        std::map<std::string, std::uint32_t, std::less<>> rowByReference;
+        std::vector<GPUDecalMaterial> rows;
+        std::vector<DecalBlendMode> blendModes;
+        // Decal phase P3: per row, whether its runtime decals are saved (DecalMaterialData::saveRuntimeDecals).
+        std::vector<std::uint8_t> saveRuntimeDecals;
+        std::vector<Texture::Dependency> retained;
+        // The rows' textures before the last reload (frames in flight may still read them).
+        std::vector<Texture::Dependency> previousRetained;
+        std::vector<Texture*> textures;
+        // Decal phase P2: each row's textures by slot (colour, normal, mask, emission; null: none), each texture's current
+        // lease, and leases a mip swap replaced, released RetireCaptures captures later (frames in flight may read them).
+        std::vector<std::array<Texture*, 4>> rowTextures;
+        std::unordered_map<const Texture*, Texture::Dependency> leaseByTexture;
+        std::deque<std::pair<std::uint64_t, Texture::Dependency>> retiring;
+        std::uint64_t swapSerial = 0;
+        std::uint64_t captures = 0;
+        std::set<std::string, std::less<>> failed;
+        // Decal phase P3: a row is ready once every texture it names is resident (FileSceneAssetCatalog::RequestDecalTexture).
+        // Until then its decals wait (DecalCache::waiting). The serial moves when a row turns ready or fails.
+        enum class RowState : std::uint8_t
+        {
+            Loading,
+            Ready,
+            Failed
+        };
+
+        struct PendingRow
+        {
+            std::uint32_t row = 0;
+            std::string reference;
+            std::array<std::optional<std::string>, 4> textures;
+        };
+
+        std::vector<RowState> rowStates;
+        std::vector<PendingRow> pending;
+        std::uint64_t readySerial = 0;
+    };
+
+    // The row of a decal material, loading it on first use; false (with error) when it cannot load.
+    // Decal phase P2: after mip swaps replaced decal textures, the rows take their textures' new descriptors.
+    void RefreshDecalTextureDescriptors(FileSceneAssetCatalog& catalog) const;
+    // Decal phase P3: false with `loading` set while its textures load (ask again on a later frame).
+    bool ResolveDecalMaterial(std::string_view reference, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry, std::uint32_t& row, bool& loading, std::string& error) const;
+    // Decal phase P3: every loading row asks for its textures again; a row whose textures are all resident turns ready (its
+    // descriptors written, the row handed to the renderer, its textures into the decal mip feedback).
+    void AdvanceLoadingDecalMaterials(FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry) const;
+    void PublishDecalMipTextures(FileSceneAssetCatalog& catalog) const;
+
+    // Decal phase P3: the runtime decal ring (SceneRuntimeDecals.cpp).
+    struct RuntimeDecal
+    {
+        std::uint32_t generation = 0;
+        bool alive = false;
+        // The renderer holds it (under instance.key).
+        bool published = false;
+        // In `changed` already, and in `fading` already.
+        bool queued = false;
+        bool listedFading = false;
+        bool fading = false;
+        RuntimeDecalSpawn spawn;
+        // Its material's row once resolved (UINT32_MAX: not yet).
+        std::uint32_t materialRow = UINT32_MAX;
+        double fadeStart = 0.0;
+        double fadeEnd = 0.0;
+        // Its lifetime ends (infinite: none).
+        double expires = 0.0;
+        DecalInstance instance;
+    };
+
+    struct RuntimeDecalPool
+    {
+        std::vector<RuntimeDecal> slots;
+        // The next slot to fill: the oldest decal (the ring's order is spawn order).
+        std::uint32_t cursor = 0;
+        std::uint32_t live = 0;
+        double clock = 0.0;
+        // Slots to hand to the renderer at the next capture, and keys it must drop.
+        std::vector<std::uint32_t> changed;
+        std::vector<std::uint64_t> removals;
+        std::vector<std::uint32_t> fading;
+        // Lifetimes ending, earliest first: (time, slot, generation).
+        std::multimap<double, std::pair<std::uint32_t, std::uint32_t>> deadlines;
+        // Each owning level's decals and whether it was drawn when they were last shown.
+        std::map<std::uint32_t, std::set<std::uint32_t>> byOwner;
+        std::map<std::uint32_t, bool> ownerDrawn;
+        std::uint64_t observedReveal = 0;
+        std::uint64_t observedStructure = 0;
+        // Decals whose material's textures are still loading; tried again when the library's ready serial moves.
+        std::vector<std::uint32_t> waiting;
+        std::uint64_t readySerial = 0;
+    };
+
+    // The runtime decals' part of a capture: `full`, every live one into `frame.decals` (the complete set); otherwise only those
+    // that changed (and the removals).
+    void CaptureRuntimeDecals(DecalFrameInput& frame, bool full, FileSceneAssetCatalog& catalog,
+        const std::filesystem::path& projectRoot, const ProjectAssetRegistry& registry, DecalCaptureFailures& failures) const;
+    // Resolves a decal's material and fills its instance; false while its textures load (it waits) or when it failed (it is gone).
+    bool PrepareRuntimeDecal(std::uint32_t slot, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry, DecalCaptureFailures& failures) const;
+    void QueueRuntimeDecal(std::uint32_t slot) const;
+    void RemoveRuntimeDecal(std::uint32_t slot) const;
+    void StartRuntimeDecalFade(std::uint32_t slot, float seconds) const;
+
+    mutable RuntimeDecalPool m_runtimeDecals;
+
+    // Decal phase P4 (SceneAccumulation.cpp).
+    struct AccumulationState
+    {
+        Accumulation::Store store;
+        Accumulation::Store::OwnerOf ownerOf;
+        // Rows whose bricks are in the store, and the level-table revisions last checked.
+        std::set<std::uint32_t> loaded;
+        std::uint64_t observedReveal = UINT64_MAX;
+        std::uint64_t observedStructure = UINT64_MAX;
+        std::size_t observedRows = 0;
+        // Play: each loaded level's bricks at the start.
+        std::optional<std::map<std::uint32_t, Accumulation::BrickSet>> session;
+    };
+
+    AccumulationState m_accumulation;
+    mutable std::optional<DecalCache> m_decalCache;
+    mutable DecalMaterialLibrary m_decalMaterialLibrary;
+    // Rows the next capture hands over (added or reloaded since the last one).
+    mutable std::vector<std::uint32_t> m_decalNewMaterialRows;
+    std::uint64_t m_decalMaterialRevision = 0;
     std::uint64_t m_validityEpoch = 0;
     const ValidatedObjectIndex& CurrentValidatedIndex() const;
     bool InspectSelectedObjectFully(RenderObjectID runtimeIndex, SceneObjectMetadata& metadata, SceneObjectDocument& object) const;

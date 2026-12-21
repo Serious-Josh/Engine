@@ -53,6 +53,9 @@ class SceneTransformSystem final : public SceneTransformHook
     // ECS phase 6 (6c): the same feed for a second consumer, the Editor's light wireframes.
     bool TakeWireframeChanges(std::vector<RenderObjectID>& slots);
 
+    // Decal phase P0: the same feed for the decal capture (FileSceneRuntime::CaptureSceneDecals), on its own schedule.
+    bool TakeDecalChanges(std::vector<RenderObjectID>& slots);
+
     // ECS phase 6 (6b), around an in-place deletion of a parent-closed set of slots: before their entities are destroyed, unlinks
     // the deleted roots from their surviving parents' child lists; after, forgets the slots and adopts the scene's new structure,
     // without a resync.
@@ -146,6 +149,9 @@ class SceneTransformSystem final : public SceneTransformHook
     std::vector<RenderObjectID> m_wireframeChanged;
     std::vector<bool> m_wireframeChangedFlag;
     bool m_wireframeChangesKnown = false;
+    std::vector<RenderObjectID> m_decalChanged;
+    std::vector<bool> m_decalChangedFlag;
+    bool m_decalChangesKnown = false;
     // PreparePresentation's evaluation, applied by the matching CommitPresentation.
     std::vector<RenderObjectID> m_preparedPoseSlots;
     std::vector<std::optional<Physics::Pose>> m_preparedPoses;

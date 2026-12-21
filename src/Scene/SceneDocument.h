@@ -12,6 +12,7 @@
 #include "Scene/MistEmitterComponent.h"
 #include "Scene/ThreadSetComponent.h"
 #include "Scene/StreamingComponents.h"
+#include "Scene/DecalComponent.h"
 #include "Scene/AirEnvironmentSettings.h"
 #include "Scene/AirSimulationSettings.h"
 #include "Scene/EnvironmentalHazeSettings.h"
@@ -118,6 +119,9 @@ struct SceneObjectDocument
     std::optional<StreamingSourceComponent> streamingSource;
     std::optional<StreamingCrossingComponent> streamingCrossing;
     std::optional<SaveStateComponent> saveState;
+
+    // Decal phase P0: a decal projected by the object's own box. Optional field; no new scene schema (as Probe Volume).
+    std::optional<DecalComponent> decal;
 
     // Empty means root; otherwise the exact ID of another object in this scene. Persisted from
     // schema 9 / cooked payload 9; historical versions load every object as a root.

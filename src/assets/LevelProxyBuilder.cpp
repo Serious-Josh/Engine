@@ -533,6 +533,8 @@ namespace
 
     struct SurfacePoint
     {
+        // Decal phase P3: where it is (the decals there change it).
+        Vector3 position;
         Vector3 normal;
         float u = 0.0f;
         float v = 0.0f;
@@ -550,6 +552,8 @@ namespace
         const Material& material = *triangle.material;
         SurfacePoint point;
         point.material = &material;
+        const auto& corners = triangle.corners;
+        point.position = source.positions[corners[0]] * b0 + source.positions[corners[1]] * b1 + source.positions[corners[2]] * b2;
         point.normal = (a.normal * b0 + b.normal * b1 + c.normal * b2).Normalized();
         point.u = (a.uv[0] * b0 + b.uv[0] * b1 + c.uv[0] * b2) * material.uvTiling[0] + material.uvOffset[0];
         point.v = (a.uv[1] * b0 + b.uv[1] * b1 + c.uv[1] * b2) * material.uvTiling[1] + material.uvOffset[1];
@@ -584,6 +588,228 @@ namespace
         return opacity * material.opacity < material.opacityCutoff;
     }
 
+    // Decal phase P3: the level's decals, ready to test points against, and a coarse grid of them (only the decals whose boxes
+    // reach a point's cell are tested there).
+    struct PreparedDecal
+    {
+        const Decal* decal = nullptr;
+        Matrix4 toLocal = Matrix4::Identity();
+        // The direction the decal projects from (its box's +Z).
+        Vector3 projection;
+        float angleFadeCosStart = 0.0f;
+        float angleFadeCosEnd = 0.0f;
+        // Metres across (the geometric mean of its width and height), for its textures' footprint.
+        float size = 1.0f;
+    };
+
+    class DecalSet
+    {
+    public:
+        static constexpr float CellSize = 2.0f;
+        // A decal over more cells than this is tested everywhere (rare: a huge decal).
+        static constexpr std::int64_t MaximumCells = 4096;
+
+        explicit DecalSet(std::span<const Decal> decals)
+        {
+            std::vector<std::uint32_t> order(decals.size());
+            std::iota(order.begin(), order.end(), 0u);
+            std::ranges::stable_sort(order, [&](std::uint32_t a, std::uint32_t b) { return decals[a].priority < decals[b].priority; });
+
+            for(const std::uint32_t index : order)
+            {
+                Prepare(decals[index]);
+            }
+        }
+
+        bool Empty() const noexcept
+        {
+            return m_decals.empty();
+        }
+
+        // The decals that may cover a point, lowest priority first.
+        void Gather(const Vector3& point, std::vector<std::uint32_t>& found) const
+        {
+            found.clear();
+            const auto cell = m_cells.find(Key(Cell(point.x), Cell(point.y), Cell(point.z)));
+
+            if(cell != m_cells.end())
+            {
+                found = cell->second;
+            }
+
+            if(!m_everywhere.empty())
+            {
+                found.insert(found.end(), m_everywhere.begin(), m_everywhere.end());
+                std::ranges::sort(found);
+            }
+        }
+
+        const PreparedDecal& operator[](std::uint32_t slot) const
+        {
+            return m_decals[slot];
+        }
+
+    private:
+        void Prepare(const Decal& decal)
+        {
+            const Matrix4& m = decal.world;
+            const Vector3 axisX(m.m[0][0], m.m[1][0], m.m[2][0]);
+            const Vector3 axisY(m.m[0][1], m.m[1][1], m.m[2][1]);
+            const Vector3 axisZ(m.m[0][2], m.m[1][2], m.m[2][2]);
+            const Vector3 centre(m.m[0][3], m.m[1][3], m.m[2][3]);
+            // Half the box's extent along each world axis.
+            const Vector3 reach(std::fabs(axisX.x) + std::fabs(axisY.x) + std::fabs(axisZ.x), std::fabs(axisX.y) + std::fabs(axisY.y) +
+                std::fabs(axisZ.y), std::fabs(axisX.z) + std::fabs(axisY.z) + std::fabs(axisZ.z));
+            const Vector3 half = reach * 0.5f;
+
+            if(!decal.material || !(axisZ.Length() > 0.0f) || !std::isfinite(half.x + half.y + half.z + centre.x + centre.y + centre.z))
+            {
+                return;
+            }
+
+            PreparedDecal prepared;
+            prepared.decal = &decal;
+            prepared.toLocal = m.Inverse();
+            prepared.projection = axisZ.Normalized();
+            prepared.angleFadeCosStart = std::cos(decal.angleFadeStartDegrees * 0.0174532925f);
+            prepared.angleFadeCosEnd = std::cos(decal.angleFadeEndDegrees * 0.0174532925f);
+            prepared.size = std::sqrt((std::max)(axisX.Length() * axisY.Length(), 1e-8f));
+            const auto slot = static_cast<std::uint32_t>(m_decals.size());
+            m_decals.push_back(prepared);
+
+            const Vector3 low = centre - half;
+            const Vector3 high = centre + half;
+            const std::array<std::int64_t, 3> first{Cell(low.x), Cell(low.y), Cell(low.z)};
+            const std::array<std::int64_t, 3> last{Cell(high.x), Cell(high.y), Cell(high.z)};
+            const std::int64_t cells = (last[0] - first[0] + 1) * (last[1] - first[1] + 1) * (last[2] - first[2] + 1);
+
+            if(cells > MaximumCells)
+            {
+                m_everywhere.push_back(slot);
+                return;
+            }
+
+            for(std::int64_t x = first[0]; x <= last[0]; ++x)
+            {
+                for(std::int64_t y = first[1]; y <= last[1]; ++y)
+                {
+                    for(std::int64_t z = first[2]; z <= last[2]; ++z)
+                    {
+                        m_cells[Key(x, y, z)].push_back(slot);
+                    }
+                }
+            }
+        }
+
+        static std::int64_t Cell(float value)
+        {
+            return static_cast<std::int64_t>(std::floor(value / CellSize));
+        }
+
+        static std::uint64_t Key(std::int64_t x, std::int64_t y, std::int64_t z)
+        {
+            const auto lane = [](std::int64_t value) { return static_cast<std::uint64_t>(value) & 0x1FFFFFull; };
+            return lane(x) | (lane(y) << 21) | (lane(z) << 42);
+        }
+
+        std::vector<PreparedDecal> m_decals;
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> m_cells;
+        std::vector<std::uint32_t> m_everywhere;
+    };
+
+    // The surface values decals change at a point; colours linear.
+    struct DecalledSurface
+    {
+        Vector3 baseColor;
+        float roughness = 0.0f;
+        float metallic = 0.0f;
+        Vector3 emission;
+    };
+
+    // The renderer's decal step (SurfaceAccumulationApplyDecal) for what a stand-in keeps: colour, roughness, metalness and emission.
+    void ApplyDecals(const DecalSet& decals, const SurfacePoint& point, float texelSize, DecalledSurface& surface)
+    {
+        constexpr std::uint8_t NormalOnly = 2;
+        constexpr std::uint8_t Emissive = 3;
+        constexpr std::uint8_t Accumulation = 4;
+        thread_local std::vector<std::uint32_t> found;
+        decals.Gather(point.position, found);
+
+        for(const std::uint32_t slot : found)
+        {
+            const PreparedDecal& prepared = decals[slot];
+            const Decal& decal = *prepared.decal;
+            const DecalMaterial& material = *decal.material;
+            const float position[3] = {point.position.x, point.position.y, point.position.z};
+            const Vector3 local = TransformPoint(prepared.toLocal, position);
+            const bool inside = std::fabs(local.x) <= 0.5f && std::fabs(local.y) <= 0.5f && std::fabs(local.z) <= 0.5f;
+
+            if(!inside || (decal.receiverMask & point.material->decalGroups) == 0 || material.blendMode == Accumulation)
+            {
+                continue;
+            }
+
+            // Angle and depth fades, as on the GPU.
+            const float facing = Vector3::Dot(point.normal, prepared.projection);
+            const float angleRange = (std::max)(prepared.angleFadeCosStart - prepared.angleFadeCosEnd, 1e-4f);
+            const float angleFade = std::clamp((facing - prepared.angleFadeCosEnd) / angleRange, 0.0f, 1.0f);
+            const float depthFade = decal.depthFade > 0.0f ? std::clamp((0.5f - std::fabs(local.z)) / decal.depthFade, 0.0f, 1.0f) : 1.0f;
+            const float weight = std::clamp(decal.opacity, 0.0f, 1.0f) * angleFade * depthFade;
+
+            if(!(weight > 0.0f))
+            {
+                continue;
+            }
+
+            const float u = local.x + 0.5f;
+            const float v = 0.5f - local.y;
+            const float footprint = texelSize / prepared.size;
+            const Color color = Sample(material.colorMap.get(), u, v, footprint);
+            const float coverage = std::clamp(color.a, 0.0f, 1.0f) * weight;
+
+            if(!(coverage > 0.0f))
+            {
+                continue;
+            }
+
+            const Color emission = Sample(material.emissionMap.get(), u, v, footprint);
+            const float emitted = coverage * std::clamp(material.emissionOpacity, 0.0f, 1.0f);
+            surface.emission = surface.emission + Vector3(material.emission[0] * emission.r, material.emission[1] * emission.g,
+                material.emission[2] * emission.b) * emitted;
+
+            if(material.blendMode == Emissive || material.blendMode == NormalOnly)
+            {
+                continue;
+            }
+
+            // The ARM texture as regular materials' (Add): G roughness and B metallic scaling the constants.
+            const Color arm = Sample(material.maskMap.get(), u, v, footprint);
+            const float decalRoughness = material.maskMap ? std::clamp(material.roughness * arm.g, 0.0f, 1.0f) : material.roughness;
+            const float decalMetalness = material.maskMap ? std::clamp(material.metalness * arm.b, 0.0f, 1.0f) : material.metalness;
+            const Vector3 decalColor(color.r * material.color[0], color.g * material.color[1], color.b * material.color[2]);
+            const float colorAmount = coverage * std::clamp(material.colorOpacity, 0.0f, 1.0f);
+            const float roughnessAmount = coverage * std::clamp(material.roughnessOpacity, 0.0f, 1.0f);
+            const float metalnessAmount = coverage * std::clamp(material.metalnessOpacity, 0.0f, 1.0f);
+
+            if(material.blendMode == 0)
+            {
+                // Paint replaces what it covers.
+                surface.baseColor = surface.baseColor * (1.0f - colorAmount) + decalColor * colorAmount;
+                surface.roughness += (decalRoughness - surface.roughness) * roughnessAmount;
+                surface.metallic += (decalMetalness - surface.metallic) * metalnessAmount;
+            }
+            else
+            {
+                // Multiply darkens and roughens; it never makes a surface shinier.
+                surface.baseColor = Vector3(surface.baseColor.x * (1.0f + (decalColor.x - 1.0f) * colorAmount),
+                    surface.baseColor.y * (1.0f + (decalColor.y - 1.0f) * colorAmount),
+                    surface.baseColor.z * (1.0f + (decalColor.z - 1.0f) * colorAmount));
+                surface.roughness += ((std::max)(surface.roughness, decalRoughness) - surface.roughness) * roughnessAmount;
+                surface.metallic += (surface.metallic * decalMetalness - surface.metallic) * metalnessAmount;
+            }
+        }
+    }
+
     // One texel's surface, averaged over its samples.
     struct Baked
     {
@@ -595,7 +821,7 @@ namespace
         float weight = 0.0f;
     };
 
-    void Add(Baked& baked, const SurfacePoint& point)
+    void Add(Baked& baked, const SurfacePoint& point, const DecalSet& decals, float texelSize)
     {
         const Material& material = *point.material;
         const Color base = Sample(material.baseColorMap.get(), point.u, point.v, point.footprint);
@@ -603,13 +829,25 @@ namespace
         const float roughness = material.armMap ? arm.g : Sample(material.roughnessMap.get(), point.u, point.v, point.footprint).r;
         const float metallic = material.armMap ? arm.b : Sample(material.metallicMap.get(), point.u, point.v, point.footprint).r;
         const Color emission = Sample(material.emissionMap.get(), point.u, point.v, point.footprint);
-        baked.baseColor = baked.baseColor + Vector3(base.r * material.baseColor[0] * point.vertexColor.r,
+        DecalledSurface surface;
+        surface.baseColor = Vector3(base.r * material.baseColor[0] * point.vertexColor.r,
             base.g * material.baseColor[1] * point.vertexColor.g, base.b * material.baseColor[2] * point.vertexColor.b);
-        baked.emission = baked.emission + Vector3(emission.r * material.emission[0], emission.g * material.emission[1],
+        surface.roughness = roughness * material.roughness;
+        surface.metallic = metallic * material.metallic;
+        surface.emission = Vector3(emission.r * material.emission[0], emission.g * material.emission[1],
             emission.b * material.emission[2]);
+
+        // Decal phase P3: the decals on it, as the renderer draws them up close.
+        if(!decals.Empty())
+        {
+            ApplyDecals(decals, point, texelSize, surface);
+        }
+
+        baked.baseColor = baked.baseColor + surface.baseColor;
+        baked.emission = baked.emission + surface.emission;
         baked.normal = baked.normal + point.normal;
-        baked.roughness += roughness * material.roughness;
-        baked.metallic += metallic * material.metallic;
+        baked.roughness += surface.roughness;
+        baked.metallic += surface.metallic;
         baked.weight += 1.0f;
     }
 
@@ -1304,7 +1542,9 @@ namespace
 
                 if(!IsHole(point))
                 {
-                    Add(leaf.surface, point);
+                    // Leaves take no decals (decals leave Foliage out by default).
+                    static const DecalSet noDecals(std::span<const Decal>{});
+                    Add(leaf.surface, point, noDecals, 0.0f);
                     leaf.area += area / static_cast<float>(places);
                 }
             }
@@ -1560,7 +1800,7 @@ namespace
     }
 }
 
-std::expected<Result, std::string> Build(std::span<const Object> objects, const Settings& settings)
+std::expected<Result, std::string> Build(std::span<const Object> objects, const Settings& settings, std::span<const Decal> decals)
 {
     if(!(settings.tolerance > 0.0f) || settings.maximumTriangles == 0 || settings.maximumTextureSize < MinimumTextureSize)
     {
@@ -1699,6 +1939,7 @@ std::expected<Result, std::string> Build(std::span<const Object> objects, const 
 
     const std::vector<Covered> covered = CoverTexels(flat, texels, size);
     const Tree tree(source);
+    const DecalSet decalSet(decals);
     const float reach = (std::max)(result.error * 1.5f, settings.tolerance * 2.0f);
     std::vector<Baked> baked(static_cast<std::size_t>(size) * size);
 
@@ -1729,7 +1970,7 @@ std::expected<Result, std::string> Build(std::span<const Object> objects, const 
 
             if(const auto surface = FindSurface(source, tree, point, normal, reach, result.texelSize))
             {
-                Add(value, *surface);
+                Add(value, *surface, decalSet, result.texelSize);
             }
         }
 

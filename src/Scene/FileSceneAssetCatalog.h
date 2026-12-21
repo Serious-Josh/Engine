@@ -140,6 +140,33 @@ public:
     // Every streamed texture is resident, failed or superseded, so no further material
     // publication is coming (the condition the settled-residency report uses).
     bool IsTextureStreamingSettled() const;
+
+    // Decal phase P2: the textures of each decal material row (FileSceneRuntime's decal material table), so their mips stream
+    // from the decal feedback (MipFeedback::DecalBase + row) as material textures do from their material's. Row = index.
+    void SetDecalMipTextures(std::vector<std::vector<const Texture*>> rows)
+    {
+        m_decalMipTextures = std::move(rows);
+    }
+
+    // Moves whenever a mip swap replaced a decal material's texture (its descriptor changed): the decal rows must be refreshed.
+    std::uint64_t GetDecalTextureSwapSerial() const noexcept
+    {
+        return m_decalTextureSwapSerial;
+    }
+
+    // Decal phase P3 (FileSceneDecalTextures.cpp): a decal material's texture, loaded as material textures stream (preparation
+    // service and copy queue, never on this thread) and mip-streamed from the decal feedback once resident. Ready: `texture`
+    // is resident (the whole chain, or its coarse levels with ENGINE_COARSE_TEXTURES=1, as for materials); Pending: ask again on
+    // a later frame; Failed: `error`. Before the scene's texture streaming starts, a loose project loads synchronously.
+    enum class DecalTextureState
+    {
+        Pending,
+        Ready,
+        Failed
+    };
+    DecalTextureState RequestDecalTexture(std::string_view reference, ProjectTextureInterpretation interpretation,
+        const ProjectPaths& paths, const ProjectAssetRegistry& registry, Texture*& texture, std::string& error);
+
     // S0.5 diagnostics: some material that streams textures has all of them resident (observational; the material is not
     // matched to a resident mesh).
     bool HasFullyStreamedMaterial() const;
@@ -877,6 +904,20 @@ private:
     // p1-05: whether a first load may take the coarse levels only (not a texture read by a height or opacity bake).
     static bool MayLoadCoarse(const TextureCacheKey& key, const StreamingTexture& texture);
     void AdvanceMipStreaming();
+    // Decal phase P2: SetDecalMipTextures, GetDecalTextureSwapSerial.
+    std::vector<std::vector<const Texture*>> m_decalMipTextures;
+    std::uint64_t m_decalTextureSwapSerial = 0;
+    // Decal phase P3: decal textures loading or resident (`live`: in m_liveTextures, mip-streamed). Pruned with their live
+    // texture once no decal material row names it.
+    struct DecalTextureLoad
+    {
+        StreamingTexture load;
+        LiveTexture* live = nullptr;
+        std::string error;
+    };
+    std::map<TextureCacheKey, DecalTextureLoad> m_decalTextureLoads;
+    void AdvanceDecalTextureLoad(const TextureCacheKey& key, DecalTextureLoad& entry);
+    bool IsDecalTexture(const Texture* texture) const;
     void CancelMipStreamingJob(MipStreamingTexture& state);
     void CancelMipStreaming();
     bool PublishMipSwaps();

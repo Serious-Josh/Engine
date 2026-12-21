@@ -168,6 +168,12 @@ namespace
         table[16] = streamingSource;
         table[16].historyLabel = "Save State";
 
+        Rules& decal = table[17];
+        decal = Rules::Inspector("SetObjectDecal", "Decal authoring requires an idle editable scene.",
+            "Decal target belongs to a stale scene selection.", "The decal changed since inspection; edit rejected.", true, true);
+        decal.sceneMessage = "Decal editing requires an initialized scene without pending structure changes.";
+        decal.historyLabel = "Decal";
+
         return table;
     }
 }

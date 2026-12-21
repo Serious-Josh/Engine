@@ -574,6 +574,13 @@ bool FileSceneRuntime::SetObjectStreaming(const SceneObjectMetadata& selection, 
     return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
 }
 
+bool FileSceneRuntime::SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
+    const std::optional<DecalComponent>& replacement, std::string* errorMessage)
+{
+    const ComponentEditRequest edit{&selection, selection.objectID, expected, replacement};
+    return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
+}
+
 bool FileSceneRuntime::SetObjectThreadSet(const SceneObjectMetadata& selection,
     const std::optional<ThreadSetComponent>& expected,
     const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage)

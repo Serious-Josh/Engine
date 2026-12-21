@@ -62,7 +62,7 @@ namespace
     }
 
     constexpr char Magic[8] = {'E', 'N', 'G', 'S', 'A', 'V', 'E', '1'};
-    constexpr std::uint32_t FormatVersion = 2;
+    constexpr std::uint32_t FormatVersion = 3;
     constexpr std::uint32_t NoObject = 0xFFFFFFFFu;
     constexpr std::size_t MaximumFileBytes = std::size_t{1} << 30;
 
@@ -294,10 +294,29 @@ namespace
             writer.Append(section.Bytes());
         });
         writer.U32(0);
+
+        // Version 3: the level's saved runtime decals.
+        writer.U32(static_cast<std::uint32_t>(level.decals.size()));
+
+        for(const DecalRecord& decal : level.decals)
+        {
+            writer.U32(strings.Intern(decal.material));
+
+            for(const float value : decal.world)
+            {
+                writer.F32(value);
+            }
+
+            writer.F32(decal.opacity);
+            writer.U32(static_cast<std::uint32_t>(decal.priority));
+            writer.U8(decal.receiverMask);
+            writer.F32(decal.lifetime);
+            writer.F32(decal.fadeSeconds);
+        }
     }
 
     void ReadLevel(DescriptorBinary::ByteReader& reader, const std::vector<std::string>& strings, LevelRecord& level,
-        std::vector<std::string>* notes)
+        std::vector<std::string>* notes, std::uint32_t version)
     {
         const std::uint32_t count = reader.U32();
         std::vector<Row> rows;
@@ -349,6 +368,29 @@ namespace
             {
                 notes->push_back("'" + key + "' no longer exists and was left out.");
             }
+        }
+
+        if(version < 3)
+        {
+            return;
+        }
+
+        for(std::uint32_t count = reader.U32(); count > 0; --count)
+        {
+            DecalRecord decal;
+            decal.material = TextAt(strings, reader.U32());
+
+            for(float& value : decal.world)
+            {
+                value = reader.F32();
+            }
+
+            decal.opacity = reader.F32();
+            decal.priority = static_cast<std::int32_t>(reader.U32());
+            decal.receiverMask = reader.U8();
+            decal.lifetime = reader.F32();
+            decal.fadeSeconds = reader.F32();
+            level.decals.push_back(std::move(decal));
         }
     }
 }
@@ -506,7 +548,7 @@ bool Decode(std::span<const std::byte> bytes, Data& data, std::string& error, st
 
         for(std::uint32_t index = 0; index < levels; ++index)
         {
-            ReadLevel(reader, strings, read.levels[TextAt(strings, reader.U32())], notes);
+            ReadLevel(reader, strings, read.levels[TextAt(strings, reader.U32())], notes, version);
         }
 
         if(version >= 2 && reader.U8() != 0)

@@ -87,6 +87,13 @@ static const uint GPU_MATERIAL_LAYER_FUZZ_TINT = 2u;
 // 2 roughness, 3 coat_weight, 4 fuzz_weight, 5 specular_weight, 6 reserved) and, in the top bit, whether it is inverted.
 static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_TINT = 4u;
 static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_SHIFT = 3u;
+// Decals (DC7): the material's decal groups in layerFlags bits 21-28 (MaterialDecalGroup in Renderer/MaterialTypes.h); a decal
+// applies where its receiver mask shares a bit with them. Bit 29: the surface accepts accumulation (phase P4).
+static const uint GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT = 21u;
+static const uint GPU_MATERIAL_LAYER_DECAL_GROUP_MASK = 0xFFu;
+static const uint GPU_MATERIAL_LAYER_ACCEPTS_ACCUMULATION = 1u << 29u;
+// Surface accumulation: porosity as unorm8 in lobeFlags bits 24-31 (wetness, phase P4). No lobe test includes these bits.
+static const uint GPU_MATERIAL_POROSITY_SHIFT = 24u;
 
 // GPUMaterial::opacityFlags (Renderer/ShaderData.h GpuMaterialOpacityFlags): bits 0-2 the opacity mode (0 opaque,
 // 1 masked, 2 blend, 3 additive; 4 unused), then two-sided, solid-for-AIR, thin-walled, shadow cutout, after

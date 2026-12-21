@@ -77,7 +77,8 @@ cbuffer SceneLightConstants : register(b3)
     uint localShadowAtlasIndex;
     // L4: the GI probe volume (ProbeVolume.hlsli), 0xFFFFFFFF for none.
     uint probeVolumeDataIndex;
-    uint compositeLightPadding;
+    // Decal phase P2: the SurfaceExtras target (decal specular weight), or 0xFFFFFFFF.
+    uint decalExtrasIndex;
 }
 
 SamplerState sampler0 : register(s0);
@@ -139,6 +140,19 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 }
 
 // The pixel's OpenPBR surface (not lifted: only its lighting is evaluated here). false where the decode rejects it.
+// Decal phase P2: the decal specular weight multiplier at the pixel (the SurfaceExtras target's x), 1 without the target.
+float CompositeDecalSpecular(uint2 pixel)
+{
+    [branch]
+    if(decalExtrasIndex == 0xFFFFFFFFu)
+    {
+        return 1.0f;
+    }
+
+    Texture2D<float4> extras = ResourceDescriptorHeap[decalExtrasIndex];
+    return extras.Load(int3(pixel, 0)).x;
+}
+
 bool CompositeOpenPBRSurface(uint2 pixel, out PathTraceSurface surface)
 {
     surface = (PathTraceSurface)0;
@@ -175,6 +189,10 @@ bool CompositeOpenPBRSurface(uint2 pixel, out PathTraceSurface surface)
     {
         PathTracePrimaryVertexColor(pixel, materials, vertex.materialIndex, vertex.surface.material);
     }
+
+    const float decalSpecular = CompositeDecalSpecular(pixel);
+    vertex.surface.material.specularWeight *= decalSpecular;
+    vertex.surface.material.dielectricF0 *= decalSpecular;
 
     surface = vertex.surface;
     return PathTraceFinalizeSurface(surface);
@@ -856,9 +874,9 @@ float4 PSMain(VSOutput input) : SV_Target0
             irradiance;
     }
 
-    // Apply receiver material AO once after indirect composition for every model.
+    // Apply receiver material AO once after indirect composition for every model (and the decal specular weight, phase P2).
     environmentDiffuse *= materialAO;
-    finalSpecular *= materialAO;
+    finalSpecular *= materialAO * CompositeDecalSpecular(pixel);
 
     PathTraceSurface openPBRSurface;
     const bool openPBRDirect = CompositeOpenPBRSurface(pixel, openPBRSurface);

@@ -20,8 +20,9 @@ struct RAB_Material
 RAB_Material RAB_GetMaterial(RAB_Surface surface)
 {
     RAB_Material material;
-    // Without the layer-map presence bits: a map does not change which lobes a surface has.
-    material.lobeFlags = surface.surface.material.lobeFlags & ~GPU_MATERIAL_MAP_FLAGS;
+    // Without the layer-map presence bits: a map does not change which lobes a surface has. Nor does porosity (the top byte,
+    // surface accumulation's input).
+    material.lobeFlags = surface.surface.material.lobeFlags & ~GPU_MATERIAL_MAP_FLAGS & ((1u << GPU_MATERIAL_POROSITY_SHIFT) - 1u);
     material.roughness = surface.surface.material.roughness;
     material.metallic = surface.surface.material.metallic;
     return material;

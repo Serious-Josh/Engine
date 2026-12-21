@@ -34,6 +34,58 @@ std::string LevelScriptService::FindLevelID(std::string_view level) const
     return id;
 }
 
+std::string LevelScriptService::FindLevelAt(const float (&position)[3]) const
+{
+    const PlacementTranslation point = PlacementTranslation::FromFloat(Vector3(position[0], position[1], position[2]));
+    const auto holds = [&](std::size_t index)
+    {
+        const SceneLevels::LevelState state = m_controller.StateOf(index);
+        const bool loaded = state == SceneLevels::LevelState::Resident || state == SceneLevels::LevelState::Revealed ||
+            state == SceneLevels::LevelState::Active;
+        return loaded && m_controller.DistanceTo(index, point) == 0.0f;
+    };
+    const auto levels = m_controller.Levels();
+
+    if(m_lastLevelAt && *m_lastLevelAt < levels.size() && holds(*m_lastLevelAt))
+    {
+        return levels[*m_lastLevelAt].id;
+    }
+
+    // Only the watched levels (loaded, claimed or near a source) can be loaded: a few, not the whole World.
+    std::optional<std::size_t> best;
+
+    for(const std::size_t index : m_controller.Watched())
+    {
+        if(index < levels.size() && holds(index) && (!best || levels[index].settings.priority > levels[*best].settings.priority))
+        {
+            best = index;
+        }
+    }
+
+    m_lastLevelAt = best;
+    return best ? levels[*best].id : std::string();
+}
+
+bool LevelScriptService::IsUnloadedLevelAt(const float (&position)[3]) const
+{
+    const PlacementTranslation point = PlacementTranslation::FromFloat(Vector3(position[0], position[1], position[2]));
+
+    // Only watched levels: a level far from every source is not near enough to matter.
+    for(const std::size_t index : m_controller.Watched())
+    {
+        const SceneLevels::LevelState state = m_controller.StateOf(index);
+        const bool loaded = state == SceneLevels::LevelState::Resident || state == SceneLevels::LevelState::Revealed ||
+            state == SceneLevels::LevelState::Active;
+
+        if(!loaded && m_controller.DistanceTo(index, point) == 0.0f)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 std::uint64_t LevelScriptService::RequestLevel(std::string_view level, Scripting::LevelStateName wanted)
 {
     if(wanted != Scripting::LevelStateName::Loaded && wanted != Scripting::LevelStateName::Active)

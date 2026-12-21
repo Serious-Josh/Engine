@@ -6,6 +6,7 @@
 #include "Renderer/OpenPBRMaterialParameters.h"
 
 #include <climits>
+#include <optional>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -172,6 +173,11 @@ struct Material
     float subsurfaceRadiusScale[3] = {1.0f, 0.5f, 0.25f};
     bool subsurfaceTintByBaseTexture = false;
 
+    // Decals and surface accumulation: see MaterialAssetData (empty: the automatic value).
+    std::optional<std::uint8_t> decalGroups;
+    std::optional<float> porosity;
+    std::optional<bool> acceptsAccumulation;
+
     unsigned int gpuIndex = 0;
     // Memory expansion phase C: the table slot's generation when this material took it (Renderer::HasPublishedMaterial
     // compares it, so a copy kept from a retired material never matches a later occupant of the same slot).
@@ -262,8 +268,45 @@ struct Material
         data.dielectricF0 = OpenPBRMaterialParameters::DielectricF0(ior, specularWeight, coatWeight, coatIor);
         data.coatF0 = OpenPBRMaterialParameters::CoatF0(coatIor);
         data.coatInternalReflection = OpenPBRMaterialParameters::CoatInternalReflection(coatIor);
-        data.lobeFlags = LobeFlags();
-        data.layerFlags = LayerFlags();
+        data.lobeFlags = LobeFlags() | PorosityBits();
+        data.layerFlags = LayerFlags() | DecalFlags();
+    }
+
+    // The decal groups this material is in (MaterialDecalGroup bits).
+    std::uint8_t ResolvedDecalGroups() const
+    {
+        return decalGroups ? *decalGroups : MaterialAutomaticDecalGroups(opacityMode, transmissionWeight, twoSided);
+    }
+
+    float ResolvedPorosity() const
+    {
+        const float value = porosity ? *porosity : MaterialAutomaticPorosity(metallic);
+        return std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+    }
+
+    bool ResolvedAcceptsAccumulation() const
+    {
+        return acceptsAccumulation ? *acceptsAccumulation : ResolvedDecalGroups() != MaterialDecalGroup::Foliage;
+    }
+
+    // GPUMaterial::layerFlags bits 21-29 (GpuMaterialLayerFlags::DecalGroupMask, AcceptsAccumulation).
+    unsigned int DecalFlags() const
+    {
+        unsigned int flags = static_cast<unsigned int>(ResolvedDecalGroups()) << GpuMaterialLayerFlags::DecalGroupShift;
+
+        if(ResolvedAcceptsAccumulation())
+        {
+            flags |= GpuMaterialLayerFlags::AcceptsAccumulation;
+        }
+
+        return flags;
+    }
+
+    // GPUMaterial::lobeFlags bits 24-31: porosity as unorm8.
+    unsigned int PorosityBits() const
+    {
+        const unsigned int quantized = static_cast<unsigned int>(std::lround(ResolvedPorosity() * 255.0f));
+        return (quantized & 0xFFu) << GpuMaterialLobeFlags::PorosityShift;
     }
 
     bool IsMasked() const
@@ -449,9 +492,11 @@ struct Material
 
         for(const MaterialVertexColorRoute route : vertexColorRoutes)
         {
+            // Accumulation amounts reach the raster primary through the vertex colour target too (DecalResolve.hlsl).
             const bool lobe = (route == MaterialVertexColorRoute::CoatWeight && coat) ||
                 (route == MaterialVertexColorRoute::FuzzWeight && fuzz) ||
-                (route == MaterialVertexColorRoute::SpecularWeight && specularWeight > 0.0f);
+                (route == MaterialVertexColorRoute::SpecularWeight && specularWeight > 0.0f) ||
+                (route == MaterialVertexColorRoute::Accumulation && ResolvedAcceptsAccumulation());
 
             if(lobe)
             {

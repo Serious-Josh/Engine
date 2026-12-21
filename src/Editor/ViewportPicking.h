@@ -175,7 +175,8 @@ namespace ViewportPicking
     }
 
     inline bool IntersectMesh(const Ray& ray, const Matrix4& model, const MeshBounds& localBounds,
-        const ImportedMesh& geometry, bool indexed, std::span<const MeshSubmesh> ranges, double& nearest)
+        const ImportedMesh& geometry, bool indexed, std::span<const MeshSubmesh> ranges, double& nearest,
+        Vector3* hitNormal = nullptr)
     {
         if(!Finite(ray.origin) || !Finite(ray.direction) || !std::isfinite(ray.maxDistance) ||
             ray.maxDistance <= 0.0f || !localBounds.valid || geometry.vertices.empty() ||
@@ -211,7 +212,20 @@ namespace ViewportPicking
             };
             // World-space triangles preserve the original ray parameter under
             // nonuniform/mirrored scales and avoid singular inverse transforms.
-            hit = IntersectTriangle(ray, position(a), position(b), position(c), nearest) || hit;
+            const Vector3 pointA = position(a);
+            const Vector3 pointB = position(b);
+            const Vector3 pointC = position(c);
+
+            if(IntersectTriangle(ray, pointA, pointB, pointC, nearest))
+            {
+                hit = true;
+
+                // Decal phase P0: the nearest hit's world face normal (the placement tool's orientation).
+                if(hitNormal)
+                {
+                    *hitNormal = Vector3::Cross(pointB - pointA, pointC - pointA).Normalized();
+                }
+            }
         };
         if(!indexed)
         {

@@ -66,6 +66,12 @@ namespace
         {"TriangleWind.hlsl", "PSMainParallaxMaskedTwoSided", Pixel, Feature::Core},
         {"WindDeform.hlsl", "CSMain", Compute, Feature::Core},
         {"MipFeedbackReduce.hlsl", "CSMain", Compute, Feature::Core}, // Memory expansion phase E
+        // Decal phase P0: DecalResolvePass, created with the first resident decal.
+        {"DecalResolve.hlsl", "CSMain", Compute, Feature::Core},
+        {"DecalResolve.hlsl", "VSWriteBack", Vertex, Feature::Core},
+        {"DecalResolve.hlsl", "PSWriteBack", Pixel, Feature::Core},
+        // Decal phase P4: the accumulation volume's splat apply pass, created with the first brick.
+        {"AccumulationApply.hlsl", "CSMain", Compute, Feature::Core},
         {"WindClusterGather.hlsl", "CSMain", Compute, Feature::Core},
         {"WindAirSample.hlsl", "CSMain", Compute, Feature::Core},
         // The G-buffer's mesh shaders (Renderer::InitializeGeometryMeshPipelines).

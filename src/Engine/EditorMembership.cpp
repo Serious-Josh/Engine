@@ -1166,7 +1166,8 @@ bool Engine::AreLevelTexturesReady(const FileBackedDemoScene& owner, std::size_t
 
 void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
 {
-    // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them) and every texture bound, or the wait budget
+    // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them) and every texture
+    // bound (decal phase P3: its decals listed and their decal materials' textures resident), or the wait budget
     // spent (a mesh that cannot load does not hold its level hidden); its lights reach the extract with the reveal. Also the
     // pipelines its materials need first (p1-08), so the reveal compiles none on this thread. Play's activation frame stays
     // fixed: it does not follow compile timing.
@@ -1188,7 +1189,8 @@ void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
         const bool ready = playing && !m_worldPlay ? wait->frames >= PlayActivationDelayFrames &&
                 !m_physicsSimulation.IsLevelAwaitingCollisions(*owner.m_runtime, static_cast<std::uint32_t>(row)) :
             (owner.m_runtime->AreLevelMeshesResident(row) && m_renderer.AreFirstUsePipelinesReady() &&
-                !m_renderer.AreOpaqueRebuildsWaiting() && AreLevelTexturesReady(owner, wait->levelIndex)) ||
+                !m_renderer.AreOpaqueRebuildsWaiting() && AreLevelTexturesReady(owner, wait->levelIndex) &&
+                owner.m_runtime->AreLevelDecalsReady(row)) ||
                 std::chrono::steady_clock::now() - wait->since >= LevelRevealWait;
 
         // What was spawned into it earlier comes back first, a few objects per frame.
@@ -1731,6 +1733,18 @@ bool Engine::BeginProbeVolumeObjectCreation(const Editor::ProbeVolumeObjectCreat
     };
 
     return BeginObjectCreation(intent.runtimeIdentity, intent.historyEpoch, "Probe Volume", prepareProbeVolume, error);
+}
+
+bool Engine::BeginDecalObjectCreation(const Editor::DecalObjectCreationRequest& intent, std::string& error)
+{
+    const auto prepareDecal = [&intent](const std::filesystem::path&, const SceneDocument& document,
+        SceneObjectDocument& object, std::string&)
+    {
+        object = PrepareDecalObject(document, intent.transform, intent.decal);
+        return true;
+    };
+
+    return BeginObjectCreation(intent.runtimeIdentity, intent.historyEpoch, "Decal", prepareDecal, error);
 }
 
 bool Engine::BeginObjectCreation(std::uint64_t runtimeIdentity, std::uint64_t historyEpoch, const char* operationName,

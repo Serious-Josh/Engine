@@ -146,6 +146,23 @@ SceneObjectDocument PrepareLightObject(const SceneDocument& document, LightType 
     return object;
 }
 
+SceneObjectDocument PrepareDecalObject(const SceneDocument& document, const Transform& transform, const DecalComponent& decal)
+{
+    std::string error;
+
+    if(!ValidateDecal(decal, &error))
+    {
+        throw std::invalid_argument("A new Decal is invalid: " + error);
+    }
+
+    SceneObjectDocument object;
+    object.name = "Decal";
+    object.transform = transform;
+    AssignNewObjectIdentity(document, object, "Decal");
+    object.decal = decal;
+    return object;
+}
+
 SceneObjectDocument PrepareProbeVolumeObject(const SceneDocument& document, const Vector3& viewPosition)
 {
     if(!std::isfinite(viewPosition.x) || !std::isfinite(viewPosition.y) || !std::isfinite(viewPosition.z))

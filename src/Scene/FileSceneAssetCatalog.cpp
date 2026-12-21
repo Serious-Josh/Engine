@@ -17,6 +17,7 @@
 #include "Renderer/Geometry/SphereGenerator.h"
 #include "Renderer/ImageLoader.h"
 #include "Renderer/DDSLoader.h"
+#include "Renderer/MaterialTextureInterpretations.h"
 #include "Renderer/ProjectTextureLoader.h"
 #include "assets/ProjectAssetResolver.h"
 #include "assets/SourceDigestMemo.h"
@@ -844,19 +845,19 @@ Material* FileSceneAssetCatalog::ResolveMaterialVersion(std::string_view referen
             return true;
         };
 
-        if(!attach(data.baseColorTexture, ProjectTextureInterpretation::SRGBColor, material.texture) ||
-           !attach(data.normalTexture, ProjectTextureInterpretation::NormalMap, material.normalTexture) ||
+        if(!attach(data.baseColorTexture, MaterialTextureInterpretations::BaseColor, material.texture) ||
+           !attach(data.normalTexture, MaterialTextureInterpretations::Normal, material.normalTexture) ||
            !attach(data.roughnessTexture, ProjectTextureInterpretation::ScalarData, material.roughnessTexture) ||
            !attach(data.metallicTexture, ProjectTextureInterpretation::ScalarData, material.metallicTexture))
         {
             return nullptr;
         }
 
-        if(!attach(data.armTexture, ProjectTextureInterpretation::LinearData, material.armTexture) ||
+        if(!attach(data.armTexture, MaterialTextureInterpretations::Arm, material.armTexture) ||
            !attach(data.aoTexture, ProjectTextureInterpretation::ScalarData, material.aoTexture) ||
            !attach(data.heightTexture, ProjectTextureInterpretation::ScalarData, material.heightTexture) ||
            !attach(MaterialOpacityTexture(data), ProjectTextureInterpretation::Opacity, material.opacityTexture) ||
-           !attach(data.emissionTexture, ProjectTextureInterpretation::SRGBColor, material.emissionTexture) ||
+           !attach(data.emissionTexture, MaterialTextureInterpretations::Emission, material.emissionTexture) ||
            !attach(data.subsurfaceTexture, ProjectTextureInterpretation::SRGBColor, material.subsurfaceTexture))
         {
             return nullptr;
@@ -1285,6 +1286,8 @@ void FileSceneAssetCatalog::Shutdown()
     }
 
     m_materialVersions.clear();
+    m_decalTextureLoads.clear();
+    m_decalMipTextures.clear();
     m_liveTextures.clear();
     m_registry = nullptr;
     m_archiveScene.reset();
@@ -1702,9 +1705,10 @@ void FileSceneAssetCatalog::CancelSavedMaterialRevision()
 
 void FileSceneAssetCatalog::PruneUnusedTextures(const std::vector<Texture*>& used)
 {
+    // Decal phase P3: a texture a decal material row names stays (decal rows are not materials).
     const auto unused = [&](const Texture* texture)
     {
-        return std::find(used.begin(), used.end(), texture) == used.end();
+        return std::find(used.begin(), used.end(), texture) == used.end() && !IsDecalTexture(texture);
     };
 
     for(auto entry = m_projectTextures.begin(); entry != m_projectTextures.end();)
@@ -1752,6 +1756,8 @@ void FileSceneAssetCatalog::PruneUnusedTextures(const std::vector<Texture*>& use
             m_mipStreaming.erase(found);
         }
 
+        // Decal phase P3: a decal texture no decal row names any more loads again if a row asks for it later.
+        std::erase_if(m_decalTextureLoads, [&](const auto& load) { return load.second.live == texture.get(); });
         return true;
     });
 }

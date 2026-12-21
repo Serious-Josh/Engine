@@ -136,6 +136,14 @@ struct MaterialAssetData
     int renderOrder = 0;
     MaterialPassOrder passOrder = MaterialPassOrder::Default;
 
+    // Engine extension, decals and surface accumulation (decal design DC3/DC7): the decal groups this material belongs to
+    // (MaterialDecalGroup bits; empty: MaterialAutomaticDecalGroups), its porosity for wetness (0-1; empty:
+    // MaterialAutomaticPorosity) and whether grime, soot, dust and wetness may accumulate on it (empty: yes, unless its groups
+    // are only Foliage). Porosity and accumulation are stored now and applied from decal phase P4.
+    std::optional<std::uint8_t> decalGroups;
+    std::optional<float> porosity;
+    std::optional<bool> acceptsAccumulation;
+
     std::optional<std::string> baseColorTexture;
     std::optional<std::string> normalTexture;
     std::optional<std::string> roughnessTexture;

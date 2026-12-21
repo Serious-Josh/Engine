@@ -7,6 +7,7 @@
 
 #include <d3d12.h>
 #include <array>
+#include <cstdint>
 #include <vector>
 
 struct PipelineRenderTargets
@@ -113,6 +114,11 @@ struct PipelineDescription
     // F-08 HDR display output: also creates the variant whose render target 0 has this format (R16G16B16A16_FLOAT for passes that
     // draw on the display image, R8G8B8A8_UNORM in SDR and FP16 in HDR). Bind selects it by the target's format.
     DXGI_FORMAT renderTarget0Variant = DXGI_FORMAT_UNKNOWN;
+
+    // Decal phase P0: per-target write masks (D3D12_COLOR_WRITE_ENABLE bits); 0 keeps the target's default (all channels). A pass
+    // that rewrites part of a target (the decal write-back keeps the surface target's material row) masks the rest. Applied after
+    // the blend modes above.
+    std::uint8_t renderTargetWriteMasks[8] = {};
 };
 
 class Pipeline

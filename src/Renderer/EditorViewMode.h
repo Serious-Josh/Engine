@@ -14,6 +14,11 @@
 // so they show the triangles actually drawn: the chosen mesh levels, Thread cells and the displaced patches.
 // TriangleDensity and LodColors add no pass of their own: Engine turns on the existing option for the frame (either the
 // Debug UI checkbox or the Draw Mode shows it), so they cost what those checkboxes cost and work in every lighting mode.
+//   Decals (decal phase P4): surfaces inside a decal cell coloured by how many decals the cell lists (a heat map from blue,
+//   one decal, to red, the cell's 32), with the 1 m cell grid drawn on them.
+//   Accumulation (decal phase P4): the accumulation volume's amounts in false colour (grime brown, soot black, dust tan, wetness
+//   blue, snow white, ice cyan) with the 50 cm brick grid; surfaces without bricks keep their colours.
+// Both colour the G-buffer in the decal resolve (DecalResolve.hlsl), so they show in every lighting mode.
 enum class EditorViewMode : std::uint8_t
 {
     Lit,
@@ -22,6 +27,8 @@ enum class EditorViewMode : std::uint8_t
     ShadedWireframe,
     TriangleDensity,
     LodColors,
+    Decals,
+    Accumulation,
     Count
 };
 
@@ -45,6 +52,10 @@ inline const char* EditorViewModeName(EditorViewMode mode)
         return "Triangle Density";
     case EditorViewMode::LodColors:
         return "LOD Colours";
+    case EditorViewMode::Decals:
+        return "Decals";
+    case EditorViewMode::Accumulation:
+        return "Accumulation";
     default:
         return "Lit";
     }

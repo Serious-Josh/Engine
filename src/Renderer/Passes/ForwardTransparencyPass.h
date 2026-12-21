@@ -150,7 +150,9 @@ struct ForwardTransparencyConstants
 
     // HazeVisibilityPass's volume (Aerial), UINT32_MAX: open air everywhere.
     std::uint32_t hazeVisibilityIndex = UINT32_MAX;
-    std::uint32_t hazeVisibilityPadding[3]{};
+    // Decal phase P1 (former padding): the decal tables' frame element the Glass tier reads, UINT32_MAX without decals.
+    std::uint32_t decalFrameIndex = UINT32_MAX;
+    std::uint32_t hazeVisibilityPadding[2]{};
 };
 
 static_assert(sizeof(ForwardTransparencyConstants) == 64 + 16 * 16);

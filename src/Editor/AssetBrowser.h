@@ -161,6 +161,8 @@ public:
         AcousticMaterialData material;
     };
     std::optional<AcousticMaterialCreationRequest> TakeAcousticMaterialCreationRequest();
+    // Decal phase P0: Create > Material > Decal Material, a new file with default values (project-relative path).
+    std::optional<std::filesystem::path> TakeDecalMaterialCreationRequest();
 
     struct MaterialCreationRequest
     {
@@ -470,6 +472,7 @@ private:
 
     std::optional<MaterialCreationRequest> m_materialRequest;
     std::optional<AcousticMaterialCreationRequest> m_acousticRequest;
+    std::optional<std::filesystem::path> m_decalMaterialRequest;
     bool m_openAcousticModal = false;
     std::filesystem::path m_acousticDirectory;
     std::array<char, 256> m_acousticName{};

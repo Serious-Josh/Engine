@@ -34,6 +34,7 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include "Ecs/EcsMemory.h"
 #include "Debug/TransitionTiming.h"
 #include "assets/ProjectScriptAssets.h"
+#include "assets/DecalMaterialAsset.h"
 #include "assets/ProjectAudioBankAssets.h"
 #include "Engine/PackagedAudioBanks.h"
 #include "assets/ProjectMeshImportService.h"
@@ -946,6 +947,15 @@ void Engine::ProcessEditorMaterialRequests()
         }
 
         m_editor.OnMaterialCreationCompleted(request->relativePath, error);
+    }
+
+    // Decal phase P0: a new decal material; the decal that asked for it gets the reference.
+    if(const auto request = m_editor.TakeDecalMaterialCreationRequest())
+    {
+        std::string error;
+        const auto reference = DecalMaterials::CreateAsset(GetActiveProject().GetPaths(), m_projectAssetRegistry,
+            request->relativePath, request->material, &error);
+        m_editor.OnDecalMaterialCreated(m_demoSceneManager.GetActiveScene(), *request, reference.value_or(std::string()), error);
     }
 
     if(auto request = m_editor.TakeProbeBatchRequest())
@@ -4316,6 +4326,8 @@ void Engine::Frame()
         // Archive-only lighting from the cooked document; payloads before 11 carry no Lights, so
         // they render with their legacy sun exactly as before.
         options.sharedLighting = CaptureSharedSceneLightingForFrame(*owner->m_runtime);
+        PublishSceneDecals(owner);
+        PublishSceneAccumulation(owner);
         // Physical sky S1: the cooked sky (payload 38; earlier archives derive Hdri or Neutral and have none). S4: an HDRI sky.
         options.physicalSky = owner->GetEffectivePhysicalSky();
         options.hdriSky = ActiveSceneUsesSkyHdri();
@@ -4896,6 +4908,16 @@ void Engine::Frame()
         }
     }
 
+    if(auto request = m_editor.TakeDecalObjectCreationRequest())
+    {
+        std::string error;
+
+        if(!BeginDecalObjectCreation(*request, error))
+        {
+            m_editor.OnDecalObjectCreationFailed(error);
+        }
+    }
+
     if (auto request = m_editor.TakeMeshCreationRequest())
     {
         const auto* owner = dynamic_cast<const FileBackedDemoScene*>(&activeDemo);
@@ -5183,6 +5205,8 @@ void Engine::Frame()
 
         RefreshSceneEnvironmentCalibration();
         rendererOptions.sharedLighting = CaptureSharedSceneLightingForFrame(*physicsScene->m_runtime);
+        PublishSceneDecals(physicsScene);
+        PublishSceneAccumulation(physicsScene);
         // Physical sky S1: the effective physical sky (World inheritance, Local overrides), or the value being dragged in the Sky
         // window, which re-bakes live and commits as one edit on release.
         rendererOptions.physicalSky = m_editor.GetRenderedPhysicalSky(*physicsScene);
@@ -9808,6 +9832,125 @@ SceneLightingSnapshot Engine::CaptureSceneLightingForFrame(const FileSceneRuntim
     SceneLightingSnapshot snapshot = *CaptureSharedSceneLightingForFrame(runtime);
     snapshot.revision = 0;
     return snapshot;
+}
+
+std::uint32_t Engine::RegisterDecalSpawnTemplate(const FileSceneRuntime::RuntimeDecalSpawn& base)
+{
+    m_decalSpawnTemplates.push_back(base);
+    return static_cast<std::uint32_t>(m_decalSpawnTemplates.size() - 1);
+}
+
+void Engine::ClearDecalSpawnTemplates()
+{
+    m_decalSpawnTemplates.clear();
+}
+
+void Engine::SpawnQueuedDecals(FileBackedDemoScene* scene)
+{
+    std::uint32_t overflowed = 0;
+    m_renderer.TakeDecalSpawnRequests(m_decalSpawnRequests, overflowed);
+    m_decalSpawnStatistics.overflowed += overflowed;
+
+    if(m_decalSpawnRequests.empty() || !scene || !scene->m_runtime)
+    {
+        m_decalSpawnStatistics.refused += m_decalSpawnRequests.size();
+        return;
+    }
+
+    FileSceneRuntime& runtime = *scene->m_runtime;
+
+    for(const GPUDecalSpawnRequest& request : m_decalSpawnRequests)
+    {
+        // Each request: its template, its box, and the level holding its position (none loaded there: refused).
+        const Vector3 position(request.position[0], request.position[1], request.position[2]);
+        const Vector3 normal(request.normal[0], request.normal[1], request.normal[2]);
+        const std::optional<std::uint32_t> owner = AccumulationOwnerAt(runtime, {position.x, position.y, position.z});
+
+        if(request.templateID >= m_decalSpawnTemplates.size() || !owner)
+        {
+            ++m_decalSpawnStatistics.refused;
+            continue;
+        }
+
+        FileSceneRuntime::RuntimeDecalSpawn spawn = m_decalSpawnTemplates[request.templateID];
+        spawn.owner = *owner;
+        spawn.lifetime *= std::isfinite(request.lifetimeScale) ? (std::max)(request.lifetimeScale, 0.0f) : 1.0f;
+
+        if(!FileSceneRuntime::RuntimeDecalWorld(position, normal, request.size, request.rotation, spawn.world) ||
+            runtime.SpawnRuntimeDecal(spawn) == 0)
+        {
+            ++m_decalSpawnStatistics.refused;
+            continue;
+        }
+
+        ++m_decalSpawnStatistics.spawned;
+    }
+}
+
+void Engine::PublishSceneDecals(FileBackedDemoScene* scene)
+{
+    DecalFrameInput frame;
+    std::string error;
+    // GPU-appended spawns join this frame's runtime decals first.
+    SpawnQueuedDecals(scene);
+
+    if(!scene || !scene->CaptureSceneDecals(frame, error))
+    {
+        // No partial set: a failed capture removes every decal rather than leave stale ones.
+        frame = DecalFrameInput{};
+        frame.kind = DecalFrameInput::Kind::Full;
+
+        if(!error.empty() && error != m_decalCaptureError)
+        {
+            Log::Error("Scene decal capture failed; rendering without decals: " + error);
+        }
+    }
+
+    m_decalCaptureError = error;
+    m_renderer.SetSceneDecals(frame);
+    m_editor.SetDecalCellStatistics(m_renderer.GetDecalScene().Cells().GetStatistics());
+    m_editor.SetDecalResidentCount(m_renderer.GetDecalScene().Count());
+}
+
+std::optional<std::uint32_t> Engine::AccumulationOwnerAt(const FileSceneRuntime& runtime, const std::array<float, 3>& centre)
+    const
+{
+    const float position[3] = {centre[0], centre[1], centre[2]};
+    const std::string level = m_levelScripts.FindLevelAt(position);
+
+    if(!level.empty())
+    {
+        const std::optional<std::size_t> row = runtime.GetLevelTable().IndexOf(level);
+        return row ? std::optional<std::uint32_t>(static_cast<std::uint32_t>(*row)) : std::nullopt;
+    }
+
+    return m_levelScripts.IsUnloadedLevelAt(position) ? std::nullopt : std::optional<std::uint32_t>(0u);
+}
+
+void Engine::PublishSceneAccumulation(FileBackedDemoScene* scene)
+{
+    Accumulation::FrameInput frame;
+
+    if(!scene)
+    {
+        return;
+    }
+
+    FileSceneRuntime& runtime = *scene->m_runtime;
+
+    // A different scene (or runtime) starts over from its files.
+    if(runtime.GetRuntimeIdentity() != m_accumulationRuntime)
+    {
+        m_accumulationRuntime = runtime.GetRuntimeIdentity();
+        runtime.ReloadAccumulation();
+        runtime.SetAccumulationOwnerLookup([this, &runtime](const std::array<float, 3>& centre)
+        {
+            return AccumulationOwnerAt(runtime, centre);
+        });
+    }
+
+    scene->CaptureSceneAccumulation(frame);
+    m_renderer.SetSceneAccumulation(frame, runtime.GetAccumulation());
 }
 
 std::shared_ptr<const SceneLightingSnapshot> Engine::CaptureSharedSceneLightingForFrame(const FileSceneRuntime& runtime) const

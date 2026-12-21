@@ -59,6 +59,7 @@ auto SceneTransformSystem::WithoutHook(Scene& scene, Call&& call)
     scene.SetTransformHook(nullptr);
     m_lightingChangesKnown = false;
     m_wireframeChangesKnown = false;
+    m_decalChangesKnown = false;
 
     struct Reattach
     {
@@ -267,9 +268,13 @@ bool SceneTransformSystem::Sync(Scene& scene) noexcept
         m_wireframeChanged.clear();
         m_wireframeChanged.reserve(objects.size());
         m_wireframeChangedFlag.assign(objects.size(), false);
+        m_decalChanged.clear();
+        m_decalChanged.reserve(objects.size());
+        m_decalChangedFlag.assign(objects.size(), false);
         // A resync may follow changes the system did not see.
         m_lightingChangesKnown = false;
         m_wireframeChangesKnown = false;
+        m_decalChangesKnown = false;
         m_prepared = false;
         m_failed.reset();
         m_synced = key;
@@ -519,6 +524,12 @@ void SceneTransformSystem::MarkWorldChanged(Ecs::Entity entity, RenderObjectID s
         m_wireframeChangedFlag[slot] = true;
         m_wireframeChanged.push_back(slot);
     }
+
+    if(slot < m_decalChangedFlag.size() && !m_decalChangedFlag[slot])
+    {
+        m_decalChangedFlag[slot] = true;
+        m_decalChanged.push_back(slot);
+    }
 }
 
 void SceneTransformSystem::UnlinkSlots(std::span<const RenderObjectID> slots) noexcept
@@ -613,6 +624,7 @@ void SceneTransformSystem::OnSlotsAppended(Scene& scene) noexcept
         m_worldChangedFlag.resize(count, false);
         m_lightingChangedFlag.resize(count, false);
         m_wireframeChangedFlag.resize(count, false);
+        m_decalChangedFlag.resize(count, false);
         m_synced->structureRevision = scene.GetStructureRevision();
     }
     catch(...)
@@ -705,6 +717,23 @@ bool SceneTransformSystem::TakeLightingChanges(std::vector<RenderObjectID>& slot
     m_lightingChanged.reserve(m_lightingChangedFlag.size());
     const bool known = m_lightingChangesKnown && m_synced.has_value();
     m_lightingChangesKnown = m_synced.has_value();
+    return known;
+}
+
+bool SceneTransformSystem::TakeDecalChanges(std::vector<RenderObjectID>& slots)
+{
+    slots.clear();
+
+    for(const RenderObjectID slot : m_decalChanged)
+    {
+        m_decalChangedFlag[slot] = false;
+    }
+
+    slots.swap(m_decalChanged);
+    m_decalChanged.clear();
+    m_decalChanged.reserve(m_decalChangedFlag.size());
+    const bool known = m_decalChangesKnown && m_synced.has_value();
+    m_decalChangesKnown = m_synced.has_value();
     return known;
 }
 
@@ -1034,6 +1063,7 @@ void SceneTransformSystem::CommitPresentation(Scene& scene, std::span<const std:
         // Scene's own commit (it is noexcept and evaluates the whole hierarchy), then a fresh sync.
         m_lightingChangesKnown = false;
         m_wireframeChangesKnown = false;
+        m_decalChangesKnown = false;
         scene.SetTransformHook(nullptr);
         scene.CommitPresentation(poses, active);
         scene.SetTransformHook(this);

@@ -28,6 +28,8 @@ public:
     std::optional<LightType> TakeLightObjectRequest();
     // True once after "Steam Audio > Probe Volume" was chosen.
     bool TakeProbeVolumeObjectRequest();
+    // Decal phase P0: "+ > Decal" arms the viewport placement tool.
+    bool TakeDecalObjectRequest();
     bool IsFocused() const noexcept { return m_focused; }
     void BeginRename(const std::string& objectID, const std::string& name);
     void CancelRename();
@@ -113,6 +115,7 @@ private:
     bool m_cameraObjectRequest = false;
     std::optional<LightType> m_lightObjectRequest;
     bool m_probeVolumeObjectRequest = false;
+    bool m_decalObjectRequest = false;
     std::optional<HierarchyDropRequest> m_dropRequest;
     SceneHierarchySnapshot m_treeSnapshot;
     std::shared_ptr<const SceneHierarchy::Forest> m_tree = std::make_shared<const SceneHierarchy::Forest>();

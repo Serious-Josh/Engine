@@ -72,6 +72,14 @@ bool ValidateAssetRecord(const AssetRecord& record)
             }
 
             break;
+        case AssetType::DecalMaterial:
+            // Like acoustic materials, identity is independent of organizational folders.
+            if(_wcsicmp(record.relativePath.extension().c_str(), L".decalmaterial") != 0)
+            {
+                return false;
+            }
+
+            break;
         case AssetType::ProbeBatch:
             return IsCanonicalContentPath(record.relativePath, "Content/Audio/Probes/", L".probebatch");
         case AssetType::BakedReflections:
@@ -115,7 +123,8 @@ bool ValidateAssetRecord(const AssetRecord& record)
         }
     }
 
-    if(record.type == AssetType::Texture || record.type == AssetType::AcousticMaterial)
+    if(record.type == AssetType::Texture || record.type == AssetType::AcousticMaterial ||
+       record.type == AssetType::DecalMaterial)
     {
         return true;
     }

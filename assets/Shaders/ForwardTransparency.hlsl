@@ -48,6 +48,8 @@
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
 #include "HazeVisibility.hlsli"
+// Decal phase P1: the Glass tier on each fragment (ForwardShade).
+#include "SurfaceAccumulation.hlsli"
 // F3: PSForward's SHARC twin (ForwardTransparencySharc.hlsl) defines FORWARD_TRANSPARENCY_SHARC 1 and compiles with native 16-bit
 // types, which NVIDIA's headers need (ShaderCompiler::UsesNative16BitTypes). This file compiles without them, and without the headers,
 // which are optional: its SHARC lookup always misses.
@@ -134,7 +136,9 @@ cbuffer ForwardTransparencyConstants : register(b4)
 
     // The frame's haze visibility volume (HazeVisibility.hlsli), or 0xFFFFFFFF: the air is open everywhere.
     uint forwardHazeVisibilityIndex;
-    uint3 forwardHazeVisibilityPadding;
+    // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
+    uint forwardDecalFrameIndex;
+    uint2 forwardHazeVisibilityPadding;
 }
 
 // Per draw: the object's thickness for thick (not thin-walled) transmission's Beer-Lambert (metres).
@@ -1353,9 +1357,44 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
             surface.normal = normalize(surface.normal - 1.01f * dot(surface.normal, surface.viewDirection) * surface.viewDirection);
         }
 
+        // Decal phase P1: the Glass tier. Glass is in no group but Glass, so only decals aimed at it land here.
+        float decalSpecularWeight = 1.0f;
+        float decalTransmission = 1.0f;
+        SurfaceAccumulationTables decalTables;
+        const uint decalGroups = (materials[materialIndex].layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) &
+            GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+        [branch]
+        if(SurfaceAccumulationLoadTables(forwardDecalFrameIndex, decalTables) &&
+            SurfaceAccumulationReceives(decalTables, decalGroups, materials[materialIndex].layerFlags))
+        {
+            SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+            decalSurface.cameraRelativePosition = -toCamera;
+            decalSurface.cameraPosition = forwardCameraPosition;
+            decalSurface.geometricNormal = dot(N, surface.viewDirection) < 0.0f ? -N : N;
+            decalSurface.shadingNormal = surface.normal;
+            decalSurface.baseColor = surface.baseColor;
+            decalSurface.roughness = surface.roughness;
+            decalSurface.metalness = surface.metallic;
+            decalSurface.decalGroups = decalGroups;
+            decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(materials[materialIndex].layerFlags,
+                materials[materialIndex].lobeFlags);
+            decalSurface.coneWidth = distance * RayConeCameraPixelAngle(forwardInverseViewProjection, forwardRenderSize,
+                -toCamera);
+
+            if(SurfaceAccumulationResolve(SURFACE_ACCUMULATION_TIER_GLASS, decalTables, sampler0, decalSurface))
+            {
+                surface.baseColor = max(decalSurface.baseColor, 0.0f);
+                surface.roughness = saturate(decalSurface.roughness);
+                surface.metallic = saturate(decalSurface.metalness);
+                decalSpecularWeight = decalSurface.specularWeight;
+                decalTransmission = decalSurface.transmission;
+            }
+        }
+
         // The base dielectric's Schlick F0 (derived on the CPU from specular_ior and specular_weight) tinted by specular_color;
         // metals reflect their base colour.
-        float3 dielectricF0 = material.dielectricF0 * material.specularColor;
+        float3 dielectricF0 = material.dielectricF0 * material.specularColor * decalSpecularWeight;
 
         // The Specular map: specular_color and, in alpha, specular_weight (the dielectric F0 is linear in it).
         [branch]
@@ -1441,11 +1480,15 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
                 // F3: the front layer's diffuse base (what transmission and coverage leave of it) is lit by one cosine-distributed
                 // ray per pixel, its direction new every frame (Josh 10:29Z: Ray Reconstruction averages the noise): irradiance pi L
                 // of what it brings back (a hit's cache radiance, or the environment along it).
-                const float diffuseShare = coverage * (1.0f - saturate(material.transmissionWeight)) * dot(diffuseWeight, PI / 3.0f);
+                // Decal phase P1: paint on glass is diffuse base too (decalTransmission).
+                const float diffuseShare = coverage * (1.0f - saturate(material.transmissionWeight) * decalTransmission) *
+                    dot(diffuseWeight, PI / 3.0f);
 
                 // Josh 21:58Z: not on frosted glass (the doors sparkled; it takes the environment's irradiance above instead),
                 // unless FORWARD_FROSTED_DIFFUSE_RAY.
-                const bool frostedSurface = material.transmissionWeight > 0.0f && surface.roughness >= forwardFrostedRoughness;
+                // Decal phase P1: rough paint on glass is not frosted glass (decalTransmission).
+                const bool frostedSurface = material.transmissionWeight * decalTransmission > 0.0f &&
+                    surface.roughness >= forwardFrostedRoughness;
 
                 if(frontLayer && (forwardFlags & FORWARD_DIFFUSE_RAY) != 0u && diffuseShare > 1.0e-3f &&
                     (!frostedSurface || (forwardFlags & FORWARD_FROSTED_DIFFUSE_RAY) != 0u))
@@ -1470,7 +1513,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         }
 
         // OpenPBR's dielectric base: transmission_weight of it transmits, the rest is the diffuse base; metals transmit nothing.
-        const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - surface.metallic);
+        const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - surface.metallic) * decalTransmission;
         float3 tint = saturate(material.transmissionColor);
 
         // F3 (design §7.3): thick or frosted transmission reads its background from the scene colour copy instead of the blend.

@@ -828,9 +828,9 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
     ApplyRecord(runtime, levelIndex, entities);
 
     // 2. Scripts: constructed now (as at Start), OnStart deferred to the level's activation; a paused level does not update.
+    // The script host exists only once a script has been resolved: a game whose start had none creates it here, for the
+    // level's first scripted object (ResolveScriptModule), so the services are set after that.
     std::vector<ScriptInstance> instances;
-    m_scripts->SetObjectResolver(&m_objects);
-    m_scripts->SetAudioService(&m_audio);
 
     for(const SceneStructureDelta::PlacedObject& entry : placed)
     {
@@ -870,6 +870,8 @@ bool GameRuntime::OnLevelObjectsInserted(FileSceneRuntime& runtime, Renderer& re
             return false;
         }
 
+        m_scripts->SetObjectResolver(&m_objects);
+        m_scripts->SetAudioService(&m_audio);
         Scripting::InstanceID instance = 0;
         const auto result = m_scripts->CreateInstance(module, object.script->className, entity.index, instance);
         m_objects.runtime = nullptr;

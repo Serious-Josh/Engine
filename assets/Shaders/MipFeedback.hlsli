@@ -20,6 +20,9 @@
 
 #define MIP_FEEDBACK_DESCRIPTOR 65535u
 #define MIP_FEEDBACK_CAPACITY 4096u
+// Decal phase P2: decal material rows (1,024) follow the material rows in the same buffer (MipFeedbackRecordDecal).
+#define MIP_FEEDBACK_DECAL_BASE 4096u
+#define MIP_FEEDBACK_DECAL_ROWS 1024u
 #define MIP_FEEDBACK_UNSEEN 0xFFFFFFFFu
 
 // Fixed point: (logFootprint + 64) * 64, so 1/64 of a level.
@@ -37,11 +40,11 @@ uint MipFeedbackEncode(float logFootprint)
 // stored value is coarser: every wave of a material would otherwise hit the same address, and those atomics serialize in L2
 // (the G-buffer reduction, MipFeedbackReduce.hlsl, covers every pixel). The check reads through L2 (globallycoherent), never a stale L1
 // line, so a skipped atomic always had a finer or equal value already stored this frame.
-void MipFeedbackRecord(uint materialIndex, float logFootprint)
+// slot: a feedback element (a material row, or MIP_FEEDBACK_DECAL_BASE + a decal material row); valid: the slot is in range.
+void MipFeedbackRecordSlot(uint materialIndex, bool valid, float logFootprint)
 {
 #if !defined(MIP_STREAMING_OFF)
-    const bool candidate = materialIndex < MIP_FEEDBACK_CAPACITY && isfinite(logFootprint) &&
-        logFootprint < MIP_FEEDBACK_FLOOR_LOG_FOOTPRINT;
+    const bool candidate = valid && isfinite(logFootprint) && logFootprint < MIP_FEEDBACK_FLOOR_LOG_FOOTPRINT;
 
     if(WaveActiveAnyTrue(candidate))
     {
@@ -66,6 +69,17 @@ void MipFeedbackRecord(uint materialIndex, float logFootprint)
         }
     }
 #endif
+}
+
+void MipFeedbackRecord(uint materialIndex, float logFootprint)
+{
+    MipFeedbackRecordSlot(materialIndex, materialIndex < MIP_FEEDBACK_CAPACITY, logFootprint);
+}
+
+// Decal phase P2: a decal material's finest footprint (in the decal's box UV), for its textures' mip streaming.
+void MipFeedbackRecordDecal(uint decalMaterialRow, float logFootprint)
+{
+    MipFeedbackRecordSlot(MIP_FEEDBACK_DECAL_BASE + decalMaterialRow, decalMaterialRow < MIP_FEEDBACK_DECAL_ROWS, logFootprint);
 }
 
 // A ray hit's footprint (ray hit shaders and path walks): lanes are divergent there and few hits read finer than the floor, so

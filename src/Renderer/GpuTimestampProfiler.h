@@ -96,6 +96,9 @@ class GpuTimestampProfiler
         PhysicalSkyAerialVolume,
         // Forward transparency F1: the Light lists and the transparent draws, on frames that draw transparents.
         ForwardTransparency,
+        // Decal phase P0: the decal resolve (classify and resolve, then the G-buffer write-back), at the end of the geometry
+        // pass; recorded only while decals are resident.
+        DecalResolve,
         Count
     };
 

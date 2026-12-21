@@ -426,6 +426,37 @@ class Engine
     SceneLightingSnapshot CaptureSceneLightingForFrame(const FileSceneRuntime& runtime) const;
     // M3.5: the frame's snapshot, shared and reused while unchanged (FileSceneRuntime::CaptureSceneLightingShared).
     std::shared_ptr<const SceneLightingSnapshot> CaptureSharedSceneLightingForFrame(const FileSceneRuntime& runtime) const;
+    // Decal phase P0: the frame's decal change into the renderer (none for a scene without a document).
+    void PublishSceneDecals(FileBackedDemoScene* scene);
+    // Decal phase P4: the frame's accumulation change into the renderer; a different scene starts from its own files.
+    void PublishSceneAccumulation(FileBackedDemoScene* scene);
+    // Decal phase P4: runtime decals appended on the GPU (DecalSpawnQueue.hlsli), spawned in the level holding each position.
+    void SpawnQueuedDecals(FileBackedDemoScene* scene);
+    std::vector<FileSceneRuntime::RuntimeDecalSpawn> m_decalSpawnTemplates;
+    std::vector<GPUDecalSpawnRequest> m_decalSpawnRequests;
+public:
+    // A GPU-appended spawn's template (its material, opacity, priority, receivers, lifetime and fade; the box comes from the
+    // request): the templateID a pass passes to DecalSpawnAppend. Templates last until ClearDecalSpawnTemplates.
+    std::uint32_t RegisterDecalSpawnTemplate(const FileSceneRuntime::RuntimeDecalSpawn& base);
+    void ClearDecalSpawnTemplates();
+    struct DecalSpawnStatistics
+    {
+        std::uint64_t spawned = 0;
+        // Appends past the queue's 256 a frame; requests naming no template or landing where no level is loaded.
+        std::uint64_t overflowed = 0;
+        std::uint64_t refused = 0;
+    };
+    const DecalSpawnStatistics& GetDecalSpawnStatistics() const
+    {
+        return m_decalSpawnStatistics;
+    }
+private:
+    DecalSpawnStatistics m_decalSpawnStatistics;
+    // The level a new accumulation brick at `centre` belongs to: the loaded level holding it, none (dropped) where only an
+    // unloaded level holds it, else the scene's own row.
+    std::optional<std::uint32_t> AccumulationOwnerAt(const FileSceneRuntime& runtime, const std::array<float, 3>& centre) const;
+    std::uint64_t m_accumulationRuntime = 0;
+    mutable std::string m_decalCaptureError;
     // ECS phase 6 (6b): an Editor deletion committed in place on the stable slots (true), or false when the membership path must
     // run (nothing staged or changed). The commit's duration is kept for the harness.
     bool DeleteObjectInPlace(FileBackedDemoScene& owner, const SceneObjectMetadata& target);
@@ -703,6 +734,7 @@ private:
     bool BeginCameraObjectCreation(const Editor::CameraObjectCreationRequest&, std::string& error);
     bool BeginLightObjectCreation(const Editor::LightObjectCreationRequest&, std::string& error);
     bool BeginProbeVolumeObjectCreation(const Editor::ProbeVolumeObjectCreationRequest&, std::string& error);
+    bool BeginDecalObjectCreation(const Editor::DecalObjectCreationRequest&, std::string& error);
     // CAM.4 packaged camera policy: whether StartPackagedGame requires a Main Camera.
     bool AdmitPackagedMainCamera(const FileSceneRuntime& runtime, std::uint32_t payloadVersion, std::string& error);
     bool m_packagedMainCamera = false;

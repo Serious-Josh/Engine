@@ -26,7 +26,9 @@ enum class AssetType : std::uint8_t
     VoxelRegion,
     VoxelManifest,
     // W1.2: a World or Local Level .scene document, anywhere in the project; its AssetID is the document's id.
-    Scene
+    Scene,
+    // Decal phase P0: a decal material (.decalmaterial, DecalMaterialAsset.h), anywhere in the project.
+    DecalMaterial
 };
 
 struct AssetRecord

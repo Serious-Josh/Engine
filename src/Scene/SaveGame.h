@@ -105,16 +105,33 @@ namespace SaveGames
         ObjectRecord state;
     };
 
+    // Decal phase P3: a runtime decal kept in saved games (its material's saveRuntimeDecals): the material reference, the decal's
+    // box (row-major world matrix), its look, and what was left of its lifetime (0: none). Written from format version 3.
+    struct DecalRecord
+    {
+        std::string material;
+        std::array<float, 16> world = {};
+        float opacity = 1.0f;
+        std::int32_t priority = 0;
+        std::uint8_t receiverMask = 0xFF;
+        float lifetime = 0.0f;
+        float fadeSeconds = 1.0f;
+
+        bool operator==(const DecalRecord&) const = default;
+    };
+
     struct LevelRecord
     {
         std::map<std::string, ObjectRecord, std::less<>> objects;
         // By the generated id the object had, which it keeps.
         std::map<std::string, SpawnRecord, std::less<>> spawned;
         Variables variables;
+        // Decal phase P3: the level's saved runtime decals while it is away (restored, they live in the scene again).
+        std::vector<DecalRecord> decals;
 
         bool Empty() const noexcept
         {
-            return objects.empty() && spawned.empty() && variables.empty();
+            return objects.empty() && spawned.empty() && variables.empty() && decals.empty();
         }
     };
 

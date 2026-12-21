@@ -56,6 +56,46 @@ namespace LevelProxy
         // Null: the base colour map's alpha.
         std::shared_ptr<const Image> opacityMap;
         bool opacityFromAlpha = true;
+        // Decal phase P3: the decal groups it is in (MaterialDecalGroup bits; 0xCF: every group but Glass and Foliage).
+        std::uint8_t decalGroups = 0xCFu;
+    };
+
+    // Decal phase P3: a decal material's part that shows from far away (DecalMaterialData, colours linear).
+    struct DecalMaterial
+    {
+        // DecalBlendMode: 0 Paint, 1 Multiply, 2 Normal only, 3 Emissive, 4 Accumulation (the last two change no surface value
+        // here but emission).
+        std::uint8_t blendMode = 0;
+        std::array<float, 3> color{1.0f, 1.0f, 1.0f};
+        float colorOpacity = 1.0f;
+        float roughness = 0.6f;
+        float roughnessOpacity = 0.0f;
+        float metalness = 0.0f;
+        float metalnessOpacity = 0.0f;
+        // Nits.
+        std::array<float, 3> emission{0.0f, 0.0f, 0.0f};
+        float emissionOpacity = 0.0f;
+        // sRGB, alpha is the decal's coverage.
+        std::shared_ptr<const Image> colorMap;
+        // ARM as regular materials' armMap: R AO, G roughness, B metallic (roughness and metallic scale the constants).
+        std::shared_ptr<const Image> maskMap;
+        std::shared_ptr<const Image> emissionMap;
+    };
+
+    // Decal phase P3: a decal baked into the stand-in, as the renderer's decal step applies it (colour, roughness, metalness and
+    // emission; the stand-in's normals stay the surfaces' own).
+    struct Decal
+    {
+        std::shared_ptr<const DecalMaterial> material;
+        // To the level's own space: the decal's unit cube ([-0.5, 0.5]^3), projecting along local -Z.
+        Matrix4 world = Matrix4::Identity();
+        // Higher draws over lower; equal priorities keep the given order.
+        std::int32_t priority = 0;
+        std::uint8_t receiverMask = 0xCFu;
+        float angleFadeStartDegrees = 60.0f;
+        float angleFadeEndDegrees = 80.0f;
+        float depthFade = 0.1f;
+        float opacity = 1.0f;
     };
 
     struct Object
@@ -102,5 +142,6 @@ namespace LevelProxy
     inline constexpr const char* Cancelled = "Cancelled.";
 
     // An empty result (no triangles) when nothing in the level is large enough to show.
-    std::expected<Result, std::string> Build(std::span<const Object> objects, const Settings& settings);
+    std::expected<Result, std::string> Build(std::span<const Object> objects, const Settings& settings,
+        std::span<const Decal> decals = {});
 }

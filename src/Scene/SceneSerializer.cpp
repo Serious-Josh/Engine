@@ -1142,6 +1142,7 @@ namespace
         {.key = "streaming_crossing", .migrate = MigrateStreamingCrossing},
         {.key = "save_state"},
         {.key = "probe_volume"},
+        {.key = "decal", .wrapper = "Invalid Decal for object {id}: "},
         {.key = "audio_source"},
         {.key = "audio_listener"},
     };
@@ -2212,7 +2213,7 @@ namespace
             ValidateFields(item, {"id", "parentID", "name", "transform", "meshReference", "materialReference",
                 "materialSlotBindings", "physics", "triggerCollider", "characterController", "camera", "light", "script",
                 "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet",
-                "streamingSource", "streamingCrossing", "saveState"});
+                "streamingSource", "streamingCrossing", "saveState", "decal"});
             if (legacySchema && item.contains("physics"))
             {
                 throw std::runtime_error("Physics fields require scene schema version 2.");

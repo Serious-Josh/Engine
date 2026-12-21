@@ -13,7 +13,7 @@ namespace SceneEcs
         template<typename Optional>
         constexpr bool NothrowConstructible = std::is_nothrow_move_constructible_v<typename Optional::value_type>;
 
-        static_assert(std::variant_size_v<ComponentValue> == 17, "ComponentValue must list every optional document component");
+        static_assert(std::variant_size_v<ComponentValue> == 18, "ComponentValue must list every optional document component");
 
         template<std::size_t... Index>
         constexpr bool AllNothrowAssignable(std::index_sequence<Index...>)
@@ -51,6 +51,10 @@ namespace SceneEcs
                 }
 
                 return bytes;
+            }
+            else if constexpr(std::is_same_v<Component, DecalComponent>)
+            {
+                return TextBytes(component.material) + TextBytes(component.parent.level) + TextBytes(component.parent.id);
             }
             else if constexpr(std::is_same_v<Component, StreamingCrossingComponent>)
             {

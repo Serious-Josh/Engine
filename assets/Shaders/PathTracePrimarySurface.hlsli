@@ -360,6 +360,11 @@ bool PathTraceReconstructPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuff
     }
 #endif
 
+#ifdef PATH_TRACE_PRIMARY_HAS_DECAL_EXTRAS
+    // Decal phase P2: the decal specular weight the G-buffer does not hold (the includer's PathTracePrimaryDecalExtras).
+    PathTracePrimaryDecalExtras(pixel, vertex.surface.material);
+#endif
+
     return PathTraceFinishPrimaryVertex(pixel, gBuffer, camera, vertex);
 }
 

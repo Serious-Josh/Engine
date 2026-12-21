@@ -77,6 +77,30 @@ struct MaterialTablePublication
     // creates and records the emission target and pass. Without one, frames record nothing new.
     bool emissive = false;
 
+    // Decal phase P4: whether a desired material routes a vertex colour channel to accumulation amounts, so the decal resolve
+    // and the decal tables run even without decals or bricks.
+    bool vertexAmounts = false;
+
+    static bool UsesVertexAmounts(const std::vector<GPUMaterial>& materials)
+    {
+        return std::any_of(materials.begin(), materials.end(), [](const GPUMaterial& material)
+        {
+            for(unsigned int channel = 0u; channel < 4u; ++channel)
+            {
+                const unsigned int route = (material.layerFlags >> (GpuMaterialLayerFlags::VertexColorRouteShift +
+                    channel * GpuMaterialLayerFlags::VertexColorChannelBits)) & GpuMaterialLayerFlags::VertexColorRouteMask;
+
+                if(route == static_cast<unsigned int>(MaterialVertexColorRoute::Accumulation) &&
+                    (material.layerFlags & GpuMaterialLayerFlags::AcceptsAccumulation) != 0u)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        });
+    }
+
     static bool UsesParallax(const std::vector<GPUMaterial>& materials)
     {
         return std::any_of(materials.begin(), materials.end(),
@@ -113,11 +137,12 @@ struct MaterialTablePublication
             GpuMaterialLobeFlags::ParallaxSilhouette | GpuMaterialLobeFlags::Emission | GpuMaterialLobeFlags::Translucent |
             GpuMaterialLobeFlags::Subsurface | GpuMaterialLobeFlags::SubsurfaceTint |
             GpuMaterialLobeFlags::SpecularMap | GpuMaterialLobeFlags::LayerMaps |
-            GpuMaterialLobeFlags::VertexColor | GpuMaterialLobeFlags::VertexColorLobes;
+            GpuMaterialLobeFlags::VertexColor | GpuMaterialLobeFlags::VertexColorLobes | GpuMaterialLobeFlags::PorosityMask;
 
         constexpr unsigned int knownLayerFlags = GpuMaterialLayerFlags::CoatTintByBaseTexture |
             GpuMaterialLayerFlags::FuzzTintByBaseTexture | GpuMaterialLayerFlags::VertexColorTint |
-            GpuMaterialLayerFlags::VertexColorChannelsMask | GpuMaterialLayerFlags::WallTextureMask;
+            GpuMaterialLayerFlags::VertexColorChannelsMask | GpuMaterialLayerFlags::WallTextureMask |
+            GpuMaterialLayerFlags::DecalGroupMask | GpuMaterialLayerFlags::AcceptsAccumulation;
 
         constexpr unsigned int knownOpacityFlags = GpuMaterialOpacityFlags::ModeMask |
             GpuMaterialOpacityFlags::TwoSided | GpuMaterialOpacityFlags::AirSolid |
@@ -227,6 +252,7 @@ struct MaterialTablePublication
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
+        vertexAmounts = UsesVertexAmounts(desired);
         ++revision;
 
         if(!bindingOnly)
@@ -266,6 +292,7 @@ struct MaterialTablePublication
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
+        vertexAmounts = UsesVertexAmounts(desired);
         ++revision;
         contentRevision = revision;
         return true;
@@ -285,6 +312,7 @@ struct MaterialTablePublication
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
+        vertexAmounts = UsesVertexAmounts(desired);
         ++revision;
         contentRevision = revision;
         return true;
@@ -300,6 +328,7 @@ struct MaterialTablePublication
         layeredLobes = UsesLayeredLobes(desired);
         parallax = UsesParallax(desired);
         emissive = UsesEmission(desired);
+        vertexAmounts = UsesVertexAmounts(desired);
         ++revision;
         contentRevision = revision;
         return true;

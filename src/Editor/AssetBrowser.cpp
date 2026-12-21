@@ -17,6 +17,7 @@
 #include "assets/ModelImporter.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/DecalMaterialAsset.h"
 #include "Core/Log.h"
 #include "Debug/MaterialThumbnailDiagnostics.h"
 #include "Debug/MeshThumbnailDiagnostics.h"
@@ -315,6 +316,11 @@ bool AssetBrowser::CanCreateMaterial(std::string& error) const
 std::optional<AssetBrowser::AcousticMaterialCreationRequest> AssetBrowser::TakeAcousticMaterialCreationRequest()
 {
     return std::exchange(m_acousticRequest, std::nullopt);
+}
+
+std::optional<std::filesystem::path> AssetBrowser::TakeDecalMaterialCreationRequest()
+{
+    return std::exchange(m_decalMaterialRequest, std::nullopt);
 }
 
 // Built-in presets are read-only, so this is how one becomes an editable project asset: the new file starts with its values.
@@ -1509,6 +1515,24 @@ void AssetBrowser::DrawContents(const ProjectContext* project, const FileBackedD
                     std::strcpy(m_acousticName.data(), "NewAcousticMaterial");
                     m_acousticError.clear();
                     m_openAcousticModal = true;
+                }
+
+                // Decal phase P0: a default decal material, named after the first free "NewDecalMaterial N"; renamed in place.
+                if(ImGui::MenuItem("Decal Material", nullptr, false, !m_materialCreationPending && !m_decalMaterialRequest))
+                {
+                    std::error_code ec;
+
+                    for(int attempt = 1; attempt < 1000; ++attempt)
+                    {
+                        const std::wstring stem = attempt == 1 ? L"NewDecalMaterial" : L"NewDecalMaterial " + std::to_wstring(attempt);
+                        const auto destination = m_directory / (stem + std::wstring(DecalMaterials::FileExtension));
+
+                        if(!std::filesystem::exists(destination, ec) && !ec)
+                        {
+                            m_decalMaterialRequest = destination.lexically_relative(m_root);
+                            break;
+                        }
+                    }
                 }
 
                 ImGui::EndMenu();

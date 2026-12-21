@@ -108,6 +108,7 @@ namespace
             case AssetType::Mesh:
                 return paths.GetMeshesDirectory();
             case AssetType::AcousticMaterial:
+            case AssetType::DecalMaterial:
             case AssetType::ProbeBatch:
             case AssetType::BakedReflections:
             case AssetType::BakedPathing:
@@ -181,7 +182,8 @@ AssetResolution ProjectAssetResolver::Resolve(
     // must still remain strictly inside it, including through junctions.
     const bool textureRoot = (record->type == AssetType::Texture || record->type == AssetType::AcousticMaterial || record->type == AssetType::ProbeBatch ||
         record->type == AssetType::BakedReflections || record->type == AssetType::BakedPathing || record->type == AssetType::VoxelRegion ||
-        record->type == AssetType::VoxelManifest || record->type == AssetType::Scene) &&
+        record->type == AssetType::VoxelManifest || record->type == AssetType::Scene ||
+        record->type == AssetType::DecalMaterial) &&
         resolvedCategory == resolvedRoot;
 
     if(!textureRoot && !IsContainedWithin(resolvedCategory, resolvedRoot))

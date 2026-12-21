@@ -113,7 +113,9 @@ namespace
             a.vertexColorInverts == b.vertexColorInverts;
 
         return base && specular && coat && fuzzAndFilm && occlusion && detail && textures && packedTextures && opacity &&
-            transmission && emission && forward && subsurface && layerMaps && vertexColor;
+            transmission && emission && forward && subsurface && layerMaps && vertexColor &&
+            a.decalGroups == b.decalGroups && a.acceptsAccumulation == b.acceptsAccumulation &&
+            a.porosity.has_value() == b.porosity.has_value() && (!a.porosity || sameFloat(*a.porosity, *b.porosity));
     }
 }
 
@@ -1521,6 +1523,7 @@ void InspectorPanel::DrawMaterial(
     }
 
     DrawVertexColor(material);
+    DrawDecalSurface(material);
 
     ImGui::SeparatorText("Opacity");
     int opacityMode = static_cast<int>(material.opacityMode);
@@ -1824,7 +1827,7 @@ void InspectorPanel::DrawVertexColor(MaterialAssetData& material)
         int route = static_cast<int>(material.vertexColorRoutes[channel]);
 
         if(ImGui::Combo(channels[channel], &route,
-            "None AO Roughness Coat weight Fuzz weight Specular weight Blend mask (reserved) "))
+            "None AO Roughness Coat weight Fuzz weight Specular weight Blend mask (reserved) Accumulation (R grime, G soot, B dust, A wet) "))
         {
             material.vertexColorRoutes[channel] = static_cast<MaterialVertexColorRoute>(route);
         }
@@ -1842,6 +1845,86 @@ void InspectorPanel::DrawVertexColor(MaterialAssetData& material)
         }
 
         ImGui::PopID();
+    }
+
+    ImGui::PopID();
+}
+
+// Decal design DC3/DC7: the material's decal groups, porosity and accumulation, each automatic until the material sets its own.
+void InspectorPanel::DrawDecalSurface(MaterialAssetData& material)
+{
+    ImGui::SeparatorText("Decals & surface (Engine)");
+    ImGui::PushID("DecalSurface");
+
+    const float transmissionWeight = material.transmissionWeight;
+    const std::uint8_t automaticGroups = MaterialAutomaticDecalGroups(material.opacityMode, transmissionWeight,
+        material.twoSided);
+    bool automatic = !material.decalGroups.has_value();
+
+    if(ImGui::Checkbox("Automatic decal groups", &automatic))
+    {
+        material.decalGroups = automatic ? std::optional<std::uint8_t>{} : std::optional<std::uint8_t>{automaticGroups};
+    }
+
+    ImGui::SetItemTooltip("Automatic: transparent materials are Glass, masked two-sided materials (leaves, grass) are Foliage, "
+        "and every other material is in every group except Glass and Foliage. A decal applies where its receiver groups "
+        "and the material's share a group.");
+
+    std::uint8_t groups = material.decalGroups ? *material.decalGroups : automaticGroups;
+    ImGui::BeginDisabled(automatic);
+
+    for(unsigned int group = 0; group < MaterialDecalGroup::Count; ++group)
+    {
+        bool member = (groups & (1u << group)) != 0u;
+
+        if(group % 4u != 0u)
+        {
+            ImGui::SameLine();
+        }
+
+        if(ImGui::Checkbox(MaterialDecalGroup::Names[group], &member))
+        {
+            groups = static_cast<std::uint8_t>(member ? groups | (1u << group) : groups & ~(1u << group));
+            material.decalGroups = groups;
+        }
+    }
+
+    ImGui::EndDisabled();
+
+    bool automaticPorosity = !material.porosity.has_value();
+
+    if(ImGui::Checkbox("Automatic porosity", &automaticPorosity))
+    {
+        material.porosity = automaticPorosity ? std::optional<float>{} :
+            std::optional<float>{MaterialAutomaticPorosity(material.metallic)};
+    }
+
+    float porosity = material.porosity ? *material.porosity : MaterialAutomaticPorosity(material.metallic);
+    ImGui::BeginDisabled(automaticPorosity);
+
+    if(ImGui::SliderFloat("Porosity", &porosity, 0.0f, 1.0f, "%.2f"))
+    {
+        material.porosity = porosity;
+    }
+
+    ImGui::EndDisabled();
+    ImGui::SetItemTooltip("How much the surface darkens when wet (concrete about 0.8, wood 0.6, plastic 0.1, metal 0). "
+        "Automatic: 0.5 for dielectrics, falling to 0 with metalness. Stored now; wetness arrives with decal phase P4.");
+
+    bool accepts = material.acceptsAccumulation ? *material.acceptsAccumulation :
+        (material.decalGroups ? *material.decalGroups : automaticGroups) != MaterialDecalGroup::Foliage;
+
+    if(ImGui::Checkbox("Accepts accumulation", &accepts))
+    {
+        material.acceptsAccumulation = accepts;
+    }
+
+    ImGui::SetItemTooltip("Whether grime, soot, dust and wetness may collect on the surface (on unless the material is only "
+        "Foliage). Stored now; accumulation arrives with decal phase P4.");
+
+    if(material.acceptsAccumulation && ImGui::SmallButton("Automatic##accumulation"))
+    {
+        material.acceptsAccumulation.reset();
     }
 
     ImGui::PopID();

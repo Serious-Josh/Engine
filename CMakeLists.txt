@@ -373,6 +373,19 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer
     target_include_directories(MaterialSlotTableTests PRIVATE src)
 endif()
 
+# Decal phase P0 local-only test: the decal cell hash, decal slots, the decal material codec. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/DecalTests.cpp")
+    add_executable(DecalTests src/Renderer/tests/DecalTests.cpp src/Renderer/Decals/DecalCellHash.cpp
+        src/Renderer/Decals/DecalScene.cpp src/Renderer/Decals/DecalLights.cpp src/assets/DecalMaterialAsset.cpp
+        src/assets/AssetID.cpp
+        src/assets/AssetRecord.cpp src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp
+        src/Project/ProjectPaths.cpp src/Scene/DecalComponent.cpp src/Scene/Accumulation/AccumulationBricks.cpp
+        src/assets/AssetReferenceScan.cpp src/Editor/AccumulationBrushShapes.cpp src/Editor/Brush/BrushStroke.cpp
+        src/Editor/Brush/BrushTips.cpp)
+    target_include_directories(DecalTests PRIVATE src)
+    target_link_libraries(DecalTests PRIVATE bcrypt nlohmann_json)
+endif()
+
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp")
     add_executable(MaterialTableTests
         src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp
@@ -407,6 +420,7 @@ add_library(EngineCore OBJECT
     src/assets/ProjectMeshDiskCache.cpp
     src/assets/SourceDigestMemo.cpp
     src/assets/CookedSurface.cpp
+    src/assets/AssetReferenceScan.cpp
     src/assets/CookedScene.cpp
     src/assets/CookedValidation.cpp
     src/assets/CookedLevel.cpp
@@ -420,6 +434,10 @@ add_library(EngineCore OBJECT
     $<$<CONFIG:Debug>:src/assets/OfflineMeshCooker.cpp>
     src/Scene/FileSceneTextureStreaming.cpp
     src/Scene/FileSceneMipStreaming.cpp
+    src/Scene/FileSceneDecalTextures.cpp
+    src/Scene/SceneRuntimeDecals.cpp
+    src/Scene/Accumulation/AccumulationBricks.cpp
+    src/Scene/SceneAccumulation.cpp
     src/Scene/FileSceneWarmCache.cpp
     src/Platform/Windows/WindowsWindow.cpp
     src/Platform/Windows/EditorDistributionPaths.cpp
@@ -585,6 +603,21 @@ add_library(EngineCore OBJECT
     src/assets/ProjectAssetReconciliation.cpp
     src/assets/ProjectAudioBankAssets.cpp
     src/assets/AcousticMaterial.cpp
+    src/assets/DecalMaterialAsset.cpp
+    src/Scene/DecalComponent.cpp
+    src/Renderer/Decals/DecalCellHash.cpp
+    src/Renderer/Decals/DecalScene.cpp
+    src/Renderer/Decals/DecalLights.cpp
+    src/Renderer/Passes/DecalResolvePass.cpp
+    src/Renderer/Accumulation/AccumulationVolume.cpp
+    src/Renderer/Decals/DecalSpawnQueue.cpp
+    src/Scene/SceneDecalCapture.cpp
+    src/Editor/DecalControls.cpp
+    src/Editor/AccumulationBrushControls.cpp
+    src/Editor/AccumulationBrushShapes.cpp
+    src/Editor/Brush/BrushStroke.cpp
+    src/Editor/Brush/BrushPanel.cpp
+    src/Editor/Brush/BrushTips.cpp
     src/assets/ProbeBatchAsset.cpp
     src/assets/BakedReflectionsAsset.cpp
     src/Engine/ReflectionBakes.cpp

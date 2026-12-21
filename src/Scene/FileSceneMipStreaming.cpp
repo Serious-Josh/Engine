@@ -316,6 +316,17 @@ bool FileSceneAssetCatalog::PublishMipSwaps()
     }
 
     m_mipCounters.swapsLastFrame = swaps.size();
+
+    // Decal phase P2: decal material rows hold texture descriptors themselves (no Material points at their textures).
+    for(const std::vector<const Texture*>& row : m_decalMipTextures)
+    {
+        if(std::any_of(row.begin(), row.end(), [&](const Texture* texture) { return swapped.contains(texture); }))
+        {
+            ++m_decalTextureSwapSerial;
+            break;
+        }
+    }
+
     return true;
 }
 
@@ -552,7 +563,8 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
                 continue;
             }
 
-            if(material->gpuIndex >= feedback.size() || feedback[material->gpuIndex] == MipFeedback::Unseen)
+            if(material->gpuIndex >= (std::min<std::size_t>)(feedback.size(), MipFeedback::MaterialRows) ||
+                feedback[material->gpuIndex] == MipFeedback::Unseen)
             {
                 continue;
             }
@@ -560,6 +572,30 @@ void FileSceneAssetCatalog::AdvanceMipStreaming()
             const float footprint = MipFeedback::Decode(feedback[material->gpuIndex]);
             auto [entry, inserted] = finest.try_emplace(found->second, footprint);
             entry->second = (std::min)(entry->second, footprint);
+        }
+    }
+
+    // Decal phase P2: decal material rows, from their own feedback slots (the decal's box UV).
+    for(std::size_t row = 0; row < (std::min<std::size_t>)(m_decalMipTextures.size(), MipFeedback::DecalRows); ++row)
+    {
+        const std::size_t slot = MipFeedback::DecalBase + row;
+
+        if(slot >= feedback.size() || feedback[slot] == MipFeedback::Unseen)
+        {
+            continue;
+        }
+
+        const float footprint = MipFeedback::Decode(feedback[slot]);
+
+        for(const Texture* texture : m_decalMipTextures[row])
+        {
+            const auto found = byTexture.find(texture);
+
+            if(found != byTexture.end())
+            {
+                auto [entry, inserted] = finest.try_emplace(found->second, footprint);
+                entry->second = (std::min)(entry->second, footprint);
+            }
         }
     }
 

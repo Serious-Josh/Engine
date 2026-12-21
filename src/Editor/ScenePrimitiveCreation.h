@@ -30,3 +30,5 @@ SceneObjectDocument PrepareLightObject(const SceneDocument&, LightType type, con
 // so the box stays level for floor placement. It has no generated probes and no baked reflections.
 // Throws on a non-finite view position.
 SceneObjectDocument PrepareProbeVolumeObject(const SceneDocument&, const Vector3& viewPosition);
+// Decal phase P0: a meshless object carrying only a Decal, with the placement tool's transform.
+SceneObjectDocument PrepareDecalObject(const SceneDocument&, const Transform& transform, const DecalComponent& decal);

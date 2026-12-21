@@ -284,6 +284,15 @@ void FileSceneAssetCatalog::CancelTextureStreaming()
         }
     }
 
+    // Decal phase P3: decal textures in flight start over with the new services.
+    for(auto& [key, decal] : m_decalTextureLoads)
+    {
+        if(!decal.live && decal.load.phase != StreamingTexture::Phase::Failed)
+        {
+            ResetStreamingTexture(decal.load);
+        }
+    }
+
     m_texturePreparation = nullptr;
     m_textureRenderer = nullptr;
     m_streamingRuntime = 0;

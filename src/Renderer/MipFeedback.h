@@ -21,7 +21,11 @@ class ShaderLibrary;
 class MipFeedback
 {
 public:
-    static constexpr unsigned int Capacity = 4096;          // MIP_FEEDBACK_CAPACITY
+    // Material rows (MIP_FEEDBACK_CAPACITY), then decal phase P2's decal material rows (MIP_FEEDBACK_DECAL_BASE, _ROWS).
+    static constexpr unsigned int MaterialRows = 4096;      // MIP_FEEDBACK_CAPACITY
+    static constexpr unsigned int DecalBase = 4096;         // MIP_FEEDBACK_DECAL_BASE
+    static constexpr unsigned int DecalRows = 1024;         // MIP_FEEDBACK_DECAL_ROWS
+    static constexpr unsigned int Capacity = DecalBase + DecalRows;
     static constexpr std::uint32_t Unseen = 0xFFFFFFFFu;     // MIP_FEEDBACK_UNSEEN
     static constexpr float Offset = 64.0f;                   // MIP_FEEDBACK_OFFSET
     static constexpr float Scale = 64.0f;                    // MIP_FEEDBACK_SCALE

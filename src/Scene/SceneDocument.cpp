@@ -560,6 +560,11 @@ bool ValidateSceneObjectComponents(const SceneObjectDocument& object, std::strin
         return Fail(errorMessage, "Invalid Save State for object " + object.id + ": " + componentError);
     }
 
+    if(object.decal && !ValidateDecal(*object.decal, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Decal for object " + object.id + ": " + componentError);
+    }
+
     if(object.voxel && !ValidateVoxelSettings(*object.voxel, &componentError))
     {
         return Fail(errorMessage, "Invalid voxel settings for object " + object.id + ": " + componentError);

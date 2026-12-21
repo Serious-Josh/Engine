@@ -327,6 +327,12 @@ private:
         std::uint64_t Spawn(std::uint32_t original, const float (&position)[3], const std::string& levelID) override;
         bool GetSpawned(std::uint64_t request, std::uint32_t& slot) override;
         bool Destroy(std::uint32_t slot) override;
+        std::uint64_t SpawnDecal(const Scripting::DecalSpawnRequest& request, const std::string& levelID) override;
+        bool FadeDecal(std::uint64_t decal, float seconds) override;
+        bool IsDecalAlive(std::uint64_t decal) const override;
+        float ReadAccumulation(const float (&centre)[3], float radius, Scripting::AccumulationChannel channel) const override;
+        bool WriteAccumulation(const float (&centre)[3], float radius, Scripting::AccumulationChannel channel,
+            float amount) override;
 
         // What scripts asked for this frame; done at the next frame's start.
         std::vector<std::pair<std::uint64_t, SpawnRequest>> spawnQueue;

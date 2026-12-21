@@ -4,6 +4,63 @@ All notable changes will be documented in this file.
 The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+### Added
+- **Decals**: Projected decals with their own decal materials, in five blend
+modes: Paint, Multiply, Normal only, Emissive, and Accumulation. Each decal
+has a priority, receiver groups, angle and depth fades, and optional height
+blending. Decal masks use the same ARM layout as materials (R ambient occlusion,
+G roughness, B metallness).
+- **Decals**: Decals can change emission, ambient occlusion, and specular.
+- **Decals**: Decals draw in every light mode: the raster G-buffer, Path Tracing
+hits, Reference, Ray Tracing reflections and GI, mirrors, and glass.
+- **Decals**: Attached decals that follow moving objects.
+- **Decals**: Decals stream with their levels, load their textures async with mip
+streaming, are baked into distant stand-ins, and are cooked into built games,
+including decal materials that any cooked asset names (not only those placed in
+cooked scenes).
+- **Decals**: Runtime decals from scripts and from GPU effects, up to 4096 at
+once, with optional saving in save games.
+- **Decals**: Emissive decals light the scene in Path Tracing and Ray Tracing; they
+glow in reflections and bounce light, and with "Casts light" on they are sampled as
+quad lightst like emissive meshes (up to 256, grouped by area).
+- **Accumulation**: A world accumulation volume for grime, soot, dust, wetness
+(with puddles), snow, and ice. It can be painted in the Editor, written by
+Accumulation decals, or driven by vertex colors, and is saved per level beside the
+scene. Scripts can also read and write it.
+- **Materials**: New vertex-color route "Accumulation": red adds grime, green soot,
+blue dust, alpha wetness.
+- **Editor**: Decal placement by click, stamp, and scatter, with gizmo and Inspector
+controls.
+- **Editor**: Tools > Accumulation Paint, with its own undo.
+- **Editor**: Draw Modes "Decals" (decal density heat map) and "Accumulation" (false
+color per chanel), and decale and accumulation cap counters.
+- **Editor**: A reusable brush component with a Brush panel: tip size; angle,
+roundness, flip, hardness, flow, spacing, scattering, streaks, build-up, and smoothing;
+built-in and saved user presets with thumbnails; and a like stroke preview.
+- **Editor**: Accumulation Paint uses the new brush: several channels per dab, Alt + mouse
+wheel to resize, and Ctrl (or Object Lock) to keep a stroke on a single object.
+- **Editor**: Brush texture tips (any decal texture or mask, with Leak, Drop, and Splatter
+presets).
+- **Editor**: Brush eraser: a Paint/Erase switch (X toggles, Shift erases for one stroke),
+with it's own strength, on all or only the selected channels.
+
+### Changed
+- **Startup**: The AIR/mist shader job compiles its shaders on up to 8 threads,
+longest first, using a list saved beside the shader cache. A fully cold start
+(empty shader caches) lights up after about 101 s instead of 154 s, and the AIR
+job on a normal start takes 0.22 s instead of 0.83 s.
+- **Assets**: The asset registry is now schema 11, for the newly added decal material
+type. Older registries still load.
+- **Save games**: Save format version 3 stores decals per level. Version 2 saves still
+load.
+
+### Fixed
+- The rendering configuration could stay at 100% forever when a scene without
+AIR, mist, or haze was opened while the AIR shaders were still compiling.
+- A streamed game with no scripts at its start crashed when its first level loaded,
+in built games and in Editor Play.
+
 ## [0.5.1] - 2026-12-20
 ### Added
 - **Built games**: Cooked mesh collision is stored with the game instead of

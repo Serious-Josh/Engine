@@ -136,6 +136,13 @@ cbuffer RestirPtConstants : register(b2)
     uint restirPtBounceListIndex;
     uint restirPtBounceSample;
     float4 restirPtDiscontinuityRegions[RESTIR_PT_MAX_DISCONTINUITY_REGIONS];
+// Decal phase P1: the hit tier at a vertex the kernel builds (its position and ray cone there). The primary x1 is never built
+// here: the G-buffer already holds its decals.
+PathTraceDecalPoint RestirPtDecalsAt(float3 position, RayCone cone)
+{
+    return PathTraceDecalsAt(position, RayConeValid(cone) ? cone.width : -1.0f, SURFACE_ACCUMULATION_TIER_HIT);
+}
+
 #if defined(RESTIR_PT_SHARC)
 
     // The SHARC radiance cache at x3: this frame's NVIDIA SHARC buffers (raw UAVs; capacity 0: no cache this frame, and
@@ -3535,6 +3542,12 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
         return PATH_TRACE_GLASS_STOP;
     }
 
+    // Decal phase P1: decals aimed at the glass take away transmission and reflection (PathTraceGlassEvent's factors).
+    float decalTransmission;
+    float decalSpecularWeight;
+    PathTraceGlassDecalFactors(ray.Origin + ray.Direction * payload.hitDistance, ray.Direction, payload.geometricNormal,
+        -1.0f, materials[payload.materialIndex], decalTransmission, decalSpecularWeight);
+
     const uint glassVertex = vertex + 32u;
     const uint dimension = 4u * interfaces;
     float selection = RestirPtRandom(seed, glassVertex, dimension);
@@ -3547,7 +3560,7 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
         selection /= max(coverage, 1.0e-6f);
 
         if(selection >= saturate(materials[payload.materialIndex].transmissionWeight) *
-            (1.0f - saturate(materials[payload.materialIndex].metallic)))
+            (1.0f - saturate(materials[payload.materialIndex].metallic)) * decalTransmission)
         {
             return PATH_TRACE_GLASS_NONE;
         }
@@ -3570,7 +3583,8 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
         const float fresnel = OpenPBRDielectricFresnel(saturate(dot(-ray.Direction, normal)), thin || entering ? ior :
             1.0f / ior);
 
-        if(RestirPtRandom(seed, glassVertex, dimension + 1u) < (thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel))
+        if(RestirPtRandom(seed, glassVertex, dimension + 1u) <
+            (thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel) * decalSpecularWeight)
         {
             direction = reflect(ray.Direction, normal);
 
@@ -3627,6 +3641,39 @@ uint RestirPtGlassInterface(PathTracePayload payload, inout RayDesc ray, inout f
     return PATH_TRACE_GLASS_CONTINUE;
 }
 #endif
+
+// p5-emissive-lights: the emissive decals at a path's last hit (where no surface is built: the depth limit, or x3 where SHARC
+// ends every path), streamed as the hit's own emission is: weighted against the hitting vertex's light sampling (lightPdf,
+// lightSampled) and counted towards the clamp beyond x2.
+void RestirPtStreamLastHitDecals(inout RestirPtTreeResult result, PathTracePayload payload, RayDesc ray, RayCone cone,
+    float lightPdf, bool lightSampled, float3 throughput, float3 diffuseShare, float survival, uint length, uint lobes,
+    bool reliefBlocked, float random)
+{
+    if(reliefBlocked)
+    {
+        return;
+    }
+
+    const float3 hitPosition = ray.Origin + ray.Direction * payload.hitDistance;
+    RayCone hitCone = cone;
+    hitCone.width = RayConeWidthAt(cone, payload.hitDistance);
+    const float3 decalEmission = PathTraceDecalEmissionAt(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+        RestirPtDecalsAt(hitPosition, hitCone), lightPdf, lightSampled, payload.hitDistance));
+
+    if(!any(decalEmission > 0.0f))
+    {
+        return;
+    }
+
+    const float3 contribution = throughput * decalEmission * sceneEmissionScale;
+    RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution, contribution * diffuseShare,
+        survival, length, RESTIR_PT_END_EMISSION, 0u), RestirPtNoReconnection(), lobes), random);
+
+    if(length >= 3u && PathTraceLuminance(contribution / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
+    {
+        ++result.wouldClamp;
+    }
+}
 
 // Which part of the path a kernel traces (always a literal): K1's x1 (a hit leaves in handoff), or K2's x2 onward (from handoff;
 // firstVertex is not read).
@@ -3818,12 +3865,24 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
 
         // Path regularization: x2 behind x1's non-delta bounce. Behind clear glass or a mirror the camera sees x2: unchanged.
         g_pathTraceRoughnessFloor = handoff.lobe != RESTIR_PT_LOBE_DELTA ? restirPtRoughnessFloor : 0.0f;
-        const bool built = maxPathDepth >= 2u && PathTraceBuildSurface(payload, handoff.direction, surface);
+        float3 decalEmission = float3(0.0f, 0.0f, 0.0f);
+        const bool built = maxPathDepth >= 2u && PathTraceBuildSurfaceWithDecalEmission(payload, handoff.direction,
+            PathTraceDecalsWithLightWeight(RestirPtDecalsAt(position, vertexCone), handoff.pdfAll, handoff.nonDelta,
+            handoff.hitDistance), surface, decalEmission);
         g_pathTraceRoughnessFloor = 0.0f;
 
         if(!built)
         {
             return result;
+        }
+
+        // p5-emissive-lights: x2's emissive decals (its surface build resolves them), streamed and weighted as x2's own
+        // emission is (above).
+        if(!handoff.reliefBlocked && any(decalEmission > 0.0f))
+        {
+            const float3 contribution = throughput * decalEmission * sceneEmissionScale;
+            RestirPtStreamCandidate(result.stream, RestirPtMakeCandidate(contribution, contribution * diffuseShare, survival,
+                2u, RESTIR_PT_END_EMISSION, 0u), 0.0f);
         }
     }
 #endif
@@ -3868,7 +3927,8 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         PathTraceSurface reconnectionSurface = surface;
 
         if(RESTIR_PT_TRACKS_RECONNECTION && prefix.rc.index == vertex &&
-            !PathTraceBuildSurface(prefix.vertexPayload, prefix.reconnectionDirection, reconnectionSurface))
+            !PathTraceBuildSurfaceWithDecals(prefix.vertexPayload, prefix.reconnectionDirection,
+                RestirPtDecalsAt(position, vertexCone), reconnectionSurface))
         {
             prefix.rc = RestirPtNoReconnection();
         }
@@ -4456,12 +4516,20 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
                 RestirPtCount(RESTIR_PT_COUNTER_SHARC + 1u, 1u);
             }
 
+            RestirPtStreamLastHitDecals(result, payload, ray, continuationCone, lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f :
+                lobeSample.pdfAll, hasNonDeltaLobe && (primary || RestirPtSamplesMeshLights(vertex, prefix.lobes)),
+                nextThroughput, diffuseShare, survival, vertex + 1u, prefix.lobes, reliefBlocked,
+                RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 6u));
             break;
         }
 #endif
 
         if(vertex == maxPathDepth)
         {
+            RestirPtStreamLastHitDecals(result, payload, ray, continuationCone, lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f :
+                lobeSample.pdfAll, hasNonDeltaLobe && (primary || RestirPtSamplesMeshLights(vertex, prefix.lobes)),
+                nextThroughput, diffuseShare, survival, vertex + 1u, prefix.lobes, reliefBlocked,
+                RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 6u));
             break;
         }
 
@@ -4537,12 +4605,31 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         const bool onlyDelta = lobeSample.lobe == RESTIR_PT_LOBE_DELTA && (vertex == 1u || (prefix.lobes & 3u) ==
             RESTIR_PT_LOBE_DELTA);
         g_pathTraceRoughnessFloor = onlyDelta ? 0.0f : restirPtRoughnessFloor;
-        const bool built = PathTraceBuildSurface(payload, ray.Direction, surface);
+        float3 decalEmission;
+        const bool built = PathTraceBuildSurfaceWithDecalEmission(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+            RestirPtDecalsAt(position, vertexCone), lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f : lobeSample.pdfAll,
+            hasNonDeltaLobe && (primary || RestirPtSamplesMeshLights(vertex, prefix.lobes)), payload.hitDistance), surface,
+            decalEmission);
         g_pathTraceRoughnessFloor = 0.0f;
 
         if(!built)
         {
             break;
+        }
+
+        // p5-emissive-lights: x_(vertex+1)'s emissive decals, which its surface build resolves (at a path's last hit, where none
+        // is built, RestirPtStreamLastHitDecals above), streamed and weighted as its own emission is (above).
+        if(!reliefBlocked && any(decalEmission > 0.0f))
+        {
+            const float3 contribution = nextThroughput * decalEmission * sceneEmissionScale;
+            RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
+                contribution * diffuseShare, survival, vertex + 1u, RESTIR_PT_END_EMISSION, 0u), RestirPtNoReconnection(),
+                prefix.lobes), RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 6u));
+
+            if(vertex >= 2u && PathTraceLuminance(contribution / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
+            {
+                ++result.wouldClamp;
+            }
         }
 
         if(reconnectionCandidate && reconnectionDensity > 0.0f && any(reconnectionWeight > 0.0f) &&

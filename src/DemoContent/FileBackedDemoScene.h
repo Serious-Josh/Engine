@@ -76,6 +76,30 @@ public:
     void AssignCompositeEntity(SceneObjectDocument& object) const;
 
     bool IsArchiveActivation() const noexcept { return bool(m_archiveScene); }
+
+    // Decal phase P0: the frame's decal change (FileSceneRuntime::CaptureSceneDecals) with this scene's asset catalog. A packaged
+    // (archive) scene has none yet: decals are cooked in a later phase.
+    bool CaptureSceneDecals(DecalFrameInput& frame, std::string& error);
+
+    // Decal phase P4: the frame's accumulation change (FileSceneRuntime::CaptureAccumulation). Levels load their bricks from
+    // the file beside their scene (a packaged game: its archive entry). Painted bricks of a level that unloads before it is
+    // saved are kept until the save.
+    void CaptureSceneAccumulation(Accumulation::FrameInput& frame);
+    // The Editor's paint brush: splats on the scene's own level (marks it unsaved until Save writes its file).
+    void PaintAccumulation(std::span<const Accumulation::Splat> splats);
+    bool HasUnsavedAccumulation() const noexcept
+    {
+        return m_accumulationUnsaved;
+    }
+
+    // Undo and redo of a brush stroke: a copy of the scene's bricks at `keys` (Accumulation::Store::KeysTouchedBy), and putting
+    // one back. False while the scene's own bricks are not loaded (a packaged scene).
+    bool CopyAccumulation(std::span<const std::uint64_t> keys, Accumulation::BrickSet& bricks) const;
+    bool RestoreAccumulation(std::span<const std::uint64_t> keys, const Accumulation::BrickSet& bricks);
+    void InvalidateDecalMaterials() noexcept
+    {
+        m_runtime->InvalidateDecalMaterials();
+    }
     // ECS phase 9 (9h-6): a built-in scene (Sphere Grid, Mirror Test), opened unsaved on the Editor's shipped assets; never
     // saved (its assets are not the project's).
     void SetBuiltin(bool builtin) noexcept { m_builtin = builtin; }
@@ -234,6 +258,9 @@ public:
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
+    // Decal phase P0: add, change or remove the object's Decal.
+    bool SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
+        const std::optional<DecalComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection, const std::optional<ThreadSetComponent>& expected,
         const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectScript(const SceneObjectMetadata& selection, const std::optional<ScriptComponent>& expected,
@@ -488,6 +515,12 @@ private:
     std::optional<std::size_t> m_unloadingLevel;
     std::filesystem::path m_projectRoot;
     const ProjectAssetRegistry* m_registry = nullptr;
+
+    // Decal phase P4: a level's accumulation file (empty path: none), its loader, and the scene's own unsaved paint.
+    std::filesystem::path AccumulationPathOf(std::uint32_t owner, const std::string& levelID) const;
+    bool LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks) const;
+    bool SaveAccumulation(const std::filesystem::path& scenePath, std::string* errorMessage);
+    bool m_accumulationUnsaved = false;
 
     // W3 environment preview state (see RefreshEnvironmentPreview).
     std::optional<SceneDocument> m_environmentWorld;

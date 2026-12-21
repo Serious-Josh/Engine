@@ -1,9 +1,14 @@
 #include "assets/ProjectTexturePreparationService.h"
+#include "Renderer/MaterialTextureInterpretations.h"
 #include "assets/CookedSurface.h"
+#include "assets/DecalMaterialAsset.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/ProjectAssetResolver.h"
 #include "assets/TextureImportSettings.h"
 #include "Core/JobPoolOrdered.h"
+#include "Scene/Accumulation/AccumulationBricks.h"
+#include "Scene/Accumulation/AccumulationFiles.h"
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -106,8 +111,11 @@ ProjectTextureInterpretation Interpretation(size_t slot)
     // maps use their alpha or need exact channels (BC7).
     switch(slot)
     {
-    case 0: case EmissionTextureSlot: case SubsurfaceTextureSlot: return ProjectTextureInterpretation::SRGBColor;
-    case 1: return ProjectTextureInterpretation::NormalMap;
+    case 0: return MaterialTextureInterpretations::BaseColor;
+    case EmissionTextureSlot: return MaterialTextureInterpretations::Emission;
+    case SubsurfaceTextureSlot: return ProjectTextureInterpretation::SRGBColor;
+    case 1: return MaterialTextureInterpretations::Normal;
+    case 4: return MaterialTextureInterpretations::Arm;
     case 2: case 3: case 5: case 6: return ProjectTextureInterpretation::ScalarData;
     case LayersTextureSlot: case AnisotropyTextureSlot: return ProjectTextureInterpretation::PackedData;
     case SpecularTextureSlot: return ProjectTextureInterpretation::SRGBColorAlpha;
@@ -306,6 +314,52 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
         for(const auto& [slot,ref]:o.materialSlotBindings) { auto id=AssetID::ParseReference(ref); Check(bool(id),"Invalid material identity."); required.insert(id->ToString()); }
     }
     Check(required.size()<=4096,"Material cook count limit."); std::map<std::string,MaterialAssetData> materials; std::map<std::string,std::set<ProjectTextureInterpretation>> textures; std::string error;
+
+    // Decal phase P3: the decal materials the scene's decals name, and their textures (each read as the runtime reads it:
+    // MaterialTextureInterpretations::Decal: colour sRGB with alpha, normal, ARM and emission as regular materials read them).
+    std::set<std::string> requiredDecals;
+
+    for(const auto& o:scene.document.objects)
+    {
+        if(o.decal && !o.decal->material.empty())
+        {
+            const auto id=AssetID::ParseReference(o.decal->material);
+            Check(bool(id),"Unsupported decal material identity.");
+            requiredDecals.insert(id->ToString());
+        }
+    }
+
+    Check(requiredDecals.size()<=4096,"Decal material cook count limit.");
+    std::map<std::string,DecalMaterialData> decalMaterials;
+
+    for(const auto& text:requiredDecals)
+    {
+        const auto id=*AssetID::Parse(text);
+        const auto* record=registry.Find(id);
+        const auto resolved=ProjectAssetResolver::Resolve(paths,registry,id);
+        const std::string name=record ? SourceName(*record) : text;
+        Check(record && record->type==AssetType::DecalMaterial && resolved.status==AssetAvailability::Available,
+            "Decal material "+name+" is missing or unreadable; restore it or remove it from its decals.");
+        SourcePin pin(resolved.resolvedPath);
+        DecalMaterialData decal;
+        std::string decalError;
+        Check(DecalMaterials::LoadFromFile(resolved.resolvedPath,decal,&decalError),"Decal material "+name+": "+decalError);
+        const std::array<const std::optional<std::string>*,4> decalTextures={&decal.colorTexture,&decal.normalTexture,&decal.maskTexture,
+            &decal.emissionTexture};
+
+        for(std::size_t slot=0;slot<decalTextures.size();++slot)
+        {
+            if(*decalTextures[slot])
+            {
+                const auto texture=AssetID::ParseReference(**decalTextures[slot]);
+                Check(bool(texture),"Unsupported decal texture reference in "+name+".");
+                textures[texture->ToString()].insert(MaterialTextureInterpretations::Decal[slot]);
+            }
+        }
+
+        decalMaterials.emplace(text,std::move(decal));
+    }
+
     for(const auto& text:required)
     {
         const auto id=*AssetID::Parse(text); const auto* record=registry.Find(id); const auto resolved=ProjectAssetResolver::Resolve(paths,registry,id);
@@ -417,6 +471,38 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
         Material m{*AssetID::Parse(text),generation,parameters,{}}; auto refs=References(parameters);
         for(size_t i=0;i<TextureSlotCount;++i) if(refs[i]) m.dependencies[i]=dependencies.at(AssetID::ParseReference(*refs[i])->ToString());
         sink({m.id,EngineAssetPak::Type::Material,generation,EncodeMaterial(m),Version});
+    }
+
+    // After their textures, as surface materials are.
+    for(const auto& [text,decal]:decalMaterials)
+    {
+        Asset asset{*AssetID::Parse(text),EngineAssetPak::Type::Resource,generation,DecalMaterials::EncodePackaged(decal),
+            DecalMaterials::PackagedPayloadVersion};
+        sink(std::move(asset));
+    }
+
+    // Decal phase P4: the scene's accumulation bricks (the file beside it), checked, under the id derived from the scene's.
+    const std::optional<AssetID> sceneID=AssetID::Parse(scene.document.id);
+    const AssetRecord* sceneRecord=sceneID ? registry.Find(*sceneID) : nullptr;
+
+    if(sceneRecord)
+    {
+        const std::filesystem::path path=Accumulation::SidecarPath(paths.GetRoot()/sceneRecord->relativePath);
+        std::error_code exists;
+
+        if(std::filesystem::is_regular_file(path,exists))
+        {
+            std::ifstream file(path,std::ios::binary);
+            const std::vector<char> characters((std::istreambuf_iterator<char>(file)),std::istreambuf_iterator<char>());
+            std::vector<std::byte> bytes(characters.size());
+            std::memcpy(bytes.data(),characters.data(),characters.size());
+            Accumulation::BrickSet bricks;
+            std::string decodeError;
+            Check(Accumulation::Store::Decode(bytes,bricks,&decodeError),"Invalid accumulation file "+path.string()+": "+decodeError);
+            Check(bytes.size()<=Accumulation::PackagedLimit,"Accumulation file too large: "+path.string());
+            sink({*Accumulation::PackagedID(*sceneID),EngineAssetPak::Type::Resource,generation,std::move(bytes),
+                Accumulation::PackagedPayloadVersion});
+        }
     }
 }
 

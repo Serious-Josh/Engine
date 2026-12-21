@@ -15,6 +15,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <limits>
 #include <map>
@@ -176,6 +177,87 @@ std::uint64_t GameRuntime::ObjectTable::Spawn(std::uint32_t original, const floa
 
     spawnQueue.emplace_back(nextSpawn, std::move(request));
     return nextSpawn++;
+}
+
+std::uint64_t GameRuntime::ObjectTable::SpawnDecal(const Scripting::DecalSpawnRequest& request, const std::string& levelID)
+{
+    const std::optional<std::size_t> level = levelID.empty() ? std::optional<std::size_t>(0) : runtime->GetLevelTable().IndexOf(levelID);
+    const Vector3 position(request.position[0], request.position[1], request.position[2]);
+    const Vector3 normal(request.normal[0], request.normal[1], request.normal[2]);
+    FileSceneRuntime::RuntimeDecalSpawn spawn;
+
+    if(!level || !FileSceneRuntime::RuntimeDecalWorld(position, normal, request.size, 0.0f, spawn.world))
+    {
+        return 0;
+    }
+
+    spawn.material = request.material;
+    spawn.owner = static_cast<std::uint32_t>(*level);
+    spawn.lifetime = (std::max)(request.lifetime, 0.0f);
+    return runtime->SpawnRuntimeDecal(spawn);
+}
+
+namespace
+{
+    // Decal phase P4: a script channel's place in the accumulation amounts, and its scale (wetness spans 0-2).
+    std::size_t AccumulationChannelIndex(Scripting::AccumulationChannel channel)
+    {
+        return (std::min)(static_cast<std::size_t>(channel), Accumulation::ChannelCount - 1);
+    }
+
+    float AccumulationChannelScale(Scripting::AccumulationChannel channel)
+    {
+        return channel == Scripting::AccumulationChannel::Wet ? 127.5f : 255.0f;
+    }
+}
+
+float GameRuntime::ObjectTable::ReadAccumulation(const float (&centre)[3], float radius, Scripting::AccumulationChannel channel)
+    const
+{
+    // The mean of the centre and six points half the radius out along each axis.
+    const Accumulation::Store& store = runtime->GetAccumulation();
+    const std::size_t index = AccumulationChannelIndex(channel);
+    const float offset = std::isfinite(radius) ? (std::max)(radius, 0.0f) * 0.5f : 0.0f;
+    const std::array<std::array<float, 3>, 7> offsets = {{{0.0f, 0.0f, 0.0f}, {offset, 0.0f, 0.0f}, {-offset, 0.0f, 0.0f},
+        {0.0f, offset, 0.0f}, {0.0f, -offset, 0.0f}, {0.0f, 0.0f, offset}, {0.0f, 0.0f, -offset}}};
+    float sum = 0.0f;
+
+    for(const auto& point : offsets)
+    {
+        sum += store.Read({centre[0] + point[0], centre[1] + point[1], centre[2] + point[2]})[index];
+    }
+
+    return sum / static_cast<float>(offsets.size());
+}
+
+bool GameRuntime::ObjectTable::WriteAccumulation(const float (&centre)[3], float radius, Scripting::AccumulationChannel channel,
+    float amount)
+{
+    if(!std::isfinite(amount) || amount == 0.0f || !(radius > 0.0f))
+    {
+        return false;
+    }
+
+    // A positive amount adds (saturating), a negative one removes.
+    Accumulation::Splat splat;
+    splat.position = {centre[0], centre[1], centre[2]};
+    splat.radius = radius;
+    splat.mode = amount > 0.0f ? Accumulation::SplatMode::Add : Accumulation::SplatMode::Erase;
+    const float scaled = std::fabs(amount) * AccumulationChannelScale(channel);
+    splat.amounts[AccumulationChannelIndex(channel)] = static_cast<std::uint8_t>(std::clamp(std::lround(scaled), 1l, 255l));
+    const std::uint32_t before = runtime->GetAccumulation().GetStatistics().splatsApplied;
+    runtime->SplatAccumulation(std::span(&splat, 1));
+    return runtime->GetAccumulation().GetStatistics().splatsApplied != before;
+}
+
+bool GameRuntime::ObjectTable::FadeDecal(std::uint64_t decal, float seconds)
+{
+    return runtime->FadeRuntimeDecal(decal, seconds);
+}
+
+bool GameRuntime::ObjectTable::IsDecalAlive(std::uint64_t decal) const
+{
+    return runtime->IsRuntimeDecalAlive(decal);
 }
 
 bool GameRuntime::ObjectTable::GetSpawned(std::uint64_t request, std::uint32_t& slot)
@@ -834,6 +916,8 @@ bool GameRuntime::Start(FileSceneRuntime& runtime, Renderer& renderer, bool requ
     m_runtimeIdentity = runtime.GetRuntimeIdentity();
     m_scriptSource = scripts;
     m_running = true;
+    // Decal phase P4: what the session deposits (scripts, particles, weather) goes when it ends.
+    runtime.BeginAccumulationSession();
     RunScriptCallbacks(runtime, Scripting::Lifecycle::Start);
     // Autoplay after OnStart (Architecture D5): scripts set up their state before scene sounds begin.
     StartSceneAudio(runtime);
@@ -1832,6 +1916,8 @@ bool GameRuntime::Update(FileSceneRuntime& runtime, Renderer& renderer, const Fr
     // 8d: the frame's EntityRef availability events, drained once at its start (structural changes only record them).
     m_availabilityEvents = runtime.DrainEntityAvailability();
     ProcessScriptSpawns(runtime, renderer, frame.catalog);
+    // Decal phase P3: runtime decal lifetimes and fades follow game time.
+    runtime.AdvanceRuntimeDecals(frame.deltaSeconds);
 
     // Scripts run first, so their requests address the steps this frame is about to simulate (frame order: FrameOrder.h).
     FrameOrder::Enter(FrameOrder::Phase::ScriptUpdate);
@@ -1912,6 +1998,9 @@ bool GameRuntime::Stop(FileSceneRuntime& runtime, Renderer& renderer)
         // Runtime-only child rotations end with the session; the authored transforms return.
         runtime.ClearRuntimeLocalTransforms();
         runtime.RestoreRemovedObjects();
+        // Decal phase P3: runtime decals end with the session. Phase P4: so does its accumulation.
+        runtime.ClearRuntimeDecals();
+        runtime.EndAccumulationSession();
     }
 
     // After OnStop (scripts may stop or release their own sounds there), before the scripts are destroyed: every

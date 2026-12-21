@@ -14,6 +14,10 @@
 #include "Renderer/Wind/WindPass.h"
 #include "Renderer/Wind/WindSway.h"
 #include "Renderer/Passes/PsrInPlaceReplacePass.h"
+#include "Renderer/Passes/DecalResolvePass.h"
+#include "Renderer/Decals/DecalLights.h"
+#include "Renderer/Decals/DecalScene.h"
+#include "Renderer/Decals/DecalSpawnQueue.h"
 #include "Renderer/PsrPipelinePreparation.h"
 #include "Debug/CpuFrameTiming.h"
 #include "Editor/TextureThumbnailCache.h"
@@ -1577,6 +1581,32 @@ class Renderer
         m_hasPreviousRenderExecute = false;
     }
 
+    // Decal phase P0: the scene's decals for the next frame (FileSceneRuntime::CaptureSceneDecals). The change applies to the
+    // resident set at once (cost follows the change); the frame uploads what changed and resolves the decals over the G-buffer.
+    // Never resets history: the changed decals' bounds invalidate the radiance cache inside them only.
+    void SetSceneDecals(DecalFrameInput& frame);
+
+    const DecalScene& GetDecalScene() const
+    {
+        return m_decalScene;
+    }
+
+    // Decal phase P4: the accumulation volume's changes this frame (Accumulation::Store::TakeFrame); `store` provides the bricks
+    // to copy. Cost follows the changes; like decals, never resets history.
+    void SetSceneAccumulation(const Accumulation::FrameInput& frame, const Accumulation::Store& store);
+    AccumulationVolume::Statistics GetAccumulationStatistics() const
+    {
+        return m_decalResolvePass.Accumulation().GetStatistics();
+    }
+
+    // Decal phase P4: the GPU spawn append queue (DecalSpawnQueue.h). A pass that appends runtime decals asks for the queue's
+    // raw UAV index (the queue is created then; UINT32_MAX when it cannot be); Engine takes the read-back requests each frame.
+    std::uint32_t GetDecalSpawnQueueIndex();
+    void TakeDecalSpawnRequests(std::vector<GPUDecalSpawnRequest>& requests, std::uint32_t& overflowed)
+    {
+        m_decalSpawnQueue.Take(requests, overflowed);
+    }
+
 #if defined(ENGINE_HAS_VERIFICATION)
     // ECS phase 9 (final review): the packaged check that the ray-tracing record fix-up shader was cooked and its pipeline
     // builds (RayTracingSceneResources::EnsureRecordFixup, otherwise reached only by a copy-path candidate).
@@ -2124,6 +2154,9 @@ private:
     std::chrono::steady_clock::time_point m_volumetricRequested;
     bool m_litFramePresented = false;
     bool m_volumetricHoldThisFrame = false;
+    // Whether the latest frame requested AIR, its views, mist or haze. The startup request waits for volumetrics only while
+    // they are still requested: after a switch to a scene without them, nothing would ever present it.
+    bool m_volumetricsRequestedLastFrame = false;
 
     // SER S6B: chooses the path tracer's DXR library variant once, before any library is prepared
     // (SelectPathTraceLibraryVariant: ENGINE_PATH_TRACE_LIBRARIES and the device capabilities), and logs it.
@@ -2309,7 +2342,11 @@ private:
     void ReadGeometryCullingSettings();
     bool ValidateSceneMaterialSlots(const Scene& scene, const std::vector<Material*>& materials) const;
     void BeginGeometryPass(ID3D12GraphicsCommandList* commandList);
-    void EndGeometryPass(ID3D12GraphicsCommandList* commandList);
+    void EndGeometryPass(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
+    // Decal phase P0: the decal resolve over the finished G-buffer (EndGeometryPass, before its first reader).
+    // Decal phase P1: the frame's decal table uploads, before any reader (sets m_decalFrameIndex).
+    void RecordDecalUploads(ID3D12GraphicsCommandList* commandList);
+    void RecordDecalResolve(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
     bool InitializeMaterials(const std::vector<Material*>& materials);
     bool InitializeRayTracingScene(const Scene& scene);
     bool DiscoverEnvironments();
@@ -2379,6 +2416,7 @@ private:
     // Memory expansion phase E: texture mip streaming feedback (MipFeedback.h) at the bindless heap's last descriptor, and the
     // GPU bytes of mip copies recorded this frame (their own budget, MipCopyBytesPerFrame).
     MipFeedback m_mipFeedback;
+    DecalSpawnQueue m_decalSpawnQueue;
     std::uint64_t m_mipCopyBytesThisFrame = 0;
     std::uint64_t m_uploadBytesPerFrame = 32ull << 20;
     std::uint64_t m_uploadBytesThisFrame = 0;
@@ -2571,6 +2609,10 @@ private:
     // them: depth prepass, Unlit, Wireframe, Shaded Wireframe) and its output-extent depth (created on first use, released
     // with the other output-extent targets).
     bool m_viewModeCapture = false;
+    // Decal phase P4: this frame's Draw Mode for the decal resolve (Decals and Accumulation colour the G-buffer there).
+    EditorViewMode m_decalDrawMode = EditorViewMode::Lit;
+    // The camera constants the vertex colour pass draws with in EndGeometryPass (0: the frame has no primary material passes).
+    D3D12_GPU_VIRTUAL_ADDRESS m_vertexColorPassCameraConstants = 0;
     std::vector<PreparedDraw> m_viewModeDraws;
     Pipeline m_viewModePipelines[4][GeometryVariantCount];
     bool m_viewModePipelinesTried[4] = {};
@@ -2597,6 +2639,8 @@ private:
     Pipeline m_emissionPipelines[2];
     Pipeline m_emissionCompositePipeline;
     RenderTarget m_emissionTarget;
+    // Phase P2: creates m_emissionTarget (with a UAV, for decal emission) at the scene size; false on failure.
+    bool EnsureEmissionTarget();
     bool m_emissionPipelinesAttempted = false;
     // The target holds this frame's emission (RecordEmissionPass ran).
     bool m_emissionThisFrame = false;
@@ -2773,6 +2817,33 @@ private:
     AirField m_airField;
     // PSR.2 Stage 2 development prototype (PathTraceReferenceSettings::primarySurfaceReplacementInPlace).
     PsrInPlaceReplacePass m_psrInPlaceReplacePass;
+
+    // Decal phase P0: the resident decals, their pass (created with the first decal), the decal material table and its textures,
+    // the frame's camera for the resolve, and the changed decals' bounds the radiance cache forgets.
+    DecalScene m_decalScene;
+    DecalResolvePass m_decalResolvePass;
+    bool m_decalResolveAttempted = false;
+    std::vector<GPUDecalMaterial> m_decalMaterials;
+    std::vector<std::uint32_t> m_decalDirtyMaterialRows;
+    // p5-emissive-lights: emissive decals sampled as lights on Path Tracing frames (DecalLights.h), the decal material table's
+    // version (moves with every change), and ENGINE_DECAL_LIGHTS=0 (bounce light only).
+    DecalLightSelection m_decalLights;
+    std::uint64_t m_decalMaterialsVersion = 0;
+    bool m_decalLightsEnabled = true;
+    std::vector<Texture*> m_decalPendingTextures;
+    std::vector<std::array<float, 4>> m_decalPendingRegions;
+    DecalResolvePass::FrameCamera m_decalFrameCamera;
+    bool m_decalFrameCameraValid = false;
+    // This frame's share of the pending bounds (RecordDecalResolve takes them; the radiance cache's invalidation reads them).
+    std::vector<std::array<float, 4>> m_decalFrameRegions;
+    // This frame's decal tables, uploaded (RecordDecalUploads), and their frame element's descriptor (0xFFFFFFFF: none).
+    bool m_decalTablesReady = false;
+    std::uint32_t m_decalFrameIndex = 0xFFFFFFFFu;
+    // Phase P2: the SurfaceExtras target's SRV this frame (0xFFFFFFFF: none; the PT primary and the Ray Tracing composite
+    // read the decal specular weight from it), and whether the resolve wrote decal emission into m_emissionTarget (cleared
+    // there first, so the emissive pass draws over it without clearing).
+    std::uint32_t m_decalExtrasIndex = 0xFFFFFFFFu;
+    bool m_decalEmissionWritten = false;
     // Optimization sweep t2-02: RecordPsrInPlaceReplacement's per-slot transforms, kept between frames so the array (9 MiB on
     // Foliage_DenseForest) is not allocated, zeroed and freed every frame.
     std::vector<PsrInPlaceReplacePass::ObjectTransform> m_psrTransforms;

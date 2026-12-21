@@ -838,6 +838,12 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
                 ImGui::EndMenu();
             }
 
+            // Top level: a meshless object carrying only a Decal, placed with a click on a surface.
+            if(ImGui::MenuItem("Decal"))
+            {
+                m_decalObjectRequest = true;
+            }
+
             // Top level: meshless objects carrying only a Steam Audio component.
             if(ImGui::BeginMenu("Steam Audio"))
             {
@@ -1163,4 +1169,9 @@ std::optional<LightType> SceneHierarchyPanel::TakeLightObjectRequest()
 bool SceneHierarchyPanel::TakeProbeVolumeObjectRequest()
 {
     return std::exchange(m_probeVolumeObjectRequest, false);
+}
+
+bool SceneHierarchyPanel::TakeDecalObjectRequest()
+{
+    return std::exchange(m_decalObjectRequest, false);
 }

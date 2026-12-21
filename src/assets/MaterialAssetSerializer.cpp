@@ -163,8 +163,8 @@ namespace
     }
 
     // Vertex colour routes, in MaterialVertexColorRoute order, and the document keys of the four channels.
-    constexpr std::array<std::string_view, 7> VertexColorRouteNames =
-        {"none", "ao", "roughness", "coat", "fuzz", "specular", "blendMask"};
+    constexpr std::array<std::string_view, 8> VertexColorRouteNames =
+        {"none", "ao", "roughness", "coat", "fuzz", "specular", "blendMask", "accumulation"};
     constexpr std::array<const char*, 4> VertexColorRouteKeys =
         {"vertexColorRed", "vertexColorGreen", "vertexColorBlue", "vertexColorAlpha"};
     constexpr std::array<const char*, 4> VertexColorInvertKeys =
@@ -495,6 +495,11 @@ namespace
         ValidateUnitColor(material.emissionColor, "emission_color");
         ValidateUnitFloat(material.subsurfaceWeight, "subsurface_weight");
         ValidateUnitColor(material.subsurfaceColor, "subsurface_color");
+
+        if(material.porosity)
+        {
+            ValidateUnitFloat(*material.porosity, "porosity");
+        }
         ValidateFloat(material.subsurfaceAnisotropy, "subsurface_scatter_anisotropy");
 
         if(material.subsurfaceAnisotropy < -1.0f || material.subsurfaceAnisotropy > 1.0f)
@@ -985,6 +990,51 @@ namespace
         }
     }
 
+    // Decals and surface accumulation (decal design DC3/DC7): each key exists only when the material sets its own value, so
+    // every earlier material keeps its document and its automatic defaults.
+    void ReadDecalFields(const json& document, MaterialAssetData& staged)
+    {
+        if(document.contains("decalGroups"))
+        {
+            const json& value = document.at("decalGroups");
+
+            if(!value.is_number_unsigned() || value.get<std::uint64_t>() > 0xFFu)
+            {
+                throw std::runtime_error("decalGroups must be an integer from 0 to 255");
+            }
+
+            staged.decalGroups = static_cast<std::uint8_t>(value.get<std::uint64_t>());
+        }
+
+        if(document.contains("porosity"))
+        {
+            staged.porosity = document.at("porosity").get<float>();
+        }
+
+        if(document.contains("acceptsAccumulation"))
+        {
+            staged.acceptsAccumulation = document.at("acceptsAccumulation").get<bool>();
+        }
+    }
+
+    void WriteDecalFields(const MaterialAssetData& material, json& document)
+    {
+        if(material.decalGroups)
+        {
+            document["decalGroups"] = *material.decalGroups;
+        }
+
+        if(material.porosity)
+        {
+            document["porosity"] = *material.porosity;
+        }
+
+        if(material.acceptsAccumulation)
+        {
+            document["acceptsAccumulation"] = *material.acceptsAccumulation;
+        }
+    }
+
     void WriteTransmissionAndEmissionFields(const MaterialAssetData& material, json& document)
     {
         const MaterialAssetData defaults{};
@@ -1195,6 +1245,7 @@ namespace
         ReadSubsurfaceFields(document, staged);
         ReadLayerMapFields(document, staged);
         ReadVertexColorFields(document, staged);
+        ReadDecalFields(document, staged);
     }
 }
 
@@ -1292,6 +1343,7 @@ nlohmann::json MaterialAssetSerializer::Serialize(
     WriteSubsurfaceFields(material, document);
     WriteLayerMapFields(material, document);
     WriteVertexColorFields(material, document);
+    WriteDecalFields(material, document);
     return document;
 }
 

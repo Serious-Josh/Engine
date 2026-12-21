@@ -36,6 +36,7 @@
 #include "assets/SourceDigestMemo.h"
 #include "Core/JobPoolOrdered.h"
 #include "assets/ProjectScriptAssets.h"
+#include "assets/AssetReferenceScan.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "Renderer/RayTracing/OpacityMicromapCache.h"
 #include "Renderer/Shader/ShaderLibrary.h"
@@ -1925,6 +1926,84 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     }
 }
 
+// Decal follow-up (cook rule): every decal material that a cooked asset's source names is cooked, with its textures, even when
+// no placed decal uses it: scripts spawn decals by path (Decals::Spawn), and other assets may name decal materials by
+// reference. The sources of everything cooked so far are scanned generically (AssetReferenceScan), and again for what this adds,
+// until nothing new is found. Runs after every other asset cook.
+void CookReferencedDecalMaterials(const Request& request, BuildAssets& build, const BuildProgress& progress)
+{
+    progress.Report(.45f, "Finding referenced decal materials...");
+    std::set<std::string> scanned;
+
+    for(int round = 0; round < 8; ++round)
+    {
+        // Stage 1: the sources not scanned yet, in identity order.
+        std::set<std::string> referenced;
+
+        for(const std::string& identity : std::set<std::string>(build.identities.begin(), build.identities.end()))
+        {
+            const std::optional<AssetID> id = AssetID::Parse(identity);
+            const AssetRecord* record = id ? request.registry.Find(*id) : nullptr;
+
+            if(!record || !scanned.insert(identity).second || !AssetReferenceScan::ScansSource(record->type))
+            {
+                continue;
+            }
+
+            const fs::path path = ProjectPaths(request.project).GetRoot() / record->relativePath;
+            std::error_code error;
+            const std::uintmax_t size = fs::file_size(path, error);
+
+            if(error || size > AssetReferenceScan::SourceLimit)
+            {
+                continue;
+            }
+
+            std::ifstream file(path, std::ios::binary);
+            const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+
+            for(const std::string& decal : AssetReferenceScan::FindReferences(source, request.registry, AssetType::DecalMaterial))
+            {
+                if(!build.identities.contains(decal))
+                {
+                    referenced.insert(decal);
+                }
+            }
+        }
+
+        if(referenced.empty())
+        {
+            return;
+        }
+
+        // Stage 2: cook them as one scene of decals that name them would be (the scene cook's decal path, textures first).
+        CookedScene::Metadata metadata;
+        metadata.document.id = HashedUUID("referenced-decal-materials:" + request.document.id + ":" + std::to_string(round));
+        metadata.document.name = "Referenced decal materials";
+
+        for(const std::string& decal : referenced)
+        {
+            SceneObjectDocument object;
+            object.id = HashedUUID("referenced-decal-material:" + decal);
+            object.name = "Referenced decal";
+            object.decal = DecalComponent{};
+            object.decal->material = AssetID::Parse(decal)->ToReference();
+            metadata.document.objects.push_back(std::move(object));
+        }
+
+        CookedSurface::CookDependencies(metadata, ProjectPaths(request.project), request.registry,
+            [&](CookedSurface::Asset&& asset)
+            {
+                if(!build.identities.contains(asset.id.ToString()))
+                {
+                    const auto* record = request.registry.Find(asset.id);
+                    build.Append(std::move(asset), record ? RecordName(*record) : std::string());
+                }
+            }, 1);
+        Log::Info("Build Game: " + std::to_string(referenced.size()) + " decal material(s) cooked because cooked assets name them.");
+    }
+}
+
 // AS.5: every Script asset an enabled component uses is validated exactly as Play validates it
 // and packaged as its immutable source closure. Invalid scripts or classes fail the build.
 void CookScriptAssets(const Request& request, BuildAssets& build, const BuildProgress& progress)
@@ -2818,6 +2897,7 @@ bool Service::Start(Request request, std::string& error)
                 CookVoxelBake(request, build, progress);
                 CookOpacityMicromaps(request, build, progress);
                 CookWeatherData(request, build, progress);
+                CookReferencedDecalMaterials(request, build, progress);
                 const double otherMilliseconds = stage();
                 CompilePackagedShaders(request, build, progress);
                 const double shaderMilliseconds = stage();

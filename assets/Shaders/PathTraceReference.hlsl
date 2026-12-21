@@ -35,6 +35,9 @@ void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materi
 #define PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR 1
 void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
     inout GPUMaterial material);
+// Decal phase P2: the decal specular weight at the raster primary (PathTracePrimaryDecalExtras, defined below).
+#define PATH_TRACE_PRIMARY_HAS_DECAL_EXTRAS 1
+void PathTracePrimaryDecalExtras(uint2 pixel, inout GPUMaterial material);
 #include "PathTracePrimarySurface.hlsli"
 #include "RayTracingInstanceData.hlsli"
 #include "MaterialVertexColor.hlsli"
@@ -42,6 +45,10 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
 #include "RayCone.hlsli"
 #include "MipFeedback.hlsli"
 #include "SceneRayMask.hlsli"
+// Decal phase P1: decals at ray-traced hits (PathTraceApplyDecals). Phase P2: height-blended decals read the hit material's
+// height map at the hit's UV (SurfaceAccumulationReceiverHeight, below).
+#define SURFACE_ACCUMULATION_HAS_RECEIVER_HEIGHT 1
+#include "SurfaceAccumulation.hlsli"
 // Close-range displacement (§5.11): the reference path tracer marches the residual relief at hits on displaced ray tracing
 // meshes (PathTraceClosestHitBody.hlsli); its other libraries do not.
 #if !defined(PATH_TRACE_RESTIR_PT_LIBRARY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY) &&     !defined(PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY) && !defined(PATH_TRACE_DIRECT_COMPUTE)
@@ -203,7 +210,11 @@ cbuffer PathTraceConstants : register(b0)
     // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (the raster's textureMipBias), which
     // scales raster-primary ray cones (PathTraceRasterPrimaryCone).
     float rayConeMipBias;
-    uint2 vertexColorPrimaryPadding;
+    // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF without
+    // decals this frame.
+    uint decalFrameIndex;
+    // Decal phase P2: the SurfaceExtras target (PathTracePrimaryDecalExtras), or 0xFFFFFFFF.
+    uint decalExtrasIndex;
 };
 
 // The raster primary's material AO from the G-buffer (PathTracePrimarySurface.hlsli); 1 without a motion target.
@@ -770,6 +781,18 @@ void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> mate
     MaterialPrimaryVertexColorLobes(vertexColorPrimaryIndex, pixel, materials, materialIndex, material);
 }
 
+void PathTracePrimaryDecalExtras(uint2 pixel, inout GPUMaterial material)
+{
+    // Only while a visible decal changes specular weight (the target exists): no-decal frames skip the multiplies too.
+    [branch]
+    if(decalExtrasIndex != DECAL_INDEX_NONE)
+    {
+        const float specular = SurfaceAccumulationExtrasSpecular(decalExtrasIndex, pixel);
+        material.specularWeight *= specular;
+        material.dielectricF0 *= specular;
+    }
+}
+
 // Resolves the material exactly as the G-buffer pixel shader does (base color, ARM/roughness/metallic
 // textures), at texture LOD 0. Parallax UV offsets are not applied (see the report); material AO only through the
 // opt-in path-traced AO controls (OpenPBRApplyOcclusion).
@@ -823,8 +846,249 @@ void PathTraceCountRayConeLevel(Texture2D<float4> texture, float logFootprint)
 }
 #endif
 
-bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out PathTraceSurface surface)
+// Decal phase P1: where a hit is and which decal tier applies there (SurfaceAccumulation.hlsli). A raster primary never resolves
+// decals again: the G-buffer already holds them.
+static const uint PATH_TRACE_DECALS_OFF = 0xFFFFFFFFu;
+
+struct PathTraceDecalPoint
 {
+    float3 position;
+    // The hit's ray cone width (RayConeWidthAt); negative: level 0.
+    float coneWidth;
+    uint tier;
+    // p5-emissive-lights: at a BSDF-sampled hit, the hitting vertex's density for the ray and the hit's distance, which weigh
+    // decal lights' emission against light sampling (PathTraceDecalsWithLightWeight); 0: weight 1.
+    float lightPdf;
+    float hitDistance;
+};
+
+PathTraceDecalPoint PathTraceNoDecals()
+{
+    PathTraceDecalPoint decalPoint;
+    decalPoint.position = float3(0.0f, 0.0f, 0.0f);
+    decalPoint.coneWidth = -1.0f;
+    decalPoint.tier = PATH_TRACE_DECALS_OFF;
+    decalPoint.lightPdf = 0.0f;
+    decalPoint.hitDistance = 0.0f;
+    return decalPoint;
+}
+
+PathTraceDecalPoint PathTraceDecalsAt(float3 position, float coneWidth, uint tier)
+{
+    PathTraceDecalPoint decalPoint;
+    decalPoint.position = position;
+    decalPoint.coneWidth = coneWidth;
+    decalPoint.tier = tier;
+    decalPoint.lightPdf = 0.0f;
+    decalPoint.hitDistance = 0.0f;
+    return decalPoint;
+}
+
+// p5-emissive-lights: a decal point at a BSDF-sampled hit, with what weighs its decal lights' emission against the light sampling
+// of the vertex the ray left (PathTraceMeshLightHitWeight's inputs: that vertex's density for the ray, 0 for a delta bounce, and
+// whether its light sampling took the frame's mesh and decal lights).
+PathTraceDecalPoint PathTraceDecalsWithLightWeight(PathTraceDecalPoint decalPoint, float bsdfPdf, bool lightSampled,
+    float hitDistance)
+{
+    if(lightSampled && PathTraceMeshLightsActive() && bsdfPdf > 0.0f && isfinite(bsdfPdf))
+    {
+        decalPoint.lightPdf = bsdfPdf;
+        decalPoint.hitDistance = hitDistance;
+    }
+
+    return decalPoint;
+}
+
+// receiverHeightContext: the hit's UV (xy), its texture footprint (z) and the material's height map (w, a descriptor index).
+float SurfaceAccumulationReceiverHeight(SurfaceAccumulationSurface surface)
+{
+    const uint heightTextureIndex = asuint(surface.receiverHeightContext.w);
+
+    if(heightTextureIndex == 0xFFFFFFFFu)
+    {
+        return -1.0f;
+    }
+
+    Texture2D<float4> heightTexture = ResourceDescriptorHeap[NonUniformResourceIndex(heightTextureIndex)];
+    return saturate(RayConeSample(heightTexture, materialSampler, surface.receiverHeightContext.xy,
+        surface.receiverHeightContext.z).r);
+}
+
+// Applies the decals at a hit to its resolved material (base colour, roughness, metalness; the shading normal in the Reference
+// tier; the emission decals add into emission). Frames without decals skip it on a constant. uv and
+// logFootprint are the hit's, for height-blended decals.
+void PathTraceApplyDecals(PathTraceDecalPoint decalPoint, float3 rayDirection, float2 uv, float logFootprint, uint vertexColor,
+    inout PathTraceSurface surface, inout GPUMaterial material, inout float3 emission)
+{
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(decalPoint.tier == PATH_TRACE_DECALS_OFF || !SurfaceAccumulationLoadTables(decalFrameIndex, tables))
+    {
+        return;
+    }
+
+    const uint decalGroups = (material.layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) & GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, material.layerFlags) || !all(isfinite(decalPoint.position)))
+    {
+        return;
+    }
+
+    // The ray's origin side stands in for the camera, so the footprint's obliquity is the ray's own.
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = rayDirection;
+    decalSurface.cameraPosition = decalPoint.position - rayDirection;
+    decalSurface.geometricNormal = surface.geometricNormal;
+    decalSurface.shadingNormal = surface.normal;
+    decalSurface.baseColor = surface.baseColor;
+    decalSurface.roughness = material.roughness;
+    decalSurface.metalness = material.metallic;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.coneWidth = decalPoint.coneWidth;
+    decalSurface.receiverHeightContext = float4(uv, logFootprint, asfloat(material.heightTextureIndex));
+    decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(material.layerFlags, material.lobeFlags);
+    decalSurface.coatRoughness = (material.lobeFlags & GPU_MATERIAL_LOBE_COAT) != 0u ? material.coatRoughness : -1.0f;
+
+    if(decalPoint.lightPdf > 0.0f)
+    {
+        decalSurface.emissionLightPdf = decalPoint.lightPdf;
+        decalSurface.emissionLightDistance = decalPoint.hitDistance;
+        decalSurface.emissionLightTuning = PathTraceMeshLightTuning();
+    }
+
+    // Phase P4: vertex colour channels routed to accumulation amounts.
+    if(tables.vertexAmounts != 0u)
+    {
+        decalSurface.decalAmounts = SurfaceAccumulationVertexAmounts(material.layerFlags, VertexColorUnpack(vertexColor));
+    }
+
+    if(SurfaceAccumulationResolve(decalPoint.tier, tables, materialSampler, decalSurface))
+    {
+        surface.baseColor = max(decalSurface.baseColor, 0.0f);
+        surface.normal = decalSurface.shadingNormal;
+        material.roughness = saturate(decalSurface.roughness);
+        material.metallic = saturate(decalSurface.metalness);
+        material.specularWeight *= decalSurface.specularWeight;
+        material.dielectricF0 *= decalSurface.specularWeight;
+        emission = decalSurface.emission;
+
+        if(decalSurface.coatRoughness >= 0.0f)
+        {
+            material.coatRoughness = saturate(decalSurface.coatRoughness);
+        }
+    }
+}
+
+// Decal phase P1: the Glass tier's two factors at a point on glass, the shares of its transmission and of its specular
+// reflection the decals there leave (both 1 without decals). The decals' colour and roughness reach the glass's opaque base
+// through the surface build (the G-buffer at the raster primary, PathTraceApplyDecals at hits).
+void PathTraceGlassDecalFactors(float3 position, float3 cameraRelativePosition, float3 geometricNormal, float coneWidth,
+    GPUMaterial material, out float transmission, out float specularWeight)
+{
+    transmission = 1.0f;
+    specularWeight = 1.0f;
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(!SurfaceAccumulationLoadTables(decalFrameIndex, tables))
+    {
+        return;
+    }
+
+    const uint decalGroups = (material.layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) & GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, material.layerFlags) || !all(isfinite(position)))
+    {
+        return;
+    }
+
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = cameraRelativePosition;
+    decalSurface.cameraPosition = position - cameraRelativePosition;
+    decalSurface.geometricNormal = dot(geometricNormal, cameraRelativePosition) > 0.0f ? -geometricNormal : geometricNormal;
+    decalSurface.shadingNormal = decalSurface.geometricNormal;
+    decalSurface.baseColor = material.baseColor;
+    decalSurface.roughness = material.roughness;
+    decalSurface.metalness = material.metallic;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.coneWidth = coneWidth;
+    decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(material.layerFlags, material.lobeFlags);
+
+    if(SurfaceAccumulationResolve(SURFACE_ACCUMULATION_TIER_GLASS, tables, materialSampler, decalSurface))
+    {
+        transmission = saturate(decalSurface.transmission);
+        specularWeight = saturate(decalSurface.specularWeight);
+    }
+}
+
+// p5-emissive-lights: the emissive decals' radiance (nits) at a path's last hit, where no surface is built: the decals
+// resolved on a bare surface (the hit's normals, its material's receiver groups), for their emission alone. 0 unless some
+// visible decal emits.
+float3 PathTraceDecalEmissionAt(PathTracePayload payload, float3 rayDirection, PathTraceDecalPoint decalPoint)
+{
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(decalPoint.tier == PATH_TRACE_DECALS_OFF || !SurfaceAccumulationLoadTables(decalFrameIndex, tables) ||
+        tables.emittingDecals == 0u || !all(isfinite(decalPoint.position)))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
+    uint materialCount;
+    uint materialStride;
+    materials.GetDimensions(materialCount, materialStride);
+
+    if(payload.materialIndex >= materialCount)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const uint layerFlags = materials[payload.materialIndex].layerFlags;
+    const uint decalGroups = (layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) & GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, layerFlags))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 geometricNormal = payload.geometricNormal;
+    float3 shadingNormal = payload.shadingNormal;
+
+    if(dot(geometricNormal, rayDirection) > 0.0f)
+    {
+        geometricNormal = -geometricNormal;
+        shadingNormal = -shadingNormal;
+    }
+
+    // As PathTraceApplyDecals: the ray's origin side stands in for the camera.
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = rayDirection;
+    decalSurface.cameraPosition = decalPoint.position - rayDirection;
+    decalSurface.geometricNormal = geometricNormal;
+    decalSurface.shadingNormal = shadingNormal;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.coneWidth = decalPoint.coneWidth;
+    decalSurface.receiverHeightContext = float4(payload.uv, RAY_CONE_LEVEL_ZERO, asfloat(0xFFFFFFFFu));
+
+    if(decalPoint.lightPdf > 0.0f)
+    {
+        decalSurface.emissionLightPdf = decalPoint.lightPdf;
+        decalSurface.emissionLightDistance = decalPoint.hitDistance;
+        decalSurface.emissionLightTuning = PathTraceMeshLightTuning();
+    }
+
+    SurfaceAccumulationResolveDecalEmission(decalPoint.tier, tables, materialSampler, decalSurface);
+    return max(decalSurface.emission, 0.0f);
+}
+
+// decalEmission: the radiance (nits) emissive decals add at the hit (Reference and hit tiers; 0 on glass and without decals).
+bool PathTraceBuildSurfaceWithDecalEmission(PathTracePayload payload, float3 rayDirection, PathTraceDecalPoint decals,
+    out PathTraceSurface surface, out float3 decalEmission)
+{
+    decalEmission = 0.0f;
     surface = (PathTraceSurface)0;
     surface.view = -rayDirection;
     surface.geometricNormal = payload.geometricNormal;
@@ -924,6 +1188,8 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
         OpenPBRApplyOcclusion(material, occlusion);
     }
 
+    PathTraceApplyDecals(decals, rayDirection, payload.uv, hitLogFootprint, payload.vertexColor, surface, material,
+        decalEmission);
     material.roughness = max(material.roughness, g_pathTraceRoughnessFloor);
     material.coatRoughness = max(material.coatRoughness, g_pathTraceRoughnessFloor);
     surface.material = material;
@@ -934,6 +1200,19 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     }
 
     return PathTraceFinalizeSurface(surface);
+}
+
+// Decal phase P2: without the decals' emission.
+bool PathTraceBuildSurfaceWithDecals(PathTracePayload payload, float3 rayDirection, PathTraceDecalPoint decals,
+    out PathTraceSurface surface)
+{
+    float3 decalEmission;
+    return PathTraceBuildSurfaceWithDecalEmission(payload, rayDirection, decals, surface, decalEmission);
+}
+
+bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out PathTraceSurface surface)
+{
+    return PathTraceBuildSurfaceWithDecals(payload, rayDirection, PathTraceNoDecals(), surface);
 }
 
 // Forward transparency F0 (decision N2): the radiance a traced hit's material emits toward the ray (MaterialEmission at
@@ -1744,6 +2023,13 @@ static const uint PATH_TRACE_PRIMARY_RASTER = 2u;
 // DI direct pass stored for this pixel and sample. (3 was the retired fused ReSTIR DI primary.)
 static const uint PATH_TRACE_PRIMARY_RASTER_SPLIT_INDIRECT = 4u;
 
+// The tier of a path's hits: the Reference camera paths apply every decal with its normals; the real-time paths the hit tier.
+uint PathTraceDecalTier(uint primary)
+{
+    return primary == PATH_TRACE_PRIMARY_CAMERA || primary == PATH_TRACE_PRIMARY_PIXEL_CENTER ?
+        SURFACE_ACCUMULATION_TIER_REFERENCE : SURFACE_ACCUMULATION_TIER_HIT;
+}
+
 // -----------------------------------------------------------------------------
 // RTXPT.3 ReSTIR DI: per-sample vertex-0 direct radiance, three floats per pixel and sample, sample-major. The
 // direct pass writes every active pixel's slots before the indirect pass reads them.
@@ -2520,6 +2806,12 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
         return PATH_TRACE_GLASS_STOP;
     }
 
+    // Decal phase P1: decals aimed at the glass take away transmission (their paint is the opaque base's) and reflection.
+    float decalTransmission;
+    float decalSpecularWeight;
+    PathTraceGlassDecalFactors(position, ray.Direction, payload.geometricNormal, -1.0f, material, decalTransmission,
+        decalSpecularWeight);
+
     // Coverage (geometry_opacity): the uncovered share passes straight on, untouched.
     const float coverage = saturate(material.geometryOpacity);
     float selection = PathTraceNextFloat(random);
@@ -2535,7 +2827,8 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
     {
         // OpenPBR's dielectric base: transmission_weight of it transmits (metals none); the rest is the opaque base.
         selection /= max(coverage, 1.0e-6f);
-        const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic));
+        const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - saturate(material.metallic)) *
+            decalTransmission;
 
         if(selection >= transmissionWeight)
         {
@@ -2562,7 +2855,7 @@ uint PathTraceGlassEvent(PathTracePayload payload, inout RayDesc ray, inout floa
         // slab's two faces: R = 2F / (1 + F), T = (1 - F) / (1 + F).
         const float cosine = saturate(dot(-ray.Direction, normal));
         const float fresnel = OpenPBRDielectricFresnel(cosine, thin || entering ? ior : 1.0f / ior);
-        const float reflectance = thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel;
+        const float reflectance = (thin ? 2.0f * fresnel / (1.0f + fresnel) : fresnel) * decalSpecularWeight;
 
         if(PathTraceNextFloat(random) < reflectance)
         {
@@ -2810,6 +3103,29 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
 
                 if(vertex == PATH_TRACE_LOOP_MAX_DEPTH)
                 {
+                    // p5-emissive-lights: the last hit's emissive decals, as the hit's own emission (above).
+                    const float3 lastPosition = ray.Origin + ray.Direction * payload.hitDistance;
+                    float3 decalEmission = PathTraceDecalEmissionAt(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+                        PathTraceDecalsAt(lastPosition, conePath && RayConeValid(traceCone) ?
+                        RayConeWidthAt(traceCone, payload.hitDistance) : -1.0f, PathTraceDecalTier(primary)),
+                        previousDelta ? 0.0f : previousPdf, previousLightSampled, payload.hitDistance)) * sceneEmissionScale;
+
+                    if(any(decalEmission > 0.0f))
+                    {
+                        if(PathTraceIndirectClampActive(vertex - 1u) && PATH_TRACE_SHARC_NV_CLAMPS)
+                        {
+                            decalEmission *= PathTraceIndirectClampScale(throughput * decalEmission);
+                        }
+
+                        radiance += throughput * decalEmission;
+                        PATH_TRACE_SHARC_NV(PathTraceSharcNvEmission(sharcNvPath, decalEmission));
+
+                        if(extract)
+                        {
+                            extraction.diffuse += extraction.diffuseThroughput * decalEmission;
+                        }
+                    }
+
                     break;
                 }
 
@@ -2853,9 +3169,33 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                     vertexCone.spread = traceCone.spread;
                     vertexCurvature = RayConeHitCurvature(payload.rayConeHit);
 
-                    if(!PathTraceBuildSurface(payload, ray.Direction, surface))
+                    float3 decalEmission;
+
+                    if(!PathTraceBuildSurfaceWithDecalEmission(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+                        PathTraceDecalsAt(position, conePath && RayConeValid(vertexCone) ? vertexCone.width : -1.0f,
+                        PathTraceDecalTier(primary)), previousDelta ? 0.0f : previousPdf, previousLightSampled,
+                        payload.hitDistance), surface, decalEmission))
                     {
                         break;
+                    }
+
+                    // p5-emissive-lights: the hit's emissive decals, added as its own emission is (above).
+                    if(any(decalEmission > 0.0f))
+                    {
+                        decalEmission *= sceneEmissionScale;
+
+                        if(PathTraceIndirectClampActive(vertex - 1u) && PATH_TRACE_SHARC_NV_CLAMPS)
+                        {
+                            decalEmission *= PathTraceIndirectClampScale(throughput * decalEmission);
+                        }
+
+                        radiance += throughput * decalEmission;
+                        PATH_TRACE_SHARC_NV(PathTraceSharcNvEmission(sharcNvPath, decalEmission));
+
+                        if(extract)
+                        {
+                            extraction.diffuse += extraction.diffuseThroughput * decalEmission;
+                        }
                     }
                 }
             }
@@ -2949,16 +3289,51 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             }
 #endif
 
+            position = ray.Origin + ray.Direction * payload.hitDistance;
+            const float decalConeWidth = conePath && RayConeValid(traceCone) ?
+                RayConeWidthAt(traceCone, payload.hitDistance) : -1.0f;
+
             if(vertex == maxPathDepth)
+            {
+                // p5-emissive-lights: the last hit's emissive decals, as the hit's own emission (above).
+                float3 decalEmission = PathTraceDecalEmissionAt(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+                    PathTraceDecalsAt(position, decalConeWidth, PathTraceDecalTier(primary)), previousDelta ? 0.0f :
+                    previousPdf, previousLightSampled, payload.hitDistance)) * sceneEmissionScale;
+
+                if(any(decalEmission > 0.0f))
+                {
+                    if(vertex >= 1u && PathTraceIndirectClampActive(vertex - 1u))
+                    {
+                        decalEmission *= PathTraceIndirectClampScale(throughput * decalEmission);
+                    }
+
+                    radiance += throughput * decalEmission;
+                }
+
+                break;
+            }
+
+            float3 decalEmission;
+
+            if(!PathTraceBuildSurfaceWithDecalEmission(payload, ray.Direction, PathTraceDecalsWithLightWeight(
+                PathTraceDecalsAt(position, decalConeWidth, PathTraceDecalTier(primary)), previousDelta ? 0.0f : previousPdf,
+                previousLightSampled, payload.hitDistance), surface, decalEmission))
             {
                 break;
             }
 
-            position = ray.Origin + ray.Direction * payload.hitDistance;
-
-            if(!PathTraceBuildSurface(payload, ray.Direction, surface))
+            // Decal phase P2: emissive decals at the hit (nits at the emission scale), weighted and clamped as the hit's own
+            // emission is (p5-emissive-lights).
+            if(any(decalEmission > 0.0f))
             {
-                break;
+                decalEmission *= sceneEmissionScale;
+
+                if(vertex >= 1u && PathTraceIndirectClampActive(vertex - 1u))
+                {
+                    decalEmission *= PathTraceIndirectClampScale(throughput * decalEmission);
+                }
+
+                radiance += throughput * decalEmission;
             }
         }
 
@@ -3969,6 +4344,155 @@ static const uint PATH_TRACE_MESH_LIGHT_RECORD_BYTES = 64u;
 static const uint PATH_TRACE_MESH_LIGHT_GUIDE_ENTRIES = 64u; // MeshLightBuffer::GuideEntries
 static const uint PATH_TRACE_MESH_LIGHT_TRIANGLE_BYTES = 48u;
 
+// p5-emissive-lights: decal lights share the buffer (MeshLights.h). A decal light's record: (centre, emission r), (half the
+// box's X extent, emission g), (half its Y extent, emission b), (PATH_TRACE_DECAL_LIGHT_MARKER, emission texture, signed half
+// depth, colour texture). The quad lies in the box's middle plane and emits on the side its decal projects from (the side of
+// the receivers it lights), cross(X half, Y half) pointing there; a negative half depth says the Y half extent was negated to
+// make it so. The emission factor is the material's emission x emission opacity x decal opacity (nits).
+static const uint PATH_TRACE_DECAL_LIGHT_MARKER = 0xFFFFFFFFu;
+// Cost pass: decal lights enter the table in groups (DecalLightGroup in DecalLights.h). A group's record: rows unused, then
+// (PATH_TRACE_DECAL_LIGHT_GROUP_MARKER, member count, the members' byte offset, their power CDF's byte offset). Members are
+// decal light records as above.
+static const uint PATH_TRACE_DECAL_LIGHT_GROUP_MARKER = 0xFFFFFFFEu;
+static const uint PATH_TRACE_DECAL_LIGHT_RECORD_BYTES = 64u;
+
+// A point uniform in the decal light's quad at uv; its radiance is the decal's emission there (its emission texture times its
+// colour texture's coverage), as the decal adds it at the hits that see it.
+PathTraceLightSample PathTraceSampleDecalLight(ByteAddressBuffer meshLights, uint recordOffset, uint4 info, float3 position,
+    float2 uv)
+{
+    PathTraceLightSample result = (PathTraceLightSample)0;
+    result.valid = false;
+    result.direction = float3(0.0f, 1.0f, 0.0f);
+    result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+
+    const float4 row0 = asfloat(meshLights.Load4(recordOffset));
+    const float4 row1 = asfloat(meshLights.Load4(recordOffset + 16u));
+    const float4 row2 = asfloat(meshLights.Load4(recordOffset + 32u));
+    const float3 emissionFactor = float3(row0.w, row1.w, row2.w);
+    const float signedHalfDepth = asfloat(info.z);
+    const float3 crossProduct = cross(row1.xyz, row2.xyz);
+    const float crossLength = length(crossProduct);
+
+    if(!(crossLength > 0.0f) || !isfinite(crossLength))
+    {
+        return result;
+    }
+
+    const float area = 4.0f * crossLength;
+    const float3 normal = crossProduct / crossLength;
+    const float3 emitterPoint = row0.xyz + row1.xyz * (2.0f * uv.x - 1.0f) + row2.xyz * (2.0f * uv.y - 1.0f);
+    const float3 toPoint = emitterPoint - position;
+    const float distanceSquared = dot(toPoint, toPoint);
+    const float distance = sqrt(distanceSquared);
+    const float2 tuning = asfloat(meshLights.Load2(4u));
+
+    if(!(distance > 0.0f) || !(distance < PathTraceMeshLightRange(emissionFactor, tuning.x)))
+    {
+        return result;
+    }
+
+    const float3 direction = toPoint / distance;
+    const float emitterCosine = -dot(normal, direction);
+
+    // Only the side the decal projects from sees it.
+    if(!(emitterCosine > 0.0f))
+    {
+        return result;
+    }
+
+    float3 emission = emissionFactor * sceneEmissionScale;
+
+    if(!g_meshLightCandidate)
+    {
+        // The decal's own UV (v down its box's +Y): the stored Y half extent runs along +Y unless it was negated.
+        const float2 decalUV = float2(uv.x, signedHalfDepth < 0.0f ? uv.y : 1.0f - uv.y);
+
+        if(info.y != DECAL_TEXTURE_NONE)
+        {
+            Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(info.y)];
+            emission *= RayConeSample(emissionTexture, materialSampler, decalUV, RAY_CONE_LEVEL_ZERO).rgb;
+        }
+
+        if(info.w != DECAL_TEXTURE_NONE)
+        {
+            Texture2D<float4> colorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(info.w)];
+            emission *= saturate(RayConeSample(colorTexture, materialSampler, decalUV, RAY_CONE_LEVEL_ZERO).a);
+        }
+    }
+
+    result.radiance = max(emission, 0.0f) * (emitterCosine * area / distanceSquared);
+    result.direction = direction;
+    // The quad lies in its receiver: the shadow ray stops the box's half depth short of it, so the receiver (anywhere in the
+    // box) never hides its own decal.
+    result.distance = max(distance - abs(signedHalfDepth), 0.0f) * 0.999f;
+    result.pdf = 0.0f;
+    result.misDensity = PathTraceMeshLightMisDensity(distanceSquared, emitterCosine, tuning.y);
+    result.valid = any(result.radiance > 0.0f) && all(isfinite(result.radiance)) && result.misDensity > 0.0f &&
+        isfinite(result.misDensity);
+    return result;
+}
+
+// A decal light group's point at uv: uv.x picks a member by its power (the group's CDF), its remainder and uv.y a point on that
+// member's quad. The member's sample divided by its probability, as a mesh light's triangle by its CDF share.
+PathTraceLightSample PathTraceSampleDecalLightGroup(ByteAddressBuffer meshLights, uint4 info, float3 position, float2 uv)
+{
+    PathTraceLightSample result = (PathTraceLightSample)0;
+    result.valid = false;
+    result.direction = float3(0.0f, 1.0f, 0.0f);
+    result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+    const uint memberCount = info.y;
+    const uint membersOffset = info.z;
+    const uint cdfOffset = info.w;
+
+    if(memberCount == 0u)
+    {
+        return result;
+    }
+
+    const float total = asfloat(meshLights.Load(cdfOffset + (memberCount - 1u) * 4u));
+
+    if(!(total > 0.0f) || !isfinite(total))
+    {
+        return result;
+    }
+
+    // The first member whose running sum exceeds uv.x total.
+    const float target = uv.x * total;
+    uint low = 0u;
+    uint high = memberCount - 1u;
+
+    [loop]
+    while(low < high)
+    {
+        const uint middle = (low + high) >> 1u;
+
+        if(asfloat(meshLights.Load(cdfOffset + middle * 4u)) > target)
+        {
+            high = middle;
+        }
+        else
+        {
+            low = middle + 1u;
+        }
+    }
+
+    const float lower = low > 0u ? asfloat(meshLights.Load(cdfOffset + (low - 1u) * 4u)) : 0.0f;
+    const float mass = asfloat(meshLights.Load(cdfOffset + low * 4u)) - lower;
+
+    if(!(mass > 0.0f))
+    {
+        return result;
+    }
+
+    const float remainder = clamp((target - lower) / mass, 0.0f, 0.99999994f);
+    const uint memberOffset = membersOffset + low * PATH_TRACE_DECAL_LIGHT_RECORD_BYTES;
+    result = PathTraceSampleDecalLight(meshLights, memberOffset, meshLights.Load4(memberOffset + 48u), position,
+        float2(remainder, uv.y));
+    result.radiance *= total / mass;
+    return result;
+}
+
 PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, float2 uv)
 {
     PathTraceLightSample result = (PathTraceLightSample)0;
@@ -3985,6 +4509,17 @@ PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, f
     const uint recordOffset = PATH_TRACE_MESH_LIGHT_HEADER_BYTES + asuint(light.cosOuterCone) *
         PATH_TRACE_MESH_LIGHT_RECORD_BYTES;
     const uint4 info = meshLights.Load4(recordOffset + 48u);
+
+    if(info.x == PATH_TRACE_DECAL_LIGHT_MARKER)
+    {
+        return PathTraceSampleDecalLight(meshLights, recordOffset, info, position, uv);
+    }
+
+    if(info.x == PATH_TRACE_DECAL_LIGHT_GROUP_MARKER)
+    {
+        return PathTraceSampleDecalLightGroup(meshLights, info, position, uv);
+    }
+
     const uint instanceIndex = info.x;
     const uint cdfOffset = info.y;
     const uint triangleCount = info.z;

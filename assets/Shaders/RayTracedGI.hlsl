@@ -80,11 +80,62 @@ cbuffer GIConstants : register(b0)
     // its radius (m).
     uint aoOutputIndex;
     float aoRadius;
-    uint2 aoPadding;
+    // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
+    uint decalFrameIndex;
+    uint aoPadding;
 };
 
 #include "ShadowData.hlsli"
 #include "ProbeVolume.hlsli"
+// Decal phase P1: decals on GI hits (GIApplyDecals).
+#include "SurfaceAccumulation.hlsli"
+
+// Decal phase P1: the hit tier on a GI hit's colour and metalness (incoming: the ray's direction; coneWidth: the ray cone's
+// world width at the hit, negative for level 0). The diffuse bounce reads only those two.
+// p5-emissive-lights: the emission (nits) the decals at the last shaded GI hit add (GIApplyDecals; 0 without any).
+static float3 g_giDecalEmission = float3(0.0f, 0.0f, 0.0f);
+
+void GIApplyDecals(GIPayload surface, GPUMaterial material, float3 position, float3 incoming, float coneWidth,
+    inout float3 albedo, inout float metallic)
+{
+    g_giDecalEmission = float3(0.0f, 0.0f, 0.0f);
+
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(!SurfaceAccumulationLoadTables(decalFrameIndex, tables))
+    {
+        return;
+    }
+
+    const uint decalGroups = (material.layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) & GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, material.layerFlags) || !any(incoming != 0.0f))
+    {
+        return;
+    }
+
+    float3 geometricNormal = normalize(surface.worldNormal);
+    geometricNormal = dot(geometricNormal, incoming) > 0.0f ? -geometricNormal : geometricNormal;
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = incoming;
+    decalSurface.cameraPosition = position - incoming;
+    decalSurface.geometricNormal = geometricNormal;
+    decalSurface.shadingNormal = geometricNormal;
+    decalSurface.baseColor = albedo;
+    decalSurface.roughness = material.roughness;
+    decalSurface.metalness = metallic;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.coneWidth = coneWidth;
+    decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(material.layerFlags, material.lobeFlags);
+
+    if(SurfaceAccumulationResolve(SURFACE_ACCUMULATION_TIER_HIT, tables, materialSampler, decalSurface))
+    {
+        albedo = max(decalSurface.baseColor, 0.0f);
+        metallic = saturate(decalSurface.metalness);
+        g_giDecalEmission = all(isfinite(decalSurface.emission)) ? max(decalSurface.emission, 0.0f) : 0.0f;
+    }
+}
 
 RaytracingAccelerationStructure scene : register(t0);
 
@@ -309,7 +360,7 @@ float3 SampleGIImportanceHemisphere(float3 normal, uint2 pixel, uint sample, out
 
 // incoming: the ray's direction to the hit (L3b's probe bias); zero leaves the probe volume out (the environment rays only).
 float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint2 pixel, uint sampleIndex, float sourceMip = 0.0f,
-    float3 incoming = 0.0f)
+    float3 incoming = 0.0f, float decalConeWidth = -1.0f)
 {
     float normalLengthSquared = dot(surface.shadingNormal, surface.shadingNormal);
 
@@ -346,26 +397,25 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
         return 0.0f;
     }
 
-    float3 diffuseColor = max(saturate(material.baseWeight) * material.baseColor * sampledColor, 0.0f);
+    float3 albedo = material.baseColor * sampledColor;
 
     // P-13: a subsurface material's diffuse colour is its front colour.
     if(MaterialHasSubsurface(material))
     {
-        float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
+        albedo = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
             MaterialSubsurfaceTexel(material, sampledColor, MaterialSubsurfaceTextureValue(material, materialSampler,
             surface.uv, surface.coneWidth)));
-        diffuseColor = max(saturate(material.baseWeight) * frontColor, 0.0f);
     }
 
+    float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv, surface.coneWidth);
+
+    if(!isfinite(effectiveMetallic))
     {
-        float effectiveMetallic = GISecondarySurfaceMetallic(material, surface.uv, surface.coneWidth);
-        if(!isfinite(effectiveMetallic))
-        {
-            return 0.0f;
-        }
-
-        diffuseColor *= 1.0f - effectiveMetallic;
+        return 0.0f;
     }
+
+    GIApplyDecals(surface, material, secondaryPosition, incoming, decalConeWidth, albedo, effectiveMetallic);
+    float3 diffuseColor = max(saturate(material.baseWeight) * albedo, 0.0f) * (1.0f - effectiveMetallic);
 
     if(!all(isfinite(diffuseColor)) || !any(diffuseColor > 0.0f))
     {
@@ -801,6 +851,10 @@ void GIRayGeneration()
         payload.coneSpread = cone.spread;
     }
 
+    // The cone at the ray's origin (the hit replaces payload.coneWidth with its UV footprint), for decals at the hit.
+    const float originConeWidth = payload.coneWidth;
+    const float originConeSpread = payload.coneSpread;
+
     // Keep tracing in ray generation so later iterative bounces need no recursion.
     TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, HIT_GROUP_GEOMETRY_STRIDE, 0, ray, payload);
 
@@ -822,7 +876,13 @@ void GIRayGeneration()
     if(payload.hitDistance > 0.0f)
     {
         float3 secondaryPosition = ray.Origin + ray.Direction * payload.hitDistance;
-        float3 hitEmission = GIHitEmission(payload);
+        const float decalConeWidth = originConeWidth >= 0.0f && isfinite(originConeWidth) && isfinite(originConeSpread) ?
+            max(originConeWidth + originConeSpread * payload.hitDistance, 0.0f) : -1.0f;
+        g_giDecalEmission = float3(0.0f, 0.0f, 0.0f);
+        const float3 shadedRadiance = ShadeGISecondarySurface(payload, secondaryPosition, pixel, frameIndex, diffuseSourceMip,
+            ray.Direction, decalConeWidth);
+        // p5-emissive-lights: the hit's emissive decals glow with its own emission (and share its cap below).
+        float3 hitEmission = GIHitEmission(payload) + (emissionScale > 0.0f ? g_giDecalEmission * emissionScale : 0.0f);
 
         // L3: one ray rarely finds a small bright emitter (a neon sign), and the denoiser leaves those as sparkles. Where the
         // probe volume covers the pixel, a hit's emission is capped at a multiple of the mean radiance the probes see there
@@ -841,8 +901,7 @@ void GIRayGeneration()
             }
         }
 
-        tracedRadiance = ShadeGISecondarySurface(payload, secondaryPosition, pixel, frameIndex, diffuseSourceMip, ray.Direction) +
-            hitEmission;
+        tracedRadiance = shadedRadiance + hitEmission;
     }
     else if(payload.hitDistance == -1.0f)
     {

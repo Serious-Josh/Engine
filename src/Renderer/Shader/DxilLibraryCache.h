@@ -48,6 +48,9 @@ public:
         return !m_file.empty();
     }
 
+    // The cache's directory (ENGINE_DXIL_CACHE_DIR, or the default under %LOCALAPPDATA%); empty when the cache is off.
+    static std::filesystem::path Directory();
+
     // Called only by the render-thread consumers; compile workers return metrics without logging.
     static void Report(const std::filesystem::path& path, const ShaderLibraryCompileResult& result);
 

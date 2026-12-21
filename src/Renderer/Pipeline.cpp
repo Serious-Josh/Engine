@@ -329,6 +329,27 @@ bool Pipeline::Initialize(
         }
     }
 
+    for(unsigned int i = 0; i < description.renderTargets.count; ++i)
+    {
+        if(description.renderTargetWriteMasks[i] != 0)
+        {
+            blendDescription.IndependentBlendEnable = TRUE;
+            blendDescription.RenderTarget[i].RenderTargetWriteMask = description.renderTargetWriteMasks[i];
+        }
+    }
+
+    // Independent blending reads every target's own state: the others repeat target 0's blend (as without it).
+    if(blendDescription.IndependentBlendEnable && !description.opacityBlend)
+    {
+        for(unsigned int i = 1; i < description.renderTargets.count; ++i)
+        {
+            const UINT8 writeMask = blendDescription.RenderTarget[i].RenderTargetWriteMask;
+            blendDescription.RenderTarget[i] = blendDescription.RenderTarget[0];
+            blendDescription.RenderTarget[i].RenderTargetWriteMask = description.renderTargetWriteMasks[i] != 0 ?
+                description.renderTargetWriteMasks[i] : writeMask;
+        }
+    }
+
     D3D12_DEPTH_STENCIL_DESC depthStencilDescription{};
 
     depthStencilDescription.DepthEnable = description.depthEnabled;

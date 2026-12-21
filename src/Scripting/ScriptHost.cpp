@@ -1587,6 +1587,123 @@ struct ScriptHost::Impl
         generic->SetReturnByte(destroyed);
     }
 
+    // Decal phase P3: Decals::Spawn(material, position, normal, size, lifetime, level).
+    static void DecalSpawn(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+        const ScriptVector3& normal = *static_cast<const ScriptVector3*>(generic->GetArgObject(2));
+        const std::string& level = LevelArgument(generic, 5);
+        std::uint64_t decal = 0;
+
+        try
+        {
+            DecalSpawnRequest request;
+            request.material = *static_cast<const std::string*>(generic->GetArgObject(0));
+            request.position[0] = position.x;
+            request.position[1] = position.y;
+            request.position[2] = position.z;
+            request.normal[0] = normal.x;
+            request.normal[1] = normal.y;
+            request.normal[2] = normal.z;
+            request.size = generic->GetArgFloat(3);
+            request.lifetime = generic->GetArgFloat(4);
+            std::string levelID;
+
+            if(state.levels)
+            {
+                levelID = level.empty() ? state.levels->FindLevelAt(request.position) : state.levels->FindLevelID(level);
+            }
+
+            if(state.CanResolve() && (level.empty() || !levelID.empty()))
+            {
+                decal = state.resolver->SpawnDecal(request, levelID);
+            }
+        }
+        catch(...)
+        {
+            decal = 0;
+        }
+
+        generic->SetReturnQWord(decal);
+    }
+
+    static void DecalFade(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        bool faded = false;
+
+        try
+        {
+            faded = state.CanResolve() && state.resolver->FadeDecal(generic->GetArgQWord(0), generic->GetArgFloat(1));
+        }
+        catch(...)
+        {
+            faded = false;
+        }
+
+        generic->SetReturnByte(faded);
+    }
+
+    static void DecalIsAlive(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        bool alive = false;
+
+        try
+        {
+            alive = state.CanResolve() && state.resolver->IsDecalAlive(generic->GetArgQWord(0));
+        }
+        catch(...)
+        {
+            alive = false;
+        }
+
+        generic->SetReturnByte(alive);
+    }
+
+    // Decal phase P3: Accumulation::Read(centre, radius, channel) and Write(centre, radius, channel, amount).
+    static void AccumulationRead(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ScriptVector3& centre = *static_cast<const ScriptVector3*>(generic->GetArgObject(0));
+        float amount = 0.0f;
+
+        try
+        {
+            const float place[3] = {centre.x, centre.y, centre.z};
+            const auto channel = static_cast<AccumulationChannel>(generic->GetArgDWord(2));
+            amount = state.CanResolve() ? state.resolver->ReadAccumulation(place, generic->GetArgFloat(1), channel) : 0.0f;
+        }
+        catch(...)
+        {
+            amount = 0.0f;
+        }
+
+        generic->SetReturnFloat(amount);
+    }
+
+    static void AccumulationWrite(asIScriptGeneric* generic)
+    {
+        Impl& state = State(generic);
+        const ScriptVector3& centre = *static_cast<const ScriptVector3*>(generic->GetArgObject(0));
+        bool written = false;
+
+        try
+        {
+            const float place[3] = {centre.x, centre.y, centre.z};
+            const auto channel = static_cast<AccumulationChannel>(generic->GetArgDWord(2));
+            written = state.CanResolve() &&
+                state.resolver->WriteAccumulation(place, generic->GetArgFloat(1), channel, generic->GetArgFloat(3));
+        }
+        catch(...)
+        {
+            written = false;
+        }
+
+        generic->SetReturnByte(written);
+    }
+
     static void WorldResolve(asIScriptGeneric* generic)
     {
         Impl& state = State(generic);
@@ -2668,6 +2785,30 @@ Result ScriptHost::InitializeWithLogDeclaration(const char* declaration)
             &state));
         require(candidate->RegisterGlobalFunction("SceneObject Resolve(const string &in)", asFUNCTION(Impl::WorldResolve), asCALL_GENERIC,
             &state));
+
+        // Decal phase P3: runtime decals and the accumulation amounts.
+        require(candidate->SetDefaultNamespace("Decals"));
+        require(candidate->RegisterGlobalFunction("uint64 Spawn(const string &in material, const Vector3 &in position, "
+            "const Vector3 &in normal, float size, float lifetime = 0, const string &in level = '')", asFUNCTION(Impl::DecalSpawn),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Fade(uint64 decal, float seconds = 1)", asFUNCTION(Impl::DecalFade),
+            asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool IsAlive(uint64 decal)", asFUNCTION(Impl::DecalIsAlive), asCALL_GENERIC,
+            &state));
+        require(candidate->SetDefaultNamespace("Accumulation"));
+        require(candidate->RegisterEnum("Channel"));
+
+        for(const auto& [name, value] : {std::pair("Grime", AccumulationChannel::Grime), std::pair("Soot", AccumulationChannel::Soot),
+            std::pair("Dust", AccumulationChannel::Dust), std::pair("Wet", AccumulationChannel::Wet),
+            std::pair("Snow", AccumulationChannel::Snow), std::pair("Ice", AccumulationChannel::Ice)})
+        {
+            require(candidate->RegisterEnumValue("Channel", name, static_cast<int>(value)));
+        }
+
+        require(candidate->RegisterGlobalFunction("float Read(const Vector3 &in centre, float radius, Channel channel)",
+            asFUNCTION(Impl::AccumulationRead), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool Write(const Vector3 &in centre, float radius, Channel channel, float amount)",
+            asFUNCTION(Impl::AccumulationWrite), asCALL_GENERIC, &state));
         require(candidate->SetDefaultNamespace(""));
         require(candidate->RegisterObjectMethod("SceneObject", "string GetReference() const", asFUNCTION(Impl::ObjectGetReference),
             asCALL_GENERIC, &state));

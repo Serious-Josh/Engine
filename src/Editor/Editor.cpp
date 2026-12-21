@@ -484,6 +484,7 @@ void Editor::DrawMainMenu(
     if(ImGui::BeginMenu("Tools"))
     {
         ImGui::MenuItem("Threads", nullptr, &m_threads.windowOpen);
+        ImGui::MenuItem("Accumulation Paint", nullptr, &m_accumulationBrush.windowOpen);
         ImGui::MenuItem("World Map", nullptr, &m_worldMap.open);
         ImGui::EndMenu();
     }
@@ -1491,6 +1492,18 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         }
     }
 
+    // Decal phase P0: "+ > Decal" arms the placement tool with a default decal; the click on a surface creates it.
+    if(m_hierarchyPanel.TakeDecalObjectRequest())
+    {
+        const bool canCreate = !IsSceneEditingLocked() && !blocked && fileScene && !fileScene->IsArchiveActivation() &&
+            m_historySession && RenameSessionMatches(demoScene, *m_historySession) && !HasBlockingObjectCreation();
+
+        if(canCreate)
+        {
+            ArmDecalPlacement(DecalComponent{});
+        }
+    }
+
     if(m_hierarchyPanel.TakeProbeVolumeObjectRequest())
     {
         const bool canCreate = !IsSceneEditingLocked() && !blocked && fileScene && !fileScene->IsArchiveActivation() &&
@@ -1990,6 +2003,7 @@ void Editor::Draw(
                 DrawObjectProbeVolumeControls(demoScene, projectPaths, assetRegistry);
                 DrawObjectThreadSetControls(demoScene);
                 DrawObjectStreamingControls(demoScene, assetRegistry);
+                DrawObjectDecalControls(demoScene, projectPaths, assetRegistry);
                 DrawSelectedLevelStreaming(demoScene);
                 {
                     EditorPhaseTiming::Scope phase(PhaseTiming(), EditorPhaseTiming::Phase::ComponentAdd);
@@ -2109,6 +2123,7 @@ void Editor::Draw(
     DrawVoxelWindow(demoScene);
     PollThreadSettle(demoScene, projectPaths);
     DrawThreadsWindow(demoScene);
+    DrawAccumulationBrushWindow(demoScene, projectPaths, assetRegistry);
     DrawWorldMap(demoScene);
     DrawAirWindow(demoScene, debugUI);
     DrawSkyWindow(demoScene);
@@ -2993,6 +3008,12 @@ void Editor::HandleTransformUndo(IDemoScene& demoScene)
 
     if(io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false) && !HistoryReplayBlocked())
     {
+        // Decal phase P4: while the accumulation brush is on, Ctrl+Z steps back through its strokes first.
+        if(m_accumulationBrush.armed && UndoAccumulationStroke(demoScene, false))
+        {
+            return;
+        }
+
         // A change of the World's levels starts a new history; with nothing left in it, that change is the next one back.
         if(m_historyCursor == 0 && QueueLevelEditUndo(demoScene))
         {
@@ -3008,6 +3029,11 @@ void Editor::HandleTransformRedo(IDemoScene& demoScene)
     const auto& io = ImGui::GetIO();
     const bool pressed = io.KeyCtrl && (ImGui::IsKeyPressed(ImGuiKey_Y, false) ||
         (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, false)));
+
+    if(pressed && m_accumulationBrush.armed && UndoAccumulationStroke(demoScene, true))
+    {
+        return;
+    }
 
     if(pressed && !HistoryReplayBlocked())
     {

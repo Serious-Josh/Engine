@@ -464,6 +464,11 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
                     committed = CommitObjectStreaming(scene, *current, std::optional<StreamingCrossingComponent>{},
                         std::optional<StreamingCrossingComponent>{std::in_place});
                 }
+                else if(addKey == "decal" && !latest.decal)
+                {
+                    // A decal without a material; the Inspector then picks or creates one.
+                    committed = CommitObjectDecal(scene, *current, std::nullopt, DecalComponent{});
+                }
                 else if(addKey == "save_state" && !latest.saveState)
                 {
                     committed = CommitObjectStreaming(scene, *current, std::optional<SaveStateComponent>{},

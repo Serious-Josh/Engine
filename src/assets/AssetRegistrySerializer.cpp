@@ -25,7 +25,9 @@ namespace
     constexpr int kVoxelSchemaVersion = 9;
     // W1.2: scene assets.
     constexpr int kSceneSchemaVersion = 10;
-    constexpr int kSchemaVersion = kSceneSchemaVersion;
+    // Decal phase P0: decal material assets.
+    constexpr int kDecalMaterialSchemaVersion = 11;
+    constexpr int kSchemaVersion = kDecalMaterialSchemaVersion;
 
     const char* AssetTypeToString(AssetType type)
     {
@@ -54,6 +56,8 @@ namespace
                 return "voxelManifest";
             case AssetType::Scene:
                 return "scene";
+            case AssetType::DecalMaterial:
+                return "decalMaterial";
             default:
                 return nullptr;
         }
@@ -126,6 +130,12 @@ namespace
         if(value == "acousticMaterial")
         {
             type = AssetType::AcousticMaterial;
+            return true;
+        }
+
+        if(value == "decalMaterial")
+        {
+            type = AssetType::DecalMaterial;
             return true;
         }
 
@@ -221,6 +231,11 @@ nlohmann::json AssetRegistrySerializer::Serialize(const ProjectAssetRegistry& re
         {
             document["schemaVersion"] = (std::max)(document["schemaVersion"].get<int>(), kSceneSchemaVersion);
         }
+
+        if(record.type == AssetType::DecalMaterial)
+        {
+            document["schemaVersion"] = (std::max)(document["schemaVersion"].get<int>(), kDecalMaterialSchemaVersion);
+        }
     }
 
     return document;
@@ -302,6 +317,11 @@ bool AssetRegistrySerializer::Deserialize(
             if(type == AssetType::Script && document["schemaVersion"].get<int>() < kScriptSchemaVersion)
             {
                 return Fail(errorMessage, "Script assets require registry schema 3.");
+            }
+
+            if(type == AssetType::DecalMaterial && document["schemaVersion"].get<int>() < kDecalMaterialSchemaVersion)
+            {
+                return Fail(errorMessage, "Decal material assets require registry schema 11.");
             }
 
             if(type == AssetType::AcousticMaterial && document["schemaVersion"].get<int>() < kAcousticMaterialSchemaVersion)

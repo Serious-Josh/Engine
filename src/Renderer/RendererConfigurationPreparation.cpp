@@ -188,8 +188,9 @@ PreparationStep Renderer::PrepareConfiguration(const ConfigurationIdentity& iden
     // worker since its first frame), so it is never presented without them. Only at startup: later, AIR enabled during the
     // session starts when ready, independently of configuration switches. Ray Tracing waits through RecordRenderFrame's hold.
     // Stage 5.5: applied after the polling above, so libraries and pipelines keep being adopted while AIR prepares.
+    // Only while frames still request them: a scene opened meanwhile without AIR, mist or haze has nothing to wait for.
     if(step == PreparationStep::Ready && m_configurationPreparation.GetStatus().startupPreparing &&
-        m_volumetricState == VolumetricState::Preparing)
+        m_volumetricState == VolumetricState::Preparing && m_volumetricsRequestedLastFrame)
     {
         detail = "AIR and volumetrics preparing";
         step = PreparationStep::Preparing;

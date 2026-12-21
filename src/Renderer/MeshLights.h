@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Renderer/Buffer.h"
+#include "Renderer/Decals/DecalLights.h"
 #include "Renderer/ShaderData.h"
 
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -71,11 +73,13 @@ class MeshLightBuffer
     MeshLightBuffer& operator=(const MeshLightBuffer&) = delete;
 
     // Collects the scene's emissive objects (renderUnitsPerNit: the frame's GPU value per nit of emission) and records the
-    // copy of their records. False, with frame empty, when there are none or they cannot all be published (then the frame
-    // has no mesh lights at all, so no emissive surface is weighted for a light sampling that cannot take it).
+    // copy of their records, then the decal lights' (p5-emissive-lights). False, with frame empty, when there are none or they
+    // cannot all be published (then the frame has no mesh or decal lights at all, so no emissive surface is weighted for a
+    // light sampling that cannot take it).
     bool Prepare(ID3D12Device* device, DescriptorHeap& descriptorHeap, ID3D12GraphicsCommandList* commandList,
-        UploadBuffer& upload, const Scene& scene, float renderUnitsPerNit, std::uint64_t lastSubmittedFence,
-        std::uint64_t completedFence, MeshLightFrame& frame, std::string& error);
+        UploadBuffer& upload, const Scene& scene, std::span<const DecalLight> decalLights, float renderUnitsPerNit,
+        std::uint64_t lastSubmittedFence, std::uint64_t completedFence, MeshLightFrame& frame, std::string& error);
+
 
     // Builds the prepared frame's CDFs and leaves the buffer readable by compute and ray tracing. False when nothing was
     // prepared this frame or the pipeline is missing (the caller then turns the frame's mesh lights off).
@@ -106,8 +110,10 @@ class MeshLightBuffer
     Buffer m_buffer;
     std::uint64_t m_capacity = 0;
     std::deque<RetiredBuffer> m_retired;
-    // Lights whose records the current frame copied and whose CDFs RecordCdf has yet to build.
+    // Mesh lights whose records the current frame copied and whose CDFs RecordCdf has yet to build, and whether the frame
+    // copied records at all (decal lights need no CDF).
     std::uint32_t m_pendingCount = 0;
+    bool m_pendingUpload = false;
     float m_rangeScale = DefaultRangeScale;
     float m_referenceArea = DefaultReferenceArea;
     std::uint64_t m_pendingSignature = 0;
@@ -116,4 +122,6 @@ class MeshLightBuffer
     // The set last reported in the log (object and triangle counts), so a moving emitter logs nothing new.
     std::uint64_t m_loggedTriangles = 0;
     std::uint32_t m_loggedCount = 0;
+    std::uint32_t m_loggedDecalCount = 0;
+    std::uint32_t m_loggedDecalGroupCount = 0;
 };

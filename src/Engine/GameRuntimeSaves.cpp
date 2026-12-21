@@ -209,6 +209,31 @@ void GameRuntime::RecordLevel(FileSceneRuntime& runtime, std::uint32_t levelInde
         DescribeState(runtime, spawned.entity, id, state);
         kept.state = std::move(state);
     }
+
+    // Decal phase P3: the runtime decals whose material keeps them (the rest leave with the level).
+    std::vector<FileSceneRuntime::RuntimeDecalSpawn> decals;
+    runtime.CollectSavedRuntimeDecals(levelIndex, decals);
+    record.decals.clear();
+
+    for(const FileSceneRuntime::RuntimeDecalSpawn& decal : decals)
+    {
+        SaveGames::DecalRecord& kept = record.decals.emplace_back();
+        kept.material = decal.material;
+
+        for(int row = 0; row < 4; ++row)
+        {
+            for(int column = 0; column < 4; ++column)
+            {
+                kept.world[row * 4 + column] = decal.world.m[row][column];
+            }
+        }
+
+        kept.opacity = decal.opacity;
+        kept.priority = decal.priority;
+        kept.receiverMask = decal.receiverMask;
+        kept.lifetime = decal.lifetime;
+        kept.fadeSeconds = decal.fadeSeconds;
+    }
 }
 
 const SaveGames::Data& GameRuntime::CaptureSave(FileSceneRuntime& runtime)
@@ -362,6 +387,38 @@ bool GameRuntime::RestoreLevelSpawns(FileSceneRuntime& runtime, Renderer& render
     std::uint32_t levelIndex, std::chrono::microseconds budget)
 {
     const SaveGames::LevelRecord* record = IsActive() ? FindLevelRecord(runtime, levelIndex) : nullptr;
+
+    // Decal phase P3: the level's saved runtime decals return at once (they live in the scene again until it leaves or is saved).
+    // A level that only left the simulation (it stayed loaded) still has them.
+    if(record && !record->decals.empty())
+    {
+        SaveGames::LevelRecord& restored = m_saveData.levels[SaveLevelID(runtime, levelIndex)];
+
+        for(const SaveGames::DecalRecord& decal : runtime.HasRuntimeDecals(levelIndex) ? std::vector<SaveGames::DecalRecord>() :
+            restored.decals)
+        {
+            FileSceneRuntime::RuntimeDecalSpawn spawn;
+            spawn.material = decal.material;
+            spawn.owner = levelIndex;
+
+            for(int row = 0; row < 4; ++row)
+            {
+                for(int column = 0; column < 4; ++column)
+                {
+                    spawn.world.m[row][column] = decal.world[row * 4 + column];
+                }
+            }
+
+            spawn.opacity = decal.opacity;
+            spawn.priority = decal.priority;
+            spawn.receiverMask = decal.receiverMask;
+            spawn.lifetime = decal.lifetime;
+            spawn.fadeSeconds = decal.fadeSeconds;
+            runtime.SpawnRuntimeDecal(spawn);
+        }
+
+        restored.decals.clear();
+    }
 
     if(!record || record->spawned.empty())
     {

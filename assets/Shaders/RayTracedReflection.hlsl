@@ -68,7 +68,9 @@ struct ReflectionConstants
     // L4: the scene Light table (the shadowed Lights' records).
     uint sceneLightBufferIndex;
     uint sceneLightCount;
-    uint2 lightPadding;
+    // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
+    uint decalFrameIndex;
+    uint lightPadding;
 };
 
 struct DirectionalLightConstants
@@ -107,6 +109,52 @@ SamplerState environmentSampler :
 #include "SceneLights.hlsli"
 #include "ShadowData.hlsli"
 #include "ProbeVolume.hlsli"
+// Decal phase P1: decals on reflection hits (ReflectionApplyDecals).
+#include "SurfaceAccumulation.hlsli"
+
+// Decal phase P1: the hit tier on a reflection hit's colour, roughness and metalness (surface.coneWidth is the cone's world
+// width at the hit).
+// decalEmission: the emission (nits) the decals add at the hit (p5-emissive-lights; unchanged without any).
+void ReflectionApplyDecals(ReflectionPayload surface, float3 rayDirection, float3 position, inout GPUMaterial material,
+    inout float3 baseColor, inout float3 decalEmission)
+{
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(!SurfaceAccumulationLoadTables(reflectionConstants.decalFrameIndex, tables))
+    {
+        return;
+    }
+
+    const uint decalGroups = (material.layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) & GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, material.layerFlags))
+    {
+        return;
+    }
+
+    float3 geometricNormal = normalize(surface.worldNormal);
+    geometricNormal = dot(geometricNormal, rayDirection) > 0.0f ? -geometricNormal : geometricNormal;
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = rayDirection;
+    decalSurface.cameraPosition = position - rayDirection;
+    decalSurface.geometricNormal = geometricNormal;
+    decalSurface.shadingNormal = surface.shadingNormal;
+    decalSurface.baseColor = baseColor;
+    decalSurface.roughness = material.roughness;
+    decalSurface.metalness = material.metallic;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(material.layerFlags, material.lobeFlags);
+    decalSurface.coneWidth = isfinite(surface.coneWidth) && surface.coneWidth > 0.0f ? surface.coneWidth : -1.0f;
+
+    if(SurfaceAccumulationResolve(SURFACE_ACCUMULATION_TIER_HIT, tables, materialSampler, decalSurface))
+    {
+        baseColor = max(decalSurface.baseColor, 0.0f);
+        material.roughness = saturate(decalSurface.roughness);
+        material.metallic = saturate(decalSurface.metalness);
+        decalEmission = all(isfinite(decalSurface.emission)) ? max(decalSurface.emission, 0.0f) : 0.0f;
+    }
+}
 
 // Must match DeferredLighting.hlsl's RT_REFLECTION_ROUGHNESS_FADE_END and NrdReflectionPrepare.hlsl's cut.
 static const float RT_REFLECTION_TRACE_ROUGHNESS_LIMIT = 0.40f;
@@ -937,6 +985,13 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
                 ReflectionLogFootprint(surface.coneWidth, surface.textureDensity))));
     }
 
+    float3 decalEmission = float3(0.0f, 0.0f, 0.0f);
+
+    if(hitPositionValid)
+    {
+        ReflectionApplyDecals(surface, rayDirection, hitPosition, material, baseColor, decalEmission);
+    }
+
     float3 directionToLight =
         -lightConstants.lightDirection;
 
@@ -1163,6 +1218,8 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
             ReflectionLogFootprint(surface.coneWidth, surface.textureDensity)) *
             reflectionConstants.emissionScale;
         directional += all(isfinite(emission)) ? max(emission, 0.0f) : 0.0f;
+        // p5-emissive-lights: the hit's emissive decals.
+        directional += decalEmission * reflectionConstants.emissionScale;
     }
 
     // L4: the probe volume's irradiance at the hit (occluded sky plus bounces) where it covers it, in place of the

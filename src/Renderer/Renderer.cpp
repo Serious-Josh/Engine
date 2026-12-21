@@ -58,6 +58,12 @@
 #include <stdexcept>
 #include <array>
 #include <sstream>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+
+#include "Renderer/Shader/DxilLibraryCache.h"
 
 namespace
 {
@@ -738,6 +744,20 @@ bool Renderer::Initialize(
             return value && *value ? std::strtof(value, nullptr) : 0.0f;
         };
         m_meshLightBuffer.SetTuning(tuning("ENGINE_MESH_LIGHT_RANGE"), tuning("ENGINE_MESH_LIGHT_AREA"));
+    }
+
+    // p5-emissive-lights: ENGINE_DECAL_LIGHTS=0 leaves emissive decals to bounce light only; ENGINE_DECAL_LIGHT_CAP changes the
+    // 256-light cap.
+    if(const char* decalLights = std::getenv("ENGINE_DECAL_LIGHTS"); decalLights && std::strcmp(decalLights, "0") == 0)
+    {
+        m_decalLightsEnabled = false;
+        Log::Info("Decal lights off (ENGINE_DECAL_LIGHTS=0): emissive decals light through bounces only.");
+    }
+
+    if(const char* decalLightCap = std::getenv("ENGINE_DECAL_LIGHT_CAP"); decalLightCap && *decalLightCap)
+    {
+        m_decalLights.SetCap(static_cast<std::uint32_t>(std::strtoul(decalLightCap, nullptr, 10)));
+        Log::Info("Decal light cap: " + std::to_string(m_decalLights.Cap()) + " (ENGINE_DECAL_LIGHT_CAP).");
     }
 
     // M4.1: the shared light-sampling structures are built only on request until a consumer exists (M4.2).
@@ -4433,7 +4453,7 @@ void Renderer::BeginGeometryPass(ID3D12GraphicsCommandList* commandList)
     commandList->OMSetRenderTargets(targetCount, renderTargets, FALSE, &dsv);
 }
 
-void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
+void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex)
 {
     constexpr D3D12_RESOURCE_STATES shaderReadState =
 
@@ -4448,6 +4468,14 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
 
     m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
 
+    // The vertex colour pass (on frames whose lighting reads it) reads the finished depth and identity targets.
+    m_vertexColorPrimaryThisFrame = m_vertexColorPassCameraConstants != 0 ?
+        RecordVertexColorPass(commandList, m_vertexColorPassCameraConstants) : UINT_MAX;
+
+    // Decal phase P0: the decals land on the finished G-buffer before anything reads it (the mip feedback below is its first
+    // reader; the history copy, lighting and the path tracer come later).
+    RecordDecalResolve(commandList, frameIndex);
+
     // Phase E: the pixels' material footprints into the mip feedback, per material (MipFeedbackReduce.hlsl).
     if(RenderTarget& mipFootprint = m_gBuffer.GetMipFootprint(); mipFootprint.GetResource())
     {
@@ -4455,6 +4483,195 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList)
         m_mipFeedback.RecordRaster(commandList, m_gBuffer.GetSurface().GetSRVIndex(), mipFootprint.GetSRVIndex(),
             mipFootprint.GetWidth(), mipFootprint.GetHeight());
     }
+}
+
+void Renderer::SetSceneDecals(DecalFrameInput& frame)
+{
+    // Slots freed before this frame were read at most by the last submitted frame.
+    m_decalScene.Collect(m_commandContext.GetCompletedFenceValue());
+
+    if(frame.materialsChanged)
+    {
+        ++m_decalMaterialsVersion;
+        const std::size_t previousRows = m_decalMaterials.size();
+        m_decalMaterials = std::move(frame.materials);
+
+        if(m_decalMaterials.size() > DecalLimits::MaterialCapacity)
+        {
+            Log::Error("Decals: " + std::to_string(m_decalMaterials.size()) + " decal materials exceed the table's " +
+                std::to_string(DecalLimits::MaterialCapacity) + " rows; the rest draw nothing.");
+            m_decalMaterials.resize(DecalLimits::MaterialCapacity);
+        }
+
+        // A table that shrank or was rebuilt is sent whole; otherwise only the listed rows.
+        if(m_decalMaterials.size() < previousRows || frame.dirtyMaterialRows.empty())
+        {
+            m_decalDirtyMaterialRows.resize(m_decalMaterials.size());
+
+            for(std::uint32_t row = 0; row < m_decalDirtyMaterialRows.size(); ++row)
+            {
+                m_decalDirtyMaterialRows[row] = row;
+            }
+        }
+        else
+        {
+            m_decalDirtyMaterialRows.insert(m_decalDirtyMaterialRows.end(), frame.dirtyMaterialRows.begin(),
+                frame.dirtyMaterialRows.end());
+        }
+
+        m_decalPendingTextures.insert(m_decalPendingTextures.end(), frame.textures.begin(), frame.textures.end());
+        // Before this frame's decals are listed: their cells mark whether they glow.
+        m_decalScene.SetMaterials(m_decalMaterials);
+    }
+
+    DecalScene::Changes changes;
+
+    if(frame.kind == DecalFrameInput::Kind::Full)
+    {
+        changes = m_decalScene.Apply(frame.decals);
+    }
+    else if(frame.kind == DecalFrameInput::Kind::Patch)
+    {
+        changes = m_decalScene.Patch(frame.decals, frame.removals);
+    }
+
+    if(changes.refused != 0)
+    {
+        Log::Warning("Decals: " + std::to_string(changes.refused) + " decal(s) refused (table full, degenerate box, or a box " +
+            "larger than 4,096 cells).");
+    }
+
+    m_decalScene.Retire(m_commandContext.GetLastSubmissionFenceValue());
+    std::vector<std::array<float, 4>> regions;
+    m_decalScene.TakeChangedRegions(regions);
+    m_decalPendingRegions.insert(m_decalPendingRegions.end(), regions.begin(), regions.end());
+}
+
+void Renderer::SetSceneAccumulation(const Accumulation::FrameInput& frame, const Accumulation::Store& store)
+{
+    if(frame.Empty())
+    {
+        return;
+    }
+
+    // The volume lives in the decal pass (its tables join the decal frame element); both are created with the first brick.
+    if(!m_decalResolveAttempted)
+    {
+        m_decalResolveAttempted = true;
+        m_decalResolvePass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap,
+            m_rtvDescriptorHeap);
+    }
+
+    if(!m_decalResolvePass.IsInitialized() || !m_decalResolvePass.EnsureAccumulation(m_shaderLibrary))
+    {
+        return;
+    }
+
+    m_decalResolvePass.Accumulation().Apply(frame, store);
+}
+
+void Renderer::RecordDecalUploads(ID3D12GraphicsCommandList* commandList)
+{
+    // The bounds changed since the last frame belong to this one (merged into few spheres: SHARC takes 64 regions per frame,
+    // shared with geometry changes).
+    m_decalFrameRegions = MergeDecalRegions(std::move(m_decalPendingRegions), DecalLimits::MaximumInvalidationRegions);
+    m_decalPendingRegions.clear();
+    m_decalFrameIndex = 0xFFFFFFFFu;
+    m_decalTablesReady = false;
+    m_decalExtrasIndex = 0xFFFFFFFFu;
+    m_decalEmissionWritten = false;
+    m_decalResolvePass.SetVertexAmounts(m_materialPublication.vertexAmounts);
+    // p5-emissive-lights: the frame's decal lights (their records' Light flags upload below with the other changed records). The
+    // last frame's camera is close enough: a capped set is chosen again only after it moves 2 m.
+    m_decalLights.Update(m_decalScene, m_decalMaterials, m_decalMaterialsVersion, m_decalFrameCamera.position,
+        m_decalLightsEnabled && m_meshLightsEnabled);
+
+    if(!m_decalResolvePass.HasWork(m_decalScene))
+    {
+        return;
+    }
+
+    if(!m_decalResolveAttempted)
+    {
+        m_decalResolveAttempted = true;
+        m_decalResolvePass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary, m_resourceDescriptorHeap,
+            m_rtvDescriptorHeap);
+    }
+
+    if(!m_decalResolvePass.IsInitialized())
+    {
+        return;
+    }
+
+    const D3D12_RESOURCE_STATES textureState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    for(Texture* texture : m_decalPendingTextures)
+    {
+        if(texture)
+        {
+            texture->Transition(commandList, textureState);
+        }
+    }
+
+    m_decalPendingTextures.clear();
+    const std::uint64_t lastSubmission = m_commandContext.GetLastSubmissionFenceValue();
+    const std::uint64_t completed = m_commandContext.GetCompletedFenceValue();
+    std::sort(m_decalDirtyMaterialRows.begin(), m_decalDirtyMaterialRows.end());
+    m_decalDirtyMaterialRows.erase(std::unique(m_decalDirtyMaterialRows.begin(), m_decalDirtyMaterialRows.end()),
+        m_decalDirtyMaterialRows.end());
+
+    MarkDredStage(commandList, L"Frame: decal uploads");
+
+    if(m_decalResolvePass.Upload(commandList, m_uploadBuffer, m_decalScene, m_decalMaterials, m_decalDirtyMaterialRows,
+        lastSubmission, completed))
+    {
+        m_decalDirtyMaterialRows.clear();
+        m_decalTablesReady = true;
+        m_decalFrameIndex = m_decalResolvePass.GetFrameIndex();
+    }
+}
+
+std::uint32_t Renderer::GetDecalSpawnQueueIndex()
+{
+    return m_decalSpawnQueue.Activate(GetDevice(), m_resourceDescriptorHeap) ? m_decalSpawnQueue.UavIndex() : 0xFFFFFFFFu;
+}
+
+void Renderer::RecordDecalResolve(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex)
+{
+    if(!m_decalTablesReady || !m_decalFrameCameraValid)
+    {
+        return;
+    }
+
+    MarkDredStage(commandList, L"Frame: decal resolve");
+    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DecalResolve);
+
+    // Phase P2: decal emission goes straight into the emission target, cleared here instead of by the emissive pass.
+    DecalResolvePass::FrameOutputs outputs;
+    outputs.emissionRenderScale = m_emissionRenderScale;
+    outputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+    outputs.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    outputs.drawMode = m_packagedRuntime ? 0u : (m_decalDrawMode == EditorViewMode::Decals ? 1u :
+        (m_decalDrawMode == EditorViewMode::Accumulation ? 2u : 0u));
+    outputs.vertexColorIndex = m_vertexColorPrimaryThisFrame;
+
+    // The Draw Modes emit their colours (DecalResolve.hlsl).
+    if((m_decalResolvePass.UsesEmission() || outputs.drawMode != 0u) && EnsureEmissionTarget())
+    {
+        const float clearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
+        m_emissionTarget.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        commandList->ClearRenderTargetView(m_emissionTarget.GetRTV(), clearColor, 0, nullptr);
+        m_emissionTarget.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        outputs.emissionIndex = m_emissionTarget.GetUAVIndex();
+    }
+
+    const bool resolved = m_decalResolvePass.Execute(commandList, m_uploadBuffer, m_gBuffer, m_decalScene, m_decalFrameCamera,
+        outputs, CurrentMaterialBuffer().GetDescriptorIndex(), m_commandContext.GetLastSubmissionFenceValue(),
+        m_commandContext.GetCompletedFenceValue());
+    m_decalEmissionWritten = resolved && outputs.emissionIndex != 0xFFFFFFFFu;
+    m_decalExtrasIndex = resolved ? m_decalResolvePass.GetExtrasIndex() : 0xFFFFFFFFu;
+    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DecalResolve);
 }
 
 bool Renderer::EnsureDisplacementPass()
@@ -4888,9 +5105,31 @@ bool Renderer::InitializeEmissionPipelines()
 
 // Forward transparency F0 (decision N2): after EndGeometryPass, which left the identity target readable; the depth is
 // read-only meanwhile. Returns whether m_emissionTarget holds this frame's emission.
+bool Renderer::EnsureEmissionTarget()
+{
+    if(m_emissionTarget.GetResource() &&
+        (m_emissionTarget.GetWidth() != m_sceneWidth || m_emissionTarget.GetHeight() != m_sceneHeight))
+    {
+        return false;
+    }
+
+    // Created on the first emissive frame; a resize releases it (the GPU is idle there), so its size is the scene's. Phase P2:
+    // with a UAV, for the decal resolve's emission.
+    if(!m_emissionTarget.GetResource() && (!m_emissionTarget.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth,
+        m_sceneHeight, DXGI_FORMAT_R11G11B10_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap, {0.0f, 0.0f, 0.0f, 1.0f},
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !m_emissionTarget.CreateUAV(m_graphicsDevice.GetDevice())))
+    {
+        Log::Error("Failed to create the emission target.");
+        m_emissionTarget.Shutdown();
+        return false;
+    }
+
+    return true;
+}
+
 bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
-    if(m_emissionDraws.empty())
+    if(m_emissionDraws.empty() && !m_decalEmissionWritten)
     {
         return false;
     }
@@ -4910,16 +5149,7 @@ bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_
         return false;
     }
 
-    // Created on the first emissive frame; a resize releases it (the GPU is idle there), so its size is the scene's.
-    if(!m_emissionTarget.GetResource() && !m_emissionTarget.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth,
-        m_sceneHeight, DXGI_FORMAT_R11G11B10_FLOAT, m_rtvDescriptorHeap, m_resourceDescriptorHeap))
-    {
-        Log::Error("Failed to create the emission target.");
-        m_emissionTarget.Shutdown();
-        return false;
-    }
-
-    if(m_emissionTarget.GetWidth() != m_sceneWidth || m_emissionTarget.GetHeight() != m_sceneHeight)
+    if(!EnsureEmissionTarget())
     {
         return false;
     }
@@ -4934,7 +5164,13 @@ bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_
     const float clearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
     const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = m_emissionTarget.GetRTV();
     const D3D12_CPU_DESCRIPTOR_HANDLE depthView = depth.GetReadOnlyDSV();
-    commandList->ClearRenderTargetView(renderTarget, clearColor, 0, nullptr);
+
+    // Phase P2: the decal resolve already cleared it and wrote decal emission (emissive surfaces draw over theirs).
+    if(!m_decalEmissionWritten)
+    {
+        commandList->ClearRenderTargetView(renderTarget, clearColor, 0, nullptr);
+    }
+
     commandList->OMSetRenderTargets(1, &renderTarget, FALSE, &depthView);
     const std::uint32_t emissionConstants[2] = {m_gBuffer.GetIdentity().GetSRVIndex(),
         std::bit_cast<std::uint32_t>(m_emissionRenderScale)};
@@ -7422,6 +7658,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     constants.layerMapUVOutputIndex = m_layerMapsThisFrame ? m_layerMapTarget.GetUAVIndex() : UINT32_MAX;
     const bool vertexColors = m_vertexColorPrimaryThisFrame != UINT_MAX;
     constants.vertexColorOutputIndex = vertexColors ? m_vertexColorTarget.GetUAVIndex() : UINT32_MAX;
+    constants.decalFrameIndex = m_decalFrameIndex;
     constants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
     constants.transformCount = static_cast<std::uint32_t>(transforms.size());
     constants.resolution[0] = m_sceneWidth;
@@ -11004,9 +11241,14 @@ bool Renderer::RecordPathTraceReference(
         constants.russianRouletteDepth = settings.russianRouletteDepth;
         // Forward transparency F0: hits read their material's emission (nits, at the frame's render scale) only while the
         // published table has an emissive one.
-        constants.sceneEmissionScale = m_materialPublication.emissive ? m_emissionRenderScale : 0.0f;
+        // Decal phase P2: also while a visible decal emits (Reference adds it at the camera ray's hit).
+        constants.sceneEmissionScale = m_materialPublication.emissive || m_decalResolvePass.UsesEmission() ?
+            m_emissionRenderScale : 0.0f;
         // Memory phase D: raster-primary ray cones narrow with the raster's DLSS/RR texture mip bias.
         constants.rayConeMipBias = TextureMipBiasThisFrame();
+        // Decal phase P1: the decal tables hits read, or none.
+        constants.decalFrameIndex = m_decalFrameIndex;
+        constants.decalExtrasIndex = m_decalExtrasIndex;
         // The reference mode is unclamped ground truth; every other primary keeps the real-time indirect clamp (the default).
         if(primary == PathTracePrimary::Camera && !settings.referenceIndirectLuminanceClamp)
         {
@@ -11284,6 +11526,12 @@ bool Renderer::RecordPathTraceReference(
             if(m_restirPtGeometryFrame == m_gpuProfilerFrameSerial && !m_restirPtGeometryRegions.empty())
             {
                 m_sharcNvidia.RequestInvalidation(m_restirPtGeometryRegions);
+            }
+
+            // Decal phase P0: added, removed and moved decals change the surfaces inside their bounds (before and after) only.
+            if(!m_decalFrameRegions.empty())
+            {
+                m_sharcNvidia.RequestInvalidation(m_decalFrameRegions);
             }
 
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
@@ -12133,8 +12381,17 @@ Renderer::FrameRenderResult Renderer::Render(
     // before the first lit frame it also stays unlit (RecordRenderFrame), so no frame is lit without its volumetrics.
     std::optional<RendererOptions> withheldOptions;
     m_volumetricHoldThisFrame = false;
+    m_volumetricsRequestedLastFrame = !m_packagedRuntime && RequestsVolumetrics(requestedOptions);
 
-    if(!m_packagedRuntime && RequestsVolumetrics(requestedOptions) && !PrepareVolumetrics())
+    // A preparation that a frame started is still adopted once it finishes when later frames stop requesting volumetrics (a
+    // scene without them opened meanwhile). Until 2026-12-20 only a requesting frame polled it, so it stayed Preparing and
+    // held the startup configuration request at 100% for good.
+    if(!m_volumetricsRequestedLastFrame && !m_packagedRuntime && m_volumetricState == VolumetricState::Preparing)
+    {
+        PrepareVolumetrics();
+    }
+
+    if(m_volumetricsRequestedLastFrame && !PrepareVolumetrics())
     {
         m_volumetricHoldThisFrame = m_volumetricState == VolumetricState::Preparing && !m_litFramePresented;
         withheldOptions = requestedOptions;
@@ -13120,6 +13377,7 @@ bool Renderer::RecordRenderFrame(
 
     m_autoExposurePass.Poll(m_commandContext.GetCompletedFenceValue());
     m_mipFeedback.Poll(m_commandContext.GetCompletedFenceValue());
+    m_decalSpawnQueue.Poll(m_commandContext.GetCompletedFenceValue());
     {
         const auto& readback = m_autoExposurePass.GetReadback();
         m_debugUI.SetExposureDisplay({readback.valid, readback.effectiveEV100, readback.multiplier, readback.targetEV100,
@@ -13251,6 +13509,7 @@ bool Renderer::RecordRenderFrame(
     MarkDredStage(commandList, L"Frame: texture uploads and material table");
     RecordPreparedTextureUploads(commandList); // Copies/transitions precede every material consumer.
     m_mipFeedback.BeginFrame(commandList); // Phase E: cleared before every material read site.
+    m_decalSpawnQueue.BeginFrame(commandList); // Decal phase P4: emptied before any pass appends.
     const auto materialRevision = m_materialPublication.revision;
 
     if (!RecordMaterialTable(frameIndex, commandList))
@@ -13267,6 +13526,8 @@ bool Renderer::RecordRenderFrame(
         ResetSceneHistory();
     }
 
+    // Decal phase P1: the decal tables before their first reader (the raster resolve, ray-traced hits, forward glass).
+    RecordDecalUploads(commandList);
     m_gpuTimestampProfiler.BeginFrame(commandList, frameIndex);
 
     m_currentFrameStatistics = {};
@@ -13990,12 +14251,12 @@ bool Renderer::RecordRenderFrame(
     std::uint64_t pathTraceLightingRevision = lightingRevision;
 
     if(m_meshLightsEnabled && (m_restirPtFrameThisFrame || (m_meshLightsInReference && runPathTrace)) &&
-        m_materialPublication.emissive && m_emissionRenderScale > 0.0f)
+        (m_materialPublication.emissive || !m_decalLights.Lights().empty()) && m_emissionRenderScale > 0.0f)
     {
         std::string meshLightError;
 
         if(m_meshLightBuffer.Prepare(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commandList, m_uploadBuffer,
-            scene, m_emissionRenderScale, m_commandContext.GetLastSubmissionFenceValue(),
+            scene, m_decalLights.Lights(), m_emissionRenderScale, m_commandContext.GetLastSubmissionFenceValue(),
             m_commandContext.GetCompletedFenceValue(), m_frameMeshLights, meshLightError))
         {
             meshLighting = *activeLighting;
@@ -14241,6 +14502,7 @@ bool Renderer::RecordRenderFrame(
     shadowConstants.accumulatedFrameCount = m_legacyLighting.rayTracedShadowPass.GetAccumulatedFrameCount();
 
     ReflectionConstants reflectionConstants{};
+    reflectionConstants.decalFrameIndex = m_decalFrameIndex;
 
     reflectionConstants.inverseViewProjection = reconstructionConstants.inverseViewProjection;
     reflectionConstants.cameraPosition[0] = cameraPosition.x;
@@ -14312,6 +14574,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     GIConstants giConstants{};
+    giConstants.decalFrameIndex = m_decalFrameIndex;
     giConstants.inverseViewProjection = reconstructionConstants.inverseViewProjection;
     giConstants.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
     giConstants.surfaceIndex = m_gBuffer.GetSurface().GetSRVIndex();
@@ -14339,7 +14602,9 @@ bool Renderer::RecordRenderFrame(
         const char* value = std::getenv("ENGINE_RT_HIT_EMISSION");
         return !(value && std::string_view(value) == "0");
     }();
-    giConstants.emissionScale = m_materialPublication.emissive && hitEmission ? m_emissionRenderScale : 0.0f;
+    // p5-emissive-lights: emissive decals glow at the hits too.
+    giConstants.emissionScale = (m_materialPublication.emissive || m_decalResolvePass.UsesEmission()) && hitEmission ?
+        m_emissionRenderScale : 0.0f;
 
     const D3D12_GPU_VIRTUAL_ADDRESS giConstantsAddress =
         m_uploadBuffer.Allocate(&giConstants, sizeof(GIConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -14413,6 +14678,7 @@ bool Renderer::RecordRenderFrame(
     const RenderSlotView slots(scene);
     // Editor view modes: an Editor frame in Unlit or a wireframe mode keeps its G-buffer draws for RecordViewMode.
     m_viewModeCapture = !m_packagedRuntime && EditorViewModeRedraws(options.viewMode);
+    m_decalDrawMode = options.viewMode;
     m_viewModeDraws.clear();
     // Occlusion culling (C1-C3): frustum culling of every slot, then GPU two-pass Hi-Z occlusion culling of the draws that
     // remain (RecordGeometryDraws). Ray tracing still sees every slot.
@@ -14429,21 +14695,27 @@ bool Renderer::RecordRenderFrame(
     MarkDredStage(commandList, L"Frame: selection mask");
     RecordSceneSelectionMask(commandList, scene, options, cameraConstantsAddress);
 
-    EndGeometryPass(commandList);
+    // Materials author emission in nits; lights and the environment are stored at the reference exposure's render scale. Set
+    // before EndGeometryPass: the decal resolve writes decal emission at it (phase P2).
+    m_emissionRenderScale = float(Photometry::RenderScale((options.GetLighting() ? options.GetLighting()->lightingSettings :
+        m_frameViewSettings->GetLightingSettings()).referenceEV100));
+    m_decalFrameCamera.inverseCameraRelativeViewProjection = CameraRelativeInverseViewProjection(currentView, renderProjection);
+    m_decalFrameCamera.position = frameView.position;
+    m_decalFrameCamera.textureMipBias = cameraConstants.textureMipBias;
+    m_decalFrameCameraValid = true;
+    // L5: Ray Tracing frames read the primary material passes too (their composite's OpenPBR direct light, D7).
+    const bool primaryMaterialPasses = (runPathTrace && rasterPrimaryFrame) || (!runPathTrace && legacyLightingAllowed);
+    // Decal phase P4: the vertex colour pass runs inside EndGeometryPass, before the decal resolve, which reads its target
+    // for materials routing vertex colours to accumulation amounts.
+    m_vertexColorPassCameraConstants = primaryMaterialPasses ? cameraConstantsAddress : 0;
+    EndGeometryPass(commandList, frameIndex);
     ResolveEditorOverlayDepth(commandList, cameraConstants.unjitteredViewProjection,
         !slots.GetChangedTransforms().empty() || !slots.GetChangedPresentationTransforms().empty());
     // Forward transparency F0: the emissive pass, on frames whose lighting adds its target (Legacy, Path Tracing's raster
     // primary); Reference's camera rays add emission at their own hits.
-    // Materials author emission in nits; lights and the environment are stored at the reference exposure's render scale.
-    m_emissionRenderScale = float(Photometry::RenderScale((options.GetLighting() ? options.GetLighting()->lightingSettings :
-        m_frameViewSettings->GetLightingSettings()).referenceEV100));
     m_emissionThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
         RecordEmissionPass(commandList, cameraConstantsAddress);
-    // L5: Ray Tracing frames read them too (their composite's OpenPBR direct light, D7).
-    const bool primaryMaterialPasses = (runPathTrace && rasterPrimaryFrame) || (!runPathTrace && legacyLightingAllowed);
     m_layerMapsThisFrame = primaryMaterialPasses && RecordLayerMapPass(commandList, cameraConstantsAddress);
-    m_vertexColorPrimaryThisFrame = primaryMaterialPasses ?
-        RecordVertexColorPass(commandList, cameraConstantsAddress) : UINT_MAX;
     m_psrInPlaceReplacedLastFrame = false;
 
     // R-27: Ray Tracing's depth conversions and NRD range follow the frame camera's planes (an authored camera may move
@@ -14952,6 +15224,7 @@ bool Renderer::RecordRenderFrame(
             compositeLightConstants.lightBufferIndex = sceneLightConstants.lightBufferIndex;
             compositeLightConstants.tileListIndex = lightTileListIndex;
             compositeLightConstants.tilesX = lightTileListIndex != UINT32_MAX ? lightTilesX : 0u;
+            compositeLightConstants.decalExtrasIndex = m_decalExtrasIndex;
 
             if(m_localShadowDataIndex != UINT32_MAX)
             {
@@ -15796,6 +16069,7 @@ bool Renderer::RecordRenderFrame(
         forward.brdfLutIndex = m_brdfIntegrationLUT.GetDescriptorIndex();
         forward.renderSize[0] = color.GetWidth();
         forward.renderSize[1] = color.GetHeight();
+        forward.decalFrameIndex = m_decalFrameIndex;
 
         if(fogTerms && aerialVolumeBuilt)
         {
@@ -16613,6 +16887,7 @@ bool Renderer::RecordRenderFrame(
     m_gpuTimestampProfiler.EndFrameAndResolve(commandList, frameIndex);
     RecordAirFrameEnd(commandList, frameIndex);
     m_mipFeedback.EndFrame(commandList, frameIndex); // Phase E: after the frame's last material read.
+    m_decalSpawnQueue.EndFrame(commandList, frameIndex);
 
     m_cpuFrameTiming.recording = CpuTiming::MillisecondsSince(recordingStart);
     // Close before execution.
@@ -16738,6 +17013,7 @@ bool Renderer::RecordRenderFrame(
     m_gpuTimestampProfiler.MarkSubmitted(frameIndex, submissionFence, m_gpuProfilerFrameSerial);
     m_autoExposurePass.MarkSubmitted(frameIndex, submissionFence);
     m_mipFeedback.MarkSubmitted(frameIndex, submissionFence);
+    m_decalSpawnQueue.MarkSubmitted(frameIndex, submissionFence);
     m_airField.MarkSubmitted(frameIndex, submissionFence);
     m_aoExecutedLastFrame = runAO;
 
@@ -16845,6 +17121,7 @@ void Renderer::Shutdown()
     m_autoExposurePass.Shutdown();
     m_hazeVisibilityPass.Shutdown();
     m_mipFeedback.Shutdown();
+    m_decalSpawnQueue.Shutdown();
 
     Log::Info("Renderer shutdown: GPU finished.");
     ShutdownMaterialTables();
@@ -16913,6 +17190,10 @@ void Renderer::Shutdown()
     m_voxelResidency.Shutdown();
     m_airField.Shutdown();
     m_psrInPlaceReplacePass.Shutdown();
+    m_decalResolvePass.Shutdown();
+    m_decalResolveAttempted = false;
+    m_decalScene.Clear();
+    m_decalScene.CollectAll();
     m_brdfIntegrationPass.Shutdown();
     m_ggxAverageAlbedoPass.Shutdown();
     m_legacyLighting.rayTracedShadowPass.Shutdown();
@@ -17644,6 +17925,216 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     }
 }
 
+namespace
+{
+    // Cold-cache AIR start (2026-12-20): with an empty DXIL cache (after a shader change) the AIR job compiled its 113 shaders
+    // one at a time, 69 s of DXC on a cold start (the longest about 10 s), so the first lit frame waited minutes. The shaders
+    // the last preparation loaded are listed beside the DXIL cache, the slowest to compile first, and compiled on several
+    // threads before the job's own Initialize calls, which then find them loaded. ENGINE_AIR_PARALLEL_COMPILE=0 compiles them
+    // in order as before.
+    struct AirShaderListEntry
+    {
+        double compileMilliseconds = 0.0;
+        std::string path;
+        std::string entryPoint;
+        ShaderStage stage = ShaderStage::Compute;
+    };
+
+    bool AirParallelCompileAllowed()
+    {
+        static const bool allowed = []
+        {
+            const char* setting = std::getenv("ENGINE_AIR_PARALLEL_COMPILE");
+            return setting == nullptr || std::string_view(setting) != "0";
+        }();
+        return allowed;
+    }
+
+    std::filesystem::path AirShaderListPath()
+    {
+        const std::filesystem::path directory = DxilLibraryCache::Directory();
+        return directory.empty() ? std::filesystem::path() : directory / L"AirVolumetricShaders.txt";
+    }
+
+    std::string AirShaderListKey(const AirShaderListEntry& entry)
+    {
+        return entry.path + ":" + entry.entryPoint + ":" + std::to_string(static_cast<int>(entry.stage));
+    }
+
+    // One line per shader: "<compile ms>\t<path>\t<entry point>\t<stage>". A missing or damaged file is an empty list.
+    std::vector<AirShaderListEntry> ReadAirShaderList(const std::filesystem::path& file)
+    {
+        std::vector<AirShaderListEntry> entries;
+        std::ifstream stream(file);
+        std::string line;
+
+        while(std::getline(stream, line))
+        {
+            std::istringstream fields(line);
+            AirShaderListEntry entry;
+            std::string milliseconds;
+            std::string stage;
+
+            if(!std::getline(fields, milliseconds, '\t') || !std::getline(fields, entry.path, '\t') ||
+                !std::getline(fields, entry.entryPoint, '\t') || !std::getline(fields, stage) || entry.path.empty() ||
+                entry.entryPoint.empty())
+            {
+                continue;
+            }
+
+            entry.compileMilliseconds = std::atof(milliseconds.c_str());
+            entry.stage = static_cast<ShaderStage>(std::clamp(std::atoi(stage.c_str()), 0, static_cast<int>(ShaderStage::Mesh)));
+            entries.push_back(std::move(entry));
+        }
+
+        return entries;
+    }
+
+    // Compiles the listed shaders on up to 8 threads, each with a private library whose shaders move into shaders at the end.
+    // Returns each DXC compilation's time by key (cache hits are not timed, so the list keeps its cold-start order).
+    std::unordered_map<std::string, double> PrecompileAirShaders(const std::filesystem::path& root,
+        const std::vector<AirShaderListEntry>& entries, ShaderLibrary& shaders)
+    {
+        std::unordered_map<std::string, double> compileTimes;
+
+        if(entries.empty())
+        {
+            return compileTimes;
+        }
+
+        const unsigned int hardwareThreads = (std::max)(1u, std::thread::hardware_concurrency());
+        const std::size_t threadCount = (std::min<std::size_t>)(entries.size(), std::clamp(hardwareThreads / 4u, 1u, 8u));
+        std::atomic<std::size_t> nextEntry{0};
+        std::mutex resultsMutex;
+        std::vector<std::thread> threads;
+        threads.reserve(threadCount);
+
+        for(std::size_t threadIndex = 0; threadIndex < threadCount; ++threadIndex)
+        {
+            threads.emplace_back([&]()
+            {
+                try
+                {
+                    ShaderLibrary library;
+
+                    if(!library.Initialize(root))
+                    {
+                        return;
+                    }
+
+                    std::unordered_map<std::string, double> threadTimes;
+
+                    for(std::size_t index = nextEntry++; index < entries.size(); index = nextEntry++)
+                    {
+                        const AirShaderListEntry& entry = entries[index];
+                        const unsigned int compilesBefore = library.GetShaderCompileCount();
+                        const auto started = std::chrono::steady_clock::now();
+                        library.Load({entry.path.c_str(), entry.entryPoint.c_str(), entry.stage});
+
+                        if(library.GetShaderCompileCount() != compilesBefore)
+                        {
+                            threadTimes[AirShaderListKey(entry)] =
+                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                        }
+                    }
+
+                    const std::lock_guard lock(resultsMutex);
+                    shaders.AdoptShaders(library);
+                    compileTimes.merge(threadTimes);
+                    library.Shutdown();
+                }
+                catch(...)
+                {
+                    // A failed warm-up leaves its shaders to the job's own Initialize calls.
+                }
+            });
+        }
+
+        for(std::thread& thread : threads)
+        {
+            thread.join();
+        }
+
+        return compileTimes;
+    }
+
+    // Rewrites the list from the shaders the preparation loaded: known compile times kept or updated, slowest first.
+    void WriteAirShaderList(const std::filesystem::path& file, const ShaderLibrary& shaders,
+        const std::vector<AirShaderListEntry>& previous, const std::unordered_map<std::string, double>& compileTimes)
+    {
+        std::unordered_map<std::string, double> knownTimes;
+
+        for(const AirShaderListEntry& entry : previous)
+        {
+            knownTimes[AirShaderListKey(entry)] = entry.compileMilliseconds;
+        }
+
+        for(const auto& [key, milliseconds] : compileTimes)
+        {
+            knownTimes[key] = milliseconds;
+        }
+
+        std::vector<AirShaderListEntry> entries;
+
+        for(const std::string& key : shaders.GetLoadedShaderKeys())
+        {
+            const std::size_t stageSeparator = key.rfind(':');
+            const std::size_t entrySeparator = stageSeparator == std::string::npos || stageSeparator == 0 ? std::string::npos :
+                key.rfind(':', stageSeparator - 1);
+
+            if(entrySeparator == std::string::npos)
+            {
+                continue;
+            }
+
+            AirShaderListEntry entry;
+            entry.path = key.substr(0, entrySeparator);
+            entry.entryPoint = key.substr(entrySeparator + 1, stageSeparator - entrySeparator - 1);
+            entry.stage = static_cast<ShaderStage>(std::atoi(key.c_str() + stageSeparator + 1));
+            const auto known = knownTimes.find(key);
+            entry.compileMilliseconds = known != knownTimes.end() ? known->second : 0.0;
+            entries.push_back(std::move(entry));
+        }
+
+        std::stable_sort(entries.begin(), entries.end(), [](const AirShaderListEntry& left, const AirShaderListEntry& right)
+        {
+            return left.compileMilliseconds > right.compileMilliseconds;
+        });
+
+        std::ostringstream text;
+
+        for(const AirShaderListEntry& entry : entries)
+        {
+            text << entry.compileMilliseconds << '\t' << entry.path << '\t' << entry.entryPoint << '\t' <<
+                static_cast<int>(entry.stage) << '\n';
+        }
+
+        // Written whole to a temporary file and renamed over the list, so a reader never sees half of it.
+        std::error_code error;
+        std::filesystem::create_directories(file.parent_path(), error);
+        std::filesystem::path temporary = file;
+        temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+
+        {
+            std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+            stream << text.str();
+
+            if(!stream)
+            {
+                std::filesystem::remove(temporary, error);
+                return;
+            }
+        }
+
+        std::filesystem::rename(temporary, file, error);
+
+        if(error)
+        {
+            std::filesystem::remove(temporary, error);
+        }
+    }
+}
+
 // M0c.5 Stage 5.3: called by an Editor frame that requests AIR, its views, mist or haze, before it records. Returns whether
 // they can be recorded this frame.
 bool Renderer::PrepareVolumetrics()
@@ -17713,6 +18204,17 @@ bool Renderer::PrepareVolumetrics()
                 return false;
             }
 
+            // Cold-cache AIR start: the listed shaders compile in parallel first (see PrecompileAirShaders).
+            const std::filesystem::path shaderList = AirShaderListPath();
+            std::vector<AirShaderListEntry> listedShaders;
+            std::unordered_map<std::string, double> compileTimes;
+
+            if(!shaderList.empty() && AirParallelCompileAllowed())
+            {
+                listedShaders = ReadAirShaderList(shaderList);
+                compileTimes = PrecompileAirShaders(root, listedShaders, *shaders);
+            }
+
             ID3D12Device* device = graphicsDevice->GetDevice();
             DescriptorHeap unusedHeap;
             ResourceUploader unusedUploader;
@@ -17727,6 +18229,11 @@ bool Renderer::PrepareVolumetrics()
             if(compiled)
             {
                 mist->PrepareFirstUsePipelines();
+
+                if(!shaderList.empty())
+                {
+                    WriteAirShaderList(shaderList, *shaders, listedShaders, compileTimes);
+                }
             }
 
             mist->Shutdown();

@@ -85,6 +85,10 @@ namespace MaterialParameterPropagation
         material.subsurfaceRadius = data.subsurfaceRadius;
         std::copy(data.subsurfaceRadiusScale.begin(), data.subsurfaceRadiusScale.end(), material.subsurfaceRadiusScale);
         material.subsurfaceTintByBaseTexture = data.subsurfaceTintByBaseTexture;
+
+        material.decalGroups = data.decalGroups;
+        material.porosity = data.porosity;
+        material.acceptsAccumulation = data.acceptsAccumulation;
     }
 
     inline bool SameTextures(const MaterialAssetData& left, const MaterialAssetData& right)

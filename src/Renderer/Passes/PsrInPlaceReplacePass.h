@@ -51,7 +51,9 @@ public:
         std::uint32_t layerMapUVOutputIndex = UINT32_MAX;
         // Vertex colours: the vertex colour target's UAV, likewise.
         std::uint32_t vertexColorOutputIndex = UINT32_MAX;
-        std::uint32_t padding[3] = {};
+        // Decal phase P1: the decal tables' frame element (the replacement carries its decals), UINT32_MAX without decals.
+        std::uint32_t decalFrameIndex = UINT32_MAX;
+        std::uint32_t padding[2] = {};
     };
     static_assert(sizeof(Constants) == 368);
     static_assert(offsetof(Constants, materialTableIndex) == 336);

@@ -6,6 +6,7 @@
 #include "Renderer/MaterialTypes.h"
 #include "Scene/SceneDocument.h"
 #include "assets/AssetRegistrySerializer.h"
+#include "assets/DecalMaterialAsset.h"
 #include "assets/LevelProxyBuilder.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/ModelImporter.h"
@@ -43,6 +44,42 @@ namespace
     constexpr std::size_t MeshByteLimit = std::size_t{1} << 30;
     // Larger source levels only cost memory: a stand-in's texel covers many of theirs.
     constexpr std::uint32_t SampledTextureSize = 1024;
+
+    // Decal phase P3: whether a decal's projection box (the unit cube under its world matrix) reaches past the union of the
+    // level's bounds. A level without bounds has nothing to cross.
+    bool DecalLeavesBounds(const Matrix4& world, const std::vector<LevelBounds>& bounds)
+    {
+        if(bounds.empty())
+        {
+            return false;
+        }
+
+        Vector3 low = bounds.front().minimum;
+        Vector3 high = bounds.front().maximum;
+
+        for(const LevelBounds& box : bounds)
+        {
+            low = {(std::min)(low.x, box.minimum.x), (std::min)(low.y, box.minimum.y), (std::min)(low.z, box.minimum.z)};
+            high = {(std::max)(high.x, box.maximum.x), (std::max)(high.y, box.maximum.y), (std::max)(high.z, box.maximum.z)};
+        }
+
+        for(int corner = 0; corner < 8; ++corner)
+        {
+            const float x = (corner & 1) ? 0.5f : -0.5f;
+            const float y = (corner & 2) ? 0.5f : -0.5f;
+            const float z = (corner & 4) ? 0.5f : -0.5f;
+            const Vector3 point{world.m[0][0] * x + world.m[0][1] * y + world.m[0][2] * z + world.m[0][3],
+                world.m[1][0] * x + world.m[1][1] * y + world.m[1][2] * z + world.m[1][3],
+                world.m[2][0] * x + world.m[2][1] * y + world.m[2][2] * z + world.m[2][3]};
+
+            if(point.x < low.x || point.y < low.y || point.z < low.z || point.x > high.x || point.y > high.y || point.z > high.z)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     LevelProxy::Settings SettingsFor(const Level& level)
     {
@@ -105,6 +142,9 @@ namespace
         {
             std::ranges::copy_if(m_level.Objects(), std::back_inserter(m_objects),
                 [](const Shown& shown) { return !shown.object->meshReference.empty() && !shown.moves; });
+            // Decal phase P3: the decals that stay where they are (a decal on a moving object is not baked).
+            std::ranges::copy_if(m_level.Objects(), std::back_inserter(m_decals),
+                [](const Shown& shown) { return shown.object->decal && !shown.object->decal->material.empty() && !shown.moves; });
         }
 
         using Shown = LevelFiles::Level::Object;
@@ -112,6 +152,11 @@ namespace
         const std::vector<Shown>& Objects() const noexcept
         {
             return m_objects;
+        }
+
+        const std::vector<Shown>& Decals() const noexcept
+        {
+            return m_decals;
         }
 
         std::optional<fs::path> Resolve(const std::string& reference, AssetType type, const AssetRecord** record = nullptr) const
@@ -123,7 +168,23 @@ namespace
         const Project& m_project;
         LevelFiles::Level m_level;
         std::vector<Shown> m_objects;
+        std::vector<Shown> m_decals;
     };
+
+    // Decal phase P3: a decal material's file, or none.
+    DecalMaterialData LoadDecalMaterial(const Reader& reader, const std::string& reference)
+    {
+        DecalMaterialData material;
+        const std::optional<fs::path> path = reader.Resolve(reference, AssetType::DecalMaterial);
+        std::string error;
+
+        if(!path || !DecalMaterials::LoadFromFile(*path, material, &error))
+        {
+            throw std::runtime_error("The decal material " + reference + " cannot be read: " + error);
+        }
+
+        return material;
+    }
 
     // The textures a stand-in is baked from.
     std::array<const std::optional<std::string>*, 6> TexturesOf(const MaterialAssetData& material)
@@ -193,6 +254,17 @@ namespace
                         inputs.Add(ProjectMeshDiskCache::EntryPath({}, "-", ModelImporter::kImportRevision, MeshUVOrientation::FlipV,
                             record->meshImportUnits, files).filename().string());
                     }
+                    else if(type == AssetType::DecalMaterial)
+                    {
+                        const DecalMaterialData material = LoadDecalMaterial(reader, reference);
+
+                        for(const std::optional<std::string>* texture : {&material.colorTexture, &material.maskTexture,
+                            &material.emissionTexture})
+                        {
+                            const auto image = texture->has_value() ? reader.Resolve(**texture, AssetType::Texture) : std::nullopt;
+                            inputs.Add(image ? LevelFiles::DigestOf(*image) : texture->value_or(std::string()));
+                        }
+                    }
                     else
                     {
                         const MaterialAssetData material = LoadMaterial(reader, reference);
@@ -230,6 +302,19 @@ namespace
                 hash.Add(slot);
                 hash.Add(digest(reference, AssetType::Material));
             }
+        }
+
+        // Decal phase P3: a level without decals hashes as before (its stand-in does not bake again).
+        for(const Reader::Shown& shown : reader.Decals())
+        {
+            const DecalComponent& decal = *shown.object->decal;
+            const std::array<float, 5> values{decal.angleFadeStartDegrees, decal.angleFadeEndDegrees, decal.depthFade, decal.opacity,
+                static_cast<float>(decal.priority)};
+            hash.Add("decal");
+            hash.Add(&shown.world, sizeof(shown.world));
+            hash.Add(values.data(), sizeof(values));
+            hash.Add(&decal.receiverMask, sizeof(decal.receiverMask));
+            hash.Add(digest(decal.material, AssetType::DecalMaterial));
         }
 
         return hash.Text();
@@ -339,6 +424,8 @@ namespace
 
                 material->roughness = data.roughness;
                 material->metallic = data.metallic;
+                material->decalGroups = data.decalGroups.value_or(MaterialAutomaticDecalGroups(data.opacityMode, data.transmissionWeight,
+                    data.twoSided));
                 material->vertexColorTint = data.vertexColorTint;
                 material->uvTiling = data.uvTiling;
                 material->uvOffset = data.uvOffset;
@@ -363,6 +450,40 @@ namespace
                     material->opacityFromAlpha = !material->opacityMap || HasAlpha(*material->opacityMap);
                 }
 
+                return material;
+            });
+        }
+
+        // Decal phase P3: a decal material as the stand-in bakes it.
+        std::shared_ptr<const LevelProxy::DecalMaterial> DecalMaterial(const std::string& reference)
+        {
+            return Once(m_decalMaterials, reference, [&]() -> std::shared_ptr<const LevelProxy::DecalMaterial>
+            {
+                const DecalMaterialData data = LoadDecalMaterial(m_reader, reference);
+                auto material = std::make_shared<LevelProxy::DecalMaterial>();
+                // As the renderer's decal table: the authored colours are sRGB.
+                const auto linear = [](float value)
+                {
+                    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+                };
+
+                material->blendMode = static_cast<std::uint8_t>(data.blendMode);
+
+                for(int channel = 0; channel < 3; ++channel)
+                {
+                    material->color[channel] = linear(data.color[channel]);
+                    material->emission[channel] = linear(data.emissionColor[channel]) * data.emissionLuminance;
+                }
+
+                material->colorOpacity = data.colorOpacity;
+                material->roughness = data.roughness;
+                material->roughnessOpacity = data.roughnessOpacity;
+                material->metalness = data.metalness;
+                material->metalnessOpacity = data.metalnessOpacity;
+                material->emissionOpacity = data.emissionLuminance > 0.0f ? data.emissionOpacity : 0.0f;
+                material->colorMap = Texture(data.colorTexture, true);
+                material->maskMap = Texture(data.maskTexture, false);
+                material->emissionMap = data.emissionLuminance > 0.0f ? Texture(data.emissionTexture, true) : nullptr;
                 return material;
             });
         }
@@ -409,6 +530,7 @@ namespace
         const Reader& m_reader;
         std::map<std::string, std::shared_ptr<const ImportedMesh>> m_meshes;
         std::map<std::string, std::shared_ptr<const LevelProxy::Material>> m_materials;
+        std::map<std::string, std::shared_ptr<const LevelProxy::DecalMaterial>> m_decalMaterials;
         std::map<std::string, std::shared_ptr<const LevelProxy::Image>> m_images;
     };
 
@@ -559,10 +681,56 @@ std::expected<Files, std::string> Bake(const Project& project, const Level& leve
             return std::unexpected("No object of the level could be read. " + files.notes.front());
         }
 
+        // Decal phase P3: the level's decals, baked into the stand-in's textures.
+        std::vector<LevelProxy::Decal> decals;
+        std::vector<std::string> crossing;
+
+        for(const Reader::Shown& shown : reader.Decals())
+        {
+            // A decal reaching past its level's bounds is allowed: it draws on the neighbour's surfaces only while its own level
+            // is loaded. Named once in the notes (the bake is where a level's bounds and decals meet).
+            if(DecalLeavesBounds(shown.world, level.streaming.bounds))
+            {
+                crossing.push_back(shown.object->name);
+            }
+
+            try
+            {
+                const DecalComponent& component = *shown.object->decal;
+                LevelProxy::Decal decal;
+                decal.material = assets.DecalMaterial(component.material);
+                decal.world = shown.world;
+                decal.priority = component.priority;
+                decal.receiverMask = static_cast<std::uint8_t>(component.receiverMask & 0xFFu);
+                decal.angleFadeStartDegrees = component.angleFadeStartDegrees;
+                decal.angleFadeEndDegrees = component.angleFadeEndDegrees;
+                decal.depthFade = component.depthFade;
+                decal.opacity = component.opacity;
+                decals.push_back(std::move(decal));
+            }
+            catch(const std::exception& exception)
+            {
+                files.notes.push_back("The decal " + shown.object->name + " is left out: " + exception.what());
+            }
+        }
+
+        if(!crossing.empty())
+        {
+            std::string names;
+
+            for(std::size_t index = 0; index < crossing.size() && index < 8; ++index)
+            {
+                names += (index ? ", " : "") + crossing[index];
+            }
+
+            files.notes.push_back(std::to_string(crossing.size()) + " decal(s) reach outside the level's bounds (" + names +
+                (crossing.size() > 8 ? ", ..." : "") + "); they draw there only while this level is loaded.");
+        }
+
         LevelProxy::Settings settings = SettingsFor(level);
         settings.threads = threads;
         settings.cancel = &cancel;
-        auto built = LevelProxy::Build(objects, settings);
+        auto built = LevelProxy::Build(objects, settings, decals);
 
         if(!built)
         {

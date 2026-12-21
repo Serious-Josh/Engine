@@ -582,6 +582,18 @@ bool DxilLibraryCache::Store(const std::vector<char>& outputBytecode,
     }
 }
 
+std::filesystem::path DxilLibraryCache::Directory()
+{
+    try
+    {
+        return CacheDirectory();
+    }
+    catch(...)
+    {
+        return {};
+    }
+}
+
 void DxilLibraryCache::Report(const std::filesystem::path& path, const ShaderLibraryCompileResult& result)
 {
     // ER.1, and the M0c.5 startup timeline: cache hits and DXC times of each library.

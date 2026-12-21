@@ -473,8 +473,9 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     EditorPhaseTiming::Scope iconListPhase(PhaseTiming(), EditorPhaseTiming::Phase::TailViewportIconList);
     BuildViewportIcons(scene, icons);
     iconListPhase.End();
-    // Threads: an active Threads tool takes the viewport's clicks before object picking and the marquee.
-    if(!HandleThreadsViewportInput(scene))
+    // Threads: an active Threads tool takes the viewport's clicks before object picking and the marquee; so does an armed decal
+    // placement tool over a surface.
+    if(!HandleAccumulationBrushInput(scene) && !HandleDecalPlacementInput(scene) && !HandleThreadsViewportInput(scene))
     {
         HandleViewportSelection(scene, m_viewportImage.size.x, m_viewportImage.size.y, viewportWasFocused);
     }
@@ -496,6 +497,9 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         const auto& camera = scene.GetViewSettings().GetCamera();
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawDecalOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawAccumulationBrushOverlay(*draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawDecalBudgetReadout(scene, *draw, m_viewportImage.position);
         DrawThreadsOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawWeatherOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawLevelStreamingOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);

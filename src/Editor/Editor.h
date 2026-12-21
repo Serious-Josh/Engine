@@ -33,6 +33,12 @@
 #include "Engine/VoxelScene.h"
 #include "Engine/VoxelVisualization.h"
 #include "assets/ProbeBatchAsset.h"
+#include "assets/DecalMaterialAsset.h"
+#include "Scene/DecalComponent.h"
+#include "Renderer/Decals/DecalCellHash.h"
+#include "Editor/AccumulationBrushShapes.h"
+#include "Editor/Brush/BrushPanel.h"
+#include "Scene/Accumulation/AccumulationBricks.h"
 #include "assets/ProjectLevelEditing.h"
 #include "Scene/LevelWarnings.h"
 #include "Scene/FileSceneAssetCatalog.h"
@@ -55,6 +61,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <variant>
 #include <memory>
@@ -412,6 +419,38 @@ public:
     using ProbeVolumeObjectCreationRequest = EmptyObjectCreationRequest;
     std::optional<ProbeVolumeObjectCreationRequest> TakeProbeVolumeObjectCreationRequest();
     void OnProbeVolumeObjectCreationFailed(const std::string& error);
+    // Decal phase P0: a new Decal object from the placement tool (hierarchy "+ > Decal" or the Decal Inspector's Place), at the
+    // clicked surface with its -Z into it.
+    struct DecalObjectCreationRequest
+    {
+        Transform transform;
+        DecalComponent decal;
+        std::uint64_t runtimeIdentity = 0;
+        std::uint64_t historyEpoch = 0;
+    };
+    std::optional<DecalObjectCreationRequest> TakeDecalObjectCreationRequest();
+    void OnDecalObjectCreationFailed(const std::string& error);
+    // Decal phase P0: a new .decalmaterial (Asset Browser Create > Material > Decal Material, or the Decal Inspector's New).
+    // Engine owns the registry and creates it; the decal that asked then gets the new reference.
+    struct DecalMaterialCreationRequest
+    {
+        std::filesystem::path relativePath;
+        DecalMaterialData material;
+        std::string assignToObject;
+    };
+    std::optional<DecalMaterialCreationRequest> TakeDecalMaterialCreationRequest();
+    void OnDecalMaterialCreated(IDemoScene& scene, const DecalMaterialCreationRequest& request, const std::string& reference,
+        const std::string& error);
+    // The renderer's decal cell counts after this frame's publication (the Decal Inspector warns about crowded cells).
+    void SetDecalCellStatistics(const DecalCellHash::Statistics& statistics)
+    {
+        m_decalCellStatistics = statistics;
+    }
+    // Phase P4: decals resident in the renderer's table (placed and runtime), for the Draw Modes' cap counters.
+    void SetDecalResidentCount(std::uint32_t count)
+    {
+        m_decalResidentCount = count;
+    }
     struct MeshCreationRequest
     {
         std::string meshReference;
@@ -1062,6 +1101,8 @@ private:
     std::optional<CameraObjectCreationRequest> m_cameraObjectCreationRequest;
     std::optional<LightObjectCreationRequest> m_lightObjectCreationRequest;
     std::optional<ProbeVolumeObjectCreationRequest> m_probeVolumeObjectCreationRequest;
+    std::optional<DecalObjectCreationRequest> m_decalObjectCreationRequest;
+    std::optional<DecalMaterialCreationRequest> m_decalMaterialCreationRequest;
     std::string m_meshCreationStatus;
 
     std::uint64_t m_meshDragRuntimeIdentity = 0;
@@ -1572,6 +1613,117 @@ private:
     void DrawObjectStreamingControls(IDemoScene& scene, const ProjectAssetRegistry& registry);
     bool CommitObjectStreaming(IDemoScene& scene, const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& before,
         const SceneEcs::ComponentValue& after);
+    // Decal phase P0 (DecalControls.cpp): the Decal Inspector with its material's values, the placement tool, and the boxes.
+    void DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry);
+    bool CommitObjectDecal(IDemoScene& scene, const SceneObjectMetadata& selection, const std::optional<DecalComponent>& before,
+        const std::optional<DecalComponent>& after);
+    void DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry,
+        const std::string& reference);
+    // The armed placement tool takes the viewport's clicks before object picking (true while it does).
+    bool HandleDecalPlacementInput(IDemoScene& scene);
+    void ArmDecalPlacement(const DecalComponent& decalTemplate);
+    void DrawDecalOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size) const;
+    std::optional<DecalComponent> m_decalDraft;
+    std::string m_decalDraftObject;
+    std::string m_decalEditStatus;
+    bool m_showDecalBounds = false;
+    DecalCellHash::Statistics m_decalCellStatistics;
+    struct DecalPlacementState
+    {
+        bool armed = false;
+        DecalComponent decalTemplate;
+        // The box under the cursor, drawn by the overlay.
+        std::optional<Transform> preview;
+        // Phase P4 scatter: the last dab of the drag, and the decals waiting to be created (one per frame, each its own undo
+        // step, as a click creates one).
+        std::optional<Vector3> lastDab;
+        std::deque<Transform> queued;
+    };
+    DecalPlacementState m_decalPlacement;
+    // Phase P4: the placement tool's scatter mode. A drag places `count` decals per dab, `spacing` metres apart along the drag,
+    // spread over `radius` metres with random turns and sizes. Kept when the tool is armed again.
+    struct DecalScatterSettings
+    {
+        bool enabled = false;
+        int count = 3;
+        float radius = 1.0f;
+        float spacing = 0.75f;
+        float rotationJitterDegrees = 180.0f;
+        float scaleJitter = 0.25f;
+        std::uint32_t random = 0x9E3779B9u;
+    };
+    DecalScatterSettings m_decalScatter;
+    void ScatterDecalsAt(const IDemoScene& scene, const Vector3& point, const Vector3& normal, const Vector3& cameraForward);
+    // The nearest authored surface under the viewport point `mouse` (pixels from the viewport's corner; DecalControls.cpp), for
+    // the placement tool and the brushes; its face normal turned towards the camera.
+    // onlySlot: only that object's surface counts (the accumulation brush's Ctrl lock).
+    bool RaycastViewportSurface(const IDemoScene& scene, ImVec2 mouse, Vector3& point, Vector3& normal,
+        std::size_t* hitSlot = nullptr, const std::size_t* onlySlot = nullptr) const;
+
+    // Decal phase P4 (AccumulationBrushControls.cpp): the accumulation paint brush. Dragging over surfaces adds (or erases) an
+    // amount of one channel; each stroke is its own undo step in the brush's history, kept apart from the scene's history
+    // (Ctrl+Z undoes strokes while the brush is on). The bricks save beside the scene with it. Paint tool additions (2026-12-21):
+    // the brush is the Editor brush component (Editor/Brush: settings, dabs, the Brush panel with presets and a stroke preview,
+    // Alt + mouse wheel sizing) with this tool's own sections (Channels, Erase, Object Lock: AccumulationBrushShapes::Target).
+    // Ctrl held at a stroke's start keeps the stroke on the object first clicked.
+    struct AccumulationStroke
+    {
+        std::uint64_t runtimeIdentity = 0;
+        std::vector<std::uint64_t> keys;
+        Accumulation::BrickSet before;
+        Accumulation::BrickSet after;
+    };
+    struct AccumulationBrushState
+    {
+        bool windowOpen = false;
+        bool armed = false;
+        Brush::Settings settings;
+        AccumulationBrushShapes::Target target;
+        Brush::PanelState panel;
+        // The brush's circle under the cursor (the overlay draws it).
+        std::optional<std::pair<Vector3, Vector3>> hover;
+        // The stroke in progress: the last dab, and the bricks it may change with their pages before the stroke.
+        bool stroking = false;
+        std::optional<Vector3> lastDab;
+        // Ctrl at the stroke's start (or the Object Lock section): the only object (scene slot) the stroke paints. The dabs laid
+        // so far (the random parts' seed). The smoothed cursor (Smoothing).
+        std::optional<std::size_t> lockedSlot;
+        std::uint32_t dabCount = 0;
+        ImVec2 smoothedMouse = ImVec2(0.0f, 0.0f);
+        AccumulationStroke stroke;
+        std::unordered_set<std::uint64_t> strokeKeys;
+        // A deque: the strokes' brick maps only move (a vector would copy them as it grows).
+        std::deque<AccumulationStroke> undo;
+        std::deque<AccumulationStroke> redo;
+        std::string status;
+        // The stroke in progress erases (the Erase tool, or Shift held when it started).
+        bool strokeErase = false;
+        // Texture tips: the decal materials' textures the Tip list offers (listed when the window opens), and the loaded tip
+        // images by TipCacheKey (null: the texture could not load).
+        bool tipTexturesListed = false;
+        std::vector<std::pair<std::string, std::string>> tipTextures;
+        std::map<std::string, std::shared_ptr<const Brush::TipImage>> tipCache;
+    };
+    void DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry);
+    bool HandleAccumulationBrushInput(IDemoScene& scene);
+    void DrawAccumulationBrushOverlay(ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size) const;
+    // Ctrl+Z and Ctrl+Y while the brush is on: true when a stroke was undone or redone.
+    bool UndoAccumulationStroke(IDemoScene& scene, bool redo);
+    void FinishAccumulationStroke(FileBackedDemoScene& owner);
+    AccumulationBrushState m_accumulationBrush;
+    // The Decals and Accumulation Draw Modes' counters against the caps (decal table, runtime ring, cells, brick pool).
+    void DrawDecalBudgetReadout(const IDemoScene& scene, ImDrawList& draw, ImVec2 origin) const;
+    std::uint32_t m_decalResidentCount = 0;
+    // The decal material the Inspector edits: its values as loaded, and as shown while a slider is held.
+    struct DecalMaterialDraft
+    {
+        std::string reference;
+        std::filesystem::path path;
+        DecalMaterialData saved;
+        DecalMaterialData shown;
+        std::string error;
+    };
+    DecalMaterialDraft m_decalMaterialDraft;
     // The value a held slider shows, until it is released and committed.
     std::optional<SceneEcs::ComponentValue> m_streamingDraft;
     std::string m_streamingDraftObject;

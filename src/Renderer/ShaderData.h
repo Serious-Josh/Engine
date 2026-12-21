@@ -160,7 +160,9 @@ struct ReflectionConstants
     // L4: the scene Light table, for the shadowed Lights at hits.
     unsigned int sceneLightBufferIndex = 0xFFFFFFFFu;
     unsigned int sceneLightCount = 0;
-    unsigned int lightPadding[2]{};
+    // Decal phase P1 (former padding): the decal tables' frame element that reflection hits read, or 0xFFFFFFFF.
+    unsigned int decalFrameIndex = 0xFFFFFFFFu;
+    unsigned int lightPadding = 0;
 };
 
 struct GIConstants
@@ -198,7 +200,9 @@ struct GIConstants
     // radius (m).
     unsigned int aoOutputIndex = 0xFFFFFFFFu;
     float aoRadius = 0.0f;
-    unsigned int aoPadding[2]{};
+    // Decal phase P1 (former padding): the decal tables' frame element that GI hits read, or 0xFFFFFFFF.
+    unsigned int decalFrameIndex = 0xFFFFFFFFu;
+    unsigned int aoPadding = 0;
 };
 
 // RTXPT.1 reference path tracer, root CBV b0 of PathTraceReference.hlsl. Layout matches the
@@ -292,7 +296,12 @@ struct PathTraceReferenceConstants
     // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (CameraConstants::textureMipBias), which
     // scales the ray cones of raster-primary paths (PathTraceRasterPrimaryCone) as it scales the raster's texture reads.
     float rayConeMipBias = 0.0f;
-    std::uint32_t vertexColorPrimaryPadding[2]{};
+    // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli GPUDecalFrame) that ray-traced
+    // hits read, or 0xFFFFFFFF on frames without decals.
+    std::uint32_t decalFrameIndex = 0xFFFFFFFFu;
+    // Decal phase P2 (former padding): the SurfaceExtras target the raster primary reads the decal specular weight from, or
+    // 0xFFFFFFFF.
+    std::uint32_t decalExtrasIndex = 0xFFFFFFFFu;
 };
 
 static_assert(sizeof(PathTraceReferenceConstants) == 64 + 7 * 16 + 64 + 6 * 16);
@@ -415,7 +424,8 @@ struct CompositeLightConstants
     std::uint32_t shadowAtlasIndex = 0xFFFFFFFFu;
     // Ray Tracing mode L4: the GI probe volume, for the environment specular's occlusion.
     std::uint32_t probeVolumeDataIndex = 0xFFFFFFFFu;
-    std::uint32_t padding = 0;
+    // Decal phase P2 (former padding): the SurfaceExtras target (decal specular weight), or 0xFFFFFFFF.
+    std::uint32_t decalExtrasIndex = 0xFFFFFFFFu;
 };
 
 static_assert(sizeof(CompositeLightConstants) == 32);
@@ -489,6 +499,10 @@ namespace GpuMaterialLobeFlags
     // weight, which the G-buffer does not hold. Shaders test these before reading the routes (GpuMaterialLayerFlags).
     inline constexpr unsigned int VertexColor = 8192u;
     inline constexpr unsigned int VertexColorLobes = 16384u;
+    // Surface accumulation (decal phase P0, stored for P4 wetness): the material's porosity as unorm8 in bits 24-31. Not a lobe:
+    // shaders read it only through GPU_MATERIAL_POROSITY_SHIFT, and no lobe test includes these bits.
+    inline constexpr unsigned int PorosityShift = 24u;
+    inline constexpr unsigned int PorosityMask = 0xFFu << PorosityShift;
 }
 
 // GPUMaterial::layerFlags (assets/Shaders/MaterialLighting.hlsli mirrors these values). The other bits are spare.
@@ -508,6 +522,11 @@ namespace GpuMaterialLayerFlags
     // Parallax relief: MaterialWallTexture in bits 19-20 (SurfaceDetailWallWalk in SurfaceDetail.hlsli).
     inline constexpr unsigned int WallTextureShift = 19u;
     inline constexpr unsigned int WallTextureMask = 3u << WallTextureShift;
+    // Decals (DC7): the material's decal groups (MaterialDecalGroup bits) in bits 21-28; a decal applies where its receiver mask
+    // and these share a bit. Bit 29: the surface accepts accumulation (grime, soot, dust, wet; applied from phase P4).
+    inline constexpr unsigned int DecalGroupShift = 21u;
+    inline constexpr unsigned int DecalGroupMask = 0xFFu << DecalGroupShift;
+    inline constexpr unsigned int AcceptsAccumulation = 1u << 29u;
 }
 
 // GPUMaterial::opacityFlags (masked materials; assets/Shaders/MaterialLighting.hlsli mirrors these values). Bits 0-2 hold

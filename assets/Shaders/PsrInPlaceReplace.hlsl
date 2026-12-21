@@ -43,6 +43,8 @@
 #include "MaterialAlphaTest.hlsli"
 #include "RayCone.hlsli"
 #include "MipFeedback.hlsli"
+// Decal phase P1: the replacement's decals (PsrApplyDecals).
+#include "SurfaceAccumulation.hlsli"
 
 cbuffer PsrInPlaceConstants : register(b0)
 {
@@ -77,6 +79,8 @@ cbuffer PsrInPlaceConstants : register(b0)
     uint layerMapUVOutputIndex;
     // Vertex colours: the vertex colour target's UAV, likewise, or 0xFFFFFFFF.
     uint vertexColorOutputIndex;
+    // Decal phase P1: the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
+    uint decalFrameIndex;
 };
 
 RaytracingAccelerationStructure scene : register(t1);
@@ -577,6 +581,49 @@ void PsrStoreDiagnosticOutcome(uint2 pixel, uint outcome)
     PsrStoreDiagnostic(pixel, outcome, 0xFFFFFFFFu, 0xFFFFFFFFu, 0.0f, float2(0.0f, 0.0f), float2(0.0f, 0.0f));
 }
 
+// Decal phase P1: the G-buffer's own tier on the replacement (the resolve ran before this pass, on the mirror): its base
+// colour, roughness, metalness and shading normal (facing the reflected ray), at its world position.
+void PsrApplyDecals(float3 position, float3 rayDirection, float coneWidth, float3 geometricNormal,
+    inout PathTraceSurface replacement, inout float3 shadingNormal)
+{
+    SurfaceAccumulationTables tables;
+
+    [branch]
+    if(!SurfaceAccumulationLoadTables(decalFrameIndex, tables))
+    {
+        return;
+    }
+
+    const uint decalGroups = (replacement.material.layerFlags >> GPU_MATERIAL_LAYER_DECAL_GROUP_SHIFT) &
+        GPU_MATERIAL_LAYER_DECAL_GROUP_MASK;
+
+    if(!SurfaceAccumulationReceives(tables, decalGroups, replacement.material.layerFlags))
+    {
+        return;
+    }
+
+    SurfaceAccumulationSurface decalSurface = SurfaceAccumulationEmptySurface();
+    decalSurface.cameraRelativePosition = rayDirection;
+    decalSurface.cameraPosition = position - rayDirection;
+    decalSurface.geometricNormal = geometricNormal;
+    decalSurface.shadingNormal = shadingNormal;
+    decalSurface.baseColor = replacement.baseColor;
+    decalSurface.roughness = replacement.material.roughness;
+    decalSurface.metalness = replacement.material.metallic;
+    decalSurface.decalGroups = decalGroups;
+    decalSurface.coneWidth = coneWidth;
+    decalSurface.accumulationInputs = SurfaceAccumulationMaterialInputs(replacement.material.layerFlags,
+        replacement.material.lobeFlags);
+
+    if(SurfaceAccumulationResolve(SURFACE_ACCUMULATION_TIER_PRIMARY, tables, materialSampler, decalSurface))
+    {
+        replacement.baseColor = max(decalSurface.baseColor, 0.0f);
+        replacement.material.roughness = saturate(decalSurface.roughness);
+        replacement.material.metallic = saturate(decalSurface.metalness);
+        shadingNormal = decalSurface.shadingNormal;
+    }
+}
+
 PixelOutput PSMain(VertexOutput input)
 {
     const uint2 pixel = uint2(input.position.xy);
@@ -819,6 +866,13 @@ PixelOutput PSMain(VertexOutput input)
     // B's normals faced towards the reflected ray as PathTraceBuildSurface faces them, before PathTraceFinalizeSurface's
     // horizon correction, which the decode applies again (it uses only dot products, so it commutes with the reflection).
     const float facing = dot(payload.geometricNormal, -ray.Direction) < 0.0f ? -1.0f : 1.0f;
+    {
+        float3 decalShadingNormal = payload.shadingNormal * facing;
+        PsrApplyDecals(worldReplacementPoint, ray.Direction, RayConeWidthAt(reflectedCone, payload.hitDistance),
+            payload.geometricNormal * facing, replacement, decalShadingNormal);
+        payload.shadingNormal = decalShadingNormal * facing;
+    }
+
     PixelOutput output;
     output.material = float4(replacement.baseColor, replacement.material.roughness);
 #if PSR_MAX_CHAIN >= 2

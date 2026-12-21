@@ -904,6 +904,29 @@ namespace SceneEcs
                 .persistence = EnumMessages("A Save State's policy must be Save, Session or Reset.")},
         };
 
+        const FieldDescriptor DecalFields[] = {
+            {.name = "material", .type = FieldType::AssetReference, .offset = offsetof(DecalComponent, material)},
+            {.name = "priority", .type = FieldType::Int32, .offset = offsetof(DecalComponent, priority),
+                .persistence = OmittedWhenDefault()},
+            {.name = "receiverMask", .type = FieldType::UInt32, .offset = offsetof(DecalComponent, receiverMask),
+                .range = Range(0.0, 255.0), .persistence = OmittedWhenDefault()},
+            {.name = "angleFadeStart", .type = FieldType::Float, .offset = offsetof(DecalComponent, angleFadeStartDegrees),
+                .units = "deg", .range = Range(0.0, DecalComponent::MaximumAngleDegrees), .persistence = OmittedWhenDefault()},
+            {.name = "angleFadeEnd", .type = FieldType::Float, .offset = offsetof(DecalComponent, angleFadeEndDegrees),
+                .units = "deg", .range = Range(0.0, DecalComponent::MaximumAngleDegrees), .persistence = OmittedWhenDefault()},
+            {.name = "depthFade", .type = FieldType::Float, .offset = offsetof(DecalComponent, depthFade), .range = Range(0.0, 0.5),
+                .persistence = OmittedWhenDefault()},
+            {.name = "opacity", .type = FieldType::Float, .offset = offsetof(DecalComponent, opacity), .range = Range(0.0, 1.0),
+                .persistence = OmittedWhenDefault()},
+            {.name = "parent", .type = FieldType::EntityRef, .offset = offsetof(DecalComponent, parent),
+                .persistence = OmittedWhenDefault()},
+        };
+
+        bool ValidateDecalValue(const void* value, std::string& error)
+        {
+            return ValidateDecal(*static_cast<const DecalComponent*>(value), &error);
+        }
+
         bool ValidateSaveStateValue(const void* value, std::string& error)
         {
             return ValidateSaveState(*static_cast<const SaveStateComponent*>(value), &error);
@@ -994,6 +1017,8 @@ namespace SceneEcs
                 StreamingCrossingFields, {}, ValidateStreamingCrossingValue, "Invalid Streaming Crossing: {error}");
             Register<SaveStateComponent>(registry, {"save_state", "saveState", "Save State", "Save State", "save_state"},
                 SaveStateFields, {}, ValidateSaveStateValue, "Invalid Save State: {error}");
+            Register<DecalComponent>(registry, {"decal", "decal", "Decal", "Rendering/Decal", "decal"}, DecalFields, {},
+                ValidateDecalValue, "Invalid Decal: {error}");
             return registry;
         }
     }
@@ -1062,6 +1087,7 @@ namespace SceneEcs
             Slot<&SceneObjectDocument::streamingSource>("streaming_source"),
             Slot<&SceneObjectDocument::streamingCrossing>("streaming_crossing"),
             Slot<&SceneObjectDocument::saveState>("save_state"),
+            Slot<&SceneObjectDocument::decal>("decal"),
         };
     }
 

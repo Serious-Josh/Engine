@@ -274,6 +274,7 @@ private:
     void DrawSubsurface(MaterialAssetData& material);
     void DrawDisplacementGeometry(MaterialAssetData& material);
     void DrawVertexColor(MaterialAssetData& material);
+    void DrawDecalSurface(MaterialAssetData& material);
     enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission, Subsurface,
         Layers, Specular, Anisotropy };
     struct TexturePickerIdentity
