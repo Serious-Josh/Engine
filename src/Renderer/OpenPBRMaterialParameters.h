@@ -7,7 +7,7 @@
 
 // CPU-side helpers for Engine's OpenPBR Surface materials (OpenPBR 1.1.2; Documentation/Rendering/
 // OpenPBR_Material_Gap_Analysis.md): the derived GPU terms that depend only on untextured parameters, the conversion
-// of a complex conductor IOR (n, k) to OpenPBR's F82-tint metal colours, and a table of real-metal presets.
+// of a complex conductor IOR (n, k) to OpenPBR's F82-tint metal colors, and a table of real-metal presets.
 namespace OpenPBRMaterialParameters
 {
     // OpenPBR defaults for the parameters Engine added with the OpenPBR material (schema 2).
@@ -114,7 +114,7 @@ namespace OpenPBRMaterialParameters
         std::array<float, 3> edgeTint{};
     };
 
-    // The F82-tint colours that reproduce a complex IOR (n, k) per channel: base_color is the normal-incidence
+    // The F82-tint colors that reproduce a complex IOR (n, k) per channel: base_color is the normal-incidence
     // reflectance F(1), specular_color the ratio of the true reflectance at cos = 1/7 to the Schlick curve there,
     // clamped to [0, 1] since F82-tint cannot make an edge brighter than Schlick (OpenPBR metal section).
     inline MetalColors MetalColorsFromComplexIor(const std::array<float, 3>& n, const std::array<float, 3>& k)
@@ -138,7 +138,7 @@ namespace OpenPBRMaterialParameters
         return colors;
     }
 
-    // Fitted F82-tint colours for real metals in linear sRGB, from the OpenPBR technical companion paper (Portsmouth,
+    // Fitted F82-tint colors for real metals in linear sRGB, from the OpenPBR technical companion paper (Portsmouth,
     // Kutz, Hill, arXiv 2512.23696, Appendix D), clamped to [0, 1].
     struct MetalPreset
     {

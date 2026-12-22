@@ -1,10 +1,10 @@
 // AIR.4F F4.5.1b.1 Editor temperature points: one camera-facing square (6 vertices, drawn as a round point) per fluid piece of the
-// cell holding each block's world-stable point (AirVisualization.hlsli's anchor placement), at that piece's anchor, coloured by the
+// cell holding each block's world-stable point (AirVisualization.hlsli's anchor placement), at that piece's anchor, colored by the
 // piece's ΔT (velocity.w: kelvin from the scene's ambient). Every piece the sample cells hold is drawn, whatever its temperature or
 // velocity, so ambient air shows as neutral points; an absent piece, or a cell in solid, draws nothing. A point keeps a fixed size on
 // screen. Reads the published air field only: nothing is read back to the CPU, and the simulation is unchanged.
 //
-// Colour: t = ΔT / displayRange, clamped to [-1, 1]; neutral grey at 0, blending to blue toward -1 and to red toward +1. Drawn after
+// Color: t = ΔT / displayRange, clamped to [-1, 1]; neutral grey at 0, blending to blue toward -1 and to red toward +1. Drawn after
 // tone mapping, so exposure and lighting never change it.
 
 #include "AirVisualization.hlsli"
@@ -14,7 +14,7 @@ cbuffer EditorAirTemperatureConstants : register(b0)
     row_major float4x4 viewProjection;
     AirFieldBinding field;
     AirVectorParameters parameters;
-    // Kelvin at which the colour saturates, and the point's half size in normalized device coordinates per axis.
+    // Kelvin at which the color saturates, and the point's half size in normalized device coordinates per axis.
     float displayRange;
     float2 pointHalfSize;
     float temperaturePadding;

@@ -12,7 +12,7 @@
 // divergence-free. Both pieces of a face evaluate the same operations on the same values in the same order (a + b = b + a, the
 // buoyancy from (lower, upper), the same phi difference), so their fluxes are exact negatives: one transfer per face, no atomics.
 //
-// The donor's mist crosses a face: outgoing value g_i = s_i rho_i (premultiplied colour and density together), with the cap
+// The donor's mist crosses a face: outgoing value g_i = s_i rho_i (premultiplied color and density together), with the cap
 // s_i = min(1, V_i / O_i), O_i the piece's total outgoing volume per step, so no piece sends more than it holds (positivity at any
 // Courant number; 1 wherever O_i <= V_i). Then
 //   m_i' = rho_i V_i - O_i g_i + sum over inflowing faces |F| g_j,   rho_i' = f m_i' / V_i   (f the dissipation factor).

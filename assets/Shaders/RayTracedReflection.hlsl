@@ -1,4 +1,5 @@
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "MaterialLighting.hlsli"
 #include "PrimarySurfaceLift.hlsli"
 #include "MaterialRowChannel.hlsli"
@@ -112,7 +113,7 @@ SamplerState environmentSampler :
 // Decal phase P1: decals on reflection hits (ReflectionApplyDecals).
 #include "SurfaceAccumulation.hlsli"
 
-// Decal phase P1: the hit tier on a reflection hit's colour, roughness and metalness (surface.coneWidth is the cone's world
+// Decal phase P1: the hit tier on a reflection hit's color, roughness and metalness (surface.coneWidth is the cone's world
 // width at the hit).
 // decalEmission: the emission (nits) the decals add at the hit (p5-emissive-lights; unchanged without any).
 void ReflectionApplyDecals(ReflectionPayload surface, float3 rayDirection, float3 position, inout GPUMaterial material,
@@ -966,18 +967,18 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
         ];
 
     const float textureLOD = ReflectionTextureLOD(materialTexture, surface.coneWidth, surface.textureDensity);
-    const float3 baseTexel =
+    const float3 baseTexel = WorkingFromAsset(
         materialTexture.SampleLevel(
             materialSampler,
             hitUV,
             textureLOD
-        ).rgb;
+        ).rgb);
 
     float3 baseColor =
         material.baseColor *
         baseTexel;
 
-    // P-13: a subsurface material's diffuse colour is its front colour.
+    // P-13: a subsurface material's diffuse color is its front color.
     if(MaterialHasSubsurface(material))
     {
         baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,
@@ -1161,7 +1162,7 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
 
             float3 candidateDirection;
             const float3 candidateIncidence = EvaluateSceneLightIncidence(candidate, hitPosition, candidateDirection);
-            const float weight = dot(candidateIncidence, float3(0.2126f, 0.7152f, 0.0722f)) *
+            const float weight = dot(candidateIncidence, WorkingLuminanceWeights) *
                 saturate(dot(worldNormal, candidateDirection));
 
             if(!isfinite(weight) || weight <= 0.0f)
@@ -1362,8 +1363,8 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
 
         if(probeCoverage > 0.0f)
         {
-            const float skyLuminance = dot(irradiance, float3(0.2126f, 0.7152f, 0.0722f));
-            const float probeLuminance = dot(probeIrradiance, float3(0.2126f, 0.7152f, 0.0722f));
+            const float skyLuminance = dot(irradiance, WorkingLuminanceWeights);
+            const float probeLuminance = dot(probeIrradiance, WorkingLuminanceWeights);
             const float specularOcclusion = lerp(1.0f, saturate(probeLuminance / max(skyLuminance, 1.0e-6f)),
                 probeCoverage);
             environmentSpecular *= specularOcclusion;
@@ -1400,10 +1401,10 @@ float3 EvaluateSecondaryMirrorFresnel(GPUMaterial material, ReflectionPayload su
 {
     Texture2D<float4> texture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
     const float textureLOD = ReflectionTextureLOD(texture, surface.coneWidth, surface.textureDensity);
-    const float3 baseTexel = texture.SampleLevel(materialSampler, surface.uv, textureLOD).rgb;
+    const float3 baseTexel = WorkingFromAsset(texture.SampleLevel(materialSampler, surface.uv, textureLOD).rgb);
     float3 baseColor = material.baseColor * baseTexel;
 
-    // P-13: the front colour, as the G-buffer stores it.
+    // P-13: the front color, as the G-buffer stores it.
     if(MaterialHasSubsurface(material))
     {
         baseColor = MaterialSubsurfaceFrontColor(material, baseColor, MaterialSubsurfaceTexel(material, baseTexel,

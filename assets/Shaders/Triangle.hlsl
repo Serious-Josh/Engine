@@ -51,7 +51,7 @@ struct VSOutput
     // (GetWorldPosition, GetMotionInputs), which keeps the vertex output small; transformed per pixel, it also keeps the
     // surface's precision on triangles kilometres long (PathTracePrimaryRasterLiftScale).
     float3 objectPosition : TEXCOORD2;
-    // The mesh's vertex colour as stored, white without one or where the material does not use it.
+    // The mesh's vertex color as stored, white without one or where the material does not use it.
     float4 vertexColor : TEXCOORD3;
 #ifdef TRIANGLE_DISPLACEMENT
     // Close-range displacement (DisplacementMesh.hlsl): objectPosition is the drawn (displaced, geomorphed) point. These
@@ -160,7 +160,7 @@ cbuffer ObjectConstants : register(b2)
     // Threads: a Thread Set cell's minimum-width buffer (four floats per vertex: unit direction out from the tube's centre
     // line, then the radius), or 0xFFFFFFFF for every other mesh.
     uint threadWideningIndex;
-    // Vertex colours: the draw's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
+    // Vertex colors: the draw's RGBA8 color stream, one dword per vertex, or 0xFFFFFFFF for white.
     uint vertexColorIndex;
     // Levels of detail (MeshLevelBlend.hlsli): the drawn level's morph, or 0xFFFFFFFF, and how far it has turned into the next
     // coarser one.
@@ -602,7 +602,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         detail.explicitGradients ? detail.uvDy : uvDy, textureMipBias);
 #endif
 
-    // The alpha test, at the parallax-shifted UV (opacity texture or base colour alpha, times geometry_opacity).
+    // The alpha test, at the parallax-shifted UV (opacity texture or base color alpha, times geometry_opacity).
     if(masked)
     {
         float opacity = material.geometryOpacity;
@@ -642,9 +642,9 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         ];
 
     float3 sampledBaseColor =
-        SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+        WorkingFromAsset(SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb);
 
-    // Vertex colours: the tint acts as part of the base colour texture.
+    // Vertex colors: the tint acts as part of the base color texture.
     float vertexColorOcclusion = 1.0f;
     float vertexColorRoughness = 1.0f;
 
@@ -660,7 +660,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         baseColor *
         sampledBaseColor;
 
-    // P-13: a subsurface material stores its front colour (MaterialSubsurfaceFrontColor); the path tracer recovers the
+    // P-13: a subsurface material stores its front color (MaterialSubsurfaceFrontColor); the path tracer recovers the
     // transmitted albedo from it.
     if(MaterialHasSubsurface(material))
     {
@@ -670,7 +670,7 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
         {
             Texture2D<float4> subsurfaceTexture =
                 ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
-            subsurfaceTextureValue = SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb;
+            subsurfaceTextureValue = WorkingFromAsset(SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb);
         }
 
         finalBaseColor = MaterialSubsurfaceFrontColor(material, finalBaseColor,
@@ -1037,7 +1037,7 @@ float4 PSEmission(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target
         // The derivatives come from before the discards; the DLSS mip bias as the G-buffer's samples use it.
         Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
         float gradientScale = exp2(textureMipBias);
-        emission *= emissionTexture.SampleGrad(sampler0, input.uv, uvDx * gradientScale, uvDy * gradientScale).rgb;
+        emission *= WorkingFromAsset(emissionTexture.SampleGrad(sampler0, input.uv, uvDx * gradientScale, uvDy * gradientScale).rgb);
     }
 
     return float4(max(emission, 0.0f) * emissionScale, 1.0f);
@@ -1082,8 +1082,8 @@ float4 PSLayerMapUV(VSOutput input, uint primitiveID : SV_PrimitiveID, bool isFr
     return MaterialEncodeLayerMapUV(uv, MaterialLayerMapFootprint(uvDx, uvDy, textureMipBias));
 }
 
-// Vertex colours (Renderer::RecordVertexColorPass): every submesh of a material that routes one to its coat, fuzz or specular
-// is drawn again to store the colour.
+// Vertex colors (Renderer::RecordVertexColorPass): every submesh of a material that routes one to its coat, fuzz or specular
+// is drawn again to store the color.
 float4 PSVertexColor(VSOutput input, uint primitiveID : SV_PrimitiveID) : SV_Target0
 {
     // Derivatives must precede divergent control flow.
@@ -1104,8 +1104,8 @@ float3 ViewModeLinearToSRGB(float3 value)
     return select(value <= 0.0031308f, value * 12.92f, 1.055f * pow(value, 1.0f / 2.4f) - 0.055f);
 }
 
-// Unlit: the G-buffer's base colour (textures, vertex colours, parallax and the alpha test as the G-buffer resolves them), with
-// the material's emission colour added at full brightness so emissive surfaces still read.
+// Unlit: the G-buffer's base color (textures, vertex colors, parallax and the alpha test as the G-buffer resolves them), with
+// the material's emission color added at full brightness so emissive surfaces still read.
 float4 ViewModeUnlitColor(VSOutput input, PSOutput targets)
 {
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
@@ -1115,12 +1115,13 @@ float4 ViewModeUnlitColor(VSOutput input, PSOutput targets)
     if(material.emissionTextureIndex != 0xFFFFFFFFu && any(emission > 0.0f))
     {
         Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
-        emission *= emissionTexture.Sample(sampler0, input.uv).rgb;
+        emission *= WorkingFromAsset(emissionTexture.Sample(sampler0, input.uv).rgb);
     }
 
     const float peak = max(max(emission.r, emission.g), emission.b);
     emission = peak > 1.0f ? emission / peak : emission;
-    return float4(ViewModeLinearToSRGB(targets.material.rgb + emission), 1.0f);
+    // Display-encoded: the working color space's values back in Rec.709 (identity in Rec.709).
+    return float4(ViewModeLinearToSRGB(Rec709FromWorking(targets.material.rgb + emission)), 1.0f);
 }
 
 struct ViewModeParallaxOutput

@@ -1,7 +1,9 @@
 #include "InspectorPanel.h"
+#include "Editor/SliderInput.h"
 #include "InspectorNumericDrag.h"
 #include "EditorWorkspace.h"
 #include "EditorIcons.h"
+#include "ColorInputControls.h"
 #include "EditorFilesystemCache.h"
 #include "Project/ProjectManifest.h"
 #include "Math/Math.h"
@@ -100,7 +102,7 @@ namespace
             a.thinWalled == b.thinWalled && a.refractionModel == b.refractionModel && a.screenRefraction == b.screenRefraction &&
             a.pathTracedTransmission == b.pathTracedTransmission;
         const bool emission = sameFloat(a.emissionLuminance, b.emissionLuminance) &&
-            sameVector(a.emissionColor, b.emissionColor) && a.emissionTexture == b.emissionTexture;
+            sameVector(a.emissionColor, b.emissionColor) && a.emissionInput == b.emissionInput && a.emissionTexture == b.emissionTexture;
         const bool forward = a.shadowMode == b.shadowMode && a.renderOrder == b.renderOrder && a.passOrder == b.passOrder;
         const bool subsurface = sameFloat(a.subsurfaceWeight, b.subsurfaceWeight) &&
             sameVector(a.subsurfaceColor, b.subsurfaceColor) && sameFloat(a.subsurfaceAnisotropy, b.subsurfaceAnisotropy) &&
@@ -1346,7 +1348,7 @@ bool InspectorPanel::SaveAcousticMaterial(const ProjectPaths& paths, const Proje
 namespace
 {
     // Starting values for thin-walled translucency (design §2.1). They are by eye, not measured materials. Presets that
-    // need the base colour texture leave base_color alone; all of them tint the transmitted light by that texture.
+    // need the base color texture leave base_color alone; all of them tint the transmitted light by that texture.
     struct SubsurfacePreset
     {
         const char* name;
@@ -1384,7 +1386,7 @@ void InspectorPanel::DrawMaterial(
     auto& material = *m_material;
     int detail = static_cast<int>(material.surfaceDetailMode);
 
-    // OpenPBR Surface parameters (OpenPBR 1.1.2), grouped as the specification groups them. Weights, colours and
+    // OpenPBR Surface parameters (OpenPBR 1.1.2), grouped as the specification groups them. Weights, colors and
     // roughnesses are clamped to [0, 1] (typed values too); IORs only stay positive. The optional layers (coat, fuzz,
     // thin film) start collapsed while their weight is 0.
     constexpr InspectorDragSpec unitIntervalDrag{0.005f, 0.0f, 1.0f, true, "%.4f"};
@@ -1411,7 +1413,7 @@ void InspectorPanel::DrawMaterial(
     };
 
     ImGui::SeparatorText("Base");
-    ImGui::ColorEdit3("Base color", material.baseColor.data());
+    ColorInputControls::LinearColorEdit("Base color", material.baseColor.data());
     InspectorDragFloats("Base weight", &material.baseWeight, 1, unitIntervalDrag);
     InspectorDragFloats("Metalness", &material.metallic, 1, unitIntervalDrag);
     InspectorDragFloats("Diffuse roughness", &material.diffuseRoughness, 1, unitIntervalDrag);
@@ -1435,11 +1437,11 @@ void InspectorPanel::DrawMaterial(
         material.specularWeight = (std::max)(material.specularWeight, 0.0f);
     }
 
-    ImGui::ColorEdit3("Specular color", material.specularColor.data());
+    ColorInputControls::LinearColorEdit("Specular color", material.specularColor.data());
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("Tints the dielectric highlight. On metals it is the edge colour near grazing angles.");
+        ImGui::SetTooltip("Tints the dielectric highlight. On metals it is the edge color near grazing angles.");
     }
 
     InspectorDragFloats("Anisotropy", &material.anisotropy, 1, unitIntervalDrag);
@@ -1460,7 +1462,7 @@ void InspectorPanel::DrawMaterial(
     {
         ImGui::PushID("Coat");
         InspectorDragFloats("Weight", &material.coatWeight, 1, unitIntervalDrag);
-        ImGui::ColorEdit3("Color", material.coatColor.data());
+        ColorInputControls::LinearColorEdit("Color", material.coatColor.data());
         InspectorDragFloats("Roughness", &material.coatRoughness, 1, unitIntervalDrag);
 
         if(InspectorDragFloats("IOR", &material.coatIor, 1, iorDrag) != InspectorDragResult::Idle)
@@ -1476,8 +1478,8 @@ void InspectorPanel::DrawMaterial(
             material.coatFollowsBaseNormal = coatNormal == 1;
         }
 
-        ImGui::Checkbox("Tint coat colour by base texture", &material.coatTintByBaseTexture);
-        ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture. Off is pure OpenPBR.");
+        ImGui::Checkbox("Tint coat color by base texture", &material.coatTintByBaseTexture);
+        ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture. Off is pure OpenPBR.");
         ImGui::PopID();
     }
 
@@ -1485,10 +1487,10 @@ void InspectorPanel::DrawMaterial(
     {
         ImGui::PushID("Fuzz");
         InspectorDragFloats("Weight", &material.fuzzWeight, 1, unitIntervalDrag);
-        ImGui::ColorEdit3("Color", material.fuzzColor.data());
+        ColorInputControls::LinearColorEdit("Color", material.fuzzColor.data());
         InspectorDragFloats("Roughness", &material.fuzzRoughness, 1, unitIntervalDrag);
-        ImGui::Checkbox("Tint fuzz colour by base texture", &material.fuzzTintByBaseTexture);
-        ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture. Off is pure OpenPBR.");
+        ImGui::Checkbox("Tint fuzz color by base texture", &material.fuzzTintByBaseTexture);
+        ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture. Off is pure OpenPBR.");
         ImGui::PopID();
     }
 
@@ -1597,7 +1599,7 @@ void InspectorPanel::DrawMaterial(
         InspectorDragFloats("Weight", &material.transmissionWeight, 1, unitIntervalDrag);
         ImGui::SetItemTooltip("OpenPBR transmission_weight: glass. Any transmission draws the material in the forward "
             "pass. The IOR and roughness are Specular's.");
-        ImGui::ColorEdit3("Color", material.transmissionColor.data());
+        ColorInputControls::LinearColorEdit("Color", material.transmissionColor.data());
         constexpr InspectorDragSpec depthDrag{0.1f, 0.0f, 1000.0f, false, "%.2f cm"};
 
         if(InspectorDragFloats("Depth", &material.transmissionDepth, 1, depthDrag) != InspectorDragResult::Idle)
@@ -1605,8 +1607,8 @@ void InspectorPanel::DrawMaterial(
             material.transmissionDepth = (std::max)(material.transmissionDepth, 0.0f);
         }
 
-        ImGui::SetItemTooltip("OpenPBR transmission_depth: the distance at which the transmitted light takes the colour. "
-            "0 makes the colour a constant tint.");
+        ImGui::SetItemTooltip("OpenPBR transmission_depth: the distance at which the transmitted light takes the color. "
+            "0 makes the color a constant tint.");
 
         // Thin-walled is a Geometry setting (OpenPBR geometry_thin_walled), shown with Subsurface above.
         if(!material.thinWalled)
@@ -1618,7 +1620,7 @@ void InspectorPanel::DrawMaterial(
                 material.refractionModel = static_cast<MaterialRefractionModel>(refractionModel);
             }
 
-            ImGui::SetItemTooltip("How far light travels inside the object, for the refraction offset and the colour: Box, a "
+            ImGui::SetItemTooltip("How far light travels inside the object, for the refraction offset and the color: Box, a "
                 "slab as thick as the object's smallest side; Sphere, a ball that wide.");
             ImGui::Checkbox("Screen refraction", &material.screenRefraction);
             ImGui::SetItemTooltip("Refract a copy of the screen behind the object. Off: blend over it (tint and absorption "
@@ -1643,7 +1645,12 @@ void InspectorPanel::DrawMaterial(
 
         ImGui::SetItemTooltip("OpenPBR emission_luminance in nits (cd/m2). The emission texture, when set, multiplies "
             "Color.");
-        ImGui::ColorEdit3("Color", material.emissionColor.data());
+        // CS10/CS10c: the emission color's input mode (sRGB, Display P3, Rec.2020, Wavelength) and purity. The emission
+        // texture stays sRGB; these apply to the color factor.
+        ColorInputControls::Options colorOptions;
+        ColorInputControls::ModeCombo("Color input", material.emissionColor.data(), material.emissionInput, colorOptions);
+        ColorInputControls::ColorWidget("Color", material.emissionColor.data(), material.emissionInput, colorOptions);
+        ColorInputControls::PuritySlider("Purity", material.emissionInput);
         ImGui::PopID();
     }
 
@@ -1813,11 +1820,11 @@ bool InspectorPanel::TextureSelectionValid(const ProjectPaths& paths, const Proj
 
 void InspectorPanel::DrawVertexColor(MaterialAssetData& material)
 {
-    ImGui::SeparatorText("Vertex colour");
+    ImGui::SeparatorText("Vertex color");
     ImGui::PushID("VertexColor");
-    ImGui::Checkbox("Tint base colour by vertex colour", &material.vertexColorTint);
-    ImGui::SetItemTooltip("Engine option: multiplies the base colour by the mesh's vertex colour RGB. A mesh without vertex "
-        "colours is white.");
+    ImGui::Checkbox("Tint base color by vertex color", &material.vertexColorTint);
+    ImGui::SetItemTooltip("Engine option: multiplies the base color by the mesh's vertex color RGB. A mesh without vertex "
+        "colors is white.");
 
     constexpr const char* channels[] = {"Red", "Green", "Blue", "Alpha"};
 
@@ -1902,7 +1909,7 @@ void InspectorPanel::DrawDecalSurface(MaterialAssetData& material)
     float porosity = material.porosity ? *material.porosity : MaterialAutomaticPorosity(material.metallic);
     ImGui::BeginDisabled(automaticPorosity);
 
-    if(ImGui::SliderFloat("Porosity", &porosity, 0.0f, 1.0f, "%.2f"))
+    if(SliderInput::SliderFloat("Porosity", &porosity, 0.0f, 1.0f, "%.2f"))
     {
         material.porosity = porosity;
     }
@@ -1972,12 +1979,12 @@ void InspectorPanel::DrawSubsurface(MaterialAssetData& material)
 
     InspectorDragFloats("Weight", &material.subsurfaceWeight, 1, unitIntervalDrag);
     ImGui::SetItemTooltip("OpenPBR subsurface_weight. Thin-walled: the share of the diffuse base that scatters through "
-        "the sheet. Not thin-walled: blends the diffuse colour toward Color (volumetric subsurface is future work).");
-    ImGui::ColorEdit3("Color", material.subsurfaceColor.data());
+        "the sheet. Not thin-walled: blends the diffuse color toward Color (volumetric subsurface is future work).");
+    ColorInputControls::LinearColorEdit("Color", material.subsurfaceColor.data());
     InspectorDragFloats("Anisotropy", &material.subsurfaceAnisotropy, 1, anisotropyDrag);
     ImGui::SetItemTooltip("Share sent through the surface: -1 all reflected, 0 half, +1 all transmitted.");
-    ImGui::Checkbox("Tint by base colour texture", &material.subsurfaceTintByBaseTexture);
-    ImGui::SetItemTooltip("Engine option: multiplies Color by the base colour texture (leaf veins, printed paper). Off "
+    ImGui::Checkbox("Tint by base color texture", &material.subsurfaceTintByBaseTexture);
+    ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture (leaf veins, printed paper). Off "
         "is pure OpenPBR.");
 
     ImGui::BeginDisabled();
@@ -1998,7 +2005,7 @@ void InspectorPanel::DrawSubsurface(MaterialAssetData& material)
 
 void InspectorPanel::DrawMetalPresets(MaterialAssetData& material)
 {
-    // The presets and the complex-IOR helper fill base_color and specular_color with F82-tint colours and make the base
+    // The presets and the complex-IOR helper fill base_color and specular_color with F82-tint colors and make the base
     // fully metallic. They are conveniences: nothing about the choice is stored.
     if(ImGui::BeginCombo("Metal preset", "Choose..."))
     {

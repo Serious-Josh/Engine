@@ -77,7 +77,7 @@ struct MaterialTablePublication
     // creates and records the emission target and pass. Without one, frames record nothing new.
     bool emissive = false;
 
-    // Decal phase P4: whether a desired material routes a vertex colour channel to accumulation amounts, so the decal resolve
+    // Decal phase P4: whether a desired material routes a vertex color channel to accumulation amounts, so the decal resolve
     // and the decal tables run even without decals or bricks.
     bool vertexAmounts = false;
 

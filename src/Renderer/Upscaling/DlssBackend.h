@@ -216,11 +216,11 @@ struct DlssRayReconstructionEvaluation
 {
     // Noisy linear HDR radiance of this frame (RGBA16F).
     ID3D12Resource* color = nullptr;
-    // Forward transparency F1: the noisy colour before the transparents were drawn into it (RR guide 3.4.11,
+    // Forward transparency F1: the noisy color before the transparents were drawn into it (RR guide 3.4.11,
     // DLSSD.ColorBeforeTransparency; the same format as color). Null on frames without transparents.
     ID3D12Resource* colorBeforeTransparency = nullptr;
     // Forward transparency F2, option (a) (design §6): RR's transparency overlay (RR guide 3.4.10), the 6-channel form. The
-    // layer's premultiplied colour (RGBA16F, accumulated from black), its RGB opacity (1 - product of the transmittances) and the
+    // layer's premultiplied color (RGBA16F, accumulated from black), its RGB opacity (1 - product of the transmittances) and the
     // front-layer motion vectors (the ordinary motion vectors' convention). All null on frames without the layer.
     ID3D12Resource* transparencyLayer = nullptr;
     ID3D12Resource* transparencyLayerOpacity = nullptr;
@@ -414,7 +414,7 @@ public:
         unsigned int outputHeight, unsigned int& renderWidth, unsigned int& renderHeight);
     bool RayReconstructionCreationNeeded(unsigned int renderWidth, unsigned int renderHeight, unsigned int outputWidth,
         unsigned int outputHeight, DlssRayReconstructionQuality quality) const;
-    // As EnsureFeature, for Ray Reconstruction: linear HDR colour, render-extent motion vectors, hardware depth, roughness
+    // As EnsureFeature, for Ray Reconstruction: linear HDR color, render-extent motion vectors, hardware depth, roughness
     // packed in the normals' alpha (the RR.0 design), NGX's default RR preset.
     bool EnsureRayReconstructionFeature(ID3D12GraphicsCommandList* lifecycleList, unsigned int renderWidth,
         unsigned int renderHeight, unsigned int outputWidth, unsigned int outputHeight, DlssRayReconstructionQuality quality);
@@ -461,7 +461,7 @@ public:
     bool lastFrameGenerationResetForTesting = false;
     // Diagnostics only (RR.1C): the next Ray Reconstruction evaluation reports failure without calling NGX.
     bool failNextRayReconstructionEvaluationForTesting = false;
-    // Forward transparency F1: the RR parameter map holds a colour-before-transparency guide (set by an earlier evaluation).
+    // Forward transparency F1: the RR parameter map holds a color-before-transparency guide (set by an earlier evaluation).
     bool rayReconstructionColorBeforeTransparencySet = false;
 
 private:

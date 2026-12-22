@@ -1,7 +1,9 @@
 #include "Engine/RenderingConfigurationResolver.h"
+#include "Core/Log.h"
 #include "Renderer/Shader/ShaderCompiler.h"
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace
 {
@@ -206,6 +208,8 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     configuration.pathTracedTransparencyRequested = pathTracing.pathTracedTransparency;
     // Before any preparation this configuration starts: the shader compiler latches it at the first path-tracing compile.
     ShaderCompiler::RequestPathTracedTransparency(pathTracing.pathTracedTransparency);
+    // The working color space is latched at startup (LatchWorkingColorSpace); a resolve records the request only.
+    ColorSpace::Request(ToWorkingColorSpace(settings.workingColorSpace));
 
     if(isPathTracing)
     {
@@ -227,6 +231,31 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
     }
 
     return configuration;
+}
+
+WorkingColorSpace ToWorkingColorSpace(ProjectWorkingColorSpace space)
+{
+    return space == ProjectWorkingColorSpace::Rec2020 ? WorkingColorSpace::Rec2020 : WorkingColorSpace::Rec709;
+}
+
+WorkingColorSpace LatchWorkingColorSpace(const RenderingSettings& settings)
+{
+    const bool latched = ColorSpace::Latched();
+    ColorSpace::Request(ToWorkingColorSpace(settings.workingColorSpace));
+    const WorkingColorSpace space = ColorSpace::Latch();
+
+    if(!latched)
+    {
+        Log::Info(std::string("Working color space: ") + ColorSpace::DisplayName(space) +
+            (space != ColorSpace::Requested() ? " (ENGINE_WORKING_COLOR_SPACE overrides the project's setting)" : "") + ".");
+    }
+    else if(space != ColorSpace::Requested() && !std::getenv("ENGINE_WORKING_COLOR_SPACE"))
+    {
+        Log::Info(std::string("Working color space: ") + ColorSpace::DisplayName(ColorSpace::Requested()) +
+            " applies from the next launch; this run keeps " + ColorSpace::DisplayName(space) + ".");
+    }
+
+    return space;
 }
 
 bool IsFrameGenerationRequested(const RenderingSettings& settings)

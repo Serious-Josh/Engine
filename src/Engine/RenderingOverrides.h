@@ -17,6 +17,7 @@
 #define ENGINE_RENDERING_SETTING_OVERRIDES(X) \
     X(lightingMode, lightingMode) \
     X(toneMapper, toneMapper) \
+    X(workingColorSpace, workingColorSpace) \
     X(reflectionDenoiser, legacy.reflectionDenoiser) \
     X(contributionLimiter, legacy.contributionLimiter) \
     X(rtgi, legacy.rtgi) \

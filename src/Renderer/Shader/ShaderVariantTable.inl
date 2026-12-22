@@ -13,6 +13,9 @@
 // RR.1B: the DLSS Ray Reconstruction input preparation with RR_INPUT_PSR (PsrDenoise.hlsli), on frames that light replaced
 // pixels. Cooked for packaged games since the cooked-game port (PackagedShaderInventory, Feature::RayReconstruction).
 {"RrInputPreparationPsr.hlsl", "RrInputPreparation.hlsl", "RR_INPUT_PSR=1", ""},
+// Post processing (build/postfx): the tone map with the post work (PostToneMap.hlsli), bound only on frames with a tone-map post
+// stage on, so ToneMap.hlsl itself compiles exactly as before. Cooked for packaged games (PackagedShaderInventory, Feature::Core).
+{"ToneMapPost.hlsl", "ToneMap.hlsl", "TONEMAP_POST=1", ""},
 // NRD.RELAX.2B: the extraction exports with the raw primary diffuse hit distance
 // (PATH_TRACE_RAW_DIFFUSE_HIT_DISTANCE_LIBRARY, PathTraceReference.hlsl), in a DXR library of their own so the
 // production and REBLUR extraction libraries compile exactly as before. Diagnostics only: created when RELAX inputs are
@@ -217,7 +220,7 @@
     "ReSTIRPT/RestirPtInitialReGIRRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
 {"ReSTIRPT/RestirPtInitialLayeredReliefSharc.hlsl",
     "ReSTIRPT/RestirPtInitialLayeredRelief.hlsl", "RESTIR_PT_SHARC=1", ""},
-// The bounce split's plain K2 (R-41): the kernels above without translucency, specular maps and vertex colours at hits
+// The bounce split's plain K2 (R-41): the kernels above without translucency, specular maps and vertex colors at hits
 // (GPU_MATERIAL_HIT_FEATURES, MaterialLighting.hlsli), for hits on materials with none of them. No layered tier: K2 has base lobes.
 {"ReSTIRPT/RestirPtInitialPlain.hlsl", "ReSTIRPT/RestirPtInitial.hlsl",
     "GPU_MATERIAL_HIT_FEATURES=0", ""},

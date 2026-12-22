@@ -366,7 +366,7 @@ namespace MeshWind
             return AnalyzeCloth(parameters.anchor, vertices);
         }
 
-        // The vertex colour override: R branch bend, G flutter, B phase, as painted.
+        // The vertex color override: R branch bend, G flutter, B phase, as painted.
         if(parameters.fromVertexColors && colors.size() == vertices.size())
         {
             std::vector<std::uint32_t> stream(colors.size());

@@ -320,7 +320,7 @@ namespace CookedMesh
 
             std::uint64_t end = V1::HeaderBytes;
 
-            // `field` is the header field that stores the section's offset; the vertex colours and the levels have none (their
+            // `field` is the header field that stores the section's offset; the vertex colors and the levels have none (their
             // offsets follow from the sections before them).
             const auto section = [&](std::optional<size_t> field, std::uint64_t count, std::uint64_t stride,
                 std::uint64_t alignment, size_t& offset) -> bool
@@ -862,7 +862,7 @@ namespace CookedMesh
                     (!source.windStream.empty() && !MeshWind::Deforms(mesh.wind.profile)) ||
                     !ValidLevelError(source.error, finerError) || !ValidBounds(source.boundsMin, source.boundsMax))
                 {
-                    return Corrupt("Empty/nontriangle mesh level, or invalid level colours, morph, error or bounds.");
+                    return Corrupt("Empty/nontriangle mesh level, or invalid level colors, morph, error or bounds.");
                 }
 
                 if(source.vertices.size() > UINT32_MAX / V1::VertexBytes || source.indices.size() > UINT32_MAX / V1::IndexBytes ||
@@ -891,7 +891,7 @@ namespace CookedMesh
         {
             if(!mesh.vertexColors.empty() && mesh.vertexColors.size() != mesh.vertices.size())
             {
-                return Corrupt("Vertex colours do not match the vertices.");
+                return Corrupt("Vertex colors do not match the vertices.");
             }
 
             if(!mesh.levelMorph.empty() && mesh.levelMorph.size() != mesh.vertices.size())

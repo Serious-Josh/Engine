@@ -17,7 +17,7 @@
 // from the surfaces it replaces. CPU only, safe from any thread; the same input gives the same output whatever the thread count.
 namespace LevelProxy
 {
-    // An RGBA8 texture's levels, finest first. Colour textures hold sRGB values.
+    // An RGBA8 texture's levels, finest first. Color textures hold sRGB values.
     struct Image
     {
         struct Level
@@ -53,14 +53,14 @@ namespace LevelProxy
         // Red.
         std::shared_ptr<const Image> roughnessMap;
         std::shared_ptr<const Image> metallicMap;
-        // Null: the base colour map's alpha.
+        // Null: the base color map's alpha.
         std::shared_ptr<const Image> opacityMap;
         bool opacityFromAlpha = true;
         // Decal phase P3: the decal groups it is in (MaterialDecalGroup bits; 0xCF: every group but Glass and Foliage).
         std::uint8_t decalGroups = 0xCFu;
     };
 
-    // Decal phase P3: a decal material's part that shows from far away (DecalMaterialData, colours linear).
+    // Decal phase P3: a decal material's part that shows from far away (DecalMaterialData, colors linear).
     struct DecalMaterial
     {
         // DecalBlendMode: 0 Paint, 1 Multiply, 2 Normal only, 3 Emissive, 4 Accumulation (the last two change no surface value
@@ -82,7 +82,7 @@ namespace LevelProxy
         std::shared_ptr<const Image> emissionMap;
     };
 
-    // Decal phase P3: a decal baked into the stand-in, as the renderer's decal step applies it (colour, roughness, metalness and
+    // Decal phase P3: a decal baked into the stand-in, as the renderer's decal step applies it (color, roughness, metalness and
     // emission; the stand-in's normals stay the surfaces' own).
     struct Decal
     {

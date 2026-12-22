@@ -22,7 +22,7 @@
 namespace
 {
     constexpr std::array<const char*, CookedSurface::TextureSlotCount> SlotNames = {
-        "Base colour", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface",
+        "Base color", "Normal", "Roughness", "Metallic", "ARM", "AO", "Height", "Opacity", "Emission", "Subsurface",
         "Layers", "Specular", "Anisotropy"};
 
     constexpr std::array<TextureCompression, 6> CompressionChoices = {
@@ -31,7 +31,7 @@ namespace
 
     constexpr std::array<const char*, 6> CompressionHints = {
         "RGBA8, 4 bytes per texel",
-        "RGB, 0.5 bytes per texel (base colour, ARM)",
+        "RGB, 0.5 bytes per texel (base color, ARM)",
         "One channel, 0.5 bytes per texel (roughness, metallic, AO, height)",
         "Two channels, 1 byte per texel (normal maps)",
         "RGB (RGBA for layer maps), 1 byte per texel, best quality (slower to encode)",
@@ -397,7 +397,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("Applies to base colour and ARM slots. Normal and single-channel maps are always linear.");
+        ImGui::SetTooltip("Applies to base color and ARM slots. Normal and single-channel maps are always linear.");
     }
 
     // Max size.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Project/PersonalSettingsFile.h"
+#include "Scene/PostProcessSettings.h"
 
 #include <nlohmann/json.hpp>
 
@@ -31,6 +32,15 @@ enum class ProjectToneMapper
 {
     AgX,
     GT7
+};
+
+// The working color space (decisions CS1-CS3): the primaries the renderer's lighting runs in. Serialized as
+// rendering.workingColorSpace ("rec709" | "rec2020"; absent = rec709). Assets and authored colors stay Rec.709 sRGB in both
+// (Renderer/ColorSpace.h). Shaders compile with it, so a change applies from the next launch (Editor and built games).
+enum class ProjectWorkingColorSpace
+{
+    Rec709,
+    Rec2020
 };
 
 enum class ProjectReflectionDenoiser
@@ -327,6 +337,15 @@ enum class ProjectDisplayBrightness
     Manual
 };
 
+// Working color space CS11 (Josh, 2026-12-21): the gamut HDR output compresses colors into. Auto: the primaries the display
+// reports (Display P3 when it reports none or implausible ones). With Auto brightness the gamut is always Auto.
+enum class ProjectDisplayGamut
+{
+    Auto,
+    DisplayP3,
+    Rec2020
+};
+
 // F-08: serialized as rendering.display; an older file keeps HDR output off. HDR output runs only when this is on and the display
 // the window is on is in HDR mode in Windows; otherwise output is SDR, unchanged. While HDR runs the tone mapper is GT7 in its HDR
 // mode, whatever toneMapper says (AgX has no HDR form); toneMapper applies again in SDR.
@@ -342,6 +361,8 @@ struct DisplayRenderingSettings
     // Manual brightness only (BT.2408 reference white and a typical HDR1000 peak).
     float paperWhiteNits = 203.0f;
     float peakNits = 1000.0f;
+    // CS11, Manual brightness only: rendering.display.gamut ("auto" | "displayP3" | "rec2020"; absent = auto).
+    ProjectDisplayGamut gamut = ProjectDisplayGamut::Auto;
 
     bool operator==(const DisplayRenderingSettings&) const = default;
 };
@@ -350,6 +371,7 @@ struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
     ProjectToneMapper toneMapper = ProjectToneMapper::AgX;
+    ProjectWorkingColorSpace workingColorSpace = ProjectWorkingColorSpace::Rec709;
     // Both mode sections are always kept, so switching modes never loses the other mode's values.
     LegacyRenderingSettings legacy;
     PathTracingRenderingSettings pathTracing;
@@ -365,6 +387,9 @@ struct RenderingSettings
     WindRenderingSettings wind;
     // F-08: HDR display output, mode-independent.
     DisplayRenderingSettings display;
+    // Post processing (rendering.postProcessing): the project's base look and the quality of the post passes. Every effect off
+    // by default (Josh, 2026-12-22); an older file has no group and keeps them off.
+    PostProcessingRenderingSettings postProcessing;
 
     bool operator==(const RenderingSettings&) const = default;
 };
@@ -404,6 +429,7 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
 // Stable serialized names; enum values are never written.
 std::string_view ToSerializedName(ProjectLightingMode value);
 std::string_view ToSerializedName(ProjectToneMapper value);
+std::string_view ToSerializedName(ProjectWorkingColorSpace value);
 std::string_view ToSerializedName(ProjectReflectionDenoiser value);
 std::string_view ToSerializedName(ProjectPsrMode value);
 std::string_view ToSerializedName(ProjectDlssQuality value);
@@ -419,6 +445,8 @@ std::string_view ToSerializedName(ProjectSkyCubeSize value);
 std::string_view ToSerializedName(ProjectDisplacementQuality value);
 std::string_view ToSerializedName(ProjectWindMovement value);
 std::string_view ToSerializedName(ProjectDisplayBrightness value);
+std::string_view ToSerializedName(ProjectDisplayGamut value);
+std::string_view ToSerializedName(ProjectPostQuality value);
 
 // ProjectSettings.json as loaded: the effective settings, why they look the way they do, and the
 // retained document whose unknown members a later save writes back.

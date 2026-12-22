@@ -1,5 +1,5 @@
 // Physical sky S5 (Physical_Sky_Design_Proposal.md §14.3): the camera clouds over the frame. A full-screen triangle into the HDR scene
-// colour at output resolution, after the aerial perspective and before haze, mist and tone mapping, in every lighting mode. Each pixel
+// color at output resolution, after the aerial perspective and before haze, mist and tone mapping, in every lighting mode. Each pixel
 // reads the quarter-resolution cloud image (SkyAtmosphere.hlsl's CSCloudReproject: in-scattered light through the air in front, and
 // the clouds' transmittance of the background) and its cloud depth. Geometry nearer than the clouds is untouched; the sky and farther
 // geometry become scene * T + light. The camera background itself is the cloud-free sky-view map, so the clouds are applied once.

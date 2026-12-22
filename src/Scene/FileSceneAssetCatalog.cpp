@@ -2140,7 +2140,7 @@ bool FileSceneAssetCatalog::PublishWorkingMaterialParameters(const RuntimeMateri
             }
 
             // Thin-walled translucency draws both faces, so the subsurface fields that switch it on or off (weight and
-            // colour crossing 0, metalness reaching 1, transmission) keep the live values until a save reloads it.
+            // color crossing 0, metalness reaching 1, transmission) keep the live values until a save reloads it.
             if(candidate.IsThinTranslucent() != target->IsThinTranslucent())
             {
                 candidate.subsurfaceWeight = target->subsurfaceWeight;

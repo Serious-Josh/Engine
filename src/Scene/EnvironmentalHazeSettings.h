@@ -26,7 +26,7 @@ struct EnvironmentalHazeSettings
     bool enabled = false;
     // Metres: haze alone lets e^(-d / D) of the background through over a distance d (37% at D). Its extinction is 1 / D.
     float attenuationDistance = 100.0f;
-    // The haze's scattering colour (its albedo per channel, 0 to 1), multiplied by the scene's scattering tint and strength like mist.
+    // The haze's scattering color (its albedo per channel, 0 to 1), multiplied by the scene's scattering tint and strength like mist.
     std::array<float, 3> color{0.9f, 0.9f, 0.9f};
     // Metres: the haze is clear up to this distance from the camera, then reaches full strength over nearTransition metres (a
     // smoothstep in its extinction). 0 turns the clearance off. AIR.4F.2d.3b: the haze's own; the AIR mist has its own clearance
@@ -76,7 +76,7 @@ inline bool ValidateEnvironmentalHazeSettings(const EnvironmentalHazeSettings& s
     {
         if(!within(channel, 0.0f, 1.0f))
         {
-            return fail("Haze colour channels must be from 0 to 1.");
+            return fail("Haze color channels must be from 0 to 1.");
         }
     }
 

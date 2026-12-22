@@ -1,4 +1,5 @@
 #include "Renderer/SkyHdriPreparation.h"
+#include "Renderer/ColorSpace.h"
 
 #include <Windows.h>
 #include <DirectXPackedVector.h>
@@ -205,8 +206,16 @@ bool ResampleSkyHdri(const HDRImageData& source, float radianceScale, float rota
 
         std::uint16_t* out = texels.data() + std::size_t(y) * width * 4;
 
+        // Working color space (CS8): the Rec.709 HDRI converts once, here, before the half-float store.
+        const bool convert = ColorSpace::WorkingIsRec2020();
+
         for(unsigned int x = 0; x < width; ++x)
         {
+            if(convert)
+            {
+                ColorSpace::WorkingFromAsset(&sum[std::size_t(x) * 3]);
+            }
+
             for(unsigned int c = 0; c < 3; ++c)
             {
                 out[std::size_t(x) * 4 + c] = ToHalf(sum[std::size_t(x) * 3 + c] * double(radianceScale));

@@ -1,6 +1,8 @@
 #ifndef COMMON_HLSLI
 #define COMMON_HLSLI
 
+#include "ColorSpace.hlsli"
+
 static const float PI = 3.14159265f;
 
 float2 DirectionToEquirectangularUV(float3 direction)
@@ -67,13 +69,13 @@ float3 SampleSkyView(uint skyViewIndex, float3 direction)
 }
 
 // Physical sky S2: the largest luminance a visible sun disk shows (camera rays, delta-mirror chains, the Legacy background), so
-// it stays inside the RGBA16F scene colour (65504). Lighting uses the analytic sun, so no energy changes; today's 2,000 lux
+// it stays inside the RGBA16F scene color (65504). Lighting uses the analytic sun, so no energy changes; today's 2,000 lux
 // default sun (4.0e4 at EV_ref 10) is below it.
 static const float SUN_DISK_DISPLAY_MAXIMUM = 60000.0f;
 
 float3 ClampSunDiskRadiance(float3 radiance)
 {
-    float luminance = dot(radiance, float3(0.2126f, 0.7152f, 0.0722f));
+    float luminance = dot(radiance, WorkingLuminanceWeights);
     return luminance > SUN_DISK_DISPLAY_MAXIMUM ? radiance * (SUN_DISK_DISPLAY_MAXIMUM / luminance) : radiance;
 }
 
@@ -117,7 +119,7 @@ float3 SunDiskDisplayRadiance(float3 uniformRadiance, float3 directionToSun, flo
     const float onDisk = saturate(sin(angle) / max(sinRadius, 1.0e-12f));
     const float mu = sqrt(saturate(1.0f - onDisk * onDisk));
     const float profile = (1.0f - SUN_LIMB_DARKENING * (1.0f - mu)) * normalization;
-    const float centreLuminance = dot(uniformRadiance, float3(0.2126f, 0.7152f, 0.0722f)) * normalization;
+    const float centreLuminance = dot(uniformRadiance, WorkingLuminanceWeights) * normalization;
     const float scale = centreLuminance > SUN_DISK_DISPLAY_MAXIMUM ? SUN_DISK_DISPLAY_MAXIMUM / centreLuminance : 1.0f;
     return uniformRadiance * (scale * profile * coverage);
 }

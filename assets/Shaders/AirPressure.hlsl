@@ -52,7 +52,7 @@ cbuffer AirPressureConstants : register(b0)
     uint hierarchyIndex;
 
     float3 ambientVelocity;
-    uint colour;
+    uint color;
 
     // The level a coarse kernel works on, and the next coarser one (an aggregation or restriction writes `coarse`).
     AirPressureLevel level;
@@ -1454,7 +1454,7 @@ float DroppedCoarse(int3 block, uint slot)
 }
 
 // The coarse diagonal: the stored (fp16) couplings in all six directions, the aggregate's window-face weight and its dropped couplings,
-// so every row sums exactly as a graph Laplacian with boundary terms (zero for a closed pocket's rows). `colour` 0: children are fine.
+// so every row sums exactly as a graph Laplacian with boundary terms (zero for a closed pocket's rows). `color` 0: children are fine.
 [numthreads(4, 4, 4)]
 void CSDiagonal(uint3 thread : SV_DispatchThreadID)
 {
@@ -1477,7 +1477,7 @@ void CSDiagonal(uint3 thread : SV_DispatchThreadID)
         }
 
         float sum = CoarseValue(coarse.boundary, coarseIndex, slot);
-        sum += colour == 0 ? DroppedFine(block, slot) : DroppedCoarse(block, slot);
+        sum += color == 0 ? DroppedFine(block, slot) : DroppedCoarse(block, slot);
 
         for(uint axis = 0; axis < 3; ++axis)
         {
@@ -1684,7 +1684,7 @@ void CSCompatible(uint3 slot : SV_DispatchThreadID)
     Raw(rhsIndex).Store2(slotIndex * 8, asuint(rhs));
 }
 
-// Red-black Gauss-Seidel on the fine level: the cells of colour `colour` ((x + y + z) mod 2 of the global cell); two pieces of a cell
+// Red-black Gauss-Seidel on the fine level: the cells of color `color` ((x + y + z) mod 2 of the global cell); two pieces of a cell
 // never couple, so both update at once. phi = (b + sum of couplings x neighbours' phi) / diagonal.
 [numthreads(8, 8, 8)]
 void CSSmoothFine(uint3 thread : SV_DispatchThreadID)
@@ -1697,7 +1697,7 @@ void CSSmoothFine(uint3 thread : SV_DispatchThreadID)
     }
 
     int3 cell = FineCellOfLocal(int3(local));
-    cell.x += ((cell.x + cell.y + cell.z) & 1) != colour ? 1 : 0;
+    cell.x += ((cell.x + cell.y + cell.z) & 1) != color ? 1 : 0;
     const uint slotIndex = FineSlotIndex(cell);
     const AirPieces pieces = FineLowFacePieces(cell);
     const uint2 record = FineRecord(slotIndex);
@@ -1832,11 +1832,11 @@ void CSRestrictFine(uint3 thread : SV_DispatchThreadID, uint3 groupThread : SV_G
     StoreRestricted(block, coarseIndex, residual);
 }
 
-// Red-black Gauss-Seidel on coarse `level` (colour by window-local cell parity; a cell's slots never couple).
+// Red-black Gauss-Seidel on coarse `level` (color by window-local cell parity; a cell's slots never couple).
 [numthreads(4, 4, 4)]
 void CSSmoothCoarse(uint3 thread : SV_DispatchThreadID)
 {
-    if(any(thread >= level.dims) || ((thread.x + thread.y + thread.z) & 1) != colour)
+    if(any(thread >= level.dims) || ((thread.x + thread.y + thread.z) & 1) != color)
     {
         return;
     }
@@ -2733,13 +2733,13 @@ void CSTopologyCheck(uint3 thread : SV_GroupThreadID)
     topology.Store(TopologySamplePieces, g_topologyPresent);
 }
 
-// After the check: whether to relabel (forced by the caller when `colour` is set, or the check failed), as the predicate the relabel is
+// After the check: whether to relabel (forced by the caller when `color` is set, or the check failed), as the predicate the relabel is
 // recorded under, and without a relabel the closed component's volume change.
 [numthreads(1, 1, 1)]
 void CSTopologyArguments(uint3 thread : SV_DispatchThreadID)
 {
     RWByteAddressBuffer topology = Raw(topologyIndex);
-    const bool relabel = colour != 0 || topology.Load(TopologyLocalOk) == 0;
+    const bool relabel = color != 0 || topology.Load(TopologyLocalOk) == 0;
 
     if(!relabel)
     {
@@ -2761,7 +2761,7 @@ void CSTopologyArguments(uint3 thread : SV_DispatchThreadID)
     topology.Store(TopologyRelabels, topology.Load(TopologyRelabels) + (relabel ? 1u : 0u));
 
     // AIR A2/T2a: why (a forced relabel's check result is not counted: the caller decided before it).
-    if(colour != 0)
+    if(color != 0)
     {
         topology.Store(TopologyReasonForced, topology.Load(TopologyReasonForced) + 1);
     }
@@ -2789,7 +2789,7 @@ void CSTopologyArguments(uint3 thread : SV_DispatchThreadID)
 // ================================================================================================ AIR.4F.3 F1a.3: bounded recovery
 
 // Before recovery cycle `recoveryStep` (of `sweeps`): whether the latest residual (CSResidual's maximum) is above the criterion, and if
-// so the cycle's indirect arguments (every shape a V-cycle dispatches: fine slots, fine colour, single, then each coarse level's cells);
+// so the cycle's indirect arguments (every shape a V-cycle dispatches: fine slots, fine color, single, then each coarse level's cells);
 // zero arguments otherwise, so the remaining recovery records nothing. The residual maximum is reset for the next measurement; the
 // right-hand side's (CSPrepare's) is kept. The last gate (recoveryStep == sweeps) only counts a solve still above the criterion. AIR A1:
 // from the second recovery cycle on, a cycle also needs the previous one to have reduced the residual (PressureStagnationRatio); a
@@ -2848,10 +2848,10 @@ void CSRecoveryGate(uint3 thread : SV_DispatchThreadID)
 
     RWByteAddressBuffer arguments = Raw(gateArgumentsIndex);
     const uint3 fineSlots = active ? (field.dimensions + 7) / 8 : uint3(0, 0, 0);
-    const uint3 fineColour = active ? uint3((field.dimensions.x / 2 + 7) / 8, (field.dimensions.y + 7) / 8, (field.dimensions.z + 7) / 8) :
+    const uint3 fineColor = active ? uint3((field.dimensions.x / 2 + 7) / 8, (field.dimensions.y + 7) / 8, (field.dimensions.z + 7) / 8) :
         uint3(0, 0, 0);
     arguments.Store3(0, fineSlots);
-    arguments.Store3(12, fineColour);
+    arguments.Store3(12, fineColor);
     arguments.Store3(24, active ? uint3(1, 1, 1) : uint3(0, 0, 0));
     uint3 dims = field.dimensions;
 

@@ -82,7 +82,7 @@ bool SwapChain::Initialize(
 
     m_rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-    // F-08: an HDR swap chain recreated for the Frame Generation present path keeps its colour space.
+    // F-08: an HDR swap chain recreated for the Frame Generation present path keeps its color space.
     if(m_hdr && !ApplyColorSpace(true))
     {
         return false;
@@ -197,7 +197,7 @@ bool SwapChain::SetHdr(bool hdr)
         return m_swapChain != nullptr;
     }
 
-    // The caller waited for the GPU. The buffers change format first; the colour space must match the new format.
+    // The caller waited for the GPU. The buffers change format first; the color space must match the new format.
     ReleaseBackBuffers();
     const bool previous = m_hdr;
     m_hdr = hdr;
@@ -210,7 +210,7 @@ bool SwapChain::SetHdr(bool hdr)
 
     Log::Error(std::string("Could not switch the swap chain to ") + (hdr ? "HDR" : "SDR") + " output. HRESULT: " +
         std::to_string(result));
-    // Back to the previous format and colour space.
+    // Back to the previous format and color space.
     m_hdr = previous;
     result = m_swapChain->ResizeBuffers(m_bufferCount, m_width, m_height, GetFormat(), 0);
 

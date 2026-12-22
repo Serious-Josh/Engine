@@ -1,6 +1,8 @@
 #ifndef ENGINE_PATH_TRACE_BSDF
 #define ENGINE_PATH_TRACE_BSDF
 
+#include "ColorSpace.hlsli"
+
 // The path tracer's BSDF: OpenPBR Surface 1.1.2 reduced to a mixture of lobes (OpenPBR "Reduction to a mixture of
 // lobes"; Documentation/Rendering/OpenPBR_Material_Gap_Analysis.md). One definition serves evaluation, sampling and
 // density for every path vertex of the Reference, ReSTIR DI and ReSTIR PT modes, so Sample/Eval/Pdf agree by
@@ -117,7 +119,7 @@ struct PathTraceBSDFSample
 
 float PathTraceLuminance(float3 color)
 {
-    return dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+    return dot(color, WorkingLuminanceWeights);
 }
 
 // -----------------------------------------------------------------------------
@@ -548,7 +550,7 @@ float PathTraceFuzzAlbedo(PathTraceSurface surface)
 }
 
 // The view-dependent factors of the layers above the base: the base sees uncoated + throughCoat T(l, v) (T the coat's
-// absorption, 1 without a coloured coat), the coat lobe coatScale. Identity (1, 0, 1) without coat and fuzz.
+// absorption, 1 without a colored coat), the coat lobe coatScale. Identity (1, 0, 1) without coat and fuzz.
 struct PathTraceLayerTerms
 {
     float uncoated;
@@ -580,7 +582,7 @@ PathTraceLayerTerms PathTraceLayerViewTerms(PathTraceSurface surface)
 
         // Coat darkening (OpenPBR Eq. 77-84): Delta = (1 - K) / (1 - E_b K) with K blended between the smooth-base
         // value K_s = F_c(n.v) and the rough-base value K_r (CPU-derived) by the estimated base roughness, and E_b the
-        // base's normal-incidence albedo estimate (MaterialX's estimate: the base colour, the metal with its weight).
+        // base's normal-incidence albedo estimate (MaterialX's estimate: the base color, the metal with its weight).
         float metalness = PathTraceMetalness(surface);
         float coatF0 = saturate(surface.material.coatF0);
         float smoothReflection = FresnelSchlick(terms.coatNormalDotView, float3(coatF0, coatF0, coatF0)).x;
@@ -636,7 +638,7 @@ PathTraceLayerTerms PathTraceSurfaceLayers(PathTraceSurface surface)
 #endif
 }
 
-// The coat's absorption T(l, v) along both rays (1 for a white coat colour).
+// The coat's absorption T(l, v) along both rays (1 for a white coat color).
 float3 PathTraceCoatTransmittance(PathTraceSurface surface, PathTraceLayerTerms layers, float3 direction)
 {
     float3 coatColor = saturate(surface.material.coatColor);
@@ -1111,7 +1113,7 @@ float PathTraceGlossyProbability(PathTraceSurface surface)
 // Thin-walled translucency (P-13; build/translucency/Thin_Surface_Translucency_Design.md §4)
 // -----------------------------------------------------------------------------
 // OpenPBR's thin-walled subsurface (Eq. 84) splits the subsurface share of the diffuse base into a reflected lobe,
-// already in the base colour (the front colour, MaterialSubsurfaceFrontColor), and a transmitted lobe on the far side:
+// already in the base color (the front color, MaterialSubsurfaceFrontColor), and a transmitted lobe on the far side:
 //
 //   f_T(l, v) = (1 - M) base_weight rho_T f_EON(l*, v) (1 - Es(|n.l|)) (1 - Es(v)) / (1 - Es_avg) A_v
 //
@@ -1179,7 +1181,7 @@ float PathTraceTranslucencySelection(PathTraceSurface surface)
 // caller that evaluates many directions at one point (ReSTIR PT's light candidate loops evaluate dozens) prepares once.
 // The prepared evaluation and PathTraceEvaluateBSDFLobes share every lobe term (the *FromTerms helpers) and sum them in
 // the same order, so the two agree bit for bit under strict IEEE. The struct stays live through those loops, so it
-// holds only the view, table and layer terms, not a copy of the material: a lobe's raw parameters (the metal colours,
+// holds only the view, table and layer terms, not a copy of the material: a lobe's raw parameters (the metal colors,
 // the coat and fuzz parameters) are read from the surface inside that lobe's branch. The strategy probabilities are not
 // repeated here: PathTraceFinalizeSurface already stores them once per surface, and the value never reads them.
 struct PathTraceBSDFPrepared

@@ -174,6 +174,20 @@ namespace
         decal.sceneMessage = "Decal editing requires an initialized scene without pending structure changes.";
         decal.historyLabel = "Decal";
 
+        Rules& postVolume = table[18];
+        postVolume = Rules::Inspector("SetObjectPostVolume", "Post Volume authoring requires an idle editable scene.",
+            "Post Volume target belongs to a stale scene selection.", "The Post Volume changed since inspection; edit rejected.", true,
+            true);
+        postVolume.sceneMessage = "Post Volume editing requires an initialized scene without pending structure changes.";
+        postVolume.historyLabel = "Post Volume";
+
+        Rules& renderOptions = table[19];
+        renderOptions = Rules::Inspector("SetObjectRenderOptions", "Render Options authoring requires an idle editable scene.",
+            "Render Options target belongs to a stale scene selection.", "The Render Options changed since inspection; edit rejected.",
+            true, true);
+        renderOptions.sceneMessage = "Render Options editing requires an initialized scene without pending structure changes.";
+        renderOptions.historyLabel = "Render Options";
+
         return table;
     }
 }

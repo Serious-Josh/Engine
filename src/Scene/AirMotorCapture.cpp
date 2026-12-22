@@ -541,9 +541,9 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
             target.push_back({rigid * local, shape, role, halfCylinderHeightInRadii});
         };
 
-        // The emission geometry, in its own colour (dimmed with the region when the motor is disabled): a small marker at the
+        // The emission geometry, in its own color (dimmed with the region when the motor is disabled): a small marker at the
         // origin, and the type's emitter. An Omni ellipsoid's or Vortex ring's centre emits nothing (AIR.4D D2.1), so its marker
-        // is drawn in the region's colour, as a reference only.
+        // is drawn in the region's color, as a reference only.
         const ColliderOverlayRole emissionRole = motor.enabled ? ColliderOverlayRole::AirMotorEmission : ColliderOverlayRole::AirMotorDisabled;
         const bool shaped = motor.type == AirMotorType::Vortex || (motor.type == AirMotorType::Omni && !IsPointOmni(motor));
         const Vector3& semiAxes = motor.emissionSemiAxes;
@@ -651,7 +651,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
         return true;
     });
 
-    // AIR.4F F2: each Mist Emitter's shape in the emission colour (the region colour when selected, dim when disabled), and a marker
+    // AIR.4F F2: each Mist Emitter's shape in the emission color (the region color when selected, dim when disabled), and a marker
     // at its origin.
     // ECS phase 8 (8i-2): the registry's components, every frame the overlay is drawn.
     ForEachAuthored(&SceneObjectDocument::mistEmitter, "mist emitter overlay", [&](const std::string& objectID, const MistEmitterComponent& emitter)

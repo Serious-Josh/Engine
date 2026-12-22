@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/ColorInputControls.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Math/Math.h"
@@ -7,6 +8,12 @@
 #include <imgui_internal.h>
 #include <array>
 #include <cmath>
+
+namespace
+{
+    // CS10/CS10c: the color input being edited (with Editor::m_lightColorDraft); one Light inspector at a time.
+    ColorInput s_lightColorInputDraft;
+}
 
 namespace
 {
@@ -207,6 +214,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
             }
 
             m_lightColorDraft = object.light->color;
+            s_lightColorInputDraft = object.light->colorInput;
         }
     }
 
@@ -304,10 +312,20 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     float colorValues[3] = {m_lightColorDraft.x, m_lightColorDraft.y, m_lightColorDraft.z};
     const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags_Float | ImGuiColorEditFlags_NoAlpha;
 
-    // Every type's colour is a [0, 1] tint; the photometric intensity alone sets brightness.
-    if(ImGui::ColorEdit3("Color", colorValues, colorFlags) && !blocked)
+    // Every type's color is a [0, 1] tint; the photometric intensity alone sets brightness. CS10/CS10c: the color may be
+    // entered as sRGB, Display P3, Rec.2020, Kelvin or Wavelength, with a purity on top.
+    ColorInputControls::Options colorOptions;
+    colorOptions.kelvin = true;
+    colorOptions.srgbFlags = colorFlags;
+    ColorInput colorInput = s_lightColorInputDraft;
+    ColorInputControls::Result colorEdit = ColorInputControls::ModeCombo("Color input", colorValues, colorInput, colorOptions);
+    colorEdit |= ColorInputControls::ColorWidget("Color", colorValues, colorInput, colorOptions);
+    colorEdit |= ColorInputControls::PuritySlider("Purity", colorInput);
+
+    if(colorEdit.changed && !blocked)
     {
         m_lightColorDraft = {colorValues[0], colorValues[1], colorValues[2]};
+        s_lightColorInputDraft = colorInput;
         m_lightColorGestureActive = true;
     }
 
@@ -316,10 +334,12 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         m_lightColorGestureActive = false;
         auto edited = light;
         edited.color = m_lightColorDraft;
+        edited.colorInput = s_lightColorInputDraft;
 
         if(!CommitObjectLight(scene, *selection, object.light, edited))
         {
             m_lightColorDraft = light.color;
+            s_lightColorInputDraft = light.colorInput;
         }
     }
 

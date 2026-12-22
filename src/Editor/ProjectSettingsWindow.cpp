@@ -1,4 +1,6 @@
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
+#include "Editor/PostProcessControls.h"
 #include "Editor/SteamAudioSettingsStatus.h"
 #include "Debug/DebugUI.h"
 #include "Debug/LightingModeTransitionPresentation.h"
@@ -62,14 +64,14 @@ namespace
     bool DraftSliderUInt(const char* label, std::uint32_t& value, std::uint32_t minimum, std::uint32_t maximum,
         ImGuiSliderFlags flags = 0)
     {
-        return ImGui::SliderScalar(label, ImGuiDataType_U32, &value, &minimum, &maximum, "%u",
+        return SliderInput::SliderScalar(label, ImGuiDataType_U32, &value, &minimum, &maximum, "%u",
             flags | ImGuiSliderFlags_AlwaysClamp);
     }
 
     bool DraftSliderFloat(const char* label, float& value, float minimum, float maximum, const char* format,
         ImGuiSliderFlags flags = 0)
     {
-        return ImGui::SliderFloat(label, &value, minimum, maximum, format, flags | ImGuiSliderFlags_AlwaysClamp);
+        return SliderInput::SliderFloat(label, &value, minimum, maximum, format, flags | ImGuiSliderFlags_AlwaysClamp);
     }
 
     void Tooltip(const char* text)
@@ -620,12 +622,30 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     DraftCombo("Tonemapper", draft.toneMapper, toneMappers);
     Tooltip("Final display mapping only; the lighting and accumulation are unchanged.");
     SessionOverrideNote(debugUI, Field::toneMapper);
+    // Working color space (CS1-CS3): compiled into the shaders, latched at startup (Renderer/ColorSpace.h).
+    const char* workingColorSpaces[] = {"Linear Rec.709 (sRGB)", "Linear Rec.2020"};
+    DraftCombo("Working color space", draft.workingColorSpace, workingColorSpaces);
+    Tooltip("The color space all lighting runs in. Rec.2020 has wider primaries: light bouncing between colored surfaces\n"
+        "keeps its saturation, closer to real (spectral) light; white light on grey surfaces looks the same in both.\n"
+        "Textures, color pickers and saved values stay sRGB (Rec.709) in both, so assets need no change. In the Editor\n"
+        "it switches live once applied: shaders and pipelines are rebuilt (a few seconds the first time, faster after)\n"
+        "and the lighting restarts. Built games use the saved setting.");
+    SessionOverrideNote(debugUI, Field::workingColorSpace);
+
+    if(static_cast<int>(draft.workingColorSpace) != static_cast<int>(ColorSpace::Working()))
+    {
+        ImGui::TextDisabled("Switches when applied; this session renders in %s.", ColorSpace::DisplayName(ColorSpace::Working()));
+    }
+    else if(!debugUI.GetWorkingColorSpaceStatus().empty())
+    {
+        ImGui::TextDisabled("%s", debugUI.GetWorkingColorSpaceStatus().c_str());
+    }
 
     // F-08 HDR display output (Josh, 2026-12-15): scRGB output, GT7's HDR mode, brightness from the display or set here.
     ImGui::SeparatorText("Display");
     ImGui::Checkbox("HDR output", &draft.display.hdrOutput);
     Tooltip("Shows the image in HDR on a display that has HDR on in Windows (Settings > Display > Use HDR): brighter\n"
-        "highlights and GT7's wider colours. The Editor UI stays at the brightness of the Windows desktop. Elsewhere output\n"
+        "highlights and GT7's wider colors. The Editor UI stays at the brightness of the Windows desktop. Elsewhere output\n"
         "is SDR, unchanged. Applies at once, in the Editor and in built games.");
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextDisabled("Status: %s", debugUI.GetDisplayOutputState().c_str());
@@ -649,6 +669,11 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     DraftSliderFloat("Peak brightness (nits)", draft.display.peakNits, DisplayRenderingSettings::MinimumPeakNits,
         DisplayRenderingSettings::MaximumPeakNits, "%.0f");
     Tooltip("The brightest the display can show; GT7 rolls highlights off towards it.");
+    const char* displayGamuts[] = {"Auto (from the display)", "Display P3", "Rec.2020"};
+    DraftCombo("Display gamut", draft.display.gamut, displayGamuts);
+    Tooltip("The colors the display can show. Colors beyond it are pulled in smoothly with their hue kept, instead of the\n"
+        "display clipping them. Auto reads the display's reported primaries (Display P3 when it reports none). Rec.2020 turns\n"
+        "the compression off.");
     ImGui::EndDisabled();
     ImGui::EndDisabled();
 
@@ -664,6 +689,20 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     Tooltip("What the quality's resolution scales: the scene's render resolution (lower under DLSS or a render scale) or the\n"
         "output image. The fog is always composited at the output.");
     SessionOverrideNote(debugUI, Field::volumetricResolutionBasis);
+
+    // Post processing (build/postfx): the project's base look (every effect off by default) and the quality of the expensive
+    // passes. Levels may have their own look (Scene Inspector), Post Volumes blend over it, and each Camera has its lens effects.
+    ImGui::SeparatorText("Post Processing");
+    const char* postQualities[] = {"Medium (motion blur 16, depth of field 64 samples)", "High (24 and 96 samples, default)"};
+    DraftCombo("Post quality", draft.postProcessing.quality, postQualities);
+    Tooltip("Samples per pixel of motion blur and depth of field (when a Camera turns them on).");
+
+    if(ImGui::TreeNode("Project look"))
+    {
+        ImGui::TextDisabled("Levels without their own look (Scene Inspector > Post Processing) use this one.");
+        PostProcessControls::DrawLook(draft.postProcessing.look, true);
+        ImGui::TreePop();
+    }
 
     // Physical sky S4 (§4.11, §4.12.5): the sky's resources, allocated once when Engine starts.
     ImGui::SeparatorText("Sky");

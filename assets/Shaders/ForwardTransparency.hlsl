@@ -2,7 +2,7 @@
 //
 // PSForward shades one transparent fragment (Blend coverage, thin or thick transmission, or Additive) and writes, with dual-source
 // blending (SrcBlend ONE, DestBlend SRC1_COLOR), src0 = the premultiplied radiance it sends toward the camera and src1 = the RGB
-// transmittance of what lies behind it. The pass draws after the fog composite into the fogged scene colour, so each fragment carries
+// transmittance of what lies behind it. The pass draws after the fog composite into the fogged scene color, so each fragment carries
 // the fog between the camera and itself (in-scatter I, transmittance tau): src0 = tau R + (1 - T) I, src1 = T, which leaves
 // I + tau R + T tau (background from the fragment on) for any RGB T (§5). Deterministic except F3's diffuse ray (below).
 //
@@ -19,7 +19,7 @@
 // F2 (design §6) adds two entry points that shade the same fragment without its light:
 // - PSForwardLayerOpacity (DLSS Ray Reconstruction's transparency layer, option (a)): the fragment's opacity 1 - T into render target
 //   0 (opacity blend, so the layer accumulates 1 - product of T) and its motion into render target 1, the layer's motion vectors.
-//   The layer's colour is PSForward drawn into a target that starts black.
+//   The layer's color is PSForward drawn into a target that starts black.
 // - PSForwardMotion (Super Resolution frames): the fragment's motion into render target 0, a copy of DLSS's motion vectors, where it
 //   hides most of what is behind it (opacity, 1 - mean T, above forwardMotionThreshold).
 // The motion targets blend straight-alpha "over" with alpha 1 (write) or 0 (keep): render-target writes land in draw order, so the
@@ -33,15 +33,16 @@
 //   average (Josh 10:29Z). The mirror ray's hit is lit directly (emission, the sun with a shadow ray, the table Lights) plus one
 //   ray along its normal for the indirect light; the diffuse ray's hit, and that indirect
 //   ray's, take the SHARC radiance cache's outgoing radiance (interpolated between voxel centres, so no voxel blocks show) plus
-//   their emission, or, where the cache has no entry, their emission plus their base colour times the environment's irradiance; a
+//   their emission, or, where the cache has no entry, their emission plus their base color times the environment's irradiance; a
 //   miss takes the environment. Deeper layers and Ray Tracing (no cache) keep the environment.
 // - Thick transmission offsets the background lookup along the refracted ray by the material's thickness model (Box: a slab as thick
 //   as the object's smallest extent; Sphere: a ball that wide) and takes Beer-Lambert over that path; frosted transmission (roughness
-//   at or above forwardFrostedRoughness, thin or thick) reads a blurred level by roughness. The background is a copy of the colour
+//   at or above forwardFrostedRoughness, thin or thick) reads a blurred level by roughness. The background is a copy of the color
 //   taken just before the refracting draw (CSForwardColorDownsample builds its levels), so the transparents behind it are in it; a
 //   refracted fragment sends T times the copy in src0 and lets only its uncovered part through src1.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "Triangle.hlsl"
 #include "SceneLights.hlsli"
 #include "SceneRayMask.hlsli"
@@ -100,12 +101,12 @@ cbuffer ForwardTransparencyConstants : register(b4)
 
     // F2: PSForwardMotion's opacity threshold.
     float forwardMotionThreshold;
-    // F3: the front-layer depth (FORWARD_FRONT_DEPTH), the mirror ray's roughness limit and the scene colour's level count.
+    // F3: the front-layer depth (FORWARD_FRONT_DEPTH), the mirror ray's roughness limit and the scene color's level count.
     uint forwardFrontDepthIndex;
     float forwardMirrorRoughness;
     uint forwardSceneColorLevels;
 
-    // F3: the scene colour's levels (FORWARD_REFRACTION; level 0 the copy, each next half the size) and the frosted roughness.
+    // F3: the scene color's levels (FORWARD_REFRACTION; level 0 the copy, each next half the size) and the frosted roughness.
     uint4 forwardSceneColorIndices;
     uint2 forwardSceneColorIndicesHigh;
     float forwardFrostedRoughness;
@@ -127,7 +128,7 @@ cbuffer ForwardTransparencyConstants : register(b4)
     uint forwardDiffusePreviousExcessIndex;
     uint forwardDiffuseExcessUAV;
 
-    // Glass diffuse smoothing (FORWARD_DIFFUSE_SMOOTHED; ForwardDiffuseHistory): the previous frame's colour and position histories
+    // Glass diffuse smoothing (FORWARD_DIFFUSE_SMOOTHED; ForwardDiffuseHistory): the previous frame's color and position histories
     // (SRVs) and this frame's (UAVs).
     uint forwardDiffusePreviousColorIndex;
     uint forwardDiffusePreviousPositionIndex;
@@ -275,7 +276,7 @@ float ForwardTileLightImportance(GPULight light, float3 rayDirection, float tile
     const float3 offset = relative - rayDirection * along;
     const float distanceSquared = max(dot(offset, offset), 1.0e-4f);
     const float range = abs(light.range);
-    return distanceSquared < range * range ? dot(light.radiance, float3(0.2126f, 0.7152f, 0.0722f)) / distanceSquared : 0.0f;
+    return distanceSquared < range * range ? dot(light.radiance, WorkingLuminanceWeights) / distanceSquared : 0.0f;
 }
 
 // One 8 x 8 group per 16 x 16 tile: each thread takes the farthest of its 2 x 2 pixels, then the group lists the Lights 64 at a
@@ -437,7 +438,7 @@ float ForwardSunVisibility(float3 position, float3 normal, float3 directionToSun
     ray.Direction = directionToSun;
     ray.TMin = 0.0f;
     ray.TMax = 1.0e6f;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | PTS_RQ_SKIP_PROCEDURAL> query;
     // F4 Cutout shadows: the shadow ray mask and alpha test, so Cutout transparents shadow the sun too.
     query.TraceRayInline(forwardScene, RAY_FLAG_NONE, SHADOW_RAY_MASK, ray);
     MATERIAL_ALPHA_TEST_PROCEED_SHADOW(query, instanceDataIndex, materialBufferIndex)
@@ -582,7 +583,7 @@ struct ForwardHit
     // The geometric normal, facing the ray.
     float3 normal;
     float3 emission;
-    // The diffuse albedo (base colour without the metallic share).
+    // The diffuse albedo (base color without the metallic share).
     float3 albedo;
 };
 
@@ -595,7 +596,7 @@ ForwardHit ForwardTraceOpaque(float3 origin, float3 direction)
     ray.Direction = direction;
     ray.TMin = 0.0f;
     ray.TMax = 1.0e6f;
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
     query.TraceRayInline(forwardScene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
 
@@ -689,7 +690,7 @@ float3 ForwardOutlierInput(float3 sample, float reference, inout float3 excess)
     excess -= release;
     float3 input = sample + release;
     const float cap = ForwardOutlierScale * max(reference, 0.0f) + 1.0e-4f;
-    const float luminance = dot(input, float3(0.2126f, 0.7152f, 0.0722f));
+    const float luminance = dot(input, WorkingLuminanceWeights);
 
     if(reference > 0.0f && luminance > cap)
     {
@@ -703,7 +704,7 @@ float3 ForwardOutlierInput(float3 sample, float reference, inout float3 excess)
 
 // Glass noise (19:42Z, "Glass diffuse: smoothed"): the front layer's diffuse irradiance (one cosine ray per pixel and frame) as a
 // running mean over up to ForwardDiffuseHistoryFrames frames, kept per pixel by the front-layer fragments themselves (the glass is
-// not in the G-buffer): colour history (rgb mean irradiance, a frames) and position history (xyz the fragment's world position, w
+// not in the G-buffer): color history (rgb mean irradiance, a frames) and position history (xyz the fragment's world position, w
 // the frame it was written). The previous frame's mean is fetched at the fragment's previous screen position (its previous clip
 // position, so camera and object motion are followed) from the bilinear taps whose stored position lies within 1% of the distance
 // (+2 cm) of this fragment and that were written the previous frame; none restarts the mean. Plain averaging of the unbiased
@@ -767,7 +768,7 @@ float3 ForwardDiffuseHistory(VSOutput input, float3 position, float3 incoming)
     {
         // Josh 21:27Z (frosted door specks): a ray that finds a bright emitter is spread over frames (ForwardOutlierInput).
         frames = min(floor(previous.a + 0.5f) + 1.0f, ForwardDiffuseHistoryFrames);
-        mean = lerp(previous.rgb, ForwardOutlierInput(mean, dot(previous.rgb, float3(0.2126f, 0.7152f, 0.0722f)), excess), 1.0f / frames);
+        mean = lerp(previous.rgb, ForwardOutlierInput(mean, dot(previous.rgb, WorkingLuminanceWeights), excess), 1.0f / frames);
     }
     else
     {
@@ -790,7 +791,7 @@ float3 ForwardHitRayOrigin(ForwardHit hit)
 }
 
 // F3: what a hit sends back from the cache: its emission plus the SHARC cache's (filtered) outgoing radiance, or, without an entry,
-// its base colour lit by the environment's irradiance.
+// its base color lit by the environment's irradiance.
 float3 ForwardCachedHitRadiance(ForwardHit hit)
 {
     float3 cached;
@@ -1032,7 +1033,7 @@ float3 ForwardRayRadiance(float3 origin, float3 direction, bool lightHit, out bo
     return lightHit ? ForwardLitHitRadiance(traced) : ForwardCachedHitRadiance(traced);
 }
 
-// F3: one level of the scene colour at uv: the copy itself (level 0, one bilinear tap) or, for a blurred level, a 3 x 3 tent of
+// F3: one level of the scene color at uv: the copy itself (level 0, one bilinear tap) or, for a blurred level, a 3 x 3 tent of
 // bilinear taps one texel apart (weights 1 2 1 per axis), so the low-resolution levels read as a smooth blur rather than blocks.
 float3 ForwardSceneColorLevel(uint level, float2 uv)
 {
@@ -1061,7 +1062,7 @@ float3 ForwardSceneColorLevel(uint level, float2 uv)
     return sum / 16.0f;
 }
 
-// F3: the scene colour behind refracting glass at uv, blurred to `level` (fractional; 0 the copy itself).
+// F3: the scene color behind refracting glass at uv, blurred to `level` (fractional; 0 the copy itself).
 float3 ForwardSceneColor(float2 uv, float level)
 {
     const float clamped = clamp(level, 0.0f, float(forwardSceneColorLevels) - 1.0f);
@@ -1186,7 +1187,7 @@ struct ForwardFragment
     float3 radiance;
     float3 transmittance;
     bool valid;
-    // The fragment refracts the scene colour copy (thick, or frosted).
+    // The fragment refracts the scene color copy (thick, or frosted).
     bool refracts;
 };
 
@@ -1242,7 +1243,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
     {
         Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
         const float gradientScale = exp2(textureMipBias);
-        emission *= emissionTexture.SampleGrad(sampler0, input.uv, uvDx * gradientScale, uvDy * gradientScale).rgb;
+        emission *= WorkingFromAsset(emissionTexture.SampleGrad(sampler0, input.uv, uvDx * gradientScale, uvDy * gradientScale).rgb);
     }
 
     emission = max(emission, 0.0f) * forwardEmissionScale;
@@ -1264,14 +1265,14 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
     }
     else
     {
-        // The surface: ResolveGBuffer's base colour, ARM / roughness / metallic and normal map at the flat UV.
+        // The surface: ResolveGBuffer's base color, ARM / roughness / metallic and normal map at the flat UV.
         Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[textureIndex];
         ForwardSurface surface;
         surface.position = worldPosition;
         surface.viewDirection = distance > 0.0f ? toCamera / distance : float3(0.0f, 0.0f, 1.0f);
-        float3 baseTexel = SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb;
+        float3 baseTexel = WorkingFromAsset(SurfaceDetailSample(baseColorTexture, sampler0, detail, textureMipBias).rgb);
 
-        // Vertex colours: the tint only, as part of the base colour texture.
+        // Vertex colors: the tint only, as part of the base color texture.
         if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
         {
             baseTexel *= MaterialVertexColorTint(materials[materialIndex].layerFlags, input.vertexColor);
@@ -1279,7 +1280,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
 
         surface.baseColor = baseColor * baseTexel;
 
-        // P-13: a subsurface material's diffuse colour is its front colour (not thin-walled here: forward materials are
+        // P-13: a subsurface material's diffuse color is its front color (not thin-walled here: forward materials are
         // never translucent, so this is the lerp(base_color, S, w) diffuse).
         if(MaterialHasSubsurface(material))
         {
@@ -1289,7 +1290,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
             {
                 Texture2D<float4> subsurfaceTexture =
                     ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
-                subsurfaceTextureValue = SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb;
+                subsurfaceTextureValue = WorkingFromAsset(SurfaceDetailSample(subsurfaceTexture, sampler0, detail, textureMipBias).rgb);
             }
 
             surface.baseColor = MaterialSubsurfaceFrontColor(material, surface.baseColor,
@@ -1393,7 +1394,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         }
 
         // The base dielectric's Schlick F0 (derived on the CPU from specular_ior and specular_weight) tinted by specular_color;
-        // metals reflect their base colour.
+        // metals reflect their base color.
         float3 dielectricF0 = material.dielectricF0 * material.specularColor * decalSpecularWeight;
 
         // The Specular map: specular_color and, in alpha, specular_weight (the dielectric F0 is linear in it).
@@ -1403,7 +1404,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
             Texture2D<float4> specularTexture =
                 ResourceDescriptorHeap[NonUniformResourceIndex(materials[materialIndex].specularTextureIndex)];
             const float4 specularTexel = SurfaceDetailSample(specularTexture, sampler0, detail, textureMipBias);
-            dielectricF0 *= specularTexel.rgb * specularTexel.a;
+            dielectricF0 *= WorkingFromAsset(specularTexel.rgb) * specularTexel.a;
         }
 
         surface.specularF0 = lerp(dielectricF0, surface.baseColor, surface.metallic);
@@ -1516,7 +1517,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         const float transmissionWeight = saturate(material.transmissionWeight) * (1.0f - surface.metallic) * decalTransmission;
         float3 tint = saturate(material.transmissionColor);
 
-        // F3 (design §7.3): thick or frosted transmission reads its background from the scene colour copy instead of the blend.
+        // F3 (design §7.3): thick or frosted transmission reads its background from the scene color copy instead of the blend.
         const bool thick = (material.opacityFlags & GPU_MATERIAL_OPACITY_THIN_WALLED) == 0u;
         // Josh 21:58Z: thick glass refracts only with screen refraction (material opt-in, or every thick glass with
         // FORWARD_THICK_REFRACTION); otherwise it blends like thin glass (tint and Beer-Lambert kept) over the denoised frame.
@@ -1546,7 +1547,7 @@ ForwardFragment ForwardShade(VSOutput input, bool isFrontFace, const bool lit)
         }
 
         // Thick (not thin-walled) transmission: Beer-Lambert through the object (F3: along the refracted path), transmission_color
-        // being the colour after transmission_depth (centimetres); depth 0 makes the colour a surface tint.
+        // being the color after transmission_depth (centimetres); depth 0 makes the color a surface tint.
         if(thick && material.transmissionDepth > 0.0f)
         {
             const float3 extinction = -log(max(tint, 1.0e-4f)) / (material.transmissionDepth * 0.01f);
@@ -1635,7 +1636,7 @@ float2 PSForwardFrontDepth(VSOutput input, bool isFrontFace : SV_IsFrontFace) : 
 // Reconstruction's raw input (one path per pixel), so the background through thick and frosted glass showed the path tracer's
 // fast noise, which RR cannot remove there (its guides describe the surface behind the glass, not the refracted one).
 // Once per frame, before the light draws, this kernel:
-// - keeps a running mean of the pre-glass colour (up to refractionMaxFrames frames), reprojected with the G-buffer motion
+// - keeps a running mean of the pre-glass color (up to refractionMaxFrames frames), reprojected with the G-buffer motion
 //   (current UV - previous UV, unjittered) and bilinear taps whose stored view depth matches the expected previous depth (a
 //   disoccluded tap drops out; no tap restarts the mean), so objects moving behind the glass leave no trail.
 // - (darkening fix, 19:07Z) never clamps the mean to the current neighbourhood: on one path per pixel the 3 x 3 neighbourhood
@@ -1644,15 +1645,15 @@ float2 PSForwardFrontDepth(VSOutput input, bool isFrontFace : SV_IsFrontFace) : 
 //   a fast one (4 frames): when they differ by more than three of the fast mean's expected deviations (from the luminance's own
 //   temporal moments), the mean drops to a 4-frame window and catches up. Both means are plain averages of the raw samples, so
 //   the steady state keeps all the energy.
-// - Never touched by glass: it is built from the colour before any light draw.
+// - Never touched by glass: it is built from the color before any light draw.
 // - writes the background refraction reads (composed): the smoothed background where a transparent covers the pixel or one within
-//   8 pixels (the front-layer depth; refraction reads around the glass), the raw colour elsewhere; and a copy of the raw colour.
-// - (20:14Z, Josh: the smoothed background brought back fine noise on the clear panes) The recording's colour, which Ray
+//   8 pixels (the front-layer depth; refraction reads around the glass), the raw color elsewhere; and a copy of the raw color.
+// - (20:14Z, Josh: the smoothed background brought back fine noise on the clear panes) The recording's color, which Ray
 //   Reconstruction denoises, is never replaced: a blending pane draws over the raw frame as with the smoothed background off (RR
 //   cannot denoise a 16-frame mean; its fireflies stayed). Only the refraction copies use it: each copy is built by the select mode
-//   below, taking the composed background where no glass has been drawn yet (the colour still equals the raw copy) and the colour
+//   below, taking the composed background where no glass has been drawn yet (the color still equals the raw copy) and the color
 //   where glass was (glass behind glass).
-// The history is two RGBA16F textures: colour (rgb mean, a frames) and statistics (x view depth, y fast luminance, z and w the
+// The history is two RGBA16F textures: color (rgb mean, a frames) and statistics (x view depth, y fast luminance, z and w the
 // luminance's first and second temporal moments).
 // Root constants b7; forwardDepthIndex, forwardFrontDepthIndex and the camera come from ForwardTransparencyConstants (b4).
 cbuffer ForwardRefractionHistoryConstants : register(b7)
@@ -1672,7 +1673,7 @@ cbuffer ForwardRefractionHistoryConstants : register(b7)
     // The select mode's region origin (level-0 pixels).
     uint refractionOriginX;
     uint refractionOriginY;
-    // The raw colour's copy (history mode: written).
+    // The raw color's copy (history mode: written).
     uint refractionRawUAV;
 
     // The excess store (ForwardOutlierInput): the previous frame's (SRV) and this frame's (UAV).
@@ -1681,8 +1682,8 @@ cbuffer ForwardRefractionHistoryConstants : register(b7)
 }
 
 // refractionFlags bit 1: the select mode (one refraction copy's level 0, over its region). Constants then: refractionRawIndex = the
-// recording's colour (glass drawn so far), refractionPreviousColorIndex = composed, refractionPreviousStatisticsIndex = the raw copy,
-// refractionColorUAV = level 0 of the scene colour chain, refractionStatisticsUAV / refractionComposedUAV = the region's end (x, y).
+// recording's color (glass drawn so far), refractionPreviousColorIndex = composed, refractionPreviousStatisticsIndex = the raw copy,
+// refractionColorUAV = level 0 of the scene color chain, refractionStatisticsUAV / refractionComposedUAV = the region's end (x, y).
 static const uint ForwardRefractionSelectMode = 2u;
 
 void ForwardRefractionSelect(uint2 thread)
@@ -1745,7 +1746,7 @@ void CSForwardRefractionHistory(uint3 dispatchThread : SV_DispatchThreadID)
     const int2 last = int2(forwardRenderSize) - 1;
     const float4 current = raw.Load(int3(pixel, 0));
     const float3 sample = all(isfinite(current.rgb)) ? max(current.rgb, 0.0f) : float3(0.0f, 0.0f, 0.0f);
-    const float luminance = dot(sample, float3(0.2126f, 0.7152f, 0.0722f));
+    const float luminance = dot(sample, WorkingLuminanceWeights);
     const float viewDepth = ForwardRefractionViewDepth(pixel);
     float4 history = float4(0.0f, 0.0f, 0.0f, 0.0f);
     float4 statistics = float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1811,15 +1812,15 @@ void CSForwardRefractionHistory(uint3 dispatchThread : SV_DispatchThreadID)
             if(x != 0 || y != 0)
             {
                 const float3 neighbour = raw.Load(int3(clamp(int2(pixel) + int2(x, y), 0, last), 0)).rgb;
-                neighbours += all(isfinite(neighbour)) ? dot(max(neighbour, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)) : 0.0f;
+                neighbours += all(isfinite(neighbour)) ? dot(max(neighbour, 0.0f), WorkingLuminanceWeights) : 0.0f;
             }
         }
     }
 
     excess = historyValid ? excess : float3(0.0f, 0.0f, 0.0f);
-    const float reference = max(neighbours / 8.0f, historyValid ? dot(history.rgb, float3(0.2126f, 0.7152f, 0.0722f)) : 0.0f);
+    const float reference = max(neighbours / 8.0f, historyValid ? dot(history.rgb, WorkingLuminanceWeights) : 0.0f);
     const float3 input = ForwardOutlierInput(sample, reference, excess);
-    const float inputLuminance = dot(input, float3(0.2126f, 0.7152f, 0.0722f));
+    const float inputLuminance = dot(input, WorkingLuminanceWeights);
 
     const float maxFrames = float(max(refractionMaxFrames, 1u));
     float frames = 1.0f;
@@ -1837,7 +1838,7 @@ void CSForwardRefractionHistory(uint3 dispatchThread : SV_DispatchThreadID)
         // The fast mean's expected deviation: an exponential mean over n frames has variance sigma^2 / (2n - 1).
         const float sigma = sqrt(max(moment2 - moment1 * moment1, 0.0f));
         const float fastDeviation = sigma * rsqrt(2.0f * ForwardRefractionFastFrames - 1.0f);
-        const float slow = dot(history.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        const float slow = dot(history.rgb, WorkingLuminanceWeights);
 
         if(abs(fast - slow) > 3.0f * fastDeviation + 0.02f * max(slow, fast) + 1.0e-4f)
         {
@@ -1886,7 +1887,7 @@ void CSForwardRefractionHistory(uint3 dispatchThread : SV_DispatchThreadID)
     excessOut[pixel] = float4(min(excess, 65504.0f), 0.0f);
 }
 
-// F3: one level of the scene colour copy's chain from the level above: a 4 x 4 tent around the destination texel's 2 x 2 footprint
+// F3: one level of the scene color copy's chain from the level above: a 4 x 4 tent around the destination texel's 2 x 2 footprint
 // (weights 1 3 3 1 per axis, edge texels clamped), which keeps the blurred levels free of the blocks a 2 x 2 box leaves. Root
 // constants b6: source SRV, destination UAV, the region's end and (transparency perf) its start, in destination texels.
 cbuffer ForwardDownsampleConstants : register(b6)
@@ -1955,7 +1956,7 @@ struct ForwardLayerOutput
 {
     float4 opacity : SV_Target0;
     float4 motion : SV_Target1;
-    // The layer colour's alpha (coverage, 1 - mean T; the colour's RGB is write-masked off).
+    // The layer color's alpha (coverage, 1 - mean T; the color's RGB is write-masked off).
     float4 coverage : SV_Target2;
 };
 

@@ -342,6 +342,11 @@ public:
     // through the asset catalog's texture cache). False on a failure the caller reports; `frame` then removes every decal.
     bool CaptureSceneDecals(DecalFrameInput& frame, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
         const ProjectAssetRegistry& registry, std::string& error) const;
+    // Post processing: the scene's enabled Post Volumes at their presentation worlds (ScenePostVolumes.cpp). The list of volume
+    // objects is cached until an edit, hierarchy or structure change; each call reads their current worlds. Owner thread only.
+    void CapturePostVolumes(std::vector<PostProcessSettings::VolumeInstance>& volumes) const;
+    // PP3: the render slots of objects whose Render Options turn motion blur off (sorted; cached like the Post Volumes).
+    const std::vector<std::uint32_t>& CaptureMotionBlurExclusions() const;
     // A .decalmaterial changed on disk: every decal material reloads at the next capture.
     void InvalidateDecalMaterials() noexcept
     {
@@ -815,6 +820,8 @@ public:
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     bool SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
         const std::optional<DecalComponent>& replacement, std::string* errorMessage = nullptr);
+    bool SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,
+        const std::optional<PostVolumeComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection,
         const std::optional<ThreadSetComponent>& expected,
         const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage = nullptr);
@@ -842,6 +849,9 @@ public:
     // AIR.4F.2d.3: the scene's environmental haze, as SetSceneAirEnvironment.
     bool SetSceneEnvironmentalHaze(const std::optional<EnvironmentalHazeSettings>& expected,
         const std::optional<EnvironmentalHazeSettings>& replacement, std::string* errorMessage = nullptr);
+    // Post processing: the scene's own Look, as SetSceneEnvironmentalHaze.
+    bool SetScenePostLook(const std::optional<PostLook>& expected, const std::optional<PostLook>& replacement,
+        std::string* errorMessage = nullptr);
     // Physical sky S1: the scene's sky type and physical sky, as SetSceneEnvironmentalHaze. The Engine reads them each frame through the
     // effective environment, so nothing else changes here.
     bool SetSceneSky(const SceneSky& expected, const SceneSky& replacement, std::string* errorMessage = nullptr);
@@ -1706,7 +1716,7 @@ private:
         // The rows' textures before the last reload (frames in flight may still read them).
         std::vector<Texture::Dependency> previousRetained;
         std::vector<Texture*> textures;
-        // Decal phase P2: each row's textures by slot (colour, normal, mask, emission; null: none), each texture's current
+        // Decal phase P2: each row's textures by slot (color, normal, mask, emission; null: none), each texture's current
         // lease, and leases a mip swap replaced, released RetireCaptures captures later (frames in flight may read them).
         std::vector<std::array<Texture*, 4>> rowTextures;
         std::unordered_map<const Texture*, Texture::Dependency> leaseByTexture;
@@ -1820,6 +1830,25 @@ private:
 
     AccumulationState m_accumulation;
     mutable std::optional<DecalCache> m_decalCache;
+
+    // Post processing: CapturePostVolumes's volume objects (slot and component) and what they were found from.
+    struct PostVolumeCache
+    {
+        MetadataValidationPass::Fingerprint storage;
+        std::uint64_t editRevision = 0;
+        std::uint64_t hierarchyRevision = 0;
+        std::uint64_t structureRevision = 0;
+        std::vector<std::pair<RenderObjectID, PostVolumeComponent>> volumes;
+    };
+    mutable std::optional<PostVolumeCache> m_postVolumeCache;
+    struct MotionBlurExclusionCache
+    {
+        MetadataValidationPass::Fingerprint storage;
+        std::uint64_t editRevision = 0;
+        std::uint64_t structureRevision = 0;
+        std::vector<std::uint32_t> slots;
+    };
+    mutable std::optional<MotionBlurExclusionCache> m_motionBlurExclusionCache;
     mutable DecalMaterialLibrary m_decalMaterialLibrary;
     // Rows the next capture hands over (added or reloaded since the last one).
     mutable std::vector<std::uint32_t> m_decalNewMaterialRows;

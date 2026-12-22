@@ -146,7 +146,13 @@ bool Validate(const DecalMaterialData& material, std::string* error)
 
     if(!ValidColor(material.color) || !ValidColor(material.emissionColor))
     {
-        return Fail(error, "Decal material colours must be finite and within [0, 1].");
+        return Fail(error, "Decal material colors must be finite and within [0, 1].");
+    }
+
+    if(!ColorSpace::ValidColorInput(material.emissionInput) || material.emissionInput.mode == ColorInputMode::Kelvin)
+    {
+        return Fail(error, "Decal material emissionColorInput must be srgb, displayP3, rec2020 or wavelength, with purity 0-1 "
+            "and 380-700 nm.");
     }
 
     for(const TextureField& field : TextureFields)
@@ -177,6 +183,21 @@ json Serialize(const DecalMaterialData& material)
     if(material.emissionColor != defaults.emissionColor)
     {
         document["emissionColor"] = material.emissionColor;
+    }
+
+    if(material.emissionInput.mode != defaults.emissionInput.mode)
+    {
+        document["emissionColorInput"] = ColorSpace::InputModeName(material.emissionInput.mode);
+    }
+
+    if(material.emissionInput.wavelength != defaults.emissionInput.wavelength)
+    {
+        document["emissionColorWavelength"] = material.emissionInput.wavelength;
+    }
+
+    if(material.emissionInput.purity != defaults.emissionInput.purity)
+    {
+        document["emissionColorPurity"] = material.emissionInput.purity;
     }
 
     for(const FloatField& field : FloatFields)
@@ -218,7 +239,14 @@ bool Deserialize(const json& document, DecalMaterialData& material, std::string*
 {
     try
     {
-        if(!document.is_object() || !document.contains("schemaVersion") || document.at("schemaVersion").get<int>() != SchemaVersion)
+        if(!document.is_object() || !document.contains("schemaVersion"))
+        {
+            return Fail(error, "Unsupported decal material schema.");
+        }
+
+        const int schemaVersion = document.at("schemaVersion").get<int>();
+
+        if(schemaVersion != 1 && schemaVersion != SchemaVersion)
         {
             return Fail(error, "Unsupported decal material schema.");
         }
@@ -245,6 +273,26 @@ bool Deserialize(const json& document, DecalMaterialData& material, std::string*
         if(document.contains("emissionColor"))
         {
             staged.emissionColor = ReadColor(document.at("emissionColor"), "emissionColor");
+        }
+
+        if(document.contains("emissionColorInput"))
+        {
+            const json& input = document.at("emissionColorInput");
+
+            if(!input.is_string() || !ColorSpace::ParseInputMode(input.get<std::string>(), staged.emissionInput.mode))
+            {
+                return Fail(error, "Unknown decal emissionColorInput.");
+            }
+        }
+
+        if(document.contains("emissionColorWavelength"))
+        {
+            staged.emissionInput.wavelength = document.at("emissionColorWavelength").get<float>();
+        }
+
+        if(document.contains("emissionColorPurity"))
+        {
+            staged.emissionInput.purity = document.at("emissionColorPurity").get<float>();
         }
 
         for(const FloatField& field : FloatFields)
@@ -279,6 +327,25 @@ bool Deserialize(const json& document, DecalMaterialData& material, std::string*
                 if(textures.contains(field.key) && !textures.at(field.key).is_null())
                 {
                     staged.*field.member = textures.at(field.key).get<std::string>();
+                }
+            }
+        }
+
+        // Schema 1 stored color, and an sRGB or Wavelength-preview emissionColor, sRGB-encoded: decoded once here exactly as
+        // the renderer decoded them at upload, so an old decal renders identically. Display P3 / Rec.2020 numbers were
+        // already linear.
+        if(schemaVersion < LinearColorSchemaVersion)
+        {
+            for(float& value : staged.color)
+            {
+                value = LinearFromSchema1(value);
+            }
+
+            if(staged.emissionInput.mode == ColorInputMode::Srgb || staged.emissionInput.mode == ColorInputMode::Wavelength)
+            {
+                for(float& value : staged.emissionColor)
+                {
+                    value = LinearFromSchema1(value);
                 }
             }
         }

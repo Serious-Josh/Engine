@@ -1,4 +1,5 @@
 #include "Renderer/SkyAtmosphereModel.h"
+#include "Renderer/ColorSpace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -78,13 +79,157 @@ namespace
     }
 }
 
+namespace
+{
+    // `authored` equals `earth` times one positive factor (within float rounding), returned in `factor`.
+    bool MultipleOf(const std::array<float, 3>& authored, const std::array<float, 3>& earth, double& factor)
+    {
+        factor = double(authored[1]) / double(earth[1]);
+
+        if(!(factor > 0.0) || !std::isfinite(factor))
+        {
+            return false;
+        }
+
+        for(std::size_t channel = 0; channel < 3; ++channel)
+        {
+            const double expected = double(earth[channel]) * factor;
+
+            if(!(std::abs(double(authored[channel]) - expected) <= 1.0e-5 * expected))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    std::array<float, 3> Scaled(const std::array<float, 3>& values, double factor)
+    {
+        return {float(double(values[0]) * factor), float(double(values[1]) * factor), float(double(values[2]) * factor)};
+    }
+
+    // The value at `wavelength` of the quadratic through (x[i], y[i]) (Lagrange form).
+    double Quadratic(const std::array<double, 3>& x, const std::array<double, 3>& y, double at)
+    {
+        double sum = 0.0;
+
+        for(std::size_t i = 0; i < 3; ++i)
+        {
+            double term = y[i];
+
+            for(std::size_t j = 0; j < 3; ++j)
+            {
+                if(j != i)
+                {
+                    term *= (at - x[j]) / (x[i] - x[j]);
+                }
+            }
+
+            sum += term;
+        }
+
+        return sum;
+    }
+
+    // Piecewise linear in wavelength through the three authored points (sorted 440, 550, 680 nm).
+    double Linear(const std::array<float, 3>& authored, double wavelength)
+    {
+        const std::array<double, 3> x{SkyAtmosphereModel::Rec709Wavelengths[2], SkyAtmosphereModel::Rec709Wavelengths[1],
+            SkyAtmosphereModel::Rec709Wavelengths[0]};
+        const std::array<double, 3> y{double(authored[2]), double(authored[1]), double(authored[0])};
+        const std::size_t segment = wavelength <= x[1] ? 0 : 1;
+        const double t = std::clamp((wavelength - x[segment]) / (x[segment + 1] - x[segment]), 0.0, 1.0);
+        return y[segment] + (y[segment + 1] - y[segment]) * t;
+    }
+}
+
+std::array<float, 3> SkyAtmosphereModel::ResampleToRec2020(const std::array<float, 3>& authored)
+{
+    if(authored[0] == authored[1] && authored[1] == authored[2])
+    {
+        return authored;
+    }
+
+    std::array<float, 3> result{};
+    const bool positive = authored[0] > 0.0f && authored[1] > 0.0f && authored[2] > 0.0f &&
+        std::isfinite(authored[0]) && std::isfinite(authored[1]) && std::isfinite(authored[2]);
+
+    if(positive)
+    {
+        const std::array<double, 3> x{std::log(Rec709Wavelengths[0]), std::log(Rec709Wavelengths[1]), std::log(Rec709Wavelengths[2])};
+        const std::array<double, 3> y{std::log(double(authored[0])), std::log(double(authored[1])), std::log(double(authored[2]))};
+
+        for(std::size_t channel = 0; channel < 3; ++channel)
+        {
+            result[channel] = float(std::exp(Quadratic(x, y, std::log(Rec2020Wavelengths[channel]))));
+        }
+
+        return result;
+    }
+
+    for(std::size_t channel = 0; channel < 3; ++channel)
+    {
+        result[channel] = float((std::max)(Linear(authored, Rec2020Wavelengths[channel]), 0.0));
+    }
+
+    return result;
+}
+
+std::array<float, 3> SkyAtmosphereModel::ResampleRayleighToRec2020(const std::array<float, 3>& authored)
+{
+    double factor = 0.0;
+    return MultipleOf(authored, PhysicalSkySettings::EarthRayleighScattering, factor) ?
+        Scaled(EarthRayleighScatteringRec2020, factor) : ResampleToRec2020(authored);
+}
+
+std::array<float, 3> SkyAtmosphereModel::ResampleOzoneToRec2020(const std::array<float, 3>& authored)
+{
+    double factor = 0.0;
+    return MultipleOf(authored, PhysicalSkySettings::EarthOzoneAbsorption, factor) ?
+        Scaled(EarthOzoneAbsorptionRec2020, factor) : ResampleToRec2020(authored);
+}
+
+SkyAtmosphereModel::Coefficients SkyAtmosphereModel::Rec2020Coefficients(const PhysicalSkySettings& settings)
+{
+    return {ResampleRayleighToRec2020(settings.rayleighScattering), ResampleToRec2020(settings.rayleighAbsorption),
+        ResampleToRec2020(settings.mieScattering), ResampleToRec2020(EffectiveMieAbsorption(settings)),
+        ResampleOzoneToRec2020(settings.ozoneAbsorption)};
+}
+
+SkyAtmosphereModel::Coefficients SkyAtmosphereModel::WorkingCoefficients(const PhysicalSkySettings& settings)
+{
+    if(ColorSpace::WorkingIsRec2020())
+    {
+        return Rec2020Coefficients(settings);
+    }
+
+    return {settings.rayleighScattering, settings.rayleighAbsorption, settings.mieScattering, EffectiveMieAbsorption(settings),
+        settings.ozoneAbsorption};
+}
+
 double SkyAtmosphereModel::CameraAltitudeMeters(const PhysicalSkySettings& settings, double cameraY)
 {
     return (std::max)(cameraY - double(settings.seaLevelMeters), MinimumCameraAltitudeMeters);
 }
 
+namespace
+{
+    SkyAtmosphereModel::Rgb ExtinctionWith(const PhysicalSkySettings& settings, const SkyAtmosphereModel::Coefficients& medium,
+        double altitudeKm);
+}
+
 SkyAtmosphereModel::Rgb SkyAtmosphereModel::Extinction(const PhysicalSkySettings& settings, double altitudeKm)
 {
+    return ExtinctionWith(settings, WorkingCoefficients(settings), altitudeKm);
+}
+
+namespace
+{
+SkyAtmosphereModel::Rgb ExtinctionWith(const PhysicalSkySettings& settings, const SkyAtmosphereModel::Coefficients& medium,
+    double altitudeKm)
+{
+    using SkyAtmosphereModel::Rgb;
     const double altitude = (std::max)(altitudeKm, 0.0);
     const double rayleighDensity = std::exp(-altitude / double(settings.rayleighScaleHeightKm));
     const double mieDensity = std::exp(-altitude / double(settings.mieScaleHeightKm));
@@ -93,18 +238,18 @@ SkyAtmosphereModel::Rgb SkyAtmosphereModel::Extinction(const PhysicalSkySettings
     const double ozoneDensity = (std::max)(0.0, 1.0 - std::abs(altitude - ozoneCentre) / ozoneHalfWidth);
 
     Rgb extinction{};
-    const std::array<float, 3> mieAbsorption = EffectiveMieAbsorption(settings);
 
     // Coefficients are stored per metre; the model works per kilometre.
     for(std::size_t channel = 0; channel < 3; ++channel)
     {
-        const double rayleigh = double(settings.rayleighScattering[channel]) + double(settings.rayleighAbsorption[channel]);
-        const double mie = double(settings.mieScattering[channel]) + double(mieAbsorption[channel]);
-        const double ozone = double(settings.ozoneAbsorption[channel]);
+        const double rayleigh = double(medium.rayleighScattering[channel]) + double(medium.rayleighAbsorption[channel]);
+        const double mie = double(medium.mieScattering[channel]) + double(medium.mieAbsorption[channel]);
+        const double ozone = double(medium.ozoneAbsorption[channel]);
         extinction[channel] = 1000.0 * (rayleigh * rayleighDensity + mie * mieDensity + ozone * ozoneDensity);
     }
 
     return extinction;
+}
 }
 
 SkyAtmosphereModel::Rgb SkyAtmosphereModel::OpticalDepth(const PhysicalSkySettings& settings, double altitudeMeters,
@@ -124,6 +269,8 @@ SkyAtmosphereModel::Rgb SkyAtmosphereModel::OpticalDepth(const PhysicalSkySettin
         return depth;
     }
 
+    const Coefficients medium = WorkingCoefficients(settings);
+
     // Midpoints of quadratically spaced segments, dense near the observer where the density is highest.
     for(int step = 0; step < stepCount; ++step)
     {
@@ -132,7 +279,7 @@ SkyAtmosphereModel::Rgb SkyAtmosphereModel::OpticalDepth(const PhysicalSkySettin
         const double segmentStart = start + length * first * first;
         const double segmentEnd = start + length * second * second;
         const double segment = segmentEnd - segmentStart;
-        const Rgb extinction = Extinction(settings, AltitudeAt(ray, 0.5 * (segmentStart + segmentEnd)));
+        const Rgb extinction = ExtinctionWith(settings, medium, AltitudeAt(ray, 0.5 * (segmentStart + segmentEnd)));
 
         for(std::size_t channel = 0; channel < 3; ++channel)
         {

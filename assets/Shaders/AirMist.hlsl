@@ -29,7 +29,7 @@
 //     still emits); nothing if none;
 //   - the piece must be seen from the origin: the same piece in the origin's cell, or a straight path through open fluid
 //     (AirTraverse, the backtrace's rules) from the origin to its sub-cell of c nearest the origin (lowest bit on a tie);
-//   - then mist += (colour * a, a) with a = densityPerStep * c / n, n the piece's sub-cells.
+//   - then mist += (color * a, a) with a = densityPerStep * c / n, n the piece's sub-cells.
 // The straight path is conservative: air around a corner from the origin receives nothing, though it is connected.
 //
 // AIR.4F.2b Point emission (Documentation/Air/AirPointEmitters4F2b.md): a fixed quantity Q dt of mist per step (density x m^3),
@@ -641,7 +641,7 @@ void CSMistPointDeposit(uint3 thread : SV_DispatchThreadID)
 //     top = min(-hy + fillHeight, hy), 0 elsewhere, with S the smoothstep from 0 to the edge softness (a step when it is 0). The bottom
 //     is not faded, so floor fog reaches the floor;
 //   - its increment a_v max(target_v p_v - density, 0), a_v = 1 - exp(-replenishment rate x dt).
-// The piece gains the largest increment (in that volume's colour), so overlapping volumes hold the largest target, never their sum,
+// The piece gains the largest increment (in that volume's color), so overlapping volumes hold the largest target, never their sum,
 // whatever their order; it never passes the target, and never removes mist above it. Temperature: of the volumes with a non-zero ΔT and
 // p_v > 0, the one with the largest p_v (then the faster response, then the larger ΔT) relaxes the piece by 1 - exp(-k p_v dt).
 // Each thread owns its cell, so the pass needs no atomics but the status counts (one per wave and volume, on the frame's first step).
@@ -713,8 +713,8 @@ float VolumePieceProfile(MistEmitter emitter, int3 local, uint64_t mask)
     return count > 0 ? total / float(count) : 0.0;
 }
 
-// Whether colour `a` wins a tie of increments over `b` (lexicographic), so even equal increments do not depend on the emitters' order.
-bool VolumeColourWins(float3 a, float3 b)
+// Whether color `a` wins a tie of increments over `b` (lexicographic), so even equal increments do not depend on the emitters' order.
+bool VolumeColorWins(float3 a, float3 b)
 {
     if(a.x != b.x)
     {
@@ -729,7 +729,7 @@ bool VolumeColourWins(float3 a, float3 b)
     return a.z > b.z;
 }
 
-// A piece's best volume so far: the density increment and its colour, and the dominant temperature volume.
+// A piece's best volume so far: the density increment and its color, and the dominant temperature volume.
 struct VolumePieceState
 {
     float density;
@@ -750,7 +750,7 @@ void VolumeVisit(MistEmitter emitter, float profile, inout VolumePieceState stat
 
     const float increment = emitter.replenishment * max(emitter.densityPerStep * profile - state.density, 0.0);
 
-    if(increment > state.increment || (increment == state.increment && increment > 0.0 && VolumeColourWins(emitter.color, state.color)))
+    if(increment > state.increment || (increment == state.increment && increment > 0.0 && VolumeColorWins(emitter.color, state.color)))
     {
         state.increment = increment;
         state.color = emitter.color;

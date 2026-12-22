@@ -34,9 +34,9 @@ constexpr std::array<MistEmitterNumericField, 24> kMistEmitterFields{{
     {"Half Extent Y (m)", 0.02f},
     {"Half Extent Z (m)", 0.02f},
     {"Rate (density/s)", 0.05f},
-    {"Colour R", 0.01f},
-    {"Colour G", 0.01f},
-    {"Colour B", 0.01f},
+    {"Color R", 0.01f},
+    {"Color G", 0.01f},
+    {"Color B", 0.01f},
     {"Density", 0.02f},
     {"Temperature (K from ambient)", 1.0f},
     {"Emission Rate (density x m^3/s)", 0.05f},
@@ -493,14 +493,14 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     }
     else if(volume)
     {
-        ImGui::TextWrapped("Keeps the box's air at the target density (a concentration, not a rate), in its colour: wherever mist is "
+        ImGui::TextWrapped("Keeps the box's air at the target density (a concentration, not a rate), in its color: wherever mist is "
             "thinner than the target it is replenished at the replenishment rate; it is never removed, so mist leaves and enters freely. "
             "The target fills the box from its bottom to the fill height, fading over the edge softness inside the sides and below the "
             "fill height's top. The temperature, independent of the density, moves the air inside toward it at its own response.");
     }
     else if(point)
     {
-        ImGui::TextWrapped("Adds the emission rate's quantity of mist per second, in its colour, whatever the radius: the radius spreads it "
+        ImGui::TextWrapped("Adds the emission rate's quantity of mist per second, in its color, whatever the radius: the radius spreads it "
             "over a smooth footprint around the emission origin, within the air the origin sees in a straight line, so a small point is "
             "dense and a large one thin. Solid geometry is never crossed. The temperature heats or cools the footprint; a jet speed "
             "above 0 blows air along the emission rotation's +Z axis (the arrow) through an Air Motor slot.");
@@ -522,7 +522,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     }
     else
     {
-        ImGui::TextWrapped("Adds mist (density = rate x density per second, in its colour) to air inside the shape that the emission "
+        ImGui::TextWrapped("Adds mist (density = rate x density per second, in its color) to air inside the shape that the emission "
             "origin sees in a straight line; solid geometry is never crossed.");
     }
 

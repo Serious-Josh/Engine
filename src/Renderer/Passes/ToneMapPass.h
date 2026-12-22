@@ -35,7 +35,7 @@ enum class ToneMapDebugView : unsigned int
     GBufferAlbedo = 18,
     // 19-31: the deferred composite's HDRI studies and the signed GI reconstruction, deleted with Ray Tracing mode L7.
     ShadingNormalViewHorizon = 32,
-    // RTXPT D.3B.0: path-trace denoiser scalar views, display-encoded in scene colour (selected by the renderer).
+    // RTXPT D.3B.0: path-trace denoiser scalar views, display-encoded in scene color (selected by the renderer).
     PathTraceDenoiserScalar = 33,
     // Visible triangles per pixel, from the G-buffer's identities (selected by the renderer; ToneMapPass's psrGBuffer).
     TriangleDensity = 37
@@ -56,6 +56,9 @@ struct ToneMapDisplayOutput
     float peakNits = 1000.0f;
     float paperWhiteNits = 203.0f;
     float uiWhiteNits = 203.0f;
+    // CS11: soft gamut compression into the display's gamut (HdrOutputMath::ResolveDisplayGamut), Rec.2020 -> display RGB.
+    bool gamutCompression = false;
+    float targetFromRec2020[3][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};
 };
 
 class ToneMapPass
@@ -74,7 +77,8 @@ class ToneMapPass
                  RenderTarget* debugRenderTarget = nullptr, RenderTarget* selectionMask = nullptr,
                  const Vector3& outlineColor = Vector3{1.0f, 0.604f, 0.0f}, unsigned int outlineThickness = 2,
                  unsigned int debugDepthIndex = 0, ToneMapOperator toneMapOperator = ToneMapOperator::Existing,
-                 unsigned int exposureStateIndex = 0, GBuffer* psrGBuffer = nullptr);
+                 unsigned int exposureStateIndex = 0, GBuffer* psrGBuffer = nullptr,
+                 D3D12_GPU_VIRTUAL_ADDRESS postConstants = 0);
     void Shutdown();
 
     // F-08: applies to every later Execute (the Editor's material previews never set it: they stay SDR).
@@ -82,6 +86,13 @@ class ToneMapPass
     const ToneMapDisplayOutput& GetDisplayOutput() const noexcept { return m_displayOutput; }
 
     private:
+    // Post processing (build/postfx): ToneMapPost.hlsl's pipeline, created at the first frame with post constants (root CBV b1).
+    bool EnsurePostPipeline();
+
     Pipeline m_pipeline;
+    Pipeline m_postPipeline;
+    ID3D12Device* m_device = nullptr;
+    ShaderLibrary* m_shaderLibrary = nullptr;
+    bool m_postPipelineTried = false;
     ToneMapDisplayOutput m_displayOutput;
 };

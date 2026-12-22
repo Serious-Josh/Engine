@@ -1,6 +1,7 @@
 #include "Editor/Editor.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "Editor/ExposureControls.h"
+#include "Editor/PostProcessControls.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Math/Math.h"
 #include <imgui.h>
@@ -379,6 +380,17 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
     {
         auto edited = camera;
         edited.exposure = exposure;
+        CommitObjectCamera(scene, *selection, object.camera, edited);
+    }
+
+    // Post processing (build/postfx): this Camera's lens and sensor when it is the viewing camera (one undoable edit per change).
+    ImGui::SeparatorText("Lens");
+    CameraLens lens = camera.lens;
+
+    if(PostProcessControls::DrawLens(lens) && !blocked && lens != camera.lens)
+    {
+        auto edited = camera;
+        edited.lens = lens;
         CommitObjectCamera(scene, *selection, object.camera, edited);
     }
 

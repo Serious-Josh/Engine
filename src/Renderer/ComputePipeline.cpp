@@ -148,7 +148,57 @@ bool ComputePipeline::Initialize(
     const std::string pipelineName = "PSO " + description.computeShader->GetName();
     m_pipelineState->SetName(std::wstring(pipelineName.begin(), pipelineName.end()).c_str());
 
+    // p2b: how to build it again (PipelineRegistry::RebuildAll).
+    auto rebuild = std::make_shared<RebuildInfo>();
+    rebuild->description = description;
+    rebuild->computeShader = PipelineRegistry::KeyOf(description.computeShader, ShaderStage::Compute);
+    m_rebuild = std::move(rebuild);
     return true;
+}
+
+PipelineRegistry::RebuildResult ComputePipeline::Rebuild(ID3D12Device* device, ShaderLibrary& library, std::string& problem)
+{
+    using PipelineRegistry::RebuildResult;
+
+    if(!m_rebuild || !m_pipelineState)
+    {
+        return RebuildResult::Idle;
+    }
+
+    if(!m_rebuild->computeShader.valid)
+    {
+        problem = "a compute pipeline's shader has no library key";
+        return RebuildResult::Skipped;
+    }
+
+    ComputePipelineDescription description = m_rebuild->description;
+    description.computeShader = PipelineRegistry::Resolve(library, m_rebuild->computeShader);
+
+    if(!description.computeShader)
+    {
+        problem = "cannot compile " + m_rebuild->computeShader.path + ":" + m_rebuild->computeShader.entryPoint;
+        return RebuildResult::Failed;
+    }
+
+    ComputePipeline rebuilt;
+
+    if(!rebuilt.Initialize(device, description))
+    {
+        problem = "cannot create the compute pipeline for " + m_rebuild->computeShader.path;
+        return RebuildResult::Failed;
+    }
+
+    if(rebuilt.m_rootSignature != m_rootSignature)
+    {
+        PipelineRegistry::NoteRootSignatureReplaced(m_rebuild->computeShader.path + ":" + m_rebuild->computeShader.entryPoint);
+    }
+
+    std::swap(m_rootSignature, rebuilt.m_rootSignature);
+    std::swap(m_pipelineState, rebuilt.m_pipelineState);
+    std::swap(m_createdFromCache, rebuilt.m_createdFromCache);
+    std::swap(m_rebuild, rebuilt.m_rebuild);
+    rebuilt.Shutdown();
+    return RebuildResult::Rebuilt;
 }
 
 void ComputePipeline::CopyFrom(const ComputePipeline& source)
@@ -157,6 +207,7 @@ void ComputePipeline::CopyFrom(const ComputePipeline& source)
     Shutdown();
     m_rootSignature = source.m_rootSignature;
     m_pipelineState = source.m_pipelineState;
+    m_rebuild = source.m_rebuild;
     if(m_rootSignature) m_rootSignature->AddRef();
     if(m_pipelineState) m_pipelineState->AddRef();
 }

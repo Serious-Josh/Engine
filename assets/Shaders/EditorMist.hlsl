@@ -3,27 +3,27 @@
 //      reach of a sample's footprint), so a ray can skip a clear brick without changing any sample it takes;
 //   2. CSRaymarch: per pixel of the reduced-resolution target, a ray from the camera through the window's box, ending at the scene
 //      depth, sampled at fixed steps from a stable per-pixel offset; emission-absorption front to back, ending early when nearly
-//      opaque; writes (premultiplied colour, transmittance) and the scene distance the ray ended at;
+//      opaque; writes (premultiplied color, transmittance) and the scene distance the ray ended at;
 //   3. VSComposite / PSComposite: a full-screen triangle into the final scene image, upsampling depth-aware (the reduced samples whose
-//      scene distance matches the pixel's) with straight-alpha blending of (colour / alpha, alpha = 1 - transmittance), which gives
-//      scene * transmittance + colour.
-// Mist colour is display-referred: it is composited into the final (tone-mapped) image as authored.
+//      scene distance matches the pixel's) with straight-alpha blending of (color / alpha, alpha = 1 - transmittance), which gives
+//      scene * transmittance + color.
+// Mist color is display-referred: it is composited into the final (tone-mapped) image as authored.
 //
 // AIR.4F F4.1 flow-advected Worley detail (when detailEnabled): each sample's density is the simulated density times
 // lerp(1, noise / mean(noise), detailStrength), so mist stays absent where the simulation has none and its average is kept. The noise
 // is a tileable 3D texture (wrap, trilinear) sampled at flow-advected coordinates by the dual-phase flow-map method: two phases half
 // a period apart, each (x - v * tau) / detailScale + its cycle's offset, with tau the time since the phase's last restart (never the
 // total time) and v the local piece-aware velocity (AirRenderMistAndVelocity); the phases crossfade (weights 1 - |2 * phase - 1|), so
-// a phase restarts only while invisible. Colour is unchanged: only the density is modulated.
+// a phase restarts only while invisible. Color is unchanged: only the density is modulated.
 //
 // AIR.4F F4.3 single scattering (lightingEnabled): the mist scatters the scene's light toward the camera instead of showing its authored
-// colour. Each segment adds transmittance * (1 - exp(-extinction * density * segment)) * albedo * scattering * inScattered, where
-// albedo is the mist's colour (premultiplied colour / density), scattering the scattering strength, and inScattered the light arriving
+// color. Each segment adds transmittance * (1 - exp(-extinction * density * segment)) * albedo * scattering * inScattered, where
+// albedo is the mist's color (premultiplied color / density), scattering the scattering strength, and inScattered the light arriving
 // at the sample weighted by the Henyey-Greenstein phase function (anisotropy g): the sun, shadowed by CSSunVisibility's per-piece
 // visibility; each table Light, unshadowed (EvaluateSceneLightIncidence, as deferred lighting does); and (F4.3.1) a fraction of the
 // environment's mean radiance, from the diffuse irradiance cube deferred lighting uses (EnvironmentRadiance). That is
 // the exact integral over a segment of constant density and light, so F4.2's cut-off last segment is weighted correctly. Lit mist is
-// scene radiance: the Renderer composites it into the HDR scene colour before tone mapping.
+// scene radiance: the Renderer composites it into the HDR scene color before tone mapping.
 
 #include "SceneDepth.hlsli"
 #include "AirPath.hlsli"
@@ -61,13 +61,13 @@ cbuffer EditorMistConstants : register(b0)
     // bilinear).
     uint jitterEnabled;
     uint wideUpsample;
-    // AIR.4F F4.3: single scattering (0: F4.2's unlit colour), the sun visibility buffer (AirNoVisibility: the sun is unshadowed), the
+    // AIR.4F F4.3: single scattering (0: F4.2's unlit color), the sun visibility buffer (AirNoVisibility: the sun is unshadowed), the
     // scattering strength (a multiplier on the albedo) and the Henyey-Greenstein anisotropy g.
     uint lightingEnabled;
     uint visibilityIndex;
     float scattering;
     float anisotropy;
-    // The direction the sun's light travels, and its value (colour x intensity, in render units, as deferred lighting uses it).
+    // The direction the sun's light travels, and its value (color x intensity, in render units, as deferred lighting uses it).
     // AIR.4F.2d.3e: the indirect scattering strength k (0 to 1; 0: no indirect fill, and CSIndirectFill does not run) and the gather's
     // reach in metres (CSIndirectFill).
     float3 sunDirection;
@@ -511,7 +511,7 @@ void CSSunVisibility(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 // A hardware-filterable copy of the mist for the march's footprints (Volumetric_Fog_Optimization_Report.md, section 3.4 and item 1).
 // Three 3D textures the size of the AIR window, indexed by slot (AirSlotOf), so a texel's +1 neighbour on each axis is the next slot and
 // wraps exactly where the toroidal storage does:
-//   - mist (RGBA32F): piece 0's premultiplied colour and density;
+//   - mist (RGBA32F): piece 0's premultiplied color and density;
 //   - velocity (RGBA32F): piece 0's velocity (xyz) and its decoded sun visibility (w; 1 without a visibility buffer);
 //   - flags (RG32F): x describes the 2 x 2 x 2 footprint whose minimum corner is this cell (below); y is piece 0's decoded indirect
 //     fill (0 without a visibility buffer).
@@ -1338,7 +1338,7 @@ bool FroxelHistoryCoordinate(float3 world, out float3 coordinate)
 // V1b-2: variance clipping (Lerviks 2026, eqs. 2.3-2.8, the 6-tap neighbourhood of its Frostbite implementation). Over the traced
 // centre and its traced face neighbours (N of them; neighbours outside the volume or untraced are left out): m1 = sum c, m2 = sum c^2,
 // mu = m1 / N, sigma = sqrt(|m2 / N - mu^2|), and the history is limited to [mu - gamma sigma, mu + gamma sigma]. With one scalar
-// channel, the thesis's clip toward the box centre is exactly this clamp, and no colour space applies.
+// channel, the thesis's clip toward the box centre is exactly this clamp, and no color space applies.
 float2 FroxelClipBounds(uint3 froxel, float current, ByteAddressBuffer traced)
 {
     static const int3 Faces[6] = {int3(-1, 0, 0), int3(1, 0, 0), int3(0, -1, 0), int3(0, 1, 0), int3(0, 0, -1), int3(0, 0, 1)};
@@ -1482,7 +1482,7 @@ void CSFroxelResolve(uint3 froxel : SV_DispatchThreadID)
 // The medium along the ray: extinction w_mist(d) sigma_mist + w_haze(d) h(y) sigma_haze at camera distance d and height y,
 // sigma_haze = 1 / attenuation distance everywhere (the whole world, not only the AIR window). AIR.4F.2d.3b: each medium has its own
 // near clearance w (smoothstep from its distance over its transition; 1 when off), and the haze its height profile h (HeightWeight;
-// 1 when unbounded). Each medium scatters with its own albedo (mist: its colour; haze: hazeAlbedo; both times the scattering tint and strength), so
+// 1 when unbounded). Each medium scatters with its own albedo (mist: its color; haze: hazeAlbedo; both times the scattering tint and strength), so
 // a segment's scattered light is (sigma_mist albedo_mist L_mist + sigma_haze albedo_haze L_haze) / sigma x (1 - exp(-sigma ds)).
 //   - L_mist is the march's light at the sample, with the mist's per-piece sun visibility;
 //   - L_haze is the same light with the sun and ambient that reach the air there (HazeDaylight, the haze light cache);
@@ -1529,7 +1529,7 @@ static const float3 IndirectAxes[3] = {float3(0.880283169, -0.058163349, 0.47087
 static const uint IndirectMaximumSteps = 32;
 
 // AIR.4F.2d.3e: the scattering medium at a point (cell units from the window's minimum), interpreted as the raymarch interprets the mist:
-// extinction sigma = density x extinction, albedo the mean of colour / density x tint x scattering, and the sun's coverage V. Taken
+// extinction sigma = density x extinction, albedo the mean of color / density x tint x scattering, and the sun's coverage V. Taken
 // from the point's own fluid piece without blending across pieces; a solid sub-cell holds no medium. Beyond the window `inside` is
 // false: nothing is represented there.
 struct IndirectMedium
@@ -2747,8 +2747,8 @@ void CSFroxelLocalLights(uint3 froxel : SV_DispatchThreadID)
     output[froxel] = float4(all(isfinite(light)) ? max(light, 0.0) : float3(0.0, 0.0, 0.0), 1.0);
 }
 
-// V1c-2b: AirRenderMistAndVelocity's `indirect` at a point, without its colour, velocity and sun visibility. The fill there is 0 unless the
-// blended density is positive, so the density's blend (alone, not the colour) is still needed. On the open path (every footprint corner
+// V1c-2b: AirRenderMistAndVelocity's `indirect` at a point, without its color, velocity and sun visibility. The fill there is 0 unless the
+// blended density is positive, so the density's blend (alone, not the color) is still needed. On the open path (every footprint corner
 // a whole cell or outside the window, the common case) this repeats that function's arithmetic on the density channel alone:
 // AirRenderMistOpen's piece-0 blend of `.a` (one 4-byte load per corner instead of 16), then the same fill blend. Any footprint touching
 // geometry takes the full function, so the result is identical by construction there.
@@ -2887,7 +2887,7 @@ float FroxelSunVisibilityFrom(uint sunSource, float2 uv, float distance)
     return FroxelSunVisibility(uv, distance);
 }
 
-// The whole ray through mist and haze (see the comment above): (premultiplied colour, transmittance). V1a: `sunSource` (a literal at
+// The whole ray through mist and haze (see the comment above): (premultiplied color, transmittance). V1a: `sunSource` (a literal at
 // each kernel, so the production kernels compile without the froxel code) picks the mist's sun visibility (FroxelSunVisibilityFrom).
 float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDistance, bool bounded, uint sunSource,
     bool renderVolume = false, bool counting = false, bool froxelLights = false)
@@ -3265,7 +3265,7 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
                 }
 
                 const float absorbed = 1.0 - exp(-density * extinction * segment);
-                // The mist's colour: a convex blend of the pieces' colours, bounded even where the density is tiny.
+                // The mist's color: a convex blend of the pieces' colors, bounded even where the density is tiny.
                 const float3 albedo = mist.rgb / mist.a;
 
                 if(lightingEnabled != 0)
@@ -3953,7 +3953,7 @@ float DistanceWeight(float reduced, float full)
 // Gaussian (1 2 1 x 1 2 1) over the reduced result, each neighbour also
 // weighted by how alike its scene distance is to the centre's (DistanceWeight, the composite's), so mist does not bleed across
 // silhouettes. In-scattered light and transmittance take the same normalized weights: both are linear in the composite (scene x T + L),
-// so the mean of nearby pixels' results keeps energy and colour. Neighbours off the target are skipped; the centre always counts.
+// so the mean of nearby pixels' results keeps energy and color. Neighbours off the target are skipped; the centre always counts.
 [numthreads(8, 8, 1)]
 void CSFilterIntegrated(uint3 thread : SV_DispatchThreadID)
 {
@@ -4370,7 +4370,7 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
             color, transmittance, opticalDepth);
     }
 
-    // Front to back over the slices: an inclusive scan of (colour, transmittance) composites.
+    // Front to back over the slices: an inclusive scan of (color, transmittance) composites.
     float4 state = float4(color, transmittance);
     transparentSliceState[slice] = state;
     GroupMemoryBarrierWithGroupSync();

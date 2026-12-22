@@ -75,6 +75,7 @@ namespace MaterialParameterPropagation
         material.pathTracedTransmission = data.pathTracedTransmission;
         material.emissionLuminance = data.emissionLuminance;
         std::copy(data.emissionColor.begin(), data.emissionColor.end(), material.emissionColor);
+        material.emissionInput = data.emissionInput;
         material.shadowMode = data.shadowMode;
         material.renderOrder = data.renderOrder;
         material.passOrder = data.passOrder;

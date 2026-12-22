@@ -1,7 +1,191 @@
 #include "Pipeline.h"
+#include "ComputePipeline.h"
+#include "Renderer/RayTracing/RayTracingPipeline.h"
+#include "Renderer/Shader/ShaderLibrary.h"
 #include "Debug/TransitionTiming.h"
 
 #include <wrl/client.h>
+
+#include <chrono>
+#include <mutex>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+// p2b live working color space switch: the registry of live pipelines (PipelineRegistry.h).
+namespace
+{
+    struct RegisteredPipelines
+    {
+        std::mutex mutex;
+        std::unordered_set<Pipeline*> graphics;
+        std::unordered_set<ComputePipeline*> compute;
+        std::unordered_set<RayTracingPipeline*> rayTracing;
+        std::size_t rootSignaturesReplaced = 0;
+        std::string replacedRootSignatures;
+    };
+
+    // Never destroyed: pipelines with static storage may unregister after other statics are gone.
+    RegisteredPipelines& Registered()
+    {
+        static RegisteredPipelines* registered = new RegisteredPipelines;
+        return *registered;
+    }
+}
+
+namespace PipelineRegistry
+{
+    void Register(Pipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().graphics.insert(pipeline);
+    }
+
+    void Unregister(Pipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().graphics.erase(pipeline);
+    }
+
+    void Register(ComputePipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().compute.insert(pipeline);
+    }
+
+    void Unregister(ComputePipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().compute.erase(pipeline);
+    }
+
+    void Register(RayTracingPipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().rayTracing.insert(pipeline);
+    }
+
+    void Unregister(RayTracingPipeline* pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        Registered().rayTracing.erase(pipeline);
+    }
+
+    void NoteRootSignatureReplaced(const std::string& pipeline)
+    {
+        std::lock_guard lock(Registered().mutex);
+        ++Registered().rootSignaturesReplaced;
+        Registered().replacedRootSignatures += (Registered().replacedRootSignatures.empty() ? "" : ", ") + pipeline;
+    }
+
+    // ShaderLibrary::Load names a shader "<path>:<entry point>".
+    ShaderKey KeyOf(const Shader* shader, ShaderStage stage)
+    {
+        ShaderKey key;
+
+        if(!shader)
+        {
+            return key;
+        }
+
+        const std::string& name = shader->GetName();
+        const std::size_t colon = name.rfind(':');
+
+        if(colon == std::string::npos || colon == 0 || colon + 1 == name.size())
+        {
+            return key;
+        }
+
+        key.path = name.substr(0, colon);
+        key.entryPoint = name.substr(colon + 1);
+        key.stage = stage;
+        key.valid = true;
+        return key;
+    }
+
+    const Shader* Resolve(ShaderLibrary& library, const ShaderKey& key)
+    {
+        if(!key.valid)
+        {
+            return nullptr;
+        }
+
+        ShaderDescription description{};
+        description.path = key.path.c_str();
+        description.entryPoint = key.entryPoint.c_str();
+        description.stage = key.stage;
+        return library.Load(description);
+    }
+
+    Report RebuildAll(ID3D12Device5* device, ShaderLibrary& library)
+    {
+        const auto started = std::chrono::steady_clock::now();
+        Report report;
+
+        // Snapshots: a rebuild constructs (and registers) temporary pipelines.
+        std::vector<Pipeline*> graphics;
+        std::vector<ComputePipeline*> compute;
+        std::vector<RayTracingPipeline*> rayTracing;
+        {
+            std::lock_guard lock(Registered().mutex);
+            graphics.assign(Registered().graphics.begin(), Registered().graphics.end());
+            compute.assign(Registered().compute.begin(), Registered().compute.end());
+            rayTracing.assign(Registered().rayTracing.begin(), Registered().rayTracing.end());
+            Registered().rootSignaturesReplaced = 0;
+            Registered().replacedRootSignatures.clear();
+        }
+
+        const auto count = [&](RebuildResult result, std::size_t& rebuilt, const std::string& problem)
+        {
+            switch(result)
+            {
+            case RebuildResult::Rebuilt:
+                ++rebuilt;
+                break;
+            case RebuildResult::Skipped:
+                ++report.skipped;
+                break;
+            case RebuildResult::Failed:
+                ++report.failed;
+                break;
+            case RebuildResult::Idle:
+                break;
+            }
+
+            if(result != RebuildResult::Rebuilt && result != RebuildResult::Idle && report.firstProblem.empty())
+            {
+                report.firstProblem = problem;
+            }
+        };
+
+        for(Pipeline* pipeline : graphics)
+        {
+            std::string problem;
+            count(pipeline->Rebuild(device, library, problem), report.graphics, problem);
+        }
+
+        for(ComputePipeline* pipeline : compute)
+        {
+            std::string problem;
+            count(pipeline->Rebuild(device, library, problem), report.compute, problem);
+        }
+
+        for(RayTracingPipeline* pipeline : rayTracing)
+        {
+            std::string problem;
+            count(pipeline->Rebuild(device, library, problem), report.rayTracing, problem);
+        }
+
+        {
+            std::lock_guard lock(Registered().mutex);
+            report.rootSignaturesReplaced = Registered().rootSignaturesReplaced;
+            report.replacedRootSignatures = Registered().replacedRootSignatures;
+        }
+
+        report.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return report;
+    }
+}
 
 namespace
 {
@@ -281,7 +465,7 @@ bool Pipeline::Initialize(
     }
 
     // F2: opacity accumulation on render target 0 (the RR transparency layer's opacity); target 1 blends straight-alpha "over"
-    // (the layer's motion: alpha 1 writes, 0 keeps); target 2 accumulates alpha only (the layer colour's coverage, a + a' (1 - a)).
+    // (the layer's motion: alpha 1 writes, 0 keeps); target 2 accumulates alpha only (the layer color's coverage, a + a' (1 - a)).
     if(description.opacityBlend && description.renderTargets.count > 0)
     {
         blendDescription.IndependentBlendEnable = description.renderTargets.count > 1 ? TRUE : FALSE;
@@ -458,7 +642,76 @@ bool Pipeline::Initialize(
         m_variantFormat = description.renderTarget0Variant;
     }
 
+    // p2b: how to build it again (PipelineRegistry::RebuildAll).
+    auto rebuild = std::make_shared<RebuildInfo>();
+    rebuild->description = description;
+    rebuild->hasVertexLayout = description.vertexLayout != nullptr;
+
+    if(description.vertexLayout)
+    {
+        rebuild->vertexLayout = *description.vertexLayout;
+    }
+
+    rebuild->vertexShader = PipelineRegistry::KeyOf(description.vertexShader, ShaderStage::Vertex);
+    rebuild->pixelShader = PipelineRegistry::KeyOf(description.pixelShader, ShaderStage::Pixel);
+    rebuild->amplificationShader = PipelineRegistry::KeyOf(description.amplificationShader, ShaderStage::Amplification);
+    rebuild->meshShader = PipelineRegistry::KeyOf(description.meshShader, ShaderStage::Mesh);
+    m_rebuild = std::move(rebuild);
     return true;
+}
+
+PipelineRegistry::RebuildResult Pipeline::Rebuild(ID3D12Device* device, ShaderLibrary& library, std::string& problem)
+{
+    using PipelineRegistry::RebuildResult;
+
+    if(!m_rebuild || !IsInitialized())
+    {
+        return RebuildResult::Idle;
+    }
+
+    PipelineDescription description = m_rebuild->description;
+    description.vertexLayout = m_rebuild->hasVertexLayout ? &m_rebuild->vertexLayout : nullptr;
+    const std::pair<const Shader**, const PipelineRegistry::ShaderKey*> slots[] = {
+        {&description.vertexShader, &m_rebuild->vertexShader}, {&description.pixelShader, &m_rebuild->pixelShader},
+        {&description.amplificationShader, &m_rebuild->amplificationShader}, {&description.meshShader, &m_rebuild->meshShader}};
+
+    for(const auto& [shader, key] : slots)
+    {
+        if(!*shader)
+        {
+            continue;
+        }
+
+        if(!key->valid)
+        {
+            problem = "a graphics pipeline's shader has no library key";
+            return RebuildResult::Skipped;
+        }
+
+        if(!(*shader = PipelineRegistry::Resolve(library, *key)))
+        {
+            problem = "cannot compile " + key->path + ":" + key->entryPoint;
+            return RebuildResult::Failed;
+        }
+    }
+
+    Pipeline rebuilt;
+
+    if(!rebuilt.Initialize(device, description))
+    {
+        problem = "cannot create the graphics pipeline for " + m_rebuild->pixelShader.path;
+        return RebuildResult::Failed;
+    }
+
+    if(rebuilt.m_rootSignature != m_rootSignature)
+    {
+        PipelineRegistry::NoteRootSignatureReplaced(m_rebuild->vertexShader.path + " / " + m_rebuild->pixelShader.path +
+            m_rebuild->meshShader.path);
+    }
+
+    Swap(rebuilt);
+    rebuilt.Shutdown();
+    return RebuildResult::Rebuilt;
 }
 
 void Pipeline::Shutdown()
@@ -542,6 +795,7 @@ ID3D12RootSignature* Pipeline::GetRootSignature() const
 
 void Pipeline::Swap(Pipeline& other) noexcept
 {
+    std::swap(m_rebuild, other.m_rebuild);
     std::swap(m_rootSignature, other.m_rootSignature);
     std::swap(m_pipelineState, other.m_pipelineState);
     std::swap(m_mirroredPipelineState, other.m_mirroredPipelineState);

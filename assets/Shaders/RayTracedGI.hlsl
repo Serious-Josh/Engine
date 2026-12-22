@@ -1,4 +1,5 @@
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "MaterialLighting.hlsli"
 #include "SceneLights.hlsli"
 #include "DiffuseHDRIConfig.hlsli"
@@ -90,7 +91,7 @@ cbuffer GIConstants : register(b0)
 // Decal phase P1: decals on GI hits (GIApplyDecals).
 #include "SurfaceAccumulation.hlsli"
 
-// Decal phase P1: the hit tier on a GI hit's colour and metalness (incoming: the ray's direction; coneWidth: the ray cone's
+// Decal phase P1: the hit tier on a GI hit's color and metalness (incoming: the ray's direction; coneWidth: the ray cone's
 // world width at the hit, negative for level 0). The diffuse bounce reads only those two.
 // p5-emissive-lights: the emission (nits) the decals at the last shaded GI hit add (GIApplyDecals; 0 without any).
 static float3 g_giDecalEmission = float3(0.0f, 0.0f, 0.0f);
@@ -309,7 +310,7 @@ float3 ShadeGISecondaryEnvironmentOnly(GIPayload surface, float3 secondaryPositi
     }
 
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 sampledColor = RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb;
+    float3 sampledColor = WorkingFromAsset(RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb);
 
     if(!all(isfinite(sampledColor)))
     {
@@ -318,7 +319,7 @@ float3 ShadeGISecondaryEnvironmentOnly(GIPayload surface, float3 secondaryPositi
 
     float3 diffuseColor = max(saturate(material.baseWeight) * material.baseColor * sampledColor, 0.0f);
 
-    // P-13: a subsurface material's diffuse colour is its front colour.
+    // P-13: a subsurface material's diffuse color is its front color.
     if(MaterialHasSubsurface(material))
     {
         float3 frontColor = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
@@ -390,7 +391,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
     }
 
     Texture2D<float4> materialTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 sampledColor = RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb;
+    float3 sampledColor = WorkingFromAsset(RayConeSample(materialTexture, materialSampler, surface.uv, surface.coneWidth).rgb);
 
     if(!all(isfinite(sampledColor)))
     {
@@ -399,7 +400,7 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
 
     float3 albedo = material.baseColor * sampledColor;
 
-    // P-13: a subsurface material's diffuse colour is its front colour.
+    // P-13: a subsurface material's diffuse color is its front color.
     if(MaterialHasSubsurface(material))
     {
         albedo = MaterialSubsurfaceFrontColor(material, material.baseColor * sampledColor,
@@ -894,8 +895,8 @@ void GIRayGeneration()
 
             if(all(isfinite(probes)) && probes.a > 0.0f)
             {
-                const float cap = 4.0f * dot(probes.rgb, float3(0.2126f, 0.7152f, 0.0722f)) / PI + 1.0e-4f;
-                const float luminance = dot(hitEmission, float3(0.2126f, 0.7152f, 0.0722f));
+                const float cap = 4.0f * dot(probes.rgb, WorkingLuminanceWeights) / PI + 1.0e-4f;
+                const float luminance = dot(hitEmission, WorkingLuminanceWeights);
                 const float capped = luminance > cap ? cap / luminance : 1.0f;
                 hitEmission *= lerp(1.0f, capped, probes.a);
             }

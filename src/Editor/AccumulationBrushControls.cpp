@@ -2,10 +2,11 @@
 // Paint tool additions (2026-12-21): the brush is the Editor brush component (Editor/Brush): its panel draws the presets, the
 // brush's sections and the stroke preview, and this tool adds its own sections (Channels, Erase, Object Lock) and turns the
 // brush's samples into accumulation splats (AccumulationBrushShapes).
-// Brush tips and eraser (2026-12-21): any decal material's colour or mask texture as a tip; the Paint / Erase tool (X switches,
+// Brush tips and eraser (2026-12-21): any decal material's color or mask texture as a tip; the Paint / Erase tool (X switches,
 // Shift erases one stroke), with its own Erase strength and what it erases in the Erase section.
 
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/AccumulationBrushShapes.h"
@@ -30,7 +31,7 @@
 namespace
 {
     constexpr const char* ChannelNames[Accumulation::ChannelCount] = {"Grime", "Soot", "Dust", "Wetness", "Snow", "Ice"};
-    // Each channel's colour in the panel's preview (as its deposit tints a surface).
+    // Each channel's color in the panel's preview (as its deposit tints a surface).
     constexpr ImU32 ChannelInks[Accumulation::ChannelCount] = {IM_COL32(107, 94, 77, 255), IM_COL32(16, 14, 13, 255),
         IM_COL32(158, 143, 120, 255), IM_COL32(56, 92, 158, 255), IM_COL32(237, 240, 245, 255), IM_COL32(158, 219, 242, 255)};
     // Strokes kept for undo; the oldest go first.
@@ -55,7 +56,7 @@ namespace
             "");
     }
 
-    // The textures of the project's decal materials (colour and mask), labelled by material.
+    // The textures of the project's decal materials (color and mask), labelled by material.
     std::vector<std::pair<std::string, std::string>> ListTipTextures(const ProjectPaths& projectPaths,
         const ProjectAssetRegistry& registry)
     {
@@ -82,7 +83,7 @@ namespace
                     textures.emplace_back(label, *reference);
                 }
             };
-            add(name + " (colour)", material.colorTexture);
+            add(name + " (color)", material.colorTexture);
             add(name + " (mask)", material.maskTexture);
         }
 
@@ -125,7 +126,7 @@ namespace
             ImGui::SetNextItemWidth(-FLT_MIN);
             float percent = target.channelAmounts[channel] * 100.0f;
 
-            if(ImGui::SliderFloat("##amount", &percent, 0.0f, 100.0f, "%.0f%%"))
+            if(SliderInput::SliderFloat("##amount", &percent, 0.0f, 100.0f, "%.0f%%"))
             {
                 target.channelAmounts[channel] = std::clamp(percent / 100.0f, 0.0f, 1.0f);
             }
@@ -185,7 +186,7 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
     AccumulationBrushShapes::Target& target = brush.target;
     Brush::PanelClient client;
     client.presetsFileName = "AccumulationBrushPresets.json";
-    client.inkColour = PreviewInk(target);
+    client.inkColor = PreviewInk(target);
     client.savePreset = [&target]() { return AccumulationBrushShapes::ToJson(target); };
     client.applyPreset = [&target, &brush](const nlohmann::json& json)
     {
@@ -236,7 +237,7 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
 
         float percent = brush.settings.eraseFlow * 100.0f;
 
-        if(ImGui::SliderFloat("Erase strength", &percent, 1.0f, 100.0f, "%.0f%%"))
+        if(SliderInput::SliderFloat("Erase strength", &percent, 1.0f, 100.0f, "%.0f%%"))
         {
             brush.settings.eraseFlow = std::clamp(percent / 100.0f, 0.01f, 1.0f);
         }
@@ -562,7 +563,7 @@ void Editor::DrawDecalBudgetReadout(const IDemoScene& scene, ImDrawList& draw, I
             std::to_string(DecalLimits::DecalsPerCellWarning) + "+) " + std::to_string(m_decalCellStatistics.crowdedCells) +
             ", entries over " + std::to_string(DecalLimits::DecalsPerCell) + ": " +
             std::to_string(m_decalCellStatistics.droppedEntries));
-        lines.push_back("Colour: decals per 1 m cell, blue 1 to red 32");
+        lines.push_back("Color: decals per 1 m cell, blue 1 to red 32");
     }
     else
     {

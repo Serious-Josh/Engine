@@ -28,18 +28,18 @@ namespace CookedMesh
         inline constexpr std::uint32_t SectionAlignment = 8;
         inline constexpr std::uint32_t VertexAlignment = 16;
         // Header flags. HasVertexColors: one RGBA8 value per vertex (R first) follows the indices, section-aligned; a mesh
-        // without colours has neither the flag nor the section.
+        // without colors has neither the flag nor the section.
         inline constexpr std::uint32_t HasVertexColors = 1;
         inline constexpr std::uint32_t VertexColorBytes = 4;
         // HasLevels: coarser levels of detail follow everything above (a mesh with only level 0 has neither the flag nor the
         // sections, so its bytes are as before levels existed). Header::LevelCount levels: a table of LevelBytes records,
-        // then per level its submeshes, vertices, indices and colours. See the Level offsets.
+        // then per level its submeshes, vertices, indices and colors. See the Level offsets.
         inline constexpr std::uint32_t HasLevels = 2;
         inline constexpr std::uint32_t MaximumCoarserLevels = 7;
         inline constexpr std::uint32_t LevelBytes = 64;
         // First index, index count, material slot, reserved. The name is the material slot's.
         inline constexpr std::uint32_t LevelSubmeshBytes = 16;
-        // HasLevelMorph: one MeshLevelMorph (four floats) per vertex follows the vertex colours.
+        // HasLevelMorph: one MeshLevelMorph (four floats) per vertex follows the vertex colors.
         inline constexpr std::uint32_t HasLevelMorph = 4;
         inline constexpr std::uint32_t LevelMorphBytes = 16;
         // HasDisplacementAdjacency: level 0's MeshDisplacementAdjacency follows everything above (the levels included), as

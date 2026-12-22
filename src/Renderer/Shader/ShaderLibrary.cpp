@@ -58,6 +58,46 @@ std::size_t ShaderLibrary::AdoptShaders(ShaderLibrary& other)
     return adopted;
 }
 
+std::size_t ShaderLibrary::RecompileShaders()
+{
+    if(m_packaged)
+    {
+        return 0;
+    }
+
+    std::size_t failed = 0;
+    const std::wstring shaderRootString = m_shaderRoot.wstring();
+
+    for(auto& [key, shader] : m_shaders)
+    {
+        if(!shader)
+        {
+            continue;
+        }
+
+        const std::wstring shaderPathString = (m_shaderRoot / key.path).wstring();
+        const std::wstring entryPointString = std::filesystem::path(key.entryPoint).wstring();
+        ShaderCompileDescription compileDescription{};
+        compileDescription.path = shaderPathString.c_str();
+        compileDescription.entryPoint = entryPointString.c_str();
+        compileDescription.stage = key.stage;
+        compileDescription.shaderRoot = shaderRootString.c_str();
+        compileDescription.usePersistentCache = true;
+        ShaderCompileResult compileResult{};
+
+        if(!m_compiler.Compile(compileDescription, compileResult) ||
+            !shader->Initialize(compileResult.bytecode.data(), compileResult.bytecode.size()))
+        {
+            ++failed;
+            continue;
+        }
+
+        ++(compileResult.cacheHit ? m_cacheHits : m_compiles);
+    }
+
+    return failed;
+}
+
 Shader* ShaderLibrary::Load(const ShaderDescription& description)
 {
     if (!description.path || !description.entryPoint)
@@ -193,7 +233,8 @@ bool ShaderLibrary::IsLibraryCurrent(
         return false;
     }
 
-    return m_packaged || ShaderCompiler::DependenciesUnchanged(library.dependencies);
+    return m_packaged || (library.workingColorSpace == ShaderCompiler::CompileWorkingColorSpace() &&
+        ShaderCompiler::DependenciesUnchanged(library.dependencies));
 }
 
 namespace

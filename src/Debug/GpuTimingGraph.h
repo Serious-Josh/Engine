@@ -1,6 +1,7 @@
 #pragma once
 
 #include "GpuTimingRegionNames.h"
+#include "Editor/SliderInput.h"
 #include "imgui.h"
 #include <cstdio>
 
@@ -101,7 +102,7 @@ class GpuTimingGraph
         ImGui::Combo("Mode", &m_mode, "Absolute Timing (ms)\0Delta From Baseline (ms)\0");
 
         ImGui::SetNextItemWidth(180.0f);
-        ImGui::SliderInt("Visible samples", &m_visibleSamples, 30, 120);
+        SliderInput::SliderInt("Visible samples", &m_visibleSamples, 30, 120);
         ImGui::SameLine();
         ImGui::Checkbox("Auto-scale Y", &m_autoScale);
 

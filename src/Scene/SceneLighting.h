@@ -35,6 +35,8 @@ struct ResolvedSceneLight
     bool rangeAttenuation = true;
     float innerConeAngle = 0.0f;
     float outerConeAngle = 0.0f;
+    // LightComponent::colorInput (CS10/CS10c).
+    ColorInput colorInput;
 
     // The owning scene object's stable ID. Identity only: no lighting path reads it (RTXPT.3 RTXDI only).
     std::string objectID;

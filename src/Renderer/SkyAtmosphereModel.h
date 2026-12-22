@@ -17,6 +17,42 @@ namespace SkyAtmosphereModel
 {
     using Rgb = std::array<double, 3>;
 
+    // Working color space CS4. The stored coefficients (PhysicalSkySettings, per metre) are Hillaire's: the medium sampled at
+    // 680 / 550 / 440 nm, the wavelengths Rec.709's channels stand for. A Rec.2020 working space evaluates the medium at Rec.2020's
+    // primaries, 630 / 532 / 467 nm (ITU-R BT.2020's monochromatic primaries); the stored settings stay as authored.
+    //   Rayleigh: lambda^-4 from Hillaire's values (Earth 7.875e-6, 15.488e-6, 26.084e-6 per metre).
+    //   Ozone: the absorption cross-section at those wavelengths (Serdyuchenko et al. 2014, "High spectral resolution ozone
+    //     absorption cross-sections - Part 2", Atmos. Meas. Tech. 7, 625-636, 293 K; the 10 nm table of Bruneton's "Precomputed
+    //     Atmospheric Scattering: a New Implementation" (2017) demo, interpolated linearly) times 300 DU over 15 km
+    //     (5.374e18 per cubic metre), which reproduces Hillaire's 680 / 550 / 440 nm values to four digits.
+    //   Mie (grey) stays equal. Any other authored triple, or a non-Earth Rayleigh or ozone that is not a multiple of Earth's, is
+    //   resampled through the quadratic in log(coefficient) over log(wavelength) through its three values (exact for a power law
+    //   such as lambda^-4); a triple with a zero or negative value is interpolated linearly in wavelength instead (the Rec.2020
+    //   wavelengths lie inside 440-680 nm, so neither extrapolates).
+    inline constexpr std::array<double, 3> Rec709Wavelengths{680.0, 550.0, 440.0};
+    inline constexpr std::array<double, 3> Rec2020Wavelengths{630.0, 532.0, 467.0};
+    inline constexpr std::array<float, 3> EarthRayleighScatteringRec2020{7.875e-6f, 15.488e-6f, 26.084e-6f};
+    inline constexpr std::array<float, 3> EarthOzoneAbsorptionRec2020{1.7277e-6f, 1.5167e-6f, 0.24438e-6f};
+
+    // The medium the renderer evaluates in the working color space (per metre; mieAbsorption is EffectiveMieAbsorption's).
+    // Rec.709: the stored values, unchanged.
+    struct Coefficients
+    {
+        std::array<float, 3> rayleighScattering;
+        std::array<float, 3> rayleighAbsorption;
+        std::array<float, 3> mieScattering;
+        std::array<float, 3> mieAbsorption;
+        std::array<float, 3> ozoneAbsorption;
+    };
+
+    Coefficients WorkingCoefficients(const PhysicalSkySettings& settings);
+    Coefficients Rec2020Coefficients(const PhysicalSkySettings& settings);
+
+    // The resampling rules above, for one authored triple (Rayleigh, ozone, or any other coefficient).
+    std::array<float, 3> ResampleRayleighToRec2020(const std::array<float, 3>& authored);
+    std::array<float, 3> ResampleOzoneToRec2020(const std::array<float, 3>& authored);
+    std::array<float, 3> ResampleToRec2020(const std::array<float, 3>& authored);
+
     // The lowest camera altitude the sky is evaluated at (§4.2): a camera at or below the planet's top sees it from 0.5 m.
     inline constexpr double MinimumCameraAltitudeMeters = 0.5;
     // Quadratically spaced midpoint steps; 512 keep the optical depth within about 3e-6 of the converged integral on Earth.

@@ -49,7 +49,7 @@ public:
         std::uint32_t materialTableCosineMapping = 0;
         // Layer maps: the layer map UV target's UAV, or UINT32_MAX without one this frame.
         std::uint32_t layerMapUVOutputIndex = UINT32_MAX;
-        // Vertex colours: the vertex colour target's UAV, likewise.
+        // Vertex colors: the vertex color target's UAV, likewise.
         std::uint32_t vertexColorOutputIndex = UINT32_MAX;
         // Decal phase P1: the decal tables' frame element (the replacement carries its decals), UINT32_MAX without decals.
         std::uint32_t decalFrameIndex = UINT32_MAX;

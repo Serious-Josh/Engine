@@ -2,6 +2,9 @@
 
 #include "Renderer/Shader/Shader.h"
 #include "PipelineDescription.h"
+#include "PipelineRegistry.h"
+
+#include <memory>
 
 #include <d3d12.h>
 #include <vector>
@@ -51,7 +54,16 @@ inline D3D12_STATIC_SAMPLER_DESC PathTraceMaterialSampler(UINT shaderRegister)
 class ComputePipeline
 {
     public:
-    ComputePipeline() = default;
+    // p2b: registered with PipelineRegistry while it exists.
+    ComputePipeline()
+    {
+        PipelineRegistry::Register(this);
+    }
+
+    ~ComputePipeline()
+    {
+        PipelineRegistry::Unregister(this);
+    }
 
     ComputePipeline(const ComputePipeline&) = delete;
     ComputePipeline& operator=(const ComputePipeline&) = delete;
@@ -73,7 +85,17 @@ class ComputePipeline
         return m_createdFromCache;
     }
 
+    // p2b: builds the pipeline again from its last Initialize's description, its shader found again in `library` by key
+    // (PipelineRegistry::RebuildAll). A CopyFrom copy rebuilds from its source's description.
+    PipelineRegistry::RebuildResult Rebuild(ID3D12Device* device, ShaderLibrary& library, std::string& problem);
+
     private:
+    struct RebuildInfo
+    {
+        ComputePipelineDescription description;
+        PipelineRegistry::ShaderKey computeShader;
+    };
+    std::shared_ptr<const RebuildInfo> m_rebuild;
     bool m_createdFromCache = false;
 
     ID3D12RootSignature* m_rootSignature = nullptr;

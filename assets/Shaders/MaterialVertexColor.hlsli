@@ -1,7 +1,7 @@
 #ifndef ENGINE_MATERIAL_VERTEX_COLOR
 #define ENGINE_MATERIAL_VERTEX_COLOR
 
-// Vertex colours: a mesh's optional RGBA8 colour stream (one dword per vertex, R in the low byte, stored as authored, so RGB is
+// Vertex colors: a mesh's optional RGBA8 color stream (one dword per vertex, R in the low byte, stored as authored, so RGB is
 // sRGB), and what a material's routes (GPUMaterial::layerFlags) do with it. Every route multiplies a value the material already
 // has; a mesh without a stream is white.
 //
@@ -29,7 +29,7 @@ uint VertexColorPack(float4 color)
     return bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
 }
 
-// The colour at a point of a triangle, interpolated as stored (the rasterizer interpolates the same values).
+// The color at a point of a triangle, interpolated as stored (the rasterizer interpolates the same values).
 float4 VertexColorAtPoint(uint bufferIndex, uint3 indices, float3 barycentrics)
 {
     if(bufferIndex == VERTEX_COLOR_NONE)
@@ -43,7 +43,7 @@ float4 VertexColorAtPoint(uint bufferIndex, uint3 indices, float3 barycentrics)
         VertexColorUnpack(colors.Load(indices.z * 4u)) * barycentrics.z;
 }
 
-// What a colour multiplies the base colour by (the RGB tint, decoded from sRGB).
+// What a color multiplies the base color by (the RGB tint, decoded from sRGB).
 float3 MaterialVertexColorTint(uint layerFlags, float4 color)
 {
     if((layerFlags & GPU_MATERIAL_LAYER_VERTEX_COLOR_TINT) == 0u)
@@ -52,10 +52,10 @@ float3 MaterialVertexColorTint(uint layerFlags, float4 color)
     }
 
     const float3 encoded = saturate(color.rgb);
-    return select(encoded <= 0.04045f, encoded / 12.92f, pow((encoded + 0.055f) / 1.055f, 2.4f));
+    return WorkingFromAsset(select(encoded <= 0.04045f, encoded / 12.92f, pow((encoded + 0.055f) / 1.055f, 2.4f)));
 }
 
-// What a colour multiplies one value by: the product of the channels routed to it.
+// What a color multiplies one value by: the product of the channels routed to it.
 float MaterialVertexColorScale(uint layerFlags, float4 color, uint route)
 {
     const uint4 bits = layerFlags >> (GPU_MATERIAL_LAYER_VERTEX_COLOR_SHIFT + uint4(0u, 4u, 8u, 12u));
@@ -84,7 +84,7 @@ void MaterialResolveVertexColorLobes(inout GPUMaterial material, uint layerFlags
 #endif
 }
 
-// The same at the raster primary, whose G-buffer holds the other routes: its colour comes from the vertex colour target
+// The same at the raster primary, whose G-buffer holds the other routes: its color comes from the vertex color target
 // (Renderer::RecordVertexColorPass, white where nothing was drawn), or 0xFFFFFFFF for none.
 void MaterialPrimaryVertexColorLobes(uint targetIndex, uint2 pixel, StructuredBuffer<GPUMaterial> materials,
     uint materialIndex, inout GPUMaterial material)
@@ -97,11 +97,11 @@ void MaterialPrimaryVertexColorLobes(uint targetIndex, uint2 pixel, StructuredBu
 }
 
 // Every route but occlusion at a traced hit, for a material with GPU_MATERIAL_VERTEX_COLOR. In one place, before the surface's
-// other textures are read, so nothing of the colour but its dword outlives it.
+// other textures are read, so nothing of the color but its dword outlives it.
 void MaterialResolveVertexColorAtHit(inout GPUMaterial material, uint layerFlags, uint packedColor, inout float3 baseTexel)
 {
     const float4 color = VertexColorUnpack(packedColor);
-    // The tint acts as part of the base colour texture.
+    // The tint acts as part of the base color texture.
     baseTexel *= MaterialVertexColorTint(layerFlags, color);
     material.roughness *= MaterialVertexColorScale(layerFlags, color, VERTEX_COLOR_ROUTE_ROUGHNESS);
 

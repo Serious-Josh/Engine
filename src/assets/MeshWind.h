@@ -59,7 +59,7 @@ struct MeshWindParameters
     MeshWindAnchor anchor = MeshWindAnchor::Top;
     // Bending stiffness: 2 bends half as far (and sways a little faster), 0.5 twice as far.
     float stiffness = 1.0f;
-    // Foliage: read the bend data from the mesh's vertex colours instead of analysing its shape (R branch bend, G leaf
+    // Foliage: read the bend data from the mesh's vertex colors instead of analysing its shape (R branch bend, G leaf
     // flutter, B phase).
     bool fromVertexColors = false;
     // Foliage: the plant's kind, and how strongly it bends as a whole (with its sway), its branches bob and its leaves
@@ -91,7 +91,7 @@ struct MeshWindParameters
     auto operator<=>(const MeshWindParameters&) const = default;
 };
 
-// The wind stream: one RGBA8 value per vertex (R in the low byte), beside the vertex colours.
+// The wind stream: one RGBA8 value per vertex (R in the low byte), beside the vertex colors.
 //   Foliage:     R branch bend weight, G leaf flutter weight, B phase, A unused (255).
 //   ClothRipple: R ripple weight (0 on the fixed edge, 1 on the free one), G flutter weight, B phase, A the distance from the
 //                fixed edge across the cloth (0 to 1), the travelling wave's coordinate.
@@ -113,7 +113,7 @@ namespace MeshWind
         return std::round(clamped * MeshWindParameters::StrengthSteps) / MeshWindParameters::StrengthSteps;
     }
 
-    // A kind's stiffness and strengths (Custom keeps the parameters' own). Keeps the profile, anchor and colour option.
+    // A kind's stiffness and strengths (Custom keeps the parameters' own). Keeps the profile, anchor and color option.
     inline MeshWindParameters Preset(MeshWindParameters parameters, MeshWindKind kind)
     {
         parameters.kind = kind;
@@ -192,7 +192,7 @@ namespace MeshWind
 
     // The stream of one level's geometry from its own vertices and triangles. Positional analysis only, so every level of a
     // mesh (and every part mesh of one tree) gets matching values where their surfaces meet. `colors` are the level's vertex
-    // colours (used only with fromVertexColors; may be empty). Empty for a profile that does not deform.
+    // colors (used only with fromVertexColors; may be empty). Empty for a profile that does not deform.
     std::vector<std::uint32_t> Analyze(const MeshWindParameters& parameters, const std::vector<Vertex>& vertices,
         const std::vector<std::uint32_t>& indices, const std::vector<std::uint32_t>& colors);
 

@@ -55,13 +55,13 @@ namespace
             return false;
         }
 
-        // M-13: colour slots may sample as sRGB or linear (the texture's sRGB import setting); data slots never sRGB.
-        const bool colour = image.interpretation == ProjectTextureInterpretation::SRGBColor ||
+        // M-13: color slots may sample as sRGB or linear (the texture's sRGB import setting); data slots never sRGB.
+        const bool color = image.interpretation == ProjectTextureInterpretation::SRGBColor ||
             image.interpretation == ProjectTextureInterpretation::LinearData ||
             TextureInterpretationUsesAlpha(image.interpretation);
         const auto srvMatches = [&](DXGI_FORMAT linear, DXGI_FORMAT srgbFormat)
         {
-            return image.srvFormat == linear || (colour && image.srvFormat == srgbFormat);
+            return image.srvFormat == linear || (color && image.srvFormat == srgbFormat);
         };
         size_t bytesPerUnit = 0;
         bool compressed = false;

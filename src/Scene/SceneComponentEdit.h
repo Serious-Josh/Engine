@@ -35,7 +35,9 @@ namespace SceneEcs
         std::optional<StreamingSourceComponent>,
         std::optional<StreamingCrossingComponent>,
         std::optional<SaveStateComponent>,
-        std::optional<DecalComponent>>;
+        std::optional<DecalComponent>,
+        std::optional<PostVolumeComponent>,
+        std::optional<RenderOptionsComponent>>;
 
     // The document member that stores the component type `Optional` (one of ComponentValue's alternatives).
     template<typename Optional>
@@ -109,10 +111,18 @@ namespace SceneEcs
         {
             return &SceneObjectDocument::saveState;
         }
+        else if constexpr(std::is_same_v<Optional, std::optional<DecalComponent>>)
+        {
+            return &SceneObjectDocument::decal;
+        }
+        else if constexpr(std::is_same_v<Optional, std::optional<PostVolumeComponent>>)
+        {
+            return &SceneObjectDocument::postVolume;
+        }
         else
         {
-            static_assert(std::is_same_v<Optional, std::optional<DecalComponent>>, "not a ComponentValue alternative");
-            return &SceneObjectDocument::decal;
+            static_assert(std::is_same_v<Optional, std::optional<RenderOptionsComponent>>, "not a ComponentValue alternative");
+            return &SceneObjectDocument::renderOptions;
         }
     }
 

@@ -92,6 +92,9 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include <system_error>
 #include <cstdlib>
 #include <chrono>
+#include <ctime>
+#include <cstdio>
+#include <string_view>
 #include <string>
 
 namespace
@@ -105,6 +108,8 @@ namespace
         request.autoBrightness = display.brightness == ProjectDisplayBrightness::Auto;
         request.paperWhiteNits = display.paperWhiteNits;
         request.peakNits = display.peakNits;
+        // CS11: the gamut choice applies with Manual brightness; Auto reads the display.
+        request.gamut = request.autoBrightness ? 0 : static_cast<int>(display.gamut);
         // Verification only: ENGINE_HDR_OUTPUT=1 at start requests HDR output without editing the project (GPU checks).
         static const bool forceHdr = [] { const char* value = std::getenv("ENGINE_HDR_OUTPUT"); return value && *value == '1'; }();
         request.hdr = request.hdr || forceHdr;
@@ -1616,7 +1621,7 @@ namespace
 // A5 (DESIGN.md §6): simulated weather drives the environmental haze. Aerosols swell with relative humidity, so the dry-air visibility
 // (40 km) falls steeply above ~80% (visibility ~ (1 - RH)^0.6, after Hänel's growth law); the weather's fog adds its own extinction.
 // The haze fills the boundary layer (its top the mixed layer's height, fading over 200 m), or the lowest 150 m when fog dominates. The
-// scene's haze keeps its colour, ambient and near clearance; without a haze block the defaults are used.
+// scene's haze keeps its color, ambient and near clearance; without a haze block the defaults are used.
 // Josh's decision (2026-12-14): the weather turns a disabled haze on only while the air is visibly hazy (below HazeOnVisibilityMeters,
 // off again above HazeOffVisibilityMeters), fading over HazeFadeSeconds; dry clear air leaves the haze pass off. A scene whose own haze
 // is enabled keeps the weather's haze at full weight, as before.
@@ -1852,6 +1857,102 @@ namespace
         view.airSimulation = effective.airSimulation;
         return view;
     }
+}
+
+void Engine::ResolvePostProcess(RendererOptions& options, const RenderingSettings& settings, const FileBackedDemoScene* scene,
+    const Vector3& camera, bool enabled)
+{
+    PostProcessFrame& frame = options.postProcess;
+    frame = {};
+    frame.enabled = enabled;
+    frame.quality = settings.postProcessing.quality;
+
+    if(!enabled)
+    {
+        return;
+    }
+
+    // The Editor's fly camera has no lens: camera effects show through a scene camera's view (Play, camera preview).
+    if(options.view)
+    {
+        frame.lens = options.view->lens;
+        frame.iso = options.view->exposure.iso;
+        frame.aperture = options.view->exposure.aperture;
+    }
+
+    // Test harnesses (build/postfx): ENGINE_POST_TEST_LENS="name=value,..." replaces the lens of every view, so captures can use the
+    // camera effects from the fly camera. Names: blades, rotation, dof, focus, artist, near0, near1, far0, far1,
+    // autofocus, mb (shutter degrees), ca, vignette, distortion, grain, iso (grain ISO link), dirt (intensity), dirtfile.
+    static float testAperture = 0.0f;
+    static const std::optional<CameraLens> testLens = []() -> std::optional<CameraLens>
+    {
+        const char* text = std::getenv("ENGINE_POST_TEST_LENS");
+
+        if(!text || !*text)
+        {
+            return std::nullopt;
+        }
+
+        CameraLens lens;
+        std::string list = text;
+        std::size_t start = 0;
+
+        while(start < list.size())
+        {
+            const std::size_t end = (std::min)(list.find(',', start), list.size());
+            const std::string item = list.substr(start, end - start);
+            start = end + 1;
+            const std::size_t equals = item.find('=');
+            const std::string name = item.substr(0, equals);
+            const std::string value = equals == std::string::npos ? std::string("1") : item.substr(equals + 1);
+            const float number = static_cast<float>(std::atof(value.c_str()));
+
+            if(name == "blades") lens.bladeCount = static_cast<std::uint32_t>(number);
+            else if(name == "rotation") lens.bladeRotation = number;
+            else if(name == "dof") lens.depthOfField = number != 0.0f;
+            else if(name == "focus") lens.focusDistance = number;
+            else if(name == "artist") lens.focusMode = number != 0.0f ? LensFocusMode::ArtistRanges : LensFocusMode::PhysicalLens;
+            else if(name == "near0") lens.nearBlurEnd = number;
+            else if(name == "near1") lens.nearSharpStart = number;
+            else if(name == "far0") lens.farSharpEnd = number;
+            else if(name == "far1") lens.farBlurStart = number;
+            else if(name == "autofocus") lens.autofocus = number != 0.0f;
+            else if(name == "maxblur") lens.maximumBlur = number;
+            else if(name == "aperture") testAperture = number;
+            else if(name == "mb") { lens.motionBlur = number > 0.0f; lens.shutterAngle = number > 0.0f ? number : lens.shutterAngle; }
+            else if(name == "trail") lens.motionBlurStyle = number != 0.0f ? MotionBlurStyle::Trail : MotionBlurStyle::TrueShutter;
+            else if(name == "ca") { lens.chromaticAberration = number > 0.0f; lens.chromaticAberrationAmount = number; }
+            else if(name == "vignette") { lens.vignette = number > 0.0f; lens.vignetteAmount = number; }
+            else if(name == "distortion") { lens.distortion = number != 0.0f; lens.distortionAmount = number; }
+            else if(name == "grain") { lens.grain = number > 0.0f; lens.grainAmount = number; }
+            else if(name == "iso") lens.grainIsoLink = number != 0.0f;
+            else if(name == "dirt") { lens.lensDirt = number > 0.0f; lens.lensDirtIntensity = number; }
+            else if(name == "dirtfile") lens.lensDirtTexture = value;
+            else Log::Warning("ENGINE_POST_TEST_LENS: unknown name '" + name + "'.");
+        }
+
+        Log::Info(std::string("ENGINE_POST_TEST_LENS: ") + text);
+        return lens;
+    }();
+
+    if(testLens)
+    {
+        frame.lens = *testLens;
+        frame.aperture = testAperture > 0.0f ? testAperture : frame.aperture;
+    }
+
+    std::optional<PostLook> sceneLook = scene ? scene->GetEffectivePostLook() : std::nullopt;
+    const PostLook& base = sceneLook ? *sceneLook : settings.postProcessing.look;
+    m_postVolumes.clear();
+
+    if(scene)
+    {
+        scene->CapturePostVolumes(m_postVolumes);
+    }
+
+    frame.look = m_postVolumes.empty() ? base :
+        PostProcessSettings::BlendLook(base, m_postVolumes.data(), m_postVolumes.size(), camera);
+    frame.motionBlurExclusions = scene && frame.lens.motionBlur ? &scene->CaptureMotionBlurExclusions() : nullptr;
 }
 
 // Whether the weather's haze is wanted (visibility with hysteresis) and its fade weight (0-1).
@@ -2704,6 +2805,8 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
             m_packagedRequestedLightingMode = rendering.rendering.lightingMode;
             m_packagedRenderingSettings = rendering.rendering;
             m_packagedRenderingConfiguration = ResolveRenderingConfiguration(rendering.rendering);
+            // The cooked shaders were compiled for the cooked working color space; the CPU conversions follow it.
+            LatchWorkingColorSpace(rendering.rendering);
             Log::Info("Packaged rendering settings: " + std::string(PackagedRenderingSettings::Describe(rendering.source)) +
                 "; requested " + std::string(ToSerializedName(rendering.rendering.lightingMode)) + " lighting, " +
                 std::string(ToSerializedName(rendering.rendering.toneMapper)) + " tonemapper.");
@@ -2774,6 +2877,8 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     {
         applySkySizes(GetActiveProject().GetProjectSettings().settings.rendering.sky);
         RayClusters::Request(GetActiveProject().GetProjectSettings().settings.rendering.levelsOfDetail.megaGeometry);
+        // Before the scene renderer compiles a shader: the project's working color space holds for the run.
+        LatchWorkingColorSpace(GetActiveProject().GetProjectSettings().settings.rendering);
     }
 
     m_rendererAttempted=true;
@@ -3073,6 +3178,8 @@ bool Engine::InitializeProject()
         HdriSkyBackgroundWidth(projectSky.hdriQuality));
 
     RayClusters::Request(GetActiveProject().GetProjectSettings().settings.rendering.levelsOfDetail.megaGeometry);
+    // A Project Browser start: the selected project's working color space, before the scene renderer compiles a shader.
+    LatchWorkingColorSpace(GetActiveProject().GetProjectSettings().settings.rendering);
 
     if(!m_renderer.EnsureSceneRenderer())
     {
@@ -4331,6 +4438,8 @@ void Engine::Frame()
         // Physical sky S1: the cooked sky (payload 38; earlier archives derive Hdri or Neutral and have none). S4: an HDRI sky.
         options.physicalSky = owner->GetEffectivePhysicalSky();
         options.hdriSky = ActiveSceneUsesSkyHdri();
+        // Post processing: the cooked project's look and quality, the cooked scene's look and Post Volumes, the game camera's lens.
+        ResolvePostProcess(options, m_packagedRenderingSettings, owner, residencyCamera, true);
         options.frameDeltaSeconds = m_time.GetDeltaTime();
         // Atmosphere S-20: the cooked Weather block drives the clouds.
         ApplyWeather(options, owner);
@@ -5030,6 +5139,10 @@ void Engine::Frame()
 
     uiProbe.reset();
 
+    // p2b: a working color space change switches before the scene's resources are checked, so its material table is
+    // rebuilt in this frame.
+    SwitchRequestedWorkingColorSpace(activeDemo, debugUI);
+
     Scene& activeScene = activeDemo.GetScene();
 
     if (activeScene.GetStructureRevision() != m_renderedSceneStructureRevision)
@@ -5213,6 +5326,26 @@ void Engine::Frame()
         rendererOptions.physicalSkyUpdateRequest = m_editor.ConsumeSkyUpdateRequest();
         // S4: the HDRI sky this scene requested (ApplySceneEnvironment).
         rendererOptions.hdriSky = ActiveSceneUsesSkyHdri();
+    }
+
+    // Post processing: the project's look (or the scene's), the Post Volumes around the camera, the viewing camera's lens. The
+    // viewport's Post Processing toggle turns it off for lighting work, never during Play.
+    ResolvePostProcess(rendererOptions, debugUI.GetEffectiveRenderingSettings(), physicsScene,
+        rendererOptions.view ? rendererOptions.view->position : activeDemo.GetViewSettings().GetCamera().GetPosition(),
+        gamePlaying || m_editor.IsViewportPostProcessingShown());
+
+    // The lens's dirt texture: a path relative to the project (packaged games use the built-in dirt until textures are cooked for it).
+    if(rendererOptions.postProcess.lens.lensDirt && !rendererOptions.postProcess.lens.lensDirtTexture.empty())
+    {
+        rendererOptions.postProcess.lensDirtFile =
+            GetActiveProject().GetPaths().GetRoot() / std::filesystem::path(rendererOptions.postProcess.lens.lensDirtTexture);
+    }
+
+    // The grade's .cube: a path relative to the project (packaged games: not cooked yet, the grade runs without it).
+    if(rendererOptions.postProcess.look.grading && !rendererOptions.postProcess.look.grade.lut.empty())
+    {
+        rendererOptions.postProcess.gradeLutFile =
+            GetActiveProject().GetPaths().GetRoot() / std::filesystem::path(rendererOptions.postProcess.look.grade.lut);
     }
 
     // Atmosphere S-20: the effective Weather block drives the clouds (none: the sky's own layers, as before).
@@ -5461,7 +5594,7 @@ void Engine::Frame()
 
     // The scene view's Draw Mode (Lit during Game Play, as the grid is hidden).
     rendererOptions.viewMode = m_editor.GetViewportViewMode();
-    // Triangle Density and LOD Colours drive the existing Debug UI views, OR'ed over the rendering configuration applied above
+    // Triangle Density and LOD Colors drive the existing Debug UI views, OR'ed over the rendering configuration applied above
     // so either the checkbox or the Draw Mode shows them.
     rendererOptions.triangleDensity =
         rendererOptions.triangleDensity || rendererOptions.viewMode == EditorViewMode::TriangleDensity;
@@ -5485,6 +5618,20 @@ void Engine::Frame()
     FrameOrder::Enter(FrameOrder::Phase::Render);
     // Foliage wind: the plants' sway for this frame, on the scene Render draws.
     m_renderer.UpdateWind(activeScene, rendererOptions);
+    // Post processing PP2: "Export grading frame" writes the frame the last Render tone mapped (between frames, GPU drained).
+    if(m_editor.TakeGradingFrameExportRequest())
+    {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char name[64];
+        std::strftime(name, sizeof(name), "GradingFrame-%Y%m%d-%H%M%S.tiff", &local);
+        const std::filesystem::path path = GetActiveProject().GetPaths().GetRoot() / "Grading" / name;
+        std::string error;
+        m_editor.SetGradingFrameExportStatus(m_renderer.ExportGradingFrame(path, error) ?
+            "Written: Grading/" + std::string(name) + " (+ .cube)" : "Export failed: " + error);
+    }
+
     const Renderer::FrameRenderResult renderResult = m_renderer.Render(activeScene, activeDemo.GetViewSettings(), rendererOptions);
     renderProbe.reset();
     NoteStartupFrame(renderResult);
@@ -10045,4 +10192,123 @@ void Engine::ReportCameraFrustumOmissions(const std::vector<std::string>& reject
     {
         Log::Warning("Camera frustum omitted (transform cannot form a camera view basis): " + message);
     }
+}
+
+// p2b: the Editor's live working color space switch. The project's saved setting (or the Debug panel's session override)
+// becomes ColorSpace::Requested() at every configuration resolve; when it differs from the run's space the renderer rebuilds
+// its shaders and pipelines for it (Renderer::SwitchWorkingColorSpace) and this republishes the scene's data.
+void Engine::SwitchRequestedWorkingColorSpace(IDemoScene& activeDemo, DebugUI& debugUI)
+{
+    // ENGINE_WORKING_COLOR_SPACE fixes the run's space; no switch.
+    if(std::getenv("ENGINE_WORKING_COLOR_SPACE"))
+    {
+        return;
+    }
+
+    // Round-trip verification: Debug overrides one after another, 60 frames apart after 120 frames.
+    if(!m_colorSpaceSwitchTestParsed)
+    {
+        m_colorSpaceSwitchTestParsed = true;
+
+        if(const char* sequence = std::getenv("ENGINE_COLOR_SPACE_SWITCH_TEST"))
+        {
+            std::string_view text(sequence);
+
+            while(!text.empty())
+            {
+                const std::size_t comma = text.find(',');
+                WorkingColorSpace space{};
+
+                if(ColorSpace::Parse(text.substr(0, comma), space))
+                {
+                    m_colorSpaceSwitchTest.push_back(space);
+                }
+
+                text = comma == std::string_view::npos ? std::string_view() : text.substr(comma + 1);
+            }
+
+            const auto number = [](const char* name, std::uint64_t fallback)
+            {
+                const char* value = std::getenv(name);
+                return value && *value ? std::strtoull(value, nullptr, 10) : fallback;
+            };
+            m_colorSpaceSwitchTestFirst = number("ENGINE_COLOR_SPACE_SWITCH_TEST_FIRST", 60);
+            m_colorSpaceSwitchTestInterval = std::max<std::uint64_t>(1, number("ENGINE_COLOR_SPACE_SWITCH_TEST_INTERVAL", 30));
+            m_colorSpaceSwitchTestScene = static_cast<int>(number("ENGINE_COLOR_SPACE_SWITCH_TEST_SCENE", 1));
+            Log::Info("ENGINE_COLOR_SPACE_SWITCH_TEST: " + std::to_string(m_colorSpaceSwitchTest.size()) + " switches.");
+        }
+    }
+
+    if(!m_colorSpaceSwitchTest.empty())
+    {
+        if(&activeDemo != m_colorSpaceSwitchTestActive)
+        {
+            m_colorSpaceSwitchTestActive = &activeDemo;
+            ++m_colorSpaceSwitchTestScenes;
+            m_colorSpaceSwitchTestFrames = 0;
+        }
+
+        const std::uint64_t frame = m_colorSpaceSwitchTestFrames++;
+        const std::uint64_t first = m_colorSpaceSwitchTestFirst;
+
+        if(m_colorSpaceSwitchTestScenes >= m_colorSpaceSwitchTestScene && frame >= first &&
+            (frame - first) % m_colorSpaceSwitchTestInterval == 0)
+        {
+            const WorkingColorSpace space = m_colorSpaceSwitchTest.front();
+            m_colorSpaceSwitchTest.erase(m_colorSpaceSwitchTest.begin());
+            debugUI.GetRenderingOverrides().workingColorSpace = space == WorkingColorSpace::Rec2020 ?
+                ProjectWorkingColorSpace::Rec2020 : ProjectWorkingColorSpace::Rec709;
+            // This frame's resolve already ran: the request follows the override now.
+            ColorSpace::Request(space);
+        }
+    }
+
+    const WorkingColorSpace requested = ColorSpace::Requested();
+
+    if(requested == ColorSpace::Working())
+    {
+        m_failedWorkingColorSpace = -1;
+        return;
+    }
+
+    if(m_failedWorkingColorSpace == static_cast<int>(requested))
+    {
+        return;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    Renderer::WorkingColorSpaceSwitchReport report;
+
+    if(!m_renderer.SwitchWorkingColorSpace(requested, report))
+    {
+        m_failedWorkingColorSpace = static_cast<int>(requested);
+        Log::Warning(std::string("Working color space: cannot switch to ") + ColorSpace::DisplayName(requested) + " live (" +
+            report.problem + "); this session keeps " + ColorSpace::DisplayName(ColorSpace::Working()) + ".");
+        debugUI.SetWorkingColorSpaceStatus(std::string("Cannot switch live: ") + report.problem + ".");
+        return;
+    }
+
+    // What the renderer cannot republish itself: the material table (the scene's resources are rebuilt below, in this frame,
+    // as after a structure change), the decal rows, the environment and HDRI sky, and the Editor's thumbnails.
+    m_renderedSceneStructureRevision = activeDemo.GetScene().GetStructureRevision() + 1;
+
+    if(auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo))
+    {
+        fileScene->InvalidateDecalMaterials();
+        std::string environmentError;
+
+        if(!ApplySceneEnvironment(environmentError))
+        {
+            Log::Error("Working color space switch: the scene environment request failed: " + environmentError);
+        }
+    }
+
+    m_editor.InvalidateRenderedThumbnails();
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    char status[256];
+    std::snprintf(status, sizeof(status), "Switched live to %s in %.1f s (%zu shaders, %zu DXR libraries, %zu pipelines)%s.",
+        ColorSpace::DisplayName(requested), seconds, report.shaders, report.libraries,
+        report.pipelines.graphics + report.pipelines.compute + report.pipelines.rayTracing,
+        report.problem.empty() ? "" : "; some failed, see the log");
+    debugUI.SetWorkingColorSpaceStatus(status);
 }

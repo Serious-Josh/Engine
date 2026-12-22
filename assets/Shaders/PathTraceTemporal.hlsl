@@ -40,6 +40,7 @@
 // tracer's presentation value on surface pixels; background pixels keep it.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 
 struct PathTraceTemporalConstants
 {
@@ -138,7 +139,7 @@ float4 PathTraceTemporalRoundToHalf(float4 value)
 // Rec. 709 luminance, the definition used throughout the path tracer (PathTraceLuminance).
 float PathTraceTemporalLuminance(float3 value)
 {
-    return dot(value, float3(0.2126f, 0.7152f, 0.0722f));
+    return dot(value, WorkingLuminanceWeights);
 }
 
 float3 PathTraceTemporalNormal(float3 normal)

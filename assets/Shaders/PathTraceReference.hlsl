@@ -31,7 +31,7 @@ static bool g_pathTracePrimaryPreviousFrame = false;
 #define PATH_TRACE_PRIMARY_HAS_LAYER_MAPS 1
 void PathTracePrimaryLayerMaps(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex, float3 baseColor,
     inout GPUMaterial material);
-// Vertex colours at the raster primary: the coat, fuzz and specular routes (PathTracePrimaryVertexColor, defined below).
+// Vertex colors at the raster primary: the coat, fuzz and specular routes (PathTracePrimaryVertexColor, defined below).
 #define PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR 1
 void PathTracePrimaryVertexColor(uint2 pixel, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
     inout GPUMaterial material);
@@ -97,7 +97,7 @@ struct PATH_TRACE_RAY_PAYLOAD PathTracePayload
     // (OpenPBRPackUnitVector; OPENPBR_PACKED_VECTOR_NONE otherwise).
     uint packedSmoothNormal PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
     uint packedTangent PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
-    // The mesh's vertex colour (VertexColorPack), white where the material does not use it.
+    // The mesh's vertex color (VertexColorPack), white where the material does not use it.
     uint vertexColor PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
     // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit); level 0 without a cone.
     uint rayConeHit PATH_TRACE_PAYLOAD_ACCESS(write(caller, closesthit) : read(caller));
@@ -205,7 +205,7 @@ cbuffer PathTraceConstants : register(b0)
     // lights follow the scene's Lights in the light table, so the path tracer reads count + scene lights (sceneLightCount).
     uint pathTraceMeshLights;
 
-    // Vertex colours: the raster primary's vertex colour target, or 0xFFFFFFFF.
+    // Vertex colors: the raster primary's vertex color target, or 0xFFFFFFFF.
     uint vertexColorPrimaryIndex;
     // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (the raster's textureMipBias), which
     // scales raster-primary ray cones (PathTraceRasterPrimaryCone).
@@ -680,7 +680,7 @@ bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout
 
 #if (defined(PATH_TRACE_PRIMARY_DI_SHADOW_RAY_QUERY) && defined(PATH_TRACE_RESTIR_DI_LIBRARY)) || \
     (defined(PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY))
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | PTS_RQ_SKIP_PROCEDURAL> query;
     PathTraceCountReferenceRay(2u);
     // F4 Cutout shadows: shadow rays also meet the Cutout transparents' instances (0x04).
     query.TraceRayInline(scene, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, PathTraceRayMask(ray.Origin) | 0x04u, ray);
@@ -801,7 +801,7 @@ void PathTracePrimaryDecalExtras(uint2 pixel, inout GPUMaterial material)
 static float g_pathTraceRoughnessFloor = 0.0f;
 
 #if RAY_CONE_HISTOGRAM
-// Memory phase D diagnostics (ENGINE_RAY_CONE_HISTOGRAM=1): which base colour mip each hit reads, for phase E's residency. Bins of
+// Memory phase D diagnostics (ENGINE_RAY_CONE_HISTOGRAM=1): which base color mip each hit reads, for phase E's residency. Bins of
 // 64-bit counts (low, high word) in the statistics row from texel PATH_TRACE_RAY_CONE_HISTOGRAM_FIRST: levels 0-15 (the finer
 // of the two trilinear levels, clamped to the texture's chain), then hits without a cone, then textures with a single level
 // (placeholders: no chain to choose from). One atomic per wave and bin.
@@ -914,7 +914,7 @@ float SurfaceAccumulationReceiverHeight(SurfaceAccumulationSurface surface)
         surface.receiverHeightContext.z).r);
 }
 
-// Applies the decals at a hit to its resolved material (base colour, roughness, metalness; the shading normal in the Reference
+// Applies the decals at a hit to its resolved material (base color, roughness, metalness; the shading normal in the Reference
 // tier; the emission decals add into emission). Frames without decals skip it on a constant. uv and
 // logFootprint are the hit's, for height-blended decals.
 void PathTraceApplyDecals(PathTraceDecalPoint decalPoint, float3 rayDirection, float2 uv, float logFootprint, uint vertexColor,
@@ -957,7 +957,7 @@ void PathTraceApplyDecals(PathTraceDecalPoint decalPoint, float3 rayDirection, f
         decalSurface.emissionLightTuning = PathTraceMeshLightTuning();
     }
 
-    // Phase P4: vertex colour channels routed to accumulation amounts.
+    // Phase P4: vertex color channels routed to accumulation amounts.
     if(tables.vertexAmounts != 0u)
     {
         decalSurface.decalAmounts = SurfaceAccumulationVertexAmounts(material.layerFlags, VertexColorUnpack(vertexColor));
@@ -981,7 +981,7 @@ void PathTraceApplyDecals(PathTraceDecalPoint decalPoint, float3 rayDirection, f
 }
 
 // Decal phase P1: the Glass tier's two factors at a point on glass, the shares of its transmission and of its specular
-// reflection the decals there leave (both 1 without decals). The decals' colour and roughness reach the glass's opaque base
+// reflection the decals there leave (both 1 without decals). The decals' color and roughness reach the glass's opaque base
 // through the surface build (the G-buffer at the raster primary, PathTraceApplyDecals at hits).
 void PathTraceGlassDecalFactors(float3 position, float3 cameraRelativePosition, float3 geometricNormal, float coneWidth,
     GPUMaterial material, out float transmission, out float specularWeight)
@@ -1123,7 +1123,7 @@ bool PathTraceBuildSurfaceWithDecalEmission(PathTracePayload payload, float3 ray
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
+    float3 baseTexel = WorkingFromAsset(RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb);
 #if RAY_CONE_HISTOGRAM
     PathTraceCountRayConeLevel(baseColorTexture, hitLogFootprint);
 #endif
@@ -2306,7 +2306,7 @@ float RAB_GetGISampleTargetPdfForSurface(float3 samplePosition, float3 sampleRad
     }
 
 #if PATH_TRACE_RTXDI_STAGE == 8 || PATH_TRACE_RTXDI_STAGE == 9
-    // P-13: on a translucent sheet each side's cosine is weighted by that side's albedo (the front colour, or the
+    // P-13: on a translucent sheet each side's cosine is weighted by that side's albedo (the front color, or the
     // transmitted albedo), with a floor so the target stays positive wherever the broad lobe is (its multiple scatter).
     if(PathTraceTranslucent(surface.surface))
     {
@@ -4346,7 +4346,7 @@ static const uint PATH_TRACE_MESH_LIGHT_TRIANGLE_BYTES = 48u;
 
 // p5-emissive-lights: decal lights share the buffer (MeshLights.h). A decal light's record: (centre, emission r), (half the
 // box's X extent, emission g), (half its Y extent, emission b), (PATH_TRACE_DECAL_LIGHT_MARKER, emission texture, signed half
-// depth, colour texture). The quad lies in the box's middle plane and emits on the side its decal projects from (the side of
+// depth, color texture). The quad lies in the box's middle plane and emits on the side its decal projects from (the side of
 // the receivers it lights), cross(X half, Y half) pointing there; a negative half depth says the Y half extent was negated to
 // make it so. The emission factor is the material's emission x emission opacity x decal opacity (nits).
 static const uint PATH_TRACE_DECAL_LIGHT_MARKER = 0xFFFFFFFFu;
@@ -4357,7 +4357,7 @@ static const uint PATH_TRACE_DECAL_LIGHT_GROUP_MARKER = 0xFFFFFFFEu;
 static const uint PATH_TRACE_DECAL_LIGHT_RECORD_BYTES = 64u;
 
 // A point uniform in the decal light's quad at uv; its radiance is the decal's emission there (its emission texture times its
-// colour texture's coverage), as the decal adds it at the hits that see it.
+// color texture's coverage), as the decal adds it at the hits that see it.
 PathTraceLightSample PathTraceSampleDecalLight(ByteAddressBuffer meshLights, uint recordOffset, uint4 info, float3 position,
     float2 uv)
 {
@@ -4411,7 +4411,7 @@ PathTraceLightSample PathTraceSampleDecalLight(ByteAddressBuffer meshLights, uin
         if(info.y != DECAL_TEXTURE_NONE)
         {
             Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(info.y)];
-            emission *= RayConeSample(emissionTexture, materialSampler, decalUV, RAY_CONE_LEVEL_ZERO).rgb;
+            emission *= WorkingFromAsset(RayConeSample(emissionTexture, materialSampler, decalUV, RAY_CONE_LEVEL_ZERO).rgb);
         }
 
         if(info.w != DECAL_TEXTURE_NONE)
@@ -4739,7 +4739,7 @@ void PathTraceVisibilityAnyHit(inout PathTraceVisibilityPayload payload, BuiltIn
 // A change of the any-hit shader, another hit group for radiance rays or procedural geometry needs matching handling here.
 void PathTraceTraceRadianceInline(RayDesc ray, uint instanceMask, inout PathTracePayload payload)
 {
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, instanceMask, ray);
 
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)

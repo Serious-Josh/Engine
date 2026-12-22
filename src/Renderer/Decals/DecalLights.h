@@ -14,7 +14,7 @@
 // (64 bytes): the quad's centre, half its X extent and half its Y extent (Y negated, and the half depth negative, when that
 // makes cross(X, Y) point the way the decal projects from), each with one component of the emission factor (nits: material
 // emission x emission opacity x decal opacity), then the marker, the emission texture, the signed half depth of the box and
-// the colour texture (bindless indices, 0xFFFFFFFF for none). No CDF: the quad is sampled uniformly.
+// the color texture (bindless indices, 0xFFFFFFFF for none). No CDF: the quad is sampled uniformly.
 struct DecalLightRecord
 {
     float centre[3] = {};

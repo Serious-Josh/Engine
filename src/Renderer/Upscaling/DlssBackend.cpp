@@ -1209,7 +1209,7 @@ bool DlssBackend::EnsureFeature(ID3D12GraphicsCommandList* lifecycleList, unsign
         return false;
     }
 
-    // Stage 3: the feature (Programming Guide 5.3). Linear HDR colour; render-extent, unjittered motion vectors;
+    // Stage 3: the feature (Programming Guide 5.3). Linear HDR color; render-extent, unjittered motion vectors;
     // standard depth; exposure from the 1x1 texture. RR.1A: recorded on the lifecycle list, which the caller submits.
     NVSDK_NGX_DLSS_Create_Params create{};
     create.Feature.InWidth = renderWidth;
@@ -1380,7 +1380,7 @@ bool DlssBackend::EvaluateRayReconstruction(ID3D12GraphicsCommandList* commandLi
     }
 
 #if defined(ENGINE_HAS_DLSS_RR)
-    // RR guide 3.4: colour, depth, motion vectors, both albedos, normals with roughness packed in alpha (the creation's
+    // RR guide 3.4: color, depth, motion vectors, both albedos, normals with roughness packed in alpha (the creation's
     // Roughness_Mode_Packed: pInRoughness stays null), and the specular (reflection) motion vectors. Exposure: RR guide
     // 3.7 calls it unsupported; RR.1C's A/B decides what Engine passes (DLSS_Ray_Reconstruction_RR1C.md).
     NVSDK_NGX_D3D12_DLSSD_Eval_Params parameters{};
@@ -1604,7 +1604,7 @@ bool DlssBackend::EnsureRayReconstructionFeature(ID3D12GraphicsCommandList* life
         return false;
     }
 
-    // RR guide 5.3: DLUnified denoise mode. Linear HDR colour, render-extent motion vectors, hardware depth, roughness in
+    // RR guide 5.3: DLUnified denoise mode. Linear HDR color, render-extent motion vectors, hardware depth, roughness in
     // the normals' alpha (RR.0 §7.2). No preset hint: NGX's default for every mode (RR guide 3.13).
     NVSDK_NGX_DLSSD_Create_Params create{};
     create.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
@@ -1854,7 +1854,7 @@ bool DlssBackend::EvaluateFrameGeneration(ID3D12GraphicsCommandList* commandList
     options.cameraAspectRatio = evaluation.cameraAspectRatio;
     options.depthInverted = true;
     options.cameraMotionIncluded = true;
-    // F-08: the colour buffers hold HDR values while HDR display output runs.
+    // F-08: the color buffers hold HDR values while HDR display output runs.
     options.colorBuffersHDR = evaluation.colorBuffersHdr;
     options.reset = reset;
     // No motion vector is ever "invalid" in Engine's buffers; the largest float never occurs in them.

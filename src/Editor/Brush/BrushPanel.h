@@ -38,8 +38,8 @@ namespace Brush
         // The client's part of a preset: saved with a user preset, restored when one is applied (built-in presets leave it).
         std::function<nlohmann::json()> savePreset;
         std::function<void(const nlohmann::json&)> applyPreset;
-        // The colour the preview draws a full deposit in (over a pale grey wall).
-        ImU32 inkColour = IM_COL32(60, 52, 44, 255);
+        // The color the preview draws a full deposit in (over a pale grey wall).
+        ImU32 inkColor = IM_COL32(60, 52, 44, 255);
         // Texture tips: the textures the Tip list offers after the built-in ones (label, reference), and the client's loader
         // for a reference (its image in the settings' channel, inverted when they say). Null: only the built-in tips.
         std::vector<std::pair<std::string, std::string>> tipTextures;

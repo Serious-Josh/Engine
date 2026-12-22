@@ -5,7 +5,7 @@
 // targets only.
 //
 // Outputs (render extent):
-//   colour            RGBA16F  this frame's radiance: extraction diffuse + specular on surface pixels (the extraction is
+//   color            RGBA16F  this frame's radiance: extraction diffuse + specular on surface pixels (the extraction is
 //                              the frame's own samples, the specular part being the frame mean minus the diffuse one, so
 //                              the sum is the frame mean with nothing counted twice); the path tracer's presentation on
 //                              background pixels (the environment, as presented today). No clamp, no normalization.
@@ -33,6 +33,7 @@
 // G-buffer motion, already the virtual image's.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "RrGuides.hlsli"
 #include "MaterialLayerMaps.hlsli"
 #include "MaterialVertexColor.hlsli"
@@ -68,15 +69,15 @@ struct RrInputPreparationConstants
     uint throughputOutputIndex;
     // Perceptual roughness below which a surface's reflection is treated as specular enough for virtual-image motion.
     float specularMotionRoughnessThreshold;
-    // RR.1C: the noisy colour's scale (1 in production) and the second-mirror diagnostic UAV (UINT_MAX: not written).
+    // RR.1C: the noisy color's scale (1 in production) and the second-mirror diagnostic UAV (UINT_MAX: not written).
     float colorScale;
     uint secondMirrorOutputIndex;
     // Forward transparency F0: the emissive pass's target (Triangle.hlsl PSEmission), added to a surface pixel's noisy
-    // colour (its extraction holds the path tracer's light only), or UINT_MAX on frames without one.
+    // color (its extraction holds the path tracer's light only), or UINT_MAX on frames without one.
     uint emissionIndex;
     // Layer maps: the layer map UV target, or UINT_MAX on frames without one.
     uint layerMapUVIndex;
-    // Vertex colours: the raster primary's vertex colour target, or UINT_MAX.
+    // Vertex colors: the raster primary's vertex color target, or UINT_MAX.
     uint vertexColorPrimaryIndex;
 };
 
@@ -295,7 +296,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
         Texture2D<float4> geometricNormalTexture = ResourceDescriptorHeap[constants.geometricNormalIndex];
         StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[constants.materialBufferIndex];
         const float4 surface = surfaceTexture.Load(int3(pixel, 0));
-        // The material target is sRGB: the SRV read returns linear base colour (and roughness, stored linearly).
+        // The material target is sRGB: the SRV read returns linear base color (and roughness, stored linearly).
         const float4 materialData = materialTexture.Load(int3(pixel, 0));
         const float4 geometricNormalData = geometricNormalTexture.Load(int3(pixel, 0));
 
@@ -333,7 +334,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
                 }
             }
 
-            // Its vertex colour routes (the PSR pass stores a replaced pixel's colour).
+            // Its vertex color routes (the PSR pass stores a replaced pixel's color).
             [branch]
             if((material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
             {
@@ -368,7 +369,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
                 saturate(geometricNormalData.w));
             specularAlbedo = RrEnvBRDFApprox2(specularF0, roughness * roughness, dot(normal, view));
 
-            // A Layers map's or vertex colour's fuzz: without it in the guides RR averages the pattern away. Constant fuzz
+            // A Layers map's or vertex color's fuzz: without it in the guides RR averages the pattern away. Constant fuzz
             // stays out of the guides (RR carries it as lighting).
             const bool patternedFuzz = (material.lobeFlags & GPU_MATERIAL_LOBE_FUZZ) != 0u &&
                 (material.lobeFlags & (GPU_MATERIAL_LAYER_MAPS | GPU_MATERIAL_VERTEX_COLOR_LOBES)) != 0u;
@@ -402,7 +403,7 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
                 const float3 baseAlbedo = RrEnvBRDFApprox2(max(specularF0 - coatReflectance, 0.0f), roughness * roughness,
                     normalDotView);
                 motionRoughness = min(roughness, coatRoughness);
-                const float3 luminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
+                const float3 luminanceWeights = WorkingLuminanceWeights;
 
                 if(dot(coatAlbedo, luminanceWeights) >= dot(baseAlbedo, luminanceWeights))
                 {

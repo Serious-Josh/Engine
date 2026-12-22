@@ -72,6 +72,76 @@ void FileBackedDemoScene::SetProjectAssets(
     }
 }
 
+void FileBackedDemoScene::CapturePostVolumes(std::vector<PostProcessSettings::VolumeInstance>& volumes) const
+{
+    volumes.clear();
+
+    if(m_runtime && m_runtime->GetFileScene().HasDocument())
+    {
+        m_runtime->CapturePostVolumes(volumes);
+    }
+}
+
+const std::vector<std::uint32_t>& FileBackedDemoScene::CaptureMotionBlurExclusions() const
+{
+    static const std::vector<std::uint32_t> none;
+    return m_runtime && m_runtime->GetFileScene().HasDocument() ? m_runtime->CaptureMotionBlurExclusions() : none;
+}
+
+std::optional<PostLook> FileBackedDemoScene::GetEffectivePostLook() const
+{
+    if(!m_runtime || !m_runtime->GetFileScene().HasDocument())
+    {
+        return std::nullopt;
+    }
+
+    const auto settings = m_runtime->GetSceneSettings();
+
+    if(settings && settings->postLook)
+    {
+        return settings->postLook;
+    }
+
+    if(m_effectiveEnvironment.source == EffectiveSceneEnvironment::Source::AssignedWorld && m_environmentWorld)
+    {
+        return m_environmentWorld->postLook;
+    }
+
+    return std::nullopt;
+}
+
+bool FileBackedDemoScene::SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,
+    const std::optional<PostVolumeComponent>& replacement, std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "The scene is not ready for Post Volume edits.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetObjectPostVolume(selection, expected, replacement, errorMessage);
+}
+
+bool FileBackedDemoScene::SetScenePostLook(const std::optional<PostLook>& expected, const std::optional<PostLook>& replacement,
+    std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "The scene is not ready for post-processing edits.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetScenePostLook(expected, replacement, errorMessage);
+}
+
 bool FileBackedDemoScene::CaptureSceneDecals(DecalFrameInput& frame, std::string& error)
 {
     const bool archive = IsArchiveActivation();

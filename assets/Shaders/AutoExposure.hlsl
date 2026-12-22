@@ -1,7 +1,7 @@
 // Photographic and automatic exposure (Physical Lighting & Exposure, Checkpoint 2; CameraExposure.h). Reads the HDR
-// scene colour only: lighting, accumulation, SHARC and denoiser inputs never see exposure. Every lighting mode meters the tone
+// scene color only: lighting, accumulation, SHARC and denoiser inputs never see exposure. Every lighting mode meters the tone
 // mapper's input (denoised, upscaled, with fog, clouds and glass), one pixel of every 2 x 2 (FLAG_QUARTER). A frame that snaps
-// first meters the render-extent colour before DLSS too, for DLSS / Ray Reconstruction.
+// first meters the render-extent color before DLSS too, for DLSS / Ray Reconstruction.
 //
 // CSClear:     zeroes the histogram and the state (once, after creation).
 // CSHistogram: 256-bin histogram of per-pixel physical EV100, log2(L_phys * 100 / K), over [meteringMin, meteringMax].
@@ -30,11 +30,12 @@
 // 256 invalid pixels.
 //
 // Clouds (ns-look, 2026-12-18), metering before DLSS only: the physical sky's clouds are composited later (on Ray Reconstruction frames
-// into another target), so that scene colour is the cloud-free sky: every overcast metered as a clear day. CSHistogram applies the
-// last cloud image to each pixel itself, as the composite does (colour x transmittance + light). The image is a frame old, which the
+// into another target), so that scene color is the cloud-free sky: every overcast metered as a clear day. CSHistogram applies the
+// last cloud image to each pixel itself, as the composite does (color x transmittance + light). The image is a frame old, which the
 // adaptation hides.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 
 struct AutoExposureConstants
 {
@@ -59,7 +60,7 @@ struct AutoExposureConstants
     float darkeningSpeed;
 
     float deltaSeconds;
-    // Clouds colour pass (Josh 21:36Z grey clouds; 22:00Z: anchor to the real light, as open-world games do): the incident-meter
+    // Clouds color pass (Josh 21:36Z grey clouds; 22:00Z: anchor to the real light, as open-world games do): the incident-meter
     // EV100 of the sunlit ground-level light (sunny 16), its weight (0 off) and the band below it. The metered value is held
     // within [incident - band, incident]: a frame full of sunlit cloud or snow is exposed as the incident meter says (white stays
     // white), and a darker view (shade, a valley, under the deck) brightens by at most the band.
@@ -119,7 +120,7 @@ groupshared uint sharedSunVisible;
 
 RaytracingAccelerationStructure daylightScene : register(t0);
 
-// The scene colour with the clouds over it: all of them over the sky, only those in front over geometry (SkyCloudComposite.hlsl's rule,
+// The scene color with the clouds over it: all of them over the sky, only those in front over geometry (SkyCloudComposite.hlsl's rule,
 // at the nearest cloud texel).
 float3 ApplyClouds(uint2 pixel, float3 color)
 {
@@ -187,7 +188,7 @@ void CSHistogram(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex
     {
         Texture2D<float4> sceneColor = ResourceDescriptorHeap[constants.sceneColorIndex];
         float3 color = ApplyClouds(pixel, sceneColor.Load(int3(pixel, 0)).rgb);
-        float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+        float luminance = dot(color, WorkingLuminanceWeights);
 
         if(!all(isfinite(color)) || !isfinite(luminance) || luminance < 0.0f)
         {

@@ -42,7 +42,7 @@ struct PreviewMaterialConstants
     uint normalTextureIndex;
 
     uint armTextureIndex;
-    // Subsurface (P-13): the subsurface colour texture (0xFFFFFFFF for none). preferARM is bit 31 of surfaceDetailMode, the
+    // Subsurface (P-13): the subsurface color texture (0xFFFFFFFF for none). preferARM is bit 31 of surfaceDetailMode, the
     // wall texture bits 29-30.
     uint subsurfaceTextureIndex;
     uint aoTextureIndex;
@@ -51,8 +51,8 @@ struct PreviewMaterialConstants
     uint heightTextureIndex;
     float heightScale;
     float heightBias;
-    // Subsurface (P-13): the reflected subsurface albedo, 10-bit unorm per channel (bits 0-29); bit 30: the base colour
-    // texture tints the subsurface colour; bit 31: the material has subsurface.
+    // Subsurface (P-13): the reflected subsurface albedo, 10-bit unorm per channel (bits 0-29); bit 30: the base color
+    // texture tints the subsurface color; bit 31: the material has subsurface.
     uint subsurfaceReflection;
 
     uint opacityTextureIndex;
@@ -60,7 +60,7 @@ struct PreviewMaterialConstants
     float geometryOpacity;
     uint opacityFlags;
 
-    // Forward transparency F0: emission (nits x colour, already at the reference exposure's render scale) and its
+    // Forward transparency F0: emission (nits x color, already at the reference exposure's render scale) and its
     // texture.
     float3 emission;
     uint emissionTextureIndex;
@@ -224,12 +224,12 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
     if(previewMaterial.textureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.textureIndex];
-        baseTexel = SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+        baseTexel = WorkingFromAsset(SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb);
         baseColor *= baseTexel;
     }
 
-    // Subsurface (P-13): the front colour (the reflected part only; thumbnails show no transmission), as
-    // MaterialSubsurfaceFrontColor: baseColor already holds (1 - w) base colour x base texel.
+    // Subsurface (P-13): the front color (the reflected part only; thumbnails show no transmission), as
+    // MaterialSubsurfaceFrontColor: baseColor already holds (1 - w) base color x base texel.
     if((previewMaterialConstants.subsurfaceReflection & 0x80000000u) != 0u)
     {
         const uint packed = previewMaterialConstants.subsurfaceReflection;
@@ -238,7 +238,7 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
         if(previewMaterial.subsurfaceTextureIndex != 0xFFFFFFFFu)
         {
             Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.subsurfaceTextureIndex];
-            subsurfaceTexel = SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+            subsurfaceTexel = WorkingFromAsset(SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb);
         }
 
         if((packed & 0x40000000u) != 0u)
@@ -350,7 +350,7 @@ float4 SphereEmissionPS(SphereOutput input) : SV_Target0
     if(previewMaterial.emissionTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> texture = ResourceDescriptorHeap[previewMaterial.emissionTextureIndex];
-        emission *= SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb;
+        emission *= WorkingFromAsset(SurfaceDetailSample(texture, sampler0, detail, 0.0f).rgb);
     }
 
     return float4(max(emission, 0.0f), 1.0f);
@@ -362,7 +362,7 @@ float4 LightingVS(uint vertexID : SV_VertexID) : SV_POSITION
     return float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
 }
 
-// Forward transparency F1: forward materials' transmission (weight, colour), for their thumbnails' composite.
+// Forward transparency F1: forward materials' transmission (weight, color), for their thumbnails' composite.
 cbuffer PreviewTransmissionConstants : register(b3)
 {
     float previewTransmissionWeight;

@@ -54,7 +54,7 @@ struct MistRenderSettings
     float scattering = 1.0f;
     float anisotropy = 0.3f;
     float ambient = 0.0f;
-    // AIR.4F.2d.2: the scattering colour multiplying the mist's albedo (0 to 1 per channel; white is no change), and the
+    // AIR.4F.2d.2: the scattering color multiplying the mist's albedo (0 to 1 per channel; white is no change), and the
     // multiple-scattering strength (0 to 1; 0 is single scattering as before).
     std::array<float, 3> scatteringTint{1.0f, 1.0f, 1.0f};
     float multipleScattering = 0.0f;

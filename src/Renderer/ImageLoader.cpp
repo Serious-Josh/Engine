@@ -109,7 +109,7 @@ bool ImageLoader::LoadGray16(
     int height = 0;
     int channels = 0;
 
-    // stbi_load_16 widens 8-bit sources; asked for one channel, it returns the grey value (luminance for colour sources).
+    // stbi_load_16 widens 8-bit sources; asked for one channel, it returns the grey value (luminance for color sources).
     stbi_us* pixels = stbi_load_16(path.string().c_str(), &width, &height, &channels, 1);
 
     if(!pixels)

@@ -5,6 +5,7 @@
 // Global tier; a click on a Local or Regional map picks the column the sounding view (a Skew-T diagram) shows. Volumes and steering
 // areas are drawn in the viewport.
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Scene/CompositeWorld.h"
@@ -696,7 +697,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
     Tooltip("The direction of geographic north in the World: degrees from world +z toward +x.");
     int month = edited.month;
 
-    if(ImGui::SliderInt("Month", &month, 1, 12))
+    if(SliderInput::SliderInt("Month", &month, 1, 12))
     {
         edited.month = month;
         edited.day = (std::min)(edited.day, WeatherDaysInMonth(month));
@@ -706,7 +707,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
     Route(false, commit, editing);
     int day = edited.day;
 
-    if(ImGui::SliderInt("Day", &day, 1, WeatherDaysInMonth(edited.month)))
+    if(SliderInput::SliderInt("Day", &day, 1, WeatherDaysInMonth(edited.month)))
     {
         edited.day = day;
         editing = true;
@@ -787,8 +788,8 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
                 Route(ImGui::DragFloat("Yaw", &volume.yawDegrees, 0.5f, -180.0f, 180.0f, "%.1f deg"), commit, editing);
                 Route(ImGui::DragFloat("Falloff", &volume.falloffMeters, 10.0f, 0.0f, WeatherVolume::MaximumExtentMeters, "%.0f m"), commit,
                     editing);
-                Route(ImGui::SliderFloat("Strength", &volume.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
-                Route(ImGui::SliderInt("Priority", &volume.priority, -WeatherVolume::MaximumPriority, WeatherVolume::MaximumPriority), commit,
+                Route(SliderInput::SliderFloat("Strength", &volume.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
+                Route(SliderInput::SliderInt("Priority", &volume.priority, -WeatherVolume::MaximumPriority, WeatherVolume::MaximumPriority), commit,
                     editing);
 
                 if(volume.kind == WeatherVolumeKind::Force)
@@ -876,7 +877,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
                 Route(DragDouble("Start", steering.startHours, 0.05f, 0.0, WeatherSteering::MaximumHours, "%.2f h"), commit, editing);
                 Route(DragDouble("Peak", steering.peakHours, 0.05f, 0.0, WeatherSteering::MaximumHours, "%.2f h"), commit, editing);
                 Route(DragDouble("End", steering.endHours, 0.05f, 0.0, WeatherSteering::MaximumHours, "%.2f h"), commit, editing);
-                Route(ImGui::SliderFloat("Strength", &steering.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
+                Route(SliderInput::SliderFloat("Strength", &steering.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
                 Tooltip("1: the air relaxes toward the profile's targets over one hour at the peak; 0.1: over ten hours.");
 
                 if(ImGui::Button("Remove"))

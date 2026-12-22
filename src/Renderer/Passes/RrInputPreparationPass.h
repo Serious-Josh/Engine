@@ -18,11 +18,11 @@
 #include <vector>
 
 // RR.1B: prepares the inputs of DLSS Ray Reconstruction from this frame's path-tracing extraction and the G-buffer
-// (RrInputPreparation.hlsl has the contracts): the per-frame noisy colour, linear diffuse and specular albedo, the
+// (RrInputPreparation.hlsl has the contracts): the per-frame noisy color, linear diffuse and specular albedo, the
 // world-space normal with roughness, and reflection-aware specular motion vectors, all at the render extent. Depth and
 // the ordinary motion vectors stay DlssInputPreparationPass's. Owns its targets (tracked Textures, so every barrier is
 // R.1-transactional); created on first use at the render extent and released on resize or when the preparation stops.
-// The colour goes to its own target, never to the scene colour: RR.1C's evaluation binds it directly as RR's colour input,
+// The color goes to its own target, never to the scene color: RR.1C's evaluation binds it directly as RR's color input,
 // and outside RR frames nothing consumes the outputs. Header-only, as DlssInputPreparationPass.
 class RrInputPreparationPass
 {
@@ -32,7 +32,7 @@ public:
     // blur the reflection over a cone whose image has no single motion; they keep the surface motion.
     static constexpr float SpecularMotionRoughnessThreshold = 0.25f;
 
-    // Bytes per render pixel: colour 8, two albedos 4 + 4, normal and roughness 8, specular motion 4; the diagnostic
+    // Bytes per render pixel: color 8, two albedos 4 + 4, normal and roughness 8, specular motion 4; the diagnostic
     // targets add 8 (throughput) and 16 (RR.1C: a two-mirror chain's second mirror).
     static constexpr std::uint64_t BytesPerPixel = 8 + 4 + 4 + 8 + 4;
     static constexpr std::uint64_t DiagnosticBytesPerPixel = 8 + 16;
@@ -59,14 +59,14 @@ public:
         D3D12_GPU_VIRTUAL_ADDRESS psrConstants = 0;
         D3D12_GPU_VIRTUAL_ADDRESS psrTransforms = 0;
         D3D12_GPU_VIRTUAL_ADDRESS topLevel = 0;
-        // RR.1C exposure experiment: the noisy colour is multiplied by this (1 in production).
+        // RR.1C exposure experiment: the noisy color is multiplied by this (1 in production).
         float colorScale = 1.0f;
-        // Forward transparency F0: the emissive pass's target, added to surface pixels' noisy colour (null: none this
+        // Forward transparency F0: the emissive pass's target, added to surface pixels' noisy color (null: none this
         // frame). Left in shader-read state by the emissive pass.
         RenderTarget* emission = nullptr;
         // Layer maps: the layer map UV target (null: none this frame).
         RenderTarget* layerMapUV = nullptr;
-        // Vertex colours: the vertex colour target's SRV (Renderer::RecordVertexColorPass; UINT32_MAX: none this
+        // Vertex colors: the vertex color target's SRV (Renderer::RecordVertexColorPass; UINT32_MAX: none this
         // frame).
         std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
     };
@@ -147,7 +147,7 @@ public:
 
         ReleaseTextures();
         const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-        const bool created = Create(device, heap, m_color, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, L"RR Noisy Colour") &&
+        const bool created = Create(device, heap, m_color, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, L"RR Noisy Color") &&
             Create(device, heap, m_diffuseAlbedo, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, L"RR Diffuse Albedo") &&
             Create(device, heap, m_specularAlbedo, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, L"RR Specular Albedo") &&
             Create(device, heap, m_normalRoughness, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, L"RR Normal Roughness") &&

@@ -13,6 +13,7 @@
 #include "Scene/ThreadSetComponent.h"
 #include "Scene/StreamingComponents.h"
 #include "Scene/DecalComponent.h"
+#include "Scene/PostProcessSettings.h"
 #include "Scene/AirEnvironmentSettings.h"
 #include "Scene/AirSimulationSettings.h"
 #include "Scene/EnvironmentalHazeSettings.h"
@@ -122,6 +123,13 @@ struct SceneObjectDocument
 
     // Decal phase P0: a decal projected by the object's own box. Optional field; no new scene schema (as Probe Volume).
     std::optional<DecalComponent> decal;
+
+    // Post processing: a Post Volume (the object's unit box or sphere) overriding parts of the look where the camera is. Optional
+    // field; no new scene schema (as Decal).
+    std::optional<PostVolumeComponent> postVolume;
+
+    // PP3: the object's rendering options (motion blur opt-out). Optional field; no new scene schema.
+    std::optional<RenderOptionsComponent> renderOptions;
 
     // Empty means root; otherwise the exact ID of another object in this scene. Persisted from
     // schema 9 / cooked payload 9; historical versions load every object as a root.
@@ -328,6 +336,10 @@ struct SceneDocument
     // exactly as before. Owned by the World (a Local Level in a valid World uses its World's; Local Levels have no override). Persisted
     // from schema 37 and cooked from payload 43.
     std::optional<WeatherSettings> weather;
+
+    // Post processing: this level's Look (bloom, glare, halation, ghosts, grade); absent: the project's base look. A Local Level in a
+    // World without its own uses its World's. Optional scene JSON "postLook" block (no new schema); cooked v2 carries it in SETT.
+    std::optional<PostLook> postLook;
 };
 
 // `maximumObjects`: the per-level document cap for a scene file; a composite World's resident document passes the resident cap.

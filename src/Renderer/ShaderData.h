@@ -57,7 +57,7 @@ struct ObjectConstants
     // Threads: the cell mesh's minimum-width buffer (Mesh::GetThreadWideningDescriptorIndex), or UINT_MAX for every other
     // mesh (Triangle.hlsl's VSMain).
     std::uint32_t threadWideningIndex = 0xFFFFFFFFu;
-    // Vertex colours: this draw's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
+    // Vertex colors: this draw's RGBA8 color stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
     std::uint32_t vertexColorIndex = 0xFFFFFFFFu;
     // Levels of detail (MeshLevelBlend.hlsli): the drawn level's Mesh::GetLevelMorphDescriptorIndex, or UINT_MAX, and how far it
     // has turned into the next coarser one (0 to 1).
@@ -291,7 +291,7 @@ struct PathTraceReferenceConstants
     // (MeshLightFrame::PackedConstant). They follow the scene's Lights in the light table on hybrid path-traced frames.
     std::uint32_t pathTraceMeshLights = 0;
 
-    // Vertex colours: the raster primary's vertex colour target (Renderer::RecordVertexColorPass), or 0xFFFFFFFF.
+    // Vertex colors: the raster primary's vertex color target (Renderer::RecordVertexColorPass), or 0xFFFFFFFF.
     std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
     // Memory phase D (former padding): the material texture mip bias of DLSS/RR frames (CameraConstants::textureMipBias), which
     // scales the ray cones of raster-primary paths (PathTraceRasterPrimaryCone) as it scales the raster's texture reads.
@@ -486,16 +486,16 @@ namespace GpuMaterialLobeFlags
     // subsurface_color transmits diffusely through the sheet (GPUMaterial::subsurfaceTransmission), scaled by
     // (1 - metalness) per texel in the shaders. Shaders test this bit before reading that row.
     inline constexpr unsigned int Translucent = 256u;
-    // The material has subsurface (subsurface_weight > 0 and no transmission): its diffuse colour is the subsurface mix,
-    // (1 - w) base colour + GPUMaterial::subsurfaceReflection (MaterialSubsurfaceFrontColor in MaterialLighting.hlsli).
+    // The material has subsurface (subsurface_weight > 0 and no transmission): its diffuse color is the subsurface mix,
+    // (1 - w) base color + GPUMaterial::subsurfaceReflection (MaterialSubsurfaceFrontColor in MaterialLighting.hlsli).
     inline constexpr unsigned int Subsurface = 512u;
-    // Engine option: the subsurface colour is also multiplied by the base colour texture.
+    // Engine option: the subsurface color is also multiplied by the base color texture.
     inline constexpr unsigned int SubsurfaceTint = 1024u;
     // Layer maps: the material has a specular map, or a layered lobe it has reads a layer map or tint. Shaders test these bits
     // before loading GPUMaterial's layer-map row, so materials without maps read nothing new.
     inline constexpr unsigned int SpecularMap = 2048u;
     inline constexpr unsigned int LayerMaps = 4096u;
-    // Vertex colours: the material uses the mesh's vertex colour at all; one of its routes scales the coat, fuzz or specular
+    // Vertex colors: the material uses the mesh's vertex color at all; one of its routes scales the coat, fuzz or specular
     // weight, which the G-buffer does not hold. Shaders test these before reading the routes (GpuMaterialLayerFlags).
     inline constexpr unsigned int VertexColor = 8192u;
     inline constexpr unsigned int VertexColorLobes = 16384u;
@@ -508,10 +508,10 @@ namespace GpuMaterialLobeFlags
 // GPUMaterial::layerFlags (assets/Shaders/MaterialLighting.hlsli mirrors these values). The other bits are spare.
 namespace GpuMaterialLayerFlags
 {
-    // Engine options: the base colour texture also multiplies coat_color / fuzz_color.
+    // Engine options: the base color texture also multiplies coat_color / fuzz_color.
     inline constexpr unsigned int CoatTintByBaseTexture = 1u;
     inline constexpr unsigned int FuzzTintByBaseTexture = 2u;
-    // Vertex colours: RGB tints the base colour; then 4 bits per channel (R, G, B, A): its MaterialVertexColorRoute, and
+    // Vertex colors: RGB tints the base color; then 4 bits per channel (R, G, B, A): its MaterialVertexColorRoute, and
     // whether it is inverted.
     inline constexpr unsigned int VertexColorTint = 4u;
     inline constexpr unsigned int VertexColorRouteShift = 3u;
@@ -634,7 +634,7 @@ struct GPUMaterial
     float transmissionColor[3];
     float transmissionWeight;
 
-    // Emission (decision N2): emission_luminance (nits) x emission_color, and the emission colour texture (UINT_MAX for
+    // Emission (decision N2): emission_luminance (nits) x emission_color, and the emission color texture (UINT_MAX for
     // none) that multiplies it. Read only where lobeFlags has GpuMaterialLobeFlags::Emission.
     float emission[3];
     uint32_t emissionTextureIndex;
@@ -647,7 +647,7 @@ struct GPUMaterial
     // Subsurface (P-13; read only where lobeFlags has GpuMaterialLobeFlags::Subsurface or Translucent), derived on the
     // CPU from OpenPBR subsurface_weight w, subsurface_color S and subsurface_scatter_anisotropy g (Material::WriteParameters):
     // the reflected subsurface albedo (thin-walled: w S (1 - g) / 2, otherwise w S) and w, which leaves (1 - w) of the base
-    // colour; then the transmitted albedo (thin-walled translucency: w S (1 + g) / 2, otherwise 0) and the subsurface colour
+    // color; then the transmitted albedo (thin-walled translucency: w S (1 + g) / 2, otherwise 0) and the subsurface color
     // texture (UINT_MAX for none). The path tracer's surface builders replace subsurfaceTransmission by its textured value.
     float subsurfaceReflection[3];
     float subsurfaceWeight;
@@ -684,7 +684,7 @@ struct RayTracingInstanceData
     // Silhouette parallax occlusion mapping: the mesh's per-triangle silhouette edges
     // (Mesh::GetSilhouetteEdgeDescriptorIndex), or UINT_MAX for none.
     unsigned int silhouetteEdgeBufferIndex = 0xFFFFFFFFu;
-    // Vertex colours: this instance's RGBA8 colour stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
+    // Vertex colors: this instance's RGBA8 color stream (Mesh::GetVertexColorDescriptorIndex), or UINT_MAX for white.
     unsigned int vertexColorBufferIndex = 0xFFFFFFFFu;
     // Close-range displacement (§5.10): RayTracingDisplacedHeights when the vertices are a displaced ray tracing mesh's
     // (32 bytes: a PackedVertex and the height g its point represents, at byte 28), else 0.

@@ -713,6 +713,8 @@ bool SceneEcsShadow::Update(const SceneDocument& document, std::string& error)
     MirrorOptional(registry, entity, object.streamingCrossing);
     MirrorOptional(registry, entity, object.saveState);
     MirrorOptional(registry, entity, object.decal);
+    MirrorOptional(registry, entity, object.postVolume);
+    MirrorOptional(registry, entity, object.renderOptions);
     }
 
     m_lastOrderKey = orderKey;
@@ -1024,10 +1026,12 @@ bool SceneEcsShadow::CompareObject(const SceneObjectDocument& object, Ecs::Entit
         SameOptional(registry, entity, object.streamingCrossing),
         SameOptional(registry, entity, object.saveState),
         SameOptional(registry, entity, object.decal),
+        SameOptional(registry, entity, object.postVolume),
+        SameOptional(registry, entity, object.renderOptions),
     };
     static constexpr const char* optionalNames[] = {"physics", "trigger_collider", "character_controller", "camera",
         "light", "script", "audio_source", "audio_listener", "acoustics", "probe_volume", "voxel", "air_motor",
-        "mist_emitter", "thread_set", "streaming_source", "streaming_crossing", "save_state", "decal"};
+        "mist_emitter", "thread_set", "streaming_source", "streaming_crossing", "save_state", "decal", "post_volume", "render_options"};
 
     for(std::size_t component = 0; component < std::size(optionalsMatch); ++component)
     {
@@ -1764,6 +1768,8 @@ Ecs::Entity SceneEcsShadow::CreateRootEntity(const SceneObjectDocument& object, 
     MirrorOptional(registry, entity, object.streamingCrossing);
     MirrorOptional(registry, entity, object.saveState);
     MirrorOptional(registry, entity, object.decal);
+    MirrorOptional(registry, entity, object.postVolume);
+    MirrorOptional(registry, entity, object.renderOptions);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())
@@ -1820,6 +1826,8 @@ void SceneEcsShadow::AddObject(const SceneObjectDocument& object, const Stamp& s
     MirrorOptional(registry, entity, object.streamingCrossing);
     MirrorOptional(registry, entity, object.saveState);
     MirrorOptional(registry, entity, object.decal);
+    MirrorOptional(registry, entity, object.postVolume);
+    MirrorOptional(registry, entity, object.renderOptions);
     m_entitiesByGuid[key.levelIndex].emplace(key.guid, entity);
 
     if(entity.index >= m_seenPass.size())

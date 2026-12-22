@@ -45,7 +45,7 @@ struct PathTracePayload
     // OpenPBR's packed coat smooth normal and anisotropy tangent (PathTraceReference.hlsl's payload).
     uint packedSmoothNormal;
     uint packedTangent;
-    // The mesh's vertex colour, white where the material does not use it.
+    // The mesh's vertex color, white where the material does not use it.
     uint vertexColor;
     // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit).
     uint rayConeHit;
@@ -116,7 +116,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     const float hitLogFootprint = RayConeHitLogFootprint(payload.rayConeHit);
     // Memory expansion phase E: the material's footprint at this hit (MipFeedback.hlsli).
     MipFeedbackRecordHit(payload.materialIndex, RayConeLevelZero(hitLogFootprint) ? 1000.0f : hitLogFootprint);
-    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
+    float3 baseTexel = WorkingFromAsset(RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb);
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
     [branch]
@@ -173,7 +173,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 // PathTraceTraceRadianceInline's closest-hit evaluation (the shared body), for the chain's first segment.
 void RrPsrTraceRadiance(RayDesc ray, inout PathTracePayload payload)
 {
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)

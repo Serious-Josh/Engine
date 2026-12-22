@@ -1,9 +1,9 @@
 // AIR.4E.2 Editor divergence points: the temperature points' placement (EditorAirTemperature.hlsl, AirVisualization.hlsli's anchor
-// placement), one round point per fluid piece of the cell holding each block's world-stable point, coloured by that piece's divergence
+// placement), one round point per fluid piece of the cell holding each block's world-stable point, colored by that piece's divergence
 // from CSDivergence's buffer (AirDivergence.hlsl). Every piece is drawn, so divergence-free air shows as neutral points; an absent piece,
 // or a cell in solid, draws nothing. Reads the published field and the divergence buffer only.
 //
-// Colour: t = (outflow / cellSize) / displayRange (1/s), clamped to [-1, 1]; neutral grey at 0, blending to orange toward +1 (net
+// Color: t = (outflow / cellSize) / displayRange (1/s), clamped to [-1, 1]; neutral grey at 0, blending to orange toward +1 (net
 // outflow: a source, air expanding) and to cyan toward -1 (net inflow: a sink, air compressing). Drawn after tone mapping.
 
 #include "AirVisualization.hlsli"
@@ -13,7 +13,7 @@ cbuffer EditorAirDivergenceConstants : register(b0)
     row_major float4x4 viewProjection;
     AirFieldBinding field;
     AirVectorParameters parameters;
-    // CSDivergence's output, read-only; the divergence (1/s) at which the colour saturates; the point's half size in normalized device
+    // CSDivergence's output, read-only; the divergence (1/s) at which the color saturates; the point's half size in normalized device
     // coordinates per axis.
     uint divergenceIndex;
     float displayRange;

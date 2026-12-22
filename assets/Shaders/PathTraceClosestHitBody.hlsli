@@ -78,7 +78,7 @@
         materials[instance.materialIndex].normalTextureIndex != 0xFFFFFFFFu;
     bool anisotropic = materialValid && hasTangents && (lobeFlags & GPU_MATERIAL_LOBE_ANISOTROPY) != 0u;
 
-    // Vertex colours, only for a material that uses them. The instance's index of them is read through instances, because a read
+    // Vertex colors, only for a material that uses them. The instance's index of them is read through instances, because a read
     // through the copy would load its row for every hit.
     uint vertexColor = VERTEX_COLOR_WHITE;
 

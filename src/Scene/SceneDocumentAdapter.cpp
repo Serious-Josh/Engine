@@ -254,6 +254,7 @@ SceneDocument CopySceneDocumentHeader(const SceneDocument& document)
     header.airSimulation = document.airSimulation;
     header.environmentalHaze = document.environmentalHaze;
     header.weather = document.weather;
+    header.postLook = document.postLook;
     return header;
 }
 
@@ -286,6 +287,7 @@ bool SceneDocumentHeadersEqual(const SceneDocument& left, const SceneDocument& r
     if(left.airEnvironment != right.airEnvironment) return false;
     if(left.airSimulation != right.airSimulation) return false;
     if(left.environmentalHaze != right.environmentalHaze) return false;
+    if(left.postLook != right.postLook) return false;
 
     return left.skyType == right.skyType && left.physicalSky == right.physicalSky;
 }

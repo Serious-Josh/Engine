@@ -1,10 +1,12 @@
 #pragma once
 
 #include "Shader.h"
+#include "Renderer/ColorSpace.h"
 
 #include <Windows.h>
 #include <dxcapi.h>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -82,6 +84,9 @@ struct ShaderLibraryCompileResult
     ShaderLibraryProfile profile = ShaderLibraryProfile::Library66;
     // Empty for packaged bytecode, which cannot change during a session.
     std::vector<ShaderSourceDependency> dependencies;
+    // p2b: the working color space the library was compiled for (WorkingColorSpace as int; -1 packaged/unknown). Reuse
+    // requires the current one (a live switch makes every earlier library stale).
+    int workingColorSpace = -1;
 };
 
 class ShaderCompiler
@@ -117,6 +122,8 @@ class ShaderCompiler
     // by synchronous, asynchronous and offline compilation alike. A profile is a pure function of the key, so
     // path-keyed identity (cache entries, worker jobs, cooked records) never mixes profiles.
     static ShaderLibraryProfile GetLibraryProfile(const std::filesystem::path& libraryPath);
+    // p2b: the working color space a compilation on this thread is for, as int (ShaderLibraryCompileResult::workingColorSpace).
+    static int CompileWorkingColorSpace();
 
     // The DXC target of a library profile ("lib_6_6", "lib_6_9" or "cs_6_6").
     static const char* GetLibraryTarget(ShaderLibraryProfile profile);
@@ -161,6 +168,10 @@ class ShaderCompiler
     // latched then, so a change takes effect on the next start. PathTracedTransparencyEffective: the latched value, or the
     // requested one before the first such compile.
     static void RequestPathTracedTransparency(bool enabled);
+    // Working color space (Renderer/ColorSpace.h): every compilation adds -D WORKING_COLOR_SPACE=1 in Rec.2020 mode, for
+    // the run's latched space. An offline cook (ProductionArgumentsScope threads) compiles for the space set here
+    // instead (Build Game: the project's saved setting), or the run's when none is set.
+    static void SetCookWorkingColorSpace(std::optional<WorkingColorSpace> space);
     static bool UsesPathTracedTransparency(const std::filesystem::path& shaderPath);
     static bool PathTracedTransparencyEffective();
     // M5.6 B3a: ReSTIRPT/ shaders compile with RESTIR_PT_UNFUSED_BSDF (pre-B3a evaluation) unless ENGINE_RESTIR_PT_FUSED_BSDF=1.

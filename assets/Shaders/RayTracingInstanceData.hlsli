@@ -39,7 +39,7 @@ struct RayTracingInstanceData
     // Silhouette parallax occlusion mapping: the mesh's per-triangle silhouette edges (SurfaceDetailSilhouette.hlsli),
     // or 0xFFFFFFFF for none.
     uint silhouetteEdgeBufferIndex;
-    // Vertex colours: the instance's RGBA8 colour stream, one dword per vertex, or 0xFFFFFFFF for white.
+    // Vertex colors: the instance's RGBA8 color stream, one dword per vertex, or 0xFFFFFFFF for white.
     uint vertexColorBufferIndex;
     // Close-range displacement: RAY_TRACING_DISPLACED_HEIGHTS when the vertices are a displaced ray tracing mesh's (32
     // bytes: a PackedVertex and the height g its point represents, at byte 28), else 0.

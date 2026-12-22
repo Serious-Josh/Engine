@@ -184,7 +184,7 @@ namespace
                                               {RootParameterType::ConstantBuffer, 1}};
 
         // Hit distance, geometric normal, shading normal, UV, material index, OpenPBR's packed coat smooth normal and anisotropy
-        // tangent, the vertex colour and the ray cone result (memory phase D) (PathTraceReference.hlsl PathTracePayload).
+        // tangent, the vertex color and the ray cone result (memory phase D) (PathTraceReference.hlsl PathTracePayload).
         pipelineDescription.maxPayloadSize = 56;
         pipelineDescription.maxAttributeSize = 8;
         // Raygen traces every segment iteratively; closest hit and miss never trace.
@@ -1929,7 +1929,9 @@ void PathTraceReferencePass::ExecuteRadianceCacheTraining(
     commandList->SetComputeRootConstantBufferView(6, trainingConstants);
 
     // R-48: the compute update shader runs one thread per training tile in 1D groups (PathTraceSharcNvTrainingCS).
+    BeginPathTraceEvent(commandList, L"Engine/PT/SharcTraining");
     commandList->Dispatch((threads + SharcTrainingComputeGroupSize - 1u) / SharcTrainingComputeGroupSize, 1u, 1u);
+    EndPathTraceEvent(commandList);
 }
 
 bool PathTraceReferencePass::EnsureRadianceCacheLearning(
@@ -2132,15 +2134,54 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
             EndPathTraceEvent(commandList);
         }
 
-        // The classes touch different pixels, so no barrier between them.
-        for(std::size_t materialClass = 0; materialClass < std::size(bounceSplit.second); ++materialClass)
+        // Wavefront W1: K2 queues the paths it defers; x2 trace traces their rays, then x3 shade finishes them.
+        const bool tail = bounceSplit.third[0] != nullptr && bounceSplit.third[1] != nullptr &&
+            bounceSplit.trace[0] != nullptr && bounceSplit.trace[1] != nullptr && bounceSplit.tail != nullptr &&
+            bounceSplit.tailArguments != nullptr && bounceSplit.tailArguments->GetResource() != nullptr;
+
+        if(tail)
         {
-            bind(*bounceSplit.second[materialClass], bounceSplit.constants[sample]);
-            BeginPathTraceEvent(commandList, materialClass == 0 ? L"Engine/PT/ReSTIRPT/BounceSecondPlain" :
-                L"Engine/PT/ReSTIRPT/BounceSecondFull");
-            commandList->ExecuteIndirect(bounceSplit.signature, 1, bounceSplit.arguments->GetResource(),
-                16u * materialClass, nullptr, 0);
-            EndPathTraceEvent(commandList);
+            // Each class's arguments: 128 groups a row, rows raised by K2, and the class's queued count (the fourth word).
+            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+            const D3D12_GPU_VIRTUAL_ADDRESS header = bounceSplit.tail->GetGPUAddress() + bounceSplit.tailHeaderOffset;
+            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER tailResets[] = {{header, 128u}, {header + 4u, 0u}, {header + 8u, 1u},
+                {header + 12u, 0u}, {header + 16u, 128u}, {header + 20u, 0u}, {header + 24u, 1u}, {header + 28u, 0u}};
+            immediateList->WriteBufferImmediate(static_cast<UINT>(std::size(tailResets)), tailResets, nullptr);
+            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+
+        const auto dispatchClasses = [&](const ComputePipeline* const (&kernels)[2], D3D12_GPU_VIRTUAL_ADDRESS kernelConstants,
+            const wchar_t* plainEvent, const wchar_t* fullEvent, Buffer* arguments = nullptr)
+        {
+            // The classes touch different pixels, so no barrier between them.
+            for(std::size_t materialClass = 0; materialClass < 2; ++materialClass)
+            {
+                bind(*kernels[materialClass], kernelConstants);
+                BeginPathTraceEvent(commandList, materialClass == 0 ? plainEvent : fullEvent);
+                commandList->ExecuteIndirect(bounceSplit.signature, 1,
+                    (arguments != nullptr ? arguments : bounceSplit.arguments)->GetResource(), 16u * materialClass, nullptr, 0);
+                EndPathTraceEvent(commandList);
+            }
+        };
+
+        dispatchClasses(bounceSplit.second, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceSecondPlain",
+            L"Engine/PT/ReSTIRPT/BounceSecondFull");
+
+        if(tail)
+        {
+            // The queued counts and rows become x2 trace's and x3 shade's arguments.
+            commandList->ResourceBarrier(1, &written);
+            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            bounceSplit.tailArguments->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+            commandList->CopyBufferRegion(bounceSplit.tailArguments->GetResource(), 0, bounceSplit.tail->GetResource(),
+                bounceSplit.tailHeaderOffset, 32u);
+            bounceSplit.tailArguments->Transition(commandList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            dispatchClasses(bounceSplit.trace, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceTracePlain",
+                L"Engine/PT/ReSTIRPT/BounceTraceFull", bounceSplit.tailArguments);
+            commandList->ResourceBarrier(1, &written);
+            dispatchClasses(bounceSplit.third, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceThirdPlain",
+                L"Engine/PT/ReSTIRPT/BounceThirdFull", bounceSplit.tailArguments);
         }
 
         if(sample + 1 < bounceSplit.constants.size())
@@ -2298,7 +2339,7 @@ void PathTraceReferencePass::RecordRayConeHistogram(ID3D12GraphicsCommandList* c
         return;
     }
 
-    std::string line = "Ray cone histogram (base colour level at hits, % of " + std::to_string(total) + "):";
+    std::string line = "Ray cone histogram (base color level at hits, % of " + std::to_string(total) + "):";
 
     for(size_t bin = 0; bin < growth.size(); ++bin)
     {
@@ -2949,7 +2990,7 @@ void PathTraceReferencePass::CopyToSceneColor(ID3D12GraphicsCommandList* command
     sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
     commandList->CopyResource(sceneColor.GetResource(), m_outputTexture.GetResource());
 
-    // Tone mapping transitions scene colour to a shader resource itself; leave it as a render target
+    // Tone mapping transitions scene color to a shader resource itself; leave it as a render target
     // so the state matches what the legacy deferred pass leaves behind.
     sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     m_outputTexture.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2992,6 +3033,34 @@ std::uint64_t PathTraceReferencePass::GetResourceBytes() const
     }
 
     return bytes;
+}
+
+std::pair<std::size_t, std::size_t> PathTraceReferencePass::RecompileLibraries(ShaderLibrary& shaderLibrary)
+{
+    std::size_t libraries = 0;
+    std::size_t failures = 0;
+    m_failedLibraries.clear();
+
+    for(CompiledLibrary& entry : m_libraries)
+    {
+        if(entry.library.bytecode.empty())
+        {
+            continue;
+        }
+
+        ++libraries;
+
+        if(!shaderLibrary.CompileLibrary(entry.path, entry.library))
+        {
+            entry.library = {};
+            ++failures;
+        }
+
+        entry.revision = ++m_libraryRevisionCounter;
+        entry.snapshot.reset();
+    }
+
+    return {libraries, failures};
 }
 
 void PathTraceReferencePass::Shutdown()

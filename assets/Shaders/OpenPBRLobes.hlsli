@@ -396,11 +396,20 @@ float3 OpenPBRThinFilmSensitivity(float opticalPathDifference, float3 shift)
 float3 OpenPBRThinFilmReflectance(float cosine, float outerIor, float filmIor, float thickness,
     float3 baseReflectanceInside, float3 basePhase, float refractedCosine)
 {
-    // XYZ to CIE 1931 RGB under the equal-energy illuminant, so a spectrally flat result stays neutral.
+    // Working color space CS6: XYZ to the working space's RGB (D65 matrices, IEC 61966-2-1 for Rec.709 and ITU-R BT.2020 for
+    // Rec.2020), each row divided by its sum so a spectrally flat result (X = Y = Z, the equal-energy illuminant the
+    // sensitivity integrates against) stays neutral. Before CS6 this converted to CIE 1931 RGB, whose primaries are neither.
+#if defined(WORKING_COLOR_SPACE) && WORKING_COLOR_SPACE == 1
     const float3x3 xyzToRgb = float3x3(
-        2.3706743f, -0.9000405f, -0.4706338f,
-        -0.5138850f, 1.4253036f, 0.0885814f,
-        0.0052982f, -0.0146949f, 1.0093968f);
+        1.5498640f, -0.3211144f, -0.2287496f,
+        -0.6904602f, 1.6741293f, 0.0163308f,
+        0.0192371f, -0.0466433f, 1.0274062f);
+#else
+    const float3x3 xyzToRgb = float3x3(
+        2.6896551f, -1.2758620f, -0.4137931f,
+        -1.0221082f, 1.9782866f, 0.0438215f,
+        0.0612245f, -0.2244898f, 1.1632653f);
+#endif
 
     float etaFilm = max(filmIor, outerIor) / outerIor;
     float2 outerReflectance = OpenPBRDielectricFresnelPolarized(cosine, etaFilm);

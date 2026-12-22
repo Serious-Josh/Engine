@@ -11,7 +11,7 @@
 // Editor view modes (EditorViewMode.h). Unlit and the wireframes draw the frame's G-buffer draws again (RecordGeometryDraws
 // keeps them in m_viewModeDraws, after level selection and the displacement split) at the output extent with the unjittered
 // camera, into the display-encoded final image after tone mapping, against a depth buffer of their own:
-//   Unlit: Triangle.hlsl's PSUnlit* (the G-buffer's own resolve, base colour + emission colour), depth tested and written.
+//   Unlit: Triangle.hlsl's PSUnlit* (the G-buffer's own resolve, base color + emission color), depth tested and written.
 //   Wireframe / Shaded Wireframe: a depth prepass of the same triangles (pushed back by a depth bias), then their edges
 //   (D3D12_FILL_MODE_WIREFRAME) tested LESS_EQUAL against it, so hidden lines stay hidden. Forward (glass) and path-traced
 //   glass draws get edges too, but do not hide what is behind them.
@@ -216,7 +216,7 @@ void Renderer::RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorView
         return;
     }
 
-    // Hidden lines: the opaque triangles' depth first, with no colour target.
+    // Hidden lines: the opaque triangles' depth first, with no color target.
     commandList->OMSetRenderTargets(0, nullptr, FALSE, &depth);
 
     for(const PreparedDraw& prepared : m_viewModeDraws)

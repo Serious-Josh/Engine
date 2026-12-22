@@ -21,8 +21,8 @@
 //   Point:       flux        = 4 pi * v * Y(c) / S
 //   Spot:        flux        = SpotEmissionSolidAngle(inner, outer) * v * Y(c) / S
 //   Directional: illuminance = v * Y(c) / S
-// with v the legacy intensity and Y(c) the Rec.709 luminance of the legacy colour. The colour is kept as the tint.
-// A legacy Directional colour above 1 is divided by its largest channel (moved into v, an exact rewrite of the
+// with v the legacy intensity and Y(c) the Rec.709 luminance of the legacy color. The color is kept as the tint.
+// A legacy Directional color above 1 is divided by its largest channel (moved into v, an exact rewrite of the
 // same product); a negative channel has no physical meaning and is rejected. The environment calibration becomes
 // the scale that leaves HDRI texel values unchanged on the GPU. ambientStrength was never read and is dropped.
 // EV_ref is a calibration assumption: it decides how plausible the physical numbers are, not the appearance.
@@ -63,7 +63,7 @@ inline void ValidateLegacyLightValues(const LightComponent& light, float legacyR
 
     if(!finite3(light.color) || !std::isfinite(light.intensity) || light.intensity < 0.0f)
     {
-        throw std::runtime_error("Legacy light colour and intensity must be finite and nonnegative.");
+        throw std::runtime_error("Legacy light color and intensity must be finite and nonnegative.");
     }
 
     if(light.type != LightType::Directional)
@@ -71,7 +71,7 @@ inline void ValidateLegacyLightValues(const LightComponent& light, float legacyR
         if(light.color.x < 0.0f || light.color.y < 0.0f || light.color.z < 0.0f || light.color.x > 1.0f ||
             light.color.y > 1.0f || light.color.z > 1.0f || light.intensity > 1000000.0f)
         {
-            throw std::runtime_error("Legacy Point/Spot colour must be in [0, 1] and intensity at most 10^6.");
+            throw std::runtime_error("Legacy Point/Spot color must be in [0, 1] and intensity at most 10^6.");
         }
 
         if(!std::isfinite(legacyRange) || legacyRange < 0.01f || legacyRange > 10000.0f)
@@ -139,7 +139,7 @@ inline void MigrateLegacyLightUnits(SceneDocument& document, std::uint32_t sourc
 
         if(color.x < 0.0f || color.y < 0.0f || color.z < 0.0f)
         {
-            throw std::runtime_error("Light " + object.id + " has a negative legacy colour channel, which has no "
+            throw std::runtime_error("Light " + object.id + " has a negative legacy color channel, which has no "
                 "physical meaning; correct it in a schema 13 build before migrating.");
         }
 
@@ -162,7 +162,7 @@ inline void MigrateLegacyLightUnits(SceneDocument& document, std::uint32_t sourc
             factor = Photometry::SpotEmissionSolidAngle(light.innerConeAngle, light.outerConeAngle);
         }
 
-        const double physical = factor * value * Photometry::Luminance(color) / renderScale;
+        const double physical = factor * value * Photometry::AuthoredLuminance(color) / renderScale;
         light.color = color;
         light.intensity = float(physical);
         std::string error;

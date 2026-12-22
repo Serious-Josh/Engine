@@ -129,8 +129,8 @@ class Mesh
     unsigned int GetThreadWideningDescriptorIndex() const;
     bool IsThreadCell() const { return GetThreadWideningDescriptorIndex() != UINT_MAX; }
 
-    // Vertex colours: a raw buffer of one RGBA8 value per vertex (ImportedMesh::vertexColors) beside the vertex buffer, only on
-    // meshes with colours. Call after Initialize. Returns whether the buffer was made; UINT_MAX descriptor (white) without it.
+    // Vertex colors: a raw buffer of one RGBA8 value per vertex (ImportedMesh::vertexColors) beside the vertex buffer, only on
+    // meshes with colors. Call after Initialize. Returns whether the buffer was made; UINT_MAX descriptor (white) without it.
     bool InitializeVertexColors(ID3D12Device* device, ResourceUploader& uploader, DescriptorHeap& descriptorHeap,
         const std::uint32_t* colors, size_t colorCount);
     unsigned int GetVertexColorDescriptorIndex() const;
@@ -173,7 +173,7 @@ class Mesh
     // Wind poses: a mesh whose vertices the GPU writes every frame (WindPass) from a source mesh's (a level or full-detail
     // mesh with a wind stream), drawn and traced in its place. It has its own vertices (PackedVertex), their positions a
     // frame ago (three floats each, for exact motion vectors) and, where the source has a level morph, its own morph whose
-    // leaf centres move with the leaves. Indices, colours, slots, silhouette edges and metadata are the source's: the source
+    // leaf centres move with the leaves. Indices, colors, slots, silhouette edges and metadata are the source's: the source
     // must outlive the pose. Bounds are the source's grown by its wind reach. No clusters: poses draw with the vertex shader.
     // `adopted`: a source without wind of its own (a split plant's part, WindSway) bends with this wind and reach instead.
     bool InitializeWindPose(ID3D12Device* device, DescriptorHeap& descriptorHeap, const Mesh& source,

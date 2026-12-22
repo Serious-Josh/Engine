@@ -1,15 +1,17 @@
 #ifndef ENGINE_SURFACE_ACCUMULATION
 #define ENGINE_SURFACE_ACCUMULATION
 
+#include "ColorSpace.hlsli"
+
 // Decal phase P0 (build/decals/Decal_System_Design.md §7.2, decision DC7): what lands on a surface after its material is
-// resolved. Every renderer path calls SurfaceAccumulationResolve with the surface it already has (base colour, roughness,
+// resolved. Every renderer path calls SurfaceAccumulationResolve with the surface it already has (base color, roughness,
 // metalness, normals, the material's decal groups) and gets it back with the decals of its cell applied, so a decal changes only
 // existing material values and never adds a payload field.
 //
 // Tiers name the caller:
 // - Primary: the raster G-buffer (DecalResolve.hlsl). Every decal of the cell, normals included.
 // - Reference: the Reference path tracer, at every vertex. As Primary.
-// - Hit: real-time ray-traced hits (path-traced bounces, ReSTIR reconnections, Ray Tracing mode reflections and GI). Colour,
+// - Hit: real-time ray-traced hits (path-traced bounces, ReSTIR reconnections, Ray Tracing mode reflections and GI). Color,
 //   roughness and metalness only, at most SURFACE_ACCUMULATION_HIT_DECALS decals (the highest priorities covering the
 //   point), and a decal is skipped where the ray cone is wider than the decal (its texture would average to its mean).
 // - Glass: forward-rendered glass and path-traced glass hits. As Hit, and the decal also changes the glass's specular weight
@@ -57,7 +59,7 @@ struct SurfaceAccumulationTables
     // Phase P4: decals exist this frame (0: only the accumulation volume), and the volume (maximumProbe 0: no brick).
     uint decalCount;
     AccumulationVolume accumulation;
-    // Some material routes vertex colours to accumulation amounts (SurfaceAccumulationVertexAmounts).
+    // Some material routes vertex colors to accumulation amounts (SurfaceAccumulationVertexAmounts).
     uint vertexAmounts;
     // p5-emissive-lights: some visible decal emits.
     uint emittingDecals;
@@ -120,9 +122,9 @@ bool SurfaceAccumulationLoadTables(uint frameIndex, out SurfaceAccumulationTable
     return frame.decalCount != 0u || frame.accumulationMaximumProbe != 0u || frame.vertexAmounts != 0u;
 }
 
-// Phase P4: vertex colour channels routed to accumulation amounts (MaterialVertexColorRoute::Accumulation, route 7 in the 4-bit
+// Phase P4: vertex color channels routed to accumulation amounts (MaterialVertexColorRoute::Accumulation, route 7 in the 4-bit
 // channel fields from bit 3 of GPUMaterial::layerFlags; bit 3 of a field inverts it). Red grime, green soot, blue dust, alpha
-// wetness (0-2); unrouted channels add nothing. A mesh without vertex colours reads white.
+// wetness (0-2); unrouted channels add nothing. A mesh without vertex colors reads white.
 static const uint SURFACE_ACCUMULATION_VERTEX_ROUTE = 7u;
 
 bool SurfaceAccumulationHasVertexAmounts(uint layerFlags)
@@ -139,7 +141,7 @@ float4 SurfaceAccumulationVertexAmounts(uint layerFlags, float4 color)
 }
 
 // Phase P4: whether a surface in `decalGroups` can change at all this frame: a decal group some visible decal receives on, or an
-// accumulation-accepting surface while bricks exist or its material routes vertex colours to amounts (layerFlags: the
+// accumulation-accepting surface while bricks exist or its material routes vertex colors to amounts (layerFlags: the
 // receiver's GPUMaterial::layerFlags).
 bool SurfaceAccumulationReceives(SurfaceAccumulationTables tables, uint decalGroups, uint layerFlags)
 {
@@ -332,7 +334,7 @@ float SurfaceAccumulationDecalLightWeight(GPUDecalMaterial material, GPUDecalRec
 {
     const float3 emissionFactor = max(material.emission, 0.0f) * saturate(material.emissionOpacity) * saturate(decal.opacity);
     const float range = surface.emissionLightTuning.x *
-        sqrt(max(dot(emissionFactor, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f));
+        sqrt(max(dot(emissionFactor, WorkingLuminanceWeights), 0.0f));
 
     if(!(surface.emissionLightDistance < range))
     {
@@ -402,9 +404,10 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
     {
         Texture2D<float4> colorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.colorTexture)];
         color = RayConeSample(colorTexture, decalSampler, uv, logFootprint);
+        color.rgb = WorkingFromAsset(color.rgb);
     }
 
-    // The decal's coverage at the point; a NormalOnly decal without a colour texture covers its whole box.
+    // The decal's coverage at the point; a NormalOnly decal without a color texture covers its whole box.
     const float coverage = saturate(color.a) * weight * SurfaceAccumulationHeightShare(material, surface);
 
     if(!(coverage > 0.0f))
@@ -430,7 +433,7 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
         if(material.emissionTexture != DECAL_TEXTURE_NONE)
         {
             Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTexture)];
-            emission *= RayConeSample(emissionTexture, decalSampler, uv, logFootprint).rgb;
+            emission *= WorkingFromAsset(RayConeSample(emissionTexture, decalSampler, uv, logFootprint).rgb);
         }
 
         float lightWeight = 1.0f;
@@ -458,7 +461,7 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
     float decalMetalness = material.metalness;
     float decalOcclusion = 1.0f;
     // The ARM texture ("mask" in the file) only when something reads it (the real-time ray-traced tiers apply no AO): a
-    // colour-only decal at a hit costs one texture read. Packed and applied as regular materials' ARM (PathTraceReference.hlsl,
+    // color-only decal at a hit costs one texture read. Packed and applied as regular materials' ARM (PathTraceReference.hlsl,
     // MaterialPreview.hlsl): R ambient occlusion, G roughness and B metallic, the last two scaling the material's constants.
     const bool maskRead = material.roughnessOpacity > 0.0f || material.metalnessOpacity > 0.0f ||
         (fullTier && material.aoOpacity > 0.0f);
@@ -497,7 +500,7 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
 
     if(tier == SURFACE_ACCUMULATION_TIER_GLASS)
     {
-        // Paint is opaque: it blocks transmission where it covers. A stain lets through what its colour passes and dulls the
+        // Paint is opaque: it blocks transmission where it covers. A stain lets through what its color passes and dulls the
         // glass's reflection as much as it darkens.
         if(blendMode == DECAL_BLEND_PAINT)
         {
@@ -505,7 +508,7 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
         }
         else if(blendMode == DECAL_BLEND_MULTIPLY)
         {
-            const float passed = saturate(dot(decalColor, float3(0.2126f, 0.7152f, 0.0722f)));
+            const float passed = saturate(dot(decalColor, WorkingLuminanceWeights));
             surface.transmission *= lerp(1.0f, passed, colorAmount);
             surface.specularWeight *= lerp(1.0f, passed, colorAmount);
         }
@@ -911,21 +914,21 @@ bool SurfaceAccumulationApplyAmounts(uint tier, SurfaceAccumulationTables tables
 
     // Stage 2: grime darkens and tints, roughens and occludes.
     const float grime = SurfaceAccumulationCoverage(min(dry.x, 1.0f), detail);
-    surface.baseColor *= lerp(float3(1.0f, 1.0f, 1.0f), float3(0.42f, 0.37f, 0.30f), grime);
+    surface.baseColor *= lerp(float3(1.0f, 1.0f, 1.0f), WorkingFromAsset(float3(0.42f, 0.37f, 0.30f)), grime);
     surface.roughness = lerp(surface.roughness, max(surface.roughness, 0.8f), grime);
     surface.metalness *= 1.0f - 0.6f * grime;
     surface.occlusion *= fullTier ? 1.0f - 0.35f * grime : 1.0f;
 
     // Soot: near black, rough, little specular.
     const float soot = SurfaceAccumulationCoverage(min(dry.y, 1.0f), 1.0f - detail);
-    surface.baseColor = lerp(surface.baseColor, float3(0.025f, 0.023f, 0.021f), soot);
+    surface.baseColor = lerp(surface.baseColor, WorkingFromAsset(float3(0.025f, 0.023f, 0.021f)), soot);
     surface.roughness = lerp(surface.roughness, 0.92f, soot);
     surface.metalness *= 1.0f - soot;
     surface.specularWeight *= 1.0f - 0.7f * soot;
 
     // Dust settles on what faces up.
     const float dust = SurfaceAccumulationCoverage(min(dry.z, 1.0f), detail) * saturate(0.3f + 0.7f * upFacing);
-    surface.baseColor = lerp(surface.baseColor, float3(0.52f, 0.47f, 0.40f), dust);
+    surface.baseColor = lerp(surface.baseColor, WorkingFromAsset(float3(0.52f, 0.47f, 0.40f)), dust);
     surface.roughness = lerp(surface.roughness, 0.88f, dust);
     surface.metalness *= 1.0f - dust;
     surface.specularWeight *= 1.0f - 0.5f * dust;
@@ -933,7 +936,7 @@ bool SurfaceAccumulationApplyAmounts(uint tier, SurfaceAccumulationTables tables
     if(tier == SURFACE_ACCUMULATION_TIER_GLASS)
     {
         // Deposits on glass block light as they cover it. The light they block is theirs: the glass's opaque base takes the
-        // deposits' own colour (soot near black, grime brown, dust tan), not the glass's base colour (often white), which
+        // deposits' own color (soot near black, grime brown, dust tan), not the glass's base color (often white), which
         // would turn a thin deposit's blocked share into a pale film around it.
         const float3 blockedShares = float3(0.7f * grime, 0.95f * soot, 0.8f * dust);
         surface.transmission *= (1.0f - blockedShares.x) * (1.0f - blockedShares.y) * (1.0f - blockedShares.z);
@@ -941,8 +944,8 @@ bool SurfaceAccumulationApplyAmounts(uint tier, SurfaceAccumulationTables tables
 
         if(blockedSum > 1.0e-4f)
         {
-            surface.baseColor = (blockedShares.x * float3(0.42f, 0.37f, 0.30f) + blockedShares.y * float3(0.025f, 0.023f, 0.021f) +
-                blockedShares.z * float3(0.52f, 0.47f, 0.40f)) / blockedSum;
+            surface.baseColor = (blockedShares.x * WorkingFromAsset(float3(0.42f, 0.37f, 0.30f)) + blockedShares.y * WorkingFromAsset(float3(0.025f, 0.023f, 0.021f)) +
+                blockedShares.z * WorkingFromAsset(float3(0.52f, 0.47f, 0.40f))) / blockedSum;
         }
     }
 
@@ -987,7 +990,7 @@ bool SurfaceAccumulationApplyAmounts(uint tier, SurfaceAccumulationTables tables
 
     // Stage 4: snow, on what faces up (thin snow in patches), then ice: smooth, a little whiter, more specular.
     const float snow = SurfaceAccumulationCoverage(saturate(frozen.x * 4.0f), detail) * saturate((upFacing + 0.2f) * 2.0f);
-    surface.baseColor = lerp(surface.baseColor, float3(0.88f, 0.89f, 0.92f), snow);
+    surface.baseColor = lerp(surface.baseColor, WorkingFromAsset(float3(0.88f, 0.89f, 0.92f)), snow);
     surface.roughness = lerp(surface.roughness, 0.75f, snow);
     surface.metalness *= 1.0f - snow;
     surface.specularWeight = lerp(surface.specularWeight, 1.0f, snow);

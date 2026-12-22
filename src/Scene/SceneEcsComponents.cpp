@@ -129,6 +129,15 @@ namespace SceneEcs
             {"Directional", static_cast<std::uint32_t>(LightType::Directional)},
         };
 
+        // Working color space CS10c: ColorInput::mode.
+        constexpr EnumName ColorInputNames[] = {
+            {"srgb", static_cast<std::uint32_t>(ColorInputMode::Srgb)},
+            {"displayP3", static_cast<std::uint32_t>(ColorInputMode::DisplayP3)},
+            {"rec2020", static_cast<std::uint32_t>(ColorInputMode::Rec2020)},
+            {"kelvin", static_cast<std::uint32_t>(ColorInputMode::Kelvin)},
+            {"wavelength", static_cast<std::uint32_t>(ColorInputMode::Wavelength)},
+        };
+
         constexpr EnumName ExposureModeNames[] = {
             {"Manual", static_cast<std::uint32_t>(ExposureMode::Manual)},
             {"Auto", static_cast<std::uint32_t>(ExposureMode::Auto)},
@@ -356,6 +365,155 @@ namespace SceneEcs
 
         const StructDescriptor Exposure = DescribeExposure();
 
+        // ---------------------------------------------------------------------------------------------------------------
+        // Post processing (PostProcessSettings.h): the camera's lens, the look and Post Volumes. Every field is written only when
+        // it differs from its default (all effects off), so files without post processing are unchanged.
+
+        constexpr EnumName LensFocusModeNames[] = {
+            {"PhysicalLens", static_cast<std::uint32_t>(LensFocusMode::PhysicalLens)},
+            {"ArtistRanges", static_cast<std::uint32_t>(LensFocusMode::ArtistRanges)},
+        };
+
+        constexpr EnumName MotionBlurStyleNames[] = {
+            {"TrueShutter", static_cast<std::uint32_t>(MotionBlurStyle::TrueShutter)},
+            {"Trail", static_cast<std::uint32_t>(MotionBlurStyle::Trail)},
+        };
+
+        constexpr EnumName PostVolumeShapeNames[] = {
+            {"Box", static_cast<std::uint32_t>(PostVolumeShape::Box)},
+            {"Sphere", static_cast<std::uint32_t>(PostVolumeShape::Sphere)},
+        };
+
+#define POST_FIELD(Type, Struct, member, kind) \
+            {.name = #member, .type = FieldType::kind, .offset = offsetof(Struct, member), .persistence = OmittedWhenDefault()}
+
+        const FieldDescriptor LensFields[] = {
+            POST_FIELD(CameraLens, CameraLens, sensorWidth, Float),
+            POST_FIELD(CameraLens, CameraLens, sensorHeight, Float),
+            POST_FIELD(CameraLens, CameraLens, bladeCount, UInt32),
+            POST_FIELD(CameraLens, CameraLens, bladeRotation, Float),
+            POST_FIELD(CameraLens, CameraLens, depthOfField, Bool),
+            {.name = "focusMode", .type = FieldType::Enum, .offset = offsetof(CameraLens, focusMode), .enumNames = LensFocusModeNames,
+                .enumBytes = sizeof(LensFocusMode), .persistence = OmittedWhenDefault()},
+            POST_FIELD(CameraLens, CameraLens, focusDistance, Float),
+            POST_FIELD(CameraLens, CameraLens, autofocus, Bool),
+            POST_FIELD(CameraLens, CameraLens, autofocusSpeed, Float),
+            POST_FIELD(CameraLens, CameraLens, nearBlurEnd, Float),
+            POST_FIELD(CameraLens, CameraLens, nearSharpStart, Float),
+            POST_FIELD(CameraLens, CameraLens, farSharpEnd, Float),
+            POST_FIELD(CameraLens, CameraLens, farBlurStart, Float),
+            POST_FIELD(CameraLens, CameraLens, maximumBlur, Float),
+            POST_FIELD(CameraLens, CameraLens, motionBlur, Bool),
+            POST_FIELD(CameraLens, CameraLens, shutterAngle, Float),
+            {.name = "motionBlurStyle", .type = FieldType::Enum, .offset = offsetof(CameraLens, motionBlurStyle),
+                .enumNames = MotionBlurStyleNames, .enumBytes = sizeof(MotionBlurStyle), .persistence = OmittedWhenDefault()},
+            POST_FIELD(CameraLens, CameraLens, chromaticAberration, Bool),
+            POST_FIELD(CameraLens, CameraLens, chromaticAberrationAmount, Float),
+            POST_FIELD(CameraLens, CameraLens, vignette, Bool),
+            POST_FIELD(CameraLens, CameraLens, vignetteAmount, Float),
+            POST_FIELD(CameraLens, CameraLens, distortion, Bool),
+            POST_FIELD(CameraLens, CameraLens, distortionAmount, Float),
+            POST_FIELD(CameraLens, CameraLens, grain, Bool),
+            POST_FIELD(CameraLens, CameraLens, grainAmount, Float),
+            POST_FIELD(CameraLens, CameraLens, grainSize, Float),
+            POST_FIELD(CameraLens, CameraLens, grainIsoLink, Bool),
+            POST_FIELD(CameraLens, CameraLens, lensDirt, Bool),
+            {.name = "lensDirtTexture", .type = FieldType::AssetReference, .offset = offsetof(CameraLens, lensDirtTexture),
+                .persistence = OmittedWhenDefault()},
+            POST_FIELD(CameraLens, CameraLens, lensDirtIntensity, Float),
+        };
+
+        bool ValidateLensValue(const void* value, std::string& error)
+        {
+            return PostProcessSettings::ValidateLens(*static_cast<const CameraLens*>(value), &error);
+        }
+
+        StructDescriptor DescribeLens()
+        {
+            StructDescriptor descriptor = Ecs::DescribeStruct<CameraLens>(LensFields);
+            descriptor.validate = ValidateLensValue;
+            return descriptor;
+        }
+
+        const StructDescriptor Lens = DescribeLens();
+
+        const FieldDescriptor GradeFields[] = {
+            POST_FIELD(PostGrade, PostGrade, temperature, Float),
+            POST_FIELD(PostGrade, PostGrade, tint, Float),
+            POST_FIELD(PostGrade, PostGrade, exposure, Float),
+            POST_FIELD(PostGrade, PostGrade, contrast, Float),
+            POST_FIELD(PostGrade, PostGrade, saturation, Float),
+            POST_FIELD(PostGrade, PostGrade, vibrance, Float),
+            POST_FIELD(PostGrade, PostGrade, lift, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, gamma, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, gain, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, mixRed, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, mixGreen, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, mixBlue, FloatArray3),
+            POST_FIELD(PostGrade, PostGrade, lut, String),
+            POST_FIELD(PostGrade, PostGrade, lutStrength, Float),
+        };
+
+        const StructDescriptor Grade = Ecs::DescribeStruct<PostGrade>(GradeFields);
+
+        const FieldDescriptor LookFields[] = {
+            POST_FIELD(PostLook, PostLook, bloom, Bool),
+            POST_FIELD(PostLook, PostLook, bloomStrength, Float),
+            POST_FIELD(PostLook, PostLook, bloomSpread, Float),
+            POST_FIELD(PostLook, PostLook, glare, Bool),
+            POST_FIELD(PostLook, PostLook, glareStrength, Float),
+            POST_FIELD(PostLook, PostLook, halation, Bool),
+            POST_FIELD(PostLook, PostLook, halationAmount, Float),
+            POST_FIELD(PostLook, PostLook, halationTint, FloatArray3),
+            POST_FIELD(PostLook, PostLook, ghosts, Bool),
+            POST_FIELD(PostLook, PostLook, ghostStrength, Float),
+            POST_FIELD(PostLook, PostLook, grading, Bool),
+            {.name = "grade", .type = FieldType::Struct, .offset = offsetof(PostLook, grade), .nested = &Grade,
+                .persistence = OmittedWhenDefault()},
+        };
+
+        bool ValidateLookValue(const void* value, std::string& error)
+        {
+            return PostProcessSettings::ValidateLook(*static_cast<const PostLook*>(value), &error);
+        }
+
+        StructDescriptor DescribeLook()
+        {
+            StructDescriptor descriptor = Ecs::DescribeStruct<PostLook>(LookFields);
+            descriptor.validate = ValidateLookValue;
+            return descriptor;
+        }
+
+        const StructDescriptor Look = DescribeLook();
+
+        const FieldDescriptor PostVolumeFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(PostVolumeComponent, enabled)},
+            {.name = "shape", .type = FieldType::Enum, .offset = offsetof(PostVolumeComponent, shape), .enumNames = PostVolumeShapeNames,
+                .enumBytes = sizeof(PostVolumeShape), .persistence = EnumMessages("Post Volume shape must be Box or Sphere.")},
+            {.name = "blendDistance", .type = FieldType::Float, .offset = offsetof(PostVolumeComponent, blendDistance), .units = "m",
+                .range = Range(0.0, PostVolumeComponent::MaximumBlendDistance)},
+            {.name = "priority", .type = FieldType::Int32, .offset = offsetof(PostVolumeComponent, priority)},
+            {.name = "weight", .type = FieldType::Float, .offset = offsetof(PostVolumeComponent, weight), .range = Range(0.0, 1.0)},
+            POST_FIELD(PostVolumeComponent, PostVolumeComponent, overrideBloom, Bool),
+            POST_FIELD(PostVolumeComponent, PostVolumeComponent, overrideGlare, Bool),
+            POST_FIELD(PostVolumeComponent, PostVolumeComponent, overrideHalation, Bool),
+            POST_FIELD(PostVolumeComponent, PostVolumeComponent, overrideGhosts, Bool),
+            POST_FIELD(PostVolumeComponent, PostVolumeComponent, overrideGrading, Bool),
+            {.name = "look", .type = FieldType::Struct, .offset = offsetof(PostVolumeComponent, look), .nested = &Look,
+                .persistence = OmittedWhenDefault()},
+        };
+
+#undef POST_FIELD
+
+        const FieldDescriptor RenderOptionsFields[] = {
+            {.name = "motionBlur", .type = FieldType::Bool, .offset = offsetof(RenderOptionsComponent, motionBlur)},
+        };
+
+        bool ValidatePostVolumeValue(const void* value, std::string& error)
+        {
+            return PostProcessSettings::ValidateVolume(*static_cast<const PostVolumeComponent*>(value), &error);
+        }
+
         const ValueCheck CameraFlagChecks[] = {{.key = "enabled", .kind = ValueKind::Bool}, {.key = "main", .kind = ValueKind::Bool}};
         constexpr std::string_view PerspectiveOnly[] = {"Perspective"};
         const ValueCheck CameraProjectionCheck[] = {{.key = "projection", .kind = ValueKind::String, .oneOf = PerspectiveOnly}};
@@ -382,6 +540,9 @@ namespace SceneEcs
             // Only perspective cameras exist; the file states it (the value check above refuses anything else).
             {.name = "projection", .type = FieldType::Enum, .offset = offsetof(CameraComponent, projection),
                 .enumNames = CameraProjectionNames, .enumBytes = sizeof(CameraProjection)},
+            // Post processing: absent in files from before it and whenever every lens field has its default.
+            {.name = "lens", .type = FieldType::Struct, .offset = offsetof(CameraComponent, lens), .nested = &Lens,
+                .persistence = OmittedWhenDefault()},
         };
 
         // ---------------------------------------------------------------------------------------------------------------
@@ -422,6 +583,21 @@ namespace SceneEcs
             {.name = "affectsAtmosphere", .type = FieldType::Bool, .offset = offsetof(LightComponent, affectsAtmosphere),
                 .persistence = {.sinceVersion = PhysicalLightingSchema, .write = FieldWrite::WhenNotDefault,
                     .read = FieldRead::Optional, .typeMessage = "Light affectsAtmosphere must be a boolean."}},
+            // Working color space CS10/CS10c: written only when not the default (sRGB values, purity 0, 6500 K, 589 nm).
+            {.name = "colorInput", .type = FieldType::Enum, .offset = offsetof(LightComponent, colorInput) + offsetof(ColorInput, mode),
+                .enumNames = ColorInputNames, .enumBytes = sizeof(ColorInputMode),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional,
+                    .invalidMessage = "Light colorInput must be srgb, displayP3, rec2020, kelvin or wavelength."}},
+            {.name = "colorKelvin", .type = FieldType::Float, .offset = offsetof(LightComponent, colorInput) + offsetof(ColorInput, kelvin),
+                .units = "K", .range = Range(ColorInput::MinimumKelvin, ColorInput::MaximumKelvin),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional, .errorLabel = "Light colorKelvin"}},
+            {.name = "colorWavelength", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, colorInput) + offsetof(ColorInput, wavelength), .units = "nm",
+                .range = Range(ColorInput::MinimumWavelength, ColorInput::MaximumWavelength),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional, .errorLabel = "Light colorWavelength"}},
+            {.name = "colorPurity", .type = FieldType::Float, .offset = offsetof(LightComponent, colorInput) + offsetof(ColorInput, purity),
+                .range = Range(0.0, ColorSpace::MaximumPurity),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional, .errorLabel = "Light colorPurity"}},
         };
 
         // ---------------------------------------------------------------------------------------------------------------
@@ -1019,8 +1195,19 @@ namespace SceneEcs
                 SaveStateFields, {}, ValidateSaveStateValue, "Invalid Save State: {error}");
             Register<DecalComponent>(registry, {"decal", "decal", "Decal", "Rendering/Decal", "decal"}, DecalFields, {},
                 ValidateDecalValue, "Invalid Decal: {error}");
+            Register<PostVolumeComponent>(registry,
+                {"post_volume", "postVolume", "Post Volume", "Rendering/Post Volume", "post_volume"}, PostVolumeFields, {},
+                ValidatePostVolumeValue, "Invalid Post Volume: {error}");
+            Register<RenderOptionsComponent>(registry,
+                {"render_options", "renderOptions", "Render Options", "Rendering/Render Options", "render_options"}, RenderOptionsFields,
+                {}, nullptr, "Invalid Render Options: {error}");
             return registry;
         }
+    }
+
+    const Ecs::StructDescriptor& PostLookDescriptor()
+    {
+        return Look;
     }
 
     const Ecs::DescriptorRegistry& Descriptors()
@@ -1088,6 +1275,8 @@ namespace SceneEcs
             Slot<&SceneObjectDocument::streamingCrossing>("streaming_crossing"),
             Slot<&SceneObjectDocument::saveState>("save_state"),
             Slot<&SceneObjectDocument::decal>("decal"),
+            Slot<&SceneObjectDocument::postVolume>("post_volume"),
+            Slot<&SceneObjectDocument::renderOptions>("render_options"),
         };
     }
 

@@ -1,4 +1,5 @@
 #include "Renderer/Decals/DecalLights.h"
+#include "Renderer/ColorSpace.h"
 
 #include <algorithm>
 #include <array>
@@ -10,7 +11,7 @@ namespace
 {
     double Luminance(const float rgb[3])
     {
-        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        return ColorSpace::WorkingLuminance(rgb);
     }
 
     float Saturate(float value)

@@ -43,6 +43,21 @@ namespace
         {"SelectionMask.hlsl", "PSDepthOnlyMasked", Pixel, Feature::Core},
         {"ToneMap.hlsl", "VSMain", Vertex, Feature::Core},
         {"ToneMap.hlsl", "PSMain", Pixel, Feature::Core},
+        // Post processing (build/postfx): the tone map's post variant and the lens passes, created at the first frame that uses them.
+        {"ToneMapPost.hlsl", "PSMain", Pixel, Feature::Core},
+        {"PostBloom.hlsl", "CSDownsampleFirst", Compute, Feature::Core},
+        {"PostBloom.hlsl", "CSDownsample", Compute, Feature::Core},
+        {"PostBloom.hlsl", "CSUpsample", Compute, Feature::Core},
+        {"PostSunVisibility.hlsl", "CSMain", Compute, Feature::Core},
+        {"PostMotionBlur.hlsl", "CSVelocity", Compute, Feature::Core},
+        {"PostMotionBlur.hlsl", "CSNeighbor", Compute, Feature::Core},
+        {"PostMotionBlur.hlsl", "CSGather", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSFocus", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSCoc", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSDilate", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSDownsample", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSGather", Compute, Feature::Core},
+        {"PostDepthOfField.hlsl", "CSComposite", Compute, Feature::Core},
         {"Triangle.hlsl", "VSMain", Vertex, Feature::Core},
         {"Triangle.hlsl", "PSMain", Pixel, Feature::Core},
         // Parallax materials' G-buffer pixel shader (Renderer::InitializeParallaxGeometryPipeline).
@@ -82,7 +97,7 @@ namespace
         {"Triangle.hlsl", "PSEmission", Pixel, Feature::Core},
         // Layer maps: the layer map UV pass (Renderer::RecordLayerMapPass).
         {"Triangle.hlsl", "PSLayerMapUV", Pixel, Feature::Core},
-        // Vertex colours: the vertex colour pass (Renderer::RecordVertexColorPass).
+        // Vertex colors: the vertex color pass (Renderer::RecordVertexColorPass).
         {"Triangle.hlsl", "PSVertexColor", Pixel, Feature::Core},
         {"EmissionComposite.hlsl", "VSComposite", Vertex, Feature::Core},
         {"EmissionComposite.hlsl", "PSComposite", Pixel, Feature::Core},
@@ -92,7 +107,7 @@ namespace
         {"ForwardTransparency.hlsl", "PSForwardLayerOpacity", Pixel, Feature::Core},
         {"ForwardTransparency.hlsl", "PSForwardMotion", Pixel, Feature::Core},
         {"ForwardTransparency.hlsl", "CSForwardLightTiles", Compute, Feature::Core},
-        // F3: the front-layer depth, the scene colour chain behind refracting glass, and PSForward with the SHARC radiance cache.
+        // F3: the front-layer depth, the scene color chain behind refracting glass, and PSForward with the SHARC radiance cache.
         {"ForwardTransparency.hlsl", "PSForwardFrontDepth", Pixel, Feature::Core},
         {"ForwardTransparency.hlsl", "CSForwardColorDownsample", Compute, Feature::Core},
         {"ForwardTransparency.hlsl", "CSForwardRefractionHistory", Compute, Feature::Core},
@@ -216,6 +231,12 @@ namespace
         // PresentationResolvePass (its SHARC spatial diagnostic pixel shader is a compile-time diagnostic, never packaged).
         {"PresentationResolve.hlsl", "VSMain", Vertex, Feature::Presentation},
         {"PresentationResolve.hlsl", "PSMain", Pixel, Feature::Presentation},
+        // F-08: HDR output (PresentEncodePass: the display image into the scRGB back buffer).
+        {"PresentEncode.hlsl", "VSMain", Vertex, Feature::Presentation},
+        {"PresentEncode.hlsl", "PSMain", Pixel, Feature::Presentation},
+        // F-08: HDR output with Frame Generation (FrameGenerationHdrPass, PQ encode / decode around DLSS-G).
+        {"FrameGenerationHdr.hlsl", "VSMain", Vertex, Feature::Presentation},
+        {"FrameGenerationHdr.hlsl", "PSMain", Pixel, Feature::Presentation},
 
         // PSR: PsrInPlaceReplacePass (PsrInPlaceReplaceK2 is the two-bounce pixel shader), created by
         // Renderer::PreparePsrAuxiliary on the pipeline worker for guide-only PSR.
@@ -276,6 +297,23 @@ namespace
         {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
         {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
         {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
+        // Wavefront 2a: K3, the trace tail of each SHARC K2 (paths end at x3 only with SHARC).
+        {"ReSTIRPT/RestirPtInitialReGIRPlainSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialPlainSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRPlainReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRPlainSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialPlainSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRPlainReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
+        {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
 
         // R1.2b: EditorMistPass's haze core (Initialize) and its production Gaussian filter (EnsureFilterPipeline). The mist
         // stages (EnsureMistPipelines) are Feature::Air below; the froxel diagnostics stay unpackaged.

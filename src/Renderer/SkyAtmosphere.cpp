@@ -1,9 +1,11 @@
 #include "Renderer/SkyAtmosphere.h"
+#include "Renderer/ColorSpace.h"
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
 #include "Renderer/MemoryBudget.h"
 #include "Renderer/Shader/ShaderLibrary.h"
+#include "Renderer/SkyAtmosphereModel.h"
 #include "Renderer/SkyHdriPreparation.h"
 #include "Renderer/UploadBuffer.h"
 #include "Scene/PhotometricUnits.h"
@@ -746,6 +748,13 @@ namespace
         }
     }
 
+    // Authored colors (Rec.709, picker values) in the working color space; coefficients use CopyChannels.
+    void CopyColor(const std::array<float, 3>& source, float (&target)[3])
+    {
+        CopyChannels(source, target, 1.0);
+        ColorSpace::WorkingFromAsset(target);
+    }
+
     void CopyChannelSums(const std::array<float, 3>& first, const std::array<float, 3>& second, float (&target)[3], double scale)
     {
         for(std::size_t channel = 0; channel < 3; ++channel)
@@ -789,17 +798,19 @@ namespace
         constants.topRadius = float(double(sky.planetRadiusKm) + double(sky.atmosphereHeightKm));
         constants.rayleighDensityScale = float(1.0 / double(sky.rayleighScaleHeightKm));
         constants.mieDensityScale = float(1.0 / double(sky.mieScaleHeightKm));
-        CopyChannels(sky.rayleighScattering, constants.rayleighScattering, PerKilometre);
-        CopyChannelSums(sky.rayleighScattering, sky.rayleighAbsorption, constants.rayleighExtinction, PerKilometre);
-        CopyChannels(sky.mieScattering, constants.mieScattering, PerKilometre);
-        CopyChannelSums(sky.mieScattering, EffectiveMieAbsorption(sky), constants.mieExtinction, PerKilometre);
-        CopyChannels(sky.ozoneAbsorption, constants.ozoneAbsorption, PerKilometre);
+        // Working color space CS4: the medium at the working space's wavelengths (Rec.709: the stored values).
+        const SkyAtmosphereModel::Coefficients medium = SkyAtmosphereModel::WorkingCoefficients(sky);
+        CopyChannels(medium.rayleighScattering, constants.rayleighScattering, PerKilometre);
+        CopyChannelSums(medium.rayleighScattering, medium.rayleighAbsorption, constants.rayleighExtinction, PerKilometre);
+        CopyChannels(medium.mieScattering, constants.mieScattering, PerKilometre);
+        CopyChannelSums(medium.mieScattering, medium.mieAbsorption, constants.mieExtinction, PerKilometre);
+        CopyChannels(medium.ozoneAbsorption, constants.ozoneAbsorption, PerKilometre);
         constants.miePhaseG = sky.mieAnisotropy;
         // HDRP's tent: it starts at the minimum altitude and peaks at half the layer width.
         constants.ozoneHalfWidth = 0.5f * sky.ozoneLayerWidthKm;
         constants.ozoneCenter = sky.ozoneMinimumAltitudeKm + constants.ozoneHalfWidth;
         constants.multipleScatteringFactor = sky.multipleScattering;
-        CopyChannels(sky.groundAlbedo, constants.groundAlbedo, 1.0);
+        CopyColor(sky.groundAlbedo, constants.groundAlbedo);
         constants.cameraAltitude = float(inputs.cameraAltitudeMeters / 1000.0);
         constants.skyLuminanceFactor = float(PhysicalSkyLuminanceFactor(sky));
 
@@ -823,8 +834,8 @@ namespace
         constants.aerialMaxDistance = SkyAtmosphere::AerialMaxDistanceKm;
         constants.aerialSlices = SkyAtmosphere::AerialSlices;
         constants.aerialInverseViewProjection = Matrix4::Identity();
-        CopyChannels(sky.horizonTint, constants.horizonTint, 1.0);
-        CopyChannels(sky.zenithTint, constants.zenithTint, 1.0);
+        CopyColor(sky.horizonTint, constants.horizonTint);
+        CopyColor(sky.zenithTint, constants.zenithTint);
         constants.colorSaturation = sky.colorSaturation;
         constants.horizonZenithShift = sky.horizonZenithShift;
 
@@ -997,7 +1008,7 @@ namespace
             target.detailFrequency = 1.0f / layer.detailScaleKm;
             target.erosion = layer.erosion;
             target.shapeFactor = layer.shapeFactor;
-            CopyChannels(layer.albedo, target.albedo, 1.0);
+            CopyColor(layer.albedo, target.albedo);
             target.multipleScattering = layer.multipleScattering;
             target.phaseForward = layer.phaseForward;
             target.phaseBackward = layer.phaseBackward;
@@ -1827,7 +1838,7 @@ double SkyAtmosphere::RadianceChange(const BakeInputs& before, const BakeInputs&
     };
     const auto luminance = [](const std::array<float, 3>& channels)
     {
-        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+        return ColorSpace::WorkingLuminance(channels.data());
     };
     const PhysicalSkySettings& left = before.settings;
     const PhysicalSkySettings& right = after.settings;
@@ -1851,8 +1862,8 @@ double SkyAtmosphere::RadianceChange(const BakeInputs& before, const BakeInputs&
             relativeChange(left.cloudLayers[index].density, right.cloudLayers[index].density)});
     }
 
-    const double sunBefore = 0.2126 * before.sunIrradiance.x + 0.7152 * before.sunIrradiance.y + 0.0722 * before.sunIrradiance.z;
-    const double sunAfter = 0.2126 * after.sunIrradiance.x + 0.7152 * after.sunIrradiance.y + 0.0722 * after.sunIrradiance.z;
+    const double sunBefore = ColorSpace::WorkingLuminance(before.sunIrradiance);
+    const double sunAfter = ColorSpace::WorkingLuminance(after.sunIrradiance);
     return (std::max)({relative(sunBefore, sunAfter), relative(PhysicalSkyLuminanceFactor(left), PhysicalSkyLuminanceFactor(right)),
         relative(luminance(left.rayleighScattering), luminance(right.rayleighScattering)),
         relative(luminance(left.mieScattering), luminance(right.mieScattering)),
@@ -1904,8 +1915,9 @@ bool SkyAtmosphere::GetAirLight(double cameraAltitudeMeters, Vector3& directionT
 
     const double altitudeKm = (std::max)(cameraAltitudeMeters, 0.0) / 1000.0;
     const auto mean = [](const std::array<float, 3>& value) { return (double(value[0]) + double(value[1]) + double(value[2])) / 3.0; };
-    extinction = float((mean(sky.rayleighScattering) + mean(sky.rayleighAbsorption)) * std::exp(-altitudeKm / double(sky.rayleighScaleHeightKm)) +
-        (mean(sky.mieScattering) + mean(EffectiveMieAbsorption(sky))) * std::exp(-altitudeKm / double(sky.mieScaleHeightKm)));
+    const SkyAtmosphereModel::Coefficients medium = SkyAtmosphereModel::WorkingCoefficients(sky);
+    extinction = float((mean(medium.rayleighScattering) + mean(medium.rayleighAbsorption)) * std::exp(-altitudeKm / double(sky.rayleighScaleHeightKm)) +
+        (mean(medium.mieScattering) + mean(medium.mieAbsorption)) * std::exp(-altitudeKm / double(sky.mieScaleHeightKm)));
     return true;
 }
 
@@ -1969,7 +1981,7 @@ bool SkyAtmosphere::RecordAerialPerspective(ID3D12GraphicsCommandList* commandLi
         betweenParts(true);
     }
 
-    // 2. The composite into the scene colour.
+    // 2. The composite into the scene color.
     const D3D12_RESOURCE_STATES depthState = depth.GetState();
     depth.Transition(commandList, ShaderRead);
     sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2114,7 +2126,7 @@ std::optional<double> SkyAtmosphere::TakeIrradianceMean(std::uint64_t completedF
                     }
                 }
 
-                sum += 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+                sum += ColorSpace::WorkingLuminance(rgb);
                 ++count;
             }
         }
@@ -4366,7 +4378,7 @@ bool SkyAtmosphere::RecordClouds(ID3D12GraphicsCommandList* commandList, Descrip
         betweenParts(true);
     }
 
-    // 3. The composite into the scene colour.
+    // 3. The composite into the scene color.
     StampCloudPass(commandList, CloudPass::Composite, false);
     depth.Transition(commandList, ShaderRead);
     sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);

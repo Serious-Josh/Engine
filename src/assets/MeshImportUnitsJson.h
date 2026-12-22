@@ -116,7 +116,7 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
 
     size_t expectedFields = units.mode == MeshImportUnitMode::Manual ? 2 : 1;
 
-    // Only non-default vertex colour and level options are stored.
+    // Only non-default vertex color and level options are stored.
     const auto option = [&](const char* name, const char* expected)
     {
         if(!value.contains(name))
@@ -126,7 +126,7 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
 
         if(value.at(name) != expected)
         {
-            throw std::runtime_error("Unsupported mesh vertex colour import option.");
+            throw std::runtime_error("Unsupported mesh vertex color import option.");
         }
 
         ++expectedFields;
@@ -218,7 +218,7 @@ inline MeshImportUnits DeserializeMeshImportUnits(const nlohmann::json& value)
         {
             if(wind.at("fromVertexColors") != true)
             {
-                throw std::runtime_error("Unsupported mesh wind colour option.");
+                throw std::runtime_error("Unsupported mesh wind color option.");
             }
 
             units.wind.fromVertexColors = true;

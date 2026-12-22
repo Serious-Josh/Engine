@@ -226,6 +226,7 @@ bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const 
 
         resolved.type = light.type;
         resolved.color = light.color;
+        resolved.colorInput = light.colorInput;
         resolved.intensity = light.intensity;
         resolved.angularRadius = light.angularRadius;
         resolved.sourceRadius = light.sourceRadius;

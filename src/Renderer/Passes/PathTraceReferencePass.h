@@ -161,6 +161,9 @@ class PathTraceReferencePass
         unsigned int width,
         unsigned int height);
     void Shutdown();
+    // p2b live working color space switch: compiles every DXR library this pass holds again (the current define); prepared
+    // pipelines from the earlier compilations are not adopted (their revision changed). Returns {libraries, failures}.
+    std::pair<std::size_t, std::size_t> RecompileLibraries(ShaderLibrary& shaderLibrary);
 
     // Selects the library set for every primary (SelectPathTraceLibraryVariant decides it). The caller checks
     // device support. False, with the variant unchanged, once any library or pipeline exists.
@@ -464,6 +467,15 @@ class PathTraceReferencePass
         const ComputePipeline* first = nullptr;
         // K2 for each class of hits: plain, then full (ReSTIRPTPass::GetBounceSecondPipeline).
         const ComputePipeline* second[2]{};
+        // Wavefront W1: x3 shade for each class (the end of the paths the K2 above defers), or nullptr when K2 traces its own
+        // rays.
+        const ComputePipeline* third[2]{};
+        // Wavefront W1: x2 trace (third[] is x3 shade), the records (their header holds each class's queued count and
+        // arguments, at tailHeaderOffset bytes) and the arguments' indirect copy.
+        const ComputePipeline* trace[2]{};
+        Buffer* tail = nullptr;
+        Buffer* tailArguments = nullptr;
+        std::uint64_t tailHeaderOffset = 0;
         ID3D12CommandSignature* signature = nullptr;
         // K2's pixel list (the classes' counts first) and dispatch arguments (4 words a class, then the sort scatter's).
         Buffer* list = nullptr;
@@ -582,7 +594,7 @@ class PathTraceReferencePass
     // queue, or, for ER.1 Phase 3.1 eviction, a completed last-use fence).
     void ReleaseRawDiffuseHitDistanceResources();
 
-    // Copies the presentation image into the HDR scene colour consumed by tone mapping. Both are
+    // Copies the presentation image into the HDR scene color consumed by tone mapping. Both are
     // RGBA16F at the scene extent; the caller checks that before recording.
     void CopyToSceneColor(ID3D12GraphicsCommandList* commandList, RenderTarget& sceneColor);
 

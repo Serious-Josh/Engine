@@ -27,6 +27,7 @@
 // draw, slot for slot as main (each slot's W is unbiased for its own draw, so cells may mix the two).
 
 #include "LightSampling.hlsli"
+#include "ColorSpace.hlsli"
 #include "SceneLights.hlsli"
 
 #define REGIR_PRESAMPLE_ROOT_SIGNATURE "RootFlags(CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED), CBV(b0)"
@@ -110,7 +111,7 @@ uint ReGIRSlotSeed(uint slot, uint seed)
 // distance from the light to the region; 0 for directional lights and lights that reach no point of the region.
 float ReGIRCellTarget(GPULight light, float3 low, float3 high, float cellSize)
 {
-    const float luminance = 0.2126f * light.radiance.x + 0.7152f * light.radiance.y + 0.0722f * light.radiance.z;
+    const float luminance = WorkingLuminanceWeights.x * light.radiance.x + WorkingLuminanceWeights.y * light.radiance.y + WorkingLuminanceWeights.z * light.radiance.z;
 
     if(light.type == SCENE_LIGHT_DIRECTIONAL || !(luminance > 0.0f) || !isfinite(luminance))
     {

@@ -1143,6 +1143,8 @@ namespace
         {.key = "save_state"},
         {.key = "probe_volume"},
         {.key = "decal", .wrapper = "Invalid Decal for object {id}: "},
+        {.key = "post_volume", .wrapper = "Invalid Post Volume for object {id}: "},
+        {.key = "render_options", .wrapper = "Invalid Render Options for object {id}: "},
         {.key = "audio_source"},
         {.key = "audio_listener"},
     };
@@ -1469,13 +1471,19 @@ namespace
             scene["weather"] = WeatherJson::Write(*document.weather);
         }
 
+        // Post processing: only a scene with its own Look writes the block (fields at their defaults are omitted).
+        if(document.postLook)
+        {
+            scene["postLook"] = DescriptorJson::Write(SceneEcs::PostLookDescriptor(), &*document.postLook);
+        }
+
         return scene;
     }
 
     SceneDocument FromJson(const Json& value, const LegacyLightingMigrationOptions& migration = {})
     {
         ValidateFields(value, {"schemaVersion", "kind", "owningWorld", "members", "levelStreaming", "environmentOverrides", "id", "name", "camera", "directionalLight", "objects", "environmentReference", "lightingSettings",
-            "voxelBake", "mistRendering", "airEnvironment", "airSimulation", "environmentalHaze", "sky", "weather"});
+            "voxelBake", "mistRendering", "airEnvironment", "airSimulation", "environmentalHaze", "sky", "weather", "postLook"});
         const auto& schemaVersion = value.at("schemaVersion");
         if (!schemaVersion.is_number_integer() ||
             (schemaVersion != SceneDocument::kLegacySchemaVersion &&
@@ -1724,6 +1732,15 @@ namespace
             }
         }
 
+        // Post processing: the level's Look (optional block, any schema; missing fields keep their defaults).
+        if(value.contains("postLook"))
+        {
+            PostLook look;
+            DescriptorJson::ReadStruct(SceneEcs::PostLookDescriptor(), value.at("postLook"), &look,
+                DescriptorJson::Context{schemaVersion.get<std::uint32_t>(), {}});
+            result.postLook = std::move(look);
+        }
+
         if(value.contains("weather"))
         {
             if(schemaVersion.get<std::uint32_t>() < SceneDocument::kWeatherSchemaVersion)
@@ -1920,12 +1937,12 @@ namespace
 
                 if(!color.is_array() || color.size() != 3)
                 {
-                    throw std::runtime_error("Haze colour must be three numbers.");
+                    throw std::runtime_error("Haze color must be three numbers.");
                 }
 
                 for(std::size_t channel = 0; channel < 3; ++channel)
                 {
-                    haze.color[channel] = ReadNumber(color[channel], "Haze colour");
+                    haze.color[channel] = ReadNumber(color[channel], "Haze color");
                 }
             }
 
@@ -2213,7 +2230,7 @@ namespace
             ValidateFields(item, {"id", "parentID", "name", "transform", "meshReference", "materialReference",
                 "materialSlotBindings", "physics", "triggerCollider", "characterController", "camera", "light", "script",
                 "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet",
-                "streamingSource", "streamingCrossing", "saveState", "decal"});
+                "streamingSource", "streamingCrossing", "saveState", "decal", "postVolume", "renderOptions"});
             if (legacySchema && item.contains("physics"))
             {
                 throw std::runtime_error("Physics fields require scene schema version 2.");

@@ -122,7 +122,7 @@ struct RenderingDiagnostics
     bool forwardMirrorAllTileLights = false;
     // Debug panel "Masked distant cutout" (RendererOptions::maskedDistantCutoutOverride).
     std::uint32_t maskedDistantCutoutOverride = 0;
-    // Debug panel "Levels of detail", "Conifer needles", "Triangle size", "Colour levels of detail" and "Triangle density".
+    // Debug panel "Levels of detail", "Conifer needles", "Triangle size", "Color levels of detail" and "Triangle density".
     bool meshLevels = true;
     float heavyFoliageLevelBias = 0.0f;
     int foliageTriangleSize = 0;

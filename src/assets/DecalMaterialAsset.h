@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -10,6 +11,8 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
+#include "Renderer/ColorPurity.h"
 
 class ProjectPaths;
 class ProjectAssetRegistry;
@@ -28,24 +31,29 @@ enum class DecalBlendMode : std::uint8_t
 };
 
 // A decal material: a channel-masked partial material. Every channel has its own opacity, so a decal can change roughness
-// without touching colour. Textures are optional "asset:<uuid>" Texture references:
-//   colour   sRGB RGBA; A is the decal's coverage
+// without touching color. Textures are optional "asset:<uuid>" Texture references:
+//   color   sRGB RGBA; A is the decal's coverage
 //   normal   tangent-space normal map (BC5), in the decal's frame (U along the box's +X, V down its +Y)
 //   mask     ARM, as regular materials' ARM texture (MaterialTextureInterpretations.h): linear R ambient occlusion,
 //            G roughness and B metallic, scaling the roughness and metalness constants (keep them 1 to use the texture as is)
-//   emission sRGB colour, times emissionLuminance nits (any blend mode adds it; Emissive adds nothing else)
-// Without a texture a channel uses its constant (colour, roughness, metalness, emission). The textures load as the regular
-// material slots do (colour keeps its alpha).
+//   emission sRGB color, times emissionLuminance nits (any blend mode adds it; Emissive adds nothing else)
+// Without a texture a channel uses its constant (color, roughness, metalness, emission). The textures load as the regular
+// material slots do (color keeps its alpha).
 struct DecalMaterialData
 {
     DecalBlendMode blendMode = DecalBlendMode::Paint;
 
-    // Colour tint, multiplying the colour texture (or the colour itself without one).
+    // Color tint, multiplying the color texture (or the color itself without one). Linear, like every other color
+    // (schema 2; schema 1 files stored it sRGB-encoded and are decoded once when read).
     std::array<float, 3> color = {1.0f, 1.0f, 1.0f};
     float roughness = 0.6f;
     float metalness = 0.0f;
     float emissionLuminance = 0.0f;
     std::array<float, 3> emissionColor = {1.0f, 1.0f, 1.0f};
+    // Working color space CS10/CS10c: how emissionColor is read and its purity (emissionColorInput / Wavelength / Purity, each
+    // written only when not the default). Every mode's numbers are linear (schema 2); in Wavelength mode emissionColor holds
+    // the linear sRGB preview. Kelvin is for lights only.
+    ColorInput emissionInput;
     // How strongly the normal map bends the receiver's normal before the normal opacity (1: as authored).
     float normalStrength = 1.0f;
 
@@ -93,7 +101,16 @@ struct DecalMaterialData
 namespace DecalMaterials
 {
 inline constexpr std::wstring_view FileExtension = L".decalmaterial";
-inline constexpr int SchemaVersion = 1;
+// Schema 2: colors are linear. Schema 1 (sRGB-encoded color and sRGB / Wavelength emissionColor) is still read, its
+// colors decoded once (LinearFromSchema1), so an old decal renders exactly as before; saving writes schema 2.
+inline constexpr int SchemaVersion = 2;
+inline constexpr int LinearColorSchemaVersion = 2;
+
+// The sRGB decode the renderer applied to schema-1 colors at upload, unchanged (the same float operations).
+inline float LinearFromSchema1(float value)
+{
+    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
 
 const char* BlendModeName(DecalBlendMode mode);
 std::optional<DecalBlendMode> ParseBlendMode(std::string_view name);

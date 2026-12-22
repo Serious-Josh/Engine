@@ -51,7 +51,7 @@ namespace
         return groups;
     }
 
-    // The decal material texture slots' sampling, in GPUDecalMaterial order (colour, normal, ARM, emission): the regular
+    // The decal material texture slots' sampling, in GPUDecalMaterial order (color, normal, ARM, emission): the regular
     // material slots' (MaterialTextureInterpretations.h).
     constexpr const std::array<ProjectTextureInterpretation, 4>& kDecalTextureInterpretations = MaterialTextureInterpretations::Decal;
 
@@ -62,11 +62,6 @@ namespace
         return *indices[slot];
     }
 
-    // An sRGB-authored colour factor in linear space (as the material editor's colours).
-    float LinearFromSrgb(float value)
-    {
-        return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
-    }
 }
 
 bool FileSceneRuntime::ResolveDecalMaterial(std::string_view reference, FileSceneAssetCatalog& catalog,
@@ -155,8 +150,25 @@ bool FileSceneRuntime::ResolveDecalMaterial(std::string_view reference, FileScen
 
     for(int channel = 0; channel < 3; ++channel)
     {
-        material.color[channel] = LinearFromSrgb(data.color[channel]);
-        material.emission[channel] = LinearFromSrgb(data.emissionColor[channel]) * data.emissionLuminance;
+        // Linear (DecalMaterials schema 2; older files are decoded when read).
+        material.color[channel] = data.color[channel];
+        material.emission[channel] = data.emissionColor[channel] * data.emissionLuminance;
+    }
+
+    // Working color space: the authored (Rec.709) colors in the renderer's space (unchanged in Rec.709 mode).
+    ColorSpace::WorkingFromAsset(material.color);
+    ColorSpace::WorkingFromAsset(material.emission);
+
+    // CS10/CS10c: an emission color with another input mode or a purity.
+    if(const ColorInput emissionInput = ColorSpace::WithTestPurity(data.emissionInput); !emissionInput.IsDefault())
+    {
+        float emission[3] = {data.emissionColor[0], data.emissionColor[1], data.emissionColor[2]};
+        ColorSpace::WorkingFromAuthored(emission, emissionInput);
+
+        for(int channel = 0; channel < 3; ++channel)
+        {
+            material.emission[channel] = emission[channel] * data.emissionLuminance;
+        }
     }
 
     material.normalStrength = data.normalStrength;

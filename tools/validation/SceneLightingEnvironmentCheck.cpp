@@ -143,7 +143,7 @@ void CheckLightingMigration(const std::filesystem::path& output)
         Check(after == text, "Loading rewrote a historical scene on disk.");
         Check(migrated.objects.size() == 1 && migrated.objects[0].light.has_value(), "Legacy sun was not migrated exactly once.");
         Check(Near(migrated.objects[0].transform.position, {}), "Migrated sun is not at origin.");
-        // Physical lighting migration moves a legacy Directional colour above 1 into the illuminance (colour divided by its
+        // Physical lighting migration moves a legacy Directional color above 1 into the illuminance (color divided by its
         // largest channel) and converts the units; the channel ratios survive and nothing is clamped to zero.
         const float largest = (std::max)({sun.color.x, sun.color.y, sun.color.z});
         const Vector3 expectedColor = sun.color * (1.0f / largest);
@@ -371,16 +371,16 @@ void CheckLightingMigration(const std::filesystem::path& output)
     MigrateLegacyLightUnits(crowded, 12, crowdedAmbient, {}, {}); // Completes the historical load, as above.
     Check(ValidateSceneDocument(crowded,&error) && Lighting(crowded).table.lightCount == HistoricalTableLights,
         "Migrating a full legacy light table lost or added lights.");
-    // Physical lighting: every type keeps colour channels in [0, 1] and carries brightness in the intensity (up to the shared
-    // maximum). Legacy out-of-range colours are normalised by migration, never accepted as authored values.
+    // Physical lighting: every type keeps color channels in [0, 1] and carries brightness in the intensity (up to the shared
+    // maximum). Legacy out-of-range colors are normalised by migration, never accepted as authored values.
     for(const LightType type : {LightType::Directional, LightType::Point, LightType::Spot})
     {
         auto radiometry = DefaultLightComponent(type);
         radiometry.color = {0.25f, 0.5f, 1.0f};
         radiometry.intensity = LightComponent::MaximumIntensity;
-        Check(ValidateLightComponent(radiometry), "In-range colour at the maximum intensity was refused.");
+        Check(ValidateLightComponent(radiometry), "In-range color at the maximum intensity was refused.");
         radiometry.color = {-3, 2, 4};
-        Check(!ValidateLightComponent(radiometry), "Out-of-range colour channels were accepted.");
+        Check(!ValidateLightComponent(radiometry), "Out-of-range color channels were accepted.");
         radiometry.color = {1, 1, 1};
         radiometry.intensity = (std::numeric_limits<float>::max)();
         Check(!ValidateLightComponent(radiometry), "Intensity above the shared maximum was accepted.");

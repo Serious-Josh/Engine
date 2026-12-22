@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Math/Vector3.h"
+#include "Renderer/ColorPurity.h"
+#include "Renderer/ColorSpace.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,14 +17,17 @@
 //   uniform radiance L = E / (pi sin^2 alpha), which integrates exactly to E at normal incidence.
 // - Environment maps: luminance in cd/m^2 = texel RGB (luminance-weighted) * the scene's environment
 //   luminance scale (cd/m^2 per texel unit).
-// - Emissive surfaces (future): luminance, cd/m^2 (nits), with the same unit-luminance colour convention.
+// - Emissive surfaces (future): luminance, cd/m^2 (nits), with the same unit-luminance color convention.
 //
-// Colour: linear Rec.709/sRGB primaries, D65 white. Light colour is a tint only: the renderer divides it by its
-// Rec.709 luminance Y = 0.2126 R + 0.7152 G + 0.0722 B, so the authored photometric value alone sets brightness.
-// Every channel weight is at least 0.0722, so for any nonzero tint in [0, 1] each normalized channel is at most
-// 1 / 0.0722 (about 13.9): saturated and near-black tints stay finite. A black tint emits nothing.
+// Color: authored in linear Rec.709/sRGB primaries, D65 white, in every working color space (Renderer/ColorSpace.h).
+// The renderer works in its working space (Rec.709 or Rec.2020); Luminance is the working space's relative luminance
+// (Rec.709: Y = 0.2126 R + 0.7152 G + 0.0722 B; Rec.2020: 0.2627, 0.6780, 0.0593) and AuthoredLuminance always Rec.709.
+// Light color is a tint only: UnitLuminanceColor converts the authored tint to the working space and divides it by its
+// luminance, so the authored photometric value alone sets brightness (the conversion keeps luminance, so both modes agree).
+// Every channel weight is at least 0.0593, so for any nonzero tint in [0, 1] each normalized channel is at most
+// 1 / 0.0593 (about 16.9): saturated and near-black tints stay finite. A black tint emits nothing.
 //
-// Limitations of the RGB photometric approximation: there is no spectral data. "Lumens" and "lux" of a coloured
+// Limitations of the RGB photometric approximation: there is no spectral data. "Lumens" and "lux" of a colored
 // light are defined by the luminance of its RGB, which is exact only within this three-primary rendering model;
 // metamerism and out-of-gamut spectra are not represented. No luminous efficacy is assumed anywhere, because
 // nothing is expressed in watts.
@@ -41,14 +46,21 @@ namespace Photometry
     inline constexpr float MinimumReferenceEV100 = -10.0f;
     inline constexpr float MaximumReferenceEV100 = 30.0f;
 
-    // Rec.709 luminance of a linear RGB tint.
+    // Working-space luminance of a linear RGB color in the working space (Renderer/ColorSpace.h).
     inline double Luminance(const Vector3& color)
     {
-        return 0.2126 * double(color.x) + 0.7152 * double(color.y) + 0.0722 * double(color.z);
+        return ColorSpace::WorkingLuminance(color);
     }
 
-    // The tint scaled to unit luminance, or black when it has no luminance.
-    inline Vector3 UnitLuminanceColor(const Vector3& color)
+    // Rec.709 luminance of an authored linear RGB color (saved data, in every working space).
+    inline double AuthoredLuminance(const Vector3& color)
+    {
+        const auto& weights = ColorSpace::Rec709LuminanceWeights;
+        return weights[0] * double(color.x) + weights[1] * double(color.y) + weights[2] * double(color.z);
+    }
+
+    // A working-space color scaled to unit (working) luminance, or black when it has no luminance.
+    inline Vector3 UnitLuminanceWorkingColor(const Vector3& color)
     {
         const double luminance = Luminance(color);
 
@@ -58,6 +70,21 @@ namespace Photometry
         }
 
         return {float(color.x / luminance), float(color.y / luminance), float(color.z / luminance)};
+    }
+
+    // An authored (Rec.709) tint in the working space, scaled to unit luminance, or black when it has no luminance. Every
+    // light color passes here once, so mesh lights, light sampling and ReGIR see working-space radiance.
+    inline Vector3 UnitLuminanceColor(const Vector3& color)
+    {
+        return UnitLuminanceWorkingColor(ColorSpace::WorkingFromAsset(color));
+    }
+
+    // The same for a color with an input mode and purity (CS10/CS10c); sRGB with purity 0 is UnitLuminanceColor(color).
+    inline Vector3 UnitLuminanceColor(const Vector3& color, const ColorInput& authoredInput)
+    {
+        const ColorInput input = ColorSpace::WithTestPurity(authoredInput);
+        return input.IsDefault() ? UnitLuminanceColor(color) :
+            UnitLuminanceWorkingColor(ColorSpace::WorkingFromAuthored(color, input));
     }
 
     // S: GPU lighting value per physical unit (cd/m^2, lux or cd) at reference exposure referenceEV100.

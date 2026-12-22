@@ -134,9 +134,9 @@ struct AirMistRenderRequest
     // reduced target's scale per axis (0: the preset's; 1: full resolution).
     float stepScale = 1.0f;
     float resolutionScale = 0.0f;
-    // AIR.4F F4.3 single scattering (EditorMist.hlsl). Off: F4.2's unlit colour, composited after tone mapping. On: the mist scatters
-    // the scene's light (AirMistLighting) and is composited into the HDR scene colour before tone mapping. sunShadows shadows the sun
-    // through per-piece visibility (off: the sun reaches every sample). scattering multiplies the mist colour as its scattering albedo
+    // AIR.4F F4.3 single scattering (EditorMist.hlsl). Off: F4.2's unlit color, composited after tone mapping. On: the mist scatters
+    // the scene's light (AirMistLighting) and is composited into the HDR scene color before tone mapping. sunShadows shadows the sun
+    // through per-piece visibility (off: the sun reaches every sample). scattering multiplies the mist color as its scattering albedo
     // (0 to 1); anisotropy is the Henyey-Greenstein g (-0.9 to 0.9); ambient (F4.3.1) is the fraction of the environment's mean
     // radiance that reaches the mist, unshadowed (0 to 1; 0: none).
     bool lighting = false;
@@ -333,7 +333,7 @@ void RestrictToPackagedVolumetrics(AirMistRenderRequest& request) noexcept;
 // AIR.4F F4.3: the frame's scene lighting a lit mist pass reads, as deferred lighting uses it.
 struct AirMistLighting
 {
-    // The direction the sun's light travels, and colour x intensity (render units; zero for a dark sun).
+    // The direction the sun's light travels, and color x intensity (render units; zero for a dark sun).
     Vector3 sunDirection{0.0f, -1.0f, 0.0f};
     Vector3 sunRadiance{0.0f, 0.0f, 0.0f};
     // The uploaded SceneLightConstants (the table Lights, unshadowed) and the scene's TLAS (0: none, and the sun is not shadowed).
@@ -825,7 +825,7 @@ private:
     // AIR.4F.2d.3b: CSRaymarchAtmosphereBounded, for haze with height bounds.
     ComputePipeline m_boundedAtmospherePipeline;
     Pipeline m_compositePipeline;
-    // AIR.4F F4.3: the sun visibility pass, and the composite into the HDR scene colour for lit mist.
+    // AIR.4F F4.3: the sun visibility pass, and the composite into the HDR scene color for lit mist.
     ComputePipeline m_visibilityPipeline;
     // AIR.4F.2d.3e: the indirect fill gather (CSIndirectFill), between the sun visibility and the raymarch.
     ComputePipeline m_indirectPipeline;

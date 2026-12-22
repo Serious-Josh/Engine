@@ -2985,7 +2985,7 @@ std::size_t RayTracingSceneResources::ValidateStagedRecords(const std::vector<GP
                 record2.metallicTextureIndex, record2.armTextureIndex, record2.aoTextureIndex, record2.heightTextureIndex,
                 record2.opacityTextureIndex, record2.emissionTextureIndex, record2.subsurfaceTextureIndex,
                 record2.layersTextureIndex, record2.specularTextureIndex, record2.anisotropyTextureIndex};
-            const char* names[] = {"base colour", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity",
+            const char* names[] = {"base color", "normal", "roughness", "metallic", "ARM", "AO", "height", "opacity",
                 "emission", "subsurface", "layers", "specular", "anisotropy"};
 
             for(std::size_t index = 0; index < std::size(textures); ++index)
@@ -3162,7 +3162,7 @@ void RayTracingSceneResources::CheckGPUReferences(const DescriptorHeap& heap, co
         const RayTracingInstanceData record = m_levelRecordsActive ? LevelRecord(slot) : membership.PatchedRecord(slot);
         const std::pair<const char*, unsigned int> buffers[] = {{"vertex", record.vertexBufferIndex},
             {"index", record.indexBufferIndex}, {"silhouette edge", record.silhouetteEdgeBufferIndex},
-            {"vertex colour", record.vertexColorBufferIndex}, {"slot material", record.slotMaterialBufferIndex},
+            {"vertex color", record.vertexColorBufferIndex}, {"slot material", record.slotMaterialBufferIndex},
             {"triangle slot", record.triangleSlotBufferIndex}};
 
         for (const auto& [name, index] : buffers)

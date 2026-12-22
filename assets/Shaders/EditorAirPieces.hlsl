@@ -1,6 +1,6 @@
 // AIR.4D Editor "Fluid pieces" diagnostic: the boundary the air's fluid pieces see, at sub-cell resolution. One instance per
 // sub-cell of a box (EditorAirPass.h), 36 vertices each. A solid sub-cell draws each face that borders a free sub-cell, turned
-// towards it and coloured by what that free sub-cell belongs to: piece 0, piece 1, or a further piece the representation drops.
+// towards it and colored by what that free sub-cell belongs to: piece 0, piece 1, or a further piece the representation drops.
 //
 // The pieces come from the published masks (Air.hlsli); whether a sub-cell in neither mask is solid or a dropped piece is told
 // by querying VX.5 for that sub-cell, exactly as the mask build does. Nothing is read back to the CPU.

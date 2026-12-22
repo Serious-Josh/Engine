@@ -2,6 +2,7 @@
 
 #include "ShaderTable.h"
 #include "RayTracingPipelineDescription.h"
+#include "Renderer/PipelineRegistry.h"
 
 #include <d3d12.h>
 
@@ -19,8 +20,9 @@ class ShaderLibrary;
 class RayTracingPipeline
 {
     public:
-    RayTracingPipeline() = default;
-    ~RayTracingPipeline() { Shutdown(); }
+    // p2b: registered with PipelineRegistry while it exists.
+    RayTracingPipeline() { PipelineRegistry::Register(this); }
+    ~RayTracingPipeline() { Shutdown(); PipelineRegistry::Unregister(this); }
     RayTracingPipeline(const RayTracingPipeline&) = delete;
     RayTracingPipeline& operator=(const RayTracingPipeline&) = delete;
 
@@ -121,6 +123,10 @@ class RayTracingPipeline
     }
 
     void Bind(ID3D12GraphicsCommandList4* commandList) const;
+
+    // p2b: builds the state object (or compute pipeline) and shader tables again from the last Initialize's description, its
+    // library compiled again by path, and swaps them in; identity and variants stay (variants rebuild on their own).
+    PipelineRegistry::RebuildResult Rebuild(ID3D12Device5* device, ShaderLibrary& library, std::string& problem);
     // Diagnostics: the stack size the driver reports for one export of the state object (0 when unavailable).
     std::uint64_t GetShaderStackSize(const wchar_t* exportName) const;
     // Rays for width x height x depth pixels, or for a compute pipeline the thread groups that cover them
@@ -147,6 +153,8 @@ class RayTracingPipeline
     ShaderTable m_missShaderTable;
     ShaderTable m_hitGroupShaderTable;
     std::string m_identity;
+    // p2b: the last successful Initialize's description.
+    std::shared_ptr<const RayTracingPipelineDescription> m_rebuild;
     std::unique_ptr<RayTracingPipeline> m_sampledVariant;
     std::unique_ptr<RayTracingPipeline> m_regirVariant;
     std::unique_ptr<RayTracingPipeline> m_stageVariants[10];

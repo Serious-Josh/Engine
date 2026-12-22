@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Scene/CameraExposure.h"
+#include "Scene/PostProcessSettings.h"
 
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,8 @@ struct CameraComponent
     bool main = false;
     // Photographic exposure of this camera (CameraExposure.h); presentation only.
     CameraExposure exposure;
+    // Post processing: this camera's lens and sensor (PostProcessSettings.h); every effect off by default.
+    CameraLens lens;
 
     bool operator==(const CameraComponent&) const = default;
 };
@@ -68,6 +71,15 @@ inline bool ValidateCameraComponent(const CameraComponent& camera, std::string* 
     else if(const char* exposureReason = nullptr; !ValidateCameraExposure(camera.exposure, &exposureReason))
     {
         reason = exposureReason;
+    }
+    else if(std::string lensError; !PostProcessSettings::ValidateLens(camera.lens, &lensError))
+    {
+        if(error)
+        {
+            *error = lensError;
+        }
+
+        return false;
     }
 
     if(reason && error)

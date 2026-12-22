@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iterator>
 #include <memory>
@@ -86,6 +87,10 @@ namespace
     // The bounce split's entry points (R-41), in every kernel's shader.
     constexpr const char* BounceFirstEntry = "RestirPtBounceFirstCS";
     constexpr const char* BounceSecondEntry = "RestirPtBounceSecondCS";
+    // Wavefront W1: x3 shade, the end of the paths K2 defers (the same shaders).
+    constexpr const char* BounceThirdEntry = "RestirPtBounceThirdCS";
+    // Wavefront W1: x2 trace, the rays K2 defers (the same shaders); K3 above is x3 shade.
+    constexpr const char* BounceTraceEntry = "RestirPtBounceTraceCS";
 
     // One pipeline of the pass and the shader it is created from.
     struct PipelineSource
@@ -116,6 +121,16 @@ namespace
         {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainReGIR, true},
         {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlain, true},
         {"ReSTIRPT/RestirPtInitial.hlsl", BounceFirstEntry, true, &ReSTIRPTPreparedPipelines::bounceFirst, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdReGIR, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThird, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdPlainReGIR,
+            true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdPlain, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTraceReGIR, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTrace, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTracePlainReGIR,
+            true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTracePlain, true},
         {"ReSTIRPT/RestirPtLightTiles.hlsl", "main", false, &ReSTIRPTPreparedPipelines::lightTiles, true},
         // M5.6 O0: the ReGIR light map.
         {"ReSTIRPT/RestirPtReGIRLights.hlsl", "main", false, &ReSTIRPTPreparedPipelines::regirLights, true},
@@ -138,6 +153,16 @@ namespace
         {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainReGIRTier, true},
         {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceSecondEntry, true, &ReSTIRPTPreparedPipelines::bouncePlainTier, true},
         {"ReSTIRPT/RestirPtInitial.hlsl", BounceFirstEntry, true, &ReSTIRPTPreparedPipelines::bounceFirstTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceThirdEntry, true,
+            &ReSTIRPTPreparedPipelines::bounceThirdPlainReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceThirdEntry, true, &ReSTIRPTPreparedPipelines::bounceThirdPlainTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIR.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTraceReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitial.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTraceTier, true},
+        {"ReSTIRPT/RestirPtInitialReGIRPlain.hlsl", BounceTraceEntry, true,
+            &ReSTIRPTPreparedPipelines::bounceTracePlainReGIRTier, true},
+        {"ReSTIRPT/RestirPtInitialPlain.hlsl", BounceTraceEntry, true, &ReSTIRPTPreparedPipelines::bounceTracePlainTier, true},
     };
 
     // At most this many threads create the pipelines (a quarter of the hardware threads, startup work 4.8: up to 8 for a cold
@@ -148,9 +173,17 @@ namespace
     // when the set adds it (never in a packaged game, which cooks no group).
     bool SourceSelected(const PipelineSource& source, const ReSTIRPTPreparedPipelines& prepared, bool packaged)
     {
-        // K2 has base lobes only.
-        if(source.entryPoint == BounceSecondEntry &&
+        // K2 (and its K3) has base lobes only.
+        const bool bounceThird = source.entryPoint == BounceThirdEntry || source.entryPoint == BounceTraceEntry;
+
+        if((source.entryPoint == BounceSecondEntry || bounceThird) &&
             (static_cast<std::uint32_t>(prepared.tier) & static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Layered)) != 0u)
+        {
+            return false;
+        }
+
+        // Wavefront W1: x2 trace / x3 shade only in SHARC sets (paths end at x3), unless ENGINE_PTS_WAVEFRONT=0.
+        if(bounceThird && (!prepared.sharc || !ReSTIRPTPass::BounceTailRequested()))
         {
             return false;
         }
@@ -486,6 +519,20 @@ void ReSTIRPTPass::AdoptPipelines(const ReSTIRPTPreparedPipelines& prepared)
     m_bounceSecondReGIRPipeline.CopyFrom(prepared.bounceSecondReGIR);
     m_bouncePlainPipeline.CopyFrom(prepared.bouncePlain);
     m_bouncePlainReGIRPipeline.CopyFrom(prepared.bouncePlainReGIR);
+    m_bounceThirdReady = prepared.sharc && BounceTailRequested();
+
+    if(m_bounceThirdReady)
+    {
+        m_bounceThirdPipeline.CopyFrom(prepared.bounceThird);
+        m_bounceThirdReGIRPipeline.CopyFrom(prepared.bounceThirdReGIR);
+        m_bounceThirdPlainPipeline.CopyFrom(prepared.bounceThirdPlain);
+        m_bounceThirdPlainReGIRPipeline.CopyFrom(prepared.bounceThirdPlainReGIR);
+        m_bounceTracePipeline.CopyFrom(prepared.bounceTrace);
+        m_bounceTraceReGIRPipeline.CopyFrom(prepared.bounceTraceReGIR);
+        m_bounceTracePlainPipeline.CopyFrom(prepared.bounceTracePlain);
+        m_bounceTracePlainReGIRPipeline.CopyFrom(prepared.bounceTracePlainReGIR);
+    }
+
     m_lightTilePipeline.CopyFrom(prepared.lightTiles);
     m_regirLightsPipeline.CopyFrom(prepared.regirLights);
     m_meshLightCdfPipeline.CopyFrom(prepared.meshLightCdf);
@@ -515,6 +562,18 @@ bool ReSTIRPTPass::AdoptTierPipelines(const ReSTIRPTPreparedPipelines& prepared)
         tier.bounceSecondReGIR.CopyFrom(prepared.bounceSecondReGIRTier);
         tier.bouncePlain.CopyFrom(prepared.bouncePlainTier);
         tier.bouncePlainReGIR.CopyFrom(prepared.bouncePlainReGIRTier);
+
+        if(prepared.sharc && BounceTailRequested())
+        {
+            tier.bounceThird.CopyFrom(prepared.bounceThirdTier);
+            tier.bounceThirdReGIR.CopyFrom(prepared.bounceThirdReGIRTier);
+            tier.bounceThirdPlain.CopyFrom(prepared.bounceThirdPlainTier);
+            tier.bounceThirdPlainReGIR.CopyFrom(prepared.bounceThirdPlainReGIRTier);
+            tier.bounceTrace.CopyFrom(prepared.bounceTraceTier);
+            tier.bounceTraceReGIR.CopyFrom(prepared.bounceTraceReGIRTier);
+            tier.bounceTracePlain.CopyFrom(prepared.bounceTracePlainTier);
+            tier.bounceTracePlainReGIR.CopyFrom(prepared.bounceTracePlainReGIRTier);
+        }
     }
 
     tier.ready = true;
@@ -545,6 +604,30 @@ bool ReSTIRPTPass::EnsureBounceSplit(ID3D12Device* device, DescriptorHeap& descr
 
         m_bounceSortClearPending = true;
     }
+
+    // Wavefront: the deferred paths' records, RESTIR_PT_TAIL_WORDS words a render pixel (structure of arrays), the two classes'
+    // x2 trace / x3 shade arguments, and the queue (a word a render pixel). A raw view holds at most 2^27 words; beyond that K2
+    // keeps tracing its own rays.
+    const std::uint64_t tailWords = (BounceTailWords + 1u) * m_width * m_height + BounceTailHeaderWords;
+
+    if(m_bounceThirdReady && !m_bounceTail.GetResource() && tailWords <= (std::uint64_t{1} << 27))
+    {
+        const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
+
+        if(!m_bounceTail.InitializeGPUWritable(device, static_cast<std::size_t>(tailWords * sizeof(std::uint32_t))) ||
+            !m_bounceTail.CreateRawUAV(device, descriptorHeap) ||
+            !m_bounceTailArguments.InitializeGPUWritable(device, BounceTailHeaderWords * sizeof(std::uint32_t)))
+        {
+            m_bounceTail.Shutdown();
+            m_bounceTailArguments.Shutdown();
+        }
+        else
+        {
+            Log::Info("ReSTIR PT: wavefront records " + std::to_string(tailWords * sizeof(std::uint32_t) >> 20) +
+                " MiB (" + std::to_string(m_width) + " x " + std::to_string(m_height) + ").");
+        }
+    }
+
 
     if(!m_bounceArguments.GetResource())
     {
@@ -685,9 +768,20 @@ bool ReSTIRPTPass::EnsureReservoirs(ID3D12Device* device, DescriptorHeap& descri
     return true;
 }
 
+bool ReSTIRPTPass::BounceTailRequested()
+{
+    static const bool requested = [] {
+        const char* value = std::getenv("ENGINE_PTS_WAVEFRONT");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    return requested;
+}
+
 void ReSTIRPTPass::ReleaseTextures()
 {
     m_bounceList.Shutdown();
+    m_bounceTail.Shutdown();
+    m_bounceTailArguments.Shutdown();
     m_width = 0;
     m_height = 0;
 }
@@ -707,6 +801,15 @@ void ReSTIRPTPass::Shutdown()
     m_bounceSecondReGIRPipeline.Shutdown();
     m_bouncePlainPipeline.Shutdown();
     m_bouncePlainReGIRPipeline.Shutdown();
+    m_bounceThirdPipeline.Shutdown();
+    m_bounceThirdReGIRPipeline.Shutdown();
+    m_bounceThirdPlainPipeline.Shutdown();
+    m_bounceThirdPlainReGIRPipeline.Shutdown();
+    m_bounceTracePipeline.Shutdown();
+    m_bounceTraceReGIRPipeline.Shutdown();
+    m_bounceTracePlainPipeline.Shutdown();
+    m_bounceTracePlainReGIRPipeline.Shutdown();
+    m_bounceThirdReady = false;
     m_bounceSortScanPipeline.Shutdown();
     m_bounceSortScatterPipeline.Shutdown();
     m_bounceArguments.Shutdown();
@@ -718,6 +821,14 @@ void ReSTIRPTPass::Shutdown()
         tier.bounceSecondReGIR.Shutdown();
         tier.bouncePlain.Shutdown();
         tier.bouncePlainReGIR.Shutdown();
+        tier.bounceThird.Shutdown();
+        tier.bounceThirdReGIR.Shutdown();
+        tier.bounceThirdPlain.Shutdown();
+        tier.bounceThirdPlainReGIR.Shutdown();
+        tier.bounceTrace.Shutdown();
+        tier.bounceTraceReGIR.Shutdown();
+        tier.bounceTracePlain.Shutdown();
+        tier.bounceTracePlainReGIR.Shutdown();
         tier.ready = false;
     }
 

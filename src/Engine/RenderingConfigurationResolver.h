@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Project/ProjectSettings.h"
+#include "Renderer/ColorSpace.h"
 #include "Renderer/Latency/ReflexStatus.h"
 #include "Renderer/RenderingConfiguration.h"
 
@@ -23,3 +24,9 @@ bool IsFrameGenerationRequested(const RenderingSettings& settings);
 // frame loop applies it directly (Renderer::BeginLatencyFrame). DLSS Frame Generation requires Reflex and NVIDIA's UI rules
 // forbid turning it off meanwhile, so a Frame Generation request runs On whatever mode is saved.
 ReflexMode ResolveReflexMode(const RenderingSettings& settings);
+
+// Working color space (Renderer/ColorSpace.h). Every resolve records the settings' space as requested; Engine latches the
+// run's space once, at startup, before the scene renderer compiles a shader (the project's saved setting; a packaged game's
+// cooked one). A later change is requested only and applies from the next launch.
+WorkingColorSpace ToWorkingColorSpace(ProjectWorkingColorSpace space);
+WorkingColorSpace LatchWorkingColorSpace(const RenderingSettings& settings);

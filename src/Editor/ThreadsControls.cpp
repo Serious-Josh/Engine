@@ -3,6 +3,7 @@
 // the geometry rules live in Scene/ThreadSetEditing (tested without the Editor).
 
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 #include "Editor/ScenePrimitiveCreation.h"
 #include "Editor/ViewportLineClip.h"
 #include "Editor/ViewportPicking.h"
@@ -313,7 +314,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
     };
     const auto slider = [&](const char* label, float& value)
     {
-        ImGui::SliderFloat(label, &value, 0.0f, 1.0f, "%.2f");
+        SliderInput::SliderFloat(label, &value, 0.0f, 1.0f, "%.2f");
         edited(false);
     };
 
@@ -2079,7 +2080,7 @@ void Editor::DrawThreadsOverlay(const IDemoScene& scene, ImDrawList& draw, const
                 std::find(m_threads.selectedThreads.begin(), m_threads.selectedThreads.end(), ref) != m_threads.selectedThreads.end();
         };
 
-        // Selected threads drawn over in the selection colour.
+        // Selected threads drawn over in the selection color.
         for(const Threads::ThreadPath& path : data.paths)
         {
             if(isSelected({false, path.id, 0}))
@@ -2283,7 +2284,7 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
         break;
     case ThreadsTool::Drag:
         ImGui::BeginDisabled(style.rigid);
-        ImGui::SliderFloat("Tautness", &m_threads.tautness, 0.0f, 1.0f, "%.2f");
+        SliderInput::SliderFloat("Tautness", &m_threads.tautness, 0.0f, 1.0f, "%.2f");
         ImGui::EndDisabled();
         ImGui::TextWrapped("Drag from surface to surface to hang a thread. Mouse wheel while dragging: tautness. "
             "Hold Shift on release to continue the thread from its end. Esc ends the chain.");
@@ -2514,7 +2515,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     style.defaultSpanMode = static_cast<Threads::SpanMode>(mode);
                     float tautness = Threads::SlackToTautness(style.defaultSlack);
 
-                    if(ImGui::SliderFloat("Default tautness", &tautness, 0.0f, 1.0f, "%.2f"))
+                    if(SliderInput::SliderFloat("Default tautness", &tautness, 0.0f, 1.0f, "%.2f"))
                     {
                         style.defaultSlack = Threads::TautnessToSlack(tautness);
                     }
@@ -2655,7 +2656,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                         float tautness = Threads::SlackToTautness(value.slack);
                         ImGui::SetNextItemWidth(-1.0f);
 
-                        if(ImGui::SliderFloat("##Tautness", &tautness, 0.0f, 1.0f, "tautness %.2f"))
+                        if(SliderInput::SliderFloat("##Tautness", &tautness, 0.0f, 1.0f, "tautness %.2f"))
                         {
                             value.slack = Threads::TautnessToSlack(tautness);
                         }

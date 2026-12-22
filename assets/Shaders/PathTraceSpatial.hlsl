@@ -28,7 +28,7 @@
 //    D.3B code exactly), computed from the same values in the same dispatch, written to the presentation instead of
 //    step 5; background pixels become black. Signal 0 is diffuse lighting
 //    (demodulated), 1 specular radiance. Radiance views are linear and go through the normal tone map; scalar views
-//    (3, 4, 5) are display-encoded colours shown without tone mapping (ToneMapDebugView::PathTraceDenoiserScalar).
+//    (3, 4, 5) are display-encoded colors shown without tone mapping (ToneMapDebugView::PathTraceDenoiserScalar).
 //    1 temporal: the temporal output x exposure.     2 spatial: the step 4 result x exposure.
 //    3 difference: |Y(spatial) - Y(temporal)| x exposure x amplification, grey, sRGB-encoded, clipped at 1. It shows
 //      what filtering changed, not error.
@@ -42,6 +42,7 @@
 // to the temporal history.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 
 struct PathTraceSpatialConstants
 {
@@ -106,7 +107,7 @@ struct PathTraceSpatialSample
 // Rec. 709 luminance, the definition used throughout the path tracer (PathTraceLuminance).
 float PathTraceSpatialLuminance(float3 value)
 {
-    return dot(value, float3(0.2126f, 0.7152f, 0.0722f));
+    return dot(value, WorkingLuminanceWeights);
 }
 
 float3 PathTraceSpatialNormal(float3 normal)

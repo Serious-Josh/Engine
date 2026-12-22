@@ -99,6 +99,12 @@ class GpuTimestampProfiler
         // Decal phase P0: the decal resolve (classify and resolve, then the G-buffer write-back), at the end of the geometry
         // pass; recorded only while decals are resident.
         DecalResolve,
+        // Post processing (build/postfx): depth of field and motion blur (before the exposure meter), the bloom chain with the sun
+        // glare and ghosts (after it), and the color grading LUT's bake (frames whose grade changed). Recorded only while on.
+        PostDepthOfField,
+        PostMotionBlur,
+        PostBloom,
+        PostColorGradingLut,
         Count
     };
 

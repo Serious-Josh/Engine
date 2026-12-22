@@ -1,7 +1,9 @@
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 
 #include "Core/Log.h"
 #include "DemoContent/FileBackedDemoScene.h"
+#include "Editor/ColorInputControls.h"
 #include "Editor/ViewportLineClip.h"
 #include "Editor/ViewportPicking.h"
 #include "Project/ProjectPaths.h"
@@ -396,11 +398,11 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     // Stage 2: the projection.
     add(ImGui::DragInt("Priority", &edited.priority, 0.2f));
     ImGui::SetItemTooltip("Where decals overlap, the higher priority lands on top.");
-    add(ImGui::SliderFloat("Opacity", &edited.opacity, 0.0f, 1.0f, "%.2f"));
+    add(SliderInput::SliderFloat("Opacity", &edited.opacity, 0.0f, 1.0f, "%.2f"));
     add(ImGui::DragFloatRange2("Angle fade (deg)", &edited.angleFadeStartDegrees, &edited.angleFadeEndDegrees, 0.25f, 0.0f,
         DecalComponent::MaximumAngleDegrees, "%.1f", "%.1f", ImGuiSliderFlags_AlwaysClamp));
     ImGui::SetItemTooltip("Surfaces turned away from the projection by more than the first angle fade out, gone by the second.");
-    add(ImGui::SliderFloat("Depth fade", &edited.depthFade, 0.0f, 0.5f, "%.2f"));
+    add(SliderInput::SliderFloat("Depth fade", &edited.depthFade, 0.0f, 0.5f, "%.2f"));
     ImGui::SetItemTooltip("The share of the box's depth over which the decal fades out at its front and back.");
 
     if(ImGui::TreeNode("Receivers"))
@@ -469,11 +471,11 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
     if(m_decalScatter.enabled)
     {
-        ImGui::SliderInt("Per dab", &m_decalScatter.count, 1, 16);
-        ImGui::SliderFloat("Scatter radius (m)", &m_decalScatter.radius, 0.1f, 8.0f, "%.2f");
-        ImGui::SliderFloat("Spacing (m)", &m_decalScatter.spacing, 0.1f, 8.0f, "%.2f");
-        ImGui::SliderFloat("Turn jitter", &m_decalScatter.rotationJitterDegrees, 0.0f, 180.0f, "%.0f deg");
-        ImGui::SliderFloat("Size jitter", &m_decalScatter.scaleJitter, 0.0f, 0.9f, "%.2f");
+        SliderInput::SliderInt("Per dab", &m_decalScatter.count, 1, 16);
+        SliderInput::SliderFloat("Scatter radius (m)", &m_decalScatter.radius, 0.1f, 8.0f, "%.2f");
+        SliderInput::SliderFloat("Spacing (m)", &m_decalScatter.spacing, 0.1f, 8.0f, "%.2f");
+        SliderInput::SliderFloat("Turn jitter", &m_decalScatter.rotationJitterDegrees, 0.0f, 180.0f, "%.0f deg");
+        SliderInput::SliderFloat("Size jitter", &m_decalScatter.scaleJitter, 0.0f, 0.9f, "%.2f");
 
         if(!m_decalPlacement.queued.empty())
         {
@@ -611,35 +613,45 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
 
     ImGui::SetItemTooltip("Paint replaces what it covers; Multiply darkens it (grime, stains); Normal only changes only the\n"
         "surface's relief; Emissive only adds light; Accumulation adds grime, soot, dust and wetness (its amounts below).");
-    add(ImGui::ColorEdit3("Colour", values.color.data()));
-    finished |= AssetCombo("Colour (A coverage)", registry, AssetType::Texture, values.colorTexture);
+    {
+        // Linear (DecalMaterials schema 2): the numbers are linear, the swatch and picker show them sRGB-encoded.
+        finished |= ColorInputControls::LinearColorEdit("Color", values.color.data()).finished;
+    }
+    finished |= AssetCombo("Color (A coverage)", registry, AssetType::Texture, values.colorTexture);
     finished |= AssetCombo("Normal", registry, AssetType::Texture, values.normalTexture);
     finished |= AssetCombo("ARM (R AO, G rough, B metal)", registry, AssetType::Texture, values.maskTexture);
-    add(ImGui::SliderFloat("Normal strength", &values.normalStrength, 0.0f, 4.0f, "%.2f"));
-    add(ImGui::SliderFloat("Roughness", &values.roughness, 0.0f, 1.0f, "%.2f"));
-    add(ImGui::SliderFloat("Metalness", &values.metalness, 0.0f, 1.0f, "%.2f"));
+    add(SliderInput::SliderFloat("Normal strength", &values.normalStrength, 0.0f, 4.0f, "%.2f"));
+    add(SliderInput::SliderFloat("Roughness", &values.roughness, 0.0f, 1.0f, "%.2f"));
+    add(SliderInput::SliderFloat("Metalness", &values.metalness, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::TreeNode("Channel opacity"))
     {
-        add(ImGui::SliderFloat("Colour##opacity", &values.colorOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Normal##opacity", &values.normalOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Roughness##opacity", &values.roughnessOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Metalness##opacity", &values.metalnessOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("AO##opacity", &values.aoOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Emission##opacity", &values.emissionOpacity, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Specular##opacity", &values.specularOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Color##opacity", &values.colorOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Normal##opacity", &values.normalOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Roughness##opacity", &values.roughnessOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Metalness##opacity", &values.metalnessOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("AO##opacity", &values.aoOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Emission##opacity", &values.emissionOpacity, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Specular##opacity", &values.specularOpacity, 0.0f, 1.0f, "%.2f"));
         ImGui::TreePop();
     }
 
     if(ImGui::TreeNode("Emission and specular"))
     {
-        add(ImGui::ColorEdit3("Emission colour", values.emissionColor.data()));
+        // CS10/CS10c: input mode and purity of the emission color.
+        ColorInputControls::Options colorOptions;
+        ColorInputControls::Result colorEdit = ColorInputControls::ModeCombo("Emission input", values.emissionColor.data(),
+            values.emissionInput, colorOptions);
+        colorEdit |= ColorInputControls::ColorWidget("Emission color", values.emissionColor.data(), values.emissionInput,
+            colorOptions);
+        colorEdit |= ColorInputControls::PuritySlider("Emission purity", values.emissionInput);
+        finished |= colorEdit.finished || (colorEdit.changed && !ImGui::IsAnyItemActive());
         add(ImGui::DragFloat("Emission (nits)", &values.emissionLuminance, 1.0f, 0.0f, 1.0e6f, "%.1f"));
         finished |= AssetCombo("Emission texture", registry, AssetType::Texture, values.emissionTexture);
         finished |= ImGui::Checkbox("Casts light", &values.castsLight);
         ImGui::SetItemTooltip("Path Tracing: the decal also lights its surroundings directly, as an emissive mesh does (up to\n"
             "256 decal lights per frame, the brightest and nearest first). Off: its glow reaches them only through bounces.");
-        add(ImGui::SliderFloat("Specular", &values.specular, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Specular", &values.specular, 0.0f, 1.0f, "%.2f"));
         ImGui::SetItemTooltip("Multiplies the surface's specular weight where the decal covers it (with Specular opacity):\n"
             "dust and soot dull what they cover.");
         ImGui::TreePop();
@@ -650,8 +662,8 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
         finished |= ImGui::Checkbox("Height blend", &values.heightBlend);
         ImGui::SetItemTooltip("Keeps the decal in the receiver's low areas (its own height map): grime in mortar lines, paint\n"
             "chipping off the peaks first. Receivers without a height map take the decal everywhere.");
-        add(ImGui::SliderFloat("Height threshold", &values.heightBlendThreshold, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Height softness", &values.heightBlendSoftness, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Height threshold", &values.heightBlendThreshold, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Height softness", &values.heightBlendSoftness, 0.0f, 1.0f, "%.2f"));
         ImGui::TreePop();
     }
 
@@ -661,10 +673,10 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
 
     if(ImGui::TreeNode("Accumulation amounts"))
     {
-        add(ImGui::SliderFloat("Grime", &values.grime, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Soot", &values.soot, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Dust", &values.dust, 0.0f, 1.0f, "%.2f"));
-        add(ImGui::SliderFloat("Wet", &values.wet, 0.0f, 2.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Grime", &values.grime, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Soot", &values.soot, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Dust", &values.dust, 0.0f, 1.0f, "%.2f"));
+        add(SliderInput::SliderFloat("Wet", &values.wet, 0.0f, 2.0f, "%.2f"));
         ImGui::TreePop();
     }
 

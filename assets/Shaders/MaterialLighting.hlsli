@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BRDF.hlsli"
+#include "ColorSpace.hlsli"
 #include "RayCone.hlsli"
 
 static const uint SurfaceDetailModeNormalOnly = 0u;
@@ -15,7 +16,7 @@ static const uint SurfaceDetailModeGeometryWithParallaxFallback = 2u;
 #define OPENPBR_LAYERED_LOBES 1
 #endif
 
-// GPU_MATERIAL_HIT_FEATURES (default 1): with 0, translucency, specular maps and vertex colours are compiled out the same way.
+// GPU_MATERIAL_HIT_FEATURES (default 1): with 0, translucency, specular maps and vertex colors are compiled out the same way.
 // Only the bounce split's plain K2 sets it, which shades hits on materials with none of them (GPU_MATERIAL_HIT_FEATURE_FLAGS,
 // RestirPtInitialBody.hlsli).
 #ifndef GPU_MATERIAL_HIT_FEATURES
@@ -45,9 +46,9 @@ static const uint GPU_MATERIAL_PATH_TRACED_AO = 32u;
 static const uint GPU_MATERIAL_PARALLAX_SILHOUETTE = 64u;
 // Forward transparency F0: the material emits; only then is the emission row read (MaterialEmission).
 static const uint GPU_MATERIAL_EMISSION = 128u;
-// P-13 subsurface (Renderer/ShaderData.h): the material has subsurface_weight > 0 and no transmission. Its diffuse colour
-// is the front colour (MaterialSubsurfaceFrontColor). SUBSURFACE_TINT: the base colour texture also tints the subsurface
-// colour (Engine option, decision D3). TRANSLUCENT: thin-walled translucency is on (light passes diffusely through the
+// P-13 subsurface (Renderer/ShaderData.h): the material has subsurface_weight > 0 and no transmission. Its diffuse color
+// is the front color (MaterialSubsurfaceFrontColor). SUBSURFACE_TINT: the base color texture also tints the subsurface
+// color (Engine option, decision D3). TRANSLUCENT: thin-walled translucency is on (light passes diffusely through the
 // sheet; only then is subsurfaceTransmission non-zero and the BSDF's far-side lobe active).
 #if GPU_MATERIAL_HIT_FEATURES
 static const uint GPU_MATERIAL_TRANSLUCENT = 256u;
@@ -67,7 +68,7 @@ static const uint GPU_MATERIAL_LAYER_MAPS = 4096u;
 #else
 static const uint GPU_MATERIAL_LAYER_MAPS = 0u;
 #endif
-// Vertex colours: the material uses the mesh's vertex colour; a route scales the coat, fuzz or specular weight
+// Vertex colors: the material uses the mesh's vertex color; a route scales the coat, fuzz or specular weight
 // (MaterialVertexColor.hlsli).
 #if GPU_MATERIAL_HIT_FEATURES
 static const uint GPU_MATERIAL_VERTEX_COLOR = 8192u;
@@ -80,10 +81,10 @@ static const uint GPU_MATERIAL_VERTEX_COLOR_LOBES = 0u;
 static const uint GPU_MATERIAL_HIT_FEATURE_FLAGS = 256u | 2048u | 8192u | 16384u;
 // The flags above that describe where values come from, not what the surface is.
 static const uint GPU_MATERIAL_MAP_FLAGS = 2048u | 4096u | 8192u | 16384u;
-// GPUMaterial::layerFlags: the base colour texture also multiplies coat_color / fuzz_color.
+// GPUMaterial::layerFlags: the base color texture also multiplies coat_color / fuzz_color.
 static const uint GPU_MATERIAL_LAYER_COAT_TINT = 1u;
 static const uint GPU_MATERIAL_LAYER_FUZZ_TINT = 2u;
-// Vertex colours: RGB tints the base colour; from bit 3, 4 bits per channel: the value it multiplies (0 none, 1 AO,
+// Vertex colors: RGB tints the base color; from bit 3, 4 bits per channel: the value it multiplies (0 none, 1 AO,
 // 2 roughness, 3 coat_weight, 4 fuzz_weight, 5 specular_weight, 6 reserved) and, in the top bit, whether it is inverted.
 static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_TINT = 4u;
 static const uint GPU_MATERIAL_LAYER_VERTEX_COLOR_SHIFT = 3u;
@@ -190,7 +191,7 @@ struct GPUMaterial
     float transmissionWeight;   // OpenPBR transmission_weight
 
     float3 emission;            // emission_luminance (nits) x emission_color
-    uint emissionTextureIndex;  // 0xFFFFFFFF for none; multiplies emission (sRGB colour)
+    uint emissionTextureIndex;  // 0xFFFFFFFF for none; multiplies emission (sRGB color)
 
     float4 uvTransform;         // engine extension: (tiling u, tiling v, offset u, offset v); identity (1, 1, 0, 0)
 
@@ -254,15 +255,15 @@ float3 MaterialEmission(GPUMaterial material, SamplerState materialSampler, floa
     if(material.emissionTextureIndex != 0xFFFFFFFFu)
     {
         Texture2D<float4> emissionTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.emissionTextureIndex)];
-        emission *= RayConeSample(emissionTexture, materialSampler, uv, logFootprint).rgb;
+        emission *= WorkingFromAsset(RayConeSample(emissionTexture, materialSampler, uv, logFootprint).rgb);
     }
 
     return emission;
 }
 
-// P-13 subsurface. A subsurface material keeps one diffuse colour everywhere the base colour went (the G-buffer, every
-// hit builder): the front colour D = (1 - w) * base_color * base texel + reflected subsurface * subsurface texel, where
-// the subsurface texel is the subsurface_color texture (1 without one) times the base colour texel when the material
+// P-13 subsurface. A subsurface material keeps one diffuse color everywhere the base color went (the G-buffer, every
+// hit builder): the front color D = (1 - w) * base_color * base texel + reflected subsurface * subsurface texel, where
+// the subsurface texel is the subsurface_color texture (1 without one) times the base color texel when the material
 // tints by it (decision D3). Not thin-walled, D is OpenPBR's lerp(base_color, S, w) (decision D2); thin-walled, it is
 // the sheet's reflected albedo (1 - w) * base + w * S * (1 - g) / 2. base_weight still scales D in the BSDF.
 bool MaterialHasSubsurface(GPUMaterial material)
@@ -291,10 +292,10 @@ float3 MaterialSubsurfaceTextureValue(GPUMaterial material, SamplerState materia
     }
 
     Texture2D<float4> subsurfaceTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.subsurfaceTextureIndex)];
-    return RayConeSample(subsurfaceTexture, materialSampler, uv, logFootprint).rgb;
+    return WorkingFromAsset(RayConeSample(subsurfaceTexture, materialSampler, uv, logFootprint).rgb);
 }
 
-// D from base_color x base texel (the colour every site already computes) and the subsurface texel.
+// D from base_color x base texel (the color every site already computes) and the subsurface texel.
 float3 MaterialSubsurfaceFrontColor(GPUMaterial material, float3 tintedBaseColor, float3 subsurfaceTexel)
 {
     return (1.0f - material.subsurfaceWeight) * tintedBaseColor + material.subsurfaceReflection * subsurfaceTexel;
@@ -373,7 +374,7 @@ void OpenPBRApplyOcclusion(inout GPUMaterial material, float occlusion)
 
 // Legacy shading (deferred, RT reflections, RTGI, material previews) keeps its metallic-roughness BRDF and maps every
 // OpenPBR material onto it: the base dielectric's F0 (from specular_ior and specular_weight) blended towards the metal
-// colour by metalness, and the weighted base colour as the diffuse albedo. Coat, fuzz, thin film and anisotropy are
+// color by metalness, and the weighted base color as the diffuse albedo. Coat, fuzz, thin film and anisotropy are
 // path-tracer features; Legacy ignores them (OpenPBR report §4.15).
 float3 LegacyMaterialF0(GPUMaterial material, float3 baseColor, float metallic)
 {
@@ -388,7 +389,7 @@ float3 LegacyMaterialDiffuseColor(GPUMaterial material, float3 baseColor, float 
 }
 
 // The diffuse reflectance and specular F0 of an OpenPBR material for the denoiser guides (NRD demodulation and DLSS-RR's
-// albedo guides), from the resolved base colour and metalness, at normal incidence: the diffuse lobe's
+// albedo guides), from the resolved base color and metalness, at normal incidence: the diffuse lobe's
 // (1 - metalness) base_weight base_color and the metalness mix of the tinted dielectric F0 and the metal F0, both seen
 // through the coat (its transmittance (1 - coatF0) coat_color, and the coat's own F0 added to the specular).
 void OpenPBRMaterialReflectanceGuide(GPUMaterial material, float3 baseColor, float metallic, out float3 diffuseAlbedo,

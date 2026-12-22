@@ -24,7 +24,7 @@ enum class ExposureMode : std::uint32_t
     Auto = 1
 };
 
-// Clouds colour pass (Josh 22:00Z, the open-world fix; on by default since the Ultra A/B 22:30Z): auto exposure anchored to the
+// Clouds color pass (Josh 22:00Z, the open-world fix; on by default since the Ultra A/B 22:30Z): auto exposure anchored to the
 // sunlight (Renderer.cpp, AutoExposure.hlsl). Session only, not saved: ENGINE_EXPOSURE_INCIDENT=0 at start turns it off, the Editor's
 // camera exposure "Anchor to sunlight" checkbox switches it live.
 inline std::atomic<bool>& ExposureSunAnchor()

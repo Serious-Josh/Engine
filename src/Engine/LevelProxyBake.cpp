@@ -422,6 +422,18 @@ namespace
                     material->emission[channel] = data.emissionColor[channel] * data.emissionLuminance;
                 }
 
+                // CS10/CS10c: a non-sRGB input or purity, as sRGB (the proxy holds authored Rec.709 values).
+                if(!data.emissionInput.IsDefault())
+                {
+                    float emission[3] = {data.emissionColor[0], data.emissionColor[1], data.emissionColor[2]};
+                    ColorSpace::Rec709FromAuthored(emission, data.emissionInput);
+
+                    for(int channel = 0; channel < 3; ++channel)
+                    {
+                        material->emission[channel] = emission[channel] * data.emissionLuminance;
+                    }
+                }
+
                 material->roughness = data.roughness;
                 material->metallic = data.metallic;
                 material->decalGroups = data.decalGroups.value_or(MaterialAutomaticDecalGroups(data.opacityMode, data.transmissionWeight,
@@ -461,18 +473,25 @@ namespace
             {
                 const DecalMaterialData data = LoadDecalMaterial(m_reader, reference);
                 auto material = std::make_shared<LevelProxy::DecalMaterial>();
-                // As the renderer's decal table: the authored colours are sRGB.
-                const auto linear = [](float value)
-                {
-                    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
-                };
-
                 material->blendMode = static_cast<std::uint8_t>(data.blendMode);
 
                 for(int channel = 0; channel < 3; ++channel)
                 {
-                    material->color[channel] = linear(data.color[channel]);
-                    material->emission[channel] = linear(data.emissionColor[channel]) * data.emissionLuminance;
+                    // Linear, as the renderer's decal table (DecalMaterials schema 2; older files are decoded when read).
+                    material->color[channel] = data.color[channel];
+                    material->emission[channel] = data.emissionColor[channel] * data.emissionLuminance;
+                }
+
+                // CS10/CS10c: another input mode or a purity, as sRGB.
+                if(!data.emissionInput.IsDefault())
+                {
+                    float emission[3] = {data.emissionColor[0], data.emissionColor[1], data.emissionColor[2]};
+                    ColorSpace::Rec709FromAuthored(emission, data.emissionInput);
+
+                    for(int channel = 0; channel < 3; ++channel)
+                    {
+                        material->emission[channel] = emission[channel] * data.emissionLuminance;
+                    }
                 }
 
                 material->colorOpacity = data.colorOpacity;

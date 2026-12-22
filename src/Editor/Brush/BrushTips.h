@@ -3,7 +3,7 @@
 // Editor brush component, texture tips (2026-12-21): a brush tip from an image. A tip image is a grid of coverage values
 // (0-1); a dab with one lays a grid of small samples across the tip's ellipse (its size, angle, roundness and flips), each
 // weighted by the image there. Built-in tips (Leak, Drip, Splatter) are generated here; any other tip is a texture asset the
-// client loads (Brush::TipFromPixels: a decal's colour alpha, or a mask's red channel).
+// client loads (Brush::TipFromPixels: a decal's color alpha, or a mask's red channel).
 
 #include <cstdint>
 #include <memory>

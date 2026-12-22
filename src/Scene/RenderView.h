@@ -62,6 +62,8 @@ struct RenderView
 
     // The viewing camera's photographic exposure (a scene Camera's own, or the Editor viewport's).
     CameraExposure exposure;
+    // Post processing: the viewing camera's lens (a scene Camera's own; the Editor fly camera's has every effect off).
+    CameraLens lens;
 };
 
 // The Editor fly camera exactly as rendered before CAM.4: its fixed-up LookAt view and its own

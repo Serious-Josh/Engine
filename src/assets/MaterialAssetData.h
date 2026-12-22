@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Renderer/MaterialTypes.h"
+#include "Renderer/ColorPurity.h"
 #include "Renderer/OpenPBRMaterialParameters.h"
 
 #include <array>
@@ -71,7 +72,7 @@ struct MaterialAssetData
     std::array<float, 2> uvTiling = {1.0f, 1.0f};
     std::array<float, 2> uvOffset = {0.0f, 0.0f};
 
-    // Opacity (masked materials): Opaque, or Masked where opacity (opacityTexture, or the base colour texture's alpha
+    // Opacity (masked materials): Opaque, or Masked where opacity (opacityTexture, or the base color texture's alpha
     // when none, times geometry_opacity) below opacityCutoff is a hole. twoSided renders both faces in raster (allowed
     // on opaque materials too). airSolid: masked surfaces are open to AIR wind and mist unless this is set.
     MaterialOpacityMode opacityMode = MaterialOpacityMode::Opaque;
@@ -81,7 +82,7 @@ struct MaterialAssetData
     bool airSolid = false;
 
     // Transmission (forward transparency F0): transmission_weight, transmission_color, transmission_depth (centimetres;
-    // 0 means the colour is a constant tint) and geometry_thin_walled. specular_ior and specular_roughness are the
+    // 0 means the color is a constant tint) and geometry_thin_walled. specular_ior and specular_roughness are the
     // Masked only (foliage far-cutoff fix 2026-12-06, Engine extension): the alpha test far away on DLSS frames
     // (MaterialDistantCutout). Dithered keeps thin strands (fences) from vanishing; foliage uses Fixed.
     MaterialDistantCutout distantCutout = MaterialDistantCutout::Dithered;
@@ -111,17 +112,17 @@ struct MaterialAssetData
     float subsurfaceAnisotropy = 0.0f;
     float subsurfaceRadius = 1.0f;
     std::array<float, 3> subsurfaceRadiusScale = {1.0f, 0.5f, 0.25f};
-    // Engine extension (decision D3): the subsurface colour is also multiplied by the base colour texture (foliage, printed
+    // Engine extension (decision D3): the subsurface color is also multiplied by the base color texture (foliage, printed
     // paper). Off is pure OpenPBR; the Inspector presets turn it on.
     bool subsurfaceTintByBaseTexture = false;
 
-    // Engine extension: the base colour texture also multiplies coat_color (stained lacquer) or fuzz_color (dyed velvet). Off
+    // Engine extension: the base color texture also multiplies coat_color (stained lacquer) or fuzz_color (dyed velvet). Off
     // is pure OpenPBR.
     bool coatTintByBaseTexture = false;
     bool fuzzTintByBaseTexture = false;
 
-    // Engine extension, vertex colours: the mesh's colour RGB multiplies the base colour (tint), and each channel (R, G, B, A)
-    // may multiply another value, inverted (1 - channel) if asked. A mesh without colours is white.
+    // Engine extension, vertex colors: the mesh's color RGB multiplies the base color (tint), and each channel (R, G, B, A)
+    // may multiply another value, inverted (1 - channel) if asked. A mesh without colors is white.
     bool vertexColorTint = false;
     std::array<MaterialVertexColorRoute, 4> vertexColorRoutes = {};
     std::array<bool, 4> vertexColorInverts = {};
@@ -129,6 +130,9 @@ struct MaterialAssetData
     // Emission (decision N2): emission_luminance in nits times emission_color (times the emission texture when set).
     float emissionLuminance = 0.0f;
     std::array<float, 3> emissionColor = {1.0f, 1.0f, 1.0f};
+    // Working color space CS10/CS10c: how emission_color is read (sRGB, Display P3, Rec.2020 or Wavelength; not Kelvin) and
+    // its purity. Stored as emission_color_input / _wavelength / _purity, each only when not the default.
+    ColorInput emissionInput;
 
     // Forward materials only: shadow casting (decision N4), the render-order key (sorted after distance) and the pass
     // they draw in.
@@ -152,11 +156,11 @@ struct MaterialAssetData
     std::optional<std::string> aoTexture;
     std::optional<std::string> heightTexture;
     // The opacity map (any image: its alpha when the image has one, otherwise its red channel). Empty on a Masked
-    // material means the base colour texture's alpha (MaterialOpacityTexture).
+    // material means the base color texture's alpha (MaterialOpacityTexture).
     std::optional<std::string> opacityTexture;
-    // The emission colour texture (sRGB colour like the base colour; it multiplies emission_color).
+    // The emission color texture (sRGB color like the base color; it multiplies emission_color).
     std::optional<std::string> emissionTexture;
-    // The subsurface colour texture (P-13, decision D3; sRGB colour like the base colour; it multiplies subsurface_color).
+    // The subsurface color texture (P-13, decision D3; sRGB color like the base color; it multiplies subsurface_color).
     std::optional<std::string> subsurfaceTexture;
     // Layer maps; every channel multiplies its constant. Layers (linear): R coat_weight, G coat_roughness, B fuzz_weight,
     // A thin_film_thickness. Specular (glTF KHR_materials_specular): RGB specular_color (sRGB), A specular_weight.
@@ -168,7 +172,7 @@ struct MaterialAssetData
 };
 
 // The texture a material's opacity comes from: the opacity map, or for a Masked or Blend material without one, the base
-// colour texture (prepared as ProjectTextureInterpretation::Opacity, which extracts its alpha). Empty for an opaque or
+// color texture (prepared as ProjectTextureInterpretation::Opacity, which extracts its alpha). Empty for an opaque or
 // additive material, so those never load an opacity texture.
 inline std::optional<std::string> MaterialOpacityTexture(const MaterialAssetData& material)
 {

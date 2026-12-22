@@ -5,7 +5,7 @@
 
 // Masked materials (2026-12-03): the opacity texture a masked material samples (ProjectTextureInterpretation::Opacity).
 // One channel, built from any source image: its alpha when the source has an alpha channel, its red channel when the
-// source is greyscale, and fully opaque for a colour image without alpha (a masked material whose base colour has no
+// source is greyscale, and fully opaque for a color image without alpha (a masked material whose base color has no
 // alpha stays solid rather than taking red as opacity). A greyscale image whose alpha channel cuts nothing (every alpha
 // passes the reference cutoff) but whose red does is a mask saved as RGBA, and takes red too.
 //

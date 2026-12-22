@@ -6,7 +6,7 @@
 // own camera-ray constructor.
 //
 // G-buffer encodings (Triangle.hlsl):
-//   material         RGBA8 UNORM: base colour (clamped to [0, 1], 8-bit), final roughness
+//   material         RGBA8 UNORM: base color (clamped to [0, 1], 8-bit), final roughness
 //   surface          RGBA16F: shading normal (normal-mapped, unflipped), material row (MaterialRowChannel.hlsli)
 //   geometric normal RGBA16F: the triangle's face normal, oriented like the interpolated normal (as the
 //                    reference path tracer builds it), with the pixel's lift scale as its length
@@ -263,7 +263,7 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
         surface.normal = -surface.normal;
     }
 
-    // Material: the G-buffer already holds the textured base colour, roughness and metalness, so the textures are not
+    // Material: the G-buffer already holds the textured base color, roughness and metalness, so the textures are not
     // sampled again.
     material.roughness = gBuffer.material.w;
     material.metallic = gBuffer.geometricNormal.w;
@@ -298,7 +298,7 @@ bool PathTraceDecodePrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuffer, P
     surface.baseColor *= PathTraceGlassDiffuseScale(material);
 #endif
 
-    // P-13: the G-buffer keeps only the front colour; the transmitted albedo is recovered from it.
+    // P-13: the G-buffer keeps only the front color; the transmitted albedo is recovered from it.
     if(MaterialIsTranslucent(material))
     {
         surface.material.subsurfaceTransmission = MaterialSubsurfaceTransmissionFromFront(material, surface.baseColor);
@@ -352,7 +352,7 @@ bool PathTraceReconstructPrimaryVertex(uint2 pixel, PathTraceGBufferSample gBuff
 #endif
 
 #ifdef PATH_TRACE_PRIMARY_HAS_VERTEX_COLOR
-    // The material's vertex colour routes the G-buffer does not hold (the includer's PathTracePrimaryVertexColor).
+    // The material's vertex color routes the G-buffer does not hold (the includer's PathTracePrimaryVertexColor).
     [branch]
     if((vertex.surface.material.lobeFlags & GPU_MATERIAL_VERTEX_COLOR_LOBES) != 0u)
     {

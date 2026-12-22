@@ -7,6 +7,7 @@
 // GGXMultiscatterIrradiance passes. Every pass reads one constant buffer, SkyAtmosphereConstants (SkyAtmosphere.cpp mirrors it).
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "SkyAtmosphereCommon.hlsli"
 
 cbuffer SkyAtmosphereConstants : register(b0)
@@ -120,7 +121,7 @@ float3 SkyArtisticOverrides(float3 radiance, float3 direction)
         radiance *= lerp(horizonTint, zenithTint, height);
     }
 
-    const float luminance = dot(radiance, float3(0.2126f, 0.7152f, 0.0722f));
+    const float luminance = dot(radiance, WorkingLuminanceWeights);
     return lerp(float3(luminance, luminance, luminance), radiance, colorSaturation);
 }
 
@@ -411,7 +412,8 @@ float3 SkyNightEmission(SkyAtmosphereParameters atmosphere, float3 direction, bo
     const float3 transmittance = SampleSkyTransmittance(atmosphere, transmittanceLut, lutSampler, TransmittanceLutSize(), ray.radius,
         ray.rho2, direction.y);
     // The faint night sky is near-neutral; a slightly green airglow (the 558 nm line) on a unit-luminance tint.
-    const float3 airglowTint = float3(0.85f, 1.05f, 0.9f) / dot(float3(0.85f, 1.05f, 0.9f), float3(0.2126f, 0.7152f, 0.0722f));
+    const float3 airglowColor = WorkingFromAsset(float3(0.85f, 1.05f, 0.9f));
+    const float3 airglowTint = airglowColor / dot(airglowColor, WorkingLuminanceWeights);
     const float3 emission = airglowRadiance * vanRhijn * airglowTint + (includeStars ? starMeanRadiance : 0.0f);
     return emission * transmittance;
 }
@@ -664,7 +666,7 @@ void CSImportanceRows(uint3 group : SV_GroupID, uint threadIndex : SV_GroupIndex
         if(step < columnsPerThread && column < width)
         {
             const float3 radiance = environment.Load(int3(int(column), int(row), 0)).rgb;
-            const float luminance = max(0.2126f * radiance.r + 0.7152f * radiance.g + 0.0722f * radiance.b, 0.0f);
+            const float luminance = max(WorkingLuminanceWeights.r * radiance.r + WorkingLuminanceWeights.g * radiance.g + WorkingLuminanceWeights.b * radiance.b, 0.0f);
             runTotal += double(weighted ? luminance * solidAngleWeight : 0.0f);
         }
 

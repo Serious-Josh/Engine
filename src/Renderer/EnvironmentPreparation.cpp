@@ -1,6 +1,7 @@
 #include "Renderer/EnvironmentPreparation.h"
 
 #include "Debug/StreamingTelemetry.h"
+#include "Renderer/ColorSpace.h"
 #include "Renderer/Renderer.h"
 
 #include <Windows.h>
@@ -134,6 +135,15 @@ void EnvironmentPreparationJob::Run(ID3D12Device* device)
                     {
                         image.pixels[index] *= scale;
                     }
+                }
+            }
+
+            // Working color space (CS8): the Rec.709 image converts once, like the synchronous path.
+            if(ColorSpace::WorkingIsRec2020())
+            {
+                for(size_t index = 0; index < image.pixels.size(); index += 4)
+                {
+                    ColorSpace::WorkingFromAsset(&image.pixels[index]);
                 }
             }
 

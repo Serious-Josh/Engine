@@ -1,4 +1,5 @@
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "NRD/NRD.hlsli"
 
 struct ToneMapConstants
@@ -29,12 +30,23 @@ struct ToneMapConstants
     float hdrPeak;          // the display's peak, frame-buffer units (1 = 100 cd/m^2)
     float hdrInputScale;    // paper white / 100: mid-grey sits where it does in SDR relative to paper white
     float hdrOutputScale;   // 100 / UI white (cd/m^2): frame-buffer units to UI-white-relative
+
+    // Working color space CS11: soft gamut compression into the display's gamut (rows of Rec.2020 -> display RGB).
+    uint hdrGamutCompression;
+    float3 hdrTargetRow0;
+    float hdrPad0;
+    float3 hdrTargetRow1;
+    float hdrPad1;
+    float3 hdrTargetRow2;
 };
 
 ConstantBuffer<ToneMapConstants> toneMapConstants : register(b0);
+#if TONEMAP_POST
+#include "PostToneMap.hlsli"
+#endif
 
 // HLSL fills float3x3 by rows and the shader applies mul(M, color), so each literal row below is one output channel.
-// Every row sums to 1 (neutral colours stay neutral). Published AgX sources list these coefficients column-major;
+// Every row sums to 1 (neutral colors stay neutral). Published AgX sources list these coefficients column-major;
 // they are transposed here (FOUNDATION.2).
 static const float3x3 AgXInsetMatrix = float3x3(
     0.856627153315983, 0.095121240538159, 0.048251606145858,
@@ -122,6 +134,15 @@ float3 AgXContrastApprox(float3 x)
          + 0.002857;
 }
 
+#if WORKING_COLOR_SPACE == 1
+float3 SdrGamutCompress(float3 display2020);
+#endif
+
+// Rec.709 working space: Engine's AgX, the matrices applied to Rec.709 input (unchanged).
+// Rec.2020 working space (CS5): three.js's AgXToneMapping (r160 and later, src/renderers/shaders/ShaderChunk/
+// tonemapping_pars_fragment.glsl.js; Filament's port of Blender's AgX, google/filament#7236): the same inset and outset matrices,
+// which are defined on Rec.2020 primaries, applied to Rec.2020 input; three.js then converts to Rec.709 and clamps, where this
+// applies the CS9 soft gamut compression before the clip.
 float3 AgX(float3 color)
 {
     color = max(color, 0.0);
@@ -147,6 +168,10 @@ float3 AgX(float3 color)
 
     // AgX output linearization.
     color = pow(max(color, 0.0), 2.2);
+
+#if WORKING_COLOR_SPACE == 1
+    color = SdrGamutCompress(color);
+#endif
 
     return color;
 }
@@ -176,18 +201,7 @@ static const float GT7FadeEnd = 1.16f;
 // AgX keeps a calibration of 1 (unchanged).
 static const float GT7ExposureCalibration = GT7SdrPaperWhite / GT7ReferenceLuminance;
 
-// Engine's linear colour is Rec.709/sRGB primaries; the GT7 operator works in linear Rec.2020 (ITU-R BT.2087).
-static const float3x3 Rec709ToRec2020 = float3x3(
-    0.6274038959, 0.3292830384, 0.0433130657,
-    0.0690972894, 0.9195403951, 0.0113623156,
-    0.0163914389, 0.0880133079, 0.8955952532
-);
-
-static const float3x3 Rec2020ToRec709 = float3x3(
-     1.6604910021, -0.5876411388, -0.0728498633,
-    -0.1245504745,  1.1328998971, -0.0083494226,
-    -0.0181507634, -0.1005788980,  1.1187296614
-);
+// The GT7 operator works in linear Rec.2020 (ITU-R BT.2087); Rec709ToRec2020 / Rec2020ToRec709 are in ColorSpace.hlsli.
 
 // The sample's smoothStep(x, edge0, edge1).
 float GT7SmoothStep(float x, float edge0, float edge1)
@@ -295,13 +309,97 @@ float3 GT7ICtCpToRgb(float3 ictCp)
         -0.0259499f * lms.x - 0.0989137f * lms.y + 1.12486f * lms.z), 0.0f);
 }
 
-// GT7ToneMapping::applyToneMapping in SDR mode. Input: linear Rec.709 scene colour (frame-buffer scale). Output: linear
-// Rec.709 display colour in [0, 1], ready for the sRGB encoding.
+#if WORKING_COLOR_SPACE == 1
+// Working color space CS9 (Rec.2020 working space, SDR output): hue-preserving soft gamut compression from a linear Rec.2020
+// display color to linear Rec.709 in [0, 1]. In GT7's ICtCp (frame-buffer units, 1 = 100 cd/m^2) the intensity I and the hue
+// (the direction of (Ct, Cp)) are kept; only the chroma moves. r is the chroma relative to the Rec.709 boundary at that I and
+// hue (1 on the boundary). Below the knee (r < 0.9) the color is returned exactly as the plain conversion gives it; from the knee
+// r maps through t + (r - t) / (1 + a (r - t)), slope 1 at the knee, reaching the boundary at r = 2 (beyond it, the boundary).
+// The final saturate is the last safety step (intensity above display white). Rec.709 working spaces never come here: their SDR
+// output stays exactly as it was.
+#ifndef SDR_GAMUT_COMPRESSION
+#define SDR_GAMUT_COMPRESSION 1
+#endif
+static const float SdrGamutKnee = 0.9f;
+static const float SdrGamutLimit = 2.0f;
+
+// GT7ICtCpToRgb without its clamp: linear Rec.2020, negative outside the Rec.2020 gamut.
+float3 SdrGamutICtCpToRec709(float3 ictCp)
+{
+    float3 pq = float3(
+        ictCp.x + 0.00860904f * ictCp.y + 0.11103f * ictCp.z,
+        ictCp.x - 0.00860904f * ictCp.y - 0.11103f * ictCp.z,
+        ictCp.x + 0.560031f * ictCp.y - 0.320627f * ictCp.z);
+    float3 lms = GT7EotfSt2084(pq);
+    const float3 rec2020 = float3(
+        3.43661f * lms.x - 2.50645f * lms.y + 0.0698454f * lms.z,
+        -0.79133f * lms.x + 1.9836f * lms.y - 0.192271f * lms.z,
+        -0.0259499f * lms.x - 0.0989137f * lms.y + 1.12486f * lms.z);
+    return mul(Rec2020ToRec709, rec2020);
+}
+
+bool SdrGamutInside(float3 rgb709)
+{
+    return all(rgb709 >= 0.0f) && all(rgb709 <= 1.0f);
+}
+
+float3 SdrGamutCompress(float3 display2020)
+{
+    const float3 plain = mul(Rec2020ToRec709, display2020);
+    const float3 ictCp = GT7RgbToICtCp(max(display2020, 0.0f));
+
+#if SDR_GAMUT_COMPRESSION
+    // Neutral, or a neutral of this intensity already above display white: the plain conversion and the clip.
+    if(!(dot(ictCp.yz, ictCp.yz) > 1.0e-12f) || !SdrGamutInside(SdrGamutICtCpToRec709(float3(ictCp.x, 0.0f, 0.0f))))
+    {
+        return saturate(plain);
+    }
+
+    // Below the knee (the boundary lies beyond 1 / knee times this chroma): unchanged.
+    if(SdrGamutInside(SdrGamutICtCpToRec709(float3(ictCp.x, ictCp.yz / SdrGamutKnee))))
+    {
+        return saturate(plain);
+    }
+#else
+    // ENGINE_SDR_GAMUT_COMPRESSION=0 (A/B): the plain clip.
+    return saturate(plain);
+#endif
+
+    // The boundary's chroma scale s (the color's chroma times s lies on it), by bisection between an inside and an outside scale.
+    float inside = 0.0f;
+    float outside = 1.0f / SdrGamutKnee;
+
+    [unroll]
+    for(uint iteration = 0u; iteration < 12u; ++iteration)
+    {
+        const float middle = 0.5f * (inside + outside);
+
+        if(SdrGamutInside(SdrGamutICtCpToRec709(float3(ictCp.x, ictCp.yz * middle))))
+        {
+            inside = middle;
+        }
+        else
+        {
+            outside = middle;
+        }
+    }
+
+    const float boundary = max(inside, 1.0e-6f);
+    const float r = 1.0f / boundary;
+    const float a = 1.0f / (1.0f - SdrGamutKnee) - 1.0f / (SdrGamutLimit - SdrGamutKnee);
+    const float excess = min(r, SdrGamutLimit) - SdrGamutKnee;
+    const float compressed = SdrGamutKnee + excess / (1.0f + a * excess);
+    return saturate(SdrGamutICtCpToRec709(float3(ictCp.x, ictCp.yz * (compressed * boundary))));
+}
+#endif
+
+// GT7ToneMapping::applyToneMapping in SDR mode. Input: linear Rec.709 scene color (frame-buffer scale). Output: linear
+// Rec.709 display color in [0, 1], ready for the sRGB encoding.
 float3 GT7(float3 color)
 {
     // Negative, NaN and infinite input (max/min return the non-NaN operand) become finite before the PQ transforms;
     // 65504 lies far beyond the curve's convergence, so it does not change finite results.
-    float3 rgb = min(max(mul(Rec709ToRec2020, max(color, 0.0f)), 0.0f), 65504.0f);
+    float3 rgb = min(max(Rec2020FromWorking(max(color, 0.0f)), 0.0f), 65504.0f);
 
     float3 ucs = GT7RgbToICtCp(rgb);
     float3 skewedRgb = float3(GT7Curve(rgb.r), GT7Curve(rgb.g), GT7Curve(rgb.b));
@@ -315,13 +413,18 @@ float3 GT7(float3 color)
     const float sdrCorrectionFactor = GT7ReferenceLuminance / GT7SdrPaperWhite;
     float3 display2020 = sdrCorrectionFactor * min(blended, GT7Peak);
 
-    // Back to the Rec.709 display primaries; out-of-gamut Rec.2020 colours are clipped to the sRGB cube.
+#if WORKING_COLOR_SPACE == 1
+    // CS9: hue-preserving soft gamut compression into Rec.709, then the clip.
+    return SdrGamutCompress(display2020);
+#else
+    // Back to the Rec.709 display primaries; out-of-gamut Rec.2020 colors are clipped to the sRGB cube.
     return saturate(mul(Rec2020ToRec709, display2020));
+#endif
 }
 
 // F-08: GT7ToneMapping::applyToneMapping in the sample's HDR mode: the curve initialised for the display's peak (frame-buffer
-// units), SDR correction 1 and the chroma fade towards that peak. Input: linear Rec.709 scene colour already scaled by
-// hdrInputScale. Output: linear Rec.2020 display colour in frame-buffer units (1 = 100 cd/m^2), not clipped to Rec.709. GT7 above
+// units), SDR correction 1 and the chroma fade towards that peak. Input: linear Rec.709 scene color already scaled by
+// hdrInputScale. Output: linear Rec.2020 display color in frame-buffer units (1 = 100 cd/m^2), not clipped to Rec.709. GT7 above
 // is the SDR mode, kept separate so SDR output stays exactly as it was.
 float GT7CurveHdr(float x, float peak)
 {
@@ -350,7 +453,7 @@ float GT7CurveHdr(float x, float peak)
 
 float3 GT7Hdr(float3 color, float peak)
 {
-    float3 rgb = min(max(mul(Rec709ToRec2020, max(color, 0.0f)), 0.0f), 65504.0f);
+    float3 rgb = min(max(Rec2020FromWorking(max(color, 0.0f)), 0.0f), 65504.0f);
 
     float3 ucs = GT7RgbToICtCp(rgb);
     float3 skewedRgb = float3(GT7CurveHdr(rgb.r, peak), GT7CurveHdr(rgb.g, peak), GT7CurveHdr(rgb.b, peak));
@@ -421,7 +524,7 @@ VSOutput VSMain(uint vertexID : SV_VertexID)
     return output;
 }
 
-// The selection outline: the outline colour (display-encoded, UI-white-relative) on the selection's edge pixels.
+// The selection outline: the outline color (display-encoded, UI-white-relative) on the selection's edge pixels.
 bool IsSelectionOutline(uint2 pixel)
 {
     Texture2D<float> selectionMask =
@@ -464,12 +567,98 @@ bool IsSelectionOutline(uint2 pixel)
     return false;
 }
 
-// F-08: the normal image in HDR output. Scene colour through GT7's HDR mode, then extended sRGB relative to UI white for the
+// Working color space CS11 (HDR output, both working spaces): hue-preserving soft gamut compression of GT7's Rec.2020 display
+// color into the display's gamut (its reported primaries; Display P3 when it reports none). The method is CS9's: in GT7's ICtCp
+// (frame-buffer units) the intensity and hue stay and only the chroma moves. r is the chroma relative to the display's boundary at
+// that I and hue, L the Rec.2020 boundary relative to it. Below the knee t = clamp(1 - (L - 1) / 4, 0.8, 1) the color is
+// unchanged; from the knee r maps through t + (r - t) / (1 + a (r - t)), so the Rec.2020 edge lands on the display's edge.
+// ColorSpace::Purity::CompressToDisplayGamut (ColorPurity.h) is the CPU reference.
+float3 HdrGamutRec2020FromICtCp(float3 ictCp)
+{
+    float3 pq = float3(
+        ictCp.x + 0.00860904f * ictCp.y + 0.11103f * ictCp.z,
+        ictCp.x - 0.00860904f * ictCp.y - 0.11103f * ictCp.z,
+        ictCp.x + 0.560031f * ictCp.y - 0.320627f * ictCp.z);
+    float3 lms = GT7EotfSt2084(pq);
+    return float3(
+        3.43661f * lms.x - 2.50645f * lms.y + 0.0698454f * lms.z,
+        -0.79133f * lms.x + 1.9836f * lms.y - 0.192271f * lms.z,
+        -0.0259499f * lms.x - 0.0989137f * lms.y + 1.12486f * lms.z);
+}
+
+bool HdrGamutInsideDisplay(float3 rec2020)
+{
+    const float3 rgb = float3(dot(toneMapConstants.hdrTargetRow0, rec2020), dot(toneMapConstants.hdrTargetRow1, rec2020),
+        dot(toneMapConstants.hdrTargetRow2, rec2020));
+    return all(rgb >= -1.0e-6f);
+}
+
+float3 HdrGamutCompress(float3 display2020)
+{
+    if(toneMapConstants.hdrGamutCompression == 0u)
+    {
+        return display2020;
+    }
+
+    display2020 = max(display2020, 0.0f);
+    const float3 ictCp = GT7RgbToICtCp(display2020);
+
+    // Neutral, or inside the display's gamut with room to the lowest knee: unchanged (most pixels stop here).
+    if(!(dot(ictCp.yz, ictCp.yz) > 1.0e-12f) || HdrGamutInsideDisplay(HdrGamutRec2020FromICtCp(float3(ictCp.x, ictCp.yz / 0.8f))))
+    {
+        return display2020;
+    }
+
+    float inside = 0.0f;
+    float outside = 1.0f / 0.8f;
+
+    [unroll]
+    for(uint iteration = 0u; iteration < 12u; ++iteration)
+    {
+        const float middle = 0.5f * (inside + outside);
+        const bool within = HdrGamutInsideDisplay(HdrGamutRec2020FromICtCp(float3(ictCp.x, ictCp.yz * middle)));
+        inside = within ? middle : inside;
+        outside = within ? outside : middle;
+    }
+
+    const float boundary = max(inside, 1.0e-6f);
+    float inside2020 = 1.0f;
+    float outside2020 = 8.0f;
+
+    [unroll]
+    for(uint step = 0u; step < 12u; ++step)
+    {
+        const float middle = 0.5f * (inside2020 + outside2020);
+        const bool within = all(HdrGamutRec2020FromICtCp(float3(ictCp.x, ictCp.yz * middle)) >= -1.0e-6f);
+        inside2020 = within ? middle : inside2020;
+        outside2020 = within ? outside2020 : middle;
+    }
+
+    const float limit = inside2020 / boundary;
+    const float r = 1.0f / boundary;
+    const float knee = clamp(1.0f - 0.25f * (limit - 1.0f), 0.8f, 1.0f);
+
+    if(limit <= 1.001f || r <= knee)
+    {
+        return display2020;
+    }
+
+    const float a = 1.0f / (1.0f - knee) - 1.0f / (limit - knee);
+    const float excess = min(r, limit) - knee;
+    const float compressed = knee + excess / (1.0f + a * excess);
+    return max(HdrGamutRec2020FromICtCp(float3(ictCp.x, ictCp.yz * (compressed * boundary))), 0.0f);
+}
+
+// F-08: the normal image in HDR output. Scene color through GT7's HDR mode, then extended sRGB relative to UI white for the
 // display image (PresentEncode turns it into scRGB). Diagnostic views do not come here: they stay SDR (PSMain).
 float4 ToneMapHdr(uint2 pixel)
 {
+#if TONEMAP_POST
+    float3 hdrColor = PostSceneColor(pixel);
+#else
     Texture2D<float4> sceneColor = ResourceDescriptorHeap[toneMapConstants.sceneColorIndex];
     float3 hdrColor = sceneColor.Load(int3(pixel, 0)).rgb;
+#endif
 
     if(toneMapConstants.exposureStateIndex != 0xFFFFFFFFu)
     {
@@ -477,8 +666,12 @@ float4 ToneMapHdr(uint2 pixel)
         hdrColor *= asfloat(exposureState.Load(4u));
     }
 
-    const float3 display2020 = GT7Hdr(hdrColor * toneMapConstants.hdrInputScale, toneMapConstants.hdrPeak);
-    // H5: GT7's Rec.2020 colours are kept; outside Rec.709 they become negative scRGB, which Windows shows on wide-gamut displays.
+#if TONEMAP_POST
+    hdrColor = PostAfterExposure(hdrColor, pixel);
+#endif
+
+    const float3 display2020 = HdrGamutCompress(GT7Hdr(hdrColor * toneMapConstants.hdrInputScale, toneMapConstants.hdrPeak));
+    // H5: GT7's Rec.2020 colors are kept; outside Rec.709 they become negative scRGB, which Windows shows on wide-gamut displays.
     const float3 display709 = mul(Rec2020ToRec709, display2020) * toneMapConstants.hdrOutputScale;
     float3 displaySRGB = ExtendedSRGBEncode(display709);
 
@@ -534,8 +727,8 @@ float4 ToneMapSdr(VSOutput input)
 
             return float4(normalize(value) * 0.5f + 0.5f, 1.0f);
         }
-        // G-buffer RGB is linear after sRGB albedo sampling. Encode only for display.
-        return float4(LinearToSRGB(value), 1.0f);
+        // G-buffer RGB is linear after sRGB albedo sampling, in the working color space. Encode only for display.
+        return float4(LinearToSRGB(Rec709FromWorking(value)), 1.0f);
     }
     if(toneMapConstants.debugView == 1)
     {
@@ -667,7 +860,7 @@ float4 ToneMapSdr(VSOutput input)
 
         // Fixed diagnostic scale: 1 irradiance unit maps to 0.5.
         // All three views bypass exposure and AgX, then encode identically for display.
-        float3 color = max(irradiance, 0.0f);
+        float3 color = max(Rec709FromWorking(irradiance), 0.0f);
         float3 displayLinear = color / (1.0f + color);
         return float4(LinearToSRGB(displayLinear), 1.0f);
     }
@@ -708,6 +901,10 @@ float4 ToneMapSdr(VSOutput input)
 
     float3 hdrColor =
         sceneColor.Load(int3(pixel, 0)).rgb;
+#if TONEMAP_POST
+    // The post pipeline is bound only for the normal image (no diagnostic view).
+    hdrColor = PostSceneColor(pixel);
+#endif
 
     if(toneMapConstants.debugView == 24u || toneMapConstants.debugView == 25u ||
        toneMapConstants.debugView == 27u || toneMapConstants.debugView == 32u || toneMapConstants.debugView == 33u)
@@ -721,6 +918,10 @@ float4 ToneMapSdr(VSOutput input)
         ByteAddressBuffer exposureState = ResourceDescriptorHeap[toneMapConstants.exposureStateIndex];
         hdrColor *= asfloat(exposureState.Load(4u));
     }
+
+#if TONEMAP_POST
+    hdrColor = PostAfterExposure(hdrColor, pixel);
+#endif
 
     if(((toneMapConstants.debugView >= 19u && toneMapConstants.debugView <= 23u) || toneMapConstants.debugView == 26u ||
         (toneMapConstants.debugView >= 28u && toneMapConstants.debugView <= 30u)) && !all(isfinite(hdrColor)))

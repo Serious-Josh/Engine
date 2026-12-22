@@ -2,7 +2,7 @@
 #define ENGINE_PROBE_HIT_SHADING
 
 // The cheap shading of a ray hit that the probe volume (ProbeVolume.hlsl CSProbeTrace) and the haze light cache (HazeVisibility.hlsl)
-// share: the triangle's normal, the material's average colour and emission (its textures' last mip), and the light of the sun (through
+// share: the triangle's normal, the material's average color and emission (its textures' last mip), and the light of the sun (through
 // its cascades) and of the shadowed table Lights (through the atlas). The further bounces are the caller's (ProbeVolumeIrradiance).
 #include "MaterialAlphaTest.hlsli"
 #include "SceneLights.hlsli"
@@ -29,7 +29,7 @@ float3 ProbeHitNormal(RayTracingInstanceData instance, uint primitive, float3x3 
     return lengthSquared > 1.0e-30f && isfinite(lengthSquared) ? normal * rsqrt(lengthSquared) : -direction;
 }
 
-// The material's average diffuse colour and emission.
+// The material's average diffuse color and emission.
 void ProbeHitMaterial(StructuredBuffer<GPUMaterial> materials, uint materialCount, uint hitMaterial, SamplerState materialSampler,
     float emissionScale, out float3 albedo, out float3 emission)
 {
@@ -43,9 +43,9 @@ void ProbeHitMaterial(StructuredBuffer<GPUMaterial> materials, uint materialCoun
 
         if(material.textureIndex != 0xFFFFFFFFu)
         {
-            // The texture's last mip: its average colour (Metro shades GI hits with a per-object average, no texture).
+            // The texture's last mip: its average color (Metro shades GI hits with a per-object average, no texture).
             Texture2D<float4> texture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-            average = texture.SampleLevel(materialSampler, float2(0.5f, 0.5f), 16.0f).rgb;
+            average = WorkingFromAsset(texture.SampleLevel(materialSampler, float2(0.5f, 0.5f), 16.0f).rgb);
         }
 
         albedo = saturate(material.baseWeight) * saturate(material.baseColor * average) * (1.0f - saturate(material.metallic));

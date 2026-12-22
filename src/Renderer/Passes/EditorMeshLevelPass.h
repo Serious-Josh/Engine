@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-// Debug panel "Colour levels of detail": tints the finished Editor image by the level each object is drawn at. Header-only,
+// Debug panel "Color levels of detail": tints the finished Editor image by the level each object is drawn at. Header-only,
 // like EditorGridPass.
 class EditorMeshLevelPass
 {

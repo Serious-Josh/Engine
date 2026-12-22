@@ -15,11 +15,11 @@ namespace CookedSurface
     // M-14 (decision C4): a cooked texture, all its variants together, holds at most 256 MiB (was 128 MiB). This is the
     // texture loader's budget; the archive itself has no entry cap.
     inline constexpr size_t MaterialLimit = 1024 * 1024, TextureLimit = 256 * 1024 * 1024;
-    // A material's texture slots: base colour, normal, roughness, metallic, ARM, AO, height, (masked materials) the
+    // A material's texture slots: base color, normal, roughness, metallic, ARM, AO, height, (masked materials) the
     // opacity texture (MaterialOpacityTexture) and (forward transparency F0) the emission texture. A cooked material
     // stores an optional slot's dependency (opacity, emission) only when the material has one, so materials cooked
     // before them still decode and keep their bytes.
-    // (P-13) The subsurface colour texture is a tenth optional slot, stored the same way.
+    // (P-13) The subsurface color texture is a tenth optional slot, stored the same way.
     // The three layer maps (layers, specular, anisotropy) are optional slots too.
     inline constexpr size_t TextureSlotCount = 13;
     inline constexpr size_t OpacityTextureSlot = 7;

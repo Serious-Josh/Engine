@@ -1,5 +1,5 @@
 // Forward transparency F0 (decision N2): the emissive pass's target (Triangle.hlsl PSEmission) added into the lit HDR scene
-// colour, before exposure metering, fog and DLSS, on Legacy and Path Tracing (raster primary) frames. A full-screen
+// color, before exposure metering, fog and DLSS, on Legacy and Path Tracing (raster primary) frames. A full-screen
 // triangle at render resolution with Pipeline's transmittanceBlend: scene x 1 + emission.
 
 cbuffer EmissionCompositeConstants : register(b0)

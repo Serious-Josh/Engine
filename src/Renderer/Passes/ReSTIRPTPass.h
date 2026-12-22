@@ -138,7 +138,9 @@ struct ReSTIRPTConstants
 
     std::uint32_t frameIndex = 0;
     std::uint32_t counterIndex = 0xFFFFFFFFu;
-    std::uint32_t unusedPadding = 0;
+    // Wavefront (ENGINE_PTS_WAVEFRONT): the records, arguments and queues of the paths K2 defers to x2 trace and x3 shade
+    // (raw UAV; 0xFFFFFFFF: K2 traces its own rays).
+    std::uint32_t bounceTailIndex = 0xFFFFFFFFu;
     std::uint32_t tableLightCount = 0;
 
     // M5.1-4: the original reconnection criteria's minimum distance (2% of the smallest scene dimension), the roughness
@@ -333,7 +335,7 @@ constexpr std::uint32_t ReSTIRPTBounceSortFull = 2u;
 struct ReSTIRPTPreparedPipelines
 {
     // The bounce kernels (R-41): K1 (x1) and K2 (x2 onward, without and with ReGIR) for hits with translucency, a specular map or
-    // vertex colours (bounceSecond) and without (bouncePlain).
+    // vertex colors (bounceSecond) and without (bouncePlain).
     ComputePipeline bounceFirst;
     ComputePipeline bounceSecond;
     ComputePipeline bounceSecondReGIR;
@@ -346,6 +348,25 @@ struct ReSTIRPTPreparedPipelines
     ComputePipeline bounceSecondReGIRTier;
     ComputePipeline bouncePlainTier;
     ComputePipeline bouncePlainReGIRTier;
+    // Wavefront W1: x3 shade (RestirPtBounceThirdCS) for each K2 above (the same shader), SHARC sets only
+    // (ENGINE_PTS_WAVEFRONT=0: none).
+    ComputePipeline bounceThird;
+    ComputePipeline bounceThirdReGIR;
+    ComputePipeline bounceThirdPlain;
+    ComputePipeline bounceThirdPlainReGIR;
+    ComputePipeline bounceThirdTier;
+    ComputePipeline bounceThirdReGIRTier;
+    ComputePipeline bounceThirdPlainTier;
+    ComputePipeline bounceThirdPlainReGIRTier;
+    // Wavefront W1: x2 trace, the deferred paths' rays (K3 above is x3 shade), alike.
+    ComputePipeline bounceTrace;
+    ComputePipeline bounceTraceReGIR;
+    ComputePipeline bounceTracePlain;
+    ComputePipeline bounceTracePlainReGIR;
+    ComputePipeline bounceTraceTier;
+    ComputePipeline bounceTraceReGIRTier;
+    ComputePipeline bounceTracePlainTier;
+    ComputePipeline bounceTracePlainReGIRTier;
     ComputePipeline lightTiles;
     ComputePipeline regirLights;
     ComputePipeline meshLightCdf;
@@ -464,7 +485,7 @@ class ReSTIRPTPass
         return tier ? tier->bounceFirst : m_bounceFirstPipeline;
     }
 
-    // K2 for a class of hits (plain: the materials without translucency, a specular map or vertex colours), of the active tier
+    // K2 for a class of hits (plain: the materials without translucency, a specular map or vertex colors), of the active tier
     // without its layered lobes (later bounces use base lobes): the relief tier once adopted, else the base tier.
     const ComputePipeline& GetBounceSecondPipeline(bool plain) const
     {
@@ -481,6 +502,72 @@ class ReSTIRPTPass
         return m_regirThisFrame ? (useRelief ? relief.bounceSecondReGIR : m_bounceSecondReGIRPipeline) :
             (useRelief ? relief.bounceSecond : m_bounceSecondPipeline);
     }
+
+    // Wavefront W1: x3 shade's twin of GetBounceSecondPipeline(plain) (the same shader and tier), or nullptr when K2 traces its
+    // own rays (ENGINE_PTS_WAVEFRONT=0, no SHARC set, or no record buffer).
+    const ComputePipeline* GetBounceThirdPipeline(bool plain) const
+    {
+        if(!m_bounceThirdReady || !m_bounceTail.GetResource())
+        {
+            return nullptr;
+        }
+
+        const TierPipelines& relief = m_tierPipelines[static_cast<std::size_t>(ReSTIRPTMaterialTier::Relief)];
+        const bool useRelief = relief.ready && (static_cast<std::uint32_t>(GetActiveMaterialTier()) &
+            static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Relief)) != 0u;
+
+        if(plain)
+        {
+            return m_regirThisFrame ? (useRelief ? &relief.bounceThirdPlainReGIR : &m_bounceThirdPlainReGIRPipeline) :
+                (useRelief ? &relief.bounceThirdPlain : &m_bounceThirdPlainPipeline);
+        }
+
+        return m_regirThisFrame ? (useRelief ? &relief.bounceThirdReGIR : &m_bounceThirdReGIRPipeline) :
+            (useRelief ? &relief.bounceThird : &m_bounceThirdPipeline);
+    }
+
+    // Wavefront W1: x2 trace's twin of GetBounceThirdPipeline(plain), or nullptr without it.
+    const ComputePipeline* GetBounceTracePipeline(bool plain) const
+    {
+        if(!m_bounceThirdReady || !m_bounceTail.GetResource())
+        {
+            return nullptr;
+        }
+
+        const TierPipelines& relief = m_tierPipelines[static_cast<std::size_t>(ReSTIRPTMaterialTier::Relief)];
+        const bool useRelief = relief.ready && (static_cast<std::uint32_t>(GetActiveMaterialTier()) &
+            static_cast<std::uint32_t>(ReSTIRPTMaterialTier::Relief)) != 0u;
+
+        if(plain)
+        {
+            return m_regirThisFrame ? (useRelief ? &relief.bounceTracePlainReGIR : &m_bounceTracePlainReGIRPipeline) :
+                (useRelief ? &relief.bounceTracePlain : &m_bounceTracePlainPipeline);
+        }
+
+        return m_regirThisFrame ? (useRelief ? &relief.bounceTraceReGIR : &m_bounceTraceReGIRPipeline) :
+            (useRelief ? &relief.bounceTrace : &m_bounceTracePipeline);
+    }
+
+    // Wavefront: the record words a render pixel and the arguments' words after the records (RestirPtInitialBody.hlsli's
+    // RESTIR_PT_TAIL_WORDS and RESTIR_PT_TAIL_HEADER_WORDS).
+    static constexpr std::uint32_t BounceTailWords = 62;
+    static constexpr std::uint32_t BounceTailHeaderWords = 8;
+
+    // The two classes' x2 trace / x3 shade dispatch arguments, copied from the records' header after K2.
+    Buffer& GetBounceTailArguments()
+    {
+        return m_bounceTailArguments;
+    }
+
+    // Wavefront W1: the deferred paths' records, arguments and queues (created by EnsureBounceSplit).
+    Buffer& GetBounceTail()
+    {
+        return m_bounceTail;
+    }
+
+    // Wavefront W1: whether x2 trace / x3 shade are wanted (ENGINE_PTS_WAVEFRONT is not 0; a development switch, never set in
+    // cooked games).
+    static bool BounceTailRequested();
 
     // Records the render extent (the bounce list is sized for it; released when it changes).
     bool EnsureReservoirs(ID3D12Device* device, DescriptorHeap& descriptorHeap, unsigned int width, unsigned int height);
@@ -611,6 +698,17 @@ class ReSTIRPTPass
     ComputePipeline m_bounceSecondReGIRPipeline;
     ComputePipeline m_bouncePlainPipeline;
     ComputePipeline m_bouncePlainReGIRPipeline;
+    ComputePipeline m_bounceThirdPipeline;
+    ComputePipeline m_bounceThirdReGIRPipeline;
+    ComputePipeline m_bounceThirdPlainPipeline;
+    ComputePipeline m_bounceThirdPlainReGIRPipeline;
+    ComputePipeline m_bounceTracePipeline;
+    ComputePipeline m_bounceTraceReGIRPipeline;
+    ComputePipeline m_bounceTracePlainPipeline;
+    ComputePipeline m_bounceTracePlainReGIRPipeline;
+    // Whether the base set held x2 trace / x3 shade (a SHARC set with ENGINE_PTS_WAVEFRONT not 0); a tier set adopted later
+    // holds them alike.
+    bool m_bounceThirdReady = false;
     ComputePipeline m_bounceSortScanPipeline;
     ComputePipeline m_bounceSortScatterPipeline;
     bool m_bounceSortClearPending = false;
@@ -625,6 +723,14 @@ class ReSTIRPTPass
         ComputePipeline bounceSecondReGIR;
         ComputePipeline bouncePlain;
         ComputePipeline bouncePlainReGIR;
+        ComputePipeline bounceThird;
+        ComputePipeline bounceThirdReGIR;
+        ComputePipeline bounceThirdPlain;
+        ComputePipeline bounceThirdPlainReGIR;
+        ComputePipeline bounceTrace;
+        ComputePipeline bounceTraceReGIR;
+        ComputePipeline bounceTracePlain;
+        ComputePipeline bounceTracePlainReGIR;
         bool ready = false;
     };
 
@@ -653,6 +759,9 @@ class ReSTIRPTPass
     // The bounce split: K2's pixels and dispatch arguments.
     Buffer m_bounceList;
     Buffer m_bounceArguments;
+    // Wavefront W1: the deferred paths' records (with each class's arguments and queue), and the arguments' indirect copy.
+    Buffer m_bounceTail;
+    Buffer m_bounceTailArguments;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> m_bounceSignature;
     std::uint32_t m_tileCount = 0;
     std::uint32_t m_tileSize = 0;

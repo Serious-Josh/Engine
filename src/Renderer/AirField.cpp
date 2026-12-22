@@ -1,4 +1,5 @@
 #include "Renderer/AirField.h"
+#include "Renderer/ColorSpace.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DescriptorHeap.h"
@@ -3249,7 +3250,8 @@ std::uint32_t AirField::UploadMistEmitters(UploadBuffer& upload, const AirFieldB
         CopyVector(emitter.axisZ, gpu.axisZ);
         gpu.radius = point ? boundingRadius : emitter.radius;
         CopyVector(emitter.halfExtents, gpu.halfExtents);
-        CopyVector(emitter.color, gpu.color);
+        // Working color space: the mist field carries the emitters' colors in it (the picker value is Rec.709).
+        CopyVector(ColorSpace::WorkingFromAsset(emitter.color), gpu.color);
         gpu.mode = static_cast<std::uint32_t>(box.mode);
         gpu.temperatureRate = std::isfinite(emitter.temperatureRate) ? std::clamp(emitter.temperatureRate,
             MistEmitterComponent::MinimumTemperatureResponseRate, MistEmitterComponent::MaximumTemperatureResponseRate) : 1.0f;

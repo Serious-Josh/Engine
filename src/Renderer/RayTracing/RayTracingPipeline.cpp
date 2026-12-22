@@ -110,7 +110,13 @@ bool RayTracingPipeline::Initialize(
     // RayQuery 2M E3: a compute shader, built as a compute pipeline with the same global root signature.
     if (description.computeShader)
     {
-        return InitializeCompute(device, library, description);
+        if(!InitializeCompute(device, library, description))
+        {
+            return false;
+        }
+
+        m_rebuild = std::make_shared<const RayTracingPipelineDescription>(description);
+        return true;
     }
 
     const std::wstring& rayGenerationShader = description.rayGenerationShader;
@@ -329,8 +335,52 @@ bool RayTracingPipeline::Initialize(
     }
 
     stateObjectProperties->Release();
+    // p2b: how to build it again (PipelineRegistry::RebuildAll).
+    m_rebuild = std::make_shared<const RayTracingPipelineDescription>(description);
 
     return true;
+}
+
+PipelineRegistry::RebuildResult RayTracingPipeline::Rebuild(ID3D12Device5* device, ShaderLibrary& library, std::string& problem)
+{
+    using PipelineRegistry::RebuildResult;
+
+    if(!m_rebuild || !IsInitialized())
+    {
+        return RebuildResult::Idle;
+    }
+
+    ShaderLibraryCompileResult compiled{};
+
+    if(!library.CompileLibrary(m_rebuild->shaderPath, compiled))
+    {
+        problem = "cannot compile " + m_rebuild->shaderPath.generic_string();
+        return RebuildResult::Failed;
+    }
+
+    RayTracingPipeline rebuilt;
+
+    if(!rebuilt.Initialize(device, compiled.bytecode, *m_rebuild))
+    {
+        problem = "cannot create the " + m_rebuild->shaderPath.generic_string() + " pipeline";
+        return RebuildResult::Failed;
+    }
+
+    if(rebuilt.m_globalRootSignature != m_globalRootSignature)
+    {
+        PipelineRegistry::NoteRootSignatureReplaced(m_rebuild->shaderPath.generic_string());
+    }
+
+    // The core objects only: identity and variants stay with this object.
+    std::swap(m_stateObject, rebuilt.m_stateObject);
+    std::swap(m_computePipeline, rebuilt.m_computePipeline);
+    std::swap(m_globalRootSignature, rebuilt.m_globalRootSignature);
+    m_rayGenerationShaderTable.Swap(rebuilt.m_rayGenerationShaderTable);
+    m_missShaderTable.Swap(rebuilt.m_missShaderTable);
+    m_hitGroupShaderTable.Swap(rebuilt.m_hitGroupShaderTable);
+    std::swap(m_rebuild, rebuilt.m_rebuild);
+    rebuilt.Shutdown();
+    return RebuildResult::Rebuilt;
 }
 
 // The description's global root signature: its root parameters and the static samplers every path-tracing pipeline shares.
@@ -654,6 +704,7 @@ void RayTracingPipeline::Swap(RayTracingPipeline& other) noexcept
     m_missShaderTable.Swap(other.m_missShaderTable);
     m_hitGroupShaderTable.Swap(other.m_hitGroupShaderTable);
     std::swap(m_identity, other.m_identity);
+    std::swap(m_rebuild, other.m_rebuild);
     std::swap(m_sampledVariant, other.m_sampledVariant);
     std::swap(m_regirVariant, other.m_regirVariant);
 }

@@ -469,6 +469,18 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
                     // A decal without a material; the Inspector then picks or creates one.
                     committed = CommitObjectDecal(scene, *current, std::nullopt, DecalComponent{});
                 }
+                else if(addKey == "post_volume" && !latest.postVolume)
+                {
+                    // A 1 m box that overrides nothing; scale the object and check the groups it changes.
+                    committed = CommitObjectPostVolume(scene, *current, std::nullopt, PostVolumeComponent{});
+                }
+                else if(addKey == "render_options" && !latest.renderOptions)
+                {
+                    // Added to opt the object out of motion blur (the only option so far).
+                    RenderOptionsComponent added;
+                    added.motionBlur = false;
+                    committed = CommitObjectRenderOptions(scene, *current, std::nullopt, added);
+                }
                 else if(addKey == "save_state" && !latest.saveState)
                 {
                     committed = CommitObjectStreaming(scene, *current, std::optional<SaveStateComponent>{},

@@ -1,5 +1,6 @@
 #include "Core/Log.h"
 #include "ShaderCompiler.h"
+#include "Renderer/ColorSpace.h"
 #include "Renderer/RayTracing/RayClusters.h"
 #include "DxilLibraryCache.h"
 #include "ShaderVariants.h"
@@ -29,6 +30,26 @@ namespace
     std::atomic<bool> g_pathTracedTransparencyRequested{false};
     std::atomic<int> g_pathTracedTransparencyLatched{0};
 
+    // Working color space of an offline cook (ShaderCompiler::SetCookWorkingColorSpace): -1 none, so cook threads use the
+    // run's space; otherwise the space of the project being built (its saved setting).
+    std::atomic<int> g_cookWorkingColorSpace{-1};
+
+    // The space a compilation on this thread is for: the cooking project's inside a production scope, else the run's.
+    WorkingColorSpace ShaderWorkingColorSpace()
+    {
+        const int cook = g_cookWorkingColorSpace.load();
+        return t_productionArguments && cook >= 0 ? static_cast<WorkingColorSpace>(cook) : ColorSpace::Working();
+    }
+
+}
+
+int ShaderCompiler::CompileWorkingColorSpace()
+{
+    return static_cast<int>(ShaderWorkingColorSpace());
+}
+
+namespace
+{
     // A development switch's environment value, or null while a production scope is active on this thread.
     const char* DevelopmentSwitch(const char* name)
     {
@@ -58,13 +79,43 @@ namespace
         return value != nullptr && std::string(value) == "0";
     }
 
-    // Phase D diagnostics: ENGINE_RAY_CONE_HISTOGRAM=1 compiles RAY_CONE_HISTOGRAM, which counts the base colour mip every path
+    // Phase D diagnostics: ENGINE_RAY_CONE_HISTOGRAM=1 compiles RAY_CONE_HISTOGRAM, which counts the base color mip every path
     // tracing hit reads (PathTraceCountRayConeLevel); PathTraceReferencePass logs the counts. Off by default (one wave
     // reduction per bin and hit).
     bool UsesRayConeHistogram()
     {
         const char* value = DevelopmentSwitch("ENGINE_RAY_CONE_HISTOGRAM");
         return value != nullptr && std::string(value) == "1";
+    }
+
+    // Lossless Path Tracing speed-up (build\ptspeed): each item's shader path is on by default; ENGINE_PTS_<ITEM>=0 compiles
+    // every shader with PTS_<ITEM>_OFF, the code before the item, for A/B comparisons. Cooked games always use the items.
+    void AppendPtSpeedSwitches(std::vector<const wchar_t*>& arguments)
+    {
+        struct Switch
+        {
+            const char* environment;
+            const wchar_t* define;
+            // The value that compiles the define in ("0" for a switch that turns a default-on path off).
+            const char* trigger;
+        };
+
+        static constexpr Switch switches[] = {
+            {"ENGINE_PTS_RQFLAGS", L"PTS_RQFLAGS_OFF=1", "0"},
+            // Wavefront W1: K2 traces its own rays again (no x2 trace / x3 shade).
+            {"ENGINE_PTS_WAVEFRONT", L"PTS_WAVEFRONT_OFF=1", "0"},
+        };
+
+        for(const Switch& entry : switches)
+        {
+            const char* value = DevelopmentSwitch(entry.environment);
+
+            if(value != nullptr && std::string(value) == entry.trigger)
+            {
+                arguments.push_back(L"-D");
+                arguments.push_back(entry.define);
+            }
+        }
     }
 
     // M6 (masked materials, decision 7): the ReSTIRPT/ tree (the bounce, GI and SHARC rays; the primary is raster and x1's
@@ -654,6 +705,22 @@ bool ShaderCompiler::Compile(
         arguments.push_back(L"RAY_CLUSTERS=1");
     }
 
+    // Working color space (ColorSpace.hlsli): every shader compiles for the run's space; Rec.709 keeps the default arguments.
+    if(ShaderWorkingColorSpace() == WorkingColorSpace::Rec2020)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"WORKING_COLOR_SPACE=1");
+
+        // CS9 A/B only: ENGINE_SDR_GAMUT_COMPRESSION=0 turns the Rec.2020 SDR soft gamut compression off (plain clip).
+        if(const char* compression = std::getenv("ENGINE_SDR_GAMUT_COMPRESSION"); compression && *compression == '0')
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"SDR_GAMUT_COMPRESSION=0");
+        }
+    }
+
+    AppendPtSpeedSwitches(arguments);
+
     if(UsesRayConeLodOff())
     {
         arguments.push_back(L"-D");
@@ -868,6 +935,7 @@ bool ShaderCompiler::CompileLibrary(
     output.cacheReadMilliseconds = 0.0;
     output.dxcMilliseconds = 0.0;
     output.cacheWriteMilliseconds = 0.0;
+    output.workingColorSpace = CompileWorkingColorSpace();
 
     if (!m_utils || !m_compiler)
     {
@@ -1002,6 +1070,22 @@ bool ShaderCompiler::CompileLibrary(
         arguments.push_back(L"-D");
         arguments.push_back(L"RAY_CLUSTERS=1");
     }
+
+    // Working color space (ColorSpace.hlsli): every shader compiles for the run's space; Rec.709 keeps the default arguments.
+    if(ShaderWorkingColorSpace() == WorkingColorSpace::Rec2020)
+    {
+        arguments.push_back(L"-D");
+        arguments.push_back(L"WORKING_COLOR_SPACE=1");
+
+        // CS9 A/B only: ENGINE_SDR_GAMUT_COMPRESSION=0 turns the Rec.2020 SDR soft gamut compression off (plain clip).
+        if(const char* compression = std::getenv("ENGINE_SDR_GAMUT_COMPRESSION"); compression && *compression == '0')
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"SDR_GAMUT_COMPRESSION=0");
+        }
+    }
+
+    AppendPtSpeedSwitches(arguments);
 
     if(UsesRayConeLodOff())
     {
@@ -1268,6 +1352,11 @@ bool ShaderCompiler::UsesNative16BitTypes(const std::filesystem::path& shaderPat
     // Cooked-game port: ReSTIR PT's SHARC twins (ShaderVariantTable.inl, "ReSTIRPT/...Sharc.hlsl") read and write NVIDIA
     // SHARC's packed fp16 data like its own shaders.
     return restirPtTree && shaderPath.stem().wstring().ends_with(L"Sharc");
+}
+
+void ShaderCompiler::SetCookWorkingColorSpace(std::optional<WorkingColorSpace> space)
+{
+    g_cookWorkingColorSpace.store(space ? static_cast<int>(*space) : -1);
 }
 
 void ShaderCompiler::RequestPathTracedTransparency(bool enabled)

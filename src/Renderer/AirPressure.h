@@ -299,8 +299,8 @@ private:
     {
         // One thread per fine slot (8 x 8 x 8).
         FineSlots,
-        // One thread per fine cell of one colour (half the x extent).
-        FineColour,
+        // One thread per fine cell of one color (half the x extent).
+        FineColor,
         // One thread per cell of `constants.coarse` (4 x 4 x 4).
         CoarseCells,
         // One thread per cell of `constants.level`.
@@ -354,7 +354,7 @@ private:
     // AIR.4E.5b: the labelling passes' dispatch arguments (three group counts), and the dispatch signature that reads them.
     Buffer m_labelArguments;
     // AIR.4F.3 F1a.3: the topology check's words (AirPressure.hlsl's Topology* offsets), and the arguments its gates write: the relabel's
-    // (fine slots, entries) and the recovery cycles' (fine slots, fine colour, single, then each coarse level).
+    // (fine slots, entries) and the recovery cycles' (fine slots, fine color, single, then each coarse level).
     Buffer m_topology;
     AirPressureSolveCounts m_solveCounts;
     Buffer m_gateArguments;

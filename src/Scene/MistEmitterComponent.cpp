@@ -148,7 +148,7 @@ bool ValidateMistEmitterComponent(const MistEmitterComponent& emitter, std::stri
 
     if(!VectorInRange(emitter.color, 0.0f, 1.0f))
     {
-        return Fail(error, "Mist Emitter colour components must be from 0 to 1.");
+        return Fail(error, "Mist Emitter color components must be from 0 to 1.");
     }
 
     if(!InRange(emitter.density, 0.0f, Limits::MaximumDensity))

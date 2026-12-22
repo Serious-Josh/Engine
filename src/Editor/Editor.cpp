@@ -641,6 +641,11 @@ void Editor::DrawSceneViewportToolbar(const EditorWorkspaceRect& toolbarRectangl
             ImGui::Checkbox("Audio Icons", &m_showAudioIcons);
             ImGui::Checkbox("Grid", &m_showViewportGrid);
             ImGui::Checkbox("Resolution Info", &m_showResolutionInfo);
+            ImGui::Checkbox("Post Processing", &m_showViewportPostProcessing);
+            if(ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("Post processing in the scene view (Game Play always shows it)");
+            }
             ImGui::EndCombo();
         }
     }
@@ -683,7 +688,7 @@ void Editor::DrawGridSnapControls(float rightEdge)
     ImGui::SetCursorPosX((std::max)(0.0f, rightEdge - toggleWidth - dropdownWidth));
 
     // One master toggle drives translation and rotation snapping. It borrows the theme's
-    // pressed colours so the enabled state reads as held down.
+    // pressed colors so the enabled state reads as held down.
     const bool snapWasEnabled = m_snapEnabled;
 
     if(snapWasEnabled)
@@ -2004,6 +2009,8 @@ void Editor::Draw(
                 DrawObjectThreadSetControls(demoScene);
                 DrawObjectStreamingControls(demoScene, assetRegistry);
                 DrawObjectDecalControls(demoScene, projectPaths, assetRegistry);
+                DrawObjectPostVolumeControls(demoScene);
+                DrawObjectRenderOptionsControls(demoScene);
                 DrawSelectedLevelStreaming(demoScene);
                 {
                     EditorPhaseTiming::Scope phase(PhaseTiming(), EditorPhaseTiming::Phase::ComponentAdd);
@@ -2188,6 +2195,7 @@ void Editor::Draw(
             ImGui::Separator();
 
             DrawEnvironmentalHazeControls(demoScene);
+            DrawScenePostLookControls(demoScene);
 
         }
 
@@ -4965,6 +4973,22 @@ void Editor::ReplaySceneHistory(IDemoScene& demoScene, bool redo)
 
         m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
         ResetComponentInspection((*component)->items.front().after);
+        m_sceneHistoryStatus.clear();
+        return;
+    }
+
+    if(const auto* look = std::get_if<std::unique_ptr<PostLookEdit>>(&entry.command); look && *look)
+    {
+        std::string error;
+
+        if(!ReplayScenePostLook(demoScene, **look, redo, error))
+        {
+            ReportSceneHistoryFailure(error);
+            return;
+        }
+
+        m_historyCursor = redo ? m_historyCursor + 1 : m_historyCursor - 1;
+        m_scenePostLookStatus.clear();
         m_sceneHistoryStatus.clear();
         return;
     }

@@ -47,7 +47,7 @@ namespace
         if(value.is_boolean()) different=!value.get<bool>();
         else if(value.is_number()) different=value.get<double>()==0.0 ? 0.5 : value.get<double>()*0.5;
         else if(value.is_string()) different=value.get<std::string>()+"~";
-        // A colour (a number array, e.g. emission_color at its default): its first component changed.
+        // A color (a number array, e.g. emission_color at its default): its first component changed.
         else if(value.is_array() && !value.empty() && value.front().is_number())
         {
             different=value; const double first=value.front().get<double>(); different.front()=first==0.0 ? 0.5 : first*0.5;
@@ -107,7 +107,7 @@ ProjectTextureInterpretation Interpretation(size_t slot)
     }
 
     // M-13: roughness (2), metallic (3), AO (5) and height (6) are single-channel ScalarData; ARM (4) stays LinearData.
-    // The emission texture (8) and the subsurface colour texture (9) are sRGB colour like the base colour (BC1). The layer
+    // The emission texture (8) and the subsurface color texture (9) are sRGB color like the base color (BC1). The layer
     // maps use their alpha or need exact channels (BC7).
     switch(slot)
     {
@@ -316,7 +316,7 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
     Check(required.size()<=4096,"Material cook count limit."); std::map<std::string,MaterialAssetData> materials; std::map<std::string,std::set<ProjectTextureInterpretation>> textures; std::string error;
 
     // Decal phase P3: the decal materials the scene's decals name, and their textures (each read as the runtime reads it:
-    // MaterialTextureInterpretations::Decal: colour sRGB with alpha, normal, ARM and emission as regular materials read them).
+    // MaterialTextureInterpretations::Decal: color sRGB with alpha, normal, ARM and emission as regular materials read them).
     std::set<std::string> requiredDecals;
 
     for(const auto& o:scene.document.objects)

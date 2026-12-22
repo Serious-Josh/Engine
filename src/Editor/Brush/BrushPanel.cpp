@@ -1,4 +1,5 @@
 #include "Editor/Brush/BrushPanel.h"
+#include "Editor/SliderInput.h"
 
 #include "Platform/Windows/EditorDistributionPaths.h"
 
@@ -22,7 +23,7 @@ namespace Brush
         constexpr float ThumbnailCellsPerRadius = 6.0f;
         constexpr float ThumbnailSize = 52.0f;
         constexpr float SectionsHeight = 300.0f;
-        constexpr ImU32 WallColour = IM_COL32(141, 141, 135, 255);
+        constexpr ImU32 WallColor = IM_COL32(141, 141, 135, 255);
         // How long the radius readout stays after an Alt + mouse wheel change (seconds).
         constexpr double RadiusReadoutSeconds = 1.2;
 
@@ -114,7 +115,7 @@ namespace Brush
         // The CPU image as cells over the rectangle (the wall first, then the cells with any coverage).
         void DrawImage(ImDrawList& draw, const PreviewImage& image, ImU32 ink, ImVec2 minimum, ImVec2 maximum)
         {
-            draw.AddRectFilled(minimum, maximum, WallColour);
+            draw.AddRectFilled(minimum, maximum, WallColor);
             const float cellWidth = (maximum.x - minimum.x) / static_cast<float>(image.width);
             const float cellHeight = (maximum.y - minimum.y) / static_cast<float>(image.height);
 
@@ -132,7 +133,7 @@ namespace Brush
                     const ImVec2 start(minimum.x + cellWidth * static_cast<float>(x),
                         minimum.y + cellHeight * static_cast<float>(y));
                     draw.AddRectFilled(start, ImVec2(start.x + cellWidth + 0.5f, start.y + cellHeight + 0.5f),
-                        Blend(WallColour, ink, coverage));
+                        Blend(WallColor, ink, coverage));
                 }
             }
         }
@@ -209,7 +210,7 @@ namespace Brush
         {
             float percent = value * 100.0f;
 
-            if(ImGui::SliderFloat(label, &percent, minimum * 100.0f, maximum * 100.0f, "%.0f%%"))
+            if(SliderInput::SliderFloat(label, &percent, minimum * 100.0f, maximum * 100.0f, "%.0f%%"))
             {
                 value = std::clamp(percent / 100.0f, minimum, maximum);
             }
@@ -301,7 +302,7 @@ namespace Brush
             // Size: a slider in metres and a field in centimetres (Alt + mouse wheel changes the same value).
             ImGui::TextUnformatted("Size (Alt + mouse wheel)");
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
-            ImGui::SliderFloat("##size", &settings.radius, MinimumRadius, MaximumRadius, "%.2f m", ImGuiSliderFlags_Logarithmic);
+            SliderInput::SliderFloat("##size", &settings.radius, MinimumRadius, MaximumRadius, "%.2f m", ImGuiSliderFlags_Logarithmic);
             ImGui::SameLine();
             float centimetres = settings.radius * 100.0f;
             ImGui::SetNextItemWidth(-FLT_MIN);
@@ -360,7 +361,7 @@ namespace Brush
                 case OwnSection::Scattering:
                 {
                     PercentSlider("Scatter", settings.scatter, 0.0f, 4.0f);
-                    ImGui::SliderInt("Count", &settings.scatterCount, 1, ScatterCountLimit);
+                    SliderInput::SliderInt("Count", &settings.scatterCount, 1, ScatterCountLimit);
                     PercentSlider("Size jitter", settings.sizeJitter, 0.0f, 0.9f);
                     ImGui::TextDisabled("Tips per dab, spread up to Scatter x the size.");
                     break;
@@ -498,7 +499,7 @@ namespace Brush
                 }
 
                 const bool hovered = ImGui::IsItemHovered();
-                DrawImage(*ImGui::GetWindowDrawList(), state.thumbnails[index], client.inkColour, corner, far);
+                DrawImage(*ImGui::GetWindowDrawList(), state.thumbnails[index], client.inkColor, corner, far);
                 ImGui::GetWindowDrawList()->AddRect(corner, far, hovered ? IM_COL32(120, 220, 255, 255) :
                     IM_COL32(70, 70, 70, 255));
 
@@ -629,21 +630,21 @@ namespace Brush
 
         // Stage 4: the stroke preview (the tool's flow), redrawn on the CPU when the settings change.
         if(state.preview.coverage.empty() || !(state.previewSettings == settings) || state.previewTool != state.tool ||
-            state.previewInk != client.inkColour)
+            state.previewInk != client.inkColor)
         {
             const std::shared_ptr<const TipImage> tip = ResolveTip(settings, client);
             state.preview = PreviewStroke(SettingsForTool(settings, state.tool), PreviewWidth, PreviewHeight, PreviewCellsPerRadius,
                 tip.get());
             state.previewSettings = settings;
             state.previewTool = state.tool;
-            state.previewInk = client.inkColour;
+            state.previewInk = client.inkColor;
         }
 
         const ImVec2 corner = ImGui::GetCursorScreenPos();
         const float width = ImGui::GetContentRegionAvail().x;
         const float height = width * static_cast<float>(PreviewHeight) / static_cast<float>(PreviewWidth);
         ImGui::Dummy(ImVec2(width, height));
-        DrawImage(*ImGui::GetWindowDrawList(), state.preview, client.inkColour, corner, ImVec2(corner.x + width, corner.y + height));
+        DrawImage(*ImGui::GetWindowDrawList(), state.preview, client.inkColor, corner, ImVec2(corner.x + width, corner.y + height));
 
         if(!state.status.empty())
         {

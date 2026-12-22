@@ -2,6 +2,7 @@
 
 #include "Math/Vector3.h"
 #include "Math/Math.h"
+#include "Renderer/ColorPurity.h"
 
 #include <cmath>
 #include <cstdint>
@@ -79,10 +80,13 @@ struct LightComponent
     bool rangeAttenuation = true;
     float innerConeAngle = 0.34906585040f; // 20 degrees.
     float outerConeAngle = 0.52359877560f; // 30 degrees.
+    // Working color space CS10/CS10c: how color is read (sRGB, Display P3, Rec.2020, Kelvin, Wavelength) and its purity.
+    // The default (sRGB, purity 0) is not written, so older scenes are unchanged.
+    ColorInput colorInput;
 
     bool operator==(const LightComponent& other) const
     {
-        return enabled == other.enabled && type == other.type && color.x == other.color.x &&
+        return enabled == other.enabled && type == other.type && colorInput == other.colorInput && color.x == other.color.x &&
             color.y == other.color.y && color.z == other.color.z && intensity == other.intensity &&
             angularRadius == other.angularRadius && sourceRadius == other.sourceRadius &&
             affectsAtmosphere == other.affectsAtmosphere && range == other.range &&
@@ -140,6 +144,10 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
         light.color.z > LightComponent::MaximumColorChannel))
     {
         reason = "Light color channels must be between 0 and 1 (use intensity for brightness).";
+    }
+    else if(!ColorSpace::ValidColorInput(light.colorInput))
+    {
+        reason = "Light color input must be a known mode with purity 0-1, 1000-40000 K and 380-700 nm.";
     }
     else if(light.intensity < 0.0f || light.intensity > LightComponent::MaximumIntensity)
     {

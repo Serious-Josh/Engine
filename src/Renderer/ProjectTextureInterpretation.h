@@ -19,7 +19,7 @@ enum class ProjectTextureInterpretation
     // Layer maps: linear data in up to four channels, alpha included (the Layers and Anisotropy maps). Automatic import
     // compression BC7. Appended, so cooked values 0-4 keep their meaning.
     PackedData,
-    // Layer maps: sRGB colour with linear data in alpha (the Specular map). Automatic import compression BC7.
+    // Layer maps: sRGB color with linear data in alpha (the Specular map). Automatic import compression BC7.
     SRGBColorAlpha
 };
 

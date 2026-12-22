@@ -4,6 +4,8 @@
 // (SceneDocument::airSimulation; a session override while Play or a simulation runs).
 
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
+#include "Editor/ColorInputControls.h"
 #include "Editor/MistAppearanceFields.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
@@ -400,7 +402,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("A point for each fluid piece at fixed places throughout the air window, coloured by its temperature relative\n"
+        ImGui::SetTooltip("A point for each fluid piece at fixed places throughout the air window, colored by its temperature relative\n"
             "to the scene's ambient. Ambient air shows too; a view only, the simulation is unchanged.");
     }
 
@@ -427,7 +429,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("The temperature difference from the ambient at which a point is fully red (warmer) or fully blue (colder);\n"
-            "beyond it the colour stays saturated.");
+            "beyond it the color stays saturated.");
     }
 
     ImGui::TextColored(ImVec4(0.1f, 0.35f, 1.0f, 1.0f), "Cold (-%.0f K)", air.temperatureDisplayRange);
@@ -517,7 +519,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("A point for each fluid piece at fixed places throughout the air window, coloured by how much more air flows\n"
+        ImGui::SetTooltip("A point for each fluid piece at fixed places throughout the air window, colored by how much more air flows\n"
             "out of it than in through its open faces (a pressure projection would drive this to zero). Computed only while shown;\n"
             "a view only, the simulation is unchanged.");
     }
@@ -556,7 +558,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("The divergence (net outflow per second, relative to a whole cell's volume) at which a point is fully orange\n"
-            "(air leaving: a source) or fully cyan (air arriving: a sink); beyond it the colour stays saturated.");
+            "(air leaving: a source) or fully cyan (air arriving: a sink); beyond it the color stays saturated.");
     }
 
     ImGui::TextColored(ImVec4(0.0f, 0.75f, 0.85f, 1.0f), "Sink (-%.2f/s)", air.divergenceDisplayRange);
@@ -600,7 +602,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "never blended across walls or from another piece; the simulation itself is unchanged.");
     }
 
-    if(ImGui::SliderInt("Vector budget", &air.vectorBudget, 1'024, 4'194'304, "%d", ImGuiSliderFlags_Logarithmic))
+    if(SliderInput::SliderInt("Vector budget", &air.vectorBudget, 1'024, 4'194'304, "%d", ImGuiSliderFlags_Logarithmic))
     {
         air.vectorBudget = std::clamp(air.vectorBudget, 1'024, 4'194'304);
     }
@@ -1142,17 +1144,17 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
             "twice it 14%%, three times 5%%. Its extinction is 1 / distance; the sky lies at the camera's far distance.");
     }
 
-    ImGui::ColorEdit3("Haze Color", edited.color.data(), ImGuiColorEditFlags_Float);
-    commit = commit || ImGui::IsItemDeactivatedAfterEdit();
+    // Linear albedo: the swatch and picker show it sRGB-encoded (ColorInputControls::LinearColorEdit).
+    commit = ColorInputControls::LinearColorEdit("Haze Color", edited.color.data()).finished || commit;
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("The haze's scattering colour (its albedo per channel): what it scatters of the sun's, the Lights' and the\n"
+        ImGui::SetTooltip("The haze's scattering color (its albedo per channel): what it scatters of the sun's, the Lights' and the\n"
             "environment's light, multiplied by the scene's scattering tint and strength. What it does not scatter it absorbs, so it\n"
             "never glows.");
     }
 
-    ImGui::SliderFloat("Ambient Contribution", &edited.ambient, 0.0f, EnvironmentalHazeSettings::MaximumAmbient, "%.2f");
+    SliderInput::SliderFloat("Ambient Contribution", &edited.ambient, 0.0f, EnvironmentalHazeSettings::MaximumAmbient, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1344,13 +1346,13 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
         ImGui::SetTooltip("How much light the mist intercepts per metre at a given density (its extinction).");
     }
 
-    // AIR.4F F4.3: the mist scatters the scene's light (off: it shows its own colour, unlit).
+    // AIR.4F F4.3: the mist scatters the scene's light (off: it shows its own color, unlit).
     checkbox("Lighting enabled", settings.lighting);
 
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("On: the mist is lit by the scene's sun and Lights, scattering their light toward the camera in the mist's\n"
-            "colour. Off: the mist shows its own colour, unaffected by lighting.");
+            "color. Off: the mist shows its own color, unaffected by lighting.");
     }
 
     ImGui::BeginDisabled(!settings.lighting);
@@ -1362,16 +1364,16 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "mist are soft). Point and Spot Lights are not shadowed, as on surfaces.");
     }
 
-    slider(ImGui::SliderFloat("Scattering strength", &settings.scattering, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Scattering strength", &settings.scattering, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("The share of the light the mist intercepts that it scatters rather than absorbs (its albedo, times the mist's\n"
-            "colour). 1 is a white, non-absorbing mist like fog; lower values make it darker and smokier. How much light the mist\n"
+            "color). 1 is a white, non-absorbing mist like fog; lower values make it darker and smokier. How much light the mist\n"
             "intercepts is set by Mist opacity.");
     }
 
-    slider(ImGui::SliderFloat("Scattering anisotropy", &settings.anisotropy, -MistRenderSettings::MaximumAnisotropy,
+    slider(SliderInput::SliderFloat("Scattering anisotropy", &settings.anisotropy, -MistRenderSettings::MaximumAnisotropy,
         MistRenderSettings::MaximumAnisotropy, "%.2f"));
 
     if(ImGui::IsItemHovered())
@@ -1380,7 +1382,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "evenly in every direction.");
     }
 
-    slider(ImGui::SliderFloat("Ambient contribution", &settings.ambient, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Ambient contribution", &settings.ambient, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1389,16 +1391,22 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "none: with no Lights the mist is then dark.");
     }
 
-    // AIR.4F.2d.2: the scattering colour, and the multiple-scattering approximation (both neutral by default).
-    slider(ImGui::ColorEdit3("Scattering tint", settings.scatteringTint.data(), ImGuiColorEditFlags_Float));
+    // AIR.4F.2d.2: the scattering color, and the multiple-scattering approximation (both neutral by default).
+    {
+        // Linear tint: the swatch and picker show it sRGB-encoded (ColorInputControls::LinearColorEdit).
+        const ColorInputControls::Result tint = ColorInputControls::LinearColorEdit("Scattering tint",
+            settings.scatteringTint.data());
+        changed = changed || tint.changed;
+        commit = commit || tint.finished;
+    }
 
     if(ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("The colour of the light the mist scatters, multiplying each emitter's colour. It never makes the mist more\n"
+        ImGui::SetTooltip("The color of the light the mist scatters, multiplying each emitter's color. It never makes the mist more\n"
             "opaque or brighter than white: what a channel does not scatter, the mist absorbs. White changes nothing.");
     }
 
-    slider(ImGui::SliderFloat("Multiple scattering", &settings.multipleScattering, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Multiple scattering", &settings.multipleScattering, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1410,7 +1418,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
 
     // AIR.4F.2d.3e: sunlight carried into shadowed mist by the sunlit mist around it (it needs the sun's shadows).
     ImGui::BeginDisabled(!settings.sunShadows);
-    slider(ImGui::SliderFloat("Indirect scattering", &settings.indirectScattering, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Indirect scattering", &settings.indirectScattering, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1448,7 +1456,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     // AIR.4F F4.1: cloudy detail carried by the simulated wind; it only modulates where mist already is.
     checkbox("Worley detail", settings.detail);
     ImGui::BeginDisabled(!settings.detail);
-    slider(ImGui::SliderFloat("Detail strength", &settings.detailStrength, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Detail strength", &settings.detailStrength, 0.0f, 1.0f, "%.2f"));
     slider(ImGui::DragFloat("Detail scale (m)", &settings.detailScale, 0.05f, MistRenderSettings::MinimumDetailScale,
         MistRenderSettings::MaximumDetailScale, "%.2f"));
 
@@ -1469,7 +1477,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     }
 
     ImGui::BeginDisabled(!settings.curl);
-    slider(ImGui::SliderFloat("Curl strength (m)", &settings.curlStrength, 0.0f, MistRenderSettings::MaximumCurlStrength, "%.2f"));
+    slider(SliderInput::SliderFloat("Curl strength (m)", &settings.curlStrength, 0.0f, MistRenderSettings::MaximumCurlStrength, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1485,7 +1493,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
         ImGui::SetTooltip("The size of one repeat of the curl field: larger values give broader, slower-changing swirls.");
     }
 
-    slider(ImGui::SliderFloat("Curl flow influence", &settings.curlFlow, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Curl flow influence", &settings.curlFlow, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1506,7 +1514,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     }
 
     ImGui::BeginDisabled(!settings.wisps);
-    slider(ImGui::SliderFloat("Wisp strength", &settings.wispStrength, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Wisp strength", &settings.wispStrength, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1534,7 +1542,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     }
 
     ImGui::BeginDisabled(!settings.densityDetail);
-    slider(ImGui::SliderFloat("Density detail strength", &settings.densityDetailStrength, 0.0f, 1.0f, "%.2f"));
+    slider(SliderInput::SliderFloat("Density detail strength", &settings.densityDetailStrength, 0.0f, 1.0f, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {

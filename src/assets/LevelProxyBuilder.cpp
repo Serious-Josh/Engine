@@ -717,7 +717,7 @@ namespace
         std::vector<std::uint32_t> m_everywhere;
     };
 
-    // The surface values decals change at a point; colours linear.
+    // The surface values decals change at a point; colors linear.
     struct DecalledSurface
     {
         Vector3 baseColor;
@@ -726,7 +726,7 @@ namespace
         Vector3 emission;
     };
 
-    // The renderer's decal step (SurfaceAccumulationApplyDecal) for what a stand-in keeps: colour, roughness, metalness and emission.
+    // The renderer's decal step (SurfaceAccumulationApplyDecal) for what a stand-in keeps: color, roughness, metalness and emission.
     void ApplyDecals(const DecalSet& decals, const SurfacePoint& point, float texelSize, DecalledSurface& surface)
     {
         constexpr std::uint8_t NormalOnly = 2;
@@ -925,7 +925,7 @@ namespace
         std::uint32_t indexCount = 0;
         std::uint32_t x = 0;
         std::uint32_t y = 0;
-        // Texels across instead, for a chart of one colour.
+        // Texels across instead, for a chart of one color.
         std::uint32_t fixedSize = 0;
     };
 
@@ -1514,7 +1514,7 @@ namespace
             return leaves;
         }
 
-        // What shows of each leaf, and its colour; its triangles leave the source.
+        // What shows of each leaf, and its color; its triangles leave the source.
         std::erase_if(source.triangles, [&](const Source::Triangle& triangle)
         {
             if(triangle.leafDiameter <= 0.0f)
@@ -1600,7 +1600,7 @@ namespace
         return joined;
     }
 
-    // Leaves share a few small charts of one colour each.
+    // Leaves share a few small charts of one color each.
     constexpr std::uint32_t LeafChartSize = 8;
     constexpr std::uint32_t LeafColors = 8;
 

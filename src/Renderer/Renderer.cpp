@@ -2,6 +2,7 @@
 #include "SceneDepth.h"
 #include "Scene/SceneViewSettings.h"
 #include "Renderer/RenderSlotView.h"
+#include "Renderer/UiWideColor.h"
 #include "Debug/MemoryRegistry.h"
 #include "Debug/StreamingTelemetry.h"
 #include "Scene/SceneDocument.h"
@@ -1153,6 +1154,9 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
         return false;
     }
 
+    // Post processing: no GPU work here (pipelines and targets are created at the first frame that uses them).
+    m_postProcessing.Initialize(device, m_shaderLibrary, m_rtvDescriptorHeap, m_resourceDescriptorHeap);
+
     // Not fatal: without it parallax materials draw with their own pipeline and keep the triangle's depth.
     if(!InitializeParallaxGeometryPipeline())
     {
@@ -1395,7 +1399,7 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
 
     m_skyAtmosphere.EnableDiagnostics(device, m_gpuTimestampProfiler.GetTimestampFrequency());
 
-    beginStartupPhase("Scene and final colour");
+    beginStartupPhase("Scene and final color");
     if (!m_sceneColor.Initialize(device, m_sceneWidth, m_sceneHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, m_rtvDescriptorHeap,
                                  m_resourceDescriptorHeap))
     {
@@ -2249,6 +2253,9 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_sceneHeight = 0;
     m_outputWidth = 0;
     m_outputHeight = 0;
+    // Post processing's targets follow the output extent: created again at the next frame that uses them.
+    m_postProcessing.ReleaseTargets();
+    m_gradingFrameSource = nullptr;
 
     // Everything below except the final scene image is sized from the render extent.
     const unsigned int width = resolution.renderWidth;
@@ -2359,7 +2366,7 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // P-03 phase 3: the fog's depth follows the render extent; the next frame with glass creates it again.
     m_pathTracedGlassFogDepth.Shutdown();
 
-    // RR.1C: Ray Reconstruction at DLAA writes its output there too (NGX's output must not alias its colour input).
+    // RR.1C: Ray Reconstruction at DLAA writes its output there too (NGX's output must not alias its color input).
     const bool presentationResolve = width != resolution.outputWidth || height != resolution.outputHeight ||
         m_rayReconstructionEffective;
 
@@ -2439,7 +2446,7 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_viewModeDepth.Shutdown();
     m_overlaySelectionMask.Shutdown();
     m_overlayDepthHistory.Shutdown();
-    // S-17: the RR fog colour follows the render extent.
+    // S-17: the RR fog color follows the render extent.
     m_rrFogColor.Shutdown();
     m_rrColorBeforeTransparency.Shutdown();
     m_rrTransparencyLayer.Shutdown();
@@ -3067,7 +3074,7 @@ bool Renderer::PrepareMaterialRange(
         m_layerMapDraws.push_back({prepared, twoSidedDraw});
     }
 
-    // Vertex colours: the vertex colour pass draws it again (RecordVertexColorPass).
+    // Vertex colors: the vertex color pass draws it again (RecordVertexColorPass).
     if((material.lobeFlags & GpuMaterialLobeFlags::VertexColorLobes) != 0u)
     {
         m_vertexColorDraws.push_back({prepared, twoSidedDraw});
@@ -3244,7 +3251,7 @@ void Renderer::ReadGeometryCullingSettings()
     }
 
     // Forward transparency F2: option (a), RR's transparency overlay, for the A/B against the default composite (option b).
-    // 1: the 6-channel form (colour + RGB opacity); 4: the 4-channel form (premultiplied colour, coverage in its alpha).
+    // 1: the 6-channel form (color + RGB opacity); 4: the 4-channel form (premultiplied color, coverage in its alpha).
     if(const char* layer = std::getenv("ENGINE_RR_TRANSPARENCY_LAYER");
         layer && (std::string_view(layer) == "1" || std::string_view(layer) == "4"))
     {
@@ -4468,7 +4475,7 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList, unsigned 
 
     m_gBuffer.GetDepth().Transition(commandList, shaderReadState);
 
-    // The vertex colour pass (on frames whose lighting reads it) reads the finished depth and identity targets.
+    // The vertex color pass (on frames whose lighting reads it) reads the finished depth and identity targets.
     m_vertexColorPrimaryThisFrame = m_vertexColorPassCameraConstants != 0 ?
         RecordVertexColorPass(commandList, m_vertexColorPassCameraConstants) : UINT_MAX;
 
@@ -4656,7 +4663,7 @@ void Renderer::RecordDecalResolve(ID3D12GraphicsCommandList* commandList, unsign
         (m_decalDrawMode == EditorViewMode::Accumulation ? 2u : 0u));
     outputs.vertexColorIndex = m_vertexColorPrimaryThisFrame;
 
-    // The Draw Modes emit their colours (DecalResolve.hlsl).
+    // The Draw Modes emit their colors (DecalResolve.hlsl).
     if((m_decalResolvePass.UsesEmission() || outputs.drawMode != 0u) && EnsureEmissionTarget())
     {
         const float clearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -5292,7 +5299,7 @@ bool Renderer::RecordLayerMapPass(ID3D12GraphicsCommandList* commandList, D3D12_
     return true;
 }
 
-// Vertex colours: after EndGeometryPass, as the layer map pass. Returns the target's SRV index, or UINT_MAX without one.
+// Vertex colors: after EndGeometryPass, as the layer map pass. Returns the target's SRV index, or UINT_MAX without one.
 unsigned int Renderer::RecordVertexColorPass(ID3D12GraphicsCommandList* commandList,
     D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
 {
@@ -5310,8 +5317,8 @@ unsigned int Renderer::RecordVertexColorPass(ID3D12GraphicsCommandList* commandL
 
         if(!InitializeRedrawPipelines("PSVertexColor", format, m_vertexColorPipelines))
         {
-            Log::Error("The vertex colour pass's pipelines are unavailable; visible surfaces ignore their coat, fuzz and "
-                "specular vertex colours.");
+            Log::Error("The vertex color pass's pipelines are unavailable; visible surfaces ignore their coat, fuzz and "
+                "specular vertex colors.");
         }
     }
 
@@ -5327,7 +5334,7 @@ unsigned int Renderer::RecordVertexColorPass(ID3D12GraphicsCommandList* commandL
             m_rtvDescriptorHeap, m_resourceDescriptorHeap, white, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
             !m_vertexColorTarget.CreateUAV(m_graphicsDevice.GetDevice()))
         {
-            Log::Error("Failed to create the vertex colour target.");
+            Log::Error("Failed to create the vertex color target.");
             m_vertexColorTarget.Shutdown();
             return UINT_MAX;
         }
@@ -5340,7 +5347,7 @@ unsigned int Renderer::RecordVertexColorPass(ID3D12GraphicsCommandList* commandL
         return UINT_MAX;
     }
 
-    MarkDredStage(commandList, L"Frame: vertex colours");
+    MarkDredStage(commandList, L"Frame: vertex colors");
     RecordRedraws(commandList, cameraConstantsAddress, m_vertexColorDraws, m_vertexColorPipelines, m_vertexColorTarget, white);
     return m_vertexColorTarget.GetSRVIndex();
 }
@@ -5503,7 +5510,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     // Josh 21:58Z: thick glass without screen refraction refracts only with "Glass refraction: all thick glass".
     const auto refracts = [&](const ForwardDraw& draw) { return draw.refracts || (draw.thickGlass && recording.thickRefraction); };
 
-    // F3: thick and frosted glass read a copy of the colour behind them, and its blurred levels (only when one is drawn). The copy
+    // F3: thick and frosted glass read a copy of the color behind them, and its blurred levels (only when one is drawn). The copy
     // is taken in the light draws, just before a refracting draw, so the transparents already drawn behind it are in it.
     const bool refraction = recording.refraction &&
         std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [&](const ForwardDraw& draw) { return inSet(draw) && refracts(draw); }) &&
@@ -5607,7 +5614,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // F3: a refracting light draw copies the colour first (takeCopy) so the glass drawn behind it shows through it; at most
+    // F3: a refracting light draw copies the color first (takeCopy) so the glass drawn behind it shows through it; at most
     // ForwardSceneColorCopyLimit copies a recording, chosen below (copy budget). Glass cost (Josh 2026-12-06): one by default, as
     // Unreal and Unity HDRP take (glass drawn after it is missing behind refracting glass); up to 4 with Debug "up to 4 copies".
     const unsigned int ForwardSceneColorCopyLimit = recording.sceneColorCopyLimit > 1u ? 4u : 1u;
@@ -5797,7 +5804,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
 
         if(smoothedBackgroundLive && region[2] > region[0] && region[3] > region[1])
         {
-            // The smoothed background where no glass is drawn yet, the colour where it is (CSForwardRefractionHistory, select mode).
+            // The smoothed background where no glass is drawn yet, the color where it is (CSForwardRefractionHistory, select mode).
             constexpr D3D12_RESOURCE_STATES shaderReadState =
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             color.Transition(commandList, shaderReadState);
@@ -5889,8 +5896,8 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
         m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
     }
 
-    // Glass noise (option a): before any light draw, the smoothed background's history (from the colour without glass) and the colour
-    // the draws composite over (the smoothed background around the transparents), copied into the recording's colour.
+    // Glass noise (option a): before any light draw, the smoothed background's history (from the color without glass) and the color
+    // the draws composite over (the smoothed background around the transparents), copied into the recording's color.
     if(smoothedRefraction && frontDepth)
     {
         constexpr D3D12_RESOURCE_STATES shaderReadState =
@@ -5962,7 +5969,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     return true;
 }
 
-// F3: the scene colour chain at `width` x `height` (level 0; each next level half, rounded up). False when it cannot exist at that
+// F3: the scene color chain at `width` x `height` (level 0; each next level half, rounded up). False when it cannot exist at that
 // size this frame (created for another extent: a resize releases it while the GPU is idle).
 bool Renderer::EnsureForwardSceneColor(std::uint32_t width, std::uint32_t height)
 {
@@ -5991,7 +5998,7 @@ bool Renderer::EnsureForwardSceneColor(std::uint32_t width, std::uint32_t height
 
         if(!created)
         {
-            Log::Error("Failed to create the forward scene colour copy; thick and frosted glass show the background unrefracted.");
+            Log::Error("Failed to create the forward scene color copy; thick and frosted glass show the background unrefracted.");
             ReleaseForwardSceneColor();
             m_forwardSceneColorFailed = true;
             return false;
@@ -7704,7 +7711,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
         m_layerMapTarget.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
 
-    // Vertex colours: likewise its colour.
+    // Vertex colors: likewise its color.
     const D3D12_RESOURCE_STATES vertexColorState = m_vertexColorTarget.GetState();
 
     if(vertexColors)
@@ -8316,7 +8323,9 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     split.signature = m_restirPtPass.GetBounceSignature();
     split.list = &m_restirPtPass.GetBounceList();
     split.arguments = &m_restirPtPass.GetBounceArguments();
-
+    // Wavefront W1: x2 trace and x3 shade when their kernels and records exist; K2 then defers the paths ending at x3.
+    const bool bounceTail = m_restirPtPass.GetBounceThirdPipeline(true) != nullptr;
+    constants.bounceTailIndex = bounceTail ? m_restirPtPass.GetBounceTail().GetUAVDescriptorIndex() : 0xFFFFFFFFu;
     // T4-D1: K2's pixel lists sorted by hit material between K1 and K2 (RestirPtBounceSort.hlsl). The plain list by default;
     // ENGINE_PT_K2_SORT=0 sorts neither (K2 reads K1's screen order), 2 only the full list, 3 both. Lossless: each pixel's work
     // is the same, only the lane that does it changes.
@@ -8394,6 +8403,13 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     split.first = &m_restirPtPass.GetBounceFirstPipeline();
     split.second[0] = &m_restirPtPass.GetBounceSecondPipeline(true);
     split.second[1] = &m_restirPtPass.GetBounceSecondPipeline(false);
+    split.third[0] = bounceTail ? m_restirPtPass.GetBounceThirdPipeline(true) : nullptr;
+    split.third[1] = bounceTail ? m_restirPtPass.GetBounceThirdPipeline(false) : nullptr;
+    split.trace[0] = bounceTail ? m_restirPtPass.GetBounceTracePipeline(true) : nullptr;
+    split.trace[1] = bounceTail ? m_restirPtPass.GetBounceTracePipeline(false) : nullptr;
+    split.tail = bounceTail ? &m_restirPtPass.GetBounceTail() : nullptr;
+    split.tailArguments = bounceTail ? &m_restirPtPass.GetBounceTailArguments() : nullptr;
+    split.tailHeaderOffset = std::uint64_t{ReSTIRPTPass::BounceTailWords} * m_sceneWidth * m_sceneHeight * sizeof(std::uint32_t);
 
     m_pathTraceReferencePass.ExecuteReSTIRPT(commandList, m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap,
         m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
@@ -10626,9 +10642,9 @@ bool Renderer::RecordEditorOverlayPrepass(ID3D12GraphicsCommandList* commandList
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // Stage 2: depth of every mesh object in view with the unjittered camera (the mask target takes the pipeline's
-    // colour writes and is cleared afterwards). Objects wholly outside the view (SlotInView) or behind nearer depth
+    // color writes and is cleared afterwards). Objects wholly outside the view (SlotInView) or behind nearer depth
     // (RecordOverlayDepthDraws) are skipped; they show in no pixel, so the depth is unchanged.
-    // Depth only (packaged frames, haze depth step 1): no colour target is bound, so the pass writes depth alone; used only
+    // Depth only (packaged frames, haze depth step 1): no color target is bound, so the pass writes depth alone; used only
     // when every pipeline the slots may need has its depth-only twin.
     const bool depthOnlyDraws = depthOnly && m_selectionMaskPass.HasDepthOnly();
     m_overlaySelectionMask.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -10702,7 +10718,7 @@ bool Renderer::RecordDlssEvaluation(ID3D12GraphicsCommandList* commandList, unsi
     if(!inputs.colorIsPerFrameDenoised && !m_dlssColorOverrideForTesting)
     {
         FailDlss("Color input", "no fresh per-frame denoised color");
-        m_dlssInactiveReason = "the path-tracing denoiser is off (no per-frame denoised colour)";
+        m_dlssInactiveReason = "the path-tracing denoiser is off (no per-frame denoised color)";
         return false;
     }
 
@@ -10925,13 +10941,13 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
     RrInputPreparationPass& rr = m_rrInputPreparationPass;
     rr.GetColor().Transition(commandList, input);
 
-    // S-17: the noisy colour with this frame's fog composited, when it was (RecordFogBeforeUpscale).
+    // S-17: the noisy color with this frame's fog composited, when it was (RecordFogBeforeUpscale).
     if(m_rrColorOverride)
     {
         m_rrColorOverride->Transition(commandList, input);
     }
 
-    // Forward transparency F1: the colour before the transparents (RR guide 3.4.11).
+    // Forward transparency F1: the color before the transparents (RR guide 3.4.11).
     const bool colorBeforeTransparency = m_rrColorBeforeTransparencyThisFrame && m_rrColorOverride == &m_rrFogColor;
 
     if(colorBeforeTransparency)
@@ -10939,8 +10955,8 @@ bool Renderer::RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* comm
         m_rrColorBeforeTransparency.Transition(commandList, input);
     }
 
-    // F2, option (a): the transparency layer drawn this frame (RR guide 3.4.10, the 6-channel form). The noisy colour then has no
-    // transparents, so it is its own colour before transparency.
+    // F2, option (a): the transparency layer drawn this frame (RR guide 3.4.10, the 6-channel form). The noisy color then has no
+    // transparents, so it is its own color before transparency.
     const bool transparencyLayer = m_rrTransparencyLayerThisFrame && m_rrColorOverride == &m_rrFogColor;
 
     if(transparencyLayer)
@@ -14019,7 +14035,7 @@ bool Renderer::RecordRenderFrame(
     }
     else if(!dlssDenoisedColor)
     {
-        m_dlssFallbackReason = "the path-tracing denoiser is off (no per-frame denoised colour)";
+        m_dlssFallbackReason = "the path-tracing denoiser is off (no per-frame denoised color)";
     }
 
     // RR.1C: an applied Ray Reconstruction replaces Super Resolution on every frame (never both on one frame).
@@ -14705,8 +14721,8 @@ bool Renderer::RecordRenderFrame(
     m_decalFrameCameraValid = true;
     // L5: Ray Tracing frames read the primary material passes too (their composite's OpenPBR direct light, D7).
     const bool primaryMaterialPasses = (runPathTrace && rasterPrimaryFrame) || (!runPathTrace && legacyLightingAllowed);
-    // Decal phase P4: the vertex colour pass runs inside EndGeometryPass, before the decal resolve, which reads its target
-    // for materials routing vertex colours to accumulation amounts.
+    // Decal phase P4: the vertex color pass runs inside EndGeometryPass, before the decal resolve, which reads its target
+    // for materials routing vertex colors to accumulation amounts.
     m_vertexColorPassCameraConstants = primaryMaterialPasses ? cameraConstantsAddress : 0;
     EndGeometryPass(commandList, frameIndex);
     ResolveEditorOverlayDepth(commandList, cameraConstants.unjitteredViewProjection,
@@ -15396,17 +15412,17 @@ bool Renderer::RecordRenderFrame(
         m_ggxAverageAlbedoLUT.Transition(commandList, shaderReadState);
     }
 
-    // Forward transparency F0: the emissive pass's target into the lit HDR colour (the path tracer's presentation was copied
-    // into it above), before exposure metering, fog and DLSS. Ray Reconstruction's noisy colour adds it too (below).
+    // Forward transparency F0: the emissive pass's target into the lit HDR color (the path tracer's presentation was copied
+    // into it above), before exposure metering, fog and DLSS. Ray Reconstruction's noisy color adds it too (below).
     if(m_emissionThisFrame)
     {
         RecordEmissionComposite(commandList);
     }
 
-    // Physical Lighting C2: meter and adapt the camera exposure from the HDR scene colour; DLSS and tone mapping read its
+    // Physical Lighting C2: meter and adapt the camera exposure from the HDR scene color; DLSS and tone mapping read its
     // state. Snaps on the first frame, a camera cut, a scene load or an EV_ref change, whose
     // HDR values are not comparable with the adapted history.
-    // Every lighting mode (Josh 2026-12-19) meters the tone mapper's input, below: the colour here still lacks haze, clouds, mist and
+    // Every lighting mode (Josh 2026-12-19) meters the tone mapper's input, below: the color here still lacks haze, clouds, mist and
     // glass, and Path Tracing's is noisy, which pulled the log average up to 1.6 EV down. DLSS and Ray Reconstruction then read the
     // previous frame's exposure; a frame that snaps is metered here as well, so that they never read another view's.
     // ENGINE_EXPOSURE_METER_PRE_DENOISE=1: only here, as before, in every mode.
@@ -15419,7 +15435,7 @@ bool Renderer::RecordRenderFrame(
         exposure.referenceEV100 = lightingSettings.referenceEV100;
         exposure.deltaSeconds = options.frameDeltaSeconds;
 
-        // Clouds colour pass (Josh 21:36Z grey clouds, 22:00Z: anchored to the real light; on by default, ExposureSunAnchor):
+        // Clouds color pass (Josh 21:36Z grey clouds, 22:00Z: anchored to the real light; on by default, ExposureSunAnchor):
         // an incident meter's reading of the ground-level sun (EV100 = log2(E * 100 / 250), the flat-receptor calibration: sunny 16 at
         // ~100,000 lux) anchors a sunlit frame's exposure: auto exposure moves only within a band below it (ENGINE_EXPOSURE_INCIDENT_BAND,
         // EV, default 4). Only with a high sun (faded in from 30,000 to 60,000 lux): at sunset the sky's light, which this leaves out,
@@ -15567,7 +15583,7 @@ bool Renderer::RecordRenderFrame(
             lightingSettings.referenceEV100 != m_exposureReferenceEV100;
 
         // ns-look (2026-12-18): the clouds are composited below, after the metering here (their target depends on the reconstruction), so it
-        // takes last frame's cloud image over the scene colour. A snap would keep a clear sky's (or another view's) exposure
+        // takes last frame's cloud image over the scene color. A snap would keep a clear sky's (or another view's) exposure
         // until the adaptation caught up, so it is repeated on the next frame with this view's clouds.
         if(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting)
         {
@@ -15621,8 +15637,8 @@ bool Renderer::RecordRenderFrame(
         m_exposureReferenceEV100 = lightingSettings.referenceEV100;
     }
 
-    // UPSCALING.3B: DLSS inputs from the final G-buffer and scene colour, only while preparation is on. Nothing reads
-    // them yet (UPSCALING.3C evaluates DLSS here, in place of the diagnostic resolve's colour).
+    // UPSCALING.3B: DLSS inputs from the final G-buffer and scene color, only while preparation is on. Nothing reads
+    // them yet (UPSCALING.3C evaluates DLSS here, in place of the diagnostic resolve's color).
     m_upscalerInputs.prepared = false;
 
     // RR.1C: Ray Reconstruction frames need the same depth and motion vectors. FG.3: so does DLSS Frame Generation, which
@@ -15685,7 +15701,7 @@ bool Renderer::RecordRenderFrame(
             inputs.outputWidth = m_outputWidth;
             inputs.outputHeight = m_outputHeight;
             inputs.color = &m_sceneColor;
-            // The Engine denoiser's presentation is per-frame denoised colour.
+            // The Engine denoiser's presentation is per-frame denoised color.
             inputs.colorIsPerFrameDenoised = (runPathTrace && m_pathTracePendingSamples > 0 && (m_pathTraceTemporalRanLastFrame &&
                 (m_pathTraceSpatialRanLastFrame || m_pathTraceTemporalPresentation))) || legacyUpscaledFrame;
             inputs.depth = &m_gBuffer.GetDepth();
@@ -15703,7 +15719,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     // RR.1B: the Ray Reconstruction inputs from this frame's extraction, G-buffer and DLSS motion vectors, into the pass's
-    // own targets. RR.1C: on RR frames NGX reads them directly (the noisy colour target is RR's colour input, so nothing is
+    // own targets. RR.1C: on RR frames NGX reads them directly (the noisy color target is RR's color input, so nothing is
     // copied into sceneColor, which keeps the path tracer's presentation for exposure metering and the fallback resolve).
     // Otherwise only the diagnostic hook prepares them, and nothing reads them.
     m_rrInputsPreparedLastFrame = false;
@@ -15796,13 +15812,13 @@ bool Renderer::RecordRenderFrame(
 
     // The depth readers' composites: the aerial perspective (physical sky S3, §4.7), the camera clouds (S5, §14.3) and the lit
     // haze / mist (AIR.4F F4.3), in that order (haze and mist scatter over the sky's). Lit mist scatters the scene's light, so it
-    // is scene radiance: composited into HDR colour before tone mapping (and after exposure metering, which therefore does not
+    // is scene radiance: composited into HDR color before tone mapping (and after exposure metering, which therefore does not
     // see it). It reads the sun, the Light table and the TLAS as this frame's deferred lighting and sun shadow do. Unlit mist keeps
     // its place after tone mapping, below. R1.2b: packaged frames draw the haze too (lit or unlit), never the AIR mist or a froxel
     // path.
     // S-17: on frames that DLSS reconstructs, they run here at the render extent against the jittered G-buffer depth, before
-    // Super Resolution (into the scene colour, which the fallback resolve presents too) or Ray Reconstruction (into a copy of its
-    // noisy colour, which NGX then reads); `pixelViewProjection` is then the jittered camera (the volumes, the cloud trace and
+    // Super Resolution (into the scene color, which the fallback resolve presents too) or Ray Reconstruction (into a copy of its
+    // noisy color, which NGX then reads); `pixelViewProjection` is then the jittered camera (the volumes, the cloud trace and
     // history and the froxels keep the unjittered one). Otherwise after reconstruction at the output extent, as before.
     const bool litMist = options.airMist && options.airMist->lighting;
     m_lastAirMistRequestForTesting = options.airMist;
@@ -16003,7 +16019,7 @@ bool Renderer::RecordRenderFrame(
     m_rrColorBeforeTransparencyThisFrame = false;
     m_rrTransparencyLayerThisFrame = false;
 
-    // RR's noisy colour is a UAV texture: a render-target copy takes the composites (and F1's transparents), and NGX reads that.
+    // RR's noisy color is a UAV texture: a render-target copy takes the composites (and F1's transparents), and NGX reads that.
     // Null when the copy cannot be created.
     const auto copyRayReconstructionColor = [&]() -> RenderTarget*
     {
@@ -16093,7 +16109,7 @@ bool Renderer::RecordRenderFrame(
         }
 
         // F3 (design §7.1): on frames with this frame's SHARC cache (Path Tracing), the front layer's mirror and diffuse rays read
-        // it. Ray Tracing frames keep the environment (no cache: a hit would only have its irradiance-lit base colour).
+        // it. Ray Tracing frames keep the environment (no cache: a hit would only have its irradiance-lit base color).
         // The Debug panel's glass switches (options) and the harness's ENGINE_FORWARD_* switches.
         const bool mirrorOn = m_forwardMirrorEnabled && options.forwardMirror;
         const bool diffuseRayOn = m_forwardDiffuseRayEnabled && options.forwardDiffuseRay;
@@ -16135,8 +16151,8 @@ bool Renderer::RecordRenderFrame(
         recording.frontDepth = set != ForwardDrawSet::AfterUpscaling &&
             (forward.flags & (ForwardTransparencyFlags::Mirror | ForwardTransparencyFlags::DiffuseRay)) != 0u;
 
-        // F3 (design §7.3): thick and frosted glass refract a copy of the colour; not in the After upscaling recording (drawn over
-        // the presentation colour, where the fog and DLSS have already run).
+        // F3 (design §7.3): thick and frosted glass refract a copy of the color; not in the After upscaling recording (drawn over
+        // the presentation color, where the fog and DLSS have already run).
         recording.smoothedRefraction = options.forwardSmoothedRefraction && m_forwardSmoothedRefractionAllowed;
         recording.smoothedDiffuse = options.forwardSmoothedDiffuse && m_forwardSmoothedDiffuseAllowed;
         recording.sceneColorCopyLimit = options.forwardMultipleCopies || m_forwardMultipleCopiesForced ? 4u : 1u;
@@ -16152,8 +16168,8 @@ bool Renderer::RecordRenderFrame(
         recording.tileCapacity[1] = (std::max)(m_outputHeight, color.GetHeight());
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ForwardTransparency);
 
-        // F2, option (a): RR's transparency layer instead of the noisy colour. The layer's colour starts black (the light draws
-        // accumulate src0 into it as into the colour, so it holds what they would add), its opacity starts at none, and its motion
+        // F2, option (a): RR's transparency layer instead of the noisy color. The layer's color starts black (the light draws
+        // accumulate src0 into it as into the color, so it holds what they would add), its opacity starts at none, and its motion
         // starts as the frame's DLSS motion (where no transparent covers a pixel, the layer has nothing there).
         RenderTarget* layerColor = nullptr;
 
@@ -16162,7 +16178,7 @@ bool Renderer::RecordRenderFrame(
             if(!m_rrTransparencyLayer.GetResource())
             {
                 const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
-                // All clear to 0 in every channel. The colour's alpha gets the coverage (1 - mean T, accumulated): measured
+                // All clear to 0 in every channel. The color's alpha gets the coverage (1 - mean T, accumulated): measured
                 // (F2), RR blends the layer by that alpha and the separate RGB opacity changes nothing, so tints are lost.
                 const std::array<float, 4> none = {0.0f, 0.0f, 0.0f, 0.0f};
                 const bool created = m_rrTransparencyLayer.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
@@ -16174,7 +16190,7 @@ bool Renderer::RecordRenderFrame(
 
                 if(!created)
                 {
-                    Log::Error("Failed to create the RR transparency layer; transparents are composited into RR's colour instead.");
+                    Log::Error("Failed to create the RR transparency layer; transparents are composited into RR's color instead.");
                     m_rrTransparencyLayer.Shutdown();
                     m_rrTransparencyLayerOpacity.Shutdown();
                     m_rrTransparencyLayerMotion.Shutdown();
@@ -16235,7 +16251,7 @@ bool Renderer::RecordRenderFrame(
             }
         }
 
-        // RR's guide: the colour before the transparents (the fog already in it, as in the colour NGX reads).
+        // RR's guide: the color before the transparents (the fog already in it, as in the color NGX reads).
         if(&color == &m_rrFogColor && !layerColor)
         {
             if(!m_rrColorBeforeTransparency.GetResource())
@@ -16312,7 +16328,7 @@ bool Renderer::RecordRenderFrame(
     else if(forwardBeforeThisFrame && reconstructsThisFrame)
     {
         // F1: the fog follows reconstruction on this frame, so the transparents go into what is reconstructed (RR's copy, or the
-        // scene colour) without fog terms; the fog then covers them as it covers the opaque surface behind.
+        // scene color) without fog terms; the fog then covers them as it covers the opaque surface behind.
         RenderTarget* forwardColor = rayReconstructionThisFrame ? copyRayReconstructionColor() : &m_sceneColor;
 
         if(forwardColor)
@@ -16322,10 +16338,10 @@ bool Renderer::RecordRenderFrame(
     }
 
     // Whether the composites ran before reconstruction (decided after it: an RR frame whose evaluation failed presents the resolve
-    // of the scene colour, which has no fog, so it takes the fog after).
+    // of the scene color, which has no fog, so it takes the fog after).
     bool fogComposited = fogBeforeUpscale && !rayReconstructionThisFrame;
 
-    // UPSCALING.2C: at a reduced render extent the diagnostic resolve first brings scene colour, selection mask and
+    // UPSCALING.2C: at a reduced render extent the diagnostic resolve first brings scene color, selection mask and
     // depth to the output extent, and everything from tone mapping on runs there as in Native. Debug views that read
     // render-extent textures are not shown then. Native records none of this and keeps its viewport.
     RenderTarget* presentedColor = &m_sceneColor;
@@ -16367,9 +16383,9 @@ bool Renderer::RecordRenderFrame(
         commandList->RSSetScissorRects(1, &outputScissor);
 
         // UPSCALING.3D: when the overlay prepass supplies depth and mask (every jittered Editor frame and every packaged DLSS
-        // frame, outputDepthPrepass), DLSS is evaluated first and the resolve, whose colour DLSS would overwrite and whose
+        // frame, outputDepthPrepass), DLSS is evaluated first and the resolve, whose color DLSS would overwrite and whose
         // depth and mask nothing would read, runs only if DLSS did not evaluate. Otherwise the resolve runs first for its
-        // depth and mask and DLSS replaces its colour. Either way the output is written.
+        // depth and mask and DLSS replaces its color. Either way the output is written.
         const bool overlayPrepass = outputDepthPrepass;
         const auto recordResolve = [&]()
         {
@@ -16422,7 +16438,7 @@ bool Renderer::RecordRenderFrame(
         }
 
         m_presentationResolveSkippedLastFrame = dlssFirst && dlssEvaluated;
-        // S-17: an RR frame's fog went into NGX's colour only.
+        // S-17: an RR frame's fog went into NGX's color only.
         fogComposited = fogComposited || (fogBeforeUpscale && m_rrModeThisFrame && dlssEvaluated && m_rrColorOverride);
 
         // RR.1A harness: discard this recording right after an NGX evaluation was recorded in it (as a recording failure).
@@ -16443,7 +16459,7 @@ bool Renderer::RecordRenderFrame(
             commandList->RSSetScissorRects(1, &outputScissor);
         }
 
-        // DLSS did not evaluate (creation or evaluation failed, or inputs missing): the resolve's colour is presented.
+        // DLSS did not evaluate (creation or evaluation failed, or inputs missing): the resolve's color is presented.
         if(!dlssEvaluated && (dlssFirst || reconstruction))
         {
             recordResolve();
@@ -16499,10 +16515,10 @@ bool Renderer::RecordRenderFrame(
     }
 
     // The depth readers' composites after reconstruction (at the output extent), unless they ran before it (S-17).
-    // F1: a frame without reconstruction draws its transparents after these composites, into the same scene colour.
+    // F1: a frame without reconstruction draws its transparents after these composites, into the same scene color.
     const bool forwardAfterFog = forwardThisFrame && !fogComposited && presentedColor == &m_sceneColor &&
         presentedDepth == &m_gBuffer.GetDepth();
-    // F2: the After upscaling draws of a reconstructed frame, at the output extent into the reconstructed colour, unjittered,
+    // F2: the After upscaling draws of a reconstructed frame, at the output extent into the reconstructed color, unjittered,
     // against the output-extent depth (the overlay prepass's or the resolve's), after the fog that follows reconstruction.
     const bool forwardAfterUpscaling = forwardThisFrame && reconstructsThisFrame && presentedColor == &m_presentationColor &&
         HasForwardDraws(ForwardDrawSet::AfterUpscaling);
@@ -16548,20 +16564,8 @@ bool Renderer::RecordRenderFrame(
         return false;
     }
 
-    // The frame's metering (see the exposure block above): the finished HDR image, for this frame's tone mapping.
-    if(exposureAfterReconstruction &&
-        !m_autoExposurePass.Record(commandList, m_uploadBuffer, *presentedColor, *exposureAfterReconstruction, frameIndex))
-    {
-        Log::Error("Camera exposure failed: " + m_autoExposurePass.FailureReason());
-        return false;
-    }
-
-    // Final composition precedes collider lines and the distinct Editor/packaged presentation paths.
-    MarkDredStage(commandList, L"Frame: tone mapping and presentation");
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ToneMap);
-
     // Legacy diagnostic views describe legacy passes; the reference image is always shown as is, except a D.3B.0 scalar
-    // denoiser view, whose colours are already display-encoded.
+    // denoiser view, whose colors are already display-encoded.
     const ToneMapDebugView pathTraceDebugView = (m_pathTraceScalarViewLastFrame
 #if PATH_TRACE_SHARC_SPATIAL_DIAGNOSTIC != 0
         || m_sharcDiagnosticPresentedThisFrame
@@ -16570,6 +16574,88 @@ bool Renderer::RecordRenderFrame(
         ToneMapDebugView::PathTraceDenoiserScalar : ToneMapDebugView::None;
     const ToneMapDebugView lightingDebugView = runPathTrace ? pathTraceDebugView : debugView;
     const ToneMapDebugView presentedDebugView = m_triangleDensity ? ToneMapDebugView::TriangleDensity : lightingDebugView;
+
+    // Post processing (build/postfx, design §4): the stages this frame runs, at the output extent after reconstruction. None on
+    // diagnostic views, preparation screens, empty scenes and the Editor's other view modes; with none (every effect is off by
+    // default) nothing below records, allocates or binds anything for post.
+    const bool postDiagnosticView = (hasRenderableMeshes && presentedDebugView != ToneMapDebugView::None) ||
+        (options.viewMode != EditorViewMode::Lit && frameView.identity.source == RenderViewSource::EditorFly);
+    const PostProcessStages postStages = !postDiagnosticView && !lightingSuppressed && hasRenderableMeshes ?
+        ResolvePostProcessStages(options.postProcess) : PostProcessStages{};
+    m_postProcessing.BeginFrame(options.postProcess, postStages, m_gpuProfilerFrameSerial, options.frameDeltaSeconds);
+
+    // Post processing before the meter (design §4): depth of field (PP4), then per-object motion blur (PP3) of the finished HDR
+    // image; the rest of the frame (meter, bloom, tone map) reads the result.
+    if(postStages.depthOfField)
+    {
+        DepthOfField::Inputs depthOfField;
+        depthOfField.verticalFov = frameView.verticalFov;
+        depthOfField.nearPlane = frameView.nearPlane;
+        depthOfField.farPlane = frameView.farPlane;
+        // Any history reset (a camera cut, a scene change) makes autofocus jump to the probe.
+        depthOfField.cameraCutCount = m_cameraCutCount + m_sceneHistoryResets;
+        presentedColor = &m_postProcessing.RecordDepthOfField(commandList, frameIndex, m_gpuTimestampProfiler, m_uploadBuffer,
+            *presentedColor, *presentedDepth, depthOfField);
+    }
+
+    if(postStages.motionBlur)
+    {
+        constexpr D3D12_RESOURCE_STATES postShaderRead =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        m_gBuffer.GetMotion().Transition(commandList, postShaderRead);
+        m_gBuffer.GetIdentity().Transition(commandList, postShaderRead);
+        m_gBuffer.GetDepth().Transition(commandList, postShaderRead);
+        MotionBlur::Inputs motionBlur;
+        motionBlur.motionIndex = m_gBuffer.GetMotion().GetSRVIndex();
+        motionBlur.identityIndex = m_gBuffer.GetIdentity().GetSRVIndex();
+        motionBlur.renderDepthIndex = m_gBuffer.GetDepth().GetSRVIndex();
+        motionBlur.renderWidth = m_sceneWidth;
+        motionBlur.renderHeight = m_sceneHeight;
+        motionBlur.jitteredViewProjection = cameraConstants.viewProjection;
+        motionBlur.viewProjection = cameraConstants.unjitteredViewProjection;
+        motionBlur.previousViewProjection = cameraConstants.previousViewProjection;
+        motionBlur.cameraPosition = frameView.position;
+        motionBlur.nearPlane = frameView.nearPlane;
+        motionBlur.farPlane = frameView.farPlane;
+        // Any history reset (a camera cut, a scene change) drops the motion blur history.
+        motionBlur.cameraCutCount = m_cameraCutCount + m_sceneHistoryResets;
+        presentedColor = &m_postProcessing.RecordMotionBlur(commandList, frameIndex, m_gpuTimestampProfiler, m_uploadBuffer,
+            *presentedColor, *presentedDepth, motionBlur);
+    }
+
+    // The frame's metering (see the exposure block above): the finished HDR image, for this frame's tone mapping.
+    if(exposureAfterReconstruction &&
+        !m_autoExposurePass.Record(commandList, m_uploadBuffer, *presentedColor, *exposureAfterReconstruction, frameIndex))
+    {
+        Log::Error("Camera exposure failed: " + m_autoExposurePass.FailureReason());
+        return false;
+    }
+
+    // Post processing after the meter: the lens's scattering (bloom chain, sun visibility) from the finished HDR image, and the tone
+    // map's post constants. Nothing with every stage off: the tone map then binds its original pipeline (postConstants 0).
+    D3D12_GPU_VIRTUAL_ADDRESS postConstants = 0;
+
+    if(postStages.ToneMapExtras())
+    {
+        PostProcessing::Sun sun;
+        sun.directionToSun = Vector3{-m_recordedSun.direction.x, -m_recordedSun.direction.y, -m_recordedSun.direction.z};
+        sun.irradiance = m_recordedSun.color * m_recordedSun.intensity;
+        sun.angularRadius = m_recordedSun.angularRadius;
+        sun.viewProjection = cameraConstants.unjitteredViewProjection;
+        sun.cameraPosition = frameView.position;
+        sun.verticalFov = frameView.verticalFov;
+        sun.skyFrameInfoIndex = m_skyAtmosphere.IsInitialized() ? m_skyAtmosphere.GetFrameInfoIndex() : 0xFFFFFFFFu;
+        sun.exposureStateIndex = m_autoExposurePass.GetStateSRVIndex();
+        m_postProcessing.RecordScattering(commandList, frameIndex, m_gpuTimestampProfiler, m_uploadBuffer, *presentedColor,
+            *presentedDepth, sun);
+        postConstants = m_postProcessing.UploadToneMapConstants(m_uploadBuffer);
+    }
+
+    m_gradingFrameSource = lightingSuppressed ? nullptr : presentedColor;
+
+    // Final composition precedes collider lines and the distinct Editor/packaged presentation paths.
+    MarkDredStage(commandList, L"Frame: tone mapping and presentation");
+    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::ToneMap);
 
     // The one tone mapping of the frame: into the Editor's final image, or (PS.5B) straight into the packaged back
     // buffer below with these same arguments.
@@ -16580,7 +16666,7 @@ bool Renderer::RecordRenderFrame(
                               presentedDebugRenderTarget, presentedSelectionMask, options.selectionOutlineColor,
                               presentedDebugView == ToneMapDebugView::None ? options.selectionOutlineThickness : 0,
                               presentedDepth->GetSRVIndex(), options.toneMapOperator, m_autoExposurePass.GetStateSRVIndex(),
-                              m_triangleDensity ? &m_gBuffer : nullptr);
+                              m_triangleDensity ? &m_gBuffer : nullptr, postConstants);
     };
 
     // Cooked-game port: a packaged frame tone maps into the final scene image too, then copies it to the presentation
@@ -17177,7 +17263,11 @@ void Renderer::Shutdown()
     m_overlayCulling.Shutdown();
     m_overlayCullingAttempted = false;
     m_toneMapPass.Shutdown();
+    m_postProcessing.Shutdown();
     m_presentEncodePass.Shutdown();
+    UiWideColor::Current() = {};
+    m_uiSwatchPass.Shutdown();
+    m_frameGenerationHdrPass.Shutdown();
     m_uiComposition.Shutdown();
     m_displayInfo.Shutdown();
     m_editorColliderPass.Shutdown();
@@ -17374,8 +17464,7 @@ void Renderer::Shutdown()
     m_finalSceneColor.Shutdown();
     // Frame Generation's generated image and HUD-less copy, which outlived the renderer before (26,607,616 bytes in the
     // memory-soak runs, Documentation/Rendering/GPU_Memory_Notes.md §5). After the final drain, as the other targets here.
-    m_frameGenerationOutput.Shutdown();
-    m_frameGenerationHudless.Shutdown();
+    ShutdownFrameGenerationImages();
     m_frameGenerationImageAttemptWidth = 0;
     m_frameGenerationImageAttemptHeight = 0;
     m_frameGenerationImagesFailed = false;

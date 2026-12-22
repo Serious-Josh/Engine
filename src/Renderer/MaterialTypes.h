@@ -81,7 +81,7 @@ enum class MaterialDistantCutout : std::uint32_t
     Fixed = 2
 };
 
-// Vertex colours: the material value one channel of the mesh's vertex colour multiplies. BlendMask is reserved for material
+// Vertex colors: the material value one channel of the mesh's vertex color multiplies. BlendMask is reserved for material
 // blending and changes nothing yet. Accumulation (decal phase P4) adds the channel to an accumulation amount instead: red grime,
 // green soot, blue dust, alpha wetness (0-2), on surfaces that accept accumulation. GPUMaterial::layerFlags keeps 3 bits for it.
 enum class MaterialVertexColorRoute : std::uint32_t

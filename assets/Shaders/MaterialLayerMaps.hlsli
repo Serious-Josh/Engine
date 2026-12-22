@@ -74,7 +74,7 @@ float3 MaterialSpecularTintAtHit(StructuredBuffer<GPUMaterial> materials, uint m
     [branch]
     if((materials[materialIndex].lobeFlags & GPU_MATERIAL_SPECULAR_MAP) != 0u)
     {
-        tint *= MaterialLayerMapTexel(materials[materialIndex].specularTextureIndex, mapSampler, uv, logFootprint).rgb;
+        tint *= WorkingFromAsset(MaterialLayerMapTexel(materials[materialIndex].specularTextureIndex, mapSampler, uv, logFootprint).rgb);
     }
 
     return tint;
@@ -91,7 +91,7 @@ float MaterialDielectricF0(float ior, float specularWeight, float coatWeight, fl
     return min(max(specularWeight, 0.0f) * root * root, 1.0f);
 }
 
-// Scales material by its maps at uv. baseColor is the surface's resolved base colour, which the tints multiply by. Call it
+// Scales material by its maps at uv. baseColor is the surface's resolved base color, which the tints multiply by. Call it
 // before OpenPBRApplyOcclusion, which scales the specular weight and dielectric F0 this leaves.
 void MaterialResolveLayerMaps(inout GPUMaterial material, StructuredBuffer<GPUMaterial> materials, uint materialIndex,
     float3 baseColor, SamplerState mapSampler, float2 uv, float logFootprint)
@@ -102,7 +102,7 @@ void MaterialResolveLayerMaps(inout GPUMaterial material, StructuredBuffer<GPUMa
     {
         const float4 specular = MaterialLayerMapTexel(materials[materialIndex].specularTextureIndex, mapSampler, uv,
             logFootprint);
-        material.specularColor *= specular.rgb;
+        material.specularColor *= WorkingFromAsset(specular.rgb);
         material.specularWeight *= specular.a;
         material.dielectricF0 *= specular.a;
     }

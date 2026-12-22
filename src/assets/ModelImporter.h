@@ -13,7 +13,7 @@ class ModelImporter
 {
     public:
     // 4: .fbx read with ufbx; identical vertices welded before tangent generation (mesh loading P2b).
-    // 5: vertex colours.
+    // 5: vertex colors.
     // 6: triangles and vertices reordered for the vertex cache (meshoptimizer).
     // 7: authored levels of detail become ImportedMesh::coarserLevels instead of stacking on level 0.
     // 11: triangles ordered by cluster (OrderForMeshClusters).

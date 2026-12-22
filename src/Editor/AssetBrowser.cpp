@@ -1,4 +1,5 @@
 #include "AssetBrowser.h"
+#include "Editor/SliderInput.h"
 #include "SceneMembershipPanel.h"
 #include "EditorIcons.h"
 #include "Renderer/Renderer.h"
@@ -2218,7 +2219,7 @@ void AssetBrowser::DrawMeshImportUnits()
 
     int vertexColors = static_cast<int>(m_unitsDraft.vertexColors);
 
-    if(ImGui::Combo("Vertex colours", &vertexColors, "Auto\0Ignore\0"))
+    if(ImGui::Combo("Vertex colors", &vertexColors, "Auto\0Ignore\0"))
     {
         m_unitsDraft.vertexColors = static_cast<MeshVertexColorImport>(vertexColors);
     }
@@ -2227,7 +2228,7 @@ void AssetBrowser::DrawMeshImportUnits()
     {
         int vertexColorSpace = static_cast<int>(m_unitsDraft.vertexColorSpace);
 
-        if(ImGui::Combo("Source colours are", &vertexColorSpace, "sRGB\0Linear\0"))
+        if(ImGui::Combo("Source colors are", &vertexColorSpace, "sRGB\0Linear\0"))
         {
             m_unitsDraft.vertexColorSpace = static_cast<MeshVertexColorSpace>(vertexColorSpace);
         }
@@ -2242,7 +2243,7 @@ void AssetBrowser::DrawMeshImportUnits()
 
     if(m_unitsDraft.levels != MeshLevelMode::Off)
     {
-        ImGui::SliderFloat("LOD bias", &m_unitsDraft.levelBias, -MeshImportUnits::MaximumLevelBias,
+        SliderInput::SliderFloat("LOD bias", &m_unitsDraft.levelBias, -MeshImportUnits::MaximumLevelBias,
             MeshImportUnits::MaximumLevelBias, "%.1f", ImGuiSliderFlags_AlwaysClamp);
 
         if(ImGui::IsItemHovered())
@@ -2306,7 +2307,7 @@ void AssetBrowser::DrawMeshImportUnits()
             }
         }
 
-        if(ImGui::SliderFloat("Wind stiffness", &m_unitsDraft.wind.stiffness, MeshWindParameters::MinimumStiffness,
+        if(SliderInput::SliderFloat("Wind stiffness", &m_unitsDraft.wind.stiffness, MeshWindParameters::MinimumStiffness,
             MeshWindParameters::MaximumStiffness, "%.2f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic) &&
             wind.profile == MeshWindProfile::Foliage)
         {
@@ -2323,7 +2324,7 @@ void AssetBrowser::DrawMeshImportUnits()
             // A changed strength makes the kind Custom (its values are no longer the preset's).
             const auto strength = [&](const char* label, float& value, const char* tip)
             {
-                if(ImGui::SliderFloat(label, &value, 0.0f, MeshWindParameters::MaximumStrength, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+                if(SliderInput::SliderFloat(label, &value, 0.0f, MeshWindParameters::MaximumStrength, "%.2f", ImGuiSliderFlags_AlwaysClamp))
                 {
                     value = MeshWind::SnapStrength(value);
                     wind.kind = MeshWindKind::Custom;
@@ -2338,11 +2339,11 @@ void AssetBrowser::DrawMeshImportUnits()
             strength("Bend", wind.bend, "How far the whole plant leans and sways (1 = a tree's).");
             strength("Branches", wind.branches, "How much the branches bob (0 = none, as grass).");
             strength("Flutter", wind.flutter, "How much the leaves flutter.");
-            ImGui::Checkbox("Bend data from vertex colours", &m_unitsDraft.wind.fromVertexColors);
+            ImGui::Checkbox("Bend data from vertex colors", &m_unitsDraft.wind.fromVertexColors);
 
             if(ImGui::IsItemHovered())
             {
-                ImGui::SetTooltip("Use painted vertex colours instead of the shape analysis: R branch bend, G leaf flutter, "
+                ImGui::SetTooltip("Use painted vertex colors instead of the shape analysis: R branch bend, G leaf flutter, "
                     "B phase.");
             }
         }

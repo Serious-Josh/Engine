@@ -195,6 +195,7 @@ std::uint64_t ShaderLibraryCompileWorker::GetTakenCount() const
 bool ShaderLibraryCompileWorker::IsCurrent(const ShaderLibraryCompileOutcome& outcome)
 {
     return outcome.library.profile == ShaderCompiler::GetLibraryProfile(outcome.libraryPath) &&
+        outcome.library.workingColorSpace == ShaderCompiler::CompileWorkingColorSpace() &&
         ShaderCompiler::DependenciesUnchanged(outcome.library.dependencies);
 }
 

@@ -26,9 +26,9 @@
 // the texture references).
 //
 // Schema 1 described one of three material models; it is migrated on load (OpenPBR report, decisions 1 to 3):
-// - metallicRoughness: base colour, roughness and metalness as they were, specular_ior 1.5 (the fixed F0 0.04 it used);
+// - metallicRoughness: base color, roughness and metalness as they were, specular_ior 1.5 (the fixed F0 0.04 it used);
 // - dielectric: metalness 0 (the model ignored it), specular_ior from ior;
-// - conductor: metalness 1 with base_color and specular_color fitted to the complex IOR (n, k) as F82-tint colours.
+// - conductor: metalness 1 with base_color and specular_color fitted to the complex IOR (n, k) as F82-tint colors.
 // Schema 1 coupled the diffuse Oren-Nayar roughness to the specular roughness; schema 2 has OpenPBR's separate
 // base_diffuse_roughness, and migration takes OpenPBR's default 0 (Lambertian), accepting that change of look.
 namespace
@@ -162,7 +162,7 @@ namespace
         throw std::runtime_error("Invalid wallTexture");
     }
 
-    // Vertex colour routes, in MaterialVertexColorRoute order, and the document keys of the four channels.
+    // Vertex color routes, in MaterialVertexColorRoute order, and the document keys of the four channels.
     constexpr std::array<std::string_view, 8> VertexColorRouteNames =
         {"none", "ao", "roughness", "coat", "fuzz", "specular", "blendMask", "accumulation"};
     constexpr std::array<const char*, 4> VertexColorRouteKeys =
@@ -176,7 +176,7 @@ namespace
 
         if(index >= VertexColorRouteNames.size())
         {
-            throw std::runtime_error("Invalid vertex colour route");
+            throw std::runtime_error("Invalid vertex color route");
         }
 
         return VertexColorRouteNames[index];
@@ -192,7 +192,7 @@ namespace
             }
         }
 
-        throw std::runtime_error("Invalid vertex colour route");
+        throw std::runtime_error("Invalid vertex color route");
     }
 
     std::string_view ShadowModeName(MaterialShadowMode mode)
@@ -493,6 +493,12 @@ namespace
         ValidateNonnegativeFloat(material.transmissionDepth, "transmission_depth");
         ValidateNonnegativeFloat(material.emissionLuminance, "emission_luminance");
         ValidateUnitColor(material.emissionColor, "emission_color");
+
+        if(!ColorSpace::ValidColorInput(material.emissionInput) || material.emissionInput.mode == ColorInputMode::Kelvin)
+        {
+            throw std::runtime_error("emission_color_input must be srgb, displayP3, rec2020 or wavelength, with purity 0-1 and "
+                "380-700 nm");
+        }
         ValidateUnitFloat(material.subsurfaceWeight, "subsurface_weight");
         ValidateUnitColor(material.subsurfaceColor, "subsurface_color");
 
@@ -757,6 +763,27 @@ namespace
             staged.emissionColor = ReadFloat3(document, "emission_color");
         }
 
+        // Working color space CS10/CS10c (optional; absent = sRGB values, purity 0).
+        if(document.contains("emission_color_input"))
+        {
+            const json& input = document.at("emission_color_input");
+
+            if(!input.is_string() || !ColorSpace::ParseInputMode(input.get<std::string>(), staged.emissionInput.mode))
+            {
+                throw std::runtime_error("emission_color_input must be srgb, displayP3, rec2020 or wavelength");
+            }
+        }
+
+        if(document.contains("emission_color_wavelength"))
+        {
+            staged.emissionInput.wavelength = ReadFiniteFloat(document, "emission_color_wavelength");
+        }
+
+        if(document.contains("emission_color_purity"))
+        {
+            staged.emissionInput.purity = ReadFiniteFloat(document, "emission_color_purity");
+        }
+
         if(document.contains("shadowMode"))
         {
             staged.shadowMode = ParseShadowMode(document.at("shadowMode").get<std::string>());
@@ -802,7 +829,7 @@ namespace
         }
     }
 
-    // Subsurface (P-13): OpenPBR subsurface_* and the Engine's base-colour tint option, plus the subsurface colour texture.
+    // Subsurface (P-13): OpenPBR subsurface_* and the Engine's base-color tint option, plus the subsurface color texture.
     // Optional keys written only when they differ from their defaults, so every earlier material keeps its exact document.
     void ReadSubsurfaceFields(const json& document, MaterialAssetData& staged)
     {
@@ -884,7 +911,7 @@ namespace
         }
     }
 
-    // Layer maps: three optional texture slots and the base-colour tint options. As above, a key is written only when it
+    // Layer maps: three optional texture slots and the base-color tint options. As above, a key is written only when it
     // differs from its default, so every earlier material keeps its exact document.
     void ReadLayerMapFields(const json& document, MaterialAssetData& staged)
     {
@@ -946,7 +973,7 @@ namespace
         }
     }
 
-    // Vertex colours: a key is written only when it differs from its default, so every earlier material keeps its document.
+    // Vertex colors: a key is written only when it differs from its default, so every earlier material keeps its document.
     void ReadVertexColorFields(const json& document, MaterialAssetData& staged)
     {
         if(document.contains("vertexColorTint"))
@@ -1067,6 +1094,21 @@ namespace
         if(material.emissionColor != defaults.emissionColor)
         {
             document["emission_color"] = material.emissionColor;
+        }
+
+        if(material.emissionInput.mode != defaults.emissionInput.mode)
+        {
+            document["emission_color_input"] = ColorSpace::InputModeName(material.emissionInput.mode);
+        }
+
+        if(material.emissionInput.wavelength != defaults.emissionInput.wavelength)
+        {
+            document["emission_color_wavelength"] = material.emissionInput.wavelength;
+        }
+
+        if(material.emissionInput.purity != defaults.emissionInput.purity)
+        {
+            document["emission_color_purity"] = material.emissionInput.purity;
         }
 
         if(material.shadowMode != defaults.shadowMode)

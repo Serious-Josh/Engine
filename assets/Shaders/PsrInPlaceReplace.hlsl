@@ -12,7 +12,7 @@
 // pixel's 2x2 quad computed analytically from the recovered triangle instead of by the rasterizer.
 //
 // G-buffer of a replaced pixel (Triangle.hlsl's encodings, the reflected surface B mirrored into the virtual image Bv):
-//   material        B's base colour and roughness, PSR.1's PathTraceBuildSurface (texture LOD 0, wrap, s1)
+//   material        B's base color and roughness, PSR.1's PathTraceBuildSurface (texture LOD 0, wrap, s1)
 //   surface         reflect(B's shading normal facing the reflected ray), -(B's material index + 1)
 //   geometricNormal reflect(B's face normal facing the reflected ray), B's metallic. The face normal, not the raster's
 //                   interpolated normal, because PSR.1's vertex 1 is built from it.
@@ -77,7 +77,7 @@ cbuffer PsrInPlaceConstants : register(b0)
     uint materialTableCosineMapping;
     // Layer maps: the layer map UV target's UAV (RR's guides read the replacement's maps at its UV), or 0xFFFFFFFF.
     uint layerMapUVOutputIndex;
-    // Vertex colours: the vertex colour target's UAV, likewise, or 0xFFFFFFFF.
+    // Vertex colors: the vertex color target's UAV, likewise, or 0xFFFFFFFF.
     uint vertexColorOutputIndex;
     // Decal phase P1: the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
     uint decalFrameIndex;
@@ -218,7 +218,7 @@ struct PathTracePayload
     // OpenPBR's packed coat smooth normal and anisotropy tangent (PathTraceReference.hlsl's payload).
     uint packedSmoothNormal;
     uint packedTangent;
-    // The mesh's vertex colour, white where the material does not use it.
+    // The mesh's vertex color, white where the material does not use it.
     uint vertexColor;
     // Memory phase D: the hit's texture logFootprint and triangle curvature (RayConePackHit).
     uint rayConeHit;
@@ -226,7 +226,7 @@ struct PathTracePayload
 
 // PathTraceClosestHit with the committed RayQuery hit in place of the closest-hit intrinsics. cone: the reflected ray's cone
 // (memory phase D, RayCone.hlsli), for the hit's texture level.
-PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE> query, RayCone cone)
+PathTracePayload PsrClosestHit(RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query, RayCone cone)
 {
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     RayTracingInstanceData instance = instances[query.CommittedInstanceID()];
@@ -441,7 +441,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
     surface.packedTangent = payload.packedTangent;
 
     Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(material.textureIndex)];
-    float3 baseTexel = RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb;
+    float3 baseTexel = WorkingFromAsset(RayConeSample(baseColorTexture, materialSampler, payload.uv, hitLogFootprint).rgb);
 
     // The routes' row of the material table is read through materials, as MaterialResolveLayerMaps reads the maps'.
     [branch]
@@ -452,7 +452,7 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 
     surface.baseColor = max(material.baseColor * baseTexel, 0.0f);
 #if PSR_DIAGNOSTIC_HITS
-    g_psrSampling.rawBaseColor = baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb;
+    g_psrSampling.rawBaseColor = WorkingFromAsset(baseColorTexture.SampleLevel(materialSampler, payload.uv, 0.0f).rgb);
 #endif
 
     if(MaterialHasSubsurface(material))
@@ -534,7 +534,7 @@ static const uint PSR_DIAGNOSTIC_DEPTH_RANGE = 4u;
 static const uint PSR_DIAGNOSTIC_RECOVERY_FAILED = 5u;
 
 // Record (128 bytes): outcome, committed InstanceID, PrimitiveIndex, RayT | barycentrics (b1, b2), UV | raw normal
-// texel rg, raw roughness and metallic channels | raw base colour, metallic | tangent-space normal, roughness | world
+// texel rg, raw roughness and metallic channels | raw base color, metallic | tangent-space normal, roughness | world
 // shading normal (before encoding), PSR.1 state | at PSR.1's UV with this hit's frame: raw normal rg, world normal |
 // the mirror's emulated fp16 surface.xyz and geometricNormal.xyz, packed.
 void PsrStoreDiagnostic(uint2 pixel, uint outcome, uint instanceID, uint primitiveIndex, float hitDistance,
@@ -582,7 +582,7 @@ void PsrStoreDiagnosticOutcome(uint2 pixel, uint outcome)
 }
 
 // Decal phase P1: the G-buffer's own tier on the replacement (the resolve ran before this pass, on the mirror): its base
-// colour, roughness, metalness and shading normal (facing the reflected ray), at its world position.
+// color, roughness, metalness and shading normal (facing the reflected ray), at its world position.
 void PsrApplyDecals(float3 position, float3 rayDirection, float coneWidth, float3 geometricNormal,
     inout PathTraceSurface replacement, inout float3 shadingNormal)
 {
@@ -641,7 +641,7 @@ PixelOutput PSMain(VertexOutput input)
         return (PixelOutput)0;
     }
 
-    // The mirror, decoded as PSR.1 decodes its G-buffer sample. The reflection does not depend on its base colour.
+    // The mirror, decoded as PSR.1 decodes its G-buffer sample. The reflection does not depend on its base color.
     PathTracePrimaryCamera camera;
     camera.inverseCameraRelativeViewProjection = inverseCameraRelativeViewProjection;
     camera.cameraPosition = cameraPosition;
@@ -708,7 +708,7 @@ PixelOutput PSMain(VertexOutput input)
     RayCone reflectedCone = RayConeRasterPrimary(inverseCameraRelativeViewProjection, resolution, mirrorPoint,
         textureMipBias);
     g_visibilityCone = reflectedCone;
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
     MATERIAL_ALPHA_TEST_PROCEED(query, instanceDataIndex, materialBufferIndex)
@@ -757,7 +757,7 @@ PixelOutput PSMain(VertexOutput input)
         // B's delta reflection keeps the cone, widened by B's curvature.
         reflectedCone = RayConeScatter(reflectedCone, payload.hitDistance, RayConeHitCurvature(payload.rayConeHit), 0.0f);
         g_visibilityCone = reflectedCone;
-        RayQuery<RAY_FLAG_NONE> terminalQuery;
+        RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> terminalQuery;
         terminalQuery.TraceRayInline(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
 
         MATERIAL_ALPHA_TEST_PROCEED(terminalQuery, instanceDataIndex, materialBufferIndex)

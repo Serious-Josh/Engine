@@ -96,6 +96,12 @@ public:
     }
 
     void ResetThumbnailRequests();
+    // p2b: material and mesh thumbnails render again (the working color space changed), as the Refresh button does.
+    void InvalidateRenderedThumbnails()
+    {
+        m_materialRequestsReset = true;
+        m_materialImagesInvalidated = true;
+    }
     // Borrowed renderer service; Renderer owns all material thumbnail GPU resources.
     // The first call fixes the browsing root to the active project's root.
     void ConfigureMaterialThumbnails(Renderer& renderer, const ProjectPaths& projectPaths);

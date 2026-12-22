@@ -13,7 +13,7 @@
 //     piece's own value. A corner merely being fluid is never enough.
 // This is D2's corner rule without its first tier (the straight-path traversal per corner), which is the costly part: a corner joined
 // only by a straight line through open sub-cells, but by no link path inside the footprint, is left out. Every choice is deterministic
-// and every value is a convex blend of premultiplied pieces, so colour stays tied to density.
+// and every value is a convex blend of premultiplied pieces, so color stays tied to density.
 
 #ifndef AIR_MIST_RENDER_HLSLI
 #define AIR_MIST_RENDER_HLSLI

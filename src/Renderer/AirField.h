@@ -175,7 +175,7 @@ struct AirMistSettings
     bool enabled = false;
     // No mist transport (and no dissipation); the air, recentring, rebuild remapping and clears continue.
     bool paused = false;
-    // Per second: all mist (density and colour together) scales by exp(-dissipationRate * t).
+    // Per second: all mist (density and color together) scales by exp(-dissipationRate * t).
     float dissipationRate = 0.0f;
     // AIR.4F.2d.4 Stage 2c.4: conservative finite-volume transport (AirMistFlux.hlsl) in projected steps, in place of the advective step;
     // on by default. Steps without the projection keep the advective transport whatever this says. The Engine clears it only for an
@@ -189,7 +189,7 @@ struct AirMistSettings
 };
 
 // AIR.4F: the mist's read-only views, for its consumers. Each piece's buffer holds one float4 per cell in the velocity layout:
-// premultiplied (density-weighted colour, density). Valid only with the field's binding, and only while mist is enabled.
+// premultiplied (density-weighted color, density). Valid only with the field's binding, and only while mist is enabled.
 struct AirMistBinding
 {
     std::uint32_t valid = 0;

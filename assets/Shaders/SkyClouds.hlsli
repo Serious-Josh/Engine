@@ -4359,12 +4359,12 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
         float4 previous = float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 nearestMin = float4(1.0e30f, 1.0e30f, 1.0e30f, 1.0e30f);
         float4 nearestMax = -nearestMin;
-        // Clouds pass 2: the history's own moments over the 4x4 taps (optical depth; the colour weighted by opacity), for the
+        // Clouds pass 2: the history's own moments over the 4x4 taps (optical depth; the color weighted by opacity), for the
         // spatial clamp below.
         float tapDepthSum = 0.0f;
         float tapDepthSquares = 0.0f;
-        float3 tapColourSum = float3(0.0f, 0.0f, 0.0f);
-        float3 tapColourSquares = float3(0.0f, 0.0f, 0.0f);
+        float3 tapColorSum = float3(0.0f, 0.0f, 0.0f);
+        float3 tapColorSquares = float3(0.0f, 0.0f, 0.0f);
         float tapOpacitySum = 0.0f;
 
         [unroll]
@@ -4376,12 +4376,12 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
                 const float4 tap = history.Load(int3(clamp(base + int2(column - 1, row - 1), int2(0, 0), last), 0));
                 previous += tap * (wx[column] * wy[row]);
                 const float tapOpacity = 1.0f - saturate(tap.a);
-                const float3 tapColour = tap.rgb / max(tapOpacity, 0.02f);
+                const float3 tapColor = tap.rgb / max(tapOpacity, 0.02f);
                 const float tapDepth = SkyCloudClampSpace(tap).a;
                 tapDepthSum += tapDepth;
                 tapDepthSquares += tapDepth * tapDepth;
-                tapColourSum += tapOpacity * tapColour;
-                tapColourSquares += tapOpacity * tapColour * tapColour;
+                tapColorSum += tapOpacity * tapColor;
+                tapColorSquares += tapOpacity * tapColor * tapColor;
                 tapOpacitySum += tapOpacity;
 
                 if(row >= 1 && row <= 2 && column >= 1 && column <= 2)
@@ -4406,29 +4406,29 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
             const float tapMargin = SKY_CLOUD_SELF_CLAMP_SIGMAS * tapDepthSigma + 0.05f;
             const float selfDepth = clamp(SkyCloudClampSpace(previous).a, tapDepthMean - tapMargin, tapDepthMean + tapMargin);
             const float selfOpacity = 1.0f - saturate(previous.a);
-            float3 selfColour = previous.rgb / max(selfOpacity, 0.02f);
+            float3 selfColor = previous.rgb / max(selfOpacity, 0.02f);
 
             if(tapOpacitySum > 0.05f)
             {
-                const float3 tapColourMean = tapColourSum / tapOpacitySum;
-                const float3 tapColourSigma = sqrt(max(tapColourSquares / tapOpacitySum - tapColourMean * tapColourMean, 0.0f));
-                const float3 tapColourMargin = SKY_CLOUD_SELF_CLAMP_SIGMAS * tapColourSigma + 0.05f * tapColourMean;
-                selfColour = clamp(selfColour, tapColourMean - tapColourMargin, tapColourMean + tapColourMargin);
+                const float3 tapColorMean = tapColorSum / tapOpacitySum;
+                const float3 tapColorSigma = sqrt(max(tapColorSquares / tapOpacitySum - tapColorMean * tapColorMean, 0.0f));
+                const float3 tapColorMargin = SKY_CLOUD_SELF_CLAMP_SIGMAS * tapColorSigma + 0.05f * tapColorMean;
+                selfColor = clamp(selfColor, tapColorMean - tapColorMargin, tapColorMean + tapColorMargin);
             }
 
             const float selfTransmittance = exp(-selfDepth);
-            previous = float4(selfColour * (1.0f - selfTransmittance), selfTransmittance);
+            previous = float4(selfColor * (1.0f - selfTransmittance), selfTransmittance);
         }
 
         previous.rgb *= cloudHistoryScale;
         const float motion = length(lookup.uv * size - (float2(pixel) + 0.5f));
 
-        // The neighbourhood's moments: the clouds' own colour (the light over the opacity), weighted by the opacity, and the optical
-        // depth. Clouds pass 2: the light is the clouds' colour times their opacity, so clamped as it was (each channel apart) an
+        // The neighbourhood's moments: the clouds' own color (the light over the opacity), weighted by the opacity, and the optical
+        // depth. Clouds pass 2: the light is the clouds' color times their opacity, so clamped as it was (each channel apart) an
         // opaque history among thinner traces kept its opacity but took their dimmer light: opaque dark pixels, the navy specks
-        // along the far deck at Medium (the 1-in-16 traces there mix gaps and cloud). The colour and the opacity are clamped apart.
-        float3 colourSum = float3(0.0f, 0.0f, 0.0f);
-        float3 colourSquares = float3(0.0f, 0.0f, 0.0f);
+        // along the far deck at Medium (the 1-in-16 traces there mix gaps and cloud). The color and the opacity are clamped apart.
+        float3 colorSum = float3(0.0f, 0.0f, 0.0f);
+        float3 colorSquares = float3(0.0f, 0.0f, 0.0f);
         float opacitySum = 0.0f;
         float depthSum = 0.0f;
         float depthSquares = 0.0f;
@@ -4453,7 +4453,7 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
                 const int2 at = clamp(int2(block) + int2(x, y), int2(0, 0), lastBlock);
                 const float4 sample = trace.Load(int3(at, 0));
                 const float opacity = 1.0f - saturate(sample.a);
-                const float3 colour = sample.rgb / max(opacity, 0.02f);
+                const float3 color = sample.rgb / max(opacity, 0.02f);
                 const float opticalDepth = SkyCloudClampSpace(sample).a;
                 const float2 tracedAt = float2(SkyCloudTracedPixel(uint2(at), cloudFrame));
                 const float2 away = tracedAt - float2(pixel);
@@ -4462,8 +4462,8 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
                 // every trace counted alike, the block's sixteen pixels shared one set of bounds and a clamped history snapped to the
                 // same value across the block: squares on pans.
                 const float momentWeight = 0.1f + exp(-dot(away, away) / (2.0f * float(cloudBlockSize * cloudBlockSize)));
-                colourSum += momentWeight * opacity * colour;
-                colourSquares += momentWeight * opacity * colour * colour;
+                colorSum += momentWeight * opacity * color;
+                colorSquares += momentWeight * opacity * color * color;
                 opacitySum += momentWeight * opacity;
                 depthSum += momentWeight * opticalDepth;
                 depthSquares += momentWeight * opticalDepth * opticalDepth;
@@ -4489,15 +4489,15 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
         const float depthSigma = sqrt(max(depthSquares / momentSum - depthMean * depthMean, 0.0f));
         const float depthMargin = sigmas * depthSigma + share * depthMean + lerp(0.05f, 0.15f, still);
         const float previousOpacity = 1.0f - saturate(previous.a);
-        float3 colour = previous.rgb / max(previousOpacity, 0.02f);
+        float3 color = previous.rgb / max(previousOpacity, 0.02f);
 
-        // The colour only where the neighbourhood has cloud to compare it with (clear sky has no colour of its own).
+        // The color only where the neighbourhood has cloud to compare it with (clear sky has no color of its own).
         if(opacitySum > 0.0056f * momentSum)
         {
-            const float3 colourMean = colourSum / opacitySum;
-            const float3 colourSigma = sqrt(max(colourSquares / opacitySum - colourMean * colourMean, 0.0f));
-            const float3 colourMargin = sigmas * colourSigma + share * colourMean;
-            colour = clamp(colour, colourMean - colourMargin, colourMean + colourMargin);
+            const float3 colorMean = colorSum / opacitySum;
+            const float3 colorSigma = sqrt(max(colorSquares / opacitySum - colorMean * colorMean, 0.0f));
+            const float3 colorMargin = sigmas * colorSigma + share * colorMean;
+            color = clamp(color, colorMean - colorMargin, colorMean + colorMargin);
         }
 
         const float previousDepth = SkyCloudClampSpace(previous).a;
@@ -4527,7 +4527,7 @@ void CSCloudReproject(uint3 dispatchThread : SV_DispatchThreadID)
 
         // Clouds pass 2: the clamp works on optical depth, the blend on transmittance (blended as optical depths, a little dense
         // cloud hid the background as a dense pixel does while adding only its share of light).
-        float4 blended = float4(colour * (1.0f - transmittance), transmittance);
+        float4 blended = float4(color * (1.0f - transmittance), transmittance);
 
         // Clouds pass 2 (RESEARCH_NOTES A1): every pixel takes in this frame's estimate, weighted by how near the traces were: a
         // pixel had fresh data only on its own trace (one frame in 16 at Medium), so each held its few traces' hit or miss of a thin

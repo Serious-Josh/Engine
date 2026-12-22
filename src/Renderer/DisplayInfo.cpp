@@ -185,6 +185,17 @@ bool DisplayInfo::Read(void* windowHandle)
             description.maxLuminanceNits = output.MaxLuminance;
             description.maxFullFrameLuminanceNits = output.MaxFullFrameLuminance;
             description.minLuminanceNits = output.MinLuminance;
+            const float reported[4][2] = {{output.RedPrimary[0], output.RedPrimary[1]}, {output.GreenPrimary[0],
+                output.GreenPrimary[1]}, {output.BluePrimary[0], output.BluePrimary[1]}, {output.WhitePoint[0], output.WhitePoint[1]}};
+
+            for(int c = 0; c < 3; ++c)
+            {
+                description.primaries[c][0] = reported[c][0];
+                description.primaries[c][1] = reported[c][1];
+            }
+
+            description.whitePoint[0] = reported[3][0];
+            description.whitePoint[1] = reported[3][1];
             description.deviceName = output.DeviceName;
             description.monitor = output.Monitor;
             description.sdrWhiteNits = QuerySdrWhiteNits(description.deviceName);
@@ -201,7 +212,11 @@ bool DisplayInfo::Read(void* windowHandle)
     Log::Info("Display: " + Narrow(description.deviceName) + (description.hdrEnabled ? ", HDR on" : ", HDR off") +
         ", peak " + std::to_string(static_cast<int>(description.maxLuminanceNits)) + " nits (full frame " +
         std::to_string(static_cast<int>(description.maxFullFrameLuminanceNits)) + "), SDR white " +
-        std::to_string(static_cast<int>(description.sdrWhiteNits + 0.5f)) + " nits.");
+        std::to_string(static_cast<int>(description.sdrWhiteNits + 0.5f)) + " nits, primaries R " +
+        std::to_string(description.primaries[0][0]).substr(0, 5) + "," + std::to_string(description.primaries[0][1]).substr(0, 5) +
+        " G " + std::to_string(description.primaries[1][0]).substr(0, 5) + "," + std::to_string(description.primaries[1][1]).substr(0, 5) +
+        " B " + std::to_string(description.primaries[2][0]).substr(0, 5) + "," + std::to_string(description.primaries[2][1]).substr(0, 5) +
+        " W " + std::to_string(description.whitePoint[0]).substr(0, 5) + "," + std::to_string(description.whitePoint[1]).substr(0, 5) + ".");
     m_description = description;
     return true;
 }

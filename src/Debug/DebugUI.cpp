@@ -1,4 +1,5 @@
 #include "DebugUI.h"
+#include "Editor/SliderInput.h"
 #include "Debug/MemoryProfilerWindow.h"
 #include "LightingModeTransitionPresentation.h"
 
@@ -280,7 +281,7 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
             monitor.ResetExcursions();
         }
 
-        if (ImGui::SliderFloat("Spike/drop threshold (ms)", &monitor.threshold, 0.01f, 5.0f, "%.2f"))
+        if (SliderInput::SliderFloat("Spike/drop threshold (ms)", &monitor.threshold, 0.01f, 5.0f, "%.2f"))
         {
             monitor.ResetExcursions();
         }
@@ -1366,7 +1367,7 @@ bool DebugUI::OverrideCheckbox(const char* label, bool value, std::optional<bool
 float DebugUI::OverrideSliderFloat(const char* label, float value, float minimum, float maximum, const char* format,
     int flags, std::optional<float>& slot, RenderingOverrideField field)
 {
-    if(ImGui::SliderFloat(label, &value, minimum, maximum, format, flags))
+    if(SliderInput::SliderFloat(label, &value, minimum, maximum, format, flags))
     {
         slot = value;
     }
@@ -1380,7 +1381,7 @@ std::uint32_t DebugUI::OverrideSliderUInt(const char* label, std::uint32_t value
 {
     int edited = static_cast<int>(value);
 
-    if(ImGui::SliderInt(label, &edited, minimum, maximum, "%d", flags))
+    if(SliderInput::SliderInt(label, &edited, minimum, maximum, "%d", flags))
     {
         value = static_cast<std::uint32_t>((std::max)(edited, minimum));
         slot = value;
@@ -1611,6 +1612,15 @@ void DebugUI::DrawPathTraceReferenceSettings()
     const char* toneMappers[] = {"AgX", "GT7"};
     OverrideCombo("Tone mapper", effective.toneMapper, toneMappers, IM_ARRAYSIZE(toneMappers), overrides.toneMapper,
         RenderingOverrideField::toneMapper);
+    // p2b: switches live (shaders and pipelines rebuilt, lighting restarts); the project's saved setting is unchanged.
+    const char* workingColorSpaces[] = {"Linear Rec.709 (sRGB)", "Linear Rec.2020"};
+    OverrideCombo("Working color space", effective.workingColorSpace, workingColorSpaces, IM_ARRAYSIZE(workingColorSpaces),
+        overrides.workingColorSpace, RenderingOverrideField::workingColorSpace);
+
+    if(!m_workingColorSpaceStatus.empty())
+    {
+        ImGui::TextDisabled("%s", m_workingColorSpaceStatus.c_str());
+    }
 
     const bool transitionFailed = m_lightingTransition.stage == LightingModeTransitionStage::Failed &&
         m_lightingTransition.requested == GetLightingMode();
@@ -1655,7 +1665,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::Checkbox("ReGIR 32-cell grid", &m_restirPtRegirWindow32);
         // M5.6 flashing fix: slots per ReGIR cell (more slots: less cell-wide frame-to-frame fluctuation; build cost grows
         // linearly). 64 is the pre-fix value.
-        ImGui::SliderInt("ReGIR slots per cell", &m_restirPtRegirSlots, 16, 1024);
+        SliderInput::SliderInt("ReGIR slots per cell", &m_restirPtRegirSlots, 16, 1024);
         ImGui::Checkbox("ReGIR spot-cone bound", &m_restirPtRegirCone);
         ImGui::Checkbox("ReGIR direct fetch", &m_restirPtRegirDirect);
         // Point-light noise fix #1: slots drawn exactly in proportion to the cell target (off: 4-candidate RIS).
@@ -1692,8 +1702,8 @@ void DebugUI::DrawPathTraceReferenceSettings()
             ImGui::SetTooltip("On: surfaces seen through glass or in a mirror are lit by emissive meshes with light sampling.\n"
                 "Off: only bounces that happen to hit them (rooms behind windows flash).");
         }
-        ImGui::SliderFloat("Path regularization (least bounce roughness)", &m_pathStability.roughnessFloor, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Bounce brightness limit (EV 10 units, 0 = off)", &m_pathStability.indirectLimit, 0.0f, 2.0f, "%.3f");
+        SliderInput::SliderFloat("Path regularization (least bounce roughness)", &m_pathStability.roughnessFloor, 0.0f, 1.0f, "%.2f");
+        SliderInput::SliderFloat("Bounce brightness limit (EV 10 units, 0 = off)", &m_pathStability.indirectLimit, 0.0f, 2.0f, "%.3f");
 
         // ReSTIR GI outlier (boiling) filter by camera distance (2026-12-06): lower strength nearby keeps bright bounce light
         // from nearby lit surfaces; the far strength keeps the distant-tower noise fix. Off: the fixed 0.5 everywhere.
@@ -1706,10 +1716,10 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "Off: the fixed strength 0.5 everywhere (ENGINE_GI_BOILING_BY_DISTANCE=0 starts it off).");
         }
         ImGui::BeginDisabled(!boiling.enabled);
-        ImGui::SliderFloat("GI filter strength near", &boiling.nearStrength, 0.01f, 1.0f, "%.2f");
-        ImGui::SliderFloat("GI filter strength far", &boiling.farStrength, 0.01f, 1.0f, "%.2f");
-        ImGui::SliderFloat("GI filter start distance (m)", &boiling.startDistance, 0.0f, 200.0f, "%.1f");
-        ImGui::SliderFloat("GI filter end distance (m)", &boiling.endDistance, 0.0f, 200.0f, "%.1f");
+        SliderInput::SliderFloat("GI filter strength near", &boiling.nearStrength, 0.01f, 1.0f, "%.2f");
+        SliderInput::SliderFloat("GI filter strength far", &boiling.farStrength, 0.01f, 1.0f, "%.2f");
+        SliderInput::SliderFloat("GI filter start distance (m)", &boiling.startDistance, 0.0f, 200.0f, "%.1f");
+        SliderInput::SliderFloat("GI filter end distance (m)", &boiling.endDistance, 0.0f, 200.0f, "%.1f");
         boiling.endDistance = (std::max)(boiling.endDistance, boiling.startDistance);
         ImGui::EndDisabled();
 
@@ -1833,7 +1843,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::SetTooltip("Off draws every object at full detail, at every distance. Session only.");
     }
 
-    ImGui::Checkbox("Colour levels of detail", &m_meshLevelColors);
+    ImGui::Checkbox("Color levels of detail", &m_meshLevelColors);
 
     if (ImGui::IsItemHovered())
     {

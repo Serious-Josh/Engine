@@ -22,7 +22,7 @@ struct AirPressure::Constants
     std::uint32_t tableIndex = 0;
     std::uint32_t hierarchyIndex = 0;
     float ambientVelocity[3] = {0.0f, 0.0f, 0.0f};
-    std::uint32_t colour = 0;
+    std::uint32_t color = 0;
     Level level;
     Level coarse;
     std::uint32_t labelRound = 0;
@@ -74,7 +74,7 @@ constexpr const char* KernelNames[] = {"CSLabelInit", "CSLabelHook", "CSLabelJum
 // AIR A2/T2a: 128 with the relabel-reason counters (words 12 to 18).
 constexpr std::uint32_t TopologyBytes = 256;
 constexpr std::uint32_t GateFineSlots = 0;
-constexpr std::uint32_t GateFineColour = 12;
+constexpr std::uint32_t GateFineColor = 12;
 constexpr std::uint32_t GateSingle = 24;
 constexpr std::uint32_t GateLevels = 36;
 
@@ -411,9 +411,9 @@ bool AirPressure::Dispatch(ID3D12GraphicsCommandList* commandList, UploadBuffer&
         {
             offset = GateFineSlots;
         }
-        else if(shape == GroupShape::FineColour)
+        else if(shape == GroupShape::FineColor)
         {
-            offset = GateFineColour;
+            offset = GateFineColor;
         }
         else if(shape == GroupShape::LevelCells)
         {
@@ -439,7 +439,7 @@ bool AirPressure::Dispatch(ID3D12GraphicsCommandList* commandList, UploadBuffer&
         case GroupShape::FineSlots:
             commandList->Dispatch(GroupCount(fine[0], 8), GroupCount(fine[1], 8), GroupCount(fine[2], 8));
             break;
-        case GroupShape::FineColour:
+        case GroupShape::FineColor:
             commandList->Dispatch(GroupCount(fine[0] / 2, 8), GroupCount(fine[1], 8), GroupCount(fine[2], 8));
             break;
         case GroupShape::CoarseCells:
@@ -559,7 +559,7 @@ bool AirPressure::RecordHierarchy(ID3D12GraphicsCommandList* commandList, Upload
     {
         const bool fine = index == 0;
         constants.coarse = m_levels[index];
-        constants.colour = fine ? 0u : 1u;
+        constants.color = fine ? 0u : 1u;
 
         if(!fine)
         {
@@ -706,10 +706,10 @@ bool AirPressure::RecordIncrementalRebuild(ID3D12GraphicsCommandList* commandLis
         constants.boxSize[axis] = update.maximum[axis] - update.minimum[axis] + 1;
     }
 
-    constants.colour = update.forceRelabel ? 1u : 0u;
+    constants.color = update.forceRelabel ? 1u : 0u;
     bool recorded = run("CSTopologyCheck", GroupShape::Single) && run("CSTopologyArguments", GroupShape::Single);
     Mark(commandList, "topology check");
-    constants.colour = 0;
+    constants.color = 0;
 
     // F1a.3 closeout: the relabel, exactly as RecordRebuild records it, predicated on the check's result: when no relabel is needed the
     // GPU skips every one of its dispatches (D3D12 predication; the CPU never learns the outcome). The predicate is written above, then
@@ -754,11 +754,11 @@ bool AirPressure::RecordCycle(ID3D12GraphicsCommandList* commandList, UploadBuff
         {
             if(sweep > 0 || !firstFused)
             {
-                constants.colour = before ? 0 : 1;
+                constants.color = before ? 0 : 1;
                 smoothed = run(name, shape);
             }
 
-            constants.colour = before ? 1 : 0;
+            constants.color = before ? 1 : 0;
             smoothed = smoothed && run(name, shape);
         }
 
@@ -775,7 +775,7 @@ bool AirPressure::RecordCycle(ID3D12GraphicsCommandList* commandList, UploadBuff
 
     // Down: the fine level, then every coarse level above the coarsest.
     constants.coarse = m_levels.front();
-    bool recorded = smooth("CSSmoothFine", GroupShape::FineColour, true, false);
+    bool recorded = smooth("CSSmoothFine", GroupShape::FineColor, true, false);
     Mark(commandList, "fine smoothing");
     // AIR.4E.6: the restrictions run one thread per child (AirPressure.hlsl).
     constants.firstSweepFused = fusedInto(0) ? 1u : 0u;
@@ -815,7 +815,7 @@ bool AirPressure::RecordCycle(ID3D12GraphicsCommandList* commandList, UploadBuff
     constants.coarse = m_levels.front();
     recorded = recorded && run("CSProlongFine", GroupShape::FineSlots);
     Mark(commandList, "fine prolongation");
-    recorded = recorded && smooth("CSSmoothFine", GroupShape::FineColour, false, false);
+    recorded = recorded && smooth("CSSmoothFine", GroupShape::FineColor, false, false);
     Mark(commandList, "fine smoothing");
     return recorded;
 }

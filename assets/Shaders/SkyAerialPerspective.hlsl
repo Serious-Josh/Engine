@@ -1,4 +1,4 @@
-// Physical sky S3 (§4.7): the aerial-perspective composite. A full-screen triangle into the HDR scene colour at output resolution,
+// Physical sky S3 (§4.7): the aerial-perspective composite. A full-screen triangle into the HDR scene color at output resolution,
 // after upscaling and before haze, mist and tone mapping, in every mode (packaged builds included). Each geometry pixel reads the
 // volume SkyAtmosphere::RecordAerialPerspective built this frame at its distance from the camera and blends straight alpha
 // (light / (1 - T), 1 - T), which gives scene * T + light. Sky pixels (depth 1) already carry the atmosphere and are untouched.

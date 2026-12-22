@@ -1,11 +1,12 @@
 // Ray Tracing mode L3b: the probe volume's update (ProbeVolume.hlsli for the layout and the readers).
 // CSProbeTrace: one group per probe updated this frame, one ray per thread in a spherical Fibonacci set rotated every frame.
-//   A hit is shaded cheaply (ProbeHitShading.hlsli), as Metro Exodus Enhanced shades its GI hits: the material's average colour (its texture's last
+//   A hit is shaded cheaply (ProbeHitShading.hlsli), as Metro Exodus Enhanced shades its GI hits: the material's average color (its texture's last
 //   mip), the sun through its cascades and the atlas's shadowed Lights (ShadowData.hlsli, no shadow rays), the previous
 //   frame's probes for the further bounces, and its average emission. A miss takes the sky. Writes radiance and distance.
 // CSProbeBlend: the same group per probe blends its rays into the probe's irradiance and distance texels with hysteresis,
 //   restarting a slot that the moving grid handed a new probe, then copies the octahedral borders.
 #include "MaterialAlphaTest.hlsli"
+#include "ColorSpace.hlsli"
 #include "SceneLights.hlsli"
 #include "SceneRayMask.hlsli"
 #include "ShadowData.hlsli"
@@ -226,8 +227,8 @@ void CSProbeBlend(uint3 group : SV_GroupID, uint thread : SV_GroupIndex)
         float blend = restart ? 0.0f : hysteresis;
 
         // Large changes (a light switched, a door opened) shorten the history.
-        const float previousLuminance = dot(previous, float3(0.2126f, 0.7152f, 0.0722f));
-        const float valueLuminance = dot(value, float3(0.2126f, 0.7152f, 0.0722f));
+        const float previousLuminance = dot(previous, WorkingLuminanceWeights);
+        const float valueLuminance = dot(value, WorkingLuminanceWeights);
 
         if(abs(valueLuminance - previousLuminance) > 0.25f * max(previousLuminance, valueLuminance) + 1.0e-3f)
         {

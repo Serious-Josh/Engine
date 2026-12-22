@@ -81,6 +81,13 @@ public:
     // (archive) scene has none yet: decals are cooked in a later phase.
     bool CaptureSceneDecals(DecalFrameInput& frame, std::string& error);
 
+    // Post processing: the scene's Post Volumes at their current worlds (FileSceneRuntime::CapturePostVolumes; none without a document),
+    // and its effective Look: its own, else (a Local Level in a valid World) its World's, else none (the project's base look).
+    void CapturePostVolumes(std::vector<PostProcessSettings::VolumeInstance>& volumes) const;
+    std::optional<PostLook> GetEffectivePostLook() const;
+    // PP3: render slots whose Render Options turn motion blur off (FileSceneRuntime::CaptureMotionBlurExclusions).
+    const std::vector<std::uint32_t>& CaptureMotionBlurExclusions() const;
+
     // Decal phase P4: the frame's accumulation change (FileSceneRuntime::CaptureAccumulation). Levels load their bricks from
     // the file beside their scene (a packaged game: its archive entry). Painted bricks of a level that unloads before it is
     // saved are kept until the save.
@@ -259,6 +266,10 @@ public:
     bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     // Decal phase P0: add, change or remove the object's Decal.
+    bool SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,
+        const std::optional<PostVolumeComponent>& replacement, std::string* errorMessage = nullptr);
+    bool SetScenePostLook(const std::optional<PostLook>& expected, const std::optional<PostLook>& replacement,
+        std::string* errorMessage = nullptr);
     bool SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
         const std::optional<DecalComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection, const std::optional<ThreadSetComponent>& expected,

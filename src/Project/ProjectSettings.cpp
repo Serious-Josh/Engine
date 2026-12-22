@@ -38,6 +38,9 @@ namespace
     constexpr std::pair<ProjectToneMapper, std::string_view> kToneMappers[] = {
         {ProjectToneMapper::AgX, "agx"},
         {ProjectToneMapper::GT7, "gt7"}};
+    constexpr std::pair<ProjectWorkingColorSpace, std::string_view> kWorkingColorSpaces[] = {
+        {ProjectWorkingColorSpace::Rec709, "rec709"},
+        {ProjectWorkingColorSpace::Rec2020, "rec2020"}};
     constexpr std::pair<ProjectDisplacementQuality, std::string_view> kDisplacementQualities[] = {
         {ProjectDisplacementQuality::Off, "off"},
         {ProjectDisplacementQuality::Low, "low"},
@@ -51,6 +54,13 @@ namespace
     constexpr std::pair<ProjectDisplayBrightness, std::string_view> kDisplayBrightnessModes[] = {
         {ProjectDisplayBrightness::Auto, "auto"},
         {ProjectDisplayBrightness::Manual, "manual"}};
+    constexpr std::pair<ProjectPostQuality, std::string_view> kPostQualities[] = {
+        {ProjectPostQuality::Medium, "medium"},
+        {ProjectPostQuality::High, "high"}};
+    constexpr std::pair<ProjectDisplayGamut, std::string_view> kDisplayGamuts[] = {
+        {ProjectDisplayGamut::Auto, "auto"},
+        {ProjectDisplayGamut::DisplayP3, "displayP3"},
+        {ProjectDisplayGamut::Rec2020, "rec2020"}};
     constexpr std::pair<ProjectReflexMode, std::string_view> kReflexModes[] = {
         {ProjectReflexMode::Off, "off"},
         {ProjectReflexMode::On, "on"},
@@ -200,6 +210,45 @@ namespace
             value = static_cast<float>(clamped);
         }
 
+        void Float3(std::string_view key, std::array<float, 3>& value, float minimum, float maximum) const
+        {
+            const auto* member = Find(key);
+
+            if(!member)
+            {
+                return;
+            }
+
+            if(!member->is_array() || member->size() != 3 || !(*member)[0].is_number() || !(*member)[1].is_number() ||
+                !(*member)[2].is_number())
+            {
+                Warn(key, "must be three numbers; using the default");
+                return;
+            }
+
+            for(std::size_t channel = 0; channel < 3; ++channel)
+            {
+                const double read = (*member)[channel].get<double>();
+                value[channel] = std::isfinite(read) ?
+                    static_cast<float>(std::clamp(read, static_cast<double>(minimum), static_cast<double>(maximum))) : value[channel];
+            }
+        }
+
+        void Text(std::string_view key, std::string& value) const
+        {
+            if(const auto* member = Find(key))
+            {
+                if(member->is_string())
+                {
+                    value = member->get<std::string>();
+                }
+                else
+                {
+                    Warn(key, "must be a string; using the default");
+                }
+            }
+        }
+
         template <typename Enum, std::size_t Count>
         void Name(std::string_view key, Enum& value, const std::pair<Enum, std::string_view> (&table)[Count]) const
         {
@@ -261,10 +310,62 @@ namespace
         std::vector<std::string>& m_warnings;
     };
 
+    // The project's base look (PostProcessSettings.h). Every value is written; reading clamps to the validator's ranges.
+    void ReadPostLook(const FieldReader& reader, PostLook& look)
+    {
+        reader.Bool("bloom", look.bloom);
+        reader.Float("bloomStrength", look.bloomStrength, 0.0f, 1.0f);
+        reader.Float("bloomSpread", look.bloomSpread, 0.0f, 4.0f);
+        reader.Bool("glare", look.glare);
+        reader.Float("glareStrength", look.glareStrength, 0.0f, 10.0f);
+        reader.Bool("halation", look.halation);
+        reader.Float("halationAmount", look.halationAmount, 0.0f, 4.0f);
+        reader.Float3("halationTint", look.halationTint, 0.0f, 1.0f);
+        reader.Bool("ghosts", look.ghosts);
+        reader.Float("ghostStrength", look.ghostStrength, 0.0f, 10.0f);
+        reader.Bool("grading", look.grading);
+        const auto grade = reader.Child("grade");
+        PostGrade& g = look.grade;
+        grade.Float("temperature", g.temperature, PostGrade::MinimumTemperature, PostGrade::MaximumTemperature);
+        grade.Float("tint", g.tint, -1.0f, 1.0f);
+        grade.Float("exposure", g.exposure, -10.0f, 10.0f);
+        grade.Float("contrast", g.contrast, 0.0f, 4.0f);
+        grade.Float("saturation", g.saturation, 0.0f, 4.0f);
+        grade.Float("vibrance", g.vibrance, -1.0f, 1.0f);
+        grade.Float3("lift", g.lift, -1.0f, 1.0f);
+        grade.Float3("gamma", g.gamma, 0.1f, 10.0f);
+        grade.Float3("gain", g.gain, 0.0f, 10.0f);
+        grade.Float3("mixRed", g.mixRed, -4.0f, 4.0f);
+        grade.Float3("mixGreen", g.mixGreen, -4.0f, 4.0f);
+        grade.Float3("mixBlue", g.mixBlue, -4.0f, 4.0f);
+        grade.Text("lut", g.lut);
+        grade.Float("lutStrength", g.lutStrength, 0.0f, 1.0f);
+    }
+
+    nlohmann::json WritePostLook(const PostLook& look)
+    {
+        const auto array3 = [](const std::array<float, 3>& value) { return nlohmann::json::array({value[0], value[1], value[2]}); };
+        const PostGrade& g = look.grade;
+        return {
+            {"bloom", look.bloom}, {"bloomStrength", look.bloomStrength}, {"bloomSpread", look.bloomSpread},
+            {"glare", look.glare}, {"glareStrength", look.glareStrength},
+            {"halation", look.halation}, {"halationAmount", look.halationAmount}, {"halationTint", array3(look.halationTint)},
+            {"ghosts", look.ghosts}, {"ghostStrength", look.ghostStrength},
+            {"grading", look.grading},
+            {"grade", {{"temperature", g.temperature}, {"tint", g.tint}, {"exposure", g.exposure}, {"contrast", g.contrast},
+                {"saturation", g.saturation}, {"vibrance", g.vibrance}, {"lift", array3(g.lift)}, {"gamma", array3(g.gamma)},
+                {"gain", array3(g.gain)}, {"mixRed", array3(g.mixRed)}, {"mixGreen", array3(g.mixGreen)},
+                {"mixBlue", array3(g.mixBlue)}, {"lut", g.lut}, {"lutStrength", g.lutStrength}}}};
+    }
+
     void ReadRendering(const FieldReader& rendering, RenderingSettings& settings)
     {
         rendering.Name("lightingMode", settings.lightingMode, kLightingModes);
         rendering.Name("toneMapper", settings.toneMapper, kToneMappers);
+        // Working color space: an older file has none, so it keeps Rec.709 (exactly its earlier rendering).
+        // Files written before the "color" spelling have "workingColourSpace": read as an alias; "workingColorSpace" wins.
+        rendering.Name("workingColourSpace", settings.workingColorSpace, kWorkingColorSpaces);
+        rendering.Name("workingColorSpace", settings.workingColorSpace, kWorkingColorSpaces);
 
         // R1.3: an older file has no group, so it keeps the defaults (its earlier behaviour).
         const auto volumetrics = rendering.Child("volumetrics");
@@ -302,6 +403,12 @@ namespace
         display.Float("paperWhiteNits", settings.display.paperWhiteNits, Display::MinimumPaperWhiteNits,
             Display::MaximumPaperWhiteNits);
         display.Float("peakNits", settings.display.peakNits, Display::MinimumPeakNits, Display::MaximumPeakNits);
+        display.Name("gamut", settings.display.gamut, kDisplayGamuts);
+
+        // Post processing: an older file has no group, so every effect stays off.
+        const auto post = rendering.Child("postProcessing");
+        post.Name("quality", settings.postProcessing.quality, kPostQualities);
+        ReadPostLook(post.Child("look"), settings.postProcessing.look);
 
         auto& legacy = settings.legacy;
         const auto legacyReader = rendering.Child("legacy");
@@ -414,6 +521,12 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
         Repair(rendering.toneMapper, defaults.toneMapper, "rendering.toneMapper was invalid; using agx.", warnings, valid);
     }
 
+    if(!IsKnown(kWorkingColorSpaces, rendering.workingColorSpace))
+    {
+        Repair(rendering.workingColorSpace, defaults.workingColorSpace,
+            "rendering.workingColorSpace was invalid; using rec709.", warnings, valid);
+    }
+
     if(!IsKnown(kVolumetricQualities, rendering.volumetrics.quality))
     {
         Repair(rendering.volumetrics.quality, defaults.volumetrics.quality, "rendering.volumetrics.quality was invalid; using medium.",
@@ -476,6 +589,18 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
     Repair(rendering.display.peakNits, ClampFloat(rendering.display.peakNits, DisplayRenderingSettings::MinimumPeakNits,
         DisplayRenderingSettings::MaximumPeakNits, defaults.display.peakNits),
         "rendering.display.peakNits was outside 400-10000; clamped.", warnings, valid);
+
+    if(!IsKnown(kPostQualities, rendering.postProcessing.quality))
+    {
+        Repair(rendering.postProcessing.quality, defaults.postProcessing.quality,
+            "rendering.postProcessing.quality was invalid; using high.", warnings, valid);
+    }
+
+    if(std::string lookError; !PostProcessSettings::ValidateLook(rendering.postProcessing.look, &lookError))
+    {
+        Repair(rendering.postProcessing.look, defaults.postProcessing.look,
+            "rendering.postProcessing.look was invalid (" + lookError + "); every effect is off.", warnings, valid);
+    }
 
     if(!IsKnown(kReflexModes, rendering.latency.reflex))
     {
@@ -558,9 +683,24 @@ std::string_view ToSerializedName(ProjectWindMovement value)
     return NameOf(kWindMovements, value);
 }
 
+std::string_view ToSerializedName(ProjectWorkingColorSpace value)
+{
+    return NameOf(kWorkingColorSpaces, value);
+}
+
 std::string_view ToSerializedName(ProjectDisplayBrightness value)
 {
     return NameOf(kDisplayBrightnessModes, value);
+}
+
+std::string_view ToSerializedName(ProjectDisplayGamut value)
+{
+    return NameOf(kDisplayGamuts, value);
+}
+
+std::string_view ToSerializedName(ProjectPostQuality value)
+{
+    return NameOf(kPostQualities, value);
 }
 
 std::string_view ToSerializedName(ProjectLightingMode value)
@@ -717,6 +857,7 @@ namespace ProjectSettingsFile
         auto& rendering = ObjectMember(document, "rendering");
         rendering["lightingMode"] = ToSerializedName(source.lightingMode);
         rendering["toneMapper"] = ToSerializedName(source.toneMapper);
+        rendering["workingColorSpace"] = ToSerializedName(source.workingColorSpace);
 
         auto& volumetrics = ObjectMember(rendering, "volumetrics");
         volumetrics["quality"] = ToSerializedName(source.volumetrics.quality);
@@ -751,6 +892,11 @@ namespace ProjectSettingsFile
         display["brightness"] = ToSerializedName(source.display.brightness);
         display["paperWhiteNits"] = source.display.paperWhiteNits;
         display["peakNits"] = source.display.peakNits;
+        display["gamut"] = ToSerializedName(source.display.gamut);
+
+        auto& postProcessing = ObjectMember(rendering, "postProcessing");
+        postProcessing["quality"] = ToSerializedName(source.postProcessing.quality);
+        postProcessing["look"] = WritePostLook(source.postProcessing.look);
 
         auto& legacy = ObjectMember(rendering, "legacy");
         legacy["reflectionDenoiser"] = ToSerializedName(source.legacy.reflectionDenoiser);

@@ -116,6 +116,15 @@ class ShaderLibrary
 
     Shader* Load(const ShaderDescription& description);
 
+    // p2b live working color space switch: compiles every shader this library holds again with the current arguments (the
+    // working color space's define) and replaces its bytecode in place, so Shader pointers held anywhere stay valid and
+    // pipelines created from them later get the new code. Returns how many failed (those keep their old bytecode).
+    std::size_t RecompileShaders();
+    std::size_t GetShaderCount() const
+    {
+        return m_shaders.size();
+    }
+
     bool CompileLibrary(
         const std::filesystem::path& path,
         ShaderLibraryCompileResult& output);

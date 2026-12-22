@@ -6,7 +6,8 @@ cbuffer Constants : register(b0)
     uint width;
     uint height;
 };
-static const float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
+#include "ColorSpace.hlsli"
+static const float3 LUMA = WorkingLuminanceWeights;
 static const float TAIL_MULTIPLIER = 32.0f;
 static const float EPSILON = 1.0e-6f; // Numerical guard, not an HDR ceiling.
 

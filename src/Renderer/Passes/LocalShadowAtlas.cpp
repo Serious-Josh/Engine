@@ -1,4 +1,5 @@
 #include "LocalShadowAtlas.h"
+#include "Renderer/ColorSpace.h"
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
@@ -44,7 +45,8 @@ namespace
 
     float Luminance(const float (&radiance)[3])
     {
-        return 0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2];
+        const auto& weights = ColorSpace::WorkingLuminanceWeights();
+        return float(weights[0]) * radiance[0] + float(weights[1]) * radiance[1] + float(weights[2]) * radiance[2];
     }
 
     // The camera frustum's six planes (inward normals, column-vector viewProjection, depth 0..1).

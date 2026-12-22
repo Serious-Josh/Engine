@@ -14,9 +14,9 @@
 #include <cstring>
 
 // UPSCALING.2C diagnostic presentation resolve (PresentationResolve.hlsl): resamples the render-resolution HDR scene
-// colour, selection mask and depth to the output extent so tone mapping and the Editor overlays run there unchanged.
+// color, selection mask and depth to the output extent so tone mapping and the Editor overlays run there unchanged.
 // Recorded only while the render extent differs from the output extent; never in Native. Header-only so that it needs
-// no build-system change; the DLSS evaluation is meant to replace its colour output.
+// no build-system change; the DLSS evaluation is meant to replace its color output.
 class PresentationResolvePass
 {
 public:

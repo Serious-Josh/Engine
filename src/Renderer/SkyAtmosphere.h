@@ -257,7 +257,7 @@ public:
         return m_background.width;
     }
 
-    // S3 (§4.7): the aerial perspective of the published sky, composited into the HDR scene colour (scene * T + light) for
+    // S3 (§4.7): the aerial perspective of the published sky, composited into the HDR scene color (scene * T + light) for
     // geometry pixels, before haze and mist. Builds the frame's volume for the camera, then draws a full-screen blend. The command
     // list's descriptor heaps, pipelines, viewports and render targets are changed; the depth's state is restored.
     // betweenParts, when given, is called after the volume (true) and after the composite (false), for timing.
@@ -317,7 +317,7 @@ public:
     double DesiredCloudResolution() const noexcept;
     bool CloudResolutionStale() const noexcept;
 
-    // S5: the camera clouds (one pixel of each 4x4 block traced, the rest reprojected) and their composite into the scene colour,
+    // S5: the camera clouds (one pixel of each 4x4 block traced, the rest reprojected) and their composite into the scene color,
     // after the aerial perspective. betweenParts, when given, is called after the trace and reprojection (true) and after the
     // composite (false), for timing. False when there is nothing to draw. compositeViewProjection: as the aerial perspective's
     // (the trace and the history's reprojection keep the unjittered viewProjection).

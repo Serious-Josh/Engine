@@ -7,6 +7,8 @@
 #include "Engine/WorldVoxelBake.h"
 #include "Engine/PackagedAudioBanks.h"
 #include "Engine/PackagedBootstrap.h"
+#include "Engine/RenderingConfigurationResolver.h"
+#include "Renderer/Shader/ShaderCompiler.h"
 #include "Engine/MeshCollisionLibrary.h"
 #include "Engine/PackagedCollision.h"
 #include "Engine/PackagedOpacityMicromaps.h"
@@ -2386,6 +2388,10 @@ void CompilePackagedShaders(const Request& request, BuildAssets& build, const Bu
     const bool air = StartupSceneRequestsAir(request.document);
     const std::vector<PackagedShaderEntry> shaders = SelectPackagedShaderInventory(air);
     ShaderBootstrapStatistics statistics;
+    // The game's shaders compile for the working color space it is cooked with (its saved Project Settings), whatever this
+    // Editor run latched; the game latches the same setting at startup.
+    ShaderCompiler::SetCookWorkingColorSpace(ToWorkingColorSpace(request.projectSettings.rendering.workingColorSpace));
+    struct ResetCookColorSpace { ~ResetCookColorSpace() { ShaderCompiler::SetCookWorkingColorSpace(std::nullopt); } } resetCookColorSpace;
     auto shaderPayload = ShaderLibrary::CookBootstrap(request.shaderRoot, shaders, GetPackagedLibraryInventory(), &statistics);
     Log::Info(std::string("Packaged shaders (AIR ") + (air ? "included" : "not requested") + "): " + std::to_string(statistics.shaders) +
         " graphics/compute (" + std::to_string(statistics.shaderCacheHits) + " from the DXIL cache) and " +

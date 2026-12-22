@@ -327,7 +327,7 @@ struct PhysicalSkySettings
     bool operator==(const PhysicalSkySettings&) const = default;
 };
 
-// Clouds colour pass (Josh 21:36Z, orange-brown far clouds; on by default, ENGINE_SKY_AEROSOL_FIX=0 off): Earth's aerosol absorption is
+// Clouds color pass (Josh 21:36Z, orange-brown far clouds; on by default, ENGINE_SKY_AEROSOL_FIX=0 off): Earth's aerosol absorption is
 // 0.444e-6 per metre (Hillaire's and Unreal's code: Mie extinction 4.44e-6, scattering 3.996e-6); the default above took the
 // extinction for the absorption (4.40e-6, 10x), which made the haze absorb half the light it met (single-scattering albedo 0.48
 // instead of 0.9): a dim, grey-brown veil. With the switch, a scene still holding that old default value is read as the corrected

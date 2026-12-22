@@ -145,7 +145,7 @@ namespace
 
     std::uint32_t ColorByte(double value)
     {
-        // A nonfinite component reads as "no colour" (1) rather than failing the import.
+        // A nonfinite component reads as "no color" (1) rather than failing the import.
         return std::isfinite(value) ? static_cast<std::uint32_t>(std::lround((std::clamp)(value, 0.0, 1.0) * 255.0)) : 255u;
     }
 
@@ -199,7 +199,7 @@ namespace
         LevelTag level;
     };
 
-    // A colour layer left at its default white costs nothing.
+    // A color layer left at its default white costs nothing.
     void DropWhiteVertexColors(std::vector<Part>& parts)
     {
         for (const Part& part : parts)
@@ -560,7 +560,7 @@ namespace
     //     without materials (or with an out-of-range material index) uses one shared "DefaultMaterial".
     //   - Polygons are split as Assimp's triangulation splits them: quads fan from the concave corner (if any), larger
     //     polygons go through the same projection and earcut.
-    // Unlike the old Assimp path, identical vertices (position, normal, UV and colour) are welded within each part before
+    // Unlike the old Assimp path, identical vertices (position, normal, UV and color) are welded within each part before
     // tangent generation.
 
     struct UfbxScene
@@ -833,7 +833,7 @@ namespace
     struct WeldKey
     {
         float values[8];
-        // Vertices with different colours stay apart (white for a mesh without colours).
+        // Vertices with different colors stay apart (white for a mesh without colors).
         std::uint32_t color;
 
         bool operator==(const WeldKey& other) const
@@ -916,7 +916,7 @@ namespace
 
         Require(mesh.vertex_normal.exists, "Normals are absent even after normal generation.");
         const bool hasUV = mesh.vertex_uv.exists;
-        // The first colour layer.
+        // The first color layer.
         const bool hasColors = units.vertexColors == MeshVertexColorImport::Auto && mesh.vertex_color.exists;
         const bool linearColors = units.vertexColorSpace == MeshVertexColorSpace::Linear;
 

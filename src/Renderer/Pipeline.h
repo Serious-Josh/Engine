@@ -4,10 +4,12 @@
 #include "Renderer/VertexLayout.h"
 #include "Renderer/Shader/Shader.h"
 #include "PipelineDescription.h"
+#include "PipelineRegistry.h"
 
 #include <d3d12.h>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 struct PipelineRenderTargets
@@ -124,7 +126,16 @@ struct PipelineDescription
 class Pipeline
 {
     public:
-    Pipeline() = default;
+    // p2b: registered with PipelineRegistry while it exists.
+    Pipeline()
+    {
+        PipelineRegistry::Register(this);
+    }
+
+    ~Pipeline()
+    {
+        PipelineRegistry::Unregister(this);
+    }
 
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
@@ -155,7 +166,24 @@ class Pipeline
     // caller sets them after every call either way).
     void BindTracked(ID3D12GraphicsCommandList* commandList, bool mirroredWinding, BindCache& cache) const;
 
+    // p2b: builds the pipeline again from its last Initialize's description, its shaders found again in `library` by key,
+    // and swaps the new objects in (PipelineRegistry::RebuildAll).
+    PipelineRegistry::RebuildResult Rebuild(ID3D12Device* device, ShaderLibrary& library, std::string& problem);
+
     private:
+    // p2b: the last successful Initialize's description, its vertex layout and its shaders' library keys.
+    struct RebuildInfo
+    {
+        PipelineDescription description;
+        bool hasVertexLayout = false;
+        VertexLayout vertexLayout;
+        PipelineRegistry::ShaderKey vertexShader;
+        PipelineRegistry::ShaderKey pixelShader;
+        PipelineRegistry::ShaderKey amplificationShader;
+        PipelineRegistry::ShaderKey meshShader;
+    };
+    std::shared_ptr<const RebuildInfo> m_rebuild;
+
     ID3D12RootSignature* m_rootSignature = nullptr;
 
     ID3D12PipelineState* m_pipelineState = nullptr;

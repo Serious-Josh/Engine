@@ -250,7 +250,7 @@ bool BuildLightSamplingData(const SceneLightTable& table, const LightSamplingSet
 // M4.1.1 incremental update, in place: `data` was built from (or last updated to) `previousTable`; afterwards it samples
 // `table` exactly (the same disjoint pools property and realized probabilities a full build guarantees), and `dirty`
 // lists the words that changed (sorted, merged). Per light that changed:
-// - radiance only (intensity, colour): the wide and global distributions are rebuilt in place over the same members;
+// - radiance only (intensity, color): the wide and global distributions are rebuilt in place over the same members;
 // - position or range of a binned light: it leaves every cell list it was in (each list keeps its other members) and
 //   joins the wide pool (Dynamic) until the next full build;
 // - a light that starts contributing: it joins the wide (if finite) and global pools;

@@ -4,6 +4,76 @@ All notable changes will be documented in this file.
 The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- **Rendering**: Working color space setting (Project Settings > Rendering >
+"Working color space"): Rec.709 (default, unchanged) or Rec.2020. In the
+Editor it switches live, without a restart (about 5 s: shaders and pipelines
+rebuild and lighting histories restart). Build game cooks with the project's
+choice. In Rec.2020 material, light, decal, environmental map, haze, mist,
+and sky colors are converted once on input, and the outputs converted back
+for display.
+- **Rendering**: In Rec.2020 the sky uses scattering coefficients at Rec.2020's
+wavelengths, AgX tonemapping takes Rec.2020 input directly, and SDR output softly
+compresses colors outside Rec.709 instead of clipping them.
+- **Color**: Color input modes for light, material emission, and decal emission
+colors: Linear sRGB (Rec.709), Linear Display P3, Linear Rec.2020, Kelvin (lights
+only), and Wavelength (380-700 nm), plus a Purity slider that pushes a color toward
+the edge of the gamut at the same hue and brightness.
+- **HDR**: HDR output compresses colors into the display's own gamut (read from
+Windows, or Display P3 as a fallback), with a Display gamut setting (Auto / 
+Display P3 / Rec.2020) under Manual brightness.
+- **HDR**: With HDR output on, the color controls' swatches show the true color,
+including colors beyond sRGB, with markers for colors beyond sRGB or beyond
+the display's gamut.
+- **Debug**: Session override for the working color space in the Debug panel.
+- **Post-processing**: Post-processing system, with every effect off by default.
+The look is set per project (Project Settings > Post Processing), per scene (Scene
+Inspector > Post Processing), and by Post Volumes (box or sphere, blend distance,
+priority, weight) that blend in at the camera. Low/Medium/High quality tiers; built
+games carry all of it.
+- **Post-processing**: Camera lense settings on the Camera component (sensor, aperature,
+aperature blades, focus), used by depth of field and motion blur.
+- **Post-processing**: Bloom, sun glare (aperature star), halation, lens dirt, and sun
+ghosts; sun glare and bloom follow the sun's visibility.
+- **Post-processing**: Color grading: LUT, white balance, CDL, .cube import, and "Export
+grading frame" for grading in other tools. The 65³ grading LUT is baked off the render
+thread.
+- **Post-processing**: Chromatic aberration, vignette, film grain, and lens distortion.
+- **Post-processing**: Per-object motion blur with a true shutter, and a Trail style
+per camera. A new Render Options component lets objects opt out of motion blur.
+- **Post-processing**: Depth of field from the physical lens or artist-set ranges,
+with autofocus and aperature-blade bokeh.
+- **Editor**: Viewport Overlays > Post Processing toggle (Editor session only; Play
+always shows post-processing).
+
+### Changed
+- **HDR**: Editor panels and UI always use Windows' SDR white level, whatever
+the HDR paper white setting; the paper white setting (Auto or Manual) only affects
+the viewport image.
+- **Materials**: Thin-film colors are converted from XYZ to the working color
+space instead of CIE 1931 RGB.
+- **Decals**: Decal color and emission color are stored as linear values (decal
+material schema 2). Older decal materials still load and look the same.
+- **Editor**: Double-clicking any slider now opens it for typing and puts back
+the value it had before the click.
+- **Code**: "Colour" is spelled "color" throughout the entire engine (code, UI,
+and settings). No British.
+- **Path Tracing**: Ray queries skip procedural geometry (Engine only builds triangle
+geometry). Same image; test scenes about 0.13 to 0.28 ms faster.
+- **Path Tracing**: First step of the wavefront path tracer conversion: the
+second-bounce kernel is split into a shading kernel, a lean ray-tracing kernel
+(shadow and continuation rays only) and a third-bounce shading kernel, with compacted
+per-material querues and indirect dispatch. The image is bit-identical to before.
+
+### Fixed
+- With HDR output and Frame Generation both on, generated frames were clipped at
+paper white, so highlights flashed and image darkened on every other frame. Frames
+now go to DLSS Frame Generation as HDR10 (PQ) and are decoded back afterwards;
+generated and real frames match.
+- The HDR present shader was missing from the packaged shader list for built games.
+
 ## [0.6.0] - 2026-12-21
 ### Added
 - **Decals**: Projected decals with their own decal materials, in five blend

@@ -26,7 +26,7 @@ enum class TextureCompression : std::uint8_t
 
 enum class TextureSRGBMode : std::uint8_t
 {
-    Auto, // From the material slot: base colour is sRGB, everything else linear.
+    Auto, // From the material slot: base color is sRGB, everything else linear.
     On,
     Off,
 };
@@ -73,7 +73,7 @@ namespace TextureImport
     // wrote one.
     bool SaveIfAbsent(const std::filesystem::path& texture, const TextureImportSettings& settings);
 
-    // T3 automatic choice for a slot: BC1 base colour and ARM, BC5 normal, BC4 single-channel maps and opacity, BC7
+    // T3 automatic choice for a slot: BC1 base color and ARM, BC5 normal, BC4 single-channel maps and opacity, BC7
     // layer maps (alpha kept).
     TextureCompression AutoCompression(ProjectTextureInterpretation interpretation);
 

@@ -7,7 +7,7 @@
 // `radius`, or a box of `halfExtents` along the turned axes.
 //
 // Emission: wherever the shape covers air that the origin sees, that air's mist density rises by `rate * density` per second, in
-// the emitter's colour. Per fluid piece and fixed step dt, with c the piece's free sub-cells whose centres lie in the shape (the
+// the emitter's color. Per fluid piece and fixed step dt, with c the piece's free sub-cells whose centres lie in the shape (the
 // origin's own sub-cell always counts) and n all its sub-cells:
 //     added density = rate * density * dt * c / n,  and the piece's mist += (color * added, added)   (premultiplied).
 // So the rate is a density per second within the shape, independent of the shape's size; a piece only partly inside thickens in

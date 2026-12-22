@@ -868,7 +868,7 @@ bool Mesh::ReplaceGeometry(
 
     m_indexBufferView.Format = DXGI_FORMAT_R32_UINT;
 
-    // The old colours do not belong to the new vertices: white, in place for the same reason as the edges below.
+    // The old colors do not belong to the new vertices: white, in place for the same reason as the edges below.
     if (m_vertexColors.GetDescriptorIndex() != UINT_MAX)
     {
         const std::vector<std::uint32_t> white(vertexCount, 0xFFFFFFFFu);

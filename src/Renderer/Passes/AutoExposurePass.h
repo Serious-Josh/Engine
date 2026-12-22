@@ -24,7 +24,7 @@
 
 // Physical Lighting & Exposure, Checkpoint 2: the camera exposure of each frame (AutoExposure.hlsl). Meters the
 // tone mapper's HDR input (after DLSS / Ray Reconstruction, which then read the previous frame's exposure; a frame that snaps
-// also the render-extent colour before them), adapts on the GPU and leaves one state buffer that the
+// also the render-extent color before them), adapts on the GPU and leaves one state buffer that the
 // tone mapper and the DLSS exposure texture both read, so every consumer applies the same multiplier exactly once.
 // Nothing upstream (lighting, accumulation, SHARC, denoisers) reads it. A small readback ring reports the state to
 // the CPU a few frames late, without waits. Header-only so that it needs no build-system change.
@@ -58,7 +58,7 @@ public:
         bool reset = false;
         // Meter one pixel of every 2 x 2 (the tone mapper's input).
         bool quarter = false;
-        // Clouds colour pass: the incident-meter EV100 of the sunlit light and its weight (0 off; AutoExposure.hlsl).
+        // Clouds color pass: the incident-meter EV100 of the sunlit light and its weight (0 off; AutoExposure.hlsl).
         float incidentEV100 = 0.0f;
         float incidentWeight = 0.0f;
         float incidentBand = 0.0f;
@@ -68,8 +68,8 @@ public:
         float incidentHold = 0.0f;
         // Under a cumulonimbus: EV added where the metered value is near the anchor.
         float incidentStorm = 0.0f;
-        // Metering before the clouds are composited: they are metered over the scene colour (AutoExposure.hlsl): the cloud image's and its
-        // distance's SRVs (compute-readable), the scene depth at the colour's extent and the camera-relative inverse view-projection
+        // Metering before the clouds are composited: they are metered over the scene color (AutoExposure.hlsl): the cloud image's and its
+        // distance's SRVs (compute-readable), the scene depth at the color's extent and the camera-relative inverse view-projection
         // it was rasterized with. No depth: no clouds.
         std::uint32_t cloudIndex = UINT32_MAX;
         std::uint32_t cloudDepthIndex = UINT32_MAX;

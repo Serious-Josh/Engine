@@ -171,6 +171,9 @@ namespace SceneEcs
     // The registered descriptor for a key; a missing one is a programming error (std::logic_error).
     const Ecs::ComponentDescriptor& DescriptorFor(std::string_view key);
 
+    // Post processing: the descriptor of PostLook (a level's Look, scene JSON "postLook"; a Post Volume's look).
+    const Ecs::StructDescriptor& PostLookDescriptor();
+
     // ECS phase 3: one optional SceneObjectDocument component field, reached by its descriptor key.
     struct DocumentComponentSlot
     {

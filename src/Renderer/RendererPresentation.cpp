@@ -184,7 +184,7 @@ bool Renderer::RecreateSwapChain(ID3D12CommandQueue* queue, unsigned int bufferC
     // DXGI allows one swap chain per window: the old one and its buffers are released first (the GPU is idle).
     m_swapChain.Shutdown();
 
-    // F-08: the new swap chain keeps HDR output's format and colour space.
+    // F-08: the new swap chain keeps HDR output's format and color space.
     if(!m_swapChain.Initialize(m_graphicsDevice.GetFactory(), m_graphicsDevice.GetDevice(), queue, m_windowHandle,
         m_applicationWidth, m_applicationHeight, bufferCount, m_hdrOutputActive))
     {
@@ -371,21 +371,25 @@ void Renderer::ApplyFramePresentationRequest()
         m_frameGenerationImageAttemptHeight = m_outputHeight;
         ID3D12Device* const device = m_graphicsDevice.GetDevice();
         const bool drained = m_frameGenerationOutput.GetResource() == nullptr || m_commandContext.WaitForGPU();
-        m_frameGenerationOutput.Shutdown();
-        m_frameGenerationHudless.Shutdown();
+        ShutdownFrameGenerationImages();
+        // F-08: under HDR output DLSS-G's images are HDR10 PQ, plus the encoded real frame and the decoded generated frame.
+        const DXGI_FORMAT format = GetFrameGenerationFormat();
         const bool created = drained &&
-            m_frameGenerationOutput.Initialize(device, m_outputWidth, m_outputHeight, GetDisplayImageFormat(),
+            m_frameGenerationOutput.Initialize(device, m_outputWidth, m_outputHeight, format,
                 m_rtvDescriptorHeap, m_resourceDescriptorHeap, {0.0f, 0.0f, 0.0f, 1.0f},
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             (m_packagedRuntime || m_frameGenerationHudless.Initialize(device, m_outputWidth, m_outputHeight,
-                GetDisplayImageFormat(), m_rtvDescriptorHeap, m_resourceDescriptorHeap));
+                format, m_rtvDescriptorHeap, m_resourceDescriptorHeap)) &&
+            (!m_hdrOutputActive || (m_frameGenerationHdrEncoded.Initialize(device, m_outputWidth, m_outputHeight,
+                FrameGenerationHdrPass::EncodedFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap) &&
+                m_frameGenerationHdrDecoded.Initialize(device, m_outputWidth, m_outputHeight,
+                FrameGenerationHdrPass::DecodedFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap)));
 
         m_frameGenerationImagesFailed = !created;
 
         if(!created)
         {
-            m_frameGenerationOutput.Shutdown();
-            m_frameGenerationHudless.Shutdown();
+            ShutdownFrameGenerationImages();
             m_frameGenerationInactiveReason = "the generated-frame images could not be created";
             Log::Error("DLSS Frame Generation: the generated-frame images could not be created at " +
                 std::to_string(m_outputWidth) + "x" + std::to_string(m_outputHeight) + ".");
@@ -423,6 +427,18 @@ void Renderer::ApplyFramePresentationRequest()
     }
 }
 
+void Renderer::RecordFrameGenerationHdrPass(ID3D12GraphicsCommandList* commandList, FrameGenerationHdrPass::Mode mode,
+    RenderTarget& source, RenderTarget& target)
+{
+    source.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    target.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    ID3D12DescriptorHeap* const heap = m_resourceDescriptorHeap.GetHeap();
+    commandList->SetDescriptorHeaps(1, &heap);
+    // UI white as RecordPresentEncode interprets the display image.
+    m_frameGenerationHdrPass.Execute(commandList, mode, source.GetSRVIndex(), target.GetRTV(), target.GetWidth(),
+        target.GetHeight(), m_displayOutputStatus.uiWhiteNits);
+}
+
 void Renderer::RecordFrameGenerationHudless(ID3D12GraphicsCommandList* commandList, PresentationTarget& target)
 {
     target.hudlessRecorded = false;
@@ -436,9 +452,19 @@ void Renderer::RecordFrameGenerationHudless(ID3D12GraphicsCommandList* commandLi
 
     // The final scene image before any Editor overlay (grid, colliders, AIR views, voxel cubes, unlit mist): Frame Generation
     // compares it with the finished image, treats the difference as UI and does not warp it along the surfaces beneath.
-    m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    m_frameGenerationHudless.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-    commandList->CopyResource(m_frameGenerationHudless.GetResource(), m_finalSceneColor.GetResource());
+    // F-08: under HDR output the copy is encoded as PQ, the format DLSS-G takes.
+    if(m_hdrOutputActive)
+    {
+        RecordFrameGenerationHdrPass(commandList, FrameGenerationHdrPass::Mode::Encode, m_finalSceneColor,
+            m_frameGenerationHudless);
+    }
+    else
+    {
+        m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_frameGenerationHudless.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        commandList->CopyResource(m_frameGenerationHudless.GetResource(), m_finalSceneColor.GetResource());
+    }
+
     m_frameGenerationHudless.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     target.hudlessRecorded = true;
@@ -452,7 +478,8 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     // Stage 1: what the generated frame needs this frame.
     const UpscalerFrameInputs& inputs = m_upscalerInputs;
     const bool imagesReady = m_frameGenerationOutput.GetResource() && m_frameGenerationOutput.GetWidth() == m_outputWidth &&
-        m_frameGenerationOutput.GetHeight() == m_outputHeight;
+        m_frameGenerationOutput.GetHeight() == m_outputHeight && m_frameGenerationOutput.GetFormat() == GetFrameGenerationFormat() &&
+        (!m_hdrOutputActive || (m_frameGenerationHdrEncoded.GetResource() && m_frameGenerationHdrDecoded.GetResource()));
 
     if(!target.generatedComposite)
     {
@@ -484,8 +511,9 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     const unsigned int outputHeight = m_outputHeight;
     const unsigned int renderWidth = inputs.renderWidth;
     const unsigned int renderHeight = inputs.renderHeight;
-    // F-08: the display image's format (FP16 extended sRGB while HDR output runs); a change recreates the feature.
-    const std::uint32_t format = GetDisplayImageFormat();
+    // F-08: the display image's format in SDR, HDR10 PQ (R10G10B10A2) while HDR output runs: DLSS-G clamps FP16 color to
+    // [0, 1]. A change recreates the feature.
+    const std::uint32_t format = GetFrameGenerationFormat();
 
     if(m_dlssBackend.FrameGenerationCreationNeeded(outputWidth, outputHeight, renderWidth, renderHeight, format))
     {
@@ -520,7 +548,17 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
 
     // Stage 3: the states NGX requires (FG guide 6): inputs readable, the generated frame writable.
     constexpr D3D12_RESOURCE_STATES input = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-    m_finalSceneColor.Transition(commandList, input);
+    // F-08: under HDR output DLSS-G's backbuffer is the real frame encoded as PQ (timed with the evaluation, as is the decode).
+    RenderTarget& backbuffer = m_hdrOutputActive ? m_frameGenerationHdrEncoded : m_finalSceneColor;
+    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::FrameGenerationEvaluate);
+
+    if(m_hdrOutputActive)
+    {
+        RecordFrameGenerationHdrPass(commandList, FrameGenerationHdrPass::Mode::Encode, m_finalSceneColor,
+            m_frameGenerationHdrEncoded);
+    }
+
+    backbuffer.Transition(commandList, input);
     inputs.depth->Transition(commandList, input);
     inputs.dlssMotionVectors->Transition(commandList, input);
     m_frameGenerationOutput.Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -528,7 +566,7 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     // Stage 4: the evaluation. The camera is the unjittered one the frame rendered (the motion vectors exclude jitter too).
     const Matrix4 viewProjection = frameView.projection * frameView.view;
     DlssFrameGenerationEvaluation evaluation;
-    evaluation.backbuffer = m_finalSceneColor.GetResource();
+    evaluation.backbuffer = backbuffer.GetResource();
     evaluation.depth = inputs.depth->GetResource();
     evaluation.motionVectors = inputs.dlssMotionVectors->GetResource();
     evaluation.hudless = target.hudlessRecorded ? m_frameGenerationHudless.GetResource() : nullptr;
@@ -551,14 +589,22 @@ bool Renderer::RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, uns
     // A history discontinuity the upscalers also see (scene activation, camera cut, resize...), or Frame Generation's own.
     evaluation.reset = m_frameGenerationResetPending || inputs.reset;
 
-    m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::FrameGenerationEvaluate);
     const bool evaluated = m_dlssBackend.EvaluateFrameGeneration(commandList, evaluation);
     RestoreDlssGraphicsState(commandList);
-    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::FrameGenerationEvaluate);
 
     // Stage 5: the generated image for the UI pass; the final scene image back where the rest of the frame expects it.
     m_frameGenerationOutput.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     m_finalSceneColor.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    // F-08: the generated PQ frame back into a display image, which the UI pass and the packaged copy read.
+    if(m_hdrOutputActive && evaluated)
+    {
+        RecordFrameGenerationHdrPass(commandList, FrameGenerationHdrPass::Mode::Decode, m_frameGenerationOutput,
+            m_frameGenerationHdrDecoded);
+        m_frameGenerationHdrDecoded.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+
+    m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::FrameGenerationEvaluate);
 
     if(!evaluated)
     {
@@ -586,7 +632,7 @@ void Renderer::RecordPackagedPresentationCopy(ID3D12GraphicsCommandList* command
             generated.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
             generated.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
             commandList->ResourceBarrier(1, &generated);
-            RecordPresentEncode(commandList, m_frameGenerationOutput, target.generatedRtv, m_applicationWidth,
+            RecordPresentEncode(commandList, m_frameGenerationHdrDecoded, target.generatedRtv, m_applicationWidth,
                 m_applicationHeight);
             generated.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             generated.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -651,7 +697,9 @@ void Renderer::RecordGeneratedFrameUi(ID3D12GraphicsCommandList* commandList, co
     commandList->ResourceBarrier(1, &barrier);
 
     const std::uint64_t sceneTexture = m_resourceDescriptorHeap.GetGPUHandle(m_finalSceneColor.GetSRVIndex()).ptr;
-    const std::uint64_t generatedTexture = m_resourceDescriptorHeap.GetGPUHandle(m_frameGenerationOutput.GetSRVIndex()).ptr;
+    // F-08: under HDR output, the generated frame decoded back from PQ.
+    const std::uint64_t generatedTexture =
+        m_resourceDescriptorHeap.GetGPUHandle(GetGeneratedDisplayImage().GetSRVIndex()).ptr;
 
     if(m_hdrOutputActive)
     {

@@ -151,8 +151,8 @@ float3 RtxdiBridgeSampleContribution(RAB_LightSample lightSample, RAB_Surface su
 // ReSTIR DI estimator update (default in the direct pass since 2026-12-01, PathTraceReference.hlsl defines it): RTXDI's
 // target p_hat from a light base-layer model evaluated in one step, with no BSDF preparation or lookup tables (RTXDI calls
 // it once per candidate and per reuse comparison, and re-preparing the BSDF each time cost more than it saved):
-//   EON diffuse (Engine's diffuse model) on the non-metallic base colour, plus one isotropic GGX lobe at the material's
-//   roughness with Schlick Fresnel from F0 = lerp(0.04, base colour, metalness);
+//   EON diffuse (Engine's diffuse model) on the non-metallic base color, plus one isotropic GGX lobe at the material's
+//   roughness with Schlick Fresnel from F0 = lerp(0.04, base color, metalness);
 //   p_hat = luminance((diffuse + specular) cos Li) / pdf + 0.003 cos luminance(Li) / pdf.
 // Every RTXDI step reads its target through this function (initial RIS, the light walk's streaming, temporal and spatial
 // reuse, bias correction and the stored weight), so W = sum(w) / (M p_hat(y)) is consistent, and final shading multiplies

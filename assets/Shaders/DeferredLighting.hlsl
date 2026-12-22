@@ -1,4 +1,5 @@
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 #include "MaterialLighting.hlsli"
 #include "ShadingNormal.hlsli"
 #include "MaterialRowChannel.hlsli"
@@ -92,7 +93,7 @@ static const uint SceneLightTileOverflow = 0xFFFFFFFFu;
 
 
 // Ray Tracing mode L5 (R-14, D7): direct light on screen through the path tracer's OpenPBR BSDF, from the same G-buffer
-// decode as Path Tracing's raster primary (PathTracePrimarySurface.hlsli), with the layer maps and the vertex colour
+// decode as Path Tracing's raster primary (PathTracePrimarySurface.hlsli), with the layer maps and the vertex color
 // routes the G-buffer does not hold. The base tier (OPENPBR_LAYERED_LOBES=0, the DeferredLightingBase.hlsl variant) runs
 // while no published material uses coat, fuzz, thin film or anisotropy.
 cbuffer CompositeMaterialConstants : register(b4)
@@ -847,8 +848,8 @@ float4 PSMain(VSOutput input) : SV_Target0
             if(all(isfinite(probes)) && probes.a > 0.0f)
             {
                 const float skyLuminance = dot(diffuseIrradiance.SampleLevel(sampler0, normal, 0.0f).rgb,
-                    float3(0.2126f, 0.7152f, 0.0722f));
-                const float probeLuminance = dot(probes.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                    WorkingLuminanceWeights);
+                const float probeLuminance = dot(probes.rgb, WorkingLuminanceWeights);
                 environmentSpecular *= lerp(1.0f, saturate(probeLuminance / max(skyLuminance, 1.0e-6f)), probes.a);
             }
         }
@@ -898,7 +899,7 @@ float4 PSMain(VSOutput input) : SV_Target0
         shadowVisibility;
 
     // P-13 thin-walled translucency (design section 8.2, decision D5): the front shades with the reflected albedo (the
-    // G-buffer's front colour); a translucent sheet also lets direct light through from behind, the Lambertian
+    // G-buffer's front color); a translucent sheet also lets direct light through from behind, the Lambertian
     // back-light term (1 - M) base_weight rho_T max(-n.l, 0) / pi per light. The sun's visibility is the far side's when
     // the sun is behind the sheet (RayTracedShadow.hlsl), table Lights stay unshadowed. RT GI and reflections ignore it.
     const bool translucent = MaterialIsTranslucent(gpuMaterial);

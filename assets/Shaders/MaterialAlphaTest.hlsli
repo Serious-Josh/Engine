@@ -21,6 +21,15 @@
 #include "RayTracingInstanceData.hlsli"
 #include "RayCone.hlsli"
 
+// PT speed-up item 12: the scene has triangle geometry only (every BLAS is D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES or the NVAPI
+// triangle / OMM-triangle types; no AABBs, Threads included), so the path tracing RayQuery templates skip procedural primitives:
+// the compiler drops their candidate handling. Same hits. ENGINE_PTS_RQFLAGS=0 compiles PTS_RQFLAGS_OFF (template flags as before).
+#if defined(PTS_RQFLAGS_OFF)
+#define PTS_RQ_SKIP_PROCEDURAL 0
+#else
+#define PTS_RQ_SKIP_PROCEDURAL RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
+#endif
+
 float MaterialAlphaTestTexel(Texture2D<float4> opacityTexture, int2 texel, int2 size, uint level)
 {
     // Wrap addressing, also for negative coordinates.

@@ -1,4 +1,5 @@
 #include "Renderer/MeshLights.h"
+#include "Renderer/ColorSpace.h"
 
 #include "Core/Log.h"
 #include "Debug/MemoryRegistry.h"
@@ -42,7 +43,7 @@ namespace
 
     double Luminance(const float emission[3])
     {
-        return 0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2];
+        return ColorSpace::WorkingLuminance(emission);
     }
 
     // The emission (nits) of a material whose surfaces light sampling can pick: emissive and hit by rays (forward materials
@@ -54,11 +55,14 @@ namespace
             return 0.0;
         }
 
-        float emission[3];
+        float emission[3] = {material->emissionColor[0], material->emissionColor[1], material->emissionColor[2]};
+
+        // Authored emission as the material table holds it (Material::WriteParameters; CS10 input mode and purity).
+        ColorSpace::WorkingFromAuthored(emission, ColorSpace::WithTestPurity(material->emissionInput));
 
         for(std::size_t component = 0; component < 3; ++component)
         {
-            emission[component] = material->emissionLuminance * material->emissionColor[component];
+            emission[component] *= material->emissionLuminance;
         }
 
         return (std::max)(Luminance(emission), 0.0);

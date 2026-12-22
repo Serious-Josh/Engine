@@ -1,7 +1,7 @@
 // UPSCALING.2C diagnostic presentation resolve: render-resolution scene to output resolution, recorded only while the
 // render extent differs from the output extent. Not an upscaler: it exists so the unchanged tone mapping, selection
 // outline and Editor overlays can run at the output extent, and the future DLSS evaluation replaces it.
-//   colour  linear HDR, bilinear (clamped at the edges), before tone mapping
+//   color  linear HDR, bilinear (clamped at the edges), before tone mapping
 //   mask    selection mask, nearest render pixel (a coverage value, never blended)
 //   depth   scene depth of the nearest render pixel, carried to this output pixel's centre along that pixel's own surface
 //           (written through SV_Depth). NDC depth is linear in screen space on a plane, so a planar surface gets its

@@ -51,7 +51,7 @@ public:
         std::uint32_t instanceDataIndex = 0xFFFFFFFFu;
         // Phase P4: the Editor's Decals (1) or Accumulation (2) Draw Mode; 0 draws normally.
         std::uint32_t drawMode = 0;
-        // Phase P4: the vertex colour target's SRV for accumulation routes, or 0xFFFFFFFF.
+        // Phase P4: the vertex color target's SRV for accumulation routes, or 0xFFFFFFFF.
         std::uint32_t vertexColorIndex = 0xFFFFFFFFu;
     };
 
@@ -126,7 +126,7 @@ public:
         return m_accumulation;
     }
 
-    // Decals or accumulation bricks are resident, or a material routes vertex colours to accumulation amounts: the frame's
+    // Decals or accumulation bricks are resident, or a material routes vertex colors to accumulation amounts: the frame's
     // uploads and the resolve have work.
     bool HasWork(const DecalScene& scene) const;
     void SetVertexAmounts(bool used)

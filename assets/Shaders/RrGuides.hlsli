@@ -33,7 +33,7 @@ float3 RrEnvBRDFApprox2(float3 specularColor, float alpha, float NoV)
     return mad(specularColor, max(0.0f, scale), max(0.0f, bias));
 }
 
-// The diffuse reflectance and specular F0 from the G-buffer's linear base colour and metalness: the OpenPBR material's
+// The diffuse reflectance and specular F0 from the G-buffer's linear base color and metalness: the OpenPBR material's
 // guide reflectances (OpenPBRMaterialReflectanceGuide, the same ones NRD's NrdPathTraceMaterialAlbedo uses), without
 // any of NRD's demodulation floors.
 void RrMaterialReflectance(GPUMaterial material, float3 baseColor, float metallic, out float3 diffuseAlbedo,
@@ -43,10 +43,10 @@ void RrMaterialReflectance(GPUMaterial material, float3 baseColor, float metalli
 }
 
 // P-13 (design section 5.6): the diffuse albedo guide of a thin-walled translucent sheet is its total diffuse albedo:
-// the reflected part (RrMaterialReflectance from the front colour) plus the far side's (1 - M) base_weight rho_T, seen
+// the reflected part (RrMaterialReflectance from the front color) plus the far side's (1 - M) base_weight rho_T, seen
 // through the coat as the BSDF's view-only layer factor sees it, so RR does not re-tint light that came through the sheet
-// by the front colour. The path tracer's diffuse extraction already counts the far side as diffuse. frontColor is the
-// G-buffer colour (rho_T is recovered from it, MaterialSubsurfaceTransmissionFromFront). Zero for every other material.
+// by the front color. The path tracer's diffuse extraction already counts the far side as diffuse. frontColor is the
+// G-buffer color (rho_T is recovered from it, MaterialSubsurfaceTransmissionFromFront). Zero for every other material.
 float3 RrTranslucencyDiffuseAlbedo(GPUMaterial material, float3 frontColor, float metallic)
 {
     if(!MaterialIsTranslucent(material))

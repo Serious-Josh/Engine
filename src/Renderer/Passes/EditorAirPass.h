@@ -42,7 +42,7 @@ struct AirVisualizationRequest
     // Metres of line per m/s, up to maximumLength metres.
     float lengthScale = 0.1f;
     float maximumLength = 1.5f;
-    // The speed at which the colour reaches red.
+    // The speed at which the color reaches red.
     float colorMaximumSpeed = 10.0f;
     // Slower vectors are not drawn.
     float minimumSpeed = 0.05f;
@@ -70,13 +70,13 @@ struct AirCellRequest
 };
 
 // AIR.4F F4.5.1b.1: the Editor's temperature points (EditorAirTemperature.hlsl): one round point per fluid piece of the cell holding each
-// block's point (the vectors' anchor placement), coloured by the piece's ΔT. Always the whole window: at one-cell spacing, at most
+// block's point (the vectors' anchor placement), colored by the piece's ΔT. Always the whole window: at one-cell spacing, at most
 // 2 x 1,048,576 instances at the default size.
 struct AirTemperatureRequest
 {
     // One block per world-aligned 2^spacingExponent cells on a side (0 to 3: 1 to 8 cells).
     int spacingExponent = 1;
-    // Kelvin from the ambient at which the colour saturates (red above, blue below).
+    // Kelvin from the ambient at which the color saturates (red above, blue below).
     float displayRange = 100.0f;
     // The point's diameter in pixels.
     float pointPixels = 5.0f;
@@ -99,13 +99,13 @@ enum class AirDivergenceMeasure : std::uint32_t
     BeforeProjection = 2
 };
 
-// AIR.4E.2: the Editor's divergence points (EditorAirDivergence.hlsl): the temperature points' placement, coloured by each fluid piece's
+// AIR.4E.2: the Editor's divergence points (EditorAirDivergence.hlsl): the temperature points' placement, colored by each fluid piece's
 // divergence, computed this frame by CSDivergence (AirDivergence.hlsl). Always the whole window.
 struct AirDivergenceRequest
 {
     // One block per world-aligned 2^spacingExponent cells on a side (0 to 3: 1 to 8 cells).
     int spacingExponent = 1;
-    // Divergence in 1/s (net outflow over a whole cell's volume) at which the colour saturates (orange above, cyan below).
+    // Divergence in 1/s (net outflow over a whole cell's volume) at which the color saturates (orange above, cyan below).
     float displayRange = 2.0f;
     AirDivergenceMeasure measure = AirDivergenceMeasure::Face;
     // The velocity outside the window (the simulation's ambient), which the window's open faces exchange with.
@@ -208,7 +208,7 @@ public:
     // (face, collocated) of piece 0, then of piece 1, as floats.
     static constexpr std::size_t DivergenceBytesPerCell = 16;
 
-    // AIR.4D: solid sub-cells' faces bordering fluid, coloured by piece; `request.pieces` must be set. The constants (with the VX.5
+    // AIR.4D: solid sub-cells' faces bordering fluid, colored by piece; `request.pieces` must be set. The constants (with the VX.5
     // binding, which the view queries) go through `upload`. Returns the number of sub-cells examined.
     std::uint32_t ExecutePieces(ID3D12GraphicsCommandList* commandList, DescriptorHeap& descriptorHeap, UploadBuffer& upload,
         RenderTarget& viewportColor, DepthBuffer& viewportDepth, const Matrix4& viewProjection, const AirFieldBinding& field,

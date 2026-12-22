@@ -36,7 +36,7 @@ namespace ForwardTransparencyFlags
     // The front layer's mirror ray (smooth glass) and diffuse ray: need FrontDepth.
     constexpr std::uint32_t Mirror = 64u;
     constexpr std::uint32_t DiffuseRay = 128u;
-    // Thick and frosted transmission read the scene colour copy (sceneColorLevels / sceneColorIndices).
+    // Thick and frosted transmission read the scene color copy (sceneColorLevels / sceneColorIndices).
     constexpr std::uint32_t Refraction = 256u;
     // frontDepthIndex holds this recording's front-layer depth.
     constexpr std::uint32_t FrontDepth = 512u;
@@ -113,12 +113,12 @@ struct ForwardTransparencyConstants
     // F2: the motion draw's opacity threshold (1 - mean transmittance).
     float motionThreshold = 0.5f;
     // F3: the front-layer depth (set by the renderer with FrontDepth), the mirror ray's roughness limit (full weight below half of
-    // it) and the scene colour's level count.
+    // it) and the scene color's level count.
     std::uint32_t frontDepthIndex = UINT32_MAX;
     float mirrorRoughness = 0.1f;
     std::uint32_t sceneColorLevels = 0;
 
-    // F3: the scene colour's levels (0: the copy; each next half the size) and the roughness from which thin glass is frosted
+    // F3: the scene color's levels (0: the copy; each next half the size) and the roughness from which thin glass is frosted
     // (refracts a blurred copy). Josh 20:58Z ("hazy panes"): 0.2 (was 0.05), so clear panes with some haze (0.1-0.15, above the
     // mirror limit) blend over Ray Reconstruction's denoised background instead of taking a copy. The blur level still starts at
     // 0.05 (ForwardFrostedBlurStart in the shader), so frosted glass keeps its look.
@@ -142,7 +142,7 @@ struct ForwardTransparencyConstants
     std::uint32_t diffusePreviousExcessIndex = 0;
     std::uint32_t diffuseExcessUAV = 0;
 
-    // Glass diffuse smoothing (DiffuseSmoothed): the previous frame's colour and position histories (SRVs) and this frame's (UAVs).
+    // Glass diffuse smoothing (DiffuseSmoothed): the previous frame's color and position histories (SRVs) and this frame's (UAVs).
     std::uint32_t diffusePreviousColorIndex = 0;
     std::uint32_t diffusePreviousPositionIndex = 0;
     std::uint32_t diffuseColorUAV = 0;
@@ -160,10 +160,10 @@ static_assert(sizeof(ForwardTransparencyConstants) == 64 + 16 * 16);
 // F2: what a forward draw writes.
 enum class ForwardDrawKind : std::uint32_t
 {
-    // PSForward: dual-source light and transmittance into the bound colour (F1).
+    // PSForward: dual-source light and transmittance into the bound color (F1).
     Shade = 0,
     // PSForwardLayerOpacity: the RR transparency layer's opacity (target 0, opacity blend), front-layer motion (target 1, RG16F) and
-    // the layer colour's alpha coverage (target 2).
+    // the layer color's alpha coverage (target 2).
     LayerOpacity = 1,
     // PSForwardMotion: front-layer motion (one RG16F target) where the fragment hides most of what is behind it.
     Motion = 2,
@@ -173,14 +173,14 @@ enum class ForwardDrawKind : std::uint32_t
 };
 
 // Forward transparency F1 (build/transparency/Forward_Transparency_Design.md §5-§7): the pipelines that draw transparent
-// materials into the fogged scene colour with dual-source blending, and the screen-tile Light lists they read. The renderer
+// materials into the fogged scene color with dual-source blending, and the screen-tile Light lists they read. The renderer
 // collects, culls and sorts the draws and issues each one between BindDraw calls (its geometry binding is the renderer's).
 //
 // F2 adds the layer-opacity and motion pipelines (the same root signature) and BindTargets, which rebinds the outputs between the
 // kinds of draw. Motion targets blend with alpha 1 (write) or 0 (keep), so the front-most fragment in draw order wins.
 //
 // F3 adds the front-depth pipelines (FrontDepth), PSForward's SHARC twin (ForwardTransparencySharc.hlsl, for Shade draws of a
-// recording whose constants carry the Sharc flag) and the scene colour chain's downsample (RecordColorLevels).
+// recording whose constants carry the Sharc flag) and the scene color chain's downsample (RecordColorLevels).
 //
 // Root parameters (every pipeline): 0 b0 the G-buffer's material root constants (11), 1 b1 camera, 2 b2 object, 3 b4 the
 // pass constants, 4 t0 the TLAS, 5 b5 the draw's constants (2). Samplers: s0 the material sampler, s1 linear clamp.
@@ -189,14 +189,14 @@ class ForwardTransparencyPass
 public:
     static constexpr std::uint32_t TileSize = 16;
     static constexpr std::uint32_t TileBytes = 1024;
-    // F3: the scene colour chain's levels (the copy and five halvings).
+    // F3: the scene color chain's levels (the copy and five halvings).
     static constexpr unsigned int SceneColorLevels = 6;
     // x: the nearest transparent's depth; y: the nearest refracting one's (glass order, 21:27Z).
     static constexpr DXGI_FORMAT FrontDepthFormat = DXGI_FORMAT_R32G32_FLOAT;
 
     // Pipelines per ForwardDrawKind: [0] back faces culled (one-sided, and the front faces of two-sided materials), [1] front faces
     // culled (the back faces two-sided materials draw first). Each has the mirrored-winding variant. colorFormat is the format of
-    // every colour and opacity target. sharc: also create PSForward's SHARC twin (NVIDIA's headers are deployed); without it the
+    // every color and opacity target. sharc: also create PSForward's SHARC twin (NVIDIA's headers are deployed); without it the
     // Sharc flag is cleared and the rays' hits take the environment's irradiance.
     bool Initialize(ID3D12Device* device, ShaderLibrary& shaderLibrary, DXGI_FORMAT colorFormat, bool sharc);
     // H1 (load hitches): takes the pipelines of a pass initialized on a pipeline worker (Initialize with the same arguments and a
@@ -229,23 +229,23 @@ public:
         RenderTarget& color, DepthBuffer& depth, ForwardTransparencyConstants constants,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstants, D3D12_GPU_VIRTUAL_ADDRESS topLevel, const std::uint32_t (&tileCapacity)[2]);
 
-    // F3: builds levels 1..count-1 of the scene colour chain from level 0 (each the 2 x 2 mean of the one above; UAVs) and leaves
+    // F3: builds levels 1..count-1 of the scene color chain from level 0 (each the 2 x 2 mean of the one above; UAVs) and leaves
     // every level readable by pixel shaders. Call with the frame's descriptor heap bound (the renderer calls it between light
-    // draws, just before a refracting one, then rebinds the colour).
+    // draws, just before a refracting one, then rebinds the color).
     // Transparency perf: only the pixels of `region` (level-0 pixels [x0, y0, x1, y1), multiples of 2^(count - 1)) are built at
     // each level (scaled down); the rest keeps what it held.
     void RecordColorLevels(ID3D12GraphicsCommandList* commandList, Texture* levels, unsigned int count, const std::uint32_t region[4]) const;
 
     // Glass noise (option a): CSForwardRefractionHistory over a width x height extent with this recording's pass constants (b4) and
     // its root constants (b7, ForwardRefractionHistoryConstants), then a UAV barrier. The caller transitions the resources and
-    // rebinds the colour afterwards. The select mode (flag 2) builds a refraction copy's level 0 over its region with the same
+    // rebinds the color afterwards. The select mode (flag 2) builds a refraction copy's level 0 over its region with the same
     // kernel; the extent is then the region's size.
     static constexpr std::uint32_t RefractionHistoryConstantCount = 14;
     static constexpr std::uint32_t RefractionSelectFlag = 2u;
     void RecordRefractionHistory(ID3D12GraphicsCommandList* commandList, const std::uint32_t (&constants)[RefractionHistoryConstantCount],
         std::uint32_t width, std::uint32_t height) const;
 
-    // F2: binds `count` targets (LayerOpacity: opacity, motion, layer colour; Motion: motion; F3 FrontDepth: the front depth) with
+    // F2: binds `count` targets (LayerOpacity: opacity, motion, layer color; Motion: motion; F3 FrontDepth: the front depth) with
     // `depth` read-only.
     static constexpr DXGI_FORMAT MotionFormat = DXGI_FORMAT_R16G16_FLOAT;
     void BindTargets(ID3D12GraphicsCommandList* commandList, RenderTarget* const* targets, unsigned int count, DepthBuffer& depth) const;

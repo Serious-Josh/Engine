@@ -1,4 +1,5 @@
 #include "Renderer/Passes/EditorMistPass.h"
+#include "Renderer/ColorSpace.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DepthBuffer.h"
@@ -879,7 +880,7 @@ bool EditorMistPass::Initialize(ID3D12Device* device, DescriptorHeap& descriptor
         return false;
     }
 
-    // Straight-alpha "over" blending of (colour / alpha, alpha): scene * transmittance + mist colour. No depth test: the composite
+    // Straight-alpha "over" blending of (color / alpha, alpha): scene * transmittance + mist color. No depth test: the composite
     // reads depth itself.
     PipelineDescription description;
     description.vertexShader = vertexShader;
@@ -896,7 +897,7 @@ bool EditorMistPass::Initialize(ID3D12Device* device, DescriptorHeap& descriptor
         return false;
     }
 
-    // AIR.4F F4.3: the same composite into the HDR scene colour, for lit mist (scene radiance, before tone mapping).
+    // AIR.4F F4.3: the same composite into the HDR scene color, for lit mist (scene radiance, before tone mapping).
     description.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     description.renderTarget0Variant = DXGI_FORMAT_UNKNOWN;
     return m_hdrCompositePipeline.Initialize(device, description);
@@ -2044,7 +2045,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         firstQuery = m_diagnosticFirstQuery;
     }
     const bool matchingTargets = viewportColor.GetWidth() == viewportDepth.GetWidth() && viewportColor.GetHeight() == viewportDepth.GetHeight();
-    // AIR.4F F4.3: lit mist is scene radiance for the HDR scene colour; unlit mist is display colour for the final image.
+    // AIR.4F F4.3: lit mist is scene radiance for the HDR scene color; unlit mist is display color for the final image.
     const bool lit = request.lighting;
     // F-08: unlit mist draws on the display image, R8G8B8A8_UNORM in SDR and FP16 while HDR output runs.
     const bool targetFormatMatches = lit ? viewportColor.GetFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT :
@@ -2133,6 +2134,9 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
             const float color = request.hazeColor[channel];
             constants.hazeAlbedo[channel] = std::isfinite(color) ? std::clamp(color, 0.0f, 1.0f) : 0.0f;
         }
+
+        // Working color space: the picked Rec.709 color (stays within [0, 1]: the matrix rows are positive and sum to 1).
+        ColorSpace::WorkingFromAsset(constants.hazeAlbedo);
 
         constants.hazeAmbient = std::isfinite(request.hazeAmbient) ? (std::max)(request.hazeAmbient, 0.0f) : 0.0f;
 
@@ -2243,6 +2247,7 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.scatteringTint[0] = std::clamp(finiteOr(request.scatteringTint[0], 1.0f), 0.0f, 1.0f);
         constants.scatteringTint[1] = std::clamp(finiteOr(request.scatteringTint[1], 1.0f), 0.0f, 1.0f);
         constants.scatteringTint[2] = std::clamp(finiteOr(request.scatteringTint[2], 1.0f), 0.0f, 1.0f);
+        ColorSpace::WorkingFromAsset(constants.scatteringTint);
         constants.multipleScattering = std::clamp(finiteOr(request.multipleScattering, 0.0f), 0.0f, 1.0f);
         // AIR.4F.2d.3e: the gather needs the shadowed visibility (without it every sample is sunlit, and 1 - V = 0). Its reach is 1 to
         // 32 cells (EditorMist.hlsl, IndirectMaximumSteps); a non-finite reach takes the default.

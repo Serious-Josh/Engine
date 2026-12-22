@@ -831,7 +831,7 @@ void ReadAirMotor(Reader& reader, std::optional<AirMotorComponent>& motor, std::
 }
 
 // V28 Mist Emitter: u32 present; then u32 enabled, u32 shape, 3 x f32 emission origin, 3 x f32 emission rotation, f32 radius,
-// 3 x f32 half extents, f32 rate, 3 x f32 colour, f32 density (68 bytes); from V29, f32 temperature (72 bytes). From V30 (AIR.4F.2b):
+// 3 x f32 half extents, f32 rate, 3 x f32 color, f32 density (68 bytes); from V29, f32 temperature (72 bytes). From V30 (AIR.4F.2b):
 // u32 mode, u32 n, then n x f32 mode fields: emission rate, jet speed, (AIR.4F.2b.1) temperature response rate, and (AIR.4F.2c) target
 // density, replenishment rate, fill height, edge softness and volume temperature rate (n = 8). The count lets AIR.4F.2c append its Volume fields
 // within V30: a reader takes the fields it knows, defaults any a shorter list lacks, and skips the rest.
@@ -839,7 +839,7 @@ void ReadAirMotor(Reader& reader, std::optional<AirMotorComponent>& motor, std::
 constexpr std::uint32_t MistEmitterModeFieldCount = 8;
 constexpr std::uint32_t MaximumMistEmitterModeFields = 64;
 
-// V31 environmental haze: u32 present; then u32 enabled, f32 attenuation distance, 3 x f32 colour, f32 near distance, f32 near
+// V31 environmental haze: u32 present; then u32 enabled, f32 attenuation distance, 3 x f32 color, f32 near distance, f32 near
 // transition (32 bytes). V32 appends f32 ambient contribution (36 bytes); a V31 haze reads ambient 0. V33 appends u32 height bounds,
 // f32 base height, f32 max height, f32 height transition (52 bytes); earlier hazes read the bounds off.
 void WriteEnvironmentalHaze(Writer& writer, const std::optional<EnvironmentalHazeSettings>& haze)
@@ -1159,7 +1159,7 @@ void ReadMovingSolidSetting(Reader& reader, std::optional<AirSimulationSettings>
 // albedo; 3 x f32 Rayleigh scattering, 3 x f32 Rayleigh absorption, f32 Rayleigh scale height; 3 x f32 Mie scattering, 3 x f32 Mie
 // absorption, f32 Mie anisotropy, f32 Mie scale height; 3 x f32 ozone absorption, f32 ozone minimum altitude, f32 ozone layer width;
 // f32 multiple scattering; u32 atmospheric scattering, u32 show ground, u32 sample below horizon; u32 intensity mode, f32 exposure
-// compensation, f32 multiplier; f32 colour saturation, 3 x f32 horizon tint, 3 x f32 zenith tint, f32 horizon-zenith shift; u32 update
+// compensation, f32 multiplier; f32 color saturation, 3 x f32 horizon tint, 3 x f32 zenith tint, f32 horizon-zenith shift; u32 update
 // mode, f32 update period (44 values, 176 bytes after the presence word).
 void WriteChannels(Writer& writer, const std::array<float, 3>& channels)
 {

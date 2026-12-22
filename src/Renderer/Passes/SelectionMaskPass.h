@@ -17,7 +17,7 @@ class SelectionMaskPass
     void Bind(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false) const;
     // UPSCALING.3C.4: the same shaders and bindings with depth written (LESS) for the Editor overlay depth prepass; its
     // mask output is cleared by the caller afterwards.
-    // Haze depth step 1: depthOnly binds the twin without a colour target (the packaged prepass), when it was built.
+    // Haze depth step 1: depthOnly binds the twin without a color target (the packaged prepass), when it was built.
     void BindDepthPrepass(ID3D12GraphicsCommandList* commandList, bool mirroredWinding = false, bool depthOnly = false) const;
     // Masked materials: variant bits VariantMasked (alpha test; root parameter 2 takes the material buffer descriptor
     // and material index as two constants) and VariantTwoSided (no culling). Variant 0 is Bind/BindDepthPrepass.

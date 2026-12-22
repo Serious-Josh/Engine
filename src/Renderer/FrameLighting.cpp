@@ -1,4 +1,5 @@
 #include "Renderer/FrameLighting.h"
+#include "Renderer/ColorSpace.h"
 
 #include "Renderer/SkyAtmosphereModel.h"
 
@@ -30,7 +31,8 @@ namespace
     // Packs one resolved Light into GPU render units (PhotometricUnits.h): the unit-luminance tint times the luminous
     // intensity (Point: flux / 4 pi; Spot: flux over its emission solid angle) or illuminance (Directional), times
     // the scene pre-scale. Computed in double; the GPU applies it once.
-    bool PackLight(const ResolvedSceneLight& light, double renderScale, GPULight& record)
+    // workingColor: light.color is already a working-space color (the moon through the atmosphere), not an authored tint.
+    bool PackLight(const ResolvedSceneLight& light, double renderScale, GPULight& record, bool workingColor = false)
     {
         double photometric = light.intensity;
 
@@ -43,7 +45,8 @@ namespace
             photometric = Photometry::SpotAxisIntensity(light.intensity, light.innerConeAngle, light.outerConeAngle);
         }
 
-        const Vector3 tint = Photometry::UnitLuminanceColor(light.color);
+        const Vector3 tint = workingColor ? Photometry::UnitLuminanceWorkingColor(light.color) :
+            Photometry::UnitLuminanceColor(light.color, light.colorInput);
         const double scale = photometric * renderScale;
         const Vector3 radiance{float(tint.x * scale), float(tint.y * scale), float(tint.z * scale)};
         const float cosOuter = std::cos(light.outerConeAngle);
@@ -92,7 +95,7 @@ namespace
             return false;
         }
 
-        sun.color = Photometry::UnitLuminanceColor(sun.color);
+        sun.color = Photometry::UnitLuminanceColor(sun.color, sun.colorInput);
         sun.intensity = float(double(sun.intensity) * renderScale);
         return std::isfinite(sun.intensity);
     }
@@ -155,6 +158,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
             const ResolvedSceneLight& owner = *snapshot->sunDirectional;
             candidate.sun.direction = owner.direction;
             candidate.sun.color = owner.color;
+            candidate.sun.colorInput = owner.colorInput;
             candidate.sun.intensity = owner.intensity;
             candidate.sun.angularRadius = owner.angularRadius;
             candidate.sunObjectID = owner.objectID;
@@ -190,7 +194,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
 
             if(luminance > 0.0)
             {
-                candidate.sun.color = Photometry::UnitLuminanceColor(ground);
+                candidate.sun.color = Photometry::UnitLuminanceWorkingColor(ground);
                 candidate.sun.intensity = float(double(candidate.sun.intensity) * luminance);
             }
             else
@@ -212,6 +216,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
     {
         GPULight record{};
         ResolvedSceneLight light = source;
+        bool workingColor = false;
 
         // Physical sky S5: the moon, the first further Directional that affects the atmosphere. Its table entry is its light at the
         // ground: the above-atmosphere value times the transmittance toward it (zero below the horizon).
@@ -221,7 +226,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
             const double length = std::sqrt(double(travel.x) * travel.x + double(travel.y) * travel.y + double(travel.z) * travel.z);
             const Vector3 toMoon = length > 0.0 ? Vector3{float(-travel.x / length), float(-travel.y / length),
                 float(-travel.z / length)} : Vector3{0.0f, 1.0f, 0.0f};
-            const Vector3 tint = Photometry::UnitLuminanceColor(light.color);
+            const Vector3 tint = Photometry::UnitLuminanceColor(light.color, light.colorInput);
             candidate.moonPresent = true;
             candidate.moonAngularRadius = light.angularRadius;
             candidate.atmosphereMoon.direction = travel;
@@ -231,12 +236,14 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
                 atmosphere->cameraAltitudeMeters, toMoon, light.angularRadius);
             const Vector3 ground{float(tint.x * transmittance[0]), float(tint.y * transmittance[1]), float(tint.z * transmittance[2])};
             const double luminance = Photometry::Luminance(ground);
-            light.color = luminance > 0.0 ? Photometry::UnitLuminanceColor(ground) : tint;
+            light.color = luminance > 0.0 ? Photometry::UnitLuminanceWorkingColor(ground) : tint;
             light.intensity = luminance > 0.0 ? float(double(light.intensity) * luminance) : 0.0f;
             candidate.moonGroundIrradiance = light.color * float(double(light.intensity) * renderScale);
+            // The moon's color is now in the working space; PackLight must not convert it again.
+            workingColor = true;
         }
 
-        if(!PackLight(light, renderScale, record))
+        if(!PackLight(light, renderScale, record, workingColor))
         {
             return Fail(error, "A scene Light is not finite; lighting was not published.");
         }
@@ -378,7 +385,7 @@ namespace
 
     double Luminance3(const float (&value)[3])
     {
-        return 0.2126 * value[0] + 0.7152 * value[1] + 0.0722 * value[2];
+        return ColorSpace::WorkingLuminance(value);
     }
 
     bool UniqueIDs(const std::vector<std::string>& ids)
@@ -607,7 +614,7 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
         result.historyCut = HistoryCut(previous, current, cutFloor, directionalCosine, usableIDs);
     }
 
-    // The sun (render units: colour times intensity) and its direction.
+    // The sun (render units: color times intensity) and its direction.
     {
         const float before[3] = {previous.sun.color.x * previous.sun.intensity, previous.sun.color.y * previous.sun.intensity,
             previous.sun.color.z * previous.sun.intensity};

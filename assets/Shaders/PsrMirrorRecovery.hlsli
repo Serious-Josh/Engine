@@ -133,8 +133,8 @@ float4 PsrStoredHalfMirror(float4 value)
 
 // The mirror of an eligible pixel (identity.x carries the flag). Triangle.hlsl's implicit derivatives are the 2x2 quad's
 // fine differences; here the same quad pixels' UVs come from rays through their centres. tint: false stores the base
-// colour as (1, 1, 1), which the reflection direction does not depend on (the replacement pass); true samples it as
-// Triangle.hlsl does (base colour factor times the base colour texture), which the mirror's Fresnel needs. The material
+// color as (1, 1, 1), which the reflection direction does not depend on (the replacement pass); true samples it as
+// Triangle.hlsl does (base color factor times the base color texture), which the mirror's Fresnel needs. The material
 // tables are the decode's (0 where only the reflection is needed). Fails where the mirror cannot be recovered.
 // textureMipBias is the geometry pass's (CameraConstants::textureMipBias, non-zero only while DLSS reconstructs the
 // frame): Triangle.hlsl samples with SampleBias, which adds it to the LOD of the quad's implicit derivatives. Scaling
@@ -257,7 +257,7 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
         }
     }
 
-    // The mirror's vertex colour, for its Fresnel.
+    // The mirror's vertex color, for its Fresnel.
     float4 vertexColor = float4(1.0f, 1.0f, 1.0f, 1.0f);
 
     if(tint && (mirrorMaterial.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
@@ -266,15 +266,15 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
             float3(barycentric0, hitResult.x, hitResult.y));
     }
 
-    // The base colour the material target stored (8-bit sRGB): the factor times the texture, as Triangle.hlsl writes it.
+    // The base color the material target stored (8-bit sRGB): the factor times the texture, as Triangle.hlsl writes it.
     float3 baseColor = float3(1.0f, 1.0f, 1.0f);
 
     if(tint)
     {
         Texture2D<float4> baseColorTexture = ResourceDescriptorHeap[NonUniformResourceIndex(mirrorMaterial.textureIndex)];
-        float3 baseTexel = (derivatives ?
+        float3 baseTexel = WorkingFromAsset((derivatives ?
             baseColorTexture.SampleGrad(mirrorSampler, mirrorUV, uvDx, uvDy) :
-            baseColorTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb;
+            baseColorTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb);
 
         if((mirrorMaterial.lobeFlags & GPU_MATERIAL_VERTEX_COLOR) != 0u)
         {
@@ -283,7 +283,7 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
 
         float3 written = mirrorMaterial.baseColor * baseTexel;
 
-        // P-13: a subsurface material's stored colour is its front colour.
+        // P-13: a subsurface material's stored color is its front color.
         if(MaterialHasSubsurface(mirrorMaterial))
         {
             float3 subsurfaceTextureValue = float3(1.0f, 1.0f, 1.0f);
@@ -292,9 +292,9 @@ bool PsrRecoverMirror(uint2 pixel, uint2 identity, PsrMirrorCamera mirrorCamera,
             {
                 Texture2D<float4> subsurfaceTexture =
                     ResourceDescriptorHeap[NonUniformResourceIndex(mirrorMaterial.subsurfaceTextureIndex)];
-                subsurfaceTextureValue = (derivatives ?
+                subsurfaceTextureValue = WorkingFromAsset((derivatives ?
                     subsurfaceTexture.SampleGrad(mirrorSampler, mirrorUV, uvDx, uvDy) :
-                    subsurfaceTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb;
+                    subsurfaceTexture.SampleLevel(mirrorSampler, mirrorUV, 0.0f)).rgb);
             }
 
             written = MaterialSubsurfaceFrontColor(mirrorMaterial, written,

@@ -581,6 +581,13 @@ bool FileSceneRuntime::SetObjectDecal(const SceneObjectMetadata& selection, cons
     return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
 }
 
+bool FileSceneRuntime::SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,
+    const std::optional<PostVolumeComponent>& replacement, std::string* errorMessage)
+{
+    const ComponentEditRequest edit{&selection, selection.objectID, expected, replacement};
+    return EditObjectComponents({&edit, 1}, RulesFor(edit.replacement), errorMessage);
+}
+
 bool FileSceneRuntime::SetObjectThreadSet(const SceneObjectMetadata& selection,
     const std::optional<ThreadSetComponent>& expected,
     const std::optional<ThreadSetComponent>& replacement, std::string* errorMessage)
@@ -690,6 +697,39 @@ bool FileSceneRuntime::SetSceneEnvironmentalHaze(const std::optional<Environment
     if(expected != replacement)
     {
         EditSceneSettings("SetSceneEnvironmentalHaze", [&](SceneDocument& header) { header.environmentalHaze = replacement; }, false);
+    }
+
+    return true;
+}
+
+bool FileSceneRuntime::SetScenePostLook(const std::optional<PostLook>& expected, const std::optional<PostLook>& replacement,
+    std::string* errorMessage)
+{
+    const EcsShadowScope ecsShadow(*this, "SetScenePostLook");
+
+    if(!m_readOnlyReason.empty())
+    {
+        return ReadOnlyError(errorMessage);
+    }
+
+    if(GetSceneSettings()->postLook != expected)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "The scene's post-processing look changed meanwhile; edit rejected.";
+        }
+
+        return false;
+    }
+
+    if(replacement && !PostProcessSettings::ValidateLook(*replacement, errorMessage))
+    {
+        return false;
+    }
+
+    if(expected != replacement)
+    {
+        EditSceneSettings("SetScenePostLook", [&](SceneDocument& header) { header.postLook = replacement; }, false);
     }
 
     return true;

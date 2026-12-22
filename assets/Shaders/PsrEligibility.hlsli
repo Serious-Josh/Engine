@@ -3,7 +3,7 @@
 
 // PSR.2 raster-time eligibility (authoritative for PSR.2): PSR.1's PathTracePsrEligible evaluated in the geometry pass
 // on the values the G-buffer will store. The path tracer's decode (PathTraceReconstructPrimaryVertex) runs unchanged
-// on an emulation of what PathTraceLoadGBuffer reads back: 8-bit UNORM roughness, 8-bit sRGB base colour, fp16
+// on an emulation of what PathTraceLoadGBuffer reads back: 8-bit UNORM roughness, 8-bit sRGB base color, fp16
 // normals, metallic and material index, and the D32 depth of this fragment. maxPathDepth > 0 is checked on the CPU.
 
 #include "SceneDepth.hlsli"

@@ -15,12 +15,12 @@ enum class MeshImportUnitMode : std::uint8_t
 
 enum class MeshVertexColorImport : std::uint8_t
 {
-    // The source's first colour layer, unless it is all white.
+    // The source's first color layer, unless it is all white.
     Auto,
     Ignore
 };
 
-// How the source encodes its vertex colours. glTF is always linear (its specification) whatever this says.
+// How the source encodes its vertex colors. glTF is always linear (its specification) whatever this says.
 enum class MeshVertexColorSpace : std::uint8_t
 {
     SRGB,
@@ -40,7 +40,7 @@ enum class MeshLevelMode : std::uint8_t
 
 // Asset-local conversion, independent of authored object transforms. Missing registry data
 // is Legacy; callers importing external FBX files explicitly select FileUnits.
-// The vertex colour and level options travel with the units: all are per-mesh import inputs that every cache key must hold.
+// The vertex color and level options travel with the units: all are per-mesh import inputs that every cache key must hold.
 struct MeshImportUnits
 {
     MeshImportUnitMode mode = MeshImportUnitMode::Legacy;

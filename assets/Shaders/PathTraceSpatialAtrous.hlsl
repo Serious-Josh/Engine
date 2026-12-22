@@ -28,6 +28,7 @@
 // D.3B.2 diagnostic entry point. Nothing here writes the temporal history.
 
 #include "SceneDepth.hlsli"
+#include "ColorSpace.hlsli"
 
 struct PathTraceAtrousConstants
 {
@@ -93,7 +94,7 @@ struct PathTraceAtrousSample
 
 float PathTraceAtrousLuminance(float3 value)
 {
-    return dot(value, float3(0.2126f, 0.7152f, 0.0722f));
+    return dot(value, WorkingLuminanceWeights);
 }
 
 float3 PathTraceAtrousNormal(float3 normal)

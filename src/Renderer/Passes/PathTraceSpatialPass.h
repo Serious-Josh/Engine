@@ -64,7 +64,7 @@ struct PathTraceDenoiserStages
     bool operator==(const PathTraceDenoiserStages&) const = default;
 };
 
-// Views shown as display-encoded colours without tone mapping.
+// Views shown as display-encoded colors without tone mapping.
 inline bool IsScalarPathTraceDenoiserView(PathTraceDenoiserView view)
 {
     return view == PathTraceDenoiserView::Difference || view == PathTraceDenoiserView::Uncertainty ||

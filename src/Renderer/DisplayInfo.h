@@ -6,7 +6,7 @@
 struct IDXGIFactory1;
 
 // F-08 HDR display output: what the display the window is on can show. The output is the DXGI output with the largest overlap with
-// the window (IDXGIOutput6); HDR is on in Windows when its colour space is ST 2084 / Rec.2020. The SDR white level is Windows'
+// the window (IDXGIOutput6); HDR is on in Windows when its color space is ST 2084 / Rec.2020. The SDR white level is Windows'
 // "SDR content brightness" (DisplayConfig), the brightness the desktop and SDR apps are shown at in HDR mode.
 struct DisplayDescription
 {
@@ -21,11 +21,28 @@ struct DisplayDescription
     // Windows' SDR content brightness; 80 nits when it cannot be read (Windows' scRGB reference white).
     float sdrWhiteNits = 80.0f;
     std::uint32_t colorSpace = 0;
+    // CS11: CIE 1931 xy of the red, green and blue primaries and the white point (DXGI_OUTPUT_DESC1). 0 when unknown.
+    float primaries[3][2] = {};
+    float whitePoint[2] = {};
     std::wstring deviceName;
     // The monitor the description belongs to (HMONITOR), to tell a move to another display.
     void* monitor = nullptr;
 
-    bool operator==(const DisplayDescription&) const = default;
+    bool operator==(const DisplayDescription& other) const
+    {
+        for(int c = 0; c < 3; ++c)
+        {
+            if(primaries[c][0] != other.primaries[c][0] || primaries[c][1] != other.primaries[c][1])
+            {
+                return false;
+            }
+        }
+
+        return valid == other.valid && hdrEnabled == other.hdrEnabled && maxLuminanceNits == other.maxLuminanceNits &&
+            maxFullFrameLuminanceNits == other.maxFullFrameLuminanceNits && minLuminanceNits == other.minLuminanceNits &&
+            sdrWhiteNits == other.sdrWhiteNits && colorSpace == other.colorSpace && whitePoint[0] == other.whitePoint[0] &&
+            whitePoint[1] == other.whitePoint[1] && deviceName == other.deviceName && monitor == other.monitor;
+    }
 };
 
 class DisplayInfo

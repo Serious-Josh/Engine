@@ -39,7 +39,7 @@ class SwapChain
 
     // F-08: HDR output switches the back buffers to scRGB (R16G16B16A16_FLOAT, linear Rec.709, 1.0 = 80 nits); SDR is
     // R8G8B8A8_UNORM in sRGB, as before. The caller waits for the GPU first (the buffers are recreated, like a resize).
-    // Fails, changing nothing, when the swap chain cannot present the colour space.
+    // Fails, changing nothing, when the swap chain cannot present the color space.
     bool SetHdr(bool hdr);
     bool IsHdr() const noexcept { return m_hdr; }
     DXGI_FORMAT GetFormat() const noexcept { return m_hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM; }

@@ -1,9 +1,9 @@
 // AIR.4F: piece-aware sampling of the passive mist field, by D2's rules (AirSample.hlsli): one piece per corner, never a blend of
 // two pieces of a cell; corners left out are renormalized away. See Documentation/Air/AirArchitecture.md, AIR.4F.
 //
-// Mist is premultiplied: per fluid piece, a float4 of (density-weighted colour, density), in the velocity buffers' layout
+// Mist is premultiplied: per fluid piece, a float4 of (density-weighted color, density), in the velocity buffers' layout
 // (AirVelocityAddress). Every operation on it (interpolation, dissipation, rebuild remapping) is linear in all four components
-// together, so colour stays tied to density. Outside the window the mist is zero (clear air).
+// together, so color stays tied to density. Outside the window the mist is zero (clear air).
 
 #ifndef AIR_MIST_SAMPLE_HLSLI
 #define AIR_MIST_SAMPLE_HLSLI

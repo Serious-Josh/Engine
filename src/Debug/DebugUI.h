@@ -42,6 +42,9 @@ class DebugUI
     public:
     bool ReferenceRayCountsEnabled() const { return m_referenceRayCountsEnabled; }
     void SetReferenceRayCounts(const ReferenceRayCountResult& result) { m_referenceRayCounts = result; }
+    // p2b: the last live working color space switch, for the Project Settings and Debug panels (empty: none this session).
+    void SetWorkingColorSpaceStatus(std::string status) { m_workingColorSpaceStatus = std::move(status); }
+    const std::string& GetWorkingColorSpaceStatus() const noexcept { return m_workingColorSpaceStatus; }
     DebugUI() = default;
 
     DebugUI(const DebugUI&) = delete;
@@ -571,6 +574,7 @@ class DebugUI
 
     RenderingSettings m_savedRendering;
     RenderingOverrides m_renderingOverrides;
+    std::string m_workingColorSpaceStatus;
 
     bool m_showRenderingSettings = false;
     bool m_showPassTimings = false;

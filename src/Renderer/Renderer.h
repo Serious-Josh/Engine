@@ -19,6 +19,9 @@
 #include "Renderer/Decals/DecalScene.h"
 #include "Renderer/Decals/DecalSpawnQueue.h"
 #include "Renderer/PsrPipelinePreparation.h"
+#include "Renderer/ColorSpace.h"
+#include "Renderer/PipelineRegistry.h"
+#include "Renderer/PostProcess/PostProcessing.h"
 #include "Debug/CpuFrameTiming.h"
 #include "Editor/TextureThumbnailCache.h"
 #include "Diagnostics/FrameHitchDiagnostics.h"
@@ -78,6 +81,8 @@
 
 #include "Passes/ToneMapPass.h"
 #include "Passes/PresentEncodePass.h"
+#include "Passes/UiSwatchPass.h"
+#include "Passes/FrameGenerationHdrPass.h"
 #include "DisplayInfo.h"
 #include "Passes/PresentationResolvePass.h"
 #include "Passes/DlssInputPreparationPass.h"
@@ -272,7 +277,7 @@ struct RendererOptions
     // Debug panel "Triangle size" (never saved): foliage also gets simpler once its triangles average under a pixel.
     // 0 off, 1 the heaviest foliage only, 2 all foliage.
     int foliageTriangleSize = 0;
-    // Debug panel "Colour levels of detail" (never saved).
+    // Debug panel "Color levels of detail" (never saved).
     bool meshLevelColors = false;
     // Debug panel "Triangle density" (never saved).
     bool triangleDensity = false;
@@ -294,6 +299,9 @@ struct RendererOptions
     // DLSS jitter phase count, the per-frame upscaler input contract) without evaluating DLSS. Off by default: no pass,
     // no allocation, unchanged rendering. Not saved.
     bool dlssInputPreparation = false;
+    // Post processing (build/postfx): the frame's look, lens and quality (Engine::ResolvePostProcess). Default: every effect off,
+    // and the renderer records nothing for post.
+    PostProcessFrame postProcess;
     // Seconds since the previous frame, for exposure adaptation (0 holds the adapted exposure).
     float frameDeltaSeconds = 0.0f;
     // Snap automatic exposure to its target this frame (scene activation); camera cuts and reference-exposure
@@ -332,7 +340,7 @@ struct UpscalerFrameInputs
     unsigned int renderHeight = 0;
     unsigned int outputWidth = 0;
     unsigned int outputHeight = 0;
-    // Linear HDR scene colour at the render extent (RGBA16F, before tone mapping; alpha unused).
+    // Linear HDR scene color at the render extent (RGBA16F, before tone mapping; alpha unused).
     RenderTarget* color = nullptr;
     // Whether color is this frame's per-frame denoised path-traced image (temporal + spatial denoiser ran, samples were
     // traced this frame), the source the vendor upscaler must use. False for held, undenoised or Legacy frames.
@@ -891,6 +899,32 @@ class Renderer
     // Checked teardown only: the caller's queue drain for `scene`'s current resource lifetime, outside recording.
     [[nodiscard]] bool DrainSceneGPU(const Scene& scene);
     void ResetSceneHistory();
+
+    // p2b: the Editor's live working color space switch (RendererColorSpaceSwitch.cpp). Waits for the background compile and
+    // pipeline workers and the GPU, re-latches the space, compiles every loaded shader and DXR library again for it (the
+    // persistent DXIL cache keys on the define, so switching back is mostly cache hits), rebuilds every live pipeline in place
+    // (PipelineRegistry) and drops everything converted to or accumulated in the old space: lighting histories, SHARC, the
+    // light caches, AIR, mist, haze, probes, sky bakes, the environment and HDRI sky, material thumbnails. The caller then
+    // republishes the scene's materials and decals and requests the environment again. Call between frames (no recording
+    // open). False with nothing changed in a packaged run (its shaders were cooked for one space) or when a worker stays busy.
+    struct WorkingColorSpaceSwitchReport
+    {
+        double drainSeconds = 0.0;
+        double shaderSeconds = 0.0;
+        double pipelineSeconds = 0.0;
+        double totalSeconds = 0.0;
+        std::size_t shaders = 0;
+        std::size_t shaderFailures = 0;
+        std::size_t libraries = 0;
+        std::size_t libraryFailures = 0;
+        PipelineRegistry::Report pipelines;
+        std::string problem;
+    };
+    bool SwitchWorkingColorSpace(WorkingColorSpace space, WorkingColorSpaceSwitchReport& report);
+    // Post processing PP2 (ColorGrading.h): the last tone-mapped frame, exposed, as Engine log (Rec.2020) 16-bit TIFF plus an identity
+    // .cube beside it, for grading in DaVinci Resolve. Waits for the GPU; render thread, between frames.
+    bool ExportGradingFrame(const std::filesystem::path& tiffPath, std::string& error);
+
     // Verification with a fixed frame time (Time::SetFixedDeltaForVerification): AIR, mist and haze wait for their shaders instead of
     // starting whenever those are ready, AIR reads its GPU results at a fixed frame distance, and ResetSceneHistory also restarts the air,
     // the mist, the haze and the GI probes, so a frame's image depends only on how many frames ran since the reset.
@@ -1352,6 +1386,8 @@ class Renderer
         bool autoBrightness = true;
         float paperWhiteNits = 203.0f;
         float peakNits = 1000.0f;
+        // CS11: 0 Auto (the display's primaries, Display P3 fallback), 1 Display P3, 2 Rec.2020 (no compression).
+        int gamut = 0;
 
         bool operator==(const DisplayOutputRequest&) const = default;
     };
@@ -1372,12 +1408,16 @@ class Renderer
         // In use while HDR is active (Auto: from the display; Manual: the settings).
         float peakNits = 0.0f;
         float paperWhiteNits = 80.0f;
+        // The brightness of display-image 1.0 (the Editor panels and UI): Windows' SDR white level, so the panels match the desktop.
+        float uiWhiteNits = 80.0f;
         // What the display reports.
         float displayPeakNits = 0.0f;
         float displaySdrWhiteNits = 80.0f;
     };
 
     void SetDisplayOutputRequest(const DisplayOutputRequest& request);
+    // CS11: the display gamut last resolved (logged when it changes).
+    std::string m_displayGamutName;
     // Between frames, before the UI frame begins (ImGui's pipeline may be recreated) and before TryGetFinalSceneImage (the display
     // image may be recreated): reads the display, works out whether HDR runs, and switches the swap chain and images when it changes.
     void ApplyDisplayOutput();
@@ -2178,7 +2218,7 @@ private:
     // ECS phase 9 (9a): every per-slot read goes through the render slot view.
     // Levels of detail (MeshLevelSelection.cpp): each slot's level for this view, for raster and ray tracing alike.
     bool SelectMeshLevels(const Scene& scene, const RenderView& view, const RendererOptions& options);
-    // Debug panel "Colour levels of detail".
+    // Debug panel "Color levels of detail".
     void RecordMeshLevelColors(ID3D12GraphicsCommandList* commandList, const RenderSlotView& slots);
     // The mesh of the slot's chosen level.
     Mesh* GetDrawnMesh(const RenderSlotView& slots, std::size_t renderObjectIndex) const;
@@ -2253,7 +2293,7 @@ private:
         std::size_t renderObjectIndex,
         D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // depthPrepass: the Editor overlay depth prepass variant (UPSCALING.3C.4) instead of the selection mask pipeline.
-    // depthOnly (with depthPrepass): the variant without a colour target (packaged prepass, no mask target bound).
+    // depthOnly (with depthPrepass): the variant without a color target (packaged prepass, no mask target bound).
     void DrawSelectionMask(
         ID3D12GraphicsCommandList* commandList,
         const RenderSlotView& slots,
@@ -2500,6 +2540,31 @@ private:
     bool m_frameGenerationResetPending = true;
     RenderTarget m_frameGenerationOutput;
     RenderTarget m_frameGenerationHudless;
+    // HDR output only (DLSS-G clamps FP16 color): the real frame encoded as PQ for DLSS-G (its backbuffer), and the generated
+    // PQ frame decoded back into a display image, which every reader of the generated frame uses. SDR creates neither.
+    RenderTarget m_frameGenerationHdrEncoded;
+    RenderTarget m_frameGenerationHdrDecoded;
+    FrameGenerationHdrPass m_frameGenerationHdrPass;
+
+    // DLSS-G's color format: HDR10 PQ (R10G10B10A2_UNORM) while HDR output runs, else the display image's format.
+    DXGI_FORMAT GetFrameGenerationFormat() const noexcept
+    {
+        return m_hdrOutputActive ? FrameGenerationHdrPass::EncodedFormat : GetDisplayImageFormat();
+    }
+
+    // The generated frame as a display image: the decoded image while HDR output runs, the generated image itself in SDR.
+    RenderTarget& GetGeneratedDisplayImage() noexcept
+    {
+        return m_hdrOutputActive ? m_frameGenerationHdrDecoded : m_frameGenerationOutput;
+    }
+
+    void ShutdownFrameGenerationImages()
+    {
+        m_frameGenerationOutput.Shutdown();
+        m_frameGenerationHudless.Shutdown();
+        m_frameGenerationHdrEncoded.Shutdown();
+        m_frameGenerationHdrDecoded.Shutdown();
+    }
     // The output extent the images were last created for, and whether that failed (not retried for the same extent).
     unsigned int m_frameGenerationImageAttemptWidth = 0;
     unsigned int m_frameGenerationImageAttemptHeight = 0;
@@ -2533,6 +2598,8 @@ private:
     bool m_hdrOutputFailed = false;
     RenderTarget m_uiComposition;
     PresentEncodePass m_presentEncodePass;
+    // CS10c follow-up: the Editor color controls' float swatches in HDR output (UiWideColor.h).
+    UiSwatchPass m_uiSwatchPass;
     unsigned int m_displayChangeSerial = 0;
     bool SwitchDisplayOutput(bool hdr);
     // The UI target at the application extent (created on demand while HDR runs).
@@ -2551,6 +2618,10 @@ private:
     bool IsFrameGenerationRunning() const;
     // Before the Editor overlays: the HUD-less copy of the final scene image (a Frame Generation frame only).
     void RecordFrameGenerationHudless(ID3D12GraphicsCommandList* commandList, PresentationTarget& target);
+    // HDR output: source (a display image or the generated PQ image) through FrameGenerationHdrPass into target, left in
+    // RENDER_TARGET; the source is left readable by the pixel shader.
+    void RecordFrameGenerationHdrPass(ID3D12GraphicsCommandList* commandList, FrameGenerationHdrPass::Mode mode,
+        RenderTarget& source, RenderTarget& target);
     // After the overlays: the generated viewport image into m_frameGenerationOutput. False: no generated frame (the
     // reason is in m_frameGenerationInactiveReason).
     bool RecordFrameGeneration(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex, const RenderView& frameView,
@@ -2609,9 +2680,9 @@ private:
     // them: depth prepass, Unlit, Wireframe, Shaded Wireframe) and its output-extent depth (created on first use, released
     // with the other output-extent targets).
     bool m_viewModeCapture = false;
-    // Decal phase P4: this frame's Draw Mode for the decal resolve (Decals and Accumulation colour the G-buffer there).
+    // Decal phase P4: this frame's Draw Mode for the decal resolve (Decals and Accumulation color the G-buffer there).
     EditorViewMode m_decalDrawMode = EditorViewMode::Lit;
-    // The camera constants the vertex colour pass draws with in EndGeometryPass (0: the frame has no primary material passes).
+    // The camera constants the vertex color pass draws with in EndGeometryPass (0: the frame has no primary material passes).
     D3D12_GPU_VIRTUAL_ADDRESS m_vertexColorPassCameraConstants = 0;
     std::vector<PreparedDraw> m_viewModeDraws;
     Pipeline m_viewModePipelines[4][GeometryVariantCount];
@@ -2627,7 +2698,7 @@ private:
     // Forward transparency F0 (decision N2): the emissive pass. PrepareMaterialRange collects the frame's emissive G-buffer
     // draws; RecordEmissionPass draws them again after the G-buffer pass (Triangle.hlsl PSEmission) into m_emissionTarget
     // (R11G11B10, render resolution, created on the first frame with an emissive draw), and RecordEmissionComposite adds
-    // the target into the lit HDR colour (Legacy and Path Tracing; Reference's camera rays add emission at their hits).
+    // the target into the lit HDR color (Legacy and Path Tracing; Reference's camera rays add emission at their hits).
     // Frames without emissive draws record neither.
     struct EmissionDraw
     {
@@ -2662,7 +2733,7 @@ private:
     bool m_layerMapPipelinesAttempted = false;
     // The target holds this frame's texture coordinates (RecordLayerMapPass ran).
     bool m_layerMapsThisFrame = false;
-    // A redraw pass's pipelines (Triangle.hlsl's pixelEntryPoint) and recording: the layer map and vertex colour passes.
+    // A redraw pass's pipelines (Triangle.hlsl's pixelEntryPoint) and recording: the layer map and vertex color passes.
     bool InitializeRedrawPipelines(const char* pixelEntryPoint, DXGI_FORMAT format, Pipeline (&pipelines)[2]);
     void RecordRedraws(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress,
         const std::vector<EmissionDraw>& draws, Pipeline (&pipelines)[2], RenderTarget& target,
@@ -2672,8 +2743,8 @@ private:
     // This frame's target for a pass's constants: its SRV index, or UINT_MAX.
     unsigned int LayerMapUVIndex() const;
 
-    // Vertex colours: the G-buffer draws of materials that route one to their coat, fuzz or specular, drawn again after the
-    // G-buffer pass (Triangle.hlsl PSVertexColor) into the target the raster primary's consumers read the colour at (RGBA8,
+    // Vertex colors: the G-buffer draws of materials that route one to their coat, fuzz or specular, drawn again after the
+    // G-buffer pass (Triangle.hlsl PSVertexColor) into the target the raster primary's consumers read the color at (RGBA8,
     // render resolution), under the layer maps' conditions.
     std::vector<EmissionDraw> m_vertexColorDraws;
     // [0] back faces culled, [1] two-sided.
@@ -2689,7 +2760,7 @@ private:
 
     // Forward transparency F1 (decisions D5-D8): the forward materials' draws. PrepareMaterialRange prepares each forward
     // submesh in the view as a G-buffer draw, keeps it here instead of drawing it, and RecordForwardTransparency draws the frame's
-    // list back to front (render order first) into the fogged scene colour, or RR's copy of its noisy colour, after the fog.
+    // list back to front (render order first) into the fogged scene color, or RR's copy of its noisy color, after the fog.
     struct ForwardDraw
     {
         PreparedDraw prepared;
@@ -2705,7 +2776,7 @@ private:
         bool twoSided = false;
         // F2: the material's pass order is After upscaling (drawn at the output extent after DLSS on reconstructed frames).
         bool afterUpscaling = false;
-        // F3: the material may read the scene colour copy (transmissive, and frosted, or thick with screen refraction).
+        // F3: the material may read the scene color copy (transmissive, and frosted, or thick with screen refraction).
         bool refracts = false;
         // Thick transmissive glass without screen refraction: refracts only with ForwardRecording::thickRefraction.
         bool thickGlass = false;
@@ -2757,7 +2828,7 @@ private:
         BeforeUpscaling,
         AfterUpscaling
     };
-    // One recording of the forward list: the colour it draws into against `depth`, and what F2 adds after the light draws.
+    // One recording of the forward list: the color it draws into against `depth`, and what F2 adds after the light draws.
     struct ForwardRecording
     {
         RenderTarget* color = nullptr;
@@ -2770,32 +2841,32 @@ private:
         RenderTarget* frontMotion = nullptr;
         // The largest extent the pass's tile lists must cover (the output extent).
         std::uint32_t tileCapacity[2] = {};
-        // F3: draw the front-layer depth first (the constants carry Mirror or DiffuseRay), and copy the colour for refraction (the
+        // F3: draw the front-layer depth first (the constants carry Mirror or DiffuseRay), and copy the color for refraction (the
         // constants carry Refraction; cleared when no draw of the set refracts or the copy is unavailable).
         bool frontDepth = false;
         bool refraction = false;
         // Every thick glass refracts (Debug "Glass refraction: all thick glass").
         bool thickRefraction = false;
         // Glass noise (option a): refraction reads the smoothed background (CSForwardRefractionHistory; needs the frame's G-buffer
-        // motion at the recording's extent and an RGBA16F colour, else the raw copy).
+        // motion at the recording's extent and an RGBA16F color, else the raw copy).
         bool smoothedRefraction = false;
         // Glass noise: the front layer's diffuse irradiance is a per-pixel running mean (needs the constants' DiffuseRay flag).
         bool smoothedDiffuse = false;
-        // Glass cost (Josh 2026-12-06): the scene colour copies a recording may take (1 by default, 4 with Debug "up to 4 copies").
+        // Glass cost (Josh 2026-12-06): the scene color copies a recording may take (1 by default, 4 with Debug "up to 4 copies").
         std::uint32_t sceneColorCopyLimit = 1;
     };
-    // Draws the frame's forward list (the recording's set) into its colour against its depth; false when nothing was drawn.
+    // Draws the frame's forward list (the recording's set) into its color against its depth; false when nothing was drawn.
     bool RecordForwardTransparency(ID3D12GraphicsCommandList* commandList, const ForwardRecording& recording,
         const ForwardTransparencyConstants& constants, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     // Whether the frame's list has a draw of `set`.
     bool HasForwardDraws(ForwardDrawSet set) const;
-    // F3: the scene colour chain behind refracting glass (m_forwardSceneColor).
+    // F3: the scene color chain behind refracting glass (m_forwardSceneColor).
     bool EnsureForwardSceneColor(std::uint32_t width, std::uint32_t height);
     void ReleaseForwardSceneColor();
-    // Glass noise (option a): the smoothed background's history (two RGBA16F colours with the frame count in alpha, two RGBA16F
-    // statistics: view depth, fast luminance, luminance moments) and the composed colour at `width` x `height`. False when it cannot exist at that size this frame.
+    // Glass noise (option a): the smoothed background's history (two RGBA16F colors with the frame count in alpha, two RGBA16F
+    // statistics: view depth, fast luminance, luminance moments) and the composed color at `width` x `height`. False when it cannot exist at that size this frame.
     bool EnsureForwardRefractionHistory(std::uint32_t width, std::uint32_t height);
-    // Glass noise: the glass diffuse history (two RGBA16F colours, two RGBA32F positions with the frame written) at `width` x `height`.
+    // Glass noise: the glass diffuse history (two RGBA16F colors, two RGBA32F positions with the frame written) at `width` x `height`.
     bool EnsureForwardDiffuseHistory(std::uint32_t width, std::uint32_t height);
 
     ToneMapPass m_toneMapPass;
@@ -3383,7 +3454,7 @@ private:
     // it: NVIDIA's accumulation window and stale-entry eviction adapt to them.
     void ApplyNvidiaSharcValidity(const PathTraceAccumulationKey& key);
     // Before the frame's cache update: a sudden lighting change since the previous SHARC frame (a light switched, an
-    // intensity or colour jump, a sun or directional change; FrameLighting.h DetectLightingDiscontinuities) makes the cache
+    // intensity or color jump, a sun or directional change; FrameLighting.h DetectLightingDiscontinuities) makes the cache
     // forget the stale radiance, around the changed lights or everywhere. Its multi-bounce feedback would otherwise keep
     // the old light for tens of frames (SHARC_ReSTIR_PT_Investigation.md §9.5).
     void ApplySharcLightingDiscontinuities(const FrameLighting& lighting);
@@ -3660,7 +3731,7 @@ private:
     // After a confirmed submission: the active groups' last use is that submission's fence.
     void CommitNrdRetentionSubmission();
     bool EvictNrdRetentionGroup(NrdRetentionGroup group, bool underPressure);
-    // Records one progressive iteration (or holds a converged image) and presents it as scene colour.
+    // Records one progressive iteration (or holds a converged image) and presents it as scene color.
     // projection is the frame's rendering projection (jittered when UPSCALING.2B jitter is active): every G-buffer
     // reconstruction uses it. cameraProjection is the unjittered one and identifies the camera in the accumulation key.
     bool RecordPathTraceReference(
@@ -3740,7 +3811,7 @@ private:
     std::string m_frameGenerationPublishedState;
     std::string m_frameGenerationPublishedDetail;
 
-    // UPSCALING.2C output-extent targets of the diagnostic presentation resolve: HDR colour (tone mapping's input),
+    // UPSCALING.2C output-extent targets of the diagnostic presentation resolve: HDR color (tone mapping's input),
     // selection mask (the outline's) and depth (the outline's and the Editor overlays'). Allocated only while the render
     // extent differs from the output extent, released otherwise; Native never has them.
     RenderTarget m_presentationColor;
@@ -3796,10 +3867,14 @@ private:
     void FailRayReconstruction(const std::string& stage, const std::string& detail);
     // The RR feature for this frame's extents (created on the lifecycle list, Super Resolution's released first).
     bool EnsureRayReconstructionFeature(std::string& failure);
-    // Records the RR evaluation of this frame's prepared inputs into m_presentationColor; false leaves the resolve's colour.
+    // Records the RR evaluation of this frame's prepared inputs into m_presentationColor; false leaves the resolve's color.
     bool RecordRayReconstructionEvaluation(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
     // Physical Lighting C2: this frame's camera exposure, read by tone mapping and the DLSS exposure texture.
     AutoExposurePass m_autoExposurePass;
+    // Post processing (build/postfx): the chain after reconstruction (PostProcessing.h); records nothing while every effect is off.
+    PostProcessing m_postProcessing;
+    // The image the last frame tone mapped (ExportGradingFrame).
+    RenderTarget* m_gradingFrameSource = nullptr;
     // How much daylight reaches the air along the view rays: rooms block the sky's haze.
     HazeVisibilityPass m_hazeVisibilityPass;
     bool m_exposureInitialized = false;
@@ -3833,8 +3908,8 @@ private:
     // DLSS and RR frames, 0 otherwise. Memory phase D's ray cones use it too (PathTraceReferenceConstants::rayConeMipBias).
     float TextureMipBiasThisFrame() const;
 
-    // Diagnostics only: per-axis multipliers in place of DlssJitterSignX/Y, and a colour input in place of the scene
-    // colour (a noise-free G-buffer target for the jitter-sign test).
+    // Diagnostics only: per-axis multipliers in place of DlssJitterSignX/Y, and a color input in place of the scene
+    // color (a noise-free G-buffer target for the jitter-sign test).
     std::optional<std::array<float, 2>> m_dlssJitterSignForTesting;
     RenderTarget* m_dlssColorOverrideForTesting = nullptr;
     // Diagnostics only (UPSCALING.3D): when set, DLSS frames use this offset in place of DlssTextureMipBiasOffset
@@ -3859,8 +3934,8 @@ private:
     Matrix4 m_overlayDepthHistoryView;
     bool m_overlayDepthHistoryValid = false;
     // S-17 fog before upscaling: on frames that DLSS reconstructs, the aerial perspective, clouds and lit haze / mist are
-    // composited at the render extent against the jittered G-buffer depth, before Super Resolution (into the scene colour) or Ray
-    // Reconstruction (into m_rrFogColor, a copy of RR's noisy colour that NGX then reads). ENGINE_FOG_PRE_UPSCALE=0 restores the
+    // composited at the render extent against the jittered G-buffer depth, before Super Resolution (into the scene color) or Ray
+    // Reconstruction (into m_rrFogColor, a copy of RR's noisy color that NGX then reads). ENGINE_FOG_PRE_UPSCALE=0 restores the
     // composite after reconstruction. Unlit mist stays after tone mapping either way.
     bool m_fogBeforeUpscale = true;
     RenderTarget m_rrFogColor;
@@ -3869,7 +3944,7 @@ private:
     RenderTarget m_rrColorBeforeTransparency;
     bool m_rrColorBeforeTransparencyThisFrame = false;
     // Forward transparency F2, option (a) (design §6): ENGINE_RR_TRANSPARENCY_LAYER=1 gives Ray Reconstruction the transparents as its
-    // transparency overlay (colour, RGB opacity, front-layer motion) instead of composited into its noisy colour (option b, the
+    // transparency overlay (color, RGB opacity, front-layer motion) instead of composited into its noisy color (option b, the
     // default). Render extent, created on first use, released at a resize.
     bool m_rrTransparencyLayerEnabled = false;
     bool m_rrTransparencyLayerFourChannel = false;
@@ -3878,7 +3953,7 @@ private:
     RenderTarget m_rrTransparencyLayerMotion;
     // F2, Super Resolution frames: a render-target copy of DLSS's motion for the forward motion draws (copied back after them).
     RenderTarget m_forwardFrontMotion;
-    // Forward transparency F3 (design §7.1, §7.3): the front-layer depth (R32F, render extent) and the scene colour chain behind
+    // Forward transparency F3 (design §7.1, §7.3): the front-layer depth (R32F, render extent) and the scene color chain behind
     // refracting glass (RGBA16F, level 0 the render extent), created on first use, released at a resize.
     RenderTarget m_forwardFrontDepth;
     Texture m_forwardSceneColor[ForwardTransparencyPass::SceneColorLevels];
@@ -3887,7 +3962,7 @@ private:
     Texture m_forwardRefractionColor[2];
     Texture m_forwardRefractionStatistics[2];
     Texture m_forwardRefractionComposed;
-    // The colour before the glass (bit-equal), so a refraction copy can tell where glass was drawn since (20:14Z).
+    // The color before the glass (bit-equal), so a refraction copy can tell where glass was drawn since (20:14Z).
     Texture m_forwardRefractionRaw;
     std::uint32_t m_forwardRefractionHistoryIndex = 0;
     std::uint64_t m_forwardRefractionHistorySerial = 0;
@@ -3931,7 +4006,7 @@ private:
     bool m_forwardMultipleCopiesForced = false;
     bool m_forwardMirrorAllTileLightsForced = false;
     bool m_rrTransparencyLayerThisFrame = false;
-    // The RR colour NGX reads this frame (null: RR's own noisy colour) and the frame counter of the mist's dither.
+    // The RR color NGX reads this frame (null: RR's own noisy color) and the frame counter of the mist's dither.
     RenderTarget* m_rrColorOverride = nullptr;
     std::uint32_t m_fogDitherFrame = 0;
     bool m_repeatableFrames = false;
@@ -3955,7 +4030,7 @@ private:
     RenderTarget* m_packagedPresentCopyForTesting = nullptr;
     // Diagnostics only (M0b.1 P3): the same for Editor frames, after the UI is drawn. Null in production.
     RenderTarget* m_editorPresentCopyForTesting = nullptr;
-    // Records the DLSS evaluation of a prepared Dlss75 frame into m_presentationColor; false leaves the resolve's colour.
+    // Records the DLSS evaluation of a prepared Dlss75 frame into m_presentationColor; false leaves the resolve's color.
     bool RecordDlssEvaluation(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
     void PublishDlssReadout();
     void FailDlss(const std::string& stage, const std::string& detail);
@@ -4034,9 +4109,9 @@ public:
     // RR's jitter phase floor (RR guide 3.6: "at least 32"); the count is max(this, DlssJitterPhaseCount).
     static constexpr std::uint32_t RayReconstructionMinimumJitterPhases = 32;
 
-    // RR.1C exposure experiment (diagnostics only): how RR's colour is exposed. None passes raw radiance and no exposure
+    // RR.1C exposure experiment (diagnostics only): how RR's color is exposed. None passes raw radiance and no exposure
     // input (the production configuration, RR.1C section 7); ExposureTexture also binds the auto-exposure texture;
-    // PreExposed scales the noisy colour by m_rrPreExposureForTesting (RrInputPreparation.hlsl colorScale) and passes it as
+    // PreExposed scales the noisy color by m_rrPreExposureForTesting (RrInputPreparation.hlsl colorScale) and passes it as
     // InPreExposure. RR's output then stays scaled (the presented image is brighter by that factor): measurement only.
     enum class RayReconstructionExposureMode
     {

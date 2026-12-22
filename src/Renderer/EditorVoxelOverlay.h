@@ -59,7 +59,7 @@ constexpr Cell PackCell(std::uint32_t regionSlot, std::uint32_t faceMask, CellCl
     return cell;
 }
 
-// Region box states, which also select the box colour in EditorVoxel.hlsl.
+// Region box states, which also select the box color in EditorVoxel.hlsl.
 enum class BoxState : std::uint32_t
 {
     Populated = 0,

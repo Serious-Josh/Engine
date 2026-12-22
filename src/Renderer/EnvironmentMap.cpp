@@ -1,4 +1,5 @@
 #include "EnvironmentMap.h"
+#include "Renderer/ColorSpace.h"
 #include "Debug/MemoryRegistry.h"
 #include "Debug/TransitionTiming.h"
 
@@ -56,6 +57,12 @@ float EnvironmentMap::BuildImportanceDistribution(const HDRImageData& image, std
 
     double totalWeight = 0.0;
 
+    // The working space's luminance weights, as floats (the importance tables weight texels by luminance).
+    const auto& luminanceWeights = ColorSpace::WorkingLuminanceWeights();
+    const float luminanceRed = float(luminanceWeights[0]);
+    const float luminanceGreen = float(luminanceWeights[1]);
+    const float luminanceBlue = float(luminanceWeights[2]);
+
     constexpr float pi = 3.14159265358979323846f;
 
     for (unsigned int y = 0; y < image.height; ++y)
@@ -79,7 +86,7 @@ float EnvironmentMap::BuildImportanceDistribution(const HDRImageData& image, std
 
             const float blue = image.pixels[pixelOffset + 2];
 
-            const float luminance = (std::max)(0.2126f * red + 0.7152f * green + 0.0722f * blue, 0.0f);
+            const float luminance = (std::max)(luminanceRed * red + luminanceGreen * green + luminanceBlue * blue, 0.0f);
 
             const float weight = luminance * solidAngleWeight;
 
@@ -162,9 +169,11 @@ bool EnvironmentMap::Initialize(ID3D12Device* device,const HDRImageData& source,
     }
 
     // The calibrated copy feeds the source texture and the importance distribution alike (the CDF is normalized).
+    // Working color space (CS8): HDR images are authored in Rec.709 and are converted once here, with the calibration.
     HDRImageData scaled;
+    const bool convert = ColorSpace::WorkingIsRec2020();
 
-    if(radianceScale != 1.0f)
+    if(radianceScale != 1.0f || convert)
     {
         scaled = source;
 
@@ -175,9 +184,17 @@ bool EnvironmentMap::Initialize(ID3D12Device* device,const HDRImageData& source,
                 scaled.pixels[index] *= radianceScale;
             }
         }
+
+        if(convert)
+        {
+            for(size_t index = 0; index < scaled.pixels.size(); index += 4)
+            {
+                ColorSpace::WorkingFromAsset(&scaled.pixels[index]);
+            }
+        }
     }
 
-    const HDRImageData& image = radianceScale != 1.0f ? scaled : source;
+    const HDRImageData& image = radianceScale != 1.0f || convert ? scaled : source;
 
     Log::Info("HDR environment loaded: " + std::to_string(image.width) + "x" + std::to_string(image.height));
 

@@ -1337,6 +1337,22 @@ private:
     DemoSceneManager m_demoSceneManager;
 
     uint64_t m_renderedSceneStructureRevision = 0;
+    // p2b: switches the working color space live when the project's setting (or the Debug override) asks for another one,
+    // then republishes what the renderer cannot: the scene's materials, decals, environment and the Editor's thumbnails.
+    void SwitchRequestedWorkingColorSpace(IDemoScene& activeDemo, DebugUI& debugUI);
+    // The request a switch failed for (-1 none): not retried until the request changes.
+    int m_failedWorkingColorSpace = -1;
+    // ENGINE_COLOR_SPACE_SWITCH_TEST="rec2020,rec709,...": Debug overrides applied one after another (round-trip
+    // verification), the first ENGINE_COLOR_SPACE_SWITCH_TEST_FIRST frames (default 60) after the active scene changed for the
+    // ENGINE_COLOR_SPACE_SWITCH_TEST_SCENE-th time (default 1), then every ..._INTERVAL frames (default 30).
+    std::vector<WorkingColorSpace> m_colorSpaceSwitchTest;
+    bool m_colorSpaceSwitchTestParsed = false;
+    std::uint64_t m_colorSpaceSwitchTestFrames = 0;
+    std::uint64_t m_colorSpaceSwitchTestFirst = 60;
+    std::uint64_t m_colorSpaceSwitchTestInterval = 30;
+    int m_colorSpaceSwitchTestScene = 1;
+    int m_colorSpaceSwitchTestScenes = 0;
+    const IDemoScene* m_colorSpaceSwitchTestActive = nullptr;
 
     Shader* m_demoVertexShader = nullptr;
     Shader* m_demoPixelShader = nullptr;
@@ -1415,6 +1431,11 @@ private:
     void ApplyWeather(RendererOptions& options, const FileBackedDemoScene* scene);
     void ApplyWeatherTestStart(const FileBackedDemoScene* scene, bool sunKnown);
     void UpdateWeatherHazeGate(double frameDeltaSeconds);
+    // Post processing (build/postfx): the frame's post settings into options.postProcess: the project's look (or the scene's own,
+    // or its World's), blended with the scene's Post Volumes around the camera; the viewing camera's lens (none for the Editor's fly
+    // camera); the project's quality. `enabled` false (the Editor viewport's Post Processing toggle) turns every effect off.
+    void ResolvePostProcess(RendererOptions& options, const RenderingSettings& settings, const FileBackedDemoScene* scene,
+        const Vector3& camera, bool enabled);
     // The weather service (the Editor's Weather views and the scripts read it).
     Weather::WeatherSystem& GetWeather()
     {
@@ -1450,6 +1471,8 @@ private:
     // Atmosphere S-20: the weather service, its built-in profiles (loaded once from the executable's assets; a packaged game has
     // none: its cooked blocks carry the profiles they use) and the layer changes the sky was last asked to publish.
     Weather::WeatherSystem m_weather;
+    // ResolvePostProcess's Post Volumes, kept between frames so the capture does not allocate.
+    std::vector<PostProcessSettings::VolumeInstance> m_postVolumes;
     WeatherScriptService m_weatherScripts{m_weather};
     bool m_weatherLibraryLoaded = false;
     // A5 packaged runtime: the archive's planet and climate bake were handed to the weather (once, at the packaged scene's first frame).

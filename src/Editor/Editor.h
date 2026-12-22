@@ -232,6 +232,11 @@ public:
         m_assetBrowser.ResetThumbnailRequests();
     }
 
+    void InvalidateRenderedThumbnails()
+    {
+        m_assetBrowser.InvalidateRenderedThumbnails();
+    }
+
     const std::optional<MaterialPreviewRequest>& GetMaterialPreviewRequest()
     {
         return m_inspectorPanel.GetPreviewRequest();
@@ -282,6 +287,23 @@ public:
     void SetCharacterDiagnostics(const Physics::CharacterDiagnosticsFrame* frame);
     std::optional<CharacterDriveIntent> TakeCharacterDriveIntent() const;
     void AcknowledgeCharacterDriveJump();
+    // Post processing (build/postfx): the viewport's Overlays > Post Processing toggle (session-only, on by default); off judges
+    // lighting without post. Game Play always shows post.
+    bool IsViewportPostProcessingShown() const noexcept
+    {
+        return m_showViewportPostProcessing;
+    }
+    // "Export grading frame" (Scene Inspector > Post Processing): taken once by the Engine after the frame; the result is shown there.
+    bool TakeGradingFrameExportRequest() noexcept
+    {
+        const bool requested = m_gradingFrameExportRequested;
+        m_gradingFrameExportRequested = false;
+        return requested;
+    }
+    void SetGradingFrameExportStatus(std::string status)
+    {
+        m_gradingFrameExportStatus = std::move(status);
+    }
     // Authored edits are locked while Physics Simulation or Game Play owns the scene.
     bool IsSceneEditingLocked() const noexcept
     {
@@ -1425,6 +1447,8 @@ private:
     EditorViewMode m_viewMode = EditorViewMode::Lit;
     // UPSCALING.3B Resolution Info overlay: session-only, hidden by default, never persisted.
     bool m_showResolutionInfo = false;
+    // Post processing: IsViewportPostProcessingShown (session-only, never persisted).
+    bool m_showViewportPostProcessing = true;
     // Foliage wind: the toolbar's Wind button (IsWindPaused); session only.
     bool m_windPaused = false;
     ViewportResolutionInfo m_viewportResolutionInfo;
@@ -1619,6 +1643,31 @@ private:
         const std::optional<DecalComponent>& after);
     void DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry,
         const std::string& reference);
+    // Post processing (build/postfx, PostVolumeControls.cpp): the Post Volume Inspector, and the Scene Inspector's Post Processing
+    // section (the level's own look; one history entry per finished edit, as the environmental haze's).
+    void DrawObjectPostVolumeControls(IDemoScene& scene);
+    bool CommitObjectPostVolume(IDemoScene& scene, const SceneObjectMetadata& selection,
+        const std::optional<PostVolumeComponent>& before, const std::optional<PostVolumeComponent>& after);
+    std::string m_postVolumeEditStatus;
+    // PP3: Render Options (motion blur opt-out).
+    void DrawObjectRenderOptionsControls(IDemoScene& scene);
+    bool CommitObjectRenderOptions(IDemoScene& scene, const SceneObjectMetadata& selection,
+        const std::optional<RenderOptionsComponent>& before, const std::optional<RenderOptionsComponent>& after);
+    std::string m_renderOptionsEditStatus;
+    struct PostLookEdit
+    {
+        SceneHistorySession session;
+        std::optional<PostLook> before;
+        std::optional<PostLook> after;
+    };
+    void DrawScenePostLookControls(IDemoScene& scene);
+    bool CommitScenePostLook(IDemoScene& scene, const std::optional<PostLook>& before, const std::optional<PostLook>& after,
+        std::string* error = nullptr);
+    bool ReplayScenePostLook(IDemoScene& scene, const PostLookEdit& edit, bool redo, std::string& error);
+    static size_t PostLookEditPayloadBytes(const PostLookEdit& edit);
+    std::string m_scenePostLookStatus;
+    bool m_gradingFrameExportRequested = false;
+    std::string m_gradingFrameExportStatus;
     // The armed placement tool takes the viewport's clicks before object picking (true while it does).
     bool HandleDecalPlacementInput(IDemoScene& scene);
     void ArmDecalPlacement(const DecalComponent& decalTemplate);
@@ -2545,7 +2594,8 @@ private:
         std::unique_ptr<ObjectDeletion>, std::unique_ptr<RenameObject>, std::unique_ptr<ReorderObjects>,
         std::unique_ptr<MaterialBindingsEdit>, std::unique_ptr<VoxelBakeEdit>, std::unique_ptr<MistRenderingEdit>,
         std::unique_ptr<AirEnvironmentEdit>, std::unique_ptr<EnvironmentalHazeEdit>, std::unique_ptr<AirSimulationEdit>,
-        std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>, std::unique_ptr<WeatherEdit>>;
+        std::unique_ptr<EnvironmentOverrideEdit>, std::unique_ptr<SkyEdit>, std::unique_ptr<WeatherEdit>,
+        std::unique_ptr<PostLookEdit>>;
     struct SceneHistoryEntry
     {
         SceneHistoryCommand command;

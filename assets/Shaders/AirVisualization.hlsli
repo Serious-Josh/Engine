@@ -281,7 +281,7 @@ bool AirVectorLineOpen(AirPathField path, float3 origin, float3 displacement)
     return false;
 }
 
-// `withEnd` false skips the line walk: the tail vertex needs only the start, colour and visibility. `full`: the split pass (see
+// `withEnd` false skips the line walk: the tail vertex needs only the start, color and visibility. `full`: the split pass (see
 // AirHashedSource); it needs AIR_VECTOR_SPLIT.
 AirVector AirVectorAt(AirFieldBinding field, AirVectorParameters parameters, uint instance, bool withEnd, bool full)
 {

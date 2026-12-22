@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Renderer/ColorPurity.h"
+#include "Renderer/ColorSpace.h"
 #include "Renderer/ShaderData.h"
 #include "Renderer/Texture.h"
 #include "Renderer/MaterialTypes.h"
@@ -60,14 +62,14 @@ struct Material
     Texture* armTexture = nullptr;
     Texture* aoTexture = nullptr;
     Texture* heightTexture = nullptr;
-    // Masked materials: the opacity texture (an opacity map or the base colour's alpha, prepared as
+    // Masked materials: the opacity texture (an opacity map or the base color's alpha, prepared as
     // ProjectTextureInterpretation::Opacity); null for opaque materials.
     Texture* opacityTexture = nullptr;
-    // Emission (forward transparency F0): the emission colour texture (sRGB colour), or null.
+    // Emission (forward transparency F0): the emission color texture (sRGB color), or null.
     Texture* emissionTexture = nullptr;
-    // Subsurface (P-13): the subsurface colour texture (sRGB colour), or null.
+    // Subsurface (P-13): the subsurface color texture (sRGB color), or null.
     Texture* subsurfaceTexture = nullptr;
-    // Layer maps, or null: layers (coat weight and roughness, fuzz weight, film thickness), specular (colour and weight) and
+    // Layer maps, or null: layers (coat weight and roughness, fuzz weight, film thickness), specular (color and weight) and
     // anisotropy (direction and strength). See GPUMaterial.
     Texture* layersTexture = nullptr;
     Texture* specularTexture = nullptr;
@@ -110,7 +112,7 @@ struct Material
     float coatIor = OpenPBRMaterialParameters::DefaultCoatIor;
     float coatDarkening = 1.0f;
     bool coatFollowsBaseNormal = false;
-    // Engine option: the base colour texture also multiplies coat_color.
+    // Engine option: the base color texture also multiplies coat_color.
     bool coatTintByBaseTexture = false;
     // Silhouette parallax occlusion mapping: with parallax, the relief cuts the mesh's outline at its open and sharp
     // edges (the default; off keeps the mesh's straight outline).
@@ -124,10 +126,10 @@ struct Material
     float fuzzWeight = 0.0f;
     float fuzzColor[3] = {1.0f, 1.0f, 1.0f};
     float fuzzRoughness = OpenPBRMaterialParameters::DefaultFuzzRoughness;
-    // Engine option: the base colour texture also multiplies fuzz_color.
+    // Engine option: the base color texture also multiplies fuzz_color.
     bool fuzzTintByBaseTexture = false;
 
-    // Vertex colours: RGB tints the base colour, and the value each channel (R, G, B, A) multiplies, inverted or not.
+    // Vertex colors: RGB tints the base color, and the value each channel (R, G, B, A) multiplies, inverted or not.
     bool vertexColorTint = false;
     MaterialVertexColorRoute vertexColorRoutes[4] = {};
     bool vertexColorInverts[4] = {};
@@ -161,6 +163,8 @@ struct Material
     bool pathTracedTransmission = false;
     float emissionLuminance = 0.0f;
     float emissionColor[3] = {1.0f, 1.0f, 1.0f};
+    // CS10/CS10c: how emissionColor is read and its purity (MaterialAssetData::emissionInput).
+    ColorInput emissionInput;
     MaterialShadowMode shadowMode = MaterialShadowMode::None;
     int renderOrder = 0;
     MaterialPassOrder passOrder = MaterialPassOrder::Default;
@@ -270,6 +274,26 @@ struct Material
         data.coatInternalReflection = OpenPBRMaterialParameters::CoatInternalReflection(coatIor);
         data.lobeFlags = LobeFlags() | PorosityBits();
         data.layerFlags = LayerFlags() | DecalFlags();
+
+        // Working color space: authored colors are Rec.709 sRGB in every mode; the record holds them in the working space
+        // (unchanged in Rec.709 mode). Rec.709 values in [0, 1] stay in [0, 1], so albedo limits hold.
+        for(float* color : {data.baseColor, data.specularColor, data.coatColor, data.fuzzColor, data.transmissionColor,
+            data.emission, data.subsurfaceReflection, data.subsurfaceTransmission})
+        {
+            ColorSpace::WorkingFromAsset(color);
+        }
+
+        // CS10/CS10c: an emission color with another input mode or a purity (the default took the line above).
+        if(const ColorInput input = ColorSpace::WithTestPurity(emissionInput); !input.IsDefault())
+        {
+            float emission[3] = {emissionColor[0], emissionColor[1], emissionColor[2]};
+            ColorSpace::WorkingFromAuthored(emission, input);
+
+            for(size_t component = 0; component < 3; ++component)
+            {
+                data.emission[component] = emissionLuminance * emission[component];
+            }
+        }
     }
 
     // The decal groups this material is in (MaterialDecalGroup bits).
@@ -320,7 +344,7 @@ struct Material
     }
 
     // Subsurface (P-13): subsurface_weight > 0 on a material without transmission (glass ignores subsurface). Off for
-    // every material under ENGINE_THIN_TRANSLUCENCY=0, which renders as before P-13 (no front colour change, no forced
+    // every material under ENGINE_THIN_TRANSLUCENCY=0, which renders as before P-13 (no front color change, no forced
     // two-sided draw, no transmission).
     bool HasSubsurface() const
     {
@@ -328,7 +352,7 @@ struct Material
     }
 
     // Thin-walled translucency: light passes diffusely through a thin-walled, non-forward subsurface sheet that is not a
-    // pure metal and whose subsurface colour is not black. Such a material always renders both faces. Metalness is not
+    // pure metal and whose subsurface color is not black. Such a material always renders both faces. Metalness is not
     // tested here: base_metalness 1 is also the multiplier of a metallic or ARM texture (all Foliage leaves), so the
     // shaders scale the far side by (1 - metalness) per texel instead, which leaves a pure metal transmitting nothing.
     bool IsThinTranslucent() const
@@ -482,7 +506,7 @@ struct Material
         return flags | VertexColorFlags(flags);
     }
 
-    // Vertex colours: the lobe flags of the routes that change something. Routes multiply constants, so a coat or fuzz route of
+    // Vertex colors: the lobe flags of the routes that change something. Routes multiply constants, so a coat or fuzz route of
     // a material without that lobe changes nothing.
     unsigned int VertexColorFlags(unsigned int flags) const
     {
@@ -492,7 +516,7 @@ struct Material
 
         for(const MaterialVertexColorRoute route : vertexColorRoutes)
         {
-            // Accumulation amounts reach the raster primary through the vertex colour target too (DecalResolve.hlsl).
+            // Accumulation amounts reach the raster primary through the vertex color target too (DecalResolve.hlsl).
             const bool lobe = (route == MaterialVertexColorRoute::CoatWeight && coat) ||
                 (route == MaterialVertexColorRoute::FuzzWeight && fuzz) ||
                 (route == MaterialVertexColorRoute::SpecularWeight && specularWeight > 0.0f) ||

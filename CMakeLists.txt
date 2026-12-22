@@ -386,6 +386,15 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer
     target_link_libraries(DecalTests PRIVATE bcrypt nlohmann_json)
 endif()
 
+# Working color space CS-P3 local-only test: matrices, luminance, light colors, the setting, sky coefficients. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/ColorSpaceTests.cpp")
+    add_executable(ColorSpaceTests src/Renderer/tests/ColorSpaceTests.cpp src/Renderer/SkyAtmosphereModel.cpp
+        src/Project/ProjectSettings.cpp src/Project/PersonalSettingsFile.cpp src/Platform/Windows/AtomicFileWrite.cpp
+        src/Core/tests/NoErrorDialogs.cpp)
+    target_include_directories(ColorSpaceTests PRIVATE src)
+    target_link_libraries(ColorSpaceTests PRIVATE nlohmann_json)
+endif()
+
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp")
     add_executable(MaterialTableTests
         src/Tools/MaterialTableGenerator/tests/MaterialTableTests.cpp
@@ -449,6 +458,7 @@ add_library(EngineCore OBJECT
     src/Core/Log.cpp
     src/Core/BackgroundTasks.cpp
     src/Renderer/Renderer.cpp
+    src/Renderer/RendererColorSpaceSwitch.cpp
     src/Renderer/LegacyLightingResources.cpp
     src/Renderer/RendererReadiness.cpp
     src/Renderer/RendererConfigurationPreparation.cpp
@@ -526,6 +536,12 @@ add_library(EngineCore OBJECT
     src/Renderer/StructuredBuffer.cpp
     src/Renderer/ImageLoader.cpp
     src/Renderer/Passes/ToneMapPass.cpp
+    src/Renderer/PostProcess/ApertureDiffraction.cpp
+    src/Renderer/PostProcess/ColorGrading.cpp
+    src/Renderer/PostProcess/GradingFrameExport.cpp
+    src/Renderer/PostProcess/MotionBlur.cpp
+    src/Renderer/PostProcess/DepthOfField.cpp
+    src/Renderer/PostProcess/PostProcessing.cpp
     src/Renderer/Passes/DeferrerLightingPass.cpp
     src/Renderer/EnvironmentMap.cpp
     src/Renderer/EnvironmentPreparation.cpp
@@ -613,6 +629,8 @@ add_library(EngineCore OBJECT
     src/Renderer/Decals/DecalSpawnQueue.cpp
     src/Scene/SceneDecalCapture.cpp
     src/Editor/DecalControls.cpp
+    src/Editor/PostProcessControls.cpp
+    src/Editor/PostVolumeControls.cpp
     src/Editor/AccumulationBrushControls.cpp
     src/Editor/AccumulationBrushShapes.cpp
     src/Editor/Brush/BrushStroke.cpp
@@ -709,6 +727,8 @@ add_library(EngineCore OBJECT
     src/Scene/RenderView.cpp
     src/Scene/SceneLighting.cpp
     src/Scene/SceneSerializer.cpp
+    src/Scene/PostProcessSettings.cpp
+    src/Scene/ScenePostVolumes.cpp
     src/Scene/CloudPresets.cpp
     src/Scene/WeatherSettings.cpp
     src/Scene/WeatherSettingsJson.cpp
@@ -1123,6 +1143,13 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     add_executable(PhysicalSkyTests src/Scene/tests/PhysicalSkyTests.cpp)
     target_link_libraries(PhysicalSkyTests PRIVATE EngineCore)
     target_compile_definitions(PhysicalSkyTests PRIVATE ENGINE_SOURCE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
+# Post processing (build/postfx) local-only regression: settings defaults (all off), validation, scene JSON / cooked / project round
+# trips, Post Volume blending; later the grading LUT bake and depth of field maths. CPU only.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/PostProcessTests.cpp")
+    add_executable(PostProcessTests src/Scene/tests/PostProcessTests.cpp)
+    target_link_libraries(PostProcessTests PRIVATE EngineCore)
 endif()
 
 # Atmosphere and weather S-20 local-only regression: weather settings and profiles, the field and its planner, the column physics

@@ -107,7 +107,7 @@ struct GPUDecalMaterial
     std::uint32_t maskTexture = 0xFFFFFFFFu;
     std::uint32_t emissionTexture = 0xFFFFFFFFu;
 
-    // Linear colour tint; w: the normal strength.
+    // Linear color tint; w: the normal strength.
     float color[3] = {1.0f, 1.0f, 1.0f};
     float normalStrength = 1.0f;
 
@@ -121,7 +121,7 @@ struct GPUDecalMaterial
     float roughness = 0.6f;
     float metalness = 0.0f;
 
-    // Linear emission colour times luminance (nits).
+    // Linear emission color times luminance (nits).
     float emission[3] = {};
     std::uint32_t flags = 0;
 
@@ -186,7 +186,7 @@ struct GPUDecalFrame
 
     std::uint32_t accumulationMaximumProbe = 0;
     std::uint32_t accumulationHashMask = 0;
-    // Some material routes vertex colours to accumulation amounts (MaterialVertexColorRoute::Accumulation): the tiers resolve
+    // Some material routes vertex colors to accumulation amounts (MaterialVertexColorRoute::Accumulation): the tiers resolve
     // accumulation on such surfaces even without decals or bricks.
     std::uint32_t vertexAmounts = 0;
     // p5-emissive-lights: some visible decal's material emits (DecalResolvePass::UsesEmission): the path tracers look decals
@@ -247,7 +247,7 @@ struct DecalResolveConstants
     std::uint32_t dynamicCellBufferIndex = 0xFFFFFFFFu;
     std::uint32_t dynamicHashMask = 0;
     std::uint32_t dynamicMaximumProbe = 0;
-    // Phase P4: the vertex colour target's SRV (Renderer::RecordVertexColorPass) for materials routing vertex colours to
+    // Phase P4: the vertex color target's SRV (Renderer::RecordVertexColorPass) for materials routing vertex colors to
     // accumulation amounts; 0xFFFFFFFF when the frame has none.
     std::uint32_t vertexColorIndex = 0xFFFFFFFFu;
 

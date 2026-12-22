@@ -29,3 +29,6 @@ Developers are encouraged to set in editor settings according to actual player c
     - Global atmospheric simulation
     - Drives weather/seasons
     - Global/regional/local weather generation
+
+### AI Disclaimer
+This project is AI assisted with programming and testing; AI is not involved in direction or design.

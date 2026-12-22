@@ -1,4 +1,5 @@
 #include "Renderer/Preview/MeshThumbnailPreparation.h"
+#include "Renderer/ColorSpace.h"
 #include "assets/MeshImportUnitsJson.h"
 
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
@@ -145,7 +146,10 @@ MeshThumbnailPreparation::Completion MeshThumbnailPreparation::Prepare(Source so
 
         const std::string fingerprint = identity.assetReference + "\n" + identity.sourceFingerprint + "\n" +
             std::to_string(identity.importRevision) + "\n" + identity.uvPolicy + "\n" + identity.renderVersion +
-            "\n" + SerializeMeshImportUnits(identity.units).dump();
+            "\n" + SerializeMeshImportUnits(identity.units).dump() +
+            // Working color space: Rec.2020 renders keep their own thumbnails (Rec.709 keys are unchanged).
+            (ColorSpace::WorkingIsRec2020() ? std::string("\nworkingColorSpace=") + ColorSpace::Name(ColorSpace::Working()) :
+                std::string());
         result.job.diskSource = DescribeMeshCache(ProjectPaths(result.source.project), result.source.record,
             result.source.path, fingerprint);
 

@@ -7,6 +7,7 @@
 // dirty, undoable and saved like any edit; cancelling or failing never touches the scene's manifest.
 
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/VoxelSceneAccess.h"
@@ -784,14 +785,14 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
 
     // Sliders commit on release, so one drag is one history entry.
     int band = static_cast<int>(settings.narrowBand);
-    ImGui::SliderInt("Narrow band (voxels)", &band, 1, 32);
+    SliderInput::SliderInt("Narrow band (voxels)", &band, 1, 32);
     if(ImGui::IsItemDeactivatedAfterEdit())
     {
         commitSettings([&](VoxelBakeSettings& s) { s.narrowBand = static_cast<std::uint32_t>(std::clamp(band, 1, 32)); });
     }
 
     int clamp = static_cast<int>(settings.coarseClamp);
-    ImGui::SliderInt("Coarse distance (bricks)", &clamp, 1, 16);
+    SliderInput::SliderInt("Coarse distance (bricks)", &clamp, 1, 16);
     if(ImGui::IsItemDeactivatedAfterEdit())
     {
         commitSettings([&](VoxelBakeSettings& s) { s.coarseClamp = static_cast<std::uint32_t>(std::clamp(clamp, 1, 16)); });

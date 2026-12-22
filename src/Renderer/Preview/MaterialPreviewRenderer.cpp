@@ -1,4 +1,5 @@
 #include "Renderer/Preview/MaterialPreviewRenderer.h"
+#include "Renderer/ColorSpace.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Core/Log.h"
@@ -49,7 +50,7 @@ namespace
         unsigned int normalTextureIndex;
 
         unsigned int armTextureIndex;
-        // Subsurface (P-13): the subsurface colour texture (UINT_MAX for none). Its DWORD was preferARM, which now rides in
+        // Subsurface (P-13): the subsurface color texture (UINT_MAX for none). Its DWORD was preferARM, which now rides in
         // surfaceDetailMode's top bit (the constants are at the 64-DWORD root signature limit).
         unsigned int subsurfaceTextureIndex;
         unsigned int aoTextureIndex;
@@ -59,8 +60,8 @@ namespace
         unsigned int heightTextureIndex;
         float heightScale;
         float heightBias;
-        // Subsurface (P-13): the reflected subsurface albedo (10-bit unorm per channel, bits 0-29), bit 30 the base colour
-        // texture tints the subsurface colour, bit 31 the material has subsurface (0 without).
+        // Subsurface (P-13): the reflected subsurface albedo (10-bit unorm per channel, bits 0-29), bit 30 the base color
+        // texture tints the subsurface color, bit 31 the material has subsurface (0 without).
         unsigned int subsurfaceReflection;
 
         unsigned int opacityTextureIndex;
@@ -127,9 +128,9 @@ namespace
         constants.emissionTextureIndex = material.emissionTextureIndex;
         std::copy(std::begin(material.uvTransform), std::end(material.uvTransform), constants.uvTransform);
 
-        // Subsurface (P-13): thumbnails show the front (reflected) diffuse colour, MaterialSubsurfaceFrontColor:
-        // (1 - w) base colour x base texture plus the reflected subsurface albedo x the subsurface colour texture (also x
-        // the base texture when the material tints by it). baseColor carries (1 - w) base colour; the shader adds the rest.
+        // Subsurface (P-13): thumbnails show the front (reflected) diffuse color, MaterialSubsurfaceFrontColor:
+        // (1 - w) base color x base texture plus the reflected subsurface albedo x the subsurface color texture (also x
+        // the base texture when the material tints by it). baseColor carries (1 - w) base color; the shader adds the rest.
         if((material.lobeFlags & GpuMaterialLobeFlags::Subsurface) != 0u)
         {
             const bool tinted = (material.lobeFlags & GpuMaterialLobeFlags::SubsurfaceTint) != 0u;
@@ -170,6 +171,12 @@ namespace
             {"renderVersion", "v4-full-normal-unit-sphere32x64-camera2.6,1.7,-3.2-fov.65-yaw0-pitch0-studio3-POM3-AgX-refexposure"},
             {"extent", 256}, {"format", "R8G8B8A8_UNORM-display-encoded"}, {"textures", nlohmann::json::array()}
         };
+
+        // Working color space: Rec.2020 renders keep their own thumbnails (Rec.709 keys are unchanged).
+        if(ColorSpace::WorkingIsRec2020())
+        {
+            key["workingColorSpace"] = ColorSpace::Name(ColorSpace::Working());
+        }
 
         // Forward transparency F1: forward materials composite over a checker (their thumbnails before F1 were opaque).
         if(GpuMaterialRendersForward(request.material))
@@ -532,7 +539,7 @@ bool MaterialPreviewRenderer::InitializePipelines(
     lighting.rootParameters.push_back({RootParameterType::Constants, 1, 9, D3D12_SHADER_VISIBILITY_PIXEL});
     lighting.rootParameters.push_back({RootParameterType::Constants, 2, PreviewMaterialConstantCount,
         D3D12_SHADER_VISIBILITY_PIXEL});
-    // Forward transparency F1: the transmission (weight, colour) forward materials composite with (b3).
+    // Forward transparency F1: the transmission (weight, color) forward materials composite with (b3).
     lighting.rootParameters.push_back({RootParameterType::Constants, 3, 4, D3D12_SHADER_VISIBILITY_PIXEL});
 
     if(!m_lightingPipeline.Initialize(device, lighting))
@@ -541,7 +548,7 @@ bool MaterialPreviewRenderer::InitializePipelines(
     }
 
     // Forward transparency F0: the emission pass redraws the geometry against its depth (EQUAL, no writes) and adds
-    // (alpha 1) into the lit colour. No culling: emission is two-sided, and a back face behind the drawn surface fails
+    // (alpha 1) into the lit color. No culling: emission is two-sided, and a back face behind the drawn surface fails
     // the depth test.
     Shader* emissionPS = shaders.Load({"MaterialPreview.hlsl", "SphereEmissionPS", ShaderStage::Pixel});
 

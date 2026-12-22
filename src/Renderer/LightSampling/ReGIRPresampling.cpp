@@ -1,4 +1,5 @@
 #include "Renderer/LightSampling/ReGIRPresampling.h"
+#include "Renderer/ColorSpace.h"
 
 #include "Renderer/LightSampling/LightSamplingData.h"
 
@@ -54,7 +55,9 @@ namespace
 
     float Luminance(const float rgb[3]) noexcept
     {
-        return 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        // The float sum of ReGIRPresample.hlsl's ReGIRCellTarget, term for term.
+        const auto& weights = ColorSpace::WorkingLuminanceWeights();
+        return float(weights[0]) * rgb[0] + float(weights[1]) * rgb[1] + float(weights[2]) * rgb[2];
     }
 
     // A wide draw for a small wide pool (each alias entry holds one member): among the m members with a positive cell

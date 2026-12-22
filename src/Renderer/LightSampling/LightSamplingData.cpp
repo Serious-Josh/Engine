@@ -1,4 +1,5 @@
 #include "Renderer/LightSampling/LightSamplingData.h"
+#include "Renderer/ColorSpace.h"
 
 #include <algorithm>
 #include <array>
@@ -15,9 +16,6 @@
 
 namespace
 {
-    constexpr double LuminanceRed = 0.2126;
-    constexpr double LuminanceGreen = 0.7152;
-    constexpr double LuminanceBlue = 0.0722;
     constexpr std::uint32_t CellWords = 3;
     constexpr std::uint32_t AliasWords = 4;
     constexpr double TwoPow32 = 4294967296.0;
@@ -419,8 +417,7 @@ double LightSamplingEmissionSolidAngle(const GPULight& light) noexcept
 
 double LightSamplingPower(const GPULight& light) noexcept
 {
-    const double power = (LuminanceRed * light.radiance[0] + LuminanceGreen * light.radiance[1] +
-        LuminanceBlue * light.radiance[2]) * LightSamplingEmissionSolidAngle(light);
+    const double power = ColorSpace::WorkingLuminance(light.radiance) * LightSamplingEmissionSolidAngle(light);
     return std::isfinite(power) && power > 0.0 ? power : 0.0;
 }
 

@@ -1,6 +1,8 @@
 #ifndef ENGINE_SKY_FRAME
 #define ENGINE_SKY_FRAME
 
+#include "ColorSpace.hlsli"
+
 // Physical sky S5 (Physical_Sky_Design_Proposal.md §14.1, §14.3): what the frame's readers need from the physical sky beyond the
 // environment: the per-pixel star field and the moon's disk (camera rays and delta misses), the cloud shadow on the sun, and the
 // published set's cloud map (delta misses: the camera background is the cloud-free sky-view map, so camera rays get their clouds
@@ -141,8 +143,8 @@ float3 SkyFrameStars(SkyFrameInfoData info, float3 direction, float footprint)
     const int2 cell = int2(min(uint2(u * 2048.0f, v * 1024.0f), uint2(2047u, 1023u)));
     const float kernelRadius = max(info.starDiskRadius, 1.5f * footprint);
     const float kernelNormalization = 3.0f / (PI * kernelRadius * kernelRadius);
-    const float3 warm = float3(1.0f, 0.85f, 0.7f);
-    const float3 cool = float3(0.8f, 0.9f, 1.1f);
+    const float3 warm = WorkingFromAsset(float3(1.0f, 0.85f, 0.7f));
+    const float3 cool = WorkingFromAsset(float3(0.8f, 0.9f, 1.1f));
     float3 radiance = float3(0.0f, 0.0f, 0.0f);
 
     [unroll]
@@ -185,7 +187,7 @@ float3 SkyFrameStars(SkyFrameInfoData info, float3 direction, float footprint)
         const float magnitude = max(6.5f + log10(max(SkyFrameUnit(h3), 1.0e-6f)) / 0.43f, -1.5f);
         const float illuminance = 2.54e-6f * pow(10.0f, -0.4f * magnitude);
         float3 tint = lerp(warm, cool, SkyFrameUnit(h4));
-        tint /= dot(tint, float3(0.2126f, 0.7152f, 0.0722f));
+        tint /= dot(tint, WorkingLuminanceWeights);
         radiance += tint * (illuminance * kernelNormalization * (1.0f - distance / kernelRadius));
     }
 

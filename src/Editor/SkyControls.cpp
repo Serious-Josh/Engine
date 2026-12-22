@@ -5,6 +5,7 @@
 // Unreal's form (10^-6 m^-1, km). Each completed edit is one SkyEdit history entry; a held drag re-bakes live from a draft.
 // Editable only while stopped, like the environmental haze. Invalid values are refused and the stored value kept, never clamped.
 #include "Editor/Editor.h"
+#include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/InspectorNumericDrag.h"
@@ -655,7 +656,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                 immediate = true;
             }
 
-            Tooltip("Aerial perspective on surfaces: distant geometry fades into the sky's colour.");
+            Tooltip("Aerial perspective on surfaces: distant geometry fades into the sky's color.");
             ImGui::TreePop();
         }
 
@@ -734,7 +735,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         {
             ImGui::TextWrapped("Non-physical. Applied to the visible sky and to the lighting it gives, so they always match.");
             Track(fields, InspectorDragFloats("Color Saturation", &edited.colorSaturation, 1, UnitDrag));
-            Tooltip("1 keeps the sky's colour; 0 makes it grey.");
+            Tooltip("1 keeps the sky's color; 0 makes it grey.");
             Track(fields, InspectorDragFloats("Horizon Tint", edited.horizonTint.data(), 3, UnitDrag));
             Track(fields, InspectorDragFloats("Zenith Tint", edited.zenithTint.data(), 3, UnitDrag));
             Track(fields, InspectorDragFloats("Horizon Zenith Shift", &edited.horizonZenithShift, 1, ShiftDrag));
@@ -868,7 +869,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         {
             float powder = edited.cloudPowder;
 
-            if(ImGui::SliderFloat("Powder effect", &powder, 0.0f, 1.0f, "%.2f"))
+            if(SliderInput::SliderFloat("Powder effect", &powder, 0.0f, 1.0f, "%.2f"))
             {
                 edited.cloudPowder = std::clamp(powder, 0.0f, 1.0f);
                 immediate = true;
@@ -996,7 +997,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             float falloff = GetCloudVolumeFalloff();
 
             ImGui::BeginDisabled(!volume);
-            if(ImGui::SliderFloat("Density falloff", &falloff, CloudVolumeFalloffMinimum, CloudVolumeFalloffMaximum, "%.2fx"))
+            if(SliderInput::SliderFloat("Density falloff", &falloff, CloudVolumeFalloffMinimum, CloudVolumeFalloffMaximum, "%.2fx"))
             {
                 SetCloudVolumeFalloff(falloff);
             }

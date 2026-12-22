@@ -1,6 +1,8 @@
 #ifndef ENGINE_PATH_TRACE_LIGHTS
 #define ENGINE_PATH_TRACE_LIGHTS
 
+#include "ColorSpace.hlsli"
+
 // RTXPT.1 light sampling for next-event estimation. Kept independent of TraceRay so a future RTXDI
 // bridge can reuse the light definitions and densities; visibility is the caller's responsibility.
 //
@@ -290,7 +292,7 @@ float2 PathTraceNextLightSampleUV(float3 position)
 // R for an emission of `emissionNits` (GPUMaterial::emission, before the render scale and any emission texture).
 float PathTraceMeshLightRange(float3 emissionNits, float rangeScale)
 {
-    return rangeScale * sqrt(max(dot(emissionNits, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f));
+    return rangeScale * sqrt(max(dot(emissionNits, WorkingLuminanceWeights), 0.0f));
 }
 
 // p for a point at squared distance distanceSquared whose surface makes |cos| = emitterCosine with the connection.
@@ -398,7 +400,7 @@ float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal, bo
     const float radius = max(light.cosInnerCone, 0.01f);
     float cosine = distanceSquared > 0.0f ? dot(normal, toCentre) * rsqrt(distanceSquared) : 1.0f;
     cosine = bothSides ? abs(cosine) : cosine;
-    const float power = dot(max(light.radiance, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+    const float power = dot(max(light.radiance, 0.0f), WorkingLuminanceWeights);
     return power / max(distanceSquared, radius * radius) * max(cosine, 0.05f);
 }
 
