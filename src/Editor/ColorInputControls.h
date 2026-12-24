@@ -4,6 +4,7 @@
 #include "Renderer/UiWideColor.h"
 #include "Editor/SliderInput.h"
 
+#include <cstring>
 #include <imgui.h>
 
 #include <algorithm>
@@ -179,8 +180,16 @@ namespace ColorInputControls
             result.finished = true;
         }
 
-        ImGui::SameLine(0.0f, spacing);
-        ImGui::TextUnformatted(label);
+        // The label's visible part only, as ImGui's own widgets do: a hidden "##" label drew its literal text, which pushed the
+        // Material Details' inline texture box under the scrollbar (clicks missed it) and its filename out of view.
+        const char* labelEnd = std::strstr(label, "##");
+
+        if(labelEnd != label)
+        {
+            ImGui::SameLine(0.0f, spacing);
+            ImGui::TextUnformatted(label, labelEnd);
+        }
+
         ImGui::PopID();
         return result;
     }

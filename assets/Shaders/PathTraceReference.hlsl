@@ -241,6 +241,16 @@ cbuffer SceneLightConstants : register(b1)
 // loop, light list check and RTXDI bridge below.
 #define sceneLightCount (sceneLightTableCount + (pathTraceMeshLights >> 16u))
 
+// Area lights (A5): bit 31 of sceneLightPadding.y (Renderer AreaLightFrameFlag), set when the frame's table holds Area
+// Lights. Every library reads it (the sampled-NEE mode bits below use 0..16), so frames without Area Lights skip the panel
+// test of traced rays.
+static const uint PATH_TRACE_AREA_LIGHTS_FLAG = 1u << 31;
+
+bool PathTraceFrameHasAreaLights()
+{
+    return (sceneLightPadding.y & PATH_TRACE_AREA_LIGHTS_FLAG) != 0u;
+}
+
 uint PathTraceMeshLightCount()
 {
     return pathTraceMeshLights >> 16u;
@@ -535,6 +545,8 @@ GPULight RtxdiBridgeLoadLight(uint lightIndex, bool previousFrame)
     }
 
     ByteAddressBuffer lightData = ResourceDescriptorHeap[rtxdiLightDataIndex];
+    // Area lights: their extension records are in the scene light buffer.
+    SceneLightSetBufferIndex(sceneLightBufferIndex);
     return RtxdiLoadLightRecord(lightData, lightIndex * RTXDI_LIGHT_RECORD_BYTES);
 }
 
@@ -619,6 +631,10 @@ uint PathTraceRayMask(float3 origin)
 // exactly what its capture traced.
 #if defined(PATH_TRACE_OMM_GI_TWO_STATE) && defined(PATH_TRACE_RESTIR_PT_LIBRARY)
 #define PATH_TRACE_OMM_RAY_FLAGS 0x400u
+#elif defined(PTS_DI_OMM2) && defined(PATH_TRACE_RESTIR_DI_LIBRARY)
+// ptspeed Phase B (ENGINE_PTS_DIOMM2=1, off by default): the ReSTIR DI library's rays (direct shadow rays, hybrid GI) also
+// force two-state micromaps; unknown micro-triangles are taken as their nearer state instead of running the alpha test.
+#define PATH_TRACE_OMM_RAY_FLAGS 0x400u
 #else
 #define PATH_TRACE_OMM_RAY_FLAGS 0u
 #endif
@@ -670,6 +686,13 @@ bool PathTraceGlassShadowTint(uint instanceID, uint primitiveIndex, out float3 t
 // A shadow ray from an offset origin (PathTraceOffsetRayOrigin or PathTraceSurfaceRayOrigin) toward a light.
 bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout uint rayCount)
 {
+#if PTS_DIAG == 2
+    // FW6 diagnostics: every shadow ray visible, untraced.
+#if defined(PATH_TRACE_TRANSMISSION)
+    g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
+#endif
+    return true;
+#endif
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
@@ -680,7 +703,12 @@ bool PathTraceVisibleFrom(float3 origin, float3 direction, float distance, inout
 
 #if (defined(PATH_TRACE_PRIMARY_DI_SHADOW_RAY_QUERY) && defined(PATH_TRACE_RESTIR_DI_LIBRARY)) || \
     (defined(PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY) && !defined(PATH_TRACE_RESTIR_DI_LIBRARY))
+#if PTS_DIAG == 5
+    // FW6 diagnostics: shadow rays opaque (no alpha-test candidates).
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | PTS_RQ_SKIP_PROCEDURAL> query;
+#else
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | PTS_RQ_SKIP_PROCEDURAL> query;
+#endif
     PathTraceCountReferenceRay(2u);
     // F4 Cutout shadows: shadow rays also meet the Cutout transparents' instances (0x04).
     query.TraceRayInline(scene, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, PathTraceRayMask(ray.Origin) | 0x04u, ray);
@@ -1085,6 +1113,43 @@ float3 PathTraceDecalEmissionAt(PathTracePayload payload, float3 rayDirection, P
 }
 
 // decalEmission: the radiance (nits) emissive decals add at the hit (Reference and hit tiers; 0 on glass and without decals).
+#if PTS_DIAG == 10
+// Default-path diagnostics (build\ptspeed\DEFAULT_PATH_REPORT.md, timing only): a constant grey dielectric with no textures,
+// in place of every traced hit's material (no material table or texture reads while building the hit's surface).
+GPUMaterial PtsDiagConstantMaterial()
+{
+    GPUMaterial m = (GPUMaterial)0;
+    m.roughness = 0.5f;
+    m.ior = 1.5f;
+    m.baseColor = float3(0.5f, 0.5f, 0.5f);
+    m.specularColor = float3(1.0f, 1.0f, 1.0f);
+    m.baseWeight = 1.0f;
+    m.specularWeight = 1.0f;
+    m.dielectricF0 = 0.04f;
+    m.coatIor = 1.5f;
+    m.thinFilmIor = 1.5f;
+    m.aoDiffuse = 1.0f;
+    m.aoSpecularWeight = 1.0f;
+    m.diffuseOcclusion = 1.0f;
+    m.geometryOpacity = 1.0f;
+    m.uvTransform = float4(1.0f, 1.0f, 0.0f, 0.0f);
+    m.textureIndex = 0xFFFFFFFFu;
+    m.roughnessTextureIndex = 0xFFFFFFFFu;
+    m.metallicTextureIndex = 0xFFFFFFFFu;
+    m.normalTextureIndex = 0xFFFFFFFFu;
+    m.armTextureIndex = 0xFFFFFFFFu;
+    m.aoTextureIndex = 0xFFFFFFFFu;
+    m.heightTextureIndex = 0xFFFFFFFFu;
+    m.opacityTextureIndex = 0xFFFFFFFFu;
+    m.emissionTextureIndex = 0xFFFFFFFFu;
+    m.subsurfaceTextureIndex = 0xFFFFFFFFu;
+    m.layersTextureIndex = 0xFFFFFFFFu;
+    m.specularTextureIndex = 0xFFFFFFFFu;
+    m.anisotropyTextureIndex = 0xFFFFFFFFu;
+    return m;
+}
+#endif
+
 bool PathTraceBuildSurfaceWithDecalEmission(PathTracePayload payload, float3 rayDirection, PathTraceDecalPoint decals,
     out PathTraceSurface surface, out float3 decalEmission)
 {
@@ -1103,6 +1168,14 @@ bool PathTraceBuildSurfaceWithDecalEmission(PathTracePayload payload, float3 ray
         surface.geometricNormal = -surface.geometricNormal;
         surface.normal = -surface.normal;
     }
+
+#if PTS_DIAG == 10
+    surface.material = PtsDiagConstantMaterial();
+    surface.baseColor = surface.material.baseColor;
+    surface.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
+    surface.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
+    return PathTraceFinalizeSurface(surface);
+#endif
 
     StructuredBuffer<GPUMaterial> materials = ResourceDescriptorHeap[materialBufferIndex];
     uint materialCount;
@@ -1192,6 +1265,17 @@ bool PathTraceBuildSurfaceWithDecalEmission(PathTracePayload payload, float3 ray
         decalEmission);
     material.roughness = max(material.roughness, g_pathTraceRoughnessFloor);
     material.coatRoughness = max(material.coatRoughness, g_pathTraceRoughnessFloor);
+#if defined(PTS_LEAFX2) && defined(PATH_TRACE_RESTIR_PT_LIBRARY)
+    // ptspeed Phase B (ENGINE_PTS_LEAFX2=1, off by default): the ReSTIR PT library builds surfaces only past x1 (x1 comes
+    // from the raster decode), where a translucent sheet is shaded as an opaque diffuse surface whose reflectance also
+    // carries the transmitted part (base color + rho_T, both scaled by (1 - M) base_weight, so the sheet's total albedo is
+    // kept): no far-side lobe, no back-lit light samples.
+    if((material.lobeFlags & GPU_MATERIAL_TRANSLUCENT) != 0u)
+    {
+        surface.baseColor = saturate(surface.baseColor + max(material.subsurfaceTransmission, 0.0f));
+        material.lobeFlags &= ~GPU_MATERIAL_TRANSLUCENT;
+    }
+#endif
     surface.material = material;
 
     if(!all(isfinite(surface.baseColor)) || !isfinite(material.roughness) || !isfinite(material.metallic))
@@ -1221,6 +1305,9 @@ bool PathTraceBuildSurface(PathTracePayload payload, float3 rayDirection, out Pa
 // two-sided, like the path tracer's surfaces.
 float3 PathTraceHitEmission(PathTracePayload payload)
 {
+#if PTS_DIAG == 10
+    return float3(0.0f, 0.0f, 0.0f);
+#endif
     if(sceneEmissionScale <= 0.0f)
     {
         return float3(0.0f, 0.0f, 0.0f);
@@ -1265,6 +1352,34 @@ float PathTraceMeshLightHitWeight(PathTracePayload payload, float3 direction, fl
     const float lightDensity = PathTraceMeshLightMisDensity(payload.hitDistance * payload.hitDistance,
         abs(dot(payload.geometricNormal, direction)), tuning.y);
     return bsdfPdf / (bsdfPdf + lightDensity);
+}
+
+// Area lights (AL2): the light a traced ray takes from the nearest visible Area Light panel in front of its hit (or along its
+// miss): the panel's radiance times its range window (none for a camera ray: the panel itself is seen wherever it is) and its
+// MIS weight against the light sampling of the vertex the ray left (bsdfPdf: that vertex's density for the ray, 0 for a delta
+// bounce or a camera ray). False when no panel lies in front; the panel then ends the path (it is opaque and does not reflect).
+// Frames without Area Lights (PathTraceFrameHasAreaLights false: a uniform branch) read nothing.
+bool PathTraceAreaLightAlongRay(RayDesc ray, float hitDistance, bool cameraRay, float bsdfPdf, bool lightSampled,
+    out float3 emission)
+{
+    emission = float3(0.0f, 0.0f, 0.0f);
+
+    if(!PathTraceFrameHasAreaLights())
+    {
+        return false;
+    }
+    const AreaLightHit hit = SceneAreaLightTrace(sceneLightBufferIndex, ray.Origin, ray.Direction,
+        hitDistance < 0.0f ? ray.TMax : hitDistance);
+
+    if(!hit.hit)
+    {
+        return false;
+    }
+
+    const float window = cameraRay ? 1.0f : AreaLightRangeWindow(hit.area.signedRange, length(hit.area.centre - ray.Origin));
+    emission = hit.radiance * window * PathTraceAreaLightHitWeight(hit.area, ray.Origin, hit.position, bsdfPdf, lightSampled);
+    emission = all(isfinite(emission)) ? max(emission, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+    return true;
 }
 
 // -----------------------------------------------------------------------------
@@ -1594,6 +1709,11 @@ bool PathTraceSampledTableLighting(PathTraceSurface surface, float3 position, in
                     {
                         cheap = PathTraceMeshLightCheap(scanLight, position, surface.normal,
                             PathTraceTranslucent(surface));
+                    }
+                    else if(scanLight.type == SCENE_LIGHT_AREA)
+                    {
+                        // Area lights: point-free too (PathTraceAreaLightCheap).
+                        cheap = PathTraceAreaLightCheap(scanLight, position, surface.normal, PathTraceTranslucent(surface));
                     }
                     else
                     {
@@ -2623,6 +2743,12 @@ PathTraceRasterFirstVertex PathTraceDecodeRasterFirstVertex(uint2 pixel)
 #if defined(PATH_TRACE_RESTIR_PT_LIBRARY) && defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
     firstVertex.relief = RestirPtLoadPrimaryRelief(pixel, firstVertex.state, firstVertex.surface.geometricNormal);
 #endif
+#if PTS_DIAG == 15
+    // Default-path diagnostics (timing only): every kernel decodes x1 in full, then sees an unusable sample (-1) and does
+    // nothing else. The impossible test keeps the decode live.
+    firstVertex.state = asuint(dot(firstVertex.position, firstVertex.surface.normal) + firstVertex.surface.baseColor.x +
+        firstVertex.surface.material.roughness + firstVertex.surface.specularProbability) == 0x7FC0DEADu ? firstVertex.state : -1;
+#endif
     return firstVertex;
 }
 
@@ -3013,6 +3139,31 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
                 // The camera primaries' hit handling, unchanged.
                 ++rayCount;
 
+                // Area lights (AL2): a visible panel in front of the hit ends the path with its light (clamped and extracted as
+                // the hit's own emission below).
+                {
+                    float3 areaEmission;
+
+                    if(PathTraceAreaLightAlongRay(ray, payload.hitDistance, false, previousDelta ? 0.0f : previousPdf,
+                        previousLightSampled, areaEmission))
+                    {
+                        if(PathTraceIndirectClampActive(vertex - 1u) && PATH_TRACE_SHARC_NV_CLAMPS)
+                        {
+                            areaEmission *= PathTraceIndirectClampScale(throughput * areaEmission);
+                        }
+
+                        radiance += throughput * areaEmission;
+                        PATH_TRACE_SHARC_NV(PathTraceSharcNvEmission(sharcNvPath, areaEmission));
+
+                        if(extract)
+                        {
+                            extraction.diffuse += extraction.diffuseThroughput * areaEmission;
+                        }
+
+                        break;
+                    }
+                }
+
                 if(extract && vertex == PATH_TRACE_EXTRACTION_VERTEX + 1u &&
                     extraction.hitDistance == PATH_TRACE_EXTRACTION_SPECULAR_PENDING)
                 {
@@ -3229,6 +3380,24 @@ float3 PathTraceTracePath(RayDesc ray, uint primary, PathTraceRasterFirstVertex 
             TraceRay(scene, RAY_FLAG_NONE, SCENE_RAY_MASK, 0, HIT_GROUP_GEOMETRY_STRIDE, PATH_TRACE_MISS_RADIANCE, ray, payload);
 #endif
             ++rayCount;
+
+            // Area lights (AL2): a visible panel in front of the hit ends the path with its light; the camera ray sees it
+            // unwindowed and unclamped.
+            {
+                float3 areaEmission;
+
+                if(PathTraceAreaLightAlongRay(ray, payload.hitDistance, vertex == 0u, previousDelta ? 0.0f : previousPdf,
+                    previousLightSampled, areaEmission))
+                {
+                    if(vertex >= 1u && PathTraceIndirectClampActive(vertex - 1u))
+                    {
+                        areaEmission *= PathTraceIndirectClampScale(throughput * areaEmission);
+                    }
+
+                    radiance += throughput * areaEmission;
+                    break;
+                }
+            }
 
             if(payload.hitDistance < 0.0f)
             {
@@ -4258,6 +4427,9 @@ void PathTraceReSTIRDIDirectCS(uint3 thread : SV_DispatchThreadID, uint3 groupTh
     g_pathTraceAdmitGlass = false;
 #endif
     g_pathTraceDirectComputePixel = thread.xy;
+#if PTS_DIAG == 1
+    return;
+#endif
 #if PATH_TRACE_RTXDI_STAGE == 10
     PathTraceRunHybridFireflyClamp(g_pathTraceDirectComputePixel, groupThread.xy);
 #elif PATH_TRACE_RTXDI_STAGE == 8
@@ -4739,6 +4911,9 @@ void PathTraceVisibilityAnyHit(inout PathTraceVisibilityPayload payload, BuiltIn
 // A change of the any-hit shader, another hit group for radiance rays or procedural geometry needs matching handling here.
 void PathTraceTraceRadianceInline(RayDesc ray, uint instanceMask, inout PathTracePayload payload)
 {
+#if PTS_DIAG == 3
+    ray.TMax = ray.TMin;
+#endif
     RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
     query.TraceRayInline(scene, RAY_FLAG_NONE, instanceMask, ray);
 

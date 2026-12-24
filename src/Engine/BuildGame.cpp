@@ -1475,7 +1475,8 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     {
         const MeshItem& item = items[index];
         CookedMeshItem result{{item.id, EngineAssetPak::Type::Mesh, 1, {}}};
-        const std::string digest = SourceDigestMemo::Digest(item.path, item.pinned);
+        const std::string digest = SourceDigestMemo::Digest(item.path, item.pinned,
+            request.settings.checkEveryFile ? SourceDigestMemo::Reuse::None : SourceDigestMemo::Reuse::Saved);
         const bool useCache = ProjectMeshDiskCache::Enabled() && !digest.empty();
         const fs::path entry = useCache ? ProjectMeshDiskCache::EntryPath(projectRoot, digest, ModelImporter::kImportRevision,
             MeshUVOrientation::FlipV, item.units, ModelImporter::LevelFilesDigest(item.path)) : fs::path();
@@ -1876,6 +1877,7 @@ void CookSceneAssets(const Request& request, const AssetID& sceneAssetID,
     {
         // M-14 (decision C6): textures cook on the JobPool and arrive here in AssetID order, already encoded.
         CookedSurface::CookOptions options;
+        options.reuseSavedDigests = !request.settings.checkEveryFile;
 
         if (CookOnPool())
         {
@@ -2001,7 +2003,12 @@ void CookReferencedDecalMaterials(const Request& request, BuildAssets& build, co
                     const auto* record = request.registry.Find(asset.id);
                     build.Append(std::move(asset), record ? RecordName(*record) : std::string());
                 }
-            }, 1);
+            }, 1, [&]
+            {
+                CookedSurface::CookOptions options;
+                options.reuseSavedDigests = !request.settings.checkEveryFile;
+                return options;
+            }());
         Log::Info("Build Game: " + std::to_string(referenced.size()) + " decal material(s) cooked because cooked assets name them.");
     }
 }

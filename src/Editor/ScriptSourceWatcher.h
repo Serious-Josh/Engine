@@ -1,16 +1,17 @@
 #pragma once
 
+#include "Engine/ProjectFileWatcher.h"
+
 #include <chrono>
 #include <filesystem>
 #include <map>
-#include <mutex>
+#include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
-// Hot reload: watches a project's Content/Scripts folder (subfolders included) on a worker thread and reports changed .as
-// files as script section names ("Content/Scripts/Sub/File.as") once their writes have settled. Editor only; packaged games
-// never watch files.
+// Hot reload: reports changed .as files under a project's Content/Scripts folder (subfolders included) as script section names
+// ("Content/Scripts/Sub/File.as") once their writes have settled. Editor speed P4: a subscriber of the Engine's shared
+// ProjectFileWatcher instead of a watch of its own (same reports). Editor only; packaged games never watch files.
 class ScriptSourceWatcher final
 {
 public:
@@ -19,24 +20,23 @@ public:
     ScriptSourceWatcher(const ScriptSourceWatcher&) = delete;
     ScriptSourceWatcher& operator=(const ScriptSourceWatcher&) = delete;
 
-    // Watches <projectRoot>/Content/Scripts, replacing any earlier watch. False (with a reason) if it cannot be watched.
-    bool Start(const std::filesystem::path& projectRoot, std::string& error);
+    // Subscribes to `watcher`, which must be watching `projectRoot` and outlive this subscription, replacing any earlier one.
+    // A file is reported once it has been quiet for `quiet`. False (with a reason) if the project is not being watched.
+    bool Start(ProjectFileWatcher& watcher, const std::filesystem::path& projectRoot, std::chrono::milliseconds quiet,
+        std::string& error);
     void Stop() noexcept;
     bool IsWatching(const std::filesystem::path& projectRoot) const;
 
-    // The files whose last change is at least `quiet` old, each reported once. `overflow` is set when the system dropped
-    // change events (the caller treats every script as changed).
-    std::vector<std::string> TakeSettledChanges(std::chrono::milliseconds quiet, bool& overflow);
+    // The settled files, each reported once. `overflow` is set when changes were lost or a folder that may hold scripts was
+    // renamed or removed (the caller treats every script as changed).
+    std::vector<std::string> TakeSettledChanges(bool& overflow);
 
 private:
-    void Run(void* directory, void* stopEvent);
+    void OnChanges(std::span<const ProjectFileWatcher::Change> changes);
 
+    ProjectFileWatcher* m_watcher = nullptr;
+    ProjectFileWatcher::SubscriptionID m_subscription = 0;
     std::filesystem::path m_root;
-    void* m_directory = nullptr;
-    void* m_stopEvent = nullptr;
-    std::thread m_thread;
-    std::mutex m_mutex;
-    std::map<std::string, std::chrono::steady_clock::time_point> m_pending;
+    std::vector<std::string> m_settled;
     bool m_overflow = false;
-    std::chrono::steady_clock::time_point m_overflowTime;
 };

@@ -52,7 +52,7 @@ bool Editor::ComponentEditAllowed(IDemoScene& scene)
 {
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
 
-    return owner && !owner->IsArchiveActivation() && m_workspace.InspectorVisible() &&
+    return owner && !owner->IsArchiveActivation() && m_workspace.InspectorShown() &&
         m_inspectorTarget == InspectorTarget::SceneObject && m_objectInspectionIdentity &&
         !IsSceneEditingLocked() && !HasPendingSceneHistoryOperation() && !m_sceneOperationPending &&
         !HasBlockingObjectCreation() && !m_sceneObjectDeletionPending && !m_sceneObjectDeletionRequest &&

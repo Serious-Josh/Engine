@@ -29,7 +29,11 @@ enum class RtxdiLightKind : std::uint32_t
     Sun = 3,
     Environment = 4,
     // Emissive mesh lights (MeshLights.h): a table type, local (bounded range), sampled by PathTraceSampleMeshLight.
-    Mesh = 5
+    Mesh = 5,
+    // Area lights (GPULightTypeArea): a table type, local, sampled by PathTraceSampleAreaLight. Its record keeps the panel's
+    // centre, normal and power; the exact shape is the frame's extension (ShaderData.h), so a reused sample is re-evaluated with
+    // the current panel shape.
+    Area = 6
 };
 
 // PT.2B: who estimates the HDRI's direct light at the ReSTIR DI vertex; the values of RtxdiEnvironmentConfig.hlsli.

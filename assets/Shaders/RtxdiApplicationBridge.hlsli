@@ -400,6 +400,26 @@ RTXDI_DIInitialSamplingParameters RtxdiBridgeInitialSamplingParameters(uint loca
 static const uint RTXDI_BRIDGE_REGIR_HEADER_BYTES = 64u;
 static const uint RTXDI_BRIDGE_REGIR_MAGIC = 0x52654749u;
 
+#ifndef PTS_LIGHT_PREFETCH
+#define PTS_LIGHT_PREFETCH 0
+#endif
+#if PTS_LIGHT_PREFETCH
+// The local light index of walk member `member` (0xFFFFFFFF past the end or for a table light with no RTXDI index).
+uint RtxdiBridgeWalkLocalLight(ByteAddressBuffer structures, LightSamplingConstants sampling, LightSamplingPools pools,
+    uint nominal, uint members, uint member)
+{
+    if(member >= members)
+    {
+        return 0xFFFFFFFFu;
+    }
+
+    const uint tableLight = member < nominal ?
+        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
+        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
+    return structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
+}
+#endif
+
 RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerState rng,
     inout RTXDI_RandomSamplerState coherentRng, RAB_Surface surface, RTXDI_DIInitialSamplingParameters parameters,
     RTXDI_InitialSamplingMisData misData, RTXDI_LightBufferRegion localLightBufferRegion, out RAB_LightSample o_selectedSample)
@@ -467,27 +487,51 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
             float queueBackWeight = 0.0f;
             uint queued = 0u;
             uint member = 0u;
+#if PTS_LIGHT_PREFETCH
+            // Default-path check (2026-12-23, exact, ENGINE_PTS_LPREFETCH=1): the cheap scan software-pipelined. The member
+            // two ahead has its local index loaded and the next member's record is loaded while this one is evaluated, so
+            // the list -> index -> record chain overlaps the scan instead of stalling every member. Same values, same order.
+            uint nextLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, 0u);
+            uint afterLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, 1u);
+            RAB_LightInfo nextLight = RAB_LoadLightInfo(nextLocal, false);
+#endif
 
             [loop]
             while(member < members || queued != 0u)
             {
                 if(member < members)
                 {
+#if PTS_LIGHT_PREFETCH
+                    const uint localLight = nextLocal;
+                    const RAB_LightInfo cheapLight = nextLight;
+                    nextLocal = afterLocal;
+                    nextLight = RAB_LoadLightInfo(nextLocal, false);
+                    afterLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, member + 2u);
+#else
                     const uint tableLight = member < nominal ?
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
                     const uint localLight = structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
+#endif
                     float cheap = 0.0f;
 
                     if(localLight != 0xFFFFFFFFu)
                     {
+#if !PTS_LIGHT_PREFETCH
                         const RAB_LightInfo cheapLight = RAB_LoadLightInfo(localLight, false);
+#endif
 
                         // Emissive mesh lights: the point-free cheap weight (RTXDI streams the light at a new uv, so the
                         // weight must not depend on one point being above the horizon).
                         if(cheapLight.light.type == SCENE_LIGHT_MESH)
                         {
                             cheap = PathTraceMeshLightCheap(cheapLight.light, surface.position, surface.surface.normal,
+                                PathTraceTranslucent(surface.surface));
+                        }
+                        else if(cheapLight.light.type == SCENE_LIGHT_AREA)
+                        {
+                            // Area lights: point-free too (PathTraceAreaLightCheap).
+                            cheap = PathTraceAreaLightCheap(cheapLight.light, surface.position, surface.surface.normal,
                                 PathTraceTranslucent(surface.surface));
                         }
                         else
@@ -756,6 +800,11 @@ RTXDI_DIReservoir RtxdiBridgeSampleInitialReservoir(RAB_Surface surface, uint2 p
     RTXDI_DIInitialSamplingParameters parameters, RTXDI_LightBufferParameters lightBufferParameters,
     out RAB_LightSample selectedSample)
 {
+#if PTS_DIAG == 13
+    // Default-path diagnostics (build\ptspeed\DEFAULT_PATH_REPORT.md, timing only): no initial candidates are evaluated.
+    selectedSample = RAB_EmptyLightSample();
+    return RTXDI_EmptyDIReservoir();
+#endif
     RTXDI_RandomSamplerState rng = RTXDI_InitRandomSampler(pixel, sampleSeed,
         RTXDI_DI_GENERATE_INITIAL_SAMPLES_RANDOM_SEED);
     RTXDI_RandomSamplerState coherentRng = RTXDI_InitRandomSampler(pixel / RTXDI_TILE_SIZE_IN_PIXELS, sampleSeed,

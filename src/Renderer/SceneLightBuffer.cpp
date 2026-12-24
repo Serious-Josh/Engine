@@ -5,6 +5,7 @@
 #include "Renderer/UploadBuffer.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace
 {
@@ -52,6 +53,8 @@ bool SceneLightBuffer::Grow(ID3D12Device* device, DescriptorHeap& descriptorHeap
     m_capacity = static_cast<std::uint32_t>(capacity);
     // A new buffer holds no table yet.
     m_publishedRevision = 0;
+    m_publishedAreaExtension.clear();
+    m_areaDirectoryWritten = false;
     return true;
 }
 
@@ -69,7 +72,7 @@ bool SceneLightBuffer::Initialize(ID3D12Device* device, DescriptorHeap& descript
 SceneLightBuffer::RecordResult SceneLightBuffer::Record(ID3D12Device* device, DescriptorHeap& descriptorHeap,
     ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const SceneLightTable& table,
     std::uint64_t lastSubmittedFence, std::uint64_t completedFence, SceneLightConstants& constants,
-    std::string* failureReason, std::uint64_t contentRevision)
+    std::string* failureReason, std::uint64_t contentRevision, std::span<const GPULight> areaExtension)
 {
     const auto fail = [&](RecordResult result, std::string reason)
     {
@@ -81,7 +84,7 @@ SceneLightBuffer::RecordResult SceneLightBuffer::Record(ID3D12Device* device, De
         return result;
     };
 
-    if(!device || !commandList || table.lights.size() != table.lightCount)
+    if(!device || !commandList || table.lights.size() != table.lightCount || areaExtension.size() > UINT32_MAX / 2)
     {
         return fail(RecordResult::Failed, "Invalid scene light buffer recording arguments.");
     }
@@ -109,8 +112,11 @@ SceneLightBuffer::RecordResult SceneLightBuffer::Record(ID3D12Device* device, De
     }
 
     std::string publicationError;
-    bool tableFits = table.lightCount <= m_capacity ||
-        Grow(device, descriptorHeap, table.lightCount, lastSubmittedFence, publicationError);
+    // Area lights: the extension records follow the table and the directory takes the last slot, after both.
+    const std::uint64_t areaSlots = areaExtension.empty() ? 0 : std::uint64_t{areaExtension.size()} + 1;
+    const std::uint64_t requiredRecords = std::uint64_t{table.lightCount} + areaSlots;
+    bool tableFits = requiredRecords <= UINT32_MAX && (requiredRecords <= m_capacity ||
+        Grow(device, descriptorHeap, static_cast<std::uint32_t>(requiredRecords), lastSubmittedFence, publicationError));
     UploadLocation source;
     const std::uint64_t bytes = std::uint64_t{table.lightCount} * RecordBytes;
 
@@ -132,6 +138,58 @@ SceneLightBuffer::RecordResult SceneLightBuffer::Record(ID3D12Device* device, De
     {
         m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
         commandList->CopyBufferRegion(m_buffer.GetResource(), 0, source.resource, source.offset, bytes);
+
+        // The table's own copy overwrote a directory that lived in its records.
+        if(m_areaDirectoryWritten && table.lightCount >= m_capacity)
+        {
+            m_areaDirectoryWritten = false;
+        }
+    }
+
+    // Area lights: the extension records and their directory, copied only when they changed (or the table moved them). A table
+    // without Area Lights clears a directory an earlier one wrote, once.
+    if(tableFits)
+    {
+        const bool extensionChanged = !areaExtension.empty() && (m_publishedAreaExtensionStart != table.lightCount ||
+            m_publishedAreaExtension.size() != areaExtension.size() ||
+            std::memcmp(m_publishedAreaExtension.data(), areaExtension.data(), areaExtension.size_bytes()) != 0 ||
+            !m_areaDirectoryWritten);
+        const bool clearDirectory = areaExtension.empty() && m_areaDirectoryWritten && table.lightCount < m_capacity;
+
+        if(extensionChanged || clearDirectory)
+        {
+            GPULight directory{};
+            directory.type = areaExtension.empty() ? 0u :
+                AreaLightDirectoryMagic | static_cast<std::uint32_t>(areaExtension.size() / AreaLightExtensionSlots);
+            directory.position[0] = float(table.lightCount);
+            UploadLocation directorySource;
+            UploadLocation extensionSource;
+            const bool allocated = upload.Allocate(&directory, sizeof(GPULight), 16, directorySource) != 0 &&
+                (areaExtension.empty() ||
+                    upload.Allocate(areaExtension.data(), areaExtension.size_bytes(), 16, extensionSource) != 0);
+
+            if(allocated)
+            {
+                m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                if(!areaExtension.empty())
+                {
+                    commandList->CopyBufferRegion(m_buffer.GetResource(), std::uint64_t{table.lightCount} * RecordBytes,
+                        extensionSource.resource, extensionSource.offset, areaExtension.size_bytes());
+                }
+
+                commandList->CopyBufferRegion(m_buffer.GetResource(), std::uint64_t{m_capacity - 1} * RecordBytes,
+                    directorySource.resource, directorySource.offset, RecordBytes);
+                m_publishedAreaExtension.assign(areaExtension.begin(), areaExtension.end());
+                m_publishedAreaExtensionStart = table.lightCount;
+                m_areaDirectoryWritten = !areaExtension.empty();
+            }
+            else if(!areaExtension.empty())
+            {
+                publicationError = "Failed to allocate the Area Light extension upload.";
+                tableFits = false;
+            }
+        }
     }
 
     // Deferred lighting reads it from a pixel shader; every other consumer from compute or ray tracing.

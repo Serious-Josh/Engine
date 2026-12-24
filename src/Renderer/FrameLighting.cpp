@@ -28,6 +28,13 @@ namespace
         return false;
     }
 
+    // Area lights: the area of one face of a resolved Area Light (m^2).
+    float AreaFaceArea(const ResolvedSceneLight& light)
+    {
+        return light.areaShape == AreaLightShape::Disk ? 0.785398163397f * light.areaDiameter * light.areaDiameter :
+            light.areaWidth * light.areaHeight;
+    }
+
     // Packs one resolved Light into GPU render units (PhotometricUnits.h): the unit-luminance tint times the luminous
     // intensity (Point: flux / 4 pi; Spot: flux over its emission solid angle) or illuminance (Directional), times
     // the scene pre-scale. Computed in double; the GPU applies it once.
@@ -43,6 +50,11 @@ namespace
         else if(light.type == LightType::Spot)
         {
             photometric = Photometry::SpotAxisIntensity(light.intensity, light.innerConeAngle, light.outerConeAngle);
+        }
+        else if(light.type == LightType::Area)
+        {
+            // Area lights: the panel's luminance (nits), so radiance is the panel's radiance in render units.
+            photometric = Photometry::AreaLuminance(light.intensity, AreaFaceArea(light), light.areaTwoSided ? 2.0 : 1.0);
         }
 
         const Vector3 tint = workingColor ? Photometry::UnitLuminanceWorkingColor(light.color) :
@@ -83,7 +95,64 @@ namespace
         }();
         record.padding[1] = light.type == LightType::Directional ? 0.0f :
             radiusOverride >= 0.0f ? radiusOverride : light.sourceRadius;
+
+        // Area lights: the record's own layout (ShaderData.h GPULightTypeArea); padding[2] (the area index) is set by the caller.
+        if(light.type == LightType::Area)
+        {
+            if(!IsFinite(light.tangent) || !(light.tangent.Length() > 0.5f))
+            {
+                return false;
+            }
+
+            record.type = GPULightTypeArea;
+            record.cosOuterCone = float(Photometry::AreaSpreadTangent(light.areaSpread));
+            record.cosInnerCone = AreaFaceArea(light);
+            record.padding[0] = light.areaTwoSided ? 2.0f : 1.0f;
+            // The panel's bounding radius (half its diagonal; a Disk's radius), for culling and point-free weights.
+            record.padding[1] = light.areaShape == AreaLightShape::Disk ? 0.5f * light.areaDiameter :
+                0.5f * std::sqrt(light.areaWidth * light.areaWidth + light.areaHeight * light.areaHeight);
+            record.padding[2] = 0.0f;
+        }
+
         return true;
+    }
+
+    // Area lights: the values of an Area record's extension (the renderer resolves the texture; ShaderData.h SceneAreaLight).
+    SceneAreaLight ResolveAreaLight(const ResolvedSceneLight& light, const GPULight& record)
+    {
+        SceneAreaLight area;
+        const Vector3 normal = light.direction.Normalized();
+        // Re-orthogonalized against the normal, so the frame is exact whatever the rounding of the two axes.
+        Vector3 tangent = light.tangent - normal * Vector3::Dot(light.tangent, normal);
+        tangent = tangent.Length() > 1.0e-6f ? tangent.Normalized() : Vector3{1.0f, 0.0f, 0.0f};
+        const bool disk = light.areaShape == AreaLightShape::Disk;
+
+        for(int axis = 0; axis < 3; ++axis)
+        {
+            area.centre[axis] = record.position[axis];
+            area.normal[axis] = (&normal.x)[axis];
+            area.tangent[axis] = (&tangent.x)[axis];
+            area.emission[axis] = record.radiance[axis];
+        }
+
+        area.disk = disk;
+        area.halfWidth = 0.5f * (disk ? light.areaDiameter : light.areaWidth);
+        area.halfHeight = 0.5f * (disk ? light.areaDiameter : light.areaHeight);
+        area.twoSided = light.areaTwoSided;
+        area.tanHalfSpread = float(Photometry::AreaSpreadTangent(light.areaSpread));
+        area.spreadNormalization = float(Photometry::AreaSpreadNormalization(light.areaSpread));
+        area.faceArea = AreaFaceArea(light);
+        area.signedRange = record.range;
+
+        for(std::uint32_t flap = 0; flap < AreaLightFlapCount; ++flap)
+        {
+            area.barnDoorAngles[flap] = light.barnDoorAngles[flap];
+            // Barn doors are a Rectangle's only.
+            area.barnDoorLengths[flap] = disk ? 0.0f : light.barnDoorLengths[flap];
+        }
+
+        area.sourceTexture = light.areaSourceTexture;
+        return area;
     }
 
     // A sun in GPU render units: unit-luminance tint, pre-scaled illuminance.
@@ -256,6 +325,18 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
             moonFlagged = true;
         }
 
+        // Area lights: the record names its extension values by index.
+        if(light.type == LightType::Area)
+        {
+            if(candidate.table.areaLights.size() >= AreaLightMaximumCount)
+            {
+                return Fail(error, "Scene lighting exceeds the Area Light limit (65535).");
+            }
+
+            record.padding[2] = float(candidate.table.areaLights.size());
+            candidate.table.areaLights.push_back(ResolveAreaLight(light, record));
+        }
+
         candidate.table.lights.push_back(record);
         candidate.tableLightIDs.push_back(light.objectID);
         ++candidate.table.lightCount;
@@ -276,8 +357,9 @@ bool PatchFrameLighting(const FrameLighting& base, const SceneLightingSnapshot& 
     if(!ValidateSceneLightingSettings(snapshot.lightingSettings) ||
         snapshot.additionalLights.size() + snapshot.removedLights.size() != base.table.lights.size() ||
         base.table.lightCount != base.table.lights.size() || base.tableLightIDs.size() != base.table.lights.size() ||
-        (!snapshot.removedLights.empty() && !snapshot.patchedLights.empty()))
+        (!snapshot.removedLights.empty() && !snapshot.patchedLights.empty()) || !base.table.areaLights.empty())
     {
+        // Area lights: a table with Area Lights is always rebuilt (their extension values are indexed by area order).
         return false;
     }
 
@@ -580,7 +662,7 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
             changed = changed || RelativeChange(std::abs(before.range), std::abs(light.range)) > relativeThreshold ||
                 Length3(moved) > 0.5f * std::max(std::abs(before.range), std::abs(light.range));
 
-            if(light.type == static_cast<std::uint32_t>(LightType::Spot))
+            if(light.type == static_cast<std::uint32_t>(LightType::Spot) || light.type == GPULightTypeArea)
             {
                 changed = changed || std::abs(light.cosOuterCone - before.cosOuterCone) > 0.05f ||
                     std::abs(light.cosInnerCone - before.cosInnerCone) > 0.05f ||
@@ -680,7 +762,7 @@ LightingDiscontinuities DetectLightingDiscontinuities(const FrameLighting& previ
         changed = changed || RelativeChange(std::abs(before.range), std::abs(light.range)) > relativeThreshold ||
             Length3(moved) > 0.5f * std::max(std::abs(before.range), std::abs(light.range));
 
-        if(light.type == static_cast<std::uint32_t>(LightType::Spot))
+        if(light.type == static_cast<std::uint32_t>(LightType::Spot) || light.type == GPULightTypeArea)
         {
             changed = changed || std::abs(light.cosOuterCone - before.cosOuterCone) > 0.05f ||
                 std::abs(light.cosInnerCone - before.cosInnerCone) > 0.05f ||

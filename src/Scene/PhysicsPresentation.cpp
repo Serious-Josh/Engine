@@ -23,8 +23,8 @@ namespace
 bool FileSceneRuntime::OwnsPhysicsPresentation(const Renderer& renderer, const PhysicsPresentationLease& lease) const noexcept
 {
     return lease.revision != 0 && lease.revision == m_physicsPresentationRevision &&
-        lease.runtimeIdentity == m_instanceIdentity && lease.rendererLifetime == renderer.m_sceneResourceLifetime &&
-        renderer.m_sceneResourceIdentity == m_scene.GetIdentity() && m_scene.HasPhysicsPresentation() && m_activePresentationAssociation.has_value();
+        lease.runtimeIdentity == m_instanceIdentity && lease.rendererLifetime == renderer.m_scene->sceneResourceLifetime &&
+        renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() && m_scene.HasPhysicsPresentation() && m_activePresentationAssociation.has_value();
 }
 
 PhysicsPresentationReadiness FileSceneRuntime::GetPhysicsPresentationBoundaryReadiness(
@@ -35,8 +35,8 @@ PhysicsPresentationReadiness FileSceneRuntime::GetPhysicsPresentationBoundaryRea
         error = "Physics presentation must be accessed on its owning thread.";
         return PhysicsPresentationReadiness::Failed;
     }
-    if (renderer.m_commandSubmissionAttempted || renderer.m_resizeFailed || renderer.m_geometryUpdateFailed ||
-        renderer.m_sceneInitializationAttempt.failed)
+    if (renderer.m_commandSubmissionAttempted || renderer.m_resizeFailed || renderer.m_scene->geometryUpdateFailed ||
+        renderer.m_scene->sceneInitializationAttempt.failed)
     {
         error = "Renderer failure requires checked recovery before physics presentation publication.";
         return PhysicsPresentationReadiness::Failed;
@@ -162,8 +162,8 @@ std::optional<PhysicsPresentationAssociation> FileSceneRuntime::AssociatePhysics
         association.serial = NextAssociationSerial();
         association.runtimeIdentity = m_instanceIdentity;
         association.structureRevision = m_scene.GetStructureRevision();
-        association.rendererLifetime = renderer.m_sceneResourceLifetime;
-        association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
+        association.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
+        association.materialBindingEpoch = renderer.m_scene->rayTracingScene.m_materialBindingEpoch;
         for (const auto& object : live.objects)
         {
             auto identity = GetObjectMetadata(object.id, &error);
@@ -207,7 +207,7 @@ bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, c
         PhysicsPresentationAssociation& association = *m_activePresentationAssociation;
         const std::size_t before = association.objects.size();
 
-        if(association.runtimeIdentity != m_instanceIdentity || association.rendererLifetime != renderer.m_sceneResourceLifetime ||
+        if(association.runtimeIdentity != m_instanceIdentity || association.rendererLifetime != renderer.m_scene->sceneResourceLifetime ||
             association.components.size() != before || association.triggerComponents.size() != before ||
             association.controllerComponents.size() != before)
         {
@@ -334,7 +334,7 @@ bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, c
 
         association.serial = NextAssociationSerial();
         association.structureRevision = m_scene.GetStructureRevision();
-        association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
+        association.materialBindingEpoch = renderer.m_scene->rayTracingScene.m_materialBindingEpoch;
 
         // The joining objects were checked one by one above. Debug builds still compare with the whole check.
         if(keepCheck)
@@ -386,8 +386,8 @@ bool FileSceneRuntime::UpdatePhysicsPresentationMembership(Renderer& renderer, c
 bool FileSceneRuntime::ValidatePhysicsPresentationAssociation(const Renderer& renderer,
     const PhysicsPresentationAssociation& association, std::string& error) const
 {
-    if (association.rendererLifetime != renderer.m_sceneResourceLifetime ||
-        association.materialBindingEpoch != renderer.m_rayTracingScene.m_materialBindingEpoch)
+    if (association.rendererLifetime != renderer.m_scene->sceneResourceLifetime ||
+        association.materialBindingEpoch != renderer.m_scene->rayTracingScene.m_materialBindingEpoch)
     {
         error = "Physics presentation renderer lifetime or DXR/material publication epoch is stale.";
         return false;
@@ -681,7 +681,7 @@ bool FileSceneRuntime::ApplyPhysicsPresentation(Renderer& renderer,
         if (acceptedLease)
         {
             acceptedLease->runtimeIdentity = m_instanceIdentity;
-            acceptedLease->rendererLifetime = renderer.m_sceneResourceLifetime;
+            acceptedLease->rendererLifetime = renderer.m_scene->sceneResourceLifetime;
             acceptedLease->revision = m_physicsPresentationRevision;
         }
         return true;
@@ -742,7 +742,7 @@ void FileSceneRuntime::RevalidatePhysicsPresentationBindings(const Renderer& ren
     {
         object.bindingRevision = m_scene.GetSlots().GetBindingRevision(object.runtimeIndex);
     }
-    association.materialBindingEpoch = renderer.m_rayTracingScene.m_materialBindingEpoch;
+    association.materialBindingEpoch = renderer.m_scene->rayTracingScene.m_materialBindingEpoch;
 
 #ifndef NDEBUG
     // ECS phase 9 (9c-1): a table publication before this binding publication is checked on the slots it left bound as they
@@ -926,8 +926,8 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
     {
         return false;
     }
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() &&
-        renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() &&
+        renderer.m_scene->sceneResourceLifetime != 0;
     if(!ownsActiveRendererScene)
     {
         return false;
@@ -1007,7 +1007,7 @@ bool FileSceneRuntime::CaptureEditorColliderOverlay(const Renderer& renderer, Ed
         EditorColliderOverlay capturedOverlay;
         capturedOverlay.scene = m_scene.GetIdentity();
         capturedOverlay.structureRevision = m_scene.GetStructureRevision();
-        capturedOverlay.rendererLifetime = renderer.m_sceneResourceLifetime;
+        capturedOverlay.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
         capturedOverlay.boxColliderWorldTransforms.reserve(counts[0][0]);
         capturedOverlay.sphereColliderWorldTransforms.reserve(counts[0][1]);
         capturedOverlay.capsuleColliders.reserve(counts[0][2]);

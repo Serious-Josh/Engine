@@ -307,6 +307,231 @@ float PathTraceMeshLightMisDensity(float distanceSquared, float emitterCosine, f
 PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, float2 uv);
 #endif
 
+// -----------------------------------------------------------------------------
+// Area lights (2026-12-23; AreaLights.hlsli)
+// -----------------------------------------------------------------------------
+
+// pbrt-v4's bounds for sampling a spherical rectangle: below the smallest solid angle its float math loses accuracy, above the
+// largest it degenerates; the panel is then sampled by area. Both sides of the MIS weight use AreaLightSampleDensity, so the
+// choice is consistent.
+static const float AREA_LIGHT_MINIMUM_SPHERICAL_SOLID_ANGLE = 3.0e-4f;
+static const float AREA_LIGHT_MAXIMUM_SPHERICAL_SOLID_ANGLE = 6.22f;
+
+struct AreaLightSphericalRectangle
+{
+    float3 x;
+    float3 y;
+    float3 z;
+    float x0;
+    float y0;
+    float z0;
+    float x1;
+    float y1;
+    float b0;
+    float b1;
+    float k;
+    float solidAngle;
+};
+
+float AreaLightAngleBetween(float3 a, float3 b)
+{
+    return dot(a, b) < 0.0f ? PI - 2.0f * asin(saturate(length(a + b) * 0.5f)) : 2.0f * asin(saturate(length(b - a) * 0.5f));
+}
+
+// The spherical rectangle a Rectangle panel subtends from `position` (Urena et al. 2013, as pbrt-v4's SampleSphericalRectangle).
+AreaLightSphericalRectangle AreaLightSphericalRectangleAt(AreaLight area, float3 position)
+{
+    AreaLightSphericalRectangle rectangle;
+    const float3 corner = area.centre - area.tangent * area.halfWidth - area.bitangent * area.halfHeight;
+    const float widthLength = 2.0f * area.halfWidth;
+    const float heightLength = 2.0f * area.halfHeight;
+    rectangle.x = area.tangent;
+    rectangle.y = area.bitangent;
+    rectangle.z = area.normal;
+    const float3 offset = corner - position;
+    rectangle.z0 = dot(offset, rectangle.z);
+
+    if(rectangle.z0 > 0.0f)
+    {
+        rectangle.z = -rectangle.z;
+        rectangle.z0 = -rectangle.z0;
+    }
+
+    rectangle.x0 = dot(offset, rectangle.x);
+    rectangle.y0 = dot(offset, rectangle.y);
+    rectangle.x1 = rectangle.x0 + widthLength;
+    rectangle.y1 = rectangle.y0 + heightLength;
+    const float3 v00 = float3(rectangle.x0, rectangle.y0, rectangle.z0);
+    const float3 v01 = float3(rectangle.x0, rectangle.y1, rectangle.z0);
+    const float3 v10 = float3(rectangle.x1, rectangle.y0, rectangle.z0);
+    const float3 v11 = float3(rectangle.x1, rectangle.y1, rectangle.z0);
+    const float3 n0 = normalize(cross(v00, v10));
+    const float3 n1 = normalize(cross(v10, v11));
+    const float3 n2 = normalize(cross(v11, v01));
+    const float3 n3 = normalize(cross(v01, v00));
+    const float g0 = AreaLightAngleBetween(-n0, n1);
+    const float g1 = AreaLightAngleBetween(-n1, n2);
+    const float g2 = AreaLightAngleBetween(-n2, n3);
+    const float g3 = AreaLightAngleBetween(-n3, n0);
+    rectangle.b0 = n0.z;
+    rectangle.b1 = n2.z;
+    rectangle.k = 2.0f * PI - g2 - g3;
+    rectangle.solidAngle = g0 + g1 + g2 + g3 - 2.0f * PI;
+
+    if(!(rectangle.solidAngle > 0.0f) || !isfinite(rectangle.solidAngle) || abs(rectangle.z0) < 1.0e-7f)
+    {
+        rectangle.solidAngle = 0.0f;
+    }
+
+    return rectangle;
+}
+
+bool AreaLightSphericalRectangleUsable(AreaLightSphericalRectangle rectangle)
+{
+    return rectangle.solidAngle >= AREA_LIGHT_MINIMUM_SPHERICAL_SOLID_ANGLE &&
+        rectangle.solidAngle <= AREA_LIGHT_MAXIMUM_SPHERICAL_SOLID_ANGLE;
+}
+
+// The point of the spherical rectangle at uv, uniform in solid angle.
+float3 AreaLightSampleSphericalRectangle(AreaLightSphericalRectangle rectangle, float3 position, float2 uv)
+{
+    const float b0Squared = rectangle.b0 * rectangle.b0;
+    // Urena et al.: au = u S + k with S the solid angle and k = 2 pi - g2 - g3 (pbrt-v4's u0 (g0 + g1 - 2 pi) + (u0 - 1)(g2 + g3)
+    // is the same angle modulo 2 pi).
+    const float angle = uv.x * rectangle.solidAngle + rectangle.k;
+    const float sinAngle = sin(angle);
+    const float fu = abs(sinAngle) > 1.0e-7f ? (cos(angle) * rectangle.b0 - rectangle.b1) / sinAngle : 1.0e7f;
+    float cu = (fu >= 0.0f ? 1.0f : -1.0f) * rsqrt(max(fu * fu + b0Squared, 1.0e-20f));
+    cu = clamp(cu, -0.99999994f, 0.99999994f);
+    float xu = -(cu * rectangle.z0) / sqrt(max(1.0f - cu * cu, 1.0e-12f));
+    xu = clamp(xu, rectangle.x0, rectangle.x1);
+    const float dd = sqrt(xu * xu + rectangle.z0 * rectangle.z0);
+    const float h0 = rectangle.y0 / sqrt(dd * dd + rectangle.y0 * rectangle.y0);
+    const float h1 = rectangle.y1 / sqrt(dd * dd + rectangle.y1 * rectangle.y1);
+    const float hv = h0 + uv.y * (h1 - h0);
+    const float hvSquared = hv * hv;
+    const float yv = hvSquared < 1.0f - 1.0e-6f ? hv * dd / sqrt(1.0f - hvSquared) : rectangle.y1;
+    return position + rectangle.x * xu + rectangle.y * clamp(yv, rectangle.y0, rectangle.y1) + rectangle.z * rectangle.z0;
+}
+
+// The solid-angle density with which light sampling takes `pointOnPanel` from `position` (PathTraceSampleAreaLight): 1 / Omega
+// for a Rectangle sampled by solid angle, else the area density d^2 / (|cos| A). 0 where light sampling cannot take it.
+float AreaLightSampleDensity(AreaLight area, float3 position, float3 pointOnPanel)
+{
+    if((area.flags & AREA_LIGHT_FLAG_DISK) == 0u)
+    {
+        const AreaLightSphericalRectangle rectangle = AreaLightSphericalRectangleAt(area, position);
+
+        if(AreaLightSphericalRectangleUsable(rectangle))
+        {
+            return 1.0f / rectangle.solidAngle;
+        }
+    }
+
+    const float3 toPoint = pointOnPanel - position;
+    const float distanceSquared = dot(toPoint, toPoint);
+    const float emitterCosine = abs(dot(toPoint, area.normal)) * rsqrt(max(distanceSquared, 1.0e-20f));
+    return distanceSquared / max(emitterCosine * area.faceArea, 1.0e-12f);
+}
+
+// A point of an Area Light sampled at uv for `position`, as a sphere or mesh light's: radiance = L_e window / p (the unbiased
+// incidence of the panel through this point), pdf 0 and misDensity p (> 0), the solid-angle density that weighs it against
+// BSDF-sampled hits of the visible panel (PathTraceWeightMeshLightSample; PathTraceAreaLightHitWeight). Points behind a
+// single-sided panel, beyond the range or behind a barn door are invalid.
+PathTraceLightSample PathTraceSampleAreaLight(GPULight light, float3 position, float2 uv)
+{
+    PathTraceLightSample result = (PathTraceLightSample)0;
+    result.valid = false;
+    result.direction = float3(0.0f, 0.0f, 1.0f);
+    result.distance = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
+    const AreaLight area = SceneAreaLightForRecord(light);
+
+    if(!area.valid)
+    {
+        return result;
+    }
+
+    const float side = dot(position - area.centre, area.normal);
+
+    if(!(side > 0.0f) && (area.flags & AREA_LIGHT_FLAG_TWO_SIDED) == 0u)
+    {
+        return result;
+    }
+
+    const float window = AreaLightRangeWindow(light.range, length(light.position - position));
+
+    if(!(window > 0.0f))
+    {
+        return result;
+    }
+
+    float3 pointOnPanel;
+    float density = 0.0f;
+
+    if((area.flags & AREA_LIGHT_FLAG_DISK) != 0u)
+    {
+        const float2 disk = AreaLightSquareToDisk(uv) * area.halfWidth;
+        pointOnPanel = area.centre + area.tangent * disk.x + area.bitangent * disk.y;
+    }
+    else
+    {
+        const AreaLightSphericalRectangle rectangle = AreaLightSphericalRectangleAt(area, position);
+
+        if(AreaLightSphericalRectangleUsable(rectangle))
+        {
+            pointOnPanel = AreaLightSampleSphericalRectangle(rectangle, position, uv);
+            density = 1.0f / rectangle.solidAngle;
+        }
+        else
+        {
+            pointOnPanel = area.centre + area.tangent * ((2.0f * uv.x - 1.0f) * area.halfWidth) +
+                area.bitangent * ((2.0f * uv.y - 1.0f) * area.halfHeight);
+        }
+    }
+
+    const float3 toPoint = pointOnPanel - position;
+    const float distanceSquared = dot(toPoint, toPoint);
+    const float distance = sqrt(distanceSquared);
+
+    if(!(distance > 1.0e-6f))
+    {
+        return result;
+    }
+
+    const float3 direction = toPoint / distance;
+
+    if(!(density > 0.0f))
+    {
+        const float emitterCosine = abs(dot(direction, area.normal));
+        density = distanceSquared / max(emitterCosine * area.faceArea, 1.0e-12f);
+    }
+
+    const float2 local = float2(dot(pointOnPanel - area.centre, area.tangent), dot(pointOnPanel - area.centre, area.bitangent));
+    const float3 emitted = AreaLightEmittedRadiance(area, local, -direction, 0.0f);
+    result.direction = direction;
+    result.distance = distance;
+    result.radiance = emitted * (window / density);
+    result.pdf = 0.0f;
+    result.misDensity = density;
+    result.valid = any(result.radiance > 0.0f) && all(isfinite(result.radiance)) && density > 0.0f && isfinite(density);
+    return result;
+}
+
+// The MIS weight of a visible panel hit by a BSDF-sampled ray from `origin` (whose density for the ray is bsdfPdf), against light
+// sampling of the same point, w = q / (q + p) with p = AreaLightSampleDensity; 1 where light sampling could not take it (a
+// delta or zero-density continuation, a vertex whose light sampling did not run, or beyond the light's range). The panel's
+// light is the range window times the emitted radiance (as light sampling's).
+float PathTraceAreaLightHitWeight(AreaLight area, float3 origin, float3 hitPosition, float bsdfPdf, bool lightSampled)
+{
+    if(!lightSampled || !(bsdfPdf > 0.0f) || !isfinite(bsdfPdf))
+    {
+        return 1.0f;
+    }
+
+    const float lightDensity = AreaLightSampleDensity(area, origin, hitPosition);
+    return lightDensity > 0.0f && isfinite(lightDensity) ? bsdfPdf / (bsdfPdf + lightDensity) : 1.0f;
+}
+
 // Table lights are delta lights; radiance carries the incident irradiance before BRDF and cosine. A Point or Spot light with
 // a source radius is a uniformly emitting sphere reached by light sampling only: radiance is its unoccluded incidence
 // (EvaluateSceneLightIncidence, L times the subtended solid angle), and the direction and visibility segment go to a point
@@ -315,6 +540,12 @@ PathTraceLightSample PathTraceSampleMeshLight(GPULight light, float3 position, f
 PathTraceLightSample PathTraceSampleTableLightAt(GPULight light, float3 position, float2 uv)
 {
     PathTraceLightSample result;
+
+    // Area lights: a point of the panel (PathTraceSampleAreaLight).
+    if(light.type == SCENE_LIGHT_AREA)
+    {
+        return PathTraceSampleAreaLight(light, position, uv);
+    }
 
     if(light.type == SCENE_LIGHT_MESH)
     {
@@ -377,7 +608,7 @@ PathTraceLightSample PathTraceSampleTableLightAt(GPULight light, float3 position
 
 PathTraceLightSample PathTraceSampleTableLight(GPULight light, float3 position)
 {
-    const float2 uv = SceneLightSourceRadius(light) > 0.0f || light.type == SCENE_LIGHT_MESH ?
+    const float2 uv = SceneLightSourceRadius(light) > 0.0f || light.type == SCENE_LIGHT_MESH || light.type == SCENE_LIGHT_AREA ?
         PathTraceNextLightSampleUV(position) : float2(0.0f, 0.0f);
     return PathTraceSampleTableLightAt(light, position, uv);
 }
@@ -402,6 +633,28 @@ float PathTraceMeshLightCheap(GPULight light, float3 position, float3 normal, bo
     cosine = bothSides ? abs(cosine) : cosine;
     const float power = dot(max(light.radiance, 0.0f), WorkingLuminanceWeights);
     return power / max(distanceSquared, radius * radius) * max(cosine, 0.05f);
+}
+
+// Area lights: the walks' point-free cheap weight (RTXDI and the walks stream the light at a new uv, and its barn doors or
+// spread may hide the centre from a point that sees an edge): average radiance times face area over the squared distance to
+// the centre plus area / pi, times the receiver's cosine towards the centre floored at 0.05. Zero only where no point of the
+// panel can reach: behind a one-sided panel (exact for a plane) or farther than the range from every point of it.
+float PathTraceAreaLightCheap(GPULight light, float3 position, float3 normal, bool bothSides = false)
+{
+    const float3 toCentre = light.position - position;
+    const float distanceSquared = dot(toCentre, toCentre);
+    const float reach = abs(light.range) + light.padding.y;
+
+    if(!(distanceSquared < reach * reach) || (light.padding.x < 1.5f && !(dot(-toCentre, light.direction) > 0.0f)))
+    {
+        return 0.0f;
+    }
+
+    const float faceArea = max(light.cosInnerCone, 1.0e-6f);
+    float cosine = distanceSquared > 0.0f ? dot(normal, toCentre) * rsqrt(distanceSquared) : 1.0f;
+    cosine = bothSides ? abs(cosine) : cosine;
+    const float power = dot(max(light.radiance, 0.0f), WorkingLuminanceWeights) * faceArea;
+    return power / (distanceSquared + faceArea * (1.0f / PI)) * max(cosine, 0.05f);
 }
 
 #endif

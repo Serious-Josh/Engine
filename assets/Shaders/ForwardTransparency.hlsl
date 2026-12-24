@@ -235,7 +235,7 @@ bool ForwardLightTouchesTile(GPULight light, float3 left, float3 right, float3 t
     }
 
     float3 centre = light.position;
-    float radius = abs(light.range);
+    float radius = SceneLightReach(light);
     const float axisLength = length(light.direction);
 
     if(light.type == SCENE_LIGHT_SPOT && light.cosOuterCone > 0.0f && axisLength > 0.0f)
@@ -275,8 +275,10 @@ float ForwardTileLightImportance(GPULight light, float3 rayDirection, float tile
     const float along = clamp(dot(relative, rayDirection), 0.0f, tileEnd);
     const float3 offset = relative - rayDirection * along;
     const float distanceSquared = max(dot(offset, offset), 1.0e-4f);
-    const float range = abs(light.range);
-    return distanceSquared < range * range ? dot(light.radiance, WorkingLuminanceWeights) / distanceSquared : 0.0f;
+    const float range = SceneLightReach(light);
+    // Area lights (A4): an Area Light's radiance is per unit area; its on-axis intensity is L * A (cosInnerCone).
+    const float intensity = dot(light.radiance, WorkingLuminanceWeights) * (light.type == SCENE_LIGHT_AREA ? light.cosInnerCone : 1.0f);
+    return distanceSquared < range * range ? intensity / distanceSquared : 0.0f;
 }
 
 // One 8 x 8 group per 16 x 16 tile: each thread takes the farthest of its 2 x 2 pixels, then the group lists the Lights 64 at a

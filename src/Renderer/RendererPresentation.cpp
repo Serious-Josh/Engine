@@ -75,6 +75,19 @@ namespace
         return forced;
     }
 
+    // Default-path check (2026-12-23, timing only): ENGINE_FRAME_GENERATION=0 keeps DLSS Frame Generation off whatever the
+    // project saved (FG on/off timing without touching ProjectSettings.json).
+    bool IsFrameGenerationDisabledForTesting()
+    {
+        static const bool disabled = []
+        {
+            const char* value = std::getenv("ENGINE_FRAME_GENERATION");
+            return value && std::string(value) == "0";
+        }();
+
+        return disabled;
+    }
+
     // NGX's camera matrices are row-major for row vectors (v * M); Engine's are column-vector matrices stored row-major, so
     // the transpose has the layout NGX reads (the same conversion NRD's matrices get).
     void StoreRowVectorMatrix(float destination[4][4], const Matrix4& matrix)
@@ -100,7 +113,8 @@ void Renderer::SetFrameGenerationRequested(bool requested)
         return;
     }
 
-    m_frameGenerationRequested = m_frameGenerationRequestForTesting.value_or(requested || IsFrameGenerationForcedForTesting());
+    m_frameGenerationRequested = m_frameGenerationRequestForTesting.value_or((requested && !IsFrameGenerationDisabledForTesting()) ||
+        IsFrameGenerationForcedForTesting());
 }
 
 bool Renderer::SetFrameGenerationPresentation(bool enabled)

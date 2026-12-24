@@ -1,4 +1,6 @@
 #include "Renderer/Preview/MaterialPreviewRenderer.h"
+#include "Renderer/Preview/ThumbnailFrameBudget.h"
+#include "assets/ContentDigestCache.h"
 #include "Renderer/ColorSpace.h"
 #include "Debug/MemoryRegistry.h"
 
@@ -19,6 +21,7 @@
 #include "Scene/PhotometricUnits.h"
 #include "assets/CookedSurface.h"
 
+#include <functional>
 #include <exception>
 #include <algorithm>
 #include <utility>
@@ -31,6 +34,13 @@
 
 namespace
 {
+    // How long a displayed saved-material thumbnail stays trusted before its fingerprint is checked again (stat-based).
+    // Staging a thumbnail texture upload may take; thumbnail textures are at most about 1k texels.
+    constexpr size_t ThumbnailUploadStagingBytes = 64ull * 1024 * 1024;
+    // Thumbnail textures that render jobs may hold at once while waiting for the rest of theirs: always below the thumbnail
+    // texture capacity, so the oldest job can always complete its set.
+    constexpr size_t ThumbnailJobTextureAllowance = 28;
+
     // The previewed material's fields the Legacy preview shading reads (MaterialPreview.hlsl
     // PreviewMaterialConstants): the full OpenPBR GPUMaterial does not fit the 64-DWORD root signature beside the 36
     // geometry DWORDs.
@@ -148,87 +158,6 @@ namespace
 
         return constants;
     }
-
-    std::string ThumbnailFingerprint(
-        const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry,
-        const MaterialPreviewRequest& request,
-        MaterialThumbnailValidation& validation)
-    {
-        const auto id = AssetID::ParseReference(request.materialIdentity);
-        const auto material = id ? ProjectAssetResolver::Resolve(paths, registry, *id) : AssetResolution{};
-
-        if(material.status != AssetAvailability::Available)
-        {
-            throw std::runtime_error("Saved thumbnail material is no longer available.");
-        }
-
-        nlohmann::json key = {
-            {"project", std::filesystem::canonical(paths.GetRoot()).generic_string()},
-            {"material", request.materialIdentity}, {"path", material.resolvedPath.generic_string()},
-            {"content", validation.Digest(material.resolvedPath)},
-            // Bump whenever preview shaders, BRDFs, tone mapping, geometry or studio setup change.
-            {"renderVersion", "v4-full-normal-unit-sphere32x64-camera2.6,1.7,-3.2-fov.65-yaw0-pitch0-studio3-POM3-AgX-refexposure"},
-            {"extent", 256}, {"format", "R8G8B8A8_UNORM-display-encoded"}, {"textures", nlohmann::json::array()}
-        };
-
-        // Working color space: Rec.2020 renders keep their own thumbnails (Rec.709 keys are unchanged).
-        if(ColorSpace::WorkingIsRec2020())
-        {
-            key["workingColorSpace"] = ColorSpace::Name(ColorSpace::Working());
-        }
-
-        // Forward transparency F1: forward materials composite over a checker (their thumbnails before F1 were opaque).
-        if(GpuMaterialRendersForward(request.material))
-        {
-            key["forwardPreview"] = "f1-checker-coverage-transmission";
-        }
-
-        // Wall texture walk (2026-12-10): parallax materials' walls changed; other thumbnails keep their fingerprints.
-        if(request.material.surfaceDetailMode != 0u && request.material.heightScale != 0.0f)
-        {
-            key["wallTexture"] = "w1-" + std::to_string(
-                (request.material.layerFlags & GpuMaterialLayerFlags::WallTextureMask) >> GpuMaterialLayerFlags::WallTextureShift);
-        }
-
-        for(size_t slot = 0; slot < request.textures.size(); ++slot)
-        {
-            // Opaque materials have no opacity texture and most have no emission or subsurface texture: leaving those empty
-            // slots out keeps their saved fingerprints.
-            if((slot == CookedSurface::OpacityTextureSlot || slot == CookedSurface::EmissionTextureSlot ||
-                slot == CookedSurface::SubsurfaceTextureSlot) && !request.textures[slot])
-            {
-                continue;
-            }
-
-            nlohmann::json texture{{"slot", slot}, {"reference", request.textures[slot]},
-                {"interpretation", slot == 0 || slot == CookedSurface::EmissionTextureSlot ||
-                    slot == CookedSurface::SubsurfaceTextureSlot ? "srgb" : slot == 1 ? "normal" :
-                    slot == CookedSurface::OpacityTextureSlot ? "opacity" : "linear"}};
-            const auto textureID = request.textures[slot] ? AssetID::ParseReference(*request.textures[slot]) : std::nullopt;
-            const auto resolved = textureID ? ProjectAssetResolver::Resolve(paths, registry, *textureID) : AssetResolution{};
-            texture["status"] = static_cast<int>(resolved.status);
-            const auto* record = textureID ? registry.Find(*textureID) : nullptr;
-
-            if(record)
-            {
-                texture["registeredPath"] = record->relativePath.generic_string();
-                texture["type"] = static_cast<int>(record->type);
-            }
-
-            if(resolved.status == AssetAvailability::Available)
-            {
-                texture["path"] = resolved.resolvedPath.generic_string();
-                texture["size"] = std::filesystem::file_size(resolved.resolvedPath);
-                texture["mtime"] = std::filesystem::last_write_time(resolved.resolvedPath).time_since_epoch().count();
-                texture["content"] = validation.Digest(resolved.resolvedPath);
-            }
-
-            key["textures"].push_back(std::move(texture));
-        }
-
-        return key.dump();
-    }
 }
 
 bool MaterialPreviewRenderer::Initialize(
@@ -274,6 +203,13 @@ bool MaterialPreviewRenderer::Initialize(
             return false;
         }
 
+        // Asset editor tabs: the interactive view's other shapes and its ground.
+        if(!InitializeInteractiveShapes(device, uploader, resourceHeap))
+        {
+            Shutdown();
+            return false;
+        }
+
         // Preview attachments use zero background/alpha, unlike the scene G-buffer.
         // Match the optimized creation values to Record's zero clears without
         // changing the production G-buffer defaults.
@@ -314,23 +250,35 @@ bool MaterialPreviewRenderer::Initialize(
             return false;
         }
 
-        // Named capture targets allow verification in PIX without adding preview UI.
-        m_hdrColor.GetResource()->SetName(L"Material Preview HDR");
-        m_inspector.displayColor.GetResource()->SetName(L"Material Preview Display");
-
-        if(!m_thumbnail.displayColor.Initialize(
+        // Material fixes: saved material and mesh thumbnails render here and are copied into SRV-only display textures.
+        if(!m_thumbnailTarget.Initialize(
                 device, kExtent, kExtent, DXGI_FORMAT_R8G8B8A8_UNORM, rtvHeap, resourceHeap))
         {
             Shutdown();
             return false;
         }
 
-        m_thumbnail.displayColor.GetResource()->SetName(L"Saved Material Thumbnail Display");
-        const auto description = m_thumbnail.displayColor.GetResource()->GetDesc();
-        device->GetCopyableFootprints(&description, 0, 1, 0, &m_thumbnailFootprint, nullptr, nullptr, &m_thumbnailBufferSize);
+        // Named capture targets allow verification in PIX without adding preview UI.
+        m_hdrColor.GetResource()->SetName(L"Material Preview HDR");
+        m_inspector.displayColor.GetResource()->SetName(L"Material Preview Display");
+        m_thumbnailTarget.GetResource()->SetName(L"Material Thumbnail Render Target");
+
+        // Saved material thumbnails upload disk-cache pixels from, and read renders back into, slices of two persistent
+        // buffers; each slice holds one 256x256 RGBA8 image in its copyable footprint.
+        D3D12_RESOURCE_DESC image{};
+        image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        image.Width = kExtent;
+        image.Height = kExtent;
+        image.DepthOrArraySize = 1;
+        image.MipLevels = 1;
+        image.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        image.SampleDesc.Count = 1;
+        device->GetCopyableFootprints(&image, 0, 1, 0, &m_thumbnailFootprint, nullptr, nullptr, &m_thumbnailBufferSize);
+        constexpr std::uint64_t placement = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        m_thumbnailSliceBytes = (m_thumbnailBufferSize + placement - 1) / placement * placement;
         D3D12_RESOURCE_DESC buffer{};
         buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        buffer.Width = m_thumbnailBufferSize;
+        buffer.Width = m_thumbnailSliceBytes * kThumbnailSlices;
         buffer.Height = 1;
         buffer.DepthOrArraySize = 1;
         buffer.MipLevels = 1;
@@ -373,6 +321,7 @@ bool MaterialPreviewRenderer::Initialize(
     m_uploader = &uploader;
     m_heap = &resourceHeap;
     m_thumbnailRTVHeap = &rtvHeap;
+    m_dsvHeap = &dsvHeap;
     return true;
 }
 
@@ -381,7 +330,10 @@ void MaterialPreviewRenderer::Shutdown()
     // Caller has drained GPU work and conclusively discarded remaining commands.
     m_recording.reset();
     m_quarantined = false;
+    // The worker owns CPU data only; it finishes the item it is preparing and drops the rest.
+    m_thumbnailWorker.Stop();
     m_meshPreparation.Shutdown();
+    ShutdownInteractive();
 
     if(m_meshWriter.valid())
     {
@@ -412,7 +364,40 @@ void MaterialPreviewRenderer::Shutdown()
     }
 
     m_textureCache.clear();
-    m_thumbnailValidation.Clear();
+
+    for(auto& [key, load] : m_previewLoads)
+    {
+        if(load.upload)
+        {
+            load.upload->ClearAfterGPUDrain();
+        }
+    }
+
+    m_previewLoads.clear();
+    m_previewKeys = {};
+    m_previewSignature.reset();
+    m_previewLoadsChanged = false;
+
+    for(auto& [key, upload] : m_thumbnailUploads)
+    {
+        upload->ClearAfterGPUDrain();
+    }
+
+    m_thumbnailUploads.clear();
+
+    for(auto& [key, entry] : m_thumbnailTextures)
+    {
+        entry.texture.Shutdown();
+    }
+
+    m_thumbnailTextures.clear();
+    m_thumbnailJobs.clear();
+    m_thumbnailResults.clear();
+    m_thumbnailDispatched.clear();
+    m_thumbnailRegistry.reset();
+    m_thumbnailRevalidations.clear();
+    m_uploadSlices = {};
+    m_readbackSlices = {};
 
     for(auto& image : m_thumbnailImages)
     {
@@ -420,19 +405,20 @@ void MaterialPreviewRenderer::Shutdown()
     }
 
     m_thumbnailImages.clear();
+    m_thumbnailIndex.clear();
     m_thumbnailWorkingSet.clear();
     m_thumbnailWorkingSetActive = false;
     m_thumbnailRequests.clear();
     m_thumbnailRTVHeap = nullptr;
+    m_dsvHeap = nullptr;
     m_thumbnailProject.clear();
     m_lastThumbnailIdentity.clear();
     m_thumbnailUseSerial = 0;
-    m_thumbnail.destination = nullptr;
+    m_thumbnailRevision = 0;
     m_completedTextureFence = 0;
     m_textureUseSerial = 0;
     m_inspector.dependencies.textures.fill(nullptr);
     m_inspector.dependencies.request.reset();
-    m_inspector.dependencies.registrySnapshot.clear();
     m_inspector.dependencies.ready = false;
     m_device = nullptr;
     m_uploader = nullptr;
@@ -441,22 +427,6 @@ void MaterialPreviewRenderer::Shutdown()
     m_inspector.request.reset();
     m_inspector.outputValid = false;
     m_inspector.recorded = false;
-
-    m_thumbnail.request.reset();
-    m_thumbnail.dependencies.textures.fill(nullptr);
-    m_thumbnail.dependencies.request.reset();
-    m_thumbnail.dependencies.registrySnapshot.clear();
-    m_thumbnail.dependencies.ready = false;
-    m_thumbnail.outputValid = false;
-    m_thumbnail.recorded = false;
-    m_thumbnail.generationFence = 0;
-    m_thumbnail.revision = 0;
-    m_thumbnail.capturePending = false;
-    m_thumbnail.diskHit = false;
-    m_thumbnail.cacheEligible = false;
-    m_thumbnail.fingerprint.clear();
-    m_thumbnail.registry.Clear();
-    m_thumbnail.diskSource = {};
 
     if(m_thumbnailReadback)
     {
@@ -476,7 +446,7 @@ void MaterialPreviewRenderer::Shutdown()
     m_twoSidedGeometryPipeline.Shutdown();
 
     m_inspector.displayColor.Shutdown();
-    m_thumbnail.displayColor.Shutdown();
+    m_thumbnailTarget.Shutdown();
     m_hdrColor.Shutdown();
     m_gBuffer.Shutdown();
     m_sphere.Shutdown();
@@ -536,7 +506,7 @@ bool MaterialPreviewRenderer::InitializePipelines(
     lighting.pixelShader = lightingPS;
     lighting.renderTargets.count = 1;
     lighting.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    lighting.rootParameters.push_back({RootParameterType::Constants, 1, 9, D3D12_SHADER_VISIBILITY_PIXEL});
+    lighting.rootParameters.push_back({RootParameterType::Constants, 1, 10, D3D12_SHADER_VISIBILITY_PIXEL});
     lighting.rootParameters.push_back({RootParameterType::Constants, 2, PreviewMaterialConstantCount,
         D3D12_SHADER_VISIBILITY_PIXEL});
     // Forward transparency F1: the transmission (weight, color) forward materials composite with (b3).
@@ -568,7 +538,8 @@ bool MaterialPreviewRenderer::InitializePipelines(
     emission.depthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     emission.transmittanceBlend = true;
     emission.cullMode = D3D12_CULL_MODE_NONE;
-    return m_emissionPipeline.Initialize(device, emission) && m_toneMap.Initialize(device, shaders);
+    return m_emissionPipeline.Initialize(device, emission) && m_toneMap.Initialize(device, shaders) &&
+        InitializeInteractivePipelines(device, shaders, emission);
 }
 
 bool MaterialPreviewRenderer::Record(const RecordingContext& context)
@@ -579,9 +550,32 @@ bool MaterialPreviewRenderer::Record(const RecordingContext& context)
         return false;
     }
 
+    // Material fixes: the open preview's textures upload first (within the shared thumbnail budget), so it fills in quickly.
+    {
+        const ThumbnailFrameBudget::EntryPoint previewTiming;
+
+        if(!RecordPreviewTextureUploads(context))
+        {
+            return false;
+        }
+    }
+
     if(m_inspector.request && m_inspector.dependencies.ready && !m_inspector.outputValid)
     {
-        if(!RecordJob(context, m_inspector.request->material,
+        // Asset editor tabs: an interactive view renders at its own size (MaterialPreviewInteractive.cpp).
+        if(m_inspector.request->view)
+        {
+            if(!m_interactive)
+            {
+                return true;
+            }
+
+            if(!RecordInteractiveJob(context, *m_inspector.request, m_inspector.dependencies.textures))
+            {
+                return false;
+            }
+        }
+        else if(!RecordJob(context, m_inspector.request->material,
                 m_inspector.request->yaw, m_inspector.request->pitch,
                 m_inspector.dependencies.textures, m_inspector.displayColor))
         {
@@ -592,70 +586,282 @@ bool MaterialPreviewRenderer::Record(const RecordingContext& context)
         return true;
     }
 
-    const bool materialWork = m_thumbnail.request &&
-        (m_thumbnail.diskHit || m_thumbnail.dependencies.ready) && !m_thumbnail.outputValid;
+    // Editor speed P3: saved-thumbnail work shares one main-thread budget per frame (ThumbnailFrameBudget): texture uploads,
+    // disk-hit copies and renders of several material jobs, and the mesh job, taking turns at going first.
+    const ThumbnailFrameBudget::EntryPoint frameTiming;
+    const bool meshFirst = m_meshTurn;
+    m_meshTurn = !m_meshTurn;
 
-    if(HasMeshWork() && (m_meshTurn || !materialWork))
+    if(meshFirst && HasMeshWork() && ThumbnailFrameBudget::MayStart())
     {
-        m_meshTurn = false;
-        return RecordMeshJob(context);
+        const ThumbnailFrameBudget::Item item;
+
+        if(!RecordMeshJob(context))
+        {
+            return false;
+        }
     }
 
-    if(materialWork)
+    if(!RecordThumbnailUploads(context))
     {
-        m_meshTurn = true;
-        // Protect the destination even if recording fails before submission confirmation.
-        if(!m_thumbnail.destination)
+        return false;
+    }
+
+    for(auto& job : m_thumbnailJobs)
+    {
+        if(!ThumbnailFrameBudget::MayStart())
+        {
+            break;
+        }
+
+        bool resolved = true;
+
+        for(size_t slot = 0; slot < job.textureKeys.size(); ++slot)
+        {
+            resolved &= !job.textureKeys[slot] || job.textures[slot] != nullptr;
+        }
+
+        if(job.recorded || job.submitted || job.failed || !resolved)
+        {
+            continue;
+        }
+
+        const ThumbnailFrameBudget::Item item;
+
+        if(!RecordThumbnailJob(context, job))
         {
             return false;
         }
+    }
 
-        m_thumbnail.destination->recorded = true;
-        if(m_thumbnail.diskHit)
-        {
-            m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-            D3D12_TEXTURE_COPY_LOCATION source{};
-            source.pResource = m_thumbnailUpload;
-            source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            source.PlacedFootprint = m_thumbnailFootprint;
-            D3D12_TEXTURE_COPY_LOCATION destination{};
-            destination.pResource = m_thumbnail.displayColor.GetResource();
-            destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            context.commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-            m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
-        else if(!RecordJob(context, m_thumbnail.request->material, 0.0f, 0.0f,
-                m_thumbnail.dependencies.textures, m_thumbnail.displayColor))
+    if(!meshFirst && HasMeshWork() && ThumbnailFrameBudget::MayStart())
+    {
+        const ThumbnailFrameBudget::Item item;
+
+        if(!RecordMeshJob(context))
         {
             return false;
         }
-
-        if(!m_thumbnail.diskHit && m_thumbnail.cacheEligible)
-        {
-            m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            D3D12_TEXTURE_COPY_LOCATION source{};
-            source.pResource = m_thumbnail.displayColor.GetResource();
-            source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            D3D12_TEXTURE_COPY_LOCATION destination{};
-            destination.pResource = m_thumbnailReadback;
-            destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            destination.PlacedFootprint = m_thumbnailFootprint;
-            context.commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-            m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            m_thumbnail.capturePending = true;
-        }
-
-        auto& destinationImage = *m_thumbnail.destination;
-        m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        destinationImage.color.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-        // Both resources are fixed 256x256 RGBA8 with identical sample/mip layouts.
-        context.commandList->CopyResource(destinationImage.color.GetResource(), m_thumbnail.displayColor.GetResource());
-        destinationImage.color.Transition(context.commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_thumbnail.displayColor.Transition(context.commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_thumbnail.recorded = true;
     }
 
     return true;
+}
+
+bool MaterialPreviewRenderer::RecordThumbnailUploads(const RecordingContext& context)
+{
+    // Uploads whose staging the GPU may still read count against the staging budget, so in-flight staging stays bounded.
+    size_t stagingInFlight = 0;
+
+    for(const auto& [key, upload] : m_thumbnailUploads)
+    {
+        const auto state = upload->GetState();
+
+        if(state == PreparedTextureUpload::State::Recorded || state == PreparedTextureUpload::State::Submitted)
+        {
+            stagingInFlight += upload->StagingBytes();
+        }
+    }
+
+    for(auto& [key, upload] : m_thumbnailUploads)
+    {
+        if(upload->GetState() != PreparedTextureUpload::State::Queued)
+        {
+            continue;
+        }
+
+        if(!ThumbnailFrameBudget::MayStart())
+        {
+            break;
+        }
+
+        const ThumbnailFrameBudget::Item item;
+        std::string error;
+        const size_t availableStaging = stagingInFlight < ThumbnailUploadStagingBytes ?
+            ThumbnailUploadStagingBytes - stagingInFlight : 0;
+        const auto result = upload->Record(m_device, *m_heap, context.commandList, context.generation, context.frameSlot,
+            availableStaging, error);
+
+        if(result == PreparedTextureUpload::RecordResult::Recorded)
+        {
+            stagingInFlight += upload->StagingBytes();
+        }
+
+        if(result == PreparedTextureUpload::RecordResult::Deferred)
+        {
+            break;
+        }
+
+        if(result == PreparedTextureUpload::RecordResult::Rejected)
+        {
+            if(upload->GetState() == PreparedTextureUpload::State::Uncertain)
+            {
+                // Commands may have been emitted: the recording cannot be trusted (the Renderer discards it).
+                Log::Error("Material thumbnail texture upload failed while recording: " + error);
+                return false;
+            }
+
+            for(auto& job : m_thumbnailJobs)
+            {
+                const bool needsKey = std::any_of(job.textureKeys.begin(), job.textureKeys.end(), [&key](const auto& candidate)
+                {
+                    return candidate && *candidate == key;
+                });
+
+                if(needsKey && !job.recorded && !job.submitted)
+                {
+                    FailThumbnailJob(job, "Thumbnail texture upload rejected: " + error);
+                }
+            }
+        }
+    }
+
+    return true;
+}
+
+bool MaterialPreviewRenderer::RecordThumbnailJob(const RecordingContext& context, ThumbnailJob& job)
+{
+    auto& image = *job.destination;
+    auto* commandList = context.commandList;
+
+    if(job.prepared.kind == MaterialThumbnailWorker::Result::Kind::DiskHit)
+    {
+        const size_t slice = AcquireThumbnailSlice(m_uploadSlices, m_completedTextureFence);
+
+        if(slice == SIZE_MAX)
+        {
+            return true; // Every slice is in flight; a later frame records this copy.
+        }
+
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{0, 0};
+
+        if(FAILED(m_thumbnailUpload->Map(0, &readRange, &mapped)))
+        {
+            m_uploadSlices[slice].used = false;
+            FailThumbnailJob(job, "Cannot map material thumbnail upload buffer.");
+            return true;
+        }
+
+        const auto footprint = ThumbnailSliceFootprint(slice);
+
+        for(size_t row = 0; row < kExtent; ++row)
+        {
+            memcpy(static_cast<unsigned char*>(mapped) + footprint.Offset + row * footprint.Footprint.RowPitch,
+                job.prepared.pixels.pixels.data() + row * kExtent * 4, kExtent * 4);
+        }
+
+        const D3D12_RANGE writtenRange{static_cast<SIZE_T>(footprint.Offset),
+            static_cast<SIZE_T>(footprint.Offset + m_thumbnailBufferSize)};
+        m_thumbnailUpload->Unmap(0, &writtenRange);
+        job.uploadSlice = slice;
+
+        // Protect the destination before the first command that writes it.
+        image.recorded = true;
+        job.recorded = true;
+        image.color.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION source{};
+        source.pResource = m_thumbnailUpload;
+        source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        source.PlacedFootprint = footprint;
+        D3D12_TEXTURE_COPY_LOCATION destination{};
+        destination.pResource = image.color.GetResource();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        image.color.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return true;
+    }
+
+    // A render draws into the shared thumbnail target and is copied into the destination image (which has no RTV); only renders
+    // that can be cached are read back.
+    size_t readbackSlice = SIZE_MAX;
+
+    if(job.prepared.cacheEligible)
+    {
+        readbackSlice = AcquireThumbnailSlice(m_readbackSlices, m_completedTextureFence);
+
+        if(readbackSlice == SIZE_MAX)
+        {
+            return true; // Wait for a readback slice rather than lose the disk-cache entry.
+        }
+    }
+
+    image.recorded = true;
+    job.recorded = true;
+    job.readbackSlice = readbackSlice;
+
+    if(!RecordJob(context, job.prepared.request.material, 0.0f, 0.0f, job.textures, m_thumbnailTarget))
+    {
+        return false;
+    }
+
+    CopyThumbnailTarget(commandList, image.color);
+
+    if(readbackSlice != SIZE_MAX)
+    {
+        // The target is still in COPY_SOURCE after the display copy.
+        D3D12_TEXTURE_COPY_LOCATION source{};
+        source.pResource = m_thumbnailTarget.GetResource();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION destination{};
+        destination.pResource = m_thumbnailReadback;
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = ThumbnailSliceFootprint(readbackSlice);
+        commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        job.capture = true;
+    }
+
+    return true;
+}
+
+void MaterialPreviewRenderer::CopyThumbnailTarget(ID3D12GraphicsCommandList* commandList, Texture& destination)
+{
+    m_thumbnailTarget.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    destination.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION source{};
+    source.pResource = m_thumbnailTarget.GetResource();
+    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION target{};
+    target.pResource = destination.GetResource();
+    target.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    commandList->CopyTextureRegion(&target, 0, 0, 0, &source, nullptr);
+    destination.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
+bool MaterialPreviewRenderer::CreateThumbnailDisplay(Texture& texture, const wchar_t* name)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::Editor);
+
+    if(!texture.Initialize(m_device, kExtent, kExtent, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE,
+           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) || !texture.CreateSRV(m_device, *m_heap))
+    {
+        texture.Shutdown();
+        return false;
+    }
+
+    texture.GetResource()->SetName(name);
+    return true;
+}
+
+size_t MaterialPreviewRenderer::AcquireThumbnailSlice(std::array<ThumbnailSlice, kThumbnailSlices>& slices,
+    std::uint64_t completedFence)
+{
+    for(size_t slice = 0; slice < slices.size(); ++slice)
+    {
+        if(!slices[slice].used && slices[slice].fence <= completedFence)
+        {
+            slices[slice].used = true;
+            return slice;
+        }
+    }
+
+    return SIZE_MAX;
+}
+
+D3D12_PLACED_SUBRESOURCE_FOOTPRINT MaterialPreviewRenderer::ThumbnailSliceFootprint(size_t slice) const
+{
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = m_thumbnailFootprint;
+    footprint.Offset += slice * m_thumbnailSliceBytes;
+    return footprint;
 }
 
 bool MaterialPreviewRenderer::RecordJob(
@@ -686,9 +892,11 @@ bool MaterialPreviewRenderer::RecordJob(
 
 bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context, GPUMaterial material,
     const std::array<Texture*, 10>& textures, RenderTarget& displayColor,
-    const PreviewGeometry& geometry, const PreviewFraming& framing)
+    const PreviewGeometry& geometry, const PreviewFraming& framing, const PassOptions& options)
 {
     ID3D12GraphicsCommandList* commandList = context.commandList;
+    GBuffer& gBuffer = options.gBuffer ? *options.gBuffer : m_gBuffer;
+    RenderTarget& hdrColor = options.hdrColor ? *options.hdrColor : m_hdrColor;
     unsigned int* slots[] = {&material.textureIndex, &material.normalTextureIndex,
         &material.roughnessTextureIndex, &material.metallicTextureIndex, &material.armTextureIndex,
         &material.aoTextureIndex, &material.heightTextureIndex, &material.opacityTextureIndex,
@@ -703,27 +911,21 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
         {
             // Pin before recording any command referencing this resource. Only a successful
             // queue submission can convert this protection to a retirement fence.
-            for(auto& [key, entry] : m_textureCache)
-            {
-                if(&entry.texture == textures[index])
-                {
-                    entry.awaitingSubmission = true;
-                }
-            }
+            PinPreviewTexture(textures[index]);
 
             textures[index]->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             *slots[index] = textures[index]->GetDescriptorIndex();
         }
     }
 
-    const D3D12_VIEWPORT viewport{0.0f, 0.0f, float(kExtent), float(kExtent), 0.0f, 1.0f};
-    const D3D12_RECT scissor{0, 0, kExtent, kExtent};
+    const D3D12_VIEWPORT viewport{0.0f, 0.0f, float(options.width), float(options.height), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, LONG(options.width), LONG(options.height)};
     commandList->RSSetViewports(1, &viewport);
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    RenderTarget* targets[] = {&m_gBuffer.GetMaterial(), &m_gBuffer.GetSurface(),
-                              &m_gBuffer.GetMotion(), &m_gBuffer.GetGeometricNormal()};
+    RenderTarget* targets[] = {&gBuffer.GetMaterial(), &gBuffer.GetSurface(),
+                              &gBuffer.GetMotion(), &gBuffer.GetGeometricNormal()};
     D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4]{};
     constexpr float clear[4]{};
 
@@ -734,8 +936,8 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
         commandList->ClearRenderTargetView(rtvs[index], clear, 0, nullptr);
     }
 
-    m_gBuffer.GetDepth().Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    const auto dsv = m_gBuffer.GetDepth().GetDSV();
+    gBuffer.GetDepth().Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    const auto dsv = gBuffer.GetDepth().GetDSV();
     commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     commandList->OMSetRenderTargets(4, rtvs, FALSE, &dsv);
     const bool twoSided = (material.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u;
@@ -747,12 +949,57 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
     commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 28);
     const PreviewMaterialConstants previewMaterial = MakePreviewMaterialConstants(material);
     commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
-    commandList->IASetVertexBuffers(0, 1, &geometry.vertices);
-    commandList->IASetIndexBuffer(&geometry.indices);
 
-    for(const auto& range : geometry.ranges)
+    // P5-1: a mesh's other submeshes in the mesh thumbnails' neutral grey (camera w = 3 marks their G-buffer pixels, which the
+    // lighting pass shades with a neutral material instead of the previewed one).
+    const auto selected = [&](const MeshSubmesh& range)
     {
-        commandList->DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, 0, 0);
+        return options.selectedSlot < 0 || range.materialSlot == static_cast<std::uint32_t>(options.selectedSlot);
+    };
+    Material neutralPart;
+    std::fill(std::begin(neutralPart.baseColor), std::end(neutralPart.baseColor), 0.5f);
+    const PreviewMaterialConstants neutralMaterial = MakePreviewMaterialConstants(neutralPart.GetGPUData());
+    const float neutralCamera[4] = {eye.x, eye.y, eye.z, 3.0f};
+
+    if(options.surface)
+    {
+        commandList->IASetVertexBuffers(0, 1, &geometry.vertices);
+        commandList->IASetIndexBuffer(&geometry.indices);
+        bool neutralBound = false;
+
+        for(const auto& range : geometry.ranges)
+        {
+            const bool neutral = !selected(range);
+
+            if(neutral != neutralBound)
+            {
+                commandList->SetGraphicsRoot32BitConstants(0, 4, neutral ? neutralCamera : cameraPosition, 28);
+                commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, neutral ? &neutralMaterial : &previewMaterial, 0);
+                neutralBound = neutral;
+            }
+
+            commandList->DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, 0, 0);
+        }
+    }
+
+    // Asset editor tabs: the ground plane (camera w = 2 marks its G-buffer pixels; a neutral material, one-sided).
+    if(options.ground)
+    {
+        Material neutral;
+        const PreviewMaterialConstants groundMaterial = MakePreviewMaterialConstants(neutral.GetGPUData());
+        const float groundCamera[4] = {eye.x, eye.y, eye.z, 2.0f};
+        m_geometryPipeline.Bind(commandList);
+        commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
+        commandList->SetGraphicsRoot32BitConstants(0, 12, &options.ground->model, 16);
+        commandList->SetGraphicsRoot32BitConstants(0, 4, groundCamera, 28);
+        commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &groundMaterial, 0);
+        commandList->IASetVertexBuffers(0, 1, &options.ground->vertices);
+        commandList->IASetIndexBuffer(&options.ground->indices);
+
+        for(const auto& range : options.ground->ranges)
+        {
+            commandList->DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, 0, 0);
+        }
     }
 
     for(RenderTarget* target : targets)
@@ -760,8 +1007,8 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
         target->Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
-    m_hdrColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const auto hdrRTV = m_hdrColor.GetRTV();
+    hdrColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const auto hdrRTV = hdrColor.GetRTV();
     commandList->OMSetRenderTargets(1, &hdrRTV, FALSE, nullptr);
     m_lightingPipeline.Bind(commandList);
     struct LightingConstants
@@ -775,24 +1022,50 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
 
         float camera[3];
         unsigned int geometricIndex;
+        // Asset editor tabs: the shader's PreviewFlag* (0 for the Inspector and thumbnails).
+        unsigned int flags;
     };
-    static_assert(sizeof(LightingConstants) == 9 * sizeof(unsigned int));
+    static_assert(sizeof(LightingConstants) == 10 * sizeof(unsigned int));
     const LightingConstants lighting{
-        m_gBuffer.GetMaterial().GetSRVIndex(), m_gBuffer.GetSurface().GetSRVIndex(),
-        m_gBuffer.GetMotion().GetSRVIndex(), context.brdfLUTIndex, context.averageAlbedoLUTIndex,
-        {eye.x, eye.y, eye.z}, m_gBuffer.GetGeometricNormal().GetSRVIndex()};
-    commandList->SetGraphicsRoot32BitConstants(0, 9, &lighting, 0);
+        gBuffer.GetMaterial().GetSRVIndex(), gBuffer.GetSurface().GetSRVIndex(),
+        gBuffer.GetMotion().GetSRVIndex(), context.brdfLUTIndex, context.averageAlbedoLUTIndex,
+        {eye.x, eye.y, eye.z}, gBuffer.GetGeometricNormal().GetSRVIndex(), options.flags};
+    commandList->SetGraphicsRoot32BitConstants(0, 10, &lighting, 0);
     commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
     const float transmission[4] = {material.transmissionWeight, material.transmissionColor[0], material.transmissionColor[1],
         material.transmissionColor[2]};
     commandList->SetGraphicsRoot32BitConstants(2, 4, transmission, 0);
     commandList->DrawInstanced(3, 1, 0, 0);
 
-    if((material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u)
+    if(options.surface && (material.lobeFlags & GpuMaterialLobeFlags::Emission) != 0u)
     {
-        const auto previewDepth = m_gBuffer.GetDepth().GetDSV();
+        const auto previewDepth = gBuffer.GetDepth().GetDSV();
         commandList->OMSetRenderTargets(1, &hdrRTV, FALSE, &previewDepth);
         m_emissionPipeline.Bind(commandList);
+        commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
+        commandList->SetGraphicsRoot32BitConstants(0, 12, &geometry.model, 16);
+        commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 28);
+        commandList->SetGraphicsRoot32BitConstants(1, PreviewMaterialConstantCount, &previewMaterial, 0);
+        commandList->IASetVertexBuffers(0, 1, &geometry.vertices);
+        commandList->IASetIndexBuffer(&geometry.indices);
+
+        for(const auto& range : geometry.ranges)
+        {
+            if(selected(range))
+            {
+                commandList->DrawIndexedInstanced(range.indexCount, 1, range.firstIndex, 0, 0);
+            }
+        }
+    }
+
+    // Asset editor tabs: Wireframe and Shaded Wireframe draw the triangle edges over the lit image (depth LESS_EQUAL
+    // against the surface, so hidden edges stay hidden; Wireframe alone draws no surface, so every edge shows).
+    if(options.wireframe)
+    {
+        const auto previewDepth = gBuffer.GetDepth().GetDSV();
+        gBuffer.GetDepth().Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        commandList->OMSetRenderTargets(1, &hdrRTV, FALSE, &previewDepth);
+        m_wireframePipeline.Bind(commandList);
         commandList->SetGraphicsRoot32BitConstants(0, 16, &framing.viewProjection, 0);
         commandList->SetGraphicsRoot32BitConstants(0, 12, &geometry.model, 16);
         commandList->SetGraphicsRoot32BitConstants(0, 4, cameraPosition, 28);
@@ -809,7 +1082,7 @@ bool MaterialPreviewRenderer::RecordGeometryJob(const RecordingContext& context,
     displayColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
     // The studio is lit at the reference exposure: no camera exposure state. The default exposureStateIndex (0) read
     // descriptor 0 as the exposure state, which scaled every preview and thumbnail to black.
-    m_toneMap.Execute(commandList, m_hdrColor, displayColor.GetRTV(), nullptr, ToneMapDebugView::None, 0.0f, nullptr,
+    m_toneMap.Execute(commandList, hdrColor, displayColor.GetRTV(), nullptr, ToneMapDebugView::None, 0.0f, nullptr,
         nullptr, Vector3{1.0f, 0.604f, 0.0f}, 2, 0, ToneMapOperator::Existing, ToneMapPass::NoCameraExposure);
     displayColor.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     return true;
@@ -854,12 +1127,28 @@ bool MaterialPreviewRenderer::ConfirmSubmission(std::uint64_t generation, std::u
         return false;
     }
 
-    for(auto& [key, entry] : m_textureCache)
+    for(auto* cache : {&m_textureCache, &m_thumbnailTextures})
     {
-        if(entry.awaitingSubmission)
+        for(auto& [key, entry] : *cache)
         {
-            entry.submissionFence = submissionFence;
-            entry.awaitingSubmission = false;
+            if(entry.awaitingSubmission)
+            {
+                entry.submissionFence = submissionFence;
+                entry.awaitingSubmission = false;
+            }
+        }
+    }
+
+    for(auto& [key, upload] : m_thumbnailUploads)
+    {
+        upload->ConfirmSubmission(generation, submissionFence);
+    }
+
+    for(auto& [key, load] : m_previewLoads)
+    {
+        if(load.upload)
+        {
+            load.upload->ConfirmSubmission(generation, submissionFence);
         }
     }
 
@@ -871,11 +1160,40 @@ bool MaterialPreviewRenderer::ConfirmSubmission(std::uint64_t generation, std::u
         m_inspector.recorded = false;
     }
 
-    if(m_thumbnail.recorded)
+    // Asset editor tabs: the interactive attachments and mesh stay alive until this submission completes.
+    if(m_interactiveRecorded)
     {
-        m_thumbnail.generationFence = submissionFence;
-        m_thumbnail.outputValid = true;
-        m_thumbnail.recorded = false;
+        if(m_interactive)
+        {
+            m_interactive->fence = submissionFence;
+        }
+
+        if(m_interactiveMesh)
+        {
+            m_interactiveMesh->fence = submissionFence;
+        }
+
+        m_interactiveRecorded = false;
+    }
+
+    for(auto& job : m_thumbnailJobs)
+    {
+        if(job.recorded)
+        {
+            job.recorded = false;
+            job.submitted = true;
+            job.fence = submissionFence;
+
+            if(job.uploadSlice != SIZE_MAX)
+            {
+                m_uploadSlices[job.uploadSlice].fence = submissionFence;
+            }
+
+            if(job.readbackSlice != SIZE_MAX)
+            {
+                m_readbackSlices[job.readbackSlice].fence = submissionFence;
+            }
+        }
     }
 
     for(auto& image : m_thumbnailImages)
@@ -918,233 +1236,521 @@ bool MaterialPreviewRenderer::ConfirmSubmission(std::uint64_t generation, std::u
     return true;
 }
 
-bool MaterialPreviewRenderer::PrepareSavedThumbnail(
-    const ThumbnailRequest& queued,
-    std::uint64_t completedFence,
-    std::string& error)
+const std::shared_ptr<const ProjectAssetRegistry>& MaterialPreviewRenderer::ThumbnailRegistrySnapshot(
+    const ProjectAssetRegistry& registry)
 {
-    const ProjectPaths paths(queued.projectRoot);
-    const auto& registry = queued.registry;
-    const auto& id = queued.id;
-    error.clear();
-    auto& diagnostics = MaterialThumbnailDiagnostics::Get();
-    MaterialThumbnailDiagnostics::Timer validationTimer(diagnostics.validationMicroseconds);
-    MaterialThumbnailDiagnostics::Add(diagnostics.validations);
-
-    try
+    // The revision is unique across registries and copies carry it, so an equal revision means equal records.
+    if(!m_thumbnailRegistry || m_thumbnailRegistry->GetRevision() != registry.GetRevision())
     {
-        if(!m_initialized || completedFence == UINT64_MAX)
-        {
-            throw std::runtime_error("Thumbnail renderer unavailable or device removed.");
-        }
-
-        const auto root = std::filesystem::canonical(paths.GetRoot());
-
-        const auto* record = registry.Find(id);
-        const auto resolved = ProjectAssetResolver::Resolve(paths, registry, id);
-
-        if(!record || record->type != AssetType::Material || resolved.status != AssetAvailability::Available ||
-           _wcsicmp(resolved.resolvedPath.extension().c_str(), L".material") != 0)
-        {
-            throw std::runtime_error("Thumbnail requires an available registered .material asset: " + id.ToReference());
-        }
-
-        const auto snapshot = m_thumbnailValidation.LoadMaterial(resolved.resolvedPath);
-        const auto& saved = snapshot.material;
-
-        Material material;
-        MaterialParameterPropagation::Apply(material, saved);
-
-        MaterialPreviewRequest request{root, id.ToReference(), m_thumbnail.revision + 1, material.GetGPUData(), 0.0f, 0.0f};
-        request.textures = {saved.baseColorTexture, saved.normalTexture, saved.roughnessTexture,
-            saved.metallicTexture, saved.armTexture, saved.aoTexture, saved.heightTexture,
-            MaterialOpacityTexture(saved), saved.emissionTexture, saved.subsurfaceTexture};
-        const auto fingerprint = ThumbnailFingerprint(paths, registry, request, m_thumbnailValidation);
-
-        if(m_thumbnailValidation.Digest(resolved.resolvedPath) != snapshot.digest)
-        {
-            throw std::runtime_error("Saved material changed during thumbnail preparation; retry.");
-        }
-
-        ThumbnailImage* existing = nullptr;
-
-        for(auto& image : m_thumbnailImages)
-        {
-            if(image.projectRoot == root && image.materialIdentity == id.ToReference() &&
-               (!existing || image.revision > existing->revision))
-            {
-                existing = &image;
-            }
-        }
-
-        if(existing && existing->fingerprint == fingerprint && existing->ready && !existing->recorded)
-        {
-            MaterialThumbnailDiagnostics::Add(diagnostics.validationsUnchanged);
-            existing->stale = false;
-            existing->lastUse = ++m_thumbnailUseSerial;
-            existing->nextValidation = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-            return true;
-        }
-
-        if(existing)
-        {
-            // Never label an old image with a newly validated fingerprint.
-            existing->stale = true;
-        }
-
-        auto* destination = AcquireThumbnailImage(completedFence, root, id.ToReference());
-
-        if(!destination)
-        {
-            error = "Deferred: all material thumbnail display entries are protected.";
-            return false;
-        }
-
-        auto diskSource = MaterialThumbnailDiskCache::Describe(paths, *record, resolved.resolvedPath, fingerprint);
-        MaterialThumbnailDiskCache::Image pixels;
-        const bool diskHit = MaterialThumbnailDiskCache::Load(diskSource, pixels) &&
-            pixels.width == kExtent && pixels.height == kExtent;
-        MaterialThumbnailDiagnostics::Add(diagnostics.generations);
-        MaterialThumbnailDiagnostics::Add(diskHit ? diagnostics.diskCacheHits : diagnostics.fullRenders);
-        TextureDependencies dependencies;
-        bool cacheEligible = true;
-
-        if(diskHit)
-        {
-            void* mapped = nullptr;
-            const D3D12_RANGE readRange{0, 0};
-
-            if(FAILED(m_thumbnailUpload->Map(0, &readRange, &mapped)))
-            {
-                throw std::runtime_error("Cannot map material thumbnail upload buffer.");
-            }
-
-            for(size_t row = 0; row < kExtent; ++row)
-            {
-                memcpy(static_cast<unsigned char*>(mapped) + m_thumbnailFootprint.Offset + row * m_thumbnailFootprint.Footprint.RowPitch,
-                    pixels.pixels.data() + row * kExtent * 4, kExtent * 4);
-            }
-
-            const D3D12_RANGE writtenRange{static_cast<SIZE_T>(m_thumbnailFootprint.Offset), static_cast<SIZE_T>(m_thumbnailBufferSize)};
-            m_thumbnailUpload->Unmap(0, &writtenRange);
-        }
-        else
-        {
-            const auto preparation = PrepareJobTextures(request, registry, dependencies, true);
-
-            if(preparation == TexturePreparation::Deferred)
-            {
-                error = "Deferred: no safely retireable texture dependency entry.";
-                return false;
-            }
-
-            if(preparation == TexturePreparation::Failed)
-            {
-                throw std::runtime_error("Thumbnail texture preparation failed; no fallback thumbnail was published.");
-            }
-
-            for(size_t slot = 0; slot < request.textures.size(); ++slot)
-            {
-                if(request.textures[slot] && !dependencies.textures[slot])
-                {
-                    const auto textureID = AssetID::ParseReference(*request.textures[slot]);
-                    const auto status = textureID ? ProjectAssetResolver::Resolve(paths, registry, *textureID).status : AssetAvailability::InvalidPath;
-                    cacheEligible &= status == AssetAvailability::Missing || status == AssetAvailability::NotRegistered;
-                }
-            }
-        }
-
-        if(ThumbnailFingerprint(paths, registry, request, m_thumbnailValidation) != fingerprint)
-        {
-            throw std::runtime_error("Thumbnail dependencies changed during preparation; retry.");
-        }
-
-        auto registrySnapshot = registry;
-        destination->projectRoot = root;
-        destination->materialIdentity = id.ToReference();
-        destination->fingerprint = fingerprint;
-        destination->revision = m_thumbnail.revision + 1;
-        destination->lastUse = ++m_thumbnailUseSerial;
-        destination->ready = false;
-        destination->stale = false;
-        destination->nextValidation = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        m_thumbnail.diskSource = std::move(diskSource);
-        m_thumbnail.registry = std::move(registrySnapshot);
-        m_thumbnail.fingerprint = fingerprint;
-        m_thumbnail.dependencies = std::move(dependencies);
-        m_thumbnail.diskHit = diskHit;
-        m_thumbnail.cacheEligible = cacheEligible;
-        m_thumbnail.capturePending = false;
-        ++m_thumbnail.revision;
-        m_thumbnail.outputValid = false;
-        m_thumbnail.generationFence = 0;
-        m_thumbnail.destination = destination;
-        m_thumbnail.request = std::move(request);
-        return true;
+        m_thumbnailRegistry = std::make_shared<const ProjectAssetRegistry>(registry);
     }
-    catch(const std::exception& exception)
-    {
-        error = exception.what();
-        return false;
-    }
+
+    return m_thumbnailRegistry;
 }
 
-void MaterialPreviewRenderer::PollThumbnailReadback(std::uint64_t completedFence)
+bool MaterialPreviewRenderer::IsThumbnailInFlight(const std::filesystem::path& root, const AssetID& id) const
 {
-    // UINT64_MAX indicates device removal, not proof of completion.
-    if(completedFence != UINT64_MAX)
+    const auto identity = id.ToReference();
+
+    if(std::find(m_thumbnailDispatched.begin(), m_thumbnailDispatched.end(), std::pair{root, identity}) !=
+        m_thumbnailDispatched.end())
     {
-        m_completedTextureFence = completedFence;
+        return true;
     }
 
-    if(!m_thumbnail.capturePending || !m_thumbnail.outputValid || !m_thumbnail.request ||
-       m_thumbnail.generationFence == 0 || completedFence == UINT64_MAX ||
-       completedFence < m_thumbnail.generationFence)
+    const bool waiting = std::any_of(m_thumbnailResults.begin(), m_thumbnailResults.end(), [&](const auto& result)
+    {
+        return !result.fromStore && result.projectRoot == root && result.id == id;
+    });
+
+    if(waiting)
+    {
+        return true;
+    }
+
+    return std::any_of(m_thumbnailJobs.begin(), m_thumbnailJobs.end(), [&](const auto& job)
+    {
+        return job.prepared.projectRoot == root && job.prepared.id == id;
+    });
+}
+
+void MaterialPreviewRenderer::MarkThumbnailStale(const std::filesystem::path& root, const std::string& identity)
+{
+    const auto indexed = m_thumbnailIndex.find(identity);
+
+    if(indexed == m_thumbnailIndex.end())
     {
         return;
     }
 
-    // No waits: generation and its copy share this already-completed submission fence.
-    try
+    for(const size_t slot : indexed->second)
     {
-        const ProjectPaths paths(m_thumbnail.request->projectRoot);
-
-        if(ThumbnailFingerprint(paths, m_thumbnail.registry, *m_thumbnail.request, m_thumbnailValidation) == m_thumbnail.fingerprint)
+        if(m_thumbnailImages[slot].projectRoot == root)
         {
-            MaterialThumbnailDiskCache::Image pixels;
-            pixels.width = kExtent;
-            pixels.height = kExtent;
-            pixels.pixels.resize(kExtent * kExtent * 4);
+            m_thumbnailImages[slot].stale = true;
+        }
+    }
+}
+
+void MaterialPreviewRenderer::ApplyThumbnailResults(std::uint64_t completedFence)
+{
+    if(!m_initialized || completedFence == UINT64_MAX)
+    {
+        return;
+    }
+
+    // Results wait here (bounded) while every destination image is protected; the worker stops preparing meanwhile.
+    if(m_thumbnailResults.size() < MaterialThumbnailWorker::kMaximumPending)
+    {
+        for(auto& result : m_thumbnailWorker.TakeResults(MaterialThumbnailWorker::kMaximumPending - m_thumbnailResults.size()))
+        {
+            if(!result.fromStore)
+            {
+                std::erase(m_thumbnailDispatched, std::pair{result.projectRoot, result.Identity()});
+            }
+
+            m_thumbnailResults.push_back(std::move(result));
+        }
+    }
+
+    auto& diagnostics = MaterialThumbnailDiagnostics::Get();
+    size_t attempts = m_thumbnailResults.size();
+
+    while(!m_thumbnailResults.empty() && attempts-- > 0 && ThumbnailFrameBudget::MayStart())
+    {
+        const ThumbnailFrameBudget::Item item;
+        auto result = std::move(m_thumbnailResults.front());
+        m_thumbnailResults.pop_front();
+        const auto identity = result.Identity();
+
+        if(result.fromStore)
+        {
+            if(result.kind == MaterialThumbnailWorker::Result::Kind::StoreStale)
+            {
+                // The capture no longer matches its dependencies: the image it came from is out of date.
+                for(auto& image : m_thumbnailImages)
+                {
+                    if(image.projectRoot == result.projectRoot && image.materialIdentity == identity &&
+                       image.fingerprint == result.fingerprint)
+                    {
+                        image.stale = true;
+                    }
+                }
+            }
+            else if(result.kind == MaterialThumbnailWorker::Result::Kind::Failed)
+            {
+                Log::Warning("Material thumbnail disk capture skipped: " + result.error);
+            }
+
+            continue;
+        }
+
+        // A result for another project or for a tile that left the working set is dropped (no image changes).
+        if(result.projectRoot != m_thumbnailProject || !IsThumbnailAdmitted(result.projectRoot, identity))
+        {
+            continue;
+        }
+
+        if(result.kind == MaterialThumbnailWorker::Result::Kind::Failed)
+        {
+            MarkThumbnailStale(result.projectRoot, identity);
+            Log::Warning("Material thumbnail request failed: " + result.error);
+            continue;
+        }
+
+        if(result.kind == MaterialThumbnailWorker::Result::Kind::Unchanged)
+        {
+            MaterialThumbnailDiagnostics::Add(diagnostics.validationsUnchanged);
+
+            for(auto& image : m_thumbnailImages)
+            {
+                if(image.projectRoot == result.projectRoot && image.materialIdentity == identity &&
+                   image.fingerprint == result.fingerprint && image.ready && !image.recorded)
+                {
+                    image.stale = false;
+                    image.lastUse = ++m_thumbnailUseSerial;
+                    image.nextValidation = std::chrono::steady_clock::now() + m_thumbnailValidationInterval;
+                }
+            }
+
+            continue;
+        }
+
+        bool started = false;
+
+        try
+        {
+            started = StartThumbnailJob(result, completedFence);
+        }
+        catch(const std::exception& exception)
+        {
+            MarkThumbnailStale(result.projectRoot, identity);
+            Log::Warning(std::string("Material thumbnail request failed: ") + exception.what());
+            continue;
+        }
+
+        if(!started)
+        {
+            // Round-robin: a material whose destination is protected must not starve the others.
+            m_thumbnailResults.push_back(std::move(result));
+        }
+    }
+}
+
+bool MaterialPreviewRenderer::StartThumbnailJob(MaterialThumbnailWorker::Result& result, std::uint64_t completedFence)
+{
+    const auto identity = result.Identity();
+    auto& diagnostics = MaterialThumbnailDiagnostics::Get();
+    ThumbnailImage* existing = nullptr;
+    const auto indexed = m_thumbnailIndex.find(identity);
+
+    if(indexed != m_thumbnailIndex.end())
+    {
+        for(const size_t slot : indexed->second)
+        {
+            auto& image = m_thumbnailImages[slot];
+
+            if(image.projectRoot == result.projectRoot && (!existing || image.revision > existing->revision))
+            {
+                existing = &image;
+            }
+        }
+    }
+
+    if(existing && existing->fingerprint == result.fingerprint && existing->ready && !existing->recorded && !existing->busy)
+    {
+        MaterialThumbnailDiagnostics::Add(diagnostics.validationsUnchanged);
+        existing->stale = false;
+        existing->lastUse = ++m_thumbnailUseSerial;
+        existing->nextValidation = std::chrono::steady_clock::now() + m_thumbnailValidationInterval;
+        return true;
+    }
+
+    if(m_thumbnailJobs.size() >= kThumbnailJobCapacity)
+    {
+        return false;
+    }
+
+    // The textures of jobs not yet recorded stay below the thumbnail texture cache's capacity, so an upload that completes
+    // can always take a cache entry once older submissions retire (no job waits on another job's textures forever).
+    std::vector<TextureKey> keys;
+
+    for(const auto& texture : result.textures)
+    {
+        if(texture)
+        {
+            keys.emplace_back(result.projectRoot, texture->assetID, texture->interpretation, texture->path, texture->modified,
+                texture->size, "thumbnail512:" + texture->digest);
+        }
+    }
+
+    if(!keys.empty())
+    {
+        std::vector<TextureKey> held = keys;
+
+        for(const auto& job : m_thumbnailJobs)
+        {
+            if(job.submitted)
+            {
+                continue;
+            }
+
+            for(const auto& key : job.textureKeys)
+            {
+                if(key && std::find(held.begin(), held.end(), *key) == held.end())
+                {
+                    held.push_back(*key);
+                }
+            }
+        }
+
+        if(held.size() > ThumbnailJobTextureAllowance && held.size() > keys.size())
+        {
+            return false;
+        }
+    }
+
+    auto* destination = AcquireThumbnailImage(completedFence, result.projectRoot, identity);
+
+    if(!destination)
+    {
+        return false;
+    }
+
+    if(existing && existing != destination)
+    {
+        // Never label an old image with a newly validated fingerprint.
+        existing->stale = true;
+    }
+
+    const bool diskHit = result.kind == MaterialThumbnailWorker::Result::Kind::DiskHit;
+    MaterialThumbnailDiagnostics::Add(diagnostics.generations);
+    MaterialThumbnailDiagnostics::Add(diskHit ? diagnostics.diskCacheHits : diagnostics.fullRenders);
+
+    destination->projectRoot = result.projectRoot;
+    IndexThumbnailImage(*destination, identity);
+    destination->fingerprint = result.fingerprint;
+    destination->revision = ++m_thumbnailRevision;
+    destination->lastUse = ++m_thumbnailUseSerial;
+    destination->ready = false;
+    destination->stale = false;
+    destination->busy = true;
+    destination->nextValidation = std::chrono::steady_clock::now() + m_thumbnailValidationInterval;
+
+    auto& job = m_thumbnailJobs.emplace_back();
+    job.destination = destination;
+    job.revision = destination->revision;
+
+    if(!diskHit)
+    {
+        for(size_t slot = 0; slot < result.textures.size(); ++slot)
+        {
+            const auto& texture = result.textures[slot];
+
+            if(!texture)
+            {
+                continue;
+            }
+
+            TextureKey key{result.projectRoot, texture->assetID, texture->interpretation, texture->path, texture->modified,
+                texture->size, "thumbnail512:" + texture->digest};
+
+            if(!m_thumbnailTextures.contains(key) && !m_thumbnailUploads.contains(key))
+            {
+                m_thumbnailUploads.emplace(key, std::make_unique<PreparedTextureUpload>(texture->image, texture->image->firstMip));
+            }
+
+            job.textureKeys[slot] = std::move(key);
+        }
+    }
+
+    job.prepared = std::move(result);
+    ResolveThumbnailJobTextures(job);
+    return true;
+}
+
+bool MaterialPreviewRenderer::ResolveThumbnailJobTextures(ThumbnailJob& job)
+{
+    bool resolved = true;
+
+    for(size_t slot = 0; slot < job.textureKeys.size(); ++slot)
+    {
+        const auto& key = job.textureKeys[slot];
+
+        if(!key || job.textures[slot])
+        {
+            continue;
+        }
+
+        const auto cached = m_thumbnailTextures.find(*key);
+
+        if(cached != m_thumbnailTextures.end())
+        {
+            cached->second.lastUse = ++m_textureUseSerial;
+            job.textures[slot] = &cached->second.texture;
+            continue;
+        }
+
+        resolved = false;
+        const auto upload = m_thumbnailUploads.find(*key);
+
+        if(upload == m_thumbnailUploads.end())
+        {
+            // Taken by another job and evicted since: upload the prepared image again.
+            const auto& texture = job.prepared.textures[slot];
+
+            if(!texture || !texture->image)
+            {
+                FailThumbnailJob(job, "Thumbnail texture is no longer available.");
+                return false;
+            }
+
+            m_thumbnailUploads.emplace(*key, std::make_unique<PreparedTextureUpload>(texture->image, texture->image->firstMip));
+        }
+        else if(upload->second->GetState() == PreparedTextureUpload::State::Rejected)
+        {
+            FailThumbnailJob(job, "Thumbnail texture upload rejected.");
+            return false;
+        }
+    }
+
+    return resolved;
+}
+
+void MaterialPreviewRenderer::FailThumbnailJob(ThumbnailJob& job, const std::string& error)
+{
+    if(!job.failed)
+    {
+        job.failed = true;
+        Log::Warning("Material thumbnail request failed: " + error);
+    }
+}
+
+bool MaterialPreviewRenderer::ReclaimThumbnailTexture()
+{
+    auto victim = m_thumbnailTextures.end();
+
+    for(auto entry = m_thumbnailTextures.begin(); entry != m_thumbnailTextures.end(); ++entry)
+    {
+        const auto* texture = &entry->second.texture;
+        const bool referenced = std::any_of(m_thumbnailJobs.begin(), m_thumbnailJobs.end(), [texture](const auto& job)
+        {
+            return !job.submitted && std::find(job.textures.begin(), job.textures.end(), texture) != job.textures.end();
+        });
+
+        if(referenced || entry->second.awaitingSubmission || entry->second.submissionFence > m_completedTextureFence)
+        {
+            continue;
+        }
+
+        if(victim == m_thumbnailTextures.end() || entry->second.lastUse < victim->second.lastUse)
+        {
+            victim = entry;
+        }
+    }
+
+    if(victim == m_thumbnailTextures.end())
+    {
+        return false;
+    }
+
+    victim->second.texture.Shutdown();
+    m_thumbnailTextures.erase(victim);
+    return true;
+}
+
+void MaterialPreviewRenderer::PinPreviewTexture(const Texture* texture)
+{
+    for(auto* cache : {&m_textureCache, &m_thumbnailTextures})
+    {
+        for(auto& [key, entry] : *cache)
+        {
+            if(&entry.texture == texture)
+            {
+                entry.awaitingSubmission = true;
+                return;
+            }
+        }
+    }
+}
+
+void MaterialPreviewRenderer::PollThumbnailJobs(std::uint64_t completedFence)
+{
+    if(!m_initialized || completedFence == UINT64_MAX)
+    {
+        return;
+    }
+
+    // Completed uploads move into the thumbnail texture cache (when it has room or an entry can retire).
+    for(auto upload = m_thumbnailUploads.begin(); upload != m_thumbnailUploads.end();)
+    {
+        upload->second->Poll(completedFence);
+        const auto state = upload->second->GetState();
+
+        if(state == PreparedTextureUpload::State::Ready &&
+           (m_thumbnailTextures.size() < kThumbnailTextureCapacity || ReclaimThumbnailTexture()))
+        {
+            CachedTexture entry;
+
+            if(upload->second->Take(entry.texture))
+            {
+                entry.lastUse = ++m_textureUseSerial;
+                m_thumbnailTextures.insert_or_assign(upload->first, std::move(entry));
+            }
+
+            upload = m_thumbnailUploads.erase(upload);
+            continue;
+        }
+
+        ++upload;
+    }
+
+    for(auto job = m_thumbnailJobs.begin(); job != m_thumbnailJobs.end();)
+    {
+        if(!job->recorded && !job->submitted && !job->failed)
+        {
+            ResolveThumbnailJobTextures(*job);
+        }
+
+        const bool complete = job->submitted && completedFence >= job->fence;
+        const bool abandoned = job->failed && !job->recorded && !job->submitted;
+
+        if(!complete && !abandoned)
+        {
+            ++job;
+            continue;
+        }
+
+        if(complete && job->capture)
+        {
+            if(!ThumbnailFrameBudget::MayStart())
+            {
+                ++job;
+                continue;
+            }
+
+            const ThumbnailFrameBudget::Item item;
+
+            // No waits: the render and its copy share this already-completed submission.
+            MaterialThumbnailWorker::StoreRequest store;
+            store.projectRoot = job->prepared.projectRoot;
+            store.registry = job->prepared.registry;
+            store.request = job->prepared.request;
+            store.fingerprint = job->prepared.fingerprint;
+            store.diskSource = job->prepared.diskSource;
+            store.pixels.width = kExtent;
+            store.pixels.height = kExtent;
+            store.pixels.pixels.resize(kExtent * kExtent * 4);
+            const auto footprint = ThumbnailSliceFootprint(job->readbackSlice);
+            const D3D12_RANGE range{static_cast<SIZE_T>(footprint.Offset),
+                static_cast<SIZE_T>(footprint.Offset + m_thumbnailBufferSize)};
             void* mapped = nullptr;
-            const D3D12_RANGE range{static_cast<SIZE_T>(m_thumbnailFootprint.Offset), static_cast<SIZE_T>(m_thumbnailBufferSize)};
 
-            if(FAILED(m_thumbnailReadback->Map(0, &range, &mapped)))
+            if(SUCCEEDED(m_thumbnailReadback->Map(0, &range, &mapped)))
             {
-                throw std::runtime_error("Cannot map completed material thumbnail readback.");
-            }
+                for(size_t row = 0; row < kExtent; ++row)
+                {
+                    memcpy(store.pixels.pixels.data() + row * kExtent * 4,
+                        static_cast<unsigned char*>(mapped) + footprint.Offset + row * footprint.Footprint.RowPitch, kExtent * 4);
+                }
 
-            for(size_t row = 0; row < kExtent; ++row)
+                const D3D12_RANGE written{0, 0};
+                m_thumbnailReadback->Unmap(0, &written);
+                m_thumbnailWorker.SubmitStore(std::move(store));
+            }
+            else
             {
-                memcpy(pixels.pixels.data() + row * kExtent * 4,
-                    static_cast<unsigned char*>(mapped) + m_thumbnailFootprint.Offset + row * m_thumbnailFootprint.Footprint.RowPitch,
-                    kExtent * 4);
+                Log::Warning("Material thumbnail disk capture skipped: Cannot map completed material thumbnail readback.");
             }
-
-            const D3D12_RANGE written{0, 0};
-            m_thumbnailReadback->Unmap(0, &written);
-            MaterialThumbnailDiskCache::Store(m_thumbnail.diskSource, pixels);
         }
-        else if(m_thumbnail.destination)
+
+        for(auto [slices, slice] : {std::pair{&m_uploadSlices, job->uploadSlice}, std::pair{&m_readbackSlices, job->readbackSlice}})
         {
-            m_thumbnail.destination->stale = true;
+            if(slice != SIZE_MAX)
+            {
+                (*slices)[slice].used = false;
+            }
         }
-    }
-    catch(const std::exception& exception)
-    {
-        Log::Warning(std::string("Material thumbnail disk capture skipped: ") + exception.what());
+
+        if(job->destination)
+        {
+            job->destination->busy = false;
+
+            if(abandoned)
+            {
+                job->destination->stale = true;
+            }
+        }
+
+        job = m_thumbnailJobs.erase(job);
     }
 
-    m_thumbnail.capturePending = false;
+    // Rejected uploads were reported to their jobs above; nothing references them any more.
+    std::erase_if(m_thumbnailUploads, [](const auto& entry)
+    {
+        const auto state = entry.second->GetState();
+        return state == PreparedTextureUpload::State::Rejected || state == PreparedTextureUpload::State::Cancelled;
+    });
 }
 
 MaterialPreviewRenderer::ThumbnailImage* MaterialPreviewRenderer::FindThumbnailImage(
@@ -1152,26 +1758,56 @@ MaterialPreviewRenderer::ThumbnailImage* MaterialPreviewRenderer::FindThumbnailI
     const std::string& identity)
 {
     ThumbnailImage* result = nullptr;
+    const auto indexed = m_thumbnailIndex.find(identity);
 
-    for(auto& image : m_thumbnailImages)
+    if(indexed == m_thumbnailIndex.end())
     {
-        if(image.projectRoot == root && image.materialIdentity == identity && !image.stale)
+        return nullptr;
+    }
+
+    for(const size_t slot : indexed->second)
+    {
+        auto& image = m_thumbnailImages[slot];
+
+        if(!image.stale && image.projectRoot == root && (!result || image.revision > result->revision))
         {
-            if(!result || image.revision > result->revision)
-            {
-                result = &image;
-            }
+            result = &image;
         }
     }
 
     return result;
 }
 
+void MaterialPreviewRenderer::IndexThumbnailImage(ThumbnailImage& image, const std::string& identity)
+{
+    if(!image.materialIdentity.empty())
+    {
+        const auto previous = m_thumbnailIndex.find(image.materialIdentity);
+
+        if(previous != m_thumbnailIndex.end())
+        {
+            std::erase(previous->second, image.slot);
+
+            if(previous->second.empty())
+            {
+                m_thumbnailIndex.erase(previous);
+            }
+        }
+    }
+
+    image.materialIdentity = identity;
+
+    if(!identity.empty())
+    {
+        m_thumbnailIndex[identity].push_back(image.slot);
+    }
+}
+
 bool MaterialPreviewRenderer::IsThumbnailAdmitted(
     const std::filesystem::path& root, const std::string& identity) const
 {
-    return !m_thumbnailWorkingSetActive ||
-        std::find(m_thumbnailWorkingSet.begin(), m_thumbnailWorkingSet.end(), std::pair{root, identity}) != m_thumbnailWorkingSet.end();
+    // The working set holds identities of the current project only (another project's request discards it first).
+    return !m_thumbnailWorkingSetActive || (m_thumbnailWorkingSet.contains(identity) && root.native() == m_thumbnailProject.native());
 }
 
 bool MaterialPreviewRenderer::CanAcquireThumbnailImage(
@@ -1187,7 +1823,7 @@ bool MaterialPreviewRenderer::CanAcquireThumbnailImage(
         const bool sameMaterial = image.projectRoot == root && image.materialIdentity == identity;
         const bool pinned = IsThumbnailPinned(image);
 
-        if((!pinned || sameMaterial) && &image != m_thumbnail.destination && !image.recorded &&
+        if((!pinned || sameMaterial) && !image.busy && !image.recorded &&
            !image.awaitingDisplaySubmission && image.generationFence <= completedFence && image.displayFence <= completedFence)
         {
             return true;
@@ -1209,7 +1845,7 @@ MaterialPreviewRenderer::ThumbnailImage* MaterialPreviewRenderer::AcquireThumbna
         const bool sameMaterial = image.projectRoot == root && image.materialIdentity == identity;
         const bool pinned = IsThumbnailPinned(image);
 
-        if((pinned && !sameMaterial) || &image == m_thumbnail.destination || image.recorded || image.awaitingDisplaySubmission ||
+        if((pinned && !sameMaterial) || image.busy || image.recorded || image.awaitingDisplaySubmission ||
            image.generationFence > completedFence || image.displayFence > completedFence)
         {
             continue;
@@ -1238,21 +1874,21 @@ MaterialPreviewRenderer::ThumbnailImage* MaterialPreviewRenderer::AcquireThumbna
 
     // The allocation is always 256x256 RGBA8. Reuse it only after every reference retires. The new serial
     // invalidates every resident handle that referred to the previous assignment of this entry.
+    IndexThumbnailImage(*victim, {});
     auto allocation = std::move(victim->color);
     const auto slot = victim->slot;
     *victim = ThumbnailImage{};
     victim->color = std::move(allocation);
     victim->slot = slot;
     victim->serial = ++m_thumbnailImageSerial;
+    victim->lastSeen = std::chrono::steady_clock::now();
 
-    if(!victim->color.GetResource() && !victim->color.Initialize(m_device, kExtent, kExtent, DXGI_FORMAT_R8G8B8A8_UNORM,
-            *m_thumbnailRTVHeap, *m_heap))
+    // Material fixes: an SRV-only display texture (renders are copied in from m_thumbnailTarget).
+    if(!victim->color.GetResource() && !CreateThumbnailDisplay(victim->color, L"Cached Material Thumbnail Display"))
     {
-        victim->color.Shutdown();
         throw std::runtime_error("Cannot allocate a material thumbnail display image.");
     }
 
-    victim->color.GetResource()->SetName(L"Cached Material Thumbnail Display");
     return victim;
 }
 
@@ -1313,13 +1949,7 @@ bool MaterialPreviewRenderer::RequestSavedThumbnail(
 
         if(!record || record->type != AssetType::Material)
         {
-            for(auto& image : m_thumbnailImages)
-            {
-                if(image.projectRoot == root && image.materialIdentity == identity)
-                {
-                    image.stale = true;
-                }
-            }
+            MarkThumbnailStale(root, identity);
 
             throw std::runtime_error("Thumbnail requires a registered Material AssetID.");
         }
@@ -1327,7 +1957,6 @@ bool MaterialPreviewRenderer::RequestSavedThumbnail(
         if(root != m_thumbnailProject)
         {
             DiscardThumbnailRequests();
-            m_thumbnailValidation.Clear();
             m_thumbnailProject = root;
         }
 
@@ -1339,7 +1968,7 @@ bool MaterialPreviewRenderer::RequestSavedThumbnail(
                 return false;
             }
 
-            m_thumbnailWorkingSet.emplace_back(root, identity);
+            m_thumbnailWorkingSet.insert(identity);
         }
 
         m_lastThumbnailIdentity = identity;
@@ -1348,28 +1977,46 @@ bool MaterialPreviewRenderer::RequestSavedThumbnail(
         if(image)
         {
             image->lastUse = ++m_thumbnailUseSerial;
+            const auto now = std::chrono::steady_clock::now();
+            image->lastSeen = now;
 
             // Full content/dependency validation is throttled, not repeated for every UI call.
-            if(std::chrono::steady_clock::now() < image->nextValidation)
+            if(now < image->nextValidation)
             {
                 return true;
             }
         }
 
-        if(m_thumbnail.request && m_thumbnail.request->projectRoot == root &&
-           m_thumbnail.request->materialIdentity == identity)
+        // Editor speed P2: requests share one immutable registry snapshot per registry revision (no copy per request).
+        const auto& snapshot = ThumbnailRegistrySnapshot(registry);
+
+        for(auto* queue : {&m_thumbnailRequests, &m_thumbnailRevalidations})
+        {
+            for(auto& pending : *queue)
+            {
+                if(pending.projectRoot == root && pending.id == id)
+                {
+                    // Keep the latest registry without changing this request's queue position.
+                    pending.registry = snapshot;
+                    return true;
+                }
+            }
+        }
+
+        if(IsThumbnailInFlight(root, id))
         {
             return true;
         }
 
-        for(auto& pending : m_thumbnailRequests)
+        // A displayed image due for validation waits in the low-priority lane; anything else is a generation.
+        if(image && image->ready && !image->busy)
         {
-            if(pending.projectRoot == root && pending.id == id)
+            if(m_thumbnailRevalidations.size() < kThumbnailQueueCapacity)
             {
-                // Keep the latest live registry without changing this request's queue position.
-                pending.registry = registry;
-                return true;
+                m_thumbnailRevalidations.push_back({root, snapshot, id, true});
             }
+
+            return true;
         }
 
         if(m_thumbnailRequests.size() >= kThumbnailQueueCapacity)
@@ -1377,7 +2024,7 @@ bool MaterialPreviewRenderer::RequestSavedThumbnail(
             throw std::runtime_error("Material thumbnail request queue is full; retry later.");
         }
 
-        m_thumbnailRequests.push_back({root, registry, id});
+        m_thumbnailRequests.push_back({root, snapshot, id, false});
         return true;
     }
     catch(const std::exception& exception)
@@ -1423,15 +2070,18 @@ MaterialPreviewRenderer::ResidentThumbnail MaterialPreviewRenderer::PinResidentT
         return ResidentThumbnail::Invalid;
     }
 
-    if(std::chrono::steady_clock::now() >= image.nextValidation)
+    const auto now = std::chrono::steady_clock::now();
+
+    if(now >= image.nextValidation)
     {
         return ResidentThumbnail::ValidationDue;
     }
 
     image.pinnedEpoch = m_thumbnailWorkingSetEpoch;
     image.lastUse = ++m_thumbnailUseSerial;
+    image.lastSeen = now;
     image.awaitingDisplaySubmission = true;
-    srv = heap.GetGPUHandle(image.color.GetSRVIndex());
+    srv = heap.GetGPUHandle(image.color.GetDescriptorIndex());
     return ResidentThumbnail::Display;
 }
 
@@ -1443,7 +2093,23 @@ void MaterialPreviewRenderer::DiscardThumbnailRequests()
     }
 
     m_thumbnailRequests.clear();
+    m_thumbnailRevalidations.clear();
     m_thumbnailWorkingSet.clear();
+
+    // Queued worker requests are dropped; one already running returns a result that ApplyThumbnailResults drops if its
+    // material is no longer admitted.
+    for(const auto& dropped : m_thumbnailWorker.DropQueued([](const MaterialThumbnailWorker::Request&)
+        {
+            return false;
+        }))
+    {
+        std::erase(m_thumbnailDispatched, std::pair{dropped.projectRoot, dropped.id.ToReference()});
+    }
+
+    std::erase_if(m_thumbnailResults, [](const MaterialThumbnailWorker::Result& result)
+    {
+        return !result.fromStore;
+    });
 }
 
 void MaterialPreviewRenderer::InvalidateThumbnailImages()
@@ -1453,10 +2119,36 @@ void MaterialPreviewRenderer::InvalidateThumbnailImages()
         return;
     }
 
-    m_thumbnailValidation.Clear();
+    // Editor speed P1 (decision T1): content digests are trusted while size and modification time are unchanged, so
+    // marking the images stale is enough: every one revalidates, and an edited file is re-hashed.
     for(auto& image : m_thumbnailImages)
     {
         image.stale = true;
+    }
+}
+
+void MaterialPreviewRenderer::RevalidateThumbnailImages()
+{
+    for(auto& image : m_thumbnailImages)
+    {
+        image.nextValidation = {};
+    }
+}
+
+void MaterialPreviewRenderer::SetThumbnailValidationInterval(std::chrono::milliseconds interval)
+{
+    if(interval == m_thumbnailValidationInterval)
+    {
+        return;
+    }
+
+    m_thumbnailValidationInterval = interval;
+    const auto latest = std::chrono::steady_clock::now() + interval;
+
+    // A shorter interval applies to images validated under the longer one at once.
+    for(auto& image : m_thumbnailImages)
+    {
+        image.nextValidation = (std::min)(image.nextValidation, latest);
     }
 }
 
@@ -1476,7 +2168,7 @@ void MaterialPreviewRenderer::InvalidateThumbnailSource(const std::filesystem::p
         return;
     }
 
-    m_thumbnailValidation.Invalidate(canonical);
+    ContentDigestCache::Invalidate(canonical);
 
     // Only CPU validity changes. Existing GPU and current UI references stay protected.
     for(auto& image : m_thumbnailImages)
@@ -1485,70 +2177,80 @@ void MaterialPreviewRenderer::InvalidateThumbnailSource(const std::filesystem::p
     }
 }
 
-void MaterialPreviewRenderer::ProcessThumbnailRequest(std::uint64_t completedFence)
+void MaterialPreviewRenderer::ProcessThumbnailRequests(std::uint64_t completedFence)
 {
     if(!m_initialized || completedFence == UINT64_MAX)
     {
         return;
     }
 
-    std::erase_if(m_thumbnailRequests, [this](const auto& pending)
+    const auto admitted = [this](const auto& pending)
     {
-        return !IsThumbnailAdmitted(pending.projectRoot, pending.id.ToReference());
-    });
+        return IsThumbnailAdmitted(pending.projectRoot, pending.id.ToReference());
+    };
 
-    if(m_thumbnail.request)
+    std::erase_if(m_thumbnailRequests, std::not_fn(admitted));
+    std::erase_if(m_thumbnailRevalidations, std::not_fn(admitted));
+
+    for(const auto& dropped : m_thumbnailWorker.DropQueued(admitted))
     {
-        if(!m_thumbnail.outputValid || m_thumbnail.recorded || m_thumbnail.capturePending ||
-           m_thumbnail.generationFence == 0 || completedFence < m_thumbnail.generationFence)
-        {
-            return;
-        }
-
-        // Display outputs have their own lifetimes; the single worker can now move on.
-        m_thumbnail.request.reset();
-        m_thumbnail.dependencies = {};
-        m_thumbnail.destination = nullptr;
+        std::erase(m_thumbnailDispatched, std::pair{dropped.projectRoot, dropped.id.ToReference()});
     }
 
-    if(m_thumbnailRequests.empty())
+    auto& diagnostics = MaterialThumbnailDiagnostics::Get();
+    const auto submit = [&](const ThumbnailRequest& pending, MaterialThumbnailWorker::Lane lane, std::string currentFingerprint)
     {
-        return;
-    }
+        MaterialThumbnailDiagnostics::Add(diagnostics.validations);
+        m_thumbnailDispatched.emplace_back(pending.projectRoot, pending.id.ToReference());
+        m_thumbnailWorker.Submit({pending.projectRoot, pending.id, pending.registry, std::move(currentFingerprint), lane, 0});
+    };
 
-    auto pending = std::move(m_thumbnailRequests.front());
-    m_thumbnailRequests.pop_front();
-    // Admission precedes material parsing, hashing, disk I/O, and resource creation.
-    const auto* resident = FindThumbnailImage(pending.projectRoot, pending.id.ToReference());
+    // Generation lane: a few requests at a time, each only when a destination image can be assigned. Admission precedes
+    // material parsing, hashing, disk I/O and resource creation, as before.
+    size_t attempts = m_thumbnailRequests.size();
 
-    if((!resident || !resident->ready) &&
-       !CanAcquireThumbnailImage(completedFence, pending.projectRoot, pending.id.ToReference()))
+    while(!m_thumbnailRequests.empty() && attempts-- > 0 &&
+        m_thumbnailWorker.Outstanding(MaterialThumbnailWorker::Lane::Generation) < kThumbnailWorkerRequests)
     {
-        m_thumbnailRequests.push_back(std::move(pending));
-        return;
-    }
+        auto pending = std::move(m_thumbnailRequests.front());
+        m_thumbnailRequests.pop_front();
+        const auto identity = pending.id.ToReference();
+        const auto* resident = FindThumbnailImage(pending.projectRoot, identity);
 
-    std::string error;
-
-    if(!PrepareSavedThumbnail(pending, completedFence, error))
-    {
-        if(error.starts_with("Deferred:"))
+        if((!resident || !resident->ready) && !CanAcquireThumbnailImage(completedFence, pending.projectRoot, identity))
         {
             // Round-robin pressure retries prevent a blocked material starving later jobs.
             m_thumbnailRequests.push_back(std::move(pending));
+            continue;
         }
-        else
-        {
-            for(auto& image : m_thumbnailImages)
-            {
-                if(image.projectRoot == pending.projectRoot && image.materialIdentity == pending.id.ToReference())
-                {
-                    image.stale = true;
-                }
-            }
 
-            Log::Warning("Material thumbnail request failed: " + error);
+        submit(pending, MaterialThumbnailWorker::Lane::Generation, {});
+    }
+
+    // Revalidation lane: displayed images, only while no generation work is queued, running or waiting for a destination.
+    const bool generationIdle = m_thumbnailRequests.empty() &&
+        m_thumbnailWorker.Outstanding(MaterialThumbnailWorker::Lane::Generation) == 0 &&
+        std::none_of(m_thumbnailResults.begin(), m_thumbnailResults.end(), [](const auto& result)
+        {
+            return !result.fromStore;
+        });
+
+    while(generationIdle && !m_thumbnailRevalidations.empty() &&
+        m_thumbnailWorker.Outstanding(MaterialThumbnailWorker::Lane::Revalidation) < kThumbnailWorkerRequests)
+    {
+        auto pending = std::move(m_thumbnailRevalidations.front());
+        m_thumbnailRevalidations.pop_front();
+        const auto* image = FindThumbnailImage(pending.projectRoot, pending.id.ToReference());
+
+        if(!image || !image->ready || image->busy)
+        {
+            // The displayed image went stale or is being replaced meanwhile: this is a generation now.
+            pending.revalidation = false;
+            m_thumbnailRequests.push_back(std::move(pending));
+            continue;
         }
+
+        submit(pending, MaterialThumbnailWorker::Lane::Revalidation, image->fingerprint);
     }
 }
 
@@ -1559,10 +2261,80 @@ void MaterialPreviewRenderer::PollThumbnailCapture(std::uint64_t completedFence)
         return;
     }
 
-    m_thumbnailValidation.Poll();
+    const ThumbnailFrameBudget::EntryPoint frameTiming;
+    RetireInteractive(completedFence);
     PollMeshGPUFences(completedFence);
-    PollThumbnailReadback(completedFence);
-    ProcessThumbnailRequest(completedFence);
+
+    // UINT64_MAX indicates device removal, not proof of completion.
+    if(completedFence != UINT64_MAX)
+    {
+        m_completedTextureFence = completedFence;
+    }
+
+    PollPreviewTextureLoads(completedFence);
+    PollThumbnailJobs(completedFence);
+    ApplyThumbnailResults(completedFence);
+    ProcessThumbnailRequests(completedFence);
+    ReleaseIdleThumbnailImages(completedFence);
+}
+
+void MaterialPreviewRenderer::ReleaseIdleThumbnailImages(std::uint64_t completedFence)
+{
+    const auto now = std::chrono::steady_clock::now();
+
+    if(!m_initialized || completedFence == UINT64_MAX || now - m_lastIdleImageRelease < std::chrono::seconds(1))
+    {
+        return;
+    }
+
+    m_lastIdleImageRelease = now;
+
+    // Material images: the texture of an assignment nobody displayed or requested for kIdleImageRelease (sooner while many
+    // are allocated) is released (the entry keeps its slot; a new serial invalidates resident handles). It regenerates,
+    // usually from the disk cache.
+    const size_t allocated = static_cast<size_t>(std::count_if(m_thumbnailImages.begin(), m_thumbnailImages.end(),
+        [](const ThumbnailImage& image) { return image.color.GetResource() != nullptr; }));
+    const auto idleLimit = allocated > kIdleImageSoftLimit ?
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(kIdleImageReleaseUnderPressure) :
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(kIdleImageRelease);
+
+    for(auto& image : m_thumbnailImages)
+    {
+        if(!image.color.GetResource() || IsThumbnailPinned(image) || image.busy || image.recorded ||
+           image.awaitingDisplaySubmission || image.generationFence > completedFence || image.displayFence > completedFence ||
+           now - image.lastSeen < idleLimit)
+        {
+            continue;
+        }
+
+        IndexThumbnailImage(image, {});
+        image.color.Shutdown();
+        const auto slot = image.slot;
+        image = ThumbnailImage{};
+        image.slot = slot;
+        image.stale = true;
+        image.serial = ++m_thumbnailImageSerial;
+    }
+
+    // Mesh images whose every requester discarded them (no preparation entry left) are released once retired, instead of
+    // waiting for capacity eviction.
+    for(auto job = m_meshJobs.begin(); job != m_meshJobs.end();)
+    {
+        const bool retired = !job->recorded && !job->awaitingDisplaySubmission && !job->vertices && !job->indices &&
+            job->fence <= m_meshCompletedFence && job->displayFence <= m_meshCompletedFence;
+
+        if(!job->stale || !retired || m_meshPreparation.Find(job->ticket) != nullptr)
+        {
+            ++job;
+            continue;
+        }
+
+        m_meshPreparation.Discard(job->ticket);
+        m_meshConsumers.erase(job->ticket);
+        std::erase(m_meshTickets, job->ticket);
+        job->color.Shutdown();
+        job = m_meshJobs.erase(job);
+    }
 }
 
 std::optional<MaterialPreviewImage> MaterialPreviewRenderer::GetThumbnailImage(const DescriptorHeap& heap)
@@ -1607,8 +2379,9 @@ std::optional<MaterialPreviewImage> MaterialPreviewRenderer::GetThumbnailImage(
     }
 
     image->lastUse = ++m_thumbnailUseSerial;
+    image->lastSeen = std::chrono::steady_clock::now();
     image->awaitingDisplaySubmission = true;
-    MaterialPreviewImage result{heap.GetGPUHandle(image->color.GetSRVIndex()),
+    MaterialPreviewImage result{heap.GetGPUHandle(image->color.GetDescriptorIndex()),
         image->projectRoot, image->materialIdentity, image->revision};
     result.cacheSlot = image->slot;
     result.cacheSerial = image->serial;
@@ -1627,6 +2400,21 @@ std::optional<MaterialPreviewImage> MaterialPreviewRenderer::GetImage(const Desc
         return std::nullopt;
     }
 
+    // Asset editor tabs: an interactive view's image covers the top-left part of its (larger) attachment.
+    if(const auto& view = m_inspector.request->view)
+    {
+        if(!m_interactive)
+        {
+            return std::nullopt;
+        }
+
+        MaterialPreviewImage image{heap.GetGPUHandle(m_interactive->displayColor.GetSRVIndex()),
+            m_inspector.request->projectRoot, m_inspector.request->materialIdentity, m_inspector.request->revision};
+        image.uvMax[0] = float((std::min)(view->width, m_interactive->width)) / float(m_interactive->width);
+        image.uvMax[1] = float((std::min)(view->height, m_interactive->height)) / float(m_interactive->height);
+        return image;
+    }
+
     return MaterialPreviewImage{heap.GetGPUHandle(m_inspector.displayColor.GetSRVIndex()),
         m_inspector.request->projectRoot, m_inspector.request->materialIdentity, m_inspector.request->revision};
 }
@@ -1641,6 +2429,7 @@ void MaterialPreviewRenderer::PrepareTextures(
     }
 
     SetRequest(request);
+    PrepareInteractive(request, registry);
 
     const auto preparation = PrepareJobTextures(request, registry, m_inspector.dependencies);
 
@@ -1666,8 +2455,7 @@ bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 10>& pre
         };
 
         if(entry->second.awaitingSubmission || entry->second.submissionFence > m_completedTextureFence ||
-           contains(m_inspector.dependencies.textures) || contains(m_thumbnail.dependencies.textures) ||
-           contains(preparing))
+           contains(m_inspector.dependencies.textures) || contains(preparing))
         {
             continue;
         }
@@ -1691,33 +2479,104 @@ bool MaterialPreviewRenderer::ReclaimTexture(const std::array<Texture*, 10>& pre
 MaterialPreviewRenderer::TexturePreparation MaterialPreviewRenderer::PrepareJobTextures(
     const std::optional<MaterialPreviewRequest>& request,
     const ProjectAssetRegistry& registry,
-    TextureDependencies& dependencies,
-    bool contentVersions)
+    TextureDependencies& dependencies)
 {
     if(!m_initialized || !request)
     {
+        if(m_previewSignature)
+        {
+            // No preview: queued decodes stop; uploads already recorded finish into the cache.
+            m_previewSignature.reset();
+            m_previewKeys = {};
+            ResolvePreviewKeys(MaterialPreviewRequest{}, registry);
+        }
+
         dependencies = {};
         return TexturePreparation::Unchanged;
     }
 
-    // Build new bindings separately: capacity pressure must never publish partial bindings.
+    // Material fixes (2026-12-24): nothing here decodes, uploads or waits. Keys (which stat the files) resolve again only when
+    // the request's textures, its refresh revision or the registry changed, or once per kPreviewKeyRecheck for edits on disk.
+    const auto now = std::chrono::steady_clock::now();
+    PreviewKeySignature signature{request->projectRoot, request->textures, request->dependencyRevision, registry.GetRevision()};
+    const bool signatureChanged = !m_previewSignature || *m_previewSignature != signature;
+
+    if(signatureChanged || now - m_previewKeysResolved >= kPreviewKeyRecheck)
+    {
+        const auto previousKeys = m_previewKeys;
+        ResolvePreviewKeys(*request, registry);
+        m_previewSignature = std::move(signature);
+        m_previewKeysResolved = now;
+
+        if(previousKeys != m_previewKeys)
+        {
+            m_previewLoadsChanged = true;
+        }
+    }
+
+    if(!signatureChanged && !m_previewLoadsChanged && dependencies.ready)
+    {
+        return TexturePreparation::Unchanged;
+    }
+
+    m_previewLoadsChanged = false;
+
+    // Bind what is ready; the rest renders with its scalar fallback until its texture arrives (another Ready then).
     TextureDependencies prepared;
     prepared.request = request;
-    prepared.registrySnapshot = registry.GetAssets();
-    const ProjectPaths paths(request->projectRoot);
+    prepared.complete = true;
 
-    for(size_t index = 0; index < request->textures.size(); ++index)
+    for(size_t index = 0; index < m_previewKeys.size(); ++index)
     {
-        if(!request->textures[index])
+        if(!m_previewKeys[index])
         {
             continue;
         }
 
-        Texture unpublished;
+        const auto cached = m_textureCache.find(*m_previewKeys[index]);
+
+        if(cached != m_textureCache.end())
+        {
+            cached->second.lastUse = ++m_textureUseSerial;
+            prepared.textures[index] = &cached->second.texture;
+            continue;
+        }
+
+        const auto load = m_previewLoads.find(*m_previewKeys[index]);
+
+        if(load == m_previewLoads.end() || !load->second.failed)
+        {
+            prepared.complete = false;
+        }
+    }
+
+    const bool changed = !dependencies.ready || dependencies.textures != prepared.textures ||
+        !dependencies.request || dependencies.request->projectRoot != request->projectRoot ||
+        dependencies.request->textures != request->textures ||
+        dependencies.request->dependencyRevision != request->dependencyRevision;
+    prepared.ready = true;
+    dependencies = std::move(prepared);
+    return changed ? TexturePreparation::Ready : TexturePreparation::Unchanged;
+}
+
+void MaterialPreviewRenderer::ResolvePreviewKeys(const MaterialPreviewRequest& request, const ProjectAssetRegistry& registry)
+{
+    m_previewKeys = {};
+    const bool report = !m_previewSignature || m_previewSignature->projectRoot != request.projectRoot ||
+        m_previewSignature->textures != request.textures || m_previewSignature->dependencyRevision != request.dependencyRevision;
+    const ProjectPaths paths(request.projectRoot);
+    std::filesystem::path root;
+
+    for(size_t index = 0; index < request.textures.size(); ++index)
+    {
+        if(!request.textures[index])
+        {
+            continue;
+        }
 
         try
         {
-            const auto id = AssetID::ParseReference(*request->textures[index]);
+            const auto id = AssetID::ParseReference(*request.textures[index]);
             const auto* record = id ? registry.Find(*id) : nullptr;
 
             if(!record || record->type != AssetType::Texture)
@@ -1743,57 +2602,186 @@ MaterialPreviewRenderer::TexturePreparation MaterialPreviewRenderer::PrepareJobT
                 throw std::runtime_error("Texture is inaccessible or has an unsafe path: " + id->ToReference());
             }
 
+            if(root.empty())
+            {
+                root = std::filesystem::canonical(paths.GetRoot());
+            }
+
             const auto interpretation = CookedSurface::Interpretation(index);
-            const TextureKey key{std::filesystem::canonical(paths.GetRoot()), id->ToString(), interpretation,
-                resolved.resolvedPath, std::filesystem::last_write_time(resolved.resolvedPath),
-                std::filesystem::file_size(resolved.resolvedPath), contentVersions ? m_thumbnailValidation.Digest(resolved.resolvedPath) :
-                    "refresh:" + std::to_string(request->dependencyRevision)};
-            const auto cached = m_textureCache.find(key);
+            TextureKey key{root, id->ToString(), interpretation, resolved.resolvedPath,
+                std::filesystem::last_write_time(resolved.resolvedPath), std::filesystem::file_size(resolved.resolvedPath),
+                "preview" + std::to_string(kPreviewTextureExtent) + ":refresh:" + std::to_string(request.dependencyRevision)};
 
-            if(cached != m_textureCache.end())
+            if(!m_textureCache.contains(key) && !m_previewLoads.contains(key))
             {
-                cached->second.lastUse = ++m_textureUseSerial;
-                prepared.textures[index] = &cached->second.texture;
-                continue;
+                auto& load = m_previewLoads[key];
+                load.ticket = ++m_previewTicket;
+                m_thumbnailWorker.SubmitTexture({load.ticket, resolved.resolvedPath, interpretation, kPreviewTextureExtent});
             }
 
-            if(m_textureCache.size() >= kTextureCapacity && !ReclaimTexture(prepared.textures))
-            {
-                return TexturePreparation::Deferred;
-            }
-
-            std::string error;
-
-            if(!LoadProjectTexture(m_device, *m_uploader, *m_heap,
-                    resolved.resolvedPath, interpretation, unpublished, &error))
-            {
-                throw std::runtime_error(error);
-            }
-
-            auto [entry, inserted] = m_textureCache.try_emplace(key);
-            entry->second.texture = std::move(unpublished);
-            entry->second.lastUse = ++m_textureUseSerial;
-            prepared.textures[index] = &entry->second.texture;
+            m_previewKeys[index] = std::move(key);
         }
         catch(const std::exception& error)
         {
-            unpublished.Shutdown();
-            Log::Error(std::string("Material preview texture load failed: ") + error.what());
-
-            if(contentVersions)
+            if(report)
             {
-                return TexturePreparation::Failed;
+                Log::Error(std::string("Material preview texture load failed: ") + error.what());
             }
         }
     }
 
-    const bool changed = !dependencies.ready || dependencies.textures != prepared.textures ||
-        !dependencies.request || dependencies.request->projectRoot != request->projectRoot ||
-        dependencies.request->textures != request->textures ||
-        dependencies.request->dependencyRevision != request->dependencyRevision;
-    prepared.ready = true;
-    dependencies = std::move(prepared);
-    return changed ? TexturePreparation::Ready : TexturePreparation::Unchanged;
+    // Loads the preview no longer needs: queued decodes are dropped, and entries that hold no GPU work in flight are forgotten
+    // (a decode already running returns a result nobody claims). Recorded or submitted uploads finish into the cache.
+    std::vector<std::uint64_t> wanted;
+
+    for(const auto& key : m_previewKeys)
+    {
+        const auto load = key ? m_previewLoads.find(*key) : m_previewLoads.end();
+
+        if(load != m_previewLoads.end())
+        {
+            wanted.push_back(load->second.ticket);
+        }
+    }
+
+    m_thumbnailWorker.DropQueuedTextures(wanted);
+
+    std::erase_if(m_previewLoads, [&wanted](const auto& entry)
+    {
+        const auto& load = entry.second;
+        const auto state = load.upload ? load.upload->GetState() : PreparedTextureUpload::State::Queued;
+        // Recorded, submitted or uncertain uploads may still be read by the GPU; Ready ones move into the cache at the poll.
+        const bool inFlight = state == PreparedTextureUpload::State::Recorded ||
+            state == PreparedTextureUpload::State::Submitted || state == PreparedTextureUpload::State::Uncertain ||
+            state == PreparedTextureUpload::State::Ready;
+        return std::find(wanted.begin(), wanted.end(), load.ticket) == wanted.end() && !inFlight;
+    });
+}
+
+void MaterialPreviewRenderer::PollPreviewTextureLoads(std::uint64_t completedFence)
+{
+    if(!m_initialized || completedFence == UINT64_MAX)
+    {
+        return;
+    }
+
+    for(auto& result : m_thumbnailWorker.TakeTextureResults())
+    {
+        const auto load = std::find_if(m_previewLoads.begin(), m_previewLoads.end(), [&result](const auto& entry)
+        {
+            return entry.second.ticket == result.ticket && !entry.second.upload && !entry.second.failed;
+        });
+
+        if(load == m_previewLoads.end())
+        {
+            continue; // No longer wanted.
+        }
+
+        if(!result.image)
+        {
+            load->second.failed = true;
+            m_previewLoadsChanged = true;
+            Log::Error("Material preview texture load failed: " + result.error);
+            continue;
+        }
+
+        load->second.upload = std::make_unique<PreparedTextureUpload>(result.image, result.image->firstMip);
+    }
+
+    for(auto load = m_previewLoads.begin(); load != m_previewLoads.end();)
+    {
+        auto& upload = load->second.upload;
+
+        if(!upload)
+        {
+            ++load;
+            continue;
+        }
+
+        upload->Poll(completedFence);
+        const auto state = upload->GetState();
+
+        if(state == PreparedTextureUpload::State::Ready &&
+           (m_textureCache.size() < kTextureCapacity || ReclaimTexture({})))
+        {
+            CachedTexture entry;
+
+            if(upload->Take(entry.texture))
+            {
+                entry.lastUse = ++m_textureUseSerial;
+                m_textureCache.insert_or_assign(load->first, std::move(entry));
+            }
+
+            m_previewLoadsChanged = true;
+            load = m_previewLoads.erase(load);
+            continue;
+        }
+
+        if(state == PreparedTextureUpload::State::Rejected || state == PreparedTextureUpload::State::Cancelled)
+        {
+            upload.reset();
+            load->second.failed = true;
+            m_previewLoadsChanged = true;
+        }
+
+        ++load;
+    }
+}
+
+bool MaterialPreviewRenderer::RecordPreviewTextureUploads(const RecordingContext& context)
+{
+    size_t stagingInFlight = 0;
+
+    for(const auto& [key, load] : m_previewLoads)
+    {
+        const auto state = load.upload ? load.upload->GetState() : PreparedTextureUpload::State::Ready;
+
+        if(state == PreparedTextureUpload::State::Recorded || state == PreparedTextureUpload::State::Submitted)
+        {
+            stagingInFlight += load.upload->StagingBytes();
+        }
+    }
+
+    for(auto& [key, load] : m_previewLoads)
+    {
+        if(!load.upload || load.upload->GetState() != PreparedTextureUpload::State::Queued)
+        {
+            continue;
+        }
+
+        if(!ThumbnailFrameBudget::MayStart())
+        {
+            break;
+        }
+
+        const ThumbnailFrameBudget::Item item;
+        std::string error;
+        const size_t availableStaging = stagingInFlight < ThumbnailUploadStagingBytes ?
+            ThumbnailUploadStagingBytes - stagingInFlight : 0;
+        const auto result = load.upload->Record(m_device, *m_heap, context.commandList, context.generation, context.frameSlot,
+            availableStaging, error);
+
+        if(result == PreparedTextureUpload::RecordResult::Recorded)
+        {
+            stagingInFlight += load.upload->StagingBytes();
+        }
+        else if(result == PreparedTextureUpload::RecordResult::Deferred)
+        {
+            break;
+        }
+        else if(load.upload->GetState() == PreparedTextureUpload::State::Uncertain)
+        {
+            // Commands may have been emitted: the recording cannot be trusted (the Renderer discards it).
+            Log::Error("Material preview texture upload failed while recording: " + error);
+            return false;
+        }
+        else
+        {
+            Log::Error("Material preview texture upload rejected: " + error);
+        }
+    }
+
+    return true;
 }
 
 bool MaterialPreviewRenderer::DescribeGeometry(const Mesh& mesh, const Matrix4& model,
@@ -2134,12 +3122,10 @@ bool MaterialPreviewRenderer::BeginRecording(std::uint64_t generation)
     RecordingSnapshot snapshot;
     snapshot.generation = generation;
     snapshot.inspectorValid = m_inspector.outputValid;
-    snapshot.thumbnailValid = m_thumbnail.outputValid;
-    snapshot.capturePending = m_thumbnail.capturePending;
 
     snapshot.depthState = m_gBuffer.GetDepth().GetState();
     RenderTarget* targets[] = {&m_gBuffer.GetMaterial(), &m_gBuffer.GetSurface(), &m_gBuffer.GetMotion(),
-        &m_gBuffer.GetGeometricNormal(), &m_hdrColor, &m_inspector.displayColor, &m_thumbnail.displayColor};
+        &m_gBuffer.GetGeometricNormal(), &m_hdrColor, &m_inspector.displayColor, &m_thumbnailTarget};
 
     for(auto* target : targets)
     {
@@ -2148,23 +3134,46 @@ bool MaterialPreviewRenderer::BeginRecording(std::uint64_t generation)
 
     for(auto& image : m_thumbnailImages)
     {
-        snapshot.targets.push_back({&image.color, image.color.GetState()});
+        if(image.color.GetResource())
+        {
+            snapshot.displays.push_back({&image.color, image.color.GetSubresourceStates()});
+        }
+
         snapshot.images.push_back({&image, image.ready, image.recorded});
     }
 
     for(auto& job : m_meshJobs)
     {
-        snapshot.targets.push_back({&job.color, job.color.GetState()});
+        if(job.color.GetResource())
+        {
+            snapshot.displays.push_back({&job.color, job.color.GetSubresourceStates()});
+        }
     }
 
-    for(auto& [key, texture] : m_textureCache)
+    if(m_interactive)
     {
-        snapshot.textures.push_back({&texture, texture.texture.GetSubresourceStates(), texture.awaitingSubmission});
+        GBuffer& gBuffer = m_interactive->gBuffer;
+        RenderTarget* interactiveTargets[] = {&gBuffer.GetMaterial(), &gBuffer.GetSurface(), &gBuffer.GetMotion(),
+            &gBuffer.GetGeometricNormal(), &m_interactive->hdrColor, &m_interactive->displayColor};
+
+        for(auto* target : interactiveTargets)
+        {
+            snapshot.targets.push_back({target, target->GetState()});
+        }
+
+        snapshot.interactiveDepthState = gBuffer.GetDepth().GetState();
+    }
+
+    for(auto* cache : {&m_textureCache, &m_thumbnailTextures})
+    {
+        for(auto& [key, texture] : *cache)
+        {
+            snapshot.textures.push_back({&texture, texture.texture.GetSubresourceStates(), texture.awaitingSubmission});
+        }
     }
 
     m_recording = std::move(snapshot);
     m_inspector.recorded = false;
-    m_thumbnail.recorded = false;
     return true;
 }
 
@@ -2185,7 +3194,19 @@ bool MaterialPreviewRenderer::DiscardRecording(std::uint64_t generation)
         target.target->RestoreStateAfterAbort(target.state);
     }
 
+    for(const auto& display : m_recording->displays)
+    {
+        display.texture->RestoreStatesAfterAbort(display.states);
+    }
+
     m_gBuffer.GetDepth().RestoreStateAfterAbort(m_recording->depthState);
+
+    if(m_interactive)
+    {
+        m_interactive->gBuffer.GetDepth().RestoreStateAfterAbort(m_recording->interactiveDepthState);
+    }
+
+    m_interactiveRecorded = false;
 
     for(auto& texture : m_recording->textures)
     {
@@ -2201,11 +3222,39 @@ bool MaterialPreviewRenderer::DiscardRecording(std::uint64_t generation)
     }
 
     m_inspector.outputValid = m_recording->inspectorValid;
-    m_thumbnail.outputValid = m_recording->thumbnailValid;
-    m_thumbnail.capturePending = m_recording->capturePending;
-
     m_inspector.recorded = false;
-    m_thumbnail.recorded = false;
+
+    // Thumbnail jobs recorded into the discarded list record again later; their slices were never submitted.
+    for(auto& job : m_thumbnailJobs)
+    {
+        if(job.recorded)
+        {
+            for(auto [slices, slice] : {std::pair{&m_uploadSlices, &job.uploadSlice}, std::pair{&m_readbackSlices, &job.readbackSlice}})
+            {
+                if(*slice != SIZE_MAX)
+                {
+                    (*slices)[*slice].used = false;
+                    *slice = SIZE_MAX;
+                }
+            }
+
+            job.recorded = false;
+            job.capture = false;
+        }
+    }
+
+    for(auto& [key, upload] : m_thumbnailUploads)
+    {
+        upload->Discard(generation);
+    }
+
+    for(auto& [key, load] : m_previewLoads)
+    {
+        if(load.upload)
+        {
+            load.upload->Discard(generation);
+        }
+    }
 
     for(auto& job : m_meshJobs)
     {
@@ -2229,6 +3278,19 @@ void MaterialPreviewRenderer::MarkSubmissionUncertain(std::uint64_t generation)
     if(m_recording && m_recording->generation == generation)
     {
         m_quarantined = true;
+
+        for(auto& [key, upload] : m_thumbnailUploads)
+        {
+            upload->MarkUncertain(generation);
+        }
+
+        for(auto& [key, load] : m_previewLoads)
+        {
+            if(load.upload)
+            {
+                load.upload->MarkUncertain(generation);
+            }
+        }
     }
 }
 
@@ -2343,8 +3405,8 @@ void MaterialPreviewRenderer::PrepareMeshGPUJob(std::uint64_t ticket)
 
     if(job.diskHit)
     {
-        if(!job.color.Initialize(m_device, kExtent, kExtent, DXGI_FORMAT_R8G8B8A8_UNORM,
-            *m_thumbnailRTVHeap, *m_heap) || !m_meshPreparation.TakeCachedPixels(ticket, job.cachedPixels))
+        if(!CreateThumbnailDisplay(job.color, L"Mesh Thumbnail Display") ||
+            !m_meshPreparation.TakeCachedPixels(ticket, job.cachedPixels))
         {
             job.error = "Could not prepare cached mesh thumbnail image.";
             job.stale = true;
@@ -2374,8 +3436,7 @@ void MaterialPreviewRenderer::PrepareMeshGPUJob(std::uint64_t ticket)
 
     if(!CreatePreviewBuffer(m_device, vertexBytes, D3D12_HEAP_TYPE_DEFAULT, job.vertices) ||
         !CreatePreviewBuffer(m_device, indexBytes, D3D12_HEAP_TYPE_DEFAULT, job.indices) ||
-        !job.color.Initialize(m_device, kExtent, kExtent, DXGI_FORMAT_R8G8B8A8_UNORM,
-            *m_thumbnailRTVHeap, *m_heap))
+        !CreateThumbnailDisplay(job.color, L"Mesh Thumbnail Display"))
     {
         job.error = "Could not allocate preview-owned mesh geometry or thumbnail target.";
         job.vertices.Reset();
@@ -2526,10 +3587,11 @@ bool MaterialPreviewRenderer::RecordMeshJob(const RecordingContext& context)
         Material neutral;
         std::fill(std::begin(neutral.baseColor), std::end(neutral.baseColor), 0.5f);
 
-        job.renderRecorded = RecordGeometryJob(context, neutral.GetGPUData(), {}, job.color, geometry, job.framing);
+        job.renderRecorded = RecordGeometryJob(context, neutral.GetGPUData(), {}, m_thumbnailTarget, geometry, job.framing);
 
         if(job.renderRecorded)
         {
+            CopyThumbnailTarget(context.commandList, job.color);
             RecordMeshReadback(context, job);
         }
 
@@ -2615,16 +3677,21 @@ std::optional<MaterialPreviewRenderer::MeshThumbnailImage> MaterialPreviewRender
 
     for(auto& job : m_meshJobs)
     {
+        if(job.ticket != ticket)
+        {
+            continue;
+        }
+
         const auto* prepared = m_meshPreparation.Find(ticket);
 
-        if(job.ticket == ticket && job.ready && !job.stale && prepared &&
+        if(job.ready && !job.stale && prepared &&
             prepared->state != MeshThumbnailPreparation::State::Cancelled &&
             prepared->state != MeshThumbnailPreparation::State::Failed)
         {
             job.awaitingDisplaySubmission = true;
             job.displayed = true;
             job.lastDisplayUse = ++m_meshDisplayClock;
-            return MeshThumbnailImage{heap.GetGPUHandle(job.color.GetSRVIndex()), job.identity};
+            return MeshThumbnailImage{heap.GetGPUHandle(job.color.GetDescriptorIndex()), job.identity};
         }
     }
 
@@ -2699,9 +3766,10 @@ void MaterialPreviewRenderer::RecordMeshReadback(const RecordingContext& context
         return;
     }
 
-    job.color.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    // The render is still in the shared thumbnail target (COPY_SOURCE after its display copy).
+    m_thumbnailTarget.Transition(context.commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION source{};
-    source.pResource = job.color.GetResource();
+    source.pResource = m_thumbnailTarget.GetResource();
     source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
 
     D3D12_TEXTURE_COPY_LOCATION destination{};
@@ -2710,7 +3778,6 @@ void MaterialPreviewRenderer::RecordMeshReadback(const RecordingContext& context
     destination.PlacedFootprint = job.footprint;
 
     context.commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-    job.color.Transition(context.commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 void MaterialPreviewRenderer::PersistMeshImage(MeshGPUJob& job)

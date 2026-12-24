@@ -22,11 +22,14 @@ public:
     {
         size_t requests = 16; // Includes subscribers, active and completed requests.
         size_t completed = 4;
-        size_t sourceBytes = 64 * 1024 * 1024;
+        // 4K 16-bit PNG exports (Substance Designer) run to ~110 MB; was 64 MiB (Josh 2026-12-24).
+        size_t sourceBytes = 256 * 1024 * 1024;
         // M-14 (decision C4): a cooked texture may hold 256 MiB (CookedSurface::TextureLimit, was 128 MiB). Reading one
         // reserves twice its size (archive bytes and decoded image), so the preparation budget is 512 MiB.
-        size_t preparationBytes = 512 * 1024 * 1024;
-        size_t retainedBytes = 512 * 1024 * 1024;
+        // Was 512 MiB; a 4K decode reserves 512 MiB + twice the source, so every 4K source was refused (Josh 2026-12-24).
+        size_t preparationBytes = 1024 * 1024 * 1024;
+        // Start() requires retainedBytes >= preparationBytes.
+        size_t retainedBytes = 1024 * 1024 * 1024;
         size_t archiveBytes = 256 * 1024 * 1024;
     };
 

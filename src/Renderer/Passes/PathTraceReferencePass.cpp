@@ -28,6 +28,212 @@
 
 namespace
 {
+    // FW6 diagnostics (build\ptspeed\DIAG_REPORT.md, "Tails"): ENGINE_PTS_EVENTTIMES=1 (Debug and S0-driver builds) puts a GPU
+    // timestamp before and after every named Path Tracing dispatch and at the Path Tracing region's ends (Renderer), and logs per
+    // 240 frames: each event's time, the region's time and the idle between consecutive events (PTSEVT lines). Diagnostics only:
+    // the timestamps themselves may serialize the dispatches.
+    struct PtsEventTimer
+    {
+        static constexpr unsigned int Slots = 6;
+        static constexpr unsigned int MaxQueries = 256;
+        ID3D12QueryHeap* heap = nullptr;
+        ID3D12Resource* readback = nullptr;
+        std::vector<std::wstring> names[Slots];
+        unsigned int count[Slots]{};
+        bool open[Slots]{};
+        unsigned int slot = 0;
+        std::uint64_t frames = 0;
+        std::uint64_t frequency = 0;
+        std::vector<std::pair<std::wstring, double>> totals;
+        double region = 0.0;
+        double idle = 0.0;
+        unsigned int sampled = 0;
+
+        static bool Enabled()
+        {
+#if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
+            static const bool enabled = []
+            {
+                const char* value = std::getenv("ENGINE_PTS_EVENTTIMES");
+                return value != nullptr && std::string(value) == "1";
+            }();
+            return enabled;
+#else
+            return false;
+#endif
+        }
+
+        static PtsEventTimer& Get()
+        {
+            static PtsEventTimer timer;
+            return timer;
+        }
+
+        void Mark(ID3D12GraphicsCommandList* commandList, const wchar_t* name)
+        {
+            if(!heap || !open[slot] || count[slot] >= MaxQueries)
+            {
+                return;
+            }
+
+            commandList->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * MaxQueries + count[slot]);
+            names[slot].push_back(name ? name : L"");
+            ++count[slot];
+        }
+
+        double& Total(const std::wstring& name)
+        {
+            for(auto& entry : totals)
+            {
+                if(entry.first == name)
+                {
+                    return entry.second;
+                }
+            }
+
+            totals.emplace_back(name, 0.0);
+            return totals.back().second;
+        }
+
+        // Reads a slot written Slots - 1 frames ago (diagnostic assumption: the GPU is never that far behind).
+        void Consume(unsigned int old)
+        {
+            if(count[old] < 2u || frequency == 0)
+            {
+                return;
+            }
+
+            std::uint64_t* ticks = nullptr;
+            const D3D12_RANGE range{old * MaxQueries * 8u, (old * MaxQueries + count[old]) * 8u};
+
+            if(FAILED(readback->Map(0, &range, reinterpret_cast<void**>(&ticks))))
+            {
+                return;
+            }
+
+            const std::uint64_t* t = ticks + old * MaxQueries;
+            const auto ms = [&](std::uint64_t a, std::uint64_t b) { return b > a ? double(b - a) * 1000.0 / double(frequency) : 0.0; };
+            const std::vector<std::wstring>& n = names[old];
+            region += ms(t[0], t[count[old] - 1u]);
+            std::uint64_t previousEnd = t[0];
+
+            // Layout: [region begin] (begin, end)* [region end]; begin entries carry the event name, end entries are L"/".
+            for(unsigned int i = 1; i + 1 < count[old]; ++i)
+            {
+                if(n[i] != L"/" && i + 1 < count[old] && n[i + 1] == L"/")
+                {
+                    idle += ms(previousEnd, t[i]);
+                    Total(n[i]) += ms(t[i], t[i + 1]);
+                    previousEnd = t[i + 1];
+                    ++i;
+                }
+            }
+
+            idle += ms(previousEnd, t[count[old] - 1u]);
+            const D3D12_RANGE none{0, 0};
+            readback->Unmap(0, &none);
+            ++sampled;
+
+            if(sampled == 240u)
+            {
+                double kernels = 0.0;
+
+                for(const auto& entry : totals)
+                {
+                    kernels += entry.second;
+                    char name[160]{};
+                    std::snprintf(name, sizeof(name), "%ls", entry.first.c_str());
+                    Log::Info(std::string("PTSEVT|") + name + "|" + std::to_string(entry.second / sampled));
+                }
+
+                Log::Info("PTSEVT|#region|" + std::to_string(region / sampled) + "|#kernels|" + std::to_string(kernels / sampled) +
+                    "|#idle|" + std::to_string(idle / sampled));
+                totals.clear();
+                region = idle = 0.0;
+                sampled = 0;
+            }
+        }
+
+        void BeginRegion(ID3D12GraphicsCommandList* commandList, std::uint64_t timestampFrequency)
+        {
+            if(!heap)
+            {
+                ID3D12Device* device = nullptr;
+
+                if(FAILED(commandList->GetDevice(IID_PPV_ARGS(&device))))
+                {
+                    return;
+                }
+
+                D3D12_QUERY_HEAP_DESC desc{};
+                desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+                desc.Count = Slots * MaxQueries;
+                const D3D12_HEAP_PROPERTIES heapProperties{D3D12_HEAP_TYPE_READBACK};
+                D3D12_RESOURCE_DESC buffer{};
+                buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                buffer.Width = Slots * MaxQueries * 8u;
+                buffer.Height = 1;
+                buffer.DepthOrArraySize = 1;
+                buffer.MipLevels = 1;
+                buffer.SampleDesc.Count = 1;
+                buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+                if(FAILED(device->CreateQueryHeap(&desc, IID_PPV_ARGS(&heap))) ||
+                    FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))))
+                {
+                    heap = nullptr;
+                }
+
+                device->Release();
+
+                if(!heap)
+                {
+                    return;
+                }
+            }
+
+            frequency = timestampFrequency;
+            slot = static_cast<unsigned int>(frames % Slots);
+            const unsigned int old = static_cast<unsigned int>((frames + 1u) % Slots);
+
+            if(frames + 1u >= Slots)
+            {
+                Consume(old);
+            }
+
+            ++frames;
+            names[slot].clear();
+            count[slot] = 0;
+            open[slot] = true;
+            Mark(commandList, L"#begin");
+        }
+
+        void EndRegion(ID3D12GraphicsCommandList* commandList)
+        {
+            if(!heap || !open[slot])
+            {
+                return;
+            }
+
+            Mark(commandList, L"#end");
+            open[slot] = false;
+            commandList->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * MaxQueries, count[slot], readback,
+                slot * MaxQueries * 8u);
+        }
+    };
+
+    // Default-path diagnostics (build\ptspeed\DEFAULT_PATH_REPORT.md): ENGINE_PTS_DIAG=4 also repeats K2 (timing only).
+    bool PtsDiagRepeatK2()
+    {
+        static const bool repeat = []
+        {
+            const char* value = std::getenv("ENGINE_PTS_DIAG");
+            return value != nullptr && std::string(value) == "4";
+        }();
+        return repeat;
+    }
+
     // RayQuery 2L diagnostics (Debug builds and diagnostics-on Release builds with the S0 driver, ENGINE_DIAG_PIX_EVENTS
     // set): names a path-trace dispatch as a PIX event
     // region, so profilers (Nsight GPU Trace regimes) attribute metrics to it. Metadata 0 is the unversioned PIX format
@@ -35,25 +241,33 @@ namespace
     void BeginPathTraceEvent([[maybe_unused]] ID3D12GraphicsCommandList* commandList, [[maybe_unused]] const wchar_t* name)
     {
 #if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
-        static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr;
+        static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr && std::string(std::getenv("ENGINE_DIAG_PIX_EVENTS")) != "0";
 
         if(enabled && commandList)
         {
             commandList->BeginEvent(0, name, static_cast<UINT>((std::wcslen(name) + 1) * sizeof(wchar_t)));
         }
 #endif
+        if(PtsEventTimer::Enabled() && commandList)
+        {
+            PtsEventTimer::Get().Mark(commandList, name);
+        }
     }
 
     void EndPathTraceEvent([[maybe_unused]] ID3D12GraphicsCommandList* commandList)
     {
 #if !defined(NDEBUG) || defined(ENGINE_HAS_S0_RELEASE_DRIVER)
-        static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr;
+        static const bool enabled = std::getenv("ENGINE_DIAG_PIX_EVENTS") != nullptr && std::string(std::getenv("ENGINE_DIAG_PIX_EVENTS")) != "0";
 
         if(enabled && commandList)
         {
             commandList->EndEvent();
         }
 #endif
+        if(PtsEventTimer::Enabled() && commandList)
+        {
+            PtsEventTimer::Get().Mark(commandList, L"/");
+        }
     }
 
     // RayQuery 2M E3: logs, once per distinct combination, which implementation ran the ReSTIR DI direct pass (the
@@ -113,6 +327,19 @@ namespace
         if(library != PathTraceRadianceCacheLibrary::Training)
         {
             return nullptr;
+        }
+
+        // Default-path check (2026-12-23, timing only): ENGINE_PTS_TRAINBASE=1 trains with the base-tier update shader
+        // (OpenPBR layered lobes compiled out): exact for scenes without layered materials, a ceiling elsewhere.
+        static const bool trainBase = []
+        {
+            const char* value = std::getenv("ENGINE_PTS_TRAINBASE");
+            return value != nullptr && std::string(value) == "1";
+        }();
+
+        if(trainBase && !depthMatched)
+        {
+            return "SharcNv/PathTraceSharcNvTrainingBaseCompute.hlsl";
         }
 
         return depthMatched ? "SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl" :
@@ -1932,6 +2159,25 @@ void PathTraceReferencePass::ExecuteRadianceCacheTraining(
     BeginPathTraceEvent(commandList, L"Engine/PT/SharcTraining");
     commandList->Dispatch((threads + SharcTrainingComputeGroupSize - 1u) / SharcTrainingComputeGroupSize, 1u, 1u);
     EndPathTraceEvent(commandList);
+
+    // Default-path diagnostics (build\ptspeed\DEFAULT_PATH_REPORT.md), ENGINE_PTS_DIAG=4: training dispatched twice, the second
+    // (SharcTrainingRepeat) on warm caches. Timing only: the cache trains twice.
+    static const bool repeat = []
+    {
+        const char* value = std::getenv("ENGINE_PTS_DIAG");
+        return value != nullptr && std::string(value) == "4";
+    }();
+
+    if(repeat)
+    {
+        D3D12_RESOURCE_BARRIER uav{};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = nullptr;
+        commandList->ResourceBarrier(1, &uav);
+        BeginPathTraceEvent(commandList, L"Engine/PT/SharcTrainingRepeat");
+        commandList->Dispatch((threads + SharcTrainingComputeGroupSize - 1u) / SharcTrainingComputeGroupSize, 1u, 1u);
+        EndPathTraceEvent(commandList);
+    }
 }
 
 bool PathTraceReferencePass::EnsureRadianceCacheLearning(
@@ -2134,32 +2380,16 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
             EndPathTraceEvent(commandList);
         }
 
-        // Wavefront W1: K2 queues the paths it defers; x2 trace traces their rays, then x3 shade finishes them.
-        const bool tail = bounceSplit.third[0] != nullptr && bounceSplit.third[1] != nullptr &&
-            bounceSplit.trace[0] != nullptr && bounceSplit.trace[1] != nullptr && bounceSplit.tail != nullptr &&
-            bounceSplit.tailArguments != nullptr && bounceSplit.tailArguments->GetResource() != nullptr;
-
-        if(tail)
-        {
-            // Each class's arguments: 128 groups a row, rows raised by K2, and the class's queued count (the fourth word).
-            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-            const D3D12_GPU_VIRTUAL_ADDRESS header = bounceSplit.tail->GetGPUAddress() + bounceSplit.tailHeaderOffset;
-            const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER tailResets[] = {{header, 128u}, {header + 4u, 0u}, {header + 8u, 1u},
-                {header + 12u, 0u}, {header + 16u, 128u}, {header + 20u, 0u}, {header + 24u, 1u}, {header + 28u, 0u}};
-            immediateList->WriteBufferImmediate(static_cast<UINT>(std::size(tailResets)), tailResets, nullptr);
-            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }
-
         const auto dispatchClasses = [&](const ComputePipeline* const (&kernels)[2], D3D12_GPU_VIRTUAL_ADDRESS kernelConstants,
-            const wchar_t* plainEvent, const wchar_t* fullEvent, Buffer* arguments = nullptr)
+            const wchar_t* plainEvent, const wchar_t* fullEvent)
         {
             // The classes touch different pixels, so no barrier between them.
             for(std::size_t materialClass = 0; materialClass < 2; ++materialClass)
             {
                 bind(*kernels[materialClass], kernelConstants);
                 BeginPathTraceEvent(commandList, materialClass == 0 ? plainEvent : fullEvent);
-                commandList->ExecuteIndirect(bounceSplit.signature, 1,
-                    (arguments != nullptr ? arguments : bounceSplit.arguments)->GetResource(), 16u * materialClass, nullptr, 0);
+                commandList->ExecuteIndirect(bounceSplit.signature, 1, bounceSplit.arguments->GetResource(),
+                    16u * materialClass, nullptr, 0);
                 EndPathTraceEvent(commandList);
             }
         };
@@ -2167,21 +2397,12 @@ void PathTraceReferencePass::ExecuteReSTIRPT(
         dispatchClasses(bounceSplit.second, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceSecondPlain",
             L"Engine/PT/ReSTIRPT/BounceSecondFull");
 
-        if(tail)
+        // Default-path diagnostics, ENGINE_PTS_DIAG=4 (timing only): K2 again over the same lists, on warm caches.
+        if(PtsDiagRepeatK2())
         {
-            // The queued counts and rows become x2 trace's and x3 shade's arguments.
             commandList->ResourceBarrier(1, &written);
-            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            bounceSplit.tailArguments->Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-            commandList->CopyBufferRegion(bounceSplit.tailArguments->GetResource(), 0, bounceSplit.tail->GetResource(),
-                bounceSplit.tailHeaderOffset, 32u);
-            bounceSplit.tailArguments->Transition(commandList, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            bounceSplit.tail->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            dispatchClasses(bounceSplit.trace, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceTracePlain",
-                L"Engine/PT/ReSTIRPT/BounceTraceFull", bounceSplit.tailArguments);
-            commandList->ResourceBarrier(1, &written);
-            dispatchClasses(bounceSplit.third, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceThirdPlain",
-                L"Engine/PT/ReSTIRPT/BounceThirdFull", bounceSplit.tailArguments);
+            dispatchClasses(bounceSplit.second, bounceSplit.constants[sample], L"Engine/PT/ReSTIRPT/BounceSecondPlainRepeat",
+                L"Engine/PT/ReSTIRPT/BounceSecondFullRepeat");
         }
 
         if(sample + 1 < bounceSplit.constants.size())
@@ -2637,6 +2858,18 @@ unsigned int PathTraceReferencePass::EnsureHybridGiSamples(
         lastSubmissionFence, completedFence);
 }
 
+// FW6 diagnostics (timing only): ENGINE_PTS_DIAG=4 dispatches each direct and GI stage twice back to back; the second,
+// <stage>Repeat in the GPU trace, runs on warm caches. Images are wrong.
+static bool PtsDiagRepeat()
+{
+    static const bool repeat = []
+    {
+        const char* value = std::getenv("ENGINE_PTS_DIAG");
+        return value != nullptr && std::string(value) == "4";
+    }();
+    return repeat;
+}
+
 bool PathTraceReferencePass::ExecuteHybridGiShade(
     ID3D12GraphicsCommandList4* commandList,
     DescriptorHeap& descriptorHeap,
@@ -2695,6 +2928,15 @@ bool PathTraceReferencePass::ExecuteHybridGiShade(
         stage.Dispatch(commandList, width, height);
         EndPathTraceEvent(commandList);
         commandList->ResourceBarrier(1, &all);
+
+        if(PtsDiagRepeat())
+        {
+            const std::wstring repeat = std::wstring(event) + L"Repeat";
+            BeginPathTraceEvent(commandList, repeat.c_str());
+            stage.Dispatch(commandList, width, height);
+            EndPathTraceEvent(commandList);
+            commandList->ResourceBarrier(1, &all);
+        }
     };
 
     // All GI passes in one profiler region (HybridGi).
@@ -2951,6 +3193,17 @@ void PathTraceReferencePass::ExecuteReSTIRDISplit(
                 L"Engine/PT/ReSTIRDI/DirectShading");
             stages[stage]->Dispatch(commandList, width, height);
             EndPathTraceEvent(commandList);
+
+            if(PtsDiagRepeat())
+            {
+                D3D12_RESOURCE_BARRIER barrier{};
+                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                commandList->ResourceBarrier(1, &barrier);
+                BeginPathTraceEvent(commandList, stageOrder[stage] == 1u ? L"Engine/PT/ReSTIRDI/DirectInitialRepeat" :
+                    L"Engine/PT/ReSTIRDI/DirectShadingRepeat");
+                stages[stage]->Dispatch(commandList, width, height);
+                EndPathTraceEvent(commandList);
+            }
         }
 
         LogDirectPassBackend("compute shader, hybrid: initial sampling and shading (no reuse)", extract, 0u);
@@ -3713,4 +3966,30 @@ RayTracingPipelineDescription PathTraceReferencePass::DirectPassDescription(bool
     description.maxPayloadSize = 0;
     description.maxAttributeSize = 0;
     return description;
+}
+
+void PathTraceReferencePass::BeginEventTimes(ID3D12GraphicsCommandList* commandList, std::uint64_t timestampFrequency)
+{
+    if(PtsEventTimer::Enabled() && commandList)
+    {
+        PtsEventTimer::Get().BeginRegion(commandList, timestampFrequency);
+    }
+}
+
+void PathTraceReferencePass::EndEventTimes(ID3D12GraphicsCommandList* commandList)
+{
+    if(PtsEventTimer::Enabled() && commandList)
+    {
+        PtsEventTimer::Get().EndRegion(commandList);
+    }
+}
+
+void PathTraceReferencePass::BeginTimedEvent(ID3D12GraphicsCommandList* commandList, const wchar_t* name)
+{
+    BeginPathTraceEvent(commandList, name);
+}
+
+void PathTraceReferencePass::EndTimedEvent(ID3D12GraphicsCommandList* commandList)
+{
+    EndPathTraceEvent(commandList);
 }

@@ -23,10 +23,13 @@ struct TextureMipRange
     // resident, for a first load that refines later. Only where those levels can be read alone; a source that decodes whole
     // keeps its whole chain, so it is not decoded again to refine.
     bool fromResidencyFloor = false;
+    // Editor speed P2 (material thumbnails, decision T2): start at the coarsest level whose longer side is at least this many
+    // texels (and, for a block-compressed format, a multiple of four on both sides); 0 for none. Overrides firstMip.
+    unsigned int minimumTopExtent = 0;
 
     bool Whole() const noexcept
     {
-        return firstMip == 0 && !fromResidencyFloor;
+        return firstMip == 0 && !fromResidencyFloor && minimumTopExtent == 0;
     }
     bool operator==(const TextureMipRange&) const = default;
 };

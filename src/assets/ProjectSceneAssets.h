@@ -52,9 +52,12 @@ namespace ProjectSceneAssets
         std::vector<SceneFile> files;
         // Linked (reparse-point) directories and files that were not followed.
         std::vector<std::filesystem::path> skippedLinks;
+        // Current scenes classified from a saved digest without being read (diagnostics and tests).
+        std::size_t reusedDigests = 0;
     };
 
-    // Read-only scan of every .scene file below the project root.
+    // Read-only scan of every .scene file below the project root. A current scene whose saved digest (ContentDigestCache, size +
+    // last-write time) the scan index knows is not read, and its `bytes` stay empty; every other file's bytes are read.
     bool ScanProject(const ProjectPaths& paths, Scan& scan, std::string& error);
 
     struct Report

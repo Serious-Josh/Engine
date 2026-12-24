@@ -192,6 +192,20 @@ nlohmann::json AssetRegistrySerializer::Serialize(const ProjectAssetRegistry& re
             document["assets"].back()["importUnits"] = SerializeMeshImportUnits(record.meshImportUnits);
         }
 
+        // Asset editor tabs AE6: optional, so no schema change (older executables ignore the member).
+        if(record.type == AssetType::Mesh && !record.defaultMaterials.empty())
+        {
+            nlohmann::json defaults = nlohmann::json::array();
+
+            for(const auto& entry : record.defaultMaterials)
+            {
+                defaults.push_back({{"slot", entry.slot}, {"material", entry.material}});
+            }
+
+            document["assets"].back()["defaultMaterials"] = std::move(defaults);
+            document["assets"].back()["defaultMaterialsSource"] = record.defaultMaterialsSource;
+        }
+
         if(record.type == AssetType::Script)
         {
             document["schemaVersion"] = (std::max)(document["schemaVersion"].get<int>(), kScriptSchemaVersion);
@@ -375,6 +389,36 @@ bool AssetRegistrySerializer::Deserialize(
                 }
 
                 record.meshImportUnits = DeserializeMeshImportUnits(entry.at("importUnits"));
+            }
+
+            if(entry.contains("defaultMaterials"))
+            {
+                const auto& defaults = entry.at("defaultMaterials");
+
+                if(type != AssetType::Mesh || !defaults.is_array())
+                {
+                    return Fail(errorMessage, "Default materials require a mesh asset and an array.");
+                }
+
+                for(const auto& binding : defaults)
+                {
+                    if(!binding.is_object() || !binding.contains("slot") || !binding.contains("material") ||
+                        !binding.at("slot").is_string() || !binding.at("material").is_string() ||
+                        binding.at("slot").get<std::string>().empty() ||
+                        !AssetID::ParseReference(binding.at("material").get<std::string>()))
+                    {
+                        return Fail(errorMessage, "A mesh default material needs a slot and a material asset reference.");
+                    }
+
+                    record.defaultMaterials.push_back({binding.at("slot").get<std::string>(),
+                        binding.at("material").get<std::string>()});
+                }
+
+                // Optional: without it, placements of an unloaded mesh skip the defaults.
+                if(entry.contains("defaultMaterialsSource") && entry.at("defaultMaterialsSource").is_string())
+                {
+                    record.defaultMaterialsSource = entry.at("defaultMaterialsSource").get<std::string>();
+                }
             }
 
             if (!ValidateAssetRecord(record))

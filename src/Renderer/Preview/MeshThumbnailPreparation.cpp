@@ -2,13 +2,15 @@
 #include "Renderer/ColorSpace.h"
 #include "assets/MeshImportUnitsJson.h"
 
-#include "Renderer/Preview/MaterialThumbnailValidation.h"
+#include "assets/ContentDigestCache.h"
 #include "assets/ModelImporter.h"
+#include "assets/ProjectMeshDiskCache.h"
 #include "assets/ProjectAssetResolver.h"
 #include "Project/ProjectPaths.h"
 #include "Debug/MeshThumbnailDiagnostics.h"
 
 #include <Windows.h>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -101,6 +103,48 @@ namespace
     }
 }
 
+namespace
+{
+    // Editor speed P5: a thumbnail miss reads the project's mesh disk cache (Cache/Meshes, the entry the scene's mesh
+    // preparation writes for the same source digest, importer revision, UV policy, units and level files), and imports the
+    // FBX only when there is none. Both produce the same flattened geometry; the thumbnail draws level 0 only, so the
+    // coarser levels are dropped at once.
+    ImportedMesh LoadThumbnailGeometry(const std::filesystem::path& project, const std::filesystem::path& path,
+        const MeshImportUnits& units, const std::string& sourceDigest)
+    {
+        std::optional<ImportedMesh> geometry;
+
+        if(ProjectMeshDiskCache::Enabled())
+        {
+            try
+            {
+                const auto canonical = std::filesystem::canonical(path);
+                const auto entry = ProjectMeshDiskCache::EntryPath(project, sourceDigest, ModelImporter::kImportRevision,
+                    MeshUVOrientation::FlipV, units, ModelImporter::LevelFilesDigest(canonical));
+                geometry = ProjectMeshDiskCache::Read(entry, MeshThumbnailPreparation::kMaximumJobBytes);
+            }
+            catch(const std::exception&)
+            {
+                geometry.reset(); // An unreadable cache entry falls back to the import.
+            }
+        }
+
+        if(geometry)
+        {
+            MeshThumbnailDiagnostics::Add(MeshThumbnailDiagnostics::Get().meshCacheHits);
+        }
+        else
+        {
+            geometry = ModelImporter::LoadFlattened(path, MeshUVOrientation::FlipV, MeshThumbnailPreparation::kMaximumJobBytes,
+                units);
+        }
+
+        geometry->coarserLevels.clear();
+        geometry->coarserLevels.shrink_to_fit();
+        return std::move(*geometry);
+    }
+}
+
 MeshThumbnailPreparation::~MeshThumbnailPreparation()
 {
     Shutdown();
@@ -126,14 +170,15 @@ MeshThumbnailPreparation::Completion MeshThumbnailPreparation::Prepare(Source so
         result.sourceLock = std::shared_ptr<void>(input, [](void* handle) { CloseHandle(handle); });
         result.source.size = std::filesystem::file_size(result.source.path);
         result.source.modified = std::filesystem::last_write_time(result.source.path);
-        MaterialThumbnailValidation validation;
         auto& identity = result.job.identity;
         auto& diagnostics = MeshThumbnailDiagnostics::Get();
 
         {
             MeshThumbnailDiagnostics::Timer digestTimer(diagnostics.workerDigestMicroseconds);
             MeshThumbnailDiagnostics::Add(diagnostics.workerDigests);
-            identity.sourceFingerprint = validation.Digest(result.source.path);
+            // Editor speed P1: the persistent digest cache (trusted while size and modification time are unchanged; the
+            // source is locked against writes meanwhile).
+            identity.sourceFingerprint = ContentDigestCache::Digest(result.source.path);
         }
 
         if(!result.source.previousFingerprint.empty())
@@ -164,8 +209,8 @@ MeshThumbnailPreparation::Completion MeshThumbnailPreparation::Prepare(Source so
 
         MeshThumbnailDiagnostics::Add(diagnostics.fullImports);
         result.job.cachedPixels = {};
-        result.job.geometry = ModelImporter::LoadFlattened(result.source.path, MeshUVOrientation::FlipV,
-            kMaximumJobBytes, result.source.record.meshImportUnits);
+        result.job.geometry = LoadThumbnailGeometry(result.source.project, result.source.path,
+            result.source.record.meshImportUnits, identity.sourceFingerprint);
         ValidatePreparedGeometry(result.job.geometry);
         result.bytes = GeometryBytes(result.job.geometry);
 
@@ -276,11 +321,23 @@ bool MeshThumbnailPreparation::Request(const ProjectPaths& paths, const ProjectA
 
 void MeshThumbnailPreparation::StartNext()
 {
-    if(m_worker.valid())
+    for(auto& worker : m_workers)
     {
-        return;
+        if(!worker.completion.valid())
+        {
+            StartOn(worker);
+        }
     }
+}
 
+void MeshThumbnailPreparation::StartOn(Worker& worker)
+{
+    // Every running preparation may still add up to one job's bytes. With two workers the worst case in flight is one job
+    // above the retained limit (Editor speed P3; geometry that large is rare and short-lived).
+    const size_t running = std::count_if(m_workers.begin(), m_workers.end(), [](const Worker& other)
+    {
+        return other.completion.valid();
+    });
     const auto attempts = m_pending.size();
 
     for(size_t attempt = 0; attempt < attempts; ++attempt)
@@ -295,7 +352,7 @@ void MeshThumbnailPreparation::StartNext()
         }
 
         if(found->second.source.previousFingerprint.empty() &&
-            m_retainedBytes > kMaximumRetainedBytes - kMaximumJobBytes)
+            m_retainedBytes + running * kMaximumJobBytes > kMaximumRetainedBytes)
         {
             m_pending.push_back(ticket);
             continue;
@@ -303,8 +360,8 @@ void MeshThumbnailPreparation::StartNext()
 
         try
         {
-            m_worker = std::async(std::launch::async, &MeshThumbnailPreparation::Prepare, found->second.source);
-            m_activeTicket = ticket;
+            worker.completion = std::async(std::launch::async, &MeshThumbnailPreparation::Prepare, found->second.source);
+            worker.ticket = ticket;
             found->second.job.state = State::Preparing;
         }
         catch(const std::exception& error)
@@ -322,6 +379,8 @@ void MeshThumbnailPreparation::Poll(const ProjectPaths& paths, const ProjectAsse
     const auto now = std::chrono::steady_clock::now();
     std::optional<std::filesystem::path> activeProject;
     std::error_code projectError;
+    const auto sourceCheckInterval = kSourceCheckInterval *
+        static_cast<long long>((std::max)(size_t(1), (m_jobs.size() + kSourceCheckEntries - 1) / kSourceCheckEntries));
 
     for(auto& [ticket, entry] : m_jobs)
     {
@@ -340,7 +399,7 @@ void MeshThumbnailPreparation::Poll(const ProjectPaths& paths, const ProjectAsse
         // File-system checks (project switch, deletion, source replacement) are throttled per entry.
         if(current && now >= entry.nextSourceCheck)
         {
-            entry.nextSourceCheck = now + kSourceCheckInterval;
+            entry.nextSourceCheck = now + sourceCheckInterval;
 
             if(!activeProject)
             {
@@ -369,17 +428,23 @@ void MeshThumbnailPreparation::Poll(const ProjectPaths& paths, const ProjectAsse
         }
     }
 
-    if(m_worker.valid() && m_worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    for(auto& worker : m_workers)
     {
+        if(!worker.completion.valid() || worker.completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            continue;
+        }
+
+
         std::optional<Completion> completion;
 
         try
         {
-            completion = m_worker.get();
+            completion = worker.completion.get();
         }
         catch(...)
         {
-            const auto failed = m_jobs.find(m_activeTicket);
+            const auto failed = m_jobs.find(worker.ticket);
 
             if(failed != m_jobs.end() && failed->second.job.state != State::Cancelled)
             {
@@ -388,14 +453,13 @@ void MeshThumbnailPreparation::Poll(const ProjectPaths& paths, const ProjectAsse
                 failed->second.job.error = "Mesh thumbnail worker could not return its result.";
             }
 
-            m_activeTicket = 0;
-            StartNext();
-            return;
+            worker.ticket = 0;
+            continue;
         }
 
         auto completed = std::move(*completion);
-        const auto found = m_jobs.find(m_activeTicket);
-        m_activeTicket = 0;
+        const auto found = m_jobs.find(worker.ticket);
+        worker.ticket = 0;
 
         if(found != m_jobs.end() && found->second.job.state != State::Cancelled)
         {
@@ -503,21 +567,28 @@ void MeshThumbnailPreparation::Shutdown()
 {
     m_pending.clear();
 
-    if(m_worker.valid())
+    for(auto& worker : m_workers)
     {
-        m_worker.wait(); // Shutdown only; Assimp calls are not interruptible.
+        if(!worker.completion.valid())
+        {
+            continue;
+        }
+
+        worker.completion.wait(); // Shutdown only; importer calls are not interruptible.
+
         try
         {
-            m_worker.get();
+            worker.completion.get();
         }
         catch(...)
         {
             // No worker borrows Renderer resources; shutdown still completes.
         }
+
+        worker.ticket = 0;
     }
 
     m_jobs.clear();
-    m_activeTicket = 0;
     m_retainedBytes = 0;
 }
 

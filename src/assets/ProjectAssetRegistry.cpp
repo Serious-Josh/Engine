@@ -144,6 +144,31 @@ bool ProjectAssetRegistry::UpdateMeshImportUnits(const AssetID& id, const MeshIm
     return false;
 }
 
+bool ProjectAssetRegistry::UpdateMeshDefaultMaterials(const AssetID& id, const std::vector<MeshDefaultMaterial>& defaults,
+    const std::string& source)
+{
+    for(const auto& entry : defaults)
+    {
+        if(entry.slot.empty() || !AssetID::ParseReference(entry.material))
+        {
+            return false;
+        }
+    }
+
+    for(auto& record : m_records)
+    {
+        if(record.id == id && record.type == AssetType::Mesh)
+        {
+            record.defaultMaterials = defaults;
+            record.defaultMaterialsSource = defaults.empty() ? std::string() : source;
+            Stamp();
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void ProjectAssetRegistry::Clear() noexcept
 {
     m_records.clear();

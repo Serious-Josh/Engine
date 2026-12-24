@@ -401,6 +401,12 @@ double LightSamplingEmissionSolidAngle(const GPULight& light) noexcept
         return 1.0;
     }
 
+    // Area lights (GPULightTypeArea): radiance is the panel's average radiance, so its flux is pi * face area * faces times it.
+    if(light.type == GPULightTypeArea)
+    {
+        return Pi * static_cast<double>(light.cosInnerCone) * static_cast<double>(light.padding[0]);
+    }
+
     if(light.type != 1u)
     {
         return 4.0 * Pi;
@@ -413,6 +419,12 @@ double LightSamplingEmissionSolidAngle(const GPULight& light) noexcept
     const double width = (std::max)(cosInner - cosOuter, 1.0e-4);
     const double full = (std::max)(1.0 - cosOuter - width, 0.0);
     return 2.0 * Pi * (full + width / 3.0);
+}
+
+double LightSamplingReach(const GPULight& light) noexcept
+{
+    const double range = std::fabs(static_cast<double>(light.range));
+    return light.type == GPULightTypeArea ? range + (std::max)(static_cast<double>(light.padding[1]), 0.0) : range;
 }
 
 double LightSamplingPower(const GPULight& light) noexcept
@@ -467,7 +479,7 @@ bool BuildLightSamplingData(const SceneLightTable& table, const LightSamplingSet
         {
             category[index] = Category::Binned;
             spheres[index].center = {light.position[0], light.position[1], light.position[2]};
-            spheres[index].radius = std::fabs(static_cast<double>(light.range));
+            spheres[index].radius = LightSamplingReach(light);
             finiteRanges.push_back(spheres[index].radius);
         }
     }
@@ -977,6 +989,13 @@ bool UpdateLightSamplingIncremental(const SceneLightTable& table, const SceneLig
             continue;
         }
 
+        // Area lights: a change of size, faces or spread changes the light's power and reach; rebuilt in full.
+        if(current.type == GPULightTypeArea && (std::memcmp(&current.cosOuterCone, &previous.cosOuterCone,
+            sizeof(float) * 2) != 0 || std::memcmp(current.padding, previous.padding, sizeof(current.padding)) != 0))
+        {
+            return false;
+        }
+
         const bool radianceChanged = std::memcmp(current.radiance, previous.radiance, sizeof(current.radiance)) != 0;
         const bool geometryChanged = std::memcmp(current.position, previous.position, sizeof(current.position)) != 0 ||
             std::memcmp(&current.range, &previous.range, sizeof(current.range)) != 0;
@@ -1304,7 +1323,7 @@ LightSamplingCameraUpdate UpdateLightSamplingCameraWeighting(const SceneLightTab
 
             const double offset[3] = {static_cast<double>(record.position[0]) - camera[0],
                 static_cast<double>(record.position[1]) - camera[1], static_cast<double>(record.position[2]) - camera[2]};
-            const double radius = static_cast<double>(record.range) + settings.cameraReachRadius;
+            const double radius = LightSamplingReach(record) + settings.cameraReachRadius;
             bool reaches = offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2] <= radius * radius;
 
             // Conservative sphere-frustum test: the widened range sphere is not wholly outside any plane.

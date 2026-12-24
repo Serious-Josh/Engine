@@ -16,6 +16,8 @@ namespace
     constexpr std::uint32_t MaximumQuantizedRadius = static_cast<std::uint32_t>(MaximumSplatRadius / VoxelSize) * SubVoxelSteps;
     constexpr std::uint32_t EncodingMagic = 0x31434341u;  // "ACC1"
     constexpr std::uint32_t EncodingVersion = 1u;
+    // Paint canvases (2026-12-23): the bricks followed by a canvas section.
+    constexpr std::uint32_t EncodingVersionWithCanvases = 2u;
     constexpr std::uint32_t EncodedSnowFlag = 1u;
 
     std::uint32_t VoxelIndex(std::int32_t x, std::int32_t y, std::int32_t z)
@@ -813,7 +815,7 @@ Store::Statistics Store::GetStatistics() const
     return statistics;
 }
 
-std::vector<std::byte> Store::Encode(const BrickSet& bricks)
+std::vector<std::byte> Store::Encode(const BrickSet& bricks, std::span<const std::byte> canvasSection)
 {
     std::vector<std::uint64_t> keys;
     keys.reserve(bricks.size());
@@ -826,7 +828,7 @@ std::vector<std::byte> Store::Encode(const BrickSet& bricks)
     std::sort(keys.begin(), keys.end());
     std::vector<std::byte> bytes;
     AppendWord(bytes, EncodingMagic);
-    AppendWord(bytes, EncodingVersion);
+    AppendWord(bytes, canvasSection.empty() ? EncodingVersion : EncodingVersionWithCanvases);
     AppendWord(bytes, static_cast<std::uint32_t>(keys.size()));
 
     for(const std::uint64_t key : keys)
@@ -843,12 +845,20 @@ std::vector<std::byte> Store::Encode(const BrickSet& bricks)
         }
     }
 
+    bytes.insert(bytes.end(), canvasSection.begin(), canvasSection.end());
     return bytes;
 }
 
-bool Store::Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::string* error)
+bool Store::Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::string* error,
+    std::span<const std::byte>* canvasSection)
 {
     bricks.clear();
+
+    if(canvasSection)
+    {
+        *canvasSection = {};
+    }
+
     Reader reader{bytes};
     std::uint32_t magic = 0;
     std::uint32_t version = 0;
@@ -871,7 +881,7 @@ bool Store::Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::stri
         return fail("not an accumulation brick file");
     }
 
-    if(version != EncodingVersion)
+    if(version != EncodingVersion && version != EncodingVersionWithCanvases)
     {
         return fail("an accumulation brick file of another version");
     }
@@ -914,6 +924,22 @@ bool Store::Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::stri
         {
             return fail("a brick listed twice");
         }
+    }
+
+    if(version == EncodingVersionWithCanvases)
+    {
+        // The canvas section's own Decode checks it (CanvasStore::Decode).
+        if(reader.offset == bytes.size())
+        {
+            return fail("a canvas section missing");
+        }
+
+        if(canvasSection)
+        {
+            *canvasSection = bytes.subspan(reader.offset);
+        }
+
+        return true;
     }
 
     if(reader.offset != bytes.size())

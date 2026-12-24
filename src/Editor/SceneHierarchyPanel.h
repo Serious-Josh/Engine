@@ -83,7 +83,8 @@ private:
 
 public:
 
-    // Returns a click intent only; selection remains owned by Editor.
+    // Returns a click intent only; selection remains owned by Editor. `selectedObjects` is sorted (Editor speed P7: row tint
+    // tests are binary searches).
     std::optional<std::size_t> Draw(const EditorWorkspaceRect& rectangle,
         const SceneHierarchySnapshot& snapshot, std::optional<std::size_t> selectedObject,
         std::uint64_t sceneIdentity, const std::string& error,

@@ -1,4 +1,5 @@
 #pragma once
+#include "Editor/AssetPreviewStageRequest.h"
 #include "Scene/CloudPresets.h"
 #include "Scene/SceneIdentity.h"
 #include "Scene/SceneComponentEdit.h"
@@ -17,6 +18,8 @@
 #include "SceneSelection.h"
 #include "ViewportMarquee.h"
 #include "AssetBrowser.h"
+#include "AssetEditorTabs.h"
+#include "MeshDetailsPanel.h"
 #include "EditorWorkspace.h"
 #include "EditorFilesystemCache.h"
 #include "BackgroundTasksUI.h"
@@ -166,13 +169,13 @@ public:
     bool HasBlockingMaterialOperation() const
     {
         return m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending ||
-            m_inspectorPanel.HasUnsavedChanges();
+            HasUnsavedAssetEdits();
     }
 
     // The queued creation's own scene-operation UI lock is not a conflict.
     bool HasBlockingObjectCreation() const
     {
-        return m_materialLeaveAction != MaterialLeaveAction::None || m_inspectorPanel.HasUnsavedChanges() ||
+        return m_materialLeaveAction != MaterialLeaveAction::None || HasUnsavedAssetEdits() ||
             m_materialAssignmentPending || m_transformFieldEditing || m_gizmoWasUsing || m_marqueeGesture.has_value();
     }
 
@@ -237,9 +240,14 @@ public:
         m_assetBrowser.InvalidateRenderedThumbnails();
     }
 
-    const std::optional<MaterialPreviewRequest>& GetMaterialPreviewRequest()
+    // The one material preview the renderer draws this frame: the active asset tab's, else the Inspector's.
+    const std::optional<MaterialPreviewRequest>& GetMaterialPreviewRequest();
+    // Asset editor stage 2: what the front asset tab's Full view shows (none while no tab in Full is in front), and what the
+    // Engine's preview stage reported after the last frame.
+    std::optional<AssetPreviewStageRequest> GetAssetPreviewStageRequest();
+    void SetAssetPreviewStageStatus(AssetPreviewStageStatus status)
     {
-        return m_inspectorPanel.GetPreviewRequest();
+        m_assetPreviewStatus = std::move(status);
     }
 
     void SetSceneOperationPending(bool pending) noexcept;
@@ -803,6 +811,10 @@ public:
         m_scriptChangesWhilePlaying = preferences.changesWhilePlaying;
     }
 
+    // Asset editor tabs AE7: the open tabs per project and the Details categories' open state.
+    AssetEditorPreferences GetAssetEditorPreferences() const;
+    void ApplyAssetEditorPreferences(const AssetEditorPreferences& preferences);
+
     ScriptChangesWhilePlaying GetScriptChangesWhilePlaying() const noexcept
     {
         return m_scriptChangesWhilePlaying;
@@ -880,15 +892,12 @@ public:
         return std::exchange(m_probeBatchRequest, std::nullopt);
     }
     void OnProbeBatchRequestCompleted(IDemoScene& scene, const std::string& objectID, const std::string& reference, const std::string& error);
-    std::optional<AssetBrowser::MeshImportUnitsRequest> TakeMeshImportUnitsRequest()
-    {
-        return m_assetBrowser.TakeMeshImportUnitsRequest();
-    }
-
-    void OnMeshImportUnitsCompleted(const std::string& error)
-    {
-        m_assetBrowser.OnMeshImportUnitsCompleted(error);
-    }
+    // Asset editor tabs AE5: a mesh tab's Apply in its Import section (AssetEditorTabsEditor.cpp).
+    std::optional<AssetBrowser::MeshImportUnitsRequest> TakeMeshImportUnitsRequest();
+    void OnMeshImportUnitsCompleted(const AssetID& mesh, const std::string& error);
+    // Asset editor tabs AE6: a mesh tab's edited default materials.
+    std::optional<MeshDefaultMaterialsRequest> TakeMeshDefaultMaterialsRequest();
+    void OnMeshDefaultMaterialsCompleted(const AssetID& mesh, const std::string& error);
     void OnMaterialCreationCompleted(
         const std::filesystem::path& relativePath,
         const std::string& error);
@@ -963,6 +972,9 @@ private:
     bool m_compositePreview = false;
     std::filesystem::path m_compositeRebuildPath;
     bool SelectionIncludesLevelRoot(const IDemoScene& scene) const;
+    // Editor speed P7: m_selectedObjects sorted, for log-time "is this selected" tests (hierarchy rows, viewport icons, level
+    // overlays). Rebuilt only when the selection changed since the last call.
+    const std::vector<size_t>& SortedSelection() const;
 
     // W5 refinement: each Local Level of a World is in Object Edit (default) or Level Edit mode. Editor-only state, never
     // serialized. In Level Edit the Local is edited as one placement: selecting any of its entities (viewport, marquee or
@@ -1086,6 +1098,7 @@ private:
     friend class CompositePlacementStress;
     friend class CookedLevelVerification;
     friend class EditorCpuVerification;
+    friend class EditorSpeedVerification;
     friend class RenderingVerification;
     friend class GamePlayGPUVerification;
     friend class MemoryRegistryVerification;
@@ -1103,6 +1116,7 @@ private:
     friend class ViewportMaterialDropVerification;
     friend class DescriptorRecoveryVerification;
     friend class SceneHierarchyVerification;
+    friend class AssetEditorTabsVerification;
 #endif
     void DrawMaterialDropTarget(IDemoScene& scene, const ProjectPaths& paths,
         const ProjectAssetRegistry& registry);
@@ -1170,8 +1184,49 @@ private:
         Refresh,
         Hide,
         Scene,
-        Close
+        Close,
+        // Asset editor tabs: closing a tab, or Refresh in a material session's "..." menu (m_leaveSession).
+        CloseTab,
+        SessionRefresh
     };
+
+    // Asset editor tabs (AssetEditorTabsEditor.cpp). Every live material session is either held by the Inspector or by
+    // an asset tab (or both: one working copy); m_materialSessions keeps them so the per-frame work (autosave, conflict
+    // modal, working and saved revisions) reaches every one, and a session no viewer holds any more is retired.
+    AssetEditorTabs m_assetTabs;
+    std::vector<std::shared_ptr<MaterialDetailsPanel>> m_materialSessions;
+    MaterialDetailsCategoryState m_detailsCategories;
+    AssetEditorPreferences m_assetEditorPreferences;
+    std::filesystem::path m_assetTabsProject;
+    std::string m_assetTabsProjectID;
+    std::shared_ptr<MaterialDetailsPanel> m_leaveSession;
+    const AssetEditorTab* m_leaveTab = nullptr;
+    AssetEditorTabs::StripActions m_tabStripActions;
+    std::optional<MaterialPreviewRequest> m_noMaterialPreview;
+    AssetPreviewStageStatus m_assetPreviewStatus;
+    // This frame's project (for drops validated by a mesh tab's slots).
+    const ProjectPaths* m_assetTabsPaths = nullptr;
+    const ProjectAssetRegistry* m_assetTabsRegistry = nullptr;
+
+    bool HasUnsavedAssetEdits() const;
+    std::shared_ptr<MaterialDetailsPanel> FindMaterialSession(const std::filesystem::path& projectRoot,
+        const AssetID& id) const;
+    bool OpenAssetTab(const AssetRecord& record, const ProjectPaths& paths, const ProjectAssetRegistry& registry,
+        bool showImport, std::string& error);
+    void RequestCloseAssetTab(int index);
+    void CloseAssetTab(const AssetEditorTab* tab);
+    void DrawAssetEditorTabStrip(const DemoSceneManager& sceneManager);
+    void UpdateAssetEditorTabs(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const EditorIcons& icons);
+    // Strip clicks (from the last frame) and Ctrl+W / Ctrl+Tab, before the layout picks the level or the asset tab.
+    void HandleAssetTabInput();
+    std::string GetActiveProjectID() const;
+    MaterialDetailsPanel::Services m_materialServices;
+    void DrawActiveAssetTab(const ProjectPaths& paths, const ProjectAssetRegistry& registry,
+        const std::optional<MaterialPreviewImage>& materialPreview, bool protectedAction);
+    void ProcessMaterialSessions(IDemoScene& demoScene, const ProjectPaths& paths, const ProjectAssetRegistry& registry,
+        bool protectedAction);
+    void DrainMaterialSession(MaterialDetailsPanel& session, IDemoScene& demoScene, bool active);
+    void RestoreAssetTabs(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
 
     enum class InspectorTarget { None, Asset, SceneObject };
     InspectorTarget m_inspectorTarget = InspectorTarget::None;
@@ -1213,7 +1268,7 @@ private:
 
     bool m_applicationCloseApproved = false;
 
-    bool m_showBuildGame=false, m_buildAdvanced=false, m_buildGameCancel=false;
+    bool m_showBuildGame=false, m_buildAdvanced=false, m_buildGameCancel=false, m_buildCheckEveryFile=false;
     char m_buildTitle[128]="MyGame";
     char m_buildOutput[1024]="";
     BuildGame::Status m_buildGameStatus;
@@ -1516,6 +1571,8 @@ private:
     void DrawViewportMarquee() const;
     std::vector<SelectedObjectIdentity> m_orderedSelection;
     std::vector<size_t> m_selectedObjects;
+    mutable std::vector<size_t> m_sortedSelection;
+    mutable std::vector<size_t> m_sortedSelectionSource;
     void SelectSceneObject(const IDemoScene& scene, size_t index, bool toggle = false);
     void RefreshSceneSelection(const IDemoScene& scene);
     // Optimization sweep t1-05: what RefreshSceneSelection resolved for a file-backed scene (the ordered selection it kept and
@@ -1721,6 +1778,9 @@ private:
         std::vector<std::uint64_t> keys;
         Accumulation::BrickSet before;
         Accumulation::BrickSet after;
+        // Paint canvases (2026-12-23): the canvas tiles the stroke touched, before and after it.
+        Accumulation::CanvasSnapshot canvas;
+        Accumulation::CanvasTileSet canvasAfter;
     };
     struct AccumulationBrushState
     {
@@ -1739,6 +1799,10 @@ private:
         std::optional<std::size_t> lockedSlot;
         std::uint32_t dabCount = 0;
         ImVec2 smoothedMouse = ImVec2(0.0f, 0.0f);
+        // Where (viewport pixels) and when the last dab was laid: fast strokes fill the path between frames from there, and a
+        // brush held still keeps building up (airbrush).
+        ImVec2 lastDabMouse = ImVec2(0.0f, 0.0f);
+        double lastDabTime = 0.0;
         AccumulationStroke stroke;
         std::unordered_set<std::uint64_t> strokeKeys;
         // A deque: the strokes' brick maps only move (a vector would copy them as it grows).
@@ -1747,6 +1811,9 @@ private:
         std::string status;
         // The stroke in progress erases (the Erase tool, or Shift held when it started).
         bool strokeErase = false;
+        // Paint canvases: the stroke in progress stores its paint on canvases (the Storage section and the brush's size at its
+        // start, AccumulationBrushShapes::StrokeUsesCanvas).
+        bool strokeCanvas = false;
         // Texture tips: the decal materials' textures the Tip list offers (listed when the window opens), and the loaded tip
         // images by TipCacheKey (null: the texture could not load).
         bool tipTexturesListed = false;
@@ -1963,6 +2030,15 @@ private:
     std::string m_airMotorEditStatus;
     std::uint64_t m_airMotorControlsRevision = 0;
     void DrawObjectLightControls(IDemoScene& scene);
+    // Area lights: the selected Area Light's viewport size handles (AreaLightHandles.cpp).
+    struct AreaLightHandleDrag
+    {
+        int handle = 0;
+        float value = 0.0f;
+    };
+    void DrawAreaLightSizeHandles(IDemoScene& scene);
+    std::optional<AreaLightHandleDrag> m_areaLightHandleDrag;
+    bool m_areaLightHandleCaptured = false;
     bool CommitObjectLight(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<LightComponent>& before, const std::optional<LightComponent>& after);
     void ValidateLightManagementPopup(IDemoScene& scene);

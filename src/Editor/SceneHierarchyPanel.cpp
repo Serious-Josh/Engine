@@ -835,6 +835,12 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
                     m_lightObjectRequest = LightType::Directional;
                 }
 
+                // Area lights (2026-12-23): a Rectangle panel (Shape switches it to a Disk).
+                if(ImGui::MenuItem("Area Light"))
+                {
+                    m_lightObjectRequest = LightType::Area;
+                }
+
                 ImGui::EndMenu();
             }
 
@@ -968,7 +974,7 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
                 const bool collapsed = m_collapsed.contains(m_tree->objectIDs[row.documentIndex]);
                 const float arrowWidth = ImGui::GetFrameHeight();
                 const bool selected = entry.runtimeIndex && (entry.runtimeIndex == selectedObject ||
-                    std::find(selectedObjects.begin(), selectedObjects.end(), *entry.runtimeIndex) != selectedObjects.end());
+                    std::binary_search(selectedObjects.begin(), selectedObjects.end(), *entry.runtimeIndex));
 
                 // m_rows is the flattened expanded tree: collapsed children consume no
                 // indices, and clipper skips do not reset parity. Draw beneath all widgets.

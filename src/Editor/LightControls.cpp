@@ -6,13 +6,72 @@
 #include "Scene/SceneLighting.h"
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 
 namespace
 {
     // CS10/CS10c: the color input being edited (with Editor::m_lightColorDraft); one Light inspector at a time.
     ColorInput s_lightColorInputDraft;
+
+    // Area lights (2026-12-23): the Area fields' drafts, refreshed with Editor::m_lightDragDrafts (one Light inspector at a time).
+    struct AreaLightNumericField
+    {
+        const char* label;
+        bool degrees = false;
+        float speed = 0.01f;
+        // 0 every shape, 1 Rectangle only, 2 Disk only.
+        int shapes = 0;
+        const char* tooltip = nullptr;
+    };
+
+    constexpr std::array<AreaLightNumericField, 12> kAreaLightFields{{
+        {"Width (m)", false, 0.01f, 1, "The panel's size along the Light's local X axis. Resizing keeps the flux."},
+        {"Height (m)", false, 0.01f, 1, "The panel's size along the Light's local Y axis. Resizing keeps the flux."},
+        {"Diameter (m)", false, 0.01f, 2, "The disk's diameter. Resizing keeps the flux."},
+        {"Spread (deg)", true, 0.5f, 0, "Narrows the emission like a softbox grid (180: a plain Lambertian panel). The flux is kept, so "
+            "a narrow spread is brighter along the normal."},
+        {"Barn Door Angle Right (deg)", true, 0.5f, 1, "The +X flap's angle from the panel normal (90: folded flat, no effect)."},
+        {"Barn Door Angle Left (deg)", true, 0.5f, 1, "The -X flap's angle from the panel normal (90: folded flat, no effect)."},
+        {"Barn Door Angle Top (deg)", true, 0.5f, 1, "The +Y flap's angle from the panel normal (90: folded flat, no effect)."},
+        {"Barn Door Angle Bottom (deg)", true, 0.5f, 1, "The -Y flap's angle from the panel normal (90: folded flat, no effect)."},
+        {"Barn Door Length Right (m)", false, 0.01f, 1, "The +X flap's length (0: no flap). Flaps block light; they are not seen."},
+        {"Barn Door Length Left (m)", false, 0.01f, 1, "The -X flap's length (0: no flap). Flaps block light; they are not seen."},
+        {"Barn Door Length Top (m)", false, 0.01f, 1, "The +Y flap's length (0: no flap). Flaps block light; they are not seen."},
+        {"Barn Door Length Bottom (m)", false, 0.01f, 1, "The -Y flap's length (0: no flap). Flaps block light; they are not seen."},
+    }};
+
+    std::array<float, kAreaLightFields.size()> s_areaLightDrafts{};
+
+    float& AreaLightFieldValue(LightComponent& light, size_t index)
+    {
+        switch(index)
+        {
+        case 0: return light.areaWidth;
+        case 1: return light.areaHeight;
+        case 2: return light.areaDiameter;
+        case 3: return light.areaSpread;
+        default: break;
+        }
+
+        return index < 8 ? light.barnDoorAngles[index - 4] : light.barnDoorLengths[index - 8];
+    }
+
+    float DisplayedAreaLightValue(const LightComponent& light, size_t index)
+    {
+        const float value = AreaLightFieldValue(const_cast<LightComponent&>(light), index);
+        return kAreaLightFields[index].degrees ? ToDegrees(value) : value;
+    }
+
+    void RefreshAreaLightDrafts(const LightComponent& light)
+    {
+        for(size_t index = 0; index < kAreaLightFields.size(); ++index)
+        {
+            s_areaLightDrafts[index] = DisplayedAreaLightValue(light, index);
+        }
+    }
 }
 
 namespace
@@ -66,7 +125,8 @@ namespace
         }
 
         if(fieldIndex == kAngularRadiusField) return type == LightType::Directional;
-        if(fieldIndex == kSourceRadiusField) return type != LightType::Directional;
+        // Area lights: the panel's own size replaces the source radius.
+        if(fieldIndex == kSourceRadiusField) return type != LightType::Directional && type != LightType::Area;
         return type == LightType::Spot;
     }
 }
@@ -215,6 +275,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
 
             m_lightColorDraft = object.light->color;
             s_lightColorInputDraft = object.light->colorInput;
+            RefreshAreaLightDrafts(*object.light);
         }
     }
 
@@ -296,7 +357,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     }
 
     // One history entry per type change; every other field is kept for a later switch back.
-    const char* typeNames[] = {"Point", "Spot", "Directional"};
+    const char* typeNames[] = {"Point", "Spot", "Directional", "Area"};
     int typeIndex = static_cast<int>(light.type);
 
     if(ImGui::Combo("Type", &typeIndex, typeNames, IM_ARRAYSIZE(typeNames)) && !blocked &&
@@ -413,6 +474,115 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         }
     }
 
+    // Area lights (2026-12-23): the shape, its size, two-sided, spread, barn doors and source texture.
+    if(light.type == LightType::Area)
+    {
+        const char* shapeNames[] = {"Rectangle", "Disk"};
+        int shapeIndex = static_cast<int>(light.areaShape);
+
+        if(ImGui::Combo("Shape", &shapeIndex, shapeNames, IM_ARRAYSIZE(shapeNames)) && !blocked &&
+            shapeIndex != static_cast<int>(light.areaShape))
+        {
+            auto edited = light;
+            edited.areaShape = static_cast<AreaLightShape>(shapeIndex);
+            CommitObjectLight(scene, *selection, object.light, edited);
+        }
+
+        bool twoSided = light.areaTwoSided;
+
+        if(ImGui::Checkbox("Two Sided", &twoSided) && !blocked)
+        {
+            auto edited = light;
+            edited.areaTwoSided = twoSided;
+            CommitObjectLight(scene, *selection, object.light, edited);
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Off: only the front (+Z) face emits; the back is black. On: both faces emit, sharing the flux.");
+        }
+
+        const bool disk = light.areaShape == AreaLightShape::Disk;
+
+        for(size_t index = 0; index < kAreaLightFields.size(); ++index)
+        {
+            const AreaLightNumericField& field = kAreaLightFields[index];
+
+            if((field.shapes == 1 && disk) || (field.shapes == 2 && !disk))
+            {
+                continue;
+            }
+
+            if(index == 4)
+            {
+                ImGui::TextDisabled("Barn Doors");
+            }
+
+            float& draft = s_areaLightDrafts[index];
+            const InspectorDragSpec drag{field.speed};
+            const auto result = InspectorDragFloatTransformWidth(field.label, draft, drag);
+
+            if(ImGui::IsItemHovered() && field.tooltip)
+            {
+                ImGui::SetTooltip("%s", field.tooltip);
+            }
+
+            if(result == InspectorDragResult::Committed && !blocked)
+            {
+                if(!std::isfinite(draft))
+                {
+                    m_lightEditStatus = "Enter a complete finite number; authored value was preserved.";
+                }
+                else
+                {
+                    auto edited = light;
+                    AreaLightFieldValue(edited, index) = field.degrees ? ToRadians(draft) : draft;
+                    CommitObjectLight(scene, *selection, object.light, edited);
+                }
+            }
+
+            if(result == InspectorDragResult::Committed || result == InspectorDragResult::Cancelled)
+            {
+                draft = DisplayedAreaLightValue(light, index);
+            }
+        }
+
+        // AL6: a project-relative image (Radiance .hdr, PNG, JPEG, TGA or BMP), as the lens dirt texture.
+        char textureBuffer[1024] = {};
+        std::snprintf(textureBuffer, sizeof(textureBuffer), "%s", light.areaSourceTexture.c_str());
+        ImGui::InputText("Source Texture", textureBuffer, sizeof(textureBuffer));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("An image over the panel, relative to the project folder (for example Textures/Softbox.hdr). It is\n"
+                "normalized by its average luminance, so it changes the panel's look and color but not its flux.");
+        }
+
+        if(ImGui::IsItemDeactivatedAfterEdit() && !blocked && light.areaSourceTexture != textureBuffer)
+        {
+            auto edited = light;
+            edited.areaSourceTexture = textureBuffer;
+            CommitObjectLight(scene, *selection, object.light, edited);
+        }
+
+        if(!light.areaSourceTexture.empty())
+        {
+            ImGui::SameLine();
+
+            if(ImGui::SmallButton("X##AreaTextureClear") && !blocked)
+            {
+                auto edited = light;
+                edited.areaSourceTexture.clear();
+                CommitObjectLight(scene, *selection, object.light, edited);
+            }
+        }
+
+        // AL3: the luminance the flux gives this panel, read-only.
+        const float faces = light.areaTwoSided ? 2.0f : 1.0f;
+        const double luminance = double(light.intensity) / (3.14159265358979 * double((std::max)(light.AreaFaceArea(), 1.0e-12f)) * faces);
+        ImGui::TextDisabled("Luminance: %.4g nits", luminance);
+    }
+
     ImGui::EndDisabled();
 
     // Explain the renderer's actual treatment, so shadow ownership is never silent.
@@ -432,6 +602,10 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         {
             ImGui::TextDisabled("Unshadowed: an earlier Directional Light owns shadows.");
         }
+    }
+    else if(light.type == LightType::Area)
+    {
+        ImGui::TextDisabled("Ray-traced soft shadows; seen by the camera, mirrors and glass.");
     }
     else
     {

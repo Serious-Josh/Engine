@@ -36,9 +36,14 @@ static const uint SCENE_LIGHT_MESH = 5u;
 // the matching structured SRV), bound by descriptor index with the light count (SceneLightConstants). Callers read only
 // indices below the count. A structured view, not a raw one: exhaustive light loops run measurably faster with it
 // (Dynamic_Many_Light_StructuredBuffer_AB).
+// Area lights: the Area Light helpers (extension records in the same buffer; AreaLights.hlsli).
+#include "AreaLights.hlsli"
+
 GPULight SceneLightLoad(uint lightBufferIndex, uint lightIndex)
 {
     StructuredBuffer<GPULight> lights = ResourceDescriptorHeap[lightBufferIndex];
+    // Area lights: their extension records live in the same buffer (AreaLights.hlsli g_sceneLightBufferIndex).
+    g_sceneLightBufferIndex = lightBufferIndex;
     return lights[lightIndex];
 }
 
@@ -50,7 +55,8 @@ static const float SCENE_LIGHT_MINIMUM_DISTANCE = 0.01f;
 // true point light; Directionals have none (their padding.x is the moon flag).
 float SceneLightSourceRadius(GPULight light)
 {
-    return light.type == SCENE_LIGHT_DIRECTIONAL || light.type == SCENE_LIGHT_MESH ? 0.0f : max(light.padding.y, 0.0f);
+    return light.type == SCENE_LIGHT_DIRECTIONAL || light.type == SCENE_LIGHT_MESH || light.type == SCENE_LIGHT_AREA ? 0.0f :
+        max(light.padding.y, 0.0f);
 }
 
 // A sphere light's unoccluded incidence relative to its intensity, L * Omega / I with L = I / (pi r^2) and the cone it
@@ -94,6 +100,13 @@ float3 EvaluateSceneLightIncidence(GPULight light, float3 surfacePosition, out f
         }
 #endif
         return light.radiance;
+    }
+
+    // Area lights: a point at the panel's centre with its cosine lobe (AL7); path tracing and the Ray Tracing mode's deferred
+    // lighting evaluate the panel itself.
+    if(light.type == SCENE_LIGHT_AREA)
+    {
+        return SceneAreaLightApproximateIncidence(light, surfacePosition, directionToLight);
     }
 
     float3 toLight = light.position - surfacePosition;

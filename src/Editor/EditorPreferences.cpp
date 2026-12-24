@@ -227,6 +227,64 @@ EditorPreferences EditorPreferences::Parse(std::string_view text, LoadResult& re
         }
     }
 
+    const auto assetEditors = document.find("assetEditors");
+
+    if(assetEditors != document.end() && assetEditors->is_object())
+    {
+        // Malformed entries are skipped one by one; nothing here is worth a message.
+        const auto openTabs = assetEditors->find("openTabs");
+
+        if(openTabs != assetEditors->end() && openTabs->is_object())
+        {
+            for(const auto& [project, tabs] : openTabs->items())
+            {
+                if(!tabs.is_array())
+                {
+                    continue;
+                }
+
+                auto& entries = preferences.m_assetEditors.openTabs[project];
+
+                for(const auto& tab : tabs)
+                {
+                    const auto type = tab.is_object() ? tab.find("type") : tab.end();
+                    const auto asset = tab.is_object() ? tab.find("asset") : tab.end();
+
+                    if(type != tab.end() && type->is_string() && asset != tab.end() && asset->is_string())
+                    {
+                        entries.push_back({type->get<std::string>(), asset->get<std::string>()});
+                    }
+                }
+            }
+        }
+
+        const auto activeTab = assetEditors->find("activeTab");
+
+        if(activeTab != assetEditors->end() && activeTab->is_object())
+        {
+            for(const auto& [project, index] : activeTab->items())
+            {
+                if(index.is_number_integer())
+                {
+                    preferences.m_assetEditors.activeTab[project] = index.get<int>();
+                }
+            }
+        }
+
+        const auto categories = assetEditors->find("detailsCategories");
+
+        if(categories != assetEditors->end() && categories->is_object())
+        {
+            for(const auto& [name, open] : categories->items())
+            {
+                if(open.is_boolean())
+                {
+                    preferences.m_assetEditors.detailsCategories[name] = open.get<bool>();
+                }
+            }
+        }
+    }
+
     const auto recent = document.find("recentProjects");
 
     if(recent != document.end() && recent->is_array())
@@ -296,6 +354,42 @@ std::string EditorPreferences::Serialize() const
 
     scripts["changesWhilePlaying"] = ScriptChangesWhilePlayingName(m_scripts.changesWhilePlaying);
 
+    // Written only once there is something to remember, so older preference files stay byte-identical.
+    if(!m_assetEditors.openTabs.empty() || !m_assetEditors.activeTab.empty() ||
+       !m_assetEditors.detailsCategories.empty() || document.contains("assetEditors"))
+    {
+        nlohmann::json openTabs = nlohmann::json::object();
+
+        for(const auto& [project, tabs] : m_assetEditors.openTabs)
+        {
+            nlohmann::json entries = nlohmann::json::array();
+
+            for(const auto& tab : tabs)
+            {
+                entries.push_back({{"type", tab.type}, {"asset", tab.asset}});
+            }
+
+            openTabs[project] = std::move(entries);
+        }
+
+        nlohmann::json activeTab = nlohmann::json::object();
+
+        for(const auto& [project, index] : m_assetEditors.activeTab)
+        {
+            activeTab[project] = index;
+        }
+
+        nlohmann::json categories = nlohmann::json::object();
+
+        for(const auto& [name, open] : m_assetEditors.detailsCategories)
+        {
+            categories[name] = open;
+        }
+
+        document["assetEditors"] = {{"openTabs", std::move(openTabs)}, {"activeTab", std::move(activeTab)},
+            {"detailsCategories", std::move(categories)}};
+    }
+
     nlohmann::json recent = nlohmann::json::array();
 
     for(const auto& project : m_recentProjects)
@@ -353,6 +447,16 @@ const ScriptPreferences& EditorPreferences::GetScripts() const noexcept
 void EditorPreferences::SetScripts(const ScriptPreferences& scripts)
 {
     m_scripts = scripts;
+}
+
+const AssetEditorPreferences& EditorPreferences::GetAssetEditors() const noexcept
+{
+    return m_assetEditors;
+}
+
+void EditorPreferences::SetAssetEditors(const AssetEditorPreferences& assetEditors)
+{
+    m_assetEditors = assetEditors;
 }
 
 const std::vector<RecentProject>& EditorPreferences::GetRecentProjects() const noexcept

@@ -25,7 +25,7 @@ bool Editor::CanStartPhysics() const
 {
     return !m_sceneOperationPending && !m_fileRequest && !m_renameIntent &&
         !HasBlockingObjectCreation() && !HasBlockingMaterialOperation() && !HasPendingSceneHistoryOperation() &&
-        !m_transformFieldEditing && !m_gizmoWasUsing && !m_inspectorPanel.HasUnsavedChanges();
+        !m_transformFieldEditing && !m_gizmoWasUsing && !HasUnsavedAssetEdits();
 }
 
 void Editor::DrawPhysicsControls()

@@ -55,8 +55,8 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
     // Establish the active transaction and renderer association before any GPU
     // polling, source validation or fallible adoption staging.
     if (!runtime.m_meshResidency || runtime.m_meshResidency->token != sceneToken ||
-        sceneToken.runtimeIdentity != runtime.GetRuntimeIdentity() || !renderer.m_sceneResourceLifetime ||
-        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
+        sceneToken.runtimeIdentity != runtime.GetRuntimeIdentity() || !renderer.m_scene->sceneResourceLifetime ||
+        renderer.m_scene->sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         return result(Status::Stale, "Scene preparation token or active renderer scene session changed.");
     }
@@ -68,24 +68,24 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
 
     // Preserve failure/retry precedence at the exclusive publication boundary.
     if (renderer.m_commandSubmissionAttempted || renderer.m_resizeFailed ||
-        renderer.m_sceneInitializationAttempt.failed)
+        renderer.m_scene->sceneInitializationAttempt.failed)
     {
         return result(Status::Failed, "Renderer submission or resource state requires checked recovery.");
     }
 
     if (runtime.HasPreparedScene() || runtime.HasMaterialAssignment() ||
-        renderer.m_sceneInitializationAttempt.candidate ||
+        renderer.m_scene->sceneInitializationAttempt.candidate ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration)
     {
         return result(Status::Retry, "Finish the outstanding scene transaction or command recording before publication.");
     }
 
-    if (renderer.m_geometryUpdateFailed || !renderer.m_materialPublication.revision)
+    if (renderer.m_scene->geometryUpdateFailed || !renderer.m_scene->materialPublication.revision)
     {
         return result(Status::Failed, "Renderer geometry state requires checked recovery.");
     }
 
-    auto& resources = renderer.m_rayTracingScene;
+    auto& resources = renderer.m_scene->rayTracingScene;
 
     if (!resources.m_membership || resources.m_membership->submissionUncertain)
     {
@@ -188,7 +188,7 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         RayTracingSceneResources::AdoptionEvidence evidence;
         detailTiming.emplace(StreamingTelemetry::Metric::PublicationAdoptionNs);
         const auto adoption = resources.PrepareCandidateAdoption(candidate, adoptionEntries,
-            renderer.m_materialPublication.desired.size(), evidence, error, &failedObjectID);
+            renderer.m_scene->materialPublication.desired.size(), evidence, error, &failedObjectID);
         detailTiming.reset();
 
         if (adoption == RayTracingSceneResources::AdoptionReadiness::Unsupported)
@@ -216,7 +216,7 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
                 }
             }
             else if (!renderer.m_selectionMaskCandidate ||
-                renderer.m_selectionMaskCandidateLifetime != renderer.m_sceneResourceLifetime ||
+                renderer.m_selectionMaskCandidateLifetime != renderer.m_scene->sceneResourceLifetime ||
                 !renderer.m_selectionMaskCandidate->IsCompatible(layout))
             {
                 return result(Status::Retry, "Prepare a compatible selection-mask pipeline for this renderer lifetime.");
@@ -230,9 +230,9 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
         Readiness readiness;
         readiness.status = Status::Ready;
         readiness.runtimeIdentity = runtime.GetRuntimeIdentity();
-        readiness.rendererLifetime = renderer.m_sceneResourceLifetime;
+        readiness.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
 
-        readiness.materialRevision = renderer.m_materialPublication.revision;
+        readiness.materialRevision = renderer.m_scene->materialPublication.revision;
         readiness.candidateFence = evidence.fence;
         readiness.fenceLifetime = evidence.fenceLifetime;
 
@@ -260,10 +260,10 @@ MeshResidencyPublication::Readiness MeshResidencyPublication::CheckPrepared(Rend
 
 bool MeshResidencyPublication::CanPrepareGeometry(const Renderer& renderer, const FileSceneRuntime& runtime) noexcept
 {
-    return renderer.m_sceneResourceLifetime && renderer.m_sceneResourceIdentity == runtime.GetScene().GetIdentity() &&
-        !renderer.m_sceneInitializationAttempt.candidate && !renderer.m_sceneInitializationAttempt.failed &&
+    return renderer.m_scene->sceneResourceLifetime && renderer.m_scene->sceneResourceIdentity == runtime.GetScene().GetIdentity() &&
+        !renderer.m_scene->sceneInitializationAttempt.candidate && !renderer.m_scene->sceneInitializationAttempt.failed &&
         !renderer.m_commandRecordingGeneration && !renderer.m_activeRecordingGeneration &&
-        !renderer.m_commandSubmissionAttempted && !renderer.m_resizeFailed && !renderer.m_geometryUpdateFailed &&
+        !renderer.m_commandSubmissionAttempted && !renderer.m_resizeFailed && !renderer.m_scene->geometryUpdateFailed &&
         !runtime.HasPreparedScene() && !runtime.HasMaterialAssignment();
 }
 
@@ -373,7 +373,7 @@ bool MeshResidencyPublication::PrepareValidatedSelectionMask(Renderer& renderer,
             return true;
         }
 
-        if (renderer.m_selectionMaskCandidateLifetime == renderer.m_sceneResourceLifetime &&
+        if (renderer.m_selectionMaskCandidateLifetime == renderer.m_scene->sceneResourceLifetime &&
             renderer.m_selectionMaskCandidate && renderer.m_selectionMaskCandidate->IsCompatible(layout))
         {
             return true;
@@ -388,7 +388,7 @@ bool MeshResidencyPublication::PrepareValidatedSelectionMask(Renderer& renderer,
         }
 
         renderer.m_selectionMaskCandidate.swap(candidate);
-        renderer.m_selectionMaskCandidateLifetime = renderer.m_sceneResourceLifetime;
+        renderer.m_selectionMaskCandidateLifetime = renderer.m_scene->sceneResourceLifetime;
         return true;
     }
     catch (const std::exception& exception)
@@ -534,7 +534,7 @@ bool MeshResidencyPublication::Prepare(Renderer& renderer, const FileSceneRuntim
         m_candidate = std::move(candidate);
         m_proof = std::move(proof);
         m_sceneToken = sceneToken;
-        m_rendererLifetime = renderer.m_sceneResourceLifetime;
+        m_rendererLifetime = renderer.m_scene->sceneResourceLifetime;
         m_submitted = std::chrono::steady_clock::now();
         m_boundaries = 0;
         return true;
@@ -566,8 +566,8 @@ MeshResidencyPublication::AcceptanceResult MeshResidencyPublication::PublishAtBo
     ++m_boundaries;
 
     if (runtime.GetRuntimeIdentity() != m_sceneToken.runtimeIdentity ||
-        renderer.m_sceneResourceLifetime != m_rendererLifetime ||
-        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
+        renderer.m_scene->sceneResourceLifetime != m_rendererLifetime ||
+        renderer.m_scene->sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         Cancel();
         return {Status::Stale, "Coordinated candidate belongs to an obsolete scene or renderer lifetime."};
@@ -627,7 +627,7 @@ void MeshResidencyPublication::ApplyPreparedPublication(Renderer& renderer, File
     // allocation, GPU submission/wait or recoverable failure after this point.
     assert(std::this_thread::get_id() == m_thread);
     assert(!renderer.m_commandRecordingGeneration && !renderer.m_activeRecordingGeneration);
-    renderer.m_rayTracingScene.AdoptPreparedCandidate(*m_candidate, evidence);
+    renderer.m_scene->rayTracingScene.AdoptPreparedCandidate(*m_candidate, evidence);
     // SHARC.4B: new residency changes the traced geometry; history is not reset here, but radiance is invalid.
     renderer.InvalidateSceneLighting(SceneLightingInvalidation::Membership);
 

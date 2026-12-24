@@ -380,10 +380,11 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer
         src/assets/AssetID.cpp
         src/assets/AssetRecord.cpp src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp
         src/Project/ProjectPaths.cpp src/Scene/DecalComponent.cpp src/Scene/Accumulation/AccumulationBricks.cpp
+        src/Scene/Accumulation/PaintCanvas.cpp
         src/assets/AssetReferenceScan.cpp src/Editor/AccumulationBrushShapes.cpp src/Editor/Brush/BrushStroke.cpp
         src/Editor/Brush/BrushTips.cpp)
     target_include_directories(DecalTests PRIVATE src)
-    target_link_libraries(DecalTests PRIVATE bcrypt nlohmann_json)
+    target_link_libraries(DecalTests PRIVATE bcrypt nlohmann_json zstd)
 endif()
 
 # Working color space CS-P3 local-only test: matrices, luminance, light colors, the setting, sky coefficients. CPU only.
@@ -412,6 +413,7 @@ target_include_directories(EngineMemoryRegistryDisabled PRIVATE src)
 
 add_library(EngineCore OBJECT
     src/Engine/Engine.cpp
+    src/Engine/AssetPreviewStage.cpp
     src/Engine/BuildGame.cpp
     src/Engine/DxrPreparationTasks.cpp
     src/Engine/SceneEnvironment.cpp
@@ -428,6 +430,7 @@ add_library(EngineCore OBJECT
     src/assets/ProjectMeshPreparationService.cpp
     src/assets/ProjectMeshDiskCache.cpp
     src/assets/SourceDigestMemo.cpp
+    src/assets/ContentDigestCache.cpp
     src/assets/CookedSurface.cpp
     src/assets/AssetReferenceScan.cpp
     src/assets/CookedScene.cpp
@@ -446,6 +449,7 @@ add_library(EngineCore OBJECT
     src/Scene/FileSceneDecalTextures.cpp
     src/Scene/SceneRuntimeDecals.cpp
     src/Scene/Accumulation/AccumulationBricks.cpp
+    src/Scene/Accumulation/PaintCanvas.cpp
     src/Scene/SceneAccumulation.cpp
     src/Scene/FileSceneWarmCache.cpp
     src/Platform/Windows/WindowsWindow.cpp
@@ -460,6 +464,7 @@ add_library(EngineCore OBJECT
     src/Renderer/Renderer.cpp
     src/Renderer/RendererColorSpaceSwitch.cpp
     src/Renderer/LegacyLightingResources.cpp
+    src/Renderer/Passes/AreaLightShadowPass.cpp
     src/Renderer/RendererReadiness.cpp
     src/Renderer/RendererConfigurationPreparation.cpp
     src/Renderer/ConfigurationPreparation.cpp
@@ -470,8 +475,10 @@ add_library(EngineCore OBJECT
     src/Renderer/Latency/ReflexLatency.cpp
     src/Renderer/Presentation/FramePresenter.cpp
     src/Renderer/Preview/MaterialPreviewRenderer.cpp
+    src/Renderer/Preview/MaterialPreviewInteractive.cpp
     src/Renderer/Preview/MaterialThumbnailDiskCache.cpp
     src/Renderer/Preview/MaterialThumbnailValidation.cpp
+    src/Renderer/Preview/MaterialThumbnailWorker.cpp
     src/Renderer/ProjectTextureLoader.cpp
     src/Renderer/OpacityTexturePreparation.cpp
     src/Renderer/TextureCompression.cpp
@@ -574,6 +581,7 @@ add_library(EngineCore OBJECT
     src/Renderer/RendererEnvironmentPreparation.cpp
     src/Renderer/RendererPhysicalSky.cpp
     src/Renderer/RendererGeometryUploads.cpp
+    src/Renderer/RendererSceneSlots.cpp
     src/Renderer/RendererLatency.cpp
     src/Renderer/RendererPresentation.cpp
     src/Renderer/RendererDisplay.cpp
@@ -600,6 +608,7 @@ add_library(EngineCore OBJECT
     src/Editor/GenericComponentDrawer.cpp
     src/Editor/CameraControls.cpp
     src/Editor/LightControls.cpp
+    src/Editor/AreaLightHandles.cpp
     src/Editor/CharacterControllerDiagnosticsControls.cpp
     src/Editor/ViewportMaterialDrop.cpp
     src/Editor/EditorWorkspace.cpp
@@ -612,6 +621,12 @@ add_library(EngineCore OBJECT
     src/Editor/SvgIconRasterizer.cpp
     src/Editor/InspectorPanel.cpp
     src/Editor/InspectorPanelTextureImport.cpp
+    src/Editor/MaterialDetailsPanel.cpp
+    src/Editor/AssetEditorTabs.cpp
+    src/Editor/AssetPreviewViewport.cpp
+    src/Editor/AssetEditorTabsEditor.cpp
+    src/Editor/MeshDetailsPanel.cpp
+    src/Editor/MeshImportUnitsEditor.cpp
     src/Editor/InspectorNumericDrag.cpp
     src/assets/ProjectAssetDeletion.cpp
     src/assets/ProjectAssetRename.cpp
@@ -626,6 +641,7 @@ add_library(EngineCore OBJECT
     src/Renderer/Decals/DecalLights.cpp
     src/Renderer/Passes/DecalResolvePass.cpp
     src/Renderer/Accumulation/AccumulationVolume.cpp
+    src/Renderer/Accumulation/PaintCanvasTextures.cpp
     src/Renderer/Decals/DecalSpawnQueue.cpp
     src/Scene/SceneDecalCapture.cpp
     src/Editor/DecalControls.cpp
@@ -674,6 +690,8 @@ add_library(EngineCore OBJECT
     src/Renderer/EditorColliderOverlay.cpp
     src/Renderer/FrameLighting.cpp
     src/Renderer/SceneLightBuffer.cpp
+    src/Renderer/AreaLightTextures.cpp
+    src/Renderer/RendererAreaLights.cpp
     src/Renderer/MeshLights.cpp
     src/Renderer/LightSampling/LightSamplingData.cpp
     src/Renderer/LightSampling/LightSamplingBuffer.cpp
@@ -814,6 +832,7 @@ add_library(EngineCore OBJECT
     src/Editor/GamePlayControls.cpp
     src/Editor/ScriptControls.cpp
     src/Editor/ScriptSourceWatcher.cpp
+    src/Engine/ProjectFileWatcher.cpp
     src/Editor/AudioControls.cpp
     src/Editor/AcousticControls.cpp
     src/Editor/VoxelControls.cpp
@@ -916,6 +935,8 @@ if(ENGINE_BUILD_DIAGNOSTICS)
         $<$<CONFIG:Debug>:src/assets/tests/DevelopmentCookedMeshProviderVerification.cpp>
         $<$<CONFIG:Debug>:src/assets/tests/CookedMeshPreparationVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/MaterialLocateVerification.cpp>
+        $<$<CONFIG:Debug>:src/Engine/tests/AssetEditorTabsVerification.cpp>
+        $<$<CONFIG:Debug>:src/Engine/tests/SceneSlotVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/ViewportPanVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/VoxelEditorVerification.cpp>
         $<$<CONFIG:Debug>:src/Engine/tests/VoxelOverlayVerification.cpp>
@@ -970,6 +991,8 @@ if(ENGINE_VERIFICATION_AVAILABLE)
     target_link_libraries(Engine PRIVATE $<$<CONFIG:Debug>:EngineVerification>)
 endif()
 add_executable(EngineRuntime WIN32 src/runtime_main.cpp)
+# Asset editor stage 2: Engine.h's includes put runtime_main.cpp over the Debug section limit, as for Engine.cpp.
+set_source_files_properties(src/runtime_main.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/bigobj>")
 target_link_libraries(EngineRuntime PRIVATE EngineCore shell32)
 engine_use_agility(EngineRuntime)
 if(ENGINE_VERIFICATION_AVAILABLE)

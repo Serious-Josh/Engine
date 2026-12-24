@@ -241,6 +241,22 @@ float DecalGridLine(float3 position, float3 normal, float spacing)
     return saturate(near.x + near.y + near.z);
 }
 
+// A cell's decal count for the Decals Draw Mode: paint canvas tiles (hidden decals) are left out.
+uint DecalDrawModeCellCount(StructuredBuffer<GPUDecalCell> cells, uint slot)
+{
+    StructuredBuffer<GPUDecalRecord> records = ResourceDescriptorHeap[recordBufferIndex];
+    const uint count = cells[slot].count;
+    const uint listed = min(count, DECALS_PER_CELL);
+    uint canvases = 0u;
+
+    for(uint entry = 0u; entry < listed; ++entry)
+    {
+        canvases += (records[SurfaceAccumulationCellEntry(cells, slot, entry)].flags & DECAL_CANVAS) != 0u ? 1u : 0u;
+    }
+
+    return count - canvases;
+}
+
 // The Draw Mode color of a surface pixel.
 float3 DecalDrawModeColor(float3 position, float3 normal, float3 resolvedColor)
 {
@@ -253,13 +269,13 @@ float3 DecalDrawModeColor(float3 position, float3 normal, float3 resolvedColor)
         {
             StructuredBuffer<GPUDecalCell> cells = ResourceDescriptorHeap[cellBufferIndex];
             const uint slot = DecalCellFind(cells, key, hashMask, maximumProbe);
-            count = slot != DECAL_INDEX_NONE ? cells[slot].count : 0u;
+            count = slot != DECAL_INDEX_NONE ? DecalDrawModeCellCount(cells, slot) : 0u;
 
             if(dynamicMaximumProbe != 0u)
             {
                 StructuredBuffer<GPUDecalCell> dynamicCells = ResourceDescriptorHeap[dynamicCellBufferIndex];
                 const uint dynamicSlot = DecalCellFind(dynamicCells, key, dynamicHashMask, dynamicMaximumProbe);
-                count += dynamicSlot != DECAL_INDEX_NONE ? dynamicCells[dynamicSlot].count : 0u;
+                count += dynamicSlot != DECAL_INDEX_NONE ? DecalDrawModeCellCount(dynamicCells, dynamicSlot) : 0u;
             }
         }
 

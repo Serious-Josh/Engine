@@ -489,7 +489,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     error.clear();
 
     // Editor-only, owner-thread, current-renderer capture, as for Light wireframes.
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() && renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() && renderer.m_scene->sceneResourceLifetime != 0;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
     {
@@ -497,7 +497,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
         return false;
     }
 
-    if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
+    if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_scene->sceneResourceLifetime))
     {
         error = "Air Motor wireframes cannot join an overlay captured for another scene.";
         return false;
@@ -730,7 +730,7 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     {
         overlay.scene = m_scene.GetIdentity();
         overlay.structureRevision = m_scene.GetStructureRevision();
-        overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
+        overlay.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
     }
 
     if(wireframes.size() + selectedWireframes.size() > EditorColliderOverlay::MaxColliders - (std::min)(overlay.GetColliderCount(),

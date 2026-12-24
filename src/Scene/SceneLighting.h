@@ -37,6 +37,19 @@ struct ResolvedSceneLight
     float outerConeAngle = 0.0f;
     // LightComponent::colorInput (CS10/CS10c).
     ColorInput colorInput;
+    // Area lights (Area only): the panel's width axis (world +X of the object, unit, orthogonal to direction; the height axis
+    // is cross(direction, tangent)) and the LightComponent's area fields.
+    Vector3 tangent{1.0f, 0.0f, 0.0f};
+    AreaLightShape areaShape = AreaLightShape::Rectangle;
+    float areaWidth = 1.0f;
+    float areaHeight = 1.0f;
+    float areaDiameter = 1.0f;
+    bool areaTwoSided = false;
+    float areaSpread = LightComponent::MaximumAreaSpread;
+    std::array<float, AreaLightFlapCount> barnDoorAngles{};
+    std::array<float, AreaLightFlapCount> barnDoorLengths{};
+    // Project-relative path of the panel's source texture (empty: none).
+    std::string areaSourceTexture;
 
     // The owning scene object's stable ID. Identity only: no lighting path reads it (RTXPT.3 RTXDI only).
     std::string objectID;
@@ -86,6 +99,27 @@ struct SceneLightingSnapshot
 // no singular axis, no shear, no reflection); positive scale is removed and full roll is kept.
 bool ResolveLightWorldPlacement(const Matrix4& world, LightType type, Vector3& position, Vector3& direction,
     std::string* error = nullptr);
+
+// Area lights: the unit world +X axis of a Light with a valid basis (its panel's width axis); false when the basis is invalid.
+bool ResolveAreaLightTangent(const Matrix4& world, Vector3& tangent, std::string* error = nullptr);
+
+// Area lights (editor overlay): the wireframe parts of an Area Light, under its rigid world: the panel outline (a flat unit Box,
+// edges +-0.5, scaled to width x height; a Disk is the unit ring, radius 1, scaled to its radius), the emission direction (unit
+// Arrows along +Z) and each barn door that has an effect (a flat Box hinged on its edge, leaning out by its angle).
+enum class AreaLightWireframeShape
+{
+    Box,
+    Ring,
+    Arrows
+};
+
+struct AreaLightWireframePart
+{
+    Matrix4 model;
+    AreaLightWireframeShape shape = AreaLightWireframeShape::Box;
+};
+
+std::vector<AreaLightWireframePart> BuildAreaLightWireframeModels(const Matrix4& rigidWorld, const LightComponent& light);
 
 // The rigid world (rotation and translation, scale removed) of a Light with a valid basis.
 bool BuildLightRigidWorld(const Matrix4& world, Matrix4& rigidWorld, std::string* error = nullptr);

@@ -20,7 +20,17 @@ cbuffer LightingConstants : register(b1)
     uint averageIndex;
     float3 cameraPosition;
     uint geometricIndex;
+    // Asset editor tabs (MaterialPreviewRenderer's PreviewFlags): 0 for the Inspector and thumbnails.
+    uint previewFlags;
 };
+
+static const uint PreviewFlagUnlit = 1u;
+static const uint PreviewFlagSky = 2u;
+
+// The ground plane's G-buffer marker: position.w (coverage elsewhere, never above 1).
+static const float PreviewGroundCoverage = 2.0f;
+// Asset editor stage 2 (P5-1): a mesh's unselected submeshes (neutral grey), drawn with previewCameraPosition.w = 3.
+static const float PreviewNeutralCoverage = 3.0f;
 
 SamplerState sampler0 : register(s0);
 // The fields of the previewed GPUMaterial its Legacy shading reads (MaterialPreviewRenderer's
@@ -334,9 +344,25 @@ GBufferOutput SpherePS(SphereOutput input, bool isFrontFace : SV_IsFrontFace)
         coverage = max(coverage, 1.0f / 1024.0f);
     }
 
+    // Asset editor tabs: the ground plane is drawn with previewCameraPosition.w = 2 (1 for every other draw).
+    if(previewCameraPosition.w > 2.5f)
+    {
+        coverage = PreviewNeutralCoverage;
+    }
+    else if(previewCameraPosition.w > 1.5f)
+    {
+        coverage = PreviewGroundCoverage;
+    }
+
     output.position = float4(input.worldPosition, coverage);
     output.geometricNormal = float4(N, metallic);
     return output;
+}
+
+// Asset editor tabs: wireframe lines, a constant color drawn over the lit image (or the background).
+float4 WireframePS(SphereOutput input) : SV_Target0
+{
+    return float4(0.55f, 0.75f, 1.0f, 1.0f);
 }
 
 // Forward transparency F0: emissive materials' emission, drawn after the lighting pass with the same geometry and depth
@@ -374,10 +400,23 @@ float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
     Texture2D<float4> positions = ResourceDescriptorHeap[positionIndex];
     float4 world = positions.Load(int3(int2(position.xy), 0));
     const uint opacityFlags = previewMaterialConstants.opacityFlags;
-    const bool forward = (opacityFlags & GPU_MATERIAL_OPACITY_FORWARD) != 0u;
+    // P5-1: a mesh's unselected submeshes take a neutral material, never the previewed one's lobes or transparency.
+    const bool neutralPart = world.w > 2.5f;
+    const bool forward = !neutralPart && (opacityFlags & GPU_MATERIAL_OPACITY_FORWARD) != 0u;
     uint2 cell = uint2(position.xy) / 16u;
     // Masked and forward materials show a checker behind them so their holes and transparency read as such.
     const float3 checker = ((cell.x + cell.y) & 1u) != 0u ? float3(0.045f, 0.045f, 0.045f) : float3(0.018f, 0.018f, 0.018f);
+    const bool sky = (previewFlags & PreviewFlagSky) != 0u;
+
+    if(world.w == 0.0f && sky)
+    {
+        // The Sky preset's background: a vertical gradient (screen space; the orbit view stays roughly level).
+        uint width;
+        uint height;
+        positions.GetDimensions(width, height);
+        const float up = saturate(1.0f - position.y / max(float(height), 1.0f));
+        return float4(lerp(float3(0.16f, 0.15f, 0.14f), float3(0.20f, 0.32f, 0.55f), up), 1.0f);
+    }
 
     if(world.w == 0.0f)
     {
@@ -403,8 +442,39 @@ float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
     float4 surface = normals.Load(int3(int2(position.xy), 0));
     float3 N = normalize(surface.xyz);
     float3 V = normalize(cameraPosition - world.xyz);
-    GPUMaterial material = PreviewMaterial();
     float4 sampled = materials.Load(int3(int2(position.xy), 0));
+
+    // Asset editor tabs: the ground plane, a neutral grid lit by the preset (never the previewed material).
+    if(world.w > 1.5f && world.w < 2.5f)
+    {
+        const float2 cells = world.xz * 2.0f;
+        const float2 grid = abs(frac(cells + 0.5f) - 0.5f) / max(fwidth(cells), 1.0e-4f);
+        const float gridLine = 1.0f - saturate(min(grid.x, grid.y));
+        const float fade = saturate(1.0f - length(world.xz) / 6.0f);
+        const float3 groundColor = lerp(0.16f, 0.30f, gridLine).xxx;
+        const float lit = sky ? 0.35f + 0.9f * saturate(dot(N, normalize(float3(0.4f, 0.8f, -0.3f)))) :
+            0.25f + 0.6f * saturate(N.y);
+        const float3 background = sky ? float3(0.16f, 0.15f, 0.14f) : float3(0.018f, 0.018f, 0.018f);
+        return float4(lerp(background, groundColor * lit, fade), 1.0f);
+    }
+
+    // Asset editor tabs: Unlit shows the surface color (emission is added by its own pass).
+    if((previewFlags & PreviewFlagUnlit) != 0u)
+    {
+        return float4(sampled.rgb, 1.0f);
+    }
+
+    GPUMaterial material = PreviewMaterial();
+
+    if(neutralPart)
+    {
+        material = (GPUMaterial)0;
+        material.diffuseOcclusion = 1.0f;
+        material.baseWeight = 1.0f;
+        material.dielectricF0 = 0.04f;
+        material.specularWeight = 1.0f;
+        material.specularColor = float3(1.0f, 1.0f, 1.0f);
+    }
     material.baseColor = sampled.rgb;
     material.roughness = sampled.a;
     material.metallic = geometry.Load(int3(int2(position.xy), 0)).a;
@@ -412,11 +482,24 @@ float4 LightingPS(float4 position : SV_POSITION) : SV_Target0
     float averageAlbedo = average.SampleLevel(sampler0, float2(material.roughness, 0.5f), 0);
     float3 radiance = lerp(material.baseColor, LegacyMaterialF0(material, material.baseColor, material.metallic),
         material.metallic) * 0.05f * surface.a; // AO affects ambient only, never studio direct lighting.
-    const float3 lights[3] = {
+    float3 lights[3] = {
         normalize(float3(-3.0f, 4.0f, -4.0f)),
         normalize(float3(4.0f, 1.0f, -1.0f)),
         normalize(float3(1.0f, 3.0f, 4.0f))};
-    const float strengths[3] = {3.5f, 1.2f, 2.0f};
+    float strengths[3] = {3.5f, 1.2f, 2.0f};
+
+    // Asset editor tabs, Sky preset: hemisphere sky light (blue above, warm ground below) and one sun; the studio's
+    // other two lights are off.
+    if(sky)
+    {
+        const float3 ambient = lerp(float3(0.16f, 0.15f, 0.14f), float3(0.20f, 0.32f, 0.55f), N.y * 0.5f + 0.5f);
+        radiance = lerp(material.baseColor, LegacyMaterialF0(material, material.baseColor, material.metallic),
+            material.metallic) * ambient * 2.0f * surface.a;
+        lights[0] = normalize(float3(0.4f, 0.8f, -0.3f));
+        strengths[0] = 4.0f;
+        strengths[1] = 0.0f;
+        strengths[2] = 0.0f;
+    }
 
     for(uint index = 0; index < 3; ++index)
     {

@@ -111,7 +111,9 @@ uint ReGIRSlotSeed(uint slot, uint seed)
 // distance from the light to the region; 0 for directional lights and lights that reach no point of the region.
 float ReGIRCellTarget(GPULight light, float3 low, float3 high, float cellSize)
 {
-    const float luminance = WorkingLuminanceWeights.x * light.radiance.x + WorkingLuminanceWeights.y * light.radiance.y + WorkingLuminanceWeights.z * light.radiance.z;
+    // Area lights: radiance is a radiance; times the face area it is the panel's intensity along its normal.
+    const float luminance = (WorkingLuminanceWeights.x * light.radiance.x + WorkingLuminanceWeights.y * light.radiance.y + WorkingLuminanceWeights.z * light.radiance.z) *
+        (light.type == SCENE_LIGHT_AREA ? light.cosInnerCone : 1.0f);
 
     if(light.type == SCENE_LIGHT_DIRECTIONAL || !(luminance > 0.0f) || !isfinite(luminance))
     {
@@ -121,7 +123,7 @@ float ReGIRCellTarget(GPULight light, float3 low, float3 high, float cellSize)
     const float3 offset = light.position - clamp(light.position, low, high);
     const float distanceSquared = dot(offset, offset);
     const float distance = sqrt(distanceSquared);
-    const float range = abs(light.range);
+    const float range = abs(light.range) + (light.type == SCENE_LIGHT_AREA ? max(light.padding.y, 0.0f) : 0.0f);
 
     if(!(distance < range))
     {

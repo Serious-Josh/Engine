@@ -11,7 +11,7 @@
 #include "assets/ProjectAssetResolver.h"
 #include "Renderer/TextureCompression.h"
 #include "imgui.h"
-#include "stb_image.h"
+#include "Renderer/ImageLoader.h"
 
 #include <algorithm>
 #include <array>
@@ -174,11 +174,14 @@ void InspectorPanel::LoadTextureImportSelection(const std::vector<std::filesyste
                 target.settingsError += " Saving replaces it.";
             }
 
-            if(!stbi_info(target.path.string().c_str(), &target.sourceWidth, &target.sourceHeight, &target.sourceChannels))
+            // The source's size and channels from its header (PNG, JPG, ... and DDS alike).
+            ImageInfo info;
+
+            if(ImageLoader::Info(target.path, info))
             {
-                target.sourceWidth = 0;
-                target.sourceHeight = 0;
-                target.sourceChannels = 0;
+                target.sourceWidth = static_cast<int>(info.width);
+                target.sourceHeight = static_cast<int>(info.height);
+                target.sourceChannels = static_cast<int>(info.channels);
             }
 
             m_textureImportTargets.push_back(std::move(target));
@@ -622,33 +625,6 @@ bool InspectorPanel::SaveTextureImport(const ProjectPaths& paths, const ProjectA
     return failures.empty();
 }
 
-InspectorPanel::HeightPrecision InspectorPanel::QueryHeightPrecision(const std::string& reference, const ProjectPaths& paths,
-    const ProjectAssetRegistry& registry)
-{
-    if(m_heightPrecision.reference == reference && m_heightPrecision.generation == m_heightPrecisionGeneration)
-    {
-        return m_heightPrecision;
-    }
-
-    HeightPrecision precision;
-    precision.reference = reference;
-    precision.generation = m_heightPrecisionGeneration;
-    const auto id = AssetID::ParseReference(reference);
-    const auto resolved = id ? ProjectAssetResolver::Resolve(paths, registry, *id) : AssetResolution{};
-
-    if(resolved.status == AssetAvailability::Available && TextureImport::IsCompressibleSource(resolved.resolvedPath))
-    {
-        TextureImportSettings settings;
-        precision.known = TextureImport::Load(resolved.resolvedPath, settings);
-        precision.path = resolved.resolvedPath;
-        precision.sixteenBit = settings.compressionAssigned && settings.compression == TextureCompression::R16;
-        precision.sixteenBitSource = stbi_is_16_bit(resolved.resolvedPath.string().c_str()) != 0;
-    }
-
-    m_heightPrecision = precision;
-    return precision;
-}
-
 bool InspectorPanel::SwitchHeightTo16Bit(const std::filesystem::path& texture, const ProjectPaths& paths,
     const ProjectAssetRegistry& registry)
 {
@@ -662,6 +638,5 @@ bool InspectorPanel::SwitchHeightTo16Bit(const std::filesystem::path& texture, c
     const std::string status = m_textureImportStatus;
     LoadTextureImportSelection(previous, paths, registry);
     m_textureImportStatus = status;
-    ++m_heightPrecisionGeneration;
     return saved;
 }

@@ -69,6 +69,8 @@ public:
         // Vertex colors: the vertex color target's SRV (Renderer::RecordVertexColorPass; UINT32_MAX: none this
         // frame).
         std::uint32_t vertexColorPrimaryIndex = 0xFFFFFFFFu;
+        // Area lights (AL2): the scene light buffer whose visible panels replace the pixels they cover (UINT32_MAX: none).
+        std::uint32_t areaLightBufferIndex = 0xFFFFFFFFu;
     };
 
     const std::string& FailureReason() const { return m_failure; }
@@ -214,9 +216,10 @@ public:
             std::uint32_t emissionIndex;
             std::uint32_t layerMapUVIndex;
             std::uint32_t vertexColorPrimaryIndex;
+            std::uint32_t areaLightBufferIndex;
         };
 
-        static_assert(sizeof(Constants) == 3 * 64 + 27 * 4, "Must match RrInputPreparationConstants");
+        static_assert(sizeof(Constants) == 3 * 64 + 28 * 4, "Must match RrInputPreparationConstants");
 
         Constants constants{};
         constants.inverseViewProjection = inputs.inverseViewProjection;
@@ -249,6 +252,7 @@ public:
         constants.emissionIndex = inputs.emission ? inputs.emission->GetSRVIndex() : 0xFFFFFFFFu;
         constants.layerMapUVIndex = inputs.layerMapUV ? inputs.layerMapUV->GetSRVIndex() : 0xFFFFFFFFu;
         constants.vertexColorPrimaryIndex = inputs.vertexColorPrimaryIndex;
+        constants.areaLightBufferIndex = inputs.areaLightBufferIndex;
 
         const D3D12_GPU_VIRTUAL_ADDRESS address =
             uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);

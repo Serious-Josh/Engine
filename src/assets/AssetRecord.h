@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <string>
+#include <vector>
 
 enum class AssetType : std::uint8_t
 {
@@ -31,12 +33,27 @@ enum class AssetType : std::uint8_t
     DecalMaterial
 };
 
+// Asset editor tabs AE6: a mesh's default material for one of its slots (the slot's id, a material asset reference). New
+// placements of the mesh copy these into the scene object's slot bindings; objects already placed keep theirs.
+struct MeshDefaultMaterial
+{
+    std::string slot;
+    std::string material;
+
+    bool operator==(const MeshDefaultMaterial&) const = default;
+};
+
 struct AssetRecord
 {
     AssetID id;
     AssetType type;
     std::filesystem::path relativePath;
     MeshImportUnits meshImportUnits;
+    // Meshes only; empty for every other asset (and for meshes without defaults).
+    std::vector<MeshDefaultMaterial> defaultMaterials;
+    // The mesh source (its level files' sizes and write times) the slots above were read from. A placement whose mesh is
+    // not loaded yet uses the defaults only while the source still matches (the slots cannot have changed).
+    std::string defaultMaterialsSource;
 };
 
 bool ValidateAssetRecord(const AssetRecord& record);

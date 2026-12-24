@@ -6,6 +6,7 @@
 #include "Renderer/Preview/MaterialThumbnailDiskCache.h"
 
 #include <chrono>
+#include <array>
 #include <deque>
 #include <future>
 #include <map>
@@ -38,10 +39,10 @@ public:
         MaterialThumbnailDiskCache::Source diskSource;
     };
 
-    // One retained entry per resident preview image (32 browser + 1 Scene Object Inspector), plus
+    // One retained entry per resident preview image (256 browser + 1 Scene Object Inspector), plus
     // entries for the eight admitted browser tiles and the inspector before their images exist.
     // Completed entries own no CPU bytes; kMaximumRetainedBytes bounds in-flight memory.
-    static constexpr size_t kJobCapacity = 42;
+    static constexpr size_t kJobCapacity = 272;
     static constexpr size_t kMaximumJobBytes = 64 * 1024 * 1024;
     static constexpr size_t kMaximumRetainedBytes = 128 * 1024 * 1024;
 
@@ -80,8 +81,11 @@ private:
         std::chrono::steady_clock::time_point nextSourceCheck{};
     };
 
-    // Retained entries re-check their source at most this often instead of on every frame.
+    // Retained entries re-check their source at most this often instead of on every frame. Material fixes (2026-12-24): with
+    // more than kSourceCheckEntries entries the interval stretches in proportion, so a folder of a few hundred meshes costs no
+    // more file-system checks per second than 32 did (the project file watcher reports edits at once anyway).
     static constexpr std::chrono::milliseconds kSourceCheckInterval{250};
+    static constexpr size_t kSourceCheckEntries = 32;
     struct Completion
     {
         Job job;
@@ -97,9 +101,15 @@ private:
 
     std::map<std::uint64_t, Entry> m_jobs;
     std::deque<std::uint64_t> m_pending;
-    std::future<Completion> m_worker;
-
-    std::uint64_t m_activeTicket = 0;
+    // Editor speed P3: two preparations run at once (each its own ticket); results are applied in Poll.
+    struct Worker
+    {
+        std::future<Completion> completion;
+        std::uint64_t ticket = 0;
+    };
+    static constexpr size_t kWorkerCount = 2;
+    std::array<Worker, kWorkerCount> m_workers;
+    void StartOn(Worker& worker);
     std::uint64_t m_nextTicket = 1;
     size_t m_retainedBytes = 0;
 };

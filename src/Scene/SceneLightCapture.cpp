@@ -147,7 +147,8 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
                 continue;
             }
 
-            if(index < 0 || cache.types[entry] == LightType::Directional)
+            // Area lights carry a panel frame the patch does not repack: a moved Area Light rebuilds the snapshot.
+            if(index < 0 || cache.types[entry] == LightType::Directional || cache.types[entry] == LightType::Area)
             {
                 patchable = false;
                 break;
@@ -181,7 +182,7 @@ std::shared_ptr<const SceneLightingSnapshot> FileSceneRuntime::CaptureSceneLight
                 light = cache.snapshot->additionalLights[static_cast<std::size_t>(source.snapshotIndex)];
             }
 
-            if(source.snapshotIndex < 0 || source.type == LightType::Directional ||
+            if(source.snapshotIndex < 0 || source.type == LightType::Directional || source.type == LightType::Area ||
                 !ResolveLightWorldPlacement(m_ecsShadow->Registry().Get<SceneEcs::WorldTransform>(source.entity).current, light.type,
                     light.position, light.direction))
             {
@@ -404,6 +405,13 @@ bool FileSceneRuntime::CaptureSceneLighting(SceneLightingSnapshot& snapshot, std
 
 namespace
 {
+    // Area lights: the overlay shape of a wireframe part.
+    ColliderOverlayShape AreaWireframeOverlayShape(AreaLightWireframeShape shape)
+    {
+        return shape == AreaLightWireframeShape::Ring ? ColliderOverlayShape::Cylinder :
+            shape == AreaLightWireframeShape::Arrows ? ColliderOverlayShape::Arrows : ColliderOverlayShape::Box;
+    }
+
     // One Light's wireframe models (roles are set when drawn): false when its placement is invalid (the Light is rejected).
     bool BuildLightWireframeModels(const Matrix4& world, const LightComponent& light, std::vector<ColliderOverlayMarker>& markers)
     {
@@ -434,6 +442,17 @@ namespace
         {
             markers.push_back({BuildDirectionalLightArrowsModel(rigidWorld), ColliderOverlayShape::Arrows, ColliderOverlayRole::Light,
                 0.0f});
+            return true;
+        }
+
+        // Area lights: the panel outline, its emission direction and its barn doors.
+        if(light.type == LightType::Area)
+        {
+            for(const AreaLightWireframePart& part : BuildAreaLightWireframeModels(rigidWorld, light))
+            {
+                markers.push_back({part.model, AreaWireframeOverlayShape(part.shape), ColliderOverlayRole::Light, 0.0f});
+            }
+
             return true;
         }
 
@@ -637,14 +656,14 @@ bool FileSceneRuntime::CaptureEditorLightWireframes(const Renderer& renderer, Ed
 
     rejected.clear();
     error.clear();
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() && renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() && renderer.m_scene->sceneResourceLifetime != 0;
     bool result = false;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
     {
         error = "Light wireframes require the active editable scene.";
     }
-    else if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
+    else if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_scene->sceneResourceLifetime))
     {
         error = "Light wireframes cannot join an overlay captured for another scene.";
     }
@@ -748,7 +767,7 @@ bool FileSceneRuntime::CaptureEditorLightWireframes(const Renderer& renderer, Ed
                 {
                     overlay.scene = m_scene.GetIdentity();
                     overlay.structureRevision = m_scene.GetStructureRevision();
-                    overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
+                    overlay.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
                 }
 
                 overlay.lightWireframes = std::move(wireframes);
@@ -792,8 +811,8 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
     error.clear();
 
     // Editor-only, owner-thread, current-renderer capture, as for collider overlays and frusta.
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() &&
-        renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() &&
+        renderer.m_scene->sceneResourceLifetime != 0;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
     {
@@ -801,7 +820,7 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
         return false;
     }
 
-    if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
+    if(overlay.scene != 0 && !overlay.Matches(m_scene, renderer.m_scene->sceneResourceLifetime))
     {
         error = "Light wireframes cannot join an overlay captured for another scene.";
         return false;
@@ -931,6 +950,17 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
             continue;
         }
 
+        // Area lights: the panel outline, its emission direction and its barn doors.
+        if(light.type == LightType::Area)
+        {
+            for(const AreaLightWireframePart& part : BuildAreaLightWireframeModels(rigidWorld, light))
+            {
+                target.push_back({part.model, AreaWireframeOverlayShape(part.shape), role, 0.0f});
+            }
+
+            continue;
+        }
+
         target.push_back({BuildSpotLightConeModel(rigidWorld, light.range, light.outerConeAngle),
             ColliderOverlayShape::Cone, role, 0.0f});
 
@@ -961,7 +991,7 @@ bool FileSceneRuntime::CaptureEditorLightWireframesWhole(const Renderer& rendere
     {
         overlay.scene = m_scene.GetIdentity();
         overlay.structureRevision = m_scene.GetStructureRevision();
-        overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
+        overlay.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
     }
 
     overlay.lightWireframes = std::move(wireframes);

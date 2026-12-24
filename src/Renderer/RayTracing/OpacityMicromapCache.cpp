@@ -32,7 +32,13 @@ namespace
     constexpr std::uint32_t MaximumSubdivisionLevel = 9;
     // A mesh's coarser levels are drawn small, and their large triangles would fill the scene budget at full subdivision.
     constexpr std::uint32_t CoarseSubdivisionLevel = 5;
-    constexpr float DynamicSubdivisionScale = 2.0f;
+    // FW6 sizing: ENGINE_PTS_OMMSCALE=<texels per micro-triangle edge> (default 2; smaller = finer micromaps, fewer unknown
+    // micro-triangles left to the alpha test). Part of the cache key, so a changed value bakes again.
+    const float DynamicSubdivisionScale = [] {
+        const char* value = std::getenv("ENGINE_PTS_OMMSCALE");
+        const float scale = value && *value ? static_cast<float>(std::atof(value)) : 2.0f;
+        return scale > 0.0f ? scale : 2.0f;
+    }();
     constexpr std::uint64_t SceneBudgetBytes = 64ull << 20;
     constexpr std::uint64_t SceneWarningBytes = 32ull << 20;
     // Per submission: bounded work so a scene with many masked meshes spreads its first bakes over frames.

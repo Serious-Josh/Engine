@@ -71,6 +71,16 @@ namespace SceneEcs
             return persistence;
         }
 
+        // Area lights: a labeled number written only when not the default (absent keeps the default).
+        constexpr FieldPersistence AreaPersistence(std::string_view label)
+        {
+            FieldPersistence persistence;
+            persistence.write = FieldWrite::WhenNotDefault;
+            persistence.read = FieldRead::Optional;
+            persistence.errorLabel = label;
+            return persistence;
+        }
+
         constexpr FieldPersistence Since(std::uint32_t sinceVersion)
         {
             FieldPersistence persistence;
@@ -127,6 +137,13 @@ namespace SceneEcs
             {"Point", static_cast<std::uint32_t>(LightType::Point)},
             {"Spot", static_cast<std::uint32_t>(LightType::Spot)},
             {"Directional", static_cast<std::uint32_t>(LightType::Directional)},
+            // Area lights (2026-12-23).
+            {"Area", static_cast<std::uint32_t>(LightType::Area)},
+        };
+
+        constexpr EnumName AreaLightShapeNames[] = {
+            {"Rectangle", static_cast<std::uint32_t>(AreaLightShape::Rectangle)},
+            {"Disk", static_cast<std::uint32_t>(AreaLightShape::Disk)},
         };
 
         // Working color space CS10c: ColorInput::mode.
@@ -552,14 +569,14 @@ namespace SceneEcs
         const ValueCheck LightTypeCheck[] = {{.key = "type", .kind = ValueKind::String}};
         const ValueCheckGroup LightChecks[] = {
             {LightEnabledCheck, "Light enabled must be a boolean."},
-            {LightTypeCheck, "Light type must be Point, Spot or Directional."},
+            {LightTypeCheck, "Light type must be Point, Spot, Directional or Area."},
         };
 
         // ReadLightComponent's order. Before schema 14 (legacy light units) rangeAttenuation and affectsAtmosphere are not
         // stored; the legacy hook keeps the range for MigrateLegacyLightUnits.
         const FieldDescriptor LightFields[] = {
             {.name = "type", .type = FieldType::Enum, .offset = offsetof(LightComponent, type), .enumNames = LightTypeNames,
-                .enumBytes = sizeof(LightType), .persistence = EnumMessages("Light type must be Point, Spot or Directional.")},
+                .enumBytes = sizeof(LightType), .persistence = EnumMessages("Light type must be Point, Spot, Directional or Area.")},
             {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(LightComponent, enabled)},
             {.name = "color", .type = FieldType::ColorRgb, .offset = offsetof(LightComponent, color),
                 .range = Range(0.0, LightComponent::MaximumColorChannel)},
@@ -598,6 +615,52 @@ namespace SceneEcs
             {.name = "colorPurity", .type = FieldType::Float, .offset = offsetof(LightComponent, colorInput) + offsetof(ColorInput, purity),
                 .range = Range(0.0, ColorSpace::MaximumPurity),
                 .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional, .errorLabel = "Light colorPurity"}},
+            // Area lights (2026-12-23): written only when not the default, so scenes without Area Lights are byte-identical and
+            // older scenes read the defaults.
+            {.name = "areaShape", .type = FieldType::Enum, .offset = offsetof(LightComponent, areaShape),
+                .enumNames = AreaLightShapeNames, .enumBytes = sizeof(AreaLightShape),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional,
+                    .invalidMessage = "Area light shape must be Rectangle or Disk."}, .editorLabel = "Shape"},
+            {.name = "areaWidth", .type = FieldType::Float, .offset = offsetof(LightComponent, areaWidth), .units = "m",
+                .range = Range(LightComponent::MinimumAreaSize, LightComponent::MaximumAreaSize),
+                .persistence = AreaPersistence("Area light width"), .editorLabel = "Width"},
+            {.name = "areaHeight", .type = FieldType::Float, .offset = offsetof(LightComponent, areaHeight), .units = "m",
+                .range = Range(LightComponent::MinimumAreaSize, LightComponent::MaximumAreaSize),
+                .persistence = AreaPersistence("Area light height"), .editorLabel = "Height"},
+            {.name = "areaDiameter", .type = FieldType::Float, .offset = offsetof(LightComponent, areaDiameter), .units = "m",
+                .range = Range(LightComponent::MinimumAreaSize, LightComponent::MaximumAreaSize),
+                .persistence = AreaPersistence("Area light diameter"), .editorLabel = "Diameter"},
+            {.name = "areaTwoSided", .type = FieldType::Bool, .offset = offsetof(LightComponent, areaTwoSided),
+                .persistence = OmittedWhenDefault("Light areaTwoSided must be a boolean."), .editorLabel = "Two Sided"},
+            {.name = "areaSpread", .type = FieldType::Float, .offset = offsetof(LightComponent, areaSpread), .units = "rad",
+                .range = Range(LightComponent::MinimumAreaSpread, LightComponent::MaximumAreaSpread),
+                .persistence = AreaPersistence("Area light spread"), .editorLabel = "Spread"},
+            {.name = "barnDoorAngleRight", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorAngles) + AreaLightFlapRight * sizeof(float), .units = "rad",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorAngle), .persistence = AreaPersistence("Barn door angle")},
+            {.name = "barnDoorAngleLeft", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorAngles) + AreaLightFlapLeft * sizeof(float), .units = "rad",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorAngle), .persistence = AreaPersistence("Barn door angle")},
+            {.name = "barnDoorAngleTop", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorAngles) + AreaLightFlapTop * sizeof(float), .units = "rad",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorAngle), .persistence = AreaPersistence("Barn door angle")},
+            {.name = "barnDoorAngleBottom", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorAngles) + AreaLightFlapBottom * sizeof(float), .units = "rad",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorAngle), .persistence = AreaPersistence("Barn door angle")},
+            {.name = "barnDoorLengthRight", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorLengths) + AreaLightFlapRight * sizeof(float), .units = "m",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorLength), .persistence = AreaPersistence("Barn door length")},
+            {.name = "barnDoorLengthLeft", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorLengths) + AreaLightFlapLeft * sizeof(float), .units = "m",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorLength), .persistence = AreaPersistence("Barn door length")},
+            {.name = "barnDoorLengthTop", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorLengths) + AreaLightFlapTop * sizeof(float), .units = "m",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorLength), .persistence = AreaPersistence("Barn door length")},
+            {.name = "barnDoorLengthBottom", .type = FieldType::Float,
+                .offset = offsetof(LightComponent, barnDoorLengths) + AreaLightFlapBottom * sizeof(float), .units = "m",
+                .range = Range(0.0, LightComponent::MaximumBarnDoorLength), .persistence = AreaPersistence("Barn door length")},
+            {.name = "areaSourceTexture", .type = FieldType::AssetReference, .offset = offsetof(LightComponent, areaSourceTexture),
+                .persistence = OmittedWhenDefault("Light areaSourceTexture must be a string."), .editorLabel = "Source Texture"},
         };
 
         // ---------------------------------------------------------------------------------------------------------------

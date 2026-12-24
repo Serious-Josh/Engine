@@ -208,14 +208,14 @@ bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
         return false; // Resolve the previous list before resetting its ownership.
     }
 
-    if (m_sceneInitializationAttempt.candidate &&
-        (m_sceneInitializationAttempt.failed ||
-         m_sceneInitializationAttempt.commands != SceneInitializationCommands::BeginAttempted))
+    if (m_scene->sceneInitializationAttempt.candidate &&
+        (m_scene->sceneInitializationAttempt.failed ||
+         m_scene->sceneInitializationAttempt.commands != SceneInitializationCommands::BeginAttempted))
     {
         return false;
     }
 
-    m_rayTracingScene.CollectRetiredMemberships(m_commandContext);
+    m_scene->rayTracingScene.CollectRetiredMemberships(m_commandContext);
     InvalidateRecordingEligibility(); // Includes allocator/list reset attempts.
     const std::uint64_t generation = AllocateRendererIdentity();
 
@@ -229,13 +229,13 @@ bool Renderer::BeginTrackedRecording(unsigned int frameSlot)
     m_commandSubmissionAttempted = false;
     m_activeRecordingSlot = frameSlot;
 
-    if (!m_rayTracingScene.BeginMembershipRecording(generation))
+    if (!m_scene->rayTracingScene.BeginMembershipRecording(generation))
     {
         return false;
     }
 
     // ECS phase 9 (9b-4): a material-binding publication's queued table fill, before anything on this recording reads them.
-    m_rayTracingScene.RecordTableCopies(m_commandContext.GetRayTracingCommandList(), generation);
+    m_scene->rayTracingScene.RecordTableCopies(m_commandContext.GetRayTracingCommandList(), generation);
 
     if(!m_materialPreviewRenderer.BeginRecording(generation))
     {
@@ -267,7 +267,7 @@ bool Renderer::AbortTrackedRecording()
     }
 
     // t4-02: the PSR transform copies of this recording may never run.
-    m_psrTransformBufferCurrent = false;
+    m_scene->psrTransformBufferCurrent = false;
 
     if(m_commandSubmissionAttempted)
     {
@@ -290,10 +290,10 @@ bool Renderer::AbortTrackedRecording()
         DiscardNgxRecordingState();
         m_referenceRayCounts.Abort(materialSlot, uploadGeneration);
         // M4.1: a light-sampling copy recorded in the discarded list never ran.
-        m_lightSamplingBuffer.DiscardRecording(m_commandContext.GetLastSubmissionFenceValue());
+        m_scene->lightSamplingBuffer.DiscardRecording(m_commandContext.GetLastSubmissionFenceValue());
         m_frameLightSamplingConstants = 0;
         m_textureThumbnails.Discarded(m_commandRecordingGeneration);
-        m_rayTracingScene.DiscardMembershipRecording(m_commandRecordingGeneration);
+        m_scene->rayTracingScene.DiscardMembershipRecording(m_commandRecordingGeneration);
 
         if(!m_materialPreviewRenderer.DiscardRecording(m_commandRecordingGeneration))
         {
@@ -301,9 +301,9 @@ bool Renderer::AbortTrackedRecording()
         }
 
         m_commandRecordingGeneration = 0;
-        m_materialDependencies.Discard(materialSlot);
+        m_scene->materialDependencies.Discard(materialSlot);
 
-        for(auto& entry : m_preparedTextureUploads)
+        for(auto& entry : m_scene->preparedTextureUploads)
         {
             entry.upload->Discard(uploadGeneration);
         }
@@ -323,9 +323,9 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
         return false;
     }
 
-    if (m_sceneInitializationAttempt.candidate &&
-        (m_sceneInitializationAttempt.failed ||
-         m_sceneInitializationAttempt.commands != SceneInitializationCommands::SubmissionAttempted))
+    if (m_scene->sceneInitializationAttempt.candidate &&
+        (m_scene->sceneInitializationAttempt.failed ||
+         m_scene->sceneInitializationAttempt.commands != SceneInitializationCommands::SubmissionAttempted))
     {
         return false;
     }
@@ -337,7 +337,7 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
         m_frameHitchDiagnostics.current.contextStart = CpuTiming::Clock::now();
     }
 
-    if (!m_rayTracingScene.AttemptMembershipSubmission(m_commandRecordingGeneration))
+    if (!m_scene->rayTracingScene.AttemptMembershipSubmission(m_commandRecordingGeneration))
     {
         return false;
     }
@@ -350,14 +350,14 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
     // t4-02: a failed submission may not have run the PSR transform copies.
     if(!executed)
     {
-        m_psrTransformBufferCurrent = false;
+        m_scene->psrTransformBufferCurrent = false;
     }
 
     if(executed)
     {
         ConfirmNgxRecordingSubmitted(ngxRecording, m_commandContext.GetLastSubmissionFenceValue());
 
-        if (!m_rayTracingScene.ConfirmMembershipSubmission(m_commandRecordingGeneration, m_commandContext))
+        if (!m_scene->rayTracingScene.ConfirmMembershipSubmission(m_commandRecordingGeneration, m_commandContext))
         {
             Log::Error("DXR membership submission association failed; retaining snapshot ownership.");
             return false;
@@ -365,7 +365,7 @@ bool Renderer::ExecuteTrackedRecording(unsigned int frameSlot)
 
         m_textureThumbnails.Submitted(m_commandRecordingGeneration, m_commandContext.GetLastSubmissionFenceValue());
         // M4.2C: the light-sampling staging copies of this recording are released once its fence completes.
-        m_lightSamplingBuffer.Submitted(m_commandRecordingGeneration, m_commandContext.GetLastSubmissionFenceValue());
+        m_scene->lightSamplingBuffer.Submitted(m_commandRecordingGeneration, m_commandContext.GetLastSubmissionFenceValue());
 
         if(!m_materialPreviewRenderer.ConfirmSubmission(m_commandRecordingGeneration,
             m_commandContext.GetLastSubmissionFenceValue()))
@@ -406,7 +406,7 @@ void Renderer::SubmitArchiveMaterialProgress(unsigned int frameSlot)
 
     // Capture both identities before uploads; End invalidates active recording eligibility.
     const auto recordingGeneration = m_activeRecordingGeneration;
-    const auto recordedMaterialRevision = m_materialPublication.revision;
+    const auto recordedMaterialRevision = m_scene->materialPublication.revision;
     auto* commandList = m_commandContext.GetCommandList();
     RecordPreparedTextureUploads(commandList);
 
@@ -434,19 +434,19 @@ bool Renderer::ConfirmRecordedMaterialSubmission(
     const std::uint64_t copyFence = m_commandContext.GetLastCopySubmissionFenceValue();
     m_copyUploadRing.CommitPending(copyFence);
 
-    for (auto& entry : m_preparedTextureUploads)
+    for (auto& entry : m_scene->preparedTextureUploads)
     {
         entry.upload->ConfirmSubmission(recordingGeneration, submissionFence, copyFence);
     }
 
-    if (!m_materialDependencies.Confirm(frameSlot, submissionFence))
+    if (!m_scene->materialDependencies.Confirm(frameSlot, submissionFence))
     {
         return false;
     }
 
     // Publish the submitted table revision only after dependency association succeeds.
     // Uncertainty, logging and exceptions remain each caller's responsibility.
-    m_materialPublication.ConfirmSubmission(frameSlot, recordedRevision);
+    m_scene->materialPublication.ConfirmSubmission(frameSlot, recordedRevision);
     return true;
 }
 
@@ -512,12 +512,12 @@ bool Renderer::Initialize(
     // PS.5C: the worker's private shader library for the PSR auxiliary pipelines reads the same cooked bootstrap.
     m_packagedShaderPayload = m_packagedRuntime ?
         std::make_shared<const std::vector<std::byte>>(packagedShaders.begin(), packagedShaders.end()) : nullptr;
-    m_sceneResourceLifetime = 0;
-    m_sceneResourceScene = nullptr;
-    m_sceneResourceIdentity = 0;
-    m_rayTracingScene.SetBLASMemoryPool(&m_blasMemoryPool);
-    m_rayTracingScene.SetPlaceholderSources(&m_resourceUploader, &m_resourceDescriptorHeap);
-    m_rayTracingScene.SetShaderLibrary(&m_shaderLibrary);
+    m_scene->sceneResourceLifetime = 0;
+    m_scene->sceneResourceScene = nullptr;
+    m_scene->sceneResourceIdentity = 0;
+    m_scene->rayTracingScene.SetBLASMemoryPool(&m_blasMemoryPool);
+    m_scene->rayTracingScene.SetPlaceholderSources(&m_resourceUploader, &m_resourceDescriptorHeap);
+    m_scene->rayTracingScene.SetShaderLibrary(&m_shaderLibrary);
 
     // Diagnostics only: the existing CPU frame-hitch report is logged when ENGINE_FRAME_HITCH_LOGGING is exactly "1".
     // A longer value does not fit the buffer and returns its required size, so it leaves the report off.
@@ -703,7 +703,10 @@ bool Renderer::Initialize(
         m_mipFeedback.InitializeRaster(device, m_shaderLibrary);
     }
 
-    if (!m_rtvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 256, false))
+    // 512 (was 256): a synchronous environment replacement (SetEnvironmentImage) holds every face and mip of its cube, irradiance
+    // and GGX multiscatter targets at once (about 130 RTVs for a 4096 x 2048 HDRI) on top of the ~136 a path-traced frame's
+    // resources keep (RTXPT.1 measured a peak of 262). RTV descriptors are CPU-only (no shader-visible heap).
+    if (!m_rtvDescriptorHeap.Initialize(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 512, false))
     {
         Log::Error("Failed to init rtv descriptor heap.");
 
@@ -719,7 +722,7 @@ bool Renderer::Initialize(
 
     // Many-light M3: the one-record scene light buffer exists from the start, so a frame whose table cannot be published
     // always has a valid empty binding to fall back to (released in Shutdown, after the GPU drain).
-    if(!m_sceneLightBuffer.Initialize(device, m_resourceDescriptorHeap))
+    if(!m_scene->sceneLightBuffer.Initialize(device, m_resourceDescriptorHeap))
     {
         Log::Error("Failed to init the scene light buffer.");
         return false;
@@ -744,7 +747,7 @@ bool Renderer::Initialize(
             const char* value = std::getenv(name);
             return value && *value ? std::strtof(value, nullptr) : 0.0f;
         };
-        m_meshLightBuffer.SetTuning(tuning("ENGINE_MESH_LIGHT_RANGE"), tuning("ENGINE_MESH_LIGHT_AREA"));
+        m_scene->meshLightBuffer.SetTuning(tuning("ENGINE_MESH_LIGHT_RANGE"), tuning("ENGINE_MESH_LIGHT_AREA"));
     }
 
     // p5-emissive-lights: ENGINE_DECAL_LIGHTS=0 leaves emissive decals to bounce light only; ENGINE_DECAL_LIGHT_CAP changes the
@@ -1184,7 +1187,7 @@ bool Renderer::InitializeSceneRenderer(const HDRImageData* initialEnvironment, s
 
     // VX.5: allocates nothing until residency is configured.
     beginStartupPhase("Voxel residency");
-    m_voxelResidency.Initialize(device, m_resourceDescriptorHeap, {});
+    m_scene->voxelResidency.Initialize(device, m_resourceDescriptorHeap, {});
 
     // PSR replacement and denoiser variants are queued on first supported request.
 
@@ -1796,6 +1799,12 @@ bool Renderer::InitializeLegacyLighting()
         Log::Warning("Failed to init the Ray Tracing probe volume; GI hits keep their environment rays.");
     }
 
+    // Area lights (A3): not fatal; without it Ray Tracing mode's Area Lights are unshadowed.
+    if(!m_legacyLighting.areaLightShadowPass.Initialize(m_graphicsDevice.GetDevice(), m_shaderLibrary))
+    {
+        Log::Warning("Failed to init the Area Light shadow pass; Ray Tracing mode's Area Lights are unshadowed.");
+    }
+
     m_legacyLighting.MarkSized(m_sceneWidth, m_sceneHeight);
     m_legacyLighting.retention.resident = true;
     m_legacyLightingFailed = false;
@@ -2317,6 +2326,7 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     // Forward transparency F0: created again, at the new size, by the next emissive frame.
     m_emissionTarget.Shutdown();
     m_emissionThisFrame = false;
+    m_areaLightCompositeThisFrame = false;
     m_layerMapTarget.Shutdown();
     m_layerMapsThisFrame = false;
     m_vertexColorTarget.Shutdown();
@@ -2686,7 +2696,7 @@ void Renderer::ReleasePathTracingResources()
     m_previousGBufferReadSlot = 0;
     // Memory expansion phase B: the emissive mesh lights are read only by path-traced frames (Prepare runs on those alone),
     // so they retire with the set; the next path-traced frame rebuilds them from the scene, as a scene's first frame does.
-    m_meshLightBuffer.Shutdown();
+    m_scene->meshLightBuffer.Shutdown();
     m_pathTraceResetPending = true;
     m_pathTraceStatus.resourceBytes = 0;
 }
@@ -2850,11 +2860,11 @@ bool Renderer::PrepareMaterialRange(
     // is neither drawn here nor an occluder nor in a draw bucket. The selection mask still draws it (DrawSelectionMask
     // draws whole meshes) and picking ignores materials, so an all-forward object stays selectable.
     // F1: a forward submesh in the view is prepared as below and kept for the forward pass (m_forwardDraws) instead.
-    const bool forwardMaterial = selectedMaterial.gpuIndex < m_materialPublication.desired.size() &&
-        GpuMaterialRendersForward(m_materialPublication.desired[selectedMaterial.gpuIndex]);
+    const bool forwardMaterial = selectedMaterial.gpuIndex < m_scene->materialPublication.desired.size() &&
+        GpuMaterialRendersForward(m_scene->materialPublication.desired[selectedMaterial.gpuIndex]);
     // P-03 phase 2: on the hybrid's frames opted-in glass is a G-buffer surface (the bounce kernel samples its transmission).
     const bool pathTracedPrimary = forwardMaterial && m_pathTracedGlassHybridThisFrame &&
-        (m_materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u;
+        (m_scene->materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u;
     const bool forward = forwardMaterial && !pathTracedPrimary;
     SlotWorldBounds forwardWorld{};
 
@@ -2866,24 +2876,24 @@ bool Renderer::PrepareMaterialRange(
 
     // P-03: the path tracer draws opted-in glass on this frame's path-traced image.
     if(forward && m_pathTracedGlassThisFrame &&
-        (m_materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u)
+        (m_scene->materialPublication.desired[selectedMaterial.gpuIndex].opacityFlags & GpuMaterialOpacityFlags::PathTraced) != 0u)
     {
         return false;
     }
 
-    const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, renderObjectIndex);
+    const SlotTransformCache::Matrices& matrices = m_scene->slotTransforms.Get(slots, renderObjectIndex);
     ObjectConstants objectConstants{};
     objectConstants.model = matrices.model;
     objectConstants.normalMatrix = matrices.normalMatrix;
-    objectConstants.previousModel = m_slotTransforms.GetPrevious(slots, renderObjectIndex);
+    objectConstants.previousModel = m_scene->slotTransforms.GetPrevious(slots, renderObjectIndex);
     objectConstants.threadWideningIndex = mesh->GetThreadWideningDescriptorIndex();
     objectConstants.vertexColorIndex = mesh->GetVertexColorDescriptorIndex();
     objectConstants.levelMorphIndex = mesh->GetLevelMorphDescriptorIndex();
     objectConstants.windPreviousIndex = mesh->GetWindPreviousDescriptorIndex();
 
-    if(renderObjectIndex < m_slotMeshLevels.size())
+    if(renderObjectIndex < m_scene->slotMeshLevels.size())
     {
-        objectConstants.levelBlend = m_slotMeshLevels[renderObjectIndex].blend;
+        objectConstants.levelBlend = m_scene->slotMeshLevels[renderObjectIndex].blend;
     }
 
     const MeshClusters::Range* const clusters = mesh->FindClusters(firstIndex);
@@ -2908,7 +2918,7 @@ bool Renderer::PrepareMaterialRange(
 
     const auto materialIndex = selectedMaterial.gpuIndex;
 
-    if(materialIndex >= m_materialPublication.desired.size())
+    if(materialIndex >= m_scene->materialPublication.desired.size())
     {
         Log::Error("Render object references an invalid material-table index.");
         return false;
@@ -2916,7 +2926,7 @@ bool Renderer::PrepareMaterialRange(
 
     // Legacy raster root constants must agree with the table used by deferred/DXR passes.
     // Snapshot changes are rejected during recording, so this is the recorded revision.
-    const auto& material = m_materialPublication.desired[materialIndex];
+    const auto& material = m_scene->materialPublication.desired[materialIndex];
 
     // A parallax, masked or two-sided material draws with its variant pixel shader and culling, decided from the record
     // the shader reads. The variants have every material pipeline's layout, and all root arguments are set below.
@@ -2999,7 +3009,7 @@ bool Renderer::PrepareMaterialRange(
     // indexed mesh of an object the membership places in the TLAS; any other draw writes the invalid identity.
     const bool exactMapping = geometry.source == DrawGeometrySource::PublishedMesh && geometry.indexed &&
         firstIndex % 3 == 0 && renderObjectIndex < UINT32_MAX - 1 &&
-        m_rayTracingScene.GetNativeInstance(renderObjectIndex) != RayTracingSceneResources::InvalidInstanceIndex;
+        m_scene->rayTracingScene.GetNativeInstance(renderObjectIndex) != RayTracingSceneResources::InvalidInstanceIndex;
     prepared.rootConstants[9] = exactMapping ? static_cast<std::uint32_t>(renderObjectIndex) : GBuffer::InvalidIdentity;
     prepared.rootConstants[10] = exactMapping ? firstIndex / 3 : GBuffer::InvalidIdentity;
 
@@ -3129,7 +3139,7 @@ bool Renderer::SlotInView(const RenderSlotView& slots, std::size_t renderObjectI
     }
 
     const MeshBounds bounds = mesh->GetRenderBounds();
-    const Matrix4& model = m_slotTransforms.Get(slots, renderObjectIndex).model;
+    const Matrix4& model = m_scene->slotTransforms.Get(slots, renderObjectIndex).model;
     const Matrix4 clip = viewProjection * model;
     constexpr float margin = 1.02f;
     std::uint32_t outside[5] = {};
@@ -3279,7 +3289,7 @@ void Renderer::ReadGeometryCullingSettings()
 // or every entry when the journal cannot say (another scene, a structural change, too many writes).
 void Renderer::RefreshSlotMaterialCache(const Scene& scene, std::size_t slotCount)
 {
-    SlotMaterialCache& cache = m_slotMaterialCache;
+    SlotMaterialCache& cache = m_scene->slotMaterialCache;
     const bool journal = cache.valid && cache.scene == scene.GetIdentity() && cache.entries.size() == slotCount &&
         scene.CollectBindingWrites(cache.bindingSequence, cache.written);
 
@@ -3305,7 +3315,7 @@ void Renderer::RefreshSlotMaterialCache(const Scene& scene, std::size_t slotCoun
 
 const std::vector<Material*>& Renderer::ResolveSlotMaterials(const RenderSlotView& slots, std::size_t slot, const Mesh& mesh)
 {
-    SlotMaterialEntry& entry = m_slotMaterialCache.entries[slot];
+    SlotMaterialEntry& entry = m_scene->slotMaterialCache.entries[slot];
 
     if(entry.mesh != &mesh || entry.metadataStamp != mesh.GetMetadataStamp())
     {
@@ -3962,7 +3972,7 @@ std::uint32_t Renderer::RecordLocalShadows(ID3D12GraphicsCommandList* commandLis
         }
 
         const MeshBounds bounds = mesh->GetRenderBounds();
-        const Matrix4 models[2] = {m_slotTransforms.Get(slots, index).model, m_slotTransforms.GetPrevious(slots, index)};
+        const Matrix4 models[2] = {m_scene->slotTransforms.Get(slots, index).model, m_scene->slotTransforms.GetPrevious(slots, index)};
 
         for(const Matrix4& model : models)
         {
@@ -4113,7 +4123,7 @@ void Renderer::DrawShadowCaster(ID3D12GraphicsCommandList* commandList, const Re
         return;
     }
 
-    const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, renderObjectIndex);
+    const SlotTransformCache::Matrices& matrices = m_scene->slotTransforms.Get(slots, renderObjectIndex);
     ObjectConstants objectConstants{};
     objectConstants.model = matrices.model;
     objectConstants.previousModel = matrices.model;
@@ -4147,12 +4157,12 @@ void Renderer::DrawShadowCaster(ID3D12GraphicsCommandList* commandList, const Re
         const auto& range = metadata.submeshes[submesh];
         const Material* material = slots.GetSlotMaterial(renderObjectIndex, metadata.materialSlots[range.materialSlot].id);
 
-        if(!material || material->gpuIndex >= m_materialPublication.desired.size())
+        if(!material || material->gpuIndex >= m_scene->materialPublication.desired.size())
         {
             continue;
         }
 
-        const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
+        const GPUMaterial& record = m_scene->materialPublication.desired[material->gpuIndex];
         const bool cutout = (record.opacityFlags & GpuMaterialOpacityFlags::ShadowCutout) != 0u;
         const bool forward = GpuMaterialRendersForward(record);
 
@@ -4197,12 +4207,12 @@ unsigned int Renderer::SelectionMaskVariant(const RenderSlotView& slots, std::si
     const auto& materialSlot = metadata.materialSlots[metadata.submeshes[submesh].materialSlot];
     const Material* material = slots.GetSlotMaterial(renderObjectIndex, materialSlot.id);
 
-    if(!material || material->gpuIndex >= m_materialPublication.desired.size())
+    if(!material || material->gpuIndex >= m_scene->materialPublication.desired.size())
     {
         return 0u;
     }
 
-    const GPUMaterial& record = m_materialPublication.desired[material->gpuIndex];
+    const GPUMaterial& record = m_scene->materialPublication.desired[material->gpuIndex];
     unsigned int variant = (record.opacityFlags & GpuMaterialOpacityFlags::ModeMask) ==
         static_cast<unsigned int>(MaterialOpacityMode::Masked) ? SelectionMaskPass::VariantMasked : 0u;
     variant |= (record.opacityFlags & GpuMaterialOpacityFlags::TwoSided) != 0u ? SelectionMaskPass::VariantTwoSided : 0u;
@@ -4281,11 +4291,11 @@ void Renderer::RecordOverlayDepthDraws(ID3D12GraphicsCommandList* commandList, c
     {
         const Mesh* mesh = GetDrawnMesh(slots, slot);
         const auto& submeshes = mesh->GetMetadata().submeshes;
-        const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, slot);
+        const SlotTransformCache::Matrices& matrices = m_scene->slotTransforms.Get(slots, slot);
         ObjectConstants objectConstants{};
         objectConstants.model = matrices.model;
         objectConstants.normalMatrix = matrices.normalMatrix;
-        objectConstants.previousModel = m_slotTransforms.GetPrevious(slots, slot);
+        objectConstants.previousModel = m_scene->slotTransforms.GetPrevious(slots, slot);
 
         OverlayDepthDraw draw{};
         draw.slot = static_cast<std::uint32_t>(slot);
@@ -4579,6 +4589,18 @@ void Renderer::SetSceneAccumulation(const Accumulation::FrameInput& frame, const
 
 void Renderer::RecordDecalUploads(ID3D12GraphicsCommandList* commandList)
 {
+    // Stage 2: decals and the accumulation volume belong to the level. A preview frame resolves none and leaves the level's
+    // pending regions for its next frame.
+    if(m_scene->slot != SceneSlot::Level)
+    {
+        m_decalFrameRegions.clear();
+        m_decalFrameIndex = 0xFFFFFFFFu;
+        m_decalTablesReady = false;
+        m_decalExtrasIndex = 0xFFFFFFFFu;
+        m_decalEmissionWritten = false;
+        return;
+    }
+
     // The bounds changed since the last frame belong to this one (merged into few spheres: SHARC takes 64 regions per frame,
     // shared with geometry changes).
     m_decalFrameRegions = MergeDecalRegions(std::move(m_decalPendingRegions), DecalLimits::MaximumInvalidationRegions);
@@ -4587,7 +4609,7 @@ void Renderer::RecordDecalUploads(ID3D12GraphicsCommandList* commandList)
     m_decalTablesReady = false;
     m_decalExtrasIndex = 0xFFFFFFFFu;
     m_decalEmissionWritten = false;
-    m_decalResolvePass.SetVertexAmounts(m_materialPublication.vertexAmounts);
+    m_decalResolvePass.SetVertexAmounts(m_scene->materialPublication.vertexAmounts);
     // p5-emissive-lights: the frame's decal lights (their records' Light flags upload below with the other changed records). The
     // last frame's camera is close enough: a capped set is chosen again only after it moves 2 m.
     m_decalLights.Update(m_decalScene, m_decalMaterials, m_decalMaterialsVersion, m_decalFrameCamera.position,
@@ -4657,8 +4679,8 @@ void Renderer::RecordDecalResolve(ID3D12GraphicsCommandList* commandList, unsign
     // Phase P2: decal emission goes straight into the emission target, cleared here instead of by the emissive pass.
     DecalResolvePass::FrameOutputs outputs;
     outputs.emissionRenderScale = m_emissionRenderScale;
-    outputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
-    outputs.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    outputs.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
+    outputs.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
     outputs.drawMode = m_packagedRuntime ? 0u : (m_decalDrawMode == EditorViewMode::Decals ? 1u :
         (m_decalDrawMode == EditorViewMode::Accumulation ? 2u : 0u));
     outputs.vertexColorIndex = m_vertexColorPrimaryThisFrame;
@@ -4878,13 +4900,13 @@ bool Renderer::QueueDisplacedDraw(const RenderSlotView& slots, std::size_t rende
         return !(value && value[0] == '0');
     }();
 
-    if(!enabled || !m_displacementEnabled || material.gpuIndex >= m_materialPublication.desired.size() ||
+    if(!enabled || !m_displacementEnabled || material.gpuIndex >= m_scene->materialPublication.desired.size() ||
        !material.heightTexture)
     {
         return false;
     }
 
-    const GPUMaterial& gpuMaterial = m_materialPublication.desired[material.gpuIndex];
+    const GPUMaterial& gpuMaterial = m_scene->materialPublication.desired[material.gpuIndex];
     Mesh* const mesh = GetDrawnMesh(slots, renderObjectIndex);
 
     // Level 0 of an indexed mesh with the CPU geometry its records come from (GPU-written and deforming meshes have none).
@@ -4934,8 +4956,8 @@ bool Renderer::QueueDisplacedDraw(const RenderSlotView& slots, std::size_t rende
     request.mesh = mesh;
     request.heightTexture = material.heightTexture;
     request.material = &gpuMaterial;
-    request.model = m_slotTransforms.Get(slots, renderObjectIndex).model;
-    request.previousModel = m_slotTransforms.GetPrevious(slots, renderObjectIndex);
+    request.model = m_scene->slotTransforms.Get(slots, renderObjectIndex).model;
+    request.previousModel = m_scene->slotTransforms.GetPrevious(slots, renderObjectIndex);
     request.firstTriangle = prepared.firstIndex / 3;
     request.triangleCount = prepared.rangeCount / 3;
     std::copy(std::begin(prepared.rootConstants), std::end(prepared.rootConstants), request.rootConstants);
@@ -5106,7 +5128,9 @@ bool Renderer::InitializeEmissionPipelines()
     composite.renderTargets.count = 1;
     composite.renderTargets.formats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     composite.transmittanceBlend = true;
-    composite.rootParameters.push_back({RootParameterType::Constants, 0, 1, D3D12_SHADER_VISIBILITY_PIXEL});
+    // EmissionComposite.hlsl's constants: four indices, the inverse view-projection and the camera position (area lights).
+    composite.rootParameters.push_back({RootParameterType::Constants, 0, EmissionCompositeConstantCount,
+        D3D12_SHADER_VISIBILITY_PIXEL});
     return m_emissionCompositePipeline.Initialize(m_graphicsDevice.GetDevice(), composite);
 }
 
@@ -5132,6 +5156,22 @@ bool Renderer::EnsureEmissionTarget()
     }
 
     return true;
+}
+
+// Area lights: the emission pipelines (the composite draws the panels) on a frame without emissive draws.
+bool Renderer::EnsureEmissionCompositePipeline()
+{
+    if(!m_emissionPipelinesAttempted)
+    {
+        m_emissionPipelinesAttempted = true;
+
+        if(!InitializeEmissionPipelines())
+        {
+            Log::Error("The emissive pass's pipelines are unavailable; emission is not drawn.");
+        }
+    }
+
+    return m_emissionCompositePipeline.IsInitialized();
 }
 
 bool Renderer::RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress)
@@ -5403,9 +5443,20 @@ unsigned int Renderer::LayerMapUVIndex() const
 void Renderer::RecordEmissionComposite(ID3D12GraphicsCommandList* commandList)
 {
     MarkDredStage(commandList, L"Frame: emission composite");
+    constexpr D3D12_RESOURCE_STATES shaderReadState =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     m_sceneColor.Transition(commandList, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    m_emissionTarget.Transition(commandList,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    if(m_emissionThisFrame)
+    {
+        m_emissionTarget.Transition(commandList, shaderReadState);
+    }
+
+    // Area lights: the panels read the depth.
+    if(m_areaLightCompositeThisFrame)
+    {
+        m_gBuffer.GetDepth().Transition(commandList, D3D12_RESOURCE_STATE_DEPTH_READ | shaderReadState);
+    }
 
     D3D12_VIEWPORT viewport{};
     viewport.Width = static_cast<float>(m_sceneWidth);
@@ -5418,8 +5469,23 @@ void Renderer::RecordEmissionComposite(ID3D12GraphicsCommandList* commandList)
     const D3D12_CPU_DESCRIPTOR_HANDLE renderTarget = m_sceneColor.GetRTV();
     commandList->OMSetRenderTargets(1, &renderTarget, FALSE, nullptr);
     m_emissionCompositePipeline.Bind(commandList);
-    const std::uint32_t emissionIndex = m_emissionTarget.GetSRVIndex();
-    commandList->SetGraphicsRoot32BitConstants(0, 1, &emissionIndex, 0);
+    std::uint32_t constants[EmissionCompositeConstantCount] = {};
+    constants[0] = m_emissionThisFrame ? m_emissionTarget.GetSRVIndex() : 0xFFFFFFFFu;
+    constants[1] = m_gBuffer.GetDepth().GetSRVIndex();
+    constants[2] = m_areaLightCompositeThisFrame ? m_frameSceneLightBufferIndex : 0xFFFFFFFFu;
+
+    for(int row = 0; row < 4; ++row)
+    {
+        for(int column = 0; column < 4; ++column)
+        {
+            constants[4 + row * 4 + column] = std::bit_cast<std::uint32_t>(m_areaLightCompositeInverseViewProjection.m[row][column]);
+        }
+    }
+
+    constants[20] = std::bit_cast<std::uint32_t>(m_areaLightCompositeCameraPosition.x);
+    constants[21] = std::bit_cast<std::uint32_t>(m_areaLightCompositeCameraPosition.y);
+    constants[22] = std::bit_cast<std::uint32_t>(m_areaLightCompositeCameraPosition.z);
+    commandList->SetGraphicsRoot32BitConstants(0, EmissionCompositeConstantCount, constants, 0);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList->DrawInstanced(3, 1, 0, 0);
 }
@@ -5605,7 +5671,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     }
 
     if(!m_forwardTransparencyPass.Begin(commandList, m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_uploadBuffer, color,
-        depth, passConstants, cameraConstantsAddress, m_rayTracingScene.GetTopLevel().GetGPUAddress(), recording.tileCapacity))
+        depth, passConstants, cameraConstantsAddress, m_scene->rayTracingScene.GetTopLevel().GetGPUAddress(), recording.tileCapacity))
     {
         return false;
     }
@@ -6138,7 +6204,7 @@ bool Renderer::EnsureForwardRefractionHistory(std::uint32_t width, std::uint32_t
 
 // Scene resources and history
 
-bool Renderer::InitializeSceneResources(
+bool Renderer::InitializeSceneResourcesInSlot(
     const Scene& scene,
     const std::vector<Material*>& materials)
 {
@@ -6155,7 +6221,7 @@ bool Renderer::InitializeSceneResources(
         Log::Error("Clear physics presentation before initializing another renderer scene lifetime.");
         return false;
     }
-    if (m_sceneInitializationAttempt.candidate || m_sceneResourceScene || m_activeRecordingGeneration != 0)
+    if (m_scene->sceneInitializationAttempt.candidate || m_scene->sceneResourceScene || m_activeRecordingGeneration != 0)
     {
         Log::Error("Scene initialization requires checked release and no unresolved initialization or recording.");
         return false;
@@ -6169,15 +6235,15 @@ bool Renderer::InitializeSceneResources(
         return false;
     }
 
-    m_sceneInitializationAttempt = {};
-    m_sceneInitializationAttempt.candidate = scene.GetIdentity();
+    m_scene->sceneInitializationAttempt = {};
+    m_scene->sceneInitializationAttempt.candidate = scene.GetIdentity();
 
     const auto initialize = [&]() -> bool
     {
         // A failed replacement has no valid published lifetime identity.
-        m_sceneResourceLifetime = 0;
-        m_sceneResourceScene = nullptr;
-        m_sceneResourceIdentity = 0;
+        m_scene->sceneResourceLifetime = 0;
+        m_scene->sceneResourceScene = nullptr;
+        m_scene->sceneResourceIdentity = 0;
 
         if (!InitializeMaterials(materials))
         {
@@ -6197,6 +6263,11 @@ bool Renderer::InitializeSceneResources(
             return false;
         }
 
+        // Asset editor stage 2: the selection mask and sun shadow pipelines follow the level only (the preview sends no
+        // selection), and view history is reset here only for the slot on screen (another slot's is reset when a frame
+        // first draws it, ActivateRenderedSceneSlot).
+        if(m_scene->slot == SceneSlot::Level)
+        {
         m_selectionMaskCandidate.reset();
         m_selectionMaskCandidateLifetime = 0;
         m_selectionMaskPass.Shutdown();
@@ -6219,12 +6290,16 @@ bool Renderer::InitializeSceneResources(
                 return false;
             }
         }
+        }
 
+        if(m_scene == m_renderedSlot)
+        {
         InvalidateSceneLighting(SceneLightingInvalidation::SceneLifetime);
         ResetSceneHistory();
-        m_sceneResourceLifetime = lifetime;
-        m_sceneResourceScene = &scene;
-        m_sceneResourceIdentity = scene.GetIdentity();
+        }
+        m_scene->sceneResourceLifetime = lifetime;
+        m_scene->sceneResourceScene = &scene;
+        m_scene->sceneResourceIdentity = scene.GetIdentity();
         return true;
     };
 
@@ -6236,17 +6311,17 @@ bool Renderer::InitializeSceneResources(
     }
     catch (...)
     {
-        m_sceneInitializationAttempt.failed = true;
+        m_scene->sceneInitializationAttempt.failed = true;
         throw;
     }
 
     if (initialized)
     {
-        m_sceneInitializationAttempt = {};
+        m_scene->sceneInitializationAttempt = {};
     }
     else
     {
-        m_sceneInitializationAttempt.failed = true;
+        m_scene->sceneInitializationAttempt.failed = true;
     }
 
     return initialized;
@@ -6271,7 +6346,7 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
     std::vector<GPUMaterial> gpuMaterials;
     gpuMaterials.reserve(materials.size());
 
-    m_publishedMaterialIdentities.assign(materials.begin(), materials.end());
+    m_scene->publishedMaterialIdentities.assign(materials.begin(), materials.end());
 
     for (size_t i = 0; i < materials.size(); ++i)
     {
@@ -6286,10 +6361,10 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
         gpuMaterials.push_back(materials[i]->GetGPUData());
     }
 
-    m_materialSlots.Reset(materials.size());
+    m_scene->materialSlots.Reset(materials.size());
 
     // ECS phase 9 (9e-0): memberships whose bindings were taken before compare every slot's material indices again.
-    m_rayTracingScene.NoteMaterialIndicesReassigned();
+    m_scene->rayTracingScene.NoteMaterialIndicesReassigned();
 
     std::vector<Texture::Dependency> dependencies;
 
@@ -6319,23 +6394,23 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
         }
     }
 
-    if(!m_materialDependencies.SetDesired(std::move(dependencies)))
+    if(!m_scene->materialDependencies.SetDesired(std::move(dependencies)))
     {
         Log::Error("Material texture dependency capacity exceeded.");
         return false;
     }
 
-    m_materialPublication = {};
+    m_scene->materialPublication = {};
     // Masked materials: a new table restarts its revisions, so the masked set (and M5's micromap inputs) is read again.
-    m_maskedMaterialsPublicationRevision = UINT64_MAX;
+    m_scene->maskedMaterialsPublicationRevision = UINT64_MAX;
 
-    if(!m_materialPublication.SetSnapshot(gpuMaterials))
+    if(!m_scene->materialPublication.SetSnapshot(gpuMaterials))
     {
         Log::Error("Failed to prepare frame-slot material uploads.");
         return false;
     }
 
-    for(auto& buffer : m_materialBuffers)
+    for(auto& buffer : m_scene->materialBuffers)
     {
         if(!buffer.InitializeStorage(m_graphicsDevice.GetDevice(), sizeof(GPUMaterial),
             static_cast<unsigned int>(gpuMaterials.size()), m_resourceDescriptorHeap))
@@ -6345,7 +6420,7 @@ bool Renderer::InitializeMaterials(const std::vector<Material*>& materials)
         }
     }
 
-    for(auto& upload : m_materialUpload)
+    for(auto& upload : m_scene->materialUpload)
         if(!upload.Initialize(m_graphicsDevice.GetDevice(), gpuMaterials.size() * sizeof(GPUMaterial), 1))
             return false;
 
@@ -6399,7 +6474,7 @@ bool Renderer::InitializeRayTracingScene(const Scene& scene)
         return false;
     }
 
-    auto& attempt = m_sceneInitializationAttempt;
+    auto& attempt = m_scene->sceneInitializationAttempt;
     attempt.commands = SceneInitializationCommands::BeginAttempted;
 
     if (!BeginTrackedRecording(0))
@@ -6412,7 +6487,7 @@ bool Renderer::InitializeRayTracingScene(const Scene& scene)
     attempt.commands = SceneInitializationCommands::Recording;
     attempt.recordingGeneration = m_activeRecordingGeneration;
 
-    if (!m_rayTracingScene.Initialize(m_graphicsDevice.GetRayTracingDevice(),
+    if (!m_scene->rayTracingScene.Initialize(m_graphicsDevice.GetRayTracingDevice(),
                                       m_commandContext.GetRayTracingCommandList(), m_resourceUploader,
                                       m_resourceDescriptorHeap, scene))
     {
@@ -6435,6 +6510,22 @@ bool Renderer::InitializeRayTracingScene(const Scene& scene)
     if (buildSubmitted)
     {
         attempt.commands = SceneInitializationCommands::Submitted;
+    }
+
+    // Asset editor stage 2 (D6): a preview slot's build is not waited for. Later frames are ordered after it on the queue; the
+    // slot is Building, and never drawn, until the completed fence reaches the build's (GetSceneSlotState).
+    if(m_scene->slot != SceneSlot::Level)
+    {
+        if(!buildSubmitted)
+        {
+            Log::Error("Failed to execute or signal the asset preview's acceleration structure construction.");
+            return false;
+        }
+
+        m_scene->building = true;
+        m_scene->buildFence = m_commandContext.GetLastSubmissionFenceValue();
+        attempt.commands = SceneInitializationCommands::Complete;
+        return true;
     }
 
     // A failed submission fence signal does not mean the build was discarded.
@@ -6465,9 +6556,9 @@ bool Renderer::InitializeRayTracingScene(const Scene& scene)
 
 bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
 {
-    auto& attempt = m_sceneInitializationAttempt;
+    auto& attempt = m_scene->sceneInitializationAttempt;
 
-    if (attempt.candidate != candidate.GetIdentity() || !attempt.failed || m_sceneResourceScene || m_sceneResourceLifetime != 0)
+    if (attempt.candidate != candidate.GetIdentity() || !attempt.failed || m_scene->sceneResourceScene || m_scene->sceneResourceLifetime != 0)
     {
         return false;
     }
@@ -6494,7 +6585,7 @@ bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
 
     InvalidateRecordingEligibility();
 
-    m_rayTracingScene.Shutdown();
+    m_scene->rayTracingScene.Shutdown();
     ShutdownMaterialTables();
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
@@ -6503,18 +6594,18 @@ bool Renderer::CleanupFailedSceneInitialization(const Scene& candidate)
     InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
     ResetSceneHistory();
 
-    m_sceneInitializationAttempt = {};
+    m_scene->sceneInitializationAttempt = {};
     return true;
 }
 
-bool Renderer::ReleaseSceneResources()
+bool Renderer::ReleaseLevelSceneResources()
 {
-    if (m_sceneResourceScene && m_sceneResourceScene->HasPhysicsPresentation())
+    if (m_scene->sceneResourceScene && m_scene->sceneResourceScene->HasPhysicsPresentation())
     {
         Log::Error("Clear physics presentation at the idle boundary before releasing scene resources.");
         return false;
     }
-    if (m_sceneInitializationAttempt.candidate)
+    if (m_scene->sceneInitializationAttempt.candidate)
     {
         Log::Error("Partial scene initialization requires checked failed-attempt cleanup.");
         return false;
@@ -6526,8 +6617,16 @@ bool Renderer::ReleaseSceneResources()
         return false;
     }
 
-    // S0.8B: the scene's catalog releases its geometry next; no queued copy may outlive it.
-    ReleaseGeometryUploads();
+    // S0.8B: the scene's catalog releases its geometry next; no queued copy may outlive it. Stage 2: only this slot's queued
+    // copies while the asset preview slot lives (its own stay queued; the drain retired every submitted one).
+    if(m_sceneSlots[static_cast<std::size_t>(SceneSlot::AssetPreview)])
+    {
+        DropGeometryUploads(m_scene->sceneResourceLifetime);
+    }
+    else
+    {
+        ReleaseGeometryUploads();
+    }
 
     if(!ResolvePreviewAfterGPUDrain())
     {
@@ -6535,10 +6634,10 @@ bool Renderer::ReleaseSceneResources()
     }
 
     InvalidateRecordingEligibility();
-    m_sceneResourceLifetime = 0;
-    m_sceneResourceScene = nullptr;
-    m_sceneResourceIdentity = 0;
-    m_rayTracingScene.Shutdown();
+    m_scene->sceneResourceLifetime = 0;
+    m_scene->sceneResourceScene = nullptr;
+    m_scene->sceneResourceIdentity = 0;
+    m_scene->rayTracingScene.Shutdown();
     // The GPU is drained, so the scene's BLAS ranges and texture ranges are reusable by the next scene at once; the
     // blocks and heaps stay.
     CollectBLASMemory();
@@ -6550,8 +6649,11 @@ bool Renderer::ReleaseSceneResources()
     m_selectionMaskPass.Shutdown();
     m_legacyLighting.sunShadowMaps.ShutdownPipelines();
 
-    InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
-    ResetSceneHistory();
+    if(m_scene == m_renderedSlot)
+    {
+        InvalidateSceneLighting(SceneLightingInvalidation::SceneRelease);
+        ResetSceneHistory();
+    }
 
     return true;
 }
@@ -6565,6 +6667,7 @@ void Renderer::ResetSceneHistory()
     m_gpuTimestampProfiler.BreakFrameSequence();
     ResetCpuSubmissionCadence();
     m_legacyLighting.rayTracedShadowPass.ResetHistory();
+    m_legacyLighting.areaLightShadowPass.ResetHistory();
 
     m_legacyLighting.aoTemporalPass.ResetHistory();
 
@@ -6591,8 +6694,8 @@ void Renderer::ResetSceneHistory()
 
     if(m_repeatableFrames)
     {
-        m_airField.ResetField();
-        m_airField.ClearMist();
+        m_scene->airField.ResetField();
+        m_scene->airField.ClearMist();
         m_editorMistPass.InvalidateFroxelHistory();
         m_hazeVisibilityPass.InvalidateHistory();
         m_legacyLighting.probeVolume.RestartProbes();
@@ -6906,6 +7009,17 @@ void Renderer::UpdateNrdRetention(bool runPathTrace)
             state.residency.resident = false;
             state.residency.submissionUncertain = false;
             state.residency.lastUseFence = 0;
+
+            // An active group is created later in this recording (EnsureHybridNrdDenoisers, EnsureHistory) and used by it, so
+            // this recording's use is marked now: otherwise the next recording, finding it allocated but inactive (a mode
+            // switch), saw no use since an expired grace period and last fence 0 and released it while this recording's GPU
+            // work was still in flight (RTXPT.1 Legacy toggle: debug-layer CORRUPTION, final release of an in-flight resource).
+            if(IsNrdRetentionGroupActive(group, runPathTrace))
+            {
+                MarkModeResourceUsed(state.residency);
+                state.lastActiveFrame = m_nrdRetentionFrame;
+            }
+
             continue;
         }
 
@@ -7549,7 +7663,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     const CameraConstants& cameraConstants)
 {
     const RenderSlotView slots(scene);
-    const D3D12_GPU_VIRTUAL_ADDRESS topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
 
     if(slots.Count() == 0 || topLevel == 0)
     {
@@ -7557,13 +7671,13 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     }
 
     // t2-02: the array is kept between frames.
-    std::vector<PsrInPlaceReplacePass::ObjectTransform>& transforms = m_psrTransforms;
+    std::vector<PsrInPlaceReplacePass::ObjectTransform>& transforms = m_scene->psrTransforms;
     const auto build = [&](std::size_t index)
     {
-        const SlotTransformCache::Matrices& matrices = m_slotTransforms.Get(slots, index);
+        const SlotTransformCache::Matrices& matrices = m_scene->slotTransforms.Get(slots, index);
         transforms[index].model = matrices.model;
         transforms[index].normalMatrix = matrices.normalMatrix;
-        const Matrix4 previousModel = m_slotTransforms.GetPrevious(slots, index);
+        const Matrix4 previousModel = m_scene->slotTransforms.GetPrevious(slots, index);
         // An unchanged object gets the exact identity, so static geometry has exactly zero object motion (PSR.1b).
         const bool unchanged = std::memcmp(matrices.model.m, previousModel.m, sizeof(previousModel.m)) == 0;
         // t2-02: the cache's normal matrix is model.Inverse().Transpose(), so its transpose is exactly model.Inverse().
@@ -7571,28 +7685,28 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
 
         if(!unchanged)
         {
-            m_psrTransformsMoved.push_back(static_cast<RenderObjectID>(index));
+            m_scene->psrTransformsMoved.push_back(static_cast<RenderObjectID>(index));
         }
     };
 
     // Optimization sweep t3-04: a slot's entry changes only when its presented model changes (it is then in this frame's
-    // transform or presentation change list) or when its previous model does (it moved last frame: in m_psrTransformsMoved).
+    // transform or presentation change list) or when its previous model does (it moved last frame: in m_scene->psrTransformsMoved).
     // On consecutive frames of the same scene structure only those slots are rebuilt; every other entry is what a full build
     // would write again. Otherwise (first frame, another scene, a structural change, a skipped frame) every slot is built.
     // Objects that came or went in place are in the change lists too; added slots are empty until then.
     const std::size_t builtSlots = transforms.size();
-    const bool incremental = m_psrTransformsValid && builtSlots != 0 && builtSlots <= slots.Count() &&
-        m_psrTransformsScene == scene.GetIdentity() && scene.StructureKeptSlots(m_psrTransformsStructure) &&
-        (m_gpuProfilerFrameSerial == m_psrTransformsSerial + 1 || m_gpuProfilerFrameSerial == m_psrTransformsSerial);
-    m_psrTransformsScene = scene.GetIdentity();
-    m_psrTransformsStructure = scene.GetStructureRevision();
-    m_psrTransformsSerial = m_gpuProfilerFrameSerial;
-    m_psrTransformsValid = true;
+    const bool incremental = m_scene->psrTransformsValid && builtSlots != 0 && builtSlots <= slots.Count() &&
+        m_scene->psrTransformsScene == scene.GetIdentity() && scene.StructureKeptSlots(m_scene->psrTransformsStructure) &&
+        (m_gpuProfilerFrameSerial == m_scene->psrTransformsSerial + 1 || m_gpuProfilerFrameSerial == m_scene->psrTransformsSerial);
+    m_scene->psrTransformsScene = scene.GetIdentity();
+    m_scene->psrTransformsStructure = scene.GetStructureRevision();
+    m_scene->psrTransformsSerial = m_gpuProfilerFrameSerial;
+    m_scene->psrTransformsValid = true;
 
     if(incremental)
     {
-        std::vector<RenderObjectID>& dirty = m_psrTransformsDirty;
-        dirty.assign(m_psrTransformsMoved.begin(), m_psrTransformsMoved.end());
+        std::vector<RenderObjectID>& dirty = m_scene->psrTransformsDirty;
+        dirty.assign(m_scene->psrTransformsMoved.begin(), m_scene->psrTransformsMoved.end());
         dirty.insert(dirty.end(), slots.GetChangedTransforms().begin(), slots.GetChangedTransforms().end());
         dirty.insert(dirty.end(), slots.GetChangedPresentationTransforms().begin(), slots.GetChangedPresentationTransforms().end());
         transforms.resize(slots.Count());
@@ -7604,7 +7718,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
 
         std::sort(dirty.begin(), dirty.end());
         dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
-        m_psrTransformsMoved.clear();
+        m_scene->psrTransformsMoved.clear();
 
         for(const RenderObjectID slot : dirty)
         {
@@ -7617,7 +7731,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     else
     {
         transforms.resize(slots.Count());
-        m_psrTransformsMoved.clear();
+        m_scene->psrTransformsMoved.clear();
 
         for(std::size_t index = 0; index < slots.Count(); ++index)
         {
@@ -7666,7 +7780,7 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
     const bool vertexColors = m_vertexColorPrimaryThisFrame != UINT_MAX;
     constants.vertexColorOutputIndex = vertexColors ? m_vertexColorTarget.GetUAVIndex() : UINT32_MAX;
     constants.decalFrameIndex = m_decalFrameIndex;
-    constants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    constants.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
     constants.transformCount = static_cast<std::uint32_t>(transforms.size());
     constants.resolution[0] = m_sceneWidth;
     constants.resolution[1] = m_sceneHeight;
@@ -7738,10 +7852,10 @@ bool Renderer::RecordPsrInPlaceReplacement(ID3D12GraphicsCommandList* commandLis
 D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadPsrTransforms(ID3D12GraphicsCommandList* commandList, bool incremental)
 {
     using Transform = PsrInPlaceReplacePass::ObjectTransform;
-    const std::vector<Transform>& transforms = m_psrTransforms;
+    const std::vector<Transform>& transforms = m_scene->psrTransforms;
     const std::size_t count = transforms.size();
     const std::uint64_t completed = m_commandContext.GetCompletedFenceValue();
-    std::erase_if(m_retiredPsrTransformBuffers, [completed](const RetiredPsrTransformBuffer& retired)
+    std::erase_if(m_scene->retiredPsrTransformBuffers, [completed](const RetiredPsrTransformBuffer& retired)
     {
         return retired.fence <= completed;
     });
@@ -7751,51 +7865,51 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadPsrTransforms(ID3D12GraphicsCommandLis
         return 0;
     }
 
-    if(m_psrTransformBuffer.GetResource() == nullptr || m_psrTransformCapacity < count)
+    if(m_scene->psrTransformBuffer.GetResource() == nullptr || m_scene->psrTransformCapacity < count)
     {
-        if(m_psrTransformBuffer.GetResource() != nullptr)
+        if(m_scene->psrTransformBuffer.GetResource() != nullptr)
         {
             // Read by every recorded frame up to the last submission (and by this recording's earlier passes, none: PSR runs once).
-            m_retiredPsrTransformBuffers.push_back({std::move(m_psrTransformBuffer), m_commandContext.GetLastSubmissionFenceValue()});
+            m_scene->retiredPsrTransformBuffers.push_back({std::move(m_scene->psrTransformBuffer), m_commandContext.GetLastSubmissionFenceValue()});
         }
 
-        const std::size_t capacity = (std::max)(count, m_psrTransformCapacity + m_psrTransformCapacity / 2);
-        m_psrTransformBuffer = Buffer{};
-        m_psrTransformCapacity = 0;
-        m_psrTransformBufferCurrent = false;
+        const std::size_t capacity = (std::max)(count, m_scene->psrTransformCapacity + m_scene->psrTransformCapacity / 2);
+        m_scene->psrTransformBuffer = Buffer{};
+        m_scene->psrTransformCapacity = 0;
+        m_scene->psrTransformBufferCurrent = false;
         const MemoryCategoryScope memoryScope(MemoryCategory::PathTracing);
 
-        if(!m_psrTransformBuffer.InitializeGPUWritable(m_graphicsDevice.GetDevice(), capacity * sizeof(Transform)))
+        if(!m_scene->psrTransformBuffer.InitializeGPUWritable(m_graphicsDevice.GetDevice(), capacity * sizeof(Transform)))
         {
-            m_psrTransformBuffer.Shutdown();
+            m_scene->psrTransformBuffer.Shutdown();
             return 0;
         }
 
-        m_psrTransformBuffer.GetResource()->SetName(L"PSR object transforms");
-        m_psrTransformCapacity = capacity;
+        m_scene->psrTransformBuffer.GetResource()->SetName(L"PSR object transforms");
+        m_scene->psrTransformCapacity = capacity;
     }
 
-    const std::vector<RenderObjectID>& dirty = m_psrTransformsDirty;
+    const std::vector<RenderObjectID>& dirty = m_scene->psrTransformsDirty;
     // A large change set costs more copies than one whole copy. ENGINE_PSR_TRANSFORM_DELTA=0 copies the whole array every frame.
     static const bool deltaAllowed = []
     {
         const char* setting = std::getenv("ENGINE_PSR_TRANSFORM_DELTA");
         return setting == nullptr || std::string_view(setting) != "0";
     }();
-    const bool whole = !deltaAllowed || !incremental || !m_psrTransformBufferCurrent || dirty.size() > count / 8;
-    m_psrTransformBufferCurrent = false;
+    const bool whole = !deltaAllowed || !incremental || !m_scene->psrTransformBufferCurrent || dirty.size() > count / 8;
+    m_scene->psrTransformBufferCurrent = false;
 
     // Buffers decay to COMMON at the end of every ExecuteCommandLists: after a submission since the last use, start from there.
     const std::uint64_t submission = m_commandContext.GetLastSubmissionFenceValue();
 
-    if(submission != m_psrTransformBufferSubmission)
+    if(submission != m_scene->psrTransformBufferSubmission)
     {
-        m_psrTransformBuffer.AssumeDecayedToCommon();
-        m_psrTransformBufferSubmission = submission;
+        m_scene->psrTransformBuffer.AssumeDecayedToCommon();
+        m_scene->psrTransformBufferSubmission = submission;
     }
 
-    m_psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
-    ID3D12Resource* const destination = m_psrTransformBuffer.GetResource();
+    m_scene->psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource* const destination = m_scene->psrTransformBuffer.GetResource();
     const auto copy = [&](std::size_t first, std::size_t entries)
     {
         UploadLocation location;
@@ -7836,7 +7950,7 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadPsrTransforms(ID3D12GraphicsCommandLis
         }
     }
 
-    m_psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+    m_scene->psrTransformBuffer.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     if(!copied)
@@ -7844,8 +7958,8 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadPsrTransforms(ID3D12GraphicsCommandLis
         return 0;
     }
 
-    m_psrTransformBufferCurrent = true;
-    return m_psrTransformBuffer.GetGPUAddress();
+    m_scene->psrTransformBufferCurrent = true;
+    return m_scene->psrTransformBuffer.GetGPUAddress();
 }
 
 void Renderer::InvalidatePreviousGBufferHistory()
@@ -7923,9 +8037,9 @@ std::string Renderer::RasterPrimaryPrerequisiteFailure()
         return "The G-buffer is not available.";
     }
 
-    if(m_materialPublication.desired.size() > PathTraceRasterPrimaryMaximumMaterials)
+    if(m_scene->materialPublication.desired.size() > PathTraceRasterPrimaryMaximumMaterials)
     {
-        return std::to_string(m_materialPublication.desired.size()) + " materials exceed the " +
+        return std::to_string(m_scene->materialPublication.desired.size()) + " materials exceed the " +
             std::to_string(PathTraceRasterPrimaryMaximumMaterials) + " indices the G-buffer stores exactly.";
     }
 
@@ -8163,7 +8277,7 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     m_restirPtPass.RestrictToAdoptedKernels(m_restirPtSettings);
 
     const std::uint32_t tableLights = frameLighting.table.lightCount;
-    const bool samplingPublished = m_lightSamplingReport.available && m_lightSamplingPublishedLightCount == tableLights;
+    const bool samplingPublished = m_lightSamplingReport.available && m_scene->lightSamplingPublishedLightCount == tableLights;
 
     if(tableLights != 0 && !samplingPublished)
     {
@@ -8183,8 +8297,10 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     ++m_restirPtFrame;
 
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtLightTiles);
+    PathTraceReferencePass::BeginTimedEvent(commandList, L"Engine/PT/ReSTIRPT/LightTiles");
     m_restirPtPass.RecordLightTiles(commandList, m_uploadBuffer, lightSamplingIndex, tableLights,
         m_restirPtFrame * 0x9E3779B9u);
+    PathTraceReferencePass::EndTimedEvent(commandList);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtLightTiles);
 
     // M5.6 O0: the shared ReGIR slots (PrepareReGIRFrame applies ENGINE_REGIR, the local-light threshold and the published
@@ -8195,6 +8311,7 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     if(m_restirPtSettings.regir && samplingPublished)
     {
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtReGIR);
+        PathTraceReferencePass::BeginTimedEvent(commandList, L"Engine/PT/ReSTIRPT/ReGIR");
         const std::uint32_t slots = PrepareReGIRFrame(commandList, frameLighting, m_frameCameraPosition, true,
             m_restirPtSettings.regirWindow, (m_restirPtSettings.regirCone ? 1u : 0u) |
             (m_restirPtSettings.regirDirectFetch ? 2u : 0u) | (m_restirPtSettings.regirExactProposal ? 4u : 0u) |
@@ -8209,6 +8326,7 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
             regirSlotsIndex = regirLightsIndex != 0xFFFFFFFFu ? slots : 0xFFFFFFFFu;
         }
 
+        PathTraceReferencePass::EndTimedEvent(commandList);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RestirPtReGIR);
     }
 
@@ -8299,13 +8417,13 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     constants.cameraForward[2] = view.m[2][2];
 
 
-    if(m_restirPtTransforms.empty())
+    if(m_scene->restirPtTransforms.empty())
     {
-        m_restirPtTransforms.assign(1, ReSTIRPTInstanceTransform{});
+        m_scene->restirPtTransforms.assign(1, ReSTIRPTInstanceTransform{});
     }
 
     constants.reconnectionMinDistance = m_restirPtReconnectionMinDistance;
-    constants.transformCount = static_cast<std::uint32_t>(m_restirPtTransforms.size());
+    constants.transformCount = static_cast<std::uint32_t>(m_scene->restirPtTransforms.size());
 
     // The geometry-change bits were read by temporal reuse only (retired on 2026-12-02): the binding gets a valid root SRV.
     D3D12_GPU_VIRTUAL_ADDRESS geometryChangesAddress = 0;
@@ -8323,9 +8441,7 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     split.signature = m_restirPtPass.GetBounceSignature();
     split.list = &m_restirPtPass.GetBounceList();
     split.arguments = &m_restirPtPass.GetBounceArguments();
-    // Wavefront W1: x2 trace and x3 shade when their kernels and records exist; K2 then defers the paths ending at x3.
-    const bool bounceTail = m_restirPtPass.GetBounceThirdPipeline(true) != nullptr;
-    constants.bounceTailIndex = bounceTail ? m_restirPtPass.GetBounceTail().GetUAVDescriptorIndex() : 0xFFFFFFFFu;
+
     // T4-D1: K2's pixel lists sorted by hit material between K1 and K2 (RestirPtBounceSort.hlsl). The plain list by default;
     // ENGINE_PT_K2_SORT=0 sorts neither (K2 reads K1's screen order), 2 only the full list, 3 both. Lossless: each pixel's work
     // is the same, only the lane that does it changes.
@@ -8381,8 +8497,8 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
         split.constants.push_back(sampleAddress);
     }
 
-    const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(m_restirPtTransforms.data(),
-        m_restirPtTransforms.size() * sizeof(ReSTIRPTInstanceTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+    const D3D12_GPU_VIRTUAL_ADDRESS transformsAddress = m_uploadBuffer.Allocate(m_scene->restirPtTransforms.data(),
+        m_scene->restirPtTransforms.size() * sizeof(ReSTIRPTInstanceTransform), D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
 
     if(transformsAddress == 0)
     {
@@ -8403,16 +8519,9 @@ void Renderer::RecordReSTIRPTFrame(ID3D12GraphicsCommandList* commandList, unsig
     split.first = &m_restirPtPass.GetBounceFirstPipeline();
     split.second[0] = &m_restirPtPass.GetBounceSecondPipeline(true);
     split.second[1] = &m_restirPtPass.GetBounceSecondPipeline(false);
-    split.third[0] = bounceTail ? m_restirPtPass.GetBounceThirdPipeline(true) : nullptr;
-    split.third[1] = bounceTail ? m_restirPtPass.GetBounceThirdPipeline(false) : nullptr;
-    split.trace[0] = bounceTail ? m_restirPtPass.GetBounceTracePipeline(true) : nullptr;
-    split.trace[1] = bounceTail ? m_restirPtPass.GetBounceTracePipeline(false) : nullptr;
-    split.tail = bounceTail ? &m_restirPtPass.GetBounceTail() : nullptr;
-    split.tailArguments = bounceTail ? &m_restirPtPass.GetBounceTailArguments() : nullptr;
-    split.tailHeaderOffset = std::uint64_t{ReSTIRPTPass::BounceTailWords} * m_sceneWidth * m_sceneHeight * sizeof(std::uint32_t);
 
     m_pathTraceReferencePass.ExecuteReSTIRPT(commandList, m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap,
-        m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
+        m_scene->rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight,
         split, transformsAddress, geometryChangesAddress, extract, rawExtraction);
     m_restirPtFrameLastFrame = true;
 }
@@ -8496,18 +8605,18 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
 {
     const RenderSlotView slots(scene);
     const std::size_t slotCount = slots.Count();
-    ReSTIRPTTransformExtract& extract = m_restirPtTransformExtract;
+    ReSTIRPTTransformExtract& extract = m_scene->restirPtTransformExtract;
     const std::size_t count = (std::max)(slotCount, std::size_t{1});
     // Consecutive path-traced frames of the same scene structure (a retried frame keeps its serial).
     const bool sameStructure = LightExtractionEnabled() && extract.valid && extract.scene == scene.GetIdentity() &&
         scene.StructureKeptSlots(extract.structureRevision) && !extract.bounds.empty() && extract.bounds.size() <= slotCount &&
-        m_restirPtTransforms.size() == extract.bounds.size() &&
+        m_scene->restirPtTransforms.size() == extract.bounds.size() &&
         (m_gpuProfilerFrameSerial == extract.frameSerial + 1 || m_gpuProfilerFrameSerial == extract.frameSerial);
     // Optimization sweep t2-08 (T-17): a new membership (a residency publication changed meshes) keeps the table when the
     // binding journal lists every slot written since it was built; those slots are recomputed with the moved ones. Before, each
     // publication recomputed all slots (DenseForest: 47.6k slots per publication while streaming in).
     std::vector<RenderObjectID> bindingWrites;
-    const bool membershipKept = extract.membership == m_rayTracingScene.m_membership.get();
+    const bool membershipKept = extract.membership == m_scene->rayTracingScene.m_membership.get();
     const bool structureKept = extract.structureRevision == scene.GetStructureRevision();
     const bool journalCovered = sameStructure && (!membershipKept || !structureKept) && ReSTIRPTTransformJournalEnabled() &&
         scene.CollectBindingWrites(extract.bindingSequence, bindingWrites);
@@ -8519,13 +8628,13 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     // ECS phase 9 (9b-2): the slots whose ray-traced geometry changed since the committed identity, with their bounds before
     // this frame's update (the table still holds them). Without a logged chain, or without last frame's table, the change is
     // global.
-    const std::uint64_t activeGeometry = m_rayTracingScene.GetTLASGeometryIdentity();
+    const std::uint64_t activeGeometry = m_scene->rayTracingScene.GetTLASGeometryIdentity();
     std::vector<std::uint32_t> geometrySlots;
     std::vector<std::array<float, 6>> geometryBefore;
     bool geometryCovered = false;
 
     if(activeGeometry != m_restirPtGeometryCommitted && m_restirPtGeometryCommitted != 0 && extract.valid &&
-        extract.scene == scene.GetIdentity() && m_rayTracingScene.CollectGeometryChanges(m_restirPtGeometryCommitted, geometrySlots))
+        extract.scene == scene.GetIdentity() && m_scene->rayTracingScene.CollectGeometryChanges(m_restirPtGeometryCommitted, geometrySlots))
     {
         std::sort(geometrySlots.begin(), geometrySlots.end());
         geometrySlots.erase(std::unique(geometrySlots.begin(), geometrySlots.end()), geometrySlots.end());
@@ -8542,7 +8651,7 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
         ++extract.keptFrames;
 
         // Slots added at the end are in the journal.
-        m_restirPtTransforms.resize(count);
+        m_scene->restirPtTransforms.resize(count);
         extract.bounds.resize(slotCount, NoReSTIRPTBounds);
         extract.journalFrames += journalCovered ? 1u : 0u;
         std::vector<RenderObjectID> touched = changes;
@@ -8555,7 +8664,7 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
         {
             if(slot < slotCount)
             {
-                WriteReSTIRPTTransform(slots, slot, m_restirPtTransforms[slot], extract.bounds[slot]);
+                WriteReSTIRPTTransform(slots, slot, m_scene->restirPtTransforms[slot], extract.bounds[slot]);
             }
         }
 
@@ -8568,12 +8677,12 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     else
     {
         // At least one record, so the root SRV is always valid (the shader reads only below transformCount).
-        m_restirPtTransforms.assign(count, ReSTIRPTInstanceTransform{});
+        m_scene->restirPtTransforms.assign(count, ReSTIRPTInstanceTransform{});
         extract.bounds.assign(slotCount, NoReSTIRPTBounds);
 
         for(std::size_t index = 0; index < slotCount; ++index)
         {
-            WriteReSTIRPTTransform(slots, index, m_restirPtTransforms[index], extract.bounds[index]);
+            WriteReSTIRPTTransform(slots, index, m_scene->restirPtTransforms[index], extract.bounds[index]);
         }
     }
 
@@ -8582,7 +8691,7 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
     extract.previousChanges = std::move(changes);
     extract.scene = scene.GetIdentity();
     extract.structureRevision = scene.GetStructureRevision();
-    extract.membership = m_rayTracingScene.m_membership.get();
+    extract.membership = m_scene->rayTracingScene.m_membership.get();
     extract.bindingSequence = scene.GetBindingSequence();
     extract.frameSerial = m_gpuProfilerFrameSerial;
     extract.valid = true;
@@ -8597,13 +8706,13 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
             std::array<float, 6> slotBounds;
             WriteReSTIRPTTransform(slots, index, record, slotBounds);
 
-            if(std::memcmp(&record, &m_restirPtTransforms[index], sizeof(record)) != 0 ||
+            if(std::memcmp(&record, &m_scene->restirPtTransforms[index], sizeof(record)) != 0 ||
                 std::memcmp(slotBounds.data(), extract.bounds[index].data(), sizeof(slotBounds)) != 0)
             {
                 Log::Error("ECS phase 6: a kept ReSTIR PT transform differs from a whole recompute at slot " +
                     std::to_string(index) + ".");
                 ++extract.mismatches;
-                m_restirPtTransforms[index] = record;
+                m_scene->restirPtTransforms[index] = record;
                 extract.bounds[index] = slotBounds;
             }
         }
@@ -8634,7 +8743,7 @@ void Renderer::PrepareReSTIRPTTransforms(const Scene& scene)
 void Renderer::FinishReSTIRPTGeometryChanges(bool covered, const std::vector<std::uint32_t>& slots,
     const std::vector<std::array<float, 6>>& before)
 {
-    const std::vector<std::array<float, 6>>& after = m_restirPtTransformExtract.bounds;
+    const std::vector<std::array<float, 6>>& after = m_scene->restirPtTransformExtract.bounds;
     const auto valid = [](const std::array<float, 6>& box)
     {
         return box[0] <= box[3] && box[1] <= box[4] && box[2] <= box[5];
@@ -9121,10 +9230,10 @@ void Renderer::UpdateReSTIRPTTierPipelines()
 
 ReSTIRPTMaterialTier Renderer::NeededReSTIRPTMaterialTier() const
 {
-    const ReSTIRPTMaterialTier published = ReSTIRPTMaterialTierFor(m_materialPublication.layeredLobes,
-        m_materialPublication.parallax);
+    const ReSTIRPTMaterialTier published = ReSTIRPTMaterialTierFor(m_scene->materialPublication.layeredLobes,
+        m_scene->materialPublication.parallax);
     return static_cast<ReSTIRPTMaterialTier>(static_cast<std::uint32_t>(published) |
-        static_cast<std::uint32_t>(m_sceneMaterialTierHint.value_or(ReSTIRPTMaterialTier::Base)));
+        static_cast<std::uint32_t>(m_scene->sceneMaterialTierHint.value_or(ReSTIRPTMaterialTier::Base)));
 }
 
 ShaderLibraryPreparation Renderer::PrepareReSTIRPTMaterialTier()
@@ -9186,7 +9295,7 @@ void Renderer::RequestReSTIRPTTierPipelines()
 {
     // Layered prep (F5): a table published after this frame's hint waits for the next hint (one frame), so its tier is
     // never decided without the definitions (it would ask for layered before layered relief).
-    if(m_sceneMaterialTierHint && m_sceneMaterialTierHintRevision != m_materialPublication.revision)
+    if(m_scene->sceneMaterialTierHint && m_scene->sceneMaterialTierHintRevision != m_scene->materialPublication.revision)
     {
         return;
     }
@@ -9429,9 +9538,9 @@ std::uint32_t Renderer::PrepareReGIRFrame(ID3D12GraphicsCommandList* commandList
     const std::uint32_t tableLights = frameLighting.table.lightCount;
     // M5.6 O0: ReSTIR PT also accepts the structures published this frame without a known revision (never cached); they are
     // exactly what the GPU buffer holds for this table. ReSTIR DI keeps the cached structures only (unchanged).
-    const bool cached = m_lightSamplingCache && m_lightSamplingCacheTable.lightCount == tableLights;
-    const LightSamplingData* sampling = cached ? m_lightSamplingCache.get() :
-        restirPt && m_lightSamplingPublishedLightCount == tableLights ? m_frameLightSamplingData.get() : nullptr;
+    const bool cached = m_scene->lightSamplingCache && m_scene->lightSamplingCacheTable.lightCount == tableLights;
+    const LightSamplingData* sampling = cached ? m_scene->lightSamplingCache.get() :
+        restirPt && m_scene->lightSamplingPublishedLightCount == tableLights ? m_scene->frameLightSamplingData.get() : nullptr;
 
     if(!m_regirRequestedForTesting || !PathTraceReferencePass::ReGIRLibrariesRequested() ||
         m_frameReGIRLocalLights <= m_regirSettings.localLightThreshold || !sampling ||
@@ -9597,11 +9706,11 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     // RTXPT.3 R3.5: previous GI reservoirs are reusable only against identical visibility geometry and materials
     // (the renderer's accumulation-reset identities) and with the previous frame's surfaces (R4 history).
     RtxdiHistorySignature signature;
-    signature.sceneResourceLifetime = m_sceneResourceLifetime;
-    signature.topLevelAddress = m_rayTracingScene.GetTopLevel().GetGPUAddress();
-    signature.topLevelGeometry = m_rayTracingScene.GetTLASGeometryIdentity();
-    signature.topLevelRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-    signature.materialRevision = m_materialPublication.editRevision; // Mip swaps and streamed materials keep reservoirs.
+    signature.sceneResourceLifetime = m_scene->sceneResourceLifetime;
+    signature.topLevelAddress = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
+    signature.topLevelGeometry = m_scene->rayTracingScene.GetTLASGeometryIdentity();
+    signature.topLevelRecording = m_scene->rayTracingScene.GetTLASRecordingIdentity();
+    signature.materialRevision = m_scene->materialPublication.editRevision; // Mip swaps and streamed materials keep reservoirs.
 
     PreviousGBufferView previousGBuffer;
     const bool previousSurfacesAvailable = TryGetPreviousGBuffer(previousGBuffer);
@@ -9692,7 +9801,7 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
     // slots into padding0 as before.
     const bool walkFrame = directWalk &&
         CountReGIRLocalLights(frameLighting.table) > m_regirSettings.localLightThreshold &&
-        SampledLightStructuresTrusted(m_lightSamplingReport.available, m_lightSamplingPublishedLightCount,
+        SampledLightStructuresTrusted(m_lightSamplingReport.available, m_scene->lightSamplingPublishedLightCount,
             frameLighting.table.lightCount) &&
         m_frameLightSamplingBufferIndex != 0 && m_frameLightSamplingBufferIndex != UINT_MAX;
     rtxdiConstants.padding0 = directWalk ? UINT_MAX : PrepareReGIRFrame(commandList, frameLighting, constants.cameraPosition);
@@ -9749,6 +9858,9 @@ bool Renderer::SamePathTraceAccumulationKey(const PathTraceAccumulationKey& left
         sameLights = left.lights.lights[index] == right.lights.lights[index];
     }
 
+    // Area lights (A6, epoch follow-up): a panel's frame, flaps and texture live outside its GPULight record.
+    sameLights = sameLights && left.lights.areaLights == right.lights.areaLights;
+
     return left.primary == right.primary && sameMatrices && sameSun && sameLights && left.width == right.width &&
         left.height == right.height &&
         left.settings == right.settings && left.topLevelAddress == right.topLevelAddress &&
@@ -9786,10 +9898,10 @@ bool Renderer::SameSceneLightingInputs(const SceneLightingInputs& left, const Sc
 
 void Renderer::LatchSceneLighting(const PathTraceAccumulationKey& key)
 {
-    const SceneLightingInputs inputs = MakeSceneLightingInputs(key, m_rayTracingScene.m_materialBindingEpoch,
+    const SceneLightingInputs inputs = MakeSceneLightingInputs(key, m_scene->rayTracingScene.m_materialBindingEpoch,
         m_pathTraceReferencePass.GetLibraryVariant(), RadianceCacheConfigurationIdentity{});
     const bool changed = !m_sceneLightingInputs || !SameSceneLightingInputs(*m_sceneLightingInputs, inputs);
-    const bool usable = key.sceneResourceLifetime != 0 && m_sceneResourceScene != nullptr;
+    const bool usable = key.sceneResourceLifetime != 0 && m_scene->sceneResourceScene != nullptr;
     m_sceneLightingEpoch.Latch(changed, usable);
     m_sceneLightingInputs = inputs;
 }
@@ -11166,10 +11278,10 @@ bool Renderer::RecordPathTraceReference(
     key.settings.primarySurfaceReplacementChain = m_psrInPlaceReplacedLastFrame ? m_psrChainThisFrame : 1u;
     key.sun = frameLighting.sun;
     key.lights = frameLighting.table;
-    key.topLevelAddress = m_rayTracingScene.GetTopLevel().GetGPUAddress();
-    key.topLevelRecording = m_rayTracingScene.GetTLASRecordingIdentity();
-    key.materialRevision = m_materialPublication.contentRevision; // Phase E: mip swaps keep the lighting key.
-    key.sceneResourceLifetime = m_sceneResourceLifetime;
+    key.topLevelAddress = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
+    key.topLevelRecording = m_scene->rayTracingScene.GetTLASRecordingIdentity();
+    key.materialRevision = m_scene->materialPublication.contentRevision; // Phase E: mip swaps keep the lighting key.
+    key.sceneResourceLifetime = m_scene->sceneResourceLifetime;
     key.environmentTextureIndex = ActiveEnvironment().GetSourceTexture().GetDescriptorIndex();
     key.environmentConditionalCDFIndex = ActiveEnvironment().GetImportanceConditionalCDF().GetDescriptorIndex();
     key.environmentTotalWeight = ActiveEnvironment().GetImportanceTotalWeight();
@@ -11258,7 +11370,7 @@ bool Renderer::RecordPathTraceReference(
         // Forward transparency F0: hits read their material's emission (nits, at the frame's render scale) only while the
         // published table has an emissive one.
         // Decal phase P2: also while a visible decal emits (Reference adds it at the camera ray's hit).
-        constants.sceneEmissionScale = m_materialPublication.emissive || m_decalResolvePass.UsesEmission() ?
+        constants.sceneEmissionScale = m_scene->materialPublication.emissive || m_decalResolvePass.UsesEmission() ?
             m_emissionRenderScale : 0.0f;
         // Memory phase D: raster-primary ray cones narrow with the raster's DLSS/RR texture mip bias.
         constants.rayConeMipBias = TextureMipBiasThisFrame();
@@ -11283,7 +11395,7 @@ bool Renderer::RecordPathTraceReference(
             m_debugUI.SetReferenceRayCounts(m_referenceRayCounts.Get());
         }
 
-        constants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+        constants.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
         constants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
 
         // Emissive mesh lights (MeshLights.h): their CDFs are built from this frame's instance data and materials before any
@@ -11294,7 +11406,7 @@ bool Renderer::RecordPathTraceReference(
         const ComputePipeline* meshLightCdfPipeline = &m_restirPtPass.GetMeshLightCdfPipeline();
 
         // Test only (ENGINE_MESH_LIGHTS=reference): Reference has no ReSTIR PT pass, so the CDF pipeline is created here once.
-        if(m_meshLightsInReference && m_frameMeshLights.count != 0 && !meshLightCdfPipeline->GetRootSignature())
+        if(m_meshLightsInReference && m_scene->frameMeshLights.count != 0 && !meshLightCdfPipeline->GetRootSignature())
         {
             if(!m_referenceMeshLightCdfPipeline.GetRootSignature())
             {
@@ -11317,16 +11429,16 @@ bool Renderer::RecordPathTraceReference(
             meshLightCdfPipeline = &m_referenceMeshLightCdfPipeline;
         }
 
-        if(m_frameMeshLights.count != 0 && (primary != PathTracePrimary::Camera || m_meshLightsInReference) &&
-            m_meshLightBuffer.RecordCdf(commandList, m_uploadBuffer, *meshLightCdfPipeline,
+        if(m_scene->frameMeshLights.count != 0 && (primary != PathTracePrimary::Camera || m_meshLightsInReference) &&
+            m_scene->meshLightBuffer.RecordCdf(commandList, m_uploadBuffer, *meshLightCdfPipeline,
             constants.instanceDataIndex, constants.materialBufferIndex))
         {
-            constants.pathTraceMeshLights = m_frameMeshLights.packedConstant;
+            constants.pathTraceMeshLights = m_scene->frameMeshLights.packedConstant;
         }
-        else if(m_frameMeshLights.count != 0 && !m_meshLightCdfFailureLogged)
+        else if(m_scene->frameMeshLights.count != 0 && !m_scene->meshLightCdfFailureLogged)
         {
             Log::Warning("Emissive mesh lights: the CDF build could not be recorded; this frame renders without them.");
-            m_meshLightCdfFailureLogged = true;
+            m_scene->meshLightCdfFailureLogged = true;
         }
 
         constants.environmentTextureIndex = key.environmentTextureIndex;
@@ -11498,6 +11610,8 @@ bool Renderer::RecordPathTraceReference(
         // replaced pixels train from their physical mirror and query two vertices past their replaced surface.
         const bool nvidiaPrimary = primary == PathTracePrimary::RasterReSTIRDI;
         std::optional<SharcCache::Constants> nvidiaSharcFrame;
+        // Default-path diagnostics (ENGINE_PTS_EVENTTIMES=1): the timed region starts before SHARC so its passes are listed too.
+        PathTraceReferencePass::BeginEventTimes(commandList, m_gpuTimestampProfiler.GetTimestampFrequency());
 
         if(NvidiaSharcSelected() && m_sharcNvidia.HasResources() && nvidiaPrimary && m_sceneLightingEpoch.GetStatus().valid)
         {
@@ -11551,7 +11665,9 @@ bool Renderer::RecordPathTraceReference(
             }
 
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
+            PathTraceReferencePass::BeginTimedEvent(commandList, L"Engine/PT/SharcFrameBegin");
             const bool usable = pipelines && m_sharcNvidia.RecordFrameBegin(commandList, m_uploadBuffer, sharcConstants);
+            PathTraceReferencePass::EndTimedEvent(commandList);
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RadianceCacheGeneration);
             const D3D12_GPU_VIRTUAL_ADDRESS sharcAddress = usable ? m_uploadBuffer.Allocate(&sharcConstants,
                 sizeof(sharcConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) : 0;
@@ -11564,18 +11680,28 @@ bool Renderer::RecordPathTraceReference(
 
             if(sharcAddress != 0)
             {
-                if(!m_sharcSettings.freezeTraining)
+                // ptspeed Phase B (ENGINE_PTS_SHARCHALF=1, off by default): the cache trains and resolves on every other
+                // frame only; the frames between read it as frozen (the freeze branch below).
+                static const bool sharcHalfRate = [] {
+                    const char* value = std::getenv("ENGINE_PTS_SHARCHALF");
+                    return value && std::string(value) == "1";
+                }();
+                const bool skipTraining = sharcHalfRate && (m_gpuProfilerFrameSerial & 1u) != 0u;
+
+                if(!m_sharcSettings.freezeTraining && !skipTraining)
                 {
                     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex,
                         GpuTimestampProfiler::Region::RadianceCacheTraining);
                     m_pathTraceReferencePass.ExecuteRadianceCacheTraining(m_commandContext.GetRayTracingCommandList(),
-                        m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress,
+                        m_resourceDescriptorHeap, m_scene->rayTracingScene, constantsAddress, sceneLightConstantsAddress,
                         sharcAddress, sharcConstants.trainingTilesX * sharcConstants.trainingTilesY);
                     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex,
                         GpuTimestampProfiler::Region::RadianceCacheTraining);
                     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex,
                         GpuTimestampProfiler::Region::RadianceCacheResolve);
+                    PathTraceReferencePass::BeginTimedEvent(commandList, L"Engine/PT/SharcResolve");
                     m_sharcNvidia.RecordResolve(commandList, m_uploadBuffer, sharcConstants, frameIndex);
+                    PathTraceReferencePass::EndTimedEvent(commandList);
                     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex,
                         GpuTimestampProfiler::Region::RadianceCacheResolve);
                 }
@@ -11623,7 +11749,7 @@ bool Renderer::RecordPathTraceReference(
             if(hybridDirect)
             {
                 m_pathTraceReferencePass.ExecuteReSTIRDISplit(m_commandContext.GetRayTracingCommandList(),
-                    m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress,
+                    m_gpuTimestampProfiler, frameIndex, m_resourceDescriptorHeap, m_scene->rayTracingScene, constantsAddress,
                     sceneLightConstantsAddress, m_sceneWidth, m_sceneHeight, rtxdiConstantsAddress, extract);
 
                 if(!m_pathTraceReferencePass.WroteSplitDirectRadiance())
@@ -11646,7 +11772,7 @@ bool Renderer::RecordPathTraceReference(
             // ReSTIR GI for the hybrid (step 1): shade the GI samples the kernels wrote (they left them out of their sums).
             if(hybridDirect && PathTraceReferencePass::HybridGiRequested() &&
                 !m_pathTraceReferencePass.ExecuteHybridGiShade(m_commandContext.GetRayTracingCommandList(),
-                    m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
+                    m_resourceDescriptorHeap, m_scene->rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
                     m_sceneHeight, rtxdiConstantsAddress, extract, m_hybridGiReuseThisFrame, m_gpuTimestampProfiler,
                     frameIndex))
             {
@@ -11664,7 +11790,7 @@ bool Renderer::RecordPathTraceReference(
             // group's average is trimmed, after the kernel and the GI shading pass.
             if(hybridDirect && extract && PathTraceReferencePass::HybridFireflyRequested() &&
                 !m_pathTraceReferencePass.ExecuteHybridFireflyClamp(m_commandContext.GetRayTracingCommandList(),
-                    m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
+                    m_resourceDescriptorHeap, m_scene->rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
                     m_sceneHeight, rtxdiConstantsAddress))
             {
                 static bool logged = false;
@@ -11680,7 +11806,7 @@ bool Renderer::RecordPathTraceReference(
         {
             MarkDredStage(commandList, L"Path tracing: path tracer dispatch");
             referenceDispatched = m_pathTraceReferencePass.Execute(primary, m_commandContext.GetRayTracingCommandList(),
-                m_resourceDescriptorHeap, m_rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
+                m_resourceDescriptorHeap, m_scene->rayTracingScene, constantsAddress, sceneLightConstantsAddress, m_sceneWidth,
                 m_sceneHeight);
         }
 
@@ -11719,6 +11845,7 @@ bool Renderer::RecordPathTraceReference(
             m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceTemporal);
         }
 
+        PathTraceReferencePass::EndEventTimes(commandList);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::PathTraceReference);
 
         if(nvidiaSharcFrame)
@@ -11790,6 +11917,9 @@ bool Renderer::SamePathTraceTemporalKey(const PathTraceTemporalKey& previous, co
     {
         sameLights = previous.lights.lights[index] == key.lights.lights[index];
     }
+
+    // Area lights (A6, epoch follow-up): a panel's frame, flaps and texture live outside its GPULight record.
+    sameLights = sameLights && previous.lights.areaLights == key.lights.areaLights;
 
     const bool sameSun = std::memcmp(&previous.sun.direction, &key.sun.direction, sizeof(Vector3)) == 0 &&
         std::memcmp(&previous.sun.color, &key.sun.color, sizeof(Vector3)) == 0 &&
@@ -11924,19 +12054,19 @@ void Renderer::UpdateMaskedMaterials()
                 &m_blasMemoryPool);
         }
 
-        m_rayTracingScene.SetOpacityMicromaps(&m_opacityMicromaps);
+        m_scene->rayTracingScene.SetOpacityMicromaps(&m_opacityMicromaps);
     }
 
     // P-03: opted-in glass is undecided in the micromaps while path-traced transparency holds (the latched value).
     const bool pathTracedGlass = ShaderCompiler::PathTracedTransparencyEffective();
 
     // Phase E: opacity textures are never mip-streamed, so binding-only revisions leave the masked set and micromaps as they are.
-    if (m_materialPublication.contentRevision != m_maskedMaterialsPublicationRevision ||
+    if (m_scene->materialPublication.contentRevision != m_scene->maskedMaterialsPublicationRevision ||
         pathTracedGlass != m_maskedMaterialsPathTracedGlass)
     {
-        m_maskedMaterialsPublicationRevision = m_materialPublication.contentRevision;
+        m_scene->maskedMaterialsPublicationRevision = m_scene->materialPublication.contentRevision;
         m_maskedMaterialsPathTracedGlass = pathTracedGlass;
-        const std::vector<GPUMaterial>& materials = m_materialPublication.desired;
+        const std::vector<GPUMaterial>& materials = m_scene->materialPublication.desired;
         std::vector<std::uint8_t> masked(materials.size(), 0);
         std::vector<OpacityMicromapCache::MaterialInput> micromapMaterials(
             m_opacityMicromaps.IsEnabled() ? materials.size() : 0);
@@ -12002,8 +12132,8 @@ void Renderer::UpdateMaskedMaterials()
 
                 if (materials[index].opacityTextureIndex != UINT_MAX)
                 {
-                    const Material* material = index < m_publishedMaterialIdentities.size() ?
-                        m_publishedMaterialIdentities[index] : nullptr;
+                    const Material* material = index < m_scene->publishedMaterialIdentities.size() ?
+                        m_scene->publishedMaterialIdentities[index] : nullptr;
                     Texture* texture = material ? material->opacityTexture : nullptr;
 
                     if (texture && texture->GetResource() &&
@@ -12034,22 +12164,22 @@ void Renderer::UpdateMaskedMaterials()
             m_opacityMicromaps.SetMaterials(std::move(micromapMaterials));
         }
 
-        const std::size_t compared = (std::max)(masked.size(), m_maskedMaterials.size());
+        const std::size_t compared = (std::max)(masked.size(), m_scene->maskedMaterials.size());
         bool sameSet = true;
 
         for (std::size_t index = 0; index < compared && sameSet; ++index)
         {
-            const std::uint8_t before = index < m_maskedMaterials.size() ? m_maskedMaterials[index] : 0;
+            const std::uint8_t before = index < m_scene->maskedMaterials.size() ? m_scene->maskedMaterials[index] : 0;
             const std::uint8_t after = index < masked.size() ? masked[index] : 0;
             sameSet = before == after;
         }
 
         if (!sameSet)
         {
-            ++m_maskedMaterialRevision;
+            ++m_scene->maskedMaterialRevision;
         }
 
-        m_maskedMaterials = std::move(masked);
+        m_scene->maskedMaterials = std::move(masked);
     }
 
     // M5: the cache's steps (its own submissions), then the masked revision follows its answers while anything is masked
@@ -12058,36 +12188,36 @@ void Renderer::UpdateMaskedMaterials()
     {
         m_opacityMicromaps.Advance(m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
 
-        if (m_opacityMicromaps.GetRevision() != m_opacityMicromapRevisionSeen)
+        if (m_opacityMicromaps.GetRevision() != m_scene->opacityMicromapRevisionSeen)
         {
-            m_opacityMicromapRevisionSeen = m_opacityMicromaps.GetRevision();
+            m_scene->opacityMicromapRevisionSeen = m_opacityMicromaps.GetRevision();
             // P-17: entries that only became ready or failed, or materials whose signatures changed (a masked texture
             // arriving), change only their meshes' answers, so the ray tracing scene revisits only those meshes' instances;
             // anything else (a resized material table, invalidation, teardown) revisits every instance. ENGINE_OMM_PARTIAL=0 keeps the previous behaviour (every change revisits every instance).
             static const bool partial = [] { const char* value = std::getenv("ENGINE_OMM_PARTIAL"); return !value || *value != '0'; }();
-            const bool full = !partial || m_opacityMicromaps.GetFullRevision() != m_opacityMicromapFullRevisionSeen;
-            m_opacityMicromapFullRevisionSeen = m_opacityMicromaps.GetFullRevision();
+            const bool full = !partial || m_opacityMicromaps.GetFullRevision() != m_scene->opacityMicromapFullRevisionSeen;
+            m_scene->opacityMicromapFullRevisionSeen = m_opacityMicromaps.GetFullRevision();
             const std::vector<const Mesh*> changedMeshes = m_opacityMicromaps.TakeChangedMeshes();
             const std::vector<unsigned int> changedMaterials = m_opacityMicromaps.TakeChangedMaterials();
 
-            if (std::any_of(m_maskedMaterials.begin(), m_maskedMaterials.end(), [](std::uint8_t value) { return value != 0; }))
+            if (std::any_of(m_scene->maskedMaterials.begin(), m_scene->maskedMaterials.end(), [](std::uint8_t value) { return value != 0; }))
             {
                 if (full)
                 {
-                    ++m_maskedMaterialRevision;
+                    ++m_scene->maskedMaterialRevision;
                 }
                 else
                 {
-                    m_rayTracingScene.NoteMicromapsChanged(changedMeshes, changedMaterials);
+                    m_scene->rayTracingScene.NoteMicromapsChanged(changedMeshes, changedMaterials);
                 }
             }
         }
     }
 
     // Also after the ray tracing scene's own state was reset (a scene switch).
-    if (m_rayTracingScene.GetMaskedMaterialRevision() != m_maskedMaterialRevision)
+    if (m_scene->rayTracingScene.GetMaskedMaterialRevision() != m_scene->maskedMaterialRevision)
     {
-        m_rayTracingScene.SetMaskedMaterials(m_maskedMaterials, m_maskedMaterialRevision);
+        m_scene->rayTracingScene.SetMaskedMaterials(m_scene->maskedMaterials, m_scene->maskedMaterialRevision);
     }
 }
 
@@ -12303,7 +12433,7 @@ bool Renderer::RenderUIOnly()
     m_referenceRayCounts.Invalidate();
     m_debugUI.SetReferenceRayCounts(m_referenceRayCounts.Get());
     if(m_packagedRuntime || m_resizeFailed || m_applicationWidth == 0 || m_applicationHeight == 0 ||
-        m_sceneInitializationAttempt.candidate || !HasPresentationTarget())
+        m_scene->sceneInitializationAttempt.candidate || !HasPresentationTarget())
     {
         return false;
     }
@@ -12445,6 +12575,25 @@ Renderer::FrameRenderResult Renderer::Render(
     // reaches DxrPreparationTasks::Update together with what this frame's gates record.
 
     TransitionTiming::Scope er1Scope("Frame Render", 0.0);
+    // Asset editor stage 2: the frame draws the slot holding `scene` (the addressed slot when none does, as before); a
+    // released slot retires once its last frame completed. A preview slot still building defers the frame.
+    CollectRetiredSceneSlots();
+
+    if(SceneSlotResources* const sceneSlot = FindSceneSlot(scene.GetIdentity()))
+    {
+        if(sceneSlot->building && GetSceneSlotState(sceneSlot->slot) == SceneSlotState::Building)
+        {
+            return FrameRenderResult::Deferred;
+        }
+
+        m_scene = sceneSlot;
+    }
+
+    if(m_scene != m_renderedSlot)
+    {
+        ActivateRenderedSceneSlot(*m_scene);
+    }
+
     PollPreparedTextureUploads();
     m_textureThumbnails.SetCompletedFence(m_commandContext.GetCompletedFenceValue());
 
@@ -12460,13 +12609,13 @@ Renderer::FrameRenderResult Renderer::Render(
         return FrameRenderResult::Error;
     }
 
-    if(!m_rayTracingScene.ValidateMaterialBindings(scene))
+    if(!m_scene->rayTracingScene.ValidateMaterialBindings(scene))
     {
         Log::Error("Scene material-slot bindings changed without a checked scene-resource rebuild.");
         return FrameRenderResult::Error;
     }
 
-    if (m_sceneInitializationAttempt.candidate)
+    if (m_scene->sceneInitializationAttempt.candidate)
     {
         return FrameRenderResult::Error;
     }
@@ -12515,6 +12664,7 @@ Renderer::FrameRenderResult Renderer::Render(
     m_pathTraceStatus.accumulatedSamples += m_pathTracePendingSamples;
     m_pathTracePendingSamples = 0;
     m_pathTraceStatus.activeLastFrame = m_pathTraceRenderedLastFrame;
+    m_scene->lastUsedFence = m_commandContext.GetLastSubmissionFenceValue();
 
     return FrameRenderResult::Rendered;
 }
@@ -12637,7 +12787,7 @@ bool Renderer::RecordAmbientOcclusionPasses(
     {
         m_gpuTimestampProfiler.BeginRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
         m_legacyLighting.rayTracedAOPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
-                                  m_rayTracingScene, aoConstantsAddress, width, height);
+                                  m_scene->rayTracingScene, aoConstantsAddress, width, height);
         m_gpuTimestampProfiler.EndRegion(commandList, frameSlot, GpuTimestampProfiler::Region::RayTracedAO);
     }
     else
@@ -12743,7 +12893,7 @@ bool Renderer::IsPathTraceWorkloadSafe(std::uint32_t tableLights, const PathTrac
     inputs.threshold = m_sampledNeeSettings.threshold;
     inputs.candidates = m_sampledNeeSettings.candidates;
     inputs.structuresReady = SampledLightStructuresTrusted(m_lightSamplingReport.available,
-        m_lightSamplingPublishedLightCount, tableLights);
+        m_scene->lightSamplingPublishedLightCount, tableLights);
     inputs.directionalLights = inputs.structuresReady ? m_lightSamplingReport.statistics.directionalLights : 0u;
     inputs.rayQueryActive = m_pathTraceReferencePass.IsSecondaryShadowRayQueryActive();
     inputs.sharcEnabled = sharc.enabled;
@@ -12807,13 +12957,13 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
 {
     const auto sameAtmosphere = [&]()
     {
-        if(!atmosphere || !m_frameLightingCacheAtmosphere)
+        if(!atmosphere || !m_scene->frameLightingCacheAtmosphere)
         {
-            return !atmosphere && !m_frameLightingCacheAtmosphere;
+            return !atmosphere && !m_scene->frameLightingCacheAtmosphere;
         }
 
-        return atmosphere->settings == m_frameLightingCacheAtmosphere->settings &&
-            std::abs(atmosphere->cameraAltitudeMeters - m_frameLightingCacheAtmosphere->cameraAltitudeMeters) <=
+        return atmosphere->settings == m_scene->frameLightingCacheAtmosphere->settings &&
+            std::abs(atmosphere->cameraAltitudeMeters - m_scene->frameLightingCacheAtmosphere->cameraAltitudeMeters) <=
             SunAltitudeTolerance;
     };
 
@@ -12826,8 +12976,8 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
     };
 
     revision = snapshot ? snapshot->revision : 0;
-    const bool reusable = revision != 0 && m_frameLightingCache && m_frameLightingCacheRevision == revision &&
-        sameSun(m_frameLightingCacheSun, legacySun) && m_frameLightingCacheSettings == proceduralSettings && sameAtmosphere();
+    const bool reusable = revision != 0 && m_scene->frameLightingCache && m_scene->frameLightingCacheRevision == revision &&
+        sameSun(m_scene->frameLightingCacheSun, legacySun) && m_scene->frameLightingCacheSettings == proceduralSettings && sameAtmosphere();
 
     if(reusable)
     {
@@ -12839,9 +12989,9 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
         {
             FrameLighting fresh;
             const bool same = BuildFrameLighting(legacySun, snapshot, fresh, nullptr, &proceduralSettings,
-                m_frameLightingCacheAtmosphere ? &*m_frameLightingCacheAtmosphere : nullptr) &&
-                fresh.table == m_frameLightingCache->table && fresh.tableLightIDs == m_frameLightingCache->tableLightIDs &&
-                sameSun(fresh.sun, m_frameLightingCache->sun) && fresh.sunObjectID == m_frameLightingCache->sunObjectID;
+                m_scene->frameLightingCacheAtmosphere ? &*m_scene->frameLightingCacheAtmosphere : nullptr) &&
+                fresh.table == m_scene->frameLightingCache->table && fresh.tableLightIDs == m_scene->frameLightingCache->tableLightIDs &&
+                sameSun(fresh.sun, m_scene->frameLightingCache->sun) && fresh.sunObjectID == m_scene->frameLightingCache->sunObjectID;
             ++m_frameLightingVerifications;
 
             if(!same)
@@ -12853,18 +13003,18 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
         }
 #endif
 
-        return m_frameLightingCache;
+        return m_scene->frameLightingCache;
     }
 
     // ECS phase 6 light extract: a snapshot patched from the cached one (only Point and Spot Lights moved) repacks only those
     // records; the Debug compare checks the result against a whole build.
-    if(LightExtractionEnabled() && snapshot && snapshot->patchedFrom != 0 && m_frameLightingCache &&
-        m_frameLightingCacheRevision == snapshot->patchedFrom &&
-        sameSun(m_frameLightingCacheSun, legacySun) && m_frameLightingCacheSettings == proceduralSettings && sameAtmosphere())
+    if(LightExtractionEnabled() && snapshot && snapshot->patchedFrom != 0 && m_scene->frameLightingCache &&
+        m_scene->frameLightingCacheRevision == snapshot->patchedFrom &&
+        sameSun(m_scene->frameLightingCacheSun, legacySun) && m_scene->frameLightingCacheSettings == proceduralSettings && sameAtmosphere())
     {
         auto patched = std::make_shared<FrameLighting>();
 
-        if(PatchFrameLighting(*m_frameLightingCache, *snapshot, *patched))
+        if(PatchFrameLighting(*m_scene->frameLightingCache, *snapshot, *patched))
         {
 #ifndef NDEBUG
             if(SceneEcsShadow::CheckEnabled())
@@ -12881,8 +13031,8 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
             }
 #endif
 
-            m_frameLightingCache = patched;
-            m_frameLightingCacheRevision = revision;
+            m_scene->frameLightingCache = patched;
+            m_scene->frameLightingCacheRevision = revision;
             return patched;
         }
     }
@@ -12905,15 +13055,15 @@ std::shared_ptr<const FrameLighting> Renderer::AcquireFrameLighting(const Direct
 
     if(revision != 0)
     {
-        m_frameLightingCache = built;
-        m_frameLightingCacheRevision = revision;
-        m_frameLightingCacheSun = legacySun;
-        m_frameLightingCacheSettings = proceduralSettings;
-        m_frameLightingCacheAtmosphere = atmosphere ? std::optional<SunAtmosphere>(*atmosphere) : std::nullopt;
+        m_scene->frameLightingCache = built;
+        m_scene->frameLightingCacheRevision = revision;
+        m_scene->frameLightingCacheSun = legacySun;
+        m_scene->frameLightingCacheSettings = proceduralSettings;
+        m_scene->frameLightingCacheAtmosphere = atmosphere ? std::optional<SunAtmosphere>(*atmosphere) : std::nullopt;
     }
     else
     {
-        m_frameLightingCache.reset();
+        m_scene->frameLightingCache.reset();
     }
 
     return built;
@@ -12925,8 +13075,8 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
     m_lightSamplingReport.enabled = m_lightSamplingEnabled || restirPtFrame;
     m_lightSamplingReport.available = false;
     // World-level noise fix: the previous frame's structures, to tell whether this frame's camera weighting differs.
-    const std::shared_ptr<LightSamplingData> previousFrameData = std::move(m_frameLightSamplingData);
-    m_frameLightSamplingData.reset();
+    const std::shared_ptr<LightSamplingData> previousFrameData = std::move(m_scene->frameLightSamplingData);
+    m_scene->frameLightSamplingData.reset();
 
     // M4.3.5: with ReGIR the only consumer, nothing is built (or published) on frames that do not use it. M5.1:
     // configuration B's light tiles always need it.
@@ -12941,23 +13091,23 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
     // current structures: lights that kept moving since its snapshot are demoted again by that update, so adopting it would
     // re-bin nothing and only replace the data (a whole-buffer upload). Either structure samples the current table exactly,
     // so discarding never affects correctness, only which lights are binned.
-    if(m_lightSamplingRebuild.valid() &&
-        m_lightSamplingRebuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    if(m_scene->lightSamplingRebuild.valid() &&
+        m_scene->lightSamplingRebuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
     {
-        std::shared_ptr<LightSamplingData> rebuilt = m_lightSamplingRebuild.get();
+        std::shared_ptr<LightSamplingData> rebuilt = m_scene->lightSamplingRebuild.get();
         std::vector<LightSamplingDirtyRange> unusedRanges;
-        const bool sameLights = m_lightSamplingRebuildTable.lights.size() == m_lightSamplingCacheTable.lights.size() &&
-            std::memcmp(m_lightSamplingRebuildTable.lights.data(), m_lightSamplingCacheTable.lights.data(),
-            m_lightSamplingCacheTable.lights.size() * sizeof(GPULight)) == 0;
-        const bool current = rebuilt && m_lightSamplingCache && m_lightSamplingCacheRevision != 0 &&
-            (sameLights || UpdateLightSamplingIncremental(m_lightSamplingCacheTable, m_lightSamplingRebuildTable,
+        const bool sameLights = m_scene->lightSamplingRebuildTable.lights.size() == m_scene->lightSamplingCacheTable.lights.size() &&
+            std::memcmp(m_scene->lightSamplingRebuildTable.lights.data(), m_scene->lightSamplingCacheTable.lights.data(),
+            m_scene->lightSamplingCacheTable.lights.size() * sizeof(GPULight)) == 0;
+        const bool current = rebuilt && m_scene->lightSamplingCache && m_scene->lightSamplingCacheRevision != 0 &&
+            (sameLights || UpdateLightSamplingIncremental(m_scene->lightSamplingCacheTable, m_scene->lightSamplingRebuildTable,
             m_lightSamplingSettings, *rebuilt, unusedRanges));
-        const bool bins = current && rebuilt->statistics.dynamicLights < m_lightSamplingCache->statistics.dynamicLights;
+        const bool bins = current && rebuilt->statistics.dynamicLights < m_scene->lightSamplingCache->statistics.dynamicLights;
 
         if(bins)
         {
-            m_lightSamplingCache = std::move(rebuilt);
-            ++m_lightSamplingPublication;
+            m_scene->lightSamplingCache = std::move(rebuilt);
+            ++m_scene->lightSamplingPublication;
             ++m_lightSamplingReport.rebuildsAdopted;
         }
         else
@@ -12965,21 +13115,21 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
             ++m_lightSamplingReport.rebuildsDiscarded;
         }
 
-        m_lightSamplingRebuildTable = {};
+        m_scene->lightSamplingRebuildTable = {};
     }
 
     // Built for a new revision: in place when the change allows it (M4.1.1), else in full. Revision 0 (content not
     // identified) always builds in full and is never kept.
-    std::shared_ptr<LightSamplingData> data = m_lightSamplingCache;
+    std::shared_ptr<LightSamplingData> data = m_scene->lightSamplingCache;
     std::vector<LightSamplingDirtyRange> dirty;
     bool incremental = false;
-    const std::uint64_t basePublication = m_lightSamplingPublication;
-    const bool revisionChanged = lightingRevision == 0 || !data || m_lightSamplingCacheRevision != lightingRevision;
+    const std::uint64_t basePublication = m_scene->lightSamplingPublication;
+    const bool revisionChanged = lightingRevision == 0 || !data || m_scene->lightSamplingCacheRevision != lightingRevision;
 
-    if(lightingRevision == 0 || !data || m_lightSamplingCacheRevision != lightingRevision)
+    if(lightingRevision == 0 || !data || m_scene->lightSamplingCacheRevision != lightingRevision)
     {
-        incremental = lightingRevision != 0 && data && m_lightSamplingCacheRevision != 0 &&
-            UpdateLightSamplingIncremental(lighting.table, m_lightSamplingCacheTable, m_lightSamplingSettings, *data, dirty);
+        incremental = lightingRevision != 0 && data && m_scene->lightSamplingCacheRevision != 0 &&
+            UpdateLightSamplingIncremental(lighting.table, m_scene->lightSamplingCacheTable, m_lightSamplingSettings, *data, dirty);
 
         if(incremental)
         {
@@ -13005,8 +13155,8 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
             {
                 ++m_lightSamplingReport.failures;
                 Log::Error("Light sampling could not be built for this frame: " + error);
-                m_lightSamplingCache.reset();
-                m_lightSamplingCacheRevision = 0;
+                m_scene->lightSamplingCache.reset();
+                m_scene->lightSamplingCacheRevision = 0;
                 return 0;
             }
 
@@ -13021,10 +13171,10 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
             data = built;
         }
 
-        ++m_lightSamplingPublication;
-        m_lightSamplingCache = lightingRevision != 0 ? data : nullptr;
-        m_lightSamplingCacheRevision = lightingRevision;
-        m_lightSamplingCacheTable = lightingRevision != 0 ? lighting.table : SceneLightTable{};
+        ++m_scene->lightSamplingPublication;
+        m_scene->lightSamplingCache = lightingRevision != 0 ? data : nullptr;
+        m_scene->lightSamplingCacheRevision = lightingRevision;
+        m_scene->lightSamplingCacheTable = lightingRevision != 0 ? lighting.table : SceneLightTable{};
     }
 
     // World-level noise fix: the camera-weighted global distribution (LightSamplingSettings::cameraWeighting), in place.
@@ -13061,7 +13211,7 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
             if(!revisionChanged)
             {
                 incremental = true;
-                ++m_lightSamplingPublication;
+                ++m_scene->lightSamplingPublication;
             }
 
             // ReSTIR PT stores 1 / p_1 of a sample's own frame (rcRadiance): with temporal reuse, a changed weighting drops
@@ -13102,12 +13252,12 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
     const bool settledLights = data && (!lightingChanged || data->statistics.settledDynamicLights != 0);
 
     if(lightingRevision != 0 && data && data->statistics.dynamicLights != 0 && settledLights &&
-        !m_lightSamplingRebuild.valid())
+        !m_scene->lightSamplingRebuild.valid())
     {
         ++m_lightSamplingReport.rebuildsLaunched;
-        m_lightSamplingRebuildTable = m_lightSamplingCacheTable;
-        m_lightSamplingRebuild = std::async(std::launch::async,
-            [table = m_lightSamplingRebuildTable, settings = m_lightSamplingSettings]() -> std::shared_ptr<LightSamplingData>
+        m_scene->lightSamplingRebuildTable = m_scene->lightSamplingCacheTable;
+        m_scene->lightSamplingRebuild = std::async(std::launch::async,
+            [table = m_scene->lightSamplingRebuildTable, settings = m_lightSamplingSettings]() -> std::shared_ptr<LightSamplingData>
             {
                 auto rebuilt = std::make_shared<LightSamplingData>();
                 return BuildLightSamplingData(table, settings, *rebuilt) ? rebuilt : nullptr;
@@ -13120,8 +13270,8 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
     // An incremental update publishes its changed words on top of the previous publication, if the buffer holds it.
     const LightSamplingPatch patch{basePublication, &dirty};
     m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::LightSamplingUpload);
-    const LightSamplingBuffer::RecordResult result = m_lightSamplingBuffer.Record(m_graphicsDevice.GetDevice(),
-        m_resourceDescriptorHeap, commandList, *data, m_lightSamplingPublication, m_commandRecordingGeneration,
+    const LightSamplingBuffer::RecordResult result = m_scene->lightSamplingBuffer.Record(m_graphicsDevice.GetDevice(),
+        m_resourceDescriptorHeap, commandList, *data, m_scene->lightSamplingPublication, m_commandRecordingGeneration,
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(), constants, &failure,
         incremental ? &patch : nullptr);
     m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::LightSamplingUpload);
@@ -13129,37 +13279,37 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::RecordLightSampling(ID3D12GraphicsCommandLis
     // M5.6 O0: the structures this frame publishes, also when their revision is unknown (0: never cached).
     if(result != LightSamplingBuffer::RecordResult::Failed)
     {
-        m_frameLightSamplingData = data;
+        m_scene->frameLightSamplingData = data;
     }
 
     if(result == LightSamplingBuffer::RecordResult::Failed)
     {
         ++m_lightSamplingReport.failures;
 
-        if(!m_lightSamplingFailing)
+        if(!m_scene->lightSamplingFailing)
         {
             Log::Error("Light sampling could not be published (" + failure + "); its consumers fall back until it can be.");
-            m_lightSamplingFailing = true;
+            m_scene->lightSamplingFailing = true;
         }
     }
-    else if(m_lightSamplingFailing)
+    else if(m_scene->lightSamplingFailing)
     {
         Log::Info("Light sampling published again.");
-        m_lightSamplingFailing = false;
+        m_scene->lightSamplingFailing = false;
     }
 
     m_lightSamplingReport.available = constants.valid != 0;
-    m_lightSamplingPublishedLightCount = constants.valid != 0 ? lighting.table.lightCount : 0u;
+    m_scene->lightSamplingPublishedLightCount = constants.valid != 0 ? lighting.table.lightCount : 0u;
     m_frameLightSamplingBufferIndex = constants.bufferIndex;
     m_lightSamplingReport.revision = lightingRevision;
-    m_lightSamplingReport.copies = m_lightSamplingBuffer.GetCopyCount();
-    m_lightSamplingReport.lastCopyBytes = m_lightSamplingBuffer.GetLastCopyBytes();
-    m_lightSamplingReport.capacityBytes = m_lightSamplingBuffer.GetCapacityBytes();
+    m_lightSamplingReport.copies = m_scene->lightSamplingBuffer.GetCopyCount();
+    m_lightSamplingReport.lastCopyBytes = m_scene->lightSamplingBuffer.GetLastCopyBytes();
+    m_lightSamplingReport.capacityBytes = m_scene->lightSamplingBuffer.GetCapacityBytes();
     m_lightSamplingReport.statistics = data->statistics;
-    m_lightSamplingReport.patches = m_lightSamplingBuffer.GetPatchCount();
-    m_lightSamplingReport.fullCopies = m_lightSamplingBuffer.GetCopyCount() - m_lightSamplingBuffer.GetPatchCount();
-    m_lightSamplingReport.uploadBytes = m_lightSamplingBuffer.GetTotalCopyBytes();
-    m_lightSamplingReport.lastCopyWasPatch = m_lightSamplingBuffer.GetLastCopyWasPatch();
+    m_lightSamplingReport.patches = m_scene->lightSamplingBuffer.GetPatchCount();
+    m_lightSamplingReport.fullCopies = m_scene->lightSamplingBuffer.GetCopyCount() - m_scene->lightSamplingBuffer.GetPatchCount();
+    m_lightSamplingReport.uploadBytes = m_scene->lightSamplingBuffer.GetTotalCopyBytes();
+    m_lightSamplingReport.lastCopyWasPatch = m_scene->lightSamplingBuffer.GetLastCopyWasPatch();
     return m_uploadBuffer.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 }
 
@@ -13245,7 +13395,7 @@ void Renderer::ApplySampledIndirectNee(const FrameLighting& lighting, SceneLight
     {
         constants.lightCount = 0;
         // Mesh lights sit after the scene's Lights in the same buffer, so they go too.
-        m_frameMeshLights = {};
+        m_scene->frameMeshLights = {};
         ++m_sampledNeeReport.unsafeFallbackFrames;
         Log::Error("Sampled light structures were unavailable for a frame whose exhaustive light work (" +
             std::to_string(static_cast<int>(fallbackMilliseconds)) + " ms estimated) exceeds the workload guard; that frame "
@@ -13276,7 +13426,7 @@ bool Renderer::RecordRenderFrame(
     // Read by RecordPathTraceReference, which runs inside this frame's recording.
     m_requestedPathTraceVisualization = options.pathTraceDenoiserVisualization;
     m_frameLightSamplingConstants = 0;
-    m_frameMeshLights = {};
+    m_scene->frameMeshLights = {};
 
     FinalSceneImage finalImage{};
     // FG.2: the swap chain's back buffer, or a Frame Generation present composite (acquired before the recording opens);
@@ -13299,7 +13449,7 @@ bool Renderer::RecordRenderFrame(
     // Eligibility is scoped to recording; invalidation does not discard commands or release owners.
     RecordingEligibilityScope recordingEligibility{*this};
 
-    if (m_geometryUpdateFailed)
+    if (m_scene->geometryUpdateFailed)
     {
         Log::Error("Rendering disabled: a geometry update failed and "
                    "ray tracing scene consistency cannot be guaranteed.");
@@ -13474,7 +13624,11 @@ bool Renderer::RecordRenderFrame(
         m_pathTraceReferencePass.SetRadianceCacheImplementation(cacheImplementation);
     }
 
-    const bool sharcRequested = sharc.enabled && rasterPrimaryMode;
+    // While the path tracer is unavailable (a sticky capability, shader or allocation failure) the raster-primary request
+    // renders Legacy, so SHARC is not requested either: it would otherwise prepare and allocate its cache (56 MiB at 2^20)
+    // and descriptors for a mode that cannot render (RTXPT.2 unavailable-gate check). Clearing the failure requests it again.
+    const bool sharcRequested = sharc.enabled && rasterPrimaryMode &&
+        m_pathTraceStatus.availability != PathTraceReferenceAvailability::Unavailable;
     const std::string nvidiaFailure = sharcRequested ? NvidiaSharcCapabilityFailure() : std::string{};
     // M5.1: configuration B runs SHARC only as its radiance cache at x3.
     sharc.enabled = nvidiaFailure.empty() &&
@@ -13526,7 +13680,7 @@ bool Renderer::RecordRenderFrame(
     RecordPreparedTextureUploads(commandList); // Copies/transitions precede every material consumer.
     m_mipFeedback.BeginFrame(commandList); // Phase E: cleared before every material read site.
     m_decalSpawnQueue.BeginFrame(commandList); // Decal phase P4: emptied before any pass appends.
-    const auto materialRevision = m_materialPublication.revision;
+    const auto materialRevision = m_scene->materialPublication.revision;
 
     if (!RecordMaterialTable(frameIndex, commandList))
     {
@@ -13536,7 +13690,7 @@ bool Renderer::RecordRenderFrame(
 
     // Phase E: binding-only revisions (mip swaps) change no content, and a Level's materials joining or leaving the table change no
     // surface on screen: only an edit of a material in use resets lighting and history.
-    if (m_materialPublication.editRevision != m_materialPublication.lastSubmittedEdit)
+    if (m_scene->materialPublication.editRevision != m_scene->materialPublication.lastSubmittedEdit)
     {
         InvalidateSceneLighting(SceneLightingInvalidation::Material);
         ResetSceneHistory();
@@ -13549,7 +13703,7 @@ bool Renderer::RecordRenderFrame(
     m_currentFrameStatistics = {};
     m_currentFrameStatistics.frameSerial = m_gpuProfilerFrameSerial;
     m_currentFrameStatistics.renderObjectCount = static_cast<uint64_t>(RenderSlotView(scene).Count());
-    m_currentFrameStatistics.tlasInstanceCount = static_cast<uint64_t>(m_rayTracingScene.GetInstanceCount());
+    m_currentFrameStatistics.tlasInstanceCount = static_cast<uint64_t>(m_scene->rayTracingScene.GetInstanceCount());
     // Occlusion culling: the counters this frame slot recorded two frames ago (its submission has completed).
     m_geometryCulling.ReadStatistics(frameIndex);
     m_displacementPass.ReadStatistics(frameIndex);
@@ -13577,7 +13731,7 @@ bool Renderer::RecordRenderFrame(
 
     // VX.5: residency copies first, before any pass; the slot's previous submission is complete (Begin waited for it).
     MarkDredStage(commandList, L"Frame: VX.5 residency uploads");
-    m_voxelResidency.RecordUploads(commandList, frameIndex, m_commandContext.GetLastSubmissionFenceValue(),
+    m_scene->voxelResidency.RecordUploads(commandList, frameIndex, m_commandContext.GetLastSubmissionFenceValue(),
         m_commandContext.GetCompletedFenceValue(), m_commandContext.GetSubmissionLifetime());
 
     // M0c.6: AIR's window storage (≈240 MiB at the default window) is retired once no frame has requested enabled AIR for the
@@ -13589,14 +13743,14 @@ bool Renderer::RecordRenderFrame(
     const bool airRequested = options.air && options.air->enabled;
     const auto airNow = std::chrono::steady_clock::now();
 
-    if(airRequested || !m_airField.IsAllocated())
+    if(airRequested || !m_scene->airField.IsAllocated())
     {
         m_airLastRequested = airNow;
     }
     else if(airNow - m_airLastRequested >= ModeResourceGracePeriod)
     {
-        m_airField.Release(m_commandContext.GetLastSubmissionFenceValue());
-        ++m_airStorageRetirements;
+        m_scene->airField.Release(m_commandContext.GetLastSubmissionFenceValue());
+        ++m_scene->airStorageRetirements;
         Log::Info("AIR storage retired (AIR unused for " + std::to_string(ModeResourceGracePeriod.count()) +
             " s); released once the GPU completes fence " + std::to_string(m_commandContext.GetLastSubmissionFenceValue()) + ".");
     }
@@ -13632,10 +13786,10 @@ bool Renderer::RecordRenderFrame(
     }
 
     // Foliage wind: a refit pose BLAS may reach past its old bounds; the TLAS update takes every instance's new ones.
-    if(m_windRefit)
+    if(m_scene->windRefit)
     {
-        m_pendingGeometryTLASRefresh[frameIndex] = true;
-        m_windRefit = false;
+        m_scene->pendingGeometryTLASRefresh[frameIndex] = true;
+        m_scene->windRefit = false;
     }
 
     std::optional<FrameHitchProbe> ordinaryProbe;
@@ -13648,7 +13802,7 @@ bool Renderer::RecordRenderFrame(
     // Threads phase 8: one BLAS compaction step; a swap queues its instances for the TLAS update below.
     if (hasRenderableMeshes)
     {
-        m_rayTracingScene.AdvanceBLASCompaction(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList(),
+        m_scene->rayTracingScene.AdvanceBLASCompaction(m_graphicsDevice.GetRayTracingDevice(), m_commandContext.GetRayTracingCommandList(),
             m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
             m_commandContext.GetCompletedFenceValue());
     }
@@ -13658,15 +13812,15 @@ bool Renderer::RecordRenderFrame(
     // Accepted authored/physics presentation updates TLAS.
     // ECS phase 9 (9b-3): also while an adopted membership's changed instances wait for their refit.
     const bool tlasNeedsUpdate = hasRenderableMeshes && (!scene.GetChangedTransforms().empty() ||
-        !scene.GetChangedPresentationTransforms().empty() || m_rayTracingScene.HasPendingInstanceChanges() ||
-        m_rayTracingScene.HasPendingOpacityFlags());
+        !scene.GetChangedPresentationTransforms().empty() || m_scene->rayTracingScene.HasPendingInstanceChanges() ||
+        m_scene->rayTracingScene.HasPendingOpacityFlags());
 
-    m_debugUI.SetTLASUpdated(hasRenderableMeshes && (tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]));
+    m_debugUI.SetTLASUpdated(hasRenderableMeshes && (tlasNeedsUpdate || m_scene->pendingGeometryTLASRefresh[frameIndex]));
 
-    if (hasRenderableMeshes && (tlasNeedsUpdate || m_pendingGeometryTLASRefresh[frameIndex]))
+    if (hasRenderableMeshes && (tlasNeedsUpdate || m_scene->pendingGeometryTLASRefresh[frameIndex]))
     {
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::TlasUpdate);
-        const bool updated = m_rayTracingScene.Update(m_commandContext.GetRayTracingCommandList(), frameIndex, scene);
+        const bool updated = m_scene->rayTracingScene.Update(m_commandContext.GetRayTracingCommandList(), frameIndex, scene);
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::TlasUpdate);
 
         if (!updated)
@@ -13675,13 +13829,13 @@ bool Renderer::RecordRenderFrame(
             return false;
         }
 
-        m_pendingGeometryTLASRefresh[frameIndex] = false;
+        m_scene->pendingGeometryTLASRefresh[frameIndex] = false;
     }
 
     // ENGINE_DIAG_TLAS_CHECK=1: no instance this frame traces names freed memory or descriptors (CPU only, logged).
     if (AccelerationStructureLedger::Enabled() && hasRenderableMeshes)
     {
-        m_rayTracingScene.CheckGPUReferences(m_resourceDescriptorHeap, m_materialPublication.desired);
+        m_scene->rayTracingScene.CheckGPUReferences(m_resourceDescriptorHeap, m_scene->materialPublication.desired);
     }
 
     // Assemble/upload constants in place; later camera/light/sample writes remain stateful.
@@ -14167,7 +14321,7 @@ bool Renderer::RecordRenderFrame(
     // (PrimarySurfaceStoredLift), which far from the camera lie under the ray-traced surface.
     cameraConstants.primarySurfaceLiftScale = rasterPrimaryFrame || (!runPathTrace && legacyLightingAllowed) ? 1u : 0u;
     // Silhouette parallax occlusion mapping: parallax draws find their triangle's silhouette edges through the records.
-    cameraConstants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    cameraConstants.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
 
     // The path tracer's camera, on every frame: a parallax pixel stores its lift scale in every lighting mode
     // (PathTracePrimaryReliefLiftScale), because its depth lies under the mesh for every pass that traces from it.
@@ -14266,47 +14420,53 @@ bool Renderer::RecordRenderFrame(
     std::optional<FrameLighting> meshLighting;
     std::uint64_t pathTraceLightingRevision = lightingRevision;
 
+    // Stage 2: decal lights are the level's; a preview frame has none.
+    static const std::remove_cvref_t<decltype(m_decalLights.Lights())> noDecalLights;
+    const auto& decalLights = m_scene->slot == SceneSlot::Level ? m_decalLights.Lights() : noDecalLights;
+
     if(m_meshLightsEnabled && (m_restirPtFrameThisFrame || (m_meshLightsInReference && runPathTrace)) &&
-        (m_materialPublication.emissive || !m_decalLights.Lights().empty()) && m_emissionRenderScale > 0.0f)
+        (m_scene->materialPublication.emissive || !decalLights.empty()) && m_emissionRenderScale > 0.0f)
     {
         std::string meshLightError;
 
-        if(m_meshLightBuffer.Prepare(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commandList, m_uploadBuffer,
-            scene, m_decalLights.Lights(), m_emissionRenderScale, m_commandContext.GetLastSubmissionFenceValue(),
-            m_commandContext.GetCompletedFenceValue(), m_frameMeshLights, meshLightError))
+        if(m_scene->meshLightBuffer.Prepare(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commandList, m_uploadBuffer,
+            scene, decalLights, m_emissionRenderScale, m_commandContext.GetLastSubmissionFenceValue(),
+            m_commandContext.GetCompletedFenceValue(), m_scene->frameMeshLights, meshLightError))
         {
             meshLighting = *activeLighting;
-            meshLighting->table.lights.insert(meshLighting->table.lights.end(), m_frameMeshLights.lights.begin(),
-                m_frameMeshLights.lights.end());
-            meshLighting->table.lightCount += m_frameMeshLights.count;
+            meshLighting->table.lights.insert(meshLighting->table.lights.end(), m_scene->frameMeshLights.lights.begin(),
+                m_scene->frameMeshLights.lights.end());
+            meshLighting->table.lightCount += m_scene->frameMeshLights.count;
             FrameLighting::SharedStringList::Strings ids = meshLighting->tableLightIDs.Get();
             ids.resize(activeLighting->table.lightCount);
-            ids.insert(ids.end(), m_frameMeshLights.ids.begin(), m_frameMeshLights.ids.end());
+            ids.insert(ids.end(), m_scene->frameMeshLights.ids.begin(), m_scene->frameMeshLights.ids.end());
             meshLighting->tableLightIDs = std::move(ids);
             // The table's content: the scene's revision and the mesh lights' signature (0 stays unknown).
             pathTraceLightingRevision = lightingRevision == 0 ? 0 :
-                (lightingRevision * 1099511628211ull) ^ m_frameMeshLights.signature;
+                (lightingRevision * 1099511628211ull) ^ m_scene->frameMeshLights.signature;
             pathTraceLightingRevision = pathTraceLightingRevision == 0 && lightingRevision != 0 ? 1 :
                 pathTraceLightingRevision;
 
-            if(m_meshLightsFailing)
+            if(m_scene->meshLightsFailing)
             {
-                Log::Info("Emissive mesh lights published again (" + std::to_string(m_frameMeshLights.count) + ").");
-                m_meshLightsFailing = false;
+                Log::Info("Emissive mesh lights published again (" + std::to_string(m_scene->frameMeshLights.count) + ").");
+                m_scene->meshLightsFailing = false;
             }
         }
-        else if(!meshLightError.empty() && !m_meshLightsFailing)
+        else if(!meshLightError.empty() && !m_scene->meshLightsFailing)
         {
             Log::Warning("Emissive mesh lights off: " + meshLightError);
-            m_meshLightsFailing = true;
+            m_scene->meshLightsFailing = true;
         }
     }
 
     const FrameLighting* uploadedLighting = meshLighting ? &*meshLighting : activeLighting;
-    const SceneLightBuffer::RecordResult lightBufferResult = m_sceneLightBuffer.Record(m_graphicsDevice.GetDevice(),
+    // Area lights: their extension records go after the uploaded table (RendererAreaLights.cpp); none without Area Lights.
+    BuildAreaLightExtension(commandList, uploadedLighting->table, options.areaLightTextureRoot);
+    const SceneLightBuffer::RecordResult lightBufferResult = m_scene->sceneLightBuffer.Record(m_graphicsDevice.GetDevice(),
         m_resourceDescriptorHeap, commandList, m_uploadBuffer, uploadedLighting->table,
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(), sceneLightConstants,
-        &lightPublicationError, pathTraceLightingRevision);
+        &lightPublicationError, pathTraceLightingRevision, m_frameAreaExtension);
 
     if(lightBufferResult == SceneLightBuffer::RecordResult::Failed)
     {
@@ -14349,7 +14509,7 @@ bool Renderer::RecordRenderFrame(
         lightingRevision = 0;
         pathTraceLightingRevision = 0;
         meshLighting.reset();
-        m_frameMeshLights = {};
+        m_scene->frameMeshLights = {};
         m_recordedAdditionalLightCount = 0;
         sceneLightConstants.lightCount = 0;
     }
@@ -14360,18 +14520,18 @@ bool Renderer::RecordRenderFrame(
     {
         m_rtxdiResources.InvalidateHistory();
 
-        if(!m_sceneLightPublicationFailing)
+        if(!m_scene->sceneLightPublicationFailing)
         {
             Log::Error("Scene lights could not be published in full (" + lightPublicationError +
                 "); rendering without scene lights until they can be.");
-            m_sceneLightPublicationFailing = true;
+            m_scene->sceneLightPublicationFailing = true;
             ++m_sceneLightPublicationFailureEpisodes;
         }
     }
-    else if(m_sceneLightPublicationFailing)
+    else if(m_scene->sceneLightPublicationFailing)
     {
         Log::Info("Scene lights published again (" + std::to_string(activeLighting->table.lightCount) + " lights).");
-        m_sceneLightPublicationFailing = false;
+        m_scene->sceneLightPublicationFailing = false;
     }
 
     // Every later consumer reads the frame's final lighting.
@@ -14401,6 +14561,9 @@ bool Renderer::RecordRenderFrame(
     m_frameLightSamplingConstants = RecordLightSampling(commandList, pathTraceLighting, pathTraceLightingRevision, regirFrame,
         m_restirPtFrameThisFrame);
     ApplySampledIndirectNee(pathTraceLighting, sceneLightConstants);
+    // Area lights (A5): bit 31 of the path tracer's mode word says the frame has Area Lights; without it the traced rays skip
+    // the panel test entirely (a uniform branch), so scenes without Area Lights trace exactly as before.
+    sceneLightConstants.padding[1] |= m_frameAreaExtension.empty() ? 0u : AreaLightFrameFlag;
 
     const D3D12_GPU_VIRTUAL_ADDRESS sceneLightConstantsAddress = m_uploadBuffer.Allocate(
         &sceneLightConstants, sizeof(SceneLightConstants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -14504,7 +14667,7 @@ bool Renderer::RecordRenderFrame(
     shadowConstants.surfaceIndex = m_gBuffer.GetSurface().GetSRVIndex();
 
     shadowConstants.geometricNormalIndex = m_gBuffer.GetGeometricNormal().GetSRVIndex();
-    shadowConstants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    shadowConstants.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
     shadowConstants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
     shadowConstants.lightAngularRadius = light.angularRadius;
 
@@ -14528,7 +14691,7 @@ bool Renderer::RecordRenderFrame(
     reflectionConstants.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
     reflectionConstants.surfaceIndex = m_gBuffer.GetSurface().GetSRVIndex();
     reflectionConstants.geometricNormalIndex = m_gBuffer.GetGeometricNormal().GetSRVIndex();
-    reflectionConstants.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+    reflectionConstants.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
 
     reflectionConstants.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
     reflectionConstants.environmentIndex = ActiveEnvironment().GetSourceTexture().GetDescriptorIndex();
@@ -14619,7 +14782,7 @@ bool Renderer::RecordRenderFrame(
         return !(value && std::string_view(value) == "0");
     }();
     // p5-emissive-lights: emissive decals glow at the hits too.
-    giConstants.emissionScale = (m_materialPublication.emissive || m_decalResolvePass.UsesEmission()) && hitEmission ?
+    giConstants.emissionScale = (m_scene->materialPublication.emissive || m_decalResolvePass.UsesEmission()) && hitEmission ?
         m_emissionRenderScale : 0.0f;
 
     const D3D12_GPU_VIRTUAL_ADDRESS giConstantsAddress =
@@ -14731,6 +14894,15 @@ bool Renderer::RecordRenderFrame(
     // primary); Reference's camera rays add emission at their own hits.
     m_emissionThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
         RecordEmissionPass(commandList, cameraConstantsAddress);
+    // Area lights (AL2): raster primaries see the visible panels through the emission composite (EmissionComposite.hlsl).
+    m_areaLightCompositeThisFrame = (runPathTrace ? rasterPrimaryFrame : legacyLightingAllowed) &&
+        !m_frameAreaExtension.empty() && m_frameSceneLightBufferIndex != UINT_MAX && EnsureEmissionCompositePipeline();
+
+    if(m_areaLightCompositeThisFrame)
+    {
+        m_areaLightCompositeInverseViewProjection = cameraConstants.viewProjection.Inverse();
+        m_areaLightCompositeCameraPosition = frameView.position;
+    }
     m_layerMapsThisFrame = primaryMaterialPasses && RecordLayerMapPass(commandList, cameraConstantsAddress);
     m_psrInPlaceReplacedLastFrame = false;
 
@@ -14895,7 +15067,7 @@ bool Renderer::RecordRenderFrame(
             probeInputs.environmentIndex = giConstants.environmentIndex;
             probeInputs.emissionScale = giConstants.emissionScale;
             probeInputs.frameIndex = giConstants.frameIndex;
-            probeInputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+            probeInputs.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
             probeDataIndex = m_legacyLighting.probeVolume.Record(commandList, m_graphicsDevice.GetDevice(),
                 m_resourceDescriptorHeap, m_uploadBuffer, probeInputs);
             m_probeDataIndexThisFrame = probeDataIndex;
@@ -14906,7 +15078,7 @@ bool Renderer::RecordRenderFrame(
         m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedShadows);
 
         m_legacyLighting.rayTracedShadowPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
-                                      m_rayTracingScene, shadowConstantsAddress, m_sceneWidth, m_sceneHeight);
+                                      m_scene->rayTracingScene, shadowConstantsAddress, m_sceneWidth, m_sceneHeight);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedShadows);
 
@@ -14936,6 +15108,7 @@ bool Renderer::RecordRenderFrame(
             reflectionHitConstants.emissionScale = giConstants.emissionScale;
             reflectionHitConstants.sceneLightBufferIndex = sceneLightConstants.lightBufferIndex;
             reflectionHitConstants.sceneLightCount = sceneLightConstants.lightCount;
+            reflectionHitConstants.areaLightFlag = m_frameAreaExtension.empty() ? 0u : 1u;
             reflectionHitConstantsAddress = m_uploadBuffer.Allocate(&reflectionHitConstants, sizeof(ReflectionConstants),
                 D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -14947,7 +15120,7 @@ bool Renderer::RecordRenderFrame(
         }
 
         m_legacyLighting.rayTracedReflectionPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap,
-                                          m_rayTracingScene, reflectionHitConstantsAddress, lightConstantsAddress, m_sceneWidth,
+                                          m_scene->rayTracingScene, reflectionHitConstantsAddress, lightConstantsAddress, m_sceneWidth,
                                           m_sceneHeight);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedReflections);
@@ -14984,7 +15157,7 @@ bool Renderer::RecordRenderFrame(
             giHitConstantsAddress = address;
         }
 
-        m_legacyLighting.rayTracedGIPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap, m_rayTracingScene,
+        m_legacyLighting.rayTracedGIPass.Execute(m_commandContext.GetRayTracingCommandList(), m_resourceDescriptorHeap, m_scene->rayTracingScene,
                                   giHitConstantsAddress, lightConstantsAddress, sceneLightConstantsAddress, giWidth, giHeight);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RayTracedGI);
@@ -15232,6 +15405,36 @@ bool Renderer::RecordRenderFrame(
             reconstructionConstants.cameraPosition, m_gBuffer.GetDepth().GetSRVIndex(), sceneLightConstants.lightBufferIndex,
             sceneLightConstants.lightCount, m_sceneWidth, m_sceneHeight, lightTilesX);
 
+        // Area lights (A3, AL4; A6): the Area Light shadow ratio (one ray per pixel to a light picked from the light grid just
+        // built), only on frames with Area Lights (no cost otherwise).
+        std::uint32_t areaLightShadowIndex = UINT32_MAX;
+
+        if(!m_frameAreaExtension.empty() && sceneLightConstants.lightCount != 0)
+        {
+            AreaLightShadowPass::Inputs areaShadowInputs;
+            areaShadowInputs.inverseViewProjection = reconstructionConstants.inverseViewProjection;
+            areaShadowInputs.previousViewProjection = m_hasPreviousViewProjection ? m_previousViewProjection :
+                cameraConstants.viewProjection;
+            areaShadowInputs.depthIndex = m_gBuffer.GetDepth().GetSRVIndex();
+            areaShadowInputs.geometricNormalIndex = m_gBuffer.GetGeometricNormal().GetSRVIndex();
+            areaShadowInputs.lightBufferIndex = sceneLightConstants.lightBufferIndex;
+            areaShadowInputs.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
+            areaShadowInputs.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
+            areaShadowInputs.areaCount = static_cast<std::uint32_t>(m_frameAreaExtension.size() / AreaLightExtensionSlots);
+            areaShadowInputs.frameIndex = m_shadowSampleIndex;
+            areaShadowInputs.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
+            areaShadowInputs.tileListIndex = lightTileListIndex;
+            areaShadowInputs.tilesX = lightTilesX;
+            areaShadowInputs.lightCount = sceneLightConstants.lightCount;
+            areaShadowInputs.width = m_sceneWidth;
+            areaShadowInputs.height = m_sceneHeight;
+            // The G-buffer is already shader-readable here (the shadow denoise reads it the same way), and the tile lists are
+            // left readable by every shader stage.
+            areaLightShadowIndex = m_legacyLighting.areaLightShadowPass.Record(commandList, m_graphicsDevice.GetDevice(),
+                m_resourceDescriptorHeap, m_uploadBuffer, areaShadowInputs);
+        }
+
+
         // L2c: the local Lights' shadow atlas and its data (RecordLocalShadows). Always its own constants: the composite's
         // cbuffer is larger than SceneLightConstants.
         {
@@ -15241,6 +15444,7 @@ bool Renderer::RecordRenderFrame(
             compositeLightConstants.tileListIndex = lightTileListIndex;
             compositeLightConstants.tilesX = lightTileListIndex != UINT32_MAX ? lightTilesX : 0u;
             compositeLightConstants.decalExtrasIndex = m_decalExtrasIndex;
+            compositeLightConstants.areaLightShadowIndex = areaLightShadowIndex;
 
             if(m_localShadowDataIndex != UINT32_MAX)
             {
@@ -15322,7 +15526,7 @@ bool Renderer::RecordRenderFrame(
             options.enableRTGI, options.rtgiContactAOStrength, m_sceneColor, reconstructionConstantsAddress,
             lightConstantsAddress, compositeLightConstantsAddress, static_cast<unsigned int>(debugView),
             m_debugUI.IsShadingNormalCorrectionEnabled(), compositeMaterialConstantsAddress,
-            m_materialPublication.layeredLobes);
+            m_scene->materialPublication.layeredLobes);
 
         m_gpuTimestampProfiler.EndRegion(commandList, frameIndex, GpuTimestampProfiler::Region::DeferredLighting);
 
@@ -15414,7 +15618,7 @@ bool Renderer::RecordRenderFrame(
 
     // Forward transparency F0: the emissive pass's target into the lit HDR color (the path tracer's presentation was copied
     // into it above), before exposure metering, fog and DLSS. Ray Reconstruction's noisy color adds it too (below).
-    if(m_emissionThisFrame)
+    if(m_emissionThisFrame || m_areaLightCompositeThisFrame)
     {
         RecordEmissionComposite(commandList);
     }
@@ -15528,7 +15732,7 @@ bool Renderer::RecordRenderFrame(
                 // TLAS: the anchor applies in full, as before. ENGINE_DIAG_EXPOSURE_INDOOR=<openLow>,<openHigh>,<seconds>,<rayLength>
                 // overrides the ramp (0.03-0.12 openness; a daylight street canyon sees 0.19-0.33 and must keep the anchor), the
                 // smoothing (0.5 s) and the ray length (300 m).
-                const D3D12_GPU_VIRTUAL_ADDRESS topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+                const D3D12_GPU_VIRTUAL_ADDRESS topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
 
                 if(ExposureIndoorEase().load(std::memory_order_relaxed) && hasRenderableMeshes && topLevel != 0)
                 {
@@ -15574,11 +15778,13 @@ bool Renderer::RecordRenderFrame(
         // Stage 4.3/4.5: the first lit frame after unlit ones (startup preparation, an empty scene) snaps rather than
         // adapting from black.
         const bool litThisFrame = runPathTrace || legacyLightingAllowed;
+        // Asset editor stage 2: a switch between scene slots restores the incoming slot's exposure, or snaps when it has none.
+        const bool exposureSlotSnap = m_exposureSlotSwitch && !SwitchExposureMemory(commandList);
         const bool snapAfterUnlitFrames = litThisFrame && m_exposureSnapAfterUnlitFrames;
         m_exposureSnapAfterUnlitFrames = !litThisFrame;
         m_litLastFrame = litThisFrame;
         m_litFramePresented = m_litFramePresented || litThisFrame;
-        exposure.reset = options.exposureReset || snapAfterUnlitFrames ||
+        exposure.reset = options.exposureReset || snapAfterUnlitFrames || exposureSlotSnap ||
             std::exchange(m_exposureSnapAfterEnvironmentPublication, false) || !m_exposureInitialized || !(frameView.identity == m_exposureViewIdentity) ||
             lightingSettings.referenceEV100 != m_exposureReferenceEV100;
 
@@ -15757,10 +15963,11 @@ bool Renderer::RecordRenderFrame(
             rrInputs.psrConstants = psr ? m_psrDenoiseConstantsAddress : 0;
             rrInputs.psrTransforms = psr ? m_psrGBufferTransformsAddress : 0;
             // RR.1C: a two-mirror chain's second mirror is retraced against the frame's TLAS (RrPsrChain.hlsli).
-            rrInputs.topLevel = psr ? m_rayTracingScene.GetTopLevel().GetGPUAddress() : 0;
+            rrInputs.topLevel = psr ? m_scene->rayTracingScene.GetTopLevel().GetGPUAddress() : 0;
             rrInputs.colorScale = m_rrModeThisFrame && m_rrExposureModeForTesting == RayReconstructionExposureMode::PreExposed ?
                 m_rrPreExposureForTesting : 1.0f;
             rrInputs.emission = m_emissionThisFrame ? &m_emissionTarget : nullptr;
+            rrInputs.areaLightBufferIndex = m_areaLightCompositeThisFrame ? m_frameSceneLightBufferIndex : 0xFFFFFFFFu;
             rrInputs.layerMapUV = m_layerMapsThisFrame ? &m_layerMapTarget : nullptr;
             rrInputs.vertexColorPrimaryIndex = m_vertexColorPrimaryThisFrame;
             m_gpuTimestampProfiler.BeginRegion(commandList, frameIndex, GpuTimestampProfiler::Region::RrInputPreparation);
@@ -15835,7 +16042,7 @@ bool Renderer::RecordRenderFrame(
         if(m_packagedRuntime)
         {
             RestrictToPackagedVolumetrics(*mistRequest);
-            mistRequest->mistVisible = mistRequest->mistVisible && m_airField.IsInitialized();
+            mistRequest->mistVisible = mistRequest->mistVisible && m_scene->airField.IsInitialized();
         }
     }
 
@@ -15861,7 +16068,7 @@ bool Renderer::RecordRenderFrame(
         inputs.viewProjection = currentViewProjection;
         inputs.cameraPosition = frameView.position;
         inputs.depth = &depth;
-        inputs.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+        inputs.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
         inputs.frameSerial = m_gpuProfilerFrameSerial;
 
         if(!(m_skyEnvironmentThisFrame && options.physicalSky && m_skyAtmosphere.GetAirLight(
@@ -15874,9 +16081,9 @@ bool Renderer::RecordRenderFrame(
         // What the rays of the haze light cache bring back.
         inputs.environmentIndex = ActiveEnvironment().GetSourceTexture().GetDescriptorIndex();
         inputs.irradianceIndex = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
-        inputs.instanceDataIndex = m_rayTracingScene.GetInstanceDataDescriptorIndex();
+        inputs.instanceDataIndex = m_scene->rayTracingScene.GetInstanceDataDescriptorIndex();
         inputs.materialBufferIndex = CurrentMaterialBuffer().GetDescriptorIndex();
-        inputs.emissionScale = m_materialPublication.emissive ? m_emissionRenderScale : 0.0f;
+        inputs.emissionScale = m_scene->materialPublication.emissive ? m_emissionRenderScale : 0.0f;
         inputs.sunDirectionToLight = light.direction * -1.0f;
         inputs.sunRadiance = light.color * light.intensity;
         inputs.skyFrameInfoIndex = m_skyAtmosphere.IsInitialized() ? m_skyAtmosphere.GetFrameInfoIndex() : UINT32_MAX;
@@ -15981,7 +16188,7 @@ bool Renderer::RecordRenderFrame(
         mistLighting.sunDirection = light.direction;
         mistLighting.sunRadiance = light.color * light.intensity;
         mistLighting.lightTable = sceneLightConstantsAddress;
-        mistLighting.topLevel = m_rayTracingScene.GetTopLevel().GetGPUAddress();
+        mistLighting.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
         mistLighting.environmentIrradiance = ActiveEnvironment().GetDiffuseIrradiance().GetDescriptorIndex();
         // L7: on Ray Tracing frames the mist's point and spot Lights go through this frame's shadow maps.
         mistLighting.localShadowData = legacyUpscaledFrame ? m_localShadowDataIndex : UINT32_MAX;
@@ -15999,8 +16206,8 @@ bool Renderer::RecordRenderFrame(
         }
 
         m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, color, depth,
-            pixelViewProjection ? *pixelViewProjection : currentViewProjection, frameView.position, m_airField.GetBinding(),
-            m_airField.GetMistBinding(), *mistRequest, m_airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(),
+            pixelViewProjection ? *pixelViewProjection : currentViewProjection, frameView.position, m_scene->airField.GetBinding(),
+            m_scene->airField.GetMistBinding(), *mistRequest, m_scene->airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(),
             m_commandContext.GetCompletedFenceValue(), nullptr, 0, &mistLighting, pixelViewProjection ? &currentViewProjection : nullptr,
             ditherFrame);
         return true;
@@ -16361,7 +16568,7 @@ bool Renderer::RecordRenderFrame(
         (options.physicalSky->atmosphericScattering || (m_skyAtmosphere.PublishedHasClouds() && m_cloudCompositeForTesting));
     const bool fogReadsDepth = options.airMist &&
         ((options.airMist->haze && options.airMist->hazeAttenuationDistance > 0.0f) ||
-        (options.airMist->mistVisible && (!m_packagedRuntime || m_airField.IsInitialized())));
+        (options.airMist->mistVisible && (!m_packagedRuntime || m_scene->airField.IsInitialized())));
     // S-17: with the fog before reconstruction, only the unlit haze / mist (after tone mapping) still reads it.
     const bool readsAfterReconstruction = fogBeforeUpscale ? fogReadsDepth && !litMist : skyReadsDepth || fogReadsDepth;
     const bool outputDepthPrepass = m_cameraJitterStatus.active &&
@@ -16749,8 +16956,8 @@ bool Renderer::RecordRenderFrame(
     if(options.airMist && !litMist)
     {
         m_editorMistPass.Execute(commandList, m_resourceDescriptorHeap, m_uploadBuffer, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, frameView.position, m_airField.GetBinding(), m_airField.GetMistBinding(), *mistRequest,
-            m_airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
+            currentViewProjection, frameView.position, m_scene->airField.GetBinding(), m_scene->airField.GetMistBinding(), *mistRequest,
+            m_scene->airField.GetMistSeconds(), m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
     }
     else if(!litMist)
     {
@@ -16767,22 +16974,22 @@ bool Renderer::RecordRenderFrame(
     if (!m_packagedRuntime && options.airCells)
     {
         m_lastAirCellCount = m_editorAirPass.ExecuteCells(commandList, m_resourceDescriptorHeap, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, m_airField.GetBinding(), *options.airCells);
+            currentViewProjection, m_scene->airField.GetBinding(), *options.airCells);
         m_lastAirSubcellCount = m_editorAirPass.ExecutePieces(commandList, m_resourceDescriptorHeap, m_uploadBuffer, m_finalSceneColor,
-            *presentedDepth, currentViewProjection, m_airField.GetBinding(), GetVoxelWorldBinding(), *options.airCells);
+            *presentedDepth, currentViewProjection, m_scene->airField.GetBinding(), GetVoxelWorldBinding(), *options.airCells);
     }
 
     if (!m_packagedRuntime && options.airTemperature)
     {
         m_lastAirTemperatureCount = m_editorAirPass.ExecuteTemperature(commandList, m_resourceDescriptorHeap, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, m_airField.GetBinding(), *options.airTemperature);
+            currentViewProjection, m_scene->airField.GetBinding(), *options.airTemperature);
     }
 
     // AIR.4E.2: the divergence is computed only on frames that show it; a frame without it retires its buffer.
     if(!m_packagedRuntime && options.airDivergence)
     {
         m_lastAirDivergenceCount = m_editorAirPass.ExecuteDivergence(commandList, m_resourceDescriptorHeap, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, m_airField.GetBinding(), m_airField.GetApertureIndex(), m_airField.GetPressureDiagnostics(), *options.airDivergence,
+            currentViewProjection, m_scene->airField.GetBinding(), m_scene->airField.GetApertureIndex(), m_scene->airField.GetPressureDiagnostics(), *options.airDivergence,
             m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
     }
     else if(!m_packagedRuntime)
@@ -16793,7 +17000,7 @@ bool Renderer::RecordRenderFrame(
     if (!m_packagedRuntime && options.airVisualization)
     {
         m_lastAirVectorCount = m_editorAirPass.Execute(commandList, m_resourceDescriptorHeap, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, m_airField.GetBinding(), *options.airVisualization);
+            currentViewProjection, m_scene->airField.GetBinding(), *options.airVisualization);
     }
 
     // Lines lying on a surface must pass against its depth, which is slightly off when it comes from the G-buffer.
@@ -16809,7 +17016,7 @@ bool Renderer::RecordRenderFrame(
     const EditorColliderOverlay* colliderOverlay = options.editorColliderOverlay;
     if (editorOverlayFrame && colliderOverlay)
     {
-        if (colliderOverlay->Matches(scene, m_sceneResourceLifetime))
+        if (colliderOverlay->Matches(scene, m_scene->sceneResourceLifetime))
         {
             m_editorColliderPass.Execute(commandList, m_finalSceneColor, *presentedDepth,
                 PullDepthNearer(currentViewProjection, linePull), *colliderOverlay);
@@ -17018,10 +17225,10 @@ bool Renderer::RecordRenderFrame(
     {
         m_referenceRayCounts.Invalidate();
         m_debugUI.SetReferenceRayCounts(m_referenceRayCounts.Get());
-        m_materialDependencies.MarkUncertain(frameIndex);
+        m_scene->materialDependencies.MarkUncertain(frameIndex);
         m_sharcNvidia.MarkSubmissionUncertain();
 
-        for (auto& entry : m_preparedTextureUploads)
+        for (auto& entry : m_scene->preparedTextureUploads)
         {
             entry.upload->MarkUncertain(textureUploadGeneration);
         }
@@ -17032,7 +17239,7 @@ bool Renderer::RecordRenderFrame(
         CommitEnvironmentPreparationSubmission(false);
         m_skyAtmosphere.CommitSubmission(false);
         CommitGeometryUploadSubmission(false);
-        m_rayTracingScene.CommitBLASCompactionSubmission(false, 0, 0);
+        m_scene->rayTracingScene.CommitBLASCompactionSubmission(false, 0, 0);
 
         Log::Error("Failed to submit command list or signal its fence; GPU work may already be in flight.");
         return false;
@@ -17041,7 +17248,7 @@ bool Renderer::RecordRenderFrame(
     CommitEnvironmentPreparationSubmission(true);
     m_skyAtmosphere.CommitSubmission(true, m_commandContext.GetLastSubmissionFenceValue());
     CommitGeometryUploadSubmission(true);
-    m_rayTracingScene.CommitBLASCompactionSubmission(true, m_commandContext.GetSubmissionLifetime(),
+    m_scene->rayTracingScene.CommitBLASCompactionSubmission(true, m_commandContext.GetSubmissionLifetime(),
         m_commandContext.GetLastSubmissionFenceValue());
     m_dlssFrameSubmitted = true;
     m_referenceRayCounts.Commit(frameIndex, textureUploadGeneration, m_commandContext);
@@ -17069,7 +17276,7 @@ bool Renderer::RecordRenderFrame(
     if (!ConfirmRecordedMaterialSubmission(
             frameIndex, textureUploadGeneration, materialRevision, materialSubmissionFence))
     {
-        m_materialDependencies.MarkUncertain(frameIndex);
+        m_scene->materialDependencies.MarkUncertain(frameIndex);
         Log::Error("Material dependency submission association failed; retaining allocations.");
         return false;
     }
@@ -17100,7 +17307,7 @@ bool Renderer::RecordRenderFrame(
     m_autoExposurePass.MarkSubmitted(frameIndex, submissionFence);
     m_mipFeedback.MarkSubmitted(frameIndex, submissionFence);
     m_decalSpawnQueue.MarkSubmitted(frameIndex, submissionFence);
-    m_airField.MarkSubmitted(frameIndex, submissionFence);
+    m_scene->airField.MarkSubmitted(frameIndex, submissionFence);
     m_aoExecutedLastFrame = runAO;
 
     m_pendingStatistics[frameIndex].statistics = m_currentFrameStatistics;
@@ -17159,7 +17366,7 @@ bool Renderer::RecordRenderFrame(
 
 void Renderer::Shutdown()
 {
-    if (m_sceneInitializationAttempt.candidate)
+    if (m_scene->sceneInitializationAttempt.candidate)
     {
         Log::Error("Renderer shutdown: failed scene initialization requires checked cleanup; aborting.");
         std::abort();
@@ -17167,9 +17374,9 @@ void Renderer::Shutdown()
 
     InvalidateRecordingEligibility();
 
-    m_sceneResourceLifetime = 0;
-    m_sceneResourceScene = nullptr;
-    m_sceneResourceIdentity = 0;
+    m_scene->sceneResourceLifetime = 0;
+    m_scene->sceneResourceScene = nullptr;
+    m_scene->sceneResourceIdentity = 0;
     Log::Info("Renderer shutdown: waiting for GPU...");
 
     if (m_commandContextInitialized && !m_commandContext.WaitForGPU())
@@ -17190,7 +17397,9 @@ void Renderer::Shutdown()
     }
 
     Log::Info("Renderer shutdown: releasing ray tracing scene resources.");
-    m_rayTracingScene.Shutdown();
+    // Asset editor stage 2: the asset preview and retiring slots first (after the drain), then the level's.
+    ShutdownNonLevelSceneSlots();
+    m_scene->rayTracingScene.Shutdown();
     m_opacityMicromaps.Shutdown();
     m_opacityMicromapsInitialized = false;
     m_blasMemoryPool.Shutdown();
@@ -17255,8 +17464,8 @@ void Renderer::Shutdown()
         m_geometryWindPipelinesTried[variant] = false;
     }
 
-    m_windPass.Shutdown();
-    m_windAirSampler.Shutdown();
+    m_scene->windPass.Shutdown();
+    m_scene->windAirSampler.Shutdown();
 
     m_geometryCulling.Shutdown();
     m_geometryCullingAttempted = false;
@@ -17277,8 +17486,8 @@ void Renderer::Shutdown()
     m_editorVoxelPass.Shutdown();
     m_editorAirPass.Shutdown();
     m_editorMistPass.Shutdown();
-    m_voxelResidency.Shutdown();
-    m_airField.Shutdown();
+    m_scene->voxelResidency.Shutdown();
+    m_scene->airField.Shutdown();
     m_psrInPlaceReplacePass.Shutdown();
     m_decalResolvePass.Shutdown();
     m_decalResolveAttempted = false;
@@ -17386,27 +17595,29 @@ void Renderer::Shutdown()
     m_previousGBufferPrimary.reset();
     m_rtxdiResources.Shutdown();
     m_rtxdiResourcesFailed = false;
-    m_sceneLightBuffer.Shutdown();
-    m_meshLightBuffer.Shutdown();
+    m_scene->sceneLightBuffer.Shutdown();
+    m_areaLightTextures.Shutdown();
+    m_frameAreaExtension.clear();
+    m_scene->meshLightBuffer.Shutdown();
     m_referenceMeshLightCdfPipeline.Shutdown();
-    m_frameMeshLights = {};
-    m_lightSamplingBuffer.Shutdown();
+    m_scene->frameMeshLights = {};
+    m_scene->lightSamplingBuffer.Shutdown();
     m_regirSlots.Shutdown();
     m_regirPresamplePipeline.Shutdown();
     m_regirPresampleExactPipeline.Shutdown();
     m_regirPresampleAttempted = false;
 
     // A background rebuild only reads its own table copy; waiting for it keeps the release from outliving it.
-    if(m_lightSamplingRebuild.valid())
+    if(m_scene->lightSamplingRebuild.valid())
     {
-        m_lightSamplingRebuild.wait();
-        m_lightSamplingRebuild = {};
+        m_scene->lightSamplingRebuild.wait();
+        m_scene->lightSamplingRebuild = {};
     }
 
-    m_lightSamplingCache.reset();
-    m_lightSamplingCacheRevision = 0;
-    m_lightSamplingCacheTable = {};
-    m_lightSamplingRebuildTable = {};
+    m_scene->lightSamplingCache.reset();
+    m_scene->lightSamplingCacheRevision = 0;
+    m_scene->lightSamplingCacheTable = {};
+    m_scene->lightSamplingRebuildTable = {};
     m_frameLightSamplingConstants = 0;
     m_materialTables.Shutdown();
     m_materialTableUnavailableReason.clear();
@@ -17422,6 +17633,7 @@ void Renderer::Shutdown()
     m_legacyLighting.shadowDenoisePass.Shutdown();
     m_legacyLighting.lightTilesPass.Shutdown();
     m_legacyLighting.probeVolume.Shutdown();
+    m_legacyLighting.areaLightShadowPass.Shutdown();
     m_selectionMaskCandidate.reset();
     m_selectionMaskCandidateLifetime = 0;
     m_selectionMaskPass.Shutdown();
@@ -17429,10 +17641,27 @@ void Renderer::Shutdown()
 
     m_uploadBuffer.Shutdown();
     m_environment.Shutdown();
+
+    if(m_studioEnvironment)
+    {
+        m_studioEnvironment->Shutdown();
+        m_studioEnvironment.reset();
+    }
+
+    for(SlotExposureMemory& memory : m_slotExposure)
+    {
+        memory.state.Shutdown();
+        memory.valid = false;
+    }
+
+    m_exposureSlotSwitch.reset();
+    m_exposureOwner.reset();
+
     m_skyAtmosphere.Shutdown();
     m_sceneColor.Shutdown();
     m_emissionTarget.Shutdown();
     m_emissionThisFrame = false;
+    m_areaLightCompositeThisFrame = false;
     m_layerMapTarget.Shutdown();
     m_layerMapsThisFrame = false;
     m_vertexColorTarget.Shutdown();
@@ -17519,7 +17748,7 @@ bool Renderer::ReplaceMeshGeometry(
 {
     RecordingEligibilityScope recordingEligibility{*this};
 
-    if (m_geometryUpdateFailed)
+    if (m_scene->geometryUpdateFailed)
     {
         return false;
     }
@@ -17528,7 +17757,7 @@ bool Renderer::ReplaceMeshGeometry(
 
     if (!m_commandContext.WaitForGPU())
     {
-        m_geometryUpdateFailed = true;
+        m_scene->geometryUpdateFailed = true;
         return false;
     }
 
@@ -17539,13 +17768,13 @@ bool Renderer::ReplaceMeshGeometry(
     {
         // Conservatively stop rendering: a partial replacement must
         // never be followed by ray tracing against stale geometry.
-        m_geometryUpdateFailed = true;
+        m_scene->geometryUpdateFailed = true;
         return false;
     }
 
     // From here onward, the existing BLAS must not be used again
     // until the replacement and TLAS refresh complete.
-    m_geometryUpdateFailed = true;
+    m_scene->geometryUpdateFailed = true;
 
     constexpr unsigned int buildFrameIndex = 0;
 
@@ -17557,7 +17786,7 @@ bool Renderer::ReplaceMeshGeometry(
 
     ID3D12GraphicsCommandList4* commandList = m_commandContext.GetRayTracingCommandList();
 
-    if (!m_rayTracingScene.RebuildMeshBLAS(m_graphicsDevice.GetRayTracingDevice(), commandList, &mesh))
+    if (!m_scene->rayTracingScene.RebuildMeshBLAS(m_graphicsDevice.GetRayTracingDevice(), commandList, &mesh))
     {
         AbortTrackedRecording();
 
@@ -17565,7 +17794,7 @@ bool Renderer::ReplaceMeshGeometry(
         return false;
     }
 
-    if (!m_rayTracingScene.RefreshTLASReferences(commandList, buildFrameIndex))
+    if (!m_scene->rayTracingScene.RefreshTLASReferences(commandList, buildFrameIndex))
     {
         AbortTrackedRecording();
         Log::Error("Failed to refresh TLAS references.");
@@ -17596,21 +17825,21 @@ bool Renderer::ReplaceMeshGeometry(
         return false;
     }
 
-    m_rayTracingScene.ReleaseRetiredBLASResources();
+    m_scene->rayTracingScene.ReleaseRetiredBLASResources();
 
     InvalidateSceneLighting(SceneLightingInvalidation::Geometry);
     ResetSceneHistory();
 
-    m_pendingGeometryTLASRefresh[0] = true;
-    m_pendingGeometryTLASRefresh[1] = true;
-    m_geometryUpdateFailed = false;
+    m_scene->pendingGeometryTLASRefresh[0] = true;
+    m_scene->pendingGeometryTLASRefresh[1] = true;
+    m_scene->geometryUpdateFailed = false;
 
     return true;
 }
 
 bool Renderer::DrainSceneGPU(const Scene& scene)
 {
-    if (m_activeRecordingGeneration != 0 || m_sceneResourceIdentity != scene.GetIdentity() || m_sceneResourceLifetime == 0)
+    if (m_activeRecordingGeneration != 0 || m_scene->sceneResourceIdentity != scene.GetIdentity() || m_scene->sceneResourceLifetime == 0)
     {
         Log::Error("Cannot drain scene work during recording or for a different scene lifetime.");
         return false;
@@ -17645,12 +17874,12 @@ void Renderer::ClearEditorVoxelOverlay()
 
 bool Renderer::ConfigureVoxelResidency(std::uint32_t regionBricks, int baseExponent, std::uint32_t window, std::string* error)
 {
-    return m_voxelResidency.Configure(regionBricks, baseExponent, window, m_commandContext.GetLastSubmissionFenceValue(), error);
+    return m_scene->voxelResidency.Configure(regionBricks, baseExponent, window, m_commandContext.GetLastSubmissionFenceValue(), error);
 }
 
 void Renderer::ReleaseAirField()
 {
-    m_airField.Release(m_commandContext.GetLastSubmissionFenceValue());
+    m_scene->airField.Release(m_commandContext.GetLastSubmissionFenceValue());
 }
 
 bool Renderer::RequestsVolumetrics(const RendererOptions& options) noexcept
@@ -17675,14 +17904,14 @@ bool Renderer::InitializeVolumetrics()
     }
 
     // AIR.1: allocates nothing until air is first enabled; the uninitialized field records nothing (AirField::Record).
-    if(!m_airField.Initialize(device, m_resourceDescriptorHeap, m_shaderLibrary))
+    if(!m_scene->airField.Initialize(device, m_resourceDescriptorHeap, m_shaderLibrary))
     {
         Log::Error("Failed to initialize the air field.");
         return false;
     }
 
     // Created here rather than by the first projection's frame; a failure is retried there, as before.
-    if(!m_airField.GetPressure().PreparePipelines())
+    if(!m_scene->airField.GetPressure().PreparePipelines())
     {
         Log::Warning("The AIR pressure solver's pipelines could not be created yet; the first projection retries.");
     }
@@ -17763,7 +17992,7 @@ ID3D12GraphicsCommandList* Renderer::SplitForAirReaders(ID3D12GraphicsCommandLis
     second->RSSetViewports(1, &viewport);
     second->RSSetScissorRects(1, &scissor);
     MarkDredStage(second, L"Frame: after AIR's compute work");
-    m_airField.PrepareForFrameReaders(second);
+    m_scene->airField.PrepareForFrameReaders(second);
     return second;
 }
 
@@ -17906,10 +18135,10 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     const AirFrameRequest request = options.air.value_or(AirFrameRequest{});
 
     // Without enabled AIR the field records nothing (AirField::Record), on the frame list as before.
-    if(!request.enabled || !m_airField.IsInitialized())
+    if(!request.enabled || !m_scene->airField.IsInitialized())
     {
         statistics.lastAsync = false;
-        m_airField.Record(commandList, m_resourceDescriptorHeap, m_uploadBuffer, request, m_voxelResidency.GetBinding(), frameIndex,
+        m_scene->airField.Record(commandList, m_resourceDescriptorHeap, m_uploadBuffer, request, m_scene->voxelResidency.GetBinding(), frameIndex,
             m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
         return;
     }
@@ -17930,11 +18159,11 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     {
         ++statistics.syncReaders;
     }
-    else if(m_voxelResidency.RecordedWritesLastFrame())
+    else if(m_scene->voxelResidency.RecordedWritesLastFrame())
     {
         ++statistics.syncVoxelUploads;
     }
-    else if(m_airField.HasStageMarkers())
+    else if(m_scene->airField.HasStageMarkers())
     {
         ++statistics.syncStageMarkers;
     }
@@ -17981,21 +18210,21 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     // A buffer AIR creates while it records (first enable, a new window, mist, pressure or motor storage) is activated and
     // zero-filled on the frame list at once: the compute work then waits for this frame's direct list instead of overlapping it.
     const std::uint64_t activations = TextureMemoryAllocator::GetFrameRecordingActivationCount();
-    m_airField.SetComputeQueueRecording(async);
-    m_airField.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, request, m_voxelResidency.GetBinding(), frameIndex,
+    m_scene->airField.SetComputeQueueRecording(async);
+    m_scene->airField.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, request, m_scene->voxelResidency.GetBinding(), frameIndex,
         m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
-    m_airField.SetComputeQueueRecording(false);
+    m_scene->airField.SetComputeQueueRecording(false);
 
     // Foliage wind: AIR's wind at the plants' crowns, on AIR's own list after the solver; the springs get it two frames later.
-    if(options.wind && !m_windSway.GetCrowns().empty() &&
-        m_windAirSampler.Initialize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_shaderLibrary))
+    if(options.wind && !m_scene->windSway.GetCrowns().empty() &&
+        m_scene->windAirSampler.Initialize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_shaderLibrary))
     {
         std::uint64_t revision = 0;
         std::vector<WindSway::AirSample> samples;
-        m_windAirSampler.Collect(frameIndex, revision, samples);
-        m_windSway.SetAirSamples(revision, samples);
-        m_windAirSampler.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, frameIndex, m_airField.GetBinding(),
-            m_windSway.GetCrowns(), m_windSway.GetGroupRevision());
+        m_scene->windAirSampler.Collect(frameIndex, revision, samples);
+        m_scene->windSway.SetAirSamples(revision, samples);
+        m_scene->windAirSampler.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, frameIndex, m_scene->airField.GetBinding(),
+            m_scene->windSway.GetCrowns(), m_scene->windSway.GetGroupRevision());
     }
 
     if(async && activations != TextureMemoryAllocator::GetFrameRecordingActivationCount())
@@ -18385,7 +18614,7 @@ bool Renderer::PrepareVolumetrics()
 bool Renderer::InitializePackagedAir(std::span<const std::byte> worley, std::span<const std::byte> curl, std::span<const std::byte> filaments,
     PackagedAirInitialization* report)
 {
-    if(m_airField.IsInitialized())
+    if(m_scene->airField.IsInitialized())
     {
         return true;
     }
@@ -18403,13 +18632,13 @@ bool Renderer::InitializePackagedAir(std::span<const std::byte> worley, std::spa
 
     // The pipelines come from the cooked bootstrap (Feature::Air): creation only, never compilation. The field's storage waits for its
     // first enabled frame, as in the Editor.
-    if(!m_airField.Initialize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_shaderLibrary))
+    if(!m_scene->airField.Initialize(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_shaderLibrary))
     {
         Log::Error("Packaged AIR: the air field's pipelines could not be created; AIR stays off.");
         return false;
     }
 
-    result.pressurePipelines = m_airField.GetPressure().PreparePipelines();
+    result.pressurePipelines = m_scene->airField.GetPressure().PreparePipelines();
     result.noiseVolumes = m_editorMistPass.LoadPackagedNoise(m_resourceUploader, worley, curl, filaments);
     result.mistPipelines = m_editorMistPass.EnsureMistPipelines();
     result.milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -18438,27 +18667,27 @@ bool Renderer::InitializePackagedAir(std::span<const std::byte> worley, std::spa
 
 void Renderer::ResetVoxelResidency()
 {
-    m_voxelResidency.Reset(m_commandContext.GetLastSubmissionFenceValue());
+    m_scene->voxelResidency.Reset(m_commandContext.GetLastSubmissionFenceValue());
 }
 
 std::optional<std::uint32_t> Renderer::AddVoxelResidencyRegion(const Voxel::Residency::PackedRegion& region)
 {
-    return m_voxelResidency.AddRegion(region, m_commandContext.GetCompletedFenceValue());
+    return m_scene->voxelResidency.AddRegion(region, m_commandContext.GetCompletedFenceValue());
 }
 
 void Renderer::RemoveVoxelResidencyRegion(std::uint32_t slot)
 {
-    m_voxelResidency.RemoveRegion(slot);
+    m_scene->voxelResidency.RemoveRegion(slot);
 }
 
 void Renderer::SetVoxelResidencyTable(std::vector<Voxel::Residency::TableEntry> table)
 {
-    m_voxelResidency.SetTable(std::move(table));
+    m_scene->voxelResidency.SetTable(std::move(table));
 }
 
 std::vector<std::uint32_t> Renderer::TakeUploadedVoxelResidencySlots()
 {
-    return m_voxelResidency.TakeUploadedSlots();
+    return m_scene->voxelResidency.TakeUploadedSlots();
 }
 
 bool Renderer::WaitForGPU()
@@ -18823,47 +19052,54 @@ const RendererStatistics& Renderer::GetStatistics() const
 StructuredBuffer& Renderer::CurrentMaterialBuffer()
 {
     ENGINE_ASSERT(m_activeRecordingSlot < CommandContext::FrameCount);
-    return m_materialBuffers[m_activeRecordingSlot];
+    return m_scene->materialBuffers[m_activeRecordingSlot];
 }
 
-void Renderer::ShutdownMaterialTables()
+void Renderer::ShutdownMaterialTables(bool afterGPUDrain)
 {
     InvalidateMaterialAdmission();
-    for(auto& replacement : m_materialReplacements) replacement.reset();
-    m_publishedMaterialIdentities.clear();
-    m_materialSlots.Reset(0);
+    for(auto& replacement : m_scene->materialReplacements) replacement.reset();
+    m_scene->publishedMaterialIdentities.clear();
+    m_scene->materialSlots.Reset(0);
     // Same checked completion/discard precondition as the former single scene table.
-    for(auto& buffer : m_materialBuffers)
+    for(auto& buffer : m_scene->materialBuffers)
     {
         buffer.Shutdown();
     }
 
-    for(auto& upload : m_materialUpload) upload.Shutdown();
-    m_materialPublication = {};
+    for(auto& upload : m_scene->materialUpload) upload.Shutdown();
+    m_scene->materialPublication = {};
     // Masked materials: a new table restarts its revisions, so the masked set (and M5's micromap inputs) is read again.
-    m_maskedMaterialsPublicationRevision = UINT64_MAX;
-    m_materialDependencies.ClearAfterGPUDrain();
+    m_scene->maskedMaterialsPublicationRevision = UINT64_MAX;
+    m_scene->materialDependencies.ClearAfterGPUDrain();
 
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         entry.upload->ClearAfterGPUDrain();
     }
 
-    m_preparedTextureUploads.clear();
-    // The drain covered the copy queue (CommandContext::WaitForGPU).
-    m_copyUploadRing.ReleaseAll();
+    m_scene->preparedTextureUploads.clear();
+
+    // The drain covered the copy queue (CommandContext::WaitForGPU). Stage 2: a fence-retired preview slot was not drained;
+    // the shared ring keeps retiring by its own fences.
+    if(afterGPUDrain)
+    {
+        m_copyUploadRing.ReleaseAll();
+    }
 }
 
 bool Renderer::SubmitMaterialTableSnapshot(std::uint64_t identity, const std::vector<GPUMaterial>& records,
     std::string* errorMessage)
 {
+    const ActiveSlotScope slotScope(*this, FindSceneSlotByLifetime(identity));
+
     if(errorMessage)
     {
         errorMessage->clear();
     }
 
-    if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
+    if(identity == 0 || identity != m_scene->sceneResourceLifetime || !m_scene->sceneResourceScene ||
+       m_scene->sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         if(errorMessage)
         {
@@ -18873,7 +19109,7 @@ bool Renderer::SubmitMaterialTableSnapshot(std::uint64_t identity, const std::ve
         return false;
     }
 
-    if(!m_materialPublication.SetSnapshot(records))
+    if(!m_scene->materialPublication.SetSnapshot(records))
     {
         if(errorMessage)
         {
@@ -18889,34 +19125,34 @@ bool Renderer::SubmitMaterialTableSnapshot(std::uint64_t identity, const std::ve
 bool Renderer::RecordMaterialTable(unsigned int slot, ID3D12GraphicsCommandList* commandList)
 {
     if(!commandList || slot >= CommandContext::FrameCount || m_activeRecordingSlot != slot ||
-       m_activeRecordingGeneration == 0 || m_materialPublication.revision == 0)
+       m_activeRecordingGeneration == 0 || m_scene->materialPublication.revision == 0)
     {
         return false;
     }
 
-    if(!m_materialDependencies.Acquire(slot, m_commandContext.GetCompletedFenceValue(), m_materialPublication.revision))
+    if(!m_scene->materialDependencies.Acquire(slot, m_commandContext.GetCompletedFenceValue(), m_scene->materialPublication.revision))
     {
         return false;
     }
 
-    if(m_materialPublication.published[slot] == m_materialPublication.revision)
+    if(m_scene->materialPublication.published[slot] == m_scene->materialPublication.revision)
     {
         return true;
     }
 
-    if(auto& replacement = m_materialReplacements[slot])
+    if(auto& replacement = m_scene->materialReplacements[slot])
     {
         // Acquire above proves this slot's last submitted use completed and no
         // unresolved recording owns it. Other slots keep their old generation.
-        m_materialBuffers[slot].Swap(replacement->buffer);
-        m_materialUpload[slot].Swap(replacement->upload);
+        m_scene->materialBuffers[slot].Swap(replacement->buffer);
+        m_scene->materialUpload[slot].Swap(replacement->upload);
         replacement.reset();
     }
 
-    auto& materialUpload = m_materialUpload[slot];
+    auto& materialUpload = m_scene->materialUpload[slot];
     materialUpload.Reset(0); // BeginTrackedRecording has checked this slot's fence.
-    const auto bytes = m_materialPublication.desired.size() * sizeof(GPUMaterial);
-    const auto address = materialUpload.Allocate(m_materialPublication.desired.data(), bytes, 4);
+    const auto bytes = m_scene->materialPublication.desired.size() * sizeof(GPUMaterial);
+    const auto address = materialUpload.Allocate(m_scene->materialPublication.desired.data(), bytes, 4);
 
     if(address == 0)
     {
@@ -18924,7 +19160,7 @@ bool Renderer::RecordMaterialTable(unsigned int slot, ID3D12GraphicsCommandList*
     }
 
     auto* upload = materialUpload.GetResource();
-    auto* destination = m_materialBuffers[slot].GetResource();
+    auto* destination = m_scene->materialBuffers[slot].GetResource();
     // Default-heap BUFFER resources decay to COMMON at each ExecuteCommandLists boundary.
     // A discarded recording never executes its transitions. COMMON implicitly promotes to
     // COPY_DEST for the copy, then the explicit barrier orders all raster/compute/DXR reads.
@@ -18943,13 +19179,17 @@ bool Renderer::RecordMaterialTable(unsigned int slot, ID3D12GraphicsCommandList*
 bool Renderer::CopyMaterialTableSnapshot(std::uint64_t identity, std::vector<GPUMaterial>& records,
     std::string* errorMessage) const
 {
+    // Stage 2: reads the slot holding `identity` (m_scene is restored on return).
+    Renderer& self = const_cast<Renderer&>(*this);
+    const ActiveSlotScope slotScope(self, self.FindSceneSlotByLifetime(identity));
+
     if(errorMessage)
     {
         errorMessage->clear();
     }
 
-    if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
+    if(identity == 0 || identity != m_scene->sceneResourceLifetime || !m_scene->sceneResourceScene ||
+       m_scene->sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         if(errorMessage)
         {
@@ -18959,7 +19199,7 @@ bool Renderer::CopyMaterialTableSnapshot(std::uint64_t identity, std::vector<GPU
         return false;
     }
 
-    auto copy = m_materialPublication.desired;
+    auto copy = m_scene->materialPublication.desired;
     records.swap(copy);
     return true;
 }
@@ -18992,7 +19232,7 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
 
     const PreparedProjectTexture& prepared = *shared;
 
-    if(!m_graphicsDevice.GetDevice() || m_sceneResourceLifetime == 0 || m_sceneInitializationAttempt.candidate ||
+    if(!m_graphicsDevice.GetDevice() || m_scene->sceneResourceLifetime == 0 || m_scene->sceneInitializationAttempt.candidate ||
        m_activeRecordingGeneration != 0 || m_resizeFailed || !ValidatePreparedProjectTexture(prepared))
     {
         error = "Rejected: prepared texture data or Renderer lifecycle is invalid.";
@@ -19008,12 +19248,12 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
     PollPreparedTextureUploads();
     size_t bytes = 0;
 
-    for(const auto& entry : m_preparedTextureUploads)
+    for(const auto& entry : m_scene->preparedTextureUploads)
     {
         bytes += entry.upload->CPUBytes();
     }
 
-    if(m_preparedTextureUploads.size() >= kTextureUploadCapacity ||
+    if(m_scene->preparedTextureUploads.size() >= kTextureUploadCapacity ||
        prepared.pixels.size() > kTextureUploadByteCapacity - bytes)
     {
         error = "Deferred: prepared texture request/CPU byte capacity unavailable.";
@@ -19031,7 +19271,7 @@ bool Renderer::QueuePreparedTextureUpload(std::shared_ptr<const PreparedProjectT
         }
 
         auto upload = std::make_unique<PreparedTextureUpload>(std::move(shared), firstMip);
-        m_preparedTextureUploads.push_back({identity, std::move(upload), {}});
+        m_scene->preparedTextureUploads.push_back({identity, std::move(upload), {}});
         ticket = identity;
         return true;
     }
@@ -19047,7 +19287,7 @@ bool Renderer::QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::
     error.clear();
     ticket = 0;
 
-    if(!m_graphicsDevice.GetDevice() || m_sceneResourceLifetime == 0 || m_sceneInitializationAttempt.candidate ||
+    if(!m_graphicsDevice.GetDevice() || m_scene->sceneResourceLifetime == 0 || m_scene->sceneInitializationAttempt.candidate ||
        m_activeRecordingGeneration != 0 || m_resizeFailed || !copy.source || !copy.source->GetResource() ||
        !copy.source->UsesDescriptorHeap(m_resourceDescriptorHeap) || copy.mips == 0)
     {
@@ -19057,7 +19297,7 @@ bool Renderer::QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::
 
     PollPreparedTextureUploads();
 
-    if(m_preparedTextureUploads.size() >= kTextureUploadCapacity)
+    if(m_scene->preparedTextureUploads.size() >= kTextureUploadCapacity)
     {
         error = "Deferred: prepared texture request capacity unavailable.";
         return false;
@@ -19074,7 +19314,7 @@ bool Renderer::QueueTextureMipCopy(PreparedTextureUpload::GpuMipCopy copy, std::
         }
 
         auto upload = std::make_unique<PreparedTextureUpload>(std::move(copy));
-        m_preparedTextureUploads.push_back({identity, std::move(upload), {}});
+        m_scene->preparedTextureUploads.push_back({identity, std::move(upload), {}});
         ticket = identity;
         return true;
     }
@@ -19092,7 +19332,7 @@ std::optional<PreparedTextureUpload::State> Renderer::GetPreparedTextureUploadSt
         error->clear();
     }
 
-    for(const auto& entry : m_preparedTextureUploads)
+    for(const auto& entry : m_scene->preparedTextureUploads)
     {
         if(entry.ticket == ticket)
         {
@@ -19110,14 +19350,14 @@ std::optional<PreparedTextureUpload::State> Renderer::GetPreparedTextureUploadSt
 
 bool Renderer::TakeCompletedPreparedTextureUpload(std::uint64_t ticket, Texture& destination)
 {
-    if(m_activeRecordingGeneration != 0 || m_sceneInitializationAttempt.candidate)
+    if(m_activeRecordingGeneration != 0 || m_scene->sceneInitializationAttempt.candidate)
     {
         return false;
     }
 
     PollPreparedTextureUploads();
 
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         if(entry.ticket == ticket)
         {
@@ -19130,7 +19370,7 @@ bool Renderer::TakeCompletedPreparedTextureUpload(std::uint64_t ticket, Texture&
 
 void Renderer::CancelPreparedTextureUpload(std::uint64_t ticket)
 {
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         if(entry.ticket == ticket)
         {
@@ -19146,13 +19386,13 @@ void Renderer::PollPreparedTextureUploads()
     const auto copyCompleted = m_commandContext.GetCopyCompletedFenceValue();
     m_copyUploadRing.Retire(copyCompleted);
 
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         entry.upload->PollCopy(copyCompleted);
         entry.upload->Poll(completed);
     }
 
-    std::erase_if(m_preparedTextureUploads, [](const TextureUploadEntry& entry) { return entry.upload->CanRetire(); });
+    std::erase_if(m_scene->preparedTextureUploads, [](const TextureUploadEntry& entry) { return entry.upload->CanRetire(); });
 }
 
 void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
@@ -19164,7 +19404,7 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
     // Phase E: mip-streaming shrinks copy GPU to GPU on this list, within their own byte budget (at least one per frame).
     m_mipCopyBytesThisFrame = 0;
 
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         if(!entry.upload->IsGpuMipCopy() || entry.upload->GetState() != PreparedTextureUpload::State::Queued)
         {
@@ -19192,13 +19432,13 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
     if(CopyUploadsEnabled())
     {
         // Copies that completed: their transitions to shader-resource state, ahead of every material consumer.
-        for(auto& entry : m_preparedTextureUploads)
+        for(auto& entry : m_scene->preparedTextureUploads)
         {
             entry.upload->RecordCopyFinish(commands, m_activeRecordingGeneration);
         }
 
         // New uploads up to the frame's byte budget (at least one), each from ring staging onto the copy list.
-        for(auto& entry : m_preparedTextureUploads)
+        for(auto& entry : m_scene->preparedTextureUploads)
         {
             if(entry.upload->GetState() != PreparedTextureUpload::State::Queued || entry.upload->IsGpuMipCopy())
             {
@@ -19242,12 +19482,12 @@ void Renderer::RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands)
 
     size_t staging = 0;
 
-    for(const auto& entry : m_preparedTextureUploads)
+    for(const auto& entry : m_scene->preparedTextureUploads)
     {
         staging += entry.upload->StagingBytes();
     }
 
-    for(auto& entry : m_preparedTextureUploads)
+    for(auto& entry : m_scene->preparedTextureUploads)
     {
         if(entry.upload->GetState() != PreparedTextureUpload::State::Queued || entry.upload->IsGpuMipCopy())
         {
@@ -19301,7 +19541,7 @@ Renderer::UploadQueueStatistics Renderer::GetUploadQueueStatistics() const
     statistics.ringCapacityBytes = m_copyUploadRing.GetCapacity();
     statistics.copySubmissions = m_commandContext.GetCopySubmissionCount();
 
-    for(const auto& entry : m_preparedTextureUploads)
+    for(const auto& entry : m_scene->preparedTextureUploads)
     {
         const size_t backlog = entry.upload->CopyBacklogBytes();
         statistics.backlogBytes += backlog;
@@ -19330,6 +19570,8 @@ Renderer::UploadQueueStatistics Renderer::GetUploadQueueStatistics() const
 bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::vector<GPUMaterial>& records,
     std::vector<Texture::Dependency> dependencies, std::string* errorMessage, MaterialRevisionKind kind)
 {
+    const ActiveSlotScope slotScope(*this, FindSceneSlotByLifetime(identity));
+
     const auto fail = [&](const char* message)
     {
         if(errorMessage)
@@ -19345,8 +19587,8 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
         errorMessage->clear();
     }
 
-    if(identity == 0 || identity != m_sceneResourceLifetime || !m_sceneResourceScene ||
-       m_sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
+    if(identity == 0 || identity != m_scene->sceneResourceLifetime || !m_scene->sceneResourceScene ||
+       m_scene->sceneInitializationAttempt.candidate || m_activeRecordingGeneration != 0 || m_resizeFailed)
     {
         return fail("Material revision requires the current scene and no active recording.");
     }
@@ -19376,7 +19618,7 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
         }
     }
 
-    auto candidate = m_materialPublication;
+    auto candidate = m_scene->materialPublication;
 
     if(!candidate.SetSnapshot(records, true, kind))
     {
@@ -19384,13 +19626,13 @@ bool Renderer::SubmitMaterialTableRevision(std::uint64_t identity, const std::ve
             "Invalid material revision count or parameters.");
     }
 
-    if(!m_materialDependencies.SetDesired(std::move(dependencies)))
+    if(!m_scene->materialDependencies.SetDesired(std::move(dependencies)))
     {
         return fail("Deferred: material dependency retention capacity unavailable.");
     }
 
-    static_assert(std::is_nothrow_move_assignable_v<decltype(m_materialPublication)>);
-    m_materialPublication = std::move(candidate);
+    static_assert(std::is_nothrow_move_assignable_v<decltype(m_scene->materialPublication)>);
+    m_scene->materialPublication = std::move(candidate);
     return true;
 }
 
@@ -19437,7 +19679,7 @@ bool Renderer::ValidateSceneMaterialSlots(const Scene& scene, const std::vector<
 
             if(!material || !material->pipeline || !material->texture ||
                 std::find(materials.begin(), materials.end(), material) == materials.end() ||
-                material->gpuIndex >= m_materialPublication.desired.size())
+                material->gpuIndex >= m_scene->materialPublication.desired.size())
             {
                 Log::Error("Material slot is absent from the retained scene material table: " + slot.id);
                 return false;
@@ -19481,17 +19723,17 @@ void Renderer::AdoptSelectionMaskCandidate() noexcept
     // Future coordinator only: freshly checked layout/source/lifetime, no
     // intervening mutation or recording. Never replace an active pipeline.
     assert(!m_commandRecordingGeneration && !m_activeRecordingGeneration);
-    assert(m_selectionMaskCandidateLifetime == m_sceneResourceLifetime);
+    assert(m_selectionMaskCandidateLifetime == m_scene->sceneResourceLifetime);
     assert(m_selectionMaskCandidate && !m_selectionMaskPass.IsInitialized());
     m_selectionMaskPass.AdoptPrepared(*m_selectionMaskCandidate);
 }
 
 bool Renderer::HasPublishedMaterial(const Material& material) const noexcept
 {
-    return m_sceneResourceLifetime && material.gpuIndex < m_publishedMaterialIdentities.size() &&
-        material.gpuIndex < m_materialPublication.desired.size() &&
-        m_materialSlots.IsCurrent(material.gpuIndex, material.gpuGeneration) &&
-        m_publishedMaterialIdentities[material.gpuIndex] == &material;
+    return m_scene->sceneResourceLifetime && material.gpuIndex < m_scene->publishedMaterialIdentities.size() &&
+        material.gpuIndex < m_scene->materialPublication.desired.size() &&
+        m_scene->materialSlots.IsCurrent(material.gpuIndex, material.gpuGeneration) &&
+        m_scene->publishedMaterialIdentities[material.gpuIndex] == &material;
 }
 
 MaterialSlotTable::PlanStatus Renderer::AdmitStreamedMaterials(std::span<Material* const> materials, std::string& error)
@@ -19499,13 +19741,13 @@ MaterialSlotTable::PlanStatus Renderer::AdmitStreamedMaterials(std::span<Materia
     using Status = MaterialSlotTable::PlanStatus;
     error.clear();
 
-    if(m_sceneResourceLifetime == 0 || m_activeRecordingGeneration != 0 || m_sceneInitializationAttempt.candidate || m_resizeFailed)
+    if(m_scene->sceneResourceLifetime == 0 || m_activeRecordingGeneration != 0 || m_scene->sceneInitializationAttempt.candidate || m_resizeFailed)
     {
         error = "Material admission requires the current scene and no active recording.";
         return Status::Wait;
     }
 
-    const MaterialSlotTable::Plan plan = m_materialSlots.PlanSlots(materials.size(), MaterialAdmissionLimit);
+    const MaterialSlotTable::Plan plan = m_scene->materialSlots.PlanSlots(materials.size(), MaterialAdmissionLimit);
 
     if(plan.status != Status::Ready || materials.empty())
     {
@@ -19514,9 +19756,9 @@ MaterialSlotTable::PlanStatus Renderer::AdmitStreamedMaterials(std::span<Materia
         return plan.status;
     }
 
-    auto candidate = m_materialPublication;
-    auto identities = m_publishedMaterialIdentities;
-    auto dependencies = m_materialDependencies.Desired();
+    auto candidate = m_scene->materialPublication;
+    auto identities = m_scene->publishedMaterialIdentities;
+    auto dependencies = m_scene->materialDependencies.Desired();
     std::vector<std::pair<std::size_t, GPUMaterial>> records;
     records.reserve(materials.size());
     identities.resize(identities.size() + plan.appended, nullptr);
@@ -19579,22 +19821,22 @@ MaterialSlotTable::PlanStatus Renderer::AdmitStreamedMaterials(std::span<Materia
         }
     }
 
-    m_materialSlots.Reserve(plan);
+    m_scene->materialSlots.Reserve(plan);
 
-    if(!m_materialDependencies.SetDesired(std::move(dependencies)))
+    if(!m_scene->materialDependencies.SetDesired(std::move(dependencies)))
     {
         error = "Deferred: material dependency retention capacity unavailable.";
         return Status::Wait;
     }
 
     // A pending admission staged against the old revision restarts: its Matches check sees the new revision.
-    m_materialPublication = std::move(candidate);
-    m_publishedMaterialIdentities.swap(identities);
-    m_materialSlots.Commit(plan);
+    m_scene->materialPublication = std::move(candidate);
+    m_scene->publishedMaterialIdentities.swap(identities);
+    m_scene->materialSlots.Commit(plan);
 
     if(plan.appended != 0)
     {
-        m_materialReplacements.swap(replacements);
+        m_scene->materialReplacements.swap(replacements);
     }
 
     for(std::size_t index = 0; index < materials.size(); ++index)
@@ -19619,7 +19861,7 @@ bool Renderer::RetireMaterialSlot(const Material& material, std::vector<Texture:
         return false;
     };
 
-    if(!HasPublishedMaterial(material) || m_activeRecordingGeneration != 0 || m_sceneInitializationAttempt.candidate)
+    if(!HasPublishedMaterial(material) || m_activeRecordingGeneration != 0 || m_scene->sceneInitializationAttempt.candidate)
     {
         return fail("Material slot retirement requires a published material and no active recording.");
     }
@@ -19633,7 +19875,7 @@ bool Renderer::RetireMaterialSlot(const Material& material, std::vector<Texture:
     }
 
     const unsigned int index = material.gpuIndex;
-    auto candidate = m_materialPublication;
+    auto candidate = m_scene->materialPublication;
 
     // A neutral record: no texture descriptors (they may serve other textures once the leases go).
     if(!candidate.Replace(index, Material{}.GetGPUData()))
@@ -19642,46 +19884,46 @@ bool Renderer::RetireMaterialSlot(const Material& material, std::vector<Texture:
     }
 
     // Removing a material never raises the retained set, so this fails only on invalid input.
-    if(!m_materialDependencies.SetDesired(std::move(dependencies)))
+    if(!m_scene->materialDependencies.SetDesired(std::move(dependencies)))
     {
         return fail("Deferred: material dependency retention capacity unavailable.");
     }
 
     // A pending admission staged against the old revision restarts: its Matches check sees the new revision.
-    m_materialPublication = std::move(candidate);
-    m_publishedMaterialIdentities[index] = nullptr;
-    m_materialSlots.Retire(index);
+    m_scene->materialPublication = std::move(candidate);
+    m_scene->publishedMaterialIdentities[index] = nullptr;
+    m_scene->materialSlots.Retire(index);
     return true;
 }
 
 void Renderer::CollectMaterialSlots()
 {
-    if(m_materialSlots.PendingCount() == 0 || !m_commandContextInitialized)
+    if(m_scene->materialSlots.PendingCount() == 0 || !m_commandContextInitialized)
     {
         return;
     }
 
-    m_materialSlots.Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
+    m_scene->materialSlots.Collect(m_commandContext.GetSubmissionLifetime(), m_commandContext.GetLastSubmissionFenceValue(),
         m_commandContext.GetCompletedFenceValue());
 }
 
 bool Renderer::IsMeshInUse(const Mesh& mesh)
 {
-    if(m_rayTracingScene.ReferencesMesh(&mesh))
+    if(m_scene->rayTracingScene.ReferencesMesh(&mesh))
     {
         // A registry entry keeps its BLAS until a compaction drops it.
-        m_rayTracingScene.RequestRegistryCompaction();
+        m_scene->rayTracingScene.RequestRegistryCompaction();
         return true;
     }
 
-    if(m_displacementPass.ReferencesMesh(&mesh) || m_windPass.ReferencesSource(mesh.GetLevelID()))
+    if(m_displacementPass.ReferencesMesh(&mesh) || m_scene->windPass.ReferencesSource(mesh.GetLevelID()))
     {
         return true;
     }
 
     for(std::size_t level = 0; level < mesh.GetLevelCount(); ++level)
     {
-        if(m_windPass.ReferencesSource(mesh.GetLevel(level).GetLevelID()) || m_displacementPass.ReferencesMesh(&mesh.GetLevel(level)))
+        if(m_scene->windPass.ReferencesSource(mesh.GetLevel(level).GetLevelID()) || m_displacementPass.ReferencesMesh(&mesh.GetLevel(level)))
         {
             return true;
         }
@@ -19692,7 +19934,7 @@ bool Renderer::IsMeshInUse(const Mesh& mesh)
 
 bool Renderer::IsMaterialInUse(const Material& material) const
 {
-    if(m_rayTracingScene.ReferencesMaterial(&material))
+    if(m_scene->rayTracingScene.ReferencesMaterial(&material))
     {
         return true;
     }
@@ -19719,27 +19961,27 @@ void Renderer::NoteMeshEvicted(const Mesh& mesh)
 Renderer::MaterialSlotStatistics Renderer::GetMaterialSlotStatistics() const noexcept
 {
     MaterialSlotStatistics statistics;
-    statistics.tableSize = m_materialPublication.desired.size();
-    statistics.free = m_materialSlots.FreeCount();
-    statistics.pending = m_materialSlots.PendingCount();
+    statistics.tableSize = m_scene->materialPublication.desired.size();
+    statistics.free = m_scene->materialSlots.FreeCount();
+    statistics.pending = m_scene->materialSlots.PendingCount();
     statistics.live = statistics.tableSize - (std::min)(statistics.tableSize, statistics.free + statistics.pending);
-    statistics.retired = m_materialSlots.RetiredTotal();
-    statistics.reused = m_materialSlots.ReusedTotal();
+    statistics.retired = m_scene->materialSlots.RetiredTotal();
+    statistics.reused = m_scene->materialSlots.ReusedTotal();
     return statistics;
 }
 
 bool Renderer::CanEditPendingMaterialBindings(const Scene& scene) const noexcept
 {
-    return m_sceneResourceIdentity == scene.GetIdentity() && m_sceneResourceLifetime && !m_commandRecordingGeneration &&
-        !m_activeRecordingGeneration && !m_commandSubmissionAttempted && !m_sceneInitializationAttempt.candidate &&
-        !m_sceneInitializationAttempt.failed && !m_resizeFailed && !m_geometryUpdateFailed;
+    return m_scene->sceneResourceIdentity == scene.GetIdentity() && m_scene->sceneResourceLifetime && !m_commandRecordingGeneration &&
+        !m_activeRecordingGeneration && !m_commandSubmissionAttempted && !m_scene->sceneInitializationAttempt.candidate &&
+        !m_scene->sceneInitializationAttempt.failed && !m_resizeFailed && !m_scene->geometryUpdateFailed;
 }
 
 
 Renderer::SelectionPublicationIdentity Renderer::GetSelectionPublicationIdentity(const Scene& scene) const noexcept
 {
-    if(m_sceneResourceIdentity != scene.GetIdentity() || m_sceneResourceLifetime == 0) return {};
-    return {m_sceneResourceLifetime, m_rayTracingScene.m_materialBindingEpoch};
+    if(m_scene->sceneResourceIdentity != scene.GetIdentity() || m_scene->sceneResourceLifetime == 0) return {};
+    return {m_scene->sceneResourceLifetime, m_scene->rayTracingScene.m_materialBindingEpoch};
 }
 
 // M0c.4 Stage 4.3: the preparation screen of an unlit startup frame, in place of tone mapping (the Editor's final image or the
@@ -19793,14 +20035,14 @@ void Renderer::ValidatePsrFrameRecords()
 {
     ++m_psrRecordCheckFrames;
     std::string report;
-    std::size_t findings = m_rayTracingScene.ValidateStagedRecords(m_materialPublication.desired, 8, report);
+    std::size_t findings = m_scene->rayTracingScene.ValidateStagedRecords(m_scene->materialPublication.desired, 8, report);
     const StructuredBuffer& materials = CurrentMaterialBuffer();
     const std::uint64_t capacity = materials.GetResource() ? materials.GetResource()->GetDesc().Width / sizeof(GPUMaterial) : 0;
 
-    if(capacity != m_materialPublication.desired.size())
+    if(capacity != m_scene->materialPublication.desired.size())
     {
         report += "\n    material buffer of slot " + std::to_string(m_activeRecordingSlot) + " holds " + std::to_string(capacity) +
-            " records, " + std::to_string(m_materialPublication.desired.size()) + " published";
+            " records, " + std::to_string(m_scene->materialPublication.desired.size()) + " published";
         ++findings;
     }
 
@@ -19830,7 +20072,7 @@ D3D12_GPU_VIRTUAL_ADDRESS Renderer::UploadSceneLightsForTesting(const GPULight* 
     table.lights.assign(lights, lights + count);
     SceneLightConstants constants{};
 
-    if(m_sceneLightBuffer.Record(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_commandContext.GetCommandList(),
+    if(m_scene->sceneLightBuffer.Record(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, m_commandContext.GetCommandList(),
         m_uploadBuffer, table, m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue(),
         constants) != SceneLightBuffer::RecordResult::Published)
     {

@@ -226,7 +226,8 @@ float ReGIRCellTarget(const GPULight& light, const float regionLow[3], const flo
     std::uint32_t flags)
 {
     // ReGIRCellTarget in ReGIRPresample.hlsl, in float.
-    const float luminance = Luminance(light.radiance);
+    // Area lights: radiance is a radiance; times the face area it is the panel's intensity along its normal.
+    const float luminance = Luminance(light.radiance) * (light.type == GPULightTypeArea ? light.cosInnerCone : 1.0f);
 
     if(light.type == DirectionalType || !(luminance > 0.0f) || !std::isfinite(luminance))
     {
@@ -242,7 +243,7 @@ float ReGIRCellTarget(const GPULight& light, const float regionLow[3], const flo
 
     const float distanceSquared = offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2];
     const float distance = std::sqrt(distanceSquared);
-    const float range = std::fabs(light.range);
+    const float range = std::fabs(light.range) + (light.type == GPULightTypeArea ? (std::max)(light.padding[1], 0.0f) : 0.0f);
 
     if(!(distance < range))
     {

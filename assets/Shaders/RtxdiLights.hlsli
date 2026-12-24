@@ -6,6 +6,8 @@
 // definitions, so incidence, attenuation and densities are exactly those of PathTraceLights.hlsli.
 // - Point, Spot, Directional (table): delta lights (PathTraceSampleTableLightAt, pdf 0); a Point or Spot with a source radius
 //   takes its point on the sphere from uv.
+// - Area (table): uv picks the point of the panel (PathTraceSampleAreaLight); its exact shape is read from the scene light
+//   buffer's extension records (AreaLights.hlsli), so the caller sets that buffer (SceneLightSetBufferIndex).
 // - Sun: uv drives PathTraceSampleSun's two randoms; uniform over the cone, or a delta sun.
 // - HDRI: uv drives a continuous inversion of the marginal/conditional CDF. The density is exactly
 //   PathTraceEnvironmentPdf, the one PathTraceSampleEnvironment draws from with four randoms.
@@ -171,7 +173,7 @@ PathTraceLightSample RtxdiSampleLight(GPULight record, PathTraceEnvironment envi
         return RtxdiSampleEnvironmentAtUV(environment, environmentSampler, uv);
     }
 
-    if(record.type <= RTXDI_LIGHT_KIND_DIRECTIONAL || record.type == SCENE_LIGHT_MESH)
+    if(record.type <= RTXDI_LIGHT_KIND_DIRECTIONAL || record.type == SCENE_LIGHT_MESH || record.type == SCENE_LIGHT_AREA)
     {
         // Light radius plan: a sphere light's point comes from the sample's uv, so RTXDI's reuse replays the same point
         // (a mesh light's point too: PathTraceSampleMeshLight).

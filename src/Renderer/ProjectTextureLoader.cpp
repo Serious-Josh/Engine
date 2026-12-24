@@ -185,7 +185,7 @@ namespace
     void DecodeOpacitySource(const std::filesystem::path& path, const std::string& extension, std::vector<std::uint8_t>& rgba,
         unsigned int& width, unsigned int& height, bool& hasAlphaChannel)
     {
-        if(extension == ".dds")
+        if(extension == ".dds" && !ImageLoader::IsUncompressedDDS(path))
         {
             DirectX::ScratchImage decoded;
 
@@ -242,18 +242,16 @@ namespace
 
         const bool supported = extension == ".png" || extension == ".jpg" || extension == ".jpeg" ||
             extension == ".tga" || extension == ".bmp" || extension == ".psd" || extension == ".gif" ||
-            extension == ".pic" || extension == ".pnm" || extension == ".ppm" || extension == ".pgm";
+            extension == ".pic" || extension == ".pnm" || extension == ".ppm" || extension == ".pgm" || extension == ".dds";
 
         if(!supported)
         {
             throw std::runtime_error("Unsupported opacity texture extension: " + extension);
         }
 
-        int infoWidth = 0;
-        int infoHeight = 0;
-        int channels = 0;
+        ImageInfo info;
 
-        if(!stbi_info(path.string().c_str(), &infoWidth, &infoHeight, &channels))
+        if(!ImageLoader::Info(path, info))
         {
             throw std::runtime_error("Cannot inspect texture.");
         }
@@ -271,7 +269,7 @@ namespace
         height = decoded.height;
         rgba = std::move(decoded.pixels);
         // stb reports 2 (grey + alpha) or 4 (RGBA) for images with an alpha channel.
-        hasAlphaChannel = channels == 2 || channels == 4;
+        hasAlphaChannel = info.channels == 2 || info.channels == 4;
     }
 
     // Masked materials: the opacity map of any image (OpacityTexturePreparation), BC4 when both sides are multiples of 4
@@ -355,7 +353,23 @@ namespace
     unsigned int FirstMip(const TextureMipRange& range, unsigned int width, unsigned int height, unsigned int mips,
         DXGI_FORMAT format)
     {
-        const unsigned int first = range.fromResidencyFloor ? TextureResidencyFloor(width, height, mips, format) : range.firstMip;
+        unsigned int first = range.fromResidencyFloor ? TextureResidencyFloor(width, height, mips, format) : range.firstMip;
+
+        if(range.minimumTopExtent != 0 && !range.fromResidencyFloor)
+        {
+            first = 0;
+
+            while(first + 1 < mips && (std::max)(width >> (first + 1), height >> (first + 1)) >= range.minimumTopExtent)
+            {
+                ++first;
+            }
+
+            // A block-compressed texture's top level must be whole blocks.
+            while(first > 0 && DirectX::IsCompressed(format) && (((width >> first) % 4) != 0 || ((height >> first) % 4) != 0))
+            {
+                --first;
+            }
+        }
 
         if(first >= mips)
         {
@@ -851,7 +865,7 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
             ReportWholeRead(path, report);
             PrepareOpacity(path, extension, image);
         }
-        else if(extension == ".dds")
+        else if(extension == ".dds" && !ImageLoader::IsUncompressedDDS(path))
         {
             DirectX::ScratchImage decoded;
             DXGI_FORMAT fileFormat = DXGI_FORMAT_UNKNOWN;
@@ -955,7 +969,8 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
         {
             const bool supported = extension == ".png" || extension == ".jpg" || extension == ".jpeg" ||
                 extension == ".tga" || extension == ".bmp" || extension == ".psd" || extension == ".gif" ||
-                extension == ".pic" || extension == ".pnm" || extension == ".ppm" || extension == ".pgm";
+                extension == ".pic" || extension == ".pnm" || extension == ".ppm" || extension == ".pgm" ||
+                extension == ".dds"; // uncompressed DDS: decoded, then mipped/compressed like PNG
 
             if(!supported)
             {
@@ -970,7 +985,7 @@ bool PrepareProjectTextureWith(const std::filesystem::path& path, ProjectTexture
             throw std::runtime_error("Invalid prepared texture dimensions, format, or subresource layout.");
         }
 
-        if(image.firstMip == 0 && range.firstMip != 0 && !range.fromResidencyFloor)
+        if(image.firstMip == 0 && !range.Whole() && !range.fromResidencyFloor)
         {
             KeepTextureMipRange(image, range);
         }

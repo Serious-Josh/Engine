@@ -4,6 +4,7 @@
 #include "Debug/MeshLoadTiming.h"
 #include "Debug/MemoryRegistry.h"
 #include "assets/ProjectCompositeWorld.h"
+#include "assets/ContentDigestCache.h"
 #if defined(ENGINE_HAS_S0_RELEASE_DRIVER)
 #include <dxgi1_4.h>
 #include <malloc.h>
@@ -81,8 +82,11 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include "assets/ProjectSceneMigration.h"
 #include "Platform/Windows/WindowsText.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/ModelImporter.h"
 #include "Scene/MaterialParameterPropagation.h"
 #include "imgui.h"
+#include "imgui_internal.h"
+#include "Engine/AssetPreviewStage.h"
 
 #include <filesystem>
 #include <fstream>
@@ -3161,6 +3165,18 @@ bool Engine::InitializeProject()
         Log::Warning("Project settings: " + warning);
     }
 
+    // Editor speed P1: the project's saved source digests load on their own thread while startup continues.
+    if(!archiveDiagnostic)
+    {
+        std::error_code rootError;
+        const auto canonicalRoot = std::filesystem::canonical(GetActiveProject().GetPaths().GetRoot(), rootError);
+
+        if(!rootError)
+        {
+            ContentDigestCache::OpenProject(canonicalRoot);
+        }
+    }
+
     const RenderingConfiguration projectConfiguration =
         ResolveRenderingConfiguration(GetActiveProject().GetProjectSettings().settings.rendering);
 
@@ -4766,6 +4782,7 @@ void Engine::Frame()
     const Renderer::SceneResolution resolution = m_renderer.GetSceneResolution();
     m_editor.SetViewportResolutionInfo({resolution.outputWidth, resolution.outputHeight, resolution.renderWidth,
         resolution.renderHeight, m_renderer.GetPresentationModeName()});
+    ReportAssetPreviewStatus(finalSceneImage);
     const auto editorDrawStart = std::chrono::steady_clock::now();
     m_editor.Draw(activeDemo, m_demoSceneManager, debugUI, finalSceneImage.srv.ptr,
                   finalSceneImage.width, finalSceneImage.height, m_time.GetDeltaTime(),
@@ -4774,7 +4791,18 @@ void Engine::Frame()
 
     if(const EditorPhaseTiming::Frame* editorPhases = m_editor.GetPhaseTiming())
     {
-        m_renderer.RecordEditorPhaseTiming(*editorPhases);
+        // Editor speed P6: the Renderer's thumbnail work runs after Editor::Draw; the budget still holds the previous frame's
+        // totals here (it restarts in PrepareMaterialPreviewTextures).
+        EditorPhaseTiming::Frame phases = *editorPhases;
+        const ThumbnailFrameBudget::State& thumbnails = ThumbnailFrameBudget::Current();
+
+        if(thumbnails.frame != 0)
+        {
+            phases.durations[static_cast<size_t>(EditorPhaseTiming::Phase::RendererThumbnails)] = thumbnails.frameMilliseconds;
+            phases.durations[static_cast<size_t>(EditorPhaseTiming::Phase::RendererThumbnailItems)] = thumbnails.spentMilliseconds;
+        }
+
+        m_renderer.RecordEditorPhaseTiming(phases);
     }
 
     if(!m_projectNotice.empty())
@@ -4821,8 +4849,10 @@ void Engine::Frame()
     {
         std::string error;
         ChangeMeshImportUnits(inspectorPaths, *request, activeFileScene, error);
-        m_editor.OnMeshImportUnitsCompleted(error);
+        m_editor.OnMeshImportUnitsCompleted(request->expected.id, error);
     }
+
+    ProcessAssetEditorRequests(inspectorPaths);
 
     m_editor.ProcessAssetRename(inspectorPaths, m_projectAssetRegistry,
         activeFileScene ? activeFileScene->GetScenePath() : std::filesystem::path{});
@@ -5036,8 +5066,8 @@ void Engine::Frame()
         {
             m_editor.OnMeshCreationCompleted(false, "Scene changed before the drop could be queued.");
         }
-        else if (!RequestSceneObjectCreation(std::move(request->meshReference), request->transform, error,
-            "builtin:default", std::move(request->name)))
+        else if (!RequestSceneObjectCreation(request->meshReference, request->transform, error,
+            "builtin:default", std::move(request->name), GetMeshDefaultMaterials(request->meshReference)))
         {
             m_editor.OnMeshCreationCompleted(false, error);
         }
@@ -5179,6 +5209,29 @@ void Engine::Frame()
         Log::Info("Scene resources rebuilt after a scene structure change.");
     }
 
+    // Asset editor stage 2: a Full asset view in front renders its own scene instead of the level (DESIGN.md section 3.2). The
+    // level is frozen meanwhile (D2): no residency acceptance, texture streaming, physics steps or AIR. During Game Play the tab
+    // shows Fast. The preview is released in the background 5 s after the last Full frame (D6).
+    const std::optional<AssetPreviewStageRequest> assetPreview = m_gameRuntime.IsActive() ? std::nullopt :
+        m_editor.GetAssetPreviewStageRequest();
+
+    if(!m_assetPreviewStage)
+    {
+        m_assetPreviewStage.reset(new AssetPreviewStage());
+    }
+
+    if(assetPreview)
+    {
+        m_assetPreviewLastWanted = std::chrono::steady_clock::now();
+    }
+    else if(m_assetPreviewStage->HasResources() &&
+        std::chrono::steady_clock::now() - m_assetPreviewLastWanted >= std::chrono::seconds(5))
+    {
+        m_assetPreviewStage->Release(m_renderer);
+    }
+
+    m_assetPreviewStage->Collect(m_renderer);
+
     RendererOptions rendererOptions{};
     rendererOptions.materialPreview = m_editor.GetMaterialPreviewRequest();
     m_renderer.PrepareMaterialPreviewTextures(rendererOptions.materialPreview, m_projectAssetRegistry);
@@ -5244,7 +5297,12 @@ void Engine::Frame()
     const auto residencyStart = std::chrono::steady_clock::now();
     ProcessMeshResidencyDiagnostics();
     const auto textureStart = std::chrono::steady_clock::now();
-    ProcessSceneTextureStreaming(true);
+
+    if(!assetPreview)
+    {
+        ProcessSceneTextureStreaming(true);
+    }
+
     m_frameCpuTimings.residency = std::chrono::duration<double, std::milli>(textureStart - residencyStart).count();
     m_frameCpuTimings.textureStreaming = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - textureStart).count();
 
@@ -5252,7 +5310,12 @@ void Engine::Frame()
     // and thumbnail/preview preparation above are complete. Final validation
     // and the noexcept ownership/binding transfer finish before Render records.
     const auto acceptStart = std::chrono::steady_clock::now();
-    AcceptPreparedMeshResidencyForFrame(activeDemo);
+
+    if(!assetPreview)
+    {
+        AcceptPreparedMeshResidencyForFrame(activeDemo);
+    }
+
     m_frameCpuTimings.acceptResidency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acceptStart).count();
     m_lastStreamingMilliseconds += m_frameCpuTimings.acceptResidency;
     ObserveAutomaticResidencyFrame();
@@ -5268,7 +5331,7 @@ void Engine::Frame()
     ProcessEditorGamePlay(physicsScene ? physicsScene->m_runtime.get() : nullptr, m_time.GetDeltaTime(),
         playableScene, finalSceneImage.width, finalSceneImage.height);
     ProcessEditorPhysicsSimulation(physicsScene ? physicsScene->m_runtime.get() : nullptr,
-        m_time.GetDeltaTime(), editableFileScene);
+        assetPreview ? 0.0 : m_time.GetDeltaTime(), editableFileScene);
     const bool gamePlaying = m_gameRuntime.IsActive();
 
     if (gamePlaying)
@@ -5333,6 +5396,9 @@ void Engine::Frame()
     ResolvePostProcess(rendererOptions, debugUI.GetEffectiveRenderingSettings(), physicsScene,
         rendererOptions.view ? rendererOptions.view->position : activeDemo.GetViewSettings().GetCamera().GetPosition(),
         gamePlaying || m_editor.IsViewportPostProcessingShown());
+
+    // Area lights AL6: source textures are paths relative to the project.
+    rendererOptions.areaLightTextureRoot = GetActiveProject().GetPaths().GetRoot();
 
     // The lens's dirt texture: a path relative to the project (packaged games use the built-in dirt until textures are cooked for it).
     if(rendererOptions.postProcess.lens.lensDirt && !rendererOptions.postProcess.lens.lensDirtTexture.empty())
@@ -5616,6 +5682,11 @@ void Engine::Frame()
     // NVIDIA Reflex: simulation and Editor work end here; Render records and submits the frame next.
     m_renderer.MarkLatencyRenderSubmitStart();
     FrameOrder::Enter(FrameOrder::Phase::Render);
+    if(assetPreview && RenderAssetPreviewFrame(*assetPreview, rendererOptions) != AssetPreviewFrame::NotRendered)
+    {
+        return;
+    }
+
     // Foliage wind: the plants' sway for this frame, on the scene Render draws.
     m_renderer.UpdateWind(activeScene, rendererOptions);
     // Post processing PP2: "Export grading frame" writes the frame the last Render tone mapped (between frames, GPU drained).
@@ -5704,6 +5775,17 @@ void Engine::Shutdown()
         Log::Info("Packaged shutdown: window hidden.");
         ReportPackagedVoxelResidencyTotals();
     }
+
+    // Editor speed P4: subscribers first, then the project watcher's thread.
+    m_scriptWatcher.Stop();
+
+    if(m_thumbnailWatch != 0)
+    {
+        m_projectFileWatcher.Unsubscribe(m_thumbnailWatch);
+        m_thumbnailWatch = 0;
+    }
+
+    m_projectFileWatcher.Stop();
 
     FinishGameSaves();
 
@@ -5806,12 +5888,22 @@ void Engine::Shutdown()
     }
 
     m_editor.ResetThumbnailRequests();
+
+    // Asset editor stage 2: the preview's slot, scenes and catalog, before the level and the renderer.
+    if(m_rendererAttempted && m_assetPreviewStage)
+    {
+        m_assetPreviewStage->Shutdown(m_renderer);
+    }
+
     m_demoSceneManager.Shutdown();
     m_meshCPUCache.Clear();
     // The Renderer's shutdown drops queued DXR work; the open batch says so instead of waiting for it.
     m_dxrPreparationTasks.Stop();
     if(m_rendererAttempted) m_renderer.Shutdown();
     if(m_windowInitialized) m_window.Shutdown();
+
+    // Editor speed P1: thumbnail workers have stopped with the renderer; the last digests are written now.
+    ContentDigestCache::Close();
 
     if(m_pendingRelaunch)
     {
@@ -6243,9 +6335,116 @@ void Engine::PublishWorkingMaterialParameters()
     }
 }
 
+namespace
+{
+    // Asset editor tabs AE6: the mesh source as its default materials' slots were read from it (each level file's size and
+    // write time). Cheap enough for every placement; empty when the source cannot be read.
+    std::string MeshSourceStamp(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const AssetID& mesh)
+    {
+        try
+        {
+            const auto resolved = ProjectAssetResolver::Resolve(paths, registry, mesh);
+            std::string stamp;
+            // The source and its separate level files (LevelFiles lists only the latter).
+            auto files = ModelImporter::LevelFiles(resolved.resolvedPath);
+            files.insert(files.begin(), resolved.resolvedPath);
+
+            for(const auto& file : files)
+            {
+                const auto size = std::filesystem::file_size(file);
+                const auto written = std::filesystem::last_write_time(file).time_since_epoch().count();
+                stamp += std::to_string(size) + ":" + std::to_string(written) + ";";
+            }
+
+            return stamp;
+        }
+        catch(const std::exception&)
+        {
+            return {};
+        }
+    }
+}
+
+// Asset editor tabs AE6: a mesh tab's edited default materials, written to the registry (and its file) at once.
+void Engine::ProcessAssetEditorRequests(const ProjectPaths& paths)
+{
+    const auto request = m_editor.TakeMeshDefaultMaterialsRequest();
+
+    if(!request)
+    {
+        return;
+    }
+
+    std::string error;
+    auto staged = m_projectAssetRegistry;
+
+    if(request->project.lexically_normal() != paths.GetRoot().lexically_normal())
+    {
+        error = "The project changed before the default materials were saved.";
+    }
+    else if(!staged.UpdateMeshDefaultMaterials(request->mesh, request->defaults,
+        MeshSourceStamp(paths, m_projectAssetRegistry, request->mesh)))
+    {
+        error = "The mesh is no longer registered, or a default material reference is invalid.";
+    }
+    else if(AssetRegistrySerializer::SaveToFile(staged, paths.GetAssetRegistryPath(), &error))
+    {
+        m_projectAssetRegistry = std::move(staged);
+    }
+    else if(error.empty())
+    {
+        error = "The asset registry could not be written.";
+    }
+
+    m_editor.OnMeshDefaultMaterialsCompleted(request->mesh, error);
+}
+
+std::map<std::string, std::string> Engine::GetMeshDefaultMaterials(const std::string& meshReference) const
+{
+    std::map<std::string, std::string> defaults;
+    const auto id = AssetID::ParseReference(meshReference);
+    const AssetRecord* mesh = id ? m_projectAssetRegistry.Find(*id) : nullptr;
+
+    if(!mesh || mesh->type != AssetType::Mesh || mesh->defaultMaterials.empty())
+    {
+        return defaults;
+    }
+
+    // The slots a placement may bind: the level's loaded copy of the mesh knows them; otherwise the slots the defaults were
+    // saved against stand while the source is unchanged. A changed source places with the engine default (and says so),
+    // as a binding to a slot the arriving mesh lacks would keep the new object from ever loading its mesh.
+    const auto* owner = dynamic_cast<const FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+    const MeshMetadata* loaded = owner ? owner->m_assets.FindRetainedSlotMetadata(meshReference) : nullptr;
+
+    if(!loaded && (mesh->defaultMaterialsSource.empty() ||
+        mesh->defaultMaterialsSource != MeshSourceStamp(GetActiveProject().GetPaths(), m_projectAssetRegistry, *id)))
+    {
+        Log::Warning("Default materials of " + mesh->relativePath.generic_string() + " skipped: the mesh source changed "
+            "since they were set. Open the mesh's tab to check its material slots.");
+        return defaults;
+    }
+
+    for(const MeshDefaultMaterial& entry : mesh->defaultMaterials)
+    {
+        // A deleted (unregistered) material is skipped: the slot keeps the engine default, as other references do.
+        const auto material = AssetID::ParseReference(entry.material);
+        const AssetRecord* record = material ? m_projectAssetRegistry.Find(*material) : nullptr;
+
+        const bool slotExists = !loaded || std::any_of(loaded->materialSlots.begin(), loaded->materialSlots.end(),
+            [&entry](const MeshMaterialSlot& slot) { return slot.id == entry.slot; });
+
+        if(record && record->type == AssetType::Material && slotExists)
+        {
+            defaults.emplace(entry.slot, entry.material);
+        }
+    }
+
+    return defaults;
+}
+
 bool Engine::RequestSceneObjectCreation(
     std::string meshReference, const Transform& transform, std::string& error,
-    std::string materialReference, std::string name)
+    std::string materialReference, std::string name, std::map<std::string, std::string> defaultSlotMaterials)
 {
     if (PhysicsBlocksSceneEdits())
     {
@@ -6283,7 +6482,7 @@ bool Engine::RequestSceneObjectCreation(
 
     m_pendingSceneObjectCreation = SceneObjectCreationRequest{project, std::move(meshReference),
         std::move(materialReference), std::move(name), transform, owner->GetRuntimeIdentity(),
-        owner->GetScene().GetStructureRevision()};
+        owner->GetScene().GetStructureRevision(), std::move(defaultSlotMaterials)};
     m_lastSceneObjectCreation.reset();
     return true;
 }
@@ -6323,7 +6522,7 @@ bool Engine::ExecuteSceneObjectCreation()
     {
         owner->m_objectMutationCandidate = owner->m_runtime->PrepareObjectCreation(owner->m_assets,
             std::move(request.meshReference), request.transform, std::move(request.materialReference),
-            std::move(request.name), result.objectID, &result.error);
+            std::move(request.name), result.objectID, &result.error, request.defaultSlotMaterials);
 
         if(owner->m_objectMutationCandidate)
         {
@@ -10056,7 +10255,7 @@ void Engine::PublishSceneDecals(FileBackedDemoScene* scene)
     m_decalCaptureError = error;
     m_renderer.SetSceneDecals(frame);
     m_editor.SetDecalCellStatistics(m_renderer.GetDecalScene().Cells().GetStatistics());
-    m_editor.SetDecalResidentCount(m_renderer.GetDecalScene().Count());
+    m_editor.SetDecalResidentCount(m_renderer.GetDecalScene().Count() - m_renderer.GetDecalScene().CanvasCount());
 }
 
 std::optional<std::uint32_t> Engine::AccumulationOwnerAt(const FileSceneRuntime& runtime, const std::array<float, 3>& centre)
@@ -10311,4 +10510,143 @@ void Engine::SwitchRequestedWorkingColorSpace(IDemoScene& activeDemo, DebugUI& d
         report.pipelines.graphics + report.pipelines.compute + report.pipelines.rayTracing,
         report.problem.empty() ? "" : "; some failed, see the log");
     debugUI.SetWorkingColorSpaceStatus(status);
+}
+
+// Asset editor stage 2 (DESIGN.md section 3.2): one frame of the Full asset view. Runs where the level frame would call
+// UpdateWind and Render, with the level's resolved options as the base (lighting mode, quality, upscaler, post processing).
+Engine::AssetPreviewFrame Engine::RenderAssetPreviewFrame(const AssetPreviewStageRequest& request,
+    const RendererOptions& levelOptions)
+{
+    const AssetPreviewStage::Services services{&m_renderer, &m_projectAssetRegistry, m_demoVertexShader, m_demoPixelShader};
+    // Mesh tabs: the slot defaults as a placement of the mesh would get them.
+    AssetPreviewStageRequest stageRequest = request;
+
+    if(stageRequest.meshTab)
+    {
+        for(const auto& [slot, material] : GetMeshDefaultMaterials(stageRequest.assetReference))
+        {
+            stageRequest.slotDefaults[slot] = material;
+        }
+    }
+    // The first frames after each scene build are logged step by step (with ENGINE_DIAG_DRED's breadcrumbs, the last step
+    // before a device removal), and every step of every frame with ENGINE_ASSET_PREVIEW_TRACE=1.
+    static const bool traceAll = []
+    {
+        const char* setting = std::getenv("ENGINE_ASSET_PREVIEW_TRACE");
+        return setting != nullptr && std::string_view(setting) == "1";
+    }();
+
+    if(m_assetPreviewStage->GetBuildCount() != m_assetPreviewTracedBuild)
+    {
+        m_assetPreviewTracedBuild = m_assetPreviewStage->GetBuildCount();
+        m_assetPreviewTracedFrames = 0;
+    }
+
+    const unsigned int frameNumber = ++m_assetPreviewTracedFrames;
+    const auto diag = [&](const char* step)
+    {
+        if(traceAll || frameNumber <= 4)
+        {
+            Log::Info("Asset preview (Full): frame " + std::to_string(frameNumber) + " of build " +
+                std::to_string(m_assetPreviewTracedBuild) + ": " + step);
+        }
+    };
+    diag("update");
+
+    if(!m_assetPreviewStage->Update(stageRequest, services))
+    {
+        return AssetPreviewFrame::NotRendered;
+    }
+
+    RendererOptions options = levelOptions;
+
+    if(!m_assetPreviewStage->ConfigureFrame(options, m_renderer))
+    {
+        m_assetPreviewStage->Fail(m_assetPreviewStage->GetMessage(), m_renderer);
+        return AssetPreviewFrame::NotRendered;
+    }
+
+    // Each scene slot keeps its own exposure (Renderer exposure memory): the first preview frame snaps, a return carries on.
+
+    if(!m_renderer.SelectSceneSlot(SceneSlot::AssetPreview))
+    {
+        return AssetPreviewFrame::NotRendered;
+    }
+
+    diag("wind");
+    m_renderer.UpdateWind(m_assetPreviewStage->GetScene(), options);
+    diag("render");
+    const Renderer::FrameRenderResult result =
+        m_renderer.Render(m_assetPreviewStage->GetScene(), m_assetPreviewStage->GetViewSettings(), options);
+    diag(result == Renderer::FrameRenderResult::Rendered ? "rendered" : result == Renderer::FrameRenderResult::Deferred ? "deferred" : "error");
+    m_renderer.SelectSceneSlot(SceneSlot::Level);
+
+    // BT.3: background preparation tasks advance on preview frames too.
+    m_renderer.GetDxrWorkerActivity(m_dxrLibraryActivity, m_dxrPipelineActivity);
+    m_dxrPreparationTasks.Update(m_backgroundTasks, m_dxrLibraryActivity, m_dxrPipelineActivity,
+        result == Renderer::FrameRenderResult::Rendered ? &m_renderer.GetDxrPreparationFrameReport() : nullptr);
+    UpdateConfigurationPreparationPresentation();
+
+    if(result == Renderer::FrameRenderResult::Error)
+    {
+        // Never the application's shutdown path: the tab falls back to Fast and says why.
+        Log::Error("Asset preview (Full): a preview frame failed; the tab shows the Fast view.");
+        m_assetPreviewStage->Fail("The full view failed to render (see the log).", m_renderer);
+
+        if(ImGui::GetCurrentContext()->WithinFrameScope)
+        {
+            ImGui::EndFrame();
+        }
+
+        return AssetPreviewFrame::Ended;
+    }
+
+    if(result == Renderer::FrameRenderResult::Deferred)
+    {
+        ImGui::EndFrame();
+        return AssetPreviewFrame::Ended;
+    }
+
+    m_assetPreviewStage->SetRenderedSubject(AssetPreviewStageSubject::Of(stageRequest));
+    m_assetPreviewStage->GetScene().ClearChangedTransforms();
+    FrameOrder::Enter(FrameOrder::Phase::FrameBoundary);
+    return AssetPreviewFrame::Rendered;
+}
+
+// Asset editor stage 2: what the front tab's Full view shows this frame (the image the last frame rendered, when that frame was
+// the preview's).
+void Engine::AssetPreviewStageDeleter::operator()(AssetPreviewStage* stage) const noexcept
+{
+    delete stage;
+}
+
+void Engine::ReportAssetPreviewStatus(const Renderer::FinalSceneImage& image)
+{
+    if(!m_assetPreviewStage)
+    {
+        return;
+    }
+
+    AssetPreviewStageStatus status;
+    status.state = m_assetPreviewStage->GetState();
+    status.message = m_assetPreviewStage->GetMessage();
+
+    if(status.state == AssetPreviewStageStatus::State::Ready)
+    {
+        if(m_renderer.GetRenderedSceneSlot() == SceneSlot::AssetPreview)
+        {
+            status.imageHandle = image.srv.ptr;
+            status.imageWidth = image.width;
+            status.imageHeight = image.height;
+            status.subject = m_assetPreviewStage->GetRenderedSubject();
+            status.message = m_assetPreviewStage->GetNotice();
+        }
+        else
+        {
+            status.state = AssetPreviewStageStatus::State::Preparing;
+            status.message = "Preparing full view...";
+        }
+    }
+
+    m_editor.SetAssetPreviewStageStatus(std::move(status));
 }

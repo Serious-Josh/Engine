@@ -4,10 +4,12 @@
 #include "assets/DecalMaterialAsset.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/ProjectAssetResolver.h"
+#include "assets/SourceDigestMemo.h"
 #include "assets/TextureImportSettings.h"
 #include "Core/JobPoolOrdered.h"
 #include "Scene/Accumulation/AccumulationBricks.h"
 #include "Scene/Accumulation/AccumulationFiles.h"
+#include "Scene/Accumulation/PaintCanvas.h"
 #include <cstring>
 #include <iterator>
 #include <memory>
@@ -419,12 +421,17 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
     {
         const TextureItem& item=items[index];
         std::vector<PreparedProjectTexture> variants; size_t pixels=0; std::string why;
+        // Only compressible sources look up the compressed texture cache by digest (PrepareDecodedTexture).
+        const std::string digest=TextureImport::IsCompressibleSource(item.path) ? SourceDigestMemo::Digest(item.path,item.pin->handle,
+            options.reuseSavedDigests ? SourceDigestMemo::Reuse::Saved : SourceDigestMemo::Reuse::None) : std::string{};
 
         for(auto kind:item.kinds)
         {
             ProjectTextureImportContext import;
             import.projectRoot = projectRoot;
             import.effort = TextureEncodeEffort::Best;
+            // One digest per texture for every slot kind (each kind used to hash the whole source again), under the pin.
+            import.sourceDigest = digest;
             PreparedProjectTexture image;
             Check(PrepareProjectTexture(item.path,kind,import,image,&why),"Texture "+item.name+" cannot be packaged: "+why);
             pixels+=image.pixels.size();
@@ -498,7 +505,12 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
             std::memcpy(bytes.data(),characters.data(),characters.size());
             Accumulation::BrickSet bricks;
             std::string decodeError;
-            Check(Accumulation::Store::Decode(bytes,bricks,&decodeError),"Invalid accumulation file "+path.string()+": "+decodeError);
+            std::span<const std::byte> canvasSection;
+            Check(Accumulation::Store::Decode(bytes,bricks,&decodeError,&canvasSection),"Invalid accumulation file "+path.string()+": "+decodeError);
+            // Paint canvases (2026-12-23): the tiles after the bricks ship as they are (compressed), checked here.
+            Accumulation::CanvasLevel canvases;
+            Check(canvasSection.empty() || Accumulation::CanvasStore::Decode(canvasSection,canvases,&decodeError),
+                "Invalid paint canvases in "+path.string()+": "+decodeError);
             Check(bytes.size()<=Accumulation::PackagedLimit,"Accumulation file too large: "+path.string());
             sink({*Accumulation::PackagedID(*sceneID),EngineAssetPak::Type::Resource,generation,std::move(bytes),
                 Accumulation::PackagedPayloadVersion});

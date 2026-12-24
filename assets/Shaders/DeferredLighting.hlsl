@@ -80,6 +80,9 @@ cbuffer SceneLightConstants : register(b3)
     uint probeVolumeDataIndex;
     // Decal phase P2: the SurfaceExtras target (decal specular weight), or 0xFFFFFFFF.
     uint decalExtrasIndex;
+    // Area lights (A3; A6): the Area Light shadow ratio's sums (AreaLightShadow.hlsl: R visible, G unshadowed), or 0xFFFFFFFF
+    // (unshadowed).
+    uint areaLightShadowIndex;
 }
 
 SamplerState sampler0 : register(s0);
@@ -197,6 +200,214 @@ bool CompositeOpenPBRSurface(uint2 pixel, out PathTraceSurface surface)
 
     surface = vertex.surface;
     return PathTraceFinalizeSurface(surface);
+}
+
+#include "AreaLightLtc.hlsli"
+
+// Area lights (A3; A6): the share of the pixel's Area Light irradiance that arrives unoccluded (AreaLightShadow.hlsl: the
+// accumulated visible over unshadowed estimates, pooled over every Area Light); 1 without the ratio or where no estimate
+// reached the pixel yet.
+float AreaLightShadowRatio(GPULight light, uint2 pixel)
+{
+    if(areaLightShadowIndex == 0xFFFFFFFFu)
+    {
+        return 1.0f;
+    }
+
+    Texture2D<float4> ratios = ResourceDescriptorHeap[areaLightShadowIndex];
+    const float2 sums = ratios.Load(int3(pixel, 0)).xy;
+    return sums.y > 1.0e-4f ? saturate(sums.x / sums.y) : 1.0f;
+}
+
+// Area lights (A3): the front-side lobes of PathTraceEvaluateBSDFLobesPrepared for one direction, apart: the diffuse lobe and
+// the base specular (single and multiple scatter), each through the layers above the base, the coat's own lobe (with its layer
+// scale) and the fuzz lobe. Their sum is that function's value above the surface.
+void AreaLightOpenPBRLobes(PathTraceSurface surface, PathTraceBSDFPrepared prepared, float3 direction, out float3 diffuse,
+    out float3 base, out float3 coat, out float3 fuzz)
+{
+    diffuse = float3(0.0f, 0.0f, 0.0f);
+    base = float3(0.0f, 0.0f, 0.0f);
+    coat = float3(0.0f, 0.0f, 0.0f);
+    fuzz = float3(0.0f, 0.0f, 0.0f);
+
+    if(!PathTraceDirectionAboveSurface(surface, direction))
+    {
+        return;
+    }
+
+    const float normalDotLight = dot(surface.normal, direction);
+    const float2 missingBiasLight = PathTracePreparedMissingEnergyAndBias(surface, prepared, normalDotLight);
+    base = PathTraceEvaluateBaseSpecularFromTerms(surface, prepared.normalDotView, prepared.alphaSquared, prepared.smithViewRoot,
+        direction) + PathTraceMultipleScatterFromTerms(surface, prepared.multipleScatterFresnel, prepared.averageMissing,
+        missingBiasLight.x, prepared.missingView);
+
+    if(PathTraceMetalness(surface) < 1.0f)
+    {
+        const float3 lambert = EvaluateEONDiffusePrepared(prepared.diffuse, surface.normal, direction, surface.view);
+        const float3 specularAlbedoLight = PathTraceSpecularAlbedoFromTerms(surface, prepared.dielectricF0,
+            prepared.dielectricMultipleScatterFresnel, normalDotLight, missingBiasLight);
+        diffuse = PathTraceDiffuseWeightFromTerms(specularAlbedoLight, prepared.transmittedView, prepared.transmittedAverage) *
+            lambert;
+    }
+
+    if(prepared.coatScale > 0.0f || PathTraceFuzzWeight(surface) > 0.0f)
+    {
+        const PathTraceLayerTerms layers = PathTracePreparedLayers(surface, prepared);
+        const float3 layerFactor = PathTraceBaseLayerFactor(surface, layers, direction);
+        diffuse *= layerFactor;
+        base *= layerFactor;
+
+        if(layers.coatScale > 0.0f)
+        {
+            coat = layers.coatScale * PathTraceEvaluateCoatSpecular(surface, layers, direction);
+        }
+
+        if(PathTraceFuzzWeight(surface) > 0.0f)
+        {
+            fuzz = PathTraceEvaluateFuzz(surface, direction);
+        }
+    }
+}
+
+// The frame (rows tangent, bitangent, normal) whose tangent is the view's direction in the surface plane.
+float3x3 AreaLightViewFrame(float3 normal, float3 view)
+{
+    float3 tangent = view - normal * dot(normal, view);
+    const float lengthSquared = dot(tangent, tangent);
+
+    if(lengthSquared > 1.0e-12f)
+    {
+        tangent *= rsqrt(lengthSquared);
+    }
+    else
+    {
+        float3 bitangent;
+        PathTraceBuildFrame(normal, tangent, bitangent);
+    }
+
+    return float3x3(tangent, cross(normal, tangent), normal);
+}
+
+// Area lights (A3, AL4): an Area Light's unshadowed reflected radiance at a raster primary, lobe by lobe (AreaLightLtc.hlsli). A
+// mirror base (no prepared terms) and a point the panel cannot reach give 0; light through a translucent sheet is the caller's.
+// baseSpecularScale: the share of the base specular lobe the LTC still gives; the rest is the traced reflection's, which shows
+// the panel itself (RayTracedReflection.hlsl), so glossy and mirror surfaces do not count the panel twice.
+float3 CompositeOpenPBRAreaLight(PathTraceSurface surface, PathTraceBSDFPrepared prepared, GPULight light, float3 position,
+    float baseSpecularScale)
+{
+    const AreaLight area = SceneAreaLightForRecord(light);
+
+    if(!area.valid)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float3 fromCentre = position - area.centre;
+    const float side = dot(fromCentre, area.normal);
+
+    if(!(side > 0.0f) && (area.flags & AREA_LIGHT_FLAG_TWO_SIDED) == 0u)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float window = AreaLightRangeWindow(light.range, length(light.position - position));
+    const float centreDistance = length(fromCentre);
+    const float profile = (area.flags & AREA_LIGHT_FLAG_SPREAD) != 0u && centreDistance > 0.0f ?
+        AreaLightSpreadProfile(area.tanHalfSpread, area.spreadNormalization, abs(side) / centreDistance) : 1.0f;
+    const float scale = window * profile;
+
+    if(!(scale > 0.0f))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const AreaLightPolygon polygon = AreaLightPanelPolygon(area, position);
+
+    if(polygon.count < 3u)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float3x3 frame = AreaLightViewFrame(surface.normal, surface.view);
+    const float3x3 identity = float3x3(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    float3 diffuse;
+    float3 base;
+    float3 coat;
+    float3 fuzz;
+
+    // Diffuse: the exact clamped-cosine integral, pi times the share, with the texture's average.
+    const AreaLightLtcIntegral cosineIntegral = AreaLightLtcIntegrate(polygon, frame, identity);
+
+    if(cosineIntegral.share > 0.0f)
+    {
+        const float3 direction = mul(cosineIntegral.localDirection, frame);
+        AreaLightOpenPBRLobes(surface, prepared, direction, diffuse, base, coat, fuzz);
+        result += diffuse * AreaLightLtcTexturedEmission(area, position, direction, -1.0f) *
+            (AREA_LIGHT_LTC_PI * cosineIntegral.share);
+    }
+
+    // Base specular: the GGX LTC's share and the ratio estimator at the lobe's mean direction.
+    const float baseAlpha = sqrt(prepared.alphaSquared);
+    const float3x3 baseInverse = AreaLightLtcGgxInverse(prepared.normalDotView, baseAlpha);
+    const AreaLightLtcIntegral baseIntegral = AreaLightLtcIntegrate(polygon, frame, baseInverse);
+
+    if(baseIntegral.share > 0.0f && baseSpecularScale > 0.0f)
+    {
+        const float density = AreaLightLtcDensity(baseInverse, baseIntegral.localDirection);
+        const float3 direction = mul(baseIntegral.localDirection, frame);
+        AreaLightOpenPBRLobes(surface, prepared, direction, diffuse, base, coat, fuzz);
+
+        if(density > 0.0f)
+        {
+            result += base * (baseIntegral.localDirection.z / density * baseIntegral.share * baseSpecularScale) *
+                AreaLightLtcTexturedEmission(area, position, direction, 2.0f * baseAlpha);
+        }
+    }
+
+    // Coat: the same with the coat's normal and roughness.
+    if(prepared.coatScale > 0.0f)
+    {
+        const PathTraceLayerTerms layers = PathTracePreparedLayers(surface, prepared);
+        const float coatAlpha = PathTraceGGXAlpha(saturate(surface.material.coatRoughness));
+        const float3x3 coatFrame = AreaLightViewFrame(layers.coatNormal, surface.view);
+        const float3x3 coatInverse = AreaLightLtcGgxInverse(layers.coatNormalDotView, coatAlpha);
+        const AreaLightLtcIntegral coatIntegral = AreaLightLtcIntegrate(polygon, coatFrame, coatInverse);
+
+        if(coatIntegral.share > 0.0f)
+        {
+            const float density = AreaLightLtcDensity(coatInverse, coatIntegral.localDirection);
+            const float3 direction = mul(coatIntegral.localDirection, coatFrame);
+            AreaLightOpenPBRLobes(surface, prepared, direction, diffuse, base, coat, fuzz);
+
+            if(density > 0.0f)
+            {
+                result += coat * (coatIntegral.localDirection.z / density * coatIntegral.share) *
+                    AreaLightLtcTexturedEmission(area, position, direction, 2.0f * coatAlpha);
+            }
+        }
+    }
+
+    // Fuzz: its own LTC, so tint I L exactly.
+    if(PathTraceFuzzWeight(surface) > 0.0f)
+    {
+        float3 axisX;
+        float2 inverseLtc;
+        PathTraceFuzzTerms(surface, axisX, inverseLtc);
+        const float3x3 fuzzFrame = float3x3(axisX, cross(surface.normal, axisX), surface.normal);
+        const float3x3 fuzzInverse = float3x3(inverseLtc.x, 0.0f, inverseLtc.y, 0.0f, inverseLtc.x, 0.0f, 0.0f, 0.0f, 1.0f);
+        const AreaLightLtcIntegral fuzzIntegral = AreaLightLtcIntegrate(polygon, fuzzFrame, fuzzInverse);
+
+        if(fuzzIntegral.share > 0.0f)
+        {
+            const float3 direction = mul(fuzzIntegral.localDirection, fuzzFrame);
+            result += PathTraceFuzzTint(surface) * fuzzIntegral.share *
+                AreaLightLtcTexturedEmission(area, position, direction, -1.0f);
+        }
+    }
+
+    result *= scale;
+    return all(isfinite(result)) ? max(result, 0.0f) : float3(0.0f, 0.0f, 0.0f);
 }
 
 // One light's reflected (and, through a translucent sheet, transmitted) radiance: f(l) |n.l| times its incidence. The
@@ -948,6 +1159,39 @@ float4 PSMain(VSOutput input) : SV_Target0
         }
 
         GPULight sceneLight = SceneLightLoad(sceneLightBufferIndex, lightIndex);
+
+        // Area lights (A3, AL4): the panel's light by LTC, lobe by lobe, times its traced shadow ratio; a mirror base (no
+        // prepared terms) and translucency's far side take the point-and-lobe approximation below.
+        if(sceneLight.type == SCENE_LIGHT_AREA && openPBRDirect && openPBRPreparedValid)
+        {
+            // A6: where the traced reflection carries the base specular (rtWeight), it also shows the panel.
+            float3 areaLight = CompositeOpenPBRAreaLight(openPBRSurface, openPBRPrepared, sceneLight, worldPosition.xyz,
+                1.0f - rtWeight);
+
+            if(any(areaLight > 0.0f))
+            {
+                areaLight *= AreaLightShadowRatio(sceneLight, uint2(input.position.xy));
+            }
+
+            sceneLightDirect += areaLight;
+
+            if(!translucent)
+            {
+                continue;
+            }
+
+            float3 backDirection;
+            const float3 backIncidence = EvaluateSceneLightIncidence(sceneLight, worldPosition.xyz, backDirection);
+
+            if(dot(normal, backDirection) < 0.0f)
+            {
+                sceneLightDirect += CompositeOpenPBRLight(openPBRSurface, openPBRPrepared, openPBRPreparedValid, backDirection,
+                    backIncidence);
+            }
+
+            continue;
+        }
+
         float3 directionToSceneLight;
         float3 incidentRadiance = EvaluateSceneLightIncidence(sceneLight, worldPosition.xyz, directionToSceneLight);
 
@@ -957,6 +1201,12 @@ float4 PSMain(VSOutput input) : SV_Target0
             incidentRadiance *= ShadowDataLocalVisibility(localShadowDataIndex, sampler0, lightIndex, sceneLight.position,
                 worldPosition.xyz, normal, 4u);
         }
+        // Area lights (A3): the point-and-lobe approximation (mirror bases, the legacy BRDF) takes the same shadow ratio.
+        else if(sceneLight.type == SCENE_LIGHT_AREA && any(incidentRadiance > 0.0f))
+        {
+            incidentRadiance *= AreaLightShadowRatio(sceneLight, uint2(input.position.xy));
+        }
+
         if(openPBRDirect)
         {
             sceneLightDirect += CompositeOpenPBRLight(openPBRSurface, openPBRPrepared, openPBRPreparedValid,

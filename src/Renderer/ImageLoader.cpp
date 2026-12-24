@@ -3,11 +3,18 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <DirectXTex.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <limits>
+#include <string>
 
 namespace
 {
@@ -39,12 +46,133 @@ namespace
 
         return static_cast<unsigned char>(std::round(value * 255.0f));
     }
+
+    bool HasDDSExtension(const std::filesystem::path& path)
+    {
+        std::wstring extension = path.extension().wstring();
+
+        for(wchar_t& character : extension)
+        {
+            character = static_cast<wchar_t>(std::towlower(character));
+        }
+
+        return extension == L".dds";
+    }
+
+    bool Usable2D(const DirectX::TexMetadata& metadata)
+    {
+        return metadata.dimension == DirectX::TEX_DIMENSION_TEXTURE2D && metadata.arraySize == 1 && metadata.depth == 1 &&
+            !metadata.IsCubemap() && metadata.width > 0 && metadata.height > 0 && metadata.width <= 16384 &&
+            metadata.height <= 16384 && metadata.mipLevels > 0;
+    }
+
+    unsigned int DDSChannels(DXGI_FORMAT format)
+    {
+        switch(DirectX::MakeTypeless(format))
+        {
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_BC4_TYPELESS:
+            return 1;
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_BC5_TYPELESS:
+            return 2;
+        default:
+            return DirectX::HasAlpha(format) ? 4 : 3;
+        }
+    }
+
+    // Mip 0 of a DDS file as `target` (R8G8B8A8_UNORM or R16_UNORM), keeping the stored values: an sRGB source is read
+    // as its linear twin so no gamma conversion happens (whether values are sRGB is the material slot's business).
+    // Several channels to one uses DirectXTex's grey (luminance), like stbi_load_16 asked for one channel.
+    // FORCE_NON_WIC: no WIC, so no COM needed on import/streaming worker threads.
+    bool DecodeDDS(const std::filesystem::path& path, DXGI_FORMAT target, DirectX::ScratchImage& output,
+        unsigned int& sourceChannels)
+    {
+        DirectX::TexMetadata metadata{};
+        DirectX::ScratchImage loaded;
+
+        if(FAILED(DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, &metadata, loaded)) || !Usable2D(metadata) ||
+           !loaded.GetImage(0, 0, 0))
+        {
+            return false;
+        }
+
+        sourceChannels = DDSChannels(metadata.format);
+        DirectX::ScratchImage decompressed;
+        DirectX::Image source = *loaded.GetImage(0, 0, 0);
+
+        if(DirectX::IsCompressed(source.format))
+        {
+            source.format = DirectX::MakeLinear(source.format);
+
+            if(FAILED(DirectX::Decompress(source, DXGI_FORMAT_UNKNOWN, decompressed)) || !decompressed.GetImage(0, 0, 0))
+            {
+                return false;
+            }
+
+            source = *decompressed.GetImage(0, 0, 0);
+        }
+
+        source.format = DirectX::MakeLinear(source.format);
+
+        if(source.format == target)
+        {
+            return SUCCEEDED(output.InitializeFromImage(source));
+        }
+
+        return SUCCEEDED(DirectX::Convert(source, target, DirectX::TEX_FILTER_FORCE_NON_WIC, DirectX::TEX_THRESHOLD_DEFAULT,
+            output)) && output.GetImage(0, 0, 0);
+    }
+
+    bool LoadDDS(const std::filesystem::path& path, ImageData& image)
+    {
+        DirectX::ScratchImage converted;
+        unsigned int channels = 0;
+
+        if(!DecodeDDS(path, DXGI_FORMAT_R8G8B8A8_UNORM, converted, channels))
+        {
+            return false;
+        }
+
+        const DirectX::Image& top = *converted.GetImage(0, 0, 0);
+        image.width = static_cast<unsigned int>(top.width);
+        image.height = static_cast<unsigned int>(top.height);
+        image.channels = 4;
+        image.pixels.resize(static_cast<size_t>(image.width) * image.height * 4);
+
+        for(size_t row = 0; row < image.height; ++row)
+        {
+            std::memcpy(image.pixels.data() + row * image.width * 4, top.pixels + row * top.rowPitch,
+                static_cast<size_t>(image.width) * 4);
+        }
+
+        // DirectXTex expands one channel to (r, 0, 0, 1); stb expands grey to (g, g, g, 1).
+        if(channels == 1)
+        {
+            for(size_t texel = 0; texel < image.pixels.size(); texel += 4)
+            {
+                image.pixels[texel + 1] = image.pixels[texel];
+                image.pixels[texel + 2] = image.pixels[texel];
+            }
+        }
+
+        return true;
+    }
 }
 
 bool ImageLoader::Load(
     const std::filesystem::path& path,
     ImageData& image)
 {
+    if(HasDDSExtension(path))
+    {
+        return LoadDDS(path, image);
+    }
+
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -105,6 +233,30 @@ bool ImageLoader::LoadGray16(
     const std::filesystem::path& path,
     Gray16ImageData& image)
 {
+    if(HasDDSExtension(path))
+    {
+        DirectX::ScratchImage converted;
+        unsigned int channels = 0;
+
+        if(!DecodeDDS(path, DXGI_FORMAT_R16_UNORM, converted, channels))
+        {
+            return false;
+        }
+
+        const DirectX::Image& top = *converted.GetImage(0, 0, 0);
+        image.width = static_cast<unsigned int>(top.width);
+        image.height = static_cast<unsigned int>(top.height);
+        image.pixels.resize(static_cast<size_t>(image.width) * image.height);
+
+        for(size_t row = 0; row < image.height; ++row)
+        {
+            std::memcpy(image.pixels.data() + row * image.width, top.pixels + row * top.rowPitch,
+                static_cast<size_t>(image.width) * sizeof(std::uint16_t));
+        }
+
+        return true;
+    }
+
     int width = 0;
     int height = 0;
     int channels = 0;
@@ -122,6 +274,58 @@ bool ImageLoader::LoadGray16(
     image.pixels.assign(pixels, pixels + static_cast<size_t>(width) * static_cast<size_t>(height));
     stbi_image_free(pixels);
     return true;
+}
+
+bool ImageLoader::Info(
+    const std::filesystem::path& path,
+    ImageInfo& info)
+{
+    info = {};
+
+    if(HasDDSExtension(path))
+    {
+        DirectX::TexMetadata metadata{};
+
+        if(FAILED(DirectX::GetMetadataFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, metadata)) || !Usable2D(metadata))
+        {
+            return false;
+        }
+
+        info.width = static_cast<unsigned int>(metadata.width);
+        info.height = static_cast<unsigned int>(metadata.height);
+        info.channels = DDSChannels(metadata.format);
+        info.sixteenBit = !DirectX::IsCompressed(metadata.format) && DirectX::BitsPerColor(metadata.format) > 8;
+        return true;
+    }
+
+    const std::string narrow = path.string();
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+
+    if(!stbi_info(narrow.c_str(), &width, &height, &channels) || width <= 0 || height <= 0)
+    {
+        return false;
+    }
+
+    info.width = static_cast<unsigned int>(width);
+    info.height = static_cast<unsigned int>(height);
+    info.channels = static_cast<unsigned int>(channels);
+    info.sixteenBit = stbi_is_16_bit(narrow.c_str()) != 0;
+    return true;
+}
+
+bool ImageLoader::IsUncompressedDDS(
+    const std::filesystem::path& path)
+{
+    if(!HasDDSExtension(path))
+    {
+        return false;
+    }
+
+    DirectX::TexMetadata metadata{};
+    return SUCCEEDED(DirectX::GetMetadataFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, metadata)) &&
+        Usable2D(metadata) && !DirectX::IsCompressed(metadata.format);
 }
 
 bool ImageLoader::GenerateMipChain(

@@ -16,13 +16,15 @@ namespace Brush
     namespace
     {
         // The preview strip's and the thumbnails' size in cells, and the brush radius in cells there.
-        constexpr int PreviewWidth = 180;
-        constexpr int PreviewHeight = 40;
-        constexpr float PreviewCellsPerRadius = 7.0f;
+        constexpr int PreviewWidth = 144;
+        constexpr int PreviewHeight = 24;
+        constexpr float PreviewCellsPerRadius = 5.0f;
+        // The stroke preview is drawn at most this wide (pixels), so it stays a thin strip in a wide window.
+        constexpr float PreviewMaximumWidth = 288.0f;
         constexpr int ThumbnailCells = 28;
         constexpr float ThumbnailCellsPerRadius = 6.0f;
         constexpr float ThumbnailSize = 52.0f;
-        constexpr float SectionsHeight = 300.0f;
+        constexpr float SectionsHeight = 230.0f;
         constexpr ImU32 WallColor = IM_COL32(141, 141, 135, 255);
         // How long the radius readout stays after an Alt + mouse wheel change (seconds).
         constexpr double RadiusReadoutSeconds = 1.2;
@@ -302,7 +304,7 @@ namespace Brush
             // Size: a slider in metres and a field in centimetres (Alt + mouse wheel changes the same value).
             ImGui::TextUnformatted("Size (Alt + mouse wheel)");
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
-            SliderInput::SliderFloat("##size", &settings.radius, MinimumRadius, MaximumRadius, "%.2f m", ImGuiSliderFlags_Logarithmic);
+            SliderInput::SliderFloat("##size", &settings.radius, MinimumRadius, MaximumRadius, "%.3f m", ImGuiSliderFlags_Logarithmic);
             ImGui::SameLine();
             float centimetres = settings.radius * 100.0f;
             ImGui::SetNextItemWidth(-FLT_MIN);
@@ -376,7 +378,9 @@ namespace Brush
                 }
                 case OwnSection::BuildUp:
                 {
-                    ImGui::TextWrapped(settings.buildUp ? "On: overlapping dabs add up (strokes build a deposit)." :
+                    ImGui::TextWrapped(settings.buildUp ?
+                        "On: overlapping dabs add up (strokes build a deposit), and holding the brush still keeps adding, "
+                        "like an airbrush." :
                         "Off: a stroke never goes past one dab's amount, however often it passes.");
                     break;
                 }
@@ -641,7 +645,7 @@ namespace Brush
         }
 
         const ImVec2 corner = ImGui::GetCursorScreenPos();
-        const float width = ImGui::GetContentRegionAvail().x;
+        const float width = (std::min)(ImGui::GetContentRegionAvail().x, PreviewMaximumWidth);
         const float height = width * static_cast<float>(PreviewHeight) / static_cast<float>(PreviewWidth);
         ImGui::Dummy(ImVec2(width, height));
         DrawImage(*ImGui::GetWindowDrawList(), state.preview, client.inkColor, corner, ImVec2(corner.x + width, corner.y + height));
@@ -689,7 +693,15 @@ namespace Brush
         }
 
         char text[32];
-        std::snprintf(text, sizeof(text), "Radius %.2f m", settings.radius);
+        // Below 10 cm in millimetres (the 2 mm canvas tips).
+        if(settings.radius < 0.1f)
+        {
+            std::snprintf(text, sizeof(text), "Radius %.0f mm", settings.radius * 1000.0f);
+        }
+        else
+        {
+            std::snprintf(text, sizeof(text), "Radius %.2f m", settings.radius);
+        }
         return text;
     }
 

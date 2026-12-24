@@ -18,6 +18,8 @@
 #include <algorithm>
 #include <cmath>
 #include <numbers>
+#include <span>
+#include <unordered_map>
 
 // Decal phase P0 (build/decals/Decal_System_Design.md §10): the Decal Inspector, its material's values, the placement tool and
 // the decal boxes in the viewport.
@@ -91,6 +93,46 @@ namespace
         return transform;
     }
 
+    // Brush fixes (2026-12-23): picking trees per mesh geometry, built the first time a ray reaches a mesh's bounds. An entry is
+    // keyed by the geometry and checked against its storage, so geometry that was replaced or reloaded builds a new tree.
+    struct PickingTreeEntry
+    {
+        const void* vertices = nullptr;
+        const void* indices = nullptr;
+        std::size_t vertexCount = 0;
+        std::size_t indexCount = 0;
+        ViewportPicking::PickingTree tree;
+    };
+
+    const ViewportPicking::PickingTree& PickingTreeFor(const ImportedMesh& geometry, bool indexed,
+        std::span<const MeshSubmesh> ranges)
+    {
+        // Trees of geometry no longer in the scene are dropped together once there are many.
+        constexpr std::size_t EntryLimit = 4096;
+        static std::unordered_map<const ImportedMesh*, PickingTreeEntry> entries;
+        auto found = entries.find(&geometry);
+
+        if(found != entries.end() && found->second.vertices == geometry.vertices.data() &&
+            found->second.indices == geometry.indices.data() && found->second.vertexCount == geometry.vertices.size() &&
+            found->second.indexCount == geometry.indices.size())
+        {
+            return found->second.tree;
+        }
+
+        if(found == entries.end() && entries.size() >= EntryLimit)
+        {
+            entries.clear();
+        }
+
+        PickingTreeEntry& entry = entries[&geometry];
+        entry.vertices = geometry.vertices.data();
+        entry.indices = geometry.indices.data();
+        entry.vertexCount = geometry.vertices.size();
+        entry.indexCount = geometry.indices.size();
+        entry.tree = ViewportPicking::BuildPickingTree(geometry, indexed, ranges);
+        return entry.tree;
+    }
+
     // The nearest authored surface under the ray, with its face normal turned towards the ray (and its object's slot).
     bool RaycastSurface(const IDemoScene& demoScene, const ViewportPicking::Ray& ray, Vector3& point, Vector3& normal,
         std::size_t* hitSlot = nullptr, const std::size_t* onlySlot = nullptr)
@@ -116,8 +158,17 @@ namespace
                 continue;
             }
 
-            if(ViewportPicking::IntersectMesh(ray, object.GetPresentationTransform().currentModel, mesh->GetBounds(), *geometry,
-                mesh->IsIndexed(), mesh->GetMetadata().submeshes, nearest, &normal))
+            const Matrix4& model = object.GetPresentationTransform().currentModel;
+            const auto ranges = std::span<const MeshSubmesh>(mesh->GetMetadata().submeshes);
+
+            // The world bounds first (cheap), so only meshes the ray reaches get a tree; then the mesh's picking tree.
+            if(!ViewportPicking::RayReachesBounds(ray, model, mesh->GetBounds(), nearest))
+            {
+                continue;
+            }
+
+            if(ViewportPicking::IntersectMeshTree(ray, model, mesh->GetBounds(), *geometry, mesh->IsIndexed(), ranges,
+                PickingTreeFor(*geometry, mesh->IsIndexed(), ranges), nearest, &normal))
             {
                 hit = true;
 

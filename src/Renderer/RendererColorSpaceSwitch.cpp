@@ -68,10 +68,10 @@ bool Renderer::SwitchWorkingColorSpace(WorkingColorSpace space, WorkingColorSpac
     }
 
     // The light-sampling rebuild in flight was built from old-space colors: finished and dropped.
-    if(m_lightSamplingRebuild.valid())
+    if(m_scene->lightSamplingRebuild.valid())
     {
-        m_lightSamplingRebuild.get();
-        m_lightSamplingRebuildTable = {};
+        m_scene->lightSamplingRebuild.get();
+        m_scene->lightSamplingRebuildTable = {};
         ++m_lightSamplingReport.rebuildsDiscarded;
     }
 
@@ -111,12 +111,12 @@ bool Renderer::SwitchWorkingColorSpace(WorkingColorSpace space, WorkingColorSpac
     report.pipelineSeconds = report.pipelines.seconds;
 
     // 4. Everything converted to, or accumulated in, the old space.
-    m_frameLightingCache.reset();
-    m_lightSamplingCacheRevision = 0;
+    m_scene->frameLightingCache.reset();
+    m_scene->lightSamplingCacheRevision = 0;
     ResetSceneHistory();
     InvalidateSceneLighting(SceneLightingInvalidation::Environment);
-    m_airField.ResetField();
-    m_airField.ClearMist();
+    m_scene->airField.ResetField();
+    m_scene->airField.ClearMist();
     m_editorMistPass.InvalidateFroxelHistory();
     m_hazeVisibilityPass.InvalidateHistory();
     m_legacyLighting.probeVolume.RestartProbes();

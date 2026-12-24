@@ -297,23 +297,6 @@ namespace
         {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
         {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
         {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceSecondCS", Compute, Feature::ReSTIRPTSharc},
-        // Wavefront 2a: K3, the trace tail of each SHARC K2 (paths end at x3 only with SHARC).
-        {"ReSTIRPT/RestirPtInitialReGIRPlainSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialPlainSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRPlainReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceThirdCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRPlainSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialPlainSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRPlainReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialPlainReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReGIRReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
-        {"ReSTIRPT/RestirPtInitialReliefSharc.hlsl", "RestirPtBounceTraceCS", Compute, Feature::ReSTIRPTSharc},
 
         // R1.2b: EditorMistPass's haze core (Initialize) and its production Gaussian filter (EnsureFilterPipeline). The mist
         // stages (EnsureMistPipelines) are Feature::Air below; the froxel diagnostics stay unpackaged.

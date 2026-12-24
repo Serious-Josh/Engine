@@ -273,9 +273,13 @@ bool UpdateLightSamplingIncremental(const SceneLightTable& table, const SceneLig
 // consumer divides by the realized alias probability, so the weighting changes only variance.
 double LightSamplingPower(const GPULight& light) noexcept;
 
-// The emission solid angle LightSamplingPower applies: 4 pi (Point), the Spot profile's integral, 1 (Directional or
-// ENGINE_LIGHT_SAMPLING_POWER=intensity).
+// The emission solid angle LightSamplingPower applies: 4 pi (Point), the Spot profile's integral, pi * face area * faces (Area,
+// whose radiance is a radiance), 1 (Directional or ENGINE_LIGHT_SAMPLING_POWER=intensity).
 double LightSamplingEmissionSolidAngle(const GPULight& light) noexcept;
+
+// Area lights: the distance from a light's position within which it can contribute: |range|, plus an Area Light's bounding
+// radius (its range applies from each point of the panel).
+double LightSamplingReach(const GPULight& light) noexcept;
 
 // One-line summary for logs.
 std::string DescribeLightSamplingStatistics(const LightSamplingData& data);

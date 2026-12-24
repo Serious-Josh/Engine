@@ -91,7 +91,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         auto current=runtime.GetObjectMetadata(expected.objectID);
         if(!current || !SameIdentity(*current,expected)) return {Status::Stale,"Deferred target is stale."};
         auto stage=std::make_unique<Prepared>(); stage->deferred=true; stage->archiveSource=catalog.ArchiveSource();
-        stage->selection=*current; stage->catalog=&catalog; stage->rendererLifetime=renderer.m_sceneResourceLifetime;
+        stage->selection=*current; stage->catalog=&catalog; stage->rendererLifetime=renderer.m_scene->sceneResourceLifetime;
         stage->fallback=catalog.FindPublishedMaterial(current->materialReference,renderer);
         if(!stage->fallback) return {Status::Retry,"Authored fallback material is not admitted."};
         for(const auto& [slot,ref]:current->materialSlotBindings)
@@ -143,10 +143,10 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
     {
         const auto current=runtime.GetObjectMetadata(prepared.selection.objectID);
         if(!current || !SameIdentity(*current,prepared.selection) || catalog.ArchiveSource()!=prepared.archiveSource ||
-            prepared.catalog!=&catalog || prepared.rendererLifetime!=renderer.m_sceneResourceLifetime || renderer.m_sceneResourceIdentity!=runtime.GetScene().GetIdentity())
+            prepared.catalog!=&catalog || prepared.rendererLifetime!=renderer.m_scene->sceneResourceLifetime || renderer.m_scene->sceneResourceIdentity!=runtime.GetScene().GetIdentity())
             return {Stale,"Deferred binding scene/archive/renderer identity changed."};
         if(!renderer.CanEditPendingMaterialBindings(runtime.GetScene()) || runtime.HasPreparedScene() || runtime.HasMaterialAssignment() ||
-            runtime.m_meshResidency || renderer.m_rayTracingScene.m_candidate) return {Retry,"Deferred binding boundary unavailable."};
+            runtime.m_meshResidency || renderer.m_scene->rayTracingScene.m_candidate) return {Retry,"Deferred binding boundary unavailable."};
         const auto& object=runtime.GetScene().GetSlots()[current->runtimeIndex];
         if(object.GetMesh() || !object.AreMaterialsDeferred() || object.GetMaterial() || current->bindingRevision==UINT64_MAX)
             return {Stale,"Deferred object readiness changed."};
@@ -161,12 +161,12 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
         }
         return {Ready,{}};
     }
-    auto& resources = renderer.m_rayTracingScene;
+    auto& resources = renderer.m_scene->rayTracingScene;
     const auto& membership = *resources.m_membership;
     std::error_code projectError;
     const auto project = std::filesystem::canonical(catalog.m_projectRoot, projectError);
-    if(prepared.rendererLifetime != renderer.m_sceneResourceLifetime ||
-        renderer.m_sceneResourceIdentity != runtime.GetScene().GetIdentity() || prepared.catalog != &catalog ||
+    if(prepared.rendererLifetime != renderer.m_scene->sceneResourceLifetime ||
+        renderer.m_scene->sceneResourceIdentity != runtime.GetScene().GetIdentity() || prepared.catalog != &catalog ||
         projectError || prepared.project != project || prepared.registry != catalog.m_registry ||
         prepared.membership != resources.m_membership.get() ||
         prepared.bindingEpoch != resources.m_materialBindingEpoch)
@@ -175,7 +175,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Validat
         runtime.HasMaterialAssignment() || runtime.m_meshResidency || resources.m_candidate ||
         membership.recordingGeneration || membership.submissionUncertain)
         return {Retry, "Another scene/renderer publication or recording is active."};
-    if(prepared.materialCount != renderer.m_materialPublication.desired.size() ||
+    if(prepared.materialCount != renderer.m_scene->materialPublication.desired.size() ||
         resources.m_materialBindingEpoch == UINT64_MAX)
         return {Stale, "Material-table layout changed or binding identities exhausted."};
 
@@ -251,7 +251,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         if(!runtime.GetReadOnlyReason().empty())
             return {Unsupported, runtime.GetReadOnlyReason()};
         if(!renderer.CanEditPendingMaterialBindings(runtime.GetScene()) || runtime.HasPreparedScene() ||
-            runtime.HasMaterialAssignment() || runtime.m_meshResidency || renderer.m_rayTracingScene.m_candidate)
+            runtime.HasMaterialAssignment() || runtime.m_meshResidency || renderer.m_scene->rayTracingScene.m_candidate)
             return {Retry, "Material preparation requires an idle active-scene boundary."};
         std::string error;
         const auto current = runtime.GetObjectMetadata(expected.objectID, &error);
@@ -324,21 +324,21 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Prepare
         prepared->authoredFallback = fallbackReference ? *fallbackReference : current->materialReference;
         prepared->noOp = current->materialSlotBindings == overrides &&
             (!fallbackReference || *fallbackReference == current->materialReference);
-        auto& resources = renderer.m_rayTracingScene;
-        prepared->rendererLifetime = renderer.m_sceneResourceLifetime;
+        auto& resources = renderer.m_scene->rayTracingScene;
+        prepared->rendererLifetime = renderer.m_scene->sceneResourceLifetime;
         prepared->bindingEpoch = resources.m_materialBindingEpoch;
         prepared->membership = resources.m_membership.get();
         prepared->catalog = &catalog;
         prepared->registry = catalog.m_registry;
         prepared->project = std::filesystem::canonical(catalog.m_projectRoot);
-        prepared->materialCount = renderer.m_materialPublication.desired.size();
+        prepared->materialCount = renderer.m_scene->materialPublication.desired.size();
         m_prepared = std::move(prepared);
         auto validation = Validate(renderer, runtime, catalog);
         if(validation.status != Ready) { Cancel(); return validation; }
         if(m_prepared->noOp)
             return {Ready, "Bindings are unchanged."};
 
-        renderer.m_rayTracingScene.CollectRetiredMemberships(renderer.m_commandContext);
+        renderer.m_scene->rayTracingScene.CollectRetiredMemberships(renderer.m_commandContext);
         if(renderer.m_resourceDescriptorHeap.GetAvailableCount() < 2)
         { Cancel(); return {Retry, "Two lookup descriptors are unavailable."}; }
         // ECS phase 9 (9b-4 measurement): the lookup tables' copy, rebuild and upload (to the end of preparation).
@@ -549,7 +549,7 @@ SceneMaterialBindingPublication::Result SceneMaterialBindingPublication::Publish
             Cancel(); return {Ready,{},true};
         }
         if(stage.noOp) { Cancel(); return {Ready, "Bindings are unchanged.", false}; }
-        auto& resources = renderer.m_rayTracingScene;
+        auto& resources = renderer.m_scene->rayTracingScene;
         resources.CollectRetiredMemberships(renderer.m_commandContext);
         const auto retired = std::find_if(resources.m_retiredMaterialBindings.begin(),
             resources.m_retiredMaterialBindings.end(), [](const auto& value) { return !value; });

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -51,6 +52,26 @@ struct ScriptPreferences
     ScriptChangesWhilePlaying changesWhilePlaying = ScriptChangesWhilePlaying::ReloadAndContinue;
 
     bool operator==(const ScriptPreferences&) const = default;
+};
+
+// Asset editor tabs AE7: the asset tabs open in each project (by project ID; "material" or "mesh" and the asset's
+// reference), the tab that was active (0 is the level), and the Details panel's category open state (one for all
+// materials).
+struct AssetEditorTabPreference
+{
+    std::string type;
+    std::string asset;
+
+    bool operator==(const AssetEditorTabPreference&) const = default;
+};
+
+struct AssetEditorPreferences
+{
+    std::map<std::string, std::vector<AssetEditorTabPreference>> openTabs;
+    std::map<std::string, int> activeTab;
+    std::map<std::string, bool> detailsCategories;
+
+    bool operator==(const AssetEditorPreferences&) const = default;
 };
 
 // A project the user opened, for the PR.6 Project Browser. The manifest path is absolute (this
@@ -96,6 +117,9 @@ public:
     const ScriptPreferences& GetScripts() const noexcept;
     void SetScripts(const ScriptPreferences& scripts);
 
+    const AssetEditorPreferences& GetAssetEditors() const noexcept;
+    void SetAssetEditors(const AssetEditorPreferences& assetEditors);
+
     const std::vector<RecentProject>& GetRecentProjects() const noexcept;
 
     // Moves the project to the front, replacing any entry for the same manifest (Windows path
@@ -112,5 +136,6 @@ private:
     ViewportPreferences m_viewport;
     EditorWindowPreferences m_windows;
     ScriptPreferences m_scripts;
+    AssetEditorPreferences m_assetEditors;
     std::vector<RecentProject> m_recentProjects;
 };

@@ -50,6 +50,10 @@ namespace EditorPhaseTiming
         TailViewportIconList,
         TailViewportIconDrawing,
         AssetBrowserTextureThumbnails,
+        // Editor speed P6: the Renderer's thumbnail work on the main thread (outside Editor::Draw, so not part of it): the wall
+        // time of its entry points in the previous frame, and the budgeted items within it (ThumbnailFrameBudget).
+        RendererThumbnails,
+        RendererThumbnailItems,
         Count
     };
 
@@ -63,7 +67,8 @@ namespace EditorPhaseTiming
         "component controls", "physics controls", "trigger collider controls", "character controller controls",
         "camera controls", "light controls", "add component controls", "material revisions", "modals/viewport",
         "scene inspector window", "tail (camera/undo/tools)", "viewport tools", "transform gizmo", "viewport icon list",
-        "viewport icon drawing", "texture thumbnail lookups"};
+        "viewport icon drawing", "texture thumbnail lookups", "renderer thumbnail work (previous frame, outside Draw)",
+        "budgeted thumbnail items"};
 
     // The enclosing phase of each phase; Count marks Draw itself and Draw's direct (top-level) phases use Draw.
     inline constexpr std::array<Phase, PhaseCount> Parent = {Phase::Count, Phase::Draw, Phase::Draw, Phase::Draw,
@@ -73,7 +78,7 @@ namespace EditorPhaseTiming
         Phase::InspectorComponents, Phase::InspectorComponents, Phase::InspectorComponents,
         Phase::InspectorComponents, Phase::InspectorComponents, Phase::Draw, Phase::Draw, Phase::Draw, Phase::Draw,
         Phase::Tail, Phase::TailViewportTools, Phase::TailViewportTools, Phase::TailViewportTools,
-        Phase::AssetBrowserContents};
+        Phase::AssetBrowserContents, Phase::Count, Phase::RendererThumbnails};
 
     struct Frame
     {

@@ -2102,7 +2102,7 @@ void CSFroxelHybridLights(uint3 froxel : SV_DispatchThreadID)
 
         // A Light that may be near some point of this froxel (within its range: beyond it the Light gives nothing).
         if(!directional && froxelNearLightRadius > 0.0 && index < HybridMaskedLights && distance < reach &&
-            distance < abs(light.range) + radius)
+            distance < SceneLightReach(light) + radius)
         {
             if(index < 32)
             {
@@ -2135,7 +2135,7 @@ bool FogLightReaches(GPULight light)
         return true;
     }
 
-    const float range = abs(light.range);
+    const float range = SceneLightReach(light);
     const float3 low = float3(field.minimum) * field.cellSize;
     const float3 high = float3(field.minimum + int3(field.dimensions)) * field.cellSize;
     const float3 nearest = clamp(light.position, low, high);
@@ -2315,7 +2315,7 @@ bool HazeLampTouchesTile(GPULight light, float3 left, float3 right, float3 top, 
     }
 
     float3 centre = light.position;
-    float radius = abs(light.range);
+    float radius = SceneLightReach(light);
     const float axisLength = length(light.direction);
 
     if(light.type == SCENE_LIGHT_SPOT && light.cosOuterCone > 0.0 && axisLength > 0.0)

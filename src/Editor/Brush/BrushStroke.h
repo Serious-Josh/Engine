@@ -41,8 +41,8 @@ namespace Brush
         bool flipY = false;
         bool spacingEnabled = true;
         float spacing = 0.3f;
-        // Flow (pressure): each dab's weight, 0.01-1.
-        float flow = 0.35f;
+        // Flow (pressure): each dab's weight, 0.01-1. (0.35 until 2026-12-23: strokes took several passes to show.)
+        float flow = 0.5f;
         // Scattering: `scatterCount` tips per dab, spread up to `scatter` radii from the cursor, each up to `sizeJitter`
         // smaller.
         bool scatterEnabled = false;
@@ -69,8 +69,15 @@ namespace Brush
         bool operator==(const Settings&) const = default;
     };
 
-    inline constexpr float MinimumRadius = 0.0625f;
+    // 2 mm (paint canvases, 2026-12-23; one accumulation voxel, 6.25 cm, before): a client that stores coarser paint passes
+    // its own minimum to MakeDab.
+    inline constexpr float MinimumRadius = 0.002f;
     inline constexpr float MaximumRadius = 4.0f;
+    // Build-up while the brush is held still (airbrush): dabs a second at the cursor. Brush fixes 2026-12-23.
+    inline constexpr double HeldDabsPerSecond = 15.0;
+    // A fast stroke lays its dabs along the cursor's path between frames, at most this many a frame. (64 until 2026-12-23: a
+    // 2 mm canvas brush spaces its dabs under a millimetre apart.)
+    inline constexpr int PathDabsPerFrameLimit = 256;
     // One mouse-wheel notch with Alt held scales the radius by this much.
     inline constexpr float RadiusStepPerNotch = 1.15f;
     inline constexpr int StreaksPerDab = 4;
@@ -143,9 +150,11 @@ namespace Brush
     // fading; the tip itself where there is no streak direction, or on a stroke's first dab when streaks follow the stroke).
     // With a tip image (`tip`, the settings' tipTexture resolved) each tip is a grid of samples across the image, each
     // weighted by it, and streaks are off (a leak or drip image is its own streak). `seed` picks the random parts: the same
-    // seed gives the same dab.
+    // seed gives the same dab. `minimumRadius` is the smallest sample the target takes (its samples are never smaller, so a
+    // coarse target such as the accumulation volume keeps its weights right); MinimumRadius by default.
     std::vector<Sample> MakeDab(const Settings& settings, const Vector3& point, const Vector3& normal,
-        const std::optional<Vector3>& strokeDirection, std::uint32_t seed, const TipImage* tip = nullptr);
+        const std::optional<Vector3>& strokeDirection, std::uint32_t seed, const TipImage* tip = nullptr,
+        float minimumRadius = MinimumRadius);
 
     // The CPU preview: per cell, the coverage the samples reach (0-1; summed, or the maximum without build-up), on a flat wall
     // facing the viewer (normal +Z, down -Y), the brush scaled so its radius is `cellsPerRadius` cells.

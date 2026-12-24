@@ -4,6 +4,124 @@ All notable changes will be documented in this file.
 The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-23
+
+### Added
+- **Editor**: Asset editor tabs under the menu bar. The Level tab comes first;
+double-clicking a material or mesh in the Asset Browser (or right click > Open)
+opens it in its own tab. An asset tab replaces the Hierarchy, viewport, and
+Inspector, while the Asset Browser stays. * marks unsaved changes; x, middle click,
+or Ctrl+W closes a tab; Ctrl+Tab and Ctrl+Shift+Tab switches tabs. Open tabs are
+remembered per project.
+- **Editor**: Material tab with a preview viewport: Lit, Unlit, Wireframe, and
+Shaded Wireframe; Studio and Sky lighting; sphere, cube, plane, cylinder, or a
+dragged-in mesh; ground plane; stats overlay; orbit camera (F frames, double-click
+resets).
+- **Editor**: Mesh tab with a viewport (LOD picker, bounds, normals, UV overlay, stats)
+and Details section for Info, Material slots, Import, Levels of detail, and Wind.
+- **Editor**: Per-mesh default materials: drag a material onto a slot in the mesh
+tab, and new placements of that mesh start with it. Objects already placed keep their
+materials.
+- **Editor**: The Editor watches the project folder, so files changed outside the Editor
+refresh their thumbnails (and reload scripts) within about a second. The old 1 s thumbnail
+poll and 60 s background re-hash are gone.
+- **Editor**: Full view in material and mesh tabs: the asset is shown in the real renderer,
+in the project's lighting mode with its sky, haze, and wind, in a scene of its own.
+The level stays loaded behind it and comes back exactly as it was. Tabs show the Fast view
+while Full prepares and during Game Play.
+- **Editor**: Asset preview lighting presets: Studio (rectangle Area Light softboxes),
+Project sky (with a time-of-day slider), and Level environment. There are also a haze
+toggle with a density slider, and a wind toggle with strength (0-2x) and direction
+sliders.
+- **Decals**: Paint canvases for fine brush paint. Brushes under 25 cm radius paint
+into hidden 1 m tiles at 2 mm detail, one face only, so thin surfaces such as
+glass no longer get paint on both sides using canvases. The brush panel has a new
+Storage section (Auto / Canvas / Volume). Auto picks by brush size. Erase always
+clears canvas paint, and scenes without canvases cost nothing extra. Canvases are
+saved in the scene's .accumulation file (older files still load) and cooked into
+packaged games.
+- **Lighting**: Area Lights, a new light type with Rectangle (width/height) and Disk
+(diameter) shapes. Brightness is set in lumens (nits shown read-only) with two-sided,
+Spread, four barn doors (each with its own angle and length, Rectangle only), and a
+source texture. Size can be set in the Inspector or dragged with viewport handles. Found
+in the create menu, with a wireframe outline, facing arrows, and flaps in the viewport.
+Area Lights are saved in scenes (only non-default fields, so existing scenes are unchanged)
+and in cooked levels; the old v1 cooked scene format refuses them with a clear error.
+- **Lighting**: In Path Tracing, Area Lights are sampled exactly and the panel itself is
+visible to the camera, mirrors, and glass.
+- **Lighting**: In Ray Tracing mode, Area Lights use LTC shading per material layer,
+with ray traced soft shadows for every Area Light at a fixed cost (one shadow ray per
+pixel), and panels show up in ray traced reflections. Glass, mist/haze, GI, and probes
+light them as a point light with a cosine lobe.
+- **Build**: A "Check every file" checkbox in Build Game window, which skips saved
+fingerprints and hashes everything; used primarily for end of development builds
+to ensure file safety.
+- **Assets**: Uncompressed DDS textures, such as Substance Designer's 16-bit RGBA and
+R16 exports, now import, keeping their stored values, and are compressed on import like
+PNG. Block-compressed DDS still loads as stored. Material details and the texture
+import Inspector show a DDS texture's real size, channels, and bit depth.
+
+### Changed
+- **Editor**: Material Details reorganized into collapsible categories, with each
+texture beside its value, a property search, reset-to-default arrows, and a pinned
+header showing the save state. The Inspector uses the same panel, and the Inspector
+and a material tab edit the same working copy.
+- **Editor**: The Mesh Import Units dialog is gone; right click > Import Units now
+opens the mesh's tab at its Import section.
+- **Editor**: The Accumulation Paint window is smaller, and its stroke preview is a
+thin strip.
+- **Editor**: Faster thumbnails. Material thumbnails are prepared on a background thread
+with textures capped at 512 px (saved ones re-render once, looking nearly identical); mesh
+thumbnails use two workers and read the prepared mesh cache before re-importing the source;
+thumbnail work on the main thread is capped at 0.5 ms per frame.
+- **Editor**: File fingerprints are saved per project and reused while a file's size and
+modified time are unchanged, so thumbnails no longer re-hash every texture and mesh each
+session.
+- **Editor**: The Asset Browser draws only visible rows, and large selections are faster
+(hierarcy, viewport icons, streaming overlays, and gizmo);
+- **Editor**: Opening a project no longer re-reads or re-hashes .scene files whose size
+and modified time haven't changed since the last scan.
+- **Editor**: Mesh tabs show each material slot with its default material in the Full view;
+in the Fast view, clicking a slot shows that slot's material and textures, with the rest
+in grey.
+- **Assets**: Mesh entries in the asset registry can hold default slot materials. Older
+registries still load (no schema change). 
+- **Decals**: The smallest brush size is now 2 mm (was 6.25 cm). The size slider shows
+3 decimals, and the readout shows millimeters below 10 cm.
+- **Decals**: Painting is stronger and more responsive: default flow is 0.5 (was 0.35),
+each dab lays about a third more paint, and holding the brush still keeps adding paint
+while Build-up is on.
+- **Build**: Build Game reuses a saved fingerprint for meshes and textures only when
+Windows shows the file unchanged (same file ID, size, modified time, and NTFS change
+journal number or change time). Network, FAT, and exFAT drives still hash every file.
+Each texture is now hashed once per build instead of once per material slot that uses it.
+- **Assets**: Texture import limits raised to 256 MiB per source file and 1 GiB budget, so
+4K 16-bit PNGs now import.
+- **Decals**: The packaged game limit for accumulation paint is raised from 72 MB to 200 MB.
+
+### Fixed
+- Brushes lagged in large scenes. The brush raycast tested every triangle of ever mesh
+each frame; it now uses a cached lookup tree per mesh.
+- Fast brush strokes left gaps; dabs are now laid along the whole path.
+- Some decals went missing along 1 m cell edges next to a sparse cell, sometimes showing
+as a thin light line.
+- Crash (D3D12 device error, exit 2170) when a Ray Tracing frame that created the NRD
+denoisers was followed directly by a Path Tracing frame. The denoisers were released
+while the GPU was still using them.
+- Replacing the environment while Path Tracing resources were loaded could run out of
+render-target descriptors (heap raised from 256 go 512).
+- SHaRC no longer allocates its 56 MiB cache when the path tracer is unavailable.
+- Importing PNG, JPG, and TGA textures in the Editor always failed, because every
+non-HDR file was checked as DDS.
+- Materials set to "Geometry with parallax fallback" on scaled objects were lit
+from the wrong height. The relief height was multiplied by the object's largest scale,
+so lighting rays could start meters above the surface and pick up light that shouldn't
+reach it. Heights are now in plain meters.
+- Only about half the material and mesh thumbnails showed in the Asset Browser; the rest
+queued and cycled. Up to 512 material and 256 mesh thumbnails now stay loaded (was 32).
+- Clicking a material froze the Editor for a couple of seconds. The preview now shows at
+once, and its textures load on a background thread (up to 1024 px) and appear as they arrive.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
@@ -93,7 +211,7 @@ cooked scenes).
 once, with optional saving in save games.
 - **Decals**: Emissive decals light the scene in Path Tracing and Ray Tracing; they
 glow in reflections and bounce light, and with "Casts light" on they are sampled as
-quad lightst like emissive meshes (up to 256, grouped by area).
+quad lights like emissive meshes (up to 256, grouped by area).
 - **Accumulation**: A world accumulation volume for grime, soot, dust, wetness
 (with puddles), snow, and ice. It can be painted in the Editor, written by
 Accumulation decals, or driven by vertex colors, and is saved per level beside the

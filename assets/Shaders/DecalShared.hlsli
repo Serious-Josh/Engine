@@ -16,6 +16,9 @@ static const uint DECAL_VISIBLE = 1u << 16u;
 // p5-emissive-lights: the decal is one of the frame's decal lights (MeshLights.h), so the path tracer weighs its emission at
 // BSDF-sampled hits against light sampling (SurfaceAccumulationDecalLightWeight).
 static const uint DECAL_LIGHT = 1u << 17u;
+// Paint canvases: a tile of the Accumulation Paint brush's paint. materialRow is then the tile texture's descriptor index (RGBA8:
+// grime, soot, dust, wetness in the volume's dry-page units); the record has no material row.
+static const uint DECAL_CANVAS = 1u << 18u;
 
 // DecalBlendMode (src/assets/DecalMaterialAsset.h).
 static const uint DECAL_BLEND_PAINT = 0u;

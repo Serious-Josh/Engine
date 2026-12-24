@@ -38,12 +38,12 @@ bool Renderer::CanQueueGeometryUploads(size_t bytes) const noexcept
         queued += retirement.bytes;
     }
 
-    return m_sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && queued + bytes <= MaximumQueuedGeometryBytes;
+    return m_scene->sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && queued + bytes <= MaximumQueuedGeometryBytes;
 }
 
 bool Renderer::IsGeometryUploadQueueFull(size_t bytes) const noexcept
 {
-    return m_sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && !CanQueueGeometryUploads(bytes);
+    return m_scene->sceneResourceLifetime != 0 && bytes <= MaximumQueuedGeometryBytes && !CanQueueGeometryUploads(bytes);
 }
 
 std::uint64_t Renderer::QueueGeometryUploads(DeferredBufferUploadBatch&& batch)
@@ -54,7 +54,7 @@ std::uint64_t Renderer::QueueGeometryUploads(DeferredBufferUploadBatch&& batch)
     }
 
     const std::uint64_t ticket = ++m_geometryUploadTicket;
-    m_geometryUploads.push_back({ticket, std::move(batch), m_sceneResourceLifetime});
+    m_geometryUploads.push_back({ticket, std::move(batch), m_scene->sceneResourceLifetime});
     m_geometryUploadStates[ticket] = GeometryUploadState::Queued;
     StreamingTelemetry::Add(StreamingTelemetry::Metric::GeometryUploadsQueued, 1);
     return ticket;
@@ -146,7 +146,8 @@ void Renderer::RecordGeometryUploads(ID3D12GraphicsCommandList* commandList)
 
     for(auto& batch : m_geometryUploads)
     {
-        if(batch.recordedUncommitted || batch.uncertain || batch.lifetime != m_sceneResourceLifetime)
+        // Stage 2: a frame copies the queued geometry of every live scene slot (destinations are the catalogs' meshes).
+        if(batch.recordedUncommitted || batch.uncertain || !IsLiveSceneLifetime(batch.lifetime))
         {
             continue;
         }

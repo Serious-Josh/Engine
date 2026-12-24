@@ -223,7 +223,13 @@ bool PathTraceSharcNvQuery(PathTraceSharcNvPath path, uint primary, uint vertex,
         hitData.positionWorld = position;
         hitData.normalWorld = surface.geometricNormal;
         SharcParameters parameters = SharcNvParameters(sharcNv);
+#if PTS_DIAG == 12
+        // Default-path diagnostics (timing only): constant radiance, no cache read.
+        cached = float3(0.05f, 0.05f, 0.05f);
+        hit = true;
+#else
         hit = SharcGetCachedRadiance(parameters, hitData, cached, false) && all(isfinite(cached));
+#endif
     }
 
     if(hit)

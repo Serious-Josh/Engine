@@ -64,7 +64,8 @@ bool LightTouchesTile(GPULight light, float3 left, float3 right, float3 top, flo
     }
 
     float3 centre = light.position;
-    float radius = abs(light.range);
+    // Area lights: the range applies from every point of the panel (padding.y: its bounding radius).
+    float radius = abs(light.range) + (light.type == SCENE_LIGHT_AREA ? max(light.padding.y, 0.0f) : 0.0f);
     const float axisLength = length(light.direction);
 
     if(light.type == SCENE_LIGHT_SPOT && light.cosOuterCone > 0.0f && axisLength > 0.0f)

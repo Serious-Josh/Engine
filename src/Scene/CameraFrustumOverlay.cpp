@@ -13,8 +13,8 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
     error.clear();
 
     // Editor-only, owner-thread, current-renderer capture, as for collider overlays.
-    const bool ownsActiveRendererScene = renderer.m_sceneResourceIdentity == m_scene.GetIdentity() &&
-        renderer.m_sceneResourceLifetime != 0;
+    const bool ownsActiveRendererScene = renderer.m_scene->sceneResourceIdentity == m_scene.GetIdentity() &&
+        renderer.m_scene->sceneResourceLifetime != 0;
 
     if(m_archiveScene || std::this_thread::get_id() != m_ownerThread || !ownsActiveRendererScene)
     {
@@ -32,9 +32,9 @@ bool FileSceneRuntime::CaptureEditorCameraFrusta(const Renderer& renderer, Edito
     {
         overlay.scene = m_scene.GetIdentity();
         overlay.structureRevision = m_scene.GetStructureRevision();
-        overlay.rendererLifetime = renderer.m_sceneResourceLifetime;
+        overlay.rendererLifetime = renderer.m_scene->sceneResourceLifetime;
     }
-    else if(!overlay.Matches(m_scene, renderer.m_sceneResourceLifetime))
+    else if(!overlay.Matches(m_scene, renderer.m_scene->sceneResourceLifetime))
     {
         error = "Camera frusta cannot join an overlay captured for another scene.";
         return false;

@@ -42,7 +42,10 @@ namespace
         ImageData standard;
         DirectX::Image source{};
 
-        if(extension == ".dds")
+        // Uncompressed DDS decodes through ImageLoader like PNG.
+        const bool blockCompressedDDS = extension == ".dds" && !ImageLoader::IsUncompressedDDS(diskSource.path);
+
+        if(blockCompressedDDS)
         {
             DirectX::ScratchImage compressed;
 
@@ -96,7 +99,7 @@ namespace
             throw std::runtime_error("Cannot decode image thumbnail.");
         }
 
-        if(extension != ".dds")
+        if(!blockCompressedDDS)
         {
             source = {standard.width, standard.height, DXGI_FORMAT_R8G8B8A8_UNORM,
                 static_cast<size_t>(standard.width) * 4, standard.pixels.size(), standard.pixels.data()};

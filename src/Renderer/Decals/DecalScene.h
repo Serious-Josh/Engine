@@ -37,6 +37,9 @@ struct DecalInstance
     // Phase P2: the decal moves (attached to a moving object, or a runtime decal): listed in the dynamic hash, and a move
     // rewrites its record in place.
     bool dynamic = false;
+    // Paint canvases (2026-12-23): a canvas tile (Renderer PaintCanvasTextures), not a placed decal. It takes a slot of the
+    // canvas range (DecalLimits::CanvasCapacity), materialRow is its texture's descriptor, and full sets (Apply) leave it alone.
+    bool canvas = false;
 
     bool operator==(const DecalInstance& other) const;
 };
@@ -77,6 +80,19 @@ std::vector<std::array<float, 4>> MergeDecalRegions(std::vector<std::array<float
 // The GPU record of an instance and its box's world corners; false when its matrix cannot be inverted or is not finite.
 bool BuildDecalRecord(const DecalInstance& instance, GPUDecalRecord& record, float corners[8][3]);
 
+namespace Accumulation
+{
+class CanvasStore;
+}
+
+// Paint canvases (2026-12-23): the owner every canvas tile decal is listed under (no level's row), so removing a level's placed
+// decals never touches them.
+inline constexpr std::uint32_t CanvasDecalOwner = 0xFFFFFFF0u;
+// A canvas tile as a hidden Accumulation decal: its 1 m x 1 m x 2 cm box on the tile's plane (+Z the plane's normal), every
+// receiver group, the texture's descriptor in materialRow. False when the store has no such tile's plane.
+bool BuildCanvasDecalInstance(const Accumulation::CanvasStore& store, std::uint64_t tileKey, std::uint32_t textureIndex,
+    DecalInstance& instance);
+
 // Decal phase P0: the renderer's resident decal set. It owns the decal table's slots (a fence-gated free list: a freed slot is
 // reused only after the GPU finished every frame that could read it) and the world cell hash, and it records which table
 // records and hash slots changed, so uploads follow the change. Applying a full set diffs it by key; Patch takes only what
@@ -96,7 +112,7 @@ public:
 
     DecalScene();
 
-    // The complete set, sorted by key and unique.
+    // The complete set, sorted by key and unique. Canvas tiles are not part of it (they come and go through Patch).
     Changes Apply(std::span<const DecalInstance> instances);
     // Adds or updates `upserts` and removes `removals` (keys), touching nothing else.
     Changes Patch(std::span<const DecalInstance> upserts, std::span<const std::uint64_t> removals);
@@ -120,6 +136,17 @@ public:
     std::uint32_t Count() const
     {
         return static_cast<std::uint32_t>(m_resident.size());
+    }
+
+    // Paint canvases: the resident canvas tiles (counted in Count; the Editor's decal counters leave them out).
+    std::uint32_t CanvasCount() const
+    {
+        return m_canvasCount;
+    }
+
+    std::uint32_t FreeCanvasSlotCount() const
+    {
+        return static_cast<std::uint32_t>(m_freeCanvasSlots.size());
     }
 
     // MaterialDecalGroup bits some visible decal receives on (the union of their receiver masks).
@@ -225,7 +252,7 @@ private:
     }
     // After a dynamic decal left: an empty dynamic hash starts over, so its longest probe shrinks again.
     void ResetEmptyDynamicHash();
-    bool AllocateSlot(std::uint32_t& slot);
+    bool AllocateSlot(std::uint32_t& slot, bool canvas);
     void FreeSlot(std::uint32_t slot);
     void MarkRecord(std::uint32_t slot);
     void ForgetOwnerKey(std::uint32_t owner, std::uint64_t key);
@@ -246,6 +273,9 @@ private:
 
     // Free slots, highest first, so the lowest is taken next (records stay packed at the front).
     std::vector<std::uint32_t> m_freeSlots;
+    // Paint canvases: the canvas range's free slots (highest first) and the resident canvas tiles.
+    std::vector<std::uint32_t> m_freeCanvasSlots;
+    std::uint32_t m_canvasCount = 0;
     std::vector<std::uint32_t> m_pendingRetire;
     std::deque<std::pair<std::uint64_t, std::vector<std::uint32_t>>> m_retired;
 

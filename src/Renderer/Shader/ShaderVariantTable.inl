@@ -157,6 +157,12 @@
 {"SharcNv/PathTraceSharcNvTrainingCompute.hlsl", "PathTraceReference.hlsl",
     "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 SHARC_UPDATE=1 PATH_TRACE_SHARC_NV_TRAINING=1",
     "PathTraceSharcNvTraining.hlsli"},
+// Default-path check (2026-12-23, timing only, ENGINE_PTS_TRAINBASE=1): the update shader with the OpenPBR layered lobes
+// compiled out, and its sampled twin.
+{"SharcNv/PathTraceSharcNvTrainingBaseCompute.hlsl", "SharcNv/PathTraceSharcNvTrainingCompute.hlsl",
+    "OPENPBR_LAYERED_LOBES=0", ""},
+{"M42A/SharcNv/PathTraceSharcNvTrainingBaseCompute.hlsl", "SharcNv/PathTraceSharcNvTrainingBaseCompute.hlsl",
+    "PATH_TRACE_SAMPLED_NEE=1", ""},
 // R-48: the depth-matched diagnostic update (no cache resampling) as the same compute shader.
 {"SharcNv/PathTraceSharcNvTrainingDepthMatchedCompute.hlsl", "PathTraceReference.hlsl",
     "PATH_TRACE_DIRECT_COMPUTE=1 PATH_TRACE_SECONDARY_SHADOW_RAY_QUERY=1 SHARC_UPDATE=1 SHARC_ENABLE_CACHE_RESAMPLING=0 "

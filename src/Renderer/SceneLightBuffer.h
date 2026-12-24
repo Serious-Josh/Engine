@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 class DescriptorHeap;
 class UploadBuffer;
@@ -53,10 +55,14 @@ class SceneLightBuffer
     // logs once per failure episode).
     // M3.5: `contentRevision` identifies the table's content (0 = unknown). When it equals the revision the buffer last
     // published and the buffer was not replaced since, the buffer already holds exactly this table, so no copy is recorded.
+    // Area lights: areaExtension holds the table's Area Light extension records (ShaderData.h AreaLightExtensionSlots per light,
+    // in area order), copied right after the table's records, and the directory naming them is written to the buffer's last
+    // slot (capacity - 1; capacity then exceeds the records by at least one). Empty: no Area Lights (a directory an earlier
+    // table wrote is cleared once), and nothing more is copied than before.
     RecordResult Record(ID3D12Device* device, DescriptorHeap& descriptorHeap, ID3D12GraphicsCommandList* commandList,
         UploadBuffer& upload, const SceneLightTable& table, std::uint64_t lastSubmittedFence,
         std::uint64_t completedFence, SceneLightConstants& constants, std::string* failureReason = nullptr,
-        std::uint64_t contentRevision = 0);
+        std::uint64_t contentRevision = 0, std::span<const GPULight> areaExtension = {});
 
     // Releases every buffer. Only after the renderer's GPU drain.
     void Shutdown();
@@ -88,4 +94,9 @@ class SceneLightBuffer
     std::optional<std::uint32_t> m_capacityLimitForTesting;
     // The contentRevision of the table m_buffer holds (0 = none known): cleared by growth, an empty publication and Shutdown.
     std::uint64_t m_publishedRevision = 0;
+    // Area lights: the extension records m_buffer holds after the table, and whether its last slot holds a directory naming
+    // any (cleared by growth: a new buffer is zeroed, which reads as no Area Lights).
+    std::vector<GPULight> m_publishedAreaExtension;
+    std::uint32_t m_publishedAreaExtensionStart = 0;
+    bool m_areaDirectoryWritten = false;
 };

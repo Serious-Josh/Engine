@@ -39,6 +39,7 @@ int VerifySceneMembershipEditor(const std::filesystem::path& outputRoot);
 int VerifyCompositeWorldEditor(const std::filesystem::path& outputRoot);
 int VerifyDemoWorldEditor(const std::filesystem::path& outputRoot);
 int VerifyEditorCpu(const std::filesystem::path& projectDirectory);
+int VerifyEditorSpeed(const std::filesystem::path& projectDirectory);
 int VerifyResidencyBoundary(const std::filesystem::path& outputRoot);
 int VerifyCookedLevels(const std::filesystem::path& outputRoot);
 int VerifyLevelEditModes(const std::filesystem::path& outputRoot);
@@ -634,6 +635,10 @@ int main(int argc, char** argv)
     {
         return VerifyEditorCpu(std::filesystem::absolute(argv[2]));
     }
+    if(argc == 3 && std::string_view(argv[1]) == "--verify-editor-speed")
+    {
+        return VerifyEditorSpeed(std::filesystem::absolute(argv[2]));
+    }
     if(argc == 3 && std::string_view(argv[1]) == "--verify-level-edit-modes")
     {
         return VerifyLevelEditModes(std::filesystem::absolute(argv[2]));
@@ -741,6 +746,20 @@ int main(int argc, char** argv)
         auto engine=std::make_unique<Engine>(); bool success=false;
         try { success=engine->Initialize(); if(success) success=engine->VerifyViewportGridSnap(); }
         catch(const std::exception& e) { Log::Error(std::string("Viewport grid snap diagnostic: ")+e.what()); success=false; }
+        engine->Shutdown(); return success ? 0 : 1;
+    }
+    if(argc==2 && std::string_view(argv[1])=="--verify-asset-editor-tabs")
+    {
+        auto engine=std::make_unique<Engine>(); bool success=false;
+        try { success=engine->Initialize(); if(success) success=engine->VerifyAssetEditorTabs(); }
+        catch(const std::exception& e) { Log::Error(std::string("Asset editor tabs diagnostic: ")+e.what()); success=false; }
+        engine->Shutdown(); return success ? 0 : 1;
+    }
+    if(argc==2 && std::string_view(argv[1])=="--verify-scene-slots")
+    {
+        auto engine=std::make_unique<Engine>(); bool success=false;
+        try { success=engine->Initialize(); if(success) success=engine->VerifySceneSlots(); }
+        catch(const std::exception& e) { Log::Error(std::string("Scene slots diagnostic: ")+e.what()); success=false; }
         engine->Shutdown(); return success ? 0 : 1;
     }
     if(argc==2 && std::string_view(argv[1])=="--verify-material-locate")

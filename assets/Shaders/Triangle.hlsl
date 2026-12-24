@@ -811,11 +811,11 @@ PSOutput ResolveGBuffer(VSOutput input, uint primitiveID, bool reliefDepth, bool
     // top over the base point; the shell march covers the way up from the shaded point.
     const bool shellExit = material.surfaceDetailMode == SurfaceDetailModeGeometryWithParallaxFallback &&
         SurfaceDetailUsesParallax(material);
-    // Object heights to world: the model's largest axis scale (its columns).
-    const float3x3 linearModel = (float3x3)model;
-    const float exitScale = max(max(length(linearModel._m00_m10_m20), length(linearModel._m01_m11_m21)),
-        length(linearModel._m02_m12_m22));
-    const float3 exitDirection = normalize(input.worldNormal) * exitScale *
+    // Heights are world metres along the world normal (SurfaceDetail.hlsli), and a scaled instance's displaced mesh keeps
+    // its relief in world metres too (DisplacementPass's scaled records), so the exit is never multiplied by the model's
+    // scale. It once was, by the largest axis: a 460 m sidewalk box put every ray's origin ~15 m above the pavement, where
+    // signs that cannot reach the ground lit it.
+    const float3 exitDirection = normalize(input.worldNormal) *
         max(max(material.heightBias, material.heightBias + material.heightScale), 0.0f);
 #ifdef TRIANGLE_DISPLACEMENT
     if(displaced)

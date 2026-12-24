@@ -238,6 +238,20 @@ std::optional<Editor::FileRequest> Editor::TakeFileRequest()
         return std::nullopt;
     }
 
+    // Asset editor tabs: the tabs belong to the project, so leaving it asks about each unsaved tab in turn.
+    if(leavesProject && m_materialLeaveAction == MaterialLeaveAction::None)
+    {
+        for(const auto& tab : m_assetTabs.GetTabs())
+        {
+            if(tab->material && tab->material->HasUnsavedChanges())
+            {
+                m_leaveSession = tab->material;
+                m_materialLeaveAction = MaterialLeaveAction::Scene;
+                return std::nullopt;
+            }
+        }
+    }
+
     if(m_materialLeaveAction != MaterialLeaveAction::None)
     {
         return std::nullopt;
@@ -996,10 +1010,19 @@ const EditorWorkspaceRect& Editor::PrepareWorkspace(
         QueueFileRequest(FileRequest{FileRequestType::Save, {}});
     }
 
+    HandleAssetTabInput();
+    m_workspace.SetTabStripHeight(AssetEditorTabs::GetStripHeight());
+    m_workspace.SetAssetMode(!m_assetTabs.IsLevelActive());
     m_workspace.Update();
+    DrawAssetEditorTabStrip(sceneManager);
     const auto regions = CalculateSceneViewportRegions(m_workspace.GetSceneViewport(), ImGui::GetFrameHeight());
     m_viewportContentRegion = regions.imageArea;
-    DrawSceneViewportToolbar(regions.toolbar, debugUI.GetEditorIcons());
+
+    if(!m_workspace.IsAssetMode())
+    {
+        DrawSceneViewportToolbar(regions.toolbar, debugUI.GetEditorIcons());
+    }
+
     return m_viewportContentRegion;
 }
 
@@ -1325,7 +1348,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
     m_hierarchyPanel.SetSnapshotGeneration(retained ? m_hierarchyView.generation : 0);
     m_hierarchyPanel.ObserveSelection(snapshot, selected, m_historyEpoch, scene.GetIdentity());
 
-    if(!m_workspace.HierarchyVisible())
+    if(!m_workspace.HierarchyShown())
     {
         CancelObjectRename();
         return;
@@ -1336,7 +1359,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         m_materialAssignmentPending || m_materialAssignmentRequest || m_gizmoWasUsing ||
         m_workspace.IsSplitterDragging() || ImGuizmo::IsUsing() || m_transformFieldEditing;
 
-    if(m_renameIntent && (IsSceneEditingLocked() || blocked || m_inspectorPanel.HasUnsavedChanges() || !RenameIntentMatches(demoScene)))
+    if(m_renameIntent && (IsSceneEditingLocked() || blocked || HasUnsavedAssetEdits() || !RenameIntentMatches(demoScene)))
     {
         CancelObjectRename();
     }
@@ -1348,7 +1371,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
 
     const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
     const bool allowReorder = !IsSceneEditingLocked() && !blocked && fileScene && m_historySession &&
-        RenameSessionMatches(demoScene, *m_historySession) && !m_inspectorPanel.HasUnsavedChanges() &&
+        RenameSessionMatches(demoScene, *m_historySession) && !HasUnsavedAssetEdits() &&
         !m_renameIntent && !ImGui::GetIO().AppFocusLost &&
         !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
     const HierarchyDragIdentity dragIdentity{m_historyEpoch,
@@ -1426,7 +1449,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         dragIdentity, allowReorder,
         !IsSceneEditingLocked() && !blocked && fileScene && !fileScene->IsArchiveActivation() &&
         m_historySession && RenameSessionMatches(demoScene,*m_historySession) &&
-        !m_inspectorPanel.HasUnsavedChanges() && !m_renameIntent, m_selectedObjects,
+        !HasUnsavedAssetEdits() && !m_renameIntent, SortedSelection(),
         [&](const HierarchyDropRequest& request, std::string& reason)
         {
             SceneHierarchyEdit preview;
@@ -1786,6 +1809,7 @@ void Editor::Draw(
     m_inspectorPanel.SetIcons(debugUI.GetEditorIcons());
     m_assetAvailability.BeginFrame();
     m_inspectorPanel.SetAssetAvailability(&m_assetAvailability);
+    UpdateAssetEditorTabs(projectPaths, assetRegistry, debugUI.GetEditorIcons());
     Scene& scene = demoScene.GetScene();
     const std::string activeSceneName(sceneManager.GetActiveSceneName());
     const auto* dragScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
@@ -1929,7 +1953,7 @@ void Editor::Draw(
     // against its original object, never against the newly selected object.
     if(m_transformFieldEditing && (m_transformFieldUndoObject != m_selectedObject ||
        m_transformFieldScene != scene.GetIdentity() || m_transformFieldRevision != scene.GetStructureRevision() ||
-       !objectView || !m_workspace.InspectorVisible() || m_materialLeaveAction != MaterialLeaveAction::None ||
+       !objectView || !m_workspace.InspectorShown() || m_materialLeaveAction != MaterialLeaveAction::None ||
        m_sceneOperationPending))
     {
         FinishTransformFieldEdit(demoScene);
@@ -1957,7 +1981,7 @@ void Editor::Draw(
         m_materialAssignmentStatus.clear();
     }
 
-    if(objectView || !m_workspace.InspectorVisible() || disableInspector)
+    if(objectView || !m_workspace.InspectorShown() || disableInspector)
     {
         m_inspectorPanel.DismissTexturePicker();
     }
@@ -1965,7 +1989,7 @@ void Editor::Draw(
     inspectionPhase.End();
     EditorPhaseTiming::Scope inspectorPhase(PhaseTiming(), EditorPhaseTiming::Phase::Inspector);
 
-    if(m_workspace.InspectorVisible())
+    if(m_workspace.InspectorShown())
     {
         if(objectView)
         {
@@ -2049,7 +2073,7 @@ void Editor::Draw(
         ImGui::EndDisabled();
     }
 
-    if(!objectView || !m_workspace.InspectorVisible())
+    if(!objectView || !m_workspace.InspectorShown())
     {
         m_physicsInspection.reset();
         m_triggerInspection.reset();
@@ -2080,20 +2104,11 @@ void Editor::Draw(
         }
     }
 
+    // Asset editor tabs: every material session (Inspector's and tabs') autosaves and reports its revisions here.
+    ProcessMaterialSessions(demoScene, projectPaths, assetRegistry, m_materialLeaveAction != MaterialLeaveAction::None);
     DrawMaterialLeaveConfirmation(demoScene, projectPaths, assetRegistry);
 
-    for(auto& working : m_inspectorPanel.TakeWorkingMaterialRevisions(
-        m_workspace.InspectorVisible() && m_inspectorTarget == InspectorTarget::Asset))
-    {
-        const auto* fileScene = dynamic_cast<const FileBackedDemoScene*>(&demoScene);
-        const auto versions = fileScene ? fileScene->GetMaterialVersions(working.projectIdentity, working.assetID) : std::nullopt;
-
-        if(versions && !versions->versions.empty())
-        {
-            m_workingMaterialRevisions.push_back({std::move(working), *versions});
-        }
-    }
-
+    // Materials re-published by the Inspector's Texture Import.
     for(auto& saved : m_inspectorPanel.TakeSavedMaterialRevisions())
     {
         // Bind the owned receipt to this scene instance, never to an object selection.
@@ -2111,19 +2126,14 @@ void Editor::Draw(
         }
     }
 
-    if(const auto savedSource = m_inspectorPanel.TakeSavedMaterialSource())
-    {
-        m_assetBrowser.InvalidateMaterialSource(*savedSource);
-    }
-
     materialRevisionsPhase.End();
     EditorPhaseTiming::Scope modalsPhase(PhaseTiming(), EditorPhaseTiming::Phase::ModalsAndViewport);
-    m_assetBrowser.DrawRenameModal(IsSceneEditingLocked() || m_inspectorPanel.HasUnsavedChanges() ||
+    m_assetBrowser.DrawRenameModal(IsSceneEditingLocked() || HasUnsavedAssetEdits() ||
         m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending);
-    m_sceneMembership.Draw(IsSceneEditingLocked() || m_inspectorPanel.HasUnsavedChanges() ||
+    m_sceneMembership.Draw(IsSceneEditingLocked() || HasUnsavedAssetEdits() ||
         m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending);
 
-    m_assetBrowser.DrawDeletionConfirmation(IsSceneEditingLocked() || m_inspectorPanel.HasUnsavedChanges() ||
+    m_assetBrowser.DrawDeletionConfirmation(IsSceneEditingLocked() || HasUnsavedAssetEdits() ||
         m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending);
 
     DrawBuildGame(demoScene);
@@ -2135,9 +2145,26 @@ void Editor::Draw(
     DrawAirWindow(demoScene, debugUI);
     DrawSkyWindow(demoScene);
     DrawWorldWindow(demoScene);
-    DrawSceneViewport(sceneTextureHandle, sceneWidth, sceneHeight);
-    DrawMeshDropTarget(demoScene, projectPaths, assetRegistry);
-    DrawMaterialDropTarget(demoScene, projectPaths, assetRegistry);
+    if(m_workspace.IsAssetMode())
+    {
+        // An asset tab is in front: the level keeps rendering behind it, but takes no viewport input.
+        SuspendViewportInteraction();
+        // Later code still begins "Scene Viewport" (the scene context-menu host). Begin it first here, with no background,
+        // so this frame's flags leave an invisible, input-less window instead of an empty dark panel over the tab.
+        ImGui::Begin("Scene Viewport", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+            ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoBringToFrontOnFocus);
+        EditorWorkspace::KeepCurrentWindowBehindFloatingUI();
+        ImGui::End();
+        DrawActiveAssetTab(projectPaths, assetRegistry, materialPreview,
+            m_materialLeaveAction != MaterialLeaveAction::None || IsSceneEditingLocked());
+    }
+    else
+    {
+        DrawSceneViewport(sceneTextureHandle, sceneWidth, sceneHeight);
+        DrawMeshDropTarget(demoScene, projectPaths, assetRegistry);
+        DrawMaterialDropTarget(demoScene, projectPaths, assetRegistry);
+    }
     modalsPhase.End();
     EditorPhaseTiming::Scope sceneInspectorPhase(PhaseTiming(), EditorPhaseTiming::Phase::SceneInspectorWindow);
 
@@ -2219,7 +2246,11 @@ void Editor::Draw(
         UpdateCameraMovement(demoScene, deltaTime);
     }
     EditorPhaseTiming::Scope viewportToolsPhase(PhaseTiming(), EditorPhaseTiming::Phase::TailViewportTools);
-    DrawViewportTools(demoScene, debugUI.GetEditorIcons(), viewportWasFocused);
+    // An asset tab in front hides the level viewport: its tools would reopen the empty "Scene Viewport" window over the tab.
+    if(!m_workspace.IsAssetMode())
+    {
+        DrawViewportTools(demoScene, debugUI.GetEditorIcons(), viewportWasFocused);
+    }
     viewportToolsPhase.End();
     DrawSceneObjectDeletionControls(demoScene);
     UpdateCharacterDriveInput(demoScene);
@@ -2579,11 +2610,12 @@ namespace
         return GroupTransform::ParentFrame(scene.GetSlots().GetPresentationTransform(*parent).currentModel);
     }
 
-    bool HasSelectedAncestor(const Scene& scene, const std::vector<size_t>& selected, size_t index)
+    // `sortedSelected` is sorted (Editor::SortedSelection).
+    bool HasSelectedAncestor(const Scene& scene, const std::vector<size_t>& sortedSelected, size_t index)
     {
         for(auto parent = scene.GetHierarchyParent(index); parent; parent = scene.GetHierarchyParent(*parent))
         {
-            if(std::ranges::find(selected, *parent) != selected.end())
+            if(std::binary_search(sortedSelected.begin(), sortedSelected.end(), *parent))
             {
                 return true;
             }
@@ -2608,10 +2640,12 @@ void Editor::UpdateGroupGizmo(IDemoScene& demoScene, bool usingGizmo, const Tran
             const auto& objects = scene.GetSlots();
             m_gizmoGroupFrames.clear();
             m_gizmoGroupAnchor = GizmoParentFrame(scene, m_selectedObject).ToWorld(objects.GetLocalTransform(m_selectedObject));
+            const auto& sortedSelection = SortedSelection();
+
             for(const auto index : m_selectedObjects)
             {
                 // Moved by its parent, which is edited too.
-                if(HasSelectedAncestor(scene, m_selectedObjects, index))
+                if(HasSelectedAncestor(scene, sortedSelection, index))
                 {
                     continue;
                 }
@@ -2929,6 +2963,12 @@ void Editor::HandleViewportSelection(
     float viewportHeight,
     bool viewportWasFocused)
 {
+    // Area lights: a hovered or dragged size handle takes the click.
+    if(m_areaLightHandleCaptured && !m_marqueeGesture)
+    {
+        return;
+    }
+
     if(UpdateViewportMarquee(demoScene))
     {
         return;
@@ -3305,7 +3345,19 @@ void Editor::DrawMaterialLeaveConfirmation(IDemoScene& demoScene, const ProjectP
 {
     if(m_materialLeaveAction != MaterialLeaveAction::None)
     {
-        const auto decision = m_inspectorPanel.DrawUnsavedConfirmation(projectPaths, assetRegistry);
+        auto decision = InspectorPanel::LeaveDecision::Pending;
+
+        if(m_leaveSession)
+        {
+            const auto sessionDecision = m_leaveSession->DrawUnsavedConfirmation(projectPaths, assetRegistry);
+            decision = sessionDecision == MaterialDetailsPanel::LeaveDecision::Proceed ? InspectorPanel::LeaveDecision::Proceed :
+                sessionDecision == MaterialDetailsPanel::LeaveDecision::Cancel ? InspectorPanel::LeaveDecision::Cancel :
+                InspectorPanel::LeaveDecision::Pending;
+        }
+        else
+        {
+            decision = m_inspectorPanel.DrawUnsavedConfirmation(projectPaths, assetRegistry);
+        }
 
         if(decision == InspectorPanel::LeaveDecision::Proceed)
         {
@@ -3329,11 +3381,24 @@ void Editor::DrawMaterialLeaveConfirmation(IDemoScene& demoScene, const ProjectP
             case MaterialLeaveAction::Close:
                 m_applicationCloseApproved = true;
                 break;
+            case MaterialLeaveAction::CloseTab:
+                CloseAssetTab(m_leaveTab);
+                break;
+            case MaterialLeaveAction::SessionRefresh:
+                if(m_leaveSession && m_leaveSession->GetRecord())
+                {
+                    const AssetRecord record = *m_leaveSession->GetRecord();
+                    m_leaveSession->Load(record, projectPaths, assetRegistry);
+                }
+
+                break;
             default:
                 break;
             }
 
             m_materialLeaveAction = MaterialLeaveAction::None;
+            m_leaveSession.reset();
+            m_leaveTab = nullptr;
         }
         else if(decision == InspectorPanel::LeaveDecision::Cancel)
         {
@@ -3348,6 +3413,8 @@ void Editor::DrawMaterialLeaveConfirmation(IDemoScene& demoScene, const ProjectP
             }
 
             m_materialLeaveAction = MaterialLeaveAction::None;
+            m_leaveSession.reset();
+            m_leaveTab = nullptr;
         }
     }
 
@@ -3511,7 +3578,15 @@ void Editor::ResetSceneInteractions()
     m_assetBrowser.InvalidateMeshDragIdentity();
     m_meshCreationRequest.reset();
     m_workingMaterialRevisions.clear();
-    m_inspectorPanel.ResetWorkingMaterialNotifications();
+    for(const auto& session : m_materialSessions)
+    {
+        session->ResetWorkingMaterialNotifications();
+    }
+
+    if(const auto& session = m_inspectorPanel.GetMaterialSession())
+    {
+        session->ResetWorkingMaterialNotifications();
+    }
     m_savedMaterialRevisions.clear();
     m_materialAssignmentRequest.reset();
     m_materialAssignmentSelection.reset();
@@ -3584,7 +3659,7 @@ void Editor::ProcessAssetDeletion(const ProjectPaths& paths, ProjectAssetRegistr
 
     std::string error;
 
-    if(m_inspectorPanel.HasUnsavedChanges() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
+    if(HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
     {
         error = "Deletion rejected while editor changes or a scene operation are pending.";
     }
@@ -3641,7 +3716,7 @@ void Editor::ProcessAssetRename(
     std::string error;
     std::filesystem::path destination;
 
-    if(m_inspectorPanel.HasUnsavedChanges() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
+    if(HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
     {
         error = "Rename rejected while editor changes or a scene operation are pending.";
     }
@@ -3745,7 +3820,7 @@ void Editor::ProcessSceneMembership(const ProjectPaths& paths, ProjectAssetRegis
     };
     const bool simulationLocked = m_physicsState != PhysicsState::Stopped || m_gameState != GameState::Editing;
 
-    if(simulationLocked || m_inspectorPanel.HasUnsavedChanges() || m_materialLeaveAction != MaterialLeaveAction::None ||
+    if(simulationLocked || HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None ||
         m_sceneOperationPending)
     {
         error = "Scene membership changes are refused while edits or a scene operation are pending.";
@@ -3927,7 +4002,7 @@ void Editor::ProcessAssetMove(const ProjectPaths& paths, ProjectAssetRegistry& r
     }
     std::string error;
     std::filesystem::path destination;
-    if(m_inspectorPanel.HasUnsavedChanges() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
+    if(HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
     {
         error = "Move rejected while editor changes or a scene operation are pending.";
     }
@@ -4354,7 +4429,7 @@ void Editor::DrawSceneObjectDeletionControls(IDemoScene& scene)
     const ImGuiWindow* keyboardWindow = ImGui::GetCurrentContext()->NavWindow;
     const bool hierarchyHasKeyboardFocus = keyboardWindow &&
         keyboardWindow->RootWindow == ImGui::FindWindowByName("Hierarchy");
-    const bool hierarchyKeyboardAllowed = m_workspace.HierarchyVisible() && m_hierarchyPanel.IsFocused() &&
+    const bool hierarchyKeyboardAllowed = m_workspace.HierarchyShown() && m_hierarchyPanel.IsFocused() &&
         hierarchyHasKeyboardFocus && ImGui::TestKeyOwner(ImGuiKey_Delete, ImGuiKeyOwner_NoOwner) &&
         !m_hierarchyPanel.IsRenaming() && !m_openSceneContext && !HistoryReplayBlocked();
     const bool keyboardAllowed = (ViewportOwnsKeyboard() || hierarchyKeyboardAllowed) &&
@@ -6342,17 +6417,41 @@ bool Editor::SelectionIncludesLevelRoot(const IDemoScene& scene) const
         return false;
     }
 
-    for(const auto& [id, index] : owner->m_runtime->GetObjectMapping().idToRuntimeIndex)
-    {
-        const bool selected = std::ranges::find(m_selectedObjects, index) != m_selectedObjects.end() || index == m_selectedObject;
+    // Editor speed P7: the World's levels are few; each is looked up by id instead of testing every object against the
+    // selection (objects x selection).
+    const auto& mapping = owner->m_runtime->GetObjectMapping().idToRuntimeIndex;
+    const auto& sortedSelection = SortedSelection();
 
-        if(selected && std::ranges::any_of(composite->levels, [&id](const CompositeWorld::Level& level) { return level.id == id; }))
+    for(const CompositeWorld::Level& level : composite->levels)
+    {
+        const auto found = mapping.find(level.id);
+
+        if(found == mapping.end())
+        {
+            continue;
+        }
+
+        const size_t index = found->second;
+
+        if(index == m_selectedObject || std::binary_search(sortedSelection.begin(), sortedSelection.end(), index))
         {
             return true;
         }
     }
 
     return false;
+}
+
+const std::vector<size_t>& Editor::SortedSelection() const
+{
+    if(m_sortedSelectionSource != m_selectedObjects)
+    {
+        m_sortedSelectionSource = m_selectedObjects;
+        m_sortedSelection = m_selectedObjects;
+        std::sort(m_sortedSelection.begin(), m_sortedSelection.end());
+    }
+
+    return m_sortedSelection;
 }
 
 bool Editor::InspectSelection(const FileBackedDemoScene& owner, SceneObjectMetadata& metadata, SceneObjectDocument& object) const

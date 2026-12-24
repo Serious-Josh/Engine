@@ -3,6 +3,7 @@
 #include "Scene/SceneDocument.h"
 #include "Scene/SceneHierarchyTransforms.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -85,6 +86,90 @@ bool ResolveLightWorldPlacement(const Matrix4& world, LightType type, Vector3& p
     position = candidatePosition;
     direction = candidateDirection;
     return true;
+}
+
+bool ResolveAreaLightTangent(const Matrix4& world, Vector3& tangent, std::string* error)
+{
+    if(!SceneHierarchy::IsFiniteAffine(world))
+    {
+        return Fail(error, "Light world transform is not a finite affine matrix.");
+    }
+
+    Vector3 right;
+    Vector3 up;
+    Vector3 forward;
+
+    if(!ExtractCheckedBasis(world, right, up, forward, error))
+    {
+        return false;
+    }
+
+    tangent = right;
+    return true;
+}
+
+std::vector<AreaLightWireframePart> BuildAreaLightWireframeModels(const Matrix4& rigidWorld, const LightComponent& light)
+{
+    constexpr float Flat = 1.0e-4f;
+    std::vector<AreaLightWireframePart> parts;
+    const bool disk = light.areaShape == AreaLightShape::Disk;
+    const float width = disk ? light.areaDiameter : light.areaWidth;
+    const float height = disk ? light.areaDiameter : light.areaHeight;
+
+    if(disk)
+    {
+        const float radius = 0.5f * light.areaDiameter;
+        // The unit ring lies in the XZ plane (a Cylinder of no height); turned into the panel's XY plane.
+        parts.push_back({rigidWorld * Matrix4::RotationX(1.57079632679f) * Matrix4::Scale(radius, radius, radius),
+            AreaLightWireframeShape::Ring});
+    }
+    else
+    {
+        parts.push_back({rigidWorld * Matrix4::Scale(width, height, Flat), AreaLightWireframeShape::Box});
+    }
+
+    // The emission direction, as long as half the panel (at least 25 cm).
+    const float arrowLength = (std::max)(0.25f, 0.5f * (std::max)(width, height));
+    parts.push_back({rigidWorld * Matrix4::Scale(0.25f * width, 0.25f * height, arrowLength), AreaLightWireframeShape::Arrows});
+
+    if(disk)
+    {
+        return parts;
+    }
+
+    for(std::uint32_t flap = 0; flap < AreaLightFlapCount; ++flap)
+    {
+        const float length = light.barnDoorLengths[flap];
+        const float angle = light.barnDoorAngles[flap];
+
+        if(!(length > 0.0f) || angle >= LightComponent::MaximumBarnDoorAngle - 1.0e-4f)
+        {
+            continue;
+        }
+
+        // Side: the outward panel axis of the flap's edge; edge: the axis along it.
+        const Vector3 side = flap == AreaLightFlapRight ? Vector3{1.0f, 0.0f, 0.0f} : flap == AreaLightFlapLeft ?
+            Vector3{-1.0f, 0.0f, 0.0f} : flap == AreaLightFlapTop ? Vector3{0.0f, 1.0f, 0.0f} : Vector3{0.0f, -1.0f, 0.0f};
+        const Vector3 edge{-side.y, side.x, 0.0f};
+        const float halfExtent = 0.5f * (flap < AreaLightFlapTop ? width : height);
+        const float edgeLength = flap < AreaLightFlapTop ? height : width;
+        const Vector3 lean = side * std::sin(angle) + Vector3{0.0f, 0.0f, 1.0f} * std::cos(angle);
+        const Vector3 flapNormal = Vector3::Cross(edge, lean);
+        const Vector3 centre = side * halfExtent + lean * (0.5f * length);
+        Matrix4 frame = Matrix4::Identity();
+        const Vector3 columns[4] = {edge, lean, flapNormal, centre};
+
+        for(int column = 0; column < 4; ++column)
+        {
+            frame.m[0][column] = columns[column].x;
+            frame.m[1][column] = columns[column].y;
+            frame.m[2][column] = columns[column].z;
+        }
+
+        parts.push_back({rigidWorld * frame * Matrix4::Scale(edgeLength, length, Flat), AreaLightWireframeShape::Box});
+    }
+
+    return parts;
 }
 
 bool BuildLightRigidWorld(const Matrix4& world, Matrix4& rigidWorld, std::string* error)
@@ -237,6 +322,26 @@ bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const 
         resolved.outerConeAngle = light.outerConeAngle;
         resolved.objectID = std::string(source.id);
 
+        // Area lights: the panel's frame and shape.
+        if(light.type == LightType::Area)
+        {
+            if(!ResolveAreaLightTangent(*world, resolved.tangent))
+            {
+                candidate.rejectedNames.push_back(nameOf(source.id));
+                continue;
+            }
+
+            resolved.areaShape = light.areaShape;
+            resolved.areaWidth = light.areaWidth;
+            resolved.areaHeight = light.areaHeight;
+            resolved.areaDiameter = light.areaDiameter;
+            resolved.areaTwoSided = light.areaTwoSided;
+            resolved.areaSpread = light.areaSpread;
+            resolved.barnDoorAngles = light.barnDoorAngles;
+            resolved.barnDoorLengths = light.barnDoorLengths;
+            resolved.areaSourceTexture = light.areaSourceTexture;
+        }
+
         if(&source == shadowOwner)
         {
             candidate.sunDirectional = resolved;
@@ -267,7 +372,14 @@ namespace
             SameBits(&left.sourceRadius, &right.sourceRadius, sizeof(float)) &&
             SameBits(&left.range, &right.range, sizeof(float)) && left.rangeAttenuation == right.rangeAttenuation &&
             SameBits(&left.innerConeAngle, &right.innerConeAngle, sizeof(float)) &&
-            SameBits(&left.outerConeAngle, &right.outerConeAngle, sizeof(float)) && left.objectID == right.objectID;
+            SameBits(&left.outerConeAngle, &right.outerConeAngle, sizeof(float)) && left.objectID == right.objectID &&
+            SameBits(&left.tangent, &right.tangent, sizeof(Vector3)) && left.areaShape == right.areaShape &&
+            SameBits(&left.areaWidth, &right.areaWidth, sizeof(float)) && SameBits(&left.areaHeight, &right.areaHeight, sizeof(float)) &&
+            SameBits(&left.areaDiameter, &right.areaDiameter, sizeof(float)) && left.areaTwoSided == right.areaTwoSided &&
+            SameBits(&left.areaSpread, &right.areaSpread, sizeof(float)) &&
+            SameBits(left.barnDoorAngles.data(), right.barnDoorAngles.data(), sizeof(float) * AreaLightFlapCount) &&
+            SameBits(left.barnDoorLengths.data(), right.barnDoorLengths.data(), sizeof(float) * AreaLightFlapCount) &&
+            left.areaSourceTexture == right.areaSourceTexture;
     }
 }
 

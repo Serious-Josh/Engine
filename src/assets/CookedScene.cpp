@@ -574,6 +574,13 @@ void WriteLightComponent(Writer& writer, const std::optional<LightComponent>& li
         return;
     }
 
+    // Area lights (A0): the v1 payload versions are frozen; Area Lights cook only into v2 level payloads (CookedLevel, whose
+    // descriptor sections carry every Light field).
+    if(light->type == LightType::Area)
+    {
+        throw std::runtime_error("Area Lights cook only into v2 level payloads (CookedLevel).");
+    }
+
     writer.WriteUnsigned(44, 4);
     writer.WriteUnsigned(light->enabled ? 1 : 0, 4);
     writer.WriteUnsigned(static_cast<std::uint32_t>(light->type), 4);

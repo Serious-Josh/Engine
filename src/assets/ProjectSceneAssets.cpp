@@ -4,6 +4,7 @@
 #include "Scene/SceneAssetIdentity.h"
 #include "Scene/SceneDocumentCache.h"
 #include "assets/AssetRegistrySerializer.h"
+#include "assets/ContentDigestCache.h"
 #include "assets/ProjectAssetRegistry.h"
 
 #include <Windows.h>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -49,8 +51,9 @@ namespace
 
     // Startup work (4.3): a persistent index of the classification of current scenes, keyed by the SHA-256 of the file's exact
     // bytes, so an unchanged project is not parsed on every open (the default project's 70 MiB of scenes took 17 s in Debug).
-    // As SceneDocumentCache, timestamps and sizes are never trusted: every file is still read, and only identical content
-    // reuses a classification. Only successful current-schema classifications are stored (legacy, invalid and future scenes
+    // Only identical content reuses a classification. Since 2026-12-23 ScanProject finds a file's digest in the project's
+    // saved digest store (ContentDigestCache, trusted while size and last-write time are unchanged) and skips reading it when
+    // the index knows that digest; otherwise every file is still read and hashed. Only successful current-schema classifications are stored (legacy, invalid and future scenes
     // are always parsed). The index belongs to this executable's scene schema and reader: a different schema version or
     // IndexFormat discards it. Bump IndexFormat when the scene reader starts refusing documents it used to accept.
     // %LOCALAPPDATA%\Engine\SceneScanIndex\v1.txt; ENGINE_SCENE_SCAN_INDEX=0 disables it.
@@ -307,10 +310,20 @@ namespace
         return ok;
     }
 
-    void Classify(ProjectSceneAssets::SceneFile& file, const fs::path& absolutePath)
+    void FromIndex(ProjectSceneAssets::SceneFile& file, const ScanIndex::Entry& entry)
+    {
+        file.schemaVersion = entry.schemaVersion;
+        file.documentID = entry.documentID;
+        file.kind = entry.kind;
+        file.status = ProjectSceneAssets::SceneFileStatus::Current;
+        file.assetID = AssetID::Parse(entry.documentID);
+    }
+
+    // `hash` receives the SHA-256 of the bytes when the index computed one.
+    void Classify(ProjectSceneAssets::SceneFile& file, const fs::path& absolutePath, std::optional<std::string>& hash)
     {
         using ProjectSceneAssets::SceneFileStatus;
-        std::optional<std::string> hash;
+        hash.reset();
 
         if(ScanIndex::Enabled())
         {
@@ -319,11 +332,7 @@ namespace
 
             if(hash && ScanIndex::Find(*hash, entry))
             {
-                file.schemaVersion = entry.schemaVersion;
-                file.documentID = entry.documentID;
-                file.kind = entry.kind;
-                file.status = SceneFileStatus::Current;
-                file.assetID = AssetID::Parse(entry.documentID);
+                FromIndex(file, entry);
                 return;
             }
         }
@@ -384,6 +393,15 @@ bool ScanProject(const ProjectPaths& paths, Scan& scan, std::string& error)
     try
     {
         const fs::path root = paths.GetRoot();
+        const bool indexed = ScanIndex::Enabled();
+
+        if(indexed)
+        {
+            // Reuse of saved digests (thread "Reuse saved file hashes on open and build"): the project's digest store opens
+            // with the project and loads in the background; it very likely knows every unchanged scene.
+            ContentDigestCache::WaitUntilLoaded(std::chrono::milliseconds(5000));
+        }
+
         fs::recursive_directory_iterator iterator(root);
 
         for(auto entry = fs::begin(iterator); entry != fs::end(iterator); ++entry)
@@ -432,6 +450,36 @@ bool ScanProject(const ProjectPaths& paths, Scan& scan, std::string& error)
                 continue;
             }
 
+            // A current scene whose size and last-write time match a saved digest the index knows is classified without being
+            // read (Josh's rule T1 for saved digests: trust size + last-write time). Legacy, invalid and future scenes are never
+            // in the index, so they are always read; migration needs their bytes.
+            std::optional<ContentDigestCache::Stat> before;
+
+            if(indexed)
+            {
+                try
+                {
+                    before = ContentDigestCache::Inspect(entry->path());
+                }
+                catch(const std::exception&)
+                {
+                }
+
+                if(before && before->size == size)
+                {
+                    const std::string digest = ContentDigestCache::Find(entry->path(), *before);
+                    ScanIndex::Entry known;
+
+                    if(!digest.empty() && ScanIndex::Find(digest, known))
+                    {
+                        FromIndex(file, known);
+                        ++result.reusedDigests;
+                        result.files.push_back(std::move(file));
+                        continue;
+                    }
+                }
+            }
+
             if(!ReadWholeFile(entry->path(), size, file.bytes))
             {
                 file.bytes.clear();
@@ -441,7 +489,24 @@ bool ScanProject(const ProjectPaths& paths, Scan& scan, std::string& error)
                 continue;
             }
 
-            Classify(file, entry->path());
+            std::optional<std::string> hash;
+            Classify(file, entry->path(), hash);
+
+            if(hash && before)
+            {
+                // Remember the digest only when the stat still describes the bytes that were hashed.
+                try
+                {
+                    if(ContentDigestCache::Inspect(entry->path()) == *before)
+                    {
+                        ContentDigestCache::Store(entry->path(), *before, *hash);
+                    }
+                }
+                catch(const std::exception&)
+                {
+                }
+            }
+
             result.files.push_back(std::move(file));
         }
     }

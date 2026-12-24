@@ -101,6 +101,8 @@ bool LegacyLightingResources::Resize(GraphicsDevice& graphicsDevice, DescriptorH
         return false;
     }
 
+    // Area lights (A3): recreated at the new extent by the next frame that has Area Lights.
+    areaLightShadowPass.Release();
     MarkSized(width, height);
     return true;
 }
@@ -125,5 +127,6 @@ void LegacyLightingResources::ReleaseTextures()
     lightTilesPass.ReleaseLists();
     localShadowAtlas.Release();
     probeVolume.ReleaseResources();
+    areaLightShadowPass.Release();
     MarkSized(0, 0);
 }

@@ -4,6 +4,9 @@
 // brush's samples into accumulation splats (AccumulationBrushShapes).
 // Brush tips and eraser (2026-12-21): any decal material's color or mask texture as a tip; the Paint / Erase tool (X switches,
 // Shift erases one stroke), with its own Erase strength and what it erases in the Erase section.
+// Paint canvases (2026-12-23): fine strokes (Storage: Auto below 25 cm, or Canvas) paint canvas tiles (PaintCanvas.h) instead of
+// the volume, down to 2 mm; snow and ice still go to the volume. An erasing stroke clears canvases always, and the volume too
+// when it is a volume stroke.
 
 #include "Editor/Editor.h"
 #include "Editor/SliderInput.h"
@@ -134,6 +137,40 @@ namespace
             ImGui::PopID();
         }
     }
+
+    // Paint canvases: where strokes store their paint.
+    void DrawStorageSection(AccumulationBrushShapes::Target& target, float radius)
+    {
+        using AccumulationBrushShapes::Storage;
+        ImGui::TextUnformatted("Store in:");
+        ImGui::SameLine();
+
+        if(ImGui::RadioButton("Auto", target.storage == Storage::Auto))
+        {
+            target.storage = Storage::Auto;
+        }
+
+        ImGui::SameLine();
+
+        if(ImGui::RadioButton("Canvas", target.storage == Storage::Canvas))
+        {
+            target.storage = Storage::Canvas;
+        }
+
+        ImGui::SameLine();
+
+        if(ImGui::RadioButton("Volume", target.storage == Storage::Volume))
+        {
+            target.storage = Storage::Volume;
+        }
+
+        const bool canvas = AccumulationBrushShapes::StrokeUsesCanvas(target, radius);
+        ImGui::TextWrapped("%s", canvas ?
+            "This brush paints canvases: 2 mm detail on the surface it starts on (leaks, streaks, glass). Snow and ice go to "
+            "the volume." :
+            "This brush paints the volume: 6.25 cm voxels that wrap around objects.");
+        ImGui::TextDisabled("Auto: canvases below 25 cm radius, the volume above.");
+    }
 }
 
 void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry)
@@ -153,10 +190,12 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
         brush.tipTexturesListed = true;
     }
 
-    // The panel needs room for its presets, sections and preview (a smaller saved size grows to this).
-    ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f, 600.0f), ImVec2(FLT_MAX, FLT_MAX));
+    // The panel's smallest useful size (presets, sections and the stroke preview strip). The window's ID changed with the
+    // smaller layout (2026-12-23), so a size saved by the old, larger layout does not carry over.
+    ImGui::SetNextWindowSizeConstraints(ImVec2(400.0f, 360.0f), ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 470.0f), ImGuiCond_FirstUseEver);
 
-    if(!ImGui::Begin("Accumulation Paint", &brush.windowOpen))
+    if(!ImGui::Begin("Accumulation Paint##compact", &brush.windowOpen))
     {
         ImGui::End();
         return;
@@ -220,10 +259,12 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
         ImGui::TextWrapped("Each stroke paints only the object it starts on: objects in front are passed through, and dragging "
             "off it lays nothing. Holding Ctrl when a stroke starts does the same for that stroke.");
     }});
+    client.sections.push_back({"Storage", nullptr, [&target, &brush]() { DrawStorageSection(target, brush.settings.radius); }});
     client.sections.push_back({"Erase", nullptr, [&target, &brush]()
     {
         ImGui::TextWrapped("The Erase tool (the switch at the top, X, or Shift held when a stroke starts) removes deposits with "
-            "the brush's tip, size, hardness and spacing.");
+            "the brush's tip, size, hardness and spacing: canvas paint always, volume paint when the stroke is a volume stroke "
+            "(Storage).");
 
         if(ImGui::RadioButton("Selected channels (Channels)", !target.eraseAllChannels))
         {
@@ -275,7 +316,10 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
     const float megabytes = static_cast<float>(pages) * static_cast<float>(Accumulation::PageBytes) / (1024.0f * 1024.0f);
     const float poolMegabytes = static_cast<float>(Accumulation::PoolPages) * static_cast<float>(Accumulation::PageBytes) /
         (1024.0f * 1024.0f);
-    ImGui::Text("Bricks %u (snow pages %u)", store.bricks, store.snowPages);
+    const Accumulation::CanvasStore::Statistics canvases = owner && owner->m_runtime ?
+        owner->m_runtime->GetCanvases().GetStatistics() : Accumulation::CanvasStore::Statistics{};
+    ImGui::Text("Bricks %u (snow pages %u), canvas tiles %u / %u", store.bricks, store.snowPages, canvases.tiles,
+        Accumulation::CanvasTileCapacity);
     ImGui::ProgressBar(megabytes / poolMegabytes, ImVec2(-1.0f, 0.0f), (std::to_string(static_cast<int>(megabytes)) + " / " +
         std::to_string(static_cast<int>(poolMegabytes)) + " MB").c_str());
 
@@ -364,19 +408,20 @@ bool Editor::HandleAccumulationBrushInput(IDemoScene& scene)
         brush.lastDab.reset();
         brush.lockedSlot = io.KeyCtrl || brush.target.objectLock ? std::optional<std::size_t>(hitSlot) : std::nullopt;
         brush.strokeErase = brush.panel.tool == Brush::Tool::Erase || io.KeyShift;
+        // Paint canvases: the stroke's store is decided once, by the brush's size now.
+        brush.strokeCanvas = AccumulationBrushShapes::StrokeUsesCanvas(brush.target, settings.radius);
         brush.stroke = AccumulationStroke{};
         brush.stroke.runtimeIdentity = owner->GetRuntimeIdentity();
         brush.strokeKeys.clear();
     }
 
-    if(!onSurface || !Brush::DabDue(settings, brush.lastDab, point))
+    if(!onSurface)
     {
         return true;
     }
 
-    // Stage 3: the dab. The bricks it may change are copied first (only the ones this stroke has not copied yet), so undo
+    // Stage 3: the dabs. The bricks a dab may change are copied first (only the ones this stroke has not copied yet), so undo
     // restores exactly what the stroke touched.
-    const std::optional<Vector3> strokeDirection = brush.lastDab ? std::optional<Vector3>(point - *brush.lastDab) : std::nullopt;
     // The stroke's tool: the eraser's flow and an erasing target.
     const Brush::Tool tool = brush.strokeErase ? Brush::Tool::Erase : Brush::Tool::Paint;
     const Brush::Settings dabSettings = Brush::SettingsForTool(settings, tool);
@@ -386,36 +431,119 @@ bool Editor::HandleAccumulationBrushInput(IDemoScene& scene)
     const std::shared_ptr<const Brush::TipImage> tip = settings.tipTexture.empty() ? nullptr :
         settings.tipTexture.starts_with(Brush::BuiltInTipPrefix) ? Brush::BuiltInTip(settings.tipTexture) :
         cachedTip != brush.tipCache.end() ? cachedTip->second : nullptr;
-    const std::vector<Brush::Sample> samples = Brush::MakeDab(dabSettings, point, normal, strokeDirection, brush.dabCount,
-        tip.get());
-    const std::vector<Accumulation::Splat> dab = AccumulationBrushShapes::ToSplats(samples, dabTarget, settings.buildUp);
-    std::vector<std::uint64_t> newKeys;
+    const double now = ImGui::GetTime();
 
-    for(const std::uint64_t key : Accumulation::Store::KeysTouchedBy(std::span<const Accumulation::Splat>(dab)))
+    const auto layDab = [&](const Vector3& at, const Vector3& atNormal, ImVec2 atMouse)
     {
-        if(brush.strokeKeys.insert(key).second)
+        const std::optional<Vector3> strokeDirection = brush.lastDab ? std::optional<Vector3>(at - *brush.lastDab) : std::nullopt;
+        const std::vector<Brush::Sample> samples = Brush::MakeDab(dabSettings, at, atNormal, strokeDirection, brush.dabCount,
+            tip.get(), AccumulationBrushShapes::MinimumSampleRadius(brush.strokeCanvas));
+
+        // Paint canvases: a canvas stroke's dry channels (and every eraser) go to the canvases; the snapshot keeps each tile as
+        // it was before this stroke first changed it.
+        if(brush.strokeCanvas || dabTarget.erase)
         {
-            newKeys.push_back(key);
+            const std::vector<Accumulation::CanvasDab> canvasDabs = AccumulationBrushShapes::ToCanvasDabs(samples, dabTarget,
+                settings.buildUp, at, atNormal);
+
+            if(!owner->PaintCanvases(std::span<const Accumulation::CanvasDab>(canvasDabs), &brush.stroke.canvas))
+            {
+                brush.status = "This scene's paint is not loaded.";
+                return false;
+            }
         }
-    }
 
-    Accumulation::BrickSet before;
+        // The volume's part: everything for a volume stroke, snow and ice alone for a canvas stroke.
+        const std::vector<Accumulation::Splat> dab = brush.strokeCanvas ?
+            AccumulationBrushShapes::ToVolumeOnlySplats(samples, dabTarget, settings.buildUp) :
+            AccumulationBrushShapes::ToSplats(samples, dabTarget, settings.buildUp);
+        std::vector<std::uint64_t> newKeys;
 
-    if(!owner->CopyAccumulation(newKeys, before))
+        for(const std::uint64_t key : Accumulation::Store::KeysTouchedBy(std::span<const Accumulation::Splat>(dab)))
+        {
+            if(brush.strokeKeys.insert(key).second)
+            {
+                newKeys.push_back(key);
+            }
+        }
+
+        Accumulation::BrickSet before;
+
+        if(!owner->CopyAccumulation(newKeys, before))
+        {
+            brush.status = "This scene's paint is not loaded.";
+            return false;
+        }
+
+        for(auto& [key, brick] : before)
+        {
+            brush.stroke.before.emplace(key, std::move(brick));
+        }
+
+        brush.stroke.keys.insert(brush.stroke.keys.end(), newKeys.begin(), newKeys.end());
+        owner->PaintAccumulation(std::span<const Accumulation::Splat>(dab));
+        brush.lastDab = at;
+        brush.lastDabMouse = atMouse;
+        brush.lastDabTime = now;
+        ++brush.dabCount;
+        return true;
+    };
+
+    // The stroke's first dab.
+    if(!brush.lastDab)
     {
-        brush.status = "This scene's paint is not loaded.";
+        layDab(point, normal, brush.smoothedMouse);
         return true;
     }
 
-    for(auto& [key, brick] : before)
+    if(!Brush::DabDue(settings, brush.lastDab, point))
     {
-        brush.stroke.before.emplace(key, std::move(brick));
+        // Held still (or moving less than the spacing): with build-up on, the brush keeps adding at the cursor, like an
+        // airbrush. Splatter-like presets (build-up off) lay nothing more.
+        if(settings.buildUp && now - brush.lastDabTime >= 1.0 / Brush::HeldDabsPerSecond)
+        {
+            layDab(point, normal, brush.smoothedMouse);
+        }
+
+        return true;
     }
 
-    brush.stroke.keys.insert(brush.stroke.keys.end(), newKeys.begin(), newKeys.end());
-    owner->PaintAccumulation(std::span<const Accumulation::Splat>(dab));
-    brush.lastDab = point;
-    ++brush.dabCount;
+    // A fast stroke: the cursor moved several spacings since the last dab. The path between is filled at the spacing, each step
+    // found on the surface under its own point of the cursor's path (steps over no surface, or off a locked object, lay
+    // nothing), so a quick flick paints a line instead of a few far-apart dabs.
+    const float spacingDistance = settings.spacingEnabled ? (std::max)(settings.radius * settings.spacing, 1.0e-3f) : 0.0f;
+    const float travelled = (point - *brush.lastDab).Length();
+
+    if(spacingDistance > 0.0f && travelled > spacingDistance * 1.5f)
+    {
+        const ImVec2 from = brush.lastDabMouse;
+        const ImVec2 to = brush.smoothedMouse;
+        const int steps = (std::min)(static_cast<int>(travelled / spacingDistance) * 2, Brush::PathDabsPerFrameLimit * 2);
+        int laid = 0;
+
+        for(int step = 1; step < steps && laid < Brush::PathDabsPerFrameLimit - 1; ++step)
+        {
+            const float t = static_cast<float>(step) / static_cast<float>(steps);
+            const ImVec2 between(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+            Vector3 stepPoint;
+            Vector3 stepNormal;
+
+            if(!RaycastViewportSurface(scene, between, stepPoint, stepNormal, nullptr, onlySlot) ||
+                !Brush::DabDue(settings, brush.lastDab, stepPoint))
+            {
+                continue;
+            }
+
+            if(!layDab(stepPoint, stepNormal, between))
+            {
+                return true;
+            }
+
+            ++laid;
+        }
+    }
+
+    layDab(point, normal, brush.smoothedMouse);
     return true;
 }
 
@@ -426,7 +554,7 @@ void Editor::FinishAccumulationStroke(FileBackedDemoScene& owner)
     brush.lastDab.reset();
     brush.lockedSlot.reset();
 
-    if(brush.stroke.keys.empty() || owner.GetRuntimeIdentity() != brush.stroke.runtimeIdentity)
+    if((brush.stroke.keys.empty() && brush.stroke.canvas.keys.empty()) || owner.GetRuntimeIdentity() != brush.stroke.runtimeIdentity)
     {
         brush.stroke = AccumulationStroke{};
         brush.strokeKeys.clear();
@@ -435,6 +563,7 @@ void Editor::FinishAccumulationStroke(FileBackedDemoScene& owner)
 
     std::sort(brush.stroke.keys.begin(), brush.stroke.keys.end());
     owner.CopyAccumulation(brush.stroke.keys, brush.stroke.after);
+    owner.CopyCanvasTiles(brush.stroke.canvas.keys, brush.stroke.canvasAfter);
     brush.undo.push_back(std::move(brush.stroke));
     brush.redo.clear();
 
@@ -472,7 +601,8 @@ bool Editor::UndoAccumulationStroke(IDemoScene& scene, bool redo)
     AccumulationStroke stroke = std::move(from.back());
     from.pop_back();
 
-    if(!owner->RestoreAccumulation(stroke.keys, redo ? stroke.after : stroke.before))
+    if(!owner->RestoreAccumulation(stroke.keys, redo ? stroke.after : stroke.before) ||
+        !owner->RestoreCanvasTiles(stroke.canvas.keys, redo ? stroke.canvasAfter : stroke.canvas.before))
     {
         brush.status = "This scene's paint is not loaded.";
         return false;

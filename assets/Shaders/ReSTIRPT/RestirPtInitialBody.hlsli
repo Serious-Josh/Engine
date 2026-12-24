@@ -44,9 +44,7 @@ cbuffer RestirPtConstants : register(b2)
     uint restirPtFrameIndex;
     // Raw UAV of RESTIR_PT_COUNTER_* 32-bit counters, 0xFFFFFFFF when none.
     uint restirPtCounterIndex;
-    // Wavefront (ENGINE_PTS_WAVEFRONT): raw UAV of the records, arguments and queues of the paths K2 defers to x2 trace and
-    // x3 shade (0xFFFFFFFF: K2 traces its own rays).
-    uint restirPtBounceTailIndex;
+    uint restirPtUnusedPadding;
     uint restirPtTableLightCount;
 
     // M5.1-4: the original reconnection criteria [P 14]: minimum distance (2% of the smallest scene dimension) and
@@ -1449,6 +1447,14 @@ uint RestirPtCandidatesAtVertex(uint vertex)
         return 1u;
     }
 
+#if defined(PTS_X2NEE2)
+    // ptspeed Phase B (ENGINE_PTS_X2NEE2=1, off by default): half the light candidates at x2 and later (x2: 4 -> 2 with 16
+    // at x1). Unbiased (fewer RIS candidates), noisier.
+    if(vertex >= 2u)
+    {
+        return max(restirPtPrimaryCandidates / (2u * vertex * vertex), 1u);
+    }
+#endif
     return max(restirPtPrimaryCandidates / (vertex * vertex), 1u);
 }
 
@@ -1556,6 +1562,25 @@ struct RestirPtWalkEntry
     PathTraceLightSample lightSample;
 };
 
+#ifndef PTS_LIGHT_PREFETCH
+#define PTS_LIGHT_PREFETCH 0
+#endif
+#if PTS_LIGHT_PREFETCH && defined(RESTIR_PT_REGIR) && defined(RESTIR_PT_LIST_PROTOTYPE)
+// The scene-table index of walk member `member` (0 past the end; never loaded then).
+uint RestirPtWalkTableLight(ByteAddressBuffer structures, LightSamplingConstants listSampling, LightSamplingPools pools,
+    uint nominal, uint members, uint member)
+{
+    if(member >= members)
+    {
+        return 0u;
+    }
+
+    return member < nominal ?
+        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + member) * 4u) :
+        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - nominal) * 16u + 12u);
+}
+#endif
+
 float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint seed, uint vertex,
     bool meshLights, uint tileBase, inout uint shadowRays, out float3 diffuse, out uint lightIndex, out RestirPtNeeParts parts,
     out float sourceWeight)
@@ -1567,6 +1592,11 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
     g_restirPtTableLocalEstimate = 0.0f;
     g_restirPtNeeEnvironment = false;
 
+#if PTS_DIAG == 13
+    // Default-path diagnostics (timing only): no light candidates are evaluated past x1.
+    g_meshLightSampling = vertex == 1u;
+    return float3(0.0f, 0.0f, 0.0f);
+#endif
     // The hybrid: all of x1's direct light (table lights and environment) is the RTXDI direct pass's estimate, which the kernel adds
     // to its sums, so no kernel variant samples it here (below ReGIR's light threshold it was counted twice).
     if(vertex == 1u)
@@ -1827,16 +1857,41 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         RestirPtWalkEntry queueBack = (RestirPtWalkEntry)0;
         uint queued = 0u;
         uint member = 0u;
+#if PTS_LIGHT_PREFETCH
+        // Default-path check (2026-12-23, exact, ENGINE_PTS_LPREFETCH=1): the cheap scan software-pipelined (list entry two
+        // members ahead, record one ahead), so the list -> record chain overlaps the scan. Same values, same order.
+        uint nextTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, 0u);
+        uint afterTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, 1u);
+        GPULight nextCandidateLight = (GPULight)0;
+
+        if(members != 0u)
+        {
+            nextCandidateLight = SceneLightLoad(sceneLightBufferIndex, nextTableLight);
+        }
+#endif
 
         [loop]
         while(member < members || queued != 0u)
         {
             if(member < members)
             {
+#if PTS_LIGHT_PREFETCH
+                const uint light = nextTableLight;
+                const GPULight candidateLight = nextCandidateLight;
+                nextTableLight = afterTableLight;
+
+                if(member + 1u < members)
+                {
+                    nextCandidateLight = SceneLightLoad(sceneLightBufferIndex, nextTableLight);
+                }
+
+                afterTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, member + 2u);
+#else
                 const uint light = member < nominal ?
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + member) * 4u) :
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - nominal) * 16u + 12u);
                 const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
+#endif
                 // Emissive mesh lights yield no sample here (g_meshLightSampling), so no cheap target either.
                 const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
                 const float cheap = lightSample.valid && PathTraceDirectionOnSurface(surface, lightSample.direction) ?
@@ -2624,8 +2679,6 @@ struct RestirPtTreeResult
     // Gate validity indicator (RESTIR_PT_COUNTER_CLAMP_WOULD_ENGAGE): vertices j >= 2 whose NEE sum, or whose escape, would
     // exceed the production path tracer's absolute indirect clamp (its throughput divided by roulette survival, as there).
     uint wouldClamp;
-    // Wavefront: K2 stopped before its rays and queued them, with the path's state, for x2 trace and x3 shade.
-    bool deferred;
 };
 
 #if defined(RESTIR_PT_VISIBILITY_LAST)
@@ -2754,7 +2807,15 @@ static float3 g_restirPtPassedGlassTint = float3(1.0f, 1.0f, 1.0f);
 void RestirPtTraceInline(RayDesc ray, inout PathTracePayload payload, out RestirPtHitIdentity identity, bool evaluate)
 {
     identity = (RestirPtHitIdentity)0;
+#if PTS_DIAG == 5
+    // FW6 diagnostics: path rays opaque (no alpha-test candidates; occupancy and cost of the candidate loop).
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | PTS_RQ_SKIP_PROCEDURAL> query;
+#else
     RayQuery<RAY_FLAG_NONE | PTS_RQ_SKIP_PROCEDURAL> query;
+#endif
+#if PTS_DIAG == 3
+    ray.TMax = ray.TMin;
+#endif
     RESTIR_PT_TRACE_INLINE(query, RAY_FLAG_NONE | PATH_TRACE_OMM_RAY_FLAGS, ray);
 
 #if defined(PATH_TRACE_TRANSMISSION)
@@ -3226,6 +3287,11 @@ bool RestirPtSharcLookup(float3 position, float3 geometricNormal, bool deltaSurf
         }
     }
 
+#if PTS_DIAG == 12
+    // Default-path diagnostics (timing only): an admitted lookup returns a constant radiance without reading the cache.
+    radiance = float3(0.05f, 0.05f, 0.05f);
+    return true;
+#endif
     SharcHitData hit;
     hit.positionWorld = position;
     hit.normalWorld = geometricNormal;
@@ -3679,469 +3745,6 @@ void RestirPtStreamLastHitDecals(inout RestirPtTreeResult result, PathTracePaylo
     }
 }
 
-// -----------------------------------------------------------------------------
-// Wavefront W1: x2 shade (K2) -> x2 trace -> x3 shade (ENGINE_PTS_WAVEFRONT=0 keeps K2 tracing its own rays)
-// -----------------------------------------------------------------------------
-
-// K2 (x2 shade) stops at x2 once its NEE samples and its continuation are drawn, before any ray: it stores the shadow rays (the
-// table lights' sample and the sun's), the continuation x2 -> x3 and the path's state, and queues the path (compacted, per
-// class). x2 trace (RestirPtBounceTraceCS) only traces those rays; x3 shade (RestirPtBounceThirdCS) adds what they found,
-// rebuilds x3 from its hit record, looks it up in SHARC (or takes its escape) and adds every term in K2's order. Same randoms,
-// same rays, same sums: bit-identical. Only paths that end at x3 are deferred (SHARC on); mirror chains, frames with
-// directional table lights and paths whose rays leave from more than two distinct origins stay in K2.
-#if defined(RESTIR_PT_HYBRID_GI) && defined(RESTIR_PT_VISIBILITY_LAST) && defined(RESTIR_PT_SHARC) && !defined(PTS_WAVEFRONT_OFF)
-#define RESTIR_PT_BOUNCE_TAIL 1
-#else
-#define RESTIR_PT_BOUNCE_TAIL 0
-#endif
-
-#if RESTIR_PT_BOUNCE_TAIL
-// The record: word w of a slot at (w * pixelCount + slot) * 4 (structure of arrays, so a wave's lanes, which hold neighbouring
-// entries, read and write whole lines). A class's entry is its slot (the full class's from the top), so the two classes' lists
-// never meet. Groups of words are written only when the flags say they are there.
-static const uint RESTIR_PT_TAIL_FLAGS = 0u;
-static const uint RESTIR_PT_TAIL_POSITION = 1u;          // x2 (escape origin, GI sample)
-static const uint RESTIR_PT_TAIL_ORIGIN_A = 4u;          // ray origins (at most two distinct ones)
-static const uint RESTIR_PT_TAIL_ORIGIN_B = 7u;
-static const uint RESTIR_PT_TAIL_NORMAL = 10u;           // x2's geometric normal (GI sample)
-static const uint RESTIR_PT_TAIL_SHADOW_CONE = 13u;      // the cone the shadow rays' alpha tests read
-static const uint RESTIR_PT_TAIL_HIT_DISTANCE = 15u;     // x1's continuation length (extraction)
-static const uint RESTIR_PT_TAIL_NORMALIZED = 16u;       // its normalized hit distance
-static const uint RESTIR_PT_TAIL_GI_WEIGHT = 17u;        // x1's lobe weight (GI sample)
-static const uint RESTIR_PT_TAIL_SHARE = 20u;            // x1's diffuse share (10 bits a channel, as the hand-off)
-static const uint RESTIR_PT_TAIL_GI_PDF = 21u;
-static const uint RESTIR_PT_TAIL_SUMS = 22u;             // the stream's sum and diffuse sum so far
-static const uint RESTIR_PT_TAIL_TABLE = 28u;            // direction, distance, weighted value
-static const uint RESTIR_PT_TAIL_SUN = 35u;
-static const uint RESTIR_PT_TAIL_CONTINUATION = 42u;     // direction, throughput, survival, pdfAll, x2's GGX alpha, cone
-static const uint RESTIR_PT_TAIL_PIXEL = 53u;            // the path's pixel (x | y << 16)
-static const uint RESTIR_PT_TAIL_HIT_RECORD = 54u;       // x2 trace's result: x3's instance, primitive, barycentrics, distance
-static const uint RESTIR_PT_TAIL_PASSED = 59u;           // the glass tint x2 -> x3 passed (PATH_TRACE_TRANSMISSION)
-static const uint RESTIR_PT_TAIL_WORDS = 62u;
-// After the records: each class's dispatch arguments for x2 trace and x3 shade (x, y, z, the class's queued count), then
-// the queue of deferred slots (class 0 from the front, class 1 from the back).
-static const uint RESTIR_PT_TAIL_HEADER_WORDS = 8u;
-
-static const uint RESTIR_PT_TAIL_DEFERRED = 1u;
-static const uint RESTIR_PT_TAIL_CONTINUES = 2u;
-// bits 2-3: x2's sampled lobe, bits 4-5: x1's
-static const uint RESTIR_PT_TAIL_SHARP = 64u;
-static const uint RESTIR_PT_TAIL_MESH_LIGHTS = 128u;
-static const uint RESTIR_PT_TAIL_HAS_TABLE = 256u;
-static const uint RESTIR_PT_TAIL_HAS_SUN = 512u;
-static const uint RESTIR_PT_TAIL_HAS_SUMS = 1024u;
-static const uint RESTIR_PT_TAIL_COLLECT = 2048u;
-static const uint RESTIR_PT_TAIL_TABLE_B = 4096u;
-static const uint RESTIR_PT_TAIL_SUN_B = 8192u;
-static const uint RESTIR_PT_TAIL_CONTINUATION_B = 16384u;
-static const uint RESTIR_PT_TAIL_SHARC = 32768u;
-// Set by x2 trace: which shadow rays reached their light, whether the continuation hit, whether it passed tinting glass.
-static const uint RESTIR_PT_TAIL_TABLE_VISIBLE = 65536u;
-static const uint RESTIR_PT_TAIL_SUN_VISIBLE = 131072u;
-static const uint RESTIR_PT_TAIL_HIT_FOUND = 262144u;
-static const uint RESTIR_PT_TAIL_PASSED_TINT = 524288u;
-
-// K2's slot this thread writes (set by RestirPtBounceSecondCS).
-static uint g_restirPtTailSlot = 0u;
-
-uint RestirPtTailSlot(uint materialClass, uint entry)
-{
-    return materialClass == 0u ? entry : resolution.x * resolution.y - 1u - entry;
-}
-
-uint RestirPtTailAddress(uint slot, uint word)
-{
-    return (word * (resolution.x * resolution.y) + slot) * 4u;
-}
-
-// A class's dispatch arguments (4 words) after the records.
-uint RestirPtTailArgumentsAddress(uint materialClass)
-{
-    return (RESTIR_PT_TAIL_WORDS * (resolution.x * resolution.y) + 4u * materialClass) * 4u;
-}
-
-// A class's queued entry: class 0's from the front, class 1's from the back.
-uint RestirPtTailQueueAddress(uint materialClass, uint entry)
-{
-    const uint pixelCount = resolution.x * resolution.y;
-    const uint index = materialClass == 0u ? entry : pixelCount - 1u - entry;
-    return (RESTIR_PT_TAIL_WORDS * pixelCount + RESTIR_PT_TAIL_HEADER_WORDS + index) * 4u;
-}
-
-// Wavefront W1: adds the wave's deferred slots to its class's queue and raises x2 trace's and x3 shade's group rows (the K2
-// group shape: RESTIR_PT_BOUNCE_GROUP_ROW groups of RESTIR_PT_BOUNCE_LANES a row). Called by every lane of a K2 wave.
-void RestirPtTailEnqueue(uint materialClass, uint slot, bool deferred)
-{
-    const uint lanes = WaveActiveCountBits(deferred);
-
-    if(lanes == 0u)
-    {
-        return;
-    }
-
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    const uint arguments = RestirPtTailArgumentsAddress(materialClass);
-    uint first = 0u;
-
-    if(WaveIsFirstLane())
-    {
-        tail.InterlockedAdd(arguments + 12u, lanes, first);
-        const uint groups = (first + lanes + RESTIR_PT_BOUNCE_LANES - 1u) / RESTIR_PT_BOUNCE_LANES;
-        const uint rows = (groups + RESTIR_PT_BOUNCE_GROUP_ROW - 1u) / RESTIR_PT_BOUNCE_GROUP_ROW;
-        uint previous;
-        tail.InterlockedMax(arguments + 4u, rows, previous);
-    }
-
-    const uint entry = WaveReadLaneFirst(first) + WavePrefixCountBits(deferred);
-
-    if(deferred)
-    {
-        tail.Store(RestirPtTailQueueAddress(materialClass, entry), slot);
-    }
-}
-
-// The slot a queue entry names, or false past the class's count.
-bool RestirPtTailQueued(uint materialClass, uint entry, out uint slot)
-{
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    slot = 0u;
-
-    if(entry >= tail.Load(RestirPtTailArgumentsAddress(materialClass) + 12u))
-    {
-        return false;
-    }
-
-    slot = tail.Load(RestirPtTailQueueAddress(materialClass, entry));
-    return true;
-}
-
-void RestirPtTailStore(uint slot, uint word, uint value)
-{
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    tail.Store(RestirPtTailAddress(slot, word), value);
-}
-
-void RestirPtTailStore3(uint slot, uint word, float3 value)
-{
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    tail.Store(RestirPtTailAddress(slot, word), asuint(value.x));
-    tail.Store(RestirPtTailAddress(slot, word + 1u), asuint(value.y));
-    tail.Store(RestirPtTailAddress(slot, word + 2u), asuint(value.z));
-}
-
-uint RestirPtTailLoad(uint slot, uint word)
-{
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    return tail.Load(RestirPtTailAddress(slot, word));
-}
-
-float3 RestirPtTailLoad3(uint slot, uint word)
-{
-    RWByteAddressBuffer tail = ResourceDescriptorHeap[restirPtBounceTailIndex];
-    return asfloat(uint3(tail.Load(RestirPtTailAddress(slot, word)), tail.Load(RestirPtTailAddress(slot, word + 1u)),
-        tail.Load(RestirPtTailAddress(slot, word + 2u))));
-}
-
-bool RestirPtSameBits(float3 a, float3 b)
-{
-    return all(asuint(a) == asuint(b));
-}
-
-// Picks the stored origin slot for a ray's origin: A (taken by the first ray), else B (taken by the first that differs from
-// A). False when it differs from both (the path then stays in K2).
-bool RestirPtTailOrigin(float3 origin, inout uint origins, inout float3 originA, inout float3 originB, out bool useB)
-{
-    useB = false;
-
-    if(origins == 0u || RestirPtSameBits(origin, originA))
-    {
-        originA = origin;
-        origins = max(origins, 1u);
-        return true;
-    }
-
-    if(origins == 1u || RestirPtSameBits(origin, originB))
-    {
-        originB = origin;
-        origins = 2u;
-        useB = true;
-        return true;
-    }
-
-    return false;
-}
-
-
-// Wavefront W1, x2 trace: the deferred path's rays and nothing else. The shadow rays (table lights' first, then the sun's) leave
-// their visibility in the flags and their glass tint applied to their stored value; the continuation leaves x3's identity and
-// distance (or no hit) and the glass it passed. Returns the rays traced (statistics).
-void RestirPtTraceTailRays(uint slot, out uint shadowRays, out uint continuationRays)
-{
-    shadowRays = 0u;
-    continuationRays = 0u;
-    uint flags = RestirPtTailLoad(slot, RESTIR_PT_TAIL_FLAGS);
-
-    if((flags & (RESTIR_PT_TAIL_HAS_TABLE | RESTIR_PT_TAIL_HAS_SUN)) != 0u)
-    {
-        RayCone shadowCone;
-        shadowCone.width = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_SHADOW_CONE));
-        shadowCone.spread = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_SHADOW_CONE + 1u));
-        g_visibilityCone = shadowCone;
-
-        [loop]
-        for(uint pendingIndex = 0u; pendingIndex < 2u; ++pendingIndex)
-        {
-            const uint has = pendingIndex == 0u ? RESTIR_PT_TAIL_HAS_TABLE : RESTIR_PT_TAIL_HAS_SUN;
-
-            if((flags & has) == 0u)
-            {
-                continue;
-            }
-
-            const uint word = pendingIndex == 0u ? RESTIR_PT_TAIL_TABLE : RESTIR_PT_TAIL_SUN;
-            const uint originB = pendingIndex == 0u ? RESTIR_PT_TAIL_TABLE_B : RESTIR_PT_TAIL_SUN_B;
-            const float3 origin = RestirPtTailLoad3(slot, (flags & originB) != 0u ? RESTIR_PT_TAIL_ORIGIN_B :
-                RESTIR_PT_TAIL_ORIGIN_A);
-            const float3 direction = RestirPtTailLoad3(slot, word);
-            const float distance = asfloat(RestirPtTailLoad(slot, word + 3u));
-#if defined(PATH_TRACE_TRANSMISSION)
-            g_pathTraceShadowTint = float3(1.0f, 1.0f, 1.0f);
-#endif
-
-            if(PathTraceVisibleFrom(origin, direction, distance, shadowRays))
-            {
-                flags |= pendingIndex == 0u ? RESTIR_PT_TAIL_TABLE_VISIBLE : RESTIR_PT_TAIL_SUN_VISIBLE;
-#if defined(PATH_TRACE_TRANSMISSION)
-                // x3 shade adds value * tint, as K2 would: a tint of 1 leaves the value as it is.
-                if(any(g_pathTraceShadowTint != 1.0f))
-                {
-                    RestirPtTailStore3(slot, word + 4u, RestirPtTailLoad3(slot, word + 4u) * g_pathTraceShadowTint);
-                }
-#endif
-            }
-        }
-    }
-
-    if((flags & RESTIR_PT_TAIL_CONTINUES) != 0u)
-    {
-        RayDesc ray;
-        ray.Origin = RestirPtTailLoad3(slot, (flags & RESTIR_PT_TAIL_CONTINUATION_B) != 0u ? RESTIR_PT_TAIL_ORIGIN_B :
-            RESTIR_PT_TAIL_ORIGIN_A);
-        ray.Direction = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_CONTINUATION);
-        ray.TMin = 0.0f;
-        ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-        RayCone continuationCone;
-        continuationCone.width = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 9u));
-        continuationCone.spread = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 10u));
-        g_pathTraceHitCone = continuationCone;
-        g_visibilityCone = continuationCone;
-#if defined(PATH_TRACE_TRANSMISSION)
-        g_pathTraceAdmitGlass = false;
-#endif
-        PathTracePayload payload = (PathTracePayload)0;
-        payload.hitDistance = -1.0f;
-        RestirPtHitIdentity identity;
-        RestirPtTraceInline(ray, payload, identity, false);
-        ++continuationRays;
-
-        if(payload.hitDistance >= 0.0f)
-        {
-            flags |= RESTIR_PT_TAIL_HIT_FOUND;
-            RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_RECORD, identity.instance);
-            RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_RECORD + 1u, identity.primitive);
-            RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_RECORD + 2u, asuint(identity.barycentrics.x));
-            RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_RECORD + 3u, asuint(identity.barycentrics.y));
-            RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_RECORD + 4u, asuint(payload.hitDistance));
-        }
-
-#if defined(PATH_TRACE_TRANSMISSION)
-        if(any(g_restirPtPassedGlassTint != 1.0f))
-        {
-            flags |= RESTIR_PT_TAIL_PASSED_TINT;
-            RestirPtTailStore3(slot, RESTIR_PT_TAIL_PASSED, g_restirPtPassedGlassTint);
-        }
-#endif
-    }
-
-    RestirPtTailStore(slot, RESTIR_PT_TAIL_FLAGS, flags);
-}
-
-// Wavefront W1, x3 shade: adds what x2 trace found in K2's order (the visible shadow rays' values, then x3's escape, emission,
-// SHARC lookup and decals). x3's payload is rebuilt from its identity with the ray's own direction and distance.
-RestirPtTreeResult RestirPtShadeTail(uint slot, uint flags, out float normalizedHitDistance)
-{
-    RestirPtTreeResult result;
-    result.stream = RestirPtEmptyStream();
-    result.continuationRays = 0u;
-    result.shadowRays = 0u;
-    result.wouldClamp = 0u;
-    result.deferred = false;
-    g_restirPtZeroBits = 0u;
-
-    const uint x2Lobe = (flags >> 2u) & 3u;
-    const uint x1Lobe = (flags >> 4u) & 3u;
-    const uint lobes = x1Lobe | (x2Lobe << 2u);
-    result.primaryHitDistance = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_DISTANCE));
-    result.primarySpecular = x1Lobe != RESTIR_PT_LOBE_COSINE;
-    normalizedHitDistance = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_NORMALIZED));
-    const float3 position = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_POSITION);
-    const uint shareBits = RestirPtTailLoad(slot, RESTIR_PT_TAIL_SHARE);
-    const float3 diffuseShare = float3(shareBits & 1023u, (shareBits >> 10u) & 1023u, (shareBits >> 20u) & 1023u) *
-        (1.0f / 1023.0f);
-
-    const bool collect = (flags & RESTIR_PT_TAIL_COLLECT) != 0u;
-    g_restirPtGiCollect = collect;
-    g_restirPtGiValid = collect;
-    g_restirPtGiPdf = 0.0f;
-    g_restirPtGiSum = float3(0.0f, 0.0f, 0.0f);
-    g_restirPtGiDiffuseSum = float3(0.0f, 0.0f, 0.0f);
-    g_restirPtGiLobeWeight = float3(0.0f, 0.0f, 0.0f);
-
-    if(collect)
-    {
-        g_restirPtGiPdf = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_GI_PDF));
-        g_restirPtGiLobeWeight = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_GI_WEIGHT);
-        g_restirPtGiPosition = position;
-        g_restirPtGiNormal = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_NORMAL);
-    }
-
-    if((flags & RESTIR_PT_TAIL_HAS_SUMS) != 0u)
-    {
-        result.stream.sum = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_SUMS);
-        result.stream.diffuseSum = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_SUMS + 3u);
-
-        if(collect)
-        {
-            // While K2 collects, every value it adds goes to both sums alike, from zero: they are equal.
-            g_restirPtGiSum = result.stream.sum;
-            g_restirPtGiDiffuseSum = result.stream.diffuseSum;
-        }
-    }
-
-    // The visible shadow rays' values (tinted by x2 trace), table lights' first, then the sun's.
-    [loop]
-    for(uint pendingIndex = 0u; pendingIndex < 2u; ++pendingIndex)
-    {
-        const uint visible = pendingIndex == 0u ? RESTIR_PT_TAIL_TABLE_VISIBLE : RESTIR_PT_TAIL_SUN_VISIBLE;
-
-        if((flags & visible) != 0u)
-        {
-            const float3 value = RestirPtTailLoad3(slot, (pendingIndex == 0u ? RESTIR_PT_TAIL_TABLE : RESTIR_PT_TAIL_SUN) + 4u);
-            RestirPtAddToStream(result.stream, value, value * diffuseShare);
-        }
-    }
-
-    if((flags & RESTIR_PT_TAIL_CONTINUES) == 0u)
-    {
-        return result;
-    }
-
-    RayDesc ray;
-    ray.Origin = RestirPtTailLoad3(slot, (flags & RESTIR_PT_TAIL_CONTINUATION_B) != 0u ? RESTIR_PT_TAIL_ORIGIN_B :
-        RESTIR_PT_TAIL_ORIGIN_A);
-    ray.Direction = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_CONTINUATION);
-    ray.TMin = 0.0f;
-    ray.TMax = PATH_TRACE_DISTANT_LIGHT_DISTANCE;
-    float3 nextThroughput = RestirPtTailLoad3(slot, RESTIR_PT_TAIL_CONTINUATION + 3u);
-    const float survival = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 6u));
-    const float pdfAll = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 7u));
-    const float alpha = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 8u));
-    RayCone continuationCone;
-    continuationCone.width = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 9u));
-    continuationCone.spread = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_CONTINUATION + 10u));
-    const bool delta = x2Lobe == RESTIR_PT_LOBE_DELTA;
-    const bool meshLights = (flags & RESTIR_PT_TAIL_MESH_LIGHTS) != 0u;
-#if defined(PATH_TRACE_TRANSMISSION)
-    if((flags & RESTIR_PT_TAIL_PASSED_TINT) != 0u)
-    {
-        nextThroughput *= RestirPtTailLoad3(slot, RESTIR_PT_TAIL_PASSED);
-    }
-#endif
-
-    if((flags & RESTIR_PT_TAIL_HIT_FOUND) == 0u)
-    {
-        const float3 radiance = RestirPtEscapeRadiance(position, ray.Direction, delta, pdfAll);
-        const float3 contribution = nextThroughput * radiance;
-        RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
-            contribution * diffuseShare, survival, 3u, RESTIR_PT_END_ESCAPE, 0u), RestirPtNoReconnection(), lobes), 0.0f);
-        return result;
-    }
-
-    const uint hitInstance = RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_RECORD);
-    const uint hitPrimitive = RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_RECORD + 1u);
-    const float2 hitBarycentrics = asfloat(uint2(RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_RECORD + 2u),
-        RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_RECORD + 3u)));
-    const float hitT = asfloat(RestirPtTailLoad(slot, RESTIR_PT_TAIL_HIT_RECORD + 4u));
-    const RestirPtInstanceTransform hitTransform = RestirPtLoadInstanceTransform(hitInstance);
-
-    PathTracePayload payload;
-    payload.hitDistance = hitT;
-    payload.geometricNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.shadingNormal = float3(0.0f, 0.0f, 1.0f);
-    payload.uv = float2(0.0f, 0.0f);
-    payload.materialIndex = 0u;
-    payload.rayConeHit = RAY_CONE_HIT_LEVEL_ZERO;
-    g_pathTraceHitCone = continuationCone;
-    g_visibilityCone = continuationCone;
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-    g_restirPtSharpContinuation = (flags & RESTIR_PT_TAIL_SHARP) != 0u;
-#endif
-    {
-#define PATH_TRACE_HIT_INSTANCE_ID hitInstance
-#define PATH_TRACE_HIT_PRIMITIVE_INDEX hitPrimitive
-#define PATH_TRACE_HIT_BARYCENTRICS hitBarycentrics
-#define PATH_TRACE_HIT_WORLD_TO_OBJECT hitTransform.worldToObject
-#define PATH_TRACE_HIT_OBJECT_TO_WORLD hitTransform.objectToWorld
-#define PATH_TRACE_HIT_WORLD_RAY_DIRECTION ray.Direction
-#define PATH_TRACE_HIT_T hitT
-#include "../PathTraceClosestHitBody.hlsli"
-#undef PATH_TRACE_HIT_INSTANCE_ID
-#undef PATH_TRACE_HIT_PRIMITIVE_INDEX
-#undef PATH_TRACE_HIT_BARYCENTRICS
-#undef PATH_TRACE_HIT_WORLD_TO_OBJECT
-#undef PATH_TRACE_HIT_OBJECT_TO_WORLD
-#undef PATH_TRACE_HIT_WORLD_RAY_DIRECTION
-#undef PATH_TRACE_HIT_T
-    }
-#if defined(PATH_TRACE_SURFACE_DETAIL_RELIEF)
-    g_restirPtSharpContinuation = false;
-#endif
-
-    float3 emission = PathTraceHitEmission(payload);
-
-    if(any(emission > 0.0f))
-    {
-        emission *= PathTraceMeshLightHitWeight(payload, ray.Direction, delta ? 0.0f : pdfAll, meshLights);
-    }
-
-    if(any(emission > 0.0f))
-    {
-        const float3 contribution = nextThroughput * emission;
-        RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
-            contribution * diffuseShare, survival, 3u, RESTIR_PT_END_EMISSION, 0u), RestirPtNoReconnection(), lobes), 0.0f);
-    }
-
-    if((flags & RESTIR_PT_TAIL_SHARC) != 0u)
-    {
-        float3 cacheNormal;
-        bool cacheDelta;
-        float3 cached;
-
-        if(RestirPtSharcHitInputs(payload, ray.Direction, cacheNormal, cacheDelta) && RestirPtSharcLookup(ray.Origin +
-            ray.Direction * payload.hitDistance, cacheNormal, cacheDelta, x2Lobe, alpha, payload.hitDistance, cached))
-        {
-            const float3 contribution = nextThroughput * cached;
-            RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
-                contribution * diffuseShare, survival, 3u, RESTIR_PT_END_CACHE, 0u), RestirPtNoReconnection(), lobes), 0.0f);
-        }
-    }
-
-    RestirPtStreamLastHitDecals(result, payload, ray, continuationCone, delta ? 0.0f : pdfAll, meshLights, nextThroughput,
-        diffuseShare, survival, 3u, lobes, false, 0.0f);
-    return result;
-}
-#endif
-
 // Which part of the path a kernel traces (always a literal): K1's x1 (a hit leaves in handoff), or K2's x2 onward (from handoff;
 // firstVertex is not read).
 static const uint RESTIR_PT_STAGE_FIRST = 1u;
@@ -4157,7 +3760,6 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
     result.primaryHitDistance = PATH_TRACE_EXTRACTION_NO_SPECULAR;
     result.primarySpecular = false;
     result.wouldClamp = 0u;
-    result.deferred = false;
     g_restirPtZeroBits = 0u;
 #if defined(RESTIR_PT_HYBRID_GI)
     g_restirPtGiCollect = false;
@@ -4736,127 +4338,6 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         }
 #endif
 
-#if RESTIR_PT_BOUNCE_TAIL
-        // Wavefront W1: a path that ends at x3 (SHARC's ending or the depth limit; or ends here) leaves its rays to x2 trace.
-        // Frames with directional table lights keep their pending values in the GI planes, which x3 shade does not read: those
-        // stay in K2.
-        if(stage == RESTIR_PT_STAGE_SECOND && vertex == 2u && restirPtBounceTailIndex != 0xFFFFFFFFu && pendingDirectional == 0u &&
-            (!continues || maxPathDepth == 2u || (maxPathDepth >= 3u && restirPtSharcCapacity != 0u &&
-            !(lobeSample.lobe == RESTIR_PT_LOBE_DELTA && (prefix.lobes & 3u) == RESTIR_PT_LOBE_DELTA))))
-        {
-            const bool hasTable = pendingTable.distance > 0.0f;
-            const bool hasSun = pendingSun.distance > 0.0f;
-            uint origins = 0u;
-            float3 originA = float3(0.0f, 0.0f, 0.0f);
-            float3 originB = float3(0.0f, 0.0f, 0.0f);
-            bool tableB = false;
-            bool sunB = false;
-            bool continuationB = false;
-            bool placed = true;
-
-            if(hasTable)
-            {
-                placed = RestirPtTailOrigin(PathTraceSurfaceRayOrigin(position, surface, pendingTable.direction), origins,
-                    originA, originB, tableB);
-            }
-
-            if(placed && hasSun)
-            {
-                placed = RestirPtTailOrigin(PathTraceSurfaceRayOrigin(position, surface, pendingSun.direction), origins,
-                    originA, originB, sunB);
-            }
-
-            if(placed && continues)
-            {
-                placed = RestirPtTailOrigin(PathTraceSurfaceRayOrigin(position, surface, lobeSample.direction), origins,
-                    originA, originB, continuationB);
-            }
-
-            if(placed)
-            {
-                const uint slot = g_restirPtTailSlot;
-                const bool hasSums = any(result.stream.sum != 0.0f) || any(result.stream.diffuseSum != 0.0f);
-                const bool collect = g_restirPtGiCollect;
-                const uint flags = RESTIR_PT_TAIL_DEFERRED | (continues ? RESTIR_PT_TAIL_CONTINUES : 0u) |
-                    ((lobeSample.lobe & 3u) << 2u) | ((handoff.lobe & 3u) << 4u) |
-                    (!continuationRough ? RESTIR_PT_TAIL_SHARP : 0u) |
-                    (hasNonDeltaLobe && RestirPtSamplesMeshLights(vertex, prefix.lobes) ? RESTIR_PT_TAIL_MESH_LIGHTS : 0u) |
-                    (hasTable ? RESTIR_PT_TAIL_HAS_TABLE : 0u) | (hasSun ? RESTIR_PT_TAIL_HAS_SUN : 0u) |
-                    (hasSums ? RESTIR_PT_TAIL_HAS_SUMS : 0u) | (collect ? RESTIR_PT_TAIL_COLLECT : 0u) |
-                    (tableB ? RESTIR_PT_TAIL_TABLE_B : 0u) | (sunB ? RESTIR_PT_TAIL_SUN_B : 0u) |
-                    (continuationB ? RESTIR_PT_TAIL_CONTINUATION_B : 0u) |
-                    (continues && maxPathDepth >= 3u ? RESTIR_PT_TAIL_SHARC : 0u);
-                RestirPtTailStore(slot, RESTIR_PT_TAIL_FLAGS, flags);
-                RestirPtTailStore(slot, RESTIR_PT_TAIL_PIXEL, pixel.x | (pixel.y << 16u));
-                RestirPtTailStore3(slot, RESTIR_PT_TAIL_POSITION, position);
-
-                if(origins >= 1u)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_ORIGIN_A, originA);
-                }
-
-                if(origins >= 2u)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_ORIGIN_B, originB);
-                }
-
-                RestirPtTailStore(slot, RESTIR_PT_TAIL_HIT_DISTANCE, asuint(handoff.hitDistance));
-                RestirPtTailStore(slot, RESTIR_PT_TAIL_NORMALIZED, asuint(handoff.normalizedHitDistance));
-                const uint3 share = uint3(round(saturate(diffuseShare) * 1023.0f));
-                RestirPtTailStore(slot, RESTIR_PT_TAIL_SHARE, share.r | (share.g << 10u) | (share.b << 20u));
-
-                if(collect)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_NORMAL, surface.geometricNormal);
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_GI_WEIGHT, g_restirPtGiLobeWeight);
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_GI_PDF, asuint(g_restirPtGiPdf));
-                }
-
-                if(hasSums)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_SUMS, result.stream.sum);
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_SUMS + 3u, result.stream.diffuseSum);
-                }
-
-                if(hasTable || hasSun)
-                {
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_SHADOW_CONE, asuint(g_visibilityCone.width));
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_SHADOW_CONE + 1u, asuint(g_visibilityCone.spread));
-                }
-
-                if(hasTable)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_TABLE, pendingTable.direction);
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_TABLE + 3u, asuint(pendingTable.distance));
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_TABLE + 4u, pendingTable.value);
-                }
-
-                if(hasSun)
-                {
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_SUN, pendingSun.direction);
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_SUN + 3u, asuint(pendingSun.distance));
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_SUN + 4u, pendingSun.value);
-                }
-
-                if(continues)
-                {
-                    const RayCone continuationCone = RayConeScatter(vertexCone, 0.0f, vertexCurvature, PathTraceConeAlpha(surface,
-                        lobeSample.lobe == RESTIR_PT_LOBE_COSINE, lobeSample.lobe == RESTIR_PT_LOBE_DELTA));
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_CONTINUATION, lobeSample.direction);
-                    RestirPtTailStore3(slot, RESTIR_PT_TAIL_CONTINUATION + 3u, nextThroughput);
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_CONTINUATION + 6u, asuint(survival));
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_CONTINUATION + 7u, asuint(lobeSample.pdfAll));
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_CONTINUATION + 8u, asuint(PathTraceGGXAlpha(surface.material.roughness)));
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_CONTINUATION + 9u, asuint(continuationCone.width));
-                    RestirPtTailStore(slot, RESTIR_PT_TAIL_CONTINUATION + 10u, asuint(continuationCone.spread));
-                }
-
-                result.deferred = true;
-                return result;
-            }
-        }
-#endif
-
 #if defined(RESTIR_PT_VISIBILITY_LAST)
         // The vertex's shadow rays, in the order its samples were drawn: the table lights' (or environment's), each directional
         // table light's, the sun's. One loop, so the kernel has one shadow ray.
@@ -4902,7 +4383,6 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             break;
         }
 #endif
-
 
         RayDesc ray;
         ray.Origin = PathTraceSurfaceRayOrigin(position, surface, lobeSample.direction);
@@ -4956,6 +4436,44 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         if(primary)
         {
             result.primaryHitDistance = payload.hitDistance < 0.0f ? PATH_TRACE_HALF_MAXIMUM : payload.hitDistance;
+        }
+
+        // Area lights (AL2): a visible panel in front of the hit (or along the escape) ends the path with its light, streamed as
+        // an emissive end (never reused by shifts, like an emissive surface's). Its MIS weight is against x_vertex's light
+        // sampling of the same point: every vertex's NEE samples Area Lights, and x1's is the RTXDI direct pass's, which samples
+        // them too with the same density. A continuation into the relief around the raster primary ends with no light.
+        if(PathTraceFrameHasAreaLights())
+        {
+            const AreaLightHit areaHit = SceneAreaLightTrace(sceneLightBufferIndex, ray.Origin, ray.Direction,
+                payload.hitDistance < 0.0f ? ray.TMax : payload.hitDistance);
+
+            if(areaHit.hit)
+            {
+                if(primary)
+                {
+                    result.primaryHitDistance = areaHit.distance;
+                }
+
+                float3 emission = areaHit.radiance * AreaLightRangeWindow(areaHit.area.signedRange,
+                    length(areaHit.area.centre - ray.Origin)) * PathTraceAreaLightHitWeight(areaHit.area, ray.Origin,
+                    areaHit.position, lobeSample.lobe == RESTIR_PT_LOBE_DELTA ? 0.0f : lobeSample.pdfAll, hasNonDeltaLobe);
+                emission = all(isfinite(emission)) ? max(emission, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+
+                if(!reliefBlocked && any(emission > 0.0f))
+                {
+                    const float3 contribution = nextThroughput * emission;
+                    RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
+                        contribution * diffuseShare, survival, vertex + 1u, RESTIR_PT_END_EMISSION, 0u),
+                        RestirPtNoReconnection(), prefix.lobes), RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 5u));
+
+                    if(vertex >= 2u && PathTraceLuminance(contribution / survival) > PATH_TRACE_INDIRECT_LUMINANCE_CLAMP)
+                    {
+                        ++result.wouldClamp;
+                    }
+                }
+
+                break;
+            }
         }
 
         if(payload.hitDistance < 0.0f)
@@ -5027,6 +4545,54 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
             // x1's lobe weight (its throughput is 1), with the glass its ray passed.
             g_restirPtGiLobeWeight = nextThroughput;
         }
+
+#if defined(PTS_X2SHARC) && defined(RESTIR_PT_SHARC)
+        // ptspeed Phase B (ENGINE_PTS_X2SHARC=1, off by default): a path whose x1 continuation took the cosine lobe ends at
+        // x2 in the cache when SHARC admits x2 and holds an entry: x2's emission and the cache's outgoing radiance there
+        // replace x2's light sampling and everything after it, and K2 never sees the pixel. The cache ending counts as
+        // bounce light (length 3); otherwise the path continues as usual.
+        if(stage == RESTIR_PT_STAGE_FIRST && lobeSample.lobe == RESTIR_PT_LOBE_COSINE && !reliefBlocked &&
+            restirPtSharcCapacity != 0u)
+        {
+            float3 cacheNormal;
+            bool cacheDelta;
+            float3 cached;
+            const float3 x2 = ray.Origin + ray.Direction * payload.hitDistance;
+
+            if(RestirPtSharcHitInputs(payload, ray.Direction, cacheNormal, cacheDelta) && RestirPtSharcLookup(x2, cacheNormal,
+                cacheDelta, lobeSample.lobe, PathTraceGGXAlpha(surface.material.roughness), payload.hitDistance, cached))
+            {
+                if(giBounce)
+                {
+                    g_restirPtGiPosition = x2;
+                    g_restirPtGiNormal = cacheNormal;
+                    g_restirPtGiValid = true;
+                }
+
+                float3 emission = PathTraceHitEmission(payload);
+
+                if(any(emission > 0.0f))
+                {
+                    emission *= PathTraceMeshLightHitWeight(payload, lobeSample.direction, lobeSample.pdfAll,
+                        hasNonDeltaLobe);
+                }
+
+                if(any(emission > 0.0f))
+                {
+                    const float3 contribution = nextThroughput * emission;
+                    RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
+                        contribution * diffuseShare, survival, vertex + 1u, RESTIR_PT_END_EMISSION, 0u),
+                        RestirPtNoReconnection(), prefix.lobes), RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 5u));
+                }
+
+                const float3 contribution = nextThroughput * cached;
+                RestirPtStreamCandidate(result.stream, RestirPtWithReconnection(RestirPtMakeCandidate(contribution,
+                    contribution * diffuseShare, survival, vertex + 2u, RESTIR_PT_END_CACHE, 0u), RestirPtNoReconnection(),
+                    prefix.lobes), RestirPtRandom(seed, vertex, RESTIR_PT_DIMENSION_STREAM + 4u));
+                return result;
+            }
+        }
+#endif
 
         // K1 ends here: K2 evaluates the hit.
         if(stage == RESTIR_PT_STAGE_FIRST)
@@ -5833,6 +5399,9 @@ void RestirPtListPixels(uint2 pixel, uint materialClass, bool listed, uint sortK
 [numthreads(RESTIR_PT_GROUP_SIZE, RESTIR_PT_GROUP_SIZE, 1)]
 void RestirPtBounceFirstCS(uint3 thread : SV_DispatchThreadID)
 {
+#if PTS_DIAG == 1
+    return;
+#endif
 #if defined(PATH_TRACE_TRANSMISSION)
     // P-03: the kernels' path rays pass opted-in glass, except x1's transmission (RestirPtTracePathTree).
     g_pathTraceAdmitGlass = false;
@@ -5882,6 +5451,9 @@ void RestirPtBounceFirstCS(uint3 thread : SV_DispatchThreadID)
 [numthreads(RESTIR_PT_BOUNCE_LANES, 1, 1)]
 void RestirPtBounceSecondCS(uint3 thread : SV_DispatchThreadID)
 {
+#if PTS_DIAG == 1
+    return;
+#endif
 #if defined(PATH_TRACE_TRANSMISSION)
     g_pathTraceAdmitGlass = false;
 #endif
@@ -5904,77 +5476,11 @@ void RestirPtBounceSecondCS(uint3 thread : SV_DispatchThreadID)
         const uint sampleIndex = accumulatedSamples + sampleOffset;
         PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);
         RestirPtHandoff handoff = RestirPtLoadHandoff(pixel);
-#if RESTIR_PT_BOUNCE_TAIL
-        g_restirPtTailSlot = RestirPtTailSlot(materialClass, entry);
-#endif
         tree = RestirPtTracePathTree(pixel, sampleIndex, (PathTraceRasterFirstVertex)0,
             RestirPtInitialSeed(pixel, sampleIndex), RESTIR_PT_STAGE_SECOND, handoff);
-
-        if(!tree.deferred)
-        {
-            RestirPtFinishSample(pixel, sampleOffset, true, tree, handoff.normalizedHitDistance, rejectedSamples);
-        }
-    }
-
-#if RESTIR_PT_BOUNCE_TAIL
-    if(restirPtBounceTailIndex != 0xFFFFFFFFu)
-    {
-        RestirPtTailEnqueue(materialClass, RestirPtTailSlot(materialClass, entry), tree.deferred);
-    }
-#endif
-    RestirPtBounceStatistics(tree, 0u, rejectedSamples);
-}
-
-// Wavefront W1, x2 trace: a class's queued paths' rays (RestirPtTraceTailRays), no shading.
-[numthreads(RESTIR_PT_BOUNCE_LANES, 1, 1)]
-void RestirPtBounceTraceCS(uint3 thread : SV_DispatchThreadID)
-{
-#if RESTIR_PT_BOUNCE_TAIL
-#if defined(PATH_TRACE_TRANSMISSION)
-    g_pathTraceAdmitGlass = false;
-#endif
-    const uint entry = thread.y * (RESTIR_PT_BOUNCE_GROUP_ROW * RESTIR_PT_BOUNCE_LANES) + thread.x;
-    const uint materialClass = GPU_MATERIAL_HIT_FEATURES ? 1u : 0u;
-    RestirPtTreeResult tree = (RestirPtTreeResult)0;
-    uint slot;
-
-    if(RestirPtTailQueued(materialClass, entry, slot))
-    {
-        const uint packed = RestirPtTailLoad(slot, RESTIR_PT_TAIL_PIXEL);
-        PathTraceSetLightSampleSeed(uint2(packed & 0xFFFFu, packed >> 16u), restirPtFrameIndex);
-        RestirPtTraceTailRays(slot, tree.shadowRays, tree.continuationRays);
-    }
-
-    RestirPtBounceStatistics(tree, 0u, 0u);
-#endif
-}
-
-// Wavefront W1, x3 shade: a class's queued paths, from what x2 trace left (RestirPtShadeTail), then the sample's finish.
-[numthreads(RESTIR_PT_BOUNCE_LANES, 1, 1)]
-void RestirPtBounceThirdCS(uint3 thread : SV_DispatchThreadID)
-{
-#if RESTIR_PT_BOUNCE_TAIL
-#if defined(PATH_TRACE_TRANSMISSION)
-    g_pathTraceAdmitGlass = false;
-#endif
-    const uint entry = thread.y * (RESTIR_PT_BOUNCE_GROUP_ROW * RESTIR_PT_BOUNCE_LANES) + thread.x;
-    const uint sampleOffset = restirPtBounceSample;
-    const uint materialClass = GPU_MATERIAL_HIT_FEATURES ? 1u : 0u;
-    RestirPtTreeResult tree = (RestirPtTreeResult)0;
-    uint rejectedSamples = 0u;
-    uint slot;
-
-    if(RestirPtTailQueued(materialClass, entry, slot))
-    {
-        const uint packed = RestirPtTailLoad(slot, RESTIR_PT_TAIL_PIXEL);
-        const uint2 pixel = uint2(packed & 0xFFFFu, packed >> 16u);
-        PathTraceSetLightSampleSeed(pixel, restirPtFrameIndex);
-        float normalizedHitDistance;
-        tree = RestirPtShadeTail(slot, RestirPtTailLoad(slot, RESTIR_PT_TAIL_FLAGS), normalizedHitDistance);
-        RestirPtFinishSample(pixel, sampleOffset, true, tree, normalizedHitDistance, rejectedSamples);
+        RestirPtFinishSample(pixel, sampleOffset, true, tree, handoff.normalizedHitDistance, rejectedSamples);
     }
 
     RestirPtBounceStatistics(tree, 0u, rejectedSamples);
-#endif
 }
 #endif

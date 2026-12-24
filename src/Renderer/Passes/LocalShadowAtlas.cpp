@@ -18,6 +18,14 @@ namespace
 {
     constexpr std::uint32_t SceneLightPoint = 0u;
     constexpr std::uint32_t SceneLightSpot = 1u;
+    // Area lights (A4, AL7): ray hits light Area Lights as a point at the centre with a cosine lobe, so they join the world
+    // cells (never the atlas); their reach adds the panel's bounding radius, their order their on-axis intensity L * A.
+    constexpr std::uint32_t SceneLightArea = 6u;
+
+    float CellLightReach(const GPULight& light)
+    {
+        return std::abs(light.range) + (light.type == SceneLightArea ? (std::max)(light.padding[1], 0.0f) : 0.0f);
+    }
     // Spots wider than this (cos of the half angle, 60°) take six faces as a point does.
     constexpr float SingleFaceSpotCosine = 0.5f;
 
@@ -534,11 +542,11 @@ void LocalShadowAtlas::BuildGrid(const SceneLightTable& table, const int (&origi
     for(std::uint32_t index = 0; index < lightCount; ++index)
     {
         const GPULight& light = table.lights[index];
-        const float range = std::abs(light.range);
-        const float luminance = Luminance(light.radiance);
+        const float range = CellLightReach(light);
+        const float luminance = Luminance(light.radiance) * (light.type == SceneLightArea ? light.cosInnerCone : 1.0f);
 
-        if((light.type == SceneLightPoint || light.type == SceneLightSpot) && range > 0.0f && std::isfinite(range) &&
-            luminance > 0.0f)
+        if((light.type == SceneLightPoint || light.type == SceneLightSpot || light.type == SceneLightArea) && range > 0.0f &&
+            std::isfinite(range) && luminance > 0.0f)
         {
             order.emplace_back(luminance, index);
         }
@@ -549,7 +557,7 @@ void LocalShadowAtlas::BuildGrid(const SceneLightTable& table, const int (&origi
     for(const auto& [luminance, lightIndex] : order)
     {
         const GPULight& light = table.lights[lightIndex];
-        const float range = std::abs(light.range);
+        const float range = CellLightReach(light);
         int low[3];
         int high[3];
         bool outside = false;

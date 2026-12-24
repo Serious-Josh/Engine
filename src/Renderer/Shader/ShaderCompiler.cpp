@@ -102,8 +102,31 @@ namespace
 
         static constexpr Switch switches[] = {
             {"ENGINE_PTS_RQFLAGS", L"PTS_RQFLAGS_OFF=1", "0"},
-            // Wavefront W1: K2 traces its own rays again (no x2 trace / x3 shade).
-            {"ENGINE_PTS_WAVEFRONT", L"PTS_WAVEFRONT_OFF=1", "0"},
+            // FW6 diagnostics (timing only, images are wrong; build\ptspeed\DIAG_REPORT.md): ENGINE_PTS_DIAG=1 empties every
+            // Path Tracing kernel (launch and boundary floor), 2 answers every shadow ray "visible" without tracing (shadow RT
+            // cost), 3 gives every path ray an empty interval (path RT cost; later kernels see misses). 4 is host-only (each
+            // direct and GI stage dispatched twice, the second timed as <stage>Repeat: warm-cache cost).
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=1", "1"},
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=2", "2"},
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=3", "3"},
+            // 5 makes path and shadow rays opaque (no alpha-test candidates: the alpha-test share of the ray cost).
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=5", "5"},
+            // Default-path knock-outs (build\ptspeed\DEFAULT_PATH_REPORT.md, timing only): 10 constant material at hits, 11 no vertex
+            // fetch at hits, 12 SHARC lookups constant, 13 no light candidates evaluated, 15 x1 decode only.
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=10", "10"}, {"ENGINE_PTS_DIAG", L"PTS_DIAG=11", "11"},
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=12", "12"}, {"ENGINE_PTS_DIAG", L"PTS_DIAG=13", "13"},
+            {"ENGINE_PTS_DIAG", L"PTS_DIAG=15", "15"},
+            // Default-path check (exact, off by default): ENGINE_PTS_LPREFETCH=1 software-pipelines the light walks' cheap scans.
+            {"ENGINE_PTS_LPREFETCH", L"PTS_LIGHT_PREFETCH=1", "1"},
+            // Phase B (near-identical, off by default): ENGINE_PTS_DIOMM2=1 forces two-state micromaps on the ReSTIR DI
+            // library's rays (direct shadows, hybrid GI), as the ReSTIR PT rays already do.
+            {"ENGINE_PTS_DIOMM2", L"PTS_DI_OMM2=1", "1"},
+            // Phase B: ENGINE_PTS_X2NEE2=1 halves the light candidates at x2 and later vertices.
+            {"ENGINE_PTS_X2NEE2", L"PTS_X2NEE2=1", "1"},
+            // Phase B: ENGINE_PTS_X2SHARC=1 ends cosine-lobe paths at x2 in the cache (SHARC) where it holds an entry.
+            {"ENGINE_PTS_X2SHARC", L"PTS_X2SHARC=1", "1"},
+            // Phase B: ENGINE_PTS_LEAFX2=1 shades translucent sheets past x1 as opaque (albedo kept).
+            {"ENGINE_PTS_LEAFX2", L"PTS_LEAFX2=1", "1"},
         };
 
         for(const Switch& entry : switches)
@@ -115,6 +138,12 @@ namespace
                 arguments.push_back(L"-D");
                 arguments.push_back(entry.define);
             }
+        }
+
+        // DIOMM2 uses bit 10 (NVAPI_RAY_FLAG_FORCE_OMM_2_STATE_EX), which DXC would read as DXR 1.2's flag (see M6 below).
+        if(const char* value = DevelopmentSwitch("ENGINE_PTS_DIOMM2"); value != nullptr && std::string(value) == "1")
+        {
+            arguments.push_back(L"-Wno-hlsl-rayquery-flags");
         }
     }
 

@@ -4,6 +4,7 @@
 #include "Math/Math.h"
 #include "Renderer/ColorPurity.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -13,7 +14,41 @@ enum class LightType : std::uint32_t
 {
     Point = 0,
     Spot = 1,
-    Directional = 2
+    Directional = 2,
+    // Area lights (2026-12-23, decisions AL1-AL8): a planar emitter (LightComponent::areaShape) facing local +Z.
+    Area = 3
+};
+
+// Area lights AL1: the emitting shape of an Area Light. Persisted as u32 and as a name; keep values stable.
+enum class AreaLightShape : std::uint32_t
+{
+    Rectangle = 0,
+    Disk = 1
+};
+
+inline const char* AreaLightShapeName(AreaLightShape shape)
+{
+    switch(shape)
+    {
+    case AreaLightShape::Rectangle:
+        return "Rectangle";
+
+    case AreaLightShape::Disk:
+        return "Disk";
+
+    default:
+        return nullptr;
+    }
+}
+
+// Area lights AL5: the four barn door flaps of a Rectangle, by the panel edge they hinge on (local axes of the Light).
+enum AreaLightFlap : std::uint32_t
+{
+    AreaLightFlapRight = 0,  // The +X edge.
+    AreaLightFlapLeft = 1,   // The -X edge.
+    AreaLightFlapTop = 2,    // The +Y edge.
+    AreaLightFlapBottom = 3, // The -Y edge.
+    AreaLightFlapCount = 4
 };
 
 inline const char* LightTypeName(LightType type)
@@ -28,6 +63,9 @@ inline const char* LightTypeName(LightType type)
 
     case LightType::Directional:
         return "Directional";
+
+    case LightType::Area:
+        return "Area";
 
     default:
         return nullptr;
@@ -57,6 +95,15 @@ inline const char* LightTypeName(LightType type)
 //   intensity is its illuminance above the atmosphere; the atmosphere attenuates and tints it on the way down and it lights the
 //   sky. Off keeps the authored illuminance at the ground and the light does not light the sky. No effect without a physical sky.
 // - innerConeAngle/outerConeAngle (radians), Spot: half-angles from the +Z axis.
+// - Area (area lights, 2026-12-23): a planar panel centred on the Light, emitting along local +Z (back side black unless
+//   areaTwoSided). Its size comes from these fields, never from the transform's scale (AL8): areaWidth (local X) and
+//   areaHeight (local Y) for a Rectangle, areaDiameter for a Disk. intensity is the panel's luminous flux in lumens (AL3);
+//   resizing keeps the flux, so the panel's luminance is flux / (pi * area * sides) nits (two-sided panels split the flux
+//   over both faces). range and rangeAttenuation work as for Point/Spot. areaSpread (radians, full angle, pi = no effect)
+//   narrows emission like a softbox grid (Blender's spread model), normalized so the flux is unchanged. barnDoorAngles
+//   (radians from the panel normal, pi/2 = no effect) and barnDoorLengths (m, 0 = no effect) are four opaque flaps on a
+//   Rectangle's edges (AreaLightFlap order); they block light, so they lower the emitted flux. areaSourceTexture is a
+//   project-relative HDR or LDR image over the panel (AL6), normalized by its average luminance so the flux is unchanged.
 struct LightComponent
 {
     static constexpr float MaximumColorChannel = 1.0f;
@@ -68,6 +115,12 @@ struct LightComponent
     static constexpr float MinimumOuterConeAngle = 0.01745329252f; // 1 degree.
     static constexpr float MaximumOuterConeAngle = 1.55334303427f; // 89 degrees.
     static constexpr float MaximumSourceRadius = 10.0f;
+    static constexpr float MinimumAreaSize = 0.001f;
+    static constexpr float MaximumAreaSize = 100.0f;
+    static constexpr float MinimumAreaSpread = 0.01745329252f; // 1 degree.
+    static constexpr float MaximumAreaSpread = 3.14159265359f; // 180 degrees: no effect.
+    static constexpr float MaximumBarnDoorAngle = 1.57079632679f; // 90 degrees: no effect.
+    static constexpr float MaximumBarnDoorLength = 10.0f;
 
     bool enabled = true;
     LightType type = LightType::Point;
@@ -83,6 +136,18 @@ struct LightComponent
     // Working color space CS10/CS10c: how color is read (sRGB, Display P3, Rec.2020, Kelvin, Wavelength) and its purity.
     // The default (sRGB, purity 0) is not written, so older scenes are unchanged.
     ColorInput colorInput;
+    // Area lights (Area only; every field is kept for every type). Written only when not the default, so scenes without Area
+    // Lights stay byte-identical.
+    AreaLightShape areaShape = AreaLightShape::Rectangle;
+    float areaWidth = 1.0f;
+    float areaHeight = 0.5f;
+    float areaDiameter = 0.5f;
+    bool areaTwoSided = false;
+    float areaSpread = MaximumAreaSpread;
+    std::array<float, AreaLightFlapCount> barnDoorAngles{
+        MaximumBarnDoorAngle, MaximumBarnDoorAngle, MaximumBarnDoorAngle, MaximumBarnDoorAngle};
+    std::array<float, AreaLightFlapCount> barnDoorLengths{0.2f, 0.2f, 0.2f, 0.2f};
+    std::string areaSourceTexture;
 
     bool operator==(const LightComponent& other) const
     {
@@ -92,7 +157,16 @@ struct LightComponent
             affectsAtmosphere == other.affectsAtmosphere && range == other.range &&
             rangeAttenuation == other.rangeAttenuation &&
             innerConeAngle == other.innerConeAngle &&
-            outerConeAngle == other.outerConeAngle;
+            outerConeAngle == other.outerConeAngle && areaShape == other.areaShape && areaWidth == other.areaWidth &&
+            areaHeight == other.areaHeight && areaDiameter == other.areaDiameter && areaTwoSided == other.areaTwoSided &&
+            areaSpread == other.areaSpread && barnDoorAngles == other.barnDoorAngles &&
+            barnDoorLengths == other.barnDoorLengths && areaSourceTexture == other.areaSourceTexture;
+    }
+
+    // Area lights: the emitting area of one face (m^2).
+    float AreaFaceArea() const
+    {
+        return areaShape == AreaLightShape::Disk ? 0.785398163397f * areaDiameter * areaDiameter : areaWidth * areaHeight;
     }
 
     bool operator!=(const LightComponent& other) const
@@ -112,6 +186,11 @@ inline LightComponent DefaultLightComponent(LightType type)
         // Lux: bright overcast daylight, which a mid-grey surface meters near the default reference exposure.
         light.intensity = 2000.0f;
     }
+    else if(type == LightType::Area)
+    {
+        // A 1 m x 0.5 m studio softbox panel.
+        light.intensity = 4000.0f;
+    }
 
     return light;
 }
@@ -128,12 +207,31 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
     const bool finite = std::isfinite(light.color.x) && std::isfinite(light.color.y) &&
         std::isfinite(light.color.z) && std::isfinite(light.intensity) && std::isfinite(light.range) &&
         std::isfinite(light.innerConeAngle) && std::isfinite(light.outerConeAngle) && std::isfinite(light.angularRadius) &&
-        std::isfinite(light.sourceRadius);
+        std::isfinite(light.sourceRadius) && std::isfinite(light.areaWidth) && std::isfinite(light.areaHeight) &&
+        std::isfinite(light.areaDiameter) && std::isfinite(light.areaSpread);
+    bool barnDoorsValid = true;
+
+    for(std::uint32_t flap = 0; flap < AreaLightFlapCount; ++flap)
+    {
+        const float angle = light.barnDoorAngles[flap];
+        const float length = light.barnDoorLengths[flap];
+        barnDoorsValid = barnDoorsValid && std::isfinite(angle) && std::isfinite(length) && angle >= 0.0f &&
+            angle <= LightComponent::MaximumBarnDoorAngle && length >= 0.0f && length <= LightComponent::MaximumBarnDoorLength;
+    }
+
+    const auto validAreaSize = [](float size)
+    {
+        return size >= LightComponent::MinimumAreaSize && size <= LightComponent::MaximumAreaSize;
+    };
     const char* reason = nullptr;
 
     if(!LightTypeName(light.type))
     {
-        reason = "Light type must be Point, Spot or Directional.";
+        reason = "Light type must be Point, Spot, Directional or Area.";
+    }
+    else if(!AreaLightShapeName(light.areaShape))
+    {
+        reason = "Area light shape must be Rectangle or Disk.";
     }
     else if(!finite)
     {
@@ -173,6 +271,18 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
     else if(light.innerConeAngle < 0.0f || light.innerConeAngle > light.outerConeAngle)
     {
         reason = "Spot inner cone angle must be between 0 degrees and the outer cone angle.";
+    }
+    else if(!validAreaSize(light.areaWidth) || !validAreaSize(light.areaHeight) || !validAreaSize(light.areaDiameter))
+    {
+        reason = "Area light width, height and diameter must be between 0.001 and 100 meters.";
+    }
+    else if(light.areaSpread < LightComponent::MinimumAreaSpread || light.areaSpread > LightComponent::MaximumAreaSpread)
+    {
+        reason = "Area light spread must be between 1 and 180 degrees.";
+    }
+    else if(!barnDoorsValid)
+    {
+        reason = "Barn door angles must be between 0 and 90 degrees and lengths between 0 and 10 meters.";
     }
 
     if(reason && error)

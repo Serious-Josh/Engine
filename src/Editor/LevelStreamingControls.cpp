@@ -853,10 +853,10 @@ void Editor::DrawCrossingOverlay(const FileBackedDemoScene& owner, const Composi
         const auto* world = registry.TryGet<SceneEcs::WorldTransform>(entity);
         const auto* level = registry.TryGet<SceneEcs::LevelOwner>(entity);
         const auto* row = level ? owner.m_runtime->GetLevelTable().Find(level->levelIndex) : nullptr;
-        const bool selected = std::ranges::any_of(m_selectedObjects, [&](std::size_t slot)
-        {
-            return registry.EntityAt(static_cast<std::uint32_t>(slot)) == entity;
-        });
+        // Editor speed P7: a slot's entity has the slot's index, so the selected test is a binary search plus one lookup.
+        const auto& sortedSelection = SortedSelection();
+        const bool selected = std::binary_search(sortedSelection.begin(), sortedSelection.end(), std::size_t{entity.index}) &&
+            registry.EntityAt(entity.index) == entity;
 
         if(!world || (row && !row->Drawn()) || (!selected && !m_showLevelStreamingOverlay))
         {

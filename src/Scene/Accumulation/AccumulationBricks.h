@@ -120,6 +120,33 @@ struct Brick
 // A level's bricks, as saved and loaded.
 using BrickSet = std::unordered_map<std::uint64_t, Brick>;
 
+class CanvasStore;
+
+// Paint canvases (PaintCanvas.h): a frame's tile changes. Removed tiles go first, then added ones (uploaded whole from the store),
+// then the changed rectangles of tiles the renderer already has ([x0, x1) x [y0, y1) of level 0). A key may be both removed and
+// added (replaced).
+struct CanvasFrame
+{
+    bool reset = false;
+    std::vector<std::uint64_t> removed;
+    std::vector<std::uint64_t> added;
+
+    struct Rectangle
+    {
+        std::uint64_t key = 0;
+        std::int32_t x0 = 0;
+        std::int32_t y0 = 0;
+        std::int32_t x1 = 0;
+        std::int32_t y1 = 0;
+    };
+    std::vector<Rectangle> dirty;
+
+    bool Empty() const
+    {
+        return !reset && removed.empty() && added.empty() && dirty.empty();
+    }
+};
+
 // What the renderer applies this frame (Renderer::SetSceneAccumulation), in this order: removals, uploads, then the splat
 // jobs. A key appears in at most one of removed and uploads.
 struct FrameInput
@@ -151,9 +178,13 @@ struct FrameInput
     // Indices into splats, grouped by job.
     std::vector<std::uint32_t> jobSplats;
 
+    // Paint canvases: this frame's tile changes and the store holding their texels (valid during SetSceneAccumulation).
+    CanvasFrame canvases;
+    const CanvasStore* canvasStore = nullptr;
+
     bool Empty() const
     {
-        return !reset && removed.empty() && snowRemoved.empty() && uploads.empty() && jobs.empty();
+        return !reset && removed.empty() && snowRemoved.empty() && uploads.empty() && jobs.empty() && canvases.Empty();
     }
 };
 
@@ -213,8 +244,12 @@ public:
     Statistics GetStatistics() const;
 
     // A level's bricks as bytes (saved per Local Level; run-length coded words), and back. Decode refuses damaged input.
-    static std::vector<std::byte> Encode(const BrickSet& bricks);
-    static bool Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::string* error = nullptr);
+    // Paint canvases (2026-12-23): a level with canvases is written as version 2, the bricks followed by `canvasSection`
+    // (CanvasStore::Encode); without them, as version 1 (readable by older builds). Decode hands a version 2 file's canvas
+    // section to `canvasSection` (empty for version 1; ignored when null).
+    static std::vector<std::byte> Encode(const BrickSet& bricks, std::span<const std::byte> canvasSection = {});
+    static bool Decode(std::span<const std::byte> bytes, BrickSet& bricks, std::string* error = nullptr,
+        std::span<const std::byte>* canvasSection = nullptr);
 
 private:
     // A brick a splat touched this frame: whether the GPU had its pages before the frame, and the splats to replay.

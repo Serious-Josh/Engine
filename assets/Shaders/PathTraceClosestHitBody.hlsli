@@ -14,6 +14,24 @@
     StructuredBuffer<RayTracingInstanceData> instances = ResourceDescriptorHeap[instanceDataIndex];
     RayTracingInstanceData instance = instances[PATH_TRACE_HIT_INSTANCE_ID];
     instance.materialIndex = ResolveHitMaterial(instance, PATH_TRACE_HIT_PRIMITIVE_INDEX);
+#if PTS_DIAG == 11
+    // Default-path diagnostics (build\ptspeed\DEFAULT_PATH_REPORT.md, timing only): no index, vertex or tangent fetch and no
+    // interpolation. The normals face the ray; the UV is a hash of the triangle and the barycentrics (memory-free, but as
+    // scattered as real UVs), at a fixed one-UV-per-metre footprint.
+    {
+        const float3 ptsFacing = -PATH_TRACE_HIT_WORLD_RAY_DIRECTION;
+        payload.hitDistance = PATH_TRACE_HIT_T;
+        payload.geometricNormal = ptsFacing;
+        payload.shadingNormal = ptsFacing;
+        payload.uv = frac(PATH_TRACE_HIT_BARYCENTRICS + float(PATH_TRACE_HIT_PRIMITIVE_INDEX) * float2(0.6180340f, 0.7548777f));
+        payload.materialIndex = instance.materialIndex;
+        payload.packedSmoothNormal = OPENPBR_PACKED_VECTOR_NONE;
+        payload.packedTangent = OPENPBR_PACKED_VECTOR_NONE;
+        payload.vertexColor = VERTEX_COLOR_WHITE;
+        payload.rayConeHit = RayConePackHit(RayConeValid(g_pathTraceHitCone) ?
+            log2(max(RayConeWidthAt(g_pathTraceHitCone, PATH_TRACE_HIT_T), 1.0e-8f)) : RAY_CONE_LEVEL_ZERO, 0.0f);
+    }
+#else
 
     ByteAddressBuffer vertexBuffer = ResourceDescriptorHeap[NonUniformResourceIndex(instance.vertexBufferIndex)];
     uint3 indices = PathTraceTriangleIndices(instance, PATH_TRACE_HIT_PRIMITIVE_INDEX);
@@ -71,7 +89,12 @@
 
     // OpenPBR layers: a coat's smooth normal is the interpolated normal, and anisotropy needs the surface tangent. Both
     // stay OPENPBR_PACKED_VECTOR_NONE for materials without those lobes.
+#if PTS_DIAG == 10
+    // Default-path diagnostics (timing only): no material reads at the hit (UV transform, cone, relief, normal map).
+    bool materialValid = false;
+#else
     bool materialValid = instance.materialIndex < materialCount;
+#endif
     uint lobeFlags = materialValid ? materials[instance.materialIndex].lobeFlags : 0u;
     bool hasTangents = instance.tangentOffset != 0xFFFFFFFFu;
     bool normalMapped = materialValid && hasTangents &&
@@ -261,3 +284,4 @@
     payload.packedTangent = packedTangent;
     payload.vertexColor = vertexColor;
     payload.rayConeHit = RayConePackHit(hitLogFootprint, hitCurvature);
+#endif

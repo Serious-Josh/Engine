@@ -32,6 +32,8 @@ namespace MeshThumbnailDiagnostics
         std::atomic<std::uint64_t> workerDigestMicroseconds{0};
         std::atomic<std::uint64_t> diskCacheHits{0};
         std::atomic<std::uint64_t> fullImports{0};
+        // Editor speed P5: misses served from the project's mesh disk cache instead of an import.
+        std::atomic<std::uint64_t> meshCacheHits{0};
 
         // GPU images.
         std::atomic<std::uint64_t> gpuJobsCreated{0};
@@ -106,6 +108,7 @@ namespace MeshThumbnailDiagnostics
         std::uint64_t workerDigestMicroseconds = 0;
         std::uint64_t diskCacheHits = 0;
         std::uint64_t fullImports = 0;
+        std::uint64_t meshCacheHits = 0;
         std::uint64_t gpuJobsCreated = 0;
         std::uint64_t gpuJobsEvicted = 0;
     };
@@ -134,6 +137,7 @@ namespace MeshThumbnailDiagnostics
         snapshot.workerDigestMicroseconds = read(counters.workerDigestMicroseconds);
         snapshot.diskCacheHits = read(counters.diskCacheHits);
         snapshot.fullImports = read(counters.fullImports);
+        snapshot.meshCacheHits = read(counters.meshCacheHits);
         snapshot.gpuJobsCreated = read(counters.gpuJobsCreated);
         snapshot.gpuJobsEvicted = read(counters.gpuJobsEvicted);
         return snapshot;
@@ -165,6 +169,7 @@ namespace MeshThumbnailDiagnostics
             " (" + milliseconds(from.workerDigestMicroseconds, to.workerDigestMicroseconds) + " ms worker)" +
             ", diskCacheHits=" + delta(from.diskCacheHits, to.diskCacheHits) +
             ", fullImports=" + delta(from.fullImports, to.fullImports) +
+            ", meshCacheHits=" + delta(from.meshCacheHits, to.meshCacheHits) +
             ", gpuJobsCreated=" + delta(from.gpuJobsCreated, to.gpuJobsCreated) +
             ", gpuJobsEvicted=" + delta(from.gpuJobsEvicted, to.gpuJobsEvicted);
     }

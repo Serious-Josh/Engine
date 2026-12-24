@@ -198,15 +198,32 @@ void EditorWorkspace::Calculate()
         ImVec2(inspectorWidth, upperHeight)};
     m_horizontalSplitter = {ImVec2(origin.x, origin.y + upperHeight), ImVec2(width, horizontalSize)};
     m_assetBrowser = {ImVec2(origin.x, origin.y + upperHeight + horizontalSize), ImVec2(width, browserHeight)};
+
+    // The asset tab's area: the viewport on the left, the Details panel on the right.
+    const float detailsMinimum = (std::min)(260.0f, width * 0.5f);
+    const float detailsWidth = (std::clamp)(m_detailsWidth, detailsMinimum,
+        (std::max)(detailsMinimum, width - splitterSize - (std::min)(200.0f, width * 0.3f)));
+    const float assetViewportWidth = (std::max)(0.0f, width - detailsWidth - splitterSize);
+    m_assetViewport = {origin, ImVec2(assetViewportWidth, upperHeight)};
+    m_detailsSplitter = {ImVec2(origin.x + assetViewportWidth, origin.y), ImVec2(splitterSize, upperHeight)};
+    m_assetDetails = {ImVec2(origin.x + assetViewportWidth + splitterSize, origin.y), ImVec2(detailsWidth, upperHeight)};
 }
 
 void EditorWorkspace::Update()
 {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    m_workspace = {viewport->WorkPos, ImVec2(
+    const float stripHeight = (std::min)(m_tabStripHeight, (std::max)(0.0f, viewport->WorkSize.y));
+    m_tabStrip = {viewport->WorkPos, ImVec2((std::max)(0.0f, viewport->WorkSize.x), stripHeight)};
+    m_workspace = {ImVec2(viewport->WorkPos.x, viewport->WorkPos.y + stripHeight), ImVec2(
         (std::max)(0.0f, viewport->WorkSize.x),
-        (std::max)(0.0f, viewport->WorkSize.y))};
+        (std::max)(0.0f, viewport->WorkSize.y - stripHeight))};
     Calculate();
+
+    // The horizontal splitter expands into the area above it: the scene viewport, or the asset tab's viewport.
+    const auto center = [this]() -> const EditorWorkspaceRect&
+    {
+        return m_assetMode ? m_assetViewport : m_sceneViewport;
+    };
 
     SplitterInteraction horizontal;
     SplitterInteraction vertical;
@@ -218,10 +235,10 @@ void EditorWorkspace::Update()
     if(m_assetBrowserVisible)
     {
         horizontal = ProcessSplitter("##WorkspaceHorizontalSplitter",
-            ExpandedHitRectangle(m_horizontalSplitter, m_sceneViewport, false), false);
+            ExpandedHitRectangle(m_horizontalSplitter, center(), false), false);
         // Keep the original narrow handle beneath Inspector, without expanding into its controls.
         auto tail = m_horizontalSplitter;
-        tail.position.x = m_sceneViewport.position.x + m_sceneViewport.size.x;
+        tail.position.x = center().position.x + center().size.x;
         tail.size.x = m_workspace.position.x + m_workspace.size.x - tail.position.x;
         horizontalTail = ProcessSplitter("##WorkspaceHorizontalTail", tail, false);
 
@@ -229,7 +246,7 @@ void EditorWorkspace::Update()
         horizontal.active = horizontal.active || horizontalTail.active;
 
         auto leftTail = m_horizontalSplitter;
-        leftTail.size.x = m_sceneViewport.position.x - m_workspace.position.x;
+        leftTail.size.x = center().position.x - m_workspace.position.x;
         horizontalLeftTail = ProcessSplitter("##WorkspaceHorizontalLeftTail", leftTail, false);
 
         horizontal.hovered = horizontal.hovered || horizontalLeftTail.hovered;
@@ -240,7 +257,23 @@ void EditorWorkspace::Update()
         Calculate();
     }
 
-    if(m_inspectorVisible)
+    SplitterInteraction details;
+
+    if(m_assetMode)
+    {
+        auto hit = ExpandedHitRectangle(m_detailsSplitter, m_assetViewport, true);
+
+        if(m_assetBrowserVisible)
+        {
+            hit.size.y = (std::max)(0.0f, hit.size.y - (SplitterHitSize - m_horizontalSplitter.size.y));
+        }
+
+        details = ProcessSplitter("##WorkspaceDetailsSplitter", hit, true);
+        m_detailsWidth = m_assetDetails.size.x - details.delta;
+        Calculate();
+    }
+
+    if(m_inspectorVisible && !m_assetMode)
     {
         auto hit = ExpandedHitRectangle(m_verticalSplitter, m_sceneViewport, true);
 
@@ -255,7 +288,7 @@ void EditorWorkspace::Update()
         Calculate();
     }
 
-    if(m_hierarchyVisible)
+    if(m_hierarchyVisible && !m_assetMode)
     {
         auto hit = ExpandedHitRectangle(m_hierarchySplitter, m_sceneViewport, true, true);
 
@@ -270,7 +303,7 @@ void EditorWorkspace::Update()
     }
 
     // Recompute from this frame's live handles; hidden/released handles cannot leave a queued resize.
-    m_splitterDragging = (horizontal.active || vertical.active || hierarchy.active) &&
+    m_splitterDragging = (horizontal.active || vertical.active || hierarchy.active || details.active) &&
         ImGui::IsMouseDown(ImGuiMouseButton_Left) && !ImGui::GetIO().AppFocusLost;
 
     auto verticalHit = ExpandedHitRectangle(m_verticalSplitter, m_sceneViewport, true);
@@ -289,22 +322,35 @@ void EditorWorkspace::Update()
             hierarchyHit.size.y - (SplitterHitSize - m_horizontalSplitter.size.y));
     }
 
+    if(m_assetMode)
+    {
+        auto detailsHit = ExpandedHitRectangle(m_detailsSplitter, m_assetViewport, true);
+
+        if(m_assetBrowserVisible)
+        {
+            detailsHit.size.y = (std::max)(0.0f,
+                detailsHit.size.y - (SplitterHitSize - m_horizontalSplitter.size.y));
+        }
+
+        PositionSplitter("##WorkspaceDetailsSplitter", m_detailsSplitter, detailsHit, true, details);
+    }
+
     PositionSplitter("##WorkspaceHierarchySplitter", m_hierarchySplitter, hierarchyHit, true, hierarchy);
     PositionSplitter("##WorkspaceHorizontalSplitter", m_horizontalSplitter,
-        ExpandedHitRectangle(m_horizontalSplitter, m_sceneViewport, false), false, horizontal);
+        ExpandedHitRectangle(m_horizontalSplitter, center(), false), false, horizontal);
     PositionSplitter("##WorkspaceVerticalSplitter", m_verticalSplitter, verticalHit, true, vertical);
 
     if(m_assetBrowserVisible)
     {
         auto tail = m_horizontalSplitter;
-        tail.position.x = m_sceneViewport.position.x + m_sceneViewport.size.x;
+        tail.position.x = center().position.x + center().size.x;
         tail.size.x = m_workspace.position.x + m_workspace.size.x - tail.position.x;
         horizontalTail.hovered = horizontal.hovered;
         horizontalTail.active = horizontal.active;
         PositionSplitter("##WorkspaceHorizontalTail", tail, tail, false, horizontalTail);
 
         auto leftTail = m_horizontalSplitter;
-        leftTail.size.x = m_sceneViewport.position.x - m_workspace.position.x;
+        leftTail.size.x = center().position.x - m_workspace.position.x;
         horizontalLeftTail.hovered = horizontal.hovered;
         horizontalLeftTail.active = horizontal.active;
         PositionSplitter("##WorkspaceHorizontalLeftTail", leftTail, leftTail, false, horizontalLeftTail);

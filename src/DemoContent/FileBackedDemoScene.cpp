@@ -173,9 +173,11 @@ std::filesystem::path FileBackedDemoScene::AccumulationPathOf(std::uint32_t owne
     return record ? Accumulation::SidecarPath(m_projectRoot / record->relativePath) : std::filesystem::path{};
 }
 
-bool FileBackedDemoScene::LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks) const
+bool FileBackedDemoScene::LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks,
+    Accumulation::CanvasLevel& canvases) const
 {
     bricks.clear();
+    canvases = {};
     std::vector<std::byte> bytes;
     std::string source;
 
@@ -229,11 +231,19 @@ bool FileBackedDemoScene::LoadAccumulation(std::uint32_t owner, const std::strin
     }
 
     std::string error;
+    std::span<const std::byte> canvasSection;
 
-    if(!Accumulation::Store::Decode(bytes, bricks, &error))
+    if(!Accumulation::Store::Decode(bytes, bricks, &error, &canvasSection))
     {
         Log::Error("Accumulation: " + source + " holds " + error + "; the level starts without accumulation.");
         return false;
+    }
+
+    // Paint canvases: a damaged canvas section loses the canvases only (the bricks stay).
+    if(!canvasSection.empty() && !Accumulation::CanvasStore::Decode(canvasSection, canvases, &error))
+    {
+        Log::Error("Accumulation: " + source + " holds " + error + "; the level starts without its paint canvases.");
+        canvases = {};
     }
 
     return true;
@@ -247,9 +257,10 @@ void FileBackedDemoScene::CaptureSceneAccumulation(Accumulation::FrameInput& fra
         return;
     }
 
-    const auto loader = [this](std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks)
+    const auto loader = [this](std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks,
+        Accumulation::CanvasLevel& canvases)
     {
-        return LoadAccumulation(owner, levelID, bricks);
+        return LoadAccumulation(owner, levelID, bricks, canvases);
     };
 
     m_runtime->CaptureAccumulation(frame, loader, {});
@@ -289,6 +300,45 @@ bool FileBackedDemoScene::RestoreAccumulation(std::span<const std::uint64_t> key
     return true;
 }
 
+bool FileBackedDemoScene::PaintCanvases(std::span<const Accumulation::CanvasDab> dabs, Accumulation::CanvasSnapshot* snapshot)
+{
+    if(m_archiveScene || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return false;
+    }
+
+    if(!dabs.empty())
+    {
+        m_runtime->PaintCanvases(dabs, snapshot);
+        m_accumulationUnsaved = true;
+    }
+
+    return true;
+}
+
+bool FileBackedDemoScene::CopyCanvasTiles(std::span<const std::uint64_t> keys, Accumulation::CanvasTileSet& tiles) const
+{
+    if(m_archiveScene || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return false;
+    }
+
+    tiles = m_runtime->GetCanvases().CopyTiles(keys);
+    return true;
+}
+
+bool FileBackedDemoScene::RestoreCanvasTiles(std::span<const std::uint64_t> keys, const Accumulation::CanvasTileSet& tiles)
+{
+    if(m_archiveScene || !m_runtime->IsAccumulationLoaded(0u))
+    {
+        return false;
+    }
+
+    m_runtime->GetCanvases().ReplaceTiles(0u, keys, tiles);
+    m_accumulationUnsaved = true;
+    return true;
+}
+
 bool FileBackedDemoScene::SaveAccumulation(const std::filesystem::path& scenePath, std::string* errorMessage)
 {
     // Only the scene's own bricks are its to write; the file exists once something was painted.
@@ -297,7 +347,9 @@ bool FileBackedDemoScene::SaveAccumulation(const std::filesystem::path& scenePat
         return true;
     }
 
-    const std::vector<std::byte> bytes = Accumulation::Store::Encode(m_runtime->GetAccumulation().CopyOwner(0u));
+    // Paint canvases: the scene's tiles follow its bricks in the same file (version 2 only when there are any).
+    const std::vector<std::byte> canvasSection = Accumulation::CanvasStore::Encode(m_runtime->GetCanvases().CopyOwner(0u));
+    const std::vector<std::byte> bytes = Accumulation::Store::Encode(m_runtime->GetAccumulation().CopyOwner(0u), canvasSection);
     const std::filesystem::path path = Accumulation::SidecarPath(scenePath);
     const std::filesystem::path temporary = path.string() + ".tmp";
     std::error_code error;
@@ -942,7 +994,8 @@ bool FileBackedDemoScene::SaveAs(const std::filesystem::path& path, std::string*
     m_unsavedDocument.reset();
 
     // Decal phase P4: the accumulation goes beside the new file (all of it, painted since or not).
-    if(m_runtime->IsAccumulationLoaded(0u) && m_runtime->GetAccumulation().OwnerBrickCount(0u) != 0)
+    if(m_runtime->IsAccumulationLoaded(0u) && (m_runtime->GetAccumulation().OwnerBrickCount(0u) != 0 ||
+        m_runtime->GetCanvases().OwnerTileCount(0u) != 0))
     {
         m_accumulationUnsaved = true;
     }

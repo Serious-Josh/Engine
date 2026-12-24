@@ -467,6 +467,12 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     if(!DrawLevelBoundsGizmo(scene))
     {
         DrawTransformGizmo(scene, m_viewportImage.size.x, m_viewportImage.size.y);
+        DrawAreaLightSizeHandles(scene);
+    }
+    else
+    {
+        m_areaLightHandleDrag.reset();
+        m_areaLightHandleCaptured = false;
     }
 
     // Gizmo manipulation may update an anchor, so rebuild after it, on every frame.
@@ -517,9 +523,9 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
     {
         EditorPhaseTiming::Scope iconDrawingPhase(PhaseTiming(), EditorPhaseTiming::Phase::TailViewportIconDrawing);
 
-        // A sorted copy answers each icon's selection test in log time; a linear search grows with icons x selection.
-        std::vector<size_t> sortedSelection(m_selectedObjects.begin(), m_selectedObjects.end());
-        std::sort(sortedSelection.begin(), sortedSelection.end());
+        // The sorted selection answers each icon's selection test in log time; a linear search grows with icons x selection.
+        // Editor speed P7: kept by the Editor and rebuilt only when the selection changes (no copy and sort per frame).
+        const auto& sortedSelection = SortedSelection();
 
         // One atlas binding for all the icons: otherwise every icon switches the texture and back, opening a draw command
         // each time. The batch ends with this block, before the clip rectangle is popped and the channels merge.

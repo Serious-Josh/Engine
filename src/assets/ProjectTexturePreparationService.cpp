@@ -4,6 +4,7 @@
 #include "assets/SourceDigestMemo.h"
 #include "assets/TextureImportSettings.h"
 
+#include "Renderer/ImageLoader.h"
 #include "Renderer/Preview/MaterialThumbnailValidation.h"
 #include <DirectXTex.h>
 #include "stb_image.h"
@@ -152,7 +153,7 @@ namespace
             return static_cast<char>(std::tolower(c));
         });
 
-        if(extension == ".dds" && interpretation != ProjectTextureInterpretation::Opacity)
+        if(extension == ".dds" && interpretation != ProjectTextureInterpretation::Opacity && !ImageLoader::IsUncompressedDDS(path))
         {
             return DDSPreparationBytes(path, static_cast<size_t>(source), limit);
         }
@@ -178,17 +179,16 @@ namespace
             return static_cast<size_t>(required);
         }
 
-        int w = 0;
-        int h = 0;
-        int channels = 0;
+        // stb formats and uncompressed DDS (decoded to RGBA8 like PNG).
+        ImageInfo info;
 
-        if(!stbi_info(path.string().c_str(), &w, &h, &channels) || w <= 0 || h <= 0 || w > 16384 || h > 16384)
+        if(!ImageLoader::Info(path, info) || info.width > 16384 || info.height > 16384)
         {
             throw std::runtime_error("Cannot inspect texture or unsupported dimensions.");
         }
 
-        const size_t width = static_cast<size_t>(w);
-        const size_t height = static_cast<size_t>(h);
+        const size_t width = info.width;
+        const size_t height = info.height;
         const size_t bytesPerPixel = extension == ".hdr" ? 64 : 32;
         // LDR includes the expanded RGBA image, complete generated mip chain,
         // and prepared-vector growth. Keep the existing conservative allowance.

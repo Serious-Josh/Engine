@@ -84,6 +84,10 @@ namespace CookedSurface
         JobPool::Pool* pool = nullptr;
         std::uint64_t inFlightBytes = 1024ull * 1024 * 1024;
         const EngineAssetPak::WriteOptions* encode = nullptr;
+        // Texture source digests (the compressed texture cache key): reuse a saved digest when the file ID and the NTFS change
+        // journal, or else the NTFS change time, match (SourceDigestMemo::Reuse::Saved), or hash every texture in full (Build
+        // Game "Check every file").
+        bool reuseSavedDigests = true;
     };
     void CookDependencies(const CookedScene::Metadata&, const ProjectPaths&, const ProjectAssetRegistry&, const AssetSink& sink,
         std::uint64_t generation = 1, const CookOptions& options = {});

@@ -209,7 +209,7 @@ bool BuildRtxdiLightSet(const FrameLighting& lighting, const RtxdiEnvironmentSou
         const std::uint32_t type = lighting.table.lights[index].type;
 
         if(type > static_cast<std::uint32_t>(RtxdiLightKind::Directional) &&
-            type != static_cast<std::uint32_t>(RtxdiLightKind::Mesh))
+            type != static_cast<std::uint32_t>(RtxdiLightKind::Mesh) && type != static_cast<std::uint32_t>(RtxdiLightKind::Area))
         {
             return false;
         }

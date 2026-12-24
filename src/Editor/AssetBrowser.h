@@ -118,6 +118,18 @@ public:
     void Draw(const EditorWorkspaceRect& rectangle, const ProjectContext* project = nullptr,
         const FileBackedDemoScene* activeScene = nullptr);
     std::optional<std::filesystem::path> TakeSceneOpenRequest();
+
+    // Asset editor tabs AE1/AE5: a material or mesh to open in its asset tab (double-click, or the context menu's Open
+    // or Import Units, which opens the mesh tab at its Import section).
+    struct AssetTabRequest
+    {
+        AssetRecord record;
+        bool showImport = false;
+    };
+    std::optional<AssetTabRequest> TakeAssetTabRequest()
+    {
+        return std::exchange(m_assetTabRequest, std::nullopt);
+    }
     // File listings only: scene saves/activation must not invalidate GPU thumbnails or selection.
     void InvalidateFileListings();
     void ImportFileDrop(
@@ -199,6 +211,7 @@ private:
     friend class ThumbnailSchedulingVerification;
     friend class AssetBrowserSceneVerification;
     friend class EditorCpuVerification;
+    friend class EditorSpeedVerification;
 #endif
     // A drag source for a classified texture, material or acoustic material tile (the caller supplies its registry record).
     void DrawAssetMoveSource(const std::filesystem::path& path, const std::string& name, const AssetID& id, AssetType type);
@@ -339,12 +352,6 @@ private:
     };
     std::map<std::string, ThumbnailFailure> m_thumbnailFailures;
     std::string FindThumbnailFailure(const std::string& key) const;
-    void DrawMeshImportUnits();
-    std::optional<AssetRecord> m_unitsAsset;
-    MeshImportUnits m_unitsDraft;
-    float m_unitsManualScale = 1.0f;
-    std::string m_unitsSourceInfo;
-    bool m_openUnits = false;
     std::optional<MeshImportUnitsRequest> m_unitsRequest;
 
     bool m_materialRequestsReset = false;
@@ -456,7 +463,11 @@ private:
         const FileBackedDemoScene* activeScene) const;
     bool RequestSceneOpen(const std::filesystem::path& path, const ProjectContext& project);
     std::optional<std::filesystem::path> m_sceneOpenRequest;
+    std::optional<AssetTabRequest> m_assetTabRequest;
     ImGuiTextFilter m_filter;
+    // Editor speed P6: the contents grid's row heights from the frames they were last drawn, for the layout they belong to.
+    std::string m_rowLayout;
+    std::vector<float> m_rowHeights;
     bool CanCreateMaterial(std::string& error) const;
     void DrawMaterialCreationModal();
     void DrawFolderCreationModal();

@@ -51,6 +51,7 @@
 #include "Editor/ProjectBrowser.h"
 #include "Editor/ScriptSourceWatcher.h"
 #include <array>
+#include <map>
 #include <set>
 #include <chrono>
 
@@ -93,6 +94,10 @@ struct EngineStartup
     // Overrides the Editor settings directory (tests); empty selects EditorSettingsDirectory().
     std::filesystem::path personalSettingsDirectory;
 };
+
+// Asset editor stage 2 (AssetPreviewStage.h): kept out of this header, which the packaged runtime includes too.
+class AssetPreviewStage;
+
 class Engine
 {
     public:
@@ -157,6 +162,7 @@ class Engine
     friend class CompositePlacementStress;
     friend class CookedLevelVerification;
     friend class EditorCpuVerification;
+    friend class EditorSpeedVerification;
     friend class RenderingVerification;
     friend class GamePlayGPUVerification;
     friend class AirPackagedParityVerification;
@@ -186,6 +192,9 @@ class Engine
     bool VerifyCookedMeshPublication(const std::filesystem::path& scenePath, bool visualReview = false,
         std::shared_ptr<const CookedMeshSource::Provider> source = {});
     bool VerifyMaterialLocate();
+    bool VerifyAssetEditorTabs();
+    // Asset editor stage 2: the Level and AssetPreview renderer scene slots (SceneSlotVerification.cpp).
+    bool VerifySceneSlots();
     bool VerifyViewportPan();
     bool VerifyViewportGridSnap();
     bool VerifyEditorGrid();
@@ -258,7 +267,11 @@ class Engine
     // Main-thread API; queues for the next pre-recording frame boundary.
     // Default material is the catalog's builtin:default. Creation remains unsaved.
     bool RequestSceneObjectCreation(std::string meshReference, const Transform& transform,
-        std::string& error, std::string materialReference = "builtin:default", std::string name = "Object");
+        std::string& error, std::string materialReference = "builtin:default", std::string name = "Object",
+        std::map<std::string, std::string> defaultSlotMaterials = {});
+    // Asset editor tabs AE6: a mesh's default materials whose materials are still registered (slot id -> reference).
+    std::map<std::string, std::string> GetMeshDefaultMaterials(const std::string& meshReference) const;
+    void ProcessAssetEditorRequests(const ProjectPaths& paths);
     struct SceneObjectCreationResult
     {
         std::string objectID;
@@ -379,8 +392,14 @@ class Engine
     bool m_playAfterSlotGrowth = false;
     // Hot reload: saved .as files of the active project (Content/Scripts), and Reload Scripts (Ctrl+R). In Edit mode the
     // Inspector's class list revalidates; during Play the Editor preference decides (reload and continue by default).
+    // Editor speed P4: the open project's file watcher, declared before its subscribers (destroyed after them), the
+    // thumbnails' subscription and the registry revision the thumbnails last saw.
+    ProjectFileWatcher m_projectFileWatcher;
     ScriptSourceWatcher m_scriptWatcher;
     bool m_scriptWatcherFailed = false;
+    ProjectFileWatcher::SubscriptionID m_thumbnailWatch = 0;
+    std::uint64_t m_thumbnailRegistryRevision = 0;
+    void UpdateProjectFileWatcher();
     void ProcessScriptHotReload(FileSceneRuntime* runtime);
     bool IsEditorGameOwningSimulation() const noexcept;
     bool IsEditorSceneStreamingSettled() const;
@@ -398,6 +417,7 @@ class Engine
     bool PhysicsBlocksSceneEdits() const noexcept;
 #if defined(ENGINE_HAS_VERIFICATION)
     friend class MaterialLocateVerification;
+    friend class AssetEditorTabsVerification;
     friend class ViewportPanVerification;
     friend class ViewportGridSnapVerification;
     friend class EditorGridVerification;
@@ -1160,6 +1180,9 @@ private:
 
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t structureRevision = 0;
+
+        // Asset editor tabs AE6: the mesh's default materials (slot id -> material reference), copied at placement.
+        std::map<std::string, std::string> defaultSlotMaterials;
     };
     std::optional<SceneObjectCreationRequest> m_pendingSceneObjectCreation;
     std::optional<SceneObjectCreationResult> m_lastSceneObjectCreation;
@@ -1204,6 +1227,16 @@ private:
     std::chrono::steady_clock::time_point m_frameStarted;
     int m_textureExpensiveSkippedFrames = 0;
     void ProcessWorkingMaterialNotifications();
+    // Asset editor stage 2: renders the Full asset view's scene instead of the level (frame routing, DESIGN.md section 3.2).
+    // NotRendered: the stage is not ready, so the frame continues with the level (the tab shows Fast).
+    enum class AssetPreviewFrame
+    {
+        NotRendered,
+        Rendered,
+        Ended
+    };
+    AssetPreviewFrame RenderAssetPreviewFrame(const AssetPreviewStageRequest& request, const RendererOptions& levelOptions);
+    void ReportAssetPreviewStatus(const Renderer::FinalSceneImage& image);
     void PublishWorkingMaterialParameters();
     struct WorkingMaterialOverride
     {
@@ -1333,6 +1366,18 @@ private:
 
     // Declared before scene owners so cache lifetime includes catalog teardown.
     ProjectMeshCPUCache m_meshCPUCache;
+
+    // Asset editor stage 2: the Full asset view's scene (AssetPreviewStage.h), and when a Full view was last in front (it is
+    // released 5 s after, in the background).
+    struct AssetPreviewStageDeleter
+    {
+        void operator()(AssetPreviewStage* stage) const noexcept;
+    };
+    std::unique_ptr<AssetPreviewStage, AssetPreviewStageDeleter> m_assetPreviewStage;
+    std::chrono::steady_clock::time_point m_assetPreviewLastWanted{};
+    // The preview frames logged after each scene build (RenderAssetPreviewFrame).
+    unsigned int m_assetPreviewTracedBuild = 0;
+    unsigned int m_assetPreviewTracedFrames = 0;
 
     DemoSceneManager m_demoSceneManager;
 

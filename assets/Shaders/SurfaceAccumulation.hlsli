@@ -370,6 +370,26 @@ bool SurfaceAccumulationApplyDecal(uint tier, SurfaceAccumulationTables tables, 
 
     const uint blendMode = decal.flags & DECAL_BLEND_MODE_MASK;
     const float logFootprint = SurfaceAccumulationLogFootprint(decal, surface);
+
+    // Paint canvases: the tile's texture holds the amounts (volume units: wetness 255 is 2). Every tier reads them; a cone wider
+    // than a texel reads a coarser level (the tile is 1 m of 512 texels, so level = footprint + 9), never skips the tile.
+    if((decal.flags & DECAL_CANVAS) != 0u)
+    {
+        Texture2D<float4> canvasTexture = ResourceDescriptorHeap[NonUniformResourceIndex(decal.materialRow)];
+        const float level = min(RayConeTextureLevel(512u, 512u, logFootprint), 9.0f);
+        // Stay half a texel inside the tile at the coarser level read, so no neighbouring texel's border clamps in.
+        const float halfTexel = 0.5f / float(512u >> uint(ceil(level)));
+        const float2 canvasUV = clamp(float2(local.x + 0.5f, 0.5f - local.y), halfTexel, 1.0f - halfTexel);
+        const float4 amounts = canvasTexture.SampleLevel(decalSampler, canvasUV, level) * float4(1.0f, 1.0f, 1.0f, 2.0f);
+
+        if(!any(amounts > 0.0f))
+        {
+            return false;
+        }
+
+        surface.decalAmounts += weight * amounts;
+        return true;
+    }
     // A cone wider than the decal sees it only as an average smear; the real-time ray-traced tiers leave it out, except at the
     // hit tier its emission (p5-emissive-lights): its texture's coarsest levels are that average, and a bounce ray that left
     // out a glowing decal would leave its light out.
@@ -632,13 +652,18 @@ bool SurfaceAccumulationApplyCellWave(uint tier, SurfaceAccumulationTables table
         const float3 boundsExtent = (high - low) * 0.5f;
         const uint count = min(cells[roundSlot].count, DECALS_PER_CELL);
 
-        // Stage 2: one entry per lane against the bounds; a bit per entry that may cover some lane's point.
+        // Stage 2: one entry per active lane against the bounds; a bit per entry that may cover some lane's point. Entries go to
+        // the active lanes by rank, not by lane index: lanes that left for the short per-pixel walk (a neighbouring cell with
+        // few decals) are inactive here, and an entry given to one of them would never be tested (a decal then went missing in
+        // a strip along the cell boundary).
         uint passed = 0u;
+        const uint activeRank = WavePrefixCountBits(true);
+        const uint activeCount = WaveActiveCountBits(true);
 
-        for(uint first = 0u; first < count; first += WaveGetLaneCount())
+        for(uint first = 0u; first < count; first += activeCount)
         {
-            const uint entry = first + WaveGetLaneIndex();
-            bool overlaps = false;
+            const uint entry = first + activeRank;
+            uint bit = 0u;
 
             if(entry < count)
             {
@@ -646,10 +671,10 @@ bool SurfaceAccumulationApplyCellWave(uint tier, SurfaceAccumulationTables table
                 const float3 local = DecalLocalPosition(decal, boundsCentre, surface.cameraPosition);
                 const float3 reach = float3(dot(abs(decal.axisX), boundsExtent), dot(abs(decal.axisY), boundsExtent),
                     dot(abs(decal.axisZ), boundsExtent));
-                overlaps = (decal.flags & DECAL_VISIBLE) != 0u && all(abs(local) <= 0.5f + reach);
+                bit = (decal.flags & DECAL_VISIBLE) != 0u && all(abs(local) <= 0.5f + reach) ? 1u << entry : 0u;
             }
 
-            passed |= WaveActiveBallot(overlaps).x << first;
+            passed |= WaveActiveBitOr(bit);
         }
 
         // Stage 3: the round's lanes apply the passed entries, lowest priority (last entry) first.
@@ -696,7 +721,8 @@ void SurfaceAccumulationChooseFromCell(uint tier, SurfaceAccumulationTables tabl
             continue;
         }
 
-        const bool chosenDecal = !(SurfaceAccumulationLogFootprint(decal, surface) > 0.0f) ||
+        // Paint canvases are always chosen (a wide cone reads a coarser level) and have no material row.
+        const bool chosenDecal = (decal.flags & DECAL_CANVAS) != 0u || !(SurfaceAccumulationLogFootprint(decal, surface) > 0.0f) ||
             (tier == SURFACE_ACCUMULATION_TIER_HIT && (materials[decal.materialRow].flags & DECAL_MATERIAL_EMISSION) != 0u);
 
         if(chosenDecal)
@@ -822,8 +848,9 @@ void SurfaceAccumulationResolveDecalEmission(uint tier, SurfaceAccumulationTable
         {
             const GPUDecalRecord decal = records[SurfaceAccumulationCellEntry(cells, slots[table], entry)];
 
-            if((materials[decal.materialRow].flags & DECAL_MATERIAL_EMISSION) == 0u ||
-                (decal.flags & DECAL_BLEND_MODE_MASK) == DECAL_BLEND_ACCUMULATION || !SurfaceAccumulationCovers(decal, surface))
+            // The blend mode first: Accumulation decals (paint canvases among them) have no glow, and a canvas no material row.
+            if((decal.flags & DECAL_BLEND_MODE_MASK) == DECAL_BLEND_ACCUMULATION ||
+                (materials[decal.materialRow].flags & DECAL_MATERIAL_EMISSION) == 0u || !SurfaceAccumulationCovers(decal, surface))
             {
                 continue;
             }

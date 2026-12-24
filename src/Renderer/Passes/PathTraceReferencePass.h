@@ -130,6 +130,16 @@ class PathTraceReferencePass
 {
     // Read-only local regression instrumentation; no production execution path.
     friend class SceneHierarchyVerification;
+
+public:
+    // FW6 diagnostics: ENGINE_PTS_EVENTTIMES=1 times every Path Tracing dispatch between these two calls (PathTraceReferencePass.cpp).
+    static void BeginEventTimes(ID3D12GraphicsCommandList* commandList, std::uint64_t timestampFrequency);
+    static void EndEventTimes(ID3D12GraphicsCommandList* commandList);
+    // Default-path diagnostics: a named PIX event (and EVENTTIMES entry) around Renderer-recorded Path Tracing work.
+    static void BeginTimedEvent(ID3D12GraphicsCommandList* commandList, const wchar_t* name);
+    static void EndTimedEvent(ID3D12GraphicsCommandList* commandList);
+
+private:
     public:
     // Statistics texel layout written by PathTraceReference.hlsl (cumulative, never reset on GPU).
     // Memory phase D: texels 8-43 hold the ray cone mip histogram when RAY_CONE_HISTOGRAM is compiled (PathTraceReference.hlsl):
@@ -467,15 +477,6 @@ class PathTraceReferencePass
         const ComputePipeline* first = nullptr;
         // K2 for each class of hits: plain, then full (ReSTIRPTPass::GetBounceSecondPipeline).
         const ComputePipeline* second[2]{};
-        // Wavefront W1: x3 shade for each class (the end of the paths the K2 above defers), or nullptr when K2 traces its own
-        // rays.
-        const ComputePipeline* third[2]{};
-        // Wavefront W1: x2 trace (third[] is x3 shade), the records (their header holds each class's queued count and
-        // arguments, at tailHeaderOffset bytes) and the arguments' indirect copy.
-        const ComputePipeline* trace[2]{};
-        Buffer* tail = nullptr;
-        Buffer* tailArguments = nullptr;
-        std::uint64_t tailHeaderOffset = 0;
         ID3D12CommandSignature* signature = nullptr;
         // K2's pixel list (the classes' counts first) and dispatch arguments (4 words a class, then the sort scatter's).
         Buffer* list = nullptr;

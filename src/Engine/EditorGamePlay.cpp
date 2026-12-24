@@ -2,6 +2,7 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "assets/ProjectScriptAssets.h"
 #include "Core/Log.h"
+#include "assets/ContentDigestCache.h"
 
 #include <algorithm>
 #include <chrono>
@@ -46,6 +47,63 @@ bool Engine::IsEditorSceneStreamingSettled() const
         (!scene || scene->IsTextureStreamingSettled()) && !m_renderer.IsEnvironmentPreparationPending();
 }
 
+void Engine::UpdateProjectFileWatcher()
+{
+    if(!HasActiveProject())
+    {
+        return;
+    }
+
+    const auto& root = GetActiveProject().GetPaths().GetRoot();
+
+    if(!m_projectFileWatcher.IsWatching(root) && !m_projectFileWatcher.HasFailed(root))
+    {
+        std::string error;
+
+        if(m_projectFileWatcher.Start(root, error))
+        {
+            // Changes now arrive as they happen: displayed thumbnails need no periodic revalidation (a slow backstop only).
+            m_renderer.SetSavedMaterialThumbnailValidationInterval(std::chrono::minutes(10));
+        }
+        else
+        {
+            Log::Warning("Project file watcher cannot watch the project folder (" + error +
+                "); thumbnails fall back to a 30 s check of visible tiles.");
+            m_renderer.SetSavedMaterialThumbnailValidationInterval(std::chrono::seconds(30));
+        }
+
+        if(m_thumbnailWatch == 0)
+        {
+            m_thumbnailWatch = m_projectFileWatcher.Subscribe([this](std::span<const ProjectFileWatcher::Change> changes)
+            {
+                // A changed file's persisted digest is dropped (it is re-hashed on next use) and every displayed material
+                // thumbnail revalidates (stat-only on the worker: unaffected materials keep their images).
+                for(const auto& change : changes)
+                {
+                    for(const auto* path : {&change.path, &change.oldPath})
+                    {
+                        if(!path->empty())
+                        {
+                            ContentDigestCache::Invalidate(*path);
+                        }
+                    }
+                }
+
+                m_renderer.RevalidateSavedMaterialThumbnails();
+            });
+        }
+    }
+
+    // Registration changes (texture assignments, renames) change thumbnail fingerprints without touching a material file.
+    if(m_projectAssetRegistry.GetRevision() != m_thumbnailRegistryRevision)
+    {
+        m_thumbnailRegistryRevision = m_projectAssetRegistry.GetRevision();
+        m_renderer.RevalidateSavedMaterialThumbnails();
+    }
+
+    m_projectFileWatcher.Dispatch();
+}
+
 void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
 {
     const bool manual = m_editor.TakeScriptReloadRequest();
@@ -60,7 +118,8 @@ void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
         {
             std::string error;
 
-            if(!m_scriptWatcher.Start(root, error))
+            // Editors save in several writes; a file reloads once it has been quiet for 200 ms.
+            if(!m_scriptWatcher.Start(m_projectFileWatcher, root, std::chrono::milliseconds(200), error))
             {
                 m_scriptWatcherFailed = true;
                 Log::Warning("Script hot reload cannot watch Content/Scripts (" + error +
@@ -69,8 +128,7 @@ void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
         }
 
         bool overflow = false;
-        // Editors save in several writes; a file reloads once it has been quiet for 200 ms.
-        changes = m_scriptWatcher.TakeSettledChanges(std::chrono::milliseconds(200), overflow);
+        changes = m_scriptWatcher.TakeSettledChanges(overflow);
         everything = everything || overflow;
     }
 
@@ -238,6 +296,7 @@ void Engine::ProcessEditorGamePlay(FileSceneRuntime* runtime, double elapsedSeco
     std::uint32_t viewWidth, std::uint32_t viewHeight)
 {
     // Between frames: no script code runs here, so modules can be rebuilt.
+    UpdateProjectFileWatcher();
     ProcessScriptHotReload(runtime);
     auto request = m_editor.TakeGameRequest();
     const bool deferredPlay = !request && m_playAfterSlotGrowth && !m_gameRuntime.IsActive();

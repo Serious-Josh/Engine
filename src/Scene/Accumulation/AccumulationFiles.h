@@ -15,8 +15,9 @@ namespace Accumulation
 {
 inline constexpr const char* FileExtension = ".accumulation";
 inline constexpr std::uint32_t PackagedPayloadVersion = 1;
-// A level's bricks in the archive: at most the whole pool, uncompressed.
-inline constexpr std::uint64_t PackagedLimit = 72ull * 1024ull * 1024ull;
+// A level's bricks in the archive: at most the whole pool, uncompressed, and its paint canvases (2026-12-23: zstd-compressed
+// tiles; 1,024 tiles of paint compress to far below the 128 MB added for them).
+inline constexpr std::uint64_t PackagedLimit = (72ull + 128ull) * 1024ull * 1024ull;
 
 inline std::filesystem::path SidecarPath(const std::filesystem::path& scenePath)
 {

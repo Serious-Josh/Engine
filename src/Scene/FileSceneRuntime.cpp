@@ -3893,7 +3893,7 @@ void FileSceneRuntime::PrepareDirtyCheck()
 std::unique_ptr<FileSceneRuntime> FileSceneRuntime::PrepareObjectCreation(
     SceneAssetResolver& resolver, std::string meshReference, const Transform& transform,
     std::string materialReference, std::string name, std::string& objectID,
-    std::string* errorMessage) const
+    std::string* errorMessage, const std::map<std::string, std::string>& defaultSlotMaterials) const
 {
     objectID.clear();
 
@@ -3986,6 +3986,50 @@ std::unique_ptr<FileSceneRuntime> FileSceneRuntime::PrepareObjectCreation(
     else if (!ResolveSceneObjects(addition, resolver, resolved, errorMessage))
     {
         return nullptr;
+    }
+
+    // Asset editor tabs AE6: the mesh's default materials, for the slots the resolved mesh has (a default for a slot a
+    // reimport removed is skipped), become the object's slot bindings; the object is resolved again with them.
+    if(!defaultSlotMaterials.empty() && resolved.front().renderObject.GetMesh())
+    {
+        std::map<std::string, std::string> bindings;
+
+        for(const auto& slot : resolved.front().renderObject.GetMesh()->GetMetadata().materialSlots)
+        {
+            if(const auto binding = defaultSlotMaterials.find(slot.id); binding != defaultSlotMaterials.end())
+            {
+                bindings.insert(*binding);
+            }
+        }
+
+        if(!bindings.empty())
+        {
+            added.materialSlotBindings = bindings;
+            document.objects.back().materialSlotBindings = bindings;
+            addition.objects.front().materialSlotBindings = std::move(bindings);
+            resolved.clear();
+
+            if(!(ValidateSceneDocument(document, errorMessage) && ValidateCompositeCandidate(document, errorMessage)))
+            {
+                return nullptr;
+            }
+
+            if (auto* catalog = dynamic_cast<FileSceneAssetCatalog*>(&resolver))
+            {
+                ResolvedSceneObject object;
+
+                if (!catalog->PrepareEditorObject(addition.objects.front(), object, errorMessage))
+                {
+                    return nullptr;
+                }
+
+                resolved.push_back(std::move(object));
+            }
+            else if (!ResolveSceneObjects(addition, resolver, resolved, errorMessage))
+            {
+                return nullptr;
+            }
+        }
     }
 
     PreparedScene prepared;

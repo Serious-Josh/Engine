@@ -569,6 +569,14 @@ bool GraphicsDevice::Initialize()
 
         if (SUCCEEDED(result))
         {
+            // FW6 diagnostics (build\ptspeed): ENGINE_PTS_STABLEPOWER=1 locks the GPU to its stable clocks for timing runs
+            // (needs Windows Developer Mode; off by default).
+            if (const char* stable = std::getenv("ENGINE_PTS_STABLEPOWER"); stable != nullptr && std::string(stable) == "1")
+            {
+                const HRESULT stableResult = m_device->SetStablePowerState(TRUE);
+                Log::Info(std::format("ENGINE_PTS_STABLEPOWER: SetStablePowerState(TRUE) HRESULT 0x{:x}",
+                                      static_cast<unsigned long>(stableResult)));
+            }
 #ifdef _DEBUG
             ID3D12InfoQueue* infoQueue = nullptr;
             const HRESULT infoQueueResult = m_device->QueryInterface(IID_PPV_ARGS(&infoQueue));

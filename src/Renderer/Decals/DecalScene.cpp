@@ -1,8 +1,11 @@
 #include "Renderer/Decals/DecalScene.h"
 
+#include "Scene/Accumulation/PaintCanvas.h"
+
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -99,7 +102,7 @@ bool DecalInstance::operator==(const DecalInstance& other) const
         priority == other.priority && receiverMask == other.receiverMask &&
         angleFadeStartDegrees == other.angleFadeStartDegrees && angleFadeEndDegrees == other.angleFadeEndDegrees &&
         depthFade == other.depthFade && opacity == other.opacity && materialRow == other.materialRow &&
-        blendMode == other.blendMode && visible == other.visible && dynamic == other.dynamic;
+        blendMode == other.blendMode && visible == other.visible && dynamic == other.dynamic && canvas == other.canvas;
 }
 
 std::uint64_t DecalInstanceKey(std::string_view objectID)
@@ -223,7 +226,7 @@ bool BuildDecalRecord(const DecalInstance& instance, GPUDecalRecord& record, flo
     record.materialRow = instance.materialRow;
     record.flags = (static_cast<std::uint32_t>(instance.blendMode) & GpuDecalFlags::BlendModeMask) |
         (static_cast<std::uint32_t>(instance.receiverMask) << GpuDecalFlags::ReceiverShift) |
-        (instance.visible ? GpuDecalFlags::Visible : 0u);
+        (instance.visible ? GpuDecalFlags::Visible : 0u) | (instance.canvas ? GpuDecalFlags::Canvas : 0u);
     record.depthFade = std::clamp(std::isfinite(instance.depthFade) ? instance.depthFade : 0.0f, 0.0f, 0.5f);
 
     // The fade must fall: an end at or before the start fades over the next tenth of a degree.
@@ -264,6 +267,46 @@ bool BuildDecalRecord(const DecalInstance& instance, GPUDecalRecord& record, flo
     return std::isfinite(record.width) && std::isfinite(record.height) && record.width > 0.0f && record.height > 0.0f;
 }
 
+bool BuildCanvasDecalInstance(const Accumulation::CanvasStore& store, std::uint64_t tileKey, std::uint32_t textureIndex,
+    DecalInstance& instance)
+{
+    std::array<float, 3> centre;
+    Accumulation::CanvasPlane plane;
+
+    if(!store.TileFrame(tileKey, centre, plane))
+    {
+        return false;
+    }
+
+    char name[40];
+    std::snprintf(name, sizeof(name), "paint-canvas:%016llx", static_cast<unsigned long long>(tileKey));
+    instance = DecalInstance{};
+    instance.key = DecalInstanceKey(name);
+    instance.owner = CanvasDecalOwner;
+    instance.world = Matrix4::Identity();
+
+    // Columns: U (texture x) along the tangent, V (texture y up) along the bitangent, the depth along the normal.
+    for(int row = 0; row < 3; ++row)
+    {
+        instance.world.m[row][0] = plane.tangent[row] * Accumulation::CanvasTileSize;
+        instance.world.m[row][1] = plane.bitangent[row] * Accumulation::CanvasTileSize;
+        instance.world.m[row][2] = plane.normal[row] * (2.0f * Accumulation::CanvasHalfDepth);
+        instance.world.m[row][3] = centre[row];
+    }
+
+    instance.receiverMask = 0xFFu;
+    // Full on the painted face, none on a pane's far side (its normal faces away).
+    instance.angleFadeStartDegrees = 60.0f;
+    instance.angleFadeEndDegrees = 80.0f;
+    instance.depthFade = 0.25f;
+    instance.opacity = 1.0f;
+    instance.materialRow = textureIndex;
+    instance.blendMode = DecalBlendMode::Accumulation;
+    instance.visible = true;
+    instance.canvas = true;
+    return true;
+}
+
 DecalScene::DecalScene()
 {
     m_records.assign(DecalLimits::TableCapacity, GPUDecalRecord{});
@@ -276,6 +319,14 @@ DecalScene::DecalScene()
     for(std::uint32_t slot = 0; slot < DecalLimits::PlacedCapacity; ++slot)
     {
         m_freeSlots[slot] = DecalLimits::PlacedCapacity - 1u - slot;
+    }
+
+    // Paint canvases: their own range, at the top of the table.
+    m_freeCanvasSlots.resize(DecalLimits::CanvasCapacity);
+
+    for(std::uint32_t index = 0; index < DecalLimits::CanvasCapacity; ++index)
+    {
+        m_freeCanvasSlots[index] = DecalLimits::TableCapacity - 1u - index;
     }
 }
 
@@ -293,6 +344,7 @@ void DecalScene::Clear()
     m_cells.Clear();
     m_dynamicCells.Clear();
     m_dynamicCount = 0;
+    m_canvasCount = 0;
     m_receiverCounts = {};
     std::fill(m_rowCounts.begin(), m_rowCounts.end(), 0u);
     m_visibleRowSlots.clear();
@@ -319,6 +371,20 @@ void DecalScene::CountVisible(const DecalInstance& instance, std::uint32_t slot,
 {
     if(!instance.visible)
     {
+        return;
+    }
+
+    // Paint canvases: a canvas tile has no material row and never glows; only its receiver groups count.
+    if(instance.canvas)
+    {
+        for(std::uint32_t bit = 0; bit < m_receiverCounts.size(); ++bit)
+        {
+            if((instance.receiverMask & (1u << bit)) != 0)
+            {
+                m_receiverCounts[bit] += static_cast<std::uint32_t>(direction);
+            }
+        }
+
         return;
     }
 
@@ -372,15 +438,17 @@ void DecalScene::CountVisible(const DecalInstance& instance, std::uint32_t slot,
     }
 }
 
-bool DecalScene::AllocateSlot(std::uint32_t& slot)
+bool DecalScene::AllocateSlot(std::uint32_t& slot, bool canvas)
 {
-    if(m_freeSlots.empty())
+    std::vector<std::uint32_t>& freeSlots = canvas ? m_freeCanvasSlots : m_freeSlots;
+
+    if(freeSlots.empty())
     {
         return false;
     }
 
-    slot = m_freeSlots.back();
-    m_freeSlots.pop_back();
+    slot = freeSlots.back();
+    freeSlots.pop_back();
     return true;
 }
 
@@ -523,11 +591,12 @@ bool DecalScene::Add(const DecalInstance& instance)
 
     std::uint32_t slot = 0;
 
-    if(!AllocateSlot(slot))
+    if(!AllocateSlot(slot, instance.canvas))
     {
         return false;
     }
 
+    m_canvasCount += instance.canvas ? 1u : 0u;
     m_records[slot] = record;
     m_slotKeys[slot] = instance.key;
     ApplyLightFlag(slot);
@@ -558,6 +627,7 @@ void DecalScene::Erase(std::unordered_map<std::uint64_t, Resident>::iterator res
     Resident& erased = resident->second;
 
     const bool dynamic = erased.instance.dynamic;
+    m_canvasCount -= erased.instance.canvas ? 1u : 0u;
 
     HashOf(erased.instance).Remove(erased.slot, erased.instance.owner, erased.cells);
     CountVisible(erased.instance, erased.slot, -1);
@@ -744,7 +814,8 @@ DecalScene::Changes DecalScene::Apply(std::span<const DecalInstance> instances)
 
     for(const auto& [key, resident] : m_resident)
     {
-        if(!wanted.contains(key))
+        // Paint canvases are not the scene's decals: a full set never removes them.
+        if(!resident.instance.canvas && !wanted.contains(key))
         {
             removals.push_back(key);
         }
@@ -780,6 +851,7 @@ DecalScene::Changes DecalScene::RemoveOwner(std::uint32_t owner)
         }
 
         CountVisible(resident->second.instance, resident->second.slot, -1);
+        m_canvasCount -= resident->second.instance.canvas ? 1u : 0u;
 
         if(resident->second.instance.visible)
         {
@@ -803,7 +875,7 @@ void DecalScene::Collect(std::uint64_t completedFence)
     {
         for(const std::uint32_t slot : m_retired.front().second)
         {
-            m_freeSlots.push_back(slot);
+            (slot >= DecalLimits::CanvasFirstSlot ? m_freeCanvasSlots : m_freeSlots).push_back(slot);
         }
 
         m_retired.pop_front();
@@ -814,6 +886,7 @@ void DecalScene::Collect(std::uint64_t completedFence)
     if(collected)
     {
         std::sort(m_freeSlots.begin(), m_freeSlots.end(), std::greater<std::uint32_t>());
+        std::sort(m_freeCanvasSlots.begin(), m_freeCanvasSlots.end(), std::greater<std::uint32_t>());
     }
 }
 

@@ -9,10 +9,13 @@
 #include "assets/MaterialAssetData.h"
 #include "assets/TextureImportSettings.h"
 #include "Renderer/Preview/MaterialPreviewRequest.h"
+#include "AssetPreviewViewport.h"
+#include "MaterialDetailsPanel.h"
 
 #include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -114,15 +117,32 @@ public:
         Cancel
     };
 
+    // Unsaved Inspector edits that moving the Inspector on would lose: an acoustic material, or a visual material not
+    // also open in an asset tab.
     bool HasUnsavedChanges() const;
     LeaveDecision DrawUnsavedConfirmation(
         const ProjectPaths& paths,
         const ProjectAssetRegistry& registry);
     bool TakeRefreshRequest();
-    std::optional<std::filesystem::path> TakeSavedMaterialSource();
+    // Materials re-published by a Texture Import save (their textures' import settings changed).
     std::vector<MaterialSavedRevision> TakeSavedMaterialRevisions();
-    std::vector<MaterialWorkingRevision> TakeWorkingMaterialRevisions(bool active);
-    void ResetWorkingMaterialNotifications();
+
+    // AE4: a visual material is edited through a MaterialDetailsPanel session. The provider returns the session of an
+    // asset tab already editing the material (one working copy), or null for a fresh one.
+    using MaterialSessionProvider = std::function<std::shared_ptr<MaterialDetailsPanel>(const AssetRecord&)>;
+    void SetMaterialSessionProvider(MaterialSessionProvider provider)
+    {
+        m_materialSessionProvider = std::move(provider);
+    }
+
+    const std::shared_ptr<MaterialDetailsPanel>& GetMaterialSession() const noexcept
+    {
+        return m_materialSession;
+    }
+
+    // "Use 16-bit height" from a material session: saves the texture's import as R16 through Texture Import.
+    bool SwitchHeightTo16Bit(const std::filesystem::path& texture, const ProjectPaths& paths,
+        const ProjectAssetRegistry& registry);
     // additionalTextures: M-13 textures Ctrl-clicked alongside a selected texture (their import settings edit together).
     void LoadSelection(
         const std::filesystem::path& selection,
@@ -163,23 +183,6 @@ private:
         const ProjectAssetRegistry& registry);
     void DrawTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction);
     bool SaveTextureImport(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
-    // Close-range displacement: the material's height texture precision (the Geometry group's 8-bit warning), cached
-    // per reference until a switch; the one-click switch saves R16 for the texture (as Texture Import would).
-    struct HeightPrecision
-    {
-        std::string reference;
-        std::uint64_t generation = 0;
-        std::filesystem::path path;
-        bool known = false;
-        bool sixteenBit = false;
-        bool sixteenBitSource = false;
-    };
-    HeightPrecision m_heightPrecision;
-    std::uint64_t m_heightPrecisionGeneration = 1;
-    HeightPrecision QueryHeightPrecision(const std::string& reference, const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
-    bool SwitchHeightTo16Bit(const std::filesystem::path& texture, const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
     void RevertTextureImport();
     bool HasUnsavedTextureImport() const;
 
@@ -229,120 +232,21 @@ private:
     bool m_slotAssignmentPending = false;
     bool m_closeSlotPicker = false;
 
-    std::optional<std::filesystem::path> m_savedThumbnailSource;
-
     std::vector<MaterialSavedRevision> m_savedMaterialRevisions;
-
     std::uint64_t m_saveSequence = 0;
-    void EndWorkingMaterial();
-    std::vector<MaterialWorkingRevision> m_workingMaterialRevisions;
 
-    std::optional<MaterialAssetData> m_lastWorkingDraft;
-    std::optional<MaterialAssetData> m_lastWorkingBaseline;
-
-    std::uint64_t m_workingSequence = 0;
-    std::uint64_t m_lastWorkingSaveSequence = 0;
-
-    bool m_workingWasActive = false;
-
-    std::optional<MaterialAssetData> m_previewDraft;
-
-    std::optional<MaterialPreviewRequest> m_previewRequest;
-
-    std::string m_previewIdentity;
-
-    std::filesystem::path m_previewProject;
-
-    std::uint64_t m_previewRevision = 0;
-
-    float m_previewYaw = 0.0f;
-    float m_previewPitch = 0.0f;
-
-    bool m_previewOrientationDirty = false;
+    // The visual material being inspected (shared with its asset tab, if any) and this viewer's preview orientation.
+    std::shared_ptr<MaterialDetailsPanel> m_materialSession;
+    MaterialSessionProvider m_materialSessionProvider;
+    AssetPreviewViewport m_previewViewport;
 
     bool Save(
         const ProjectPaths& paths,
         const ProjectAssetRegistry& registry,
         bool overwriteConflict = false);
-    bool WriteMaterial(
-        const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry,
-        bool overwriteConflict);
-    void DrawMaterial(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
-    bool TextureSelectionValid(const ProjectPaths& paths, const ProjectAssetRegistry& registry) const;
-    void DrawMetalPresets(MaterialAssetData& material);
-    void DrawSubsurface(MaterialAssetData& material);
-    void DrawDisplacementGeometry(MaterialAssetData& material);
-    void DrawVertexColor(MaterialAssetData& material);
-    void DrawDecalSurface(MaterialAssetData& material);
-    enum class TextureSlot { BaseColor, Normal, Roughness, Metallic, ARM, AO, Height, Opacity, Emission, Subsurface,
-        Layers, Specular, Anisotropy };
-    struct TexturePickerIdentity
-    {
-        AssetRecord material;
-        std::filesystem::path project;
-        TextureSlot slot;
-        unsigned int generation = 0;
-    };
-    struct TexturePickerRequest
-    {
-        std::uint64_t ticket = 0;
-        bool visible = false;
-    };
-
-    void DrawTextureReference(
-        const char* label,
-        TextureSlot slot,
-        std::optional<std::string>& reference,
-        const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry,
-        bool selectionValid);
-
-    void DrawTexturePickerContents(
-        TextureSlot slot,
-        const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
-
-    bool TexturePickerMatches(TextureSlot slot, const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry) const;
-    std::optional<std::string>* GetTextureSlot(TextureSlot slot);
-    bool ApplyTextureSelection(const AssetRecord* texture, const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
-    void RefreshTextureChoices(const ProjectAssetRegistry& registry);
-    void PruneTexturePickerRequests(bool all = false);
-    void DrawTextureGrid(TextureSlot slot, const ProjectPaths& paths,
-        const ProjectAssetRegistry& registry);
-
-    // The picker's folder contents: the child folders and the registered textures inside the canonical Textures folder.
-    // Scanning canonicalizes every entry (tens of microseconds each), so a scan is kept until the folder, the Textures
-    // directory or the texture choices change, or TexturePickerRescanInterval passes (changes made outside the Editor).
-    struct TexturePickerListing
-    {
-        std::filesystem::path texturesDirectory;
-        std::filesystem::path folder;
-        std::uint64_t choicesGeneration = 0;
-        std::chrono::steady_clock::time_point scannedAt{};
-
-        bool texturesAvailable = false;
-        bool readError = false;
-        std::vector<std::filesystem::path> folders;
-        // Indices into m_textureChoices, in its order.
-        std::vector<std::size_t> textures;
-    };
-
-    static constexpr std::chrono::seconds TexturePickerRescanInterval{2};
-    const TexturePickerListing& GetTexturePickerListing(const ProjectPaths& paths);
     AssetAvailability ResolveAvailability(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const AssetID& id);
 
-    bool DrawTextureTile(const AssetRecord& texture, float extent, bool selected,
-        const ProjectPaths& paths, const ProjectAssetRegistry& registry);
-
     void Revert();
-
-    std::optional<MaterialAssetData> m_savedMaterial;
-
-    std::string m_savedBytes;
-    std::string m_conflictBytes;
 
     enum class PersistenceState
     {
@@ -363,34 +267,12 @@ private:
     bool m_refreshRequested = false;
     bool m_externalConflict = false;
 
-    // Popup identity changes on every material load, including Refresh.
-    unsigned int m_texturePickerGeneration = 0;
-    unsigned int m_previewTextureRefresh = 0;
-    std::array<char, 128> m_textureSearch{};
-    // The Metal preset popup's complex IOR (n, k) input, kept between openings (copper by default).
-    std::array<float, 3> m_metalComplexIorN{0.200f, 0.924f, 1.102f};
-    std::array<float, 3> m_metalComplexIorK{3.912f, 2.452f, 2.142f};
-
-    std::vector<AssetRecord> m_texturePickerRegistry;
-    std::vector<AssetRecord> m_textureChoices;
-    // Incremented whenever m_textureChoices is replaced or cleared, so listing indices never outlive it.
-    std::uint64_t m_textureChoicesGeneration = 0;
-    std::optional<TexturePickerListing> m_texturePickerListing;
     AssetAvailabilityCache* m_assetAvailability = nullptr;
-    std::optional<TexturePickerIdentity> m_texturePicker;
-    std::map<std::string, TexturePickerRequest> m_texturePickerRequests;
-    std::string m_texturePickerError;
-    std::filesystem::path m_texturePickerFolder;
     const EditorIcons* m_icons = nullptr;
-
-    bool m_refreshTextureChoices = true;
-    bool m_texturePickerDrawn = false;
 
     std::filesystem::path m_projectRoot;
 
     std::optional<AssetRecord> m_record;
-
-    std::optional<MaterialAssetData> m_material;
 
     std::string m_status = "No asset or scene object selected.";
 };

@@ -10,7 +10,11 @@ namespace DecalLimits
     // DC10: placed decals resident at once, and the runtime ring pool (unused before phase P3). The table holds both.
     inline constexpr std::uint32_t PlacedCapacity = 16384u;
     inline constexpr std::uint32_t RuntimeCapacity = 4096u;
-    inline constexpr std::uint32_t TableCapacity = PlacedCapacity + RuntimeCapacity;
+    // Paint canvases (2026-12-23): the canvas tiles' own range above the runtime ring (Accumulation::CanvasTileCapacity), so
+    // canvases never take a placed decal's slot. Cell entries are 16-bit table indices: the table stays below 65,536.
+    inline constexpr std::uint32_t CanvasCapacity = 1024u;
+    inline constexpr std::uint32_t CanvasFirstSlot = PlacedCapacity + RuntimeCapacity;
+    inline constexpr std::uint32_t TableCapacity = PlacedCapacity + RuntimeCapacity + CanvasCapacity;
     // Decal materials resident at once (rows of the decal material table).
     inline constexpr std::uint32_t MaterialCapacity = 1024u;
     // DC1/DC10: 1 m cells holding at most 32 decals; the Editor warns from 24.
@@ -45,7 +49,12 @@ namespace GpuDecalFlags
     // p5-emissive-lights: the decal is one of the frame's decal lights (DecalLights.h); the path tracer weighs its emission at
     // BSDF-sampled hits against light sampling (DECAL_LIGHT in DecalShared.hlsli).
     inline constexpr std::uint32_t Light = 1u << 17u;
+    // Paint canvases: the record is a canvas tile (an Accumulation decal whose texture holds the amounts). Its materialRow is
+    // the texture's bindless descriptor, not a material row (DECAL_CANVAS in DecalShared.hlsli).
+    inline constexpr std::uint32_t Canvas = 1u << 18u;
 }
+
+static_assert(DecalLimits::TableCapacity <= 65536u, "Cell entries hold 16-bit decal indices.");
 
 // One decal: an oriented box projecting along its local -Z. A world point p is inside where every component of
 // local = (dot(axisX, p - centre), dot(axisY, p - centre), dot(axisZ, p - centre)) is within [-0.5, 0.5]: the axes are the rows

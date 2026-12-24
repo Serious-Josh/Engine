@@ -122,8 +122,8 @@ void ArchiveSurfaceAdmission::Admit(Renderer& renderer, ProjectMaterialPreparati
         renderer.PollPreparedTextureUploads();
     };
 
-    const auto originalMaterialRecords = renderer.m_materialPublication.desired;
-    const auto sceneResourceLifetime = renderer.m_sceneResourceLifetime;
+    const auto originalMaterialRecords = renderer.m_scene->materialPublication.desired;
+    const auto sceneResourceLifetime = renderer.m_scene->sceneResourceLifetime;
 
     for (const auto& materialIDText : materialIDs)
     {
@@ -205,13 +205,13 @@ void ArchiveSurfaceAdmission::Admit(Renderer& renderer, ProjectMaterialPreparati
             submitUploadAndTableProgress();
         }
         RequireArchiveAdmission(
-            renderer.m_materialPublication.desired.size() >= originalMaterialRecords.size() &&
-                std::memcmp(originalMaterialRecords.data(), renderer.m_materialPublication.desired.data(),
+            renderer.m_scene->materialPublication.desired.size() >= originalMaterialRecords.size() &&
+                std::memcmp(originalMaterialRecords.data(), renderer.m_scene->materialPublication.desired.data(),
                             originalMaterialRecords.size() * sizeof(GPUMaterial)) == 0,
             "Existing GPU material indices/data changed.");
     }
 
-    RequireArchiveAdmission(renderer.m_sceneResourceLifetime == sceneResourceLifetime,
+    RequireArchiveAdmission(renderer.m_scene->sceneResourceLifetime == sceneResourceLifetime,
                             "Material admission rebuilt scene resources.");
     // Shared prepared dependencies must resolve to one catalog GPU texture.
     std::map<std::pair<std::string, ProjectTextureInterpretation>, const Texture*> sharedTextures;

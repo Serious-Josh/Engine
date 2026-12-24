@@ -30,6 +30,9 @@ class ProjectAssetRegistry
 
         bool UpdatePath(const AssetID& id, const std::filesystem::path& newRelativePath);
         bool UpdateMeshImportUnits(const AssetID& id, const MeshImportUnits& units);
+        // Asset editor tabs AE6: replaces a mesh's default materials (empty removes them).
+        bool UpdateMeshDefaultMaterials(const AssetID& id, const std::vector<MeshDefaultMaterial>& defaults,
+            const std::string& source);
         bool Unregister(const AssetID& id);
 
         void Clear() noexcept;

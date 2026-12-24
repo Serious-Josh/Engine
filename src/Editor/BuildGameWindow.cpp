@@ -91,6 +91,16 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
             }
         }
 
+        ImGui::Checkbox("Check every file", &m_buildCheckEveryFile);
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Re-read and fingerprint every source file instead of reusing saved fingerprints.\n"
+                "Saved fingerprints are only reused when Windows reports the file unchanged (same file, same NTFS change journal\n"
+                "entry, or else the same NTFS change time). Files on other drive types are always fingerprinted.\n"
+                "Slower; use it for a release build or if a built game looks out of date.");
+        }
+
         // What the build will package. Engine resolves and validates it again when the build starts.
         const auto* manifest = m_activeProject ? m_activeProject->GetManifest() : nullptr;
         const auto configured = manifest ? manifest->GetStartupScene() : std::filesystem::path{};
@@ -122,7 +132,7 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
                 return;
             }
 
-            BuildGame::Settings settings{m_buildTitle, std::filesystem::u8path(m_buildOutput), m_buildAdvanced};
+            BuildGame::Settings settings{m_buildTitle, std::filesystem::u8path(m_buildOutput), m_buildAdvanced, m_buildCheckEveryFile};
             m_buildGameRequest = BuildGameRequest{std::move(settings), saveStartupScene};
             m_buildStartupSceneUnsaved = false;
         };

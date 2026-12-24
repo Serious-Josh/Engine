@@ -18,6 +18,12 @@ Vector3 Renderer::GetLastSunTravelDirection() const noexcept
 
 EnvironmentMap& Renderer::ActiveEnvironment() noexcept
 {
+    // Stage 2: an asset preview in Studio lighting reads its own dim neutral map.
+    if(m_scene->studioEnvironment && m_studioEnvironment)
+    {
+        return *m_studioEnvironment;
+    }
+
     return m_skyEnvironmentThisFrame ? m_skyAtmosphere.GetPublishedEnvironment() : m_environment;
 }
 

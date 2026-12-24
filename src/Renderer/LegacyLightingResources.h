@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Passes/AODenoisePass.h"
+#include "Passes/AreaLightShadowPass.h"
 #include "Passes/DirectionalShadowMaps.h"
 #include "Passes/LightTilesPass.h"
 #include "Passes/LocalShadowAtlas.h"
@@ -64,6 +65,9 @@ struct LegacyLightingResources
     LocalShadowAtlas localShadowAtlas;
     // L3b: the GI's probe volume (created on first use, released with the textures below; its pipelines stay).
     GIProbeVolume probeVolume;
+    // Area lights (A3): the Area Light shadow ratios (created on the first frame with Area Lights, released with the textures
+    // below and on every resize; its pipelines stay).
+    AreaLightShadowPass areaLightShadowPass;
 
     // Records the render extent every pass was initialized or last resized for.
     void MarkSized(unsigned int width, unsigned int height) noexcept

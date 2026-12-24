@@ -71,7 +71,8 @@ struct ReflectionConstants
     uint sceneLightCount;
     // Decal phase P1 (former padding): the decal tables' frame element (SurfaceAccumulation.hlsli), or 0xFFFFFFFF.
     uint decalFrameIndex;
-    uint lightPadding;
+    // Area lights (A6, former padding): nonzero when the frame has Area Lights, whose panels reflection rays then see.
+    uint areaLightFlag;
 };
 
 struct DirectionalLightConstants
@@ -1155,7 +1156,8 @@ float3 ShadeSecondarySurface(ReflectionPayload surface, float3 rayDirection, flo
 
             const GPULight candidate = SceneLightLoad(reflectionConstants.sceneLightBufferIndex, candidateIndex);
 
-            if(candidate.type != SCENE_LIGHT_POINT && candidate.type != SCENE_LIGHT_SPOT)
+            // Area lights (A4, AL7): a point and cosine lobe, unshadowed (no shadow map).
+            if(candidate.type != SCENE_LIGHT_POINT && candidate.type != SCENE_LIGHT_SPOT && candidate.type != SCENE_LIGHT_AREA)
             {
                 continue;
             }
@@ -1962,6 +1964,21 @@ void RayGeneration()
     else if(payload.hitDistance == RAW_REFLECTION_RAY_MISS)
     {
         secondaryRadiance = SampleReflectionEnvironment(ray.Direction);
+    }
+
+    // Area lights (A6, AL2): a panel in front of the hit (or along the miss) is what the reflection sees: its emission (source
+    // texture applied, black behind a single-sided panel or through a barn door), unwindowed as the camera sees it. The
+    // composite leaves the base specular of Area Lights to this reflection where it uses it. Panels occlude nothing else.
+    if(validReflectionSample && reflectionConstants.areaLightFlag != 0u && payload.hitDistance != RAW_REFLECTION_RAY_INVALID)
+    {
+        const AreaLightHit panel = SceneAreaLightTrace(reflectionConstants.sceneLightBufferIndex, ray.Origin, ray.Direction,
+            payload.hitDistance > 0.0f ? payload.hitDistance : ray.TMax);
+
+        if(panel.hit)
+        {
+            secondaryRadiance = all(isfinite(panel.radiance)) ? max(panel.radiance, 0.0f) : float3(0.0f, 0.0f, 0.0f);
+            payload.hitDistance = panel.distance;
+        }
     }
 
     if(validReflectionSample)

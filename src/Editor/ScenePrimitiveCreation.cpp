@@ -135,7 +135,8 @@ SceneObjectDocument PrepareLightObject(const SceneDocument& document, LightType 
     // A Point Light at the eye would sit inside its own range sphere; place it ahead instead,
     // where it lights what the view is looking at. Spot and Directional keep the eye position
     // so they shine along the view, like the Camera convention.
-    if(type == LightType::Point)
+    // Area lights: a panel at the eye would fill the view; it is placed ahead too, still facing (and lighting) along the view.
+    if(type == LightType::Point || type == LightType::Area)
     {
         const Vector3 forward = (viewTarget - viewPosition).Normalized();
         object.transform.position = viewPosition + forward * PointLightCreationDistance;

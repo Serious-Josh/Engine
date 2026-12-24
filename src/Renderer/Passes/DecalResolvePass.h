@@ -3,6 +3,7 @@
 #include "Math/Matrix4.h"
 #include "Math/Vector3.h"
 #include "Renderer/Accumulation/AccumulationVolume.h"
+#include "Renderer/Accumulation/PaintCanvasTextures.h"
 #include "Renderer/Buffer.h"
 #include "Renderer/ComputePipeline.h"
 #include "Renderer/Decals/DecalGpuTypes.h"
@@ -126,6 +127,12 @@ public:
         return m_accumulation;
     }
 
+    // Paint canvases (2026-12-23): the canvas tiles' textures; Upload records their copies and lists their decals.
+    PaintCanvasTextures& Canvases()
+    {
+        return m_canvases;
+    }
+
     // Decals or accumulation bricks are resident, or a material routes vertex colors to accumulation amounts: the frame's
     // uploads and the resolve have work.
     bool HasWork(const DecalScene& scene) const;
@@ -168,6 +175,7 @@ private:
     Pipeline m_writeBack;
     ID3D12CommandSignature* m_drawSignature = nullptr;
     AccumulationVolume m_accumulation;
+    PaintCanvasTextures m_canvases;
     bool m_vertexAmounts = false;
 
     Buffer m_records;

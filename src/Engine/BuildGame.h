@@ -9,7 +9,9 @@
 #include <thread>
 namespace BuildGame
 {
-struct Settings { std::string title="MyGame"; std::filesystem::path output; bool advanced=false; };
+// checkEveryFile: hash every source in full instead of reusing saved digests (reuse needs the file ID and the NTFS change
+// journal, or else the NTFS change time, the digest was saved with; Josh 2026-12-23).
+struct Settings { std::string title="MyGame"; std::filesystem::path output; bool advanced=false; bool checkEveryFile=false; };
 // projectSettings: the last successfully saved Project Settings (PackagedRenderingSettings::SelectBuildSource).
 // ECS phase 9 (9g-4): a Local Level of a World build, from its saved file.
 struct LevelSource

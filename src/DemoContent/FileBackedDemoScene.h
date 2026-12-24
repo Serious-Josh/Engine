@@ -103,6 +103,11 @@ public:
     // one back. False while the scene's own bricks are not loaded (a packaged scene).
     bool CopyAccumulation(std::span<const std::uint64_t> keys, Accumulation::BrickSet& bricks) const;
     bool RestoreAccumulation(std::span<const std::uint64_t> keys, const Accumulation::BrickSet& bricks);
+    // Paint canvases (2026-12-23): the brush's canvas dabs (`snapshot` receives the tiles before the stroke first changes them),
+    // and undo and redo of the tiles a stroke touched. False while the scene's own paint is not loaded (a packaged scene).
+    bool PaintCanvases(std::span<const Accumulation::CanvasDab> dabs, Accumulation::CanvasSnapshot* snapshot);
+    bool CopyCanvasTiles(std::span<const std::uint64_t> keys, Accumulation::CanvasTileSet& tiles) const;
+    bool RestoreCanvasTiles(std::span<const std::uint64_t> keys, const Accumulation::CanvasTileSet& tiles);
     void InvalidateDecalMaterials() noexcept
     {
         m_runtime->InvalidateDecalMaterials();
@@ -493,6 +498,7 @@ private:
     friend class AirPackagedParityVerification;
     friend class ScriptWorkflowVerification;
     friend class VoxelEditorVerification;
+    friend class AssetEditorTabsVerification;
     friend class VoxelOverlayVerification;
     friend class VoxelStreamingVerification;
     friend class VoxelResidencyParityVerification;
@@ -529,7 +535,8 @@ private:
 
     // Decal phase P4: a level's accumulation file (empty path: none), its loader, and the scene's own unsaved paint.
     std::filesystem::path AccumulationPathOf(std::uint32_t owner, const std::string& levelID) const;
-    bool LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks) const;
+    bool LoadAccumulation(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet& bricks,
+        Accumulation::CanvasLevel& canvases) const;
     bool SaveAccumulation(const std::filesystem::path& scenePath, std::string* errorMessage);
     bool m_accumulationUnsaved = false;
 

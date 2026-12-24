@@ -25,9 +25,10 @@ namespace Brush
             return static_cast<float>(state >> 8u) / 16777216.0f;
         }
 
-        Sample MakeSample(const Settings& settings, const Vector3& position, float radius, float share)
+        // `minimum`: the smallest sample radius the dab's target takes (MakeDab's minimumRadius).
+        Sample MakeSample(const Settings& settings, const Vector3& position, float radius, float share, float minimum)
         {
-            return Sample{position, (std::max)(radius, MinimumRadius), std::clamp(settings.hardness, 0.0f, 0.95f),
+            return Sample{position, (std::max)(radius, minimum), std::clamp(settings.hardness, 0.0f, 0.95f),
                 std::clamp(settings.flow, 0.01f, 1.0f) * std::clamp(share, 0.0f, 1.0f)};
         }
 
@@ -43,14 +44,14 @@ namespace Brush
         // One tip at `centre` with long radius `radius`: one sample when round, else a row along the tip's axis whose ends
         // reach the long radius.
         void AppendTip(std::vector<Sample>& samples, const Settings& settings, const Vector3& centre, const Vector3& axis,
-            float radius)
+            float radius, float minimum)
         {
             const float roundness = std::clamp(settings.roundness, 0.1f, 1.0f);
-            const float shortRadius = (std::max)(radius * roundness, MinimumRadius);
+            const float shortRadius = (std::max)(radius * roundness, minimum);
 
             if(roundness >= 0.95f || shortRadius >= radius)
             {
-                samples.push_back(MakeSample(settings, centre, radius, 1.0f));
+                samples.push_back(MakeSample(settings, centre, radius, 1.0f, minimum));
                 return;
             }
 
@@ -62,7 +63,7 @@ namespace Brush
             for(int index = -perSide; index <= perSide; ++index)
             {
                 samples.push_back(MakeSample(settings, centre + axis * (step * static_cast<float>(index)), shortRadius,
-                    RowWeightScale));
+                    RowWeightScale, minimum));
             }
         }
 
@@ -70,7 +71,7 @@ namespace Brush
         // the image's aspect times the roundness down), each weighted by the image under it. The angle turns the rectangle and
         // the flips mirror the image. With build-up the samples' weights are scaled so overlapping ones sum to the image.
         void AppendImageTip(std::vector<Sample>& samples, const Settings& settings, const Vector3& centre, const SurfaceFrame& frame,
-            const Vector3& normal, float radius, const TipImage& tip)
+            const Vector3& normal, float radius, const TipImage& tip, float minimum)
         {
             if(tip.width <= 0 || tip.height <= 0)
             {
@@ -84,10 +85,10 @@ namespace Brush
             const float halfHeight = radius * std::clamp(settings.roundness, 0.1f, 1.0f) * static_cast<float>(tip.height) /
                 static_cast<float>(tip.width);
             const float step = (std::max)(2.0f * (std::max)(halfWidth, halfHeight) / static_cast<float>(TipGridLimit),
-                MinimumRadius * 0.8f);
+                minimum * 0.8f);
             const int columns = (std::max)(1, static_cast<int>(std::ceil(2.0f * halfWidth / step)));
             const int rows = (std::max)(1, static_cast<int>(std::ceil(2.0f * halfHeight / step)));
-            const float sampleRadius = (std::max)(step * TipSampleOverlap, MinimumRadius);
+            const float sampleRadius = (std::max)(step * TipSampleOverlap, minimum);
             // A point inside the grid gathers about pi r^2 / (2 step^2) of one sample's weight (the profile 1 - d^2/r^2).
             const float gathered = std::numbers::pi_v<float> * sampleRadius * sampleRadius / (2.0f * step * step);
             const float weightScale = settings.buildUp ? 1.0f / (std::max)(gathered, 1.0f) : 1.0f;
@@ -115,10 +116,10 @@ namespace Brush
 
         // StreaksPerDab runs from across the tip along `direction`, uneven and fading.
         void AppendStreaks(std::vector<Sample>& samples, const Settings& settings, const Vector3& point, const Vector3& normal,
-            const Vector3& direction, float radius, std::uint32_t& state)
+            const Vector3& direction, float radius, std::uint32_t& state, float minimum)
         {
             const Vector3 across = Vector3::Cross(normal, direction).Normalized() * (settings.flipX ? -1.0f : 1.0f);
-            const float streakRadius = (std::max)(radius * 0.18f, MinimumRadius);
+            const float streakRadius = (std::max)(radius * 0.18f, minimum);
             const float step = streakRadius * RowSpacing;
 
             for(int streak = 0; streak < StreaksPerDab; ++streak)
@@ -136,7 +137,8 @@ namespace Brush
                     const float unevenWidth = 0.8f + 0.4f * NextRandom(state);
                     const Vector3 centre = start + direction * (step * static_cast<float>(index)) +
                         across * (streakRadius * 0.25f * (NextRandom(state) * 2.0f - 1.0f));
-                    samples.push_back(MakeSample(settings, centre, streakRadius * unevenWidth, (1.0f - along) * unevenWeight));
+                    samples.push_back(MakeSample(settings, centre, streakRadius * unevenWidth, (1.0f - along) * unevenWeight,
+                        minimum));
                 }
             }
         }
@@ -406,8 +408,9 @@ namespace Brush
     }
 
     std::vector<Sample> MakeDab(const Settings& settings, const Vector3& point, const Vector3& normal,
-        const std::optional<Vector3>& strokeDirection, std::uint32_t seed, const TipImage* tip)
+        const std::optional<Vector3>& strokeDirection, std::uint32_t seed, const TipImage* tip, float minimumRadius)
     {
+        const float minimum = std::clamp(minimumRadius, MinimumRadius, MaximumRadius);
         std::uint32_t state = seed * 2654435761u + 0x9E3779B9u;
         state = state == 0u ? 1u : state;
         const SurfaceFrame frame = FrameOf(normal);
@@ -429,22 +432,22 @@ namespace Brush
                 const float angle = 2.0f * std::numbers::pi_v<float> * NextRandom(state);
                 const float distance = settings.radius * settings.scatter * std::sqrt(NextRandom(state));
                 centre = point + (frame.tangent * std::cos(angle) + frame.bitangent * std::sin(angle)) * distance;
-                radius = (std::max)(MinimumRadius, settings.radius *
+                radius = (std::max)(minimum, settings.radius *
                     (1.0f - std::clamp(settings.sizeJitter, 0.0f, 0.9f) * NextRandom(state)));
             }
 
             // Stage 2: streaks from it, the tip image, or the round tip.
             if(streakDirection)
             {
-                AppendStreaks(samples, settings, centre, normal, *streakDirection, radius, state);
+                AppendStreaks(samples, settings, centre, normal, *streakDirection, radius, state, minimum);
             }
             else if(tip != nullptr)
             {
-                AppendImageTip(samples, settings, centre, frame, normal, radius, *tip);
+                AppendImageTip(samples, settings, centre, frame, normal, radius, *tip, minimum);
             }
             else
             {
-                AppendTip(samples, settings, centre, axis, radius);
+                AppendTip(samples, settings, centre, axis, radius, minimum);
             }
         }
 

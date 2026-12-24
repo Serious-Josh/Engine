@@ -594,6 +594,12 @@ void DebugUI::BeginFrame()
 {
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
+#ifndef NDEBUG
+    if(m_inputForTesting)
+    {
+        m_inputForTesting();
+    }
+#endif
     ImGui::NewFrame();
 
     ImGuizmo::BeginFrame();

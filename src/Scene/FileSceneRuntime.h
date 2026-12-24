@@ -22,6 +22,7 @@
 #include "Renderer/Decals/DecalScene.h"
 #include "Scene/DecalComponent.h"
 #include "Scene/Accumulation/AccumulationBricks.h"
+#include "Scene/Accumulation/PaintCanvas.h"
 #include "Renderer/Texture.h"
 
 #include <array>
@@ -307,10 +308,12 @@ public:
 
     // Builds an inactive candidate without changing this runtime. Existing live
     // asset borrows are preserved; caller retains their catalog through GPU cleanup.
+    // Asset editor tabs AE6: defaultSlotMaterials (the mesh's default materials, slot id -> material reference) become the
+    // new object's slot bindings, for the slots the mesh has.
     std::unique_ptr<FileSceneRuntime> PrepareObjectCreation(
         SceneAssetResolver& resolver, std::string meshReference, const Transform& transform,
         std::string materialReference, std::string name, std::string& objectID,
-        std::string* errorMessage = nullptr) const;
+        std::string* errorMessage = nullptr, const std::map<std::string, std::string>& defaultSlotMaterials = {}) const;
 
     // Removes one instance from an inactive captured document; surviving asset borrows
     // and live transforms are copied without reloading or destroying catalog assets.
@@ -406,7 +409,9 @@ public:
     // voxels). Its bricks belong to levels: a level's bricks arrive when it loads (from the loader, its saved file) and leave
     // when it unloads (the unloading hook may keep them first). Splats change it at once; CaptureAccumulation hands the renderer
     // this frame's changes. During Play the bricks are snapshot at the start and restored at the end.
-    using AccumulationLoader = std::function<bool(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet&)>;
+    // Paint canvases (2026-12-23, PaintCanvas.h): a level's canvas tiles travel with its bricks (the loader gives both).
+    using AccumulationLoader = std::function<bool(std::uint32_t owner, const std::string& levelID, Accumulation::BrickSet&,
+        Accumulation::CanvasLevel&)>;
     using AccumulationUnloading = std::function<void(std::uint32_t owner, const std::string& levelID)>;
 
     Accumulation::Store& GetAccumulation() noexcept
@@ -427,6 +432,19 @@ public:
 
     // Splats from any writer (brush, scripts, particles, weather); at most Accumulation::SplatsPerFrame a frame are kept.
     void SplatAccumulation(std::span<const Accumulation::Splat> splats);
+
+    // Paint canvases: the store, and dabs from the brush (tiles are owned as bricks are; `snapshot` takes the brush's undo).
+    Accumulation::CanvasStore& GetCanvases() noexcept
+    {
+        return m_accumulation.canvases;
+    }
+
+    const Accumulation::CanvasStore& GetCanvases() const noexcept
+    {
+        return m_accumulation.canvases;
+    }
+
+    void PaintCanvases(std::span<const Accumulation::CanvasDab> dabs, Accumulation::CanvasSnapshot* snapshot);
     // Levels that loaded or unloaded since the last call take or give their bricks; then this frame's changes.
     void CaptureAccumulation(Accumulation::FrameInput& frame, const AccumulationLoader& loader,
         const AccumulationUnloading& unloading);
@@ -1818,6 +1836,8 @@ private:
     struct AccumulationState
     {
         Accumulation::Store store;
+        // Paint canvases: the fine paint beside the bricks (loaded, unloaded and saved with them).
+        Accumulation::CanvasStore canvases;
         Accumulation::Store::OwnerOf ownerOf;
         // Rows whose bricks are in the store, and the level-table revisions last checked.
         std::set<std::uint32_t> loaded;
@@ -1826,6 +1846,7 @@ private:
         std::size_t observedRows = 0;
         // Play: each loaded level's bricks at the start.
         std::optional<std::map<std::uint32_t, Accumulation::BrickSet>> session;
+        std::map<std::uint32_t, Accumulation::CanvasLevel> canvasSession;
     };
 
     AccumulationState m_accumulation;

@@ -28,6 +28,7 @@
 
 #include "GBuffer.h"
 #include "Preview/MaterialPreviewRenderer.h"
+#include "Preview/ThumbnailFrameBudget.h"
 #include "UploadBuffer.h"
 #include "StructuredBuffer.h"
 #include "MaterialTablePublication.h"
@@ -40,6 +41,8 @@
 #include "MipFeedback.h"
 #include "ReferenceRayCounts.h"
 #include "SceneLightBuffer.h"
+#include "SceneSlotResources.h"
+#include "AreaLightTextures.h"
 #include "MeshLights.h"
 #include "LightSampling/LightSamplingBuffer.h"
 #include "LightSampling/LightSamplingData.h"
@@ -213,6 +216,10 @@ struct RendererOptions
     // M3.5: the same, shared (FileSceneRuntime::CaptureSceneLightingShared). When set it is used instead of `lighting`, and
     // an unchanged snapshot revision lets the renderer reuse its frame lighting and skip republishing the light table.
     std::shared_ptr<const SceneLightingSnapshot> sharedLighting;
+
+    // Area lights AL6: the folder Area Light source textures are relative to (the project root; empty: relative to the working
+    // folder).
+    std::filesystem::path areaLightTextureRoot;
 
     // The frame's snapshot: sharedLighting, else lighting, else none.
     const SceneLightingSnapshot* GetLighting() const noexcept
@@ -684,12 +691,12 @@ class Renderer
     // wait for the pipelines its materials need.
     bool AreFirstUsePipelinesReady() const;
     // A hidden level's meshes still wait for their ray tracing geometry (RayTracingSceneResources::AreOpaqueRebuildsWaiting).
-    bool AreOpaqueRebuildsWaiting() const noexcept { return m_rayTracingScene.AreOpaqueRebuildsWaiting(); }
+    bool AreOpaqueRebuildsWaiting() const noexcept { return m_scene->rayTracingScene.AreOpaqueRebuildsWaiting(); }
 
     void SetSceneMaterialTierHint(ReSTIRPTMaterialTier tier, std::uint64_t revision)
     {
-        m_sceneMaterialTierHint = tier;
-        m_sceneMaterialTierHintRevision = revision;
+        m_scene->sceneMaterialTierHint = tier;
+        m_scene->sceneMaterialTierHintRevision = revision;
     }
 
     // M0c.4 Stage 4.1/4.2 (RendererConfigurationPreparation.cpp): the configuration to present this frame. Called once per
@@ -739,6 +746,17 @@ class Renderer
         return m_materialPreviewRenderer.GetImage(m_resourceDescriptorHeap);
     }
 
+    // Asset editor tabs: the mesh an asset tab's viewport previews (levels, bounds, overlay samples), or null.
+    const MaterialPreviewRenderer::InteractiveMeshInfo* GetMaterialPreviewMeshInfo(unsigned int level)
+    {
+        return m_materialPreviewRenderer.GetInteractiveMeshInfo(level);
+    }
+
+    MaterialPreviewRenderer::InteractiveStatistics GetMaterialPreviewStatistics() const
+    {
+        return m_materialPreviewRenderer.GetInteractiveStatistics();
+    }
+
     // Enqueue between frames, before command recording; true means accepted, not image-ready.
     bool RequestSavedMaterialThumbnail(
         const ProjectPaths& paths,
@@ -786,6 +804,7 @@ class Renderer
         auto& diagnostics = MeshThumbnailDiagnostics::Get();
         MeshThumbnailDiagnostics::Timer pollTimer(diagnostics.pollMicroseconds);
         MeshThumbnailDiagnostics::Add(diagnostics.polls);
+        const ThumbnailFrameBudget::EntryPoint frameTiming;
         m_materialPreviewRenderer.PollMeshThumbnailGPUCompletion(m_commandContext.GetCompletedFenceValue());
         m_materialPreviewRenderer.PollMeshThumbnailPreparation(paths, registry);
     }
@@ -838,10 +857,22 @@ class Renderer
         m_materialPreviewRenderer.InvalidateThumbnailSource(path);
     }
 
+    void RevalidateSavedMaterialThumbnails()
+    {
+        m_materialPreviewRenderer.RevalidateThumbnailImages();
+    }
+
+    void SetSavedMaterialThumbnailValidationInterval(std::chrono::milliseconds interval)
+    {
+        m_materialPreviewRenderer.SetThumbnailValidationInterval(interval);
+    }
+
     void PrepareMaterialPreviewTextures(
         const std::optional<MaterialPreviewRequest>& request,
         const ProjectAssetRegistry& registry)
     {
+        // Editor speed P3: the frame's first thumbnail entry point starts the shared 0.5 ms thumbnail budget.
+        ThumbnailFrameBudget::BeginFrame();
         m_materialPreviewRenderer.PollThumbnailCapture(m_commandContext.GetCompletedFenceValue());
         m_materialPreviewRenderer.PrepareTextures(request, registry);
     }
@@ -869,7 +900,7 @@ class Renderer
     // W6.4: whether the stable BLAS registry already holds this mesh (a residency batch builds a BLAS for each mesh it lacks).
     bool HasStableBLAS(const Mesh* mesh) const
     {
-        return m_rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(mesh);
+        return m_scene->rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(mesh);
     }
 
     unsigned int GetMembershipCandidatesInFlight() const
@@ -899,6 +930,49 @@ class Renderer
     // Checked teardown only: the caller's queue drain for `scene`'s current resource lifetime, outside recording.
     [[nodiscard]] bool DrainSceneGPU(const Scene& scene);
     void ResetSceneHistory();
+
+    // Asset editor stage 2 (DESIGN.md section 2): scene slots. The parameterless Initialize/ReleaseSceneResources address the
+    // Level slot. The AssetPreview slot is created by its first initialization and released in the background: its
+    // acceleration structure build is not waited for (the slot is Building until its fence completes) and its release waits
+    // for the last frame that used it (Retiring), so neither drains the GPU (D6).
+    enum class SceneSlotState : std::uint8_t
+    {
+        Absent,
+        Building,
+        Ready,
+        Retiring
+    };
+    bool InitializeSceneResources(SceneSlot slot, const Scene& scene, const std::vector<Material*>& materials);
+    [[nodiscard]] bool ReleaseSceneResources(SceneSlot slot);
+    SceneSlotState GetSceneSlotState(SceneSlot slot) const noexcept;
+    // Between frames: the slot that per-scene calls without a scene or lifetime argument address (material and texture
+    // publications, wind, residency, AIR requests...). Cheap: switch policy runs only when Render draws another slot than the
+    // last one. The Engine selects Level at the start of each frame and AssetPreview around its preview work.
+    bool SelectSceneSlot(SceneSlot slot) noexcept;
+    SceneSlot GetSelectedSceneSlot() const noexcept
+    {
+        return m_scene->slot;
+    }
+    // The slot the last rendered frame drew, and how often a frame drew another slot than the one before (switch policy runs).
+    std::optional<SceneSlot> GetRenderedSceneSlot() const noexcept;
+    std::uint64_t GetSceneSlotActivations() const noexcept
+    {
+        return m_sceneSlotActivations;
+    }
+    // Retires released slots whose last frame has completed (also run by Render). Between frames.
+    void CollectRetiredSceneSlots();
+    // Released slots not torn down yet. Owners of a released slot's meshes and materials keep them until this is 0.
+    std::size_t GetRetiredSceneSlotCount() const noexcept
+    {
+        return m_retiredSceneSlots.size();
+    }
+    // Stage 2 Studio lighting: `slot` reads a dim neutral environment (radiance `radianceScale` times the neutral 18% grey)
+    // instead of the level's environment or sky. The map is made once per session, on first use, and kept until Shutdown.
+    bool UseStudioEnvironment(SceneSlot slot, bool use, float radianceScale);
+    // Asset editor stage 2 (volumetrics, S2-5): gives a slot's AIR field its pipelines (the level's is prepared at startup; a
+    // preview slot's on its first frame with volumetrics). Between frames. False while AIR is unavailable (the level's field
+    // never initialized).
+    bool PrepareSceneSlotAir(SceneSlot slot);
 
     // p2b: the Editor's live working color space switch (RendererColorSpaceSwitch.cpp). Waits for the background compile and
     // pipeline workers and the GPU, re-latches the space, compiles every loaded shader and DXR library again for it (the
@@ -931,7 +1005,7 @@ class Renderer
     void SetRepeatableFrames(bool enabled) noexcept
     {
         m_repeatableFrames = enabled;
-        m_airField.SetRepeatableReadbacks(enabled);
+        m_scene->airField.SetRepeatableReadbacks(enabled);
     }
 
     // SHARC.4B: records a radiance-affecting change for the next scene-lighting latch. History-only resets
@@ -965,20 +1039,20 @@ class Renderer
     // The binding this frame's consumers read; `valid` is 0 until a table is published (every query then answers unknown).
     const VoxelWorldBinding& GetVoxelWorldBinding() const noexcept
     {
-        return m_voxelResidency.GetBinding();
+        return m_scene->voxelResidency.GetBinding();
     }
 
     // R1.4c diagnostics: chunk, page, slot, retirement and upload counters of the residency storage (read-only).
     VoxelResidencyResources::Statistics GetVoxelResidencyStatistics() const
     {
-        return m_voxelResidency.GetStatistics();
+        return m_scene->voxelResidency.GetStatistics();
     }
 
     // AIR.1 air field (AirField.h). Reset re-initializes the whole field on the next enabled frame (scene change); Release frees
     // its storage once the GPU is done with it.
     void ResetAirField() noexcept
     {
-        m_airField.ResetField();
+        m_scene->airField.ResetField();
     }
 
     void ReleaseAirField();
@@ -999,7 +1073,7 @@ class Renderer
         PackagedAirInitialization* report = nullptr);
     bool IsAirFieldInitialized() const noexcept
     {
-        return m_airField.IsInitialized();
+        return m_scene->airField.IsInitialized();
     }
 
     // Atmosphere S-20: the sky clock (seconds) the clouds drifted to last frame; the next frame adds its clamped frame time.
@@ -1014,19 +1088,19 @@ class Renderer
     // AIR.4F: zeroes all mist on the next frame with mist.
     void ClearAirMist() noexcept
     {
-        m_airField.ClearMist();
+        m_scene->airField.ClearMist();
     }
     // Valid after an enabled frame recorded its update; consumers in that frame read it.
     const AirFieldBinding& GetAirFieldBinding() const noexcept
     {
-        return m_airField.GetBinding();
+        return m_scene->airField.GetBinding();
     }
 
     // AIR.4D D2: the latest Air Motor emission status, by AirMotorInstance::tag (a few frames old; empty while air is off).
     // AIR.4E.5b.1: the fixed air steps the latest frame recorded.
     std::uint32_t GetAirStepCount() const noexcept
     {
-        return m_airField.GetLastStepCount();
+        return m_scene->airField.GetLastStepCount();
     }
 
     // AIR async compute (AIR optimization report item 3): which queue each frame's AIR work went to, why a frame kept it on the frame
@@ -1076,19 +1150,19 @@ class Renderer
 
     const std::map<std::uint64_t, AirMotorEmissionStatus>& GetAirMotorEmission() const noexcept
     {
-        return m_airField.GetEmissionStatus();
+        return m_scene->airField.GetEmissionStatus();
     }
 
     // AIR.4F F2: the latest Mist Emitter status, by MistEmitterInstance::tag (a few frames old; empty while mist is off).
     const std::map<std::uint64_t, MistEmitterStatus>& GetMistEmitterStatus() const noexcept
     {
-        return m_airField.GetMistEmitterStatus();
+        return m_scene->airField.GetMistEmitterStatus();
     }
 
     // AIR.4F.2b: the latest frame's motors (by tag) that reached the air window but found every motor slot taken.
     const std::vector<std::uint64_t>& GetAirMotorsWithoutCapacity() const noexcept
     {
-        return m_airField.GetMotorsWithoutCapacity();
+        return m_scene->airField.GetMotorsWithoutCapacity();
     }
 
     bool WaitForGPU();
@@ -1460,7 +1534,7 @@ class Renderer
     // Fixed record order/count; texture descriptors cannot change in this checkpoint.
     std::uint64_t GetMaterialTableIdentity() const noexcept
     {
-        return m_sceneResourceLifetime;
+        return m_scene->sceneResourceLifetime;
     }
 
     // The renderer's frame serial (advances once per rendered frame): the Engine holds a mesh publication off the frame an in-place
@@ -1472,7 +1546,7 @@ class Renderer
 
     std::uint64_t GetMaterialTableRevision() const noexcept
     {
-        return m_materialPublication.revision;
+        return m_scene->materialPublication.revision;
     }
 
     bool HasPublishedMaterial(const Material& material) const noexcept;
@@ -1533,7 +1607,7 @@ class Renderer
     // ECS phase 9 (9e-8): after a level unload, whether the BLAS registry's dead entries call for a compaction at the next candidate.
     bool EvaluateRayTracingRegistryCompaction(const Scene& scene)
     {
-        return m_rayTracingScene.EvaluateRegistryCompaction(scene);
+        return m_scene->rayTracingScene.EvaluateRegistryCompaction(scene);
     }
     struct SelectionPublicationIdentity
     {
@@ -1652,7 +1726,7 @@ class Renderer
     // builds (RayTracingSceneResources::EnsureRecordFixup, otherwise reached only by a copy-path candidate).
     bool PrepareRecordFixupForVerification()
     {
-        return m_rayTracingScene.PrepareRecordFixup(GetDevice());
+        return m_scene->rayTracingScene.PrepareRecordFixup(GetDevice());
     }
 #endif
 
@@ -1671,7 +1745,10 @@ class Renderer
     friend class SceneHierarchyVerification;
     friend class DescriptorRecoveryVerification;
     friend class ThumbnailSchedulingVerification;
+    friend class EditorSpeedVerification;
     friend class NormalMapVerification;
+    friend class SceneSlotVerification;
+    friend class AssetEditorTabsVerification;
     friend class EditorGridVerification;
     friend class VoxelOverlayVerification;
     friend class VoxelResidencyVerification;
@@ -1899,19 +1976,6 @@ class Renderer
     // M4.3.5: the frame's RTXDI local lights while ReGIR is requested (0 otherwise), for ReGIR's threshold.
     std::uint32_t m_frameReGIRLocalLights = 0;
     LightSamplingSettings m_lightSamplingSettings;
-    LightSamplingBuffer m_lightSamplingBuffer;
-    // M4.1.1: the structures sampling m_lightSamplingCacheTable (lighting revision m_lightSamplingCacheRevision), updated
-    // in place by incremental updates. Owned by the render thread; the background rebuild works on its own copy.
-    std::shared_ptr<LightSamplingData> m_lightSamplingCache;
-    std::uint64_t m_lightSamplingCacheRevision = 0;
-    SceneLightTable m_lightSamplingCacheTable;
-    // M4.1.1: identifies m_lightSamplingCache's contents for the buffer (every build, update or adoption is new), since an
-    // adopted rebuild holds different words for the same lighting revision.
-    std::uint64_t m_lightSamplingPublication = 0;
-    // M4.1.1: a full build of m_lightSamplingRebuildTable on a worker, started while the structures hold lights an
-    // incremental update moved to the wide pool. Adopted (brought up to date incrementally) when it completes.
-    std::future<std::shared_ptr<LightSamplingData>> m_lightSamplingRebuild;
-    SceneLightTable m_lightSamplingRebuildTable;
     D3D12_GPU_VIRTUAL_ADDRESS m_frameLightSamplingConstants = 0;
     // M4.3 ReGIR: the frame's scene light buffer SRV (for the presampling pass), the presampling pipeline and its slot
     // buffer (allocated on first use for the fixed settings, released at shutdown), and a frame counter for its seeds.
@@ -1941,10 +2005,6 @@ class Renderer
     // M5.6 O0.1: the slot buffer holds the larger of ReSTIR DI's window and this many cells per axis, so ReSTIR PT's own
     // window (ReSTIRPTSettings::regirWindow, at most this) shares it.
     static constexpr std::uint32_t ReGIRMaximumWindowCells = 32;
-    // M5.6 O0: the light-sampling structures published this frame (null when none were), whatever their revision. ReSTIR
-    // PT's ReGIR uses them when m_lightSamplingCache is empty (revision 0, e.g. harness snapshots); ReSTIR DI keeps the
-    // cache only, unchanged.
-    std::shared_ptr<LightSamplingData> m_frameLightSamplingData;
     // M5.6 O0: this frame's path-tracing camera position (PathTraceReferenceConstants), for ReSTIR PT's ReGIR window.
     float m_frameCameraPosition[3]{};
     // M5.6 O0: the Editor's "ReGIR light candidates" state last applied.
@@ -1967,16 +2027,6 @@ class Renderer
     SampledIndirectNeeReport m_sampledNeeReport;
     bool m_sampledNeeFallbackLogged = false;
     LightSamplingReport m_lightSamplingReport;
-    // M5.1 guard fix: the light count of the table the last recorded publication sampled (0 when that publication failed or
-    // nothing was published). Unlike m_lightSamplingCacheTable it is kept for every lighting revision, including revision 0
-    // (content not identified), whose structures are rebuilt and published for exactly that frame's table.
-    std::uint32_t m_lightSamplingPublishedLightCount = 0;
-    bool m_lightSamplingFailing = false;
-    std::shared_ptr<const FrameLighting> m_frameLightingCache;
-    std::uint64_t m_frameLightingCacheRevision = 0;
-    DirectionalLight m_frameLightingCacheSun;
-    SceneLightingSettings m_frameLightingCacheSettings;
-    std::optional<SunAtmosphere> m_frameLightingCacheAtmosphere;
     // Physical sky S2: the published sky's inputs SHARC last saw (its global discontinuity rule for sky edits).
     std::optional<SkyAtmosphere::BakeInputs> m_sharcSkyInputs;
     // Diagnostics (Release sky checks): false draws the physical sky's backgrounds from the equirect, as in S1-S2, instead of
@@ -2073,16 +2123,11 @@ class Renderer
         bool gpuCompletionProven = false;
     };
 
-    SceneInitializationAttempt m_sceneInitializationAttempt;
 
-    std::uint64_t m_sceneResourceLifetime = 0;
     // The command slot of the last membership candidate's submission.
     unsigned int m_candidateSlot = CommandContext::CandidateSlot;
-    // Read for the scene's physics presentation; compared by m_sceneResourceIdentity (ECS phase 9, 9h-2).
-    const Scene* m_sceneResourceScene = nullptr;
     // ECS phase 9 (9h-3): the view settings of the Render call in progress (null outside Render).
     const SceneViewSettings* m_frameViewSettings = nullptr;
-    SceneIdentity m_sceneResourceIdentity = 0;
 
     CpuTiming::FrameSample m_cpuFrameTiming;
 
@@ -2135,7 +2180,6 @@ class Renderer
     // storage is retired (RecordRenderFrame).
     std::chrono::steady_clock::time_point m_airLastRequested = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point m_airVectorsLastRequested = std::chrono::steady_clock::now();
-    std::uint64_t m_airStorageRetirements = 0;
     // AIR async compute: the switch, the statistics and the timestamps around each frame's AIR work (per frame slot: a start and an
     // end query, on the queue AIR used; the queues' frequencies may differ).
     bool m_airAsyncCompute = true;
@@ -2187,7 +2231,7 @@ class Renderer
 public:
     std::uint64_t GetAirStorageRetirements() const noexcept
     {
-        return m_airStorageRetirements;
+        return m_scene->airStorageRetirements;
     }
 
 private:
@@ -2238,7 +2282,6 @@ private:
         float pixels = 0.0f;
         std::uint64_t pixelsStamp = 0;
     };
-    std::vector<SlotMeshLevel> m_slotMeshLevels;
     // t3-02: the view the cached pixels were computed under (PixelsPerUnit reads only these).
     struct MeshLevelView
     {
@@ -2252,26 +2295,10 @@ private:
             return std::memcmp(this, &other, sizeof(MeshLevelView)) == 0;
         }
     };
-    MeshLevelView m_meshLevelView;
-    SceneIdentity m_meshLevelPixelsScene = 0;
-    std::uint64_t m_meshLevelPixelsStructure = 0;
-    std::uint64_t m_meshLevelPixelsSerial = 0;
-    // Foliage wind (build/wind/RC_Brief.md): the sway of whole plants (CPU), the shared poses (GPU), this frame's wind and
-    // whether a pose BLAS was refit (the TLAS then updates, so its instance bounds follow).
-    WindSway m_windSway;
-    WindPass m_windPass;
-    WindAirSampler m_windAirSampler;
-    std::optional<WindFrameRequest> m_windRequest;
-    bool m_windRefit = false;
-    const std::vector<Mesh*>* m_windMoved = nullptr;
     // Selects and moves the wind poses within SelectMeshLevels (MeshLevelSelection.cpp).
     void RecordWindPoses();
     void ChooseWindPose(std::size_t slot, const Mesh& drawn, float pixelsPerUnit);
     void RefitWindPoses();
-    // A cache of what the slots present, so the const readers fill it too.
-    mutable SlotTransformCache m_slotTransforms;
-    std::vector<std::uint32_t> m_leveledSlots;
-    SceneIdentity m_slotMeshLevelScene = 0;
     bool m_meshLevelColors = false;
     bool m_triangleDensity = false;
     GeometryPipelineCounters<CommandContext::FrameCount> m_geometryCounters;
@@ -2389,6 +2416,10 @@ private:
     void RecordDecalResolve(ID3D12GraphicsCommandList* commandList, unsigned int frameIndex);
     bool InitializeMaterials(const std::vector<Material*>& materials);
     bool InitializeRayTracingScene(const Scene& scene);
+    // Asset editor stage 2: the body of InitializeSceneResources for the addressed slot (m_scene).
+    bool InitializeSceneResourcesInSlot(const Scene& scene, const std::vector<Material*>& materials);
+    // The checked, drained release of the Level slot (ReleaseSceneResources()).
+    bool ReleaseLevelSceneResources();
     bool DiscoverEnvironments();
     bool PreprocessEnvironment(EnvironmentMap& environment);
 
@@ -2721,6 +2752,13 @@ private:
     bool InitializeEmissionPipelines();
     bool RecordEmissionPass(ID3D12GraphicsCommandList* commandList, D3D12_GPU_VIRTUAL_ADDRESS cameraConstantsAddress);
     void RecordEmissionComposite(ID3D12GraphicsCommandList* commandList);
+    // Area lights (AL2): raster-primary frames with Area Lights draw the visible panels in the emission composite (camera rays
+    // against the panels, in front of the depth; EmissionComposite.hlsl). Frames without Area Lights record what they did.
+    static constexpr std::uint32_t EmissionCompositeConstantCount = 23;
+    bool EnsureEmissionCompositePipeline();
+    bool m_areaLightCompositeThisFrame = false;
+    Matrix4 m_areaLightCompositeInverseViewProjection = Matrix4::Identity();
+    Vector3 m_areaLightCompositeCameraPosition{};
 
     // Layer maps: the G-buffer draws of materials with layer maps, drawn again after the G-buffer pass (Triangle.hlsl
     // PSLayerMapUV) into the UV target the raster primary's consumers read the maps at (RGBA16 UNORM, render resolution,
@@ -2884,8 +2922,6 @@ private:
     std::uint32_t m_lastAirCellCount = 0;
     // Diagnostics: sub-cells examined by the last frame's fluid-pieces view.
     std::uint32_t m_lastAirSubcellCount = 0;
-    VoxelResidencyResources m_voxelResidency;
-    AirField m_airField;
     // PSR.2 Stage 2 development prototype (PathTraceReferenceSettings::primarySurfaceReplacementInPlace).
     PsrInPlaceReplacePass m_psrInPlaceReplacePass;
 
@@ -2915,33 +2951,12 @@ private:
     // there first, so the emissive pass draws over it without clearing).
     std::uint32_t m_decalExtrasIndex = 0xFFFFFFFFu;
     bool m_decalEmissionWritten = false;
-    // Optimization sweep t2-02: RecordPsrInPlaceReplacement's per-slot transforms, kept between frames so the array (9 MiB on
-    // Foliage_DenseForest) is not allocated, zeroed and freed every frame.
-    std::vector<PsrInPlaceReplacePass::ObjectTransform> m_psrTransforms;
-    // Optimization sweep t3-04: what m_psrTransforms was last built for (scene, structure, frame), and its slots whose
-    // currentToPrevious was not the identity (they must be rebuilt next frame even when unchanged).
-    SceneIdentity m_psrTransformsScene = 0;
-    std::uint64_t m_psrTransformsStructure = 0;
-    std::uint64_t m_psrTransformsSerial = 0;
-    bool m_psrTransformsValid = false;
-    std::vector<RenderObjectID> m_psrTransformsMoved;
-    std::vector<RenderObjectID> m_psrTransformsDirty;
-    // Optimization sweep t4-02: m_psrTransforms on the GPU (a default-heap buffer the passes read instead of a 9 MiB upload-ring copy
-    // every frame). Each frame copies only the entries its build changed while the buffer is current (it holds the previous frame's
-    // array: the last upload was submitted); otherwise the whole array. A discarded or failed recording makes it not current.
-    // Outgrown buffers wait for the last submission that may read them.
-    Buffer m_psrTransformBuffer;
-    std::size_t m_psrTransformCapacity = 0;
-    bool m_psrTransformBufferCurrent = false;
-    // The last submission's fence value when the buffer was last used (its tracked state is stale after a later submission).
-    std::uint64_t m_psrTransformBufferSubmission = 0;
     struct RetiredPsrTransformBuffer
     {
         Buffer buffer;
         std::uint64_t fence = 0;
     };
-    std::vector<RetiredPsrTransformBuffer> m_retiredPsrTransformBuffers;
-    // Copies this frame's PSR transforms into m_psrTransformBuffer (`incremental`: only m_psrTransformsDirty may differ from the
+    // Copies this frame's PSR transforms into m_scene->psrTransformBuffer (`incremental`: only m_scene->psrTransformsDirty may differ from the
     // previous frame's array). Returns the buffer's address, 0 on failure.
     D3D12_GPU_VIRTUAL_ADDRESS UploadPsrTransforms(ID3D12GraphicsCommandList* commandList, bool incremental);
     std::shared_ptr<PsrPipelinePreparation> m_psrPreparedAuxiliary;
@@ -3235,8 +3250,6 @@ private:
     void RequestReSTIRPTTierPipelines();
     // Layered prep (F5): the published table's tier joined with the scene's hint (SetSceneMaterialTierHint).
     ReSTIRPTMaterialTier NeededReSTIRPTMaterialTier() const;
-    std::optional<ReSTIRPTMaterialTier> m_sceneMaterialTierHint;
-    std::uint64_t m_sceneMaterialTierHintRevision = 0;
     // Layered prep (F5): the configuration gate's step (PrepareConfiguration): takes and requests the needed tier's set and
     // is Ready once it is adopted, or failed (then the request is presented without it, as before), or not needed, or once
     // the request has waited ReSTIRPTTierGateLimit since the base set was ready (ENGINE_TIER_GATE_SECONDS overrides it, 0
@@ -3282,7 +3295,6 @@ private:
     // original reconnection criteria's minimum distance (2% of the smallest dimension of the scene's world bounds), from
     // the scene's render objects. Only on configuration B frames.
     void PrepareReSTIRPTTransforms(const Scene& scene);
-    std::vector<ReSTIRPTInstanceTransform> m_restirPtTransforms;
     // ECS phase 6 (6d render extract): the table is kept between consecutive path-traced frames and only the slots in the
     // scene's change sets (this frame's and the previous frame's: an object that moved then has a new previous transform now)
     // are recomputed, with each slot's world bounds; anything else (another scene or structure, a skipped frame, a size change,
@@ -3309,7 +3321,6 @@ private:
         // t2-08: kept frames whose membership changed (the binding journal answered).
         std::uint64_t journalFrames = 0;
     };
-    ReSTIRPTTransformExtract m_restirPtTransformExtract;
     // ECS phase 9 (9b-2): regional invalidation for ray-traced geometry changes (hide, reveal, delete, residency arrival).
     // The TLAS geometry identity the ReSTIR PT history and SHARC last saw; the counter the history signature hashes in place
     // of the TLAS identity (it advances only for a change no region covers); this frame's regions (world spheres, from the
@@ -3880,6 +3891,24 @@ private:
     bool m_exposureInitialized = false;
     RenderViewIdentity m_exposureViewIdentity;
     float m_exposureReferenceEV100 = 0.0f;
+    // Asset editor stage 2 (exposure memory, DESIGN.md section 2.3): each scene slot's exposure state as it was when another
+    // slot took over, put back when it renders again, so returning to a view shows its exposure instead of a snap. A slot
+    // with no memory yet snaps on its first frame. Only a switch between two slots uses it (a level's first frame or a new
+    // level after a release behaves as before).
+    struct SlotExposureMemory
+    {
+        Buffer state;
+        bool valid = false;
+        RenderViewIdentity identity;
+        float referenceEV100 = 0.0f;
+    };
+    std::array<SlotExposureMemory, SceneSlotCount> m_slotExposure;
+    std::optional<std::pair<std::size_t, std::size_t>> m_exposureSlotSwitch;
+    // The slot whose exposure the live state holds (after a pending switch: the incoming one). Kept across a slot's release, so
+    // frames of the other slot while one rebuilds are switches too. Unset until the first slot renders.
+    std::optional<std::size_t> m_exposureOwner;
+    // Records the copies for a pending switch: true when the incoming slot's exposure was restored, false when it snaps.
+    bool SwitchExposureMemory(ID3D12GraphicsCommandList* commandList);
     UpscalerFrameInputs m_upscalerInputs;
     // Set by every history discontinuity (ResetSceneHistory, scene resize, option changes); consumed by the next
     // prepared frame as UpscalerFrameInputs::reset.
@@ -4129,7 +4158,7 @@ public:
     bool m_rrSurfaceMotionAsSpecularForTesting = false;
     // RR.1C harness: RR evaluations recorded in submitted frames, and the last one's InReset.
     // P-17 verification: RayTracingSceneResources::OpacityStateSummaryForTesting.
-    std::string OpacityStateSummaryForTesting() const { return m_rayTracingScene.OpacityStateSummaryForTesting(); }
+    std::string OpacityStateSummaryForTesting() const { return m_scene->rayTracingScene.OpacityStateSummaryForTesting(); }
 
     std::uint64_t GetRayReconstructionEvaluationsForTesting() const noexcept
     {
@@ -4158,35 +4187,14 @@ private:
 
     UploadBuffer m_uploadBuffer;
 
-    std::array<StructuredBuffer, CommandContext::FrameCount> m_materialBuffers;
 
-    std::array<UploadBuffer, CommandContext::FrameCount> m_materialUpload;
-    std::array<std::unique_ptr<MaterialTableReplacement>, CommandContext::FrameCount> m_materialReplacements;
-    std::shared_ptr<MaterialAdmissionState> m_materialAdmission;
-    std::weak_ptr<const ProjectMaterialPreparationService::Candidate> m_invalidatedMaterialCandidate;
     void ValidateMaterialAdmissionLifecycle();
     void InvalidateMaterialAdmission();
     friend struct MaterialAdmissionState;
 
-    std::vector<const Material*> m_publishedMaterialIdentities;
-    // Memory expansion phase C: per-slot generations, slots free for reuse, and retired slots waiting for the frame queue.
-    MaterialSlotTable m_materialSlots;
     void CollectMaterialSlots();
-    MaterialTablePublication<CommandContext::FrameCount> m_materialPublication;
-    // Masked materials (UpdateMaskedMaterials): the masked entries of the desired material table, the publication revision
-    // they were read at, and a revision that changes only when the masked set does (0 while nothing is masked).
-    std::vector<std::uint8_t> m_maskedMaterials;
-    std::uint64_t m_maskedMaterialsPublicationRevision = 0;
-    std::uint64_t m_maskedMaterialRevision = 0;
-    // M5: the micromap cache revision the masked revision last followed, and whether the cache was initialized.
-    std::uint64_t m_opacityMicromapRevisionSeen = 0;
-    // P-17: the cache's full revision (OpacityMicromapCache::GetFullRevision) last seen.
-    std::uint64_t m_opacityMicromapFullRevisionSeen = 0;
     bool m_opacityMicromapsInitialized = false;
     void UpdateMaskedMaterials();
-    // Retain no more distinct dependencies than the resource heap can describe.
-    MaterialDependencyRetention<Texture::Dependency, CommandContext::FrameCount, ResourceDescriptorCapacity>
-        m_materialDependencies;
     struct TextureUploadEntry
     {
         std::uint64_t ticket = 0;
@@ -4197,15 +4205,17 @@ private:
     };
     static constexpr size_t kTextureUploadCapacity = 8;
     static constexpr size_t kTextureUploadByteCapacity = 64 * 1024 * 1024;
-    std::vector<TextureUploadEntry> m_preparedTextureUploads;
     void PollPreparedTextureUploads();
     void RecordPreparedTextureUploads(ID3D12GraphicsCommandList* commands);
     StructuredBuffer& CurrentMaterialBuffer();
-    void ShutdownMaterialTables();
+    void ShutdownMaterialTables(bool afterGPUDrain = true);
     bool RecordMaterialTable(unsigned int slot, ID3D12GraphicsCommandList* commandList);
 
     EnvironmentMap m_environment;
     std::string m_environmentIdentity;
+    // Stage 2: the Studio preset's environment (UseStudioEnvironment), and the radiance scale it was made with.
+    std::unique_ptr<EnvironmentMap> m_studioEnvironment;
+    float m_studioEnvironmentScale = 0.0f;
 
     // Physical sky S1 (SkyAtmosphere.h): allocated once at initialization, released at Shutdown. ActiveEnvironment() is the
     // environment every consumer reads this frame: the sky's published set while the frame's effective sky is Physical and the
@@ -4255,10 +4265,7 @@ private:
     BLASMemoryPool m_blasMemoryPool;
     // M5: opacity-micromap BLASes (pool memory, so declared after the pool; the scene resources point at it).
     OpacityMicromapCache m_opacityMicromaps;
-    RayTracingSceneResources m_rayTracingScene;
 
-    bool m_geometryUpdateFailed = false;
-    bool m_pendingGeometryTLASRefresh[2]{};
 
     Matrix4 m_previousViewProjection{};
     Matrix4 m_previousView{};
@@ -4286,22 +4293,17 @@ private:
     SceneLightTable m_previousGILocalLights{};
     // M3.5: the lighting revision m_previousGILocalLights holds (0 = unknown); equal revisions skip the comparison and copy.
     std::uint64_t m_previousGILightingRevision = 0;
-    // Many-light M2: the GPU scene light table every scene-light consumer reads.
-    SceneLightBuffer m_sceneLightBuffer;
-    // Emissive mesh lights (2026-12-05, MeshLights.h): the records and CDFs, and this frame's lights (appended to the scene
-    // light buffer's table on Path Tracing frames; empty otherwise). ENGINE_MESH_LIGHTS=0 turns them off.
-    MeshLightBuffer m_meshLightBuffer;
-    MeshLightFrame m_frameMeshLights;
+    // Area lights (2026-12-23): the source textures and this frame's extension records (RendererAreaLights.cpp), uploaded after
+    // the table (SceneLightBuffer::Record); empty without Area Lights.
+    AreaLightTextures m_areaLightTextures;
+    std::vector<GPULight> m_frameAreaExtension;
+    // Builds m_frameAreaExtension for `table` (resolving and uploading source textures on first use).
+    void BuildAreaLightExtension(ID3D12GraphicsCommandList* commandList, const SceneLightTable& table,
+        const std::filesystem::path& textureRoot);
     bool m_meshLightsEnabled = true;
-    bool m_meshLightsFailing = false;
-    bool m_meshLightCdfFailureLogged = false;
     // Test only (ENGINE_MESH_LIGHTS=reference): the Reference path tracer samples them too.
     bool m_meshLightsInReference = false;
     ComputePipeline m_referenceMeshLightCdfPipeline;
-    // Many-light M3: true while frames render without table lights (the scene light buffer or RTXDI's light data cannot hold
-    // the table) or without RTXDI temporal reuse (RTXDI's light data cannot also hold the previous frame's lights). Logged
-    // once when an episode starts and once when it ends; episodes are counted for tests.
-    bool m_sceneLightPublicationFailing = false;
     std::uint32_t m_sceneLightPublicationFailureEpisodes = 0;
 
     // Verification only: records `count` lights into the scene light buffer in the current command list and returns the
@@ -4376,7 +4378,6 @@ private:
         std::vector<SlotMaterialEntry> entries;
         std::vector<RenderObjectID> written;
     };
-    SlotMaterialCache m_slotMaterialCache;
     // The materials of `mesh`'s submeshes (in order) for `slot`, from the cache or resolved now.
     const std::vector<Material*>& ResolveSlotMaterials(const RenderSlotView& slots, std::size_t slot, const Mesh& mesh);
     void RefreshSlotMaterialCache(const Scene& scene, std::size_t slotCount);
@@ -4408,4 +4409,180 @@ private:
     };
 
     PendingRendererStatistics m_pendingStatistics[GpuTimestampProfiler::FrameCount]{};
+
+    // Asset editor stage 2 (build/asseteditors/stage2/DESIGN.md sections 1-2, 7): everything the renderer keeps per Scene. The
+    // Level slot always exists; the AssetPreview slot only while an asset tab shows its Full view. m_scene is the active slot
+    // (never null): every per-scene access goes through it. Per-view state (targets, histories, caches of the one view drawn
+    // per frame) and device-wide state stay Renderer members.
+    struct SceneSlotResources
+    {
+        explicit SceneSlotResources(SceneSlot slotIn) noexcept : slot(slotIn) {}
+        SceneSlotResources(const SceneSlotResources&) = delete;
+        SceneSlotResources& operator=(const SceneSlotResources&) = delete;
+
+        const SceneSlot slot;
+        // Stage 2 (D6): a preview slot whose acceleration structure build has not completed yet (renderable once the
+        // completed fence reaches buildFence), and the fence of the last submission that read it.
+        bool building = false;
+        std::uint64_t buildFence = 0;
+        std::uint64_t lastUsedFence = 0;
+        // Stage 2 Studio lighting: ActiveEnvironment() is m_studioEnvironment while this slot is addressed.
+        bool studioEnvironment = false;
+        LightSamplingBuffer lightSamplingBuffer;
+        // M4.1.1: the structures sampling m_scene->lightSamplingCacheTable (lighting revision m_scene->lightSamplingCacheRevision), updated
+        // in place by incremental updates. Owned by the render thread; the background rebuild works on its own copy.
+        std::shared_ptr<LightSamplingData> lightSamplingCache;
+        std::uint64_t lightSamplingCacheRevision = 0;
+        SceneLightTable lightSamplingCacheTable;
+        // M4.1.1: identifies m_scene->lightSamplingCache's contents for the buffer (every build, update or adoption is new), since an
+        // adopted rebuild holds different words for the same lighting revision.
+        std::uint64_t lightSamplingPublication = 0;
+        // M4.1.1: a full build of m_scene->lightSamplingRebuildTable on a worker, started while the structures hold lights an
+        // incremental update moved to the wide pool. Adopted (brought up to date incrementally) when it completes.
+        std::future<std::shared_ptr<LightSamplingData>> lightSamplingRebuild;
+        SceneLightTable lightSamplingRebuildTable;
+        // M5.6 O0: the light-sampling structures published this frame (null when none were), whatever their revision. ReSTIR
+        // PT's ReGIR uses them when m_scene->lightSamplingCache is empty (revision 0, e.g. harness snapshots); ReSTIR DI keeps the
+        // cache only, unchanged.
+        std::shared_ptr<LightSamplingData> frameLightSamplingData;
+        // M5.1 guard fix: the light count of the table the last recorded publication sampled (0 when that publication failed or
+        // nothing was published). Unlike m_scene->lightSamplingCacheTable it is kept for every lighting revision, including revision 0
+        // (content not identified), whose structures are rebuilt and published for exactly that frame's table.
+        std::uint32_t lightSamplingPublishedLightCount = 0;
+        bool lightSamplingFailing = false;
+        std::shared_ptr<const FrameLighting> frameLightingCache;
+        std::uint64_t frameLightingCacheRevision = 0;
+        DirectionalLight frameLightingCacheSun;
+        SceneLightingSettings frameLightingCacheSettings;
+        std::optional<SunAtmosphere> frameLightingCacheAtmosphere;
+        SceneInitializationAttempt sceneInitializationAttempt;
+        std::uint64_t sceneResourceLifetime = 0;
+        // Read for the scene's physics presentation; compared by m_scene->sceneResourceIdentity (ECS phase 9, 9h-2).
+        const Scene* sceneResourceScene = nullptr;
+        SceneIdentity sceneResourceIdentity = 0;
+        std::uint64_t airStorageRetirements = 0;
+        std::vector<SlotMeshLevel> slotMeshLevels;
+        MeshLevelView meshLevelView;
+        SceneIdentity meshLevelPixelsScene = 0;
+        std::uint64_t meshLevelPixelsStructure = 0;
+        std::uint64_t meshLevelPixelsSerial = 0;
+        // Foliage wind (build/wind/RC_Brief.md): the sway of whole plants (CPU), the shared poses (GPU), this frame's wind and
+        // whether a pose BLAS was refit (the TLAS then updates, so its instance bounds follow).
+        WindSway windSway;
+        WindPass windPass;
+        WindAirSampler windAirSampler;
+        std::optional<WindFrameRequest> windRequest;
+        bool windRefit = false;
+        const std::vector<Mesh*>* windMoved = nullptr;
+        // A cache of what the slots present, so the const readers fill it too.
+        mutable SlotTransformCache slotTransforms;
+        std::vector<std::uint32_t> leveledSlots;
+        SceneIdentity slotMeshLevelScene = 0;
+        VoxelResidencyResources voxelResidency;
+        AirField airField;
+        // Optimization sweep t2-02: RecordPsrInPlaceReplacement's per-slot transforms, kept between frames so the array (9 MiB on
+        // Foliage_DenseForest) is not allocated, zeroed and freed every frame.
+        std::vector<PsrInPlaceReplacePass::ObjectTransform> psrTransforms;
+        // Optimization sweep t3-04: what m_scene->psrTransforms was last built for (scene, structure, frame), and its slots whose
+        // currentToPrevious was not the identity (they must be rebuilt next frame even when unchanged).
+        SceneIdentity psrTransformsScene = 0;
+        std::uint64_t psrTransformsStructure = 0;
+        std::uint64_t psrTransformsSerial = 0;
+        bool psrTransformsValid = false;
+        std::vector<RenderObjectID> psrTransformsMoved;
+        std::vector<RenderObjectID> psrTransformsDirty;
+        // Optimization sweep t4-02: m_scene->psrTransforms on the GPU (a default-heap buffer the passes read instead of a 9 MiB upload-ring copy
+        // every frame). Each frame copies only the entries its build changed while the buffer is current (it holds the previous frame's
+        // array: the last upload was submitted); otherwise the whole array. A discarded or failed recording makes it not current.
+        // Outgrown buffers wait for the last submission that may read them.
+        Buffer psrTransformBuffer;
+        std::size_t psrTransformCapacity = 0;
+        bool psrTransformBufferCurrent = false;
+        // The last submission's fence value when the buffer was last used (its tracked state is stale after a later submission).
+        std::uint64_t psrTransformBufferSubmission = 0;
+        std::vector<RetiredPsrTransformBuffer> retiredPsrTransformBuffers;
+        std::optional<ReSTIRPTMaterialTier> sceneMaterialTierHint;
+        std::uint64_t sceneMaterialTierHintRevision = 0;
+        std::vector<ReSTIRPTInstanceTransform> restirPtTransforms;
+        ReSTIRPTTransformExtract restirPtTransformExtract;
+        std::array<StructuredBuffer, CommandContext::FrameCount> materialBuffers;
+        std::array<UploadBuffer, CommandContext::FrameCount> materialUpload;
+        std::array<std::unique_ptr<MaterialTableReplacement>, CommandContext::FrameCount> materialReplacements;
+        std::shared_ptr<MaterialAdmissionState> materialAdmission;
+        std::weak_ptr<const ProjectMaterialPreparationService::Candidate> invalidatedMaterialCandidate;
+        std::vector<const Material*> publishedMaterialIdentities;
+        // Memory expansion phase C: per-slot generations, slots free for reuse, and retired slots waiting for the frame queue.
+        MaterialSlotTable materialSlots;
+        MaterialTablePublication<CommandContext::FrameCount> materialPublication;
+        // Masked materials (UpdateMaskedMaterials): the masked entries of the desired material table, the publication revision
+        // they were read at, and a revision that changes only when the masked set does (0 while nothing is masked).
+        std::vector<std::uint8_t> maskedMaterials;
+        std::uint64_t maskedMaterialsPublicationRevision = 0;
+        std::uint64_t maskedMaterialRevision = 0;
+        // M5: the micromap cache revision the masked revision last followed, and whether the cache was initialized.
+        std::uint64_t opacityMicromapRevisionSeen = 0;
+        // P-17: the cache's full revision (OpacityMicromapCache::GetFullRevision) last seen.
+        std::uint64_t opacityMicromapFullRevisionSeen = 0;
+        // Retain no more distinct dependencies than the resource heap can describe.
+        MaterialDependencyRetention<Texture::Dependency, CommandContext::FrameCount, ResourceDescriptorCapacity>
+            materialDependencies;
+        std::vector<TextureUploadEntry> preparedTextureUploads;
+        RayTracingSceneResources rayTracingScene;
+        bool geometryUpdateFailed = false;
+        bool pendingGeometryTLASRefresh[2]{};
+        // Many-light M2: the GPU scene light table every scene-light consumer reads.
+        SceneLightBuffer sceneLightBuffer;
+        // Emissive mesh lights (2026-12-05, MeshLights.h): the records and CDFs, and this frame's lights (appended to the scene
+        // light buffer's table on Path Tracing frames; empty otherwise). ENGINE_MESH_LIGHTS=0 turns them off.
+        MeshLightBuffer meshLightBuffer;
+        MeshLightFrame frameMeshLights;
+        bool meshLightsFailing = false;
+        bool meshLightCdfFailureLogged = false;
+        // Many-light M3: true while frames render without table lights (the scene light buffer or RTXDI's light data cannot hold
+        // the table) or without RTXDI temporal reuse (RTXDI's light data cannot also hold the previous frame's lights). Logged
+        // once when an episode starts and once when it ends; episodes are counted for tests.
+        bool sceneLightPublicationFailing = false;
+        SlotMaterialCache slotMaterialCache;
+    };
+    std::array<std::unique_ptr<SceneSlotResources>, SceneSlotCount> m_sceneSlots{
+        std::make_unique<SceneSlotResources>(SceneSlot::Level)};
+    SceneSlotResources* m_scene = m_sceneSlots[static_cast<std::size_t>(SceneSlot::Level)].get();
+    // The slot whose view the per-view state (histories, caches, exposure) belongs to: the slot the last frame drew. A frame of
+    // another slot runs the switch policy first (ActivateRenderedSceneSlot). Null after that slot was released.
+    SceneSlotResources* m_renderedSlot = m_scene;
+    std::uint64_t m_sceneSlotActivations = 0;
+    struct RetiredSceneSlot
+    {
+        std::unique_ptr<SceneSlotResources> slot;
+        std::uint64_t fence = 0;
+    };
+    std::vector<RetiredSceneSlot> m_retiredSceneSlots;
+    // Points m_scene at a slot for one call (identity-addressed publications), restoring it afterwards.
+    struct ActiveSlotScope
+    {
+        Renderer& renderer;
+        SceneSlotResources* saved;
+        ActiveSlotScope(Renderer& owner, SceneSlotResources* slot) noexcept : renderer(owner), saved(owner.m_scene)
+        {
+            if(slot)
+            {
+                owner.m_scene = slot;
+            }
+        }
+        ~ActiveSlotScope()
+        {
+            renderer.m_scene = saved;
+        }
+        ActiveSlotScope(const ActiveSlotScope&) = delete;
+        ActiveSlotScope& operator=(const ActiveSlotScope&) = delete;
+    };
+    SceneSlotResources* FindSceneSlot(SceneIdentity identity) noexcept;
+    SceneSlotResources* FindSceneSlotByLifetime(std::uint64_t lifetime) noexcept;
+    bool IsLiveSceneLifetime(std::uint64_t lifetime) const noexcept;
+    bool PrepareSceneSlotObjects(SceneSlotResources& slot);
+    // Releases every per-scene object of the addressed slot (GPU work that read it has completed).
+    void ShutdownSceneSlotObjects(bool afterGPUDrain);
+    void ActivateRenderedSceneSlot(SceneSlotResources& next);
+    void ShutdownNonLevelSceneSlots();
+    void DropGeometryUploads(std::uint64_t lifetime) noexcept;
 };

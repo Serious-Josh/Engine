@@ -80,9 +80,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         *failure = RayTracingSceneResources::CandidateFailure::Other;
     }
 
-    if (m_sceneResourceIdentity != (membershipSource ? membershipSource->GetScene() : runtime.GetScene()).GetIdentity() || !m_sceneResourceLifetime ||
-        m_sceneInitializationAttempt.candidate || m_commandRecordingGeneration || m_resizeFailed ||
-        m_geometryUpdateFailed ||
+    if (m_scene->sceneResourceIdentity != (membershipSource ? membershipSource->GetScene() : runtime.GetScene()).GetIdentity() || !m_scene->sceneResourceLifetime ||
+        m_scene->sceneInitializationAttempt.candidate || m_commandRecordingGeneration || m_resizeFailed ||
+        m_scene->geometryUpdateFailed ||
         runtime.HasPreparedScene() || runtime.HasMaterialAssignment() || frameSlot >= CommandContext::FrameCount)
     {
         error = "Candidate preparation requires the active file scene and no conflicting transaction or recording.";
@@ -91,9 +91,9 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
 
     // One candidate is outstanding at a time: one that was dropped before its submission completed is waited for, on its own slot.
     // Published ones may still run on the GPU; the next takes another slot.
-    m_rayTracingScene.CollectReplacementCandidate(m_commandContext);
+    m_scene->rayTracingScene.CollectReplacementCandidate(m_commandContext);
 
-    if (!m_rayTracingScene.HasReplacementCandidate())
+    if (!m_scene->rayTracingScene.HasReplacementCandidate())
     {
         m_candidateSlot = ResidencyPacing::OverlapEnabled() ? m_commandContext.SelectCandidateSlot() : CommandContext::CandidateSlot;
     }
@@ -112,23 +112,23 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         return std::nullopt;
     }
 
-    m_rayTracingScene.CollectReplacementCandidate(m_commandContext);
+    m_scene->rayTracingScene.CollectReplacementCandidate(m_commandContext);
 
     try
     {
         std::optional<StreamingTelemetry::Scope> detailTiming(std::in_place, StreamingTelemetry::Metric::CandidateBuildNs);
-        auto candidate = m_rayTracingScene.PrepareReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
-            m_resourceDescriptorHeap, runtime, catalog, proposals, m_materialPublication.desired.size(), error, membershipSource,
+        auto candidate = m_scene->rayTracingScene.PrepareReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
+            m_resourceDescriptorHeap, runtime, catalog, proposals, m_scene->materialPublication.desired.size(), error, membershipSource,
             failure);
         detailTiming.emplace(StreamingTelemetry::Metric::CandidateRecordNs);
 
         if (!candidate)
         {
-            m_rayTracingScene.CollectReplacementCandidate(m_commandContext);
+            m_scene->rayTracingScene.CollectReplacementCandidate(m_commandContext);
             return std::nullopt;
         }
 
-        candidate->m_rendererLifetime = m_sceneResourceLifetime;
+        candidate->m_rendererLifetime = m_scene->sceneResourceLifetime;
 
         const bool opened = [&]
         {
@@ -139,7 +139,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         const auto record = [&]
         {
             const StreamingTelemetry::SampleScope sample(StreamingTelemetry::Sample::CandidateRecord);
-            return m_rayTracingScene.RecordReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
+            return m_scene->rayTracingScene.RecordReplacementCandidate(m_graphicsDevice.GetRayTracingDevice(),
                 m_commandContext.GetRayTracingCommandList(), m_commandRecordingGeneration, error);
         };
         const auto close = [&]
@@ -181,7 +181,7 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> Renderer::PrepareD
         }
 
         error = "Candidate preparation failed: " + std::string(exception.what());
-        m_rayTracingScene.CollectReplacementCandidate(m_commandContext);
+        m_scene->rayTracingScene.CollectReplacementCandidate(m_commandContext);
         return std::nullopt;
     }
 }
@@ -192,8 +192,8 @@ RayTracingSceneResources::CandidateStatus Renderer::PollDXRMembershipCandidate(
 {
     error.clear();
 
-    if (!candidate.m_rendererLifetime || candidate.m_rendererLifetime != m_sceneResourceLifetime ||
-        m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
+    if (!candidate.m_rendererLifetime || candidate.m_rendererLifetime != m_scene->sceneResourceLifetime ||
+        m_scene->sceneResourceIdentity != runtime.GetScene().GetIdentity())
     {
         error = "Candidate belongs to an obsolete renderer scene-resource lifetime.";
         return RayTracingSceneResources::CandidateStatus::Stale;
@@ -201,7 +201,7 @@ RayTracingSceneResources::CandidateStatus Renderer::PollDXRMembershipCandidate(
 
     try
     {
-        return m_rayTracingScene.PollReplacementCandidate(candidate, m_commandContext, runtime, catalog, error);
+        return m_scene->rayTracingScene.PollReplacementCandidate(candidate, m_commandContext, runtime, catalog, error);
     }
     catch (const std::exception& exception)
     {

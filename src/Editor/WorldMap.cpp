@@ -195,7 +195,7 @@ void Editor::ProcessLevelEditing(const ProjectPaths& paths, ProjectAssetRegistry
     bool dirty = false;
     m_levelEditNotes.clear();
 
-    if(IsSceneEditingLocked() || m_inspectorPanel.HasUnsavedChanges() || m_materialLeaveAction != MaterialLeaveAction::None ||
+    if(IsSceneEditingLocked() || HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None ||
         m_sceneOperationPending)
     {
         error = "Finish the edit or scene operation in progress first.";

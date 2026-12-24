@@ -1035,6 +1035,17 @@ void AssetBrowser::DrawContents(const ProjectContext* project, const FileBackedD
     bool staleListing = false;
     const auto now = ThumbnailAdmission::Clock::now();
 
+    std::vector<const Entry*> shownEntries;
+    shownEntries.reserve(listing.entries.size());
+
+    for (const auto& entry : listing.entries)
+    {
+        if(m_filter.PassFilter(entry.name.c_str()))
+        {
+            shownEntries.push_back(&entry);
+        }
+    }
+
     if (ImGui::BeginTable("Files", columns, ImGuiTableFlags_SizingFixedSame))
     {
         for(int column = 0; column < columns; ++column)
@@ -1042,409 +1053,452 @@ void AssetBrowser::DrawContents(const ProjectContext* project, const FileBackedD
             ImGui::TableSetupColumn(nullptr, ImGuiTableColumnFlags_WidthFixed, columnWidth + style.ItemSpacing.x);
         }
 
-        for (const auto& entry : listing.entries)
+        // Editor speed P6: rows outside the visible region are not drawn; each takes the height it had when last drawn, so
+        // the layout and scrolling are unchanged and the cost no longer grows with the folder. A row whose height is not
+        // known yet is drawn. Clipping is off while a drag, a popup or a reveal is in progress, so their tiles keep running.
+        const bool clipRows = !m_revealPending && !ImGui::GetDragDropPayload() &&
+            !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        const size_t rowCount = (shownEntries.size() + static_cast<size_t>(columns) - 1) / static_cast<size_t>(columns);
+        const auto pathKey = [](const std::filesystem::path& path)
         {
-            if(!m_filter.PassFilter(entry.name.c_str()))
+            const auto text = path.generic_u8string();
+            return std::string(text.begin(), text.end());
+        };
+        const std::string rowLayout = pathKey(m_directory) + '|' + std::to_string(columns) + '|' +
+            std::to_string(columnWidth) + '|' + std::to_string(ImGui::GetFontSize()) + '|' + m_filter.InputBuf + '|' +
+            std::to_string(shownEntries.size()) + '|' + pathKey(activeScenePath);
+
+        if(rowLayout != m_rowLayout)
+        {
+            m_rowLayout = rowLayout;
+            m_rowHeights.assign(rowCount, 0.0f);
+        }
+
+        const float windowLeft = ImGui::GetWindowPos().x;
+        const float windowRight = windowLeft + ImGui::GetWindowWidth();
+        float previousRowTop = 0.0f;
+
+        for (size_t row = 0; row < rowCount; ++row)
+        {
+            ImGui::TableNextRow();
+            const float rowTop = ImGui::GetCursorScreenPos().y;
+
+            if(row > 0)
             {
+                m_rowHeights[row - 1] = rowTop - previousRowTop;
+            }
+
+            previousRowTop = rowTop;
+            const float knownHeight = m_rowHeights[row];
+            const float padding = style.CellPadding.y * 2.0f;
+
+            if(clipRows && knownHeight > padding &&
+               !ImGui::IsRectVisible(ImVec2(windowLeft, rowTop), ImVec2(windowRight, rowTop + knownHeight)))
+            {
+                ImGui::TableNextColumn();
+                ImGui::Dummy(ImVec2(0.0f, knownHeight - padding));
                 continue;
             }
 
-            ImGui::TableNextColumn();
-            ImGui::PushID(entry.pathID.c_str());
-            // Compact tiles submit one item containing both icon and filename.
-            // Thumbnail tiles keep their existing preview and wrapped-label layout.
-            ImGui::BeginGroup();
-            // Per-entry scopes add to one per-frame sample for their phase. The entry was classified above.
-            EditorPhaseTiming::Scope lookupPhase(m_phaseTiming, EditorPhaseTiming::Phase::AssetBrowserContentsLookup);
-            const bool sceneDocument = entry.sceneDocument;
-            const bool scriptDocument = entry.scriptDocument;
-            const bool isScript = scriptDocument && entry.script;
-            const bool isTexture = !entry.directory && !sceneDocument && entry.texture;
-            const bool isMaterial = !entry.directory && entry.material && entry.materialExtension;
-            const bool isMesh = !entry.directory && !sceneDocument && entry.mesh;
-            lookupPhase.End();
-            const bool isScene = sceneDocument && project &&
-                entry.sceneCanonicalPath && !entry.sceneCanonicalPath->empty();
-            const bool active = isScene && !activeScenePath.empty() &&
-                ProjectAssetRegistry::PathsEqual(*entry.sceneCanonicalPath, activeScenePath);
-            const bool isAcoustic = entry.acousticMaterial.has_value();
-            const bool hasThumbnail = isTexture || isMaterial || isMesh;
-            const bool compactTile = !hasThumbnail && !isScript;
-            const auto tilePosition = ImGui::GetCursorScreenPos();
-            constexpr float thumbnailSize = 96.0f;
-            const char* tileLabel = isTexture ? "##Texture" : isMaterial ? "##Material" :
-                isMesh ? "##Mesh" : isScene ? "##Scene" : isScript ? "[Script]" :
-                compactTile ? "##Entry" : entry.directory ? "[Folder]" : "[File]";
-            const ImVec2 tileSize = compactTile ? ImVec2(compactTileWidth, compactTileHeight) :
-                hasThumbnail ? ImVec2(thumbnailSize, thumbnailSize) : ImVec2(0.0f, 48.0f);
-            const ImGuiSelectableFlags tileFlags = ImGuiSelectableFlags_AllowDoubleClick |
-                (compactTile ? ImGuiSelectableFlags_NoPadWithHalfSpacing : ImGuiSelectableFlags_None);
-            const bool additionallySelected = isTexture && m_additionalSelectionPrimary == m_selection &&
-                std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(), entry.path) !=
-                    m_additionalTextureSelection.end();
-            const bool pressed = ImGui::Selectable(tileLabel,
-                m_selection == entry.path || additionallySelected, tileFlags, tileSize);
-            const bool tileVisible = ImGui::IsItemVisible();
+            const size_t rowEnd = (std::min)(shownEntries.size(), (row + 1) * static_cast<size_t>(columns));
 
-            if(compactTile && tileVisible)
+            for (size_t index = row * static_cast<size_t>(columns); index < rowEnd; ++index)
             {
-                auto* draw = ImGui::GetWindowDrawList();
-                const ImVec2 iconPosition(tilePosition.x + (tileSize.x - compactIconSize) * 0.5f,
-                    tilePosition.y + style.FramePadding.y);
+                const Entry& entry = *shownEntries[index];
+                ImGui::TableNextColumn();
+                ImGui::PushID(entry.pathID.c_str());
+                // Compact tiles submit one item containing both icon and filename.
+                // Thumbnail tiles keep their existing preview and wrapped-label layout.
+                ImGui::BeginGroup();
+                // Per-entry scopes add to one per-frame sample for their phase. The entry was classified above.
+                EditorPhaseTiming::Scope lookupPhase(m_phaseTiming, EditorPhaseTiming::Phase::AssetBrowserContentsLookup);
+                const bool sceneDocument = entry.sceneDocument;
+                const bool scriptDocument = entry.scriptDocument;
+                const bool isScript = scriptDocument && entry.script;
+                const bool isTexture = !entry.directory && !sceneDocument && entry.texture;
+                const bool isMaterial = !entry.directory && entry.material && entry.materialExtension;
+                const bool isMesh = !entry.directory && !sceneDocument && entry.mesh;
+                lookupPhase.End();
+                const bool isScene = sceneDocument && project &&
+                    entry.sceneCanonicalPath && !entry.sceneCanonicalPath->empty();
+                const bool active = isScene && !activeScenePath.empty() &&
+                    ProjectAssetRegistry::PathsEqual(*entry.sceneCanonicalPath, activeScenePath);
+                const bool isAcoustic = entry.acousticMaterial.has_value();
+                const bool hasThumbnail = isTexture || isMaterial || isMesh;
+                const bool compactTile = !hasThumbnail && !isScript;
+                const auto tilePosition = ImGui::GetCursorScreenPos();
+                constexpr float thumbnailSize = 96.0f;
+                const char* tileLabel = isTexture ? "##Texture" : isMaterial ? "##Material" :
+                    isMesh ? "##Mesh" : isScene ? "##Scene" : isScript ? "[Script]" :
+                    compactTile ? "##Entry" : entry.directory ? "[Folder]" : "[File]";
+                const ImVec2 tileSize = compactTile ? ImVec2(compactTileWidth, compactTileHeight) :
+                    hasThumbnail ? ImVec2(thumbnailSize, thumbnailSize) : ImVec2(0.0f, 48.0f);
+                const ImGuiSelectableFlags tileFlags = ImGuiSelectableFlags_AllowDoubleClick |
+                    (compactTile ? ImGuiSelectableFlags_NoPadWithHalfSpacing : ImGuiSelectableFlags_None);
+                const bool additionallySelected = isTexture && m_additionalSelectionPrimary == m_selection &&
+                    std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(), entry.path) !=
+                        m_additionalTextureSelection.end();
+                const bool pressed = ImGui::Selectable(tileLabel,
+                    m_selection == entry.path || additionallySelected, tileFlags, tileSize);
+                const bool tileVisible = ImGui::IsItemVisible();
 
-                if(m_icons)
+                if(compactTile && tileVisible)
                 {
-                    m_icons->Draw(*draw, entry.directory ? EditorIcon::Folder : isAcoustic ? EditorIcon::AudioWaveform :
-                        sceneDocument ? EditorIcon::Box : EditorIcon::File,
-                        iconPosition, ImVec2(compactIconSize, compactIconSize), ImGui::GetColorU32(ImGuiCol_Text));
-                }
-                else
-                {
-                    draw->AddRect(iconPosition, ImVec2(iconPosition.x + compactIconSize,
-                        iconPosition.y + compactIconSize), ImGui::GetColorU32(ImGuiCol_Text));
-                }
+                    auto* draw = ImGui::GetWindowDrawList();
+                    const ImVec2 iconPosition(tilePosition.x + (tileSize.x - compactIconSize) * 0.5f,
+                        tilePosition.y + style.FramePadding.y);
 
-                const float labelWidth = tileSize.x - style.FramePadding.x * 2.0f;
-                const auto textSize = ImGui::CalcTextSize(entry.name.c_str());
-                const ImVec2 labelPosition(tilePosition.x + (tileSize.x - (std::min)(textSize.x, labelWidth)) * 0.5f,
-                    iconPosition.y + compactIconSize + style.ItemInnerSpacing.y);
-                const ImVec2 labelEnd(tilePosition.x + tileSize.x - style.FramePadding.x,
-                    labelPosition.y + ImGui::GetTextLineHeight());
-                ImGui::RenderTextEllipsis(draw, labelPosition, labelEnd, labelEnd.x,
-                    entry.name.c_str(), nullptr, &textSize);
-            }
-
-            if(isMesh)
-            {
-                DrawMeshDragSource(entry.path, entry.name);
-            }
-            else if(isTexture || isMaterial || isAcoustic)
-            {
-                // The tile's registry record was classified with the listing: it is the record a path search of the
-                // registry would find, and that search (every record's path normalized) ran for every tile every frame.
-                const AssetID id = isTexture ? entry.texture->id : isMaterial ? entry.material->id : *entry.acousticMaterial;
-                const AssetType type = isTexture ? AssetType::Texture : isMaterial ? AssetType::Material :
-                    AssetType::AcousticMaterial;
-                DrawAssetMoveSource(entry.path, entry.name, id, type);
-            }
-
-            const TextureThumbnailCache::Preview* preview = nullptr;
-
-            std::string materialError;
-            std::string tileFailure;
-
-            if(hasThumbnail && tileVisible)
-            {
-                if(isTexture && !m_thumbnailResetRequested && m_thumbnailPaths && m_thumbnailRegistry)
-                {
-                    EditorPhaseTiming::Scope texturePhase(m_phaseTiming, EditorPhaseTiming::Phase::AssetBrowserTextureThumbnails);
-                    preview = m_thumbnails->FindOrCreate(*m_thumbnailPaths, *m_thumbnailRegistry, *entry.texture);
-                }
-
-                auto* draw = ImGui::GetWindowDrawList();
-                const ImVec2 start(tilePosition.x + 3.0f, tilePosition.y + 3.0f);
-                const ImVec2 end(tilePosition.x + thumbnailSize - 3.0f, tilePosition.y + thumbnailSize - 3.0f);
-                draw->AddRectFilled(start, end, IM_COL32(55, 55, 55, 255));
-
-                if(preview && !preview->invalidated && preview->error.empty() && preview->texture.GetResource())
-                {
-                    const float scale = (thumbnailSize - 6.0f) / static_cast<float>((std::max)(preview->width, preview->height));
-                    const ImVec2 size(preview->width * scale, preview->height * scale);
-                    const ImVec2 position(tilePosition.x + (thumbnailSize - size.x) * 0.5f,
-                        tilePosition.y + (thumbnailSize - size.y) * 0.5f);
-                    draw->AddImage(static_cast<ImTextureID>(m_thumbnails->GetHandle(*preview).ptr), position,
-                        ImVec2(position.x + size.x, position.y + size.y));
-                }
-                else if(isMaterial && m_materialRenderer && m_thumbnailPaths && m_thumbnailRegistry)
-                {
-                    // Resident tiles display their finished image and join the renderer's working set
-                    // directly; only the remaining tiles go through admission (B.2 rotation).
-                    const auto key = entry.material->id.ToReference();
-                    std::optional<MaterialPreviewImage> image = GetResidentMaterialThumbnail(key, entry.material->id);
-                    const auto admission = image ? ThumbnailAdmission::TileState::Admitted :
-                        m_materialAdmission.MarkVisible(key, now);
-                    const char* status = admission == ThumbnailAdmission::TileState::CoolingDown ? "Unavailable" : "Queued";
-
-                    if(!image && admission == ThumbnailAdmission::TileState::Admitted)
+                    if(m_icons)
                     {
-                        auto& diagnostics = MaterialThumbnailDiagnostics::Get();
-
-                        {
-                            MaterialThumbnailDiagnostics::Timer requestTimer(diagnostics.browserRequestMicroseconds);
-                            MaterialThumbnailDiagnostics::Add(diagnostics.browserRequests);
-                            m_materialRenderer->RequestSavedMaterialThumbnail(
-                                *m_thumbnailPaths, *m_thumbnailRegistry, entry.material->id, materialError);
-                        }
-
-                        // Lookup registers this exact image's current ImGui reference with Renderer.
-                        MaterialThumbnailDiagnostics::Timer lookupTimer(diagnostics.imageLookupMicroseconds);
-                        MaterialThumbnailDiagnostics::Add(diagnostics.imageLookups);
-                        image = m_materialRenderer->GetSavedMaterialThumbnailImage(*m_thumbnailPaths, entry.material->id);
-                        status = "Generating";
-
-                        if(image)
-                        {
-                            m_materialAdmission.MarkShown(key, now);
-                            m_thumbnailFailures.erase(key);
-                            m_materialResidents[key] = ResidentMaterialThumbnail{now, true, image->cacheSlot, image->cacheSerial};
-                        }
-                        else if(!materialError.empty())
-                        {
-                            m_materialAdmission.MarkFailed(key, now);
-                            m_thumbnailFailures[key] = {materialError, false};
-                            status = "Unavailable";
-                        }
-                    }
-
-                    RecordMaterialDisplayForDiagnostics(key, image.has_value());
-
-                    if(image)
-                    {
-                        draw->AddImage(static_cast<ImTextureID>(image->srv.ptr), start, end);
+                        m_icons->Draw(*draw, entry.directory ? EditorIcon::Folder : isAcoustic ? EditorIcon::AudioWaveform :
+                            sceneDocument ? EditorIcon::Box : EditorIcon::File,
+                            iconPosition, ImVec2(compactIconSize, compactIconSize), ImGui::GetColorU32(ImGuiCol_Text));
                     }
                     else
                     {
-                        DrawThumbnailStatus(draw, start, "Material", status);
-                        tileFailure = FindThumbnailFailure(key);
+                        draw->AddRect(iconPosition, ImVec2(iconPosition.x + compactIconSize,
+                            iconPosition.y + compactIconSize), ImGui::GetColorU32(ImGuiCol_Text));
                     }
+
+                    const float labelWidth = tileSize.x - style.FramePadding.x * 2.0f;
+                    const auto textSize = ImGui::CalcTextSize(entry.name.c_str());
+                    const ImVec2 labelPosition(tilePosition.x + (tileSize.x - (std::min)(textSize.x, labelWidth)) * 0.5f,
+                        iconPosition.y + compactIconSize + style.ItemInnerSpacing.y);
+                    const ImVec2 labelEnd(tilePosition.x + tileSize.x - style.FramePadding.x,
+                        labelPosition.y + ImGui::GetTextLineHeight());
+                    ImGui::RenderTextEllipsis(draw, labelPosition, labelEnd, labelEnd.x,
+                        entry.name.c_str(), nullptr, &textSize);
                 }
-                else if(isMesh && m_materialRenderer && m_thumbnailPaths && m_thumbnailRegistry)
+
+                if(isMesh)
                 {
-                    const auto& record = *entry.mesh;
-                    const auto key = record.id.ToReference();
+                    DrawMeshDragSource(entry.path, entry.name);
+                }
+                else if(isTexture || isMaterial || isAcoustic)
+                {
+                    // The tile's registry record was classified with the listing: it is the record a path search of the
+                    // registry would find, and that search (every record's path normalized) ran for every tile every frame.
+                    const AssetID id = isTexture ? entry.texture->id : isMaterial ? entry.material->id : *entry.acousticMaterial;
+                    const AssetType type = isTexture ? AssetType::Texture : isMaterial ? AssetType::Material :
+                        AssetType::AcousticMaterial;
+                    DrawAssetMoveSource(entry.path, entry.name, id, type);
+                }
 
-                    // A resident tile displays its retained image without occupying a generation slot.
-                    std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> image = GetResidentMeshThumbnail(record);
-                    const auto admission = image ? ThumbnailAdmission::TileState::Admitted :
-                        m_meshAdmission.MarkVisible(key, now);
-                    const auto failure = m_thumbnailFailures.find(key);
-                    const bool terminalFailure = failure != m_thumbnailFailures.end() && failure->second.terminal;
-                    const char* status = admission != ThumbnailAdmission::TileState::CoolingDown ? "Queued" :
-                        terminalFailure ? "No preview" : "Retrying soon";
+                const TextureThumbnailCache::Preview* preview = nullptr;
 
-                    if(!image && admission == ThumbnailAdmission::TileState::Admitted)
+                std::string materialError;
+                std::string tileFailure;
+
+                if(hasThumbnail && tileVisible)
+                {
+                    if(isTexture && !m_thumbnailResetRequested && m_thumbnailPaths && m_thumbnailRegistry)
                     {
-                        bool terminal = false;
-                        image = GetVisibleMeshThumbnail(record, materialError, terminal);
-                        status = "Generating";
+                        EditorPhaseTiming::Scope texturePhase(m_phaseTiming, EditorPhaseTiming::Phase::AssetBrowserTextureThumbnails);
+                        preview = m_thumbnails->FindOrCreate(*m_thumbnailPaths, *m_thumbnailRegistry, *entry.texture);
+                    }
+
+                    auto* draw = ImGui::GetWindowDrawList();
+                    const ImVec2 start(tilePosition.x + 3.0f, tilePosition.y + 3.0f);
+                    const ImVec2 end(tilePosition.x + thumbnailSize - 3.0f, tilePosition.y + thumbnailSize - 3.0f);
+                    draw->AddRectFilled(start, end, IM_COL32(55, 55, 55, 255));
+
+                    if(preview && !preview->invalidated && preview->error.empty() && preview->texture.GetResource())
+                    {
+                        const float scale = (thumbnailSize - 6.0f) / static_cast<float>((std::max)(preview->width, preview->height));
+                        const ImVec2 size(preview->width * scale, preview->height * scale);
+                        const ImVec2 position(tilePosition.x + (thumbnailSize - size.x) * 0.5f,
+                            tilePosition.y + (thumbnailSize - size.y) * 0.5f);
+                        draw->AddImage(static_cast<ImTextureID>(m_thumbnails->GetHandle(*preview).ptr), position,
+                            ImVec2(position.x + size.x, position.y + size.y));
+                    }
+                    else if(isMaterial && m_materialRenderer && m_thumbnailPaths && m_thumbnailRegistry)
+                    {
+                        // Resident tiles display their finished image and join the renderer's working set
+                        // directly; only the remaining tiles go through admission (B.2 rotation).
+                        const auto key = entry.material->id.ToReference();
+                        std::optional<MaterialPreviewImage> image = GetResidentMaterialThumbnail(key, entry.material->id);
+                        const auto admission = image ? ThumbnailAdmission::TileState::Admitted :
+                            m_materialAdmission.MarkVisible(key, now);
+                        const char* status = admission == ThumbnailAdmission::TileState::CoolingDown ? "Unavailable" : "Queued";
+
+                        if(!image && admission == ThumbnailAdmission::TileState::Admitted)
+                        {
+                            auto& diagnostics = MaterialThumbnailDiagnostics::Get();
+
+                            {
+                                MaterialThumbnailDiagnostics::Timer requestTimer(diagnostics.browserRequestMicroseconds);
+                                MaterialThumbnailDiagnostics::Add(diagnostics.browserRequests);
+                                m_materialRenderer->RequestSavedMaterialThumbnail(
+                                    *m_thumbnailPaths, *m_thumbnailRegistry, entry.material->id, materialError);
+                            }
+
+                            // Lookup registers this exact image's current ImGui reference with Renderer.
+                            MaterialThumbnailDiagnostics::Timer lookupTimer(diagnostics.imageLookupMicroseconds);
+                            MaterialThumbnailDiagnostics::Add(diagnostics.imageLookups);
+                            image = m_materialRenderer->GetSavedMaterialThumbnailImage(*m_thumbnailPaths, entry.material->id);
+                            status = "Generating";
+
+                            if(image)
+                            {
+                                m_materialAdmission.MarkShown(key, now);
+                                m_thumbnailFailures.erase(key);
+                                m_materialResidents[key] = ResidentMaterialThumbnail{now, true, image->cacheSlot, image->cacheSerial};
+                            }
+                            else if(!materialError.empty())
+                            {
+                                m_materialAdmission.MarkFailed(key, now);
+                                m_thumbnailFailures[key] = {materialError, false};
+                                status = "Unavailable";
+                            }
+                        }
+
+                        RecordMaterialDisplayForDiagnostics(key, image.has_value());
 
                         if(image)
                         {
-                            m_meshAdmission.MarkShown(key, now);
-                            m_thumbnailFailures.erase(key);
-                            auto& residentRequest = m_meshThumbnailRequests[key];
-                            residentRequest.resident = true;
-                            residentRequest.residentSince = now;
+                            draw->AddImage(static_cast<ImTextureID>(image->srv.ptr), start, end);
                         }
-                        else if(!materialError.empty())
+                        else
                         {
-                            m_meshAdmission.MarkFailed(key, now);
-                            m_thumbnailFailures[key] = {materialError, terminal};
-                            status = terminal ? "No preview" : "Retrying soon";
+                            DrawThumbnailStatus(draw, start, "Material", status);
+                            tileFailure = FindThumbnailFailure(key);
                         }
                     }
-
-                    if(image)
+                    else if(isMesh && m_materialRenderer && m_thumbnailPaths && m_thumbnailRegistry)
                     {
-                        draw->AddImage(static_cast<ImTextureID>(image->ptr), start, end);
+                        const auto& record = *entry.mesh;
+                        const auto key = record.id.ToReference();
+
+                        // A resident tile displays its retained image without occupying a generation slot.
+                        std::optional<D3D12_GPU_DESCRIPTOR_HANDLE> image = GetResidentMeshThumbnail(record);
+                        const auto admission = image ? ThumbnailAdmission::TileState::Admitted :
+                            m_meshAdmission.MarkVisible(key, now);
+                        const auto failure = m_thumbnailFailures.find(key);
+                        const bool terminalFailure = failure != m_thumbnailFailures.end() && failure->second.terminal;
+                        const char* status = admission != ThumbnailAdmission::TileState::CoolingDown ? "Queued" :
+                            terminalFailure ? "No preview" : "Retrying soon";
+
+                        if(!image && admission == ThumbnailAdmission::TileState::Admitted)
+                        {
+                            bool terminal = false;
+                            image = GetVisibleMeshThumbnail(record, materialError, terminal);
+                            status = "Generating";
+
+                            if(image)
+                            {
+                                m_meshAdmission.MarkShown(key, now);
+                                m_thumbnailFailures.erase(key);
+                                auto& residentRequest = m_meshThumbnailRequests[key];
+                                residentRequest.resident = true;
+                                residentRequest.residentSince = now;
+                            }
+                            else if(!materialError.empty())
+                            {
+                                m_meshAdmission.MarkFailed(key, now);
+                                m_thumbnailFailures[key] = {materialError, terminal};
+                                status = terminal ? "No preview" : "Retrying soon";
+                            }
+                        }
+
+                        if(image)
+                        {
+                            draw->AddImage(static_cast<ImTextureID>(image->ptr), start, end);
+                        }
+                        else
+                        {
+                            DrawThumbnailStatus(draw, start, "Mesh", status);
+                            tileFailure = FindThumbnailFailure(key);
+                        }
                     }
                     else
                     {
-                        DrawThumbnailStatus(draw, start, "Mesh", status);
-                        tileFailure = FindThumbnailFailure(key);
+                        draw->AddText(ImVec2(start.x + 5.0f, start.y + 5.0f), IM_COL32(190, 190, 190, 255),
+                            isMaterial ? "Material" : isMesh ? "Mesh" : "Texture");
                     }
                 }
-                else
+
+                if(!compactTile)
                 {
-                    draw->AddText(ImVec2(start.x + 5.0f, start.y + 5.0f), IM_COL32(190, 190, 190, 255),
-                        isMaterial ? "Material" : isMesh ? "Mesh" : "Texture");
+                    ImGui::PushTextWrapPos(0.0f);
+                    ImGui::TextUnformatted(entry.name.c_str());
+
+                    ImGui::PopTextWrapPos();
                 }
-            }
-
-            if(!compactTile)
-            {
-                ImGui::PushTextWrapPos(0.0f);
-                ImGui::TextUnformatted(entry.name.c_str());
-
-                ImGui::PopTextWrapPos();
-            }
-            if(active)
-            {
-                ImGui::TextDisabled("Active");
-            }
-            ImGui::EndGroup();
-            CaptureDropTarget(entry.navigable ? entry.path : std::filesystem::path{});
-            const bool located=m_navigationHighlight && ((isMaterial && entry.material->id==*m_navigationHighlight) ||
-                (isAcoustic && *entry.acousticMaterial==*m_navigationHighlight));
-            if(located)
-            {
-                if(m_revealPending) { ImGui::SetScrollHereY(0.5f); m_revealPending=false; }
-                const auto minimum=ImGui::GetItemRectMin(), maximum=ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRect(ImVec2(minimum.x-2,minimum.y-2),ImVec2(maximum.x+2,maximum.y+2),
-                    IM_COL32(255,190,65,255),4.0f,0,3.0f);
-            }
-            const bool hovered = ImGui::IsItemHovered();
-            tileHovered = tileHovered || hovered;
-
-            // Failure detail on demand only; scheduling never logs per tile.
-            if(hovered && !tileFailure.empty())
-            {
-                ImGui::SetTooltip("%s", tileFailure.c_str());
-            }
-            if(entry.navigable)
-            {
-                DrawAssetMoveTarget(entry.path);
-            }
-
-            const bool clicked = pressed || (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
-            const bool primaryIsTexture = !m_selection.empty() && m_selection != entry.path &&
-                TextureImport::IsCompressibleSource(m_selection);
-
-            if(clicked && ImGui::GetIO().KeyCtrl && isTexture && primaryIsTexture &&
-               TextureImport::IsCompressibleSource(entry.path))
-            {
-                // M-13: Ctrl-click adds or removes a texture from the multi-texture import-settings selection.
-                if(m_additionalSelectionPrimary != m_selection)
+                if(active)
                 {
-                    m_additionalTextureSelection.clear();
-                    m_additionalSelectionPrimary = m_selection;
+                    ImGui::TextDisabled("Active");
+                }
+                ImGui::EndGroup();
+                CaptureDropTarget(entry.navigable ? entry.path : std::filesystem::path{});
+                const bool located=m_navigationHighlight && ((isMaterial && entry.material->id==*m_navigationHighlight) ||
+                    (isAcoustic && *entry.acousticMaterial==*m_navigationHighlight));
+                if(located)
+                {
+                    if(m_revealPending) { ImGui::SetScrollHereY(0.5f); m_revealPending=false; }
+                    const auto minimum=ImGui::GetItemRectMin(), maximum=ImGui::GetItemRectMax();
+                    ImGui::GetWindowDrawList()->AddRect(ImVec2(minimum.x-2,minimum.y-2),ImVec2(maximum.x+2,maximum.y+2),
+                        IM_COL32(255,190,65,255),4.0f,0,3.0f);
+                }
+                const bool hovered = ImGui::IsItemHovered();
+                tileHovered = tileHovered || hovered;
+
+                // Failure detail on demand only; scheduling never logs per tile.
+                if(hovered && !tileFailure.empty())
+                {
+                    ImGui::SetTooltip("%s", tileFailure.c_str());
+                }
+                if(entry.navigable)
+                {
+                    DrawAssetMoveTarget(entry.path);
                 }
 
-                const auto existing = std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(),
-                    entry.path);
+                const bool clicked = pressed || (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left));
+                const bool primaryIsTexture = !m_selection.empty() && m_selection != entry.path &&
+                    TextureImport::IsCompressibleSource(m_selection);
 
-                if(existing != m_additionalTextureSelection.end())
+                if(clicked && ImGui::GetIO().KeyCtrl && isTexture && primaryIsTexture &&
+                   TextureImport::IsCompressibleSource(entry.path))
                 {
-                    m_additionalTextureSelection.erase(existing);
-                }
-                else
-                {
-                    m_additionalTextureSelection.push_back(entry.path);
-                }
+                    // M-13: Ctrl-click adds or removes a texture from the multi-texture import-settings selection.
+                    if(m_additionalSelectionPrimary != m_selection)
+                    {
+                        m_additionalTextureSelection.clear();
+                        m_additionalSelectionPrimary = m_selection;
+                    }
 
-                ++m_selectionRevision;
-                m_selectionIntent = true;
-            }
-            else if(clicked)
-            {
-                if(!m_additionalTextureSelection.empty())
-                {
-                    m_additionalTextureSelection.clear();
+                    const auto existing = std::find(m_additionalTextureSelection.begin(), m_additionalTextureSelection.end(),
+                        entry.path);
+
+                    if(existing != m_additionalTextureSelection.end())
+                    {
+                        m_additionalTextureSelection.erase(existing);
+                    }
+                    else
+                    {
+                        m_additionalTextureSelection.push_back(entry.path);
+                    }
+
                     ++m_selectionRevision;
+                    m_selectionIntent = true;
+                }
+                else if(clicked)
+                {
+                    if(!m_additionalTextureSelection.empty())
+                    {
+                        m_additionalTextureSelection.clear();
+                        ++m_selectionRevision;
+                    }
+
+                    m_navigationHighlight.reset(); m_revealPending=false;
+                    m_selection = entry.path;
+                    m_selectionIntent = true;
+
+                    if (entry.directory && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    {
+                        destination = entry.path;
+                    }
+                    else if(isScene && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    {
+                        RequestSceneOpen(entry.path, *project);
+                    }
+                    else if((isMaterial || isMesh) && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    {
+                        m_assetTabRequest = AssetTabRequest{isMaterial ? *entry.material : *entry.mesh};
+                    }
                 }
 
-                m_navigationHighlight.reset(); m_revealPending=false;
-                m_selection = entry.path;
-                m_selectionIntent = true;
+                if (hovered)
+                {
+                    // W2: a scene's World/Local status.
+                    const std::string sceneStatus = isScene && m_sceneMembership ? "\n" + m_sceneMembership->Describe(entry.path) : "";
+                    ImGui::SetTooltip("%s%s%s%s", entry.name.c_str(),
+                        entry.directory && !entry.navigable ? " (directory link; browsing disabled)" : "",
+                        preview && !preview->error.empty() ? ("\n" + preview->error).c_str() :
+                        !materialError.empty() ? ("\n" + materialError).c_str() : "", sceneStatus.c_str());
+                }
 
-                if (entry.directory && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                // Only decides whether the menu is offered; Rename/Delete re-check the filesystem when chosen.
+                const bool eligible = entry.ordinaryFile && listing.browsable && m_thumbnailPaths && !entry.registryFile;
+
+                if(eligible && hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
                 {
-                    destination = entry.path;
+                    ImGui::OpenPopup("FileContext");
                 }
-                else if(isScene && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+
+                if(eligible && ImGui::BeginPopup("FileContext"))
                 {
-                    RequestSceneOpen(entry.path, *project);
+                    const bool canRequest = m_deleteTarget.empty() && !m_deleteRequest && m_renameTarget.empty();
+
+                    if(isScene && ImGui::MenuItem("Open Scene", nullptr, false, !m_sceneOpenRequest))
+                    {
+                        RequestSceneOpen(entry.path, *project);
+                    }
+
+                    if((isMaterial || isMesh) && ImGui::MenuItem("Open"))
+                    {
+                        m_assetTabRequest = AssetTabRequest{isMaterial ? *entry.material : *entry.mesh};
+                    }
+
+                    // W2: World creation, assignment, membership and Local duplication (performed by the Editor).
+                    if(isScene && m_sceneMembership)
+                    {
+                        m_sceneMembership->DrawSceneContextItems(entry.path, canRequest);
+                    }
+
+                    // Scene file operations need lifecycle/workspace coordination in a later milestone.
+                    const bool canModify = canRequest && !sceneDocument && !scriptDocument;
+
+                    // Asset editor tabs AE5: the import settings live in the mesh tab's Import section.
+                    if(isMesh && ImGui::MenuItem("Import Units...", nullptr, false, canRequest))
+                    {
+                        m_assetTabRequest = AssetTabRequest{*entry.mesh, true};
+                    }
+
+                    std::string operationError;
+
+                    if(isAcoustic && ImGui::MenuItem("Duplicate", nullptr, false, canModify && !m_materialCreationPending))
+                    {
+                        RequestAcousticMaterialDuplicate(entry.path);
+                    }
+
+                    if(ImGui::MenuItem("Rename", nullptr, false, canModify))
+                    {
+                        if(CanRequestFileOperation(entry.path, operationError))
+                        {
+                            m_renameTarget = entry.path;
+                            const auto stem = entry.path.stem().u8string();
+                            m_renameStem.fill(0);
+                            memcpy(m_renameStem.data(), stem.data(), (std::min)(stem.size(), m_renameStem.size() - 1));
+                            m_renameError.clear();
+                            m_openRenameModal = true;
+                            m_focusRename = true;
+                        }
+                        else
+                        {
+                            m_error = operationError;
+                            staleListing = true;
+                        }
+                    }
+
+                    if(ImGui::MenuItem("Delete", nullptr, false, canModify))
+                    {
+                        if(CanRequestFileOperation(entry.path, operationError))
+                        {
+                            m_deleteTarget = entry.path;
+                            m_openDeleteModal = true;
+                        }
+                        else
+                        {
+                            m_error = operationError;
+                            staleListing = true;
+                        }
+                    }
+
+                    ImGui::EndPopup();
                 }
+
+                ImGui::PopID();
             }
-
-            if (hovered)
-            {
-                // W2: a scene's World/Local status.
-                const std::string sceneStatus = isScene && m_sceneMembership ? "\n" + m_sceneMembership->Describe(entry.path) : "";
-                ImGui::SetTooltip("%s%s%s%s", entry.name.c_str(),
-                    entry.directory && !entry.navigable ? " (directory link; browsing disabled)" : "",
-                    preview && !preview->error.empty() ? ("\n" + preview->error).c_str() :
-                    !materialError.empty() ? ("\n" + materialError).c_str() : "", sceneStatus.c_str());
-            }
-
-            // Only decides whether the menu is offered; Rename/Delete re-check the filesystem when chosen.
-            const bool eligible = entry.ordinaryFile && listing.browsable && m_thumbnailPaths && !entry.registryFile;
-
-            if(eligible && hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
-            {
-                ImGui::OpenPopup("FileContext");
-            }
-
-            if(eligible && ImGui::BeginPopup("FileContext"))
-            {
-                const bool canRequest = m_deleteTarget.empty() && !m_deleteRequest && m_renameTarget.empty();
-
-                if(isScene && ImGui::MenuItem("Open Scene", nullptr, false, !m_sceneOpenRequest))
-                {
-                    RequestSceneOpen(entry.path, *project);
-                }
-
-                // W2: World creation, assignment, membership and Local duplication (performed by the Editor).
-                if(isScene && m_sceneMembership)
-                {
-                    m_sceneMembership->DrawSceneContextItems(entry.path, canRequest);
-                }
-
-                // Scene file operations need lifecycle/workspace coordination in a later milestone.
-                const bool canModify = canRequest && !sceneDocument && !scriptDocument;
-
-                if(isMesh && ImGui::MenuItem("Import Units...", nullptr, false, canRequest && !m_unitsRequest))
-                {
-                    m_unitsAsset = *entry.mesh;
-                    m_unitsDraft = m_unitsAsset->meshImportUnits;
-                    m_unitsManualScale = static_cast<float>(m_unitsDraft.scale);
-                    m_openUnits = true;
-
-                    try
-                    {
-                        const double metres = ModelImporter::InspectFBXUnitScale(entry.path);
-                        m_unitsSourceInfo = std::format("Effective FBX metres per source unit: {:.9g}", metres);
-                    }
-                    catch(const std::exception& error)
-                    {
-                        m_unitsSourceInfo = error.what();
-                    }
-                }
-
-                std::string operationError;
-
-                if(isAcoustic && ImGui::MenuItem("Duplicate", nullptr, false, canModify && !m_materialCreationPending))
-                {
-                    RequestAcousticMaterialDuplicate(entry.path);
-                }
-
-                if(ImGui::MenuItem("Rename", nullptr, false, canModify))
-                {
-                    if(CanRequestFileOperation(entry.path, operationError))
-                    {
-                        m_renameTarget = entry.path;
-                        const auto stem = entry.path.stem().u8string();
-                        m_renameStem.fill(0);
-                        memcpy(m_renameStem.data(), stem.data(), (std::min)(stem.size(), m_renameStem.size() - 1));
-                        m_renameError.clear();
-                        m_openRenameModal = true;
-                        m_focusRename = true;
-                    }
-                    else
-                    {
-                        m_error = operationError;
-                        staleListing = true;
-                    }
-                }
-
-                if(ImGui::MenuItem("Delete", nullptr, false, canModify))
-                {
-                    if(CanRequestFileOperation(entry.path, operationError))
-                    {
-                        m_deleteTarget = entry.path;
-                        m_openDeleteModal = true;
-                    }
-                    else
-                    {
-                        m_error = operationError;
-                        staleListing = true;
-                    }
-                }
-
-                ImGui::EndPopup();
-            }
-
-            ImGui::PopID();
         }
 
         ImGui::EndTable();
@@ -1713,7 +1767,6 @@ void AssetBrowser::Draw(const EditorWorkspaceRect& rectangle, const ProjectConte
         DrawMaterialCreationModal();
     DrawAcousticMaterialCreationModal();
         DrawFolderCreationModal();
-        DrawMeshImportUnits();
     }
 
     setupPhase.End();
@@ -2118,9 +2171,6 @@ void AssetBrowser::SetThumbnailProject(const ProjectPaths& paths, const ProjectA
 
     if(projectError || canonicalProject != m_meshDragProject)
     {
-        m_unitsAsset.reset();
-        m_unitsRequest.reset();
-        m_openUnits = false;
         PruneMeshThumbnailRequests(true);
         InvalidateMeshDragIdentity();
         m_meshDragProject = projectError ? std::filesystem::path{} : canonicalProject;
@@ -2176,198 +2226,6 @@ void AssetBrowser::SetThumbnailProject(const ProjectPaths& paths, const ProjectA
     m_assetTableRevision = registry.GetRevision();
     m_assetTableRevisionKnown = true;
     ++m_assetTableGeneration;
-}
-
-void AssetBrowser::DrawMeshImportUnits()
-{
-    if(m_openUnits)
-    {
-        ImGui::OpenPopup("Mesh Import Units");
-        m_openUnits = false;
-    }
-
-    if(!ImGui::BeginPopupModal("Mesh Import Units", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
-    {
-        return;
-    }
-
-    if(!m_unitsAsset || !m_thumbnailPaths)
-    {
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        return;
-    }
-
-    ImGui::TextUnformatted(m_unitsAsset->relativePath.generic_string().c_str());
-    const auto savedMode = m_unitsAsset->meshImportUnits.mode;
-    const char* savedName = savedMode == MeshImportUnitMode::Legacy ? "Legacy" :
-        savedMode == MeshImportUnitMode::FileUnits ? "File Units" : "Manual Scale";
-    ImGui::Text("Current saved policy: %s", savedName);
-    ImGui::TextWrapped("%s", m_unitsSourceInfo.c_str());
-    ImGui::TextWrapped("FBX defaults to centimetres when unit metadata is omitted.");
-    int mode = static_cast<int>(m_unitsDraft.mode);
-
-    if(ImGui::Combo("Import policy", &mode, "Legacy\0File Units\0Manual Scale\0"))
-    {
-        m_unitsDraft.mode = static_cast<MeshImportUnitMode>(mode);
-    }
-
-    if(m_unitsDraft.mode == MeshImportUnitMode::Manual)
-    {
-        InspectorDragFloats("Metres multiplier", &m_unitsManualScale, 1, InspectorDragSpec{});
-    }
-
-    int vertexColors = static_cast<int>(m_unitsDraft.vertexColors);
-
-    if(ImGui::Combo("Vertex colors", &vertexColors, "Auto\0Ignore\0"))
-    {
-        m_unitsDraft.vertexColors = static_cast<MeshVertexColorImport>(vertexColors);
-    }
-
-    if(m_unitsDraft.vertexColors == MeshVertexColorImport::Auto)
-    {
-        int vertexColorSpace = static_cast<int>(m_unitsDraft.vertexColorSpace);
-
-        if(ImGui::Combo("Source colors are", &vertexColorSpace, "sRGB\0Linear\0"))
-        {
-            m_unitsDraft.vertexColorSpace = static_cast<MeshVertexColorSpace>(vertexColorSpace);
-        }
-    }
-
-    int levels = static_cast<int>(m_unitsDraft.levels);
-
-    if(ImGui::Combo("Levels of detail", &levels, "Auto\0Standard\0Foliage\0Off\0"))
-    {
-        m_unitsDraft.levels = static_cast<MeshLevelMode>(levels);
-    }
-
-    if(m_unitsDraft.levels != MeshLevelMode::Off)
-    {
-        SliderInput::SliderFloat("LOD bias", &m_unitsDraft.levelBias, -MeshImportUnits::MaximumLevelBias,
-            MeshImportUnits::MaximumLevelBias, "%.1f", ImGuiSliderFlags_AlwaysClamp);
-
-        if(ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip("+1 switches this mesh to coarser levels at half the distance, -1 at twice the distance.");
-        }
-    }
-
-    // Foliage wind: the profile, the plant's kind and their options are import inputs (the import analyses the bend data for
-    // the profile). One list: Auto, Off, the foliage kinds, cloth, hanging and custom foliage.
-    MeshWindParameters& wind = m_unitsDraft.wind;
-    int windChoice = wind.profile == MeshWindProfile::Auto ? 0 : wind.profile == MeshWindProfile::None ? 1 :
-        wind.profile == MeshWindProfile::ClothRipple ? 6 : wind.profile == MeshWindProfile::Hanging ? 7 :
-        wind.kind == MeshWindKind::Custom ? 8 : 1 + static_cast<int>(wind.kind);
-
-    if(ImGui::Combo("Wind", &windChoice, "Auto\0Off\0Tree\0Conifer\0Bush\0Grass\0Cloth ripple\0Hanging\0Custom foliage\0"))
-    {
-        switch(windChoice)
-        {
-        case 0:
-            wind.profile = MeshWindProfile::Auto;
-            break;
-        case 1:
-            wind.profile = MeshWindProfile::None;
-            break;
-        case 6:
-            wind.profile = MeshWindProfile::ClothRipple;
-            break;
-        case 7:
-            wind.profile = MeshWindProfile::Hanging;
-            break;
-        case 8:
-            wind.profile = MeshWindProfile::Foliage;
-            wind.kind = MeshWindKind::Custom;
-            break;
-        default:
-            wind.profile = MeshWindProfile::Foliage;
-            wind = MeshWind::Preset(wind, static_cast<MeshWindKind>(windChoice - 1));
-            break;
-        }
-    }
-
-    if(ImGui::IsItemHovered())
-    {
-        ImGui::SetTooltip("Auto: a mesh detected as foliage (leaves) gets the kind its size and shape suggest; others stay still.\n"
-            "Tree, Conifer, Bush, Grass: sways about its root, branches bob, leaves flutter, as that kind does.\n"
-            "Cloth ripple: an awning, flag or banner fixed along one side ripples towards its free side.\n"
-            "Hanging: a sign or lamp swings about its top without deforming.\n"
-            "Custom foliage: your own stiffness and strengths.");
-    }
-
-    if(wind.profile != MeshWindProfile::None && wind.profile != MeshWindProfile::Auto)
-    {
-        if(m_unitsDraft.wind.profile == MeshWindProfile::ClothRipple)
-        {
-            int anchor = static_cast<int>(m_unitsDraft.wind.anchor);
-
-            if(ImGui::Combo("Fixed side", &anchor, "Top\0Back (-Z)\0Front (+Z)\0Left (-X)\0Right (+X)\0"))
-            {
-                m_unitsDraft.wind.anchor = static_cast<MeshWindAnchor>(anchor);
-            }
-        }
-
-        if(SliderInput::SliderFloat("Wind stiffness", &m_unitsDraft.wind.stiffness, MeshWindParameters::MinimumStiffness,
-            MeshWindParameters::MaximumStiffness, "%.2f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic) &&
-            wind.profile == MeshWindProfile::Foliage)
-        {
-            wind.kind = MeshWindKind::Custom;
-        }
-
-        if(ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip("2 bends half as far and sways a little faster; 0.5 bends twice as far.");
-        }
-
-        if(wind.profile == MeshWindProfile::Foliage)
-        {
-            // A changed strength makes the kind Custom (its values are no longer the preset's).
-            const auto strength = [&](const char* label, float& value, const char* tip)
-            {
-                if(SliderInput::SliderFloat(label, &value, 0.0f, MeshWindParameters::MaximumStrength, "%.2f", ImGuiSliderFlags_AlwaysClamp))
-                {
-                    value = MeshWind::SnapStrength(value);
-                    wind.kind = MeshWindKind::Custom;
-                }
-
-                if(ImGui::IsItemHovered())
-                {
-                    ImGui::SetTooltip("%s", tip);
-                }
-            };
-
-            strength("Bend", wind.bend, "How far the whole plant leans and sways (1 = a tree's).");
-            strength("Branches", wind.branches, "How much the branches bob (0 = none, as grass).");
-            strength("Flutter", wind.flutter, "How much the leaves flutter.");
-            ImGui::Checkbox("Bend data from vertex colors", &m_unitsDraft.wind.fromVertexColors);
-
-            if(ImGui::IsItemHovered())
-            {
-                ImGui::SetTooltip("Use painted vertex colors instead of the shape analysis: R branch bend, G leaf flutter, "
-                    "B phase.");
-            }
-        }
-    }
-
-    ImGui::TextWrapped("Changing this asset changes imported geometry, bounds and previews. "
-        "Scene-object transforms stay unchanged. Open a scene that does not reference this mesh first; "
-        "reload the scene before using the updated asset.");
-
-    if(ImGui::Button("Validate and Apply"))
-    {
-        m_unitsDraft.scale = m_unitsDraft.mode == MeshImportUnitMode::Manual ? double(m_unitsManualScale) : 1.0;
-        m_unitsRequest = MeshImportUnitsRequest{m_thumbnailPaths->GetRoot(), *m_unitsAsset, m_unitsDraft};
-        ImGui::CloseCurrentPopup();
-    }
-
-    ImGui::SameLine();
-
-    if(ImGui::Button("Cancel"))
-    {
-        ImGui::CloseCurrentPopup();
-    }
-
-    ImGui::EndPopup();
 }
 
 std::optional<AssetBrowser::MeshImportUnitsRequest> AssetBrowser::TakeMeshImportUnitsRequest()

@@ -507,7 +507,8 @@ float3 ShadeGISecondarySurface(GIPayload surface, float3 secondaryPosition, uint
         GPULight localLight = SceneLightLoad(sceneLightBufferIndex, lightIndex);
 
         // The owner is exclusively in b1; non-owner Directionals remain direct-only.
-        if(localLight.type != SCENE_LIGHT_POINT && localLight.type != SCENE_LIGHT_SPOT)
+        // Area lights (A4, AL7): Area Lights in the cell lists light the hit as a point and cosine lobe (no shadow map).
+        if(localLight.type != SCENE_LIGHT_POINT && localLight.type != SCENE_LIGHT_SPOT && localLight.type != SCENE_LIGHT_AREA)
         {
             continue;
         }

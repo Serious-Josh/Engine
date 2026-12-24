@@ -19,6 +19,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -62,6 +63,11 @@ class DebugUI
     }
 
     void BeginFrame();
+#ifndef NDEBUG
+    // Verification drivers (Debug only): adds ImGui input events each frame after the platform backend's, so injected mouse
+    // input is not replaced by the desktop cursor while the Engine window is in front (paint canvases check, 2026-12-23).
+    std::function<void()> m_inputForTesting;
+#endif
     void DrawMenu();
     void DrawPerformanceWindow(
         const std::vector<std::string>& environmentNames,

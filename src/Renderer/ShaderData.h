@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 struct MaterialConstants
@@ -162,7 +163,8 @@ struct ReflectionConstants
     unsigned int sceneLightCount = 0;
     // Decal phase P1 (former padding): the decal tables' frame element that reflection hits read, or 0xFFFFFFFF.
     unsigned int decalFrameIndex = 0xFFFFFFFFu;
-    unsigned int lightPadding = 0;
+    // Area lights (A6, former padding): nonzero when the frame has Area Lights (reflection rays see their panels).
+    unsigned int areaLightFlag = 0;
 };
 
 struct GIConstants
@@ -392,12 +394,73 @@ struct GPULight
     bool operator==(const GPULight&) const = default;
 };
 
+// Area lights (2026-12-23): the GPU type of an Area Light's table record (LightType::Area is 3 on the CPU, but RTXDI's sun and
+// environment kinds are 3 and 4 and mesh lights 5; SceneLights.hlsli SCENE_LIGHT_AREA). Its record: position the panel centre,
+// direction the panel normal (the emitting side), range as Point/Spot, radiance the panel's average radiance (render units: the
+// luminance flux / (pi area sides) times the unit-luminance tint and the source texture's average color over its average
+// luminance), cosOuterCone tan(spread / 2) (0: no spread), cosInnerCone the area of one face (m^2), padding[0] the number of
+// emitting faces (1 or 2), padding[1] the panel's bounding radius (m: half its diagonal, a Disk's radius) and padding[2] the light's index k in SceneLightTable::areaLights (a float, exact).
+// Every consumer without the panel's frame (glass, mist, probes, Legacy hit shading) lights with a point at the centre and a
+// cosine lobe from these values (AL7); the exact panel lives in the extension records below.
+inline constexpr std::uint32_t GPULightTypeArea = 6u;
+
+// Area lights: the extension records an Area Light's exact evaluation reads (path tracing, LTC, the visible panel), stored in
+// the scene light buffer after the uploaded records as GPULight-sized slots (SceneLightBuffer::Record), so every shader that
+// binds the light buffer reaches them without a new binding. AreaLightExtensionSlots slots per light (SceneLights.hlsli
+// SceneAreaLightLoad):
+//   slot 0: position centre, type AreaLightExtensionMagic | flags, direction normal, range half width (Disk: radius);
+//   slot 1: position tangent (width axis), type 0, direction bitangent (height axis), range half height (Disk: radius);
+//   slot 2: radiance the emission scale (render units, over the texture's average luminance when textured), cosOuterCone the
+//           texture's descriptor index (a float; -1: none), cosInnerCone its largest mip level, padding tan(spread / 2) (0: no
+//           spread), the spread normalization and the area of one face;
+//   slot 3: position the barn door angles (right, left, top), type the bottom angle's float bits, direction the barn door
+//           lengths (right, left, top), range the bottom length, radiance the panel's average radiance, cosOuterCone the
+//           signed range, cosInnerCone the face count.
+// The directory, the buffer's last slot (capacity - 1), says where they are: type AreaLightDirectoryMagic | count, position.x
+// the first extension slot (a float, exact). Anything else in that slot (a light, stale data) reads as no Area Lights.
+inline constexpr std::uint32_t AreaLightExtensionSlots = 4u;
+inline constexpr std::uint32_t AreaLightExtensionMagic = 0xA7EA0000u;
+inline constexpr std::uint32_t AreaLightDirectoryMagic = 0xA7ED0000u;
+inline constexpr std::uint32_t AreaLightMaximumCount = 0xFFFFu;
+inline constexpr std::uint32_t AreaLightFlagDisk = 1u;
+inline constexpr std::uint32_t AreaLightFlagTwoSided = 2u;
+inline constexpr std::uint32_t AreaLightFlagTextured = 4u;
+inline constexpr std::uint32_t AreaLightFlagBarnDoors = 8u;
+inline constexpr std::uint32_t AreaLightFlagSpread = 16u;
+
+// Area lights: one Area Light of a table, as BuildFrameLighting resolved it (values only). The renderer turns it into extension
+// records once the source texture is resolved (Renderer::BuildAreaLightExtensions).
+struct SceneAreaLight
+{
+    float centre[3] = {};
+    float normal[3] = {0.0f, 0.0f, 1.0f};
+    float tangent[3] = {1.0f, 0.0f, 0.0f};
+    float halfWidth = 0.5f;
+    float halfHeight = 0.5f;
+    bool disk = false;
+    bool twoSided = false;
+    // The untextured panel radiance (render units, tint times luminance).
+    float emission[3] = {};
+    float tanHalfSpread = 0.0f;
+    float spreadNormalization = 1.0f;
+    float faceArea = 1.0f;
+    float signedRange = 10.0f;
+    float barnDoorAngles[4] = {};
+    float barnDoorLengths[4] = {};
+    // Project-relative source texture (empty: none).
+    std::string sourceTexture;
+
+    bool operator==(const SceneAreaLight&) const = default;
+};
+
 // Many-light M2: the frame's scene light table on the CPU, in shader order (BuildFrameLighting). lights holds exactly
 // lightCount records; the GPU copy is SceneLightBuffer's.
 struct SceneLightTable
 {
     std::uint32_t lightCount = 0;
     std::vector<GPULight> lights;
+    // Area lights: one entry per Area record, in table order (record padding[2] is its index).
+    std::vector<SceneAreaLight> areaLights;
 
     bool operator==(const SceneLightTable&) const = default;
 };
@@ -405,6 +468,10 @@ struct SceneLightTable
 // The root constant buffer every scene-light consumer binds (deferred b3, RTGI b2, path tracing b1, mist, NRD): the light
 // count and the bindless structured SRV of the scene light buffer, whose records are GPULights at a 64-byte stride
 // (StructuredBuffer<GPULight>). Shaders read no record at or beyond lightCount.
+// Area lights (A5): set in SceneLightConstants::padding[1] (PathTraceReference.hlsl sceneLightPadding.y) when the frame's
+// light table holds Area Lights (PATH_TRACE_AREA_LIGHTS_FLAG); the sampled-NEE mode bits use 0..16.
+inline constexpr std::uint32_t AreaLightFrameFlag = 1u << 31;
+
 struct SceneLightConstants
 {
     std::uint32_t lightCount;
@@ -426,9 +493,11 @@ struct CompositeLightConstants
     std::uint32_t probeVolumeDataIndex = 0xFFFFFFFFu;
     // Decal phase P2 (former padding): the SurfaceExtras target (decal specular weight), or 0xFFFFFFFF.
     std::uint32_t decalExtrasIndex = 0xFFFFFFFFu;
+    // Area lights (A3): the Area Light shadow ratios (AreaLightShadowPass), or 0xFFFFFFFF (unshadowed).
+    std::uint32_t areaLightShadowIndex = 0xFFFFFFFFu;
 };
 
-static_assert(sizeof(CompositeLightConstants) == 32);
+static_assert(sizeof(CompositeLightConstants) == 36);
 
 // M4.1: the shared light-sampling structures of one published light table (LightSamplingData.h), identical in layout to
 // LightSamplingConstants in assets/Shaders/LightSampling.hlsli. Offsets are byte offsets into the raw buffer at

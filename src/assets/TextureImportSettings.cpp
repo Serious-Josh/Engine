@@ -1,4 +1,5 @@
 #include "assets/TextureImportSettings.h"
+#include "Renderer/ImageLoader.h"
 
 #include <nlohmann/json.hpp>
 
@@ -64,7 +65,54 @@ namespace TextureImport
     {
         static constexpr std::array<std::string_view, 7> extensions = {".png", ".jpg", ".jpeg", ".tga", ".bmp", ".psd", ".gif"};
         const auto extension = LowerExtension(path);
-        return std::find(extensions.begin(), extensions.end(), extension) != extensions.end();
+
+        if(std::find(extensions.begin(), extensions.end(), extension) != extensions.end())
+        {
+            return true;
+        }
+
+        if(extension != ".dds")
+        {
+            return false;
+        }
+
+        // Uncompressed DDS (Substance Designer's 16-bit exports etc.) is compressed like PNG; block-compressed DDS loads
+        // as stored. Asset Browser asks this every frame, so the header answer is kept per path and write time.
+        struct Known
+        {
+            std::filesystem::file_time_type written;
+            bool uncompressed = false;
+        };
+        static std::mutex mutex;
+        static std::unordered_map<std::wstring, Known> known;
+        std::error_code error;
+        const auto written = std::filesystem::last_write_time(path, error);
+
+        if(error)
+        {
+            return false;
+        }
+
+        {
+            std::lock_guard lock(mutex);
+            const auto found = known.find(path.native());
+
+            if(found != known.end() && found->second.written == written)
+            {
+                return found->second.uncompressed;
+            }
+        }
+
+        const bool uncompressed = ImageLoader::IsUncompressedDDS(path);
+        std::lock_guard lock(mutex);
+
+        if(known.size() > 4096)
+        {
+            known.clear();
+        }
+
+        known[path.native()] = {written, uncompressed};
+        return uncompressed;
     }
 
     const char* Name(TextureCompression compression)

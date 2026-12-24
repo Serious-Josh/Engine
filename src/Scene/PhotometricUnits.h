@@ -137,4 +137,37 @@ namespace Photometry
     {
         return luminousFlux / SpotEmissionSolidAngle(innerConeAngle, outerConeAngle);
     }
+
+    // Area lights (AL3): the luminance (nits) of a Lambertian panel of `faceArea` m^2 per face and `faces` emitting faces that
+    // emits `luminousFlux` lm: flux = pi * L * area * faces. The spread and the source texture are normalized to keep it.
+    inline double AreaLuminance(double luminousFlux, double faceArea, double faces)
+    {
+        const double emitting = (std::max)(faceArea * faces, 1.0e-12);
+        return luminousFlux / (Pi * emitting);
+    }
+
+    // Area lights (AL5, Blender's softbox-grid spread): a direction at angle theta from the panel normal emits
+    // max(tan(a) - tan(theta), 0) * normalization of the Lambertian radiance, a = spread / 2. The normalization 1 / (tan(a) - a)
+    // (3 / a^3 for small a, its limit) keeps the flux: the cosine-weighted integral of the profile is pi (tan(a) - a). A spread of
+    // 180 degrees has no effect (tan(a) 0 marks it).
+    inline bool AreaSpreadActive(float spread)
+    {
+        return spread < 3.1398473f; // Below 179.9 degrees.
+    }
+
+    inline double AreaSpreadTangent(float spread)
+    {
+        return AreaSpreadActive(spread) ? std::tan(0.5 * double(spread)) : 0.0;
+    }
+
+    inline double AreaSpreadNormalization(float spread)
+    {
+        if(!AreaSpreadActive(spread))
+        {
+            return 1.0;
+        }
+
+        const double halfSpread = 0.5 * double(spread);
+        return halfSpread > 0.05 ? 1.0 / (std::tan(halfSpread) - halfSpread) : 3.0 / (halfSpread * halfSpread * halfSpread);
+    }
 }

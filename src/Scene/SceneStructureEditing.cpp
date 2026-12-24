@@ -39,14 +39,14 @@ bool FileSceneRuntime::DeleteObjectsInPlace(Renderer& renderer, std::span<const 
         return ineligible("The scene is not eligible for an in-place deletion.");
     }
 
-    if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
+    if(renderer.m_scene->sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_scene->sceneResourceLifetime == 0 ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
-        renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
+        renderer.m_scene->sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_scene->geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place deletion.");
     }
 
-    auto& resources = renderer.m_rayTracingScene;
+    auto& resources = renderer.m_scene->rayTracingScene;
     const auto& objects = m_scene.GetSlots();
 
     // ECS phase 9 (9f): a renderer without a ray-tracing membership (no slots: nothing to mask) takes the deletion too.
@@ -752,9 +752,9 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         return ineligible("The scene is not eligible for an in-place insertion.");
     }
 
-    if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
+    if(renderer.m_scene->sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_scene->sceneResourceLifetime == 0 ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
-        renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
+        renderer.m_scene->sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_scene->geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place insertion.");
     }
@@ -890,7 +890,7 @@ bool FileSceneRuntime::InsertObjectsInPlace(Renderer& renderer, FileSceneAssetCa
         const std::size_t grow = (std::max)(needed - free,
             (std::max)(std::size_t{64}, m_scene.GetSlots().Count() / 16));
 
-        if(!renderer.m_rayTracingScene.AppendEmptySlots(grow))
+        if(!renderer.m_scene->rayTracingScene.AppendEmptySlots(grow))
         {
             return ineligible("The renderer membership cannot grow its slots.");
         }
@@ -1133,9 +1133,9 @@ bool FileSceneRuntime::CreateObjectInPlace(Renderer& renderer, const SceneObject
         return ineligible("The object or scene is not eligible for an in-place creation.");
     }
 
-    if(renderer.m_sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_sceneResourceLifetime == 0 ||
+    if(renderer.m_scene->sceneResourceIdentity != m_scene.GetIdentity() || renderer.m_scene->sceneResourceLifetime == 0 ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration ||
-        renderer.m_sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_geometryUpdateFailed)
+        renderer.m_scene->sceneInitializationAttempt.candidate || renderer.m_commandSubmissionAttempted || renderer.m_scene->geometryUpdateFailed)
     {
         return ineligible("The renderer is not ready for an in-place creation.");
     }
@@ -1265,7 +1265,7 @@ bool FileSceneRuntime::ReserveRuntimeSlots(Renderer& renderer, std::size_t count
     }
 
     if(HasPreparedScene() || m_materialAssignment || !m_objectMapping.committed ||
-        m_objectMapping.structureRevision != m_scene.GetStructureRevision() || renderer.m_sceneResourceIdentity != m_scene.GetIdentity() ||
+        m_objectMapping.structureRevision != m_scene.GetStructureRevision() || renderer.m_scene->sceneResourceIdentity != m_scene.GetIdentity() ||
         renderer.m_commandRecordingGeneration || renderer.m_activeRecordingGeneration)
     {
         error = "The scene cannot grow its render slots now.";
@@ -1278,7 +1278,7 @@ bool FileSceneRuntime::ReserveRuntimeSlots(Renderer& renderer, std::size_t count
     // measured and rejected: the empty slots cost every per-slot loop (DenseForest +2.4 ms main thread, +50 MiB).
     const std::size_t grow = (std::max)(count - free, std::size_t{256});
 
-    if(!renderer.m_rayTracingScene.AppendEmptySlots(grow))
+    if(!renderer.m_scene->rayTracingScene.AppendEmptySlots(grow))
     {
         error = "The renderer membership cannot grow its slots.";
         return false;
@@ -2044,7 +2044,7 @@ void FileSceneRuntime::ReleaseRuntimeSlot(RenderObjectID slot, std::uint64_t fen
     // ECS phase 9 (9c-3): a drawn slot's instance gives no ray hits from now on (MaskInstance, as for an in-place deletion).
     if(drawn && renderer)
     {
-        renderer->m_rayTracingScene.MaskInstance(slot);
+        renderer->m_scene->rayTracingScene.MaskInstance(slot);
     }
 #ifndef NDEBUG
     else if(drawn)

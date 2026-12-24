@@ -49,11 +49,11 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
     if(std::this_thread::get_id()!=m_thread) return {Status::Failed,"Membership transactions require the owning main thread."};
     if(m_prepared) return {Status::Retry,"Cancel or publish the outstanding membership transaction first."};
     if(catalog.IsArchiveActivation()) return {Status::Unsupported,"Dynamic membership is editor file-scene infrastructure."};
-    if(!r.m_sceneResourceLifetime || r.m_sceneResourceIdentity!=source.GetScene().GetIdentity()) return {Status::Stale,"Active renderer scene changed."};
+    if(!r.m_scene->sceneResourceLifetime || r.m_scene->sceneResourceIdentity!=source.GetScene().GetIdentity()) return {Status::Stale,"Active renderer scene changed."};
     if(source.HasPreparedScene() || source.HasMaterialAssignment() ||
-        r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || r.m_sceneInitializationAttempt.candidate)
+        r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || r.m_scene->sceneInitializationAttempt.candidate)
         return {Status::Retry,"Finish conflicting scene preparation or recording before preparing membership."};
-    if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
+    if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_scene->geometryUpdateFailed || r.m_scene->sceneInitializationAttempt.failed)
         return {Status::Failed,"Renderer requires checked recovery."};
     if(source.GetScene().GetSlots().Count()+(insertion?1:0)>RayTracingSceneResources::MaxCandidateObjects)
         return {Status::Unsupported,"Membership exceeds the bounded object limit."};
@@ -222,7 +222,7 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
                 if(old.GetMesh()!=object.GetMesh() || old.GetMaterial()!=object.GetMaterial() || old.GetSlotMaterials()!=object.GetSlotMaterials())
                     return {Status::Unsupported,"Membership preparation changed a surviving asset binding."};
             }
-            if(object.GetMesh() && !r.m_rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(object.GetMesh()))
+            if(object.GetMesh() && !r.m_scene->rayTracingScene.m_blasRegistry.meshToBottomLevel.contains(object.GetMesh()))
             {
                 p->target->m_scene.SetSlotMesh(i,nullptr);
                 p->target->m_scene.MutableCommittedBinding(i).mesh=nullptr;
@@ -233,7 +233,7 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
         p->source=&source; p->catalog=&catalog; p->runtime=source.GetRuntimeIdentity();
         p->structure=source.GetScene().GetStructureRevision(); p->residency=source.GetResidencyRevision();
         p->hierarchy=source.GetHierarchyRevision();
-        p->renderer=r.m_sceneResourceLifetime; p->bindings=r.m_rayTracingScene.m_materialBindingEpoch;
+        p->renderer=r.m_scene->sceneResourceLifetime; p->bindings=r.m_scene->rayTracingScene.m_materialBindingEpoch;
         p->objects.assign(source.GetScene().GetSlots().GetBindings().begin(),source.GetScene().GetSlots().GetBindings().end());
         p->bindingRevisions.assign(source.GetScene().GetSlots().GetBindingRevisions().begin(),source.GetScene().GetSlots().GetBindingRevisions().end());
         auto failure=RayTracingSceneResources::CandidateFailure::None;
@@ -261,17 +261,17 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
     if(p.source!=active.get() || p.catalog!=&catalog || p.runtime!=active->GetRuntimeIdentity() ||
         p.structure!=active->GetScene().GetStructureRevision() || p.residency!=active->GetResidencyRevision() ||
         p.hierarchy!=active->GetHierarchyRevision() || !active->ValidateHierarchyAssociation() ||
-        p.renderer!=r.m_sceneResourceLifetime || r.m_sceneResourceIdentity!=active->GetScene().GetIdentity() ||
-        p.bindings!=r.m_rayTracingScene.m_materialBindingEpoch || p.gpu.m_rendererLifetime!=p.renderer ||
+        p.renderer!=r.m_scene->sceneResourceLifetime || r.m_scene->sceneResourceIdentity!=active->GetScene().GetIdentity() ||
+        p.bindings!=r.m_scene->rayTracingScene.m_materialBindingEpoch || p.gpu.m_rendererLifetime!=p.renderer ||
         !std::ranges::equal(p.bindingRevisions,active->GetScene().GetSlots().GetBindingRevisions()))
         return {Status::Stale,"Membership scene, renderer, revision or binding epoch changed."};
-    if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_geometryUpdateFailed || r.m_sceneInitializationAttempt.failed)
+    if(r.m_commandSubmissionAttempted || r.m_resizeFailed || r.m_scene->geometryUpdateFailed || r.m_scene->sceneInitializationAttempt.failed)
         return {Status::Failed,"Renderer requires checked recovery."};
     if(active->HasPreparedScene() || active->HasMaterialAssignment() ||
-        r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || !r.m_rayTracingScene.CanRetireActiveMembership())
+        r.m_commandRecordingGeneration || r.m_activeRecordingGeneration || !r.m_scene->rayTracingScene.CanRetireActiveMembership())
         return {Status::Retry,"Recording, conflicting preparation or retirement capacity is not ready."};
-    if(r.m_rayTracingScene.m_membership->lastUseFence &&
-        r.m_rayTracingScene.m_membership->fenceLifetime!=r.m_commandContext.GetSubmissionLifetime())
+    if(r.m_scene->rayTracingScene.m_membership->lastUseFence &&
+        r.m_scene->rayTracingScene.m_membership->fenceLifetime!=r.m_commandContext.GetSubmissionLifetime())
         return {Status::Failed,"Active membership fence provenance changed."};
     try
     {
@@ -288,12 +288,12 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
             if(objects[i].GetMesh()!=p.objects[i].mesh || objects[i].GetMaterial()!=p.objects[i].material ||
                 objects[i].GetSlotMaterials()!=p.objects[i].slotMaterials || objects[i].AreMaterialsDeferred()!=p.objects[i].materialsDeferred)
                 return {Status::Stale,"Live mesh/material binding generation changed."};
-        const auto status=r.m_rayTracingScene.PollReplacementCandidate(p.gpu,r.m_commandContext,*p.target,catalog,error);
+        const auto status=r.m_scene->rayTracingScene.PollReplacementCandidate(p.gpu,r.m_commandContext,*p.target,catalog,error);
         if(status==RayTracingSceneResources::CandidateStatus::Pending) return {Status::Retry,"Await candidate GPU fence."};
         if(status==RayTracingSceneResources::CandidateStatus::Failed) return {Status::Failed,error};
         if(status!=RayTracingSceneResources::CandidateStatus::Ready) return {Status::Stale,error};
         RayTracingSceneResources::AdoptionEvidence evidence;
-        if(r.m_rayTracingScene.PrepareRegistryAdoption(p.gpu,evidence,error)!=RayTracingSceneResources::AdoptionReadiness::Ready)
+        if(r.m_scene->rayTracingScene.PrepareRegistryAdoption(p.gpu,evidence,error)!=RayTracingSceneResources::AdoptionReadiness::Ready)
             return {Status::Stale,error};
         std::optional<std::size_t> mapped;
         if(selectionID)
@@ -307,9 +307,9 @@ SceneMembershipPublication::Result SceneMembershipPublication::PublishAtBoundary
         p.target->GetViewSettings().SetLightingSettings(active->GetViewSettings().GetLightingSettings());
         Result success{Status::Ready,"Membership published."};
         // All final validation has passed. Allocation-free exclusive commit: no frame observes mixed CPU/GPU order.
-        r.m_rayTracingScene.AdoptPreparedCandidate(p.gpu,evidence);
+        r.m_scene->rayTracingScene.AdoptPreparedCandidate(p.gpu,evidence);
         active.swap(p.target);
-        r.m_sceneResourceScene=&active->GetScene(); r.m_sceneResourceIdentity=active->GetScene().GetIdentity();
+        r.m_scene->sceneResourceScene=&active->GetScene(); r.m_scene->sceneResourceIdentity=active->GetScene().GetIdentity();
         selectionIndex=mapped;
         r.InvalidateSceneLighting(SceneLightingInvalidation::Membership);
         r.ResetSceneHistory();

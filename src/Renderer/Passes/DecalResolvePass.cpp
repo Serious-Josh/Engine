@@ -52,6 +52,7 @@ bool DecalResolvePass::Initialize(ID3D12Device* device, ShaderLibrary& shaderLib
     m_device = device;
     m_resourceHeap = &resourceHeap;
     m_rtvHeap = &rtvHeap;
+    m_canvases.Initialize(device, resourceHeap);
 
     const Shader* resolveShader = shaderLibrary.Load({"DecalResolve.hlsl", "CSMain", ShaderStage::Compute});
     const Shader* vertexShader = shaderLibrary.Load({"DecalResolve.hlsl", "VSWriteBack", ShaderStage::Vertex});
@@ -149,6 +150,7 @@ void DecalResolvePass::Shutdown()
     m_writeBack.Shutdown();
     m_resolve.Shutdown();
     m_accumulation.Shutdown();
+    m_canvases.Shutdown();
 }
 
 bool DecalResolvePass::EnsureAccumulation(ShaderLibrary& shaderLibrary)
@@ -163,7 +165,7 @@ bool DecalResolvePass::EnsureAccumulation(ShaderLibrary& shaderLibrary)
 
 bool DecalResolvePass::HasWork(const DecalScene& scene) const
 {
-    return scene.HasDecals() || m_accumulation.HasWork() || m_vertexAmounts;
+    return scene.HasDecals() || m_accumulation.HasWork() || m_canvases.HasWork() || m_vertexAmounts;
 }
 
 bool DecalResolvePass::EnsureTables(ID3D12Device* device)
@@ -393,6 +395,8 @@ bool DecalResolvePass::Upload(ID3D12GraphicsCommandList* commandList, UploadBuff
     }
 
     AssumeDecayed(lastSubmissionFence);
+    // Paint canvases: their copies, and their decals listed or removed, before the scene's changed records are taken.
+    m_canvases.Record(commandList, uploadBuffer, scene, lastSubmissionFence, completedFence);
     std::vector<std::uint32_t> records;
     std::vector<std::uint32_t> cells;
     scene.TakeDirtyRecords(records);

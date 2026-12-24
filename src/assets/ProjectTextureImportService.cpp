@@ -43,6 +43,12 @@ namespace
             if(std::filesystem::file_size(path)>64*1024*1024) return false;
             HDRImageData image; return ImageLoader::LoadHDR(path,image);
         }
+        if(extension == ".dds" && ImageLoader::IsUncompressedDDS(path))
+        {
+            // Uncompressed DDS (e.g. Substance Designer's 16-bit RGBA/R16 exports) is compressed on import like PNG.
+            ImageData image;
+            return ImageLoader::Load(path, image);
+        }
         if(extension == ".dds")
         {
             DirectX::ScratchImage image;
@@ -61,7 +67,7 @@ namespace
             if(!supported)
             {
                 throw std::runtime_error("Unsupported DDS format " + std::to_string(static_cast<unsigned int>(format)) +
-                    ". Supported formats: BC1, BC3 and BC7 UNORM/sRGB, BC4 UNORM, BC5 UNORM.");
+                    ". Supported formats: BC1, BC3 and BC7 UNORM/sRGB, BC4 UNORM, BC5 UNORM, or any uncompressed 2D format.");
             }
 
             return true;
@@ -184,7 +190,14 @@ bool ProjectTextureImportService::Import(
         // The source is still locked against writes/deletion. Decode these same
         // bytes through the existing file-based loaders, whose read-only sharing
         // is incompatible with a writable staging handle.
-        if(!Decode(sourcePath, _wcsicmp(sourcePath.extension().c_str(),L".hdr")==0 ? ".hdr" : ".dds"))
+        // The lower-case extension picks the decoder (every non-HDR file used to be checked as DDS, failing PNG/JPG/TGA).
+        std::string extension = sourcePath.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char character)
+        {
+            return static_cast<char>(std::tolower(character));
+        });
+
+        if(!Decode(sourcePath, extension))
         {
             throw std::runtime_error("Invalid image data or unsupported texture/environment layout.");
         }

@@ -1,6 +1,7 @@
 #include "MaterialThumbnailValidation.h"
 #include "assets/MaterialAssetSerializer.h"
 #include "Debug/MeshLoadTiming.h"
+#include "assets/ContentDigestCache.h"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -58,39 +59,43 @@ MaterialThumbnailValidation::Metadata MaterialThumbnailValidation::Inspect(const
     return {std::filesystem::file_size(path), std::filesystem::last_write_time(path)};
 }
 
-MaterialThumbnailValidation::~MaterialThumbnailValidation()
-{
-    CancelVerification();
-}
-
-void MaterialThumbnailValidation::CancelVerification()
-{
-    if(m_hash)
-    {
-        BCryptDestroyHash(m_hash);
-        m_hash = nullptr;
-    }
-
-    m_verifyOffset = 0;
-    m_verifyingPath.clear();
-    m_verifyingDigest.clear();
-}
-
 void MaterialThumbnailValidation::Invalidate(const std::filesystem::path& path)
 {
-    if(path == m_verifyingPath)
-    {
-        CancelVerification();
-    }
-
     m_entries.erase(path);
 }
 
 void MaterialThumbnailValidation::Clear()
 {
-    CancelVerification();
     m_entries.clear();
     m_useSerial = 0;
+}
+
+MaterialThumbnailValidation::Entry& MaterialThumbnailValidation::Remember(
+    const std::filesystem::path& path, const Metadata& metadata, std::string digest)
+{
+    auto found = m_entries.find(path);
+
+    if(found == m_entries.end() && m_entries.size() >= kCapacity)
+    {
+        auto victim = std::min_element(m_entries.begin(), m_entries.end(), [](const auto& left, const auto& right)
+        {
+            return left.second.lastUse < right.second.lastUse;
+        });
+
+        m_entries.erase(victim);
+    }
+
+    auto& entry = m_entries[path];
+
+    if(entry.metadata != metadata || entry.digest != digest)
+    {
+        entry.material.reset();
+    }
+
+    entry.metadata = metadata;
+    entry.digest = std::move(digest);
+    entry.lastUse = ++m_useSerial;
+    return entry;
 }
 
 std::string MaterialThumbnailValidation::Digest(const std::filesystem::path& path)
@@ -138,31 +143,16 @@ std::string MaterialThumbnailValidation::Digest(const std::filesystem::path& pat
         throw std::runtime_error("Thumbnail source changed during validation; retry.");
     }
 
-    if(found == m_entries.end() && m_entries.size() >= kCapacity)
-    {
-        auto victim = std::min_element(m_entries.begin(), m_entries.end(), [](const auto& left, const auto& right)
-        {
-            return left.second.lastUse < right.second.lastUse;
-        });
-
-        if(victim->first == m_verifyingPath)
-        {
-            CancelVerification();
-        }
-
-        m_entries.erase(victim);
-    }
-
-    auto& entry = m_entries[path];
-    entry = {metadata, digest, std::nullopt, ++m_useSerial,
-        std::chrono::steady_clock::now() + std::chrono::seconds(60)};
+    Remember(path, metadata, digest);
     return digest;
 }
 
 MaterialThumbnailValidation::Snapshot MaterialThumbnailValidation::LoadMaterial(const std::filesystem::path& path)
 {
-    const auto digest = Digest(path);
-    auto& entry = m_entries.at(path);
+    // Editor speed P1: the material's digest comes from the persistent, stat-trusted store (hashed there on a miss).
+    const auto metadata = Inspect(path);
+    auto digest = ContentDigestCache::Digest(path);
+    auto& entry = Remember(path, metadata, digest);
 
     if(entry.material)
     {
@@ -177,7 +167,7 @@ MaterialThumbnailValidation::Snapshot MaterialThumbnailValidation::LoadMaterial(
         throw std::runtime_error("Cannot load saved thumbnail material: " + error);
     }
 
-    if(Inspect(path) != entry.metadata)
+    if(Inspect(path) != metadata)
     {
         m_entries.erase(path);
         throw std::runtime_error("Material changed during parsing; retry.");
@@ -185,84 +175,4 @@ MaterialThumbnailValidation::Snapshot MaterialThumbnailValidation::LoadMaterial(
 
     entry.material = material;
     return {material, digest};
-}
-
-void MaterialThumbnailValidation::Poll()
-{
-    try
-    {
-        if(!m_hash)
-        {
-            const auto now = std::chrono::steady_clock::now();
-            auto candidate = m_entries.end();
-
-            for(auto entry = m_entries.begin(); entry != m_entries.end(); ++entry)
-            {
-                if(entry->second.verifyAfter <= now &&
-                   (candidate == m_entries.end() || entry->second.verifyAfter < candidate->second.verifyAfter))
-                {
-                    candidate = entry;
-                }
-            }
-
-            if(candidate == m_entries.end())
-            {
-                return;
-            }
-
-            m_verifyingPath = candidate->first;
-            m_verifyingMetadata = candidate->second.metadata;
-            m_verifyingDigest = candidate->second.digest;
-            if(Inspect(m_verifyingPath) != m_verifyingMetadata)
-            {
-                throw std::runtime_error("Thumbnail periodic verification source changed.");
-            }
-
-            CreateHash(m_hash);
-        }
-
-        // Do not retain file handles across frames: rename/delete/save must remain possible.
-        std::ifstream file(m_verifyingPath, std::ios::binary);
-
-        if(!file || Inspect(m_verifyingPath) != m_verifyingMetadata)
-        {
-            throw std::runtime_error("Thumbnail periodic verification source changed.");
-        }
-
-        file.seekg(static_cast<std::streamoff>(m_verifyOffset));
-        ReadChunk(file, m_hash);
-        m_verifyOffset += static_cast<std::uintmax_t>(file.gcount());
-
-        if(Inspect(m_verifyingPath) != m_verifyingMetadata)
-        {
-            throw std::runtime_error("Thumbnail periodic verification source changed.");
-        }
-
-        if(file.eof())
-        {
-            const auto digest = FinishHash(m_hash);
-            auto entry = m_entries.find(m_verifyingPath);
-
-            if(entry != m_entries.end() && entry->second.metadata == m_verifyingMetadata &&
-               entry->second.digest == m_verifyingDigest && Inspect(m_verifyingPath) == m_verifyingMetadata)
-            {
-                if(entry->second.digest != digest)
-                {
-                    entry->second.digest = digest;
-                    entry->second.material.reset();
-                }
-
-                entry->second.verifyAfter = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-            }
-
-            CancelVerification();
-        }
-    }
-    catch(...)
-    {
-        // Do not use a cached identity after indeterminate verification; normal resolution
-        // will report missing/inaccessible sources or perform checked validation again.
-        m_entries.erase(m_verifyingPath);
-        CancelVerification();
-    }
 }

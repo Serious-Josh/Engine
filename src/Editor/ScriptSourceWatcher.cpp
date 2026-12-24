@@ -1,41 +1,45 @@
 #include "Editor/ScriptSourceWatcher.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-
 #include <algorithm>
-#include <vector>
-#include <cstddef>
-#include <cwctype>
+#include <cctype>
 
 namespace
 {
-constexpr wchar_t ScriptFolder[] = L"Content\\Scripts";
+constexpr char ScriptFolderPrefix[] = "content/scripts/";
 constexpr char ScriptSectionPrefix[] = "Content/Scripts/";
 
-bool IsScriptFile(const std::wstring& name)
+bool IsScriptFile(const std::string& relative)
 {
-    if(name.size() < 3)
+    if(relative.size() < 3)
     {
         return false;
     }
 
-    const auto extension = name.substr(name.size() - 3);
-    return extension[0] == L'.' && std::towlower(extension[1]) == L'a' && std::towlower(extension[2]) == L's';
+    const auto extension = relative.substr(relative.size() - 3);
+    return extension[0] == '.' && std::tolower(static_cast<unsigned char>(extension[1])) == 'a' &&
+        std::tolower(static_cast<unsigned char>(extension[2])) == 's';
 }
 
-std::string SectionName(const std::wstring& relative)
+// The path below Content/Scripts/, or nothing when `relative` (project-relative, '/' separators) is not inside it.
+bool InScriptFolder(const std::string& relative, std::string& inside)
 {
-    const auto utf8 = std::filesystem::path(relative).u8string();
-    std::string section(ScriptSectionPrefix);
-    section.append(utf8.begin(), utf8.end());
-    std::replace(section.begin(), section.end(), '\\', '/');
-    return section;
+    const size_t prefix = sizeof(ScriptFolderPrefix) - 1;
+
+    if(relative.size() <= prefix)
+    {
+        return false;
+    }
+
+    for(size_t index = 0; index < prefix; ++index)
+    {
+        if(std::tolower(static_cast<unsigned char>(relative[index])) != ScriptFolderPrefix[index])
+        {
+            return false;
+        }
+    }
+
+    inside = relative.substr(prefix);
+    return true;
 }
 }
 
@@ -44,190 +48,98 @@ ScriptSourceWatcher::~ScriptSourceWatcher()
     Stop();
 }
 
-bool ScriptSourceWatcher::Start(const std::filesystem::path& projectRoot, std::string& error)
+bool ScriptSourceWatcher::Start(ProjectFileWatcher& watcher, const std::filesystem::path& projectRoot,
+    std::chrono::milliseconds quiet, std::string& error)
 {
     Stop();
-    const auto folder = projectRoot / ScriptFolder;
-    HANDLE directory = CreateFileW(folder.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
 
-    if(directory == INVALID_HANDLE_VALUE)
+    if(!watcher.IsWatching(projectRoot))
     {
-        error = "cannot open " + folder.string() + " (error " + std::to_string(GetLastError()) + ")";
+        error = "the project folder " + projectRoot.string() + " is not being watched";
         return false;
     }
 
-    HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-    if(!stopEvent)
-    {
-        CloseHandle(directory);
-        error = "cannot create the watcher's stop event";
-        return false;
-    }
-
+    m_watcher = &watcher;
     m_root = projectRoot;
-    m_directory = directory;
-    m_stopEvent = stopEvent;
-
-    try
+    m_subscription = watcher.Subscribe([this](std::span<const ProjectFileWatcher::Change> changes)
     {
-        m_thread = std::thread([this, directory, stopEvent] { Run(directory, stopEvent); });
-    }
-    catch(const std::exception& exception)
-    {
-        error = exception.what();
-        Stop();
-        return false;
-    }
-
+        OnChanges(changes);
+    }, quiet);
     return true;
 }
 
 void ScriptSourceWatcher::Stop() noexcept
 {
-    if(m_stopEvent)
+    if(m_watcher && m_subscription != 0)
     {
-        SetEvent(static_cast<HANDLE>(m_stopEvent));
+        m_watcher->Unsubscribe(m_subscription);
     }
 
-    if(m_thread.joinable())
-    {
-        m_thread.join();
-    }
-
-    if(m_directory)
-    {
-        CloseHandle(static_cast<HANDLE>(m_directory));
-    }
-
-    if(m_stopEvent)
-    {
-        CloseHandle(static_cast<HANDLE>(m_stopEvent));
-    }
-
-    m_directory = nullptr;
-    m_stopEvent = nullptr;
+    m_watcher = nullptr;
+    m_subscription = 0;
     m_root.clear();
-    std::lock_guard lock(m_mutex);
-    m_pending.clear();
+    m_settled.clear();
     m_overflow = false;
 }
 
 bool ScriptSourceWatcher::IsWatching(const std::filesystem::path& projectRoot) const
 {
-    return m_directory && m_root == projectRoot;
+    return m_watcher && m_watcher->IsWatching(projectRoot) && m_root == projectRoot;
 }
 
-std::vector<std::string> ScriptSourceWatcher::TakeSettledChanges(std::chrono::milliseconds quiet, bool& overflow)
+std::vector<std::string> ScriptSourceWatcher::TakeSettledChanges(bool& overflow)
 {
+    overflow = m_overflow;
+    m_overflow = false;
     std::vector<std::string> settled;
-    overflow = false;
-    const auto now = std::chrono::steady_clock::now();
-    std::lock_guard lock(m_mutex);
-
-    for(auto entry = m_pending.begin(); entry != m_pending.end();)
-    {
-        if(now - entry->second >= quiet)
-        {
-            settled.push_back(entry->first);
-            entry = m_pending.erase(entry);
-        }
-        else
-        {
-            ++entry;
-        }
-    }
-
-    if(m_overflow && now - m_overflowTime >= quiet)
-    {
-        overflow = true;
-        m_overflow = false;
-    }
-
+    settled.swap(m_settled);
     return settled;
 }
 
-void ScriptSourceWatcher::Run(void* directoryHandle, void* stopHandle)
+void ScriptSourceWatcher::OnChanges(std::span<const ProjectFileWatcher::Change> changes)
 {
-    HANDLE directory = static_cast<HANDLE>(directoryHandle);
-    HANDLE stopEvent = static_cast<HANDLE>(stopHandle);
-    OVERLAPPED overlapped{};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-
-    if(!overlapped.hEvent)
+    const auto report = [this](const std::string& relative, bool folderGone)
     {
-        return;
-    }
+        std::string inside;
 
-    // DWORD-aligned, as ReadDirectoryChangesW requires; 64 KiB is its limit for network shares.
-    std::vector<DWORD> buffer(16 * 1024);
-
-    for(;;)
-    {
-        ResetEvent(overlapped.hEvent);
-
-        if(!ReadDirectoryChangesW(directory, buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(DWORD)), TRUE,
-            FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE,
-            nullptr, &overlapped, nullptr))
+        if(!InScriptFolder(relative, inside))
         {
-            break;
+            return;
         }
 
-        const HANDLE handles[2] = {stopEvent, overlapped.hEvent};
-        const DWORD signalled = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        DWORD bytes = 0;
-
-        if(signalled != WAIT_OBJECT_0 + 1)
+        if(IsScriptFile(inside))
         {
-            CancelIoEx(directory, &overlapped);
-            GetOverlappedResult(directory, &overlapped, &bytes, TRUE);
-            break;
+            const std::string section = ScriptSectionPrefix + inside;
+
+            if(std::find(m_settled.begin(), m_settled.end(), section) == m_settled.end())
+            {
+                m_settled.push_back(section);
+            }
         }
-
-        if(!GetOverlappedResult(directory, &overlapped, &bytes, FALSE))
+        else if(folderGone && inside.find('.') == std::string::npos)
         {
-            break;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        std::lock_guard lock(m_mutex);
-
-        if(bytes == 0)
-        {
-            // The system's buffer overflowed: individual changes are lost.
+            // A renamed or removed folder may hold scripts: rebuild everything.
             m_overflow = true;
-            m_overflowTime = now;
-            continue;
         }
+    };
 
-        const auto* entry = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer.data());
-
-        for(;;)
+    for(const auto& change : changes)
+    {
+        switch(change.kind)
         {
-            const std::wstring name(entry->FileName, entry->FileNameLength / sizeof(WCHAR));
-
-            if(IsScriptFile(name))
-            {
-                m_pending[SectionName(name)] = now;
-            }
-            else if((entry->Action == FILE_ACTION_RENAMED_OLD_NAME || entry->Action == FILE_ACTION_RENAMED_NEW_NAME ||
-                entry->Action == FILE_ACTION_REMOVED) && name.find(L'.') == std::wstring::npos)
-            {
-                // A renamed or removed folder may hold scripts: rebuild everything.
-                m_overflow = true;
-                m_overflowTime = now;
-            }
-
-            if(entry->NextEntryOffset == 0)
-            {
-                break;
-            }
-
-            entry = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(reinterpret_cast<const std::byte*>(entry) +
-                entry->NextEntryOffset);
+        case ProjectFileWatcher::ChangeKind::Rescan:
+            m_overflow = true;
+            break;
+        case ProjectFileWatcher::ChangeKind::Renamed:
+            report(change.oldRelativePath, true);
+            report(change.relativePath, true);
+            break;
+        case ProjectFileWatcher::ChangeKind::Removed:
+            report(change.relativePath, true);
+            break;
+        default:
+            report(change.relativePath, false);
+            break;
         }
     }
-
-    CloseHandle(overlapped.hEvent);
 }

@@ -39,8 +39,8 @@ struct MaterialAdmissionState
             assets.m_initialized && assets.m_catalogIdentity == catalogIdentity && assets.m_projectRoot == catalogRoot &&
             assets.m_device == renderer.GetDevice() && assets.m_descriptorHeap == &renderer.m_resourceDescriptorHeap &&
             renderer.HasPublishedMaterial(assets.m_defaultMaterial) &&
-            table == renderer.m_sceneResourceLifetime && revision == renderer.m_materialPublication.revision &&
-            session == runtime.GetRuntimeIdentity() && renderer.m_sceneResourceIdentity == runtime.GetScene().GetIdentity();
+            table == renderer.m_scene->sceneResourceLifetime && revision == renderer.m_scene->materialPublication.revision &&
+            session == runtime.GetRuntimeIdentity() && renderer.m_scene->sceneResourceIdentity == runtime.GetScene().GetIdentity();
     }
     bool LifecycleCurrent(Renderer& renderer) const
     {
@@ -150,14 +150,14 @@ struct MaterialAdmissionState
     {
         if(!ReusedTexturesCurrent(assets))
             return {Status::Stale, nullptr, "Reusable texture ownership changed."};
-        if(std::any_of(renderer.m_materialReplacements.begin(), renderer.m_materialReplacements.end(),
+        if(std::any_of(renderer.m_scene->materialReplacements.begin(), renderer.m_scene->materialReplacements.end(),
             [](const auto& replacement) { return bool(replacement); }))
             return Retry("Previous material-table generation awaits frame-slot retirement.");
         if(renderer.m_resourceDescriptorHeap.GetAvailableCount() < CommandContext::FrameCount)
             return Retry("Material-table descriptors unavailable.");
-        const auto count = renderer.m_materialPublication.desired.size();
+        const auto count = renderer.m_scene->materialPublication.desired.size();
         // Memory expansion phase C: a retired slot whose frames completed is reused before the table grows.
-        const MaterialSlotTable::Plan plan = renderer.m_materialSlots.PlanSlots(1, Renderer::MaterialAdmissionLimit);
+        const MaterialSlotTable::Plan plan = renderer.m_scene->materialSlots.PlanSlots(1, Renderer::MaterialAdmissionLimit);
         if(plan.status == MaterialSlotTable::PlanStatus::Wait)
             return Retry("Retired material-table slots await their frames.");
         if(plan.status != MaterialSlotTable::PlanStatus::Ready)
@@ -181,11 +181,11 @@ struct MaterialAdmissionState
             }
         material.gpuIndex = slotIndex; // Private staging only.
         material.gpuGeneration = plan.slots.front().generation;
-        auto publication = renderer.m_materialPublication;
+        auto publication = renderer.m_scene->materialPublication;
         if(reuseSlot ? !publication.Replace(slotIndex, material.GetGPUData()) :
             !publication.Append(material.GetGPUData(), Renderer::MaterialAdmissionLimit))
             return {Status::Failed, nullptr, "Invalid material append."};
-        auto retained = renderer.m_materialDependencies.Desired();
+        auto retained = renderer.m_scene->materialDependencies.Desired();
         Texture* textures[] = {material.texture, material.normalTexture, material.roughnessTexture,
             material.metallicTexture, material.armTexture, material.aoTexture, material.heightTexture,
             material.opacityTexture, material.emissionTexture, material.subsurfaceTexture,
@@ -215,9 +215,9 @@ struct MaterialAdmissionState
         materials.emplace(key, material); sources.emplace(key, candidate->parameters);
         bindings.emplace(key, 1); digests.emplace(candidate->assetID, candidate->digest);
         auto* publishedMaterial = reuseMaterial ? &cached->second : &materials.begin()->second;
-        auto identities = renderer.m_publishedMaterialIdentities;
+        auto identities = renderer.m_scene->publishedMaterialIdentities;
         if(reuseSlot) identities.at(slotIndex) = publishedMaterial; else identities.push_back(publishedMaterial);
-        renderer.m_materialSlots.Reserve(plan);
+        renderer.m_scene->materialSlots.Reserve(plan);
         assets.m_liveTextures.reserve(assets.m_liveTextures.size() + dependencies.size());
         std::array<std::unique_ptr<MaterialTableReplacement>, CommandContext::FrameCount> replacements;
         // A reused slot keeps the table's size: the frame slots' buffers are reused, only their contents change.
@@ -240,7 +240,7 @@ struct MaterialAdmissionState
             !(candidate->archive ? preparation.ValidateArchive(*candidate,runtime.GetRuntimeIdentity(),error) :
                 (paths && liveRegistry && preparation.Validate(*candidate,*paths,*liveRegistry,runtime.GetRuntimeIdentity(),error))))
             return {Status::Stale, nullptr, "Final admission evidence changed: " + error};
-        if(!renderer.m_materialDependencies.SetDesired(std::move(retained)))
+        if(!renderer.m_scene->materialDependencies.SetDesired(std::move(retained)))
             return Retry("Material texture retention capacity unavailable.");
 
         // Nonallocating commit. No bindings, AS structures or history are changed.
@@ -260,36 +260,36 @@ struct MaterialAdmissionState
         assets.m_admittedMaterialDigests.insert(digests.extract(digests.begin()));
         for(auto& dependency : dependencies)
             if(dependency.uploaded) assets.m_liveTextures.push_back(std::move(dependency.uploaded));
-        renderer.m_materialPublication = std::move(publication);
-        renderer.m_publishedMaterialIdentities.swap(identities);
-        renderer.m_materialSlots.Commit(plan);
+        renderer.m_scene->materialPublication = std::move(publication);
+        renderer.m_scene->publishedMaterialIdentities.swap(identities);
+        renderer.m_scene->materialSlots.Commit(plan);
         if(!reuseSlot)
-            renderer.m_materialReplacements.swap(replacements);
+            renderer.m_scene->materialReplacements.swap(replacements);
         return {Status::Ready, publishedMaterial, {}};
     }
 };
 
 void Renderer::CancelMaterialAdmission()
 {
-    m_invalidatedMaterialCandidate.reset();
-    if(!m_materialAdmission) return;
-    for(const auto& dependency : m_materialAdmission->dependencies)
+    m_scene->invalidatedMaterialCandidate.reset();
+    if(!m_scene->materialAdmission) return;
+    for(const auto& dependency : m_scene->materialAdmission->dependencies)
         if(dependency.ticket) CancelPreparedTextureUpload(dependency.ticket);
-    m_materialAdmission.reset(); // Only completed textures/unsubmitted buffers are owned here.
+    m_scene->materialAdmission.reset(); // Only completed textures/unsubmitted buffers are owned here.
 }
 
 void Renderer::InvalidateMaterialAdmission()
 {
-    if(!m_materialAdmission) return;
-    auto candidate = m_materialAdmission->candidate;
+    if(!m_scene->materialAdmission) return;
+    auto candidate = m_scene->materialAdmission->candidate;
     CancelMaterialAdmission();
-    m_invalidatedMaterialCandidate = candidate;
+    m_scene->invalidatedMaterialCandidate = candidate;
 }
 
 void Renderer::ValidateMaterialAdmissionLifecycle()
 {
-    if(!m_materialAdmission) return;
-    try { if(!m_materialAdmission->LifecycleCurrent(*this)) InvalidateMaterialAdmission(); }
+    if(!m_scene->materialAdmission) return;
+    try { if(!m_scene->materialAdmission->LifecycleCurrent(*this)) InvalidateMaterialAdmission(); }
     catch(...) { InvalidateMaterialAdmission(); }
 }
 
@@ -306,7 +306,7 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
     const ProjectPaths* paths, const ProjectAssetRegistry* registry, FileSceneRuntime& runtime)
 {
     using Status = MaterialAdmissionStatus;
-    if(candidate && m_invalidatedMaterialCandidate.lock() == candidate)
+    if(candidate && m_scene->invalidatedMaterialCandidate.lock() == candidate)
         return {Status::Stale, nullptr, "Admission was invalidated by Renderer lifecycle/source checks."};
     const auto reject = [&](Status status, std::string error)
     { CancelMaterialAdmission(); return MaterialAdmissionResult{status, nullptr, std::move(error)}; };
@@ -316,19 +316,19 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
         if(!candidate || !(candidate->archive ? preparation.ValidateArchive(*candidate,runtime.GetRuntimeIdentity(),error) :
             (paths && registry && preparation.Validate(*candidate,*paths,*registry,runtime.GetRuntimeIdentity(),error))))
             return reject(Status::Stale, "Invalid admission candidate: " + error);
-        if(!m_sceneResourceLifetime || m_sceneResourceIdentity != runtime.GetScene().GetIdentity())
+        if(!m_scene->sceneResourceLifetime || m_scene->sceneResourceIdentity != runtime.GetScene().GetIdentity())
             return reject(Status::Stale, "Admission renderer/scene is no longer current.");
-        if(m_materialAdmission && (m_materialAdmission->candidate != candidate ||
-            !m_materialAdmission->Matches(*this, catalog, registry, runtime)))
+        if(m_scene->materialAdmission && (m_scene->materialAdmission->candidate != candidate ||
+            !m_scene->materialAdmission->Matches(*this, catalog, registry, runtime)))
             return reject(Status::Stale, "Admission project, scene, renderer or material table changed.");
         if(!CanEditPendingMaterialBindings(runtime.GetScene()) || runtime.HasPreparedScene() || runtime.HasMaterialAssignment())
             return {Status::Retry, nullptr, "Renderer/scene boundary unavailable."};
-        if(!m_materialAdmission)
+        if(!m_scene->materialAdmission)
         {
             auto state = std::make_shared<MaterialAdmissionState>();
             state->candidate = std::move(candidate); state->catalog = &catalog; state->registry = registry;
             state->runtime = &runtime;
-            state->table = m_sceneResourceLifetime; state->revision = m_materialPublication.revision;
+            state->table = m_scene->sceneResourceLifetime; state->revision = m_scene->materialPublication.revision;
             state->catalogIdentity = catalog.m_catalogIdentity; state->session = runtime.GetRuntimeIdentity();
             state->catalogRoot = catalog.m_projectRoot;
             if(!state->Matches(*this, catalog, registry, runtime) ||
@@ -345,14 +345,14 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
             if(catalog.m_projectMaterials.contains(key) != catalog.m_materialSources.contains(key) ||
                 catalog.m_projectMaterials.contains(key) != catalog.m_materialBindingRevisions.contains(key))
                 return {Status::Unsupported, nullptr, "Inconsistent unpublished catalog material ownership."};
-            if(m_materialSlots.PlanSlots(1, MaterialAdmissionLimit).status == MaterialSlotTable::PlanStatus::Full)
+            if(m_scene->materialSlots.PlanSlots(1, MaterialAdmissionLimit).status == MaterialSlotTable::PlanStatus::Full)
                 return {Status::Unsupported, nullptr, "Incremental material capacity exhausted."};
-            if(std::any_of(m_materialReplacements.begin(), m_materialReplacements.end(), [](const auto& value) { return bool(value); }))
+            if(std::any_of(m_scene->materialReplacements.begin(), m_scene->materialReplacements.end(), [](const auto& value) { return bool(value); }))
                 return {Status::Retry, nullptr, "Material-table generation awaits completed frame-slot reuse."};
             state->BuildDependencies(catalog);
-            m_materialAdmission = std::move(state);
+            m_scene->materialAdmission = std::move(state);
         }
-        auto& state = *m_materialAdmission;
+        auto& state = *m_scene->materialAdmission;
         if(std::chrono::steady_clock::now() < state.retryAfter)
             return {Status::Retry, nullptr, "Admission resource retry is throttled."};
         auto textures = state.AdvanceTextures(*this);
@@ -364,7 +364,7 @@ MaterialAdmissionResult Renderer::AdvanceMaterialAdmissionInternal(ProjectMateri
     }
     catch(const std::bad_alloc&)
     {
-        if(m_materialAdmission) return m_materialAdmission->Retry("Admission CPU allocation unavailable.");
+        if(m_scene->materialAdmission) return m_scene->materialAdmission->Retry("Admission CPU allocation unavailable.");
         return {Status::Retry, nullptr, "Admission CPU allocation unavailable."};
     }
     catch(const std::exception& exception) { return reject(Status::Failed, exception.what()); }

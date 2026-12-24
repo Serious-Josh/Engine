@@ -40,6 +40,7 @@
 #include "OpenPBRLobes.hlsli"
 #include "ShadingNormal.hlsli"
 #include "MaterialRowChannel.hlsli"
+#include "SceneLights.hlsli"
 
 struct RrInputPreparationConstants
 {
@@ -79,6 +80,9 @@ struct RrInputPreparationConstants
     uint layerMapUVIndex;
     // Vertex colors: the raster primary's vertex color target, or UINT_MAX.
     uint vertexColorPrimaryIndex;
+    // Area lights (AL2): the scene light buffer whose visible panels replace the pixels they cover (AREA_LIGHT_NO_BUFFER: none);
+    // such a pixel is a background pixel to the guides, with the panel's radiance as its color.
+    uint areaLightBufferIndex;
 };
 
 ConstantBuffer<RrInputPreparationConstants> constants : register(b0);
@@ -279,8 +283,13 @@ void CSMain(uint3 dispatchThread : SV_DispatchThreadID)
     float2 specularMotion = surfaceMotion;
     float4 throughputDiagnostic = float4(1.0f, 1.0f, 1.0f, 0.0f);
     float4 secondMirrorDiagnostic = float4(1.0f, 1.0f, 1.0f, -1.0f);
-    const bool surfacePixel = SceneDepthIsSurface(depth);
-    float3 color = (surfacePixel ? diffuseExtraction.Load(int3(pixel, 0)).rgb + specular.rgb :
+    float3 panel = float3(0.0f, 0.0f, 0.0f);
+    const float2 panelUV = (float2(pixel) + 0.5f) / size;
+    const bool panelPixel = constants.areaLightBufferIndex != AREA_LIGHT_NO_BUFFER &&
+        AreaLightCameraPanel(constants.areaLightBufferIndex, constants.inverseViewProjection, constants.cameraPosition,
+        float2(panelUV.x * 2.0f - 1.0f, 1.0f - panelUV.y * 2.0f), depth, panel);
+    const bool surfacePixel = SceneDepthIsSurface(depth) && !panelPixel;
+    float3 color = (panelPixel ? panel : surfacePixel ? diffuseExtraction.Load(int3(pixel, 0)).rgb + specular.rgb :
         presentation.Load(int3(pixel, 0)).rgb) * constants.colorScale;
 
     if(surfacePixel && constants.emissionIndex != 0xFFFFFFFFu)
